@@ -5,6 +5,8 @@
 // services/retention_prediction_reads.py PREDICTION_COLD_STATS_EXPRESSIONS repeats them for the hot
 // side and must stay identical (retentionPredictionColdStats.test.ts compares both lists).
 
+import { markRowImageStatement } from './learningMirrorRecorder'
+
 const D = 'p.direction_correct IN (0,1)'
 /** ml-controller services/no_lookahead_audit.py CANONICAL_LABEL_VERSION (compared by test). */
 export const CANONICAL_PREDICTION_LABEL_VERSION = 'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4'
@@ -69,7 +71,7 @@ export function predictionColdStatsStatement(db: D1Database, rows: Record<string
   const keys = rows.map((row) => row.__cursor_key)
   if (!keys.length || keys.some((key) => !Number.isSafeInteger(key))) throw new Error('retention_prediction_cold_stats_identity_invalid')
   const names = PREDICTION_COLD_STATS_COLUMNS.map(([name]) => name)
-  return db.prepare(`INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, ${names.join(', ')}, archived_rows)
+  const stmt = db.prepare(`INSERT INTO prediction_cold_stats_v1 (stock_id, model_name, ${names.join(', ')}, archived_rows)
     SELECT p.stock_id, p.model_name, ${PREDICTION_COLD_STATS_COLUMNS.map(([, , sql]) => sql).join(', ')}, COUNT(*)
       FROM predictions p
      WHERE p.rowid IN (SELECT value FROM json_each(?))
@@ -78,4 +80,10 @@ export function predictionColdStatsStatement(db: D1Database, rows: Record<string
       ${PREDICTION_COLD_STATS_COLUMNS.map(([name, kind]) => merge(name, kind)).join(',\n      ')},
       archived_rows=archived_rows+excluded.archived_rows,
       updated_at=CURRENT_TIMESTAMP`).bind(JSON.stringify(keys))
+  return markRowImageStatement(stmt, {
+    op: 'insert',
+    table: 'prediction_cold_stats_v1',
+    pk: ['stock_id', 'model_name'],
+    columns: ['stock_id', 'model_name', ...names, 'archived_rows', 'updated_at'],
+  })
 }

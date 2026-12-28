@@ -1,6 +1,15 @@
 import copy,hashlib,json
 import pytest
-from services.training_price_venue_scope import verify_scope,compare_prior_scope,scope_from_manifest,digest,write_scope_manifest
+from services.training_price_venue_scope import (
+    FINLAB_EVIDENCE_SCHEMA,
+    build_finlab_listing_evidence,
+    compare_prior_scope,
+    digest,
+    scope_from_manifest,
+    verify_finlab_listing_evidence_raw,
+    verify_scope,
+    write_scope_manifest,
+)
 from test_training_price_capture import fixture,load
 
 def scope_fixture():
@@ -90,3 +99,131 @@ def test_actual_sealed_materializer_emits_explicit_scope(monkeypatch, tmp_path):
     produced=json.loads((actual/'raw/daily_price_full_vintage/manifest.json').read_bytes())
     assert scope_from_manifest(produced)[1]==digest(s)
     assert produced['checksums']==m['checksums']
+
+
+def _finlab_scope_fixture(symbol="8058", sec_market="sii", listed_from="2026-12-17", end_date="2026-12-30"):
+    date_field = "上市日期" if sec_market == "sii" else "上櫃日期"
+    sec_row = {"stock_id": symbol, "symbol": symbol, "market": sec_market, "category": "測試業", "name": "測試股"}
+    cbi_row = {"stock_id": symbol, "symbol": symbol, "市場別": sec_market, date_field: listed_from, "公司簡稱": "測試股"}
+    entry = build_finlab_listing_evidence(
+        symbol=symbol,
+        security_categories_row=sec_row,
+        company_basic_info_row=cbi_row,
+        first_price_date=listed_from,
+    )
+    manifest = {
+        "schema_version": "finlab-adjusted-price-single-capture-v1",
+        "capture_id": f"daily-{end_date.replace('-', '')}",
+        "end_date": end_date,
+        "checksums": {"close": "a" * 64, "adj_close": "b" * 64},
+    }
+    scope_obj = {
+        "schema": "price-prior-venue-scope-v1",
+        "capture_id": manifest["capture_id"],
+        "end_date": manifest["end_date"],
+        "price_checksums": manifest["checksums"],
+        "entries": [entry],
+    }
+    return manifest, scope_obj, entry, sec_row, cbi_row
+
+
+@pytest.mark.parametrize("symbol,sec_market,expected_market,listed_from", [
+    ("8058", "sii", "TWSE", "2026-12-17"),
+    ("7869", "otc", "OTC", "2026-11-26"),
+])
+def test_finlab_evidence_valid_passes_verify_and_raw_check(symbol, sec_market, expected_market, listed_from):
+    manifest, scope_obj, entry, sec_row, cbi_row = _finlab_scope_fixture(symbol, sec_market, listed_from)
+    verified = verify_scope(scope_obj, manifest)
+    assert verified[symbol]["market"] == expected_market
+    assert verified[symbol]["evidence"]["schema"] == FINLAB_EVIDENCE_SCHEMA
+    verify_finlab_listing_evidence_raw(
+        entry,
+        security_categories_row=sec_row,
+        company_basic_info_row=cbi_row,
+        first_price_date=listed_from,
+    )
+    # Tampering the raw FinLab row must fail raw sha256 verification.
+    tampered_cbi = {**cbi_row, "公司簡稱": "遭竄改"}
+    with pytest.raises(ValueError, match="raw_sha256_mismatch"):
+        verify_finlab_listing_evidence_raw(
+            entry,
+            security_categories_row=sec_row,
+            company_basic_info_row=tampered_cbi,
+            first_price_date=listed_from,
+        )
+
+
+def test_finlab_evidence_builder_rejects_first_price_halt_diff():
+    sec_row = {"stock_id": "8058", "market": "sii"}
+    cbi_row = {"stock_id": "8058", "市場別": "sii", "上市日期": "2026-12-17"}
+    with pytest.raises(ValueError, match="first_price_date_mismatch"):
+        build_finlab_listing_evidence(
+            symbol="8058",
+            security_categories_row=sec_row,
+            company_basic_info_row=cbi_row,
+            first_price_date="2026-12-18",
+        )
+
+
+@pytest.mark.parametrize("fault", [
+    "market_entry_mismatch",
+    "market_rotc",
+    "first_price_date_diff",
+    "listing_date_diff",
+    "listing_date_field_wrong",
+    "symbol_mismatch",
+    "sha_short",
+    "sha_non_hex",
+    "sha_zeros",
+    "extra_raw_field",
+    "missing_field",
+    "unknown_schema",
+])
+def test_finlab_evidence_rejects_market_date_sha_or_schema_faults(fault):
+    manifest, scope_obj, entry, _, _ = _finlab_scope_fixture("8058", "sii", "2026-12-17")
+    ev = entry["evidence"]
+    if fault == "market_entry_mismatch":
+        entry["market"] = "OTC"
+    elif fault == "market_rotc":
+        ev["security_categories_market"] = "rotc"
+    elif fault == "first_price_date_diff":
+        ev["first_price_date"] = "2026-12-18"
+    elif fault == "listing_date_diff":
+        ev["listing_date"] = "2026-12-18"
+    elif fault == "listing_date_field_wrong":
+        ev["listing_date_field"] = "上櫃日期"
+    elif fault == "symbol_mismatch":
+        ev["symbol"] = "9999"
+    elif fault == "sha_short":
+        ev["sha256"] = ev["sha256"][:32]
+    elif fault == "sha_non_hex":
+        ev["sha256"] = "g" * 64
+    elif fault == "sha_zeros":
+        ev["sha256"] = "0" * 64
+    elif fault == "extra_raw_field":
+        ev["raw_utf8"] = "{}"
+    elif fault == "missing_field":
+        ev.pop("first_price_date")
+    elif fault == "unknown_schema":
+        ev["schema"] = "finlab-listing-evidence-v99"
+    with pytest.raises(ValueError):
+        verify_scope(scope_obj, manifest)
+
+
+def test_finlab_evidence_compare_prior_scope_never_relaxes_first_date():
+    _, _, entry, _, _ = _finlab_scope_fixture("8058", "sii", "2026-12-17")
+    old = [{"date": "2026-12-16"}, {"date": "2026-12-17"}, {"date": "2026-12-18"}]
+    rows = [{"date": "2026-12-17"}, {"date": "2026-12-18"}]
+    sessions = {"2026-12-16", "2026-12-17", "2026-12-18"}
+    count, proof = compare_prior_scope(entry, symbol="8058", market="TWSE", previous=old, rows=rows, sessions=sessions)
+    assert count == 2 and proof["official_evidence_sha256"] == entry["evidence"]["sha256"]
+    # Even if sessions omits 2026-12-17 (halt), finlab-listing-evidence-v1 refuses to slide to 2026-12-18.
+    with pytest.raises(ValueError, match="bar_dates_invalid"):
+        compare_prior_scope(
+            entry,
+            symbol="8058",
+            market="TWSE",
+            previous=[{"date": "2026-12-16"}, {"date": "2026-12-18"}],
+            rows=[{"date": "2026-12-18"}],
+            sessions={"2026-12-16", "2026-12-18"},
+        )

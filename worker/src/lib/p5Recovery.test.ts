@@ -317,14 +317,14 @@ test('previewP5Recovery matches checkP5Losses off-hours across lossGuard parity 
   }
 })
 
-// Single owner: lossGuard.scale takes precedence over circuit.positionScales.lossStreak.
-test('lossGuard.scale owns position_scale when different from positionScales.lossStreak', async () => {
+// Single owner: lossGuard.scale owns position_scale with 3-key positionScales (no lossStreak).
+test('lossGuard.scale owns position_scale', async () => {
   const f = l4NativeFixture()
   try {
     const policy: P5LossGuardPolicy = { ...structuredClone(CONFIRMED_LOSS_GUARD), scale: 0.4 }
     const circuit: P5RecoveryCircuit = {
       ...f.cfg.circuit,
-      positionScales: { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 }, lossStreak: 0.5 },
+      positionScales: { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } },
       lossGuard: policy,
     }
     const sessions = await p5WindowSessions(f.env.CORE_DB, f.env.KV, policy, f.ports.nowMs)

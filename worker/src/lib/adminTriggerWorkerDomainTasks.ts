@@ -50,6 +50,15 @@ const AUDIT_JSON_NON_PAPER_TARGETS_DURING_PARITY_PROTECTION = [
 
 const CUTOVER_PROBE_DOMAINS = new Set<DataDomain>(DATA_DOMAINS)
 
+/** Market-wide TW official material announcements (TWSE + TPEx): evening, premarket, and the
+ * calendar-daily official-file run. Any unhealthy source fails the run (twNewsIngest.twNewsFailures). */
+async function runTwNewsTask(env: any, mode: 'evening' | 'premarket' | 'official_daily'): Promise<string> {
+  const { runTwNewsIngest } = await import('./twNewsIngest')
+  const result = await runTwNewsIngest(env, { mode })
+  if (result.failures.length) throw new Error(`tw_news_ingest_failed ${result.failures.join(',')} | ${result.summary}`)
+  return result.summary
+}
+
 function resolveCutoverProbeDomain(rawDomain: string): DataDomain {
   const domain = rawDomain.trim().toLowerCase() as DataDomain
   if (!CUTOVER_PROBE_DOMAINS.has(domain)) {
@@ -178,88 +187,6 @@ function parseBoundedPositiveInt(raw: string | null | undefined, fallback: numbe
   const parsed = Number.parseInt(raw ?? '', 10)
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback
   return Math.min(parsed, max)
-}
-
-async function runNeuralShadowTask(
-  c: any,
-  policyId: 'NeuralUCB' | 'NeuralTS' | 'NeuCB',
-  endDate?: string,
-): Promise<string> {
-  const persist = c.req.query('persist') === '1' || c.req.query('dry_run') === 'false'
-  if (persist && c.req.header('X-Confirm-Meta-Learning') !== 'true') {
-    throw new Error(`${policyId} shadow persistence requires X-Confirm-Meta-Learning:true`)
-  }
-
-  const { runNeuralMetaShadow } = await import('./metaLearningShadowRunner')
-  const result = await runNeuralMetaShadow(c.env, {
-    policyId,
-    startDate: c.req.query('start_date') || undefined,
-    endDate,
-    limit: parseBoundedPositiveInt(c.req.query('limit'), 5000, 20000),
-    dryRun: !persist,
-  })
-
-  const summary = [
-    `policy=${policyId}`,
-    `mode=${result.mode}`,
-    `success=${result.success}`,
-    `source_rows=${(result as any).source_rows ?? 0}`,
-    `training_samples=${(result as any).training_samples ?? 0}`,
-    `persisted_rows=${(result as any).persisted_rows ?? 0}`,
-  ]
-  if ((result as any).reason) summary.push(`reason=${(result as any).reason}`)
-  return summary.join(' ')
-}
-
-async function runAdaptiveMetaPolicyReplayTask(c: any, endDate?: string): Promise<string> {
-  const persist = c.req.query('persist') === '1' || c.req.query('dry_run') === 'false'
-  if (persist && c.req.header('X-Confirm-Meta-Learning') !== 'true') {
-    throw new Error('adaptive meta-policy replay evidence persistence requires X-Confirm-Meta-Learning:true')
-  }
-
-  const { runAdaptiveMetaPolicyReplay } = await import('./adaptiveMetaPolicyReplayRunner')
-  const result = await runAdaptiveMetaPolicyReplay(c.env, {
-    startDate: c.req.query('start_date') || undefined,
-    endDate,
-    limit: parseBoundedPositiveInt(c.req.query('limit'), 20000, 50000),
-    minIcSamples: parseBoundedPositiveInt(c.req.query('min_ic_samples'), 5, 200),
-    minWindows: parseBoundedPositiveInt(c.req.query('min_windows'), 8, 260),
-    neuralEpochs: parseBoundedPositiveInt(c.req.query('neural_epochs'), 80, 1000),
-    persist,
-  })
-  const summary = String(result.summary ?? `adaptive_meta_replay status=${result.status ?? 'unknown'}`)
-  if (!persist) return summary
-  const { reconcileAdaptiveMetaPolicy } = await import('./adaptiveMetaPolicyController')
-  const runDate = String(result.source_query?.end_date ?? endDate ?? '').slice(0, 10)
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
-    throw new Error('adaptive meta-policy controller missing replay end date')
-  }
-  const transition = await reconcileAdaptiveMetaPolicy(c.env, result, runDate)
-  return `${summary} meta_controller=${transition.decision} phase=${transition.next_state.phase} `
-    + `streak=${transition.next_state.consecutive_passes} mutation=${transition.mutation} reason=${transition.reason}`
-}
-
-async function runLinUcbMultiplierReplayTask(c: any, endDate?: string): Promise<string> {
-  const persist = c.req.query('persist') === '1' || c.req.query('dry_run') === 'false'
-  if (persist && c.req.header('X-Confirm-Meta-Learning') !== 'true') {
-    throw new Error('LinUCB multiplier replay evidence persistence requires X-Confirm-Meta-Learning:true')
-  }
-
-  const {
-    LINUCB_MULTIPLIER_REPLAY_DEFAULT_LIMIT,
-    LINUCB_MULTIPLIER_REPLAY_DEFAULT_MAX_GRID_EVALS,
-    runLinUcbMultiplierReplay,
-  } = await import('./linucbMultiplierReplayRunner')
-  const result = await runLinUcbMultiplierReplay(c.env, {
-    startDate: c.req.query('start_date') || undefined,
-    endDate,
-    limit: parseBoundedPositiveInt(c.req.query('limit'), LINUCB_MULTIPLIER_REPLAY_DEFAULT_LIMIT, 50000),
-    minDecisions: parseBoundedPositiveInt(c.req.query('min_decisions'), 30, 10000),
-    maxGridEvals: parseBoundedPositiveInt(c.req.query('max_grid_evals'), LINUCB_MULTIPLIER_REPLAY_DEFAULT_MAX_GRID_EVALS, 500),
-    recentLossWindow: parseBoundedPositiveInt(c.req.query('recent_loss_window'), 5, 60),
-    persist,
-  })
-  return String(result.summary ?? `linucb_multiplier_replay status=${result.status ?? 'unknown'}`)
 }
 
 function assertRunDate(value?: string): string {
@@ -471,6 +398,7 @@ export function buildAdminWorkerDomainTaskMap(
     'strategy-learning-finalize': async () => {
       const runDate = assertRunDate(requestedRunDate())
       const {
+        assertStrategyLearningLease,
         claimStrategyLearningPage,
         completeStrategyLearningRun,
         deferStrategyLearningFinalizer,
@@ -482,6 +410,7 @@ export function buildAdminWorkerDomainTaskMap(
         startStrategyLearningLeaseHeartbeat,
         STRATEGY_LEARNING_LEASE_SECONDS,
       } = await import('./strategyLearningRunState')
+      const { createLearningReadPacingSharedState } = await import('./learningReadPacing')
       const {
         reconcileAndReleaseStrategyLearningFinalizedTelemetry,
         reconcileStrategyLearningFinalizedRetryFastPath,
@@ -576,9 +505,15 @@ export function buildAdminWorkerDomainTaskMap(
       let durableFinalized = false
       let finalizerHeartbeat: ReturnType<typeof startStrategyLearningLeaseHeartbeat> | null = null
       try {
+        const finalizerSharedPacingState = createLearningReadPacingSharedState()
         await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb, {
           date: runDate,
           canonicalProducerRunId: runState.producer_run_id,
+          assertLease: () => assertStrategyLearningLease(runStateDb, {
+            ...leaseIdentity,
+            leaseSeconds: STRATEGY_LEARNING_LEASE_SECONDS,
+          }),
+          pacing: { sharedState: finalizerSharedPacingState },
         })
         const coverage = await completeStrategyLearningRun(runStateDb, {
           ...leaseIdentity,
@@ -649,6 +584,7 @@ export function buildAdminWorkerDomainTaskMap(
             identityDb: databaseForDataDomain(c.env, 'core'),
             cachedStageResults: finalizerCache.stages,
             assertLease: assertFinalizerLease,
+            pacing: { sharedState: finalizerSharedPacingState },
             onStageComplete: finalizerCache.persist,
             resolveCanonicalScreenerRunIds: async (asOfDate) => {
               const { loadCanonicalScreenerRunIds } = await import('./historicalScreenerArtifactEvidence')
@@ -666,19 +602,19 @@ export function buildAdminWorkerDomainTaskMap(
               const { loadHistoricalScreenerArtifactEvidence } = await import('./historicalScreenerArtifactEvidence')
               return loadHistoricalScreenerArtifactEvidence(c.env, signalDate, producerRunId)
             },
-            repairHistoricalDecisionGrid: (signalDate, producerRunId) => repairHistoricalStrategyDecisionGrid(
-              learningDb,
+            repairHistoricalDecisionGrid: (signalDate, producerRunId, pacedDb) => repairHistoricalStrategyDecisionGrid(
+              pacedDb ?? learningDb,
               {
                 date: signalDate,
                 canonicalProducerRunId: producerRunId,
               },
             ),
-            beforePromotion: async () => {
+            beforePromotion: async ({ learningDb: pacedLearningDb }) => {
               const closureAudit = await auditEveningChainEvidenceClosure(
                 c.env,
                 runDate,
                 String(runState.producer_run_id ?? ''),
-                { requireSectorBreadth: currentBusinessDateRun },
+                { requireSectorBreadth: currentBusinessDateRun, learningDb: pacedLearningDb },
               )
               closureSummary = summarizeEveningChainEvidenceClosure(closureAudit)
               return closureSummary
@@ -916,6 +852,11 @@ export function buildAdminWorkerDomainTaskMap(
       const m = new Date().getUTCMinutes()
       const open = h >= 9 && (h < 13 || (h === 13 && m <= 30))
       if (!open && !c.req.query('force')) return Promise.resolve('SKIPPED: 非台股盤中時段，請加 force=1')
+      // board#236 PR-B: non-blocking intraday gateway keep-warm (< 15m interval, KV-throttled to 9m).
+      const keepWarm = import('./executionGatewayKeepWarm')
+        .then(({ maybeKeepWarmExecutionGateway }) => maybeKeepWarmExecutionGateway(c.env, { phase: 'intraday' }))
+        .catch(() => {})
+      try { c.executionCtx.waitUntil(keepWarm) } catch { /* non-Workers test context */ }
       return deps.runIntradayCheck()
     },
     'eod-exit': () => {
@@ -996,11 +937,11 @@ export function buildAdminWorkerDomainTaskMap(
       return runPremarketEvidenceWatchdog(c.env)
     },
     'news-analyst': () => runPremarketProducerTask('news-analyst', async () => {
-      const { runDailyNewsAnalysis } = await import('./newsAnalyst')
+      const { newsAnalystRunSummary, runDailyNewsAnalysis } = await import('./newsAnalyst')
       const report = await runDailyNewsAnalysis(c.env as any)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       await ensurePremarketEventChain(c.env,twToday())
-      return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}`
+      return newsAnalystRunSummary(report)
     }),
     'twse-holiday-sync': async () => {
       const { runTwseHolidaySyncBounded } = await import('./twseHolidayCalendar')
@@ -1631,6 +1572,9 @@ export function buildAdminWorkerDomainTaskMap(
       if (failed.length) throw new Error(summary + ' | failed_checks=' + failed.join(','))
       return summary
     },
+    'tw-news-ingest': () => runTwNewsTask(c.env, 'evening'),
+    'tw-news-ingest-premarket': () => runTwNewsTask(c.env, 'premarket'),
+    'tw-news-official-daily': () => runTwNewsTask(c.env, 'official_daily'),
     'paper-or-range-audit': async () => {
       // Read-only; any finding throws so the scheduler alerts.
       const { runPaperOrRangeAudit } = await import('./paperOrRangeAudit')
@@ -1893,32 +1837,30 @@ export function buildAdminWorkerDomainTaskMap(
       if (result.status === 'error') throw new Error(`retention cold restamp failed ${summarizeRetentionColdRestamp(result)}`)
       return summarizeRetentionColdRestamp(result)
     },
-    'legacy-learning-deletion-readiness': async () => {
-      const { inspectLegacyLearningDeletionReadiness } = await import('./learningTenYearRetentionReadiness')
-      const result = await inspectLegacyLearningDeletionReadiness(
-        await verifiedDataDomainControlPlaneDatabase(c.env),
-        databaseForDataDomain(c.env, 'learning'),
-        requestedRunDate() || twToday(),
-        databaseForDataDomain(c.env, 'ops'),
-      )
-      return `legacy_learning_deletion_readiness ${JSON.stringify(result)}`
-    },
     'us-leading': async () => {
       c.executionCtx.waitUntil((async () => {
         const { refreshUsdTwdRate } = await import('./usdTwdRate')
         const r = await refreshUsdTwdRate(c.env)
         if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
       })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
-      c.executionCtx.waitUntil((async () => {
-        const { refreshCreditSpreadFree } = await import('./creditSpreadFree')
+      const creditFreePromise = (async () => {
+        const { refreshCreditSpreadFree, summarizeCreditFreeResult } = await import('./creditSpreadFree')
         const r = await refreshCreditSpreadFree(c.env)
-        if (r.oas !== 'ok' || r.proxy !== 'ok') console.warn('[credit-free] refresh:', r.reasons.join(','))
-      })().catch((e) => console.warn('[credit-free] refresh failed:', e)))
+        const summary = summarizeCreditFreeResult(r)
+        if (summary.oas !== 'ok' || summary.proxy !== 'ok') {
+          console.warn('[credit-free] refresh:', summary.reasons.join(','))
+        }
+        return summary
+      })().catch((e) => {
+        console.warn('[credit-free] refresh failed:', e)
+        return { oas: 'failed' as const, proxy: 'failed' as const, reasons: ['credit_free_unexpected_error'] }
+      })
       const { fetchAndStoreUSLeading } = await import('./usLeading')
       const signal = await fetchAndStoreUSLeading(c.env)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
-      await ensurePremarketEventChain(c.env,twToday())
-      return signal
+      await ensurePremarketEventChain(c.env, twToday())
+      const creditFree = await creditFreePromise
+      return signal ? { ...signal, credit_free: creditFree } : { credit_free: creditFree }
     },
     adapt: async () => {
       const { runAdaptiveUpdate } = await import('./adaptiveEngine')
@@ -1928,8 +1870,6 @@ export function buildAdminWorkerDomainTaskMap(
       const { runLinUcbRewardLedgerRefresh } = await import('./adaptiveEngine')
       return runLinUcbRewardLedgerRefresh(c.env, requestedRunDate())
     },
-    'adaptive-meta-policy-replay': () => runAdaptiveMetaPolicyReplayTask(c, requestedRunDate()),
-    'linucb-multiplier-replay': () => runLinUcbMultiplierReplayTask(c, requestedRunDate()),
     verify: async () => {
       return runVerifyV2(c.env)
     },
@@ -1957,9 +1897,6 @@ export function buildAdminWorkerDomainTaskMap(
       const r = await computeSectorLeaders(c.env)
       return `sectors=${r.sectorCount} leaders=${r.leaderCount}`
     },
-    'neural-ucb-shadow': () => runNeuralShadowTask(c, 'NeuralUCB', requestedRunDate()),
-    'neural-ts-shadow': () => runNeuralShadowTask(c, 'NeuralTS', requestedRunDate()),
-    'neucb-shadow': () => runNeuralShadowTask(c, 'NeuCB', requestedRunDate()),
   }
   for (const taskName of D1_HEAVY_MAINTENANCE_TASKS) {
     const handler = tasks[taskName]

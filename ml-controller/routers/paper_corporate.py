@@ -36,6 +36,7 @@ class CorporateSourceRequest(BaseModel):
     symbols: list[str] = Field(max_length=2000)
     outstanding_action_ids: list[str] = Field(max_length=2000)
     historical_cash_dates: dict[str, list[str]] | None = Field(default=None, max_length=2000)
+    catchup_session_date: str | None = Field(default=None, pattern=r'^\d{4}-\d{2}-\d{2}$')
 
 
 def _materialize_corporate_source_sync(payload: dict):

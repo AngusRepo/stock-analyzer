@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
+import re
 import sys
 import urllib.error
+import urllib.request
 
 import pytest
 
@@ -78,7 +81,13 @@ def _make_14_window_bucket(*, corrupt_w5_meta: bool = False, corrupt_w7_integrit
         elif wid >= 7:
             sidecar_sha = ("f" * 64) if (corrupt_w7_integrity and wid == 7) else sha
             objs[f"{prefix}/hmm_detector.joblib.integrity.json"] = (
-                json.dumps({"sha256": sidecar_sha}).encode("utf-8"),
+                json.dumps(
+                    {
+                        "artifact_path": f"{prefix}/hmm_detector.joblib",
+                        "generation": gen,
+                        "sha256": f"sha256:{sidecar_sha}",
+                    }
+                ).encode("utf-8"),
                 str(3000 + wid),
             )
     return _FakeBucket(objs)
@@ -355,3 +364,293 @@ def test_apply_network_or_timeout_error_returns_structured_apply_failed_without_
     assert out["results"][0]["ok"] is False
     assert out["results"][0]["http_status"] == 0
     assert out["results"][0]["error"] == expected_err_type
+
+
+def _make_single_integrity_bucket(
+    *,
+    window_id: int = 7,
+    generation: str = "1007",
+    sidecar_payload: dict[str, object],
+) -> tuple[_FakeBucket, str]:
+    raw = f"hmm-integrity-bytes-w{window_id}".encode("utf-8")
+    sha = hashlib.sha256(raw).hexdigest()
+    prefix = f"walk_forward/w{window_id}"
+    objs: dict[str, tuple[bytes, str]] = {
+        f"{prefix}/hmm_detector.joblib": (raw, generation),
+        f"{prefix}/hmm_detector.joblib.integrity.json": (
+            json.dumps(sidecar_payload).encode("utf-8"),
+            "3007",
+        ),
+    }
+    return _FakeBucket(objs), sha
+
+
+def test_integrity_sidecar_with_sha256_prefix_passes():
+    tool = _load_tool()
+    raw = b"hmm-integrity-bytes-w7"
+    sha = hashlib.sha256(raw).hexdigest()
+    bucket, expected_sha = _make_single_integrity_bucket(
+        sidecar_payload={
+            "artifact_path": "walk_forward/w7/hmm_detector.joblib",
+            "generation": "1007",
+            "sha256": f"sha256:{sha}",
+        }
+    )
+    assert expected_sha == sha
+
+    plan = tool.inspect_window(bucket, 7)
+    assert plan.evidence_kind == "integrity.json"
+    assert plan.evidence_status == "verified"
+    assert plan.mismatch_reason is None
+    assert plan.sha256 == expected_sha
+
+
+def test_integrity_sidecar_without_sha256_prefix_passes():
+    tool = _load_tool()
+    raw = b"hmm-integrity-bytes-w7"
+    sha = hashlib.sha256(raw).hexdigest()
+    bucket, expected_sha = _make_single_integrity_bucket(
+        sidecar_payload={
+            "artifact_path": "walk_forward/w7/hmm_detector.joblib",
+            "generation": "1007",
+            "sha256": sha,
+        }
+    )
+    assert expected_sha == sha
+
+    plan = tool.inspect_window(bucket, 7)
+    assert plan.evidence_kind == "integrity.json"
+    assert plan.evidence_status == "verified"
+    assert plan.mismatch_reason is None
+    assert plan.sha256 == expected_sha
+
+
+@pytest.mark.parametrize("bad_generation", ["9999", "", None])
+def test_integrity_sidecar_version_mismatch_rejected(monkeypatch, capsys, bad_generation):
+    tool = _load_tool()
+    raw = b"hmm-integrity-bytes-w7"
+    sha = hashlib.sha256(raw).hexdigest()
+    payload: dict[str, object] = {
+        "artifact_path": "walk_forward/w7/hmm_detector.joblib",
+        "sha256": f"sha256:{sha}",
+    }
+    if bad_generation is not None:
+        payload["generation"] = bad_generation
+    bucket, _ = _make_single_integrity_bucket(sidecar_payload=payload)
+
+    plan = tool.inspect_window(bucket, 7)
+    assert plan.evidence_status == "mismatch"
+    assert plan.mismatch_reason == "integrity_binding_mismatch"
+
+    monkeypatch.setenv("STOCKVISION_WORKER_URL", "https://worker.example.invalid")
+    monkeypatch.setenv("STOCKVISION_AUTH_TOKEN", "secret-token-never-print")
+    posts: list[object] = []
+    rc = tool.run_cli(
+        ["--apply", "--windows", "7"],
+        bucket=bucket,
+        urlopen_fn=lambda req, timeout=None: (posts.append(req), _FakeResp(201))[1],
+    )
+    assert rc == 2
+    assert posts == []
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "aborted_mismatch"
+    assert out["entries"][0]["mismatch_reason"] == "integrity_binding_mismatch"
+
+
+@pytest.mark.parametrize("bad_sha", [f"sha256:{'0' * 64}", "0" * 64, "sha256:", ""])
+def test_integrity_sidecar_digest_mismatch_rejected(monkeypatch, capsys, bad_sha):
+    tool = _load_tool()
+    bucket, _ = _make_single_integrity_bucket(
+        sidecar_payload={
+            "artifact_path": "walk_forward/w7/hmm_detector.joblib",
+            "generation": "1007",
+            "sha256": bad_sha,
+        }
+    )
+
+    plan = tool.inspect_window(bucket, 7)
+    assert plan.evidence_status == "mismatch"
+    assert plan.mismatch_reason == "integrity_sha256_mismatch"
+
+    monkeypatch.setenv("STOCKVISION_WORKER_URL", "https://worker.example.invalid")
+    monkeypatch.setenv("STOCKVISION_AUTH_TOKEN", "secret-token-never-print")
+    posts: list[object] = []
+    rc = tool.run_cli(
+        ["--apply", "--windows", "7"],
+        bucket=bucket,
+        urlopen_fn=lambda req, timeout=None: (posts.append(req), _FakeResp(201))[1],
+    )
+    assert rc == 2
+    assert posts == []
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "aborted_mismatch"
+    assert out["entries"][0]["mismatch_reason"] == "integrity_sha256_mismatch"
+
+
+@pytest.mark.parametrize("bad_path", ["walk_forward/w8/hmm_detector.joblib", "", None])
+def test_integrity_sidecar_path_mismatch_rejected(monkeypatch, capsys, bad_path):
+    tool = _load_tool()
+    raw = b"hmm-integrity-bytes-w7"
+    sha = hashlib.sha256(raw).hexdigest()
+    payload: dict[str, object] = {
+        "generation": "1007",
+        "sha256": f"sha256:{sha}",
+    }
+    if bad_path is not None:
+        payload["artifact_path"] = bad_path
+    bucket, _ = _make_single_integrity_bucket(sidecar_payload=payload)
+
+    plan = tool.inspect_window(bucket, 7)
+    assert plan.evidence_status == "mismatch"
+    assert plan.mismatch_reason == "integrity_binding_mismatch"
+
+    monkeypatch.setenv("STOCKVISION_WORKER_URL", "https://worker.example.invalid")
+    monkeypatch.setenv("STOCKVISION_AUTH_TOKEN", "secret-token-never-print")
+    posts: list[object] = []
+    rc = tool.run_cli(
+        ["--apply", "--windows", "7"],
+        bucket=bucket,
+        urlopen_fn=lambda req, timeout=None: (posts.append(req), _FakeResp(201))[1],
+    )
+    assert rc == 2
+    assert posts == []
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "aborted_mismatch"
+    assert out["entries"][0]["mismatch_reason"] == "integrity_binding_mismatch"
+
+
+def _header_ci(req: urllib.request.Request, name: str) -> str:
+    target = name.lower()
+    for key, value in req.header_items():
+        if key.lower() == target:
+            return str(value)
+    return ""
+
+
+def test_post_digest_sets_explicit_user_agent_header():
+    tool = _load_tool()
+    captured: list[urllib.request.Request] = []
+
+    def spy_urlopen(req, timeout=None):
+        captured.append(req)
+        return _FakeResp(201)
+
+    item = tool.WindowDigestPlan(
+        window_id=7,
+        artifact_path="walk_forward/w7/hmm_detector.joblib",
+        generation="1007",
+        sha256="a" * 64,
+        evidence_kind="integrity.json",
+        evidence_status="verified",
+    )
+    res = tool.post_digest(
+        item,
+        worker_url="https://worker.example.invalid",
+        auth_token="secret-token",
+        source_ref="m1c-register-20261227",
+        urlopen_fn=spy_urlopen,
+    )
+    assert res["ok"] is True
+    assert len(captured) == 1
+    assert _header_ci(captured[0], "User-Agent") == "stockvision-m1c-tool/1.0"
+
+
+def _load_module_from_path(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_all_tools_urllib_worker_callers_set_explicit_user_agent(monkeypatch):
+    """Audit guard: every tools/ script calling a Worker endpoint via urllib must send an explicit User-Agent."""
+    tools_dir = REPO_ROOT / "tools"
+    worker_marker = re.compile(r"STOCKVISION_WORKER_URL|workers\.dev|LIVE\['worker'\]")
+    urllib_http_marker = re.compile(r"\burlopen\b")
+    discovered: set[str] = set()
+    for py_file in sorted(tools_dir.rglob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        if urllib_http_marker.search(src) and worker_marker.search(src):
+            discovered.add(py_file.relative_to(REPO_ROOT).as_posix())
+
+    expected_audited = {
+        "tools/deploy_units.py",
+        "tools/r33_cutover_switch.py",
+        "tools/register_walk_forward_hmm_digests.py",
+    }
+    assert discovered == expected_audited, (
+        f"New or changed tools/ urllib Worker caller detected: {sorted(discovered ^ expected_audited)}"
+    )
+
+    monkeypatch.syspath_prepend(str(tools_dir))
+    fake_sha = "a" * 40
+
+    def _make_json_resp(payload: dict):
+        raw = json.dumps(payload).encode("utf-8")
+
+        class _JsonResp(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return _JsonResp(raw)
+
+    # 1. tools/register_walk_forward_hmm_digests.py
+    reg_reqs: list[urllib.request.Request] = []
+    reg_tool = _load_tool()
+    reg_tool.post_digest(
+        reg_tool.WindowDigestPlan(
+            window_id=7,
+            artifact_path="walk_forward/w7/hmm_detector.joblib",
+            generation="1007",
+            sha256="b" * 64,
+            evidence_kind="integrity.json",
+            evidence_status="verified",
+        ),
+        worker_url="https://worker.example.invalid",
+        auth_token="tok",
+        source_ref="audit-test",
+        urlopen_fn=lambda req, timeout=None: (reg_reqs.append(req), _FakeResp(201))[1],
+    )
+    assert len(reg_reqs) == 1
+    assert _header_ci(reg_reqs[0], "User-Agent") == "stockvision-m1c-tool/1.0"
+
+    # 2. tools/deploy_units.py
+    deploy_reqs: list[urllib.request.Request] = []
+    deploy_units = _load_module_from_path("deploy_units_audit_test", "tools/deploy_units.py")
+    monkeypatch.setattr(
+        deploy_units.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: (
+            deploy_reqs.append(req),
+            _make_json_resp({"provenance": {"sourceSha": fake_sha}}),
+        )[1],
+    )
+    assert deploy_units.live_sha("worker") == fake_sha
+    assert len(deploy_reqs) == 1
+    ua_deploy = _header_ci(deploy_reqs[0], "User-Agent")
+    assert ua_deploy and not ua_deploy.lower().startswith("python-urllib")
+    assert ua_deploy == "stockvision-deploy-plan"
+
+    # 3. tools/r33_cutover_switch.py
+    cutover_reqs: list[urllib.request.Request] = []
+    cutover = _load_module_from_path("r33_cutover_switch_audit_test", "tools/r33_cutover_switch.py")
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=None: (
+            cutover_reqs.append(req),
+            _make_json_resp({"provenance": {"sourceSha": fake_sha}}),
+        )[1],
+    )
+    assert cutover._worker_live_sha() == fake_sha
+    assert len(cutover_reqs) == 1
+    ua_cutover = _header_ci(cutover_reqs[0], "User-Agent")
+    assert ua_cutover and not ua_cutover.lower().startswith("python-urllib")
+    assert ua_cutover == "stockvision-r33-cutover"

@@ -1,5 +1,13 @@
+/// <reference types="node" />
 /** Read-only canonical source owner for Atomic replay. No latest-run fallback. */
+import { createHash } from 'node:crypto'
 import type { Bindings } from '../types'
+import {
+  AtomicRelabelSourceStreamParser,
+  buildRelabelSignalWhitelist,
+  pruneCandidateForRelabel,
+  type StreamedAtomicRelabelSource,
+} from './atomicSourceStreamParser'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
 import { screenerCoreSeedUpsertBindings } from './screenerCoreSeedMaterializer'
@@ -101,6 +109,123 @@ export async function readAtomicSourcePayload(env: Pick<Bindings, 'ARTIFACTS'>, 
   }
   if (funnelCapture) funnelCapture.items = await readVerifiedFunnelItems(env, row, envelope.payload)
   return source
+}
+
+/**
+ * Memory-bounded streaming reader for Board #232 neutral-sentiment relabeling.
+ *
+ * Keeps the exact same parent/fragment identity, per-fragment checksum, coverage,
+ * and whole-source UTF-8 byte_size + SHA-256 verification as `readAtomicSourcePayload`,
+ * while hashing ALL fragments incrementally (including skipped `post_overlay`),
+ * reuniting UTF-16 surrogate pairs across fragment boundaries, skipping `post_overlay`,
+ * and pruning each `universe` candidate's `raw_signals` to the spec+code whitelist on ingest.
+ *
+ * Existing callers of `readAtomicSourcePayload` are completely unchanged.
+ */
+export async function readAtomicSourceInputsStreaming(
+  env: Pick<Bindings, 'ARTIFACTS'>,
+  row: SourceRow,
+): Promise<StreamedAtomicRelabelSource> {
+  const envelope = await verifiedBody(env, row.r2_key, row.checksum)
+  if (envelope.domain !== 'screener_funnel' || envelope.business_date !== row.business_date
+    || envelope.schema_version !== row.schema_version) throw new Error('atomic_source_parent_identity_mismatch')
+  let header = envelope.payload
+  if (row.schema_version === 'screener-funnel-evidence-index-v1') {
+    if (header.storage_mode !== 'chunked_r2_manifest_v1' || header.logical_schema_version !== 'screener-funnel-evidence-v3') {
+      throw new Error('atomic_source_parent_schema_invalid')
+    }
+    header = header.payload_header
+  } else if (row.schema_version !== 'screener-funnel-evidence-v3') throw new Error('atomic_source_parent_schema_invalid')
+
+  const source = header?.atomic_strategy_source
+  if (source?.schema_version === 'atomic-strategy-source-chunks-v1') {
+    if (!Array.isArray(source.fragments) || !source.fragments.length) throw new Error('atomic_source_fragments_missing')
+    const encoder = new TextEncoder()
+    const hasher = createHash('sha256')
+    const parser = new AtomicRelabelSourceStreamParser()
+    const ids = new Set<string>()
+    let totalBytes = 0
+    let pendingHighSurrogate = ''
+    let parseError: unknown = null
+
+    const feedChunk = (chunk: string) => {
+      if (!chunk) return
+      const encoded = encoder.encode(chunk)
+      totalBytes += encoded.length
+      hasher.update(encoded)
+      if (!parseError) {
+        try {
+          parser.feed(chunk)
+        } catch (err) {
+          parseError = err
+        }
+      }
+    }
+
+    for (const [index, ref] of source.fragments.entries()) {
+      if (ref.status !== 'ready' || ref.domain !== 'screener_funnel_chunk'
+        || ref.schema_version !== 'screener-funnel-evidence-chunk-v1'
+        || ref.business_date !== row.business_date || ref.producer_run_id !== row.producer_run_id
+        || ref.row_count !== 1 || !ref.artifact_id || ids.has(ref.artifact_id)
+        || !Number.isFinite(Date.parse(ref.created_at)) || Date.parse(ref.created_at) > Date.parse(row.created_at)) {
+        throw new Error('atomic_source_fragment_identity_invalid')
+      }
+      ids.add(ref.artifact_id)
+      const part = await verifiedBody(env, ref.r2_key, ref.checksum)
+      const payload = part.payload
+      if (part.domain !== ref.domain || part.business_date !== row.business_date || part.schema_version !== ref.schema_version
+        || payload?.collection !== 'atomic_strategy_source_json_v1' || payload.storage_mode !== 'chunked_r2_child_v1'
+        || payload.logical_domain !== 'screener_funnel' || payload.logical_schema_version !== 'screener-funnel-evidence-v3'
+        || payload.chunk_index !== index || payload.chunk_count !== source.fragments.length
+        || payload.row_start !== index || payload.row_end_exclusive !== index + 1
+        || !Array.isArray(payload.items) || payload.items.length !== 1 || typeof payload.items[0] !== 'string') {
+        throw new Error('atomic_source_fragment_coverage_invalid')
+      }
+      let chunk = pendingHighSurrogate + payload.items[0]
+      pendingHighSurrogate = ''
+      if (chunk.length > 0) {
+        const lastCode = chunk.charCodeAt(chunk.length - 1)
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          pendingHighSurrogate = chunk.slice(-1)
+          chunk = chunk.slice(0, -1)
+        }
+      }
+      feedChunk(chunk)
+    }
+    if (pendingHighSurrogate) {
+      feedChunk(pendingHighSurrogate)
+      pendingHighSurrogate = ''
+    }
+    const digest = `sha256:${hasher.digest('hex')}`
+    if (totalBytes !== source.byte_size || digest !== source.json_checksum) {
+      throw new Error('atomic_source_reassembled_checksum_mismatch')
+    }
+    if (parseError) throw parseError
+    const parsed = parser.finish()
+    if (parsed.schema_version !== 'atomic-strategy-source-v1'
+      || parsed.signal_date !== row.business_date || parsed.producer_run_id !== row.producer_run_id) {
+      throw new Error('atomic_source_missing_or_wrong_run')
+    }
+    return parsed
+  }
+
+  if (source?.schema_version !== 'atomic-strategy-source-v1'
+    || source.signal_date !== row.business_date || source.producer_run_id !== row.producer_run_id) {
+    throw new Error('atomic_source_missing_or_wrong_run')
+  }
+  const specs = Array.isArray(source.inputs?.specs) ? source.inputs.specs : []
+  const whitelist = buildRelabelSignalWhitelist(specs)
+  const rawUniverse = Array.isArray(source.inputs?.universe) ? source.inputs.universe : []
+  return {
+    schema_version: source.schema_version,
+    signal_date: source.signal_date,
+    producer_run_id: source.producer_run_id,
+    inputs: {
+      specs,
+      options: source.inputs.options,
+      universe: rawUniverse.map((candidate: any) => pruneCandidateForRelabel(candidate, whitelist)),
+    },
+  }
 }
 
 /** Read ORIGINAL scoring/selection telemetry, not calibrated Core substitutes.

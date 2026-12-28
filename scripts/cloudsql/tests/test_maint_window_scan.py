@@ -20,6 +20,11 @@ class TestMaintWindowScan(unittest.TestCase):
     def test_live_scheduler_json_has_zero_uncovered_collisions(self) -> None:
         self.assertTrue(mws.DEFAULT_SCHEDULER_JSON.is_file(), "infra/gcp-scheduler-jobs.json must exist")
         data = json.loads(mws.DEFAULT_SCHEDULER_JSON.read_text(encoding="utf-8"))
+        # The pg-mirror jobs stay PAUSED until dual-write is enabled. Scan them as enabled, so the
+        # window check already covers the state they will run in.
+        for job in data["jobs"]:
+            if job["id"].startswith("pg-mirror-"):
+                job["desiredState"] = "ENABLED"
         report = mws.scan_scheduler_jobs(data)
         self.assertTrue(report["passed"], f"Unexpected uncovered collisions: {report['uncovered_collisions']}")
         self.assertEqual(report["uncovered_collision_count"], 0)
@@ -29,6 +34,10 @@ class TestMaintWindowScan(unittest.TestCase):
         # MUST be detected and classified as covered_by_deny_period
         covered_ids = {item["job_id"] for item in report["covered_by_deny_period"]}
         self.assertIn("monthly-strategy-mining", covered_ids)
+        # pg-mirror-catchup (SPEC §5 C3b) is explicitly tracked under tolerated_failsafe_overlaps
+        # while pg-mirror-parity-daily (05:00 TW) and pg-mirror-parity-weekly (Sat 08:30 TW) have 0 overlap.
+        failsafe_ids = {item["job_id"] for item in report["tolerated_failsafe_overlaps"]}
+        self.assertEqual(failsafe_ids, {"pg-mirror-catchup"})
 
         # Without the first-weekend deny period, monthly-strategy-mining MUST surface as a collision!
         report_no_deny = mws.scan_scheduler_jobs(data, deny_first_weekend=False)

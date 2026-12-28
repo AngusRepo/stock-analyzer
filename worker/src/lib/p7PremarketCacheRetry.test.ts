@@ -365,8 +365,12 @@ test('(e) EXPLAIN QUERY PLAN for probe, cohort, and coverage SQL never scans phy
   }
 })
 
-test('(f) post-verify evening chain wires precomputeP7Cache best-effort without adding a scheduler job', () => {
+test('(f) post-verify evening chain wires paced P7 precompute best-effort before strategy-learning without adding a scheduler job', () => {
   const src = readFileSync(new URL('./postMarketChain.ts', import.meta.url), 'utf8')
-  assert.match(src, /import \{ precomputeP7Cache \} from '\.\/riskChecks\/p7Streak'/)
-  assert.match(src, /if \(!dependencies\.taskRunner && liveEffectsEligible\)\s*\{\s*try\s*\{[\s\S]*?precomputeP7Cache\(databaseForDataDomain\(env, 'learning'\), cfg, env\.KV\)/)
+  const pacingSrc = readFileSync(new URL('./p7PrecomputePacing.ts', import.meta.url), 'utf8')
+  assert.match(pacingSrc, /import \{\s*precomputeP7Cache,[\s\S]*?\} from '\.\/riskChecks\/p7Streak'/)
+  assert.match(src, /runPacedP7CachePrecompute\(databaseForDataDomain\(env, 'learning'\), cfg, env\.KV,/)
+  const p7Idx = src.indexOf('runPacedP7CachePrecompute(')
+  const slIdx = src.indexOf("'strategy-learning', env => enqueueStrategyLearningClosureTask")
+  assert.ok(p7Idx > 0 && slIdx > 0 && p7Idx < slIdx, 'P7 precompute must run before strategy-learning enqueue')
 })

@@ -1,6 +1,5 @@
 import {
   buildEventsFromAdaptiveMeta,
-  buildEventsFromAdaptiveRosterEcho,
   buildEventsFromDataQuality,
   buildEventsFromGaOptimizer,
   buildEventsFromScheduler,
@@ -28,8 +27,10 @@ const generatedAt = '2026-04-30T01:00:00.000Z'
         fallback: false,
         regime: 'volatile',
       },
+      ml_confidence_hook: {
+        active_models: ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'],
+      },
       meta_layer: {
-        alpha_vote_models: ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'],
         state_space_overlays: ['KalmanFilter', 'MarkovSwitching'],
         meta_optimizers: ['GAOptimizer'],
       },
@@ -229,16 +230,37 @@ const generatedAt = '2026-04-30T01:00:00.000Z'
 }
 
 {
-  // Q7 A: the meta_layer roster echo is descriptive; a mismatch is one non-blocking warn.
-  const published = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN']
-  const eight = ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'TimeXer', 'PatchTST', 'iTransformer']
-  const stale = buildEventsFromAdaptiveRosterEcho({ generatedAt: '2026-11-17T00:00:00Z',
-    params: { meta_layer: { alpha_vote_models: eight, formal_layer3_slots: published } }, publishedModelOrder: published })
-  assert(stale.length === 1 && stale[0].severity === 'warn' && stale[0].status === 'roster_echo_mismatch', 'echo mismatch warns once')
-  assert(JSON.stringify(stale[0].evidence?.mismatched_fields) === '["alpha_vote_models"]', 'only the differing field is named')
-  const same = buildEventsFromAdaptiveRosterEcho({ generatedAt: '2026-11-17T00:00:00Z',
-    params: { meta_layer: { alpha_vote_models: published, formal_layer3_slots: published } }, publishedModelOrder: published })
-  assert(same.length === 0, 'matching echo emits nothing')
-  assert(buildEventsFromAdaptiveRosterEcho({ generatedAt: 'x', params: { meta_layer: {} } }).length === 0,
-    'no published order (read failed) emits nothing')
+  // K20 Q7 Option B (board#198): new meta_layer omits roster echo fields; adaptiveMetaSeverity stays ok
+  // and alpha voter count comes from ml_confidence_hook.active_models (0 when hook is absent).
+  const withHook = buildEventsFromAdaptiveMeta({
+    generatedAt,
+    params: {
+      computed_at: '2026-04-29T16:02:00+08:00',
+      provenance: { source: 'ml-controller', fallback: false, regime: 'bull' },
+      ml_confidence_hook: { active_models: ['LightGBM', 'ExtraTrees', 'TabM', 'GNN'] },
+      meta_layer: {
+        state_space_overlays: ['KalmanFilter', 'MarkovSwitching'],
+        meta_optimizers: ['GAOptimizer'],
+      },
+    },
+  })
+  assert(withHook.length === 1 && withHook[0].severity === 'ok' && withHook[0].status === 'ok',
+    'new-format meta_layer without alpha_vote_models must report ok severity')
+  assert((withHook[0].evidence.meta_layer as any).alpha_vote_count === 4,
+    'alpha_vote_count must be read from ml_confidence_hook.active_models')
+
+  const withoutHook = buildEventsFromAdaptiveMeta({
+    generatedAt,
+    params: {
+      computed_at: '2026-04-29T16:02:00+08:00',
+      provenance: { source: 'ml-controller', fallback: false, regime: 'bull' },
+      meta_layer: {
+        state_space_overlays: ['KalmanFilter', 'MarkovSwitching'],
+      },
+    },
+  })
+  assert(withoutHook.length === 1 && withoutHook[0].severity === 'ok' && withoutHook[0].status === 'ok',
+    'missing ml_confidence_hook must not degrade adaptiveMetaSeverity to warn')
+  assert((withoutHook[0].evidence.meta_layer as any).alpha_vote_count === 0,
+    'alpha_vote_count defaults to 0 when ml_confidence_hook is absent')
 }

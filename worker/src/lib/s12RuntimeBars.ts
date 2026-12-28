@@ -1402,27 +1402,69 @@ export async function loadOr15ResearchSessionBars(
 }
 
 /** Historical tail rebuilt from a successful broker tick query, never from gap guessing. */
-export async function loadAtrTickWarmupBars(env: Bindings, symbol: string, tradeDate: string): Promise<IntradayRollingBar[]> {
+export async function loadAtrTickWarmupBars(
+  env: Bindings,
+  symbol: string,
+  tradeDate: string,
+  blocks: number = 4,
+  minBlocks: number = blocks,
+): Promise<IntradayRollingBar[]> {
+  if (!Number.isSafeInteger(blocks) || blocks < 1 || blocks > 4
+    || !Number.isSafeInteger(minBlocks) || minBlocks < 1 || minBlocks > blocks) {
+    throw new Error('atr_tick_warmup_blocks_invalid')
+  }
   const researchUrl = String(env.S12_RESEARCH_KBARS_URL ?? '').replace(/\/+$/, '')
   const token = String(env.PROXY_SERVICE_TOKEN ?? '').trim()
   if (!researchUrl || !token) throw new Error('atr_tick_warmup_source_unconfigured')
+  const query = blocks === 1
+    ? `date=${encodeURIComponent(tradeDate)}`
+    : `date=${encodeURIComponent(tradeDate)}&blocks=${blocks}`
   const response = await paperExecutionFetch(
-    `${researchUrl}/atr-warmup/${encodeURIComponent(symbol)}?date=${encodeURIComponent(tradeDate)}`,
+    `${researchUrl}/atr-warmup/${encodeURIComponent(symbol)}?${query}`,
     { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(25_000) },
   )
   if (!response.ok) throw new Error(`atr_tick_warmup_http_${response.status}`)
-  const payload = await response.json() as { status?: string; source?: string; completed_only?: boolean; data?: S12KbarRow[] }
+  const payload = await response.json() as {
+    status?: string
+    source?: string
+    completed_only?: boolean
+    blocks?: number
+    count?: number
+    data?: S12KbarRow[]
+  }
   if (payload.status !== 'ok' || payload.source !== 'shioaji_ticks_atr_warmup_v1' || payload.completed_only !== true
-    || !Array.isArray(payload.data) || payload.data.length !== 6) throw new Error('atr_tick_warmup_unverified')
+    || !Array.isArray(payload.data)) {
+    throw new Error('atr_tick_warmup_unverified')
+  }
+  const requestedRows = 5 * blocks + 1
+  const fullBlocksMatch = blocks > 1
+    ? payload.blocks === blocks
+    : (payload.blocks === undefined || payload.blocks === 1)
+  const fullCountMatch = payload.count === undefined || payload.count === requestedRows
+  const isFullMatch = fullBlocksMatch && fullCountMatch && payload.data.length === requestedRows
+  // SPEC v1.2: when k >= 4 (minBlocks === 1), a legacy research server that ignores `blocks` and
+  // returns the exact 6-row legacy contract must remain usable rather than throwing unverified.
+  const legacyBlocksMatch = payload.blocks === undefined || payload.blocks === 1
+  const legacyCountMatch = payload.count === undefined || payload.count === 6
+  const isLegacy1Match = blocks > 1 && minBlocks === 1
+    && legacyBlocksMatch && legacyCountMatch && payload.data.length === 6
+  if (!isFullMatch && !isLegacy1Match) {
+    throw new Error('atr_tick_warmup_unverified')
+  }
+  const expectedRows = isFullMatch ? requestedRows : 6
   if (payload.data.some(row => ![row.open, row.high, row.low, row.close].every(value => typeof value === 'number' && Number.isFinite(value) && value > 0)
     || typeof row.volume !== 'number' || !Number.isFinite(row.volume) || row.volume < 0
     || Number(row.low) > Math.min(Number(row.open), Number(row.close))
-    || Number(row.high) < Math.max(Number(row.open), Number(row.close)))) throw new Error('atr_tick_warmup_ohlcv_invalid')
-  // The endpoint keeps SDK end labels (13:20..13:25); the Worker reads start labels (13:19..13:24).
+    || Number(row.high) < Math.max(Number(row.open), Number(row.close)))) {
+    throw new Error('atr_tick_warmup_ohlcv_invalid')
+  }
+  // The endpoint keeps SDK end labels (e.g. 13:05..13:25 for blocks=4, 13:20..13:25 for blocks=1); Worker reads start labels.
   const bars = payload.data.map(s12ResearchKbarRowToBar)
-  const firstStart = Date.parse(`${tradeDate}T13:19:00+08:00`)
-  if (bars.some((bar, index) => bar == null || bar.startMs !== firstStart + index * 60_000))
+  const endMs = Date.parse(`${tradeDate}T13:25:00+08:00`)
+  const firstStart = endMs - expectedRows * 60_000
+  if (!Number.isFinite(firstStart) || bars.some((bar, index) => bar == null || bar.startMs !== firstStart + index * 60_000)) {
     throw new Error('atr_tick_warmup_minutes_invalid')
+  }
   return bars as IntradayRollingBar[]
 }
 

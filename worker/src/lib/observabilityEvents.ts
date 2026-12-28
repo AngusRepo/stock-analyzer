@@ -6,7 +6,6 @@ import { buildDeployGateReport } from './deployGate'
 import { obsRecentRead } from './obsRecentReads'
 import { getSchedulerStatus } from './schedulerStatus'
 import { controllerJson } from './controllerClient'
-import { publishedAlphaModelOrderProjected } from './alphaModelRoster'
 import {
   GA_CANDIDATE_LATEST_KEY,
   GA_CHAMPION_KEY,
@@ -276,7 +275,7 @@ function adaptiveMetaSeverity(params: Record<string, unknown> | undefined, gener
   const provenance = params.provenance as Record<string, unknown> | undefined
   const metaLayer = params.meta_layer as Record<string, unknown> | undefined
   if (!provenance || provenance.fallback === true) return 'warn'
-  if (!metaLayer || !Array.isArray(metaLayer.alpha_vote_models) || !Array.isArray(metaLayer.state_space_overlays)) return 'warn'
+  if (!metaLayer || !Array.isArray(metaLayer.state_space_overlays)) return 'warn'
   if (adaptiveParamsStale(params, generatedAt)) return 'warn'
   return 'ok'
 }
@@ -625,37 +624,6 @@ export function buildEventsFromValidation(input: {
   })
 }
 
-/** Q7 A (Wei 2026-11-12): meta_layer roster fields are a descriptive echo of the published
- *  order; a mismatch is reported (warn) and never blocks serving or a grant. */
-export function buildEventsFromAdaptiveRosterEcho(input: {
-  generatedAt: string
-  params?: Record<string, unknown>
-  publishedModelOrder?: string[]
-}): ObservabilityEvent[] {
-  const metaLayer = input.params?.meta_layer as Record<string, unknown> | undefined
-  const published = input.publishedModelOrder
-  if (!metaLayer || !Array.isArray(published)) return []
-  const expected = JSON.stringify(published)
-  const fields = ['alpha_vote_models', 'formal_layer3_slots'].filter(key => JSON.stringify(metaLayer[key]) !== expected)
-  if (!fields.length) return []
-  return [{
-    id: eventId('adaptive_meta', 'roster_echo', 'mismatch'),
-    ts: input.generatedAt,
-    severity: 'warn',
-    domain: 'adaptive_meta',
-    source: 'adaptive_params',
-    status: 'roster_echo_mismatch',
-    title: 'Adaptive roster echo differs from the published model order',
-    summary: `meta_layer ${fields.join(', ')} ≠ published order ${published.join(',')}; the echo is descriptive and does not block serving.`,
-    owner: 'Adaptive Meta Layer',
-    impact: 'confidence_delta / pf_quality_mult were last computed over another roster until the next adapt run.',
-    next_action: 'Expected for one session after an R33 promotion; if it persists, check the adapt step and publishedAlphaModelOrder.',
-    runbook: 'K20 runbook meta_layer (Q7 A)',
-    evidence: { published_model_order: published, mismatched_fields: fields,
-      alpha_vote_models: metaLayer.alpha_vote_models ?? null, formal_layer3_slots: metaLayer.formal_layer3_slots ?? null },
-  }]
-}
-
 export function buildEventsFromAdaptiveMeta(input: {
   generatedAt: string
   params?: Record<string, unknown>
@@ -688,7 +656,10 @@ export function buildEventsFromAdaptiveMeta(input: {
   const fallback = provenance?.fallback === true
   const stale = !fallback && adaptiveParamsStale(params, input.generatedAt)
   const computedAt = String(params.computed_at ?? '') || 'missing'
-  const alphaCount = Array.isArray(metaLayer?.alpha_vote_models) ? metaLayer.alpha_vote_models.length : 0
+  const mlConfidenceHook = params.ml_confidence_hook && typeof params.ml_confidence_hook === 'object' && !Array.isArray(params.ml_confidence_hook)
+    ? params.ml_confidence_hook as Record<string, unknown>
+    : undefined
+  const alphaCount = Array.isArray(mlConfidenceHook?.active_models) ? mlConfidenceHook.active_models.length : 0
   const overlays = Array.isArray(metaLayer?.state_space_overlays) ? metaLayer.state_space_overlays.map(String) : []
   const optimizers = Array.isArray(metaLayer?.meta_optimizers) ? metaLayer.meta_optimizers.map(String) : []
   const banditContext = params.bandit_context && typeof params.bandit_context === 'object' && !Array.isArray(params.bandit_context)
@@ -1021,7 +992,6 @@ export function buildObservabilityEventReport(input: {
   validationError?: string
   adaptiveParams?: Record<string, unknown>
   adaptiveError?: string
-  publishedModelOrder?: string[]
   mlThresholdPolicy?: Record<string, unknown>
   mlThresholdPolicySampleCount?: number
   mlThresholdPolicyRequestedDate?: string | null
@@ -1054,11 +1024,6 @@ export function buildObservabilityEventReport(input: {
       generatedAt: input.generatedAt,
       params: input.adaptiveParams,
       sourceError: input.adaptiveError,
-    }),
-    ...buildEventsFromAdaptiveRosterEcho({
-      generatedAt: input.generatedAt,
-      params: input.adaptiveParams,
-      publishedModelOrder: input.publishedModelOrder,
     }),
     ...buildEventsFromMlThresholdPolicy({
       generatedAt: input.generatedAt,
@@ -1353,7 +1318,7 @@ export async function buildLiveObservabilityEventReport(env: Bindings, options: 
   const schedulerRead = obsRecentRead(`scheduler:${twToday()}`, () => getSchedulerStatus(env), { reuse })
   const dataQualityRead = obsRecentRead(`data_quality:${date}`, () => buildDataQualityReport(env, { date }), { reuse })
 
-  const [scheduler, dataQuality, deployGate, modelPoolResult, validationResult, adaptiveResult, gaOptimizerResult, linucbLedgerSummary, thresholdPolicyResult, publishedOrderResult] = await Promise.all([
+  const [scheduler, dataQuality, deployGate, modelPoolResult, validationResult, adaptiveResult, gaOptimizerResult, linucbLedgerSummary, thresholdPolicyResult] = await Promise.all([
     schedulerRead.catch((error: unknown) => ({ error: String(error), jobs: [] })),
     dataQualityRead.catch((error: unknown) => ({
       overall: 'fail' as const,
@@ -1394,8 +1359,6 @@ export async function buildLiveObservabilityEventReport(env: Bindings, options: 
       .catch((error: unknown) => ({ error: String(error) })),
     readLinUcbLedgerSummary(env),
     readLatestMlThresholdPolicyEvidence(env, date),
-    // Singleton pointer row (PK lookup), model_order only (json_extract); a read failure only drops the echo warn.
-    publishedAlphaModelOrderProjected(databaseForDataDomain(env, 'learning')).catch(() => undefined),
   ])
 
   const modelPoolPayload = 'payload' in modelPoolResult ? modelPoolResult.payload : undefined
@@ -1415,7 +1378,6 @@ export async function buildLiveObservabilityEventReport(env: Bindings, options: 
     validationError: validationResult.error,
     adaptiveParams: 'params' in adaptiveResult ? mergeLinUcbLedgerEvidence(adaptiveResult.params, linucbLedgerSummary) : undefined,
     adaptiveError: 'error' in adaptiveResult ? adaptiveResult.error : undefined,
-    publishedModelOrder: publishedOrderResult,
     mlThresholdPolicy: thresholdPolicyResult.policy ?? undefined,
     mlThresholdPolicySampleCount: thresholdPolicyResult.sampleCount,
     mlThresholdPolicyRequestedDate: thresholdPolicyResult.requestedDate,

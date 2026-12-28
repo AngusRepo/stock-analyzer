@@ -35,7 +35,16 @@ def _dependant_calls(dependant) -> set:
 
 
 def _load_proxy(monkeypatch: pytest.MonkeyPatch, name: str, **env_overrides: str | None):
-    for key in ("ENVIRONMENT", "K_SERVICE", "K_REVISION", "CLOUD_RUN_JOB", "PROXY_SERVICE_TOKEN"):
+    for key in (
+        "ENVIRONMENT",
+        "K_SERVICE",
+        "K_REVISION",
+        "CLOUD_RUN_JOB",
+        "PROXY_SERVICE_TOKEN",
+        "PROXY_HEALTH_READ_TOKEN",
+        "STOP_BREACH_WEBHOOK_URL",
+        "STOP_BREACH_WEBHOOK_TOKEN",
+    ):
         monkeypatch.delenv(key, raising=False)
     for key, val in env_overrides.items():
         if val is not None:
@@ -279,3 +288,289 @@ def test_structural_router_auth_guard_covers_every_route_except_health(
         assert resp.status_code == 401, (method, path, resp.status_code, resp.text)
         resp_bad = client.request(method, path, json=payload, headers={"Authorization": "Bearer wrong"})
         assert resp_bad.status_code == 401, (method, path, resp_bad.status_code)
+
+
+def test_health_read_token_grants_full_health_only_and_is_rejected_on_every_other_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    import httpx
+
+    sha = "b" * 40
+    service_token = "unit-service-token-full-scope"
+    read_token = "unit-health-read-only-token"
+    proxy = _load_proxy(
+        monkeypatch,
+        "shioaji_proxy_read_token_scope",
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN=service_token,
+        PROXY_HEALTH_READ_TOKEN=read_token,
+        STOCKVISION_SOURCE_SHA=sha,
+    )
+    proxy.connected = True
+    proxy._quote_session_up = True
+    proxy._process_poisoned = False
+    proxy.watched_orderbook_symbols["2330"] = proxy.time.time() + 3600
+    client = TestClient(proxy.app, raise_server_exceptions=False)
+
+    # 1. Read token gets full /health payload (including provenance and orderbook summary).
+    read_health = client.get("/health", headers={"Authorization": f"Bearer {read_token}"})
+    assert read_health.status_code == 200
+    read_body = read_health.json()
+    assert read_body["status"] == "ok"
+    assert read_body["connected"] is True
+    assert read_body["auth_configured"] is True
+    assert read_body["health_read_token_configured"] is True
+    assert read_body["stop_breach_webhook"] == "disabled"
+    assert read_body["provenance"] == {"sourceSha": sha, "schema": "v1"}
+    assert "orderbook_watch" in read_body
+    assert "orderbook_recovery" in read_body
+    assert "subscription_healthy" in read_body
+
+    # 2. Service token continues to get full /health payload.
+    svc_health = client.get("/health", headers={"Authorization": f"Bearer {service_token}"})
+    assert svc_health.status_code == 200
+    assert svc_health.json()["provenance"] == {"sourceSha": sha, "schema": "v1"}
+
+    # 3. Anonymous, wrong, and non-ASCII bearers still get minimal /health payload (never 500).
+    for headers in (
+        {},
+        {"Authorization": "Bearer wrong-token"},
+        httpx.Headers([(b"authorization", "Bearer 中文權杖🚀".encode("utf-8"))]),
+    ):
+        resp = client.get("/health", headers=headers)
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "ok", "service": "shioaji-proxy", "ok": True}
+        assert "provenance" not in resp.json()
+        assert "orderbook_watch" not in resp.json()
+        assert "stop_breach_webhook" not in resp.json()
+
+    # 4. Dynamic enumeration of EVERY non-/health, non-docs route via app.routes:
+    # read token MUST receive 401 (never 200/403/422) on every route and HTTP method.
+    other_routes = [
+        route
+        for route in _iter_api_routes(proxy.app.routes)
+        if route.path != "/health" and route.path not in _DOCS_PATHS
+    ]
+    enumerated_paths = {route.path for route in other_routes}
+    assert "/execution/stop-watches" in enumerated_paths
+    assert "/orderbook/watchlist" in enumerated_paths
+    assert len(other_routes) >= 15
+
+    tested_pairs: set[tuple[str, str]] = set()
+    for route in other_routes:
+        concrete_path = re.sub(r"\{[^/]+\}", "2330", route.path)
+        methods = sorted(m for m in (route.methods or set()) if m not in {"HEAD", "OPTIONS"})
+        assert methods, f"route {route.path} has no testable HTTP methods"
+        for method in methods:
+            kwargs = {"json": {}} if method in {"POST", "PUT", "PATCH"} else {}
+            resp_read = client.request(
+                method,
+                concrete_path,
+                headers={"Authorization": f"Bearer {read_token}"},
+                **kwargs,
+            )
+            assert resp_read.status_code == 401, (
+                f"read token must be rejected with 401 on {method} {route.path}, got {resp_read.status_code}"
+            )
+            resp_non_ascii = client.request(
+                method,
+                concrete_path,
+                headers=httpx.Headers([(b"authorization", "Bearer 中文權杖🚀".encode("utf-8"))]),
+                **kwargs,
+            )
+            assert resp_non_ascii.status_code == 401, (
+                f"non-ASCII token must be 401 on {method} {route.path}, got {resp_non_ascii.status_code}"
+            )
+            tested_pairs.add((method, route.path))
+
+    assert ("POST", "/execution/stop-watches") in tested_pairs
+    assert ("POST", "/orderbook/watchlist") in tested_pairs
+
+
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {"ENVIRONMENT": "production"},
+        {"ENVIRONMENT": "development", "K_SERVICE": "shioaji-proxy"},
+        {"ENVIRONMENT": "development", "K_REVISION": "shioaji-proxy-00001-abc"},
+        {"ENVIRONMENT": "development", "CLOUD_RUN_JOB": "shioaji-job"},
+    ],
+)
+def test_identical_read_and_service_tokens_fail_closed_on_load_in_production_and_cloud_runtime(
+    monkeypatch: pytest.MonkeyPatch, env_vars: dict[str, str]
+) -> None:
+    same_token = "duplicate-token-must-fail-closed"
+    with pytest.raises(RuntimeError, match="PROXY_HEALTH_READ_TOKEN must not equal PROXY_SERVICE_TOKEN"):
+        _load_proxy(
+            monkeypatch,
+            "shioaji_proxy_same_token_prod",
+            PROXY_SERVICE_TOKEN=same_token,
+            PROXY_HEALTH_READ_TOKEN=same_token,
+            **env_vars,
+        )
+
+
+def test_identical_read_and_service_tokens_warn_in_local_development(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    same_token = "duplicate-token-dev-warning"
+    proxy = _load_proxy(
+        monkeypatch,
+        "shioaji_proxy_same_token_dev",
+        ENVIRONMENT="development",
+        PROXY_SERVICE_TOKEN=same_token,
+        PROXY_HEALTH_READ_TOKEN=same_token,
+    )
+    out = capsys.readouterr().out
+    assert "PROXY_HEALTH_READ_TOKEN equals PROXY_SERVICE_TOKEN" in out
+    assert same_token not in out
+    assert proxy.HEALTH_READ_TOKEN == same_token
+
+
+def test_stop_breach_webhook_token_never_defaults_to_service_token_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    service_token = "unit-service-token-must-never-be-webhook-token"
+    read_token = "unit-read-token-for-webhook-health"
+    webhook_url = "https://stop-breach.invalid/webhook/secret-path"
+    proxy = _load_proxy(
+        monkeypatch,
+        "shioaji_proxy_webhook_fail_closed",
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN=service_token,
+        PROXY_HEALTH_READ_TOKEN=read_token,
+        STOP_BREACH_WEBHOOK_URL=webhook_url,
+    )
+
+    assert proxy.STOP_BREACH_WEBHOOK_TOKEN == ""
+
+    urlopen_calls: list[object] = []
+
+    def _forbid_urlopen(*args, **kwargs):
+        urlopen_calls.append((args, kwargs))
+        raise AssertionError("urlopen must not be called when STOP_BREACH_WEBHOOK_TOKEN is missing")
+
+    monkeypatch.setattr(proxy.urllib.request, "urlopen", _forbid_urlopen)
+
+    intent_key = "1:2330:2026-12-21:1000:950.0000:full_sell"
+    proxy.stop_breaches[intent_key] = {"intent_key": intent_key, "webhook_error": None}
+    proxy._dispatch_stop_breach({"intent_key": intent_key, "symbol": "2330"})
+
+    assert len(urlopen_calls) == 0
+    assert proxy.stop_breaches[intent_key]["webhook_error"] == "stop_breach_webhook_token_missing"
+    logged = capsys.readouterr().out
+    assert "stop_breach_webhook_token_missing" in logged
+    assert webhook_url not in logged
+    assert service_token not in logged
+
+    # Authenticated /health (both read token and service token) reports token_missing; anonymous omits it.
+    proxy.connected = True
+    proxy._quote_session_up = True
+    proxy._process_poisoned = False
+    client = TestClient(proxy.app, raise_server_exceptions=False)
+    for tok in (read_token, service_token):
+        resp = client.get("/health", headers={"Authorization": f"Bearer {tok}"})
+        assert resp.status_code == 200
+        assert resp.json()["stop_breach_webhook"] == "token_missing"
+
+    anon = client.get("/health")
+    assert anon.status_code == 200
+    assert "stop_breach_webhook" not in anon.json()
+
+
+def test_stop_breach_webhook_uses_dedicated_token_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service_token = "unit-service-token-not-sent-to-webhook"
+    webhook_token = "unit-dedicated-webhook-token"
+    webhook_url = "https://stop-breach.invalid/webhook"
+    proxy = _load_proxy(
+        monkeypatch,
+        "shioaji_proxy_webhook_configured",
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN=service_token,
+        STOP_BREACH_WEBHOOK_URL=webhook_url,
+        STOP_BREACH_WEBHOOK_TOKEN=webhook_token,
+    )
+
+    seen_headers: list[dict[str, str]] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def _fake_urlopen(req, timeout=None):
+        seen_headers.append(dict(req.header_items()))
+        return _FakeResp()
+
+    monkeypatch.setattr(proxy.urllib.request, "urlopen", _fake_urlopen)
+    intent_key = "1:2330:2026-12-21:1000:950.0000:full_sell"
+    proxy.stop_breaches[intent_key] = {"intent_key": intent_key, "webhook_error": None}
+    proxy._dispatch_stop_breach({"intent_key": intent_key, "symbol": "2330"})
+
+    assert len(seen_headers) == 1
+    auth_header = seen_headers[0].get("Authorization")
+    assert auth_header == f"Bearer {webhook_token}"
+    assert service_token not in str(seen_headers[0])
+
+    proxy.connected = True
+    proxy._quote_session_up = True
+    proxy._process_poisoned = False
+    client = TestClient(proxy.app, raise_server_exceptions=False)
+    resp = client.get("/health", headers={"Authorization": f"Bearer {service_token}"})
+    assert resp.status_code == 200
+    assert resp.json()["stop_breach_webhook"] == "configured"
+
+
+def test_token_comparison_uses_constant_time_compare_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy = _load_proxy(
+        monkeypatch,
+        "shioaji_proxy_const_time",
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN="svc-const-time-token",
+        PROXY_HEALTH_READ_TOKEN="read-const-time-token",
+    )
+    calls: list[tuple[bytes, bytes]] = []
+    real_compare = proxy.hmac.compare_digest
+
+    def _spy_compare(a, b):
+        calls.append((a, b))
+        return real_compare(a, b)
+
+    monkeypatch.setattr(proxy.hmac, "compare_digest", _spy_compare)
+
+    assert proxy._token_matches("Bearer svc-const-time-token", proxy.SERVICE_TOKEN) is True
+    assert proxy._token_matches("Bearer wrong-token", proxy.SERVICE_TOKEN) is False
+    assert proxy._is_authorized_health_request("Bearer read-const-time-token") is True
+    assert len(calls) >= 4
+    assert all(isinstance(a, bytes) and isinstance(b, bytes) for a, b in calls)
+
+
+def test_deploy_shioaji_declares_proxy_health_read_token_for_proxy_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    mod_name = "deploy_shioaji_contract_check"
+    deploy_spec = importlib.util.spec_from_file_location(
+        mod_name, repo_root / "tools" / "deploy_shioaji.py"
+    )
+    assert deploy_spec and deploy_spec.loader
+    ds = importlib.util.module_from_spec(deploy_spec)
+    monkeypatch.setitem(sys.modules, mod_name, ds)
+    deploy_spec.loader.exec_module(ds)
+
+    assert ds.SERVICES["proxy"].declared_secrets.get("PROXY_HEALTH_READ_TOKEN") == (
+        "stockvision-shioaji-proxy-health-read-token",
+        "latest",
+    )
+    assert "PROXY_HEALTH_READ_TOKEN" not in ds.SERVICES["research"].declared_secrets

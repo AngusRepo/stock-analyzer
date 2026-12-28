@@ -32,12 +32,14 @@ Pure computation; the lifecycle loads the OOF and seals the receipt (write-once)
 """
 from __future__ import annotations
 
+from fractions import Fraction
 import hashlib
 import io
 import json
 import math
 import numbers
 import os
+import time
 from typing import Any
 
 import numpy as np
@@ -56,6 +58,58 @@ SELECTION_MODE = "dedup"
 DEDUP_THRESHOLD = 0.90
 DEDUP_SENSITIVITY = (0.85, 0.95)
 DEDUP_DISABLED_ENV = "R33_ROSTER_DEDUP_DISABLED"
+SELECTION_EXCLUDED_ENV = "R33_SELECTION_EXCLUDED"
+SELECTION_EXCLUDED_REASON = "screened_out_comparator_only"
+EXPECTED_R33_ENV_VAR = "OOF_MATERIALIZE_EXPECTED_R33_ENV"
+# Exact 4-env parity set between controller service and active8-oof-materialize Cloud Run Job
+# (Card #968 F1). STRICTLY excludes R33_RESEARCH_ARMS_DISABLED (Job-only per M1-c prod readback).
+R33_SERVICE_JOB_PARITY_ENVS: tuple[str, ...] = (
+    "R33_SELECTION_EXCLUDED",
+    "R33_FAMILY_DISABLED",
+    "R33_OOF_CHALLENGER_MODELS",
+    "R33_OOF_CHALLENGERS_DISABLED",
+)
+INCUMBENT_HEALTH_SCHEMA = "r33-incumbent-health-v1"
+INCUMBENT_HEALTH_PATH = "r33/monthly_candidates/{cohort_id}/incumbent_health.json"
+INCUMBENT_HEALTH_MAX_SECONDS = 300.0
+INCUMBENT_HEALTH_TIMEOUT_REASON = "incumbent_health_timeout"
+INCUMBENT_HEALTH_STATUSES = (
+    "new_ok",
+    "new_blocked_incumbent_ok",
+    "new_blocked_incumbent_failing",
+    "unavailable",
+)
+# Card #976: candidate completeness gate before per-model gates.
+COMPLETENESS_MIN_POOL_COVERAGE = 0.95
+COHORT_DATES_INCOMPLETE_REASON = "r33_cohort_declared_dates_missing"
+
+
+class CohortDatesIncompleteError(ValueError):
+    """Raised when every candidate is missing one or more declared fold test dates (Card #976 Rule 4).
+
+    This is a cohort/calendar defect rather than a single candidate defect: monthly selection must
+    stop without sealing `roster_selection.json` and report the exact missing fold(s) and date(s).
+    """
+
+    def __init__(self, *, missing_by_fold: dict[str, list[str]], empty_folds: list[str] | None = None):
+        self.reason = COHORT_DATES_INCOMPLETE_REASON
+        self.missing_by_fold = {str(f): sorted(str(d) for d in ds) for f, ds in sorted(missing_by_fold.items()) if ds}
+        self.empty_folds = sorted(str(f) for f in (empty_folds or ()))
+        parts = [f"{f}={','.join(ds)}" for f, ds in self.missing_by_fold.items()]
+        if self.empty_folds:
+            parts.append("empty_folds=" + ",".join(self.empty_folds))
+        super().__init__(f"{COHORT_DATES_INCOMPLETE_REASON}:{';'.join(parts) or 'unknown'}")
+
+
+class IncumbentHealthTimeoutError(TimeoutError):
+    """Raised when monthly incumbent healthcheck exceeds its wall-clock budget (F3)."""
+
+    def __init__(self, elapsed_seconds: float, max_seconds: float):
+        self.elapsed_seconds = float(elapsed_seconds)
+        self.max_seconds = float(max_seconds)
+        super().__init__(
+            f"{INCUMBENT_HEALTH_TIMEOUT_REASON}:elapsed={self.elapsed_seconds:.2f}s>max={self.max_seconds:.2f}s"
+        )
 RULE = f"absolute-per-model-gate-then-{SELECTION_MODE}-then-bidirectional-stepwise-v3"
 # The gate (and so its RW bootstrap seed) is unchanged from v1: the seed stays keyed to the v1 rule name.
 GATE_RULE = "absolute-per-model-gate-v1"
@@ -95,7 +149,12 @@ def rule(selection_mode: str | None = None) -> dict:
                                            min_common_days=MIN_SIGNAL_DAYS),
                               choose="max_mean_d_ic_then_model_name_then_mean_d_net", cycle_guard="visited_sets",
                               max_rounds=STEPWISE_MAX_ROUNDS),
-                composite="equal_weight_mean_z", composite_checks="r33_oof_checks.inversion", gates=list(GATES))
+                composite="equal_weight_mean_z", composite_checks="r33_oof_checks.inversion",
+                completeness=dict(require_all_declared_fold_dates=True,
+                                  min_pool_coverage=COMPLETENESS_MIN_POOL_COVERAGE,
+                                  non_finite_as_missing=True,
+                                  constant_score_day_as_missing=True),
+                gates=list(GATES))
 
 
 def selection_seed(manifest_checksum: str) -> int:
@@ -172,7 +231,10 @@ def romano_wolf(x: np.ndarray, rng, draws: int = RW_BOOTSTRAP) -> tuple[np.ndarr
 # block_precheck (Wei 11/29): a challenger alias whose market block cannot be full-fit (N13's
 # market_challenger_block_precheck) fails it before anything else; it is not one of the RW family's
 # hypotheses and cannot be in S, so one alias that could not be released never blocks the whole S.
-GATES = ("block_precheck", "no_oof", "leakage", "signal", "tail_guard")
+# completeness (Card #976): a candidate missing any declared fold test date or scoring <95% of the
+# day's candidate-union pool stocks (non-finite scores count as missing) fails before per-model
+# gates and never enters the RW family, so it cannot shrink common days or enter S.
+GATES = ("block_precheck", "no_oof", "completeness", "leakage", "signal", "tail_guard")
 
 
 def _iso(value) -> bool:
@@ -231,28 +293,323 @@ def _stat(value):
     return None if value is None or not np.isfinite(value) else float(value)
 
 
+def _completeness_skipped_row(reason: str, expected_dates: int,
+                              min_pool_coverage: float = COMPLETENESS_MIN_POOL_COVERAGE) -> dict:
+    return dict(
+        passed=None,
+        reason=reason,
+        expected_dates=int(expected_dates),
+        observed_dates=0,
+        missing_dates_count=0,
+        missing_folds=[],
+        missing_dates_by_fold={},
+        constant_score_days_count=0,
+        constant_score_dates_by_fold={},
+        min_pool_coverage=None,
+        min_pool_coverage_threshold=float(min_pool_coverage),
+        low_coverage_days_count=0,
+        low_coverage_days=[],
+        non_finite_rows=0,
+    )
+
+
+def evaluate_completeness(
+    *,
+    oof: pl.DataFrame,
+    pool_by_date: dict[str, set[str]] | None,
+    candidates,
+    folds,
+    blocked: dict[str, str] | None = None,
+    expected_fold_dates: dict[str, Any] | None = None,
+    min_pool_coverage: float = COMPLETENESS_MIN_POOL_COVERAGE,
+) -> tuple[dict[str, dict], dict[str, list[str]]]:
+    """Evaluate Card #976 / #981 candidate completeness gate across all folds before per-model gates.
+
+    Rules:
+    1. Every evaluated candidate must have >=1 finite raw_score on every declared test date of every fold.
+       A day where a candidate's finite scores across multiple symbols are all identical (only 1
+       distinct finite value -> constant-score day, Card #981) counts as unscored / missing and is
+       reported distinctly as `constant_score_days` (separate from `missing_dates` with no finite rows).
+    2. On every observed pool day (within declared fold dates), distinct finite-scored pool symbols
+       must be >= min_pool_coverage (default 95%) of the day's candidate-union pool symbols.
+    3. Null / NaN / +/-inf raw_score values are treated as missing (not scored).
+    4. If ALL evaluated candidates are missing any declared fold date (or a declared fold has zero
+       declared dates), raise CohortDatesIncompleteError naming the exact fold(s) and date(s).
+    """
+    folds = [str(f) for f in folds]
+    blocked_set = set(blocked or ())
+    cov_frac = Fraction(str(min_pool_coverage))
+    cov_num, cov_den = cov_frac.numerator, cov_frac.denominator
+
+    has_oof = oof is not None and oof.height > 0
+    present = set(oof["model_name"].cast(pl.String).unique().to_list()) if has_oof else set()
+    eval_models = [m for m in candidates if m not in blocked_set and m in present]
+
+    # Resolve declared dates per fold.
+    declared: dict[str, list[str]] = {}
+    if expected_fold_dates is not None:
+        for fold in folds:
+            raw_ds = expected_fold_dates.get(fold) or ()
+            declared[fold] = sorted({str(d)[:10] for d in raw_ds if str(d or "").strip()})
+    else:
+        oof_fold_dates: dict[str, set[str]] = {fold: set() for fold in folds}
+        if has_oof:
+            # Use ALL rows in oof (including non-finite raw_score rows) so a day where every
+            # candidate produced NaN/inf is still recognized as a declared day and caught by Rule 4.
+            scope_df = oof.filter(pl.col("model_name").is_in(eval_models)) if eval_models else oof
+            for fold_val, day_val in (
+                scope_df.select(
+                    pl.col("fold_id").cast(pl.String).alias("fold_id"),
+                    pl.col("prediction_date").cast(pl.String).str.slice(0, 10).alias("prediction_date"),
+                )
+                .unique()
+                .iter_rows()
+            ):
+                if fold_val in oof_fold_dates:
+                    oof_fold_dates[fold_val].add(day_val)
+        for fold in folds:
+            declared[fold] = sorted(oof_fold_dates.get(fold) or ())
+
+    expected_total = sum(len(ds) for ds in declared.values())
+    declared_sets = {fold: set(ds) for fold, ds in declared.items()}
+
+    non_finite_by_model: dict[str, int] = {m: 0 for m in eval_models}
+    observed_dates: dict[str, dict[str, set[str]]] = {m: {f: set() for f in folds} for m in eval_models}
+    constant_dates: dict[str, dict[str, set[str]]] = {m: {f: set() for f in folds} for m in eval_models}
+    union_counts: dict[tuple[str, str], int] = {}
+    model_counts: dict[tuple[str, str, str], int] = {}
+
+    if has_oof and eval_models:
+        sub = oof.filter(pl.col("model_name").cast(pl.String).is_in(eval_models)).select(
+            pl.col("model_name").cast(pl.String).alias("model_name"),
+            pl.col("fold_id").cast(pl.String).alias("fold_id"),
+            pl.col("prediction_date").cast(pl.String).str.slice(0, 10).alias("prediction_date"),
+            pl.col("symbol").cast(pl.String).alias("symbol"),
+            pl.col("raw_score").cast(pl.Float64, strict=False).alias("_raw_score"),
+            pl.col("raw_score").cast(pl.Float64, strict=False).is_finite().fill_null(False).alias("_is_finite"),
+        )
+        for m_name, nf_cnt in (
+            sub.filter(~pl.col("_is_finite"))
+            .group_by("model_name")
+            .len()
+            .iter_rows()
+        ):
+            non_finite_by_model[str(m_name)] = int(nf_cnt)
+
+        fin = sub.filter(pl.col("_is_finite"))
+        if fin.height > 0:
+            for m_name, fold_val, day_val, score_nu, sym_nu in (
+                fin.group_by(["model_name", "fold_id", "prediction_date"])
+                .agg(
+                    pl.col("_raw_score").n_unique().alias("_score_nunique"),
+                    pl.col("symbol").n_unique().alias("_sym_nunique"),
+                )
+                .iter_rows()
+            ):
+                if fold_val not in observed_dates.get(m_name, {}):
+                    continue
+                if int(sym_nu) >= 2 and int(score_nu) <= 1:
+                    constant_dates[m_name][fold_val].add(day_val)
+                else:
+                    observed_dates[m_name][fold_val].add(day_val)
+
+            const_triples = [
+                (m, f, d)
+                for m in eval_models
+                for f in folds
+                for d in constant_dates[m][f]
+            ]
+            if const_triples:
+                const_df = pl.DataFrame(
+                    const_triples,
+                    schema={"model_name": pl.String, "fold_id": pl.String, "prediction_date": pl.String},
+                    orient="row",
+                )
+                fin_valid = fin.join(const_df, on=["model_name", "fold_id", "prediction_date"], how="anti")
+            else:
+                fin_valid = fin
+
+            declared_pairs = [(f, d) for f in folds for d in declared[f]]
+            if declared_pairs and fin_valid.height > 0:
+                pairs_df = pl.DataFrame(
+                    declared_pairs,
+                    schema={"fold_id": pl.String, "prediction_date": pl.String},
+                    orient="row",
+                )
+                fin_scoped = fin_valid.select("model_name", "fold_id", "prediction_date", "symbol").unique().join(
+                    pairs_df, on=["fold_id", "prediction_date"], how="semi"
+                )
+                if pool_by_date is not None:
+                    all_declared_days = {d for _, d in declared_pairs}
+                    pool_pairs = [
+                        (str(day)[:10], str(sym))
+                        for day, syms in pool_by_date.items()
+                        if str(day)[:10] in all_declared_days
+                        for sym in syms
+                    ]
+                    if pool_pairs:
+                        pool_df = pl.DataFrame(
+                            pool_pairs,
+                            schema={"prediction_date": pl.String, "symbol": pl.String},
+                            orient="row",
+                        )
+                        fin_pool = fin_scoped.join(pool_df, on=["prediction_date", "symbol"], how="semi")
+                    else:
+                        fin_pool = fin_scoped.head(0)
+                else:
+                    fin_pool = fin_scoped
+
+                if fin_pool.height > 0:
+                    for fold_val, day_val, u_cnt in (
+                        fin_pool.group_by(["fold_id", "prediction_date"])
+                        .agg(pl.col("symbol").n_unique().alias("union_n"))
+                        .iter_rows()
+                    ):
+                        union_counts[(str(fold_val), str(day_val))] = int(u_cnt)
+                    for m_name, fold_val, day_val, m_cnt in (
+                        fin_pool.group_by(["model_name", "fold_id", "prediction_date"])
+                        .agg(pl.col("symbol").n_unique().alias("scored_n"))
+                        .iter_rows()
+                    ):
+                        model_counts[(str(m_name), str(fold_val), str(day_val))] = int(m_cnt)
+
+    # Rule 4: if all evaluated candidates are missing any declared date (or declared fold is empty), stop.
+    if expected_fold_dates is not None or eval_models:
+        empty_folds = [f for f in folds if not declared[f]]
+        missing_all_by_fold: dict[str, list[str]] = {}
+        for fold in folds:
+            if not declared[fold]:
+                continue
+            covered_any = (
+                set().union(*(observed_dates[m][fold] for m in eval_models))
+                if eval_models
+                else set()
+            )
+            missing_any = sorted(declared_sets[fold] - covered_any)
+            if missing_any:
+                missing_all_by_fold[fold] = missing_any
+        if empty_folds or missing_all_by_fold:
+            raise CohortDatesIncompleteError(missing_by_fold=missing_all_by_fold, empty_folds=empty_folds)
+
+    results: dict[str, dict] = {}
+    for model in candidates:
+        if model in blocked_set:
+            results[model] = _completeness_skipped_row(
+                "not_evaluated_block_precheck", expected_total, min_pool_coverage
+            )
+            continue
+        if model not in present:
+            results[model] = _completeness_skipped_row(
+                "not_evaluated_no_oof", expected_total, min_pool_coverage
+            )
+            continue
+
+        missing_by_fold_m: dict[str, list[str]] = {}
+        constant_by_fold_m: dict[str, list[str]] = {}
+        missing_folds_m: list[str] = []
+        observed_count = 0
+        for fold in folds:
+            obs_f = observed_dates[model][fold] & declared_sets[fold]
+            const_f = sorted(constant_dates[model][fold] & declared_sets[fold])
+            const_set_f = set(const_f)
+            observed_count += len(obs_f)
+            miss_f = sorted(declared_sets[fold] - obs_f - const_set_f)
+            if miss_f:
+                missing_by_fold_m[fold] = miss_f
+            if const_f:
+                constant_by_fold_m[fold] = const_f
+            if len(obs_f) == 0 and declared[fold]:
+                missing_folds_m.append(fold)
+        missing_dates_count = sum(len(ds) for ds in missing_by_fold_m.values())
+        constant_score_days_count = sum(len(ds) for ds in constant_by_fold_m.values())
+
+        min_cov: float | None = None
+        low_cov_days: list[dict] = []
+        for fold in folds:
+            for day in declared[fold]:
+                if day not in observed_dates[model][fold]:
+                    continue  # already counted under missing_dates or constant_score_days
+                u_cnt = union_counts.get((fold, day), 0)
+                if u_cnt <= 0:
+                    continue
+                scored_n = model_counts.get((model, fold, day), 0)
+                cov = scored_n / u_cnt
+                if min_cov is None or cov < min_cov:
+                    min_cov = cov
+                if scored_n * cov_den < cov_num * u_cnt:
+                    low_cov_days.append(
+                        dict(
+                            fold_id=fold,
+                            date=day,
+                            scored=int(scored_n),
+                            union=int(u_cnt),
+                            coverage=round(float(cov), 6),
+                        )
+                    )
+
+        bad: list[str] = []
+        if missing_dates_count > 0:
+            bad.append("missing_dates")
+        if constant_score_days_count > 0:
+            bad.append("constant_score_days")
+        if low_cov_days:
+            bad.append("low_pool_coverage")
+        results[model] = dict(
+            passed=not bad,
+            reason="+".join(bad) or None,
+            expected_dates=int(expected_total),
+            observed_dates=int(observed_count),
+            missing_dates_count=int(missing_dates_count),
+            missing_folds=missing_folds_m,
+            missing_dates_by_fold=missing_by_fold_m,
+            constant_score_days_count=int(constant_score_days_count),
+            constant_score_dates_by_fold=constant_by_fold_m,
+            min_pool_coverage=_stat(min_cov),
+            min_pool_coverage_threshold=float(min_pool_coverage),
+            low_coverage_days_count=len(low_cov_days),
+            low_coverage_days=low_cov_days,
+            non_finite_rows=int(non_finite_by_model.get(model, 0)),
+        )
+
+    return results, declared
+
+
 def per_model_gate(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attestations: dict[str, dict],
-                   candidates, folds, rng, block_precheck: dict[str, str] | None = None) -> tuple[list[str], dict]:
+                   candidates, folds, rng, block_precheck: dict[str, str] | None = None,
+                   expected_fold_dates: dict[str, Any] | None = None,
+                   min_pool_coverage: float = COMPLETENESS_MIN_POOL_COVERAGE) -> tuple[list[str], dict]:
     """The absolute per-model gate over `candidates` on the OOF days of `folds` (chronological).
 
     attestations: {model: {fold_id: {test_start, train_label_known_max[, status, reason]}}}.
     block_precheck: {alias: reason} of the challengers the pre-seal block precheck refused.
+    expected_fold_dates: optional {fold_id: [iso_date, ...]} declared test dates per fold (Card #976).
     Every candidate gets the same row shape; a value that was not computed is null with a reason."""
     folds = list(folds)
     from services.alpha_model_roster import R33_CHALLENGER_BASE
     # Only a challenger alias of this run can be refused; the precheck has no say over a family.
     blocked = {str(m): str(r) for m, r in (block_precheck or {}).items()
                if m in set(candidates) and m in R33_CHALLENGER_BASE}
+    comp_map, _declared = evaluate_completeness(
+        oof=oof,
+        pool_by_date=pool_by_date,
+        candidates=candidates,
+        folds=folds,
+        blocked=blocked,
+        expected_fold_dates=expected_fold_dates,
+        min_pool_coverage=min_pool_coverage,
+    )
+    comp_failed = {m for m in candidates if comp_map[m]["passed"] is False}
     in_folds = set(folds)
-    fold_of_day = dict(oof.select("prediction_date", "fold_id").unique().iter_rows())
-    present = set(oof["model_name"].unique().to_list())
+    fold_of_day = dict(oof.select("prediction_date", "fold_id").unique().iter_rows()) if oof.height else {}
+    present = set(oof["model_name"].unique().to_list()) if oof.height else set()
     leakage = {m: fold_leakage(attestations.get(m), folds) for m in candidates}
     pool_ic = {m: {d: v for d, v in daily_ic(oof, m, pool_by_date).items() if fold_of_day.get(d) in in_folds}
-               for m in candidates if m in present}
+               for m in candidates if m in present and m not in blocked and m not in comp_failed}
     # A model with fewer than MIN_SIGNAL_DAYS IC days of its own (e.g. constant scores) fails on its
     # own and stays out of the RW family, so it cannot empty the family's common days for everyone.
-    testable = [m for m in candidates if m not in blocked and m in present and all(row["passed"] for row in leakage[m])
-                and len(pool_ic[m]) >= MIN_SIGNAL_DAYS]
+    # Candidates failing completeness stay out of the RW family just like block_precheck.
+    testable = [m for m in candidates if m not in blocked and m not in comp_failed and m in present
+                and all(row["passed"] for row in leakage[m]) and len(pool_ic[m]) >= MIN_SIGNAL_DAYS]
     days = sorted(set.intersection(*(set(pool_ic[m]) for m in testable))) if testable else []
     x = np.array([[pool_ic[m][d] for m in testable] for d in days]) if days else np.zeros((0, len(testable)))
     # Fewer common days than a HAC bound needs: RW is not run, so no p or t exists (null + reason).
@@ -266,7 +623,10 @@ def per_model_gate(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], atte
     selected = []
     for model in candidates:
         if model in blocked:
-            rows[model] = _blocked_row(model, blocked[model], tail_folds, len(testable))
+            rows[model] = _blocked_row(model, blocked[model], tail_folds, len(testable), comp_map[model])
+            continue
+        if model in comp_failed:
+            rows[model] = _completeness_failed_row(model, comp_map[model], tail_folds, len(testable))
             continue
         failed = []
         if model not in present:
@@ -317,6 +677,7 @@ def per_model_gate(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], atte
         row = dict(**_identity(model), passed_all_gates=not failed, in_roster=None,
                    first_failed_gate=failed[0] if failed else None,
                    failed_gates=failed, block_precheck=dict(passed=True, reason=None),
+                   completeness=comp_map[model],
                    leakage=dict(passed=leak_ok if model in present else None, folds=leakage[model],
                                 reason=None if leak_ok else ("not_evaluated_no_oof" if model not in present
                                                              else "fold_attestation_failed")),
@@ -334,11 +695,28 @@ def per_model_gate(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], atte
     return list(r33_slot_order(selected)), dict(signal_days=len(days), rw_family=testable, models=rows)
 
 
-def _blocked_row(model: str, reason: str, tail_folds: list, family_size: int) -> dict:
+def _blocked_row(model: str, reason: str, tail_folds: list, family_size: int,
+                 completeness: dict | None = None) -> dict:
     """A candidate the block precheck refused: the same row shape, every later gate null with a reason."""
     skipped = "not_evaluated_block_precheck"
+    comp = completeness if completeness is not None else _completeness_skipped_row(skipped, 0)
     return dict(**_identity(model), passed_all_gates=False, in_roster=None, first_failed_gate="block_precheck",
                 failed_gates=["block_precheck"], block_precheck=dict(passed=False, reason=reason),
+                completeness=comp,
+                leakage=dict(passed=None, folds=[], reason=skipped),
+                signal=dict(passed=None, reason=skipped, mean_ic=None, rw_p_adj=None, rw_p_adj_threshold=ALPHA,
+                            hac90_lower=None, hac90_upper=None, hac90_lower_threshold=0.0, hac_t=None,
+                            signal_days=0, own_signal_days=0, in_rw_family=False, rw_family_size=family_size),
+                tail_guard=dict(passed=None, reason=skipped, hac90_upper=None, threshold=0.0, days=0, min_days=3,
+                                folds=tail_folds))
+
+
+def _completeness_failed_row(model: str, completeness: dict, tail_folds: list, family_size: int) -> dict:
+    """A candidate disqualified by the completeness gate: same row shape, every later gate null with a reason."""
+    skipped = "not_evaluated_completeness"
+    return dict(**_identity(model), passed_all_gates=False, in_roster=None, first_failed_gate="completeness",
+                failed_gates=["completeness"], block_precheck=dict(passed=True, reason=None),
+                completeness=completeness,
                 leakage=dict(passed=None, folds=[], reason=skipped),
                 signal=dict(passed=None, reason=skipped, mean_ic=None, rw_p_adj=None, rw_p_adj_threshold=ALPHA,
                             hac90_lower=None, hac90_upper=None, hac90_lower_threshold=0.0, hac_t=None,
@@ -418,30 +796,46 @@ def _qualifies(d_ic: dict, d_net: dict) -> bool:
 
 
 def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost: float,
-                    max_rounds: int = STEPWISE_MAX_ROUNDS) -> dict:
-    """Bidirectional stepwise from S = passers over the passers (rule() "stepwise"); every evaluated move
-    and every accepted step is recorded. `passers` non-empty."""
+                    max_rounds: int = STEPWISE_MAX_ROUNDS, start=None,
+                    deadline_monotonic: float | None = None, monotonic_fn=None) -> dict:
+    """Bidirectional stepwise from S = start (default: passers) over the passers (rule() "stepwise");
+    every evaluated move and every accepted step is recorded. When `start` is omitted (None), starts
+    at `passers` with identical behavior to the original signature. Optional `deadline_monotonic`
+    aborts with TimeoutError once exceeded (used by F3 incumbent health time budget)."""
     from services.alpha_model_roster import r33_slot_order
     passers = list(r33_slot_order(passers))
+    start_models = list(passers) if start is None else list(r33_slot_order(start))
+    if not start_models:
+        return dict(start=[], candidates=list(passers), final=[], steps=[], rounds=[],
+                    stop_reason="not_evaluated_empty_start", evaluated_sets=0)
+    clock = time.monotonic if monotonic_fn is None else monotonic_fn
+
+    def _check_deadline() -> None:
+        if deadline_monotonic is not None and float(clock()) > deadline_monotonic:
+            raise TimeoutError("stepwise_deadline_exceeded")
+
     cache: dict[tuple, tuple[dict, dict]] = {}
 
     def series(models) -> tuple[dict, dict]:
         key = tuple(r33_slot_order(models))
         if key not in cache:
+            _check_deadline()
             cache[key] = composite_day_series(oof, pool_by_date, key, round_trip_cost)
         return cache[key]
 
     def evaluate(action: str, model: str, current: list[str]) -> dict:
+        _check_deadline()
         trial = [m for m in current if m != model] if action == "remove" else [*current, model]
         new, old = series(trial), series(current)
         d_ic, d_net = paired_difference(new[0], old[0]), paired_difference(new[1], old[1])
         return dict(action=action, model=model, d_ic=d_ic, d_net=d_net, qualifies=_qualifies(d_ic, d_net),
                     result=list(r33_slot_order(trial)))
 
-    current = list(passers)
+    current = list(start_models)
     seen = {tuple(current)}
     rounds, steps, stop_reason = [], [], "round_cap"
     for round_index in range(1, max_rounds + 1):
+        _check_deadline()
         changed = False
         record = dict(round=round_index, start=list(current), removals=[], additions=[], accepted=[])
         for action in ("remove", "add"):
@@ -472,18 +866,27 @@ def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost
         if not changed:
             stop_reason = "no_qualifying_move"
             break
-    return dict(start=list(passers), candidates=list(passers), final=list(r33_slot_order(current)), steps=steps,
+    return dict(start=list(start_models), candidates=list(passers), final=list(r33_slot_order(current)), steps=steps,
                 rounds=rounds, stop_reason=stop_reason, evaluated_sets=len(cache))
 
 
-def _folds(oof: pl.DataFrame, attestations: dict[str, dict]) -> list[str]:
-    """The OOF's folds in the families' test_start order."""
-    starts = {}
-    for record in attestations.values():
+def _folds(oof: pl.DataFrame, attestations: dict[str, dict],
+           expected_fold_dates: dict[str, Any] | None = None) -> list[str]:
+    """The cohort's folds in test_start order (union of declared folds and OOF folds)."""
+    starts: dict[str, str] = {}
+    for record in (attestations or {}).values():
         for fold, item in (record or {}).items():
             if (item or {}).get("test_start"):
                 starts.setdefault(str(fold), str(item["test_start"]))
-    return sorted(set(oof["fold_id"].unique().to_list()), key=lambda f: (starts.get(f, "9999"), f))
+    fold_ids = set(oof["fold_id"].cast(pl.String).unique().to_list()) if (oof is not None and oof.height) else set()
+    if expected_fold_dates is not None:
+        for fold, ds in expected_fold_dates.items():
+            f_str = str(fold)
+            fold_ids.add(f_str)
+            clean = sorted({str(d)[:10] for d in (ds or ()) if str(d or "").strip()})
+            if clean:
+                starts.setdefault(f_str, clean[0])
+    return sorted(fold_ids, key=lambda f: (starts.get(f, "9999"), f))
 
 
 RELEASE_EVIDENCE_SCHEMA = "model-cpcv-evidence-v1"
@@ -567,6 +970,9 @@ def selection_admission(*, model_name: str, stamp: dict, resume: dict, contract_
     selected = receipt.get("selected") if isinstance(receipt.get("selected"), list) else []
     if receipt.get("status") != "selected" or not selected:
         return "roster_selection_not_selected"
+    excluded = set(receipt_selection_excluded(receipt))
+    if model_name in excluded or (excluded & set(selected)):
+        return "roster_selection_model_excluded"
     if model_name not in selected:
         return "roster_selection_model_not_selected"
     if sorted(map(str, contract_models or ())) != sorted(selected):
@@ -780,15 +1186,192 @@ def dedup_select(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], passer
     return primary["kept"], report
 
 
+# ------------------------------------------------------------------------------------------------ selection_excluded
+def normalize_r33_env_snapshot(environ=None) -> dict[str, str]:
+    """Normalized snapshot of the 4 R33 service/Job parity env vars (unset -> '', stripped)."""
+    env = os.environ if environ is None else environ
+    return {key: str(env.get(key, "") or "").strip() for key in R33_SERVICE_JOB_PARITY_ENVS}
+
+
+def serialize_expected_r33_env(environ=None) -> str:
+    """Canonical JSON payload for OOF_MATERIALIZE_EXPECTED_R33_ENV (Card #968 F1)."""
+    return json.dumps(normalize_r33_env_snapshot(environ), sort_keys=True, separators=(",", ":"))
+
+
+def verify_expected_r33_env(expected_raw: str | None = None, *, environ=None) -> dict[str, Any]:
+    """Fail-closed 4-env parity check between controller service and active8-oof-materialize Job.
+
+    - Absent/empty OOF_MATERIALIZE_EXPECTED_R33_ENV (manual direct Job run) -> skipped without error.
+    - Malformed JSON or invalid keys/types -> raises ValueError('r33_env_mismatch:...').
+    - Any mismatch on the 4 parity envs -> raises ValueError('r33_env_mismatch:<comma-joined envs>').
+    - Never mutates or overwrites the Job's environment.
+    """
+    env = os.environ if environ is None else environ
+    raw = env.get(EXPECTED_R33_ENV_VAR, "") if expected_raw is None else expected_raw
+    if raw is None or not str(raw).strip():
+        return {"checked": False, "reason": "expected_r33_env_absent"}
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("r33_env_mismatch:malformed_expected_json") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("r33_env_mismatch:malformed_expected_json")
+    if set(parsed.keys()) != set(R33_SERVICE_JOB_PARITY_ENVS):
+        raise ValueError("r33_env_mismatch:invalid_expected_keys")
+    for key in R33_SERVICE_JOB_PARITY_ENVS:
+        if parsed[key] is not None and not isinstance(parsed[key], str):
+            raise ValueError(f"r33_env_mismatch:invalid_expected_value:{key}")
+    actual = normalize_r33_env_snapshot(env)
+    mismatched = [
+        key for key in R33_SERVICE_JOB_PARITY_ENVS
+        if actual[key] != str(parsed[key] or "").strip()
+    ]
+    if mismatched:
+        raise ValueError("r33_env_mismatch:" + ",".join(mismatched))
+    return {"checked": True, "matched": True, "env": actual}
+
+
+def parse_selection_excluded(raw: str | None = None) -> tuple[str, ...]:
+    """Parse R33_SELECTION_EXCLUDED (Card #968 Part A).
+
+    Accepts a comma-separated subset of canonical R33_CANDIDATE_MODELS (the 30 base + challenger
+    models). Empty/whitespace returns (). Rejects empty tokens and any name outside the 30.
+    """
+    from services.alpha_model_roster import R33_CANDIDATE_MODELS, r33_slot_order
+
+    text = os.environ.get(SELECTION_EXCLUDED_ENV, "") if raw is None else str(raw)
+    if not text.strip():
+        return ()
+    parts = [part.strip() for part in text.split(",")]
+    if any(not part for part in parts):
+        raise ValueError("r33_selection_excluded_invalid:empty_token")
+    allowed = frozenset(R33_CANDIDATE_MODELS)
+    invalid = sorted({part for part in parts if part not in allowed})
+    if invalid:
+        raise ValueError("r33_selection_excluded_invalid:unknown_model:" + ",".join(invalid))
+    return r33_slot_order(parts)
+
+
+def planned_r33_training_models(
+    *,
+    active_families=None,
+    challenger_override=None,
+    challengers_disabled: bool | None = None,
+) -> tuple[str, ...]:
+    """Canonical R33 candidate models planned to be trained this month under active env config."""
+    from routers.walk_forward import (
+        _r33_active_training_model_set,
+        _r33_challenger_models,
+        _r33_challengers_disabled,
+    )
+    from services.alpha_model_roster import (
+        R33_CHALLENGER_MODELS,
+        R33_CHALLENGER_SLOTS,
+        R33_RETIRED_CHALLENGER_SLOTS,
+        r33_slot_order,
+    )
+
+    families = tuple(_r33_active_training_model_set() if active_families is None else active_families)
+    disabled_ch = _r33_challengers_disabled() if challengers_disabled is None else bool(challengers_disabled)
+    if disabled_ch:
+        challengers: list[str] = []
+    else:
+        override = list(_r33_challenger_models() if challenger_override is None else challenger_override)
+        if override:
+            challengers = [
+                R33_CHALLENGER_SLOTS[slot]
+                for slot in override
+                if slot in R33_CHALLENGER_SLOTS and slot not in R33_RETIRED_CHALLENGER_SLOTS
+            ]
+        else:
+            challengers = list(R33_CHALLENGER_MODELS)
+    return r33_slot_order([*families, *challengers])
+
+
+def validate_selection_excluded(
+    excluded=None,
+    *,
+    raw: str | None = None,
+    serving_models=None,
+    trained_models=None,
+    candidates=None,
+) -> tuple[str, ...]:
+    """Enforce all 4 pre-training / pre-selection invariants of R33_SELECTION_EXCLUDED (Card #968):
+    1. Every name is in the 30 R33_CANDIDATE_MODELS (via parse_selection_excluded).
+    2. Only current serving roster members may be listed.
+    3. Every listed model must actually be trained (not simultaneously in a disable/omit list).
+    4. Subtracting excluded from the candidate/trained pool must leave >= 1 selectable candidate.
+    """
+    from services.alpha_model_roster import R33_CANDIDATE_MODELS, r33_slot_order
+
+    if excluded is None:
+        parsed = parse_selection_excluded(raw)
+    else:
+        if isinstance(excluded, str):
+            parsed = parse_selection_excluded(excluded)
+        else:
+            items = [str(m).strip() for m in excluded]
+            if any(not m for m in items):
+                raise ValueError("r33_selection_excluded_invalid:empty_token")
+            allowed = frozenset(R33_CANDIDATE_MODELS)
+            invalid = sorted({m for m in items if m not in allowed})
+            if invalid:
+                raise ValueError("r33_selection_excluded_invalid:unknown_model:" + ",".join(invalid))
+            parsed = r33_slot_order(items) if items else ()
+
+    if not parsed:
+        return ()
+
+    if serving_models is None:
+        raise ValueError("r33_selection_excluded_invalid:serving_roster_missing")
+    serving_list = [str(m) for m in serving_models if str(m).strip()]
+    if not serving_list:
+        raise ValueError("r33_selection_excluded_invalid:serving_roster_missing")
+    serving_set = set(serving_list)
+    not_in_serving = [m for m in parsed if m not in serving_set]
+    if not_in_serving:
+        raise ValueError("r33_selection_excluded_invalid:not_in_serving:" + ",".join(not_in_serving))
+
+    excluded_set = set(parsed)
+    if trained_models is not None:
+        trained_set = {str(m) for m in trained_models}
+        untrained = [m for m in parsed if m not in trained_set]
+        if untrained:
+            raise ValueError("r33_selection_excluded_invalid:not_trained:" + ",".join(untrained))
+        if not (trained_set - excluded_set):
+            raise ValueError("r33_selection_excluded_invalid:no_remaining_candidates")
+
+    if candidates is not None:
+        remaining = [m for m in candidates if str(m) not in excluded_set]
+        if not remaining:
+            raise ValueError("r33_selection_excluded_invalid:no_remaining_candidates")
+
+    return parsed
+
+
+def receipt_selection_excluded(receipt: dict | None) -> tuple[str, ...]:
+    """Read selection_excluded strictly from a sealed receipt (never from process env)."""
+    if not isinstance(receipt, dict):
+        return ()
+    raw = receipt.get("selection_excluded")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(m) for m in raw if isinstance(m, str) and m)
+
+
 def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attestations: dict[str, dict],
                   candidates, round_trip_cost: float, seed, serving: dict | None = None,
                   nested_report: dict | None = None, block_precheck: dict[str, str] | None = None,
-                  selection_mode: str | None = None, dedup_disabled: bool | None = None) -> dict:
+                  selection_mode: str | None = None, dedup_disabled: bool | None = None,
+                  selection_excluded=None, expected_fold_dates: dict[str, Any] | None = None,
+                  min_pool_coverage: float = COMPLETENESS_MIN_POOL_COVERAGE) -> dict:
     """The roster selection receipt. `oof` is the long OOF of every candidate (prediction_date, symbol,
     model_name, raw_score, target_return, label_known_date, fold_id, entry_limit_up); fold order is the
     families' test_start order from `attestations`. `serving` is the published roster at selection time
     (what stays served when the selection fails closed); `nested_report` is report-only;
-    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused.
+    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused;
+    `selection_excluded` lists comparator-only incumbent members excluded from selection (Card #968);
+    `expected_fold_dates` optionally supplies declared test dates per fold for completeness (Card #976).
     `selection_mode` is test-only; prod callers MUST omit it so hardcoded `SELECTION_MODE` is used."""
     from services.alpha_model_roster import r33_slot_order
 
@@ -796,11 +1379,17 @@ def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attes
     if mode not in SELECTION_MODES:
         raise ValueError(f"r33_selection_mode_invalid:{mode}")
 
-    candidates = list(r33_slot_order(candidates))
-    folds = _folds(oof, attestations)
+    excluded = list(r33_slot_order(selection_excluded)) if selection_excluded else []
+    excluded_set = set(excluded)
+    candidates = [m for m in r33_slot_order(candidates) if m not in excluded_set]
+    if not candidates:
+        raise ValueError("r33_selection_excluded_invalid:no_remaining_candidates")
+    folds = _folds(oof, attestations, expected_fold_dates=expected_fold_dates)
     rng = np.random.default_rng(seed)
     passed, gate = per_model_gate(oof=oof, pool_by_date=pool_by_date, attestations=attestations,
-                                  candidates=candidates, folds=folds, rng=rng, block_precheck=block_precheck)
+                                  candidates=candidates, folds=folds, rng=rng, block_precheck=block_precheck,
+                                  expected_fold_dates=expected_fold_dates,
+                                  min_pool_coverage=min_pool_coverage)
 
     if mode == "family_pick":
         if passed:
@@ -885,6 +1474,10 @@ def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attes
                 family_pick=family_pick, dedup=dedup, stepwise=stepwise,
                 block_precheck=dict(sorted((m, r["block_precheck"]["reason"]) for m, r in gate["models"].items()
                                            if r["first_failed_gate"] == "block_precheck")),
+                completeness=dict(sorted((m, r["completeness"]["reason"]) for m, r in gate["models"].items()
+                                         if r["first_failed_gate"] == "completeness")),
+                selection_excluded=excluded,
+                selection_excluded_reason=SELECTION_EXCLUDED_REASON if excluded else None,
                 selected=final if status == "selected" else [], composite=composite, status=status,
                 reasons=reasons, serving_at_selection=serving,
                 serving_kept=serving if status == "fail_closed" else None,
@@ -926,6 +1519,7 @@ def evidence(receipt: dict) -> dict:
         family_pick=receipt.get("family_pick"), dedup=_dedup_evidence(receipt.get("dedup")),
         stepwise=_stepwise_evidence(receipt.get("stepwise")),
         block_precheck=receipt.get("block_precheck") or {}, block_precheck_receipt=receipt.get("block_precheck_receipt"),
+        completeness=receipt.get("completeness") or {},
         rule=receipt["rule"], folds=receipt["folds"], signal_days=gate["signal_days"], rw_family=gate["rw_family"],
         candidates=[gate["models"][m] for m in receipt["candidates"]], composite=receipt["composite"],
         serving_at_selection=receipt.get("serving_at_selection"), serving_kept=receipt.get("serving_kept"),
@@ -955,6 +1549,407 @@ def serving_snapshot(query) -> dict | None:
     return {"ensemble_artifact_id": row.get("artifact_id"), "cohort_id": row.get("cohort_id"),
             "training_run_id": row.get("training_run_id"), "state": row.get("state"),
             "model_order": json.loads(order) if isinstance(order, str) else order}
+
+
+# ------------------------------------------------------------------------------------------------ incumbent_health
+def _member_gate_reason(row: dict) -> str | None:
+    if row.get("passed_all_gates") is True:
+        return None
+    first = row.get("first_failed_gate")
+    if first == "no_oof":
+        return "no_oof"
+    if first in ("block_precheck", "completeness", "leakage", "signal", "tail_guard"):
+        detail = (row.get(first) or {}).get("reason")
+        return f"{first}:{detail}" if detail else str(first)
+    return str(first or "gate_failed")
+
+
+def _completeness_failure_summary(model: str, comp: dict) -> dict[str, Any]:
+    return dict(
+        model_name=str(model),
+        reason=comp.get("reason") or "completeness_failed",
+        missing_dates_count=int(comp.get("missing_dates_count") or 0),
+        constant_score_days_count=int(comp.get("constant_score_days_count") or 0),
+        missing_folds=list(comp.get("missing_folds") or []),
+        low_coverage_days_count=int(comp.get("low_coverage_days_count") or 0),
+        min_pool_coverage=comp.get("min_pool_coverage"),
+        non_finite_rows=int(comp.get("non_finite_rows") or 0),
+    )
+
+
+def incumbent_completeness_failures_from_selection(
+    selection: dict | None,
+    incumbent_models=None,
+) -> list[dict[str, Any]]:
+    """Extract incumbent members that failed the completeness gate directly from a selection receipt."""
+    if not isinstance(selection, dict):
+        return []
+    if incumbent_models is None:
+        serving = selection.get("serving_at_selection")
+        incumbent_models = serving.get("model_order") if isinstance(serving, dict) else None
+    if not isinstance(incumbent_models, (list, tuple)) or not incumbent_models:
+        return []
+    gate_models = (selection.get("gate") or {}).get("models") or {}
+    out: list[dict[str, Any]] = []
+    for model in incumbent_models:
+        row = gate_models.get(model)
+        if not isinstance(row, dict):
+            continue
+        comp = row.get("completeness")
+        if row.get("first_failed_gate") == "completeness" or (isinstance(comp, dict) and comp.get("passed") is False):
+            out.append(_completeness_failure_summary(str(model), comp if isinstance(comp, dict) else {}))
+    return out
+
+
+def unavailable_incumbent_health(
+    *,
+    reason: str,
+    cohort_id: str | None = None,
+    manifest_checksum: str | None = None,
+    knowledge_cutoff_date: str | None = None,
+    selection_receipt_path: str | None = None,
+    selection_receipt_checksum: str | None = None,
+    selection_status: str | None = None,
+    incumbent_models=None,
+    new_models=None,
+    elapsed_seconds: float | None = None,
+    completeness_failures=None,
+) -> dict:
+    """Canonical report-only unavailable payload: never treated as healthy (incumbent_healthy=None)."""
+    payload = dict(
+        schema_version=INCUMBENT_HEALTH_SCHEMA,
+        report_only=True,
+        cohort_id=cohort_id,
+        manifest_checksum=manifest_checksum,
+        knowledge_cutoff_date=knowledge_cutoff_date,
+        selection_receipt_path=selection_receipt_path,
+        selection_receipt_checksum=selection_receipt_checksum,
+        selection_status=selection_status,
+        status="unavailable",
+        incumbent_healthy=None,
+        reason=str(reason),
+        incumbent_models=list(incumbent_models) if isinstance(incumbent_models, (list, tuple)) else [],
+        new_models=list(new_models) if isinstance(new_models, (list, tuple)) else [],
+        new_roster_source="unavailable",
+        incumbent_passers=[],
+        selection_excluded=[],
+        members=[],
+        completeness_failures=list(completeness_failures or ()),
+        incumbent_composite=None,
+        incumbent_failed_checks=[],
+        incumbent_stepwise=None,
+        pairwise_comparisons={},
+        alert_triggered=False,
+        alert_sent=False,
+    )
+    if elapsed_seconds is not None:
+        payload["elapsed_seconds"] = round(max(0.0, float(elapsed_seconds)), 3)
+    return _clean(payload)
+
+
+def build_incumbent_health(
+    *,
+    oof: pl.DataFrame,
+    pool_by_date: dict[str, set[str]],
+    selection: dict,
+    round_trip_cost: float,
+    incumbent_models=None,
+    new_blocked: bool | None = None,
+    cohort_id: str | None = None,
+    manifest_checksum: str | None = None,
+    knowledge_cutoff_date: str | None = None,
+    selection_receipt_path: str | None = None,
+    selection_receipt_checksum: str | None = None,
+    max_seconds: float | None = INCUMBENT_HEALTH_MAX_SECONDS,
+    monotonic_fn=None,
+    expected_fold_dates: dict[str, Any] | None = None,
+) -> dict:
+    """Monthly healthcheck of the live serving roster on this month's OOF (Card #968 Part B).
+
+    Report-only: never alters roster selection, cutover verdict, or serving pointers.
+    Enforces a wall-clock time budget (`max_seconds`, default 300s / 5 min per F3) so worst-case
+    stepwise never delays full-fit into Cloud Run Job timeout.
+    1. Per-member single-model gate status reused directly from `selection["gate"]["models"]`
+       (never recomputed); members in `selection["selection_excluded"]` (read from receipt,
+       never env) are flagged with `selection_excluded=True`.
+    2. Full incumbent composite check via the exact same `_composite` function as the new roster.
+    3. Bidirectional `stepwise_select` starting from incumbent gate passers with the exact same
+       addable/removable candidate pool as formal stepwise.
+    4. Pairwise comparisons (new vs incumbent, incumbent_stepwise vs incumbent, new vs
+       incumbent_stepwise) of paired common-day IC diff and net-of-cost excess diff with HAC90.
+    5. One-line status: `new_ok` | `new_blocked_incumbent_ok` | `new_blocked_incumbent_failing`.
+    """
+    from services.alpha_model_roster import r33_slot_order, validate_r33_roster
+
+    clock = time.monotonic if monotonic_fn is None else monotonic_fn
+    started = float(clock())
+    budget = None if max_seconds is None else float(max_seconds)
+    deadline = None if budget is None else started + budget
+
+    def _check_budget() -> None:
+        if deadline is not None:
+            now = float(clock())
+            if now > deadline:
+                raise IncumbentHealthTimeoutError(now - started, budget)
+
+    if not isinstance(selection, dict):
+        raise ValueError("incumbent_health_selection_receipt_missing")
+
+    if incumbent_models is None:
+        serving = selection.get("serving_at_selection")
+        incumbent_models = serving.get("model_order") if isinstance(serving, dict) else None
+    if not isinstance(incumbent_models, (list, tuple)) or not incumbent_models:
+        raise ValueError("serving_roster_missing")
+    incumbent_order = list(validate_r33_roster(r33_slot_order(incumbent_models)))
+
+    if oof is None or not oof.height:
+        raise ValueError("incumbent_oof_empty")
+    present_in_oof = set(
+        oof.filter(pl.col("raw_score").cast(pl.Float64).is_finite())["model_name"].cast(pl.String).unique().to_list()
+    )
+    missing_oof = [m for m in incumbent_order if m not in present_in_oof]
+    if missing_oof:
+        raise ValueError("incumbent_member_untrained:" + ",".join(missing_oof))
+
+    excluded_list = list(receipt_selection_excluded(selection))
+    excluded_set = set(excluded_list)
+    excluded_reason = selection.get("selection_excluded_reason") or SELECTION_EXCLUDED_REASON
+
+    selected_models = list(selection.get("selected") or [])
+    stepwise_receipt = selection.get("stepwise") if isinstance(selection.get("stepwise"), dict) else {}
+    stepwise_final = list(stepwise_receipt.get("final") or [])
+    if selected_models:
+        new_models = list(r33_slot_order(selected_models))
+        new_roster_source = "selected"
+    elif stepwise_final:
+        new_models = list(r33_slot_order(stepwise_final))
+        new_roster_source = "fail_closed_stepwise_final"
+    else:
+        new_models = []
+        new_roster_source = "empty"
+    new_set = set(new_models)
+
+    # 1. Per-member gate status: reuse receipt gate rows without recomputation.
+    gate_models = (selection.get("gate") or {}).get("models") or {}
+    # For comparator-only excluded incumbents (not in gate_models), also check completeness so a
+    # missing-day / low-coverage excluded incumbent still surfaces in callback (Card #976 Rule 6).
+    excluded_comp: dict[str, dict] = {}
+    excluded_incumbents = [m for m in incumbent_order if m in excluded_set]
+    if excluded_incumbents:
+        sel_folds = list(selection.get("folds") or _folds(oof, {}, expected_fold_dates=expected_fold_dates))
+        ref_candidates = list(dict.fromkeys([*(selection.get("candidates") or ()), *excluded_incumbents]))
+        try:
+            comp_all, _ = evaluate_completeness(
+                oof=oof,
+                pool_by_date=pool_by_date,
+                candidates=ref_candidates,
+                folds=sel_folds,
+                blocked={},
+                expected_fold_dates=expected_fold_dates,
+            )
+            excluded_comp = {m: comp_all[m] for m in excluded_incumbents if m in comp_all}
+        except CohortDatesIncompleteError:
+            excluded_comp = {}
+
+    members: list[dict[str, Any]] = []
+    completeness_failures: list[dict[str, Any]] = []
+    for model in incumbent_order:
+        if model in excluded_set:
+            comp_ex = excluded_comp.get(model)
+            ex_comp_failed = isinstance(comp_ex, dict) and comp_ex.get("passed") is False
+            if ex_comp_failed:
+                completeness_failures.append(_completeness_failure_summary(model, comp_ex))
+            members.append(dict(
+                model_name=model,
+                selection_excluded=True,
+                selection_excluded_reason=excluded_reason,
+                passed_all_gates=None,
+                first_failed_gate="completeness" if ex_comp_failed else None,
+                failed_gates=["completeness"] if ex_comp_failed else [],
+                reason=f"completeness:{comp_ex.get('reason')}" if ex_comp_failed else excluded_reason,
+                in_new_roster=False,
+                signal_mean_ic=None,
+                tail_guard_passed=None,
+                completeness_passed=comp_ex.get("passed") if isinstance(comp_ex, dict) else None,
+                completeness_reason=comp_ex.get("reason") if isinstance(comp_ex, dict) else None,
+            ))
+            continue
+        row = gate_models.get(model)
+        if isinstance(row, dict):
+            sig = row.get("signal") if isinstance(row.get("signal"), dict) else {}
+            tail = row.get("tail_guard") if isinstance(row.get("tail_guard"), dict) else {}
+            comp = row.get("completeness") if isinstance(row.get("completeness"), dict) else {}
+            if row.get("first_failed_gate") == "completeness" or comp.get("passed") is False:
+                completeness_failures.append(_completeness_failure_summary(model, comp))
+            members.append(dict(
+                model_name=model,
+                selection_excluded=False,
+                selection_excluded_reason=None,
+                passed_all_gates=row.get("passed_all_gates"),
+                first_failed_gate=row.get("first_failed_gate"),
+                failed_gates=list(row.get("failed_gates") or []),
+                reason=_member_gate_reason(row),
+                in_new_roster=model in new_set,
+                signal_mean_ic=sig.get("mean_ic"),
+                tail_guard_passed=tail.get("passed"),
+                completeness_passed=comp.get("passed") if comp else None,
+                completeness_reason=comp.get("reason") if comp else None,
+            ))
+        else:
+            members.append(dict(
+                model_name=model,
+                selection_excluded=False,
+                selection_excluded_reason=None,
+                passed_all_gates=False,
+                first_failed_gate="not_in_selection_candidates",
+                failed_gates=["not_in_selection_candidates"],
+                reason="not_in_selection_candidates",
+                in_new_roster=model in new_set,
+                signal_mean_ic=None,
+                tail_guard_passed=None,
+                completeness_passed=None,
+                completeness_reason=None,
+            ))
+
+    # 2. Full incumbent composite check via the exact same `_composite`.
+    _check_budget()
+    incumbent_composite = _composite(oof, pool_by_date, incumbent_order, round_trip_cost)
+    incumbent_ok = bool(incumbent_composite.get("passed") is True)
+    incumbent_failed_checks = [
+        name for name, chk in (incumbent_composite.get("checks") or {}).items()
+        if not chk.get("passed")
+    ]
+
+    # 3. Stepwise starting from incumbent members that passed this month's per-model gate,
+    #    using the exact same addable/removable candidate pool as formal stepwise.
+    _check_budget()
+    passed_per_model_set = set(selection.get("passed_per_model") or [])
+    incumbent_passers = [
+        m for m in incumbent_order
+        if m not in excluded_set and m in passed_per_model_set
+    ]
+    if "candidates" in stepwise_receipt and isinstance(stepwise_receipt.get("candidates"), list):
+        formal_candidates = list(stepwise_receipt["candidates"])
+    else:
+        formal_candidates = list(selection.get("passed_per_model") or [])
+
+    if incumbent_passers:
+        try:
+            incumbent_stepwise = stepwise_select(
+                oof=oof,
+                pool_by_date=pool_by_date,
+                passers=formal_candidates,
+                start=incumbent_passers,
+                round_trip_cost=round_trip_cost,
+                deadline_monotonic=deadline,
+                monotonic_fn=clock,
+            )
+        except TimeoutError as exc:
+            raise IncumbentHealthTimeoutError(float(clock()) - started, budget or 0.0) from exc
+    else:
+        incumbent_stepwise = dict(
+            start=[],
+            candidates=list(formal_candidates),
+            final=[],
+            steps=[],
+            rounds=[],
+            stop_reason="not_evaluated_no_incumbent_passer",
+            evaluated_sets=0,
+        )
+    incumbent_stepwise_models = list(incumbent_stepwise["final"])
+
+    # 4. Pairwise comparisons of the 3 rosters on common days (IC diff + C2 net-of-cost diff, HAC90).
+    series_cache: dict[tuple[str, ...], tuple[dict, dict]] = {}
+
+    def _series_for(models: list[str]) -> tuple[dict, dict]:
+        key = tuple(r33_slot_order(models))
+        if key not in series_cache:
+            _check_budget()
+            series_cache[key] = composite_day_series(oof, pool_by_date, key, round_trip_cost)
+        return series_cache[key]
+
+    rosters_by_label = {
+        "new": new_models,
+        "incumbent": incumbent_order,
+        "incumbent_stepwise": incumbent_stepwise_models,
+    }
+    pairwise_comparisons: dict[str, dict[str, Any]] = {}
+    for pair_key, a_label, b_label in (
+        ("new_vs_incumbent", "new", "incumbent"),
+        ("incumbent_stepwise_vs_incumbent", "incumbent_stepwise", "incumbent"),
+        ("new_vs_incumbent_stepwise", "new", "incumbent_stepwise"),
+    ):
+        a_models = rosters_by_label[a_label]
+        b_models = rosters_by_label[b_label]
+        if not a_models or not b_models:
+            empty_sides = [lbl for lbl, ms in ((a_label, a_models), (b_label, b_models)) if not ms]
+            pairwise_comparisons[pair_key] = dict(
+                a_label=a_label,
+                b_label=b_label,
+                a_models=list(a_models),
+                b_models=list(b_models),
+                identical_rosters=False,
+                evaluated=False,
+                reason="roster_empty:" + ",".join(empty_sides),
+                d_ic=None,
+                d_net=None,
+            )
+            continue
+        a_ic, a_net = _series_for(a_models)
+        b_ic, b_net = _series_for(b_models)
+        pairwise_comparisons[pair_key] = dict(
+            a_label=a_label,
+            b_label=b_label,
+            a_models=list(a_models),
+            b_models=list(b_models),
+            identical_rosters=list(a_models) == list(b_models),
+            evaluated=True,
+            reason=None,
+            d_ic=paired_difference(a_ic, b_ic),
+            d_net=paired_difference(a_net, b_net),
+        )
+
+    # 5. One-line status.
+    new_is_blocked = (selection.get("status") != "selected") if new_blocked is None else bool(new_blocked)
+    if not new_is_blocked:
+        health_status = "new_ok"
+    elif incumbent_ok:
+        health_status = "new_blocked_incumbent_ok"
+    else:
+        health_status = "new_blocked_incumbent_failing"
+
+    return _clean(dict(
+        schema_version=INCUMBENT_HEALTH_SCHEMA,
+        report_only=True,
+        cohort_id=cohort_id if cohort_id is not None else selection.get("cohort_id"),
+        manifest_checksum=manifest_checksum if manifest_checksum is not None else selection.get("manifest_checksum"),
+        knowledge_cutoff_date=(
+            knowledge_cutoff_date if knowledge_cutoff_date is not None else selection.get("knowledge_cutoff_date")
+        ),
+        selection_receipt_path=selection_receipt_path,
+        selection_receipt_checksum=selection_receipt_checksum,
+        selection_status=selection.get("status"),
+        selection_reasons=list(selection.get("reasons") or []),
+        status=health_status,
+        incumbent_healthy=incumbent_ok,
+        reason=None,
+        elapsed_seconds=round(max(0.0, float(clock()) - started), 3),
+        round_trip_cost=float(round_trip_cost),
+        incumbent_models=incumbent_order,
+        new_models=new_models,
+        new_roster_source=new_roster_source,
+        incumbent_passers=incumbent_passers,
+        selection_excluded=excluded_list,
+        selection_excluded_reason=excluded_reason if excluded_list else None,
+        members=members,
+        completeness_failures=completeness_failures,
+        incumbent_composite=incumbent_composite,
+        incumbent_failed_checks=incumbent_failed_checks,
+        incumbent_stepwise=incumbent_stepwise,
+        pairwise_comparisons=pairwise_comparisons,
+        alert_triggered=False,
+        alert_sent=False,
+    ))
 
 
 # ------------------------------------------------------------------------------------------------ challengers

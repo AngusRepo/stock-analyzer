@@ -29,6 +29,7 @@ import sys
 import numpy as np
 
 from services.l4_distribution import digest, finite
+from services.l4_numeric_contract import MIN_RETURN_OBSERVATIONS
 
 POLICY_SCHEMA = 'l4-distribution-policy-v2'
 OPB_SCHEMA = 'l4-opb-relative-arms-v2'
@@ -65,7 +66,8 @@ ROW_CUTOVER_WARM_START = 'cutover_warm_start'
 ROW_KINDS = (ROW_LIVE, ROW_COUNTERFACTUAL_INERT, ROW_CUTOVER_WARM_START)
 # v3 arms override allocator selection parameters only. Exposure and the
 # single-name cap stay with risk (a smaller name cap would shrink a 5-slot book).
-V3_ARM_KEYS = ('risk_aversion', 'l2_penalty', 'max_cluster_weight', 'sector_concentration_cap', 'turnover_penalty')
+V3_ARM_KEYS = ('risk_aversion', 'l2_penalty', 'max_cluster_weight', 'sector_concentration_cap', 'turnover_penalty',
+               'beta_exposure_floor')
 V3_CONFIG_KEYS = frozenset({'schema_version', 'enabled', 'reward_window_observations', 'reward_half_life_observations',
     'arms', 'migration', 'approved_policy_identity', 'reward', 'family_error_rate', 'critical_value_simulations',
     'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy',
@@ -106,7 +108,8 @@ IDENTICAL_BOOK_TOLERANCE = 1e-12
 ALLOCATOR_KEYS = frozenset({'alpha_strength', 'risk_aversion', 'turnover_penalty', 'l2_penalty',
     'max_cluster_weight', 'cluster_edge_threshold', 'cluster_threshold_quantile',
     'sector_concentration_cap', 'covariance_horizon_sessions',
-    'return_history_lookback_sessions', 'cost_objective'})
+    'return_history_lookback_sessions', 'cost_objective',
+    'beta_window_sessions', 'beta_exposure_floor'})
 ENVELOPE_KEYS = frozenset({'exposure_cap', 'name_cap', 'max_positions', 'min_weight', 'buy_cost', 'sell_cost'})
 # Policy-only keys the optimizer never receives.
 NON_OPTIMIZER_KEYS = frozenset({'return_history_lookback_sessions', 'cost_objective'})
@@ -173,6 +176,16 @@ def validate_constraints(constraints):
     for key in ('alpha_strength', 'turnover_penalty', 'l2_penalty'):
         if finite(constraints.get(key), key) < 0:
             raise ValueError('l4_policy_v2_' + key + '_invalid')
+    if 'beta_window_sessions' in constraints:
+        beta_window = constraints['beta_window_sessions']
+        if type(beta_window) is not int or not MIN_RETURN_OBSERVATIONS <= beta_window <= lookback:
+            raise ValueError('l4_policy_v2_beta_window_invalid')
+    if 'beta_exposure_floor' in constraints:
+        beta_floor = constraints['beta_exposure_floor']
+        if isinstance(beta_floor, bool) or not 0 < finite(beta_floor, 'beta_exposure_floor') <= 2:
+            raise ValueError('l4_policy_v2_beta_exposure_floor_invalid')
+        if 'beta_window_sessions' not in constraints:
+            raise ValueError('l4_policy_v2_beta_window_missing')
     return constraints
 
 
@@ -195,6 +208,17 @@ def min_weight_for_value(min_trade_value, nav):
         bumped = floor * (1.0 + sys.float_info.epsilon)
         floor = 1.0 if min_value <= nav_value and bumped > 1.0 else bumped
     return floor
+
+
+def policy_uses_beta_floor(policy):
+    """True when base constraints or any OPB arm declares beta_exposure_floor."""
+    if not isinstance(policy, dict):
+        return False
+    constraints = policy.get('constraints') or {}
+    if isinstance(constraints, dict) and constraints.get('beta_exposure_floor') is not None:
+        return True
+    arms = ((policy.get('opb') or {}).get('arms') or ()) if isinstance(policy.get('opb'), dict) else ()
+    return any(isinstance(arm, dict) and arm.get('beta_exposure_floor') is not None for arm in arms)
 
 
 def risk_envelope(account, nav):
@@ -244,9 +268,18 @@ def _non_negative(value, field):
     return number
 
 
+def _beta_floor(value, field):
+    if isinstance(value, bool):
+        raise ValueError('l4_distribution_opb_v3_arm_invalid:' + field)
+    number = finite(value, field)
+    if not 0 < number <= 2:
+        raise ValueError('l4_distribution_opb_v3_arm_invalid:' + field)
+    return number
+
+
 V3_ARM_VALIDATORS = {'risk_aversion': _non_negative, 'l2_penalty': _non_negative,
                      'max_cluster_weight': _unit_interval, 'sector_concentration_cap': _unit_interval,
-                     'turnover_penalty': _non_negative}
+                     'turnover_penalty': _non_negative, 'beta_exposure_floor': _beta_floor}
 
 
 def arm_definition_v3(arm):
@@ -336,13 +369,19 @@ def validate_arms(policy):
     if any(set(arm) - allowed for arm in arms):
         raise ValueError('l4_distribution_opb_forbidden_override')
     resolved, definitions = [], set()
+    any_arm_beta_floor = False
     for arm in arms:
         definition = arm_definition_v3(arm) if v3 else arm_definition(arm)
+        if 'beta_exposure_floor' in definition:
+            any_arm_beta_floor = True
         definition_digest = digest(definition)
         if definition_digest in definitions:
             raise ValueError('l4_distribution_opb_duplicate_arm_definition')
         definitions.add(definition_digest)
         resolved.append((arm['id'], definition, definition_digest))
+    base_constraints = policy.get('constraints') or {}
+    if any_arm_beta_floor and 'beta_window_sessions' not in base_constraints:
+        raise ValueError('l4_policy_v2_beta_window_missing')
     return resolved
 
 

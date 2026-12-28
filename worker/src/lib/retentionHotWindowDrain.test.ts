@@ -75,7 +75,7 @@ for (const bad of [
 }
 const routeSource = readFileSync('src/lib/adminTriggerWorkerDomainTasks.ts', 'utf8')
 const routeBody = routeSource.slice(routeSource.indexOf("'retention-hot-window-drain': async"),
-  routeSource.indexOf("'legacy-learning-deletion-readiness': async"))
+  routeSource.indexOf("'retention-cold-restamp-market-risk': async"))
 assert.match(routeBody, /const settings = retentionHotDrainSettings\(c\.env\)/)
 for (const [query, key] of [['limit_per_dataset', 'limitPerDataset'], ['max_rounds', 'maxRounds'], ['budget_ms', 'budgetMs']]) {
   assert(new RegExp(`query\\('${query}'\\),\\s*settings\\.${key}\\.default, settings\\.${key}\\.max\\)`).test(routeBody), query)

@@ -134,7 +134,7 @@ test('prod 第二批每個樣本（summary 與 lastError）都有中文句，且
     if (job.lastError) assertHuman(`${job.id} lastError`, schedulerLastErrorZh(job.id, job.lastError))
   }
   const required = [
-    'storage-health-check', 'learning-retention-readiness', 'legacy-learning-deletion-readiness', 'storage-integrity-audit',
+    'storage-health-check', 'learning-retention-readiness', 'storage-integrity-audit',
     'weekly-readiness', 'monthly-readiness', 'weekly-backtest', 'us-leading', 'intraday-check', 'rescore-10', 'rescore-11',
     'rescore-12', 'rescore-1230', 'daily-snapshot', 'hmm-maintenance', 'pipeline', 'evening-chain',
   ]
@@ -147,7 +147,6 @@ test('第二批中文句帶出原文的關鍵數字與狀態', () => {
     ['hmm-maintenance', 'hmm=dispatched', ['已派送', '等待完成']],
     ['storage-health-check', 'storage_health_check', ['正常', '完整性阻擋 0', 'DLQ 待處理 0', 'market 71.9%', 'learning 69.5%']],
     ['learning-retention-readiness', 'learning_retention_readiness', ['尚未就緒', '120 天', '3,650 天', '721,168', '阻擋 22 項', '75/75']],
-    ['legacy-learning-deletion-readiness', 'legacy_learning_deletion_readiness', ['尚未就緒', '未授權刪除', '不會自動刪除', '2026-09-17', '74/74']],
     ['storage-integrity-audit', 'storage integrity audit failed', ['失敗', '檢查 100 件', '驗證通過 99 件', '讀取錯誤 1', 'D1 過載']],
     ['storage-integrity-audit', 'checked=100 verified=100', ['通過', '檢查 100 件', '驗證 100 件']],
     ['weekly-readiness', 'weekly_readiness_blocked', ['被擋', '2 項必要工作未收斂', '儲存完整性稽核失敗', '每週回測失敗']],
@@ -181,7 +180,6 @@ test('第二批中文句帶出原文的關鍵數字與狀態', () => {
     ['allocator-ev-lifecycle-watchdog', 'window=2026-11-23..2026-11-27', ['檢查失敗', '無法補救', '需人工檢查']],
     ['active8-oof-monthly', 'full_fit_poll_only_terminal_failure', ['失敗', '2026-11-05', '終止失敗', '重試 12 次已用完']],
     ['daily-report', 'no_channel_configured', ['未寄出', '報告列出買進 15 檔', '賣出 10 檔']],
-    ['legacy-learning-deletion-readiness', 'legacy_learning_deletion_readiness', ['最近一次全表比對 74/74 張一致', '切換後目標端有 6 項漂移', '4 張控制表版本落後']],
     ['model-ic-full-check', 'config=no_challenger', ['65,983', '沒有挑戰者交易參數組']],
     ['sector-leaders', 'sectors=45', ['45 個產業', '132 檔']],
   ]
@@ -280,6 +278,25 @@ test('board#527 程式模板句型 fixture：每個句型都有中文句、必�
   // finlab-taxonomy-refresh 的 macro_context=skipped 不得翻成「異常」
   const taxOk = codeShapes.jobs.find((j) => j.id === 'finlab-taxonomy-refresh' && j.summary.includes('updated=12'))!
   assert.doesNotMatch(schedulerSummaryZh(taxOk.id, taxOk.summary)!, /異常/)
+  // Card #938: rotc_listed_drift 週檢句型（0 / >0 / error）皆正常翻譯且不殘留代碼
+  const taxZero = schedulerSummaryZh(
+    'finlab-taxonomy-refresh',
+    'FinLab V4 backfill run_id=r1 status=ready canonical=True rows=1800 macro_context=skipped external_evidence=skipped projection canonical_symbols=1800 core_symbols=1900 updated=2 cleared=0 rotc_listed_drift=0',
+  )
+  assertHuman('finlab-taxonomy-refresh rotc_listed_drift=0', taxZero)
+  assert.ok(taxZero!.includes('興櫃轉板週檢無漏'))
+  const taxDrift = schedulerSummaryZh(
+    'finlab-taxonomy-refresh',
+    'FinLab V4 backfill run_id=r1 status=ready canonical=True rows=1800 macro_context=skipped external_evidence=skipped projection canonical_symbols=1800 core_symbols=1900 updated=0 cleared=0 rotc_listed_drift=9 rotc_listed_symbols=4565,7801,7843,7861,7869,7872,7889,7901,8058',
+  )
+  assertHuman('finlab-taxonomy-refresh rotc_listed_drift=9', taxDrift)
+  assert.ok(taxDrift!.includes('偵測 9 檔興櫃疑已轉上市櫃'))
+  const taxErr = schedulerSummaryZh(
+    'finlab-taxonomy-refresh',
+    'FinLab V4 backfill run_id=r1 status=ready canonical=True rows=1800 macro_context=skipped external_evidence=skipped projection canonical_symbols=1800 core_symbols=1900 updated=0 cleared=0 rotc_listed_drift=error',
+  )
+  assertHuman('finlab-taxonomy-refresh rotc_listed_drift=error', taxErr)
+  assert.ok(taxErr!.includes('興櫃轉板週檢異常'))
 })
 
 test('board#527 未知 reason 不外洩代碼；schedulerLastErrorZh 遇 weekly-backtest blocker 不丟例外', () => {

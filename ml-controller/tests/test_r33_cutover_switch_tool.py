@@ -99,14 +99,29 @@ def world(monkeypatch, tmp_path):
             learning.pointer.update({k: packet['ensemble_row'][k] for k in r33_switch.IDENTITY_KEYS})
         return {'status': 'ok'} if confirm else {'status': 'dry_run', 'can_promote': True}
     monkeypatch.setattr(tool, '_promote', promote)
+    # Policy JSON fixture (single threshold owner per Wei 12/21 Q3 & 12/22 AQ).
+    policy_path = tmp_path / 'r33_auto_promotion_policy.json'
+    policy_path.write_text(json.dumps({
+        'schema_version': 'r33-auto-promotion-policy-v1',
+        'scope': 'paper',
+        'thresholds': {
+            'l3_monthly_nonregression': {
+                'hac_level': 0.90,
+                'min_upper_bound': 0.0,
+                'min_paired_days': 20,
+                'recipe_bh_q': 0.10,
+                'recipe_net_excess_insufficient': 'undetermined',
+            }
+        },
+    }))
     # The fixture's kv-config `before` is pre-R33 (no swing exit fields), so its rollback names them.
-    run = lambda command, step, execute=False, swing=(None, None): tool.activate(
+    run = lambda command, step, execute=False, swing=(None, None), policy=policy_path: tool.activate(
         Namespace(out=tmp_path, step=step, execute=execute, swing_hard_stop_pct=swing[0],
-                  swing_max_hold_sessions=swing[1]), undo=command == 'rollback')
+                  swing_max_hold_sessions=swing[1], policy=policy), undo=command == 'rollback')
     restored = deepcopy(packet['writes']['kv-config']['before'])
     restored['exit'] = {**restored.get('exit', {}), **ORL}
     return types.SimpleNamespace(packet=packet, kv=kv, learning=learning, writes=writes, run=run, live=live,
-                                 restored=restored,
+                                 restored=restored, policy_path=policy_path,
                                  out=tmp_path, blobs=blobs, deployed=deployed, head=head, dirty=dirty, worker=worker)
 
 
@@ -117,7 +132,8 @@ ORL_ARGS = (-.08, 20)
 
 def _validate_at(validate):
     from test_r33_switch import NOW
-    return lambda packet, now, rollback=False: validate(packet, now=NOW, rollback=rollback)
+    return lambda packet, now, rollback=False, nonregression_thresholds=None: validate(
+        packet, now=NOW, rollback=rollback, nonregression_thresholds=nonregression_thresholds)
 
 
 def test_steps_run_one_at_a_time_and_only_in_order(world):
@@ -398,14 +414,30 @@ def _full_fit_metadata(model, known='2026-10-30', **fit):
 def prepare_world(world, monkeypatch, tmp_path):
     """prepare's reads up to the serving table: the label attestation runs on full-fit metadata."""
     import hashlib
-    from test_r33_switch import _bundle, _nonregression
+    from test_r33_switch import LIVE_SERVING_MODELS, _bundle, _nonregression, _nonregression_provenance
     from services import d1_domain_client
     bundle = _bundle()
     bundle_bytes = json.dumps(bundle).encode()
     bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
     nr_raw, nr_sha = _nonregression(cohort_id=bundle['cohort_id'], bundle_sha256=bundle_sha)
     nr_path = r33_switch.nonregression_path(bundle['cohort_id'])
-    blobs = {'bundle.json': bundle_bytes, bundle['oof_checks']['path']: b'{}', nr_path: nr_raw}
+    prov_raw = _nonregression_provenance(
+        series_sha256=nr_sha, new_cohort_id=bundle['cohort_id'],
+        prev_cohort_id='old', serving_models=LIVE_SERVING_MODELS,
+    )
+    prov_path = r33_switch.nonregression_provenance_path(bundle['cohort_id'])
+    live_bundle = {
+        'cohort_id': 'old',
+        'calibration': {'model_order': list(LIVE_SERVING_MODELS)},
+        'artifacts': {m: {} for m in LIVE_SERVING_MODELS},
+    }
+    blobs = {
+        'bundle.json': bundle_bytes,
+        bundle['oof_checks']['path']: b'{}',
+        nr_path: nr_raw,
+        prov_path: prov_raw,
+        'r33/monthly_candidates/old/bundle.json': json.dumps(live_bundle).encode(),
+    }
     for model, item in bundle['artifacts'].items():
         blobs[item['metadata_path']] = json.dumps(_full_fit_metadata(model)).encode()
 
@@ -422,7 +454,7 @@ def prepare_world(world, monkeypatch, tmp_path):
     (tmp_path / 'no-config-changes').mkdir()
     monkeypatch.setattr(tool, 'CONFIG_CHANGES_DIR', tmp_path / 'no-config-changes')
     args = Namespace(out=tmp_path / 'prepare', bundle_path='bundle.json', serving_table=tmp_path / 'no-table.json',
-                     nonregression_sha256=nr_sha)
+                     nonregression_sha256=nr_sha, policy=world.policy_path)
     return types.SimpleNamespace(bundle=bundle, bundle_sha=bundle_sha, blobs=blobs, args=args, world=world)
 
 
@@ -865,13 +897,15 @@ def test_t11_prepare_refuses_missing_nonregression_sha_before_rebuild_and_check(
 
 def test_t12_prepare_blocks_and_saves_nonregression_json_before_rebuild(prepare_world, monkeypatch, capsys):
     from services import r33_crossfit_serving
-    from test_r33_switch import _nonregression
+    from test_r33_switch import _nonregression, _nonregression_provenance
     monkeypatch.setattr(r33_crossfit_serving, 'rebuild_and_check',
                         lambda *a, **kw: (_ for _ in ()).throw(AssertionError('rebuild_and_check should not run')))
     bad_raw, bad_sha = _nonregression(cohort_id='c1', bundle_sha256=prepare_world.bundle_sha,
                                       diffs={('composition', None, 'net_excess'): [-0.02] * 20})
     nr_path = r33_switch.nonregression_path('c1')
+    prov_path = r33_switch.nonregression_provenance_path('c1')
     prepare_world.blobs[nr_path] = bad_raw
+    prepare_world.blobs[prov_path] = _nonregression_provenance(series_sha256=bad_sha)
     prepare_world.args.nonregression_sha256 = bad_sha
     with pytest.raises(SystemExit, match='r33_switch:nonregression_would_block_cutover:composition:-:net_excess'):
         tool.prepare(prepare_world.args)
@@ -915,5 +949,496 @@ def test_t15_rollback_dry_run_accepts_old_packet_without_nonregression(world):
     # Forward activate refuses it, while rollback dry-run succeeds.
     with pytest.raises(RuntimeError, match='r33_switch:packet_nonregression_invalid'):
         world.run('activate', 'admission')
-    world.run('rollback', 'kv-config', swing=ORL_ARGS)
+    world.run('rollback', 'kv-config', swing=ORL_ARGS, policy=None)
     assert (world.out / 'rollback-kv-config-dry-run.json').exists()
+
+
+# --- Card #413 S2 / S4 / S5: prepare, r33-row upload & end-to-end daily serving read ---
+
+
+def _setup_full_prepare_world(world, monkeypatch, tmp_path, *, signal=0.01, fit_error=None,
+                              calibration_cost=0.0037125):
+    """Full in-memory tool.prepare world using synthetic pool_score_table (zero network)."""
+    import hashlib
+    from services import d1_domain_client, r33_calibration_job, r33_crossfit_serving as serving
+    from services import r33_probability_table as prob
+    from test_r33_rank_pool import _pool_table
+    from test_r33_switch import LIVE_SERVING_MODELS, _bundle, _inputs as switch_inputs, _nonregression, _nonregression_provenance
+
+    inp = switch_inputs()
+    bundle = _bundle()
+    bundle_path = inp['bundle_path']
+    bundle_bytes = json.dumps(bundle).encode('utf-8')
+    bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
+    nr_raw, nr_sha = _nonregression(cohort_id=bundle['cohort_id'], bundle_sha256=bundle_sha)
+    nr_path = r33_switch.nonregression_path(bundle['cohort_id'])
+    prov_raw = _nonregression_provenance(
+        series_sha256=nr_sha, new_cohort_id=bundle['cohort_id'],
+        prev_cohort_id='old', serving_models=LIVE_SERVING_MODELS,
+    )
+    prov_path = r33_switch.nonregression_provenance_path(bundle['cohort_id'])
+    live_bundle = {
+        'cohort_id': 'old',
+        'calibration': {'model_order': list(LIVE_SERVING_MODELS)},
+        'artifacts': {m: {} for m in LIVE_SERVING_MODELS},
+    }
+    blobs = {
+        bundle_path: bundle_bytes,
+        bundle['oof_checks']['path']: b'{}',
+        nr_path: nr_raw,
+        prov_path: prov_raw,
+        'r33/monthly_candidates/old/bundle.json': json.dumps(live_bundle).encode('utf-8'),
+    }
+    for model, item in bundle['artifacts'].items():
+        blobs[item['metadata_path']] = json.dumps(_full_fit_metadata(model)).encode('utf-8')
+
+    class Blob:
+        def __init__(self, name):
+            self.name = name
+
+        def exists(self):
+            return self.name in blobs
+
+        def upload_from_string(self, body, **kw):
+            from google.api_core.exceptions import PreconditionFailed
+            if kw.get('if_generation_match') == 0 and self.name in blobs:
+                raise PreconditionFailed('already exists')
+            blobs[self.name] = body
+
+        def download_as_bytes(self):
+            return blobs[self.name]
+
+        def download_as_text(self):
+            return blobs[self.name].decode('utf-8')
+
+    fake_bucket = types.SimpleNamespace(blob=Blob, name='b')
+    monkeypatch.setattr(tool, '_bucket', lambda: fake_bucket)
+    monkeypatch.setattr(tool, '_now', lambda: inp['approved_at'])
+    monkeypatch.setattr(d1_domain_client, 'client_for_domain',
+                        lambda domain: types.SimpleNamespace(query=lambda sql, params: [{'plan_id': inp['current_plan_id']}]))
+    monkeypatch.setattr(d1_domain_client, 'client_proxy_for_domain',
+                        lambda domain: types.SimpleNamespace(query=lambda sql, params: []))
+    monkeypatch.setattr(r33_switch, 'check_oof_checks_report', lambda raw, b: inp['oof_checks_report'])
+    (tmp_path / 'no-config-changes').mkdir(exist_ok=True)
+    monkeypatch.setattr(tool, 'CONFIG_CHANGES_DIR', tmp_path / 'no-config-changes')
+
+    from services.r33_isotonic_calibration import checksum as cal_checksum
+
+    serving_table = deepcopy(inp['serving_table'])
+    serving_table['inputs'] = {**serving_table['inputs'], 'min_block_weight': 1.0}
+    serving_body = {k: v for k, v in serving_table.items() if k != 'payload_checksum'}
+    serving_table['payload_checksum'] = cal_checksum(serving_body)
+    sanity = {**deepcopy(inp['serving_sanity']),
+              'serving_table_checksum': serving_table['payload_checksum'],
+              'top_block_mean_excess': 0.01}
+
+    serving_file = tmp_path / 'serving_table.json'
+    serving_file.write_bytes(serving.table_bytes(serving_table))
+    evidence_file = tmp_path / 'evidence.json'
+    evidence_file.write_text(json.dumps(inp['source_evidence']))
+    wei_file = tmp_path / 'wei.json'
+    wei_file.write_text(json.dumps(inp['wei_approval']))
+
+    rebuild_costs = []
+
+    def fake_rebuild(b, *, bucket, ops_query, round_trip_cost, estimator, admission_of):
+        rebuild_costs.append(round_trip_cost)
+        return serving_table, deepcopy(sanity)
+
+    monkeypatch.setattr(serving, 'rebuild_and_check', fake_rebuild)
+
+    if fit_error is not None:
+        monkeypatch.setattr(serving, 'load_bundle_inputs',
+                            lambda b, *, bucket, ops_query: (_ for _ in ()).throw(fit_error))
+    else:
+        source = {
+            'payload_checksum': serving_table['inputs']['source_calibration_checksum'],
+            'model_order': list(serving_table['model_order']),
+            'variant': serving_table['variant'],
+        }
+        monkeypatch.setattr(serving, 'load_bundle_inputs', lambda b, *, bucket, ops_query: (source, 'oof', 'pool'))
+        monkeypatch.setattr(r33_calibration_job, 'pool_score_table',
+                            lambda oof, pool, *, models, variant: _pool_table(signal=signal))
+
+    cost_calls = []
+
+    if calibration_cost is not None:
+        def fake_calibration_cost():
+            cost_calls.append(calibration_cost)
+            return calibration_cost
+
+        monkeypatch.setattr(prob, 'current_round_trip_cost', fake_calibration_cost)
+    else:
+        from services import trading_config_loader
+
+        loaded = types.SimpleNamespace(
+            config={'fees': {'commission': 0.001425, 'tax': 0.003}},
+            contract=types.SimpleNamespace(degraded=False, source='test'),
+        )
+        monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract', lambda: loaded)
+
+    # Keep live merged_config fees distinct (0.005) from calibration_cost (0.0037125) to prove owner separation.
+    out_dir = tmp_path / 'cutover_out'
+    args = Namespace(
+        out=out_dir,
+        bundle_path=bundle_path,
+        serving_table=serving_file,
+        source_evidence=evidence_file,
+        wei_approval=wei_file,
+        source_reference=inp['source_reference'],
+        business_date=inp['business_date'],
+        effective_signal_date=inp['effective_signal_date'],
+        swing_hard_stop_pct=inp['exit_rules']['swingHardStopPct'],
+        swing_max_hold_sessions=inp['exit_rules']['swingMaxHoldSessions'],
+        nonregression_sha256=nr_sha,
+        policy=world.policy_path,
+        recalibration_approval=None,
+        config_changes=None,
+        no_config_changes=False,
+    )
+    return types.SimpleNamespace(
+        args=args, blobs=blobs, bucket=fake_bucket, serving_table=serving_table,
+        rebuild_costs=rebuild_costs, cost_calls=cost_calls, out=out_dir,
+    )
+
+
+def test_s2_prepare_fits_probability_table_with_calibration_owner_cost_and_prints_summary(
+        world, monkeypatch, tmp_path, capsys):
+    from services import r33_ensemble, r33_probability_table as prob
+
+    env = _setup_full_prepare_world(world, monkeypatch, tmp_path, signal=0.01, calibration_cost=0.0037125)
+    tool.prepare(env.args)
+
+    packet = json.loads((env.out / 'packet.json').read_text())
+    pt = packet['probability_table']
+    expected_path = prob.table_path_for(env.args.bundle_path, env.serving_table['payload_checksum'])
+
+    assert pt['path'] == expected_path
+    assert pt['serving_usable'] is True
+    assert pt['skill'] is not None and pt['skill'] > 0
+    # Calibration owner cost (0.0037125), NOT fees round_trip_cost (0.005).
+    fees_cost = r33_ensemble.round_trip_cost(world.live['config']['fees'])
+    assert fees_cost != 0.0037125
+    assert env.rebuild_costs == [fees_cost]
+    assert env.cost_calls == [0.0037125]
+    assert pt['payload']['round_trip_cost'] == pytest.approx(0.0037125)
+    assert pt['payload']['serving_table_checksum'] == env.serving_table['payload_checksum']
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    summary = lines[-1]['probability_table']
+    assert summary == {
+        'skill': pt['skill'],
+        'serving_usable': True,
+        'blocks': len(pt['payload']['blocks']),
+        'path': expected_path,
+    }
+
+
+def test_s2_prepare_fit_failure_records_truncated_error_and_still_seals_packet(world, monkeypatch, tmp_path, capsys):
+    long_error = RuntimeError('ops_d1_proxy_down:' + 'x' * 300)
+    env = _setup_full_prepare_world(world, monkeypatch, tmp_path, fit_error=long_error)
+    tool.prepare(env.args)
+
+    packet = json.loads((env.out / 'packet.json').read_text())
+    assert set(packet['probability_table']) == {'error'}
+    assert packet['probability_table']['error'].startswith('ops_d1_proxy_down:')
+    assert len(packet['probability_table']['error']) == 200
+    from test_r33_switch import NOW, TEST_NR_THRESHOLDS
+    r33_switch.validate_packet(deepcopy(packet), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
+
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])['probability_table']
+    assert summary['serving_usable'] is False and summary['error'] == packet['probability_table']['error']
+
+
+def test_s4_r33_row_uploads_probability_table_write_once_idempotent_and_reports_stdout(world, monkeypatch, capsys):
+    from google.api_core.exceptions import PreconditionFailed
+    from services import r33_probability_table as prob
+    from test_r33_switch import _valid_prob_entry
+
+    entry = _valid_prob_entry(world.packet, skill=0.05)
+    packet = deepcopy(world.packet)
+    packet['probability_table'] = entry
+    r33_switch.seal(packet)
+    (world.out / 'packet.json').write_text(json.dumps(packet))
+
+    upload_calls = []
+
+    class StrictBlob:
+        def __init__(self, name):
+            self.name = name
+
+        def upload_from_string(self, body, **kw):
+            upload_calls.append((self.name, kw.get('if_generation_match')))
+            if kw.get('if_generation_match') == 0 and self.name in world.blobs:
+                raise PreconditionFailed('exists')
+            world.blobs[self.name] = body
+
+        def download_as_bytes(self):
+            return world.blobs[self.name]
+
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=StrictBlob, name='stockvision-models'))
+
+    for step in r33_switch.STEPS[:3]:
+        world.run('activate', step, execute=True)
+    capsys.readouterr()
+
+    # First run uploads write-once and inserts D1 row; activate stdout exposes probability_table_path.
+    world.run('activate', 'r33-row', execute=True)
+    assert world.blobs[entry['path']] == prob.table_bytes(entry['payload'])
+    assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
+    receipt1 = json.loads((world.out / 'activate-r33-row-01-receipt.json').read_text())
+    assert receipt1['probability_table_path'] == entry['path']
+    assert (entry['path'], 0) in upload_calls
+    out1 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out1['probability_table_path'] == entry['path']
+
+    # Rollback r33-row (removes D1 row, leaves write-once GCS blobs) and re-run -> PreconditionFailed is idempotent.
+    world.run('rollback', 'r33-row', execute=True)
+    assert world.learning.rows == {}
+    capsys.readouterr()
+    world.run('activate', 'r33-row', execute=True)
+    assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
+    receipt2 = json.loads((world.out / 'activate-r33-row-02-receipt.json').read_text())
+    assert receipt2['probability_table_path'] == entry['path']
+    out2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out2['probability_table_path'] == entry['path']
+
+
+def test_s4_r33_row_continues_d1_insert_when_probability_table_differs_without_overwriting(world, monkeypatch, capsys):
+    """F1: pre-existing different probability table at same path must NOT stall r33-row or overwrite GCS."""
+    from google.api_core.exceptions import PreconditionFailed
+    from test_r33_switch import _valid_prob_entry
+
+    entry = _valid_prob_entry(world.packet, skill=0.05)
+    packet = deepcopy(world.packet)
+    packet['probability_table'] = entry
+    r33_switch.seal(packet)
+    (world.out / 'packet.json').write_text(json.dumps(packet))
+
+    existing_other_cost = b'{"existing_other_cost":1}'
+    world.blobs[entry['path']] = existing_other_cost
+
+    class StrictBlob:
+        def __init__(self, name):
+            self.name = name
+
+        def upload_from_string(self, body, **kw):
+            assert kw.get('if_generation_match') == 0
+            if self.name in world.blobs:
+                raise PreconditionFailed('exists')
+            world.blobs[self.name] = body
+
+        def download_as_bytes(self):
+            return world.blobs[self.name]
+
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=StrictBlob, name='stockvision-models'))
+
+    for step in r33_switch.STEPS[:3]:
+        world.run('activate', step, execute=True)
+    capsys.readouterr()
+
+    world.run('activate', 'r33-row', execute=True)
+    # D1 row IS inserted; original GCS object is NOT overwritten.
+    assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
+    assert world.blobs[entry['path']] == existing_other_cost
+
+    receipt = json.loads((world.out / 'activate-r33-row-01-receipt.json').read_text())
+    assert receipt['probability_table'].startswith('failed:')
+    assert 'stored_probability_table_differs' in receipt['probability_table']
+    assert 'probability_table_path' not in receipt
+
+    captured = capsys.readouterr()
+    assert 'stored_probability_table_differs' in captured.err
+    out = json.loads(captured.out.strip().splitlines()[-1])
+    assert out['probability_table'] == receipt['probability_table']
+    assert 'probability_table_path' not in out
+
+
+def test_s4_r33_row_continues_d1_insert_on_gcs_upload_exception_and_redacts_bucket_and_url(world, monkeypatch, capsys):
+    """F1: GCS upload error on probability table logs redacted warning to stderr and continues D1 INSERT."""
+    from test_r33_switch import _valid_prob_entry
+
+    entry = _valid_prob_entry(world.packet, skill=0.05)
+    packet = deepcopy(world.packet)
+    packet['probability_table'] = entry
+    r33_switch.seal(packet)
+    (world.out / 'packet.json').write_text(json.dumps(packet))
+
+    class FlakyProbBlob:
+        def __init__(self, name):
+            self.name = name
+
+        def upload_from_string(self, body, **kw):
+            if self.name == entry['path']:
+                raise ConnectionError(
+                    '503 from https://storage.googleapis.com/upload/storage/v1/b/stockvision-models/o?name=p '
+                    'for bucket stockvision-models ' + 'z' * 250
+                )
+            world.blobs.setdefault(self.name, body)
+
+        def download_as_bytes(self):
+            return world.blobs[self.name]
+
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=FlakyProbBlob, name='stockvision-models'))
+
+    for step in r33_switch.STEPS[:3]:
+        world.run('activate', step, execute=True)
+    capsys.readouterr()
+
+    world.run('activate', 'r33-row', execute=True)
+    # D1 row IS inserted; probability table blob was not written.
+    assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
+    assert entry['path'] not in world.blobs
+
+    receipt = json.loads((world.out / 'activate-r33-row-01-receipt.json').read_text())
+    failed = receipt['probability_table']
+    assert failed.startswith('failed:ConnectionError:')
+    assert len(failed) <= len('failed:') + 200
+    assert 'https://' not in failed and 'stockvision-models' not in failed
+    assert '<redacted-url>' in failed and '<redacted-bucket>' in failed
+    assert 'probability_table_path' not in receipt
+
+    captured = capsys.readouterr()
+    assert 'failed:ConnectionError:' in captured.err
+    assert 'stockvision-models' not in captured.err and 'https://' not in captured.err
+    out = json.loads(captured.out.strip().splitlines()[-1])
+    assert out['probability_table'] == failed
+
+
+def test_s4_r33_row_skips_upload_for_error_packet_and_records_skipped_reason(world):
+    packet = deepcopy(world.packet)
+    packet['probability_table'] = {'error': 'ops_timeout'}
+    r33_switch.seal(packet)
+    (world.out / 'packet.json').write_text(json.dumps(packet))
+
+    for step in r33_switch.STEPS[:4]:
+        world.run('activate', step, execute=True)
+
+    assert list(world.blobs) == [packet['approval']['approved_r33_cutover']['calibration']['serving_table_path']]
+    receipt = json.loads((world.out / 'activate-r33-row-01-receipt.json').read_text())
+    assert receipt['probability_table'] == 'skipped:ops_timeout'
+    assert 'probability_table_path' not in receipt
+
+
+@pytest.mark.parametrize('signal,expect_usable', [(0.01, True), (0.0, False)])
+def test_s5_e2e_prepare_r33_row_daily_loader_and_probability_for_view(
+        world, monkeypatch, tmp_path, signal, expect_usable):
+    from graphs import daily_pipeline_v2 as graph
+    from services import r33_ensemble, r33_probability_table as prob, walk_forward_retrain
+
+    env = _setup_full_prepare_world(world, monkeypatch, tmp_path, signal=signal, calibration_cost=None)
+    tool.prepare(env.args)
+    packet = json.loads((env.out / 'packet.json').read_text())
+    assert packet['probability_table']['serving_usable'] is expect_usable
+    assert packet['probability_table']['payload']['round_trip_cost'] == pytest.approx(0.0037125)
+
+    # Run activate steps through r33-row on the newly prepared packet.
+    from services import active8_paper_admission, worker_config_client
+    kv = {w['key']: deepcopy(w['before']) for w in packet['writes'].values()}
+    learning = Learning(packet['baseline_pointer'])
+    granted = packet['approval']['configuration']['trading_config']
+
+    monkeypatch.setattr(tool, '_kv_read', lambda key: deepcopy(kv.get(key)))
+    monkeypatch.setattr(tool, '_kv_write', lambda key, value: kv.__setitem__(key, deepcopy(value)))
+    monkeypatch.setattr(tool, '_learning', lambda: learning)
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config',
+                        lambda: deepcopy(granted) if kv['trading:config'] == packet['writes']['kv-config']['after']
+                        else deepcopy(world.live['config']))
+    monkeypatch.setattr(active8_paper_admission, 'verify_active_approval',
+                        lambda admission, **kw: deepcopy(kv[packet['writes']['grant']['key']]
+                                                         if admission == kv.get(active8_paper_admission.KEY) else None))
+
+    for step in r33_switch.STEPS[:4]:
+        tool.activate(Namespace(out=env.out, step=step, execute=True,
+                                swing_hard_stop_pct=None, swing_max_hold_sessions=None,
+                                policy=env.args.policy), undo=False)
+
+    # Both skill > 0 and skill <= 0 tables are uploaded to GCS (skill <= 0 stays as evidence).
+    prob_path = packet['probability_table']['path']
+    assert prob_path in env.blobs
+
+    # Daily serving reads the table from the same fake bucket.
+    monkeypatch.setattr(walk_forward_retrain, '_get_bucket', lambda: env.bucket)
+    state = {'pipeline_modal_serving_context': {'serving_manifest': {'active8_ensemble': packet['ensemble']}}}
+    loaded = graph._load_r33_probability_table(state)
+
+    ev2 = {
+        'schema_version': r33_ensemble.RUNTIME_SCHEMA,
+        'signal': 'BUY',
+        'calibration_checksum': packet['serving_table']['payload_checksum'],
+        'r33': {'score': 0.5},
+    }
+    if expect_usable:
+        assert loaded is not None
+        p = prob.probability_for_view(loaded, ev2)
+        assert p is not None and 0.0 <= p <= 1.0
+    else:
+        assert loaded is None
+        assert prob.probability_for_view(loaded, ev2) is None
+
+
+def test_t16_prepare_and_activate_require_valid_policy_file_and_respect_policy_thresholds(prepare_world, world, tmp_path):
+    """Card #841 / Wei 12/21 Q3: CLI reads nonregression thresholds strictly from --policy (fail-closed)."""
+    missing = tmp_path / 'does_not_exist_policy.json'
+    prepare_world.args.policy = missing
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_policy_missing:'):
+        tool.prepare(prepare_world.args)
+    assert not (prepare_world.args.out / 'packet.json').exists()
+
+    bad_policy = tmp_path / 'bad_policy.json'
+    bad_policy.write_text(json.dumps({'schema_version': 'r33-auto-promotion-policy-v1', 'thresholds': {}}))
+    prepare_world.args.policy = bad_policy
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_policy_invalid:'):
+        tool.prepare(prepare_world.args)
+
+    # Tightening policy min_paired_days to 25 blocks the 20-day fixture (proves CLI uses policy file).
+    strict_policy = tmp_path / 'strict_policy.json'
+    strict_policy.write_text(json.dumps({
+        'schema_version': 'r33-auto-promotion-policy-v1',
+        'thresholds': {
+            'l3_monthly_nonregression': {
+                'hac_level': 0.90, 'min_upper_bound': 0.0, 'min_paired_days': 25,
+                'recipe_bh_q': 0.10, 'recipe_net_excess_insufficient': 'undetermined',
+            }
+        },
+    }))
+    prepare_world.args.policy = strict_policy
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_insufficient_days:.*n=20<25'):
+        tool.prepare(prepare_world.args)
+
+    # Forward activate refuses missing or mismatched policy thresholds.
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_policy_missing:'):
+        world.run('activate', 'kv-config', policy=missing)
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_insufficient_days:.*n=20<25'):
+        world.run('activate', 'kv-config', policy=strict_policy)
+
+
+def test_t17_prepare_verifies_nonregression_provenance_fail_closed(prepare_world):
+    """Card #907 / SPEC A4 & A6 #6: tool.prepare rejects missing/mismatched provenance before rebuild."""
+    from test_r33_switch import _nonregression_provenance
+
+    prov_path = r33_switch.nonregression_provenance_path('c1')
+    nr_sha = prepare_world.args.nonregression_sha256
+
+    # 1. Wrong prev_cohort_id
+    prepare_world.blobs[prov_path] = _nonregression_provenance(series_sha256=nr_sha, prev_cohort_id='wrong-prev')
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_prev_cohort_mismatch'):
+        tool.prepare(prepare_world.args)
+
+    # 2. Wrong serving_models (differs from live bundle)
+    prepare_world.blobs[prov_path] = _nonregression_provenance(
+        series_sha256=nr_sha, prev_cohort_id='old', serving_models=('LightGBM', 'ExtraTrees')
+    )
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_serving_models_mismatch'):
+        tool.prepare(prepare_world.args)
+
+    # 3. Wrong outputs.series_sha256
+    prepare_world.blobs[prov_path] = _nonregression_provenance(series_sha256='0' * 64, prev_cohort_id='old')
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_series_sha_mismatch'):
+        tool.prepare(prepare_world.args)
+
+    # 4. Missing provenance blob
+    del prepare_world.blobs[prov_path]
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_missing:' + prov_path):
+        tool.prepare(prepare_world.args)
+    assert not (prepare_world.args.out / 'packet.json').exists()

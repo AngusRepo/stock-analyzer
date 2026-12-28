@@ -8,9 +8,11 @@ NeuralTS / NeuCB family-routing policies. It is not a substitute for searching
 `bandit_loss_thresh_*` or `bandit_max_mult_*` constants; those are evaluated
 by the separate read-only LinUCB multiplier replay until this Optuna objective
 explicitly consumes that replay evidence.
-Remaining 10 Mode-B-consumable dims split into:
-  3 circuit (position scale + bull alignment) + 4 night + 3 PF-search
+Remaining 9 Mode-B-consumable dims split into:
+  2 circuit (position scale) + 4 night + 3 PF-search
   (PF 90d_weight = 1 - 30d_weight constrained, so 3 search dims cover 4 consumers).
+  circuit.bullAlignmentThreshold is retired (Wei 10/29 A2 Q5 / Card #213 D12 / #939):
+  P4 no longer triggers on bull alignment and Mode B replay no longer reads it.
   circuit.drawdownHalt and circuit.maxPositionPct are risk-owner limits (Wei 10/28 NEW-H1e,
   Card #132 Q1=A): owned by trading:config (Phase 2 migrates to trading:risk_config),
   excluded from Optuna search via RISK_OWNER_PATHS / UNSEARCHED_PATHS.
@@ -66,7 +68,7 @@ if str(_CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(_CONTROLLER_DIR))
 
 
-# Default search space - 10 dims (SLTP-add and medium scale retired, Wei 10/30 B; sellConfThreshold and the confidence dims retired, Wei 10/30; circuit.drawdownHalt and circuit.maxPositionPct owned by risk config, Wei 10/28 NEW-H1e / Card #132). Caller (endpoint) should prefer KV override.
+# Default search space - 9 dims (SLTP-add and medium scale retired, Wei 10/30 B; sellConfThreshold and the confidence dims retired, Wei 10/30; circuit.bullAlignmentThreshold retired, Wei 10/29 A2 Q5 / Card #939; circuit.drawdownHalt and circuit.maxPositionPct owned by risk config, Wei 10/28 NEW-H1e / Card #132). Caller (endpoint) should prefer KV override.
 # Each entry: name, path (dot-notation into trading:config), type, low, high.
 # Ranges sourced from task_plan.md Item #28 with Bergstra (2012) log-uniform
 # for mult coefficients, uniform for threshold percentages / scores.
@@ -75,7 +77,8 @@ if str(_CONTROLLER_DIR) not in sys.path:
 # dropped it and the search must not tune it. medium_risk_scale only acts on the
 # levels in L2_formula.medium_risk_levels, which the validator holds at [] (11/24
 # stress v2), so neither Paper nor the replay scales by it; re-add the dim when a
-# level is enabled. circuit.bullAlignmentThreshold stays: Paper's P4 still reads it.
+# level is enabled. circuit.bullAlignmentThreshold is retired (Wei 10/29 A2 Q5 / Card #939):
+# Paper's P4 no longer triggers on bull alignment and the replay no longer reads it.
 # Wei 10/30: Paper's only consumer of circuit.sellConfThreshold is the EOD ML SELL
 # exit (paperExitTasks.ts), which has had no SELL recommendation to read since
 # 2026-03-31; the KV field stays.
@@ -99,6 +102,7 @@ RETIRED_PATHS = frozenset({
     *SELL_COUPLED_CONFIDENCE_PATHS,
     *(f"L2_formula.sltp_add_{level}_{side}" for level in ("orange", "red", "black") for side in ("sl", "tp")),
     "L2_formula.medium_risk_scale",
+    "circuit.bullAlignmentThreshold",
 })
 # Risk-owner circuit limits (Wei 10/28 NEW-H1e, Card #132 Q1=A): active in Paper/backtest,
 # owned by human risk policy (currently trading:config, migrating to trading:risk_config in Phase 2),
@@ -110,10 +114,9 @@ RISK_OWNER_PATHS = frozenset({
 UNSEARCHED_PATHS = RETIRED_PATHS | RISK_OWNER_PATHS
 
 DEFAULT_SEARCH_SPACE: list[dict[str, Any]] = [
-    # ── circuit.* (3 dims: position scale + bull alignment) ───────────────
+    # ── circuit.* (2 dims: position scale) ────────────────────────────────
     {"name": "drawdownScaleStart",     "path": "circuit.drawdownScaleStart",     "type": "uniform",     "low": 0.01,  "high": 0.08},
     {"name": "mddMultFloor",           "path": "circuit.mddMultFloor",           "type": "log_uniform", "low": 0.10,  "high": 0.50},
-    {"name": "bullAlignmentThreshold", "path": "circuit.bullAlignmentThreshold", "type": "int",         "low": 10,    "high": 40},
 
     # ── L2_formula night drop + PF quality (7 dims, 3 PF derived) ─────────
     {"name": "night_drop_severe_pct",     "path": "L2_formula.night_drop_severe_pct",     "type": "uniform", "low": -0.030, "high": -0.005},

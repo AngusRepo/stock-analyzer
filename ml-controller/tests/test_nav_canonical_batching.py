@@ -74,3 +74,43 @@ def test_inline_bound_keeps_large_payloads_streamed_and_rejections():
     cycle={'rows':[]};cycle['rows'].append(cycle)
     with pytest.raises(ValueError,match='Circular reference'):b''.join(iter_json_bytes(cycle,inline_nodes=4096))
     with pytest.raises(ValueError):digest({'small':[float('inf')]})
+
+
+def _random_tree(rng, depth=0):
+    roll = rng.random()
+    if depth > 4 or roll < 0.3:
+        return rng.choice([None, True, False, 0, -7, 2**70, 0.1, -0.0, 1e-320, '', 'α"\\', rng.random()])
+    if roll < 0.65:
+        return {f'k{rng.randrange(40)}': _random_tree(rng, depth + 1) for _ in range(rng.randrange(8))}
+    if roll < 0.75:
+        return {rng.randrange(9): _random_tree(rng, depth + 1) for _ in range(rng.randrange(4))}
+    if roll < 0.82:
+        return tuple(_random_tree(rng, depth + 1) for _ in range(rng.randrange(4)))
+    return [_random_tree(rng, depth + 1) for _ in range(rng.randrange(8))]
+
+
+@pytest.mark.parametrize('limit', [1, 2, 7, 40, 300, 4096])
+def test_child_first_inline_plan_keeps_exact_bytes_on_random_trees(limit):
+    rng = random.Random(20261201 + limit)
+    for _ in range(150):
+        value = {'root': _random_tree(rng), 'shared': None, 'deep': {}}
+        value['shared'] = [value['root'], {'again': value['root']}]
+        deep = value['deep']
+        for level in range(rng.randrange(70)):  # beyond the planning depth bound
+            deep['next'] = {'level': level, 'rows': [level] * (level % 5)}
+            deep = deep['next']
+        for sort_keys in (True, False):
+            expected = json.dumps(value, ensure_ascii=False, sort_keys=sort_keys, separators=(',', ':'))
+            raw = b''.join(iter_json_bytes(value, sort_keys=sort_keys, default=None, inline_nodes=limit))
+            assert raw == expected.encode()
+
+
+def test_child_first_plan_streams_oversized_nested_dicts_and_rejects_nested_cycles():
+    value = {'a': {'b': {f'r{i}': {'v': i} for i in range(3000)}, 'c': list(range(5000))}, 'd': {'e': 1}}
+    pieces = list(iter_json_bytes(value, sort_keys=True, allow_nan=False, default=None, inline_nodes=4096))
+    assert b''.join(pieces) == reference(value) and max(map(len, pieces)) < 20000
+    inner = {'x': {}}
+    inner['x']['back'] = inner
+    for cycle in ({'big': list(range(5000)), 'inner': inner}, {'inner': {'deeper': inner}}):
+        with pytest.raises(ValueError, match='Circular reference'):
+            b''.join(iter_json_bytes(cycle, inline_nodes=4))

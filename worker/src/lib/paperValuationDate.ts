@@ -19,6 +19,9 @@ export interface SessionMarkEvidence {
   price_date?: string | null
   source?: string | null
   quote_time?: string | null
+  halt_start_date?: string | null
+  official_source?: string | null
+  halted_trading_days?: number | null
 }
 
 export interface SessionMarkIssue {
@@ -33,16 +36,27 @@ export interface SessionMarkIssue {
  * session close, or a broker quote whose own time falls on that session). A price from any other
  * day is stale, a quote without a provable date is undated; neither may stand in for the session.
  * `rejected` lists prices a source returned that were already refused for their date.
+ * Card #208 §2.2: `confirmedHaltedSymbols` exempts ONLY confirmed halted holdings whose mark carries
+ * `source === 'halted_last_close'` and a real prior `price_date` strictly earlier than `session`.
  */
 export function sessionMarkDateIssues(
   heldSymbols: string[], evidence: Record<string, SessionMarkEvidence | undefined>, session: string,
   rejected: ReadonlyMap<string, { quote_time: string | null; source: string }> = new Map(),
+  confirmedHaltedSymbols: ReadonlySet<string> = new Set(),
 ): SessionMarkIssue[] {
   const issues: SessionMarkIssue[] = []
   for (const symbol of [...new Set(heldSymbols)].sort()) {
     const mark = evidence[symbol]
     const price = Number(mark?.price)
     if (mark && Number.isFinite(price) && price > 0) {
+      if (confirmedHaltedSymbols.has(symbol) && mark.source === 'halted_last_close') {
+        if (!mark.price_date || !/^\d{4}-\d{2}-\d{2}$/.test(mark.price_date)) {
+          issues.push({ symbol, issue: 'undated', price_date: null, source: mark.source ?? null })
+        } else if (mark.price_date >= session) {
+          issues.push({ symbol, issue: 'stale', price_date: mark.price_date, source: mark.source ?? null })
+        }
+        continue
+      }
       const quoteDate = mark.quote_time != null ? quoteSessionDate(mark.quote_time) : undefined
       if (quoteDate === null || !mark.price_date) issues.push({ symbol, issue: 'undated', price_date: null, source: mark.source ?? null })
       else if (mark.price_date !== session || (quoteDate !== undefined && quoteDate !== session))

@@ -1,6 +1,17 @@
 import { SELECTION_ROUTE_SEMANTIC_VERSION } from './evidenceContracts'
+import {
+  createLearningReadPacer,
+  createPacedLearningD1,
+  type LearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 import { ROUTE_NAV_ARTIFACT_VERSION, readRouteNavReceipt } from './strategyRouteNavReceipt'
 import { navOwnsStrategyReplacement } from './strategyAtomicNavReceipt'
+
+export type StrategyRouteCalibrationPacingOptions = Omit<
+  LearningReadPacingOptions,
+  'stage' | 'pagePauseMs' | 'assertLease'
+>
 
 export const STRATEGY_ROUTE_CALIBRATION_ARTIFACT_VERSION = 'strategy-route-calibration-v2'
 export const STRATEGY_ROUTE_CHALLENGER_VERSION = SELECTION_ROUTE_SEMANTIC_VERSION
@@ -351,126 +362,112 @@ export async function inspectStrategyRouteCurrentCoverage(
 export async function refreshStrategyRouteCalibration(
   db: D1Database,
   asOfDate: string,
-  options: { allowPromotion?: boolean; canonicalRunIds?: Record<string, string> } = {},
+  options: {
+    allowPromotion?: boolean
+    canonicalRunIds?: Record<string, string>
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: StrategyRouteCalibrationPacingOptions
+    pacer?: LearningReadPacer
+  } = {},
 ): Promise<{ runId: string; status: 'pass' | 'fail' | 'pending_maturity' | 'promoted'; result: StrategyRouteCalibrationResult;
   publication: { requested: boolean; pointerChanged: boolean; servingRunId: string | null } }> {
   const endMs = Date.parse(asOfDate + 'T00:00:00Z')
   if (!Number.isFinite(endMs)) throw new Error('invalid_strategy_route_calibration_date:' + asOfDate)
   const startDate = new Date(endMs - LOOKBACK_CALENDAR_DAYS * 86_400_000).toISOString().slice(0, 10)
-  const rows: StrategyRouteObservation[] = []
-  const canonicalOwners = Object.entries(options.canonicalRunIds ?? {})
-    .filter(([signalDate, producerRunId]) => (
-      signalDate >= startDate && signalDate <= asOfDate && producerRunId.trim().length > 0
-    ))
-    .sort(([left], [right]) => left.localeCompare(right))
-  for (const [signalDate, producerRunId] of canonicalOwners) {
-    let cursorSymbol = ''
-    for (;;) {
-      const page = await db.prepare(`
-        WITH candidate_routes AS (
-          SELECT r.signal_date, r.symbol, r.producer_run_id,
-                 r.strategy_challenger_route_score route_score,
-                 r.strategy_router_score incumbent_route_score
-            FROM selection_reference_snapshots_v1 r
-           WHERE r.strategy_challenger_route_version=?
-             AND r.strategy_challenger_route_score IS NOT NULL
-             AND r.signal_date=? AND r.producer_run_id=?
-          UNION ALL
-          SELECT e.signal_date, e.symbol, e.producer_run_id,
-                 e.route_score, e.incumbent_route_score
-            FROM strategy_route_versioned_evidence_v1 e
-           WHERE e.route_version=?
-             AND e.signal_date=? AND e.producer_run_id=?
-             AND NOT EXISTS (
-               SELECT 1
-                 FROM selection_reference_snapshots_v1 r
-                WHERE r.signal_date=e.signal_date AND r.symbol=e.symbol
-                  AND r.producer_run_id=e.producer_run_id
-                  AND r.strategy_challenger_route_version=?
-                  AND r.strategy_challenger_route_score IS NOT NULL
-             )
-        )
-        SELECT c.signal_date, c.symbol, c.route_score, c.incumbent_route_score,
-               l.absolute_return_net, l.residual_return_net
-          FROM candidate_routes c
-          JOIN canonical_selection_labels_v4 l
-            ON l.signal_date=c.signal_date AND l.symbol=c.symbol AND l.producer_run_id=c.producer_run_id
-         WHERE l.label_schema_version='canonical-strategy-selection-label-v4'
-           AND l.outcome_known_date <= ?
-           AND c.symbol > ?
-         ORDER BY c.symbol
-         LIMIT ?
-      `).bind(
-        STRATEGY_ROUTE_CHALLENGER_VERSION,
-        signalDate, producerRunId,
-        STRATEGY_ROUTE_CHALLENGER_VERSION,
-        signalDate, producerRunId,
-        STRATEGY_ROUTE_CHALLENGER_VERSION,
-        asOfDate, cursorSymbol, PAGE_SIZE,
-      ).all<StrategyRouteObservation>()
-      const pageRows = page.results ?? []
-      rows.push(...pageRows)
-      if (pageRows.length < PAGE_SIZE) break
-      cursorSymbol = pageRows.at(-1)!.symbol
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'route_calibration',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  let completed = false
+  try {
+    const rows: StrategyRouteObservation[] = []
+    const canonicalOwners = Object.entries(options.canonicalRunIds ?? {})
+      .filter(([signalDate, producerRunId]) => (
+        signalDate >= startDate && signalDate <= asOfDate && producerRunId.trim().length > 0
+      ))
+      .sort(([left], [right]) => left.localeCompare(right))
+    for (const [signalDate, producerRunId] of canonicalOwners) {
+      let cursorSymbol = ''
+      for (;;) {
+        const page = await pacer.runPage(() => db.prepare(`
+          WITH candidate_routes AS (
+            SELECT r.signal_date, r.symbol, r.producer_run_id,
+                   r.strategy_challenger_route_score route_score,
+                   r.strategy_router_score incumbent_route_score
+              FROM selection_reference_snapshots_v1 r
+             WHERE r.strategy_challenger_route_version=?
+               AND r.strategy_challenger_route_score IS NOT NULL
+               AND r.signal_date=? AND r.producer_run_id=?
+            UNION ALL
+            SELECT e.signal_date, e.symbol, e.producer_run_id,
+                   e.route_score, e.incumbent_route_score
+              FROM strategy_route_versioned_evidence_v1 e
+             WHERE e.route_version=?
+               AND e.signal_date=? AND e.producer_run_id=?
+               AND NOT EXISTS (
+                 SELECT 1
+                   FROM selection_reference_snapshots_v1 r
+                  WHERE r.signal_date=e.signal_date AND r.symbol=e.symbol
+                    AND r.producer_run_id=e.producer_run_id
+                    AND r.strategy_challenger_route_version=?
+                    AND r.strategy_challenger_route_score IS NOT NULL
+               )
+          )
+          SELECT c.signal_date, c.symbol, c.route_score, c.incumbent_route_score,
+                 l.absolute_return_net, l.residual_return_net
+            FROM candidate_routes c
+            JOIN canonical_selection_labels_v4 l
+              ON l.signal_date=c.signal_date AND l.symbol=c.symbol AND l.producer_run_id=c.producer_run_id
+           WHERE l.label_schema_version='canonical-strategy-selection-label-v4'
+             AND l.outcome_known_date <= ?
+             AND c.symbol > ?
+           ORDER BY c.symbol
+           LIMIT ?
+        `).bind(
+          STRATEGY_ROUTE_CHALLENGER_VERSION,
+          signalDate, producerRunId,
+          STRATEGY_ROUTE_CHALLENGER_VERSION,
+          signalDate, producerRunId,
+          STRATEGY_ROUTE_CHALLENGER_VERSION,
+          asOfDate, cursorSymbol, PAGE_SIZE,
+        ).all<StrategyRouteObservation>())
+        const pageRows = page.results ?? []
+        rows.push(...pageRows)
+        if (pageRows.length < PAGE_SIZE) break
+        cursorSymbol = pageRows.at(-1)!.symbol
+      }
     }
-  }
-  const evaluated = evaluateStrategyRouteCalibration(rows)
-  const currentCoverage = await inspectStrategyRouteCurrentCoverage(db, asOfDate, options.canonicalRunIds)
-  const currentCoverageReady = currentCoverage.thresholdAffinityComplete
-    && currentCoverage.challengerRouteComplete
-    && currentCoverage.incumbentRouteComplete
-  const result: StrategyRouteCalibrationResult = {
-    ...evaluated,
-    gates: {
-      ...evaluated.gates,
-      current_day_threshold_affinity_complete: currentCoverage.thresholdAffinityComplete,
-      current_day_challenger_route_complete: currentCoverage.challengerRouteComplete,
-      current_day_incumbent_route_complete: currentCoverage.incumbentRouteComplete,
-    },
-  }
-  const runId = `${STRATEGY_ROUTE_CALIBRATION_ARTIFACT_VERSION}-${asOfDate}-${await fingerprint(rows)}`
-  const navGovernance = await navOwnsStrategyReplacement(db)
-  const navHead = await db.prepare('SELECT artifact_version FROM strategy_route_calibration_head_v1 WHERE singleton_id=1')
-    .first<{ artifact_version: string }>()
-  // Legacy LCB calibration remains diagnostic. Only original paired NAV may
-  // publish the route head during Paper trading.
-  const promoted = !navGovernance && navHead?.artifact_version !== ROUTE_NAV_ARTIFACT_VERSION
-    && result.status === 'pass' && currentCoverageReady && options.allowPromotion === true && result.routeFloor != null
-  const status: 'pass' | 'fail' | 'pending_maturity' | 'promoted' = promoted ? 'promoted' : result.status
-  const statements = [db.prepare(`
-    INSERT INTO strategy_route_calibration_runs_v1 (
-      run_id, artifact_version, as_of_date, status, candidate_route_version, route_floor,
-      sample_count, date_count, train_start_date, train_end_date, oos_start_date, oos_end_date,
-      top_bucket_net_return, top_bucket_net_return_lcb90, absolute_spread, absolute_spread_lcb90,
-      residual_spread, residual_spread_lcb90, incumbent_sample_count, paired_sample_count,
-      paired_date_count, challenger_incumbent_delta, challenger_incumbent_delta_lcb90,
-      brier_score, climatology_brier_score, log_loss, gate_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(run_id) DO UPDATE SET
-      status=excluded.status, route_floor=excluded.route_floor, sample_count=excluded.sample_count,
-      date_count=excluded.date_count, top_bucket_net_return=excluded.top_bucket_net_return,
-      top_bucket_net_return_lcb90=excluded.top_bucket_net_return_lcb90,
-      absolute_spread=excluded.absolute_spread, absolute_spread_lcb90=excluded.absolute_spread_lcb90,
-      residual_spread=excluded.residual_spread, residual_spread_lcb90=excluded.residual_spread_lcb90,
-      incumbent_sample_count=excluded.incumbent_sample_count, paired_sample_count=excluded.paired_sample_count,
-      paired_date_count=excluded.paired_date_count,
-      challenger_incumbent_delta=excluded.challenger_incumbent_delta,
-      challenger_incumbent_delta_lcb90=excluded.challenger_incumbent_delta_lcb90,
-      brier_score=excluded.brier_score, climatology_brier_score=excluded.climatology_brier_score,
-      log_loss=excluded.log_loss, gate_json=excluded.gate_json
-    WHERE strategy_route_calibration_runs_v1.status <> 'promoted'
-  `).bind(
-    runId, STRATEGY_ROUTE_CALIBRATION_ARTIFACT_VERSION, asOfDate, status,
-    STRATEGY_ROUTE_CHALLENGER_VERSION, result.routeFloor, result.sampleCount, result.dateCount,
-    result.trainDates[0] ?? null, result.trainDates.at(-1) ?? null,
-    result.oosDates[0] ?? null, result.oosDates.at(-1) ?? null,
-    result.topBucketNetReturn, result.topBucketNetReturnLcb90,
-    result.absoluteSpread, result.absoluteSpreadLcb90,
-    result.residualSpread, result.residualSpreadLcb90,
-    result.incumbentSampleCount, result.pairedSampleCount, result.pairedDateCount,
-    result.challengerIncumbentDelta, result.challengerIncumbentDeltaLcb90,
-    result.brierScore, result.climatologyBrierScore, result.logLoss,
-    JSON.stringify({
+    const evaluated = evaluateStrategyRouteCalibration(rows)
+    const currentCoverage = await pacer.runPage(() =>
+      inspectStrategyRouteCurrentCoverage(db, asOfDate, options.canonicalRunIds))
+    const currentCoverageReady = currentCoverage.thresholdAffinityComplete
+      && currentCoverage.challengerRouteComplete
+      && currentCoverage.incumbentRouteComplete
+    const result: StrategyRouteCalibrationResult = {
+      ...evaluated,
+      gates: {
+        ...evaluated.gates,
+        current_day_threshold_affinity_complete: currentCoverage.thresholdAffinityComplete,
+        current_day_challenger_route_complete: currentCoverage.challengerRouteComplete,
+        current_day_incumbent_route_complete: currentCoverage.incumbentRouteComplete,
+      },
+    }
+    const runId = `${STRATEGY_ROUTE_CALIBRATION_ARTIFACT_VERSION}-${asOfDate}-${await fingerprint(rows)}`
+    const navGovernance = await navOwnsStrategyReplacement(createPacedLearningD1(db, pacer))
+    const navHead = await pacer.runPage(() => db.prepare(
+      'SELECT run_id, artifact_version FROM strategy_route_calibration_head_v1 WHERE singleton_id=1',
+    ).first<{ run_id?: string | null; artifact_version: string }>())
+    const priorHeadRunId = navHead?.run_id ?? null
+    // Legacy LCB calibration remains diagnostic. Only original paired NAV may
+    // publish the route head during Paper trading.
+    const promoted = !navGovernance && navHead?.artifact_version !== ROUTE_NAV_ARTIFACT_VERSION
+      && result.status === 'pass' && currentCoverageReady && options.allowPromotion === true && result.routeFloor != null
+    const status: 'pass' | 'fail' | 'pending_maturity' | 'promoted' = promoted ? 'promoted' : result.status
+    const gateJson = JSON.stringify({
       ...result.gates,
       _metadata: {
         train_dates: result.trainDates,
@@ -484,46 +481,132 @@ export async function refreshStrategyRouteCalibration(
         current_day_challenger_route_rows: currentCoverage.challengerRouteRows,
         current_day_incumbent_route_rows: currentCoverage.incumbentRouteRows,
       },
-    }),
-  )]
-  if (promoted) {
-    // A legacy diagnostic refresh cannot replace a NAV adoption that committed
-    // after the read above. Abort the batch rather than overwrite that owner.
-    statements.push(db.prepare(`SELECT CASE WHEN NOT EXISTS(
-      SELECT 1 FROM strategy_route_calibration_head_v1 WHERE singleton_id=1 AND artifact_version=?
-    ) THEN 1 ELSE json('strategy_route_nav_owner_changed') END`).bind(ROUTE_NAV_ARTIFACT_VERSION))
-    statements.push(db.prepare(`
-      INSERT INTO strategy_route_calibration_head_v1 (
-        singleton_id, run_id, artifact_version, candidate_route_version, route_floor
-      ) SELECT 1, run_id, artifact_version, candidate_route_version, route_floor
-          FROM strategy_route_calibration_runs_v1 WHERE run_id=? AND status='promoted'
-      ON CONFLICT(singleton_id) DO UPDATE SET
-        run_id=excluded.run_id, artifact_version=excluded.artifact_version,
-        candidate_route_version=excluded.candidate_route_version,
-        route_floor=excluded.route_floor, promoted_at=CURRENT_TIMESTAMP
-      WHERE strategy_route_calibration_head_v1.run_id IS NOT excluded.run_id
-         OR strategy_route_calibration_head_v1.artifact_version IS NOT excluded.artifact_version
-         OR strategy_route_calibration_head_v1.candidate_route_version IS NOT excluded.candidate_route_version
-         OR strategy_route_calibration_head_v1.route_floor IS NOT excluded.route_floor
-    `).bind(runId))
+    })
+    const statements = [db.prepare(`
+      INSERT INTO strategy_route_calibration_runs_v1 (
+        run_id, artifact_version, as_of_date, status, candidate_route_version, route_floor,
+        sample_count, date_count, train_start_date, train_end_date, oos_start_date, oos_end_date,
+        top_bucket_net_return, top_bucket_net_return_lcb90, absolute_spread, absolute_spread_lcb90,
+        residual_spread, residual_spread_lcb90, incumbent_sample_count, paired_sample_count,
+        paired_date_count, challenger_incumbent_delta, challenger_incumbent_delta_lcb90,
+        brier_score, climatology_brier_score, log_loss, gate_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id) DO UPDATE SET
+        status=excluded.status, route_floor=excluded.route_floor, sample_count=excluded.sample_count,
+        date_count=excluded.date_count, top_bucket_net_return=excluded.top_bucket_net_return,
+        top_bucket_net_return_lcb90=excluded.top_bucket_net_return_lcb90,
+        absolute_spread=excluded.absolute_spread, absolute_spread_lcb90=excluded.absolute_spread_lcb90,
+        residual_spread=excluded.residual_spread, residual_spread_lcb90=excluded.residual_spread_lcb90,
+        incumbent_sample_count=excluded.incumbent_sample_count, paired_sample_count=excluded.paired_sample_count,
+        paired_date_count=excluded.paired_date_count,
+        challenger_incumbent_delta=excluded.challenger_incumbent_delta,
+        challenger_incumbent_delta_lcb90=excluded.challenger_incumbent_delta_lcb90,
+        brier_score=excluded.brier_score, climatology_brier_score=excluded.climatology_brier_score,
+        log_loss=excluded.log_loss, gate_json=excluded.gate_json
+      WHERE strategy_route_calibration_runs_v1.status <> 'promoted'
+    `).bind(
+      runId, STRATEGY_ROUTE_CALIBRATION_ARTIFACT_VERSION, asOfDate, status,
+      STRATEGY_ROUTE_CHALLENGER_VERSION, result.routeFloor, result.sampleCount, result.dateCount,
+      result.trainDates[0] ?? null, result.trainDates.at(-1) ?? null,
+      result.oosDates[0] ?? null, result.oosDates.at(-1) ?? null,
+      result.topBucketNetReturn, result.topBucketNetReturnLcb90,
+      result.absoluteSpread, result.absoluteSpreadLcb90,
+      result.residualSpread, result.residualSpreadLcb90,
+      result.incumbentSampleCount, result.pairedSampleCount, result.pairedDateCount,
+      result.challengerIncumbentDelta, result.challengerIncumbentDeltaLcb90,
+      result.brierScore, result.climatologyBrierScore, result.logLoss,
+      gateJson,
+    )]
+    if (promoted) {
+      // A legacy diagnostic refresh cannot replace a NAV adoption that committed
+      // after the read above. Abort the batch rather than overwrite that owner.
+      statements.push(db.prepare(`SELECT CASE WHEN NOT EXISTS(
+        SELECT 1 FROM strategy_route_calibration_head_v1 WHERE singleton_id=1 AND artifact_version=?
+      ) THEN 1 ELSE json('strategy_route_nav_owner_changed') END`).bind(ROUTE_NAV_ARTIFACT_VERSION))
+      statements.push(db.prepare(`
+        INSERT INTO strategy_route_calibration_head_v1 (
+          singleton_id, run_id, artifact_version, candidate_route_version, route_floor
+        ) SELECT 1, run_id, artifact_version, candidate_route_version, route_floor
+            FROM strategy_route_calibration_runs_v1 WHERE run_id=? AND status='promoted'
+        ON CONFLICT(singleton_id) DO UPDATE SET
+          run_id=excluded.run_id, artifact_version=excluded.artifact_version,
+          candidate_route_version=excluded.candidate_route_version,
+          route_floor=excluded.route_floor, promoted_at=CURRENT_TIMESTAMP
+        WHERE strategy_route_calibration_head_v1.run_id IS NOT excluded.run_id
+           OR strategy_route_calibration_head_v1.artifact_version IS NOT excluded.artifact_version
+           OR strategy_route_calibration_head_v1.candidate_route_version IS NOT excluded.candidate_route_version
+           OR strategy_route_calibration_head_v1.route_floor IS NOT excluded.route_floor
+      `).bind(runId))
+    }
+    await options.assertLease?.()
+    // A receipt and its serving head are one atomic transaction (never split). On retry after an
+    // ambiguous overload/connection error, read back first to check whether the batch already committed.
+    let batchAttempt = 0
+    let pointerChanged = false
+    let committedReadback: { status: typeof status; servingRunId: string | null } | null = null
+    await pacer.runPage(async () => {
+      batchAttempt += 1
+      if (batchAttempt > 1) {
+        const existing = await db.prepare(
+          'SELECT status, gate_json FROM strategy_route_calibration_runs_v1 WHERE run_id=?',
+        ).bind(runId).first<{ status: typeof status; gate_json?: string | null }>()
+        if (existing) {
+          if (promoted) {
+            const servingAfter = await loadPromotedStrategyRouteCalibration(db)
+            if (existing.status === 'promoted' && servingAfter?.runId === runId) {
+              pointerChanged = priorHeadRunId !== runId
+              committedReadback = { status: existing.status, servingRunId: servingAfter.runId }
+              return existing
+            }
+          } else if (existing.status === 'promoted' || (existing.status === status && existing.gate_json === gateJson)) {
+            const servingAfter = await loadPromotedStrategyRouteCalibration(db)
+            pointerChanged = false
+            committedReadback = { status: existing.status, servingRunId: servingAfter?.runId ?? null }
+            return existing
+          }
+        }
+      }
+      const writes = await db.batch(statements)
+      if (writes.length !== statements.length || writes.some(write => !write.success)) {
+        throw new Error('strategy_route_publication_incomplete')
+      }
+      pointerChanged = promoted && Number(writes.at(-1)?.meta.changes ?? 0) > 0
+      return writes
+    })
+    if (committedReadback) {
+      const readback = committedReadback as { status: typeof status; servingRunId: string | null }
+      completed = true
+      return {
+        runId,
+        status: readback.status,
+        result,
+        publication: {
+          requested: options.allowPromotion === true,
+          pointerChanged,
+          servingRunId: readback.servingRunId,
+        },
+      }
+    }
+    const persisted = await pacer.runPage(() => db.prepare('SELECT status FROM strategy_route_calibration_runs_v1 WHERE run_id=?')
+      .bind(runId).first<{ status: typeof status }>())
+    const serving = await pacer.runPage(() => loadPromotedStrategyRouteCalibration(db))
+    if (!persisted || promoted && (persisted.status !== 'promoted' || serving?.runId !== runId)) {
+      throw new Error('strategy_route_publication_readback_failed')
+    }
+    completed = true
+    return {
+      runId,
+      status: persisted.status,
+      result,
+      publication: {
+        requested: options.allowPromotion === true,
+        pointerChanged,
+        servingRunId: serving?.runId ?? null,
+      },
+    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
-  // A receipt and its serving head are one publication. An evidence-only retry
-  // cannot rewrite an already published receipt into an unapproved status.
-  const writes = await db.batch(statements)
-  if (writes.length !== statements.length || writes.some(write => !write.success)) {
-    throw new Error('strategy_route_publication_incomplete')
-  }
-  const persisted = await db.prepare('SELECT status FROM strategy_route_calibration_runs_v1 WHERE run_id=?')
-    .bind(runId).first<{ status: typeof status }>()
-  const serving = await loadPromotedStrategyRouteCalibration(db)
-  if (!persisted || promoted && (persisted.status !== 'promoted' || serving?.runId !== runId)) {
-    throw new Error('strategy_route_publication_readback_failed')
-  }
-  return { runId, status: persisted.status, result, publication: {
-    requested: options.allowPromotion === true,
-    pointerChanged: promoted && Number(writes.at(-1)?.meta.changes ?? 0) > 0,
-    servingRunId: serving?.runId ?? null,
-  } }
 }
 
 export async function loadPromotedStrategyRouteCalibration(

@@ -73,8 +73,8 @@ test('HC-F2 avoids GET Content-Type header, uses wouter Link for in-app links, a
   )
 
   const bot = read('src', 'pages', 'BotDashboard.tsx')
-  assert.ok(bot.includes('<Link href="/scheduler"'), 'BotDashboard must use wouter Link for /scheduler')
   assert.ok(!bot.includes('<a href="/scheduler"'), 'BotDashboard must not use raw <a href="/scheduler">')
+  assert.ok(!bot.includes('排程紀錄在'), 'BotDashboard removes the redundant /scheduler footer note (Card #948)')
   assert.ok(bot.includes('mins >= 9 * 60 && mins <= 13 * 60 + 35'), 'isTWMarketOpen must cover 09:00-13:35 TW')
   assert.ok(!bot.includes('refetchInterval: 60000') && !bot.includes('refetchInterval: isTWMarketOpen()'), 'BotDashboard queries must use dynamic refetchInterval functions and stop when market is closed')
 

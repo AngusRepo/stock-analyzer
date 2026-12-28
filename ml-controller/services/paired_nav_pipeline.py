@@ -110,8 +110,17 @@ def complete_pipeline_shadow(collection, *, query, writer, enforce_execution_win
             enforce_execution_window=enforce_execution_window)
 
 
+def _failed_strategy_bundle_context(query, snapshot_id):
+    parent = read_snapshot(query, snapshot_id)
+    candidate_ctx = parent['payload']['content'].get('strategy_bundle_context')
+    if isinstance(candidate_ctx, dict) and candidate_ctx.get('status') == 'failed':
+        return candidate_ctx
+    return None
+
+
 def _complete_pipeline_shadow(collection, *, query, writer, enforce_execution_window=False):
     """Independent Atomic setup cannot be starved by another candidate lane."""
+    strategy_context = None
     if enforce_execution_window and isinstance(collection, dict) and collection.get('snapshot_id'):
         try:
             from services.paired_nav_execution_window import missed_setup_window, persist_missed_setup_window
@@ -140,11 +149,19 @@ def _complete_pipeline_shadow(collection, *, query, writer, enforce_execution_wi
                             raise ValueError('paired_nav_b_selection_not_frozen')
                 return persist_missed_setup_window(missed)
         except Exception as exc:
-            return {**collection, **shadow_failure('execution_window_check', exc)}
+            try:
+                strategy_context = _failed_strategy_bundle_context(query, collection['snapshot_id'])
+            except Exception:
+                strategy_context = None
+            return {**collection, **shadow_failure('execution_window_check', exc),
+                    **({'strategy_bundle_context': strategy_context} if strategy_context is not None else {})}
     atomic = None
     if isinstance(collection, dict) and collection.get('snapshot_id'):
         try:
             parent = read_snapshot(query, collection['snapshot_id'])
+            candidate_ctx = parent['payload']['content'].get('strategy_bundle_context')
+            if isinstance(candidate_ctx, dict) and candidate_ctx.get('status') == 'failed':
+                strategy_context = candidate_ctx
             if parent['payload']['content'].get('atomic_recommendation_inputs') is not None:
                 from services.paired_nav_atomic_candidate import collect_atomic_allocations
                 atomic = collect_atomic_allocations(snapshot_id=collection['snapshot_id'], query=query, writer=writer)
@@ -159,7 +176,11 @@ def _complete_pipeline_shadow(collection, *, query, writer, enforce_execution_wi
         except Exception as exc:
             atomic = {**(atomic or {}), **shadow_failure('atomic_candidate_setup', exc)}
     result = _complete_existing_pipeline_shadow(collection, query=query, writer=writer)
-    return {**result, 'atomic_collection': atomic} if atomic is not None else result
+    if atomic is not None or strategy_context is not None:
+        return {**result,
+                **({'atomic_collection': atomic} if atomic is not None else {}),
+                **({'strategy_bundle_context': strategy_context} if strategy_context is not None else {})}
+    return result
 
 
 def _register_owner_groups(candidates, *, signal_date, query, writer):

@@ -160,7 +160,13 @@ def _sealed_synthetic_prep(
     seq_manifest["manifest_checksum"] = _sequence_manifest_checksum(seq_manifest)
     seq_manifest_bytes = json.dumps(seq_manifest, sort_keys=True).encode("utf-8")
 
-    # Build prep batch & manifest.
+    # Build prep batch & manifest (including formal non-string object arrays `series_close` & `sequence_records`).
+    series_close_obj = np.empty(len(seq_records), dtype=object)
+    for idx, rec in enumerate(seq_records):
+        series_close_obj[idx] = list(rec["close"])
+    seq_records_obj = np.empty(len(seq_records), dtype=object)
+    for idx, rec in enumerate(seq_records):
+        seq_records_obj[idx] = dict(rec)
     prep_buf = io.BytesIO()
     np.savez(
         prep_buf,
@@ -173,6 +179,8 @@ def _sealed_synthetic_prep(
         markets=markets,
         label_known_dates=lkd,
         missingness_rates=np.zeros(len(FEATURES131), dtype=np.float64),
+        series_close=series_close_obj,
+        sequence_records=seq_records_obj,
     )
     prep_batch_bytes = prep_buf.getvalue()
     fn_bytes = json.dumps(list(FEATURES131)).encode("utf-8")
@@ -212,6 +220,10 @@ def test_expected_feature_names_contract_derivation_and_controller_parity(monkey
         "LightGBM_NOTECH": ("notech", 54),
         "LightGBM_CHIPFUND": ("chipfund", 37),
         "LightGBM_H20": ("h20", 145),
+        "LightGBM_NOTECH_MKT16O": ("notech_mkt16o", 54),
+        "LightGBM_CHIPFUND_MKT16O": ("chipfund_mkt16o", 37),
+        "LightGBM_H20_MKT16O": ("h20_mkt16o", 145),
+        "LightGBM_NOETF_CRASH": ("noetf_crash", 132),
     }
     derived_counts: dict[str, int] = {}
     for alias, (variant_key, count) in expected_counts.items():
@@ -352,9 +364,9 @@ def test_real_fold_saves_artifacts_for_all_four_lightgbm_variants(
     assert result["oof_artifact"]["path"] == f"universal/oof/c/w1/{alias.lower()}.npz"
     assert f"universal/oof/c/w1/{alias.lower()}.npz" in bucket.values
 
-    # Verify frozen model artifact (.joblib) and metadata JSON were ACTUALLY saved
+    # Verify frozen model artifact (.txt) and metadata JSON were ACTUALLY saved
     version = result["version"]
-    model_path = f"universal/frozen_models/{alias.lower()}/{version}.joblib"
+    model_path = f"universal/frozen_models/{alias.lower()}/{version}.txt"
     meta_path = f"universal/frozen_models/{alias.lower()}/metadata_{version}.json"
     assert model_path in bucket.values, sorted(bucket.values)
     assert meta_path in bucket.values, sorted(bucket.values)
@@ -515,7 +527,7 @@ def test_real_full_fit_with_release_contract_and_attestation_for_all_four_lightg
     assert meta["model_name"] == alias
     assert meta["feature_count"] == expected_count == VARIANT_FEATURE_COUNTS[variant_key]
     assert meta["feature_names"] == variants.expected_feature_names(alias)
-    assert f"universal/{alias.lower()}/v-rel-890.joblib" in bucket.values
+    assert f"universal/{alias.lower()}/v-rel-890.txt" in bucket.values
     assert f"universal/{alias.lower()}/metadata_v-rel-890.json" in bucket.values
     assert market_challenger_metadata_blocker(alias, meta) is None
 
@@ -691,7 +703,7 @@ def test_real_fold_saves_artifacts_for_extratrees_mkt16o_and_mkt18o(
 
     # Market challenger fold saves frozen model under ExtraTrees with version = f"{base}-{alias.lower()}"
     version = result["version"]
-    model_path = f"universal/frozen_models/extratrees/{version}.joblib"
+    model_path = f"universal/frozen_models/extratrees/{version}.npz"
     meta_path = f"universal/frozen_models/extratrees/metadata_{version}.json"
     assert model_path in bucket.values, sorted(bucket.values)
     assert meta_path in bucket.values, sorted(bucket.values)

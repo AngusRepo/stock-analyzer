@@ -910,17 +910,31 @@ async def trigger_pbo(
     logger.info(f"[PBO] Triggered: source={source}, partitions={partitions}")
     try:
         async with _BACKTEST_PBO_LOCK:
-            return await asyncio.to_thread(
-                lambda: asyncio.run(
+            def _run_pbo_sync():
+                pbo_kwargs: dict = {}
+                if source == "paper":
+                    from services.trading_fee_rates import resolve_trading_fee_rates
+
+                    buy_fee, sell_fee = resolve_trading_fee_rates()
+                    logger.info(
+                        "[PBO] fees loaded from trading:config.fees: buy_fee=%.6f sell_fee=%.6f",
+                        buy_fee,
+                        sell_fee,
+                    )
+                    pbo_kwargs["buy_fee"] = buy_fee
+                    pbo_kwargs["sell_fee"] = sell_fee
+                return asyncio.run(
                     run_pbo_analysis(
                         n_partitions=partitions,
                         source=source,
                         expected_run_date=expected_run_date,
                         persist=persist,
                         evidence_scope=evidence_scope,
+                        **pbo_kwargs,
                     )
                 )
-            )
+
+            return await asyncio.to_thread(_run_pbo_sync)
     except Exception as e:
         logger.exception("[PBO] Pipeline failed")
         return {"status": "error", "error": str(e)}

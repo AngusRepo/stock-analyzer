@@ -10,7 +10,7 @@ export function useV2PrivatePolicy(cfg:any, artifact:any) {
   cfg.l4Distribution={policy_schema:'l4-distribution-policy-v2',scope:'private_research',artifact,
     constraints:{risk_aversion:2,alpha_strength:1,turnover_penalty:0,l2_penalty:0,return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},
     opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}}
-  cfg.circuit={...cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}}
+  cfg.circuit={...cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7}}}
   delete cfg.position.maxPctOfPortfolio
 }
 export function l4NativeFixture() {
@@ -23,7 +23,7 @@ export function l4NativeFixture() {
   for(const domain of domains) {
     const sql=sqls[domain]=new DatabaseSync(':memory:')
     const dir=new URL(`../../domain-migrations/${domain}/`,import.meta.url)
-    for(const file of fs.readdirSync(dir).filter(f=>f.startsWith('0001_') || f==='0002_runtime_owned_tables.sql' || domain==='core' && ['0007_stock_listing_source.sql','0008_market_risk_quality.sql','0009_market_risk_stress_v2.sql'].includes(f) || domain==='ops' && f==='0005_ops_artifact_compute_cost_runtime.sql' || domain==='market' && ['0004_legacy_schema_alignment.sql','0005_market_regime_state_history.sql','0010_market_regime_state_revisions.sql','0015_momentum_pool_definition.sql'].includes(f) || domain==='paper' && ['0004_corporate_action_accounting.sql','0005_l4_distribution.sql','0006_p5_rearm.sql','0011_second_breakout.sql','0009_atr_once.sql','0010_intraday_nav_risk.sql','0013_or_range.sql','0016_premarket_serving_authority.sql'].includes(f)).sort()) sql.exec(fs.readFileSync(new URL(file,dir),'utf8'))
+    for(const file of fs.readdirSync(dir).filter(f=>f.startsWith('0001_') || f==='0002_runtime_owned_tables.sql' || domain==='core' && ['0007_stock_listing_source.sql','0008_market_risk_quality.sql','0009_market_risk_stress_v2.sql'].includes(f) || domain==='ops' && f==='0005_ops_artifact_compute_cost_runtime.sql' || domain==='market' && ['0004_legacy_schema_alignment.sql','0005_market_regime_state_history.sql','0010_market_regime_state_revisions.sql','0015_momentum_pool_definition.sql'].includes(f) || domain==='paper' && ['0004_corporate_action_accounting.sql','0005_l4_distribution.sql','0006_p5_rearm.sql','0011_second_breakout.sql','0009_atr_once.sql','0010_intraday_nav_risk.sql','0013_or_range.sql','0016_premarket_serving_authority.sql','0017_paper_order_sizing.sql'].includes(f)).sort()) sql.exec(fs.readFileSync(new URL(file,dir),'utf8'))
     const statement=(query:string,args:any[]=[]):any=>({bind:(...values:any[])=>statement(query,values),
       first:async()=>sql.prepare(frozenSql(query)).get(...args) ?? null,all:async()=>({success:true,results:sql.prepare(frozenSql(query)).all(...args)}),
       run:async()=>{const result=sql.prepare(frozenSql(query)).run(...args);return {success:true,meta:{changes:Number(result.changes)}}}})

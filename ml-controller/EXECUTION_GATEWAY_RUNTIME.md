@@ -26,10 +26,52 @@ is enabled. With both features disabled, the service remains `min=0`.
 - `LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED=1`
 - `LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED=1`
 - `LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS=5`
-- `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS=500`
 - `LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS=5`
 - `LIVE_EXECUTION_RECONCILE_SECONDS=30` (callback-first; reconcile ambiguous legs, degraded trade cache, and unverified fill lot types)
 - `LIVE_EXECUTION_HUB_TIMEOUT_SECONDS=0.75`
+
+### Quote freshness contract (board#236 + board#816)
+
+Quote freshness ceilings have a single owner: KV
+`trading:config.position.executionQuoteMaxAgeMs` (defaults: `book=1500` ms,
+`l5Board=3000` ms, `l5OddLot=600000` ms, `signal=90000` ms,
+`oddLotConnectionAlive=60000` ms, `oddLotStaleBoardPriceMaxTicks=5` ticks).
+Worker resolves the configured limits and signs them into the execution/shadow
+packet under `execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot",
+"odd_lot_connection_alive", "odd_lot_stale_board_price_max_ticks" }`; 4-key
+packets omitting the optional odd-lot fields default `odd_lot_connection_alive`
+to `60000` ms and `odd_lot_stale_board_price_max_ticks` to `5` ticks).
+
+- The Gateway enforces hard safety bounds only (`book` in `[500, 10000]` ms,
+  `l5_board` in `[500, 30000]` ms, `l5_odd_lot` in `[500, 1800000]` ms,
+  `odd_lot_connection_alive` in `[5000, 300000]` ms,
+  `odd_lot_stale_board_price_max_ticks` in `[1, 20]` ticks, with
+  `book <= l5_board` and `book <= l5_odd_lot`) and fails closed when limits are
+  missing or out of bounds — there is no hardcoded Gateway default for `book`,
+  `l5_board`, or `l5_odd_lot`.
+- Rollout compatibility (PR-A before PR-B): packets without top-level
+  `execution_quote_max_age_ms` are accepted via the signed per-snapshot
+  `execution_snapshots.<lot>.max_age_ms` (and bounded proxy
+  `static_source_max_age_ms` for confirmed odd-lot and board-lot `symbol_event`
+  books), or an explicit bounded `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var
+  for legacy callers without per-snapshot `max_age_ms`.
+- Last-moment Market Data Hub revalidation matches Worker semantics:
+  - **Board-lot (unchanged)**: `confirmation_mode=quote_session_static_book`
+    verifies `stream_heartbeat_age_ms <= 10000` ms (fail-closed when missing,
+    invalid, or stale), fresh `confirmed_at <= book`, same Taiwan trading day,
+    non-future `source_time <= confirmed_at`, and unchanged `session_epoch`;
+    `confirmation_mode=symbol_event` verifies `source_time` against `l5_board`.
+  - **Odd-lot (board#816)**: BOTH `quote_session_static_book` and
+    `symbol_event` enforce single-symbol `source_time` age `<= l5_odd_lot`
+    (default `600000` ms) and reject `odd_lot_connection_alive=false`. Static
+    odd-lot books and aged `symbol_event` books (`> 10000` ms) require
+    `stream_heartbeat_age_ms <= odd_lot_connection_alive` (default `60000` ms;
+    fail-closed when missing, invalid, or stale). When an odd-lot book is older
+    than `10000` ms and a fresh 10s board-lot `board_trade_price` lies outside
+    `[bid1, ask1]` by strictly more than `odd_lot_stale_board_price_max_ticks`
+    Taiwan stock ticks, revalidation fails closed.
+  - Unconfirmed books verify `quote_age_ms`, `source_time`, and `received_at`
+    against `book`.
 
 Worker live-submit also remains fail-closed unless all three values are enabled
 for the same bounded approval window:
@@ -82,6 +124,25 @@ never reserves a broker intent, writes the broker ledger, submits, updates or
 cancels an order. With broker-read disabled, a valid result is deliberately
 `partial / broker_truth_shadow_disabled`. Enabling broker-read is a separate
 explicit approval because it starts a broker session, but still cannot submit.
+
+### Shadow cold-start retry & intraday keep-warm (board#236 PR-B)
+
+- **Shadow-only cold-start retry**: When `stockvision-execution-gateway` scales
+  to zero (`min=0` while broker read and live submit are disabled), the first
+  shadow request can time out (`status=unknown`), return a 5xx relay error, or
+  arrive after the 3-second packet TTL (`execution_packet_expired`). Worker's
+  shadow client (`submitSignedExecutionShadowWithColdStartRetry`) rebuilds a
+  fresh packet (`generated_at` / `expires_at` + fresh HMAC signature) and
+  retries **at most once**. **Live order submission (`submitSignedLiveExecutionPacket`
+  / `/finlab/execution/live-relay`) never retries.**
+- **Pre-open wake-up & intraday keep-warm**: While `LIVE_EXECUTION_SHADOW_CLIENT_ENABLED=1`,
+  Worker triggers a read-only `GET /finlab/execution/gateway-health` ->
+  ml-controller IAM -> gateway `GET /health` ping once in the pre-open window
+  (`08:45–08:59` TW via `premarket-evidence-watchdog`, after `ml-controller`
+  warms at `08:40` TW) and every `9` minutes (`< 15` min scale-to-zero window,
+  KV-throttled via `cron:execution-gateway-keepwarm`) during `09:00–13:30` TW
+  via `intraday-check`. Outside trading hours and on holidays, pings skip so
+  the gateway naturally scales back to zero.
 
 ## Required secrets
 

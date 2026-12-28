@@ -69,6 +69,12 @@ export interface CreditSpreadRefreshResult {
   reasons: string[]
 }
 
+export interface CreditFreeSummary {
+  oas: 'ok' | 'failed'
+  proxy: 'ok' | 'failed'
+  reasons: string[]
+}
+
 export interface CreditD1HySignal {
   date?: string | null
   hySpread?: number | null
@@ -97,6 +103,30 @@ export interface CreditKvReader {
 export interface CreditRefreshDeps {
   fetch?: typeof fetch
   now?: () => number
+  timeoutMs?: number
+}
+
+const CREDIT_FREE_REASON_CODE_RE = /^(?:fred|yahoo|proxy|credit_free)_[a-z0-9_]{1,52}$/
+
+function isTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const name = 'name' in error ? String((error as { name?: unknown }).name ?? '') : ''
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  const message = 'message' in error ? String((error as { message?: unknown }).message ?? '') : ''
+  return /\b(?:timed?\s*out|timeout|aborted)\b/i.test(message)
+}
+
+export function sanitizeCreditFreeReasonCode(raw: string): string {
+  const head = raw.split(':', 1)[0]?.trim().toLowerCase() ?? ''
+  return CREDIT_FREE_REASON_CODE_RE.test(head) ? head : 'credit_free_unknown_error'
+}
+
+export function summarizeCreditFreeResult(result: CreditSpreadRefreshResult): CreditFreeSummary {
+  return {
+    oas: result.oas,
+    proxy: result.proxy,
+    reasons: result.reasons.map(sanitizeCreditFreeReasonCode),
+  }
 }
 
 function round4(value: number): number {
@@ -187,7 +217,7 @@ export function parseFredHyOasCsv(rawBody: string): ParsedFredHyOas {
     || (headerCols[0] !== 'observation_date' && headerCols[0] !== 'DATE')
     || headerCols[1] !== CREDIT_HY_OAS_SERIES
   ) {
-    return { ok: false, reason: `fred_invalid_header:${lines[0].slice(0, 64)}` }
+    return { ok: false, reason: 'fred_invalid_header' }
   }
 
   const valid: Array<{ date: string; value: number }> = []
@@ -208,11 +238,11 @@ export function parseFredHyOasCsv(rawBody: string): ParsedFredHyOas {
   const prev = valid[valid.length - 2]
   const curr = valid[valid.length - 1]
   if (!isHyOasInRange(curr.value) || !isHyOasInRange(prev.value)) {
-    return { ok: false, reason: `fred_value_out_of_range:${curr.value}/${prev.value}` }
+    return { ok: false, reason: 'fred_value_out_of_range' }
   }
   const change = round4(curr.value - prev.value)
   if (Math.abs(change) > HY_OAS_MAX_ABS_CHANGE) {
-    return { ok: false, reason: `fred_change_out_of_range:${change}` }
+    return { ok: false, reason: 'fred_change_out_of_range' }
   }
 
   return {
@@ -225,11 +255,12 @@ export function parseFredHyOasCsv(rawBody: string): ParsedFredHyOas {
 }
 
 function extractYahooAdjCloseByDate(payload: unknown, expectedSymbol: string): { ok: true; byDate: Map<string, number> } | { ok: false; reason: string } {
+  const symbolTag = expectedSymbol.toLowerCase()
   const result = (payload as any)?.chart?.result?.[0]
   const meta = result?.meta
-  if (!result || !meta) return { ok: false, reason: `yahoo_${expectedSymbol}_missing_result` }
+  if (!result || !meta) return { ok: false, reason: `yahoo_${symbolTag}_missing_result` }
   if (meta.symbol !== expectedSymbol) {
-    return { ok: false, reason: `yahoo_${expectedSymbol}_symbol_mismatch:${String(meta.symbol ?? 'missing')}` }
+    return { ok: false, reason: `yahoo_${symbolTag}_symbol_mismatch` }
   }
 
   const timestamps: unknown[] = Array.isArray(result.timestamp) ? result.timestamp : []
@@ -237,7 +268,7 @@ function extractYahooAdjCloseByDate(payload: unknown, expectedSymbol: string): {
     ? result.indicators.adjclose[0].adjclose
     : []
   if (!timestamps.length || !adjCloses.length) {
-    return { ok: false, reason: `yahoo_${expectedSymbol}_missing_adjclose` }
+    return { ok: false, reason: `yahoo_${symbolTag}_missing_adjclose` }
   }
 
   const byDate = new Map<string, number>()
@@ -251,7 +282,7 @@ function extractYahooAdjCloseByDate(payload: unknown, expectedSymbol: string): {
     byDate.set(isoDate, px)
   }
 
-  if (byDate.size === 0) return { ok: false, reason: `yahoo_${expectedSymbol}_empty_adjclose` }
+  if (byDate.size === 0) return { ok: false, reason: `yahoo_${symbolTag}_empty_adjclose` }
   return { ok: true, byDate }
 }
 
@@ -270,7 +301,7 @@ export function computeHygIeiProxy(hygPayload: unknown, ieiPayload: unknown): Co
     .sort()
 
   if (commonDates.length < HY_PROXY_MIN_COMMON_DAYS_5D) {
-    return { ok: false, reason: `proxy_insufficient_common_days:${commonDates.length}` }
+    return { ok: false, reason: 'proxy_insufficient_common_days' }
   }
 
   const ratios = commonDates.map((date) => Math.log(hyg.byDate.get(date)! / iei.byDate.get(date)!))
@@ -281,7 +312,7 @@ export function computeHygIeiProxy(hygPayload: unknown, ieiPayload: unknown): Co
     : null
 
   if (!isProxyPctInRange(proxy5d) || (proxy20d !== null && !isProxyPctInRange(proxy20d))) {
-    return { ok: false, reason: `proxy_out_of_range:${proxy5d}/${String(proxy20d)}` }
+    return { ok: false, reason: 'proxy_out_of_range' }
   }
 
   return {
@@ -296,14 +327,14 @@ async function fetchPlainJson(
   fetchFn: typeof fetch,
   url: string,
   tag: string,
+  timeoutMs: number,
 ): Promise<{ ok: true; json: unknown } | { ok: false; reason: string }> {
   let res: Response
   try {
     // Claude C1: never spoof User-Agent or bypass challenges on Yahoo or FRED.
-    res = await fetchFn(url, { signal: AbortSignal.timeout(CREDIT_FETCH_TIMEOUT_MS) })
+    res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) })
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { ok: false, reason: `${tag}_fetch_error:${message}` }
+    return { ok: false, reason: isTimeoutError(error) ? `${tag}_timeout` : `${tag}_fetch_error` }
   }
   if (!res.ok) return { ok: false, reason: `${tag}_http_${res.status}` }
   const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
@@ -312,8 +343,7 @@ async function fetchPlainJson(
   try {
     text = await res.text()
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { ok: false, reason: `${tag}_read_error:${message}` }
+    return { ok: false, reason: isTimeoutError(error) ? `${tag}_timeout` : `${tag}_read_error` }
   }
   if (text.replace(/^\uFEFF/, '').trimStart().startsWith('<')) {
     return { ok: false, reason: `${tag}_body_html` }
@@ -329,6 +359,7 @@ async function refreshFredOas(
   env: { KV?: CreditKvWriter | null },
   fetchFn: typeof fetch,
   nowMs: number,
+  timeoutMs: number,
 ): Promise<{ status: 'ok'; record: CreditHyOasRecord } | { status: 'failed'; reason: string }> {
   const todayUtc = new Date(nowMs).toISOString().slice(0, 10)
   const cosd = shiftIsoDate(todayUtc, -FRED_LOOKBACK_CALENDAR_DAYS)
@@ -337,10 +368,9 @@ async function refreshFredOas(
   let res: Response
   try {
     // Claude C1: default fetch only, no spoofed User-Agent / Cookie.
-    res = await fetchFn(url, { signal: AbortSignal.timeout(CREDIT_FETCH_TIMEOUT_MS) })
+    res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) })
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { status: 'failed', reason: `fred_fetch_error:${message}` }
+    return { status: 'failed', reason: isTimeoutError(error) ? 'fred_timeout' : 'fred_fetch_error' }
   }
   if (!res.ok) return { status: 'failed', reason: `fred_http_${res.status}` }
   const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
@@ -350,8 +380,7 @@ async function refreshFredOas(
   try {
     body = await res.text()
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { status: 'failed', reason: `fred_read_error:${message}` }
+    return { status: 'failed', reason: isTimeoutError(error) ? 'fred_timeout' : 'fred_read_error' }
   }
 
   const parsed = parseFredHyOasCsv(body)
@@ -371,9 +400,8 @@ async function refreshFredOas(
   if (!env?.KV) return { status: 'failed', reason: 'fred_kv_binding_missing' }
   try {
     await env.KV.put(CREDIT_HY_OAS_KV_KEY, JSON.stringify(record), { expirationTtl: CREDIT_KV_TTL_SECONDS })
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { status: 'failed', reason: `fred_kv_put_error:${message}` }
+  } catch {
+    return { status: 'failed', reason: 'fred_kv_put_error' }
   }
 
   return { status: 'ok', record }
@@ -383,10 +411,11 @@ async function refreshHygIeiProxy(
   env: { KV?: CreditKvWriter | null },
   fetchFn: typeof fetch,
   nowMs: number,
+  timeoutMs: number,
 ): Promise<{ status: 'ok'; record: CreditProxyRecord } | { status: 'failed'; reason: string }> {
   const [hygRes, ieiRes] = await Promise.all([
-    fetchPlainJson(fetchFn, YAHOO_HYG_URL, 'yahoo_hyg'),
-    fetchPlainJson(fetchFn, YAHOO_IEI_URL, 'yahoo_iei'),
+    fetchPlainJson(fetchFn, YAHOO_HYG_URL, 'yahoo_hyg', timeoutMs),
+    fetchPlainJson(fetchFn, YAHOO_IEI_URL, 'yahoo_iei', timeoutMs),
   ])
   if ('reason' in hygRes) return { status: 'failed', reason: hygRes.reason }
   if ('reason' in ieiRes) return { status: 'failed', reason: ieiRes.reason }
@@ -406,9 +435,8 @@ async function refreshHygIeiProxy(
   if (!env?.KV) return { status: 'failed', reason: 'proxy_kv_binding_missing' }
   try {
     await env.KV.put(CREDIT_PROXY_KV_KEY, JSON.stringify(record), { expirationTtl: CREDIT_KV_TTL_SECONDS })
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { status: 'failed', reason: `proxy_kv_put_error:${message}` }
+  } catch {
+    return { status: 'failed', reason: 'proxy_kv_put_error' }
   }
 
   return { status: 'ok', record }
@@ -420,10 +448,11 @@ export async function refreshCreditSpreadFree(
 ): Promise<CreditSpreadRefreshResult> {
   const fetchFn = deps?.fetch ?? fetch
   const nowMs = (deps?.now ?? Date.now)()
+  const timeoutMs = deps?.timeoutMs ?? CREDIT_FETCH_TIMEOUT_MS
 
   const [oasResult, proxyResult] = await Promise.all([
-    refreshFredOas(env, fetchFn, nowMs),
-    refreshHygIeiProxy(env, fetchFn, nowMs),
+    refreshFredOas(env, fetchFn, nowMs, timeoutMs),
+    refreshHygIeiProxy(env, fetchFn, nowMs, timeoutMs),
   ])
 
   const reasons: string[] = []

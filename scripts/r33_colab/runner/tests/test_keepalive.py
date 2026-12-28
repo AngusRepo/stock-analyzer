@@ -296,7 +296,7 @@ class TestKernelKeepalive:
 
         # Reverse order: Poll 1 keepalive failure (streak=1) + Poll 2 status_download failure (streak=2 -> session_lost).
         cfg2, items2 = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-ka-shared-rev")
-        clock2 = FakeClock()
+        clock2 = FakeClock(start_epoch=clock.epoch + 1800.0)
         alerts2 = []
         transport2 = KeepaliveScriptTransport(
             status_seq=[
@@ -360,8 +360,9 @@ class TestKernelKeepalive:
         assert not any(a.code == "session_lost" for a in alerts)
         assert len(transport.keepalive_calls) == 3
         # Poll 1 fail -> Poll 2 ok (resets streak to 0) -> Poll 3 fail (streak=1 < 2):
-        # `list_sessions()` MUST NOT be triggered mid-poll; only pre-create (1) + post-stop verify (1) = 2.
-        assert transport.sessions_checks == 2
+        # Liveness-streak `list_sessions()` MUST NOT be triggered; only pre-create (1) +
+        # 4 per-poll foreign-VM checks (Card #921) + post-stop verify (1) = 6.
+        assert transport.sessions_checks == 6
 
         ka_events = _read_ledger_events(cfg.run_dir, "poll_keepalive")
         assert [ev["ok"] for ev in ka_events] == [False, True, False]
@@ -489,6 +490,7 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
     ) -> None:
         repo, sha = _make_mini_git_repo(tmp_path)
         prep_prefix = "shadow_a_prep"
+        target_models = ("TabM", "ALSTM", "TimeXer", "TimesFM")
         base_cfg, base_items = _make_config_and_inputs(
             tmp_path,
             repo=repo,
@@ -498,6 +500,7 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
             request_payload_override={
                 "prep_gcs_prefix": prep_prefix,
                 "gcs_prefix": prep_prefix,
+                "release_training_contract": {"models": list(target_models)},
             },
         )
         stage_items = [
@@ -514,6 +517,7 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
                 **base_cfg.__dict__,
                 "prep_prefix": prep_prefix,
                 "allowed_outbox_prefixes": None,
+                "release_models": target_models,
             }
         )
         assert "universal/tabm/" in cfg.resolved_allowed_outbox_prefixes

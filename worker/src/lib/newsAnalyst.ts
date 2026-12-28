@@ -51,6 +51,8 @@ interface GatheredContext {
   market_risk?: { risk_level: string; date: string }
   market_breadth?: { bull_alignment_pct: number | null; advance_ratio: number | null; date: string }
   top_concepts?: Array<{ concept: string; mention_count: number; sentiment_avg: number }>
+  /** Evidence-source warnings (e.g. the US macro feed failed); kept in the report and the run summary. */
+  evidence_warnings?: string[]
 }
 
 /** `sessionFloor` (YYYY-MM-DD) also accepts an older night session opened on or after
@@ -130,6 +132,7 @@ async function gatherContext(env: NewsAnalystEnv, today: string): Promise<Gather
   const news = await gatherNewsEvidence(env as Bindings)
   out.cutoff = news.cutoff
   out.evidence = news.evidence
+  if (news.warnings.length) out.evidence_warnings = news.warnings
   if (!isReadyUSSignal(out.us_signal, today)) throw new Error('premarket_wait:us-leading')
   // The producer resolves the floor and records it, so the Paper reader never consults a calendar.
   // getPrevTradingDay is the owner of the premarket signal date; ordinary days skip it.
@@ -348,7 +351,8 @@ export async function runDailyNewsAnalysis(env: NewsAnalystEnv): Promise<NewsAna
       const report: NewsAnalystReport = { ...parsed, date: today, source, schema_version: 'news-evidence-v2',
         status: 'ready', cutoff: ctx.cutoff, evidence: ctx.evidence,
         macro_evidence: { us_signal: ctx.us_signal, taifex_night: ctx.taifex_night, taifex_session_floor: ctx.taifex_session_floor,
-          market_risk: ctx.market_risk, market_breadth: ctx.market_breadth } }
+          market_risk: ctx.market_risk, market_breadth: ctx.market_breadth,
+          ...(ctx.evidence_warnings?.length ? { evidence_warnings: ctx.evidence_warnings } : {}) } }
       await assertOwner()
       const payload = JSON.stringify(report)
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(payload))
@@ -360,6 +364,13 @@ export async function runDailyNewsAnalysis(env: NewsAnalystEnv): Promise<NewsAna
       await env.KV.put(`market:news_analyst:${today}`, JSON.stringify(report), { expirationTtl: 86400 })
       return report
     })
+}
+
+/** news-analyst run summary; evidence warnings (a failed macro feed) are part of it. */
+export function newsAnalystRunSummary(report: NewsAnalystReport): string {
+  const warnings = report.macro_evidence?.evidence_warnings
+  const warned = Array.isArray(warnings) && warnings.length ? ` warnings=${warnings.map(String).join(',')}` : ''
+  return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}${warned}`
 }
 
 export function formatNewsDebateContext(report: NewsAnalystReport): string {

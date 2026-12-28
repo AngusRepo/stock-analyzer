@@ -1,5 +1,10 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import {
+  createLearningReadPacer,
+  type LearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 import { hydratePredictionRows } from './predictionsRunContract'
 
 export const SIGNAL_STRENGTH_BUCKET_SCHEME = 'ehat-over-cost-v1' as const
@@ -21,6 +26,9 @@ export const SIGNAL_STRENGTH_BUCKETS_MAX_DATES_PER_RUN = 1 + SIGNAL_STRENGTH_BUC
 export const SIGNAL_STRENGTH_BUCKETS_LOOKBACK_SESSIONS = 15
 export const SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES = 10
 export const SIGNAL_STRENGTH_BUCKETS_FAILED_DATES_KV_KEY = 'signal_strength_buckets:failed_dates_v1'
+// Worst-case budget for up to 10 paced learning-db queries (stored + pred summary + 4×(read+write))
+// plus cost-based pauses and 3×12s overload retries (Card #930).
+export const SIGNAL_STRENGTH_BUCKETS_TIMEOUT_MS = 180_000
 export const R33_CUTOVER_DATE = '2026-11-20'
 
 export const EXPECTED_R33_BUY_RULE = 'ehat_gt_round_trip_cost'
@@ -94,6 +102,34 @@ export interface SignalStrengthBucketDayResult {
   roundTripCost: number | null
   labelSchemaVersion: string | null
   rows: SignalStrengthBucketDailyRow[]
+}
+
+export type SignalStrengthBucketsPacingOptions = Omit<
+  LearningReadPacingOptions,
+  'stage' | 'pagePauseMs' | 'assertLease'
+>
+
+export function buildStoredSummaryForDatesSql(dateCount: number): string {
+  const placeholders = Array.from({ length: Math.max(1, dateCount) }, () => '?').join(', ')
+  return `
+    SELECT prediction_date,
+           COUNT(*) AS bucket_rows,
+           COALESCE(SUM(n_matured), 0) AS stored_matured_rows,
+           MAX(day_rows) AS day_rows
+      FROM signal_strength_bucket_daily_v1
+     WHERE bucket_scheme = ?
+       AND prediction_date IN (${placeholders})
+     GROUP BY prediction_date
+  `
+}
+
+export function isStoredSignalStrengthBucketDayComplete(
+  stored: { bucketRows: number; storedMatured: number; dayRows: number } | undefined,
+): boolean {
+  return stored !== undefined
+    && stored.bucketRows >= SIGNAL_STRENGTH_BUCKETS.length
+    && stored.dayRows > 0
+    && stored.storedMatured === stored.dayRows
 }
 
 export function buildPredSummaryForDatesSql(dateCount: number): string {
@@ -441,80 +477,105 @@ export function aggregateSignalStrengthBucketsForDate(
 export async function materializeSignalStrengthBucketsForDate(
   env: SignalBucketEnv,
   predictionDate: string,
-  options: { dryRun?: boolean; nowIso?: string } = {},
+  options: {
+    dryRun?: boolean
+    nowIso?: string
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: SignalStrengthBucketsPacingOptions
+    pacer?: LearningReadPacer
+  } = {},
 ): Promise<SignalStrengthBucketDayResult> {
   const dryRun = Boolean(options.dryRun)
   const learningDb = databaseForDataDomain(env, 'learning')
-  const { results } = await learningDb
-    .prepare(READ_ENSEMBLE_PREDICTIONS_FOR_DATE_SQL)
-    .bind(predictionDate)
-    .all<PredictionBucketInputRow>()
-  const rows = (results ?? []).map((row) => ({ ...row }))
-  if (rows.length === 0) {
-    return {
-      ok: true,
-      status: 'skipped',
-      reason: 'no_ensemble_rows',
-      predictionDate,
-      dayRows: 0,
-      maturedRows: 0,
-      writtenRows: 0,
-      roundTripCost: null,
-      labelSchemaVersion: null,
-      rows: [],
-    }
-  }
-
-  const hydrateErrors: string[] = []
-  await hydratePredictionRows(env, rows, 'forecast_data', {
-    onError: (message) => hydrateErrors.push(message),
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'signal_strength_buckets',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
   })
-  if (hydrateErrors.length > 0) {
-    return {
-      ok: false,
-      status: 'failed',
-      reason: `hydrate_failed:${hydrateErrors[0]}`,
-      predictionDate,
-      dayRows: 0,
-      maturedRows: 0,
-      writtenRows: 0,
-      roundTripCost: null,
-      labelSchemaVersion: null,
-      rows: [],
+  let completed = false
+  try {
+    const { results } = await pacer.runPage(() => learningDb
+      .prepare(READ_ENSEMBLE_PREDICTIONS_FOR_DATE_SQL)
+      .bind(predictionDate)
+      .all<PredictionBucketInputRow>())
+    const rows = (results ?? []).map((row) => ({ ...row }))
+    if (rows.length === 0) {
+      completed = true
+      return {
+        ok: true,
+        status: 'skipped',
+        reason: 'no_ensemble_rows',
+        predictionDate,
+        dayRows: 0,
+        maturedRows: 0,
+        writtenRows: 0,
+        roundTripCost: null,
+        labelSchemaVersion: null,
+        rows: [],
+      }
     }
-  }
 
-  const computedAt = options.nowIso ?? new Date().toISOString()
-  const aggregated = aggregateSignalStrengthBucketsForDate(predictionDate, rows, computedAt)
-  if (!aggregated.ok || aggregated.status !== 'ok') {
-    return aggregated
-  }
-  if (dryRun) {
-    return aggregated
-  }
+    const hydrateErrors: string[] = []
+    await hydratePredictionRows(env, rows, 'forecast_data', {
+      onError: (message) => hydrateErrors.push(message),
+    })
+    if (hydrateErrors.length > 0) {
+      completed = true
+      return {
+        ok: false,
+        status: 'failed',
+        reason: `hydrate_failed:${hydrateErrors[0]}`,
+        predictionDate,
+        dayRows: 0,
+        maturedRows: 0,
+        writtenRows: 0,
+        roundTripCost: null,
+        labelSchemaVersion: null,
+        rows: [],
+      }
+    }
 
-  const stmts = aggregated.rows.map((r) =>
-    learningDb.prepare(UPSERT_SIGNAL_STRENGTH_BUCKET_DAILY_SQL).bind(
-      r.prediction_date,
-      r.bucket_scheme,
-      r.bucket,
-      r.n_rows,
-      r.n_matured,
-      r.sum_ehat_over_cost,
-      r.sum_net_return,
-      r.sum_net_return_sq,
-      r.sum_excess_return,
-      r.sum_excess_return_sq,
-      r.day_rows,
-      r.round_trip_cost,
-      r.label_schema_version,
-      r.computed_at,
-    ),
-  )
-  await learningDb.batch(stmts)
-  return {
-    ...aggregated,
-    writtenRows: aggregated.rows.length,
+    const computedAt = options.nowIso ?? new Date().toISOString()
+    const aggregated = aggregateSignalStrengthBucketsForDate(predictionDate, rows, computedAt)
+    if (!aggregated.ok || aggregated.status !== 'ok') {
+      completed = true
+      return aggregated
+    }
+    if (dryRun) {
+      completed = true
+      return aggregated
+    }
+
+    await options.assertLease?.()
+    const stmts = aggregated.rows.map((r) =>
+      learningDb.prepare(UPSERT_SIGNAL_STRENGTH_BUCKET_DAILY_SQL).bind(
+        r.prediction_date,
+        r.bucket_scheme,
+        r.bucket,
+        r.n_rows,
+        r.n_matured,
+        r.sum_ehat_over_cost,
+        r.sum_net_return,
+        r.sum_net_return_sq,
+        r.sum_excess_return,
+        r.sum_excess_return_sq,
+        r.day_rows,
+        r.round_trip_cost,
+        r.label_schema_version,
+        r.computed_at,
+      ),
+    )
+    await pacer.runPage(() => learningDb.batch(stmts))
+    completed = true
+    return {
+      ...aggregated,
+      writtenRows: aggregated.rows.length,
+    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
 
@@ -637,7 +698,16 @@ async function saveFailedDatesMap(
 export async function runSignalStrengthBucketsRefresh(
   env: SignalBucketEnv,
   runDate: string,
-  options: { maxCatchup?: number; lookbackSessions?: number; dryRun?: boolean; nowIso?: string } = {},
+  options: {
+    maxCatchup?: number
+    lookbackSessions?: number
+    dryRun?: boolean
+    nowIso?: string
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: SignalStrengthBucketsPacingOptions
+    pacer?: LearningReadPacer
+  } = {},
 ): Promise<SignalStrengthBucketsRefreshResult> {
   if (!ISO_DATE_RE.test(runDate)) {
     throw new Error(`signal_strength_buckets_invalid_run_date:${runDate}`)
@@ -652,145 +722,178 @@ export async function runSignalStrengthBucketsRefresh(
   )
   const dryRun = Boolean(options.dryRun)
   const learningDb = databaseForDataDomain(env, 'learning')
-  const { dates: windowDates, source: sessionSource, error: sessionLookupError } =
-    await resolveLookbackSessionDates(env, runDate, lookbackSessions)
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'signal_strength_buckets',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  let completed = false
+  try {
+    const { dates: windowDates, source: sessionSource, error: sessionLookupError } =
+      await resolveLookbackSessionDates(env, runDate, lookbackSessions)
 
-  const placeholders = windowDates.map(() => '?').join(', ')
-  const predSummary = await learningDb.prepare(buildPredSummaryForDatesSql(windowDates.length))
-    .bind(runDate, ...windowDates)
-    .all<{
-      prediction_date: string
-      total_rows: number
-      known_matured_rows: number
-    }>()
+    // Read stored bucket summaries first so already-complete dates (7 buckets and all day_rows matured)
+    // never scan `predictions`. Only remaining dates are queried against `predictions`.
+    const storedSummary = await pacer.runPage(() => learningDb
+      .prepare(buildStoredSummaryForDatesSql(windowDates.length))
+      .bind(SIGNAL_STRENGTH_BUCKET_SCHEME, ...windowDates)
+      .all<{
+        prediction_date: string
+        bucket_rows: number
+        stored_matured_rows: number
+        day_rows: number
+      }>())
 
-  const storedSummary = await learningDb.prepare(`
-    SELECT prediction_date,
-           COUNT(*) AS bucket_rows,
-           COALESCE(SUM(n_matured), 0) AS stored_matured_rows
-      FROM signal_strength_bucket_daily_v1
-     WHERE bucket_scheme = ?
-       AND prediction_date IN (${placeholders})
-     GROUP BY prediction_date
-  `).bind(SIGNAL_STRENGTH_BUCKET_SCHEME, ...windowDates).all<{
-    prediction_date: string
-    bucket_rows: number
-    stored_matured_rows: number
-  }>()
+    const storedByDate = new Map(
+      (storedSummary.results ?? []).map((row) => [
+        row.prediction_date,
+        {
+          bucketRows: Number(row.bucket_rows ?? 0),
+          storedMatured: Number(row.stored_matured_rows ?? 0),
+          dayRows: Number(row.day_rows ?? 0),
+        },
+      ]),
+    )
 
-  const storedByDate = new Map(
-    (storedSummary.results ?? []).map((row) => [
-      row.prediction_date,
-      { bucketRows: Number(row.bucket_rows ?? 0), storedMatured: Number(row.stored_matured_rows ?? 0) },
-    ]),
-  )
-  const previouslyFailedMap = await loadFailedDatesMap(env, runDate)
-  const previouslyFailedSet = new Set(Object.keys(previouslyFailedMap))
+    const remainingDates = windowDates.filter(
+      (date) => !isStoredSignalStrengthBucketDayComplete(storedByDate.get(date)),
+    )
 
-  let todayCandidate: string | null = null
-  const healthyMaturedCatchup: string[] = []
-  const healthyInitialCatchup: string[] = []
-  const deprioritizedFailedCatchup: string[] = []
+    const predSummary = remainingDates.length > 0
+      ? await pacer.runPage(() => learningDb
+          .prepare(buildPredSummaryForDatesSql(remainingDates.length))
+          .bind(runDate, ...remainingDates)
+          .all<{
+            prediction_date: string
+            total_rows: number
+            known_matured_rows: number
+          }>())
+      : { results: [] }
 
-  for (const row of predSummary.results ?? []) {
-    const date = String(row.prediction_date ?? '').trim()
-    if (!ISO_DATE_RE.test(date)) continue
-    const knownMatured = Number(row.known_matured_rows ?? 0)
-    const stored = storedByDate.get(date)
-    const needsMaturedRefresh = knownMatured > 0
-      && (!stored || stored.bucketRows < SIGNAL_STRENGTH_BUCKETS.length || stored.storedMatured !== knownMatured)
-    const needsInitialCounts = !stored || stored.bucketRows < SIGNAL_STRENGTH_BUCKETS.length
-    if (!needsMaturedRefresh && !needsInitialCounts) continue
+    const previouslyFailedMap = await loadFailedDatesMap(env, runDate)
+    const previouslyFailedSet = new Set(Object.keys(previouslyFailedMap))
 
-    if (date === runDate) {
-      todayCandidate = date
-      continue
+    let todayCandidate: string | null = null
+    const healthyMaturedCatchup: string[] = []
+    const healthyInitialCatchup: string[] = []
+    const deprioritizedFailedCatchup: string[] = []
+
+    for (const row of predSummary.results ?? []) {
+      const date = String(row.prediction_date ?? '').trim()
+      if (!ISO_DATE_RE.test(date)) continue
+      const knownMatured = Number(row.known_matured_rows ?? 0)
+      const stored = storedByDate.get(date)
+      const needsMaturedRefresh = knownMatured > 0
+        && (!stored || stored.bucketRows < SIGNAL_STRENGTH_BUCKETS.length || stored.storedMatured !== knownMatured)
+      const needsInitialCounts = !stored || stored.bucketRows < SIGNAL_STRENGTH_BUCKETS.length
+      if (!needsMaturedRefresh && !needsInitialCounts) continue
+
+      if (date === runDate) {
+        todayCandidate = date
+        continue
+      }
+      if (previouslyFailedSet.has(date)) {
+        deprioritizedFailedCatchup.push(date)
+      } else if (needsMaturedRefresh) {
+        healthyMaturedCatchup.push(date)
+      } else {
+        healthyInitialCatchup.push(date)
+      }
     }
-    if (previouslyFailedSet.has(date)) {
-      deprioritizedFailedCatchup.push(date)
-    } else if (needsMaturedRefresh) {
-      healthyMaturedCatchup.push(date)
-    } else {
-      healthyInitialCatchup.push(date)
+
+    healthyMaturedCatchup.sort()
+    healthyInitialCatchup.sort()
+    deprioritizedFailedCatchup.sort()
+
+    const catchupOrdered = [...healthyMaturedCatchup, ...healthyInitialCatchup, ...deprioritizedFailedCatchup]
+    const orderedCandidates = todayCandidate ? [todayCandidate, ...catchupOrdered] : catchupOrdered
+
+    const processedDates: string[] = []
+    const writtenDates: string[] = []
+    const skippedDates: string[] = []
+    const r33EraSkippedDates: string[] = []
+    const failedDates: Array<{ date: string; reason: string }> = []
+    let totalWrittenRows = 0
+
+    // Slot 1: today (`runDate`), 1 dedicated slot.
+    if (todayCandidate) {
+      processedDates.push(todayCandidate)
+      const res = await materializeSignalStrengthBucketsForDate(env, todayCandidate, {
+        dryRun,
+        nowIso: options.nowIso,
+        assertLease: options.assertLease,
+        pacer,
+      })
+      if (res.status === 'ok') {
+        writtenDates.push(todayCandidate)
+        totalWrittenRows += res.writtenRows
+      } else if (res.status === 'skipped') {
+        skippedDates.push(todayCandidate)
+        if (todayCandidate >= R33_CUTOVER_DATE) r33EraSkippedDates.push(todayCandidate)
+      } else {
+        failedDates.push({ date: todayCandidate, reason: res.reason ?? 'unknown_error' })
+      }
     }
-  }
 
-  healthyMaturedCatchup.sort()
-  healthyInitialCatchup.sort()
-  deprioritizedFailedCatchup.sort()
-
-  const catchupOrdered = [...healthyMaturedCatchup, ...healthyInitialCatchup, ...deprioritizedFailedCatchup]
-  const orderedCandidates = todayCandidate ? [todayCandidate, ...catchupOrdered] : catchupOrdered
-
-  const processedDates: string[] = []
-  const writtenDates: string[] = []
-  const skippedDates: string[] = []
-  const r33EraSkippedDates: string[] = []
-  const failedDates: Array<{ date: string; reason: string }> = []
-  let totalWrittenRows = 0
-
-  // Slot 1: today (`runDate`), 1 dedicated slot.
-  if (todayCandidate) {
-    processedDates.push(todayCandidate)
-    const res = await materializeSignalStrengthBucketsForDate(env, todayCandidate, { dryRun, nowIso: options.nowIso })
-    if (res.status === 'ok') {
-      writtenDates.push(todayCandidate)
-      totalWrittenRows += res.writtenRows
-    } else if (res.status === 'skipped') {
-      skippedDates.push(todayCandidate)
-      if (todayCandidate >= R33_CUTOVER_DATE) r33EraSkippedDates.push(todayCandidate)
-    } else {
-      failedDates.push({ date: todayCandidate, reason: res.reason ?? 'unknown_error' })
+    // Slots 2..4 (Wei 12/15 AQ & CR r2 F4): strict cap of `maxCatchup` (3) catch-up attempts per run
+    // regardless of outcome (ok / failed / skipped). Previously-failed dates sit at the back via KV
+    // so healthy matured catch-up dates always go first and never starve.
+    let catchupAttempts = 0
+    for (const date of catchupOrdered) {
+      if (catchupAttempts >= maxCatchup) break
+      catchupAttempts += 1
+      processedDates.push(date)
+      const res = await materializeSignalStrengthBucketsForDate(env, date, {
+        dryRun,
+        nowIso: options.nowIso,
+        assertLease: options.assertLease,
+        pacer,
+      })
+      if (res.status === 'ok') {
+        writtenDates.push(date)
+        totalWrittenRows += res.writtenRows
+      } else if (res.status === 'skipped') {
+        skippedDates.push(date)
+        if (date >= R33_CUTOVER_DATE) r33EraSkippedDates.push(date)
+      } else {
+        failedDates.push({ date, reason: res.reason ?? 'unknown_error' })
+      }
     }
-  }
 
-  // Slots 2..4 (Wei 12/15 AQ & CR r2 F4): strict cap of `maxCatchup` (3) catch-up attempts per run
-  // regardless of outcome (ok / failed / skipped). Previously-failed dates sit at the back via KV
-  // so healthy matured catch-up dates always go first and never starve.
-  let catchupAttempts = 0
-  for (const date of catchupOrdered) {
-    if (catchupAttempts >= maxCatchup) break
-    catchupAttempts += 1
-    processedDates.push(date)
-    const res = await materializeSignalStrengthBucketsForDate(env, date, { dryRun, nowIso: options.nowIso })
-    if (res.status === 'ok') {
-      writtenDates.push(date)
-      totalWrittenRows += res.writtenRows
-    } else if (res.status === 'skipped') {
-      skippedDates.push(date)
-      if (date >= R33_CUTOVER_DATE) r33EraSkippedDates.push(date)
-    } else {
-      failedDates.push({ date, reason: res.reason ?? 'unknown_error' })
+    if (!dryRun) {
+      await options.assertLease?.()
+      await saveFailedDatesMap(env, runDate, previouslyFailedMap, writtenDates, skippedDates, failedDates)
     }
-  }
 
-  if (!dryRun) {
-    await saveFailedDatesMap(env, runDate, previouslyFailedMap, writtenDates, skippedDates, failedDates)
-  }
+    const summary = `signal_strength_buckets run_date=${runDate} scheme=${SIGNAL_STRENGTH_BUCKET_SCHEME} `
+      + `dry_run=${dryRun ? 1 : 0} session_source=${sessionSource} candidates=${orderedCandidates.length} `
+      + `written=${writtenDates.length}(${writtenDates.join(',') || 'none'}) `
+      + `rows=${totalWrittenRows} skipped=${skippedDates.length} `
+      + `failed=${failedDates.length}`
+      + (r33EraSkippedDates.length > 0 ? ` attention=r33_era_skipped(${r33EraSkippedDates.join(',')})` : '')
+      + (sessionLookupError ? ` session_lookup_error=${sessionLookupError}` : '')
+      + (failedDates.length > 0 ? ` reasons=${failedDates.map((f) => `${f.date}:${f.reason}`).join(';')}` : '')
 
-  const summary = `signal_strength_buckets run_date=${runDate} scheme=${SIGNAL_STRENGTH_BUCKET_SCHEME} `
-    + `dry_run=${dryRun ? 1 : 0} session_source=${sessionSource} candidates=${orderedCandidates.length} `
-    + `written=${writtenDates.length}(${writtenDates.join(',') || 'none'}) `
-    + `rows=${totalWrittenRows} skipped=${skippedDates.length} `
-    + `failed=${failedDates.length}`
-    + (r33EraSkippedDates.length > 0 ? ` attention=r33_era_skipped(${r33EraSkippedDates.join(',')})` : '')
-    + (sessionLookupError ? ` session_lookup_error=${sessionLookupError}` : '')
-    + (failedDates.length > 0 ? ` reasons=${failedDates.map((f) => `${f.date}:${f.reason}`).join(';')}` : '')
-
-  return {
-    runDate,
-    sessionSource,
-    sessionLookupError,
-    windowDates,
-    candidateDates: orderedCandidates,
-    processedDates,
-    writtenDates,
-    skippedDates,
-    failedDates,
-    deprioritizedFailedDates: deprioritizedFailedCatchup,
-    totalWrittenRows,
-    dryRun,
-    summary,
+    completed = true
+    return {
+      runDate,
+      sessionSource,
+      sessionLookupError,
+      windowDates,
+      candidateDates: orderedCandidates,
+      processedDates,
+      writtenDates,
+      skippedDates,
+      failedDates,
+      deprioritizedFailedDates: deprioritizedFailedCatchup,
+      totalWrittenRows,
+      dryRun,
+      summary,
+    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
 
@@ -840,7 +943,16 @@ async function resolveBackfillCandidateDates(
  */
 export async function backfillSignalStrengthBuckets(
   env: SignalBucketEnv,
-  options: { startDate: string; endDate: string; dryRun?: boolean; nowIso?: string },
+  options: {
+    startDate: string
+    endDate: string
+    dryRun?: boolean
+    nowIso?: string
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: SignalStrengthBucketsPacingOptions
+    pacer?: LearningReadPacer
+  },
 ): Promise<{
   startDate: string
   endDate: string
@@ -856,54 +968,73 @@ export async function backfillSignalStrengthBuckets(
   }
   const dryRun = Boolean(options.dryRun)
   const learningDb = databaseForDataDomain(env, 'learning')
-  const probeDates = await resolveBackfillCandidateDates(env, startDate, endDate)
-  const { results: dateRows } = await learningDb.prepare(buildBackfillDateDiscoverySql(probeDates.length))
-    .bind(...probeDates)
-    .all<{ prediction_date: string }>()
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'signal_strength_buckets',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  let completed = false
+  try {
+    const probeDates = await resolveBackfillCandidateDates(env, startDate, endDate)
+    const { results: dateRows } = await pacer.runPage(() => learningDb
+      .prepare(buildBackfillDateDiscoverySql(probeDates.length))
+      .bind(...probeDates)
+      .all<{ prediction_date: string }>())
 
-  const dates = (dateRows ?? [])
-    .map((r) => String(r.prediction_date ?? '').trim())
-    .filter((d) => ISO_DATE_RE.test(d))
-    .sort()
+    const dates = (dateRows ?? [])
+      .map((r) => String(r.prediction_date ?? '').trim())
+      .filter((d) => ISO_DATE_RE.test(d))
+      .sort()
 
-  if (dates.length > SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES) {
-    throw new Error(
-      `signal_strength_buckets_max_dates_exceeded:found_gt_${SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES}:split_range_into_batches`,
-    )
-  }
+    if (dates.length > SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES) {
+      throw new Error(
+        `signal_strength_buckets_max_dates_exceeded:found_gt_${SIGNAL_STRENGTH_BUCKETS_ADMIN_MAX_DATES}:split_range_into_batches`,
+      )
+    }
 
-  const results: SignalStrengthBucketDayResult[] = []
-  let totalWrittenRows = 0
-  for (const date of dates) {
-    const res = await materializeSignalStrengthBucketsForDate(env, date, { dryRun, nowIso: options.nowIso })
-    results.push(res)
-    totalWrittenRows += res.writtenRows
-  }
+    const results: SignalStrengthBucketDayResult[] = []
+    let totalWrittenRows = 0
+    for (const date of dates) {
+      const res = await materializeSignalStrengthBucketsForDate(env, date, {
+        dryRun,
+        nowIso: options.nowIso,
+        assertLease: options.assertLease,
+        pacer,
+      })
+      results.push(res)
+      totalWrittenRows += res.writtenRows
+    }
 
-  const okCount = results.filter((r) => r.status === 'ok').length
-  const skipCount = results.filter((r) => r.status === 'skipped').length
-  const r33SkippedDates = results
-    .filter((r) => r.status === 'skipped' && r.predictionDate >= R33_CUTOVER_DATE)
-    .map((r) => r.predictionDate)
-  const failResults = results.filter((r) => r.status === 'failed')
-  const dayStats = results
-    .filter((r) => r.status === 'ok')
-    .map((r) => `${r.predictionDate}:${r.dayRows}/${r.maturedRows}`)
-    .join(',')
+    const okCount = results.filter((r) => r.status === 'ok').length
+    const skipCount = results.filter((r) => r.status === 'skipped').length
+    const r33SkippedDates = results
+      .filter((r) => r.status === 'skipped' && r.predictionDate >= R33_CUTOVER_DATE)
+      .map((r) => r.predictionDate)
+    const failResults = results.filter((r) => r.status === 'failed')
+    const dayStats = results
+      .filter((r) => r.status === 'ok')
+      .map((r) => `${r.predictionDate}:${r.dayRows}/${r.maturedRows}`)
+      .join(',')
 
-  const summary = `signal_strength_buckets_backfill range=${startDate}..${endDate} dry_run=${dryRun ? 1 : 0} `
-    + `dates=${dates.length} ok=${okCount} written_rows=${totalWrittenRows} skipped=${skipCount} failed=${failResults.length}`
-    + (r33SkippedDates.length > 0 ? ` attention=r33_era_skipped(${r33SkippedDates.join(',')})` : '')
-    + (dayStats ? ` days=${dayStats}` : '')
-    + (failResults.length > 0 ? ` reasons=${failResults.map((f) => `${f.predictionDate}:${f.reason}`).join(';')}` : '')
+    const summary = `signal_strength_buckets_backfill range=${startDate}..${endDate} dry_run=${dryRun ? 1 : 0} `
+      + `dates=${dates.length} ok=${okCount} written_rows=${totalWrittenRows} skipped=${skipCount} failed=${failResults.length}`
+      + (r33SkippedDates.length > 0 ? ` attention=r33_era_skipped(${r33SkippedDates.join(',')})` : '')
+      + (dayStats ? ` days=${dayStats}` : '')
+      + (failResults.length > 0 ? ` reasons=${failResults.map((f) => `${f.predictionDate}:${f.reason}`).join(';')}` : '')
 
-  return {
-    startDate,
-    endDate,
-    dryRun,
-    dates,
-    results,
-    totalWrittenRows,
-    summary,
+    completed = true
+    return {
+      startDate,
+      endDate,
+      dryRun,
+      dates,
+      results,
+      totalWrittenRows,
+      summary,
+    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }

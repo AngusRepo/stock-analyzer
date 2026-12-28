@@ -35,7 +35,7 @@ test('native morning admits L3 HOLD with a positive L4 target and canonical exec
       return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},
       artifact:{schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3},
       opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}} as any
-    f.cfg.circuit={...f.cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
+    f.cfg.circuit={...f.cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7}}} as any
     delete (f.cfg.position as any).maxPctOfPortfolio
     f.kvs.set('trading:config',JSON.stringify(f.cfg))
     const account=(await withPaperExecutionScope(f.ports,()=>captureL4AccountContext(f.env,'2026-09-11'))).result

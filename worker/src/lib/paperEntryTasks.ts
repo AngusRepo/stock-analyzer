@@ -6,15 +6,17 @@ import { executeContinuousPaperBatch } from './paperContinuousExecution'
 import { writeSwingState, readSwingFillExit } from './paperSwingLifecycle'
 import { swingExecutionAuthorization, swingExecutionRejection } from './paperSwingExecution'
 import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
-import { selectL4InPlanBackfills } from './paperDailyPlan'
+import { checkL4BackfillPlanGuard, evaluateL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
-import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget } from './l4PortfolioPlan'
+import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
+export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { sendDiscordNotification } from './notify'
+import { sendDiscordNotification, writeSystemLog } from './notify'
 import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
-import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, isCallAuctionOrderbookStatus, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs, executionBookSourceFromLotType, executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
 import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
@@ -87,6 +89,13 @@ import { computeProjectedVolumeRatio } from './preTradeMomentum'
 import { computePaperPositionValuation, computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  recordHaltedHoldingNoOrderEventOnce,
+  resolveConfirmedHaltedHoldings,
+  resolvePriorSessionHaltedValuationFallback,
+  type HaltedHoldingBlocker,
+  type HaltedHoldingRecord,
+} from './haltedHoldings'
 import { readScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   buildFiveSlotCapitalPlan,
@@ -98,7 +107,7 @@ import {
 } from './fiveSlotCapitalAllocator'
 import { l4SparseSizingFromWatchPoints, resolveL4SparseBudgetFloor } from './l4SparseAllocationSizing'
 import { withD1ReadRetry } from './d1TransientRetry'
-import { getRiskConfig } from './riskConfig'
+import { getRiskConfig, riskConfigUnavailable } from './riskConfig'
 import { normalizeCanonicalMarketRiskLevel } from './marketRiskRuntime'
 
 /** L2 medium-risk sizing scale for a canonical level; levels outside medium_risk_levels (default none) get 1. */
@@ -110,7 +119,7 @@ export function mediumRiskScaleFor(level: unknown, l2: { medium_risk_scale?: num
   return typeof scale === 'number' && Number.isFinite(scale) ? Math.min(1, Math.max(0, scale)) : 1.0
 }
 import { validateOrder } from './validateOrder'
-import { assessPositionCorrelation } from './positionRiskDistribution'
+import { assessPositionCorrelation, loadCanonicalCorrelationPriceRows } from './positionRiskDistribution'
 import {
   batchLoadOhlcvTradePlanLevels,
   formatOhlcvTradePlanWatchPoint,
@@ -125,7 +134,6 @@ import { databaseForTable } from './dataDomainRegistry'
 import {
   loadAverageMarketVolumeBySymbols,
   loadCoreStockIdentitiesBySymbols,
-  loadMarketPriceHistoryBySymbols,
   loadPreviousMarketCloseBySymbols,
 } from './stockIdentityMarketBridge'
 
@@ -371,13 +379,13 @@ function pendingRunIdFromMeta(meta: Record<string, unknown> | undefined): number
 
 const RETRYABLE_SIGNAL_RECHECK_STATUSES = new Set(['waiting_callback', 'stale_depth'])
 
-/** board#249 Part C(a): true when proxy diagnostic reports a call-auction / stabilization trial match. */
-export function isSimtradeActiveDiagnostic(diagnostic: string | undefined): boolean {
+/** board#249 Part C(a) / board#822: true when proxy diagnostic reports a call-auction / stabilization trial match. */
+export function isCallAuctionDiagnostic(diagnostic: string | undefined): boolean {
   if (!diagnostic) return false
-  return orderbookDiagnosticFields(diagnostic).status === 'simtrade_active'
+  return isCallAuctionOrderbookStatus(orderbookDiagnosticFields(diagnostic).status)
 }
 
-/** board#249 Part C(b): true only for transient waiting_callback / stale_depth orderbook misses (never simtrade_active). */
+/** board#249 Part C(b): true only for transient waiting_callback / stale_depth orderbook misses (never call-auction statuses). */
 export function isRetryableOrderbookDiagnostic(diagnostic: string | undefined): boolean {
   if (!diagnostic) return false
   return RETRYABLE_SIGNAL_RECHECK_STATUSES.has(orderbookDiagnosticFields(diagnostic).status)
@@ -429,7 +437,7 @@ export interface SignalBoundaryRecheckResult {
 
 /**
  * board#249 Part C(b): bounded retry loop at the signal boundary minute for symbols whose
- * streaming orderbook returned waiting_callback or stale_depth. Never retries simtrade_active
+ * streaming orderbook returned waiting_callback or stale_depth. Never retries call-auction statuses
  * or terminal errors, and strictly enforces both maxRetries and maxWaitMs.
  */
 export async function recheckSignalBoundaryOrderbooks(input: {
@@ -478,6 +486,10 @@ function shouldPersistActiveExecutionStatus(status: PendingBuyActiveExecutionSta
     status === 'partially_filled' ||
     status === 'quote_unavailable'
 }
+
+// Live's buy denominator. A repeat for an order is a no-op; an invalid value throws (CHECK).
+export const PAPER_ORDER_SIZING_INSERT =
+  'INSERT INTO paper_order_sizing_v1 (order_id, portfolio_value) VALUES (?, ?) ON CONFLICT(order_id) DO NOTHING'
 
 async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Promise<IntradayStopLossPollResult> {
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
@@ -743,7 +755,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // PAPER-EXEC-FILL-GAP E1/E3: one entry deadline and one set of quote ages from trading:config, read once per tick.
   const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
   const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
-  const sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = { boardLot: quoteMaxAgeMs.l5Board, oddLot: quoteMaxAgeMs.l5OddLot }
+  const sourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = {
+    boardLot: quoteMaxAgeMs.l5Board,
+    oddLot: quoteMaxAgeMs.l5OddLot,
+    oddLotConnectionAlive: quoteMaxAgeMs.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+  }
   const minDepthLevelsCfg = l5MinDepthLevels(cfg)
   const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
   const swingEntryAssessor = paperSwingOwner
@@ -834,32 +851,72 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
 
   const zeroPriceSymbols = pendingSymbols.filter((s) => !priceMap.has(s) || priceMap.get(s) === 0)
-  // board#249 Part C(a): simtrade_active (call auction / price stabilization) records defer/market_in_call_auction,
-  // never error, and never submits an order.
-  const simtradeSymbols = zeroPriceSymbols.filter((symbol) => isSimtradeActiveDiagnostic(quoteDiagnostics.get(symbol)))
+  // Card #208 §2.3 & r1 F1/F7: confirmed halted symbols on the pending buy list must not trigger quote errors
+  // or orders; emit at most one daily halted-no-order event and skip them cleanly (even if non-held symbol is
+  // not in held corporate-action coverage).
+  const pendingHaltedResolution = zeroPriceSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: today,
+      symbols: zeroPriceSymbols,
+      mode: 'intraday',
+      liveQuotes: ohlcMap,
+      reuseIntradayCache: true,
+      refreshIfStale: true,
+    })
+    : {
+      sessionDate: today,
+      halted: new Map<string, HaltedHoldingRecord>(),
+      confirmedHaltSymbols: new Set<string>(),
+      confirmedHaltMeta: new Map(),
+      blockers: [],
+      cacheHit: false,
+    }
+  const haltedPendingSymbols = pendingHaltedResolution.confirmedHaltSymbols
+  if (haltedPendingSymbols.size > 0) {
+    await Promise.all([...haltedPendingSymbols].map((symbol) => {
+      const meta = pendingHaltedResolution.halted.get(symbol) ?? pendingHaltedResolution.confirmedHaltMeta.get(symbol)
+      if (!meta) return Promise.resolve(false)
+      return recordHaltedHoldingNoOrderEventOnce(env, {
+        tradeDate: today,
+        symbol,
+        haltedRecord: meta,
+        source: 'intraday_entry',
+        skippedPaths: ['intraday_buy'],
+      })
+    }))
+  }
+  const nonHaltedZeroPriceSymbols = zeroPriceSymbols.filter((symbol) => !haltedPendingSymbols.has(symbol))
+  // board#249 Part C(a) / board#822: call-auction statuses (simtrade_active / simtrade_only) record defer/market_in_call_auction,
+  // never error, and never submit an order.
+  const simtradeSymbols = nonHaltedZeroPriceSymbols.filter((symbol) => isCallAuctionDiagnostic(quoteDiagnostics.get(symbol)))
   const simtradeSymbolSet = new Set(simtradeSymbols)
-  const errorPriceSymbols = zeroPriceSymbols.filter((symbol) => !simtradeSymbolSet.has(symbol))
+  const errorPriceSymbols = nonHaltedZeroPriceSymbols.filter((symbol) => !simtradeSymbolSet.has(symbol))
   if (simtradeSymbols.length > 0) {
-    await Promise.all(simtradeSymbols.map((symbol) => recordPaperExecutionEvent(env, {
-      tradeDate: today,
-      symbol,
-      side: 'buy',
-      eventType: paperOr15Owner ? 'intraday_technical_decision' : 's12_intraday_structure',
-      status: 'defer',
-      reason: 'market_in_call_auction',
-      detail: {
-        stage: 'authoritative_market_data',
-        broker_quote_required: true,
-        contract_bypass_allowed: false,
-        simtrade_active: true,
-        orderbook_diagnostic: quoteDiagnostics.get(symbol) ?? 'simtrade_active',
-        stream_recheck_attempted: quoteStreamRecheckAttempted.has(symbol),
-        stream_recheck_retries: quoteStreamRecheckRetries,
-        stream_recheck_wait_ms: quoteStreamRecheckWaitMs,
-      },
-      pendingRunId,
-      source: paperOr15Owner ? 'or15_vwap_entry_v1' : 's12_intraday_structure',
-    })))
+    await Promise.all(simtradeSymbols.map((symbol) => {
+      const diag = quoteDiagnostics.get(symbol)
+      const simtradeStatus = orderbookDiagnosticFields(diag ?? '').status.trim().toLowerCase()
+      return recordPaperExecutionEvent(env, {
+        tradeDate: today,
+        symbol,
+        side: 'buy',
+        eventType: paperOr15Owner ? 'intraday_technical_decision' : 's12_intraday_structure',
+        status: 'defer',
+        reason: 'market_in_call_auction',
+        detail: {
+          stage: 'authoritative_market_data',
+          broker_quote_required: true,
+          contract_bypass_allowed: false,
+          simtrade_status: simtradeStatus,
+          ...(simtradeStatus === 'simtrade_active' ? { simtrade_active: true } : {}),
+          orderbook_diagnostic: diag ?? simtradeStatus,
+          stream_recheck_attempted: quoteStreamRecheckAttempted.has(symbol),
+          stream_recheck_retries: quoteStreamRecheckRetries,
+          stream_recheck_wait_ms: quoteStreamRecheckWaitMs,
+        },
+        pendingRunId,
+        source: paperOr15Owner ? 'or15_vwap_entry_v1' : 's12_intraday_structure',
+      })
+    }))
   }
   if (errorPriceSymbols.length > 0) {
     const errMsg = `Shioaji quote anomaly: ${errorPriceSymbols.join(',')}`
@@ -896,6 +953,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     })))
   }
   if (priceMap.size === 0) {
+    if (errorPriceSymbols.length === 0 && simtradeSymbols.length === 0 && haltedPendingSymbols.size > 0) {
+      return holdingPoll
+    }
     if (errorPriceSymbols.length === 0 && simtradeSymbols.length > 0) {
       const callAuctionTransition = applyPendingBuyExecutionStatusUpdates(
         pendingBuys,
@@ -905,11 +965,22 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           reason: 'market_in_call_auction',
         })),
       )
+      const simtradeStatuses = [...new Set(
+        simtradeSymbols
+          .map((symbol) => orderbookDiagnosticFields(quoteDiagnostics.get(symbol) ?? '').status.trim().toLowerCase())
+          .filter(Boolean),
+      )]
+      const singleSimtradeStatus = simtradeStatuses.length === 1 ? simtradeStatuses[0] : 'mixed'
       await persistPendingBuyActiveState(
         env,
         today,
         callAuctionTransition.activeItems as PendingBuy[],
-        { stage: 'authoritative_market_data', reason: 'market_in_call_auction', simtrade_active: true },
+        {
+          stage: 'authoritative_market_data',
+          reason: 'market_in_call_auction',
+          simtrade_status: singleSimtradeStatus,
+          ...(singleSimtradeStatus === 'simtrade_active' ? { simtrade_active: true } : {}),
+        },
       )
       return holdingPoll
     }
@@ -967,7 +1038,38 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   const quoteMissingPosSymbols = posSymbols.filter((symbol: string) => !posQuotePriceMap.has(symbol))
   const previousSession = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, today)
-  // AUD-20: a holding without a live quote is marked only at the previous session's exact close.
+  // Card #208 §2.1-2.3 & r1 F1/F4/F6: check confirmed halted holdings among positions without a fresh live quote
+  // (refreshing stale official halt sources once with 5m backoff and reusing the per-symbol intraday cache).
+  // Confirmed halted holdings mark at their verified prior last close even across multi-day halts.
+  // F4 / SPEC Appendix #6: when halt source is stale/unreadable (no confirmed valuation blocker), preserve
+  // main's previousSession exact-close rule; ONLY block previousSession fallback when an official halt row
+  // is confirmed AND corporate-action / prior-trading-day continuity guards failed.
+  const posHaltedResolution = quoteMissingPosSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: today,
+      symbols: quoteMissingPosSymbols,
+      mode: 'intraday',
+      liveQuotes: posQuoteMap,
+      reuseIntradayCache: true,
+      refreshIfStale: true,
+    })
+    : {
+      sessionDate: today,
+      halted: new Map<string, HaltedHoldingRecord>(),
+      confirmedHaltSymbols: new Set<string>(),
+      confirmedHaltMeta: new Map(),
+      blockers: [] as HaltedHoldingBlocker[],
+      cacheHit: false,
+    }
+  const posHaltedBlockedSymbols = new Set<string>(
+    posHaltedResolution.blockers
+      .filter((b) => b.reason === 'halt_corporate_action_during_suspension'
+        || b.reason === 'halt_missing_prior_trading_day'
+        || b.reason === 'halt_corporate_action_check_failed'
+        || b.reason === 'halt_post_exchange_valuation_uncomputable')
+      .map((b) => b.symbol),
+  )
+  // AUD-20: a non-halted holding without a live quote is marked only at the previous session's exact close.
   const posFallbackPriceMap = quoteMissingPosSymbols.length > 0
     ? await withD1ReadRetry(
       'position_price_fallback',
@@ -975,6 +1077,42 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       () => batchGetClosingPricesByDomain(env, quoteMissingPosSymbols, previousSession),
     )
     : new Map<string, number>()
+  for (const blockedSymbol of posHaltedBlockedSymbols) {
+    posFallbackPriceMap.delete(blockedSymbol)
+  }
+  for (const [symbol, record] of posHaltedResolution.halted) {
+    posFallbackPriceMap.set(symbol, record.last_close)
+  }
+  // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the stock is no longer halted
+  // today (premarket set end_date=previousSession, active=0), has no live quote yet, and has no
+  // previousSession close because it was halted yesterday, re-evaluate against previousSession
+  // for VALUATION ONLY (never lock orders or emit halted_holding_no_order on a resumed stock).
+  const resumeFallbackCandidates = quoteMissingPosSymbols.filter(
+    (symbol: string) =>
+      !posFallbackPriceMap.has(symbol)
+      && !posHaltedResolution.halted.has(symbol)
+      && !posHaltedResolution.confirmedHaltSymbols.has(symbol)
+      && !posHaltedBlockedSymbols.has(symbol),
+  )
+  if (resumeFallbackCandidates.length > 0) {
+    const priorHaltedMarks = await resolvePriorSessionHaltedValuationFallback(env, {
+      previousSession,
+      symbols: resumeFallbackCandidates,
+      refreshTradeDate: today,
+    })
+    for (const [symbol, record] of priorHaltedMarks) {
+      posFallbackPriceMap.set(symbol, record.last_close)
+    }
+  }
+  if (posHaltedResolution.halted.size > 0) {
+    await Promise.all([...posHaltedResolution.halted.values()].map((record) => recordHaltedHoldingNoOrderEventOnce(env, {
+      tradeDate: today,
+      symbol: record.symbol,
+      haltedRecord: record,
+      source: 'intraday_nav_valuation',
+      skippedPaths: ['intraday_buy'],
+    })))
+  }
   const positionValuation = computePaperPositionValuation({
     positions: (positions ?? []).map((pos: any) => ({
       symbol: String(pos.symbol ?? ''),
@@ -985,15 +1123,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   })
   const posValueMap = positionValuation.symbolPrices
   if (positionValuation.missingSymbols.length > 0) {
-    // No live quote and no dated previous-session close: the NAV is unknown, so no new buy
-    // may be sized against it. Exits are unaffected.
+    // No live quote and no dated previous-session close (or halted valuation blocker): the NAV is unknown,
+    // so no new buy may be sized against it. Exits are unaffected.
+    const relevantBlockers = posHaltedResolution.blockers.filter((b) => positionValuation.missingSymbols.includes(b.symbol))
     const detail = JSON.stringify({ missing_symbols: positionValuation.missingSymbols,
-      fallback_price_date: previousSession, fallback_symbols: positionValuation.fallbackSymbols })
+      fallback_price_date: previousSession, fallback_symbols: positionValuation.fallbackSymbols,
+      ...(relevantBlockers.length > 0 ? { halted_valuation_blockers: relevantBlockers } : {}) })
     await persistPendingBuyActiveState(env, today, pendingBuys,
       { stage: 'intraday_nav_valuation', reason: 'intraday_nav_marks_missing', detail })
     await Promise.all(pendingBuys.map(item => recordPaperExecutionEvent(env, { tradeDate: today, symbol: item.symbol,
       side: 'buy', eventType: 'paper_order', status: 'blocked', reason: 'intraday_nav_marks_missing',
-      detail: { missing_symbols: positionValuation.missingSymbols, fallback_price_date: previousSession },
+      detail: { missing_symbols: positionValuation.missingSymbols, fallback_price_date: previousSession,
+        ...(relevantBlockers.length > 0 ? { halted_valuation_blockers: relevantBlockers } : {}) },
       pendingRunId, source: 'intraday_nav_valuation' })))
     return holdingPoll
   }
@@ -1128,78 +1269,76 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             && isEligibleBackfillDonor(swingSidecars.get(b.symbol), or15BarErrors.get(b.symbol)),
           )
           .map((b) => b.symbol)
-        const backupCandidates = Object.entries(activePlan.targets as Record<string, {
-          locked?: boolean
-          current_weight: number
-          weight: number
-          expected_return_gross?: number | null
-        }>)
-          .filter(([sym, target]) =>
-            !target.locked
-            && target.current_weight === 0
-            && target.weight <= 1e-8
-            && (activePlan.execution_review!.weights[sym] ?? 0) <= 1e-8
-            && !heldSet.has(sym)
-            && !blockedSymbols.has(sym)
-            && !pendingSet.has(sym)
-            && Number.isFinite(target.expected_return_gross)
-            && (target.expected_return_gross as number) > roundTripCost,
-          )
-          .map(([sym]) => sym)
-        if (donorSymbols.length > 0 && backupCandidates.length > 0) {
-          const backupQuotes = await batchGetIntradayOHLC(backupCandidates, {
-            SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-            PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-            requireBrokerQuote: true,
-          })
+        if (donorSymbols.length > 0) {
+          const backfillRiskLimits = {
+            buys_halted: Boolean(cb.halt || riskCfg.system.killSwitch || riskConfigUnavailable(riskCfg)),
+          }
+          const guardBlockedReason = checkL4BackfillPlanGuard(activePlan, backfillRiskLimits)
+          const planForbiddenSet = guardBlockedReason === null
+            ? new Set(activePlan.forbidden_buys!)
+            : new Set<string>()
+          const backupCandidates = guardBlockedReason === null
+            ? Object.entries(activePlan.targets as Record<string, {
+              locked?: boolean
+              current_weight: number
+              weight: number
+              expected_return_gross?: number | null
+            }>)
+              .filter(([sym, target]) =>
+                !target.locked
+                && target.current_weight === 0
+                && target.weight <= 1e-8
+                && (activePlan.execution_review!.weights[sym] ?? 0) <= 1e-8
+                && !heldSet.has(sym)
+                && !blockedSymbols.has(sym)
+                && !planForbiddenSet.has(sym)
+                && !pendingSet.has(sym)
+                && Number.isFinite(target.expected_return_gross)
+                && (target.expected_return_gross as number) > roundTripCost,
+              )
+              .map(([sym]) => sym)
+            : []
           const candidatesWithFirstSignal = new Set<string>()
           const evaluatedBackups = new Map<string, {
             quote: IntradayOHLC
             receipt: Awaited<ReturnType<typeof swingEntryAssessor>>
           }>()
-          // Bounded concurrency + noLatch=true so unselected backup candidates never write D1 latches.
-          for (let i = 0; i < backupCandidates.length; i += BACKFILL_EVAL_CONCURRENCY) {
-            const chunk = backupCandidates.slice(i, i + BACKFILL_EVAL_CONCURRENCY)
-            await Promise.all(chunk.map(async (sym) => {
-              const quote = backupQuotes.get(sym)
-              if (!quote || !(quote.last > 0)) return
-              const syntheticPending: PendingBuy = {
-                symbol: sym,
-                name: sym,
-                signal: 'BUY',
-                confidence: 0.8,
-                ml_entry_price: quote.last,
-                ml_stop_loss: null,
-                ml_target1: null,
-                ml_target2: null,
-                reason: 'l4_in_plan_backfill_candidate',
-                watch_points: [`l4_plan:${activePlan.plan_id}`],
-                debate_verdict: 'l4_distribution',
-                risk_pct: 0,
-                kelly_pct: null,
-              }
-              const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote, { noLatch: true })
-              evaluatedBackups.set(sym, { quote, receipt })
-              if (isEligibleBackfillCandidate(receipt.assessment, receipt.barError, cutoffMs)) {
-                candidatesWithFirstSignal.add(sym)
-              }
-            }))
+          if (guardBlockedReason === null && backupCandidates.length > 0) {
+            const backupQuotes = await batchGetIntradayOHLC(backupCandidates, {
+              SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+              PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+              requireBrokerQuote: true,
+            })
+            // Bounded concurrency + noLatch=true so unselected backup candidates never write D1 latches.
+            for (let i = 0; i < backupCandidates.length; i += BACKFILL_EVAL_CONCURRENCY) {
+              const chunk = backupCandidates.slice(i, i + BACKFILL_EVAL_CONCURRENCY)
+              await Promise.all(chunk.map(async (sym) => {
+                const quote = backupQuotes.get(sym)
+                if (!quote || !(quote.last > 0)) return
+                const syntheticPending: PendingBuy = {
+                  symbol: sym,
+                  name: sym,
+                  signal: 'BUY',
+                  confidence: 0.8,
+                  ml_entry_price: quote.last,
+                  ml_stop_loss: null,
+                  ml_target1: null,
+                  ml_target2: null,
+                  reason: 'l4_in_plan_backfill_candidate',
+                  watch_points: [`l4_plan:${activePlan.plan_id}`],
+                  debate_verdict: 'l4_distribution',
+                  risk_pct: 0,
+                  kelly_pct: null,
+                }
+                const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote, { noLatch: true })
+                evaluatedBackups.set(sym, { quote, receipt })
+                if (isEligibleBackfillCandidate(receipt.assessment, receipt.barError, cutoffMs)) {
+                  candidatesWithFirstSignal.add(sym)
+                }
+              }))
+            }
           }
-          if (evalKey) {
-            await env.KV.put(
-              evalKey,
-              JSON.stringify({
-                tradeDate: today,
-                planId: activePlan.plan_id,
-                cutoff: backfillCutoff,
-                evaluatedAtMs: nowMs,
-                donors: donorSymbols,
-                eligibleCandidates: [...candidatesWithFirstSignal],
-              }),
-              { expirationTtl: 86400 },
-            ).catch(() => {})
-          }
-          const transfers = selectL4InPlanBackfills({
+          const { transfers, diagnostics } = evaluateL4InPlanBackfills({
             plan: activePlan,
             review: activePlan.execution_review,
             tradeDate: today,
@@ -1211,7 +1350,27 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             maxPositions: maxPos,
             activePositionSymbols: heldSet,
             blockedSymbols,
+            riskLimits: backfillRiskLimits,
           })
+          if (evalKey && (guardBlockedReason !== null || backupCandidates.length > 0 || diagnostics.excludedBackupsCount > 0)) {
+            await env.KV.put(
+              evalKey,
+              JSON.stringify({
+                tradeDate: today,
+                planId: activePlan.plan_id,
+                cutoff: backfillCutoff,
+                evaluatedAtMs: nowMs,
+                donors: donorSymbols,
+                eligibleCandidates: [...candidatesWithFirstSignal],
+                transfersCount: transfers.length,
+                blockedReason: diagnostics.blockedReason,
+                excludedBackupsCount: diagnostics.excludedBackupsCount,
+                excludedReasonCounts: diagnostics.excludedReasonCounts,
+                excludedReasonCodes: diagnostics.excludedReasonCodes,
+              }),
+              { expirationTtl: 86400 },
+            ).catch(() => {})
+          }
           if (transfers.length > 0) {
             await applyBackfillsToDailyExecutionPlan(env, activePlan.plan_id, transfers, today)
             const promotedSymbols = transfers.map((t) => t.toSymbol)
@@ -1286,6 +1445,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
                   expected_return_gross: transfer.expectedReturnGross,
                   round_trip_cost: transfer.roundTripCost,
                   plan_id: activePlan.plan_id,
+                  excluded_backups_count: diagnostics.excludedBackupsCount,
+                  excluded_backup_reasons: diagnostics.excludedReasonCounts,
+                  excluded_backup_reason_codes: diagnostics.excludedReasonCodes,
                 },
                 pendingRunId,
                 source: SWING_POLICY_VERSION,
@@ -1313,6 +1475,28 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
               })
             }
             pendingSymbols = pendingBuys.map((b) => b.symbol)
+          } else if (diagnostics.blockedReason !== null || diagnostics.excludedBackupsCount > 0) {
+            await recordPaperExecutionEvent(env, {
+              tradeDate: today,
+              symbol: null,
+              side: 'buy',
+              eventType: 'pending_buy',
+              status: 'skipped',
+              reason: diagnostics.blockedReason
+                ? `l4_in_plan_backfill_${diagnostics.blockedReason}`
+                : 'l4_in_plan_backfill_no_eligible_backup',
+              detail: {
+                cutoff: backfillCutoff,
+                plan_id: activePlan.plan_id,
+                donors: donorSymbols,
+                blocked_reason: diagnostics.blockedReason,
+                excluded_backups_count: diagnostics.excludedBackupsCount,
+                excluded_backup_reasons: diagnostics.excludedReasonCounts,
+                excluded_backup_reason_codes: diagnostics.excludedReasonCodes,
+              },
+              pendingRunId,
+              source: SWING_POLICY_VERSION,
+            })
           }
         }
       }
@@ -1381,17 +1565,17 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     'SELECT symbol, shares, avg_cost, entry_date, tp1_hit, initial_stop, trailing_stop, highest_since_entry FROM paper_positions WHERE account_id=? AND shares>0',
   ).bind(paperAccountId()).all<any>()
   const capitalPositionSymbols = (capitalPositionRows ?? []).map((p: any) => p.symbol).filter(Boolean)
-  const positionPriceRows = await loadMarketPriceHistoryBySymbols(
-    env,
-    [...pendingSymbols, ...capitalPositionSymbols],
-    { rowsPerSymbol: riskCfg.position.correlationWindow + 1 },
-  ).then((rows) => rows
-    .filter((row) => Number.isFinite(Number(row.close)))
-    .map((row) => ({ symbol: row.symbol, date: row.date, close: Number(row.close) })))
-    .catch((error) => {
-      console.warn('[Intraday] position correlation history unavailable:', error)
-      return []
-    })
+  const correlationSymbols = [...new Set([...pendingSymbols, ...capitalPositionSymbols])]
+  const positionPriceRows = correlationSymbols.length >= 2
+    ? await loadCanonicalCorrelationPriceRows(
+        env,
+        correlationSymbols,
+        { beforeDate: today, rowsPerSymbol: riskCfg.position.correlationWindow + 1 },
+      ).catch((error) => {
+        console.warn('[Intraday] position correlation history unavailable:', error)
+        return []
+      })
+    : []
 
   const sectorCountMap = new Map<string, number>()
   if (capitalPositionSymbols.length > 0) {
@@ -1439,6 +1623,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     l5GateForLotSizingOnly = false,
   ): Promise<{
     decision: FiveSlotDecision | null
+    plan: L4PortfolioPlan | null
     context: Record<string, unknown>
   }> => {
     const candidate: FiveSlotCandidate = {
@@ -1492,6 +1677,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
     return {
       decision,
+      plan,
       context: {
         daily_review_checksum: plan?.execution_review?.checksum ?? null,
         l4_entry_continuation: continuation,
@@ -1543,6 +1729,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     l5GateForLotSizingOnly = false,
   ): Promise<{
     decision: FiveSlotDecision | null
+    plan: L4PortfolioPlan | null
     context: Record<string, unknown>
   }> => {
     return buildExecutionAllocatorEvaluation(pending, l5Quality, l5GateForLotSizingOnly)
@@ -1574,6 +1761,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   let stateChanged = backfilledTransfers.length > 0
   const l4HardVetoes = new Set<string>()
+  const l4HardVetoReasons = new Map<string, string>()
   const executionEvents: PendingBuyExecutionEvent[] = []
   const cappedL4Completions: { symbol: string; detail: string }[] = []
   const executionAuditEvents: { symbol: string; status: string; reason: string; detail?: string | null }[] = []
@@ -1610,7 +1798,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     // PAPER-EXEC-FILL-GAP E5: an order-level block (validateOrder G5/G6/G7/G14) defers only this order and retries on
     // the next tick; it never vetoes the symbol from the L4 plan for the rest of the day.
-    if (['position_sector_cap', 'position_correlation_cap'].includes(reason)) l4HardVetoes.add(symbol)
+    if (['position_sector_cap', 'position_correlation_cap'].includes(reason)) { l4HardVetoes.add(symbol); l4HardVetoReasons.set(symbol, formatL4HardVetoReason(reason, detail)) }
     if (!shouldPersistActiveExecutionStatus(status)) return
     const transition = applyPendingBuyExecutionStatusUpdates(pendingBuys, [{ symbol, status, reason, detail }])
     pendingBuys = transition.allItems as PendingBuy[]
@@ -1727,6 +1915,20 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       continue
     }
 
+    if (haltedPendingSymbols.has(pending.symbol) || posHaltedResolution.halted.has(pending.symbol)) {
+      const haltedRecord = pendingHaltedResolution.halted.get(pending.symbol) ?? posHaltedResolution.halted.get(pending.symbol)
+      if (haltedRecord) {
+        await recordHaltedHoldingNoOrderEventOnce(env, {
+          tradeDate: today,
+          symbol: pending.symbol,
+          haltedRecord,
+          source: 'intraday_entry',
+          skippedPaths: ['intraday_buy'],
+        })
+      }
+      continue
+    }
+
     if (blockedSymbols.has(pending.symbol)) {
       console.warn(`[Intraday] ${pending.symbol} restricted execution gate`)
       recordExecutionEvent(pending.symbol, 'skipped', 'restricted_execution_gate', 'delisting_or_execution_block')
@@ -1793,6 +1995,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       const odd = (await batchGetExecutionOrderbooks([pending.symbol], {
         SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL, PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
         marketDataLotType: 'odd_lot',
+        oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+        oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+        oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
       })).get(pending.symbol)
       const validated = !odd
         ? { quote: null, reason: 'no_book' as const }
@@ -2301,10 +2506,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         `limit=${limitPrice};max_buy=${or15PricePlan.maxBuyPrice}`)
       continue
     }
+    const executionLotType = currentOhlc.lotType ?? 'board_lot'
     const executionBook = (await batchGetExecutionOrderbooks([pending.symbol], {
       SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL,
       PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
-      marketDataLotType: currentOhlc.lotType ?? 'board_lot',
+      marketDataLotType: executionLotType,
+      ...(executionLotType === 'odd_lot'
+        ? {
+          oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+          oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+          oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+        }
+        : {}),
     })).get(pending.symbol)
     if (!executionBook || executionBook.source !== 'shioaji') {
       recordActiveExecutionStatus(pending.symbol, 'quote_unavailable', 'execution_book_unavailable')
@@ -2432,9 +2645,20 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       priceRows: positionPriceRows,
       threshold: riskCfg.position.correlationThreshold,
       minimumOverlappingReturns: riskCfg.position.minCorrelationOverlap,
+      window: riskCfg.position.correlationWindow,
     })
     if (correlationRisk.status === 'blocked') {
       const detail = JSON.stringify(correlationRisk)
+      const waitingExit = isCorrelationWaitingForPairedExit({
+        candidateSymbol: pending.symbol,
+        blockingPeers: correlationRisk.blocking_peers,
+        plan: allocatorPlan.plan,
+      })
+      if (waitingExit) {
+        console.log(`[Intraday] ${pending.symbol}: correlated peer exiting via paired rule, defer (${detail})`)
+        recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'position_correlation_waiting_exit', detail)
+        continue
+      }
       console.log(`[Intraday] ${pending.symbol}: correlation cap reached, skip (${detail})`)
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'position_correlation_cap', detail)
       continue
@@ -2755,6 +2979,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       env: env as any,
       intent: orderIntent,
       snapshots: shadowSnapshots,
+      quoteMaxAgeMs,
       referencePrice: shadowBand.referencePrice,
       limitUp: shadowBand.limitUp ?? 0,
       limitDown: shadowBand.limitDown ?? 0,
@@ -3279,6 +3504,22 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       console.warn('[L2] Decision log failed:', e)
     }
 
+    // Live intake denominator (R33-NEW-37 §2): the portfolio value this buy was sized
+    // against. Written after every Paper write above; Paper never reads it, and a failed
+    // write only leaves that Live buy BLOCKED (paper_denominator_unavailable).
+    if (autoOrderId?.id != null) {
+      try {
+        await paperDomainDatabase(env).prepare(PAPER_ORDER_SIZING_INSERT)
+          .bind(autoOrderId.id, totalPortfolio).run()
+      } catch (error) {
+        console.warn(`[PaperEntry] paper_order_sizing_v1 write failed: order ${autoOrderId.id}`, error)
+        await writeSystemLog(opsDb, 'warn', 'paper-order-sizing',
+          'paper_order_sizing_v1 write failed', {
+            order_id: autoOrderId.id, error: error instanceof Error ? error.message : String(error),
+          })
+      }
+    }
+
     const lotTag = isOddLot ? ' [odd-lot]' : ''
     const exitNotification = paperSwingOwner
       ? `SL $${fillExit.initialStop.toFixed(1)} | Swing ${fillExit.owner} | ORL $${swingAuthorization!.orLow} | 20 sessions`
@@ -3318,12 +3559,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     await recordPendingBuyAuditOnly(env, today, pendingRunId, 'intraday_check', executionAuditEvents)
   }
   if (l4HardVetoes.size) {
-    const groups = new Map<string, string[]>()
+    const groups = new Map<string, { planId: string; reason: string; symbols: string[] }>()
     for (const item of pendingBuys) {
       const planId = planIdFromWatchPoints(item.watch_points)
-      if (planId && l4HardVetoes.has(item.symbol)) groups.set(planId, [...(groups.get(planId) ?? []), item.symbol])
+      if (planId && l4HardVetoes.has(item.symbol)) {
+        const vetoReason = l4HardVetoReasons.get(item.symbol) ?? 'execution_hard_risk_veto'
+        const key = `${planId}\0${vetoReason}`
+        const group = groups.get(key) ?? { planId, reason: vetoReason, symbols: [] }
+        group.symbols.push(item.symbol)
+        groups.set(key, group)
+      }
     }
-    for (const [planId, symbols] of groups) await requestL4Replan(env, planId, symbols, 'execution_hard_risk_veto')
+    for (const { planId, reason, symbols } of groups.values()) await requestL4Replan(env, planId, symbols, reason)
   }
   return holdingPoll
 }
@@ -3522,4 +3769,52 @@ export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossP
         error instanceof Error ? error.message : String(error))
     })
   }
+}
+
+/**
+ * Card #916 Part C.1: encode the true risk reason and counterparty into daily review restrictions
+ * (e.g. `position_correlation_cap:2412:0.7033`, `position_sector_cap:半導體:2/2`) instead of the
+ * generic `execution_hard_risk_veto`.
+ */
+export function formatL4HardVetoReason(reason: string, detail?: string | null): string {
+  const cleanReason = String(reason ?? '').trim()
+  if (cleanReason === 'position_correlation_cap') {
+    if (detail) {
+      try {
+        const parsed = JSON.parse(detail) as {
+          max_correlation_peer?: unknown
+          max_positive_correlation?: unknown
+          blocking_peers?: Array<{ symbol?: unknown; correlation?: unknown }>
+        }
+        const rawPeer = parsed?.max_correlation_peer ?? parsed?.blocking_peers?.[0]?.symbol
+        const peer = typeof rawPeer === 'string' ? rawPeer.trim() : ''
+        const rawCorr = parsed?.max_positive_correlation ?? parsed?.blocking_peers?.[0]?.correlation
+        const corr = typeof rawCorr === 'number' && Number.isFinite(rawCorr) ? rawCorr : null
+        if (peer) {
+          return corr != null ? `position_correlation_cap:${peer}:${corr.toFixed(4)}` : `position_correlation_cap:${peer}`
+        }
+      } catch {
+        // fallback to bare reason
+      }
+    }
+    return 'position_correlation_cap'
+  }
+  if (cleanReason === 'position_sector_cap') {
+    if (detail) {
+      const fields = Object.fromEntries(
+        detail.split(';').map((part) => {
+          const idx = part.indexOf('=')
+          return idx > 0 ? [part.slice(0, idx).trim(), part.slice(idx + 1).trim()] : ['', '']
+        }).filter(([k]) => Boolean(k)),
+      )
+      const sector = fields.sector?.trim()
+      if (sector) {
+        const holdings = fields.holdings?.trim()
+        const cap = fields.cap?.trim()
+        return holdings && cap ? `position_sector_cap:${sector}:${holdings}/${cap}` : `position_sector_cap:${sector}`
+      }
+    }
+    return 'position_sector_cap'
+  }
+  return cleanReason || 'execution_hard_risk_veto'
 }

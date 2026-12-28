@@ -1,0 +1,746 @@
+{
+  "canonical_market_index_daily": [
+    {
+      "as_of_date": "2026-11-16",
+      "close": 41040.08,
+      "date": "2026-11-16",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-17",
+      "close": 40092.11,
+      "date": "2026-11-17",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-18",
+      "close": 40194.91,
+      "date": "2026-11-18",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-19",
+      "close": 38426.89,
+      "date": "2026-11-19",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-20",
+      "close": 36033.29,
+      "date": "2026-11-20",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-23",
+      "close": 36811.89,
+      "date": "2026-11-23",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-24",
+      "close": 40122.35,
+      "date": "2026-11-24",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-25",
+      "close": 38195.43,
+      "date": "2026-11-25",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-26",
+      "close": 39151.81,
+      "date": "2026-11-26",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-27",
+      "close": 39308.08,
+      "date": "2026-11-27",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-30",
+      "close": 41119.55,
+      "date": "2026-11-30",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-01",
+      "close": 41540.04,
+      "date": "2026-12-01",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-02",
+      "close": 41252.01,
+      "date": "2026-12-02",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-03",
+      "close": 42043.09,
+      "date": "2026-12-03",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-04",
+      "close": 40963.46,
+      "date": "2026-12-04",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-07",
+      "close": 38886.28,
+      "date": "2026-12-07",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-08",
+      "close": 38976.81,
+      "date": "2026-12-08",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-09",
+      "close": 38633.29,
+      "date": "2026-12-09",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-10",
+      "close": 38880.12,
+      "date": "2026-12-10",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-11",
+      "close": 36814.39,
+      "date": "2026-12-11",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-14",
+      "close": 37028.17,
+      "date": "2026-12-14",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-15",
+      "close": 36102.06,
+      "date": "2026-12-15",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-16",
+      "close": 36866.52,
+      "date": "2026-12-16",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-17",
+      "close": 38267.23,
+      "date": "2026-12-17",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-18",
+      "close": 38437.38,
+      "date": "2026-12-18",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-21",
+      "close": 39520.69,
+      "date": "2026-12-21",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-22",
+      "close": 38667.49,
+      "date": "2026-12-22",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-23",
+      "close": 37271.13,
+      "date": "2026-12-23",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-12-24",
+      "close": 38040.02,
+      "date": "2026-12-24",
+      "source": "finlab.taiex_total_index",
+      "symbol": "TWII"
+    },
+    {
+      "as_of_date": "2026-11-16",
+      "close": 319.12,
+      "date": "2026-11-16",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-17",
+      "close": 306.61,
+      "date": "2026-11-17",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-18",
+      "close": 307.55,
+      "date": "2026-11-18",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-19",
+      "close": 285.33,
+      "date": "2026-11-19",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-20",
+      "close": 263.31,
+      "date": "2026-11-20",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-23",
+      "close": 270.9,
+      "date": "2026-11-23",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-24",
+      "close": 293.23,
+      "date": "2026-11-24",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-25",
+      "close": 275.97,
+      "date": "2026-11-25",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-26",
+      "close": 289.84,
+      "date": "2026-11-26",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-27",
+      "close": 285.77,
+      "date": "2026-11-27",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-11-30",
+      "close": 303.09,
+      "date": "2026-11-30",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-01",
+      "close": 317.46,
+      "date": "2026-12-01",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-02",
+      "close": 310.92,
+      "date": "2026-12-02",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-03",
+      "close": 324.92,
+      "date": "2026-12-03",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-04",
+      "close": 317.9,
+      "date": "2026-12-04",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-07",
+      "close": 300.13,
+      "date": "2026-12-07",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-08",
+      "close": 304.39,
+      "date": "2026-12-08",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-09",
+      "close": 302.13,
+      "date": "2026-12-09",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-10",
+      "close": 310.27,
+      "date": "2026-12-10",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-11",
+      "close": 290.7,
+      "date": "2026-12-11",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-14",
+      "close": 286.98,
+      "date": "2026-12-14",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-15",
+      "close": 280.77,
+      "date": "2026-12-15",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-16",
+      "close": 290.92,
+      "date": "2026-12-16",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-17",
+      "close": 303.62,
+      "date": "2026-12-17",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-18",
+      "close": 300.16,
+      "date": "2026-12-18",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-21",
+      "close": 304.8,
+      "date": "2026-12-21",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-22",
+      "close": 304.01,
+      "date": "2026-12-22",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-23",
+      "close": 289.94,
+      "date": "2026-12-23",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    },
+    {
+      "as_of_date": "2026-12-24",
+      "close": 290.22,
+      "date": "2026-12-24",
+      "source": "tpex.openapi.tpex_index",
+      "symbol": "TWOII"
+    }
+  ],
+  "lookback_start": "2026-11-16",
+  "market_breadth": [
+    {
+      "advance_ratio": 0.10869565217391304,
+      "bull_alignment_pct": 8.33,
+      "date": "2026-11-16"
+    },
+    {
+      "advance_ratio": 0.1937244201909959,
+      "bull_alignment_pct": 8.17,
+      "date": "2026-11-17"
+    },
+    {
+      "advance_ratio": 0.42876588021778583,
+      "bull_alignment_pct": 7.23,
+      "date": "2026-11-18"
+    },
+    {
+      "advance_ratio": 0.08152173913043478,
+      "bull_alignment_pct": 6.59,
+      "date": "2026-11-19"
+    },
+    {
+      "advance_ratio": 0.03972911963882619,
+      "bull_alignment_pct": 4.25,
+      "date": "2026-11-20"
+    },
+    {
+      "advance_ratio": 0.6109601449275363,
+      "bull_alignment_pct": 2.85,
+      "date": "2026-11-23"
+    },
+    {
+      "advance_ratio": 0.9464687359424202,
+      "bull_alignment_pct": 2.38,
+      "date": "2026-11-24"
+    },
+    {
+      "advance_ratio": 0.06596906278434941,
+      "bull_alignment_pct": 1.98,
+      "date": "2026-11-25"
+    },
+    {
+      "advance_ratio": 0.8337098960686851,
+      "bull_alignment_pct": 1.86,
+      "date": "2026-11-26"
+    },
+    {
+      "advance_ratio": 0.37534121929026387,
+      "bull_alignment_pct": 2.04,
+      "date": "2026-11-27"
+    },
+    {
+      "advance_ratio": 0.7647325475974615,
+      "bull_alignment_pct": 2.86,
+      "date": "2026-11-30"
+    },
+    {
+      "advance_ratio": 0.6708918062471707,
+      "bull_alignment_pct": 3.27,
+      "date": "2026-12-01"
+    },
+    {
+      "advance_ratio": 0.2292328642759873,
+      "bull_alignment_pct": 4.03,
+      "date": "2026-12-02"
+    },
+    {
+      "advance_ratio": 0.8200817810086325,
+      "bull_alignment_pct": 4.33,
+      "date": "2026-12-03"
+    },
+    {
+      "advance_ratio": 0.26757990867579906,
+      "bull_alignment_pct": 5.32,
+      "date": "2026-12-04"
+    },
+    {
+      "advance_ratio": 0.11568358481938729,
+      "bull_alignment_pct": 5.39,
+      "date": "2026-12-07"
+    },
+    {
+      "advance_ratio": 0.7155921353452218,
+      "bull_alignment_pct": 5.3,
+      "date": "2026-12-08"
+    },
+    {
+      "advance_ratio": 0.2885230909922268,
+      "bull_alignment_pct": 5.49,
+      "date": "2026-12-09"
+    },
+    {
+      "advance_ratio": 0.7714675147660155,
+      "bull_alignment_pct": 5.43,
+      "date": "2026-12-10"
+    },
+    {
+      "advance_ratio": 0.08018223234624146,
+      "bull_alignment_pct": 5.02,
+      "date": "2026-12-11"
+    },
+    {
+      "advance_ratio": 0.3712984054669704,
+      "bull_alignment_pct": 5.43,
+      "date": "2026-12-14"
+    },
+    {
+      "advance_ratio": 0.20437956204379562,
+      "bull_alignment_pct": 4.92,
+      "date": "2026-12-15"
+    },
+    {
+      "advance_ratio": 0.6473254759746147,
+      "bull_alignment_pct": 4.62,
+      "date": "2026-12-16"
+    },
+    {
+      "advance_ratio": 0.779491833030853,
+      "bull_alignment_pct": 4.45,
+      "date": "2026-12-17"
+    },
+    {
+      "advance_ratio": 0.5210122006326254,
+      "bull_alignment_pct": 5.62,
+      "date": "2026-12-18"
+    },
+    {
+      "advance_ratio": 0.7512460353420933,
+      "bull_alignment_pct": 6.45,
+      "date": "2026-12-21"
+    },
+    {
+      "advance_ratio": 0.41739130434782606,
+      "bull_alignment_pct": 7.47,
+      "date": "2026-12-22"
+    },
+    {
+      "advance_ratio": 0.21023765996343693,
+      "bull_alignment_pct": 8.15,
+      "date": "2026-12-23"
+    },
+    {
+      "advance_ratio": 0.6033697632058288,
+      "bull_alignment_pct": 8.87,
+      "date": "2026-12-24"
+    }
+  ],
+  "market_risk": [
+    {
+      "date": "2026-11-16",
+      "risk_score": 62,
+      "twii_bias": -7.44,
+      "twii_vol20": 42.91
+    },
+    {
+      "date": "2026-11-17",
+      "risk_score": 72,
+      "twii_bias": -8.85,
+      "twii_vol20": 43.12
+    },
+    {
+      "date": "2026-11-18",
+      "risk_score": 79,
+      "twii_bias": -7.93,
+      "twii_vol20": 43.28
+    },
+    {
+      "date": "2026-11-19",
+      "risk_score": 86,
+      "twii_bias": -11.18,
+      "twii_vol20": 45.16
+    },
+    {
+      "date": "2026-11-20",
+      "risk_score": 94,
+      "twii_bias": -15.65,
+      "twii_vol20": 48.19
+    },
+    {
+      "date": "2026-11-23",
+      "risk_score": 100,
+      "twii_bias": -12.89,
+      "twii_vol20": 49.59
+    },
+    {
+      "date": "2026-11-24",
+      "risk_score": 82,
+      "twii_bias": -4.38,
+      "twii_vol20": 59.89
+    },
+    {
+      "date": "2026-11-25",
+      "risk_score": 87,
+      "twii_bias": -8,
+      "twii_vol20": 60.74
+    },
+    {
+      "date": "2026-11-26",
+      "risk_score": 74,
+      "twii_bias": -4.87,
+      "twii_vol20": 61.92
+    },
+    {
+      "date": "2026-11-27",
+      "risk_score": 74,
+      "twii_bias": -3.8,
+      "twii_vol20": 61.74
+    },
+    {
+      "date": "2026-11-30",
+      "risk_score": 51,
+      "twii_bias": 1.1,
+      "twii_vol20": 64.32
+    },
+    {
+      "date": "2026-12-01",
+      "risk_score": 51,
+      "twii_bias": 2.36,
+      "twii_vol20": 63.4
+    },
+    {
+      "date": "2026-12-02",
+      "risk_score": 46,
+      "twii_bias": 1.86,
+      "twii_vol20": 63.39
+    },
+    {
+      "date": "2026-12-03",
+      "risk_score": 36,
+      "twii_bias": 3.75,
+      "twii_vol20": 62.77
+    },
+    {
+      "date": "2026-12-04",
+      "risk_score": 38,
+      "twii_bias": 0.93,
+      "twii_vol20": 61.25
+    },
+    {
+      "date": "2026-12-07",
+      "risk_score": 67,
+      "twii_bias": -3.86,
+      "twii_vol20": 61.45
+    },
+    {
+      "date": "2026-12-08",
+      "risk_score": 66,
+      "twii_bias": -3.19,
+      "twii_vol20": 60.63
+    },
+    {
+      "date": "2026-12-09",
+      "risk_score": 74,
+      "twii_bias": -3.36,
+      "twii_vol20": 58.85
+    },
+    {
+      "date": "2026-12-10",
+      "risk_score": 71,
+      "twii_bias": -2.23,
+      "twii_vol20": 58.55
+    },
+    {
+      "date": "2026-12-11",
+      "risk_score": 87,
+      "twii_bias": -6.62,
+      "twii_vol20": 60.53
+    },
+    {
+      "date": "2026-12-14",
+      "risk_score": 62,
+      "twii_bias": -5.6,
+      "twii_vol20": 57.42
+    },
+    {
+      "date": "2026-12-15",
+      "risk_score": 72,
+      "twii_bias": -7.49,
+      "twii_vol20": 57.51
+    },
+    {
+      "date": "2026-12-16",
+      "risk_score": 62,
+      "twii_bias": -5.12,
+      "twii_vol20": 58.17
+    },
+    {
+      "date": "2026-12-17",
+      "risk_score": 56,
+      "twii_bias": -1.5,
+      "twii_vol20": 57.89
+    },
+    {
+      "date": "2026-12-18",
+      "risk_score": 43,
+      "twii_bias": -1.37,
+      "twii_vol20": 52.97
+    },
+    {
+      "date": "2026-12-21",
+      "risk_score": 33,
+      "twii_bias": 1.06,
+      "twii_vol20": 53.29
+    },
+    {
+      "date": "2026-12-22",
+      "risk_score": 38,
+      "twii_bias": -0.94,
+      "twii_vol20": 44.6
+    },
+    {
+      "date": "2026-12-23",
+      "risk_score": 36,
+      "twii_bias": -4.4,
+      "twii_vol20": 43.12
+    },
+    {
+      "date": "2026-12-24",
+      "risk_score": 33,
+      "twii_bias": -2.29,
+      "twii_vol20": 42.82
+    }
+  ],
+  "signal_dates": [
+    "2026-12-14",
+    "2026-12-15",
+    "2026-12-16",
+    "2026-12-17",
+    "2026-12-18",
+    "2026-12-21",
+    "2026-12-22",
+    "2026-12-23",
+    "2026-12-24"
+  ],
+  "window": "2026-12-14..2026-12-24"
+}

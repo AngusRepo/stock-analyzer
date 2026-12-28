@@ -253,6 +253,14 @@ def maintain_production_hmm(payload: dict) -> dict:
     return maintain_hmm(payload)
 
 
+@app.function(cpu=1, memory=2048, timeout=300, max_containers=1, retries=0)
+def maintain_shadow_hmm_v4(payload: dict) -> dict:
+    """Bounded shadow HMM v4 maintenance (board#733 S4); writes `market_regime_shadow_v4/` only."""
+    _setup_env()
+    from app.hmm_shadow_maintenance import maintain_shadow_v4
+    return maintain_shadow_v4(payload)
+
+
 def _get_gcs_bucket_name() -> str | None:
     return get_gcs_bucket_name()
 
@@ -932,9 +940,9 @@ def retrain_orchestrator(payload: dict) -> dict:
         from services.active8_release_training_contract import (
             RELEASE_ARTIFACT_LIFECYCLE_TARGETS,
             RELEASE_TRAIN_GROUPS,
+            release_model_payload_from_contract,
             validate_release_training_contract,
         )
-        from services.active8_release_model_profiles import release_model_payload
 
         verified_release_contract = validate_release_training_contract(release_training_contract)
         if str(verified_release_contract.get("run_date") or "") != str(run_date or ""):
@@ -949,10 +957,11 @@ def retrain_orchestrator(payload: dict) -> dict:
             "models": verified_release_contract["models"],
             "configuration_selection": verified_release_contract["configuration_selection"],
             "validation": verified_release_contract["validation"],
+            **({"deployment_epochs": verified_release_contract["deployment_epochs"]}
+               if "deployment_epochs" in verified_release_contract else {}),
         }
     def _release_model_payload(model_name):
-        return release_model_payload(model_name,
-            schema_version=verified_release_contract["model_profile_schema_version"])
+        return release_model_payload_from_contract(verified_release_contract, model_name)
 
     artifact_lifecycle_contracts = payload.get("artifact_lifecycle_contracts") or {}
     if artifact_lifecycle_targets:
@@ -1269,11 +1278,16 @@ def retrain_orchestrator(payload: dict) -> dict:
                     model_payload=_release_model_payload)
             except Exception as exc:  # noqa: BLE001 - each variant then has no receipt; completion fails closed.
                 variant_children = {alias: {"error": f"{type(exc).__name__}:{str(exc)[:300]}"} for alias in release_variants}
+            variant_functions = {
+                variant_release.RELEASE_FUNCTION: train_tree_variant_challenger_release,
+                variant_release.MODERNNCA_FUNCTION: train_modernnca_universal,
+                variant_release.MASTER_FUNCTION: train_master_universal,
+            }
             for alias, child in variant_children.items():
                 if child.get("error"):
                     market_challenger_results[alias] = {"model": alias, "error": child["error"]}
                     continue
-                fn_obj = train_master_universal if child.get("function") == "train_master_universal" else train_tree_variant_challenger_release
+                fn_obj = variant_functions[child["function"]]
                 market_challenger_handles[alias] = (
                     journal.spawn("challenger/" + alias, fn_obj.spawn, child["payload"])
                     if journal is not None else fn_obj.spawn(child["payload"]))
@@ -2255,7 +2269,7 @@ def _pipeline_runtime_expected_symbols(
     sequence_rows: list[dict],
 ) -> list[str]:
     """Resolve the canonical symbol owner for each runtime alpha family."""
-    if model_name in ("GNN", "ALSTM", "ModernNCA", "MASTER", "MASTER_RESID3"):
+    if model_name in ("GNN", "ALSTM", "ModernNCA", "ModernNCA_MKT16O", "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"):
         return list(expected_symbols)
     return [
         str(row.get("symbol") or row.get("stock_id") or "").strip()
@@ -2467,17 +2481,22 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
     stage_journal = SCOPE.get()
     stage_namespace = namespace(payload) if stage_journal is not None else None
 
+    _timexer_receipts: dict[bool, dict] = {}
+
     def _timexer_predict(*, shadow: bool = False, **kwargs):
         # The validated research recipe is CUDA/high precision. Keep the
         # expensive GPU allocation separate from CPU feature/graph stages.
         # A shadow candidate waits for the GPU only up to its shorter limit.
         gpu_input = {**kwargs, "feature_source": payload.get("timexer_feature_source"),
-            "signal_date": payload["run_date"]}
+            "signal_date": payload["run_date"],
+            "expected_sessions": payload.get("expected_sessions")}
         if payload.get("timexer_pit_feature_sources"):
             # Only on days with a PIT-trained TimeXer, so legacy stage digests are unchanged.
             gpu_input["pit_feature_sources"] = payload["timexer_pit_feature_sources"]
         result = (stage_journal.gpu(gpu_input, shadow=shadow) if stage_journal is not None
                   else timexer_universal_predict.remote(gpu_input))
+        if isinstance(result, dict) and isinstance(result.get("receipt"), dict):
+            _timexer_receipts[shadow] = result["receipt"]
         return result["results"]
 
     def _timexer() -> dict:
@@ -2486,8 +2505,10 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             return _sequence_skip("TimeXer")
         results = _timexer_predict(series_list=series, horizon_used=5,
             version=active_versions["TimeXer"], artifact_identity=_artifact_identity("TimeXer"))
+        receipt = _timexer_receipts.get(False)
         return {"results":results, "n_input":len(series),
-                "n_success":sum(row.get("available") is True for row in results)}
+                "n_success":sum(row.get("available") is True for row in results),
+                **({"receipt": receipt} if isinstance(receipt, dict) else {})}
 
     def _dlinear() -> dict:
         series = _sequence_input("DLinear")
@@ -2536,21 +2557,26 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         identity = _artifact_identity("ALSTM")
         if str(entry.get("version") or "") != str(identity.get("version") or ""):
             raise ValueError("pipeline_modal_alstm_pool_identity_mismatch")
-        return alstm_batch_predict(payloads, signal_date=str(payload["run_date"]), entry=entry)
+        return alstm_batch_predict(
+            payloads,
+            signal_date=str(payload["run_date"]),
+            entry=entry,
+            expected_sessions=payload.get("expected_sessions"),
+        )
 
-    def _modernnca() -> dict:
-        if not _is_active("ModernNCA"):
-            return _skip("ModernNCA retired by model_pool")
+    def _modernnca(alias: str = "ModernNCA") -> dict:
+        if not _is_active(alias):
+            return _skip(f"{alias} retired by model_pool")
         from app.modernnca_training import modernnca_batch_predict
-        entry = (frozen_pool.get("models") or {}).get("ModernNCA") or {}
-        identity = _artifact_identity("ModernNCA")
+        entry = (frozen_pool.get("models") or {}).get(alias) or {}
+        identity = _artifact_identity(alias)
         if str(entry.get("version") or "") != str(identity.get("version") or ""):
-            raise ValueError("pipeline_modal_modernnca_pool_identity_mismatch")
+            raise ValueError(f"pipeline_modal_{alias.lower()}_pool_identity_mismatch")
         return _with_r33_prep(
             lambda: modernnca_batch_predict(
                 payloads,
                 signal_date=str(payload["run_date"]),
-                entry=entry,
+                entry={**entry, "model_name": alias},
             )
         )
 
@@ -2596,9 +2622,12 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "patchtst_universal_predict": (_patchtst, _is_active("PatchTST")),
         "itransformer_universal_predict": (_itransformer, _is_active("iTransformer")),
         "alstm_universal_predict": (_alstm, _is_active("ALSTM")),
-        "modernnca_universal_predict": (_modernnca, _is_active("ModernNCA")),
+        "modernnca_universal_predict": (lambda: _modernnca("ModernNCA"), _is_active("ModernNCA")),
+        "modernnca_mkt16o_universal_predict": (lambda: _modernnca("ModernNCA_MKT16O"), _is_active("ModernNCA_MKT16O")),
         "master_universal_predict": (lambda: _master("MASTER"), _is_active("MASTER")),
         "master_resid3_universal_predict": (lambda: _master("MASTER_RESID3"), _is_active("MASTER_RESID3")),
+        "master_mkt16o_universal_predict": (lambda: _master("MASTER_MKT16O"), _is_active("MASTER_MKT16O")),
+        "master_resid3_mkt16o_universal_predict": (lambda: _master("MASTER_RESID3_MKT16O"), _is_active("MASTER_RESID3_MKT16O")),
         "active8_sequence_shadow_predict": (_active8_sequence_shadows, False),
     }
     outputs: dict[str, object] = {}
@@ -2681,8 +2710,11 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "iTransformer": "itransformer_universal_predict",
         "ALSTM": "alstm_universal_predict",
         "ModernNCA": "modernnca_universal_predict",
+        "ModernNCA_MKT16O": "modernnca_mkt16o_universal_predict",
         "MASTER": "master_universal_predict",
         "MASTER_RESID3": "master_resid3_universal_predict",
+        "MASTER_MKT16O": "master_mkt16o_universal_predict",
+        "MASTER_RESID3_MKT16O": "master_resid3_mkt16o_universal_predict",
     }
     for model_name, output_key in runtime_output_keys.items():
         if not _is_active(model_name):
@@ -2740,8 +2772,11 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "itransformer_raw": outputs.get("itransformer_universal_predict") or {"results": []},
         "alstm_raw": outputs.get("alstm_universal_predict") or {"results": []},
         "modernnca_raw": outputs.get("modernnca_universal_predict") or {"results": []},
+        "modernnca_mkt16o_raw": outputs.get("modernnca_mkt16o_universal_predict") or {"results": []},
         "master_raw": outputs.get("master_universal_predict") or {"results": []},
         "master_resid3_raw": outputs.get("master_resid3_universal_predict") or {"results": []},
+        "master_mkt16o_raw": outputs.get("master_mkt16o_universal_predict") or {"results": []},
+        "master_resid3_mkt16o_raw": outputs.get("master_resid3_mkt16o_universal_predict") or {"results": []},
         "active8_sequence_shadow_raw": outputs.get("active8_sequence_shadow_predict")
         or {
             "schema_version": "active8-sequence-shadow-bundle-v1",
@@ -4516,6 +4551,8 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 "test_samples": tracking.get("oos_samples"),
                 "oof_artifact": oof_artifact.get("path"),
                 "artifact_checksum": oof_artifact.get("payload_checksum"),
+                **({"metadata_path": str(partial["metadata_path"])}
+                   if str(partial.get("metadata_path") or "").strip() else {}),
                 **coverage,
             }
         from app.oof_forward_source_contract import assess_fold_forward_sources
@@ -4673,8 +4710,14 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             date_ic_cache[path] = list(evidence.get("date_cluster_ics") or [])
         return date_ic_cache[path]
 
+    from app.oof_forward_source_contract import assess_orchestrator_roster_policy
+    roster_policy = assess_orchestrator_roster_policy(
+        profile_schema=profile_schema,
+        models=models,
+        active8_models=active8_models,
+    )
     per_model_promotion_evidence = {}
-    for model_name in active8_models:
+    for model_name in roster_policy["evidence_models"]:
         fold_metrics = []
         artifact_contract_gaps = []
         for window_result in all_results:
@@ -4787,7 +4830,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         aggregate["oof_ready_folds"] == len(all_results)
         and not aggregate["oof_failed_folds"]
         and not model_coverage["unsupported_models"]
-        and list(models) == list(active8_models)
+        and roster_policy["roster_ready"]
     )
 
     # Persist to GCS
@@ -5612,11 +5655,13 @@ def _post_worker_scheduler_callback(payload: dict, result: dict, status: str, su
             {
                 "X-Controller-Token": controller_token,
                 "Content-Type": "application/json",
+                "User-Agent": "stockvision-modal/1.0",
             }
             if use_controller_callback
             else {
                 "Authorization": f"Bearer {callback_token}",
                 "Content-Type": "application/json",
+                "User-Agent": "stockvision-modal/1.0",
             }
         ),
         method="POST",
@@ -6116,23 +6161,31 @@ def fastapi_app():
 def timexer_universal_predict(payload: dict) -> dict:
     """Immutable official TimeXer inference; no fit or publication side effects."""
     _setup_env()
+    import sys
     from app.timexer_inference import batch_predict
     from app.pipeline_prediction_stages import GPU_SCHEMA, GCSStore, run_gpu_stage
+    _batch_with_receipt = getattr(sys.modules.get("app.timexer_inference"), "batch_predict_with_receipt", None)
+    def _call_timexer(source):
+        if callable(_batch_with_receipt):
+            return _batch_with_receipt(**source)
+        return batch_predict(**source), None
     def predict(source):
         if payload.get('schema_version') == GPU_SCHEMA:
             expected = payload['reference'].get('expected_source_sha')
             if not expected or os.environ.get('STOCKVISION_SOURCE_SHA') != expected:
                 raise ValueError('pipeline_stage_gpu_source_sha_mismatch')
-        rows = batch_predict(**source)
+        rows, receipt = _call_timexer(source)
         return {"results": rows, "n_input": len(source["series_list"]),
-                "n_success": sum(row.get("available") is True for row in rows)}
+                "n_success": sum(row.get("available") is True for row in rows),
+                **({"receipt": receipt} if isinstance(receipt, dict) else {})}
     if payload.get('schema_version') == GPU_SCHEMA:
         from google.cloud import storage
         return run_gpu_stage(GCSStore(storage.Client().bucket(_get_gcs_bucket_name())), payload,
             predict=predict, resume=pipeline_prediction_bundle.spawn)
-    results = batch_predict(**payload)
+    results, receipt = _call_timexer(payload)
     return {"results":results, "n_input":len(payload["series_list"]),
-            "n_success":sum(row.get("available") is True for row in results)}
+            "n_success":sum(row.get("available") is True for row in results),
+            **({"receipt": receipt} if isinstance(receipt, dict) else {})}
 
 
 # Steps replay on device-resident windows from one Python thread: the R33 run used 1 of 8 requested cores.

@@ -119,10 +119,15 @@ class _StrategyMiningD1Writer:
 
 _d1_writer = _StrategyMiningD1Writer()
 _LAST_CANARY_SUMMARY: dict[str, Any] | None = None
+_LAST_ERROR_SUMMARY: str | None = None
 
 
 def get_last_canary_summary() -> dict[str, Any] | None:
     return dict(_LAST_CANARY_SUMMARY) if isinstance(_LAST_CANARY_SUMMARY, dict) else None
+
+
+def get_last_error_summary() -> str | None:
+    return _LAST_ERROR_SUMMARY
 
 
 def _peak_memory_mb() -> float:
@@ -900,69 +905,126 @@ def _attempt_ledgers(telemetry: dict[str, Any] | None, *, include_current: bool)
     return ledgers
 
 
-def _insert_run(run_id: str, run_date: str, cadence: str, args: argparse.Namespace) -> dict[str, Any]:
+def _insert_run(
+    run_id: str,
+    run_date: str,
+    cadence: str,
+    args: argparse.Namespace | None,
+    *,
+    status: str = "running",
+    telemetry_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     # A Cloud Run task retry reuses the run_id. INSERT OR REPLACE would drop the ledger an earlier
     # attempt recorded (its holdout may already have been opened), so it is carried forward.
-    status, existing = _existing_run_row(run_id)
+    prev_status, existing = _existing_run_row(run_id)
     carried = _attempt_ledgers(existing, include_current=True)
-    started: dict[str, Any] = {"started_at": _now_tw().isoformat(), "attempt_protocol": ATTEMPT_PROTOCOL}
-    if carried:
+    started: dict[str, Any] = (
+        dict(telemetry_override)
+        if telemetry_override is not None
+        else {"started_at": _now_tw().isoformat(), "attempt_protocol": ATTEMPT_PROTOCOL}
+    )
+    if carried and "previous_attempt_ledgers" not in started:
         started["previous_attempt_ledgers"] = carried
-    if _attempt_left_unknown_family(status, existing):
+    if _attempt_left_unknown_family(prev_status, existing) and "previous_attempt_incomplete" not in started:
         # An earlier attempt may have opened the holdout without leaving a ledger: this run's
         # family stays unknown (promotion-blocking) for good, a retry must not wash that out.
         started["previous_attempt_incomplete"] = True
-    pool_paths = _resolve_feature_pool_paths(MONTHLY_CONFIG)
-    registry_path = Path(getattr(args, "feature_registry", "") or pool_paths["registry"])
-    registry = _load_json(registry_path)
-    reg_summary = registry.get("summary") if isinstance(registry.get("summary"), dict) else {}
-    reg_eligible = reg_summary.get("eligible_counts") if isinstance(reg_summary.get("eligible_counts"), dict) else {}
-    reg_roles = reg_summary.get("selector_role_counts") if isinstance(reg_summary.get("selector_role_counts"), dict) else {}
-    promotion = _load_json(PROMOTION_CONTRACT)
-    feature_pool = promotion.get("feature_pool_policy") or {}
-    role_counts = feature_pool.get("selector_role_counts") or {}
-    feature_pool_count = int(
-        reg_eligible.get("eligible_for_alpha_mining")
-        if reg_eligible.get("eligible_for_alpha_mining") is not None
-        else (feature_pool.get("eligible_for_alpha_mining") or 0)
-    )
-    core_prior_count = int(
-        reg_summary.get("core_prior_count")
-        if reg_summary.get("core_prior_count") is not None
-        else (reg_roles.get("core_prior") if reg_roles.get("core_prior") is not None else (role_counts.get("core_prior") or 0))
-    )
-    evidence_watch_count = int(
-        reg_summary.get("evidence_watch_count")
-        if reg_summary.get("evidence_watch_count") is not None
-        else (
-            reg_roles.get("evidence_watch")
-            if reg_roles.get("evidence_watch") is not None
-            else (role_counts.get("evidence_watch") or 0)
+
+    feature_registry_version = "unavailable"
+    feature_pool_count = 0
+    core_prior_count = 0
+    evidence_watch_count = 0
+    try:
+        pool_paths = _resolve_feature_pool_paths(MONTHLY_CONFIG)
+        registry_path = Path(getattr(args, "feature_registry", "") or pool_paths["registry"])
+        registry = _load_json(registry_path)
+        reg_summary = registry.get("summary") if isinstance(registry.get("summary"), dict) else {}
+        reg_eligible = reg_summary.get("eligible_counts") if isinstance(reg_summary.get("eligible_counts"), dict) else {}
+        reg_roles = reg_summary.get("selector_role_counts") if isinstance(reg_summary.get("selector_role_counts"), dict) else {}
+        promotion = _load_json(PROMOTION_CONTRACT)
+        feature_pool = promotion.get("feature_pool_policy") or {}
+        role_counts = feature_pool.get("selector_role_counts") or {}
+        feature_registry_version = str(registry.get("schema_version") or registry_path.stem)
+        feature_pool_count = int(
+            reg_eligible.get("eligible_for_alpha_mining")
+            if reg_eligible.get("eligible_for_alpha_mining") is not None
+            else (feature_pool.get("eligible_for_alpha_mining") or 0)
         )
-    )
+        core_prior_count = int(
+            reg_summary.get("core_prior_count")
+            if reg_summary.get("core_prior_count") is not None
+            else (reg_roles.get("core_prior") if reg_roles.get("core_prior") is not None else (role_counts.get("core_prior") or 0))
+        )
+        evidence_watch_count = int(
+            reg_summary.get("evidence_watch_count")
+            if reg_summary.get("evidence_watch_count") is not None
+            else (
+                reg_roles.get("evidence_watch")
+                if reg_roles.get("evidence_watch") is not None
+                else (role_counts.get("evidence_watch") or 0)
+            )
+        )
+    except Exception:
+        if status == "running":
+            raise
+
+    config_payload = vars(args) if args is not None else {}
     _d1_writer.execute(
         """
         INSERT OR REPLACE INTO strategy_mining_runs (
           run_id, run_date, cadence, algorithm, feature_registry_version,
           feature_pool_count, core_prior_count, evidence_watch_count,
           config_json, telemetry_json, status, decision_effect, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'research_only', CURRENT_TIMESTAMP)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'research_only', CURRENT_TIMESTAMP)
         """,
         [
             run_id,
             run_date,
             cadence,
             "pymoo_nsga3_novelty",
-            str(registry.get("schema_version") or registry_path.stem),
+            feature_registry_version,
             feature_pool_count,
             core_prior_count,
             evidence_watch_count,
-            _json_dumps(vars(args)),
+            _json_dumps(config_payload),
             _json_dumps(started),
+            status,
         ],
         timeout=60.0,
     )
     return started
+
+
+def _record_startup_failure_run(
+    *,
+    run_id: str,
+    run_date: str,
+    cadence: str,
+    stage: str,
+    exc: BaseException,
+    started: float,
+    args: argparse.Namespace | None = None,
+) -> None:
+    """Persist an error row in strategy_mining_runs when setup/import fails before _insert_run."""
+    telemetry = {
+        "failed_at": _now_tw().isoformat(),
+        "runtime_seconds": round(time.time() - started, 3),
+        "stage": stage,
+        "error_type": type(exc).__name__,
+        "error": str(exc)[:2000],
+        "attempt_protocol": ATTEMPT_PROTOCOL,
+    }
+    try:
+        _insert_run(
+            run_id,
+            run_date,
+            cadence,
+            args,
+            status="error",
+            telemetry_override=telemetry,
+        )
+    except Exception:
+        LOGGER.exception("failed to persist strategy mining startup error row run_id=%s stage=%s", run_id, stage)
 
 
 def _mark_search_started(run_id: str, started: dict[str, Any]) -> dict[str, Any]:
@@ -1703,6 +1765,7 @@ def _run_strategy_mining() -> int:
             }
             _assert_d1_params("run_insert", [("", [_json_dumps(vars(args)), _json_dumps(started_row)])])
         else:
+            current_stage = "insert_run"
             started_row = _insert_run(run_id, run_date, cadence, args) or {}
     except Exception as exc:
         if canary_tmp_dir is not None:
@@ -1726,6 +1789,16 @@ def _run_strategy_mining() -> int:
             LOGGER.exception("strategy mining canary failed during setup run_id=%s", run_id)
             print(json.dumps(canary_summary, ensure_ascii=False, default=_json_default))
             return 1
+        if current_stage != "insert_run":
+            _record_startup_failure_run(
+                run_id=run_id,
+                run_date=run_date,
+                cadence=cadence,
+                stage=current_stage,
+                exc=exc,
+                started=started,
+                args=args,
+            )
         raise
 
     previous_sigterm = _install_sigterm_handler()
@@ -1914,6 +1987,8 @@ def _run_strategy_mining() -> int:
         print(json.dumps({"status": "completed", "run_id": run_id, **telemetry}, ensure_ascii=False, default=_json_default))
         return 0
     except (Exception, StrategyMiningTerminated) as exc:
+        global _LAST_ERROR_SUMMARY
+        _LAST_ERROR_SUMMARY = f"{type(exc).__name__}:{exc}"[:2000]
         _TERMINATED_BY_SIGNAL = isinstance(exc, StrategyMiningTerminated)
         if canary:
             if current_stage in canary_checks:
@@ -1968,16 +2043,23 @@ def _run_strategy_mining() -> int:
 
 
 def main() -> int:
-    global _LAST_CANARY_SUMMARY
+    # F4: Modal mounts this file without `pg_mirror/`; only install on Cloud Run Job runtime.
+    if os.environ.get("CLOUD_RUN_JOB", "").strip():
+        from pg_mirror.hook import install as install_pg_mirror_hook
+
+        install_pg_mirror_hook(source="controller:strategy-mining-research")
+    global _LAST_CANARY_SUMMARY, _LAST_ERROR_SUMMARY
     started = time.time()
     canary = _is_canary_mode()
     _LAST_CANARY_SUMMARY = None
+    _LAST_ERROR_SUMMARY = None
     terminal_error: str | None = None
     try:
         exit_code = int(_run_strategy_mining())
     except Exception as exc:  # Includes setup/login/import failures before the inner run ledger exists.
         exit_code = 1
         terminal_error = f"{type(exc).__name__}:{exc}"
+        _LAST_ERROR_SUMMARY = terminal_error[:2000]
         LOGGER.exception("strategy mining failed before the run ledger was initialized")
         if canary:
             run_date = os.environ.get("STRATEGY_MINING_RUN_DATE", "").strip() or _now_tw().date().isoformat()

@@ -37,6 +37,7 @@ from services.price_horizon_projection_contract import (
 )
 from services.fusion_market_context import (
     MARKET_CONTEXT_FEATURE_NAMES,
+    REQUIRED_CONTINUOUS_MARKET_CONTEXT_FEATURES,
     market_context_feature_values,
     market_regime_bucket,
 )
@@ -255,16 +256,22 @@ def _feature_vector(row: dict[str, Any]) -> dict[str, float] | None:
     l4_available = 1.0 if l4_value is not None else 0.0
     if l4_value is None:
         l4_value = 0.0
+    market_features = market_context_feature_values(
+        row,
+        l4_value=l4_value,
+    )
+    if any(
+        name not in market_features or _float_or_none(market_features.get(name)) is None
+        for name in REQUIRED_CONTINUOUS_MARKET_CONTEXT_FEATURES
+    ):
+        return None
     return {
         **_selection_raw_features(row),
         "l4_expected_return": float(l4_value),
         "l4_available": l4_available,
         "l4_point_in_time_available": l4_available,
         "market_heat_expected_return": _market_heat(row),
-        **market_context_feature_values(
-            row,
-            l4_value=l4_value,
-        ),
+        **market_features,
     }
 
 
@@ -453,6 +460,8 @@ def _samples(
     out: list[dict[str, Any]] = []
     invalid = 0
     missing_features = 0
+    market_context_missing_rows = 0
+    market_context_missing_dates: set[str] = set()
     rejected_feature_era_rows = 0
     feature_era_counts: dict[str, int] = {}
     generation_mode_counts: dict[str, int] = {}
@@ -506,13 +515,20 @@ def _samples(
         if features is None:
             missing_features += 1
             invalid += 1
-            reason = (
-                "feature_era_incompatible"
-                if feature_era != CANONICAL_SCORE_FEATURE_VERSION
-                else "feature_lineage_blocked"
-                if lineage_blockers
-                else "feature_vector_missing_or_invalid"
-            )
+            if feature_era != CANONICAL_SCORE_FEATURE_VERSION:
+                reason = "feature_era_incompatible"
+            elif lineage_blockers:
+                reason = "feature_lineage_blocked"
+            else:
+                reason = "market_context_missing"
+                market_context_missing_rows += 1
+                day_missing = str(
+                    row.get("prediction_date")
+                    or row.get("snapshot_date")
+                    or row.get("date")
+                    or ""
+                )[:10] or "unknown"
+                market_context_missing_dates.add(day_missing)
             invalid_reason_counts[reason] = invalid_reason_counts.get(reason, 0) + 1
             continue
         if selection_target is None:
@@ -642,6 +658,8 @@ def _samples(
         "sample_count": len(out),
         "invalid_rows": invalid,
         "missing_feature_rows": missing_features,
+        "market_context_missing_rows": market_context_missing_rows,
+        "market_context_missing_dates": sorted(market_context_missing_dates),
         "accepted_feature_era": CANONICAL_SCORE_FEATURE_VERSION,
         "feature_era_counts": dict(sorted(feature_era_counts.items())),
         "rejected_feature_era_rows": rejected_feature_era_rows,

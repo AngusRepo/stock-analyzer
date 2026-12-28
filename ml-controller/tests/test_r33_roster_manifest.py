@@ -134,11 +134,31 @@ def test_controller_and_service_roster_owners_are_byte_identical():
 
 # ---- full-fit: contract / registry / dispatch plan accept a roster S ----------------------------
 
+def _default_deployment_epochs(models):
+    from services.r33_full_fit_epochs import applicable_aliases, median_full_fit_epochs
+    aliases = applicable_aliases(models)
+    if not aliases:
+        return None
+    vals = [3, 4, 4, 5, 6, 7, 9]
+    return {
+        a: {
+            "fold_values": list(vals),
+            "window_ids": list(range(7)),
+            "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+            "epochs": median_full_fit_epochs(vals),
+        }
+        for a in aliases
+    }
+
+
 def _contract(models=None, schema=R33_PROFILE):
+    effective_models = list(CANDIDATES) if (models is None and schema == R33_PROFILE) else (list(models) if models is not None else [])
+    dep = _default_deployment_epochs(effective_models)
     return build_release_training_contract(
         run_date="2026-12-06", dataset_snapshot={"business_date": "2026-12-06", "snapshot_id": "s:2026-12-06"},
         producer_source_sha="0123456789abcdef0123456789abcdef01234567", model_profile_schema_version=schema,
-        **({} if models is None else {"models": models}))
+        **({} if models is None else {"models": models}),
+        **({} if dep is None else {"deployment_epochs": dep}))
 
 
 def _receipts(contract):

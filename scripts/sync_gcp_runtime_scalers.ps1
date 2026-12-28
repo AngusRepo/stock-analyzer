@@ -175,7 +175,9 @@ foreach ($schedule in $manifest.schedules) {
   $hasBody = [bool]($schedule.PSObject.Properties["body"] -and -not [string]::IsNullOrEmpty([string]$schedule.body))
   if ($verb -eq "update" -and -not $hasBody) {
     # Clear legacy httpTarget.body (e.g. "e30=" / "{}") so scaler schedules stay body-free per IaC drift readback.
-    $scheduleArgs += "--clear-message-body"
+    # Use --message-body= instead of --clear-message-body: gcloud 590 UpdateHTTPMaskHook omits --clear-message-body
+    # from updateMask, so Cloud Scheduler ignores the clear and leaves stale httpTarget.body intact (board#730).
+    $scheduleArgs += "--message-body="
   }
   $scheduleArgs += "--quiet"
   Invoke-Gcloud $scheduleArgs

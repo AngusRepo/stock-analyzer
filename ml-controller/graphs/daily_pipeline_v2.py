@@ -77,6 +77,7 @@ from services.model_artifact_registry import (
 )
 from services.model_ic_tracker import IC_EVALUATION_SEMANTIC_VERSION
 from services.market_regime_state import resolve_market_regime_contract
+from services.market_segment_policy import normalize_segment
 from services.prediction_dispersion import build_prediction_dispersion_report
 from services.screener_sizing_policy import resolve_controller_screener_sizing
 from services.state_space_series import (
@@ -118,41 +119,99 @@ CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 
+# Narrow data-read exception classes raised by CORE/MARKET D1 queries in
+# load_beta_reference_payload (d1_client._post/_post_raw raise RuntimeError for
+# HTTP 5xx/429/network/unsuccessful/env failures, httpx.HTTPError for direct
+# transport failures, TimeoutError/ConnectionError/OSError for socket errors,
+# and json.JSONDecodeError for truncated JSON responses). Programmer errors
+# (TypeError, KeyError, AttributeError, ValueError, etc.) are intentionally NOT
+# caught so bugs fail fast.
+try:
+    import httpx as _httpx
+    _BETA_REF_READ_ERRORS: tuple[type[BaseException], ...] = (
+        RuntimeError,
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        json.JSONDecodeError,
+        _httpx.HTTPError,
+    )
+except ModuleNotFoundError:  # pragma: no cover - pure domain test env without httpx
+    _BETA_REF_READ_ERRORS = (
+        RuntimeError,
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        json.JSONDecodeError,
+    )
 
-def _held_risk_load_error_code(exc: BaseException) -> str:
-    """Error class only; provider messages can carry URLs or SQL."""
-    match = re.match(r'D1 (?:raw )?request failed: HTTP (\d{3})', str(exc))
-    if match:
-        return f'http_{match.group(1)}'
-    if 'network error' in str(exc):
-        return 'network_error'
-    return 'overloaded'
+
+def _beta_floor_arm_ids(policy: dict[str, Any]) -> list[str]:
+    constraints = policy.get('constraints') or {}
+    arms = ((policy.get('opb') or {}).get('arms') or ()) if isinstance(policy.get('opb'), dict) else ()
+    if isinstance(constraints, dict) and constraints.get('beta_exposure_floor') is not None:
+        return ['base', *[str(arm['id']) for arm in arms if isinstance(arm, dict) and arm.get('id')]]
+    return [
+        str(arm['id'])
+        for arm in arms
+        if isinstance(arm, dict) and arm.get('beta_exposure_floor') is not None and arm.get('id')
+    ]
 
 
-def _load_held_risk_payloads_or_placeholders(*, holdings, payloads, signal_date, lookback):
-    """board#673: a transient CORE/MARKET D1 failure here must not stop the whole plan.
+def _evaluate_l4_beta_reference(
+    return_history: dict[str, Any],
+    *,
+    distribution_policy: dict[str, Any],
+    beta_reference_payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Pure evaluation of sealed beta reference availability (zero extra I/O)."""
+    from services.l4_dated_risk import estimate_beta
+    from services.l4_opb_selection import market_proxy
 
-    Live held-risk prices come from the sealed FinLab capture by symbol
-    (_load_capture_risk_payloads); the D1 rows only fill the sealed context.
-    The placeholders keep every held symbol, so a capture without that column
-    still fails runtime (l4_risk_held_observations_insufficient). Non-transient
-    errors (bad SQL, auth, identity missing, code bugs) still raise.
-    """
-    from services.l4_risk_history import load_held_risk_payloads
-    try:
-        return load_held_risk_payloads(holdings=holdings, payloads=payloads,
-                                       signal_date=signal_date, lookback=lookback)
-    except Exception as exc:
-        from services.d1_client import is_transient_d1_error
-        if not is_transient_d1_error(exc):
-            raise
-        code = _held_risk_load_error_code(exc)
-    present = {str(row.get('symbol') or row.get('stock_id')) for row in payloads}
-    needed = sorted({row['symbol'] for row in holdings} - present)
-    logger.warning('[Pipeline V2] l4_held_risk_d1_load_failed held_symbols=%s error=%s', len(needed), code)
-    return [{'symbol': s, 'stock_id': None, 'prices': [], 'source': 'market.stock_prices.adj_close',
-             'as_of_date': signal_date, 'role': 'held_only_risk_not_l3_candidate', 'load_error': code}
-            for s in needed]
+    symbol = market_proxy(distribution_policy)
+    beta_window = int((distribution_policy.get('constraints') or {})['beta_window_sessions'])
+    beta_arm_ids = _beta_floor_arm_ids(distribution_policy)
+    raw_load_error = (beta_reference_payload or {}).get('load_error')
+    load_error = str(raw_load_error) if isinstance(raw_load_error, str) and raw_load_error else None
+
+    returns_map = return_history.get('returns') if isinstance(return_history, dict) else None
+    if isinstance(returns_map, dict) and symbol in returns_map:
+        beta_check = estimate_beta(
+            return_history,
+            [symbol],
+            reference_symbol=symbol,
+            window=beta_window,
+        )
+        reference_available = bool(beta_check.get('reference_available'))
+        if reference_available:
+            observations = int((beta_check.get('observations') or {}).get(symbol, 0))
+        else:
+            tail = (returns_map.get(symbol) or [])[-beta_window:]
+            observations = sum(1 for v in tail if v is not None)
+    else:
+        reference_available = False
+        observations = 0
+
+    if not reference_available:
+        status = 'reference_unavailable'
+    elif load_error is not None:
+        status = 'd1_load_failed'
+    else:
+        status = 'ok'
+
+    return {
+        'status': status,
+        'symbol': symbol,
+        'load_error': load_error,
+        'observations': observations,
+        'beta_arm_ids': beta_arm_ids,
+    }
+
+
+from services.l4_held_risk_degrade import (
+    held_risk_load_error_code as _held_risk_load_error_code,
+    load_held_risk_payloads_or_placeholders as _load_held_risk_payloads_or_placeholders,
+)
 
 
 def _l4_held_risk_load_status(allocator_history: dict | None) -> dict | None:
@@ -719,6 +778,7 @@ class PipelineStateV2(TypedDict, total=False):
     pipeline_recommendation_source_context: dict  # Original fundamental/sector observations, shared across arms
     paired_nav_atomic_recommendation: dict  # Own recommendation execution, not native NAV completion
     pipeline_allocator_history_context: dict  # Original risk lookback and adjusted return history
+    pipeline_fusion_market_context_pit: dict  # Point-in-time D1 market context loaded once per recommend run
     pipeline_hmm_contract: dict  # Frozen HMM version and certified input for this decision.
     paired_nav_atomic_allocation: dict      # Original sparse/OPB outputs; no native/ledger authority
     pipeline_screener_seed_context: dict    # Actual OPS/Core inputs and original merge, no historical PIT credit
@@ -752,6 +812,7 @@ class PipelineStateV2(TypedDict, total=False):
     pit_sector_alpha_coverage: dict          # prior completed PIT sector expert coverage
     l4_pending_plan: dict
     l4_held_risk_load: dict                 # board#673: held-risk D1 read degraded to sealed capture
+    l4_beta_reference: dict                  # board#667: beta proxy status when policy uses beta_exposure_floor
     paired_nav_collection: dict             # sealed allocation context; separate from EV/NAV maturity
     llm_reasons: dict                       # symbol ??{reason, watchPoints}
 
@@ -1217,7 +1278,8 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     merge_outputs = deepcopy({key: modal_prediction_bundle.get(key) for key in (
         "predict_batch_v2_results", "gnn_graphsage_raw", "dlinear_raw",
         "timexer_raw", "patchtst_raw", "itransformer_raw", "alstm_raw",
-        "modernnca_raw", "master_raw", "master_resid3_raw", "active8_sequence_shadow_raw")})
+        "modernnca_raw", "modernnca_mkt16o_raw", "master_raw", "master_resid3_raw",
+        "master_mkt16o_raw", "master_resid3_mkt16o_raw", "active8_sequence_shadow_raw")})
     results = merge_outputs.get("predict_batch_v2_results") or []
     gnn_raw = merge_outputs.get("gnn_graphsage_raw") or {"results": []}
     dlinear_raw = merge_outputs.get("dlinear_raw") or {"results": []}
@@ -1226,8 +1288,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     itransformer_raw = merge_outputs.get("itransformer_raw") or {"results": []}
     alstm_raw = merge_outputs.get("alstm_raw") or {"results": []}
     modernnca_raw = merge_outputs.get("modernnca_raw") or {"results": []}
+    modernnca_mkt16o_raw = merge_outputs.get("modernnca_mkt16o_raw") or {"results": []}
     master_raw = merge_outputs.get("master_raw") or {"results": []}
     master_resid3_raw = merge_outputs.get("master_resid3_raw") or {"results": []}
+    master_mkt16o_raw = merge_outputs.get("master_mkt16o_raw") or {"results": []}
+    master_resid3_mkt16o_raw = merge_outputs.get("master_resid3_mkt16o_raw") or {"results": []}
     active8_sequence_shadow_raw = (
         merge_outputs.get("active8_sequence_shadow_raw")
         if isinstance(merge_outputs.get("active8_sequence_shadow_raw"), dict)
@@ -1243,8 +1308,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         ("itransformer_universal_predict", itransformer_raw),
         ("alstm_universal_predict", alstm_raw),
         ("modernnca_universal_predict", modernnca_raw),
+        ("modernnca_mkt16o_universal_predict", modernnca_mkt16o_raw),
         ("master_universal_predict", master_raw),
         ("master_resid3_universal_predict", master_resid3_raw),
+        ("master_mkt16o_universal_predict", master_mkt16o_raw),
+        ("master_resid3_mkt16o_universal_predict", master_resid3_mkt16o_raw),
     ):
         stage_timings.setdefault(stage_name, {
             "wall_sec": 0.0,
@@ -1271,6 +1339,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         "sequence_input_owner": "node_prepare_sequence_inputs",
         "sequence_dataset": sequence_dataset_meta,
         "gnn_result_summary": gnn_result_summary,
+        "serving_calendar_receipts": {
+            model_name: raw_stage.get("receipt")
+            for model_name, raw_stage in (("TimeXer", timexer_raw), ("ALSTM", alstm_raw))
+            if isinstance(raw_stage, dict) and isinstance(raw_stage.get("receipt"), dict)
+        },
         "n_input": n,
     }
     logger.info("[Pipeline V2] Modal wait telemetry: %s", wait_telemetry)
@@ -1428,6 +1501,22 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
                 )
             else:
                 logger.info(f"[Pipeline V2] {name}: {len(out)}/{len(series)} succeeded")
+            receipt = raw.get("receipt")
+            if isinstance(receipt, dict) and "calendar_status" in receipt:
+                cal_status = str(receipt.get("calendar_status") or "ok")
+                cal_log = {
+                    "calendar_status": cal_status,
+                    "calendar_sessions": receipt.get("calendar_sessions"),
+                    "dropped_sessions": receipt.get("dropped_sessions") or [],
+                    "missing_sessions": receipt.get("missing_sessions") or [],
+                    "reason_counts": receipt.get("reason_counts") or {},
+                }
+                if cal_status != "ok":
+                    logger.error("[Pipeline V2] %s serving calendar unavailable: %s", name, cal_log)
+                elif cal_log["dropped_sessions"] or cal_log["reason_counts"]:
+                    logger.warning("[Pipeline V2] %s serving calendar receipt: %s", name, cal_log)
+                else:
+                    logger.info("[Pipeline V2] %s serving calendar receipt: %s", name, cal_log)
         elif isinstance(raw, dict) and raw.get("results") == []:
             if required:
                 raise RuntimeError(f"{name} active model skipped unexpectedly: {raw.get('error')}")
@@ -1456,6 +1545,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         for row in _drain_ts_result(modernnca_raw, "ModernNCA", payloads).values()
         if row.get("rank_score") is not None
     }
+    modernnca_mkt16o_map = {
+        str(row["symbol"]): row
+        for row in _drain_ts_result(modernnca_mkt16o_raw, "ModernNCA_MKT16O", payloads).values()
+        if row.get("rank_score") is not None
+    }
     master_map = {
         str(row["symbol"]): row
         for row in _drain_ts_result(master_raw, "MASTER", payloads).values()
@@ -1466,12 +1560,46 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         for row in _drain_ts_result(master_resid3_raw, "MASTER_RESID3", payloads).values()
         if row.get("rank_score") is not None
     }
+    master_mkt16o_map = {
+        str(row["symbol"]): row
+        for row in _drain_ts_result(master_mkt16o_raw, "MASTER_MKT16O", payloads).values()
+        if row.get("rank_score") is not None
+    }
+    master_resid3_mkt16o_map = {
+        str(row["symbol"]): row
+        for row in _drain_ts_result(master_resid3_mkt16o_raw, "MASTER_RESID3_MKT16O", payloads).values()
+        if row.get("rank_score") is not None
+    }
     # Guard against feature batch total failure
     if isinstance(results, BaseException):
         logger.error(f"[Pipeline V2] Feature batch_predict failed: {results}")
         return {"predictions": {}}
 
+    alt_model_errors: dict[str, list[str]] = {}
+    for _alt_name, _alt_raw in (("TimeXer", timexer_raw), ("ALSTM", alstm_raw)):
+        if not isinstance(_alt_raw, dict):
+            continue
+        for _alt_row in _alt_raw.get("results") or []:
+            if not isinstance(_alt_row, dict):
+                continue
+            _alt_sym = str(_alt_row.get("symbol") or "").strip()
+            if not _alt_sym:
+                continue
+            _alt_err = _alt_row.get("error")
+            if not _alt_err and _alt_row.get("available") is False:
+                _alt_err = _alt_row.get("reason")
+            if _alt_err:
+                alt_model_errors.setdefault(_alt_sym, []).append(f"{_alt_name}: {_alt_err}")
+
     def _attach_alt_sources(row: dict, sym: str) -> None:
+        if sym in alt_model_errors:
+            existing_errors = row.get("model_errors")
+            if not isinstance(existing_errors, list):
+                existing_errors = []
+                row["model_errors"] = existing_errors
+            for _err_entry in alt_model_errors[sym]:
+                if _err_entry not in existing_errors:
+                    existing_errors.append(_err_entry)
         if sym in timexer_map:
             row["timexer"] = timexer_map[sym]
         if sym in dlinear_map:
@@ -1489,8 +1617,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
             rank_scores["ALSTM"] = float(alstm_map[sym]["rank_score"])
         for _fam_key, _row_field, _fam_map in (
             ("ModernNCA", "modernnca", modernnca_map),
+            ("ModernNCA_MKT16O", "modernnca_mkt16o", modernnca_mkt16o_map),
             ("MASTER", "master", master_map),
             ("MASTER_RESID3", "master_resid3", master_resid3_map),
+            ("MASTER_MKT16O", "master_mkt16o", master_mkt16o_map),
+            ("MASTER_RESID3_MKT16O", "master_resid3_mkt16o", master_resid3_mkt16o_map),
         ):
             if sym in _fam_map:
                 row[_row_field] = _fam_map[sym]
@@ -1524,7 +1655,7 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     # the name keeps a skeleton row so its GNN and sequence scores still count.
     # The served object's roster, not this checkout's training constant.
     r33_feature_models = tuple(m for m in ((r33_served_ensemble or {}).get("model_order") or ()) if r33_day_outage_to_coverage
-                               and m not in ("GNN", "ALSTM", "ModernNCA", "MASTER", "MASTER_RESID3") and m not in SUPPORTED_SEQUENCE_MODELS)
+                               and m not in ("GNN", "ALSTM", "ModernNCA", "ModernNCA_MKT16O", "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O") and m not in SUPPORTED_SEQUENCE_MODELS)
     feature_schemas = {str(r.get("feature_version") or "").split(":", 1)[0] for r in feature_by_symbol.values()} - {""}
     r33_feature_schema = next(iter(feature_schemas)) if len(feature_schemas) == 1 else None
     for payload in payloads:
@@ -2141,14 +2272,8 @@ def _require_model_pool_required_contract(pool: dict, stage: str) -> None:
 
 
 def _normalize_market_segment(segment: Any) -> str | None:
-    value = str(segment or "").strip().upper()
-    if value in {"TWSE", "TSE", "LISTED"}:
-        return "LISTED"
-    if value in {"TPEX", "OTC"}:
-        return "OTC"
-    if value in {"ESB", "EMERGING"}:
-        return "EMERGING"
-    return None
+    normalized = normalize_segment(segment)
+    return None if normalized == "UNKNOWN" else normalized
 
 
 def _prediction_market_segment(pred: dict) -> str | None:
@@ -2604,6 +2729,51 @@ def _require_frozen_allocation_context(collection: dict | None) -> str:
 from services.paired_nav_journal import reuse_published_allocation
 
 
+def _load_runtime_fusion_market_context_pit(run_date: str) -> dict[str, Any]:
+    """Load point-in-time D1 market context once per recommend run without failing premarket."""
+    from services.fusion_market_context import (
+        load_pit_market_contexts,
+        serialize_pit_market_contexts,
+    )
+    try:
+        contexts = load_pit_market_contexts(
+            MARKET_D1_CLIENT.query,
+            [run_date],
+            core_query_fn=CORE_D1_CLIENT.query,
+        )
+        return serialize_pit_market_contexts(contexts)
+    except Exception as exc:  # noqa: BLE001 - premarket recommendation must never fail on fusion context load.
+        logger.warning(
+            "[Pipeline V2] fusion_market_context_pit D1 load failed run_date=%s error=%s: %s",
+            run_date,
+            type(exc).__name__,
+            exc,
+        )
+        return {
+            "status": "load_failed",
+            "signal_date": str(run_date)[:10],
+            "error": f"{type(exc).__name__}:{exc}"[:200],
+        }
+
+
+def _attach_fusion_market_context_pit(
+    payloads: list[dict[str, Any]],
+    pit_context: dict[str, Any],
+) -> list[dict[str, Any]]:
+    attached: list[dict[str, Any]] = []
+    for payload in payloads or []:
+        if not isinstance(payload, dict):
+            attached.append(payload)
+            continue
+        row = dict(payload)
+        raw_env = row.get("market_env")
+        env = dict(raw_env) if isinstance(raw_env, dict) else {}
+        env["fusion_market_context_pit"] = pit_context
+        row["market_env"] = env
+        attached.append(row)
+    return attached
+
+
 @artifact_reads
 @reuse_published_allocation
 async def node_recommend(state: PipelineStateV2) -> dict:
@@ -2793,6 +2963,18 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     }
 
     fundamental_quality_by_symbol = recommendation_sources['formal']['fundamental_quality_by_symbol']
+    saved_fusion_pit = state.get("pipeline_fusion_market_context_pit")
+    if isinstance(saved_fusion_pit, dict):
+        fusion_market_context_pit = saved_fusion_pit
+    else:
+        fusion_market_context_pit = await asyncio.to_thread(
+            _load_runtime_fusion_market_context_pit,
+            state["run_date"],
+        )
+    recommend_payloads = _attach_fusion_market_context_pit(
+        state["payloads"],
+        fusion_market_context_pit,
+    )
 
     from services.paired_nav_recommendation_path import run_and_capture_recommendation_path
     from services.paired_nav_l3_candidate import load_candidate_ensembles
@@ -2802,7 +2984,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     recommendation_result, recommendation_context = run_and_capture_recommendation_path(
         inputs={
             "screener_recs": screener_recs, "predictions": state["predictions"],
-            "payloads": state["payloads"],
+            "payloads": recommend_payloads,
             "persona_context": state.get("pipeline_persona_context"),
             "screener_seed_context": state.get("pipeline_screener_seed_context"),
             "recommendation_source_context": recommendation_sources,
@@ -2910,24 +3092,60 @@ async def node_recommend(state: PipelineStateV2) -> dict:
 
     held_risk_payloads = None
     canonical_risk_payloads = None
-    from services.l4_opb_selection import allocator_return_history_lookback
+    beta_reference_payload = None
+    from services.l4_opb_selection import allocator_return_history_lookback, market_proxy, policy_uses_beta_floor
     risk_lookback = allocator_return_history_lookback(distribution_policy)
+    needs_beta_ref = distribution_policy is not None and policy_uses_beta_floor(distribution_policy)
     if distribution_policy is not None and not state.get('pipeline_allocator_history_context'):
-        from services.l4_risk_history import load_canonical_risk_payloads
+        from services.l4_risk_history import load_beta_reference_payload, load_canonical_risk_payloads
         held_risk_payloads = await asyncio.to_thread(_load_held_risk_payloads_or_placeholders,
             holdings=alpha_policy['l4Distribution']['runtime']['account']['holdings'],
-            payloads=state['payloads'], signal_date=state['run_date'], lookback=risk_lookback)
-        canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads,
-            payloads=state['payloads'],held_payloads=held_risk_payloads,signal_date=state['run_date'],lookback=risk_lookback,
-            capture_source=state.get('timexer_feature_source'))
-    allocator_history = capture_allocator_return_history(payloads=state['payloads'], signal_date=state['run_date'],
-        saved=state.get('pipeline_allocator_history_context'), held_payloads=held_risk_payloads,canonical_risk_payloads=canonical_risk_payloads,
-        lookback=risk_lookback)
-    if distribution_policy is not None and (allocator_history['schema_version'] != 'allocator-return-history-context-v3'
+            payloads=recommend_payloads, signal_date=state['run_date'], lookback=risk_lookback)
+        if needs_beta_ref:
+            beta_symbol = market_proxy(distribution_policy)
+            try:
+                beta_reference_payload = await asyncio.to_thread(load_beta_reference_payload,
+                    symbol=beta_symbol, signal_date=state['run_date'], lookback=risk_lookback)
+            except _BETA_REF_READ_ERRORS as exc:
+                load_error = type(exc).__name__
+                logger.warning(
+                    '[Pipeline V2] l4_beta_reference_d1_load_failed symbol=%s error=%s',
+                    beta_symbol, load_error,
+                )
+                beta_reference_payload = {
+                    'symbol': beta_symbol,
+                    'stock_id': None,
+                    'prices': [],
+                    'source': 'market.stock_prices.adj_close',
+                    'as_of_date': state['run_date'],
+                    'role': 'beta_reference_not_l3_candidate',
+                    'load_error': load_error,
+                }
+        canonical_kwargs = dict(
+            payloads=recommend_payloads, held_payloads=held_risk_payloads,
+            signal_date=state['run_date'], lookback=risk_lookback,
+            capture_source=state.get('timexer_feature_source'),
+        )
+        if beta_reference_payload is not None:
+            canonical_kwargs['beta_reference_payload'] = beta_reference_payload
+        canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads, **canonical_kwargs)
+    allocator_history = capture_allocator_return_history(payloads=recommend_payloads, signal_date=state['run_date'],
+        saved=state.get('pipeline_allocator_history_context'), held_payloads=held_risk_payloads,
+        canonical_risk_payloads=canonical_risk_payloads, lookback=risk_lookback,
+        beta_reference_payload=beta_reference_payload)
+    expected_history_schema = 'allocator-return-history-context-v4' if needs_beta_ref else 'allocator-return-history-context-v3'
+    if distribution_policy is not None and (allocator_history['schema_version'] != expected_history_schema
             or 'canonical_risk_payloads' not in allocator_history):
         raise ValueError('l4_risk_dated_history_required')
     return_history = allocator_history['return_history']
     l4_held_risk_load = _l4_held_risk_load_status(allocator_history)
+    l4_beta_reference: dict[str, Any] | None = None
+    if needs_beta_ref:
+        l4_beta_reference = _evaluate_l4_beta_reference(
+            return_history,
+            distribution_policy=distribution_policy,
+            beta_reference_payload=allocator_history.get('beta_reference_payload'),
+        )
     logger.info('[Pipeline V2] recommend_l4_context seconds=%.3f', time.perf_counter() - l4_phase_started)
 
     if distribution_policy is not None:
@@ -3079,7 +3297,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         sell_count,
         owner_coverage,
     )
-    return {
+    node_output = {
         "final_recommendations": final,
         "pipeline_hmm_contract": regime_contract,
         "layer2_recommendation_symbols": layer2_symbols,
@@ -3093,11 +3311,15 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         "pipeline_recommendation_source_context": recommendation_sources,
         "paired_nav_atomic_recommendation": atomic_recommendation,
         "pipeline_allocator_history_context": allocator_history,
+        "pipeline_fusion_market_context_pit": fusion_market_context_pit,
         "l4_pending_plan": l4_pending_plan,
         **({"l4_held_risk_load": l4_held_risk_load} if l4_held_risk_load is not None else {}),
         **({"opb_pre_plan_replay": opb_pre_plan_replay} if opb_pre_plan_replay is not None else {}),
         **({"errors": recommend_advisories} if recommend_advisories else {}),
     }
+    if l4_beta_reference is not None:
+        node_output["l4_beta_reference"] = l4_beta_reference
+    return node_output
 
 
 async def node_paired_nav_setup(state: PipelineStateV2) -> dict:
@@ -3233,7 +3455,7 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         if expected_nav_execution != state.get('nav_inference_receipt'):
             raise ValueError('active8_nav_execution_state_mismatch')
     producer_run_id = str(state.get("producer_run_id") or f"daily:{run_date}")
-    probability_table = _load_r33_probability_table(state)
+    probability_table = await asyncio.to_thread(_load_r33_probability_table, state)
     serving_results: list[dict[str, Any]] = []
     # Wei AQ-1 Option A': write_predictions_to_d1 writes authoritative serving ensemble rows to
     # Paper D1 FIRST (fail-closed, readback + active8_nav_execution timing gate), then persists
@@ -4801,6 +5023,45 @@ async def _attach_pipeline_modal_serving_context(state: PipelineStateV2) -> dict
     return context
 
 
+def _serving_expected_sessions(state: dict) -> list[str] | None:
+    """Return verified full-market trading sessions <= run_date from the same sealed daily
+    price capture (`price_session_dates(close.parquet)` + `official_calendar_sha256`, Card #649 F3).
+
+    Fail-closed: returns None when `official_calendar_sha256` is absent/empty or
+    `reference_sessions` is absent/empty so TimeXer and ALSTM return
+    `serving_calendar_reference_missing`. Never substitutes another source.
+    """
+    run_date = str(state.get("run_date") or "")[:10]
+    explicit = state.get("serving_expected_sessions")
+    if isinstance(explicit, list):
+        sessions = sorted(
+            {
+                str(d)[:10]
+                for d in explicit
+                if str(d or "").strip() and (not run_date or str(d)[:10] <= run_date)
+            }
+        )
+        return sessions or None
+    packet = state.get("payload_source_observations")
+    binding = packet.get("single_capture_binding") if isinstance(packet, dict) else None
+    price_capture = binding.get("price_capture") if isinstance(binding, dict) else None
+    if not isinstance(price_capture, dict):
+        return None
+    if not str(price_capture.get("official_calendar_sha256") or "").strip():
+        return None
+    raw = price_capture.get("reference_sessions")
+    if not isinstance(raw, list) or not raw:
+        return None
+    sessions = sorted(
+        {
+            str(d)[:10]
+            for d in raw
+            if str(d or "").strip() and (not run_date or str(d)[:10] <= run_date)
+        }
+    )
+    return sessions or None
+
+
 def _pit_feature_source_sets(state, semantics, *, research_only: bool) -> dict:
     """Request key for PIT-trained TimeXers; absent on legacy days and for research requests."""
     sources = ((state.get("timexer_pit_feature_sources") or {}).get("sources") or {})
@@ -4995,6 +5256,7 @@ async def _build_pipeline_modal_prediction_payload(state: PipelineStateV2, *, st
         "run_date": state["run_date"],
         "run_id": state.get("producer_run_id"),
         "state_gcs_uri": state_gcs_uri,
+        "expected_sessions": _serving_expected_sessions(state),
         # Borrow frozen inputs only until the request is synchronously sealed.
         # The runner never mutates them between construction and upload.
         "payloads": payloads,
@@ -5394,11 +5656,14 @@ def _validate_pipeline_modal_feature_bundle_before_writes(
         "iTransformer": "itransformer_raw",
         "ALSTM": "alstm_raw",
         "ModernNCA": "modernnca_raw",
+        "ModernNCA_MKT16O": "modernnca_mkt16o_raw",
         "MASTER": "master_raw",
         "MASTER_RESID3": "master_resid3_raw",
+        "MASTER_MKT16O": "master_mkt16o_raw",
+        "MASTER_RESID3_MKT16O": "master_resid3_mkt16o_raw",
     }
     # Full-universe runtime families: every payload symbol, no sequence-membership contract.
-    universe_runtime_models = ("GNN", "ALSTM", "ModernNCA", "MASTER", "MASTER_RESID3")
+    universe_runtime_models = ("GNN", "ALSTM", "ModernNCA", "ModernNCA_MKT16O", "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O")
     required_runtime_models = [
         model_name
         for model_name in runtime_model_bundle_keys
@@ -5633,6 +5898,8 @@ def _pipeline_terminal_result(state: PipelineStateV2, *, run_date: str, elapsed:
     }
     if state.get("l4_held_risk_load") is not None:
         result["l4_held_risk_load"] = state["l4_held_risk_load"]
+    if state.get("l4_beta_reference") is not None:
+        result["l4_beta_reference"] = state["l4_beta_reference"]
     if critical_errors:
         result["error"] = "; ".join(critical_errors[:3])
     return result
@@ -5901,7 +6168,7 @@ async def _continue_pipeline_after_l2(state: PipelineStateV2) -> dict:
             with input_context(state, checkpoint_uri):
                 modal_payload = await _build_pipeline_modal_prediction_payload(state, state_gcs_uri="")
             assert_canonical_window_open(run_date)
-            state_gcs_uri = _write_pipeline_async_state_artifact(state)
+            state_gcs_uri = await asyncio.to_thread(_write_pipeline_async_state_artifact, state)
             modal_payload["state_gcs_uri"] = state_gcs_uri
 
         async with phase('dispatch_prediction'):
@@ -6062,7 +6329,7 @@ async def run_pipeline_v2_from_modal_prediction_callback(callback_payload: dict)
     if not isinstance(result, dict):
         raise ValueError("pipeline Modal prediction callback result must be an object")
 
-    state = _read_pipeline_async_state_artifact(state_gcs_uri)
+    state = await asyncio.to_thread(_read_pipeline_async_state_artifact, state_gcs_uri)
     expected_lineage = {
         "run_id": str(state.get("producer_run_id") or "").strip(),
         "run_date": str(state.get("run_date") or "")[:10],
@@ -6195,6 +6462,8 @@ async def run_pipeline_v2_from_premarket(input_uri: str) -> dict:
         'serving_publication_checksum':publication['checksum'],'postclose_research':research}
     if state.get('l4_held_risk_load') is not None:
         result['l4_held_risk_load']=state['l4_held_risk_load']
+    if state.get('l4_beta_reference') is not None:
+        result['l4_beta_reference']=state['l4_beta_reference']
     if critical:result['error']='; '.join(critical[:3])
     return result
 

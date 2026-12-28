@@ -6,7 +6,6 @@ import {
   resolveAdaptiveParamsForRegime,
   setAdaptiveParams,
 } from './adaptiveConfig'
-import { DIRECT_ALPHA_VOTE_MODEL_NAMES } from './recommendationContext'
 import { normalizeRiskConfig } from './riskConfig'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
 import { readFileSync } from 'node:fs'
@@ -80,8 +79,26 @@ const volatile = resolveAdaptiveParamsForRegime({
 assert(volatile.bandit_max_mult === 1.5, 'volatile regime must be able to tighten LinUCB max multiplier')
 
 assert(
-  JSON.stringify(ADAPTIVE_META_LAYER_GOVERNANCE.alpha_vote_models) === JSON.stringify(DIRECT_ALPHA_VOTE_MODEL_NAMES),
-  'meta governance alpha vote models must match recommendation voting contract',
+  !('alpha_vote_models' in ADAPTIVE_META_LAYER_GOVERNANCE)
+    && !('formal_layer3_slots' in ADAPTIVE_META_LAYER_GOVERNANCE),
+  'K20 Q7 Option B: meta_layer governance must not echo alpha_vote_models or formal_layer3_slots',
+)
+const legacyEchoDropped = normalizeAdaptiveParams({
+  ml_confidence_hook: { active_models: ['LightGBM', 'ExtraTrees', 'TabM', 'GNN'] },
+  meta_layer: {
+    alpha_vote_models: ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'],
+    formal_layer3_slots: ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'],
+    state_space_overlays: ['KalmanFilter', 'MarkovSwitching'],
+  },
+} as any)
+assert(
+  !('alpha_vote_models' in legacyEchoDropped.meta_layer)
+    && !('formal_layer3_slots' in legacyEchoDropped.meta_layer),
+  'normalizeAdaptiveParams must drop legacy meta_layer roster echo fields without throwing',
+)
+assert(
+  JSON.stringify((legacyEchoDropped.ml_confidence_hook as any)?.active_models) === JSON.stringify(['LightGBM', 'ExtraTrees', 'TabM', 'GNN']),
+  'normalizeAdaptiveParams must preserve ml_confidence_hook.active_models',
 )
 assert(
   JSON.stringify(ADAPTIVE_META_LAYER_GOVERNANCE.state_space_overlays) === JSON.stringify(['KalmanFilter', 'MarkovSwitching']),

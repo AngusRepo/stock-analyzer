@@ -1,3 +1,5 @@
+/// <reference types="node" />
+import { createHash } from 'node:crypto'
 import {
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
   STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
@@ -13,8 +15,18 @@ import {
   type StrategyEvaluabilityStatus,
 } from './strategyEvaluability'
 import { sha256Text } from './datasetSnapshots'
+import {
+  createLearningReadPacer,
+  type LearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 import { paperExecutionUUID } from './paperExecutionScope'
-import { matrixRunSummaryRefreshBinds, matrixRunSummaryRefreshSql } from './strategyLabelMatrixRunSummary'
+import {
+  MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+  matrixRunSummaryRefreshBinds,
+  matrixRunSummaryRefreshSql,
+} from './strategyLabelMatrixRunSummary'
+import { markRowImageStatement } from './learningMirrorRecorder'
 
 export const SELECTION_REFERENCE_CONTRACT_VERSION = 'selection-reference-snapshot-v4-regime-veto-evidence'
 export const SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION = 'selection-reference-snapshot-v3'
@@ -528,12 +540,21 @@ export function buildSelectionChainReceiptV1(input: SelectionDecisionEvidenceInp
   }
 }
 
+export type SelectionDecisionEvidencePacingOptions = Omit<
+  LearningReadPacingOptions,
+  'stage' | 'pagePauseMs' | 'assertLease'
+>
+
 export async function reconcileSelectionDecisionEvidenceV4(
   db: D1Database,
   signalDate: string,
   options: {
     identityDb?: D1Database
     canonicalProducerRunId?: string | null
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: SelectionDecisionEvidencePacingOptions
+    pacer?: LearningReadPacer
   } = {},
 ): Promise<{
   referenceRows: number
@@ -558,127 +579,144 @@ export async function reconcileSelectionDecisionEvidenceV4(
     score_components?: string | null
   }
 
-  let rows: DecisionEvidenceRow[]
-  if (options.identityDb && options.canonicalProducerRunId) {
-    const referenceResult = await db.prepare(`
-      SELECT symbol, producer_run_id, strategy_selected, rejection_reason
-        FROM selection_reference_snapshots_v1
-       WHERE signal_date=?
-         AND producer_run_id=?
-         AND strategy_labeled=1
-         AND strategy_matrix_status='ready'
-       ORDER BY symbol
-    `).bind(signalDate, options.canonicalProducerRunId).all<DecisionEvidenceRow>()
-    const references = referenceResult.results ?? []
-    const recommendationBySymbol = new Map<string, DecisionEvidenceRow>()
-    const symbols = references.map((row) => clean(row.symbol)).filter(Boolean)
-    for (let offset = 0; offset < symbols.length; offset += 80) {
-      const chunk = symbols.slice(offset, offset + 80)
-      const placeholders = chunk.map(() => '?').join(', ')
-      const recommendationResult = await options.identityDb.prepare(`
-        SELECT symbol, ml_score, ml_vote_summary, alpha_allocation, signal,
-               has_buy_signal, eligible_for_ml, eligible_for_pending_buy, score_components
-          FROM daily_recommendations
-         WHERE date=?
-           AND symbol IN (${placeholders})
-      `).bind(signalDate, ...chunk).all<DecisionEvidenceRow>()
-      for (const row of recommendationResult.results ?? []) {
-        recommendationBySymbol.set(clean(row.symbol), row)
-      }
-    }
-    rows = references.map((reference) => ({
-      ...reference,
-      ...recommendationBySymbol.get(clean(reference.symbol)),
-      symbol: reference.symbol,
-      producer_run_id: reference.producer_run_id,
-      strategy_selected: reference.strategy_selected,
-      rejection_reason: reference.rejection_reason,
-    }))
-  } else {
-    const result = await db.prepare(`
-      SELECT r.symbol, r.producer_run_id, r.strategy_selected, r.rejection_reason,
-             dr.ml_score, dr.ml_vote_summary, dr.alpha_allocation,
-             dr.signal, dr.has_buy_signal, dr.eligible_for_ml,
-             dr.eligible_for_pending_buy, dr.score_components
-        FROM selection_reference_snapshots_v1 r
-        LEFT JOIN daily_recommendations dr
-          ON dr.date=r.signal_date AND dr.symbol=r.symbol
-       WHERE r.signal_date=?
-         AND r.strategy_labeled=1
-         AND r.strategy_matrix_status='ready'
-         AND EXISTS (
-           SELECT 1 FROM canonical_run_heads h
-            WHERE h.logical_run_key='screener:' || r.signal_date || ':TW:production:market_screener'
-              AND h.run_id=r.producer_run_id
-         )
-       ORDER BY r.symbol
-    `).bind(signalDate).all<DecisionEvidenceRow>()
-    rows = result.results ?? []
-  }
-  let mlEvaluatedRows = 0
-  let evOwnerRows = 0
-  let allocationSelectedRows = 0
-  let finalSignalRows = 0
-  let pendingBuyCandidateRows = 0
-  const statements = rows.map((row) => {
-    const receipt = buildSelectionChainReceiptV1({
-      strategySelected: row.strategy_selected,
-      priorRejectionReason: row.rejection_reason,
-      mlScore: row.ml_score,
-      mlVoteSummary: row.ml_vote_summary,
-      alphaAllocation: row.alpha_allocation,
-      signal: row.signal,
-      hasBuySignal: row.has_buy_signal,
-      eligibleForMl: row.eligible_for_ml,
-      eligibleForPendingBuy: row.eligible_for_pending_buy,
-    })
-    if (receipt.stages.ml_evaluated) mlEvaluatedRows++
-    if (receipt.owners.expected_return_owner === 'allocator_ev_fusion') evOwnerRows++
-    if (receipt.stages.allocator_selected) allocationSelectedRows++
-    if (clean(row.signal)) finalSignalRows++
-    if (receipt.stages.pending_buy_candidate) pendingBuyCandidateRows++
-    return db.prepare(`
-      UPDATE selection_reference_snapshots_v1
-         SET ml_evaluated=?, l4_feature_available=?, l4_production_eligible=?,
-             fusion_feature_available=?, primary_expected_return_available=?,
-             ev_owner_available=?, allocation_selected=?, final_signal=?,
-             pending_buy_eligible=?, pending_buy_candidate=?,
-             selection_stage=?, rejection_reason=?,
-             selection_chain_contract_version=?, selection_chain_receipt_json=?,
-             score_components=COALESCE(score_components, ?),
-             decision_evidence_reconciled_at=CURRENT_TIMESTAMP
-       WHERE signal_date=? AND symbol=? AND producer_run_id=?
-    `).bind(
-      receipt.stages.ml_evaluated ? 1 : 0,
-      receipt.stages.l4_feature_available ? 1 : 0,
-      receipt.stages.l4_production_eligible ? 1 : 0,
-      receipt.stages.fusion_feature_available ? 1 : 0,
-      receipt.stages.primary_expected_return_available ? 1 : 0,
-      receipt.owners.expected_return_owner === 'allocator_ev_fusion' ? 1 : 0,
-      receipt.stages.allocator_selected ? 1 : 0,
-      clean(row.signal).toUpperCase() || null,
-      receipt.stages.pending_buy_eligible ? 1 : 0,
-      receipt.stages.pending_buy_candidate ? 1 : 0,
-      receipt.terminal.selection_stage,
-      receipt.terminal.rejection_reason,
-      receipt.version,
-      JSON.stringify(receipt),
-      canonicalScoreV2Json(row.score_components),
-      signalDate,
-      row.symbol,
-      row.producer_run_id,
-    )
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'decision_evidence',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
   })
-  for (let offset = 0; offset < statements.length; offset += 200) {
-    await db.batch(statements.slice(offset, offset + 200))
-  }
-  return {
-    referenceRows: rows.length,
-    mlEvaluatedRows,
-    evOwnerRows,
-    allocationSelectedRows,
-    finalSignalRows,
-    pendingBuyCandidateRows,
+  let completed = false
+  try {
+    let rows: DecisionEvidenceRow[]
+    if (options.identityDb && options.canonicalProducerRunId) {
+      const referenceResult = await pacer.runPage(() => db.prepare(`
+        SELECT symbol, producer_run_id, strategy_selected, rejection_reason
+          FROM selection_reference_snapshots_v1
+         WHERE signal_date=?
+           AND producer_run_id=?
+           AND strategy_labeled=1
+           AND strategy_matrix_status='ready'
+         ORDER BY symbol
+      `).bind(signalDate, options.canonicalProducerRunId).all<DecisionEvidenceRow>())
+      const references = referenceResult.results ?? []
+      const recommendationBySymbol = new Map<string, DecisionEvidenceRow>()
+      const symbols = references.map((row) => clean(row.symbol)).filter(Boolean)
+      for (let offset = 0; offset < symbols.length; offset += 80) {
+        const chunk = symbols.slice(offset, offset + 80)
+        const placeholders = chunk.map(() => '?').join(', ')
+        const recommendationResult = await options.identityDb.prepare(`
+          SELECT symbol, ml_score, ml_vote_summary, alpha_allocation, signal,
+                 has_buy_signal, eligible_for_ml, eligible_for_pending_buy, score_components
+            FROM daily_recommendations
+           WHERE date=?
+             AND symbol IN (${placeholders})
+        `).bind(signalDate, ...chunk).all<DecisionEvidenceRow>()
+        for (const row of recommendationResult.results ?? []) {
+          recommendationBySymbol.set(clean(row.symbol), row)
+        }
+      }
+      rows = references.map((reference) => ({
+        ...reference,
+        ...recommendationBySymbol.get(clean(reference.symbol)),
+        symbol: reference.symbol,
+        producer_run_id: reference.producer_run_id,
+        strategy_selected: reference.strategy_selected,
+        rejection_reason: reference.rejection_reason,
+      }))
+    } else {
+      const result = await pacer.runPage(() => db.prepare(`
+        SELECT r.symbol, r.producer_run_id, r.strategy_selected, r.rejection_reason,
+               dr.ml_score, dr.ml_vote_summary, dr.alpha_allocation,
+               dr.signal, dr.has_buy_signal, dr.eligible_for_ml,
+               dr.eligible_for_pending_buy, dr.score_components
+          FROM selection_reference_snapshots_v1 r
+          LEFT JOIN daily_recommendations dr
+            ON dr.date=r.signal_date AND dr.symbol=r.symbol
+         WHERE r.signal_date=?
+           AND r.strategy_labeled=1
+           AND r.strategy_matrix_status='ready'
+           AND EXISTS (
+             SELECT 1 FROM canonical_run_heads h
+              WHERE h.logical_run_key='screener:' || r.signal_date || ':TW:production:market_screener'
+                AND h.run_id=r.producer_run_id
+           )
+         ORDER BY r.symbol
+      `).bind(signalDate).all<DecisionEvidenceRow>())
+      rows = result.results ?? []
+    }
+    let mlEvaluatedRows = 0
+    let evOwnerRows = 0
+    let allocationSelectedRows = 0
+    let finalSignalRows = 0
+    let pendingBuyCandidateRows = 0
+    const statements = rows.map((row) => {
+      const receipt = buildSelectionChainReceiptV1({
+        strategySelected: row.strategy_selected,
+        priorRejectionReason: row.rejection_reason,
+        mlScore: row.ml_score,
+        mlVoteSummary: row.ml_vote_summary,
+        alphaAllocation: row.alpha_allocation,
+        signal: row.signal,
+        hasBuySignal: row.has_buy_signal,
+        eligibleForMl: row.eligible_for_ml,
+        eligibleForPendingBuy: row.eligible_for_pending_buy,
+      })
+      if (receipt.stages.ml_evaluated) mlEvaluatedRows++
+      if (receipt.owners.expected_return_owner === 'allocator_ev_fusion') evOwnerRows++
+      if (receipt.stages.allocator_selected) allocationSelectedRows++
+      if (clean(row.signal)) finalSignalRows++
+      if (receipt.stages.pending_buy_candidate) pendingBuyCandidateRows++
+      return db.prepare(`
+        UPDATE selection_reference_snapshots_v1
+           SET ml_evaluated=?, l4_feature_available=?, l4_production_eligible=?,
+               fusion_feature_available=?, primary_expected_return_available=?,
+               ev_owner_available=?, allocation_selected=?, final_signal=?,
+               pending_buy_eligible=?, pending_buy_candidate=?,
+               selection_stage=?, rejection_reason=?,
+               selection_chain_contract_version=?, selection_chain_receipt_json=?,
+               score_components=COALESCE(score_components, ?),
+               decision_evidence_reconciled_at=CURRENT_TIMESTAMP
+         WHERE signal_date=? AND symbol=? AND producer_run_id=?
+      `).bind(
+        receipt.stages.ml_evaluated ? 1 : 0,
+        receipt.stages.l4_feature_available ? 1 : 0,
+        receipt.stages.l4_production_eligible ? 1 : 0,
+        receipt.stages.fusion_feature_available ? 1 : 0,
+        receipt.stages.primary_expected_return_available ? 1 : 0,
+        receipt.owners.expected_return_owner === 'allocator_ev_fusion' ? 1 : 0,
+        receipt.stages.allocator_selected ? 1 : 0,
+        clean(row.signal).toUpperCase() || null,
+        receipt.stages.pending_buy_eligible ? 1 : 0,
+        receipt.stages.pending_buy_candidate ? 1 : 0,
+        receipt.terminal.selection_stage,
+        receipt.terminal.rejection_reason,
+        receipt.version,
+        JSON.stringify(receipt),
+        canonicalScoreV2Json(row.score_components),
+        signalDate,
+        row.symbol,
+        row.producer_run_id,
+      )
+    })
+    if (statements.length > 0) {
+      await options.assertLease?.()
+    }
+    for (let offset = 0; offset < statements.length; offset += 200) {
+      const chunk = statements.slice(offset, offset + 200)
+      await pacer.runPage(() => db.batch(chunk))
+    }
+    completed = true
+    return {
+      referenceRows: rows.length,
+      mlEvaluatedRows,
+      evOwnerRows,
+      allocationSelectedRows,
+      finalSignalRows,
+      pendingBuyCandidateRows,
+    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
 
@@ -1348,8 +1386,11 @@ export async function persistSelectionEvidenceV4(
       `).bind(attemptId, input.producerRunId, attemptId, payloadChecksum),
       // Count summary of the cells just promoted, in the same transaction; a
       // header that another attempt promoted keeps its own summary.
-      db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
-        ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+      markRowImageStatement(
+        db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
+          ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+        ),
+        MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
       ),
       db.prepare(`
         UPDATE selection_evidence_staging_runs_v1 AS s
@@ -1467,45 +1508,46 @@ export async function replaceSelectionEvidenceV4ForRelabel(
 
   const symbolSet = new Set(expectedSymbols)
   const strategyKeys = new Set<string>()
-  const matrixKeys = new Set<string>()
+  const seenBySymbol = new Map<string, Set<string>>()
+  const internedStrategyKey = new Map<string, string>()
   for (const row of input.matrix) {
     const symbol = clean(row.symbol)
-    const strategyKey = `${row.strategy_id}|${row.strategy_version}`
-    const matrixKey = `${row.signal_date}|${symbol}|${row.producer_run_id}|${strategyKey}`
+    const rawStrategyKey = `${row.strategy_id}|${row.strategy_version}`
+    let strategyKey = internedStrategyKey.get(rawStrategyKey)
+    if (!strategyKey) {
+      strategyKey = rawStrategyKey
+      internedStrategyKey.set(rawStrategyKey, strategyKey)
+    }
+    let symSeen = seenBySymbol.get(symbol)
+    if (!symSeen) {
+      symSeen = new Set<string>()
+      seenBySymbol.set(symbol, symSeen)
+    }
     if (
       !symbolSet.has(symbol)
       || row.signal_date !== input.signalDate
       || row.producer_run_id !== input.producerRunId
       || row.labeler_version !== input.labelerVersion
       || row.strategy_registry_checksum !== input.strategyRegistryChecksum
-      || matrixKeys.has(matrixKey)
+      || symSeen.has(strategyKey)
     ) {
-      throw new Error(`strategy_relabel_matrix_row_contract_mismatch:${matrixKey}`)
+      throw new Error(`strategy_relabel_matrix_row_contract_mismatch:${row.signal_date}|${symbol}|${row.producer_run_id}|${strategyKey}`)
     }
     strategyKeys.add(strategyKey)
-    matrixKeys.add(matrixKey)
+    symSeen.add(strategyKey)
   }
+  seenBySymbol.clear()
   if (strategyKeys.size !== input.strategyCount) {
     throw new Error(`strategy_relabel_strategy_count_mismatch:${strategyKeys.size}/${input.strategyCount}`)
   }
 
-  const matrixPayload = [...input.matrix]
-    .sort((left, right) => (
-      `${left.signal_date}|${clean(left.symbol)}|${left.strategy_id}|${left.strategy_version}`
-        .localeCompare(`${right.signal_date}|${clean(right.symbol)}|${right.strategy_id}|${right.strategy_version}`)
-    ))
-    .map((row) => [
-      row.signal_date, clean(row.symbol), row.producer_run_id, row.strategy_id, row.strategy_version,
-      row.strategy_status, row.alpha_bucket, row.family_id, row.production_owner, row.strategy_hit,
-      row.pre_regime_setup_hit, row.regime_eligible, row.formal_veto_reason ?? null,
-      row.counterfactual_affinity, row.counterfactual_production_effect,
-      row.weak_label, row.affinity, row.affinity_version ?? null, row.match_strength, row.threshold_margin,
-      row.affinity_evidence_count, row.position_weight, row.challenger_affinity,
-      row.challenger_affinity_version ?? null, row.challenger_position_weight, row.overlap,
-      row.evaluable, row.evaluability_status, row.unavailable_reason ?? null,
-      row.labeler_version, row.strategy_registry_checksum,
-    ])
-  const payloadChecksum = await sha256Text(JSON.stringify({
+  // Stream-hash the sorted canonical payload without allocating a 22k-row nested array
+  // or a 10MB concatenated JSON string; matches `sha256Text(JSON.stringify({...}))` bit-for-bit.
+  const sortedRows = [...input.matrix].sort((left, right) => (
+    `${left.signal_date}|${clean(left.symbol)}|${left.strategy_id}|${left.strategy_version}`
+      .localeCompare(`${right.signal_date}|${clean(right.symbol)}|${right.strategy_id}|${right.strategy_version}`)
+  ))
+  const checksumPrefix = JSON.stringify({
     schema: 'selection-evidence-relabel-payload-v1',
     signalDate: input.signalDate,
     producerRunId: input.producerRunId,
@@ -1516,8 +1558,28 @@ export async function replaceSelectionEvidenceV4ForRelabel(
     referenceContractVersion,
     matrixVersion: STRATEGY_LABEL_MATRIX_VERSION,
     evidenceArtifactId: input.evidenceArtifactId,
-    matrix: matrixPayload,
-  }))
+    matrix: [],
+  }).slice(0, -2)
+  const payloadHash = createHash('sha256')
+  payloadHash.update(checksumPrefix, 'utf8')
+  for (let idx = 0; idx < sortedRows.length; idx += 1) {
+    const row = sortedRows[idx]
+    if (idx > 0) payloadHash.update(',', 'utf8')
+    payloadHash.update(JSON.stringify([
+      row.signal_date, clean(row.symbol), row.producer_run_id, row.strategy_id, row.strategy_version,
+      row.strategy_status, row.alpha_bucket, row.family_id, row.production_owner, row.strategy_hit,
+      row.pre_regime_setup_hit, row.regime_eligible, row.formal_veto_reason ?? null,
+      row.counterfactual_affinity, row.counterfactual_production_effect,
+      row.weak_label, row.affinity, row.affinity_version ?? null, row.match_strength, row.threshold_margin,
+      row.affinity_evidence_count, row.position_weight, row.challenger_affinity,
+      row.challenger_affinity_version ?? null, row.challenger_position_weight, row.overlap,
+      row.evaluable, row.evaluability_status, row.unavailable_reason ?? null,
+      row.labeler_version, row.strategy_registry_checksum,
+    ]), 'utf8')
+  }
+  payloadHash.update(']}', 'utf8')
+  sortedRows.length = 0
+  const payloadChecksum = `sha256:${payloadHash.digest('hex')}`
 
   type ExistingRun = {
     status: string
@@ -1815,8 +1877,11 @@ export async function replaceSelectionEvidenceV4ForRelabel(
         input.producerRunId, input.signalDate, input.expectedCurrentLabelerVersion,
         input.producerRunId, attemptId, payloadChecksum, input.expectedCurrentLabelerVersion,
       ),
-      db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
-        ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+      markRowImageStatement(
+        db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
+          ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+        ),
+        MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
       ),
       db.prepare(`
         UPDATE selection_evidence_staging_runs_v1 AS s

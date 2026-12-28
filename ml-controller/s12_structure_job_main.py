@@ -10,6 +10,8 @@ import time
 import uuid
 from pathlib import Path
 
+from pg_mirror import apply as pg_mirror_apply  # noqa: E402
+from pg_mirror.hook import install as install_pg_mirror_hook  # noqa: E402
 from services.json_logging import configure_json_logging  # noqa: E402
 
 configure_json_logging(logging.INFO)
@@ -37,20 +39,34 @@ def _run_node(run_date: str, run_id: str, source: str) -> dict:
     ))
     if not entrypoint.exists():
         raise RuntimeError(f"s12 structure node entrypoint not found: {entrypoint}")
-    completed = subprocess.run(
-        [
-            os.environ.get("S12_STRUCTURE_NODE_COMMAND", "node"),
-            str(entrypoint),
-            "--date", run_date,
-            "--run-id", run_id,
-            "--source", source,
-        ],
-        env=os.environ.copy(),
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=int(os.environ.get("S12_STRUCTURE_JOB_TIMEOUT_SECONDS", "21600")),
-    )
+    spool_dir, spool_path = pg_mirror_apply.create_spool_file()
+    child_env = pg_mirror_apply.prepare_node_child_env(os.environ, spool_path=spool_path)
+    try:
+        completed = subprocess.run(
+            [
+                os.environ.get("S12_STRUCTURE_NODE_COMMAND", "node"),
+                str(entrypoint),
+                "--date", run_date,
+                "--run-id", run_id,
+                "--source", source,
+            ],
+            env=child_env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=int(os.environ.get("S12_STRUCTURE_JOB_TIMEOUT_SECONDS", "21600")),
+        )
+    finally:
+        pg_mirror_apply.apply_spool_file(
+            spool_path,
+            source="node:s12",
+            job_tables=pg_mirror_apply.load_process_tables(
+                "node:s12",
+                fallback=pg_mirror_apply.S12_NODE_TABLES,
+            ),
+            spool_dir=spool_dir,
+            cleanup=True,
+        )
     if completed.stdout:
         logger.info("node stdout tail:\n%s", completed.stdout[-3000:])
     if completed.stderr:
@@ -112,6 +128,7 @@ async def _run() -> int:
 
 
 def main() -> None:
+    install_pg_mirror_hook(source="controller:s12-structure-batch")
     raise SystemExit(asyncio.run(_run()))
 
 

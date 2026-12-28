@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
@@ -21,6 +22,12 @@ from .master_family import MODEL_NAME
 from .modernnca_training import load_prep_matrix
 
 ARTIFACT_FOLDER = "master"
+_MASTER_ALIAS_CONTRACTS: dict[str, tuple[str, str]] = {
+    "MASTER": ("mkt16", "5d"),
+    "MASTER_RESID3": ("mkt16", "resid3"),
+    "MASTER_MKT16O": ("mkt16o", "5d"),
+    "MASTER_RESID3_MKT16O": ("mkt16o", "resid3"),
+}
 
 
 def _version() -> str:
@@ -105,9 +112,10 @@ def train_master_universal(
     t0 = time.time()
     alias = str(payload.get("oof_model_alias") or MODEL_NAME)
     is_variant = alias != MODEL_NAME
-    target_mode = str(payload.get("target_mode") or ("resid3" if alias == "MASTER_RESID3" else "5d")).strip().lower()
-    gate_mode = str(payload.get("gate_mode") or "mkt16").strip().lower()
-    _alias_contract = {"MASTER": ("mkt16", "5d"), "MASTER_RESID3": ("mkt16", "resid3")}.get(alias)
+    _alias_contract = _MASTER_ALIAS_CONTRACTS.get(alias)
+    default_gate, default_target = _alias_contract if _alias_contract is not None else ("mkt16", "5d")
+    target_mode = str(payload.get("target_mode") or default_target).strip().lower()
+    gate_mode = str(payload.get("gate_mode") or default_gate).strip().lower()
     if _alias_contract is not None and (gate_mode, target_mode) != _alias_contract:
         raise ValueError(
             f"master_alias_config_mismatch:{alias}:gate={gate_mode}:target={target_mode}:"
@@ -178,7 +186,7 @@ def train_master_universal(
 
     mkt16_by_day = None
     mkt_receipt = None
-    if gate_mode == "mkt16":
+    if gate_mode != "none":
         base_mkt2 = _extract_base_mkt2_by_day(X, feature_names, row_day_idx, len(dates_vocab))
         blocks = payload.get("market_conditioner_blocks")
         if blocks is None and bucket is not None:
@@ -188,6 +196,7 @@ def train_master_universal(
             dates_vocab,
             base_mkt2_by_day=base_mkt2,
             blocks=blocks,
+            arm=gate_mode,
         )
 
     usable = keep_mask & np.isfinite(y_target) & np.isfinite(target_returns)
@@ -195,6 +204,13 @@ def train_master_universal(
 
     deployment_fit = None
     if full_fit:
+        is_release = (
+            payload.get("release_training_contract") is not None
+            or str(payload.get("candidate_type") or "").strip() == "oof_full_fit_release"
+            or payload.get("fold_early_stop_epochs") is not None
+        )
+        if is_release and "full_fit_epochs" in payload:
+            raise ValueError("master_release_full_fit_epochs_forbidden")
         scope = row_mask(payload, dates, label_known_dates)
         fit_rows = np.flatnonzero(usable & scope)
         deployment_fit = validate_full_history(
@@ -292,9 +308,12 @@ def train_master_universal(
     variant_block = None
     variant_transform_key = None
     if is_variant:
-        from .variant_challengers import ARTIFACT_SCHEMA as VAR_SCHEMA, VARIANT_TRANSFORMS
-        variant_name = str(payload.get("data_variant") or "resid3")
-        variant_transform_key = VARIANT_TRANSFORMS[variant_name]
+        from .variant_challengers import ARTIFACT_SCHEMA as VAR_SCHEMA, variant_base
+        _base_family, variant_name, variant_transform_key = variant_base(alias)
+        if _base_family != MODEL_NAME:
+            raise ValueError(f"master_alias_family_mismatch:{alias}")
+        if payload.get("data_variant") not in (None, variant_name):
+            raise ValueError(f"master_alias_variant_mismatch:{alias}:{payload.get('data_variant')}!={variant_name}")
         variant_block = {
             "schema_version": VAR_SCHEMA,
             "alias": alias,
@@ -302,10 +321,11 @@ def train_master_universal(
             "variant": variant_name,
             "data_transform": variant_transform_key,
             "receipt": {
+                **target_receipt,
                 "transform": variant_transform_key,
+                "gate_mode": gate_mode,
                 "rows_in": int(len(dates)),
                 "rows_out": int(usable.sum()),
-                **target_receipt,
             },
         }
     training_params = {**cfg, "window_id": window_id, "device": str(device), "reproducibility": reproducibility}
@@ -334,11 +354,16 @@ def train_master_universal(
         if bucket is not None
         else {"gcs_prefix": gcs_prefix, "local": True}
     )
+    source_sha = str(os.environ.get("STOCKVISION_SOURCE_SHA") or "").strip().lower()
+    valid_source_sha = len(source_sha) == 40 and all(c in "0123456789abcdef" for c in source_sha)
+    if save and not valid_source_sha:
+        raise RuntimeError("stockvision_source_sha_missing_or_invalid")
     metadata = attach_prep_lineage_aliases({
         "schema_version": "master_formal_artifact_v1",
         "artifact_schema": fam.ARTIFACT_SCHEMA,
         "version": version,
         "model_name": alias,
+        **({"producer_source_sha": source_sha} if valid_source_sha else {}),
         "model_type": "learned_sequence_master",
         "family": "learned_sequence",
         "input_contract_version": fam.INPUT_CONTRACT_VERSION,
@@ -491,7 +516,7 @@ def master_batch_predict(
         bucket = _get_bucket()
     bundle = load_serving_artifact(bucket, entry)
     expected_alias = str(entry.get("model_name") or "").strip() if isinstance(entry, dict) else ""
-    alias_contract = {"MASTER": ("mkt16", "5d"), "MASTER_RESID3": ("mkt16", "resid3")}.get(expected_alias)
+    alias_contract = _MASTER_ALIAS_CONTRACTS.get(expected_alias)
     if alias_contract is not None and (bundle.get("gate_mode"), bundle.get("target")) != alias_contract:
         raise ValueError(
             f"master_alias_config_mismatch:{expected_alias}:gate={bundle.get('gate_mode')}:target={bundle.get('target')}"
@@ -546,7 +571,7 @@ def master_batch_predict(
         )
         win_cache[win_key] = serving_window
     blocks = None
-    if bundle.get("gate_mode") == "mkt16":
+    if bundle.get("gate_mode") != "none":
         blocks = release.serving_blocks(active_views, bucket_factory=lambda: bucket)
 
     full_results, receipt = fam.predict_serving_universe(

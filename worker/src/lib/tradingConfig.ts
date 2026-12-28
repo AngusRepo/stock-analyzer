@@ -160,12 +160,10 @@ export interface TradingConfig {
     maxPositionPct: number       // 正常最大單一部位佔比（預設 0.08）
     buyConfThreshold: number     // 正常買入信心門檻（預設 0.60）
     sellConfThreshold: number    // 正常賣出信心門檻（預設 0.65）
-    drawdownHalt?: number        // transition only; owner = trading:risk_config.portfolio.drawdownHalt (Wei 10/28 NEW-H1e)
     drawdownReducedPosPct: number // 回撤時縮減部位（預設 0.04）
     drawdownRaisedConf: number   // 回撤/低準確率時提高的信心門檻（預設 0.70）
     // Deprecated（FG-11c-P2，P2 退役）：新程式不讀；保留是為了 config identity 跟 live grant 一致；KV 欄位與 Optuna l2 那一維交給 CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS 移除。
     lowAccuracyThreshold: number
-    bullAlignmentThreshold: number // Layer4 多頭排列警戒線（預設 20）
     // ── Sprint 4-1: L2 drawdown scaling 常數 ───────────────────────────────
     drawdownScaleStart: number   // 開始縮減部位的回撤起點（預設 0.03）
     mddMultFloor: number         // mddMultiplier 下限（預設 0.2 = 縮到 20%）
@@ -319,6 +317,11 @@ export interface TradingConfig {
     // HL1-4#a DelistingMonitor：近 8 日成交 session 數 <= 此值即剔除（未設定時預設 2；長休市時由 holiday:* 自動下修）。
     // 資料品質門檻，不是 alpha 參數 → 不屬於 Optuna search space。
     delistingMonitorMaxRecentSessions?: number
+    // board#912 (Wei 12/23 AQ): L0 disposition precursor block + pre-L0 official restriction refresh TTL.
+    // Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity.
+    // Resolved per-field by resolveDispositionPrecursorConfig (defaults: enabled=true, otcConsecutiveDays=2,
+    // listedConsecutiveDays=3, refreshTtlMinutes=30).
+    dispositionPrecursor?: DispositionPrecursorConfig
   }
   rrg: {
     leadingBonus: number         // Leading 象限加分（預設 10）
@@ -489,7 +492,17 @@ export interface TradingConfig {
     avgVolumeLookbackDays: number        // 量能基準最近 N 日（預設 20）
     intradayVolumeLotSize: number        // Shioaji total_volume 單位換算股數（預設 1000）
   }
+  // ── board#214: Fixed training price lookback (replaces VIX/TWII bias regime) ─
+  // Single fixed lookback across all profiles (sessions, excluding R33_FEATURE_WARMUP_SESSIONS=252).
+  // Deliberately omitted from DEFAULT_TRADING_CONFIG and from mergeConfig output unless raw KV
+  // sets a valid priceLookbackSessions, so absent/invalid KV leaves the merged config (Paper grant
+  // identity) unchanged. Callers needing the effective value use resolveMlTrainingConfig (default 1280).
+  mlTraining?: MlTrainingConfig
   alphaFramework: AlphaFrameworkConfig
+}
+
+export interface MlTrainingConfig {
+  priceLookbackSessions: number
 }
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
@@ -508,7 +521,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
     drawdownReducedPosPct: 0.04,
     drawdownRaisedConf: 0.70,
     lowAccuracyThreshold: 0.45,
-    bullAlignmentThreshold: 20,
     // Sprint 4-1
     drawdownScaleStart: 0.03,
     mddMultFloor: 0.2,
@@ -1138,6 +1150,13 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
     // NEW-H1f: trading:config owns maxPositions; a missing value fails validation instead of taking a default.
     maxPositions: partial.position?.maxPositions,
   }
+  const resolvedMlTraining = resolveMlTrainingConfig(partial.mlTraining)
+  if (resolvedMlTraining.warnings.length > 0) {
+    console.warn(
+      '[tradingConfig] mlTraining field degraded:',
+      resolvedMlTraining.warnings.map((w) => `${w.field}: ${w.reason}`).join('; '),
+    )
+  }
   return {
     ...(partial.l4Distribution ? { l4Distribution: partial.l4Distribution } : {}),
     ...(partial.l4R2Learning ? { l4R2Learning: partial.l4R2Learning } : {}),
@@ -1161,6 +1180,7 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
     risk: { ...d.risk, ...partial.risk },
     intraday: { ...d.intraday, ...partial.intraday },
     momentum: { ...d.momentum, ...partial.momentum },
+    ...(resolvedMlTraining.source === 'trading:config' ? { mlTraining: resolvedMlTraining.values } : {}),
     alphaFramework: mergeAlphaFrameworkConfig(partial.alphaFramework ?? partial.alpha_framework),
   }
 }
@@ -1364,17 +1384,14 @@ export async function setTradingConfig(
   beforeWrite?: () => Promise<void>,
 ): Promise<{ snapshotId: string | null; skipped: boolean }> {
   // Read current raw trading:config and trading:risk_config once for owner-guard checks
-  // before writing any snapshot or mutating KV (Card #589 Phase 2).
+  // before writing any snapshot or mutating KV (Card #589 Phase 2, board#688 Phase 3).
   const stored = await kv.get(KV_KEY, 'json') as Record<string, any> | null
   const rawRisk = await kv.get('trading:risk_config', 'json') as Record<string, any> | null
-  const riskHalt = rawRisk?.portfolio?.drawdownHalt
-  const hasRiskHalt = riskHalt !== undefined && riskHalt !== null
-  const currentHasDrawdownHalt = stored?.circuit?.drawdownHalt !== undefined && stored?.circuit?.drawdownHalt !== null
-  const candidateHasDrawdownHalt = config?.circuit?.drawdownHalt !== undefined && config?.circuit?.drawdownHalt !== null
-  if (hasRiskHalt && !currentHasDrawdownHalt && candidateHasDrawdownHalt) {
+  if ((config?.circuit as Record<string, unknown> | undefined)?.drawdownHalt !== undefined) {
     throw new Error('trading_config_owner_guard:circuit.drawdownHalt_moved')
   }
-  if (hasRiskHalt || candidateHasDrawdownHalt) {
+  const riskHalt = rawRisk?.portfolio?.drawdownHalt
+  if (riskHalt !== undefined && riskHalt !== null) {
     const { resolveDrawdownHalt } = await import('./riskChecks/p1Mdd')
     try {
       resolveDrawdownHalt(config?.circuit, rawRisk?.portfolio)
@@ -1813,19 +1830,58 @@ export function l4SecondWaitingDeadlineFillEnabled(config: Pick<TradingConfig, '
   return value
 }
 
-export interface ExecutionQuoteMaxAgeMs { book: number; l5Board: number; l5OddLot: number; signal: number }
-/** The values in force before E3 (env/hardcoded), so an unset KV field changes no decision. */
-export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ExecutionQuoteMaxAgeMs> =
-  Object.freeze({ book: 1500, l5Board: 3000, l5OddLot: 10_000, signal: 90_000 })
-/** Per-field bounds: an executable book is seconds old at most; the signal quote is a recovery price check. */
-export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ExecutionQuoteMaxAgeMs, readonly [number, number]>> =
-  Object.freeze({ book: [500, 10_000], l5Board: [500, 30_000], l5OddLot: [500, 60_000], signal: [5_000, 180_000] })
+export interface ExecutionQuoteMaxAgeMs {
+  book: number
+  l5Board: number
+  l5OddLot: number
+  signal: number
+  /** board#816 Rule ②: odd-lot stream connection-alive window (ms). Optional in KV for 4-key backwards compatibility; defaults to 60_000. */
+  oddLotConnectionAlive?: number
+  /** board#816 SPEC Supplement #2: max Taiwan stock ticks a fresh 10s board-lot trade may lie outside a stale (>10s) odd-lot [bid1, ask1]. Optional; defaults to 5. */
+  oddLotStaleBoardPriceMaxTicks?: number
+}
+export interface ResolvedExecutionQuoteMaxAgeMs {
+  book: number
+  l5Board: number
+  l5OddLot: number
+  signal: number
+  oddLotConnectionAlive: number
+  oddLotStaleBoardPriceMaxTicks: number
+}
+/**
+ * PAPER-EXEC-FILL-GAP E3 + board#816 Rules ②/③/④ + SPEC Supplement #2: default execution quote freshness bounds when KV omits the key.
+ * Board-lot defaults (book 1500, l5Board 3000, signal 90_000) remain unchanged; odd-lot defaults align with
+ * M1-c's 12/24 3-day sampling (l5OddLot 600_000 ms single-symbol cap, oddLotConnectionAlive 60_000 ms stream liveness,
+ * oddLotStaleBoardPriceMaxTicks 5 ticks calibrated via 12/23-12/24 replay).
+ */
+export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ResolvedExecutionQuoteMaxAgeMs> =
+  Object.freeze({
+    book: 1500,
+    l5Board: 3000,
+    l5OddLot: 600_000,
+    signal: 90_000,
+    oddLotConnectionAlive: 60_000,
+    oddLotStaleBoardPriceMaxTicks: 5,
+  })
+/** Per-field bounds: board-lot stays seconds-old; odd-lot supports configurable 600s single-symbol cap + 60s liveness + stale-book board-price tick guard. */
+export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ResolvedExecutionQuoteMaxAgeMs, readonly [number, number]>> =
+  Object.freeze({
+    book: [500, 10_000],
+    l5Board: [500, 30_000],
+    l5OddLot: [500, 1_800_000],
+    signal: [5_000, 180_000],
+    oddLotConnectionAlive: [5_000, 300_000],
+    oddLotStaleBoardPriceMaxTicks: [1, 20],
+  })
+const EXECUTION_QUOTE_MAX_AGE_REQUIRED_KEYS = ['book', 'l5Board', 'l5OddLot', 'signal'] as const
 function validExecutionQuoteMaxAgeMsShapeAndBounds(value: unknown): value is ExecutionQuoteMaxAgeMs {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const keys = Object.keys(value).sort().join(',')
-  if (keys !== 'book,l5Board,l5OddLot,signal') return false
-  return Object.entries(value).every(([k, v]) => {
-    const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ExecutionQuoteMaxAgeMs]
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+  if (!EXECUTION_QUOTE_MAX_AGE_REQUIRED_KEYS.every((k) => k in obj)) return false
+  if (!keys.every((k) => k in EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS)) return false
+  return Object.entries(obj).every(([k, v]) => {
+    const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ResolvedExecutionQuoteMaxAgeMs]
     return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
   })
 }
@@ -1841,12 +1897,16 @@ function executionQuoteMaxAgeCrossFieldError(value: ExecutionQuoteMaxAgeMs): str
 function validExecutionQuoteMaxAgeMs(value: unknown): value is ExecutionQuoteMaxAgeMs {
   return validExecutionQuoteMaxAgeMsShapeAndBounds(value) && executionQuoteMaxAgeCrossFieldError(value) == null
 }
-/** PAPER-EXEC-FILL-GAP E3: the one reader of execution quote freshness. An invalid KV value fails closed. */
-export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
+/** PAPER-EXEC-FILL-GAP E3 + board#816: the one reader of execution quote freshness. An invalid KV value fails closed. */
+export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ResolvedExecutionQuoteMaxAgeMs {
   const value = config.position.executionQuoteMaxAgeMs
   if (value === undefined) return { ...EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT }
   if (!validExecutionQuoteMaxAgeMs(value)) throw new Error('execution_quote_max_age_invalid')
-  return { ...value }
+  return {
+    ...value,
+    oddLotConnectionAlive: value.oddLotConnectionAlive ?? EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: value.oddLotStaleBoardPriceMaxTicks ?? EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.oddLotStaleBoardPriceMaxTicks,
+  }
 }
 
 export interface L5MinDepthLevels { boardLot: number; oddLot: number }
@@ -2406,6 +2466,215 @@ export function resolveL4UnfillableFeedbackConfig(
   return { values, warnings }
 }
 
+/** board#214: defaults for trading:config.mlTraining (omitted from DEFAULT_TRADING_CONFIG to preserve Paper grant identity). */
+export const ML_TRAINING_CONFIG_DEFAULTS: Readonly<MlTrainingConfig> = Object.freeze({
+  priceLookbackSessions: 1280,
+})
+
+export const ML_TRAINING_PRICE_LOOKBACK_BOUNDS = Object.freeze([252, 1600] as const)
+
+export interface MlTrainingFieldWarning {
+  field: string
+  reason: string
+}
+
+export interface MlTrainingConfigResolution {
+  values: MlTrainingConfig
+  warnings: MlTrainingFieldWarning[]
+  source: 'trading:config' | 'default'
+}
+
+const ML_TRAINING_CONFIG_KEYS = new Set<string>(['priceLookbackSessions'])
+
+/**
+ * board#214: field-level validation and resolution of trading:config.mlTraining.
+ * - Absent section or absent priceLookbackSessions -> falls back to ML_TRAINING_CONFIG_DEFAULTS (1280) without error.
+ * - Invalid section or invalid priceLookbackSessions (non-integer or outside [252, 1600]) -> degrades ONLY this field
+ *   to 1280 and records a warning, never failing validateTradingConfig or getTradingConfig.
+ * - Unknown keys -> recorded in warnings (forward-compatible).
+ */
+export function resolveMlTrainingConfig(raw: unknown): MlTrainingConfigResolution {
+  if (raw === undefined) {
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings: [],
+      source: 'default',
+    }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings: [{
+        field: 'mlTraining',
+        reason: `must be a plain object; degraded to default ${ML_TRAINING_CONFIG_DEFAULTS.priceLookbackSessions}`,
+      }],
+      source: 'default',
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const warnings: MlTrainingFieldWarning[] = []
+  for (const key of Object.keys(obj)) {
+    if (!ML_TRAINING_CONFIG_KEYS.has(key)) {
+      warnings.push({ field: `mlTraining.${key}`, reason: 'unknown field (ignored)' })
+    }
+  }
+  const rawSessions = obj.priceLookbackSessions
+  if (rawSessions === undefined) {
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings,
+      source: 'default',
+    }
+  }
+  const [minSessions, maxSessions] = ML_TRAINING_PRICE_LOOKBACK_BOUNDS
+  if (
+    typeof rawSessions !== 'number'
+    || !Number.isSafeInteger(rawSessions)
+    || rawSessions < minSessions
+    || rawSessions > maxSessions
+  ) {
+    warnings.push({
+      field: 'mlTraining.priceLookbackSessions',
+      reason: `must be an integer in [${minSessions}, ${maxSessions}]; degraded to default ${ML_TRAINING_CONFIG_DEFAULTS.priceLookbackSessions}`,
+    })
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings,
+      source: 'default',
+    }
+  }
+  return {
+    values: { priceLookbackSessions: rawSessions },
+    warnings,
+    source: 'trading:config',
+  }
+}
+
+/** board#912 (Wei 12/23 AQ): trading:config.screener.dispositionPrecursor (omitted from DEFAULT_TRADING_CONFIG). */
+export interface DispositionPrecursorConfig {
+  enabled?: boolean
+  otcConsecutiveDays?: number
+  listedConsecutiveDays?: number
+  refreshTtlMinutes?: number
+}
+
+export interface ResolvedDispositionPrecursorConfig {
+  enabled: boolean
+  otcConsecutiveDays: number
+  listedConsecutiveDays: number
+  refreshTtlMinutes: number
+}
+
+export interface DispositionPrecursorConfigResolution {
+  values: ResolvedDispositionPrecursorConfig
+  warnings: SwingEntryFieldError[]
+}
+
+export const DISPOSITION_PRECURSOR_CONFIG_DEFAULTS: Readonly<ResolvedDispositionPrecursorConfig> = Object.freeze({
+  enabled: true,
+  otcConsecutiveDays: 2,
+  listedConsecutiveDays: 3,
+  refreshTtlMinutes: 30,
+})
+
+export const DISPOSITION_PRECURSOR_CONFIG_BOUNDS = Object.freeze({
+  otcConsecutiveDays: [1, 10] as readonly [number, number],
+  listedConsecutiveDays: [1, 10] as readonly [number, number],
+  refreshTtlMinutes: [1, 720] as readonly [number, number],
+})
+
+const DISPOSITION_PRECURSOR_CONFIG_KEYS = new Set<string>([
+  'enabled',
+  'otcConsecutiveDays',
+  'listedConsecutiveDays',
+  'refreshTtlMinutes',
+])
+
+/**
+ * board#912 (Wei 12/23 AQ): per-field resolution of trading:config.screener.dispositionPrecursor.
+ * Absent or invalid fields degrade only that field to defaults (enabled=true, otcConsecutiveDays=2,
+ * listedConsecutiveDays=3, refreshTtlMinutes=30) with warning; never fails validateTradingConfig.
+ */
+export function resolveDispositionPrecursorConfig(
+  config?: Pick<TradingConfig, 'screener'> | null,
+): DispositionPrecursorConfigResolution {
+  const raw = config?.screener?.dispositionPrecursor as unknown
+  if (raw === undefined) {
+    return { values: { ...DISPOSITION_PRECURSOR_CONFIG_DEFAULTS }, warnings: [] }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      values: { ...DISPOSITION_PRECURSOR_CONFIG_DEFAULTS },
+      warnings: [{ field: 'screener.dispositionPrecursor', reason: 'must be a plain object; degraded to defaults' }],
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const values: ResolvedDispositionPrecursorConfig = { ...DISPOSITION_PRECURSOR_CONFIG_DEFAULTS }
+  const warnings: SwingEntryFieldError[] = []
+  for (const key of Object.keys(obj)) {
+    if (!DISPOSITION_PRECURSOR_CONFIG_KEYS.has(key)) {
+      warnings.push({ field: `screener.dispositionPrecursor.${key}`, reason: 'unknown field (ignored)' })
+    }
+  }
+  if (obj.enabled !== undefined) {
+    if (typeof obj.enabled !== 'boolean') {
+      values.enabled = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.enabled
+      warnings.push({ field: 'screener.dispositionPrecursor.enabled', reason: 'must be boolean; degraded to true' })
+    } else {
+      values.enabled = obj.enabled
+    }
+  }
+  if (obj.otcConsecutiveDays !== undefined) {
+    if (
+      typeof obj.otcConsecutiveDays !== 'number'
+      || !Number.isSafeInteger(obj.otcConsecutiveDays)
+      || obj.otcConsecutiveDays < DISPOSITION_PRECURSOR_CONFIG_BOUNDS.otcConsecutiveDays[0]
+      || obj.otcConsecutiveDays > DISPOSITION_PRECURSOR_CONFIG_BOUNDS.otcConsecutiveDays[1]
+    ) {
+      values.otcConsecutiveDays = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.otcConsecutiveDays
+      warnings.push({
+        field: 'screener.dispositionPrecursor.otcConsecutiveDays',
+        reason: 'must be an integer in [1, 10]; degraded to 2',
+      })
+    } else {
+      values.otcConsecutiveDays = obj.otcConsecutiveDays
+    }
+  }
+  if (obj.listedConsecutiveDays !== undefined) {
+    if (
+      typeof obj.listedConsecutiveDays !== 'number'
+      || !Number.isSafeInteger(obj.listedConsecutiveDays)
+      || obj.listedConsecutiveDays < DISPOSITION_PRECURSOR_CONFIG_BOUNDS.listedConsecutiveDays[0]
+      || obj.listedConsecutiveDays > DISPOSITION_PRECURSOR_CONFIG_BOUNDS.listedConsecutiveDays[1]
+    ) {
+      values.listedConsecutiveDays = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.listedConsecutiveDays
+      warnings.push({
+        field: 'screener.dispositionPrecursor.listedConsecutiveDays',
+        reason: 'must be an integer in [1, 10]; degraded to 3',
+      })
+    } else {
+      values.listedConsecutiveDays = obj.listedConsecutiveDays
+    }
+  }
+  if (obj.refreshTtlMinutes !== undefined) {
+    if (
+      typeof obj.refreshTtlMinutes !== 'number'
+      || !Number.isSafeInteger(obj.refreshTtlMinutes)
+      || obj.refreshTtlMinutes < DISPOSITION_PRECURSOR_CONFIG_BOUNDS.refreshTtlMinutes[0]
+      || obj.refreshTtlMinutes > DISPOSITION_PRECURSOR_CONFIG_BOUNDS.refreshTtlMinutes[1]
+    ) {
+      values.refreshTtlMinutes = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.refreshTtlMinutes
+      warnings.push({
+        field: 'screener.dispositionPrecursor.refreshTtlMinutes',
+        reason: 'must be an integer in [1, 720]; degraded to 30',
+      })
+    } else {
+      values.refreshTtlMinutes = obj.refreshTtlMinutes
+    }
+  }
+  return { values, warnings }
+}
+
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
@@ -2420,7 +2689,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   } else if (config.l4Distribution?.scope === 'paper') {
     errors.push('circuit.lossGuard is required in the Paper scope (sole P5 owner)')
   }
-  try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW} in (0,1]; lossStreak transition-only')}
+  try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW} in (0,1]')}
   // The swing exit (stop and holding limit) reads these in every operating mode. validateTradingConfig has no
   // env, so it cannot see PAPER_INTRADAY_ENTRY_OWNER; Paper's deployed owner is the swing policy, so a config
   // without them is never runnable and is rejected at write and load time instead of at the first exit.
@@ -2468,6 +2737,18 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0
         || ['alpha_strength','turnover_penalty','l2_penalty'].some(k=>!isFiniteNumber(c[k]) || c[k]<0))
         errors.push('l4Distribution v2 constraints must hold allocator-owned parameters only')
+      const hasBetaWindow = Boolean(c && 'beta_window_sessions' in c)
+      if (hasBetaWindow && (!Number.isSafeInteger(c.beta_window_sessions) || Number(c.beta_window_sessions) < 20
+        || !Number.isSafeInteger(c.return_history_lookback_sessions)
+        || Number(c.beta_window_sessions) > Number(c.return_history_lookback_sessions)))
+        errors.push('l4Distribution v2 constraints.beta_window_sessions must be an integer between 20 and return_history_lookback_sessions')
+      const hasBaseBetaFloor = Boolean(c && 'beta_exposure_floor' in c)
+      if (hasBaseBetaFloor && (!isFiniteNumber(c.beta_exposure_floor) || c.beta_exposure_floor <= 0 || c.beta_exposure_floor > 2))
+        errors.push('l4Distribution v2 constraints.beta_exposure_floor must be in (0, 2]')
+      const hasArmBetaFloor = Boolean(opb?.schema_version===L4_OPB_V3 && Array.isArray(opb.arms)
+        && opb.arms.some((arm: any) => arm && typeof arm === 'object' && 'beta_exposure_floor' in arm))
+      if ((hasBaseBetaFloor || hasArmBetaFloor) && !hasBetaWindow)
+        errors.push('l4Distribution v2 beta_exposure_floor requires constraints.beta_window_sessions')
       if (opb?.schema_version===L4_OPB_V3) {
         const error=l4OpbV3Error(opb)
         if (error) errors.push(`l4Distribution v3 OPB selection arms are invalid: ${error}`)
@@ -2513,7 +2794,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('position.l4SecondWaitingDeadlineFill must be boolean')
   if (config.position.executionQuoteMaxAgeMs !== undefined) {
     if (!validExecutionQuoteMaxAgeMsShapeAndBounds(config.position.executionQuoteMaxAgeMs)) {
-      errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
+      errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal (and optional oddLotConnectionAlive, oddLotStaleBoardPriceMaxTicks), each an integer within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-1800000, signal 5000-180000, oddLotConnectionAlive 5000-300000, oddLotStaleBoardPriceMaxTicks 1-20)')
     } else {
       const crossFieldError = executionQuoteMaxAgeCrossFieldError(config.position.executionQuoteMaxAgeMs)
       if (crossFieldError) errors.push(crossFieldError)
@@ -2539,15 +2820,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('momentum.avgVolumeLookbackDays must be an integer between 1 and 120')
   if (!isFiniteNumber(config.momentum.intradayVolumeLotSize) || config.momentum.intradayVolumeLotSize <= 0 || config.momentum.intradayVolumeLotSize > 10_000)
     errors.push('momentum.intradayVolumeLotSize must be >0 and <=10000')
-  // Cross-field: when transition circuit.drawdownHalt is present, validate (0, 1) and
-  // drawdownScaleStart < drawdownHalt (otherwise MDD formula produces NaN/Infinity).
+  // board#688 Phase 3: circuit.drawdownHalt is retired; sole owner is trading:risk_config.portfolio.drawdownHalt.
   const cc = config.circuit
-  if (cc.drawdownHalt !== undefined && cc.drawdownHalt !== null) {
-    if (!isFiniteNumber(cc.drawdownHalt) || cc.drawdownHalt <= 0 || cc.drawdownHalt >= 1) {
-      errors.push(`circuit.drawdownHalt (${cc.drawdownHalt}) must be in (0, 1)`)
-    } else if (cc.drawdownScaleStart != null && cc.drawdownScaleStart >= cc.drawdownHalt) {
-      errors.push(`drawdownScaleStart (${cc.drawdownScaleStart}) must be < drawdownHalt (${cc.drawdownHalt})`)
-    }
+  if ((cc as Record<string, unknown>).drawdownHalt !== undefined) {
+    errors.push('circuit.drawdownHalt is retired: owner is trading:risk_config.portfolio.drawdownHalt (board#688)')
   }
   // mddMultFloor sanity (FinLab formula: 0 = full halt, 1 = no scaling)
   if (cc.mddMultFloor != null && (cc.mddMultFloor < 0.05 || cc.mddMultFloor > 0.95))

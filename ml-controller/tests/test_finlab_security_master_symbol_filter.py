@@ -155,8 +155,8 @@ def _run_apply_tool(monkeypatch, argv: list[str], core: dict | None = None,
     return code, json.loads(printed[-1]), writes
 
 
-def _pin(monkeypatch, root: Path, symbols: str = "6467,2249") -> str:
-    _, dry, _ = _run_apply_tool(monkeypatch, ["--artifact-root", str(root), "--run-id", "sm-run-01",
+def _pin(monkeypatch, root: Path, symbols: str = "6467,2249", run_id: str = "sm-run-01") -> str:
+    _, dry, _ = _run_apply_tool(monkeypatch, ["--artifact-root", str(root), "--run-id", run_id,
                                               "--datasets", "stocks", "--symbols", symbols])
     return dry["raw_pin"]["raw_sha256"]
 
@@ -251,3 +251,83 @@ def test_apply_tool_aborts_when_guard_would_skip_a_target(tmp_path: Path, monkey
     code, applied, _ = _run_apply_tool(monkeypatch, argv, core={}, drop_core_writes=True)
     assert code == 2
     assert applied["stocks_rows_written"] == 0 and applied["stocks_rows_unwritten"] == ["2249", "6467"]
+
+
+def test_apply_tool_refuses_unregistered_symbols_and_market_mismatch(tmp_path: Path, monkeypatch) -> None:
+    root = _capture(tmp_path / "sm-run-01")
+    # 7000 and 2330 are not in price_venue_registry.json: dry-run reports blockers, --apply fails closed with 0 writes.
+    pin_unreg = _pin(monkeypatch, root, "6467,7000")
+    code, dry, writes = _run_apply_tool(monkeypatch, [
+        "--artifact-root", str(root), "--run-id", "sm-run-01",
+        "--datasets", "stocks", "--symbols", "6467,7000",
+    ])
+    assert code == 0 and writes == {}
+    assert dry["registry_blockers"] == ["7000:not_in_price_venue_registry"]
+
+    with pytest.raises(SystemExit, match="security_master_apply_unregistered_symbols:7000:not_in_price_venue_registry"):
+        _run_apply_tool(monkeypatch, [
+            "--artifact-root", str(root), "--run-id", "sm-run-01",
+            "--datasets", "stocks", "--symbols", "6467,7000", "--apply", "--expect-raw-sha256", pin_unreg,
+        ])
+    assert _run_apply_tool.last_writes == {}
+
+    # Market mismatch: registered 6467 is TWSE, but if official_boards says OTC, refuse write.
+    boards_path = root / "raw" / "security_master" / "official_boards.parquet"
+    boards = pl.read_parquet(boards_path).with_columns(
+        pl.when(pl.col("symbol") == "6467").then(pl.lit("OTC")).otherwise(pl.col("board")).alias("board")
+    )
+    _write(boards_path, boards)
+    pin_mismatch = _pin(monkeypatch, root, "6467")
+    with pytest.raises(SystemExit, match="security_master_apply_unregistered_symbols:6467:registry_market_mismatch:OTC!=TWSE"):
+        _run_apply_tool(monkeypatch, [
+            "--artifact-root", str(root), "--run-id", "sm-run-01",
+            "--datasets", "stocks", "--symbols", "6467", "--apply", "--expect-raw-sha256", pin_mismatch,
+        ])
+    assert _run_apply_tool.last_writes == {}
+
+
+def test_apply_tool_accepts_newly_registered_finlab_symbols(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "sm-run-02"
+    raw = root / "raw" / "security_master"
+    _write(raw / "company_basic_info.parquet", pl.DataFrame({
+        "symbol": ["8058", "7869", "7000"],
+        "公司簡稱": ["新上市股", "新上櫃股", "興櫃丙"],
+        "市場別": ["sii", "otc", "rotc"],
+        "上市日期": ["2026-12-17", None, None],
+        "上櫃日期": [None, "2026-11-26", None],
+        "興櫃日期": [None, None, "2025-01-02"],
+        "__observed_at": [OBSERVED] * 3,
+    }))
+    _write(raw / "tw_etf_basic_info.parquet", pl.DataFrame({
+        "symbol": ["0050"], "證券簡稱": ["元大台灣50"], "上市日期": ["2003-06-30"],
+        "ETF詳情頁": ["https://www.twse.com.tw/zh/ETFortune-institute/etfInfo/0050"],
+        "__observed_at": [OBSERVED],
+    }))
+    twse = [str(1000 + i) for i in range(800)] + ["8058"]
+    otc = [str(3000 + i) for i in range(600)] + ["7869"]
+    rotc = [str(8000 + i) for i in range(100)] + ["7000"]
+    _write(raw / "official_boards.parquet", pl.DataFrame({
+        "symbol": twse + otc + rotc,
+        "board": ["TWSE"] * len(twse) + ["OTC"] * len(otc) + ["ROTC"] * len(rotc),
+    }))
+    _write(raw / "table.parquet", pl.DataFrame({"stock_id": ["8058"], "category": ["其他業"]}))
+    reports = [
+        {"lane": "security_master", "field": field, "artifact_checksum": _sha(raw / name),
+         "artifact_uri": f"gs://bucket/finlab/v4/backfill/sm-run-02/raw/security_master/{name}"}
+        for field, name in (("company_basic_info", "company_basic_info.parquet"),
+                            ("tw_etf_basic_info", "tw_etf_basic_info.parquet"),
+                            ("table", "table.parquet"))
+    ]
+    (root / "manifest.json").write_text(json.dumps({"run_id": "sm-run-02", "source_key_reports": reports}))
+
+    pin = _pin(monkeypatch, root, "8058,7869", run_id="sm-run-02")
+    core = {s: {"symbol": s, "listing_observed_at": "2026-09-12T00:00:00.000000+00:00", "listing_checksum": "old"}
+            for s in ("8058", "7869", "7000")}
+    code, applied, writes = _run_apply_tool(monkeypatch, [
+        "--artifact-root", str(root), "--run-id", "sm-run-02",
+        "--datasets", "stocks", "--symbols", "8058,7869", "--apply", "--expect-raw-sha256", pin,
+    ], core=core)
+    assert code == 0
+    assert applied["registry_blockers"] == []
+    assert sorted(params[0] for _, params in writes["core"]) == ["7869", "8058"]
+    assert core["7000"]["listing_checksum"] == "old"

@@ -382,9 +382,22 @@ async function testStorageHealthCheckUsesD1ResultSizeAndReportsTruthfulScope(): 
 
 async function main(): Promise<void> {
   assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => row.task === 'storage-health-check'), true)
+  assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => row.task === 'weekly-cleanup'), true)
   assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => String(row.task) === 'storage-health-gate'), false)
-  for (const retired of ['legacy-evidence-migration', 'd1-evidence-scrub', 'cleanup-dlq-replay']) {
-    assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => row.task === retired), false)
+  assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => String(row.task) === 'weekly-cleanup-v2'), false)
+  assert.equal(
+    STORAGE_LIFECYCLE_SCHEDULE.find((row) => row.task === 'retention-archive-only')?.cron,
+    '7,22,37,52 2-6 * * *',
+  )
+  for (const retired of [
+    'legacy-evidence-migration',
+    'd1-evidence-scrub',
+    'cleanup-dlq-replay',
+    'legacy-learning-deletion-readiness',
+    'legacy-hot-data-retirement',
+    'legacy-strategy-evidence-migration',
+  ]) {
+    assert.equal(STORAGE_LIFECYCLE_SCHEDULE.some((row) => String(row.task) === retired), false)
   }
   await testR2FirstWriteVerifiesBeforeManifest()
   await testIdenticalRunBecomesReused()

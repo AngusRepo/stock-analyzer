@@ -149,6 +149,11 @@ async def run_monthly_pymoo_strategy_mining(req: MonthlyPymooRunReq):
 async def _run_monthly_pymoo_strategy_mining_impl(req: MonthlyPymooRunReq):
     packet = await asyncio.to_thread(_preflight_packet, req)
     if packet["status"] != "preflight_ready":
+        if not req.dry_run:
+            raise HTTPException(
+                status_code=503,
+                detail=f"strategy_mining_preflight_blocked:{','.join(packet.get('errors') or ['unknown'])}",
+            )
         return packet
 
     execution_enabled = os.environ.get("STRATEGY_MINING_EXECUTION_ENABLED", "").strip().lower() in {"1", "true", "yes"}
@@ -195,6 +200,12 @@ async def _run_monthly_pymoo_strategy_mining_impl(req: MonthlyPymooRunReq):
                         f"dispatch_ack={dispatch_ack or 'missing'}"
                     ),
                 )
+            try:
+                from pg_mirror import hook as pg_mirror_hook
+
+                pg_mirror_hook.record_unmirrored_modal_dispatch("controller:strategy-mining-research")
+            except Exception:
+                pass
             return {
                 **packet,
                 "status": "triggered",

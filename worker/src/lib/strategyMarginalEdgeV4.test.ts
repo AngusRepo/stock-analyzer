@@ -433,9 +433,18 @@ test('refreshStrategyMarginalEdgeV4 shadow short-circuit requires complete child
           throw new Error(`unexpected first SQL: ${normalized}`)
         },
         all: async () => {
+          if (normalized.includes('FROM strategy_label_matrix_runs_v4')) {
+            return {
+              results: Object.entries(canonicalRunIds).map(([signal_date, producer_run_id]) => ({
+                producer_run_id,
+                signal_date,
+                labeler_version: 'strategy-labeler-v4-neutral-sentiment-v1',
+              })),
+            }
+          }
           if (normalized.includes('FROM strategy_label_matrix_v4')) {
-            const signalDate = String(args[args.length - 7])
-            const cursorSym = String(args[args.length - 4])
+            const signalDate = String(args[0])
+            const cursorSym = String(args[args.length - 5])
             const cursorId = String(args[args.length - 3])
             const cursorVer = String(args[args.length - 2])
             const limit = Number(args[args.length - 1])

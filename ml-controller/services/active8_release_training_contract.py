@@ -21,8 +21,15 @@ from .active8_release_model_profiles import (
     checksum as profile_checksum,
     model_profile,
     model_profiles,
+    release_model_payload,
     require_nested_subset,
     validate_profiles,
+)
+from .r33_full_fit_epochs import (
+    applicable_aliases,
+    max_epochs_for_alias,
+    requires_fold_early_stop_epochs,
+    validate_deployment_epochs_entry,
 )
 
 
@@ -79,6 +86,10 @@ def _model_spec(name: str, schema: str) -> dict[str, str]:
         family, arm = R33_CHALLENGER_BASE[name]
         spec = _model_spec(family, schema)
         if name in R33_VARIANT_CHALLENGER_BASE:  # a data variant: the base family's columns, fewer rows
+            if family == "MASTER" and arm in ("mkt16o", "resid3_mkt16o"):
+                base_schema = "master_28ch_t20_mkt16o_v1"
+                return {**spec, "feature_schema": f"variant_{arm}_over_{base_schema}",
+                        "challenger_base": family, "data_variant": arm}
             return {**spec, "feature_schema": f"variant_{arm}_over_{spec['feature_schema']}",
                     "challenger_base": family, "data_variant": arm}
         return {**spec, "feature_schema": f"market_conditioner_{arm}_over_{spec['feature_schema']}",
@@ -203,6 +214,7 @@ def build_release_training_contract(
     execution_profile: str | None = None,
     model_profile_schema_version: str = MODEL_PROFILE_SCHEMA_VERSION,
     models: Iterable[str] | None = None,
+    deployment_epochs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """`models` is the release roster S the caller selected (release_roster). The contract binds
     it as `models`, and train groups / lifecycle targets / model_specs follow it; model_profiles
@@ -276,6 +288,31 @@ def build_release_training_contract(
     if release_challenger_models(order):
         # Only an S with challengers carries the key, so a families-only contract is byte-identical.
         contract["challenger_profiles"] = {name: challenger_pool[name] for name in release_challenger_models(order)}
+    applicable_epochs = applicable_aliases(order)
+    if applicable_epochs:
+        if not isinstance(deployment_epochs, dict):
+            raise ValueError(
+                f"release_training_deployment_epochs_missing:{','.join(applicable_epochs)}"
+            )
+        missing_ep = [m for m in applicable_epochs if m not in deployment_epochs]
+        extra_ep = sorted(set(deployment_epochs) - set(applicable_epochs))
+        if missing_ep:
+            raise ValueError(f"release_training_deployment_epochs_missing:{','.join(missing_ep)}")
+        if extra_ep:
+            raise ValueError(f"release_training_deployment_epochs_extra:{','.join(extra_ep)}")
+        normalized_epochs: dict[str, dict[str, Any]] = {}
+        for alias in applicable_epochs:
+            prof = challenger_pool[alias] if alias in R33_CHALLENGER_BASE else profiles[alias]
+            max_ep = max_epochs_for_alias(alias, profile=prof)
+            normalized_epochs[alias] = validate_deployment_epochs_entry(
+                alias,
+                deployment_epochs[alias],
+                max_epochs=max_ep,
+                schema_version=model_profile_schema_version,
+            )
+        contract["deployment_epochs"] = normalized_epochs
+    elif deployment_epochs is not None and len(deployment_epochs) > 0:
+        raise ValueError("release_training_deployment_epochs_unexpected")
     if execution_profile is not None:
         contract["execution_profile"] = execution_profile
     contract["contract_checksum"] = _checksum(contract)
@@ -335,7 +372,62 @@ def validate_release_training_contract(contract: dict[str, Any]) -> dict[str, An
     if ("challenger_profiles" in contract) != bool(aliases) or (
             aliases and contract["challenger_profiles"] != {name: challenger_pool[name] for name in aliases}):
         raise ValueError("release_training_contract_challenger_profiles_mismatch")
+    applicable_epochs = applicable_aliases(order)
+    if not applicable_epochs:
+        if "deployment_epochs" in contract:
+            raise ValueError("release_training_contract_deployment_epochs_unexpected")
+    else:
+        raw_dep_epochs = contract.get("deployment_epochs")
+        if not isinstance(raw_dep_epochs, dict):
+            raise ValueError(
+                f"release_training_contract_deployment_epochs_missing:{','.join(applicable_epochs)}"
+            )
+        missing_ep = [m for m in applicable_epochs if m not in raw_dep_epochs]
+        extra_ep = sorted(set(raw_dep_epochs) - set(applicable_epochs))
+        if missing_ep:
+            raise ValueError(f"release_training_contract_deployment_epochs_missing:{','.join(missing_ep)}")
+        if extra_ep:
+            raise ValueError(f"release_training_contract_deployment_epochs_extra:{','.join(extra_ep)}")
+        for alias in applicable_epochs:
+            prof = contract_model_profile(contract, alias)
+            max_ep = max_epochs_for_alias(alias, profile=prof)
+            validate_deployment_epochs_entry(
+                alias,
+                raw_dep_epochs[alias],
+                max_epochs=max_ep,
+                schema_version=contract["model_profile_schema_version"],
+            )
     return contract
+
+
+def release_model_payload_from_contract(
+    verified_contract: dict[str, Any],
+    model_name: str,
+) -> dict[str, Any]:
+    """Single-owner release payload builder from a verified release_training_contract.
+
+    Shared by Modal (`modal_app._release_model_payload`) and Colab full-fit. For ModernNCA / MASTER
+    family aliases, injects `fold_early_stop_epochs` from `verified_contract["deployment_epochs"]`
+    and forbids `full_fit_epochs` so nothing can silently override the 7-fold median. For all other
+    models, returns `release_model_payload(...)` byte-for-byte unchanged.
+    """
+    payload = release_model_payload(
+        model_name,
+        execution_profile=verified_contract.get("execution_profile"),
+        schema_version=verified_contract["model_profile_schema_version"],
+    )
+    if requires_fold_early_stop_epochs(model_name):
+        if "full_fit_epochs" in payload:
+            raise ValueError(f"release_model_payload_full_fit_epochs_forbidden:{model_name}")
+        dep_map = verified_contract.get("deployment_epochs")
+        if not isinstance(dep_map, dict) or model_name not in dep_map:
+            raise ValueError(f"release_training_contract_deployment_epochs_missing:{model_name}")
+        entry = dep_map[model_name]
+        fold_vals = entry.get("fold_values") if isinstance(entry, dict) else None
+        if not isinstance(fold_vals, list) or not fold_vals:
+            raise ValueError(f"release_training_contract_deployment_epochs_invalid:{model_name}")
+        payload["fold_early_stop_epochs"] = [int(v) for v in fold_vals]
+    return payload
 
 
 def contract_model_profile(contract: dict[str, Any], model_name: str) -> dict[str, Any]:
@@ -501,6 +593,23 @@ def validate_release_artifact_receipts(
             raise ValueError(f"release_artifact_receipt_snapshot_mismatch:{model}")
         if attestation["run_date"] != verified["run_date"]:
             raise ValueError(f"release_artifact_receipt_run_date_mismatch:{model}")
+        expected_dep = (verified.get("deployment_epochs") or {}).get(model)
+        if expected_dep is not None:
+            dep_fit = metadata.get("deployment_fit")
+            dep_epochs = dep_fit.get("epochs") if isinstance(dep_fit, dict) else None
+            if (
+                not isinstance(dep_epochs, int)
+                or isinstance(dep_epochs, bool)
+                or dep_epochs != expected_dep["epochs"]
+            ):
+                raise ValueError(
+                    f"release_artifact_receipt_deployment_epochs_mismatch:{model}:"
+                    f"expected={expected_dep['epochs']}:actual={dep_epochs}"
+                )
+            fit_report = metadata.get("fit_report")
+            fit_fold_vals = fit_report.get("fold_early_stop_epochs") if isinstance(fit_report, dict) else None
+            if fit_fold_vals != expected_dep["fold_values"]:
+                raise ValueError(f"release_artifact_receipt_fold_epochs_mismatch:{model}")
         normalized[model] = {
             "version": str(receipt["version"]),
             "artifact_path": str(receipt["artifact_path"]),
@@ -577,6 +686,7 @@ def reconcile_release_artifact_receipts_from_immutable_metadata(
         execution_profile=next(iter(execution_profiles)),
         model_profile_schema_version=next(iter(profile_schemas)),
         models=list(order),
+        deployment_epochs=stage.get("deployment_epochs") if "deployment_epochs" in stage else None,
     )
     if contract["contract_checksum"] != expected_checksum:
         raise ValueError("monthly_completion_reconciliation_contract_checksum_mismatch")

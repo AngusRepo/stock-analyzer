@@ -1,16 +1,18 @@
 """R33 monthly non-regression series producer (l3_monthly_nonregression).
 
-Produces the paired daily OOF series payload consumed by tools/live/d12_receipt.py
-build-l3 (ADDENDUM-20261211 §C) plus sidecar diagnostics and provenance.
+Produces the paired daily OOF series payload consumed by r33_switch.check_nonregression_receipt
+and the auto-promotion engine (and compatible with Live R4 D-12 build-l3) plus sidecar
+diagnostics and provenance.
 
 Design invariants:
 - Reuses existing lifecycle scoring primitives without modifying them:
   pool_score_table, crossfit_expected_excess, entry_limit_up_rows, _hac_bounds,
   validated_round_trip_cost, and r33_research_ab.score_pair's common-key single-model
   alignment for recipe comparisons.
-- Never hardcodes trading costs, HAC levels, min_paired_days, or bucket names.
+- Never hardcodes trading costs, HAC levels, min_paired_days, min_upper_bound, or bucket names.
   Cost comes from the cohort's sealed oof_checks.json gate_cost receipt; policy
-  thresholds come from explicit parameters or r4_gate_policy_v2.json.
+  thresholds come from explicit parameters or the policy file (r33_auto_promotion_policy.json
+  or r4_gate_policy_v2.json).
 - series.json carries ONLY the ADDENDUM §C keys (no `metrics`, no provenance keys).
 """
 from __future__ import annotations
@@ -20,6 +22,7 @@ import io
 import json
 import math
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
@@ -31,12 +34,21 @@ from services.r33_calibration_job import crossfit_expected_excess, measured_hori
 from services.r33_isotonic_calibration import checksum as canonical_checksum
 from services.r33_monthly_lifecycle import validated_round_trip_cost
 from services.r33_oof_checks import _hac_bounds
+from services.r33_paired_stats import benjamini_hochberg, hac_mean_se, hac_t_one_sided_p
 
 SCHEMA = "r33-l3-nonregression-series-v1"
 DIAGNOSTICS_SCHEMA = "r33-l3-nonregression-diagnostics-v1"
 PROVENANCE_SCHEMA = "r33-l3-nonregression-provenance-v1"
 KIND = "l3_monthly_nonregression"
-NEUTRALIZER_COLUMNS: tuple[str, ...] = ("return_5d", "l1_return20d", "BETA_60")
+AUTO_PROMOTION_PREFIX = "r33/auto_promotion"
+DEFAULT_AUTO_PROMOTION_POLICY_PATH = Path(__file__).resolve().parent / "r33_auto_promotion_policy.json"
+PREP_NEUTRALIZER_COLUMNS: tuple[str, ...] = ("return_5d", "l1_return20d")
+MARKET_BETA_COLUMN = "beta_mkt_60d"
+MARKET_BETA_WINDOW = 60
+MARKET_BETA_MIN_OBS = 40
+NEUTRALIZER_COLUMNS: tuple[str, ...] = (*PREP_NEUTRALIZER_COLUMNS, MARKET_BETA_COLUMN)
+VALID_RECIPE_NET_EXCESS_INSUFFICIENT: tuple[str, ...] = ("undetermined",)
+HAC_PARITY_TOLERANCE = 1e-12
 MIN_RESIDUAL_IC_POOL_ROWS = 6
 MIN_RESIDUAL_STD = 1e-12
 CHECKS = ("composition", "recipe")
@@ -81,32 +93,132 @@ def hac_upper_bound(values: list[float] | np.ndarray, *, level: float) -> float:
     return float(upper)
 
 
-def load_l3_policy_thresholds(policy_path: str | Path | None) -> tuple[dict[str, Any] | None, str | None]:
-    """Read l3_monthly_nonregression thresholds from r4_gate_policy_v2.json when provided.
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non_finite_json_constant:{token}")
 
+
+def _validate_threshold_block(block: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(block, dict):
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+    has_min_upper_bound = "min_upper_bound" in block
+    has_min_upper = "min_upper" in block
+    if not (
+        "min_paired_days" in block
+        and "hac_level" in block
+        and (has_min_upper_bound or has_min_upper)
+        and "recipe_bh_q" in block
+        and "recipe_net_excess_insufficient" in block
+    ):
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+    raw_days = block["min_paired_days"]
+    raw_hac = block["hac_level"]
+    raw_bh_q = block["recipe_bh_q"]
+    raw_insuff = block["recipe_net_excess_insufficient"]
+    if has_min_upper_bound and has_min_upper:
+        a = block["min_upper_bound"]
+        b = block["min_upper"]
+        if (
+            isinstance(a, bool)
+            or isinstance(b, bool)
+            or not isinstance(a, (int, float))
+            or not isinstance(b, (int, float))
+            or not (math.isfinite(float(a)) and math.isfinite(float(b)))
+            or float(a) != float(b)
+        ):
+            raise ValueError(f"policy_invalid_{KIND}_thresholds")
+        raw_upper = a
+    else:
+        raw_upper = block["min_upper_bound"] if has_min_upper_bound else block["min_upper"]
+
+    if (
+        isinstance(raw_days, bool)
+        or not isinstance(raw_days, int)
+        or isinstance(raw_hac, bool)
+        or not isinstance(raw_hac, (int, float))
+        or isinstance(raw_upper, bool)
+        or not isinstance(raw_upper, (int, float))
+        or isinstance(raw_bh_q, bool)
+        or not isinstance(raw_bh_q, (int, float))
+        or not isinstance(raw_insuff, str)
+    ):
+        raise ValueError(f"policy_invalid_{KIND}_thresholds")
+    min_days = int(raw_days)
+    min_upper = float(raw_upper)
+    hac_level = float(raw_hac)
+    recipe_bh_q = float(raw_bh_q)
+    if (
+        min_days < 2
+        or not math.isfinite(min_upper)
+        or not (0.0 < hac_level < 1.0)
+        or not math.isfinite(recipe_bh_q)
+        or not (0.0 < recipe_bh_q <= 1.0)
+        or raw_insuff not in VALID_RECIPE_NET_EXCESS_INSUFFICIENT
+    ):
+        raise ValueError(f"policy_invalid_{KIND}_thresholds")
+    return {
+        "min_paired_days": min_days,
+        "min_upper_bound": min_upper,
+        "hac_level": hac_level,
+        "recipe_bh_q": recipe_bh_q,
+        "recipe_net_excess_insufficient": raw_insuff,
+    }
+
+
+def extract_nonregression_thresholds(policy: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed extraction of non-regression thresholds from a policy dict (zero defaults).
+
+    Supports:
+    - r33-auto-promotion-policy-v1:
+      thresholds.l3_monthly_nonregression, thresholds.nonregression, or flat thresholds
+    - r4-gate-policy-v2:
+      d12_replay.thresholds.l3_monthly_nonregression
+    - flat threshold block: {hac_level, min_upper_bound|min_upper, min_paired_days}
+    """
+    if not isinstance(policy, dict):
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+
+    candidates: list[dict[str, Any]] = []
+    thresholds = policy.get("thresholds")
+    if isinstance(thresholds, dict):
+        sub_l3 = thresholds.get(KIND)
+        sub_nr = thresholds.get("nonregression")
+        if isinstance(sub_l3, dict):
+            candidates.append(_validate_threshold_block(sub_l3))
+        if isinstance(sub_nr, dict):
+            candidates.append(_validate_threshold_block(sub_nr))
+        if not isinstance(sub_l3, dict) and not isinstance(sub_nr, dict):
+            if any(k in thresholds for k in ("min_paired_days", "hac_level", "min_upper_bound", "min_upper")):
+                candidates.append(_validate_threshold_block(thresholds))
+
+    d12_block = ((policy.get("d12_replay") or {}).get("thresholds") or {}).get(KIND)
+    if isinstance(d12_block, dict):
+        candidates.append(_validate_threshold_block(d12_block))
+
+    if not candidates and any(k in policy for k in ("min_paired_days", "hac_level", "min_upper_bound", "min_upper")):
+        candidates.append(_validate_threshold_block(policy))
+
+    if not candidates:
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+    first = candidates[0]
+    for other in candidates[1:]:
+        if other != first:
+            raise ValueError(f"policy_ambiguous_{KIND}_thresholds")
+    return dict(first)
+
+
+def load_l3_policy_thresholds(policy_path: str | Path | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Read l3_monthly_nonregression thresholds from a policy JSON file when provided.
+
+    Supports r33_auto_promotion_policy.json (r33-auto-promotion-policy-v1) and
+    r4_gate_policy_v2.json (d12_replay.thresholds.l3_monthly_nonregression).
     Returns (thresholds_dict, file_sha256) or (None, None) when policy_path is None.
     """
     if policy_path is None:
         return None, None
     path = Path(policy_path)
     raw = path.read_bytes()
-    doc = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
-    block = ((doc.get("d12_replay") or {}).get("thresholds") or {}).get(KIND)
-    if not isinstance(block, dict):
-        raise ValueError(f"policy_missing_{KIND}_thresholds")
-    min_days = int(block["min_paired_days"])
-    min_upper = float(block["min_upper_bound"])
-    hac_level = float(block["hac_level"])
-    if min_days < 2 or not math.isfinite(min_upper) or not (0.0 < hac_level < 1.0):
-        raise ValueError(f"policy_invalid_{KIND}_thresholds")
-    return (
-        {
-            "min_paired_days": min_days,
-            "min_upper_bound": min_upper,
-            "hac_level": hac_level,
-        },
-        _sha256_bytes(raw),
-    )
+    doc = json.loads(raw.decode("utf-8").lstrip("\ufeff"), parse_constant=_reject_json_constant)
+    return extract_nonregression_thresholds(doc), _sha256_bytes(raw)
 
 
 def extract_gate_round_trip_cost(oof_checks: dict[str, Any]) -> tuple[float, dict[str, Any]]:
@@ -343,7 +455,7 @@ def residual_ic_daily(
     *,
     factor_columns: tuple[str, ...] = NEUTRALIZER_COLUMNS,
 ) -> dict[str, float]:
-    """Daily residual rank IC neutralized on (return_5d, l1_return20d, BETA_60)."""
+    """Daily residual rank IC neutralized on (return_5d, l1_return20d, beta_mkt_60d)."""
     series, _ = _residual_ic_daily_detailed(table, factors, factor_columns=factor_columns)
     return series
 
@@ -403,56 +515,137 @@ def paired_series(new: dict[str, float], old: dict[str, float]) -> list[dict[str
     return days
 
 
+def compute_market_beta_60d(
+    prices: pl.DataFrame,
+    *,
+    dates: set[str] | None = None,
+    window: int = MARKET_BETA_WINDOW,
+    min_obs: int = MARKET_BETA_MIN_OBS,
+) -> pl.DataFrame:
+    """Compute 60-trading-day market beta (beta_mkt_60d) from adjusted close prices.
+
+    Definition (Wei 12/22 AQ / SPEC A3):
+    - Per-stock daily return: adj_close[t] / adj_close[t-1] - 1 over that stock's valid priced days.
+    - Equal-weighted market daily return: cross-sectional mean of daily returns across all stocks on date t.
+    - Rolling window: stock's latest `window` (60) priced return days, requiring at least `min_obs` (40)
+      paired observations, cov(ret1d, mkt_ret1d, ddof=0) / var(mkt_ret1d, ddof=0).
+    - Insufficient observations or near-zero market variance -> null (cross-sectional z-score maps to 0.0).
+    """
+    empty_schema = {"prediction_date": pl.String, "symbol": pl.String, MARKET_BETA_COLUMN: pl.Float64}
+    if prices is None or prices.height == 0:
+        return pl.DataFrame(schema=empty_schema)
+    date_col = "date" if "date" in prices.columns else "prediction_date"
+    price_col = "adj_close" if "adj_close" in prices.columns else "close"
+    if date_col not in prices.columns or "symbol" not in prices.columns or price_col not in prices.columns:
+        raise ValueError(f"market_beta_price_columns_missing:{date_col},symbol,{price_col}")
+
+    clean = (
+        prices.select(
+            pl.col(date_col).cast(pl.String).str.slice(0, 10).alias("prediction_date"),
+            pl.col("symbol").cast(pl.String).alias("symbol"),
+            pl.col(price_col).cast(pl.Float64, strict=False).alias("_px"),
+        )
+        .filter(pl.col("_px").is_finite() & (pl.col("_px") > 0.0))
+        .unique(subset=["symbol", "prediction_date"], keep="last")
+        .sort(["symbol", "prediction_date"])
+        .with_columns(
+            (pl.col("_px") / pl.col("_px").shift(1).over("symbol") - 1.0).alias("ret1d"),
+        )
+        .filter(pl.col("ret1d").is_finite())
+    )
+    if clean.height == 0:
+        return pl.DataFrame(schema=empty_schema)
+
+    mkt = (
+        clean.group_by("prediction_date")
+        .agg(pl.col("ret1d").mean().alias("mkt_ret1d"))
+        .filter(pl.col("mkt_ret1d").is_finite())
+    )
+    paired = (
+        clean.join(mkt, on="prediction_date", how="inner")
+        .sort(["symbol", "prediction_date"])
+        .with_columns(
+            pl.rolling_cov(
+                pl.col("ret1d"),
+                pl.col("mkt_ret1d"),
+                window_size=int(window),
+                min_samples=int(min_obs),
+                ddof=0,
+            )
+            .over("symbol")
+            .alias("_cov"),
+            pl.col("mkt_ret1d")
+            .rolling_var(
+                window_size=int(window),
+                min_samples=int(min_obs),
+                ddof=0,
+            )
+            .over("symbol")
+            .alias("_var"),
+        )
+        .with_columns(
+            pl.when(pl.col("_var").is_finite() & (pl.col("_var") > MIN_RESIDUAL_STD))
+            .then(pl.col("_cov") / pl.col("_var"))
+            .otherwise(None)
+            .cast(pl.Float64)
+            .alias(MARKET_BETA_COLUMN)
+        )
+        .select("prediction_date", "symbol", MARKET_BETA_COLUMN)
+    )
+    if dates is not None:
+        wanted = sorted({str(d)[:10] for d in dates})
+        paired = paired.filter(pl.col("prediction_date").is_in(wanted))
+    return paired
+
+
+def attach_market_beta(
+    prep_factors: pl.DataFrame,
+    beta_frame: pl.DataFrame,
+) -> pl.DataFrame:
+    """Attach beta_mkt_60d onto prep neutralizer factors (return_5d, l1_return20d)."""
+    base = prep_factors
+    if MARKET_BETA_COLUMN in base.columns:
+        base = base.drop(MARKET_BETA_COLUMN)
+    beta_sel = beta_frame.select(
+        pl.col("prediction_date").cast(pl.String).str.slice(0, 10).alias("prediction_date"),
+        pl.col("symbol").cast(pl.String).alias("symbol"),
+        pl.col(MARKET_BETA_COLUMN).cast(pl.Float64).alias(MARKET_BETA_COLUMN),
+    )
+    joined = base.join(beta_sel, on=["prediction_date", "symbol"], how="left")
+    return joined.select("prediction_date", "symbol", *NEUTRALIZER_COLUMNS)
+
+
 def price_derived_neutralizers(
     prices: pl.DataFrame,
     *,
     rev_window: int = 5,
     mom_window: int = 20,
-    beta_window: int = 60,
-    min_beta_obs: int = 30,
+    beta_window: int = MARKET_BETA_WINDOW,
+    min_beta_obs: int = MARKET_BETA_MIN_OBS,
 ) -> pl.DataFrame:
-    """Price-derived rev5 / mom20 / beta60 neutralizers for arm_eval diagnostic cross-check only.
+    """Price-derived rev5 / mom20 / beta_mkt_60d neutralizers for arm_eval diagnostic cross-check only.
 
-    Never used for the formal receipt series (which uses the sealed cohort prep feature panel).
+    Never used for the formal receipt series (which uses prep return_5d/l1_return20d + sealed adj_close beta_mkt_60d).
     """
     date_col = "date" if "date" in prices.columns else "prediction_date"
+    price_col = "adj_close" if "adj_close" in prices.columns else "close"
     df = (
         prices.select(
             pl.col(date_col).cast(pl.String).str.slice(0, 10).alias("prediction_date"),
             pl.col("symbol").cast(pl.String).alias("symbol"),
-            pl.col("close").cast(pl.Float64).alias("close"),
+            pl.col(price_col).cast(pl.Float64, strict=False).alias("_px"),
         )
+        .filter(pl.col("_px").is_finite() & (pl.col("_px") > 0.0))
+        .unique(subset=["symbol", "prediction_date"], keep="last")
         .sort(["symbol", "prediction_date"])
         .with_columns(
-            (pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0).alias("ret1d"),
-            (pl.col("close") / pl.col("close").shift(rev_window).over("symbol") - 1.0).alias("return_5d"),
-            (pl.col("close") / pl.col("close").shift(mom_window).over("symbol") - 1.0).alias("l1_return20d"),
+            (pl.col("_px") / pl.col("_px").shift(rev_window).over("symbol") - 1.0).alias("return_5d"),
+            (pl.col("_px") / pl.col("_px").shift(mom_window).over("symbol") - 1.0).alias("l1_return20d"),
         )
+        .select("prediction_date", "symbol", "return_5d", "l1_return20d")
     )
-    mkt = (
-        df.group_by("prediction_date")
-        .agg(pl.col("ret1d").mean().alias("mkt_ret1d"))
-        .sort("prediction_date")
-    )
-    df = df.join(mkt, on="prediction_date", how="left").sort(["symbol", "prediction_date"])
-    df = df.with_columns(
-        pl.rolling_cov(
-            pl.col("ret1d"),
-            pl.col("mkt_ret1d"),
-            window_size=beta_window,
-            min_samples=min_beta_obs,
-        ).over("symbol").alias("_cov"),
-        pl.col("mkt_ret1d").rolling_var(
-            window_size=beta_window,
-            min_samples=min_beta_obs,
-        ).over("symbol").alias("_var"),
-    ).with_columns(
-        pl.when(pl.col("_var").is_finite() & (pl.col("_var") > MIN_RESIDUAL_STD))
-        .then(pl.col("_cov") / pl.col("_var"))
-        .otherwise(None)
-        .alias("BETA_60")
-    )
-    return df.select("prediction_date", "symbol", *NEUTRALIZER_COLUMNS)
+    beta = compute_market_beta_60d(prices, window=beta_window, min_obs=min_beta_obs)
+    return attach_market_beta(df, beta)
 
 
 def _crosscheck_summary(
@@ -498,12 +691,202 @@ def _crosscheck_summary(
     }
 
 
+def evaluate_nonregression_series(
+    series_items: list[dict[str, Any]],
+    *,
+    hac_level: float,
+    min_upper_bound: float,
+    min_paired_days: int,
+    recipe_bh_q: float,
+    recipe_net_excess_insufficient: str,
+) -> dict[str, Any]:
+    """Single shared v2 non-regression evaluator called by both producer diagnostics and r33_switch verifier.
+
+    Decision order (SPEC Part A / A1):
+    1. Composition (2 series): n < min_paired_days -> insufficient_days (reject); HAC upper < min_upper_bound -> block.
+    2. Recipe residual_ic: n < min_paired_days -> insufficient_days (reject).
+    3. Recipe net_excess: n < min_paired_days (including 0 or 1 day) -> status='undetermined', excluded from BH.
+    4. Remaining (tested) recipe series enter ONE Benjamini-Hochberg family:
+       one-sided p via r33_paired_stats.hac_t_one_sided_p(alternative='less'), then benjamini_hochberg(q).
+       Any rejected -> block.
+    5. Zero recipe series (all new members) -> exempt from recipe check; composition still gates cutover.
+    """
+    validated = _validate_threshold_block(
+        {
+            "hac_level": hac_level,
+            "min_upper_bound": min_upper_bound,
+            "min_paired_days": min_paired_days,
+            "recipe_bh_q": recipe_bh_q,
+            "recipe_net_excess_insufficient": recipe_net_excess_insufficient,
+        }
+    )
+    hac_lvl = validated["hac_level"]
+    min_upper = validated["min_upper_bound"]
+    min_days = validated["min_paired_days"]
+    bh_q = validated["recipe_bh_q"]
+    insuff_policy = validated["recipe_net_excess_insufficient"]
+
+    z_lvl = NormalDist().inv_cdf(hac_lvl)
+    metrics: list[dict[str, Any]] = []
+    blocking: list[str] = []
+    undetermined: list[str] = []
+    raw_upper_below_zero: list[str] = []
+    insufficient_days: list[dict[str, Any]] = []
+    recipe_p_map: dict[str, float] = {}
+    parity_entries: list[dict[str, Any]] = []
+
+    for item in series_items:
+        check = item["check"]
+        member = item["member"]
+        metric = item["metric"]
+        days = item.get("days") or []
+        vals = [float(row["diff"]) for row in days]
+        n = len(vals)
+        label = f"{check}:{member if member is not None else '-'}:{metric}"
+        mean_val = float(sum(vals) / n) if n > 0 else None
+        upper_val: float | None = None
+        if n >= 2:
+            upper_val = hac_upper_bound(vals, level=hac_lvl)
+            mean_ps, se_ps, _ = hac_mean_se(vals)
+            ps_upper = float(mean_ps + z_lvl * se_ps)
+            parity_entries.append(
+                {
+                    "label": label,
+                    "n": n,
+                    "hac_oof_upper": upper_val,
+                    "hac_paired_stats_upper": ps_upper,
+                    "abs_diff": float(abs(upper_val - ps_upper)),
+                }
+            )
+
+        entry: dict[str, Any] = {
+            "check": check,
+            "member": member,
+            "metric": metric,
+            "n": n,
+            "mean": mean_val,
+            "hac90_upper": upper_val,
+            "p_value": None,
+            "p_adj": None,
+            "bh_rejected": False,
+            "status": "tested",
+        }
+
+        if check == "composition":
+            if n < min_days:
+                entry["status"] = "insufficient_days"
+                insufficient_days.append(
+                    {
+                        "label": label,
+                        "check": check,
+                        "member": member,
+                        "metric": metric,
+                        "n": n,
+                        "min_paired_days": min_days,
+                    }
+                )
+            else:
+                shifted = vals if min_upper == 0.0 else [v - min_upper for v in vals]
+                entry["p_value"] = float(hac_t_one_sided_p(shifted, alternative="less")["p_value"])
+                if upper_val is not None and upper_val < min_upper:
+                    blocking.append(label)
+        elif check == "recipe":
+            if metric == "residual_ic":
+                if n < min_days:
+                    entry["status"] = "insufficient_days"
+                    insufficient_days.append(
+                        {
+                            "label": label,
+                            "check": check,
+                            "member": member,
+                            "metric": metric,
+                            "n": n,
+                            "min_paired_days": min_days,
+                        }
+                    )
+                else:
+                    shifted = vals if min_upper == 0.0 else [v - min_upper for v in vals]
+                    p_val = float(hac_t_one_sided_p(shifted, alternative="less")["p_value"])
+                    entry["p_value"] = p_val
+                    recipe_p_map[label] = p_val
+            elif metric == "net_excess":
+                if n < min_days:
+                    if insuff_policy == "undetermined":
+                        entry["status"] = "undetermined"
+                        undetermined.append(label)
+                    else:
+                        entry["status"] = "insufficient_days"
+                        insufficient_days.append(
+                            {
+                                "label": label,
+                                "check": check,
+                                "member": member,
+                                "metric": metric,
+                                "n": n,
+                                "min_paired_days": min_days,
+                            }
+                        )
+                else:
+                    shifted = vals if min_upper == 0.0 else [v - min_upper for v in vals]
+                    p_val = float(hac_t_one_sided_p(shifted, alternative="less")["p_value"])
+                    entry["p_value"] = p_val
+                    recipe_p_map[label] = p_val
+            else:
+                raise ValueError(f"nonregression_unknown_metric:{metric}")
+        else:
+            raise ValueError(f"nonregression_unknown_check:{check}")
+
+        metrics.append(entry)
+
+    bh_res = benjamini_hochberg(recipe_p_map, q=bh_q)
+    for entry in metrics:
+        if entry["check"] != "recipe" or entry["status"] != "tested":
+            continue
+        label = f"recipe:{entry['member']}:{entry['metric']}"
+        bh_item = bh_res["items"][label]
+        entry["p_adj"] = float(bh_item["p_adj"])
+        entry["bh_rejected"] = bool(bh_item["rejected"])
+        if entry["bh_rejected"]:
+            blocking.append(label)
+        elif entry["hac90_upper"] is not None and entry["hac90_upper"] < min_upper:
+            raw_upper_below_zero.append(label)
+
+    return {
+        "metrics": metrics,
+        "blocking": blocking,
+        "undetermined": undetermined,
+        "raw_upper_below_zero": raw_upper_below_zero,
+        "insufficient_days": insufficient_days,
+        "would_block_cutover": bool(blocking),
+        "bh": {
+            "q": float(bh_res["q"]),
+            "m": int(bh_res["m"]),
+            "cutoff_rank": int(bh_res["cutoff_rank"]),
+            "cutoff_p": bh_res["cutoff_p"],
+            "rejected": list(bh_res["rejected"]),
+        },
+        "hac_parity": {
+            "status": "computed" if parity_entries else "not_evaluated",
+            "max_abs_diff": max(e["abs_diff"] for e in parity_entries) if parity_entries else None,
+            "tolerance": HAC_PARITY_TOLERANCE,
+            "within_tolerance": (
+                all(e["abs_diff"] <= HAC_PARITY_TOLERANCE for e in parity_entries)
+                if parity_entries
+                else None
+            ),
+            "per_series": parity_entries,
+        },
+    }
+
+
 def diagnostics(
     series_payload: dict[str, Any],
     *,
     hac_level: float | None = None,
     min_paired_days: int | None = None,
     min_upper_bound: float | None = None,
+    recipe_bh_q: float | None = None,
+    recipe_net_excess_insufficient: str | None = None,
     drop_details: dict[tuple[str, str | None, str], dict[str, Any]] | None = None,
     composition_meta: dict[str, Any] | None = None,
     recipe_members: dict[str, Any] | None = None,
@@ -512,56 +895,114 @@ def diagnostics(
 ) -> dict[str, Any]:
     """Build sidecar diagnostics.json (not included in series.json receipt payload)."""
     series_list = series_payload.get("series") or []
+    threshold_args = (
+        hac_level,
+        min_paired_days,
+        min_upper_bound,
+        recipe_bh_q,
+        recipe_net_excess_insufficient,
+    )
+    any_threshold = any(v is not None for v in threshold_args)
+    all_thresholds = all(v is not None for v in threshold_args)
+    if any_threshold and not all_thresholds:
+        raise ValueError(f"policy_missing_{KIND}_thresholds")
+
     per_series: list[dict[str, Any]] = []
     blocking_series: list[dict[str, Any]] = []
-    below_min_days: list[dict[str, Any]] = []
+    blocking_labels: list[str] = []
+    undetermined_labels: list[str] = []
+    raw_upper_below_zero: list[str] = []
+    insufficient_days: list[dict[str, Any]] = []
+    bh_summary: dict[str, Any] | None = None
+    hac_parity: dict[str, Any] = {
+        "status": "not_evaluated",
+        "max_abs_diff": None,
+        "tolerance": HAC_PARITY_TOLERANCE,
+        "within_tolerance": None,
+        "per_series": [],
+    }
+    would_block: bool | None = None
 
-    for item in series_list:
-        check = item["check"]
-        member = item["member"]
-        metric = item["metric"]
-        days = item.get("days") or []
-        vals = [float(row["diff"]) for row in days]
-        n = len(vals)
-        mean_val = float(sum(vals) / n) if n > 0 else None
-        upper_val: float | None = None
-        if hac_level is not None and n >= 2:
-            upper_val = hac_upper_bound(vals, level=hac_level)
-        key = (check, member, metric)
-        drops = (drop_details or {}).get(key)
-        entry: dict[str, Any] = {
-            "check": check,
-            "member": member,
-            "metric": metric,
-            "n": n,
-            "mean": mean_val,
-            "hac90_upper": upper_val,
-            "dropped": drops,
-        }
-        if min_paired_days is not None and n < int(min_paired_days):
-            below_min_days.append({"check": check, "member": member, "metric": metric, "n": n})
-            entry["below_min_paired_days"] = True
-        if min_upper_bound is not None and upper_val is not None and upper_val < float(min_upper_bound):
-            blocking_series.append(
+    if all_thresholds:
+        evaluated = evaluate_nonregression_series(
+            series_list,
+            hac_level=float(hac_level),
+            min_upper_bound=float(min_upper_bound),
+            min_paired_days=int(min_paired_days),
+            recipe_bh_q=float(recipe_bh_q),
+            recipe_net_excess_insufficient=str(recipe_net_excess_insufficient),
+        )
+        blocking_labels = list(evaluated["blocking"])
+        undetermined_labels = list(evaluated["undetermined"])
+        raw_upper_below_zero = list(evaluated["raw_upper_below_zero"])
+        insufficient_days = list(evaluated["insufficient_days"])
+        bh_summary = dict(evaluated["bh"])
+        hac_parity = dict(evaluated["hac_parity"])
+        would_block = bool(evaluated["would_block_cutover"])
+        blocking_set = set(blocking_labels)
+        insufficient_set = {item["label"] for item in insufficient_days}
+
+        for m in evaluated["metrics"]:
+            check = m["check"]
+            member = m["member"]
+            metric = m["metric"]
+            label = f"{check}:{member if member is not None else '-'}:{metric}"
+            drops = (drop_details or {}).get((check, member, metric))
+            entry: dict[str, Any] = {
+                **m,
+                "dropped": drops,
+            }
+            if label in insufficient_set:
+                entry["below_min_paired_days"] = True
+            if label in blocking_set:
+                entry["blocks_cutover"] = True
+                blocking_series.append(
+                    {
+                        "check": check,
+                        "member": member,
+                        "metric": metric,
+                        "n": m["n"],
+                        "mean": m["mean"],
+                        "hac90_upper": m["hac90_upper"],
+                        "p_value": m["p_value"],
+                        "p_adj": m["p_adj"],
+                        "bh_rejected": m["bh_rejected"],
+                    }
+                )
+            per_series.append(entry)
+    else:
+        for item in series_list:
+            check = item["check"]
+            member = item["member"]
+            metric = item["metric"]
+            days = item.get("days") or []
+            vals = [float(row["diff"]) for row in days]
+            n = len(vals)
+            mean_val = float(sum(vals) / n) if n > 0 else None
+            drops = (drop_details or {}).get((check, member, metric))
+            per_series.append(
                 {
                     "check": check,
                     "member": member,
                     "metric": metric,
                     "n": n,
                     "mean": mean_val,
-                    "hac90_upper": upper_val,
+                    "hac90_upper": None,
+                    "p_value": None,
+                    "p_adj": None,
+                    "bh_rejected": False,
+                    "status": "unevaluated",
+                    "dropped": drops,
                 }
             )
-            entry["blocks_cutover"] = True
-        per_series.append(entry)
 
-    policy_evaluated = hac_level is not None and min_upper_bound is not None
+    policy_evaluated = all_thresholds
     out_notes = list(notes or [])
     recipe_series_count = sum(1 for item in series_list if item.get("check") == "recipe")
     if recipe_series_count == 0:
         out_notes.append(
             "zero_recipe_series: all new roster members lack prior OOF; "
-            "verify_d12_receipt will fail-closed with receipt_invalid:kind_missing:recipe"
+            "recipe check exempt (no_prior_oof per Wei 12/05 #15); composition check still gates cutover"
         )
     if not policy_evaluated:
         out_notes.append("policy_thresholds_not_provided: hac90_upper and would_block_cutover not evaluated")
@@ -575,11 +1016,22 @@ def diagnostics(
             "hac_level": float(hac_level) if hac_level is not None else None,
             "min_paired_days": int(min_paired_days) if min_paired_days is not None else None,
             "min_upper_bound": float(min_upper_bound) if min_upper_bound is not None else None,
+            "recipe_bh_q": float(recipe_bh_q) if recipe_bh_q is not None else None,
+            "recipe_net_excess_insufficient": recipe_net_excess_insufficient,
         },
         "series": per_series,
-        "would_block_cutover": bool(blocking_series) if policy_evaluated else None,
+        "would_block_cutover": would_block,
+        "blocking": blocking_labels,
         "blocking_series": blocking_series,
-        "below_min_paired_days": below_min_days,
+        "undetermined": undetermined_labels,
+        "raw_upper_below_zero": raw_upper_below_zero,
+        "insufficient_days": insufficient_days,
+        "below_min_paired_days": [
+            {"check": x["check"], "member": x["member"], "metric": x["metric"], "n": x["n"]}
+            for x in insufficient_days
+        ],
+        "bh": bh_summary,
+        "hac_parity": hac_parity,
         "composition": composition_meta or {},
         "recipe_members": recipe_members or {},
         "crosscheck_arm_eval": crosscheck_arm_eval if crosscheck_arm_eval is not None else {"status": "not_provided"},
@@ -625,6 +1077,8 @@ def build_series(
     hac_level: float | None = None,
     min_paired_days: int | None = None,
     min_upper_bound: float | None = None,
+    recipe_bh_q: float | None = None,
+    recipe_net_excess_insufficient: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build ADDENDUM §C series payload and sidecar diagnostics.json."""
     cohort = str(cohort_id or "").strip()
@@ -644,18 +1098,24 @@ def build_series(
     if new_manifest is not None or prev_manifest is not None:
         semantic_receipt = assert_compatible_oof_semantics(new_manifest, prev_manifest)
 
-    # Check label horizon compatibility across both OOF frames when non-empty.
+    # Check prior OOF presence (Wei 12/05 #15: missing prior OOF is fail-closed).
+    if prev_oof is None or prev_oof.height == 0:
+        raise ValueError("prior_oof_missing")
+    prev_present = _models_present_in_oof(prev_oof)
+    if not prev_present:
+        raise ValueError("prior_oof_missing")
+
+    # Check label horizon compatibility across both OOF frames.
     new_horizon, _ = measured_horizon(
         new_oof["prediction_date"].to_numpy().astype(str),
         new_oof["label_known_date"].to_numpy().astype(str),
     )
-    if prev_oof.height > 0:
-        prev_horizon, _ = measured_horizon(
-            prev_oof["prediction_date"].to_numpy().astype(str),
-            prev_oof["label_known_date"].to_numpy().astype(str),
-        )
-        if prev_horizon != new_horizon:
-            raise ValueError(f"oof_label_horizon_mismatch:{new_horizon}!={prev_horizon}")
+    prev_horizon, _ = measured_horizon(
+        prev_oof["prediction_date"].to_numpy().astype(str),
+        prev_oof["label_known_date"].to_numpy().astype(str),
+    )
+    if prev_horizon != new_horizon:
+        raise ValueError(f"oof_label_horizon_mismatch:{new_horizon}!={prev_horizon}")
 
     new_present = _models_present_in_oof(new_oof)
     missing_serving = [m for m in serving_roster if m not in new_present]
@@ -664,8 +1124,6 @@ def build_series(
     missing_new = [m for m in new_roster if m not in new_present]
     if missing_new:
         raise ValueError("new_member_untrained:" + ",".join(missing_new))
-
-    prev_present = _models_present_in_oof(prev_oof)
 
     series_items: list[dict[str, Any]] = []
     drop_details: dict[tuple[str, str | None, str], dict[str, Any]] = {}
@@ -803,6 +1261,8 @@ def build_series(
         hac_level=hac_level,
         min_paired_days=min_paired_days,
         min_upper_bound=min_upper_bound,
+        recipe_bh_q=recipe_bh_q,
+        recipe_net_excess_insufficient=recipe_net_excess_insufficient,
         drop_details=drop_details,
         composition_meta=composition_meta,
         recipe_members=recipe_members,
@@ -821,7 +1281,7 @@ def load_prep_neutralizer_factors(
     prep_gcs_prefix: str,
     *,
     dates: set[str] | None = None,
-    columns: tuple[str, ...] = NEUTRALIZER_COLUMNS,
+    columns: tuple[str, ...] = PREP_NEUTRALIZER_COLUMNS,
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Load only the neutralizer columns from a checksum-verified canonical adjusted prep prefix.
 
@@ -918,6 +1378,148 @@ def load_prep_neutralizer_factors(
     return frame, receipt
 
 
+def load_cohort_adj_close(
+    bucket: Any,
+    sequence_gcs_prefix: str,
+    *,
+    end_date: str,
+    storage_client: Any = None,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Load checksum-verified adjusted close prices from a cohort's sealed daily_price capture.
+
+    Reads `<sequence_gcs_prefix>/prep/sequence_manifest.json` (verified via `_sealed_manifest`),
+    resolves `adj_close.parquet` and its expected SHA-256 from `daily_price` lane `source_uri`,
+    verifies the SHA-256 fail-closed, and loads all available trading sessions up to `end_date`
+    (strictly causal; includes >= 60 prior sessions before the first OOF date so `beta_mkt_60d`
+    is populated from day 1). Never calls `load_raw_open_close`.
+    """
+    from services.training_source_preflight import _sealed_manifest
+
+    prefix = str(sequence_gcs_prefix or "").strip().rstrip("/")
+    if not prefix:
+        raise ValueError("sequence_gcs_prefix_required")
+    end_iso = str(end_date or "").strip()[:10]
+    if len(end_iso) != 10:
+        raise ValueError("adj_close_end_date_invalid")
+
+    sequence = _sealed_manifest(bucket, prefix, "sequence_manifest.json", compact=True)
+    daily = [
+        x for x in (sequence.get("lane_reports") or [])
+        if isinstance(x, dict) and x.get("lane") == "daily_price"
+    ]
+    if len(daily) != 1:
+        raise ValueError("r33_adj_close_daily_price_provenance_missing")
+    source = daily[0].get("source_uri")
+    if not isinstance(source, dict):
+        raise ValueError("r33_adj_close_source_uri_invalid")
+    capture_id = str(source.get("capture_id") or "").strip()
+    if not capture_id:
+        raise ValueError("r33_adj_close_capture_id_missing")
+    close_uri = source.get("close")
+    if not isinstance(close_uri, str) or not close_uri.startswith("gs://"):
+        raise ValueError("r33_adj_close_uri_invalid")
+    checksums = source.get("checksums")
+    expected_sha = checksums.get("adj_close") if isinstance(checksums, dict) else None
+    if not _is_sha256(expected_sha):
+        raise ValueError("r33_adj_close_checksum_missing")
+
+    without_scheme = close_uri[len("gs://") :]
+    parts = without_scheme.split("/", 1)
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError("r33_adj_close_uri_invalid")
+    uri_bucket, close_obj_path = parts
+    price_root = close_obj_path.rsplit("/", 1)[0] if "/" in close_obj_path else ""
+    adj_close_path = f"{price_root}/adj_close.parquet" if price_root else "adj_close.parquet"
+
+    bucket_name = getattr(bucket, "name", None)
+    if bucket_name is None or bucket_name == uri_bucket:
+        target_bucket = bucket
+    elif storage_client is not None:
+        target_bucket = storage_client.bucket(uri_bucket)
+    else:
+        from google.cloud import storage
+
+        target_bucket = storage.Client().bucket(uri_bucket)
+
+    raw = target_bucket.blob(adj_close_path).download_as_bytes()
+    actual_sha = _sha256_bytes(raw)
+    if actual_sha != expected_sha:
+        raise ValueError(f"r33_adj_close_checksum_mismatch:{adj_close_path}")
+
+    wide = pl.read_parquet(io.BytesIO(raw))
+    if "date" not in wide.columns:
+        raise ValueError(f"r33_adj_close_date_column_missing:{adj_close_path}")
+    wide = (
+        wide.with_columns(pl.col("date").cast(pl.String).str.slice(0, 10).alias("date"))
+        .filter(pl.col("date") <= end_iso)
+        .sort("date")
+    )
+    long_df = (
+        wide.unpivot(index="date", variable_name="symbol", value_name="adj_close")
+        .with_columns(pl.col("adj_close").cast(pl.Float64, strict=False))
+        .filter(pl.col("adj_close").is_finite() & (pl.col("adj_close") > 0.0))
+    )
+    trading_dates = sorted(long_df["date"].unique().to_list()) if long_df.height else []
+    receipt = {
+        "sequence_gcs_prefix": prefix,
+        "sequence_manifest_path": f"{prefix}/prep/sequence_manifest.json",
+        "sequence_manifest_checksum": sequence["manifest_checksum"],
+        "capture_id": capture_id,
+        "adj_close_path": adj_close_path,
+        "adj_close_sha256": actual_sha,
+        "date_min": trading_dates[0] if trading_dates else None,
+        "date_max": trading_dates[-1] if trading_dates else None,
+        "trading_days": len(trading_dates),
+        "rows_loaded": int(long_df.height),
+    }
+    return long_df, receipt
+
+
+_FORBIDDEN_PROVENANCE_KEYS = frozenset(
+    {"bucket", "bucket_name", "gcs_bucket", "project", "project_id", "gcp_project", "account", "service_account", "email"}
+)
+
+
+def assert_provenance_sanitized(
+    payload: dict[str, Any],
+    *,
+    bucket_name: str | None = None,
+    project_id: str | None = None,
+) -> None:
+    """Fail-closed guard ensuring provenance contains no bucket, project, account, gs:// URI, or local home path."""
+    if not isinstance(payload, dict):
+        raise ValueError("provenance_invalid_root")
+    forbidden_tokens: list[tuple[str, str]] = [
+        ("gs://", "gcs_uri"),
+        (".iam.gserviceaccount.com", "service_account"),
+        ("/Users/", "local_home_path"),
+        ("/home/", "local_home_path"),
+        ("C:\\Users\\", "local_home_path"),
+    ]
+    if bucket_name and len(str(bucket_name).strip()) >= 3:
+        b = str(bucket_name).strip()
+        if b not in {str(payload.get("new_cohort_id") or ""), str(payload.get("prev_cohort_id") or "")}:
+            forbidden_tokens.append((b, "bucket_name"))
+    if project_id and len(str(project_id).strip()) >= 3:
+        forbidden_tokens.append((str(project_id).strip(), "project_id"))
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if str(k).lower() in _FORBIDDEN_PROVENANCE_KEYS:
+                    raise ValueError(f"provenance_forbidden_key:{path}.{k}")
+                _walk(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+        elif isinstance(obj, str):
+            for token, reason in forbidden_tokens:
+                if token in obj:
+                    raise ValueError(f"provenance_forbidden_content:{reason}:{path}")
+
+    _walk(payload, "$")
+
+
 def load_pool_from_json(
     path: str | Path,
     *,
@@ -938,9 +1540,367 @@ def load_pool_from_json(
     if expected_membership_sha256 and membership_sha != expected_membership_sha256:
         raise ValueError(f"pool_membership_sha256_mismatch:{membership_sha}!={expected_membership_sha256}")
     return pool, {
-        "source": f"local_json:{p}",
+        "source": f"local_json:{p.name}",
         "days": len(pool),
         "rows": int(sum(len(s) for s in pool.values())),
         "membership_sha256": membership_sha,
         "file_sha256": _sha256_bytes(raw),
+    }
+
+
+def _read_gcs_json(bucket: Any, path: str) -> tuple[Any, str]:
+    raw = bucket.blob(path).download_as_bytes()
+    return json.loads(raw.decode("utf-8").lstrip("\ufeff")), _sha256_bytes(raw)
+
+
+def _is_object_not_found(exc: BaseException) -> bool:
+    """Return True only for genuine missing-object errors (GCS 404 NotFound / FileNotFoundError).
+
+    Transient read failures (5xx, timeouts, connection errors) and content/checksum/schema
+    errors return False so callers propagate them unchanged for retry or diagnosis (SPEC §14-2/§14-10).
+    """
+    if isinstance(exc, FileNotFoundError):
+        return True
+    try:
+        from google.api_core.exceptions import NotFound as _GcsNotFound
+    except Exception:  # pragma: no cover - optional google-api-core in lightweight envs
+        _GcsNotFound = ()
+    if _GcsNotFound and isinstance(exc, _GcsNotFound):
+        return True
+    if type(exc).__name__ == "NotFound":
+        return True
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val == 404 and not isinstance(val, bool):
+            return True
+    return False
+
+
+def _load_serving_model_order(
+    serving_snapshot: Any,
+    *,
+    bucket: Any,
+    prev_cohort: str,
+    storage_client: Any = None,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Resolve serving model_order from an in-memory snapshot, local JSON, GCS URI/path, or 'prev-bundle'."""
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    if isinstance(serving_snapshot, (dict, list, tuple)):
+        raw_canonical = json.dumps(
+            serving_snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        return extract_serving_model_order(serving_snapshot), {
+            "source": "in_memory_snapshot",
+            "sha256": _sha256_bytes(raw_canonical),
+        }
+
+    if isinstance(serving_snapshot, Path):
+        raw = serving_snapshot.read_bytes()
+        payload = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+        return extract_serving_model_order(payload), {
+            "source": f"file:{serving_snapshot.name}",
+            "sha256": _sha256_bytes(raw),
+        }
+
+    if not isinstance(serving_snapshot, str) or not serving_snapshot.strip():
+        raise ValueError("serving_snapshot_invalid")
+
+    source = serving_snapshot
+    if source == "prev-bundle":
+        blob_path = f"{BUNDLE_PREFIX}/{prev_cohort}/bundle.json"
+        payload, sha = _read_gcs_json(bucket, blob_path)
+        return extract_serving_model_order(payload), {"source": f"gcs:{blob_path}", "sha256": sha}
+
+    if source.startswith("gs://"):
+        without_scheme = source[len("gs://") :]
+        parts = without_scheme.split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"invalid_gcs_uri:{source}")
+        target_bucket_name, blob_path = parts
+        if getattr(bucket, "name", None) == target_bucket_name:
+            target_bucket = bucket
+        elif storage_client is not None:
+            target_bucket = storage_client.bucket(target_bucket_name)
+        else:
+            from google.cloud import storage
+
+            target_bucket = storage.Client().bucket(target_bucket_name)
+        payload, sha = _read_gcs_json(target_bucket, blob_path)
+        return extract_serving_model_order(payload), {"source": f"gcs:{blob_path}", "sha256": sha}
+
+    local_path = Path(source)
+    if local_path.is_file():
+        raw = local_path.read_bytes()
+        payload = json.loads(raw.decode("utf-8").lstrip("\ufeff"))
+        return extract_serving_model_order(payload), {"source": f"file:{local_path.name}", "sha256": _sha256_bytes(raw)}
+
+    payload, sha = _read_gcs_json(bucket, source.lstrip("/"))
+    return extract_serving_model_order(payload), {"source": f"gcs:{source.lstrip('/')}", "sha256": sha}
+
+
+def _load_cohort_oof(
+    bucket: Any,
+    bundle: dict[str, Any],
+) -> tuple[dict[str, Any], Any, Any, dict[str, Any]]:
+    from services.active8_oof_cohort_materializer import load_oof_prediction_rows, load_verified_oof_manifest
+    from services.r33_monthly_lifecycle import load_raw_open_close, oof_frame
+    from services.r33_oof_checks import entry_limit_up_rows
+    from services.r33_roster_selection import candidate_oof
+
+    manifest, _ = load_verified_oof_manifest(
+        bundle["manifest_path"], bucket=bucket, require_formal_lineage=True
+    )
+    preds = load_oof_prediction_rows(manifest, bucket=bucket)
+    dates = sorted({str(row["prediction_date"])[:10] for row in preds})
+    if not dates:
+        raise ValueError(f"cohort_oof_empty:{bundle.get('cohort_id')}")
+    prices, price_receipt = load_raw_open_close(
+        bucket, manifest["sequence_gcs_prefix"], start=dates[0]
+    )
+    family = oof_frame(preds, entry_limit_up_rows(prices))
+    oof, _, _ = candidate_oof(manifest, bucket=bucket, family=family)
+    return manifest, oof, prices, price_receipt
+
+
+def _resolve_policy_thresholds(
+    policy: dict[str, Any] | str | Path | None,
+    *,
+    allow_none: bool = False,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    if policy is None:
+        if allow_none:
+            return None, None, None
+        raise ValueError("nonregression_policy_required")
+    if isinstance(policy, (str, Path)):
+        thresholds, sha = load_l3_policy_thresholds(policy)
+        return thresholds, sha, Path(policy).name
+    if isinstance(policy, dict):
+        thresholds = extract_nonregression_thresholds(policy)
+        return thresholds, canonical_checksum(policy), None
+    raise ValueError("nonregression_policy_invalid")
+
+
+def build_for_cohort(
+    new_cohort: str,
+    prior_cohort: str,
+    serving_snapshot: Any,
+    *,
+    gcs: Any,
+    policy: dict[str, Any] | str | Path | None,
+    pool_by_date: dict[str, set[str]] | None = None,
+    pool_json_path: str | Path | None = None,
+    ops_query: Any = None,
+    storage_client: Any = None,
+    cohort_loader: Any = None,
+    allow_unevaluated_policy: bool = False,
+) -> dict[str, Any]:
+    """Service entrypoint to build l3_monthly_nonregression series and diagnostics for a cohort.
+
+    Shared by the auto-promotion engine and the thin CLI wrapper build_l3_nonregression_series.py.
+    Fail-closed on missing prior cohort artifacts/OOF, missing policy thresholds, cost mismatches,
+    pool membership sha mismatch, or semantic version mismatch.
+    """
+    from services.r33_calibration_job import load_l2_pool
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    new_id = str(new_cohort or "").strip()
+    prior_id = str(prior_cohort or "").strip()
+    if not new_id:
+        raise ValueError("new_cohort_required")
+    if not prior_id:
+        raise ValueError("prior_oof_missing:prior_cohort_required")
+    if gcs is None:
+        raise ValueError("gcs_bucket_required")
+
+    l3_policy, policy_sha, policy_path_str = _resolve_policy_thresholds(
+        policy, allow_none=allow_unevaluated_policy
+    )
+
+    new_prefix = f"{BUNDLE_PREFIX}/{new_id}"
+    prev_prefix = f"{BUNDLE_PREFIX}/{prior_id}"
+
+    new_bundle, new_bundle_sha = _read_gcs_json(gcs, f"{new_prefix}/bundle.json")
+    try:
+        prev_bundle, prev_bundle_sha = _read_gcs_json(gcs, f"{prev_prefix}/bundle.json")
+    except Exception as exc:
+        if _is_object_not_found(exc):
+            raise ValueError(f"prior_oof_missing:bundle_not_found:{prev_prefix}/bundle.json") from exc
+        raise
+    new_oof_checks, new_oof_checks_sha = _read_gcs_json(gcs, f"{new_prefix}/oof_checks.json")
+    new_selection, new_selection_sha = _read_gcs_json(gcs, f"{new_prefix}/roster_selection.json")
+
+    round_trip_cost, gate_cost_receipt = extract_gate_round_trip_cost(new_oof_checks)
+    if (
+        new_oof_checks.get("manifest_checksum")
+        and new_bundle.get("manifest_checksum")
+        and new_oof_checks["manifest_checksum"] != new_bundle["manifest_checksum"]
+    ):
+        raise ValueError("new_oof_checks_bundle_manifest_mismatch")
+    new_models = extract_serving_model_order(new_selection)
+    if (new_bundle.get("calibration") or {}).get("model_order"):
+        bundle_models = extract_serving_model_order(new_bundle)
+        if bundle_models != new_models:
+            raise ValueError("new_bundle_roster_selection_mismatch")
+    serving_models, serving_source_receipt = _load_serving_model_order(
+        serving_snapshot,
+        bucket=gcs,
+        prev_cohort=prior_id,
+        storage_client=storage_client,
+    )
+
+    loader = cohort_loader or _load_cohort_oof
+    new_manifest, new_oof, new_prices, new_price_receipt = loader(gcs, new_bundle)
+    try:
+        prev_manifest, prev_oof, prev_prices, prev_price_receipt = loader(gcs, prev_bundle)
+    except ValueError as exc:
+        msg = str(exc)
+        if "prior_oof_missing" in msg:
+            raise
+        if msg.startswith("cohort_oof_empty"):
+            raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+        raise
+    except Exception as exc:
+        if _is_object_not_found(exc):
+            raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+        raise
+
+    if prev_oof is None or prev_oof.height == 0:
+        raise ValueError(f"prior_oof_missing:{prior_id}")
+
+    new_dates = sorted(set(new_oof["prediction_date"].to_numpy().astype(str)))
+    prev_dates = sorted(set(prev_oof["prediction_date"].to_numpy().astype(str)))
+    if not new_dates:
+        raise ValueError(f"cohort_oof_empty:{new_id}")
+    if not prev_dates:
+        raise ValueError(f"prior_oof_missing:{prior_id}")
+    all_dates = sorted(set(new_dates) | set(prev_dates))
+    oof_end = new_dates[-1]
+
+    sealed_pool_sha = ((new_oof_checks.get("pool") or {}).get("membership_sha256")) or (
+        ((new_bundle.get("calibration") or {}).get("inputs") or {}).get("pool") or {}
+    ).get("membership_sha256")
+
+    if pool_by_date is not None:
+        pool_map = {str(d)[:10]: {str(s) for s in syms} for d, syms in pool_by_date.items()}
+        pool_receipt: dict[str, Any] = {
+            "source": "in_memory_pool",
+            "days": len(pool_map),
+            "rows": int(sum(len(s) for s in pool_map.values())),
+            "membership_sha256": canonical_checksum({d: sorted(s) for d, s in sorted(pool_map.items())}),
+        }
+    elif pool_json_path is not None:
+        pool_map, pool_receipt = load_pool_from_json(pool_json_path)
+    else:
+        if ops_query is None:
+            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+
+            ops_query = client_proxy_for_domain(D1DataDomain.OPS).query
+        pool_map, pool_receipt = load_l2_pool(ops_query, start=all_dates[0], end=all_dates[-1])
+
+    # Verify the new cohort's date slice matches its sealed pool membership sha256 when available.
+    if sealed_pool_sha:
+        new_slice = {d: sorted(pool_map[d]) for d in sorted(pool_map) if new_dates[0] <= d <= new_dates[-1]}
+        actual_new_sha = canonical_checksum(new_slice)
+        if actual_new_sha != sealed_pool_sha:
+            raise ValueError(f"pool_membership_sha256_mismatch:{actual_new_sha}!={sealed_pool_sha}")
+
+    new_prep_factors, new_prep_receipt = load_prep_neutralizer_factors(
+        gcs, new_manifest["prep_gcs_prefix"], dates=set(new_dates)
+    )
+    prev_prep_factors, prev_prep_receipt = load_prep_neutralizer_factors(
+        gcs, prev_manifest["prep_gcs_prefix"], dates=set(prev_dates)
+    )
+
+    new_adj_close, new_adj_close_receipt = load_cohort_adj_close(
+        gcs,
+        new_manifest.get("sequence_gcs_prefix"),
+        end_date=new_dates[-1],
+        storage_client=storage_client,
+    )
+    prev_adj_close, prev_adj_close_receipt = load_cohort_adj_close(
+        gcs,
+        prev_manifest.get("sequence_gcs_prefix"),
+        end_date=prev_dates[-1],
+        storage_client=storage_client,
+    )
+    new_beta = compute_market_beta_60d(new_adj_close, dates=set(new_dates))
+    prev_beta = compute_market_beta_60d(prev_adj_close, dates=set(prev_dates))
+    new_factors = attach_market_beta(new_prep_factors, new_beta)
+    prev_factors = attach_market_beta(prev_prep_factors, prev_beta)
+
+    arm_eval_new = (
+        price_derived_neutralizers(new_adj_close) if new_adj_close is not None and new_adj_close.height else None
+    )
+    arm_eval_prev = (
+        price_derived_neutralizers(prev_adj_close) if prev_adj_close is not None and prev_adj_close.height else None
+    )
+
+    series_payload, diag_payload = build_series(
+        cohort_id=new_id,
+        lifecycle_receipt_sha256=new_bundle_sha,
+        new_oof=new_oof,
+        prev_oof=prev_oof,
+        new_models=new_models,
+        serving_models=serving_models,
+        pool_by_date=pool_map,
+        new_factors=new_factors,
+        prev_factors=prev_factors,
+        round_trip_cost=round_trip_cost,
+        new_manifest=new_manifest,
+        prev_manifest=prev_manifest,
+        arm_eval_new_factors=arm_eval_new,
+        arm_eval_prev_factors=arm_eval_prev,
+        hac_level=l3_policy["hac_level"] if l3_policy else None,
+        min_paired_days=l3_policy["min_paired_days"] if l3_policy else None,
+        min_upper_bound=l3_policy["min_upper_bound"] if l3_policy else None,
+        recipe_bh_q=l3_policy["recipe_bh_q"] if l3_policy else None,
+        recipe_net_excess_insufficient=l3_policy["recipe_net_excess_insufficient"] if l3_policy else None,
+    )
+
+    return {
+        "series": series_payload,
+        "diagnostics": diag_payload,
+        "new_cohort_id": new_id,
+        "prev_cohort_id": prior_id,
+        "lifecycle_receipt_sha256": new_bundle_sha,
+        "new_bundle_sha256": new_bundle_sha,
+        "prev_bundle_sha256": prev_bundle_sha,
+        "oof_end": oof_end,
+        "new_oof_date_range": [new_dates[0], new_dates[-1]],
+        "prev_oof_date_range": [prev_dates[0], prev_dates[-1]],
+        "new_models": list(new_models),
+        "serving_models": list(serving_models),
+        "serving_model_order_source": serving_source_receipt,
+        "gate_cost_receipt": gate_cost_receipt,
+        "inputs": {
+            "new_bundle_path": f"{new_prefix}/bundle.json",
+            "new_bundle_sha256": new_bundle_sha,
+            "prev_bundle_path": f"{prev_prefix}/bundle.json",
+            "prev_bundle_sha256": prev_bundle_sha,
+            "new_oof_checks_path": f"{new_prefix}/oof_checks.json",
+            "new_oof_checks_sha256": new_oof_checks_sha,
+            "new_roster_selection_path": f"{new_prefix}/roster_selection.json",
+            "new_roster_selection_sha256": new_selection_sha,
+            "new_manifest_checksum": new_manifest.get("manifest_checksum"),
+            "prev_manifest_checksum": prev_manifest.get("manifest_checksum"),
+            "new_prep": new_prep_receipt,
+            "prev_prep": prev_prep_receipt,
+            "new_adj_close": new_adj_close_receipt,
+            "prev_adj_close": prev_adj_close_receipt,
+            "new_prices": new_price_receipt,
+            "prev_prices": prev_price_receipt,
+            "pool": pool_receipt,
+            "policy_path": policy_path_str,
+            "policy_sha256": policy_sha,
+        },
+        "policy_thresholds": l3_policy,
+        "policy_sha256": policy_sha,
+        "would_block_cutover": diag_payload.get("would_block_cutover"),
+        "blocking": diag_payload.get("blocking", []),
+        "blocking_series": diag_payload.get("blocking_series", []),
+        "undetermined": diag_payload.get("undetermined", []),
+        "raw_upper_below_zero": diag_payload.get("raw_upper_below_zero", []),
+        "insufficient_days": diag_payload.get("insufficient_days", []),
+        "recipe_members": diag_payload.get("recipe_members", {}),
     }

@@ -97,9 +97,20 @@ test('TPEX disposition parses DispositionPeriod and drops periods that already e
   assert.ok(!snapshot.rows.some((row) => row.symbol === '4577'), '4577 ended 12/02')
 })
 
-test('TPEX attention keeps every listed code with its announcement day', () => {
-  const snapshot = tpexAttentionSnapshot(json('tpex-warning-20261203.json'), '2026-12-03')
-  assert.equal(snapshot.rows.length, 36)
+test('TPEX attention keeps every listed code with its latest announcement day regardless of input order', () => {
+  const rawList = json('tpex-warning-20261203.json') as Array<Record<string, unknown>>
+  const snapshot = tpexAttentionSnapshot(rawList, '2026-12-03')
+  const reversed = tpexAttentionSnapshot([...rawList].reverse(), '2026-12-03')
+  // 36 raw rows contain 7 symbols appearing on both 1151201 and 1151202 -> 29 unique symbols.
+  assert.equal(snapshot.rows.length, 29)
+  assert.deepEqual(snapshot.rows, reversed.rows, 'deduplication must be independent of API return order')
+  for (const sym of ['15952', '3441', '3491', '3691', '711809', '7717', '80426']) {
+    assert.equal(
+      snapshot.rows.find((row) => row.symbol === sym)?.announcedDate,
+      '2026-12-02',
+      `${sym} must keep latest announced_date 2026-12-02 over 2026-12-01`,
+    )
+  }
   assert.deepEqual([...new Set(snapshot.rows.map((row) => row.announcedDate))].sort(), ['2026-12-01', '2026-12-02'])
   assert.ok(snapshotSymbols(snapshot).includes('3081'))
 })
@@ -244,7 +255,7 @@ test('refresh writes official periods, closes legacy open-ended rows and hard-bl
   const counts = await withOfficialFetch(() => null, () => refreshOfficialTradingRestrictions(env, '2026-12-03'))
   assert.deepEqual(counts, {
     'official.twse_punish': 4, 'official.twse_notice': 23, 'official.tpex_punish': 8,
-    'official.tpex_notice': 36, 'official.twse_halt': 3, 'official.tpex_halt': 0,
+    'official.tpex_notice': 29, 'official.twse_halt': 3, 'official.tpex_halt': 0,
   })
   const shuohe = db.prepare(`SELECT start_date, end_date, source_date, active FROM canonical_trading_restrictions
     WHERE symbol='3691' AND restriction_type='disposition'`).get() as any
@@ -327,7 +338,7 @@ test('a Worker deployed before the controller /tpex/openapi route falls back to 
   const counts = await withOfficialFetch((url) => { seen.push(url); return missingRoute(url) },
     () => refreshOfficialTradingRestrictions(env, '2026-12-03'))
   assert.equal(counts['official.tpex_punish'], 8)
-  assert.equal(counts['official.tpex_notice'], 36)
+  assert.equal(counts['official.tpex_notice'], 29)
   assert.ok(seen.some((url) => url === 'https://www.tpex.org.tw/openapi/v1/tpex_disposal_information'), 'direct TPEX after the 404')
   assert.equal(JSON.parse(kv.get('market:trading_restrictions:refresh_status')!).status, 'success')
 

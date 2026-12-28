@@ -37,9 +37,10 @@ def assess_fold_forward_sources(
                 'reasons':['reused_forward_source_invalid:' + str(exc)], 'window_id':window_id}
 
     metrics = window.get("model_metrics") if isinstance(window.get("model_metrics"), dict) else {}
-    # A declared roster without a core model (R33 drops XGBoost) owns no artifact for it.
+    # A declared roster without a core model (R33 drops XGBoost, or R33_FAMILY_DISABLED drops a family)
+    # owns no artifact for it. Prefer requested_models when present (Modal sets it on every fold).
     coverage = window.get("model_coverage") if isinstance(window.get("model_coverage"), dict) else {}
-    roster = set(coverage.get("active8_models") or CORE_MODELS)
+    roster = set(coverage.get("requested_models") or coverage.get("active8_models") or CORE_MODELS)
     core_models = [name for name in CORE_MODELS if name in roster]
     tree_models = [name for name in TREE_MODELS if name in roster]
 
@@ -82,6 +83,8 @@ def assess_fold_forward_sources(
         require_object(artifact.get("metadata_path"), f"exact_tree_source_metadata_missing:{model_name}")
 
     for model_name in ("TabM", "GNN"):
+        if model_name not in roster:
+            continue
         result = window.get(f"{model_name}_result")
         result = result if isinstance(result, dict) else {}
         if result.get("status") != "ok":
@@ -99,4 +102,31 @@ def assess_fold_forward_sources(
         "reasons": reasons,
         "window_id": window_id,
         "expected_version": expected_version,
+    }
+
+
+def assess_orchestrator_roster_policy(
+    *,
+    profile_schema: str,
+    models: list[str] | tuple[str, ...],
+    active8_models: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Resolve Modal walk_forward_orchestrator promotion-evidence roster & cohort readiness gate.
+
+    For R33_PROFILE, any valid non-empty R33 training subset (e.g. R33_FAMILY_DISABLED) is accepted
+    and promotion evidence is computed over the requested active families only. Non-R33 profiles
+    require an exact match with active8_models.
+    """
+    from app.alpha_model_roster import is_r33_training_model_set
+    from app.formal_feature_contract import R33_PROFILE
+
+    r33_training_subset = (
+        profile_schema == R33_PROFILE
+        and is_r33_training_model_set(models)
+        and set(models) <= set(active8_models)
+    )
+    return {
+        "r33_training_subset": r33_training_subset,
+        "evidence_models": list(models) if r33_training_subset else list(active8_models),
+        "roster_ready": r33_training_subset or list(models) == list(active8_models),
     }

@@ -4,6 +4,12 @@ import type { Bindings } from '../types'
 import { twNow, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { writerDeadlineMinuteTw } from './opsChainStageCatalog'
+import {
+  HALTED_HOLDING_LONG_REMINDER_TRADING_DAYS,
+  resolveConfirmedHaltedHoldings,
+  toHaltedHoldingEvidence,
+  type HaltedHoldingRecord,
+} from './haltedHoldings'
 
 export type DataQualityStatus = 'ok' | 'warn' | 'fail'
 
@@ -1458,6 +1464,50 @@ export async function loadBoardLaneStats(
   }
 }
 
+export function buildLongHaltedHoldingsCheck(
+  haltedHoldings: readonly HaltedHoldingRecord[],
+  thresholdTradingDays: number = HALTED_HOLDING_LONG_REMINDER_TRADING_DAYS,
+): DataQualityCheck {
+  const longHalted = haltedHoldings
+    .filter((row) => row.halted_trading_days > thresholdTradingDays)
+    .sort((a, b) => b.halted_trading_days - a.halted_trading_days || a.symbol.localeCompare(b.symbol))
+  const maxDays = haltedHoldings.reduce((max, row) => Math.max(max, row.halted_trading_days), 0)
+  if (longHalted.length === 0) {
+    return {
+      id: 'halted_holdings_duration',
+      label: 'Long-halted holdings',
+      status: 'ok',
+      summary: haltedHoldings.length === 0
+        ? 'No confirmed halted holdings'
+        : `${haltedHoldings.length} halted holding(s), max ${maxDays} trading days (<= ${thresholdTradingDays})`,
+      metrics: {
+        threshold_trading_days: thresholdTradingDays,
+        halted_count: haltedHoldings.length,
+        over_threshold_count: 0,
+        max_halted_trading_days: maxDays,
+        long_halted_holdings: [],
+      },
+    }
+  }
+  const details = longHalted
+    .map((row) => `${row.symbol} ${row.halted_trading_days} trading days (since ${row.halt_start_date}, mark ${row.price_date})`)
+    .join('; ')
+  return {
+    id: 'halted_holdings_duration',
+    label: 'Long-halted holdings',
+    // Reminder only (Card #208 §2.5): never 'fail', never blocks trading.
+    status: 'warn',
+    summary: `Long-halted holding reminder (> ${thresholdTradingDays} trading days): ${details}`,
+    metrics: {
+      threshold_trading_days: thresholdTradingDays,
+      halted_count: haltedHoldings.length,
+      over_threshold_count: longHalted.length,
+      max_halted_trading_days: maxDays,
+      long_halted_holdings: longHalted.map(toHaltedHoldingEvidence),
+    },
+  }
+}
+
 export async function buildDataQualityReport(env: Bindings, options: { date?: string } = {}) {
   const targets = await resolveDataQualityTargetDates(env.KV, options.date)
   // The report's date: everything but the evening-chain data groups below is judged against it.
@@ -2151,6 +2201,28 @@ export async function buildDataQualityReport(env: Bindings, options: { date?: st
       latestAt: retrainFollowupStats.latest_retrain_followup_at ?? null,
     }),
   ]
+
+  // Card #208 §2.5: daily healthcheck reminder when any confirmed halted holding exceeds 20 trading days.
+  // Reminder only (warn, never fail) and fail-open on isolated test fixtures without paper_positions.
+  let haltedHoldingsForCheck: HaltedHoldingRecord[] = []
+  try {
+    const heldRows = await paperDb
+      .prepare('SELECT symbol FROM paper_positions WHERE account_id = 1 AND shares > 0')
+      .all<{ symbol: string }>()
+    const heldSymbols = [...new Set((heldRows.results ?? []).map((r) => String(r.symbol ?? '').trim()).filter(Boolean))]
+    if (heldSymbols.length > 0) {
+      const resolved = await resolveConfirmedHaltedHoldings(env, {
+        sessionDate: targetDate,
+        symbols: heldSymbols,
+        mode: 'eod',
+        reuseIntradayCache: false,
+      })
+      haltedHoldingsForCheck = [...resolved.halted.values()]
+    }
+  } catch {
+    haltedHoldingsForCheck = []
+  }
+  checks.push(buildLongHaltedHoldingsCheck(haltedHoldingsForCheck))
 
   return {
     date: targetDate,

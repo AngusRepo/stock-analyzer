@@ -10,6 +10,8 @@ import {
 import {
   runS12ResearchStructureSnapshots,
 } from '../lib/s12ResearchStructureSnapshots'
+import { withNodeSpoolLearningMirror } from '../lib/learningMirrorNodeSpool'
+import { NODE_S12_LEARNING_WRITE_TABLES } from '../lib/learningMirrorRouting'
 
 type S12StructureRunSource = 'historical_shadow' | 'manual_repair'
 
@@ -89,18 +91,27 @@ async function main(): Promise<void> {
     if (!Array.isArray(parsed)) throw new Error('invalid_s12_structure_symbols_json')
     symbols = Array.from(new Set(parsed.map((value) => String(value).trim()).filter(Boolean)))
   }
-  const bindings = buildBindings()
+  const baseBindings = buildBindings()
   const researchSymbols = symbols.length > 0
     ? symbols.map((symbol) => ({ symbol }))
     : undefined
-  const summary = await runS12ResearchStructureSnapshots(bindings, runDate, {
-    symbols: researchSymbols,
-    limit: researchSymbols?.length,
-    source: source === 'manual_repair'
-      ? 's12_research_structure_reconstruction'
-      : 's12_research_structure_snapshot',
-    pendingRunId: runId,
-  })
+  const summary = await withNodeSpoolLearningMirror(
+    baseBindings,
+    {
+      source: 'node:s12',
+      runId,
+      jobTables: NODE_S12_LEARNING_WRITE_TABLES,
+    },
+    (bindings) =>
+      runS12ResearchStructureSnapshots(bindings, runDate, {
+        symbols: researchSymbols,
+        limit: researchSymbols?.length,
+        source: source === 'manual_repair'
+          ? 's12_research_structure_reconstruction'
+          : 's12_research_structure_snapshot',
+        pendingRunId: runId,
+      }),
+  )
   console.log(JSON.stringify({
     task: 's12-structure-batch',
     status: 'success',

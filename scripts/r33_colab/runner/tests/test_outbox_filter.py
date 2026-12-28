@@ -178,11 +178,17 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
     def test_universal_non_tree_artifacts_included_with_derived_prefixes(
         self, prep_prefix: str, run_mode: str, path: str
     ) -> None:
+        ff_models = (
+            ("TabM", "ALSTM", "TimeXer", "TimesFM", "GNN", "DLinear", "PatchTST", "iTransformer")
+            if run_mode == "full_fit"
+            else None
+        )
         derived = derive_allowed_outbox_prefixes_from_shim(
             run_mode=run_mode,
             cohort_id="r33-2026-12",
             prep_prefix=prep_prefix,
             window_ids=(0, 1, 2),
+            release_models=ff_models,
         )
         assert should_include_outbox_path(path, allowed_prefixes=derived) is True
         ok, reason = classify_outbox_path(path, allowed_prefixes=derived)
@@ -247,13 +253,13 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
             )
 
     def test_single_source_slugs_and_nested_prep_restricts_universal_to_non_tree_models(self) -> None:
-        """Should-3: C3 imports single-source slugs from C2; nested prep allows universal/<non-tree>/ only."""
+        """Should-3: C3 imports single-source slugs from C2; nested prep in OOF allows universal/<non-tree>/ only."""
         assert DEFAULT_MODEL_SLUGS is shim_run_job.DEFAULT_MODEL_SLUGS
         assert NON_TREE_UNIVERSAL_SLUGS is shim_run_job.NON_TREE_UNIVERSAL_SLUGS
 
         nested = "universal/canonical_adjusted_v6/2026-12-04-cohort"
         derived = derive_allowed_outbox_prefixes_from_shim(
-            run_mode="full_fit",
+            run_mode="oof",
             cohort_id="r33-2026-12",
             prep_prefix=nested,
             window_ids=(0, 1, 2),
@@ -263,7 +269,7 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
         assert should_include_outbox_path("universal/timesfm/v20261206.pt", allowed_prefixes=derived) is True
         assert should_include_outbox_path(f"{nested}/tabm/v20261206.pt", allowed_prefixes=derived) is True
 
-        # Tree models under nested prep MUST stay under `<nested>/<slug>/`, NOT `universal/<slug>/`!
+        # Tree models under nested prep in OOF MUST stay under `<nested>/<slug>/`, NOT `universal/<slug>/`!
         for tree_slug in ("lightgbm", "extratrees", "xgboost", "lightgbm_mkt0", "lightgbm_noetf"):
             assert f"universal/{tree_slug}/" not in derived
             ok_univ, reason_univ = classify_outbox_path(
@@ -316,6 +322,7 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
     ) -> None:
         cohort_id = "r33-2026-12"
         window_ids = (0, 1, 2, 3)
+        ff_models = ("ExtraTrees", "ExtraTrees_MKT9", "LightGBM", "TabM", "MASTER") if run_mode == "full_fit" else None
         shim_fn = getattr(shim_run_job, "default_writable_prefixes", None) or getattr(
             shim_run_job, "_default_writable_prefixes"
         )
@@ -324,12 +331,14 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
             cohort_id=cohort_id,
             prep_prefix=prep_prefix,
             window_ids=window_ids,
+            release_models=ff_models,
         )
         c3_derived = derive_allowed_outbox_prefixes_from_shim(
             run_mode=run_mode,
             cohort_id=cohort_id,
             prep_prefix=prep_prefix,
             window_ids=window_ids,
+            release_models=ff_models,
         )
 
         # Every legal C2 writable prefix/exact file (excluding global walk_forward/w<id>/ HMM
@@ -347,7 +356,8 @@ class TestShimAlignedAllowlistAndUniversalSlugs:
             ok, reason = classify_outbox_path(sample_path, allowed_prefixes=c3_derived)
             assert ok is True, f"C2 writable path {sample_path!r} silently excluded by C3: {reason}"
             checked += 1
-        assert checked >= len(DEFAULT_MODEL_SLUGS)
+        min_expected = len(ff_models) if ff_models is not None else len(DEFAULT_MODEL_SLUGS)
+        assert checked >= min_expected
 
         # Verify exact files from C2 (`ic_tracking.json`, and `model_pool.json` for full_fit) pass cleanly.
         assert should_include_outbox_path(f"{prep_prefix}/ic_tracking.json", allowed_prefixes=c3_derived) is True

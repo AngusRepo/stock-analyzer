@@ -74,7 +74,21 @@ async def _execute_lifecycle(**kwargs) -> dict[str, Any]:
         logger.exception('[OofMaterializeJob] account closure failed; independent label refresh continues')
         result = {'status': 'failed', 'reason': 'daily_account_closure_failed', 'error_type': type(exc).__name__}
     data_result = await data_task
-    result['opb_arm_replay'] = await replay_task
+    replay_result = await replay_task
+    if isinstance(replay_result, dict):
+        replay_result = dict(replay_result)
+        replay_result.setdefault('business_date', business_date)
+        if 'context_identity' not in replay_result:
+            try:
+                from services.l4_opb_replay_dispatch import _policy_is_v3, current_context_identity
+                if _policy_is_v3(config):
+                    replay_result['context_identity'] = current_context_identity(config)
+            except Exception as exc:
+                logger.warning(
+                    '[OofMaterializeJob] failed to resolve opb replay context_identity error_type=%s error=%s',
+                    type(exc).__name__, str(exc)[:200],
+                )
+    result['opb_arm_replay'] = replay_result
     result['forward_learning_data'] = data_result['forward_learning_data']
     if data_result.get('status') == 'failed':
         result.update(accounting_status=result.get('status'), status='failed',
@@ -123,7 +137,12 @@ async def _execute_account_lifecycle(
         # evaluation (R33 B#0), so no strategy NAV closure runs or gates here.
         return single_result
     new_distribution=config.get('l4Distribution') is not None
-    nav = _execute_daily_nav(end_date=end_date, retire_legacy_owners=new_distribution, publish_strategy_display=True)
+    nav = await asyncio.to_thread(
+        _execute_daily_nav,
+        end_date=end_date,
+        retire_legacy_owners=new_distribution,
+        publish_strategy_display=True,
+    )
     nav_failed = nav.get("status") == "failed"
     candidates = nav.pop('_adoption_candidates', [])
     if promote and not nav_failed:
@@ -340,6 +359,11 @@ async def _execute_oof_lifecycle(
         ensure_active8_daily_prep,
     )
     from services.external_producer import validate_producer_mode
+    from services.r33_roster_selection import verify_expected_r33_env
+
+    # Card #968 F1: verify 4-env parity against controller service BEFORE prep or training dispatch.
+    # Skipped cleanly when OOF_MATERIALIZE_EXPECTED_R33_ENV is absent (manual direct Job run).
+    verify_expected_r33_env()
 
     validated_oof_producer = (
         validate_producer_mode(oof_producer, field_name="oof_producer")
@@ -404,6 +428,9 @@ async def _execute_oof_lifecycle(
         lifecycle_req_kwargs["oof_producer"] = validated_oof_producer
     if validated_full_fit_producer is not None:
         lifecycle_req_kwargs["full_fit_producer"] = validated_full_fit_producer
+    full_fit_gpu_type = os.environ.get("OOF_MATERIALIZE_FULL_FIT_GPU_TYPE", "").strip()
+    if full_fit_gpu_type:
+        lifecycle_req_kwargs["full_fit_gpu_type"] = full_fit_gpu_type  # Literal["A100", "L4"]; else 422.
     result = await run_walk_forward_oof_lifecycle(OofLifecycleRequest(**lifecycle_req_kwargs))
     result["prep_lifecycle"] = prep
     return result
@@ -542,15 +569,37 @@ def _dependency_retry_reason(result: dict[str, Any]) -> str:
     return "dependency_retry_required"
 
 
+def _opb_deferred_subject(business_date: Any, context_identity: Any) -> str:
+    """Suffix `@<business_date>:<fp8>` identifying which business date and OPB fingerprint
+    deferred days belong to (board#824 Item 3). Empty when neither is valid."""
+    import re
+    day = str(business_date or "").strip()
+    day = day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) else ""
+    fp = str(context_identity or "").strip()
+    fp8 = fp[:8].lower() if re.fullmatch(r"[0-9a-fA-F]{8,64}", fp) else ""
+    if day and fp8:
+        return f"@{day}:{fp8}"
+    if day:
+        return f"@{day}"
+    if fp8:
+        return f"@{fp8}"
+    return ""
+
+
 def _opb_attention(replay: Any) -> str:
     """`attention=` token of the OPB arm replay (status classification unchanged), on the
     nightly OOF summary and the independent replay summary alike: terminal rejections,
-    the failed, missing-price and deferred days left for the next business date, a run
-    that failed before any day (config, D1), and warm-start outcomes (`opb_warm_*`).
+    the failed, missing-price and deferred days left for the next business date (with
+    `@<business_date>:<fp8>` on deferred when known), a run that failed before any day
+    (config, D1), and warm-start outcomes (`opb_warm_*`).
     Matches the Worker's `opbReplayAttention` token set verbatim."""
     replay = replay if isinstance(replay, dict) else {}
+    subject = _opb_deferred_subject(replay.get("business_date"), replay.get("context_identity"))
     keys = ("rejected", "failed", "missing_price", "deferred")
-    parts = [f"opb_replay_{key}:{len(replay[key + '_dates'])}" for key in keys if replay.get(key + "_dates")]
+    parts = [
+        f"opb_replay_{key}:{len(replay[key + '_dates'])}{subject if key == 'deferred' else ''}"
+        for key in keys if replay.get(key + "_dates")
+    ]
     if replay.get("status") == "failed" and not replay.get("failed_dates"):
         parts.append("opb_replay_run_failed")      # setup failure (config, D1): no day was tried
     warm = replay.get("warm_start")
@@ -639,6 +688,34 @@ def _summary(run_id: str, result: dict[str, Any], *, mode: str) -> str:
         or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
     ):
         parts.append("external_runner_stale=true")
+    incumbent_health = result.get("incumbent_health")
+    if isinstance(incumbent_health, dict) and incumbent_health:
+        parts.append(f"incumbent_health={incumbent_health.get('status') or 'unknown'}")
+        if "incumbent_healthy" in incumbent_health:
+            ih_val = incumbent_health.get("incumbent_healthy")
+            parts.append(
+                f"incumbent_healthy={'null' if ih_val is None else ('true' if ih_val else 'false')}"
+            )
+        if incumbent_health.get("reason"):
+            parts.append(f"incumbent_health_reason={str(incumbent_health['reason'])[:120]}")
+        comp_failures = incumbent_health.get("completeness_failures")
+        if isinstance(comp_failures, list) and comp_failures:
+            formatted = ",".join(
+                f"{item.get('model_name')}:{item.get('reason')}"
+                for item in comp_failures
+                if isinstance(item, dict) and item.get("model_name")
+            )
+            if formatted:
+                parts.append(f"incumbent_completeness_failed={formatted[:200]}")
+    missing_declared = result.get("missing_declared_dates")
+    if isinstance(missing_declared, dict) and missing_declared:
+        formatted_missing = ";".join(
+            f"{fold}={','.join(map(str, days))}"
+            for fold, days in sorted(missing_declared.items())
+            if days
+        )
+        if formatted_missing:
+            parts.append(f"missing_declared_dates={formatted_missing[:200]}")
     if result.get('comparison_review_status'):
         parts.extend(['comparison_review=' + result['comparison_review_status'],
             'completion_scope=' + result['completion_scope']])
@@ -1019,6 +1096,8 @@ async def _run() -> int:
                 raise RuntimeError(f"invalid OOF materialize mode: {mode}")
             if cadence not in {"daily", "weekly", "monthly"}:
                 raise RuntimeError(f"invalid OOF materialize cadence: {cadence}")
+            from services.r33_roster_selection import verify_expected_r33_env
+            verify_expected_r33_env()
             oof_producer = (
                 validate_producer_mode(oof_producer_raw, field_name="OOF_MATERIALIZE_OOF_PRODUCER")
                 if oof_producer_raw is not None
@@ -1164,6 +1243,27 @@ async def _run() -> int:
             or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
         ):
             payload["metadata"]["external_runner_stale"] = True
+        incumbent_health = result.get("incumbent_health")
+        if isinstance(incumbent_health, dict) and incumbent_health:
+            ih_meta: dict[str, Any] = {
+                "status": incumbent_health.get("status"),
+                "incumbent_healthy": incumbent_health.get("incumbent_healthy"),
+                "reason": incumbent_health.get("reason"),
+                "path": incumbent_health.get("path"),
+                "alert_triggered": bool(incumbent_health.get("alert_triggered")),
+                "alert_sent": bool(incumbent_health.get("alert_sent")),
+                "report_only": True,
+            }
+            if incumbent_health.get("elapsed_seconds") is not None:
+                ih_meta["elapsed_seconds"] = incumbent_health.get("elapsed_seconds")
+            comp_failures = incumbent_health.get("completeness_failures")
+            if isinstance(comp_failures, list) and comp_failures:
+                ih_meta["completeness_failures"] = comp_failures
+            payload["metadata"]["incumbent_health"] = ih_meta
+        if isinstance(result.get("missing_declared_dates"), dict) and result["missing_declared_dates"]:
+            payload["metadata"]["missing_declared_dates"] = result["missing_declared_dates"]
+        if isinstance(result.get("empty_declared_folds"), list) and result["empty_declared_folds"]:
+            payload["metadata"]["empty_declared_folds"] = result["empty_declared_folds"]
         resolved_oof_producer, resolved_full_fit_producer, authorized_at = await asyncio.to_thread(
             _resolve_callback_producer_metadata_sync,
             cadence=cadence,
@@ -1204,6 +1304,9 @@ async def _run() -> int:
 
 
 def main() -> None:
+    from pg_mirror.hook import install as install_pg_mirror_hook
+
+    install_pg_mirror_hook(source="controller:active8-oof-materialize")
     raise SystemExit(asyncio.run(_run()))
 
 

@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
+
+from .sequence_training import canonical_session_calendar, dropped_window_sessions, validate_serving_calendar
 
 MODEL_NAME = "ALSTM"
 PAD = 60
@@ -125,19 +128,26 @@ def build_panel(fields: dict[str, np.ndarray]) -> np.ndarray:
     return panel
 
 
-def read_capture_wide(read_bytes: Callable[[str], bytes], capture: dict) -> tuple[np.ndarray, list[str], dict, dict]:
+def read_capture_wide(
+    read_bytes: Callable[[str], bytes],
+    capture: dict,
+    fields: Sequence[str] = CAPTURE_FIELDS,
+) -> tuple[np.ndarray, list[str], dict, dict]:
     """The prep's sealed price capture (prep manifest price_capture), checksum-verified per field.
 
     Returns (dates [n_day] str, symbols, fields {name: [n_day, n_sym] float64}, receipt)."""
     import polars as pl
 
+    selected_fields = tuple(fields)
+    if not selected_fields:
+        raise ValueError("alstm_price_capture_fields_empty")
     root = str(capture.get("capture_manifest_path") or "").rsplit("/", 1)[0]
     checksums = capture.get("checksums") or {}
-    if not root or any(len(str(checksums.get(name) or "")) != 64 for name in CAPTURE_FIELDS):
+    if not root or any(len(str(checksums.get(name) or "")) != 64 for name in selected_fields):
         raise ValueError("alstm_price_capture_binding_missing")
     dates = symbols = None
-    fields: dict[str, np.ndarray] = {}
-    for name in CAPTURE_FIELDS:
+    out_fields: dict[str, np.ndarray] = {}
+    for name in selected_fields:
         raw = read_bytes(f"{root}/{name}.parquet")
         if hashlib.sha256(raw).hexdigest() != checksums[name]:
             raise ValueError(f"alstm_price_capture_checksum_mismatch:{name}")
@@ -150,18 +160,18 @@ def read_capture_wide(read_bytes: Callable[[str], bytes], capture: dict) -> tupl
             dates, symbols = day, syms
         elif not (len(day) == len(dates) and (day == dates).all() and syms == symbols):
             raise ValueError(f"alstm_price_capture_axis_mismatch:{name}")
-        fields[name] = frame.select(syms).to_numpy().astype(np.float64)
+        out_fields[name] = frame.select(syms).to_numpy().astype(np.float64)
     if len(dates) < 2 or not (np.diff(dates.astype("datetime64[D]")).astype(int) > 0).all():
         raise ValueError("alstm_price_capture_dates_not_increasing")
     receipt = {
         "capture_id": capture.get("capture_id"),
         "capture_manifest_path": capture.get("capture_manifest_path"),
-        "checksums": {name: checksums[name] for name in CAPTURE_FIELDS},
+        "checksums": {name: checksums[name] for name in selected_fields},
         "sessions": int(len(dates)),
         "symbols": int(len(symbols)),
         "date_range": [str(dates[0]), str(dates[-1])],
     }
-    return dates, symbols, fields, receipt
+    return dates, symbols, out_fields, receipt
 
 
 def map_rows(panel_dates, panel_symbols, row_dates, row_symbols) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -346,7 +356,8 @@ def train_full(panel, sym, pos, y_all, rows, *, seed: int, config: dict | None =
 
 def serving_panel_from_payloads(payloads: list[dict], *, signal_date: str) -> tuple[np.ndarray, list[str], list[str], dict]:
     """Panel from the daily payloads' sealed price-capture rows (training_price_capture), sessions =
-    union of payload dates <= signal_date; a missing bar is NaN, as in the capture."""
+    canonical_session_calendar(payload dates <= signal_date); low-coverage (<20%) dates in the recent
+    60-session window are dropped and reported in `dropped_sessions`. A missing bar is NaN, as in capture."""
     symbols: list[str] = []
     per_symbol: list[dict[str, dict]] = []
     sessions: set[str] = set()
@@ -368,12 +379,20 @@ def serving_panel_from_payloads(payloads: list[dict], *, signal_date: str) -> tu
         symbols.append(symbol)
         per_symbol.append(bars)
         sessions.update(bars)
-    calendar = sorted(sessions)
+    union_calendar = sorted(sessions)
+    calendar = canonical_session_calendar([{"dates": sorted(bars)} for bars in per_symbol])
+    dropped_sessions = dropped_window_sessions(
+        union_calendar=union_calendar,
+        canonical_calendar=calendar,
+        window_sessions=SEQ_LEN,
+    )
     day_index = {d: i for i, d in enumerate(calendar)}
     fields = {name: np.full((len(calendar), len(symbols)), np.nan, dtype=np.float64) for name in CAPTURE_FIELDS}
     for j, bars in enumerate(per_symbol):
         for day, row in bars.items():
-            i = day_index[day]
+            i = day_index.get(day)
+            if i is None:
+                continue
             for name in CAPTURE_FIELDS:
                 value = row.get(name)
                 try:
@@ -381,18 +400,79 @@ def serving_panel_from_payloads(payloads: list[dict], *, signal_date: str) -> tu
                 except (TypeError, ValueError):
                     fields[name][i, j] = np.nan
     panel = build_panel(fields) if calendar else np.full((len(symbols), PAD, N_FIELDS), np.nan, dtype=np.float32)
-    return panel, calendar, symbols, {"sessions": len(calendar), "missing_capture_fields": dict(list(missing_fields.items())[:20]),
-                                     "missing_capture_field_symbols": len(missing_fields)}
+    return panel, calendar, symbols, {
+        "sessions": len(calendar),
+        "calendar_sessions": len(calendar),
+        "union_sessions": len(union_calendar),
+        "dropped_sessions": dropped_sessions,
+        "missing_capture_fields": dict(list(missing_fields.items())[:20]),
+        "missing_capture_field_symbols": len(missing_fields),
+    }
 
 
-def predict_payloads(model, norm_stats: dict, payloads: list[dict], *, signal_date: str, device=None) -> tuple[list[dict], dict]:
+def predict_payloads(
+    model,
+    norm_stats: dict,
+    payloads: list[dict],
+    *,
+    signal_date: str,
+    expected_sessions: Sequence[str] | None = None,
+    device=None,
+) -> tuple[list[dict], dict]:
     """One row per payload: {symbol, rank_score, raw_score} or {symbol, error}. The signal-day bar
     (CLOSE finite > 0, the training row admission) is required; older gaps are NaN -> 0 as in training."""
-    panel, calendar, symbols, receipt = serving_panel_from_payloads(payloads, signal_date=signal_date)
+    sig = str(signal_date)[:10]
+    panel, calendar, symbols, receipt = serving_panel_from_payloads(payloads, signal_date=sig)
+    cal_check = validate_serving_calendar(
+        calendar=calendar,
+        expected_sessions=expected_sessions,
+        signal_date=sig,
+        lookback_sessions=SEQ_LEN,
+    )
+    if not cal_check["ok"]:
+        batch_reason = cal_check["reason"]
+        missing_sessions = list(cal_check["missing_sessions"])
+        reason_counts = {batch_reason: len(symbols)} if symbols else {}
+        out_receipt = {
+            **receipt,
+            "calendar_status": batch_reason,
+            "missing_sessions": missing_sessions,
+            "reason_counts": reason_counts,
+            "signal_session_present": bool(calendar and calendar[-1] == sig),
+            "scored": 0,
+            "unavailable": len(symbols),
+            "expected_window_sessions": cal_check["expected_window_sessions"],
+        }
+        print("ALSTM_INFERENCE_CALENDAR", json.dumps(out_receipt, sort_keys=True), flush=True)
+        return (
+            [
+                {
+                    "symbol": s,
+                    "error": batch_reason,
+                    "reason": batch_reason,
+                    "available": False,
+                    **({"missing_sessions": missing_sessions} if missing_sessions else {}),
+                }
+                for s in symbols
+            ],
+            out_receipt,
+        )
+    if not calendar or calendar[-1] != sig:
+        reason_counts = {"alstm_signal_session_missing": len(symbols)} if symbols else {}
+        out_receipt = {
+            **receipt,
+            "calendar_status": "alstm_signal_session_missing",
+            "missing_sessions": [sig] if sig else [],
+            "reason_counts": reason_counts,
+            "signal_session_present": False,
+            "scored": 0,
+            "unavailable": len(symbols),
+            "expected_window_sessions": cal_check["expected_window_sessions"],
+        }
+        print("ALSTM_INFERENCE_CALENDAR", json.dumps(out_receipt, sort_keys=True), flush=True)
+        return ([{"symbol": s, "error": "alstm_signal_session_missing", "available": False} for s in symbols],
+                out_receipt)
     results: list[dict] = []
-    if not calendar or calendar[-1] != signal_date:
-        return ([{"symbol": s, "error": "alstm_signal_session_missing"} for s in symbols],
-                {**receipt, "signal_session_present": False})
     pos_value = PAD + len(calendar) - 1
     sym = np.arange(len(symbols), dtype=np.int64)
     pos = np.full(len(symbols), pos_value, dtype=np.int64)
@@ -403,12 +483,26 @@ def predict_payloads(model, norm_stats: dict, payloads: list[dict], *, signal_da
     idx = np.flatnonzero(ok)
     scores = predict(model, win, idx) if len(idx) else np.zeros(0)
     by_row = dict(zip(idx.tolist(), scores.tolist()))
+    reason_counts: dict[str, int] = {}
     for j, symbol in enumerate(symbols):
         if j in by_row and math.isfinite(by_row[j]):
             raw = float(by_row[j])
             results.append({"symbol": symbol, "raw_score": raw, "rank_score": raw / math.sqrt(12.0) + 0.5,
                             "available": True})
         else:
+            reason_counts["alstm_signal_day_bar_missing"] = reason_counts.get("alstm_signal_day_bar_missing", 0) + 1
             results.append({"symbol": symbol, "error": "alstm_signal_day_bar_missing", "available": False})
-    return results, {**receipt, "signal_session_present": True, "scored": int(len(idx)),
-                     "window_start": calendar[max(0, len(calendar) - SEQ_LEN)]}
+    n_scored = sum(1 for r in results if r.get("available") is True)
+    out_receipt = {
+        **receipt,
+        "calendar_status": "ok",
+        "missing_sessions": [],
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "signal_session_present": True,
+        "scored": n_scored,
+        "unavailable": len(symbols) - n_scored,
+        "window_start": calendar[max(0, len(calendar) - SEQ_LEN)],
+        "expected_window_sessions": cal_check["expected_window_sessions"],
+    }
+    print("ALSTM_INFERENCE_CALENDAR", json.dumps(out_receipt, sort_keys=True), flush=True)
+    return results, out_receipt

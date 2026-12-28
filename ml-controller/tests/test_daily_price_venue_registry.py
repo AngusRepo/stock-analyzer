@@ -143,3 +143,194 @@ def test_listing_on_market_holiday_opens_on_next_session():
 def test_otc_bulletin_with_ascii_colon_is_accepted():
     entries,_=scope.resolve_scope({**daily_manifest(),"capture_id":"daily-20261123","end_date":"2026-11-23"})
     assert "上櫃股票開始買賣日期:115年10月22日" in json.loads(entries["2249"]["evidence"]["raw_utf8"])["data"]["content"]
+
+
+EXPECTED_9_LISTINGS = {
+    "8058": ("TWSE", "2026-12-17"),
+    "7843": ("TWSE", "2026-12-18"),
+    "7861": ("TWSE", "2026-12-18"),
+    "7901": ("TWSE", "2026-12-18"),
+    "7869": ("OTC", "2026-11-26"),
+    "7889": ("OTC", "2026-12-01"),
+    "4565": ("OTC", "2026-12-18"),
+    "7801": ("OTC", "2026-12-18"),
+    "7872": ("OTC", "2026-12-18"),
+}
+
+
+def test_old_registry_entries_and_prior_capture_scope_shas_are_unchanged():
+    reg = scope._registry()
+    assert scope.digest(reg["entries"]) == "d83f186845f9353b2a6b715f6adc7c4df3a4468da097c3f4afc98454d333b58a"
+    assert scope.digest(reg["supplements"][0]) == "ac36992f4735ac3f92f1ba807832769de42447c3bb4e2acd8fa0b617a86c754a"
+    for cid, end_date, expected_count, expected_sha in (
+        ("daily-20261012", "2026-10-12", 6, "aafc0a6f9461d68e43581fa9a8eb1c7c9b28122f72cfd34b4318b0260819375b"),
+        ("daily-20261123", "2026-11-23", 19, "60c894214f799c489bbf2a27ab950b3e7fab6e5197e30626a485bd5044990191"),
+        ("daily-20261229", "2026-12-29", 19, "a6397134530a185e7aaaf08b35b1140d38d2fd45cca9f60a07f106e21c1ff8fd"),
+    ):
+        m = {**daily_manifest(), "capture_id": cid, "end_date": end_date}
+        entries, sha = scope.resolve_scope(m)
+        assert len(entries) == expected_count
+        assert sha == expected_sha
+        assert set(EXPECTED_9_LISTINGS).isdisjoint(entries)
+
+
+def test_20261230_supplement_registers_all_9_finlab_listings():
+    m = {**daily_manifest(), "capture_id": "daily-20261230", "end_date": "2026-12-30"}
+    entries, sha = scope.resolve_scope(m)
+    assert len(entries) == 28 and sha
+    for sym, (market, listed_from) in EXPECTED_9_LISTINGS.items():
+        e = entries[sym]
+        assert e["market"] == market
+        assert e["listed_from"] == listed_from
+        assert e["evidence"]["schema"] == scope.FINLAB_EVIDENCE_SCHEMA
+        assert e["evidence"]["first_price_date"] == listed_from
+        assert e["evidence"]["listing_date"] == listed_from
+        assert "raw_utf8" not in e["evidence"]
+    # Standalone registered_venue_entries() exposes all 28 verified entries.
+    assert set(scope.registered_venue_entries()) == set(entries)
+
+
+def test_synthetic_capture_with_9_newly_listed_symbols_runs_prep_without_stopping():
+    import io
+    from datetime import date, timedelta
+    import polars as pl
+    from services.price_history_contract import MIN_PRICE_ROWS
+    from services.training_price_capture import PRICE_FIELDS, load_training_price_capture
+
+    # Build trading weekdays from 2026-09-15 through 2026-12-30 (skipping 2026-12-25 holiday) -> >70 sessions.
+    sessions = []
+    cur = date(2026, 9, 15)
+    while cur <= date(2026, 12, 30):
+        if cur.weekday() < 5 and cur != date(2026, 12, 25):
+            sessions.append(cur.isoformat())
+        cur += timedelta(days=1)
+    assert len(sessions) >= 70
+
+    established = [("2330", "TWSE"), ("2317", "TWSE")]
+    all_stocks = [
+        *[{"id": i + 1, "symbol": sym, "market": mkt} for i, (sym, mkt) in enumerate(established)],
+        *[{"id": 100 + i, "symbol": sym, "market": mkt}
+          for i, (sym, (mkt, _)) in enumerate(sorted(EXPECTED_9_LISTINGS.items()))],
+    ]
+
+    def _build_bucket(end_date: str):
+        day_slice = [d for d in sessions if d <= end_date]
+        blobs = {}
+        checksums = {}
+        for field in PRICE_FIELDS:
+            cols = {"date": day_slice}
+            for row in all_stocks:
+                sym = row["symbol"]
+                if sym in EXPECTED_9_LISTINGS:
+                    listed_from = EXPECTED_9_LISTINGS[sym][1]
+                    cols[sym] = [
+                        (100000.0 if field in ("volume", "value") else 50.0) if d >= listed_from else None
+                        for d in day_slice
+                    ]
+                else:
+                    cols[sym] = [100000.0 if field in ("volume", "value") else 100.0 + idx * 0.1
+                                 for idx, _ in enumerate(day_slice)]
+            buf = io.BytesIO()
+            pl.DataFrame(cols).write_parquet(buf)
+            raw = buf.getvalue()
+            blobs[f"capture/raw/daily_price_full_vintage/{field}.parquet"] = raw
+            checksums[field] = hashlib.sha256(raw).hexdigest()
+        manifest = {
+            "schema_version": "finlab-adjusted-price-single-capture-v1",
+            "capture_id": f"daily-{end_date.replace('-', '')}",
+            "end_date": end_date,
+            "checksums": checksums,
+        }
+        blobs["capture/raw/daily_price_full_vintage/manifest.json"] = json.dumps(manifest).encode("utf-8")
+        seq_body = {
+            "status": "ready",
+            "output_gcs_prefix": "seq",
+            "lane_reports": [{
+                "lane": "daily_price",
+                "source_uri": {
+                    "capture_id": manifest["capture_id"],
+                    "close": "gs://test-bucket/capture/raw/daily_price_full_vintage/close.parquet",
+                    "checksums": {"adj_close": checksums["adj_close"], "adj_open": checksums["adj_open"]},
+                },
+            }],
+        }
+        seq = {
+            **seq_body,
+            "manifest_checksum": hashlib.sha256(
+                json.dumps(seq_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest(),
+        }
+        blobs["seq/prep/sequence_manifest.json"] = json.dumps(seq).encode("utf-8")
+
+        class _Blob:
+            def __init__(self, data):
+                self._data = data
+            def exists(self):
+                return True
+            def download_as_bytes(self):
+                return self._data
+            def download_as_text(self):
+                return self._data.decode("utf-8")
+
+        class _Bucket:
+            name = "test-bucket"
+            def blob(self, path):
+                return _Blob(blobs[path])
+
+        return _Bucket(), day_slice
+
+    # Prior D1 prices: all 9 symbols had >=60 pre-listing ROTC bars PLUS post-listing bars.
+    pre_dates = [str(date(2026, 6, 1) + timedelta(days=i)) for i in range(60)]
+    prior_prices = {}
+    for row in all_stocks:
+        sym = row["symbol"]
+        if sym in EXPECTED_9_LISTINGS:
+            listed_from = EXPECTED_9_LISTINGS[sym][1]
+            post = [{"date": d, "close": 50.0} for d in sessions if listed_from <= d <= "2026-12-29"]
+            prior_prices[row["id"]] = [{"date": d, "close": 10.0} for d in pre_dates] + post
+        else:
+            prior_prices[row["id"]] = [{"date": d, "close": 100.0} for d in sessions[:-1]]
+
+    # Before effective_from (2026-12-29), the 9 symbols are NOT in scope -> would fail closed!
+    bucket_pre, _ = _build_bucket("2026-12-29")
+    with pytest.raises(ValueError, match="root_price_capture_lost_eligible_symbol"):
+        load_training_price_capture(
+            bucket_pre,
+            sequence_gcs_prefix="seq",
+            stock_rows=all_stocks,
+            prices_lookback=200,
+            run_date="2026-12-29",
+            prior_prices=prior_prices,
+            prior_indicators={},
+        )
+
+    # On effective_from (2026-12-30), all 9 symbols resolve via finlab-listing-evidence-v1 and pass capture + prep!
+    bucket_post, _ = _build_bucket("2026-12-30")
+    prices, indicators, proof = load_training_price_capture(
+        bucket_post,
+        sequence_gcs_prefix="seq",
+        stock_rows=all_stocks,
+        prices_lookback=200,
+        run_date="2026-12-30",
+        prior_prices=prior_prices,
+        prior_indicators={},
+    )
+    compared = {c["symbol"]: c for c in proof["prior_venue_comparisons"]}
+    assert set(compared) == set(EXPECTED_9_LISTINGS)
+    for sym, (market, listed_from) in EXPECTED_9_LISTINGS.items():
+        assert compared[sym]["market"] == market
+        assert compared[sym]["listed_from"] == listed_from
+        assert compared[sym]["pre_listing_rows_excluded_from_comparison"] == 60
+
+    # Simulate controller + modal prep MIN_PRICE_ROWS gate: the 9 short-history symbols are skipped cleanly, never stop.
+    admitted_symbols = []
+    skipped_symbols = []
+    for row in all_stocks:
+        px = prices[row["id"]]
+        if len(px) < MIN_PRICE_ROWS:
+            skipped_symbols.append(row["symbol"])
+        else:
+            admitted_symbols.append(row["symbol"])
+    assert sorted(admitted_symbols) == ["2317", "2330"]
+    assert sorted(skipped_symbols) == sorted(EXPECTED_9_LISTINGS)
+    assert all(row["id"] in indicators for row in all_stocks)

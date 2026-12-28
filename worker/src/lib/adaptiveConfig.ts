@@ -1,4 +1,3 @@
-import { validateAlphaModelOrder, LEGACY_ALPHA_MODELS } from './alphaModelRoster'
 import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { readMarketRegimeState } from './marketRegimeState'
 
@@ -42,8 +41,6 @@ export interface AdaptiveRegimeOverride {
 }
 
 export interface AdaptiveMetaLayerGovernance {
-  alpha_vote_models: string[]
-  formal_layer3_slots: string[]
   state_space_overlays: string[]
   meta_optimizers: string[]
   adaptive_components: Record<string, string>
@@ -51,17 +48,6 @@ export interface AdaptiveMetaLayerGovernance {
 }
 
 export const ADAPTIVE_META_LAYER_GOVERNANCE: AdaptiveMetaLayerGovernance = {
-  alpha_vote_models: [
-    'LightGBM',
-    'XGBoost',
-    'ExtraTrees',
-    'TabM',
-    'GNN',
-    'DLinear',
-    'PatchTST',
-    'iTransformer',
-  ],
-  formal_layer3_slots: ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'],
   state_space_overlays: ['KalmanFilter', 'MarkovSwitching'],
   meta_optimizers: ['GAOptimizer'],
   adaptive_components: {
@@ -101,6 +87,7 @@ export interface AdaptiveParams {
 
   confidence_delta: number
   threshold_components?: AdaptiveThresholdComponents
+  ml_confidence_hook?: Record<string, unknown>
   position_pct_delta: number
   sltp_add: {
     sl_add: number
@@ -220,6 +207,11 @@ function normalizeModelAllocator(value: unknown): Record<string, unknown> | unde
   return { ...(value as Record<string, unknown>) }
 }
 
+function normalizeMlConfidenceHook(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return { ...(value as Record<string, unknown>) }
+}
+
 function normalizeRegimeOverride(value: unknown): AdaptiveRegimeOverride {
   if (!value || typeof value !== 'object') return {}
   const raw = value as Record<string, unknown>
@@ -288,9 +280,11 @@ export function normalizeAdaptiveParams(
 ): AdaptiveParams {
   const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {}
   const computedAt = String(raw.computed_at ?? DEFAULT_ADAPTIVE_PARAMS.computed_at)
+  const mlConfidenceHook = normalizeMlConfidenceHook(raw.ml_confidence_hook)
   const normalized: AdaptiveParams = {
     confidence_delta: finiteNumber(raw.confidence_delta, DEFAULT_ADAPTIVE_PARAMS.confidence_delta),
     threshold_components: normalizeThresholdComponents(raw.threshold_components),
+    ...(mlConfidenceHook ? { ml_confidence_hook: mlConfidenceHook } : {}),
     position_pct_delta: finiteNumber(raw.position_pct_delta, DEFAULT_ADAPTIVE_PARAMS.position_pct_delta),
     sltp_add: normalizeSltpAdd(raw.sltp_add),
     pf_quality_mult: normalizeNumberRecord(raw.pf_quality_mult),
@@ -307,8 +301,6 @@ export function normalizeAdaptiveParams(
     provenance: normalizeProvenance(raw.provenance, { computed_at: computedAt }, options),
     meta_layer: {
       ...ADAPTIVE_META_LAYER_GOVERNANCE,
-      alpha_vote_models: validateAlphaModelOrder((raw.meta_layer as any)?.alpha_vote_models ?? LEGACY_ALPHA_MODELS),
-      formal_layer3_slots: validateAlphaModelOrder((raw.meta_layer as any)?.alpha_vote_models ?? LEGACY_ALPHA_MODELS),
     },
     version: Math.max(0, Math.round(finiteNumber(raw.version, DEFAULT_ADAPTIVE_PARAMS.version))),
   }

@@ -28,7 +28,6 @@ from services.l4_release_packet import (
 from services.paired_nav_journal import digest
 from services.position_risk_owner import (
     RISK_CONFIG_DRAWDOWN_HALT_SOURCE,
-    TRADING_CONFIG_DRAWDOWN_HALT_SOURCE,
     formal_position_risk,
     resolve_drawdown_halt,
 )
@@ -55,27 +54,30 @@ def _sample_p1_world():
 
 
 def test_resolve_drawdown_halt_rules():
-    # Risk only
+    # Risk only (sole Phase 3 owner)
     assert resolve_drawdown_halt({"drawdownScaleStart": 0.03}, {"drawdownHalt": 0.12}) == (
         0.12,
         RISK_CONFIG_DRAWDOWN_HALT_SOURCE,
     )
-    # Trading only (transition)
-    assert resolve_drawdown_halt({"drawdownHalt": 0.15, "drawdownScaleStart": 0.03}, {}) == (
-        0.15,
-        TRADING_CONFIG_DRAWDOWN_HALT_SOURCE,
-    )
-    # Both equal
-    assert resolve_drawdown_halt({"drawdownHalt": 0.15, "drawdownScaleStart": 0.03}, {"drawdownHalt": 0.15}) == (
-        0.15,
-        RISK_CONFIG_DRAWDOWN_HALT_SOURCE,
-    )
-    # Conflict
-    with pytest.raises(ValueError, match="drawdown_halt_owner_conflict"):
+    # Trading only (former transition state) -> rejected
+    with pytest.raises(ValueError, match="drawdown_halt_owner_conflict:trading_config_present"):
+        resolve_drawdown_halt({"drawdownHalt": 0.15, "drawdownScaleStart": 0.03}, {})
+    # Both equal -> rejected (retired field present on trading:config)
+    with pytest.raises(ValueError, match="drawdown_halt_owner_conflict:trading_config_present"):
+        resolve_drawdown_halt({"drawdownHalt": 0.15, "drawdownScaleStart": 0.03}, {"drawdownHalt": 0.15})
+    # Trading null -> rejected
+    with pytest.raises(ValueError, match="drawdown_halt_owner_conflict:trading_config_present"):
+        resolve_drawdown_halt({"drawdownHalt": None, "drawdownScaleStart": 0.03}, {"drawdownHalt": 0.15})
+    # Conflict -> rejected
+    with pytest.raises(ValueError, match="drawdown_halt_owner_conflict:trading_config_present"):
         resolve_drawdown_halt({"drawdownHalt": 0.15}, {"drawdownHalt": 0.12})
     # Missing on both
     with pytest.raises(ValueError, match="drawdown_halt_owner_missing"):
         resolve_drawdown_halt({}, {})
+    # Invalid risk_config value
+    for bad in (0, 1.0, -0.05, float("nan"), True, "0.15"):
+        with pytest.raises(ValueError, match="drawdown_halt_owner_invalid:risk_config"):
+            resolve_drawdown_halt({}, {"drawdownHalt": bad})
     # Bounds invalid
     with pytest.raises(ValueError, match="drawdown_bounds_invalid"):
         resolve_drawdown_halt({"drawdownScaleStart": 0.15}, {"drawdownHalt": 0.15})

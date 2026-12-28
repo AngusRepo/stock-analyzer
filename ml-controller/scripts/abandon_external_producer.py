@@ -39,8 +39,11 @@ def run_abandon(
             cohort_id=args.cohort_id,
             reason=args.reason,
             apply=bool(args.apply),
+            allow_ready_manifest=bool(getattr(args, "ready_manifest", False)),
         )
     if args.target == "full-fit":
+        if getattr(args, "ready_manifest", False):
+            raise ValueError("external_abandon_ready_manifest_oof_only")
         if not args.cutoff:
             raise ValueError("external_abandon_cutoff_required")
         return abandon_external_full_fit_receipt(
@@ -90,6 +93,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "For --target full-fit: allow abandoning when an unaccepted/invalid terminal payload "
             "blob already exists in GCS, recording its SHA-256 in the receipt."
+        ),
+    )
+    parser.add_argument(
+        "--ready-manifest",
+        action="store_true",
+        help=(
+            "For --target oof: also abandon a finished Colab OOF (its full-fit cannot run on the same GPU), "
+            "so the next Modal run retrains the whole batch in a new cohort. Abandon the full-fit first."
         ),
     )
     parser.add_argument(

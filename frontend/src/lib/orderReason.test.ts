@@ -88,6 +88,7 @@ test('R3-2: portfolio-level gates and L5 quality reasons have Chinese labels', (
     p9_intraday_drawdown_halt: '盤中回撤達上限，暫停新倉',
     p9_state_unavailable: '盤中回撤無法評估，暫停新倉',
     intraday_nav_marks_missing: '持股缺報價、淨值無法估算，暫停新倉',
+    halted_holding_no_order: '停牌、未送單',
     l5_depth_incomplete: '五檔深度不足',
     execution_book_stale_or_incomplete: '五檔報價過期或資料不完整',
     execution_book_unavailable: '委託簿暫不可用',

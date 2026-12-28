@@ -249,7 +249,7 @@ export function swingDecayEvidence(plan:{signal_date?:unknown;r33_projection?:un
 }
 /** The decay exit's not-before time on the trading day whose check found E-hat <= 0. */
 export const swingDecayExitOpenMs=(date:string)=>time(date,'09:05')
-/** E-hat <= 0 (no expected return before costs) exits at the next session's open. */
+/** E-hat <= 0 (not expected to outperform the candidate pool average) exits at the next session's open. */
 export function applySwingDecay(state:SwingPositionState,evidence:SwingDecayEvidence,input:{signalDate:string;openMs:number}):SwingPositionState {
   const checked={...state,decayCheckedSignalDate:input.signalDate}
   if(state.pendingExit || !('ehat' in evidence) || evidence.ehat>0) return checked

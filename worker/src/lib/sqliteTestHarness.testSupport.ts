@@ -540,18 +540,19 @@ export function createSqliteD1(db: DatabaseSync): LocalTestD1Database {
       // mode === 'all'
       if (isSelectLike(sql) || hasReturning(sql)) {
         const rows = (stmt.all(...params) as Array<Record<string, unknown>>).map(toPlainRow)
+        const isReturningWrite = hasReturning(sql)
         return {
           success: true,
           results: rows,
           meta: {
             served_by: 'sqlite-test-harness',
             duration: 0,
-            changes: 0,
+            changes: isReturningWrite ? rows.length : 0,
             last_row_id: 0,
-            changed_db: false,
+            changed_db: isReturningWrite ? rows.length > 0 : false,
             size_after: 0,
             rows_read: rows.length,
-            rows_written: 0,
+            rows_written: isReturningWrite ? rows.length : 0,
           },
         }
       }

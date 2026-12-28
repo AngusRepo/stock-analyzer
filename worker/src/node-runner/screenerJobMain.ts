@@ -1,5 +1,7 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { withNodeSpoolLearningMirror } from '../lib/learningMirrorNodeSpool'
+import { NODE_SCREENER_LEARNING_WRITE_TABLES } from '../lib/learningMirrorRouting'
 import { runBottomUpScreener } from '../lib/marketScreener'
 import { screenerEvidenceMode } from './screenerEvidenceMode'
 import { assertAllocatorContractRunDate } from './allocatorContractGuard'
@@ -119,51 +121,61 @@ async function main(): Promise<void> {
   const runDate = resolveRunDate(args.date, observedTaipeiDate)
   assertAllocatorContractRunDate(runDate, 'screener node runner')
   const runId = args.runId || `screener-node-${Date.now()}`
-  const env = buildBindings()
+  const baseEnv = buildBindings()
 
-  const evidenceMode = await screenerEvidenceMode(env, runDate, observedTaipeiDate)
-  const startedAt = Date.now()
-  const result = await runBottomUpScreener(env, runDate, { producerRunId: runId, evidenceMode })
-  const funnel = await funnelRunByProducerId(env, runDate, runId)
-  const elapsedMs = Date.now() - startedAt
-  const universeCount = Number(funnel?.universe_count ?? 0)
-  if (!funnel?.run_id || !Number.isFinite(universeCount) || universeCount <= 0) {
-    throw new Error(
-      `screener_completion_invalid:run_date=${runDate}:funnel=${funnel?.run_id ? 'present' : 'missing'}:universe=${universeCount}`,
-    )
-  }
-
-  const summary = [
-    `run_id=${runId}`,
-    funnel?.run_id ? `screener_funnel_run_id=${funnel.run_id}` : null,
-    `universe=${universeCount}`,
-    `candidates=${Number(funnel?.candidate_count ?? 0)}`,
-    `final=${Number(funnel?.final_count ?? result.candidates.length ?? 0)}`,
-    `emerging=${Number(funnel?.emerging_count ?? result.emergingResearchCandidates?.length ?? 0)}`,
-    `hot_sectors=${result.hotSectors.length}`,
-    `duration_ms=${elapsedMs}`,
-  ].filter(Boolean).join(' ')
-
-  const payload = {
-    task: 'screener',
-    status: 'success',
-    summary,
-    duration_ms: elapsedMs,
-    run_id: runId,
-    run_date: runDate,
-    metrics: {
-      screener_funnel_run_id: funnel?.run_id ?? null,
-      universe_count: universeCount,
-      candidate_count: Number(funnel?.candidate_count ?? 0),
-      final_count: Number(funnel?.final_count ?? result.candidates.length ?? 0),
-      emerging_count: Number(funnel?.emerging_count ?? result.emergingResearchCandidates?.length ?? 0),
-      hot_sector_count: result.hotSectors.length,
-      debug_log_count: result.debugLog?.length ?? 0,
-      performance: result.performance ?? null,
+  await withNodeSpoolLearningMirror(
+    baseEnv,
+    {
+      source: 'node:screener',
+      runId,
+      jobTables: NODE_SCREENER_LEARNING_WRITE_TABLES,
     },
-  }
+    async (env) => {
+      const evidenceMode = await screenerEvidenceMode(env, runDate, observedTaipeiDate)
+      const startedAt = Date.now()
+      const result = await runBottomUpScreener(env, runDate, { producerRunId: runId, evidenceMode })
+      const funnel = await funnelRunByProducerId(env, runDate, runId)
+      const elapsedMs = Date.now() - startedAt
+      const universeCount = Number(funnel?.universe_count ?? 0)
+      if (!funnel?.run_id || !Number.isFinite(universeCount) || universeCount <= 0) {
+        throw new Error(
+          `screener_completion_invalid:run_date=${runDate}:funnel=${funnel?.run_id ? 'present' : 'missing'}:universe=${universeCount}`,
+        )
+      }
 
-  console.log(JSON.stringify(payload))
+      const summary = [
+        `run_id=${runId}`,
+        funnel?.run_id ? `screener_funnel_run_id=${funnel.run_id}` : null,
+        `universe=${universeCount}`,
+        `candidates=${Number(funnel?.candidate_count ?? 0)}`,
+        `final=${Number(funnel?.final_count ?? result.candidates.length ?? 0)}`,
+        `emerging=${Number(funnel?.emerging_count ?? result.emergingResearchCandidates?.length ?? 0)}`,
+        `hot_sectors=${result.hotSectors.length}`,
+        `duration_ms=${elapsedMs}`,
+      ].filter(Boolean).join(' ')
+
+      const payload = {
+        task: 'screener',
+        status: 'success',
+        summary,
+        duration_ms: elapsedMs,
+        run_id: runId,
+        run_date: runDate,
+        metrics: {
+          screener_funnel_run_id: funnel?.run_id ?? null,
+          universe_count: universeCount,
+          candidate_count: Number(funnel?.candidate_count ?? 0),
+          final_count: Number(funnel?.final_count ?? result.candidates.length ?? 0),
+          emerging_count: Number(funnel?.emerging_count ?? result.emergingResearchCandidates?.length ?? 0),
+          hot_sector_count: result.hotSectors.length,
+          debug_log_count: result.debugLog?.length ?? 0,
+          performance: result.performance ?? null,
+        },
+      }
+
+      console.log(JSON.stringify(payload))
+    },
+  )
 }
 
 main().catch((error) => {

@@ -98,6 +98,22 @@ class UniversalPrepRequest(BaseModel):
     # C28-02 P2 T1: daily inference prep also writes these PIT-lagged copies of the same batch,
     # each {"gcs_prefix", "pit_contract_version", "pit_contract_sha256"}. Empty = unchanged output.
     pit_variants: list[dict] = []
+    label_horizon_days: int | None = None
+
+
+SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS = 5
+
+
+def _resolve_supported_label_horizon(label_horizon_days: int | None) -> int:
+    if label_horizon_days is None:
+        return SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS
+    if (
+        isinstance(label_horizon_days, bool)
+        or not isinstance(label_horizon_days, int)
+        or label_horizon_days != SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS
+    ):
+        raise ValueError(f"universal_training_label_horizon_unsupported:{label_horizon_days}")
+    return label_horizon_days
 
 
 class UniversalTrainRequest(BaseModel):
@@ -420,6 +436,44 @@ def normalize_universal_lifecycle_request(
     return req.copy(update=update)
 
 
+def _serialize_tree_versioned_artifact(model_name: str, model) -> tuple[str, bytes, str, str]:
+    """Serialize a versioned tree artifact in zero-pickle format for R33 families.
+
+    Returns ``(ext, raw_bytes, content_type, sha_payload_key)``:
+    - LightGBM (and its challengers): native text ``.txt`` via ``model_to_string(num_iteration=-1)``.
+    - ExtraTrees (and its challengers): zero-pickle ``.npz`` via ``save_extratrees_npz``.
+    - XGBoost / non-R33 fallback: legacy ``.joblib``.
+    """
+    from .alpha_model_roster import R33_CHALLENGER_BASE
+
+    base_family = (
+        R33_CHALLENGER_BASE[model_name][0]
+        if model_name in R33_CHALLENGER_BASE
+        else model_name
+    )
+    if base_family == "LightGBM":
+        booster = getattr(model, "booster_", None) or model
+        if not hasattr(booster, "model_to_string"):
+            raise ValueError(f"lightgbm_booster_missing_model_to_string:{model_name}")
+        model_text = str(booster.model_to_string(num_iteration=-1))
+        raw_bytes = model_text.encode("utf-8")
+        first_line = model_text.splitlines()[0] if model_text else ""
+        if b"\x00" in raw_bytes or "tree" not in first_line:
+            raise ValueError(f"lightgbm_text_serialization_invalid:{model_name}")
+        return "txt", raw_bytes, "text/plain; charset=utf-8", "artifact_sha256"
+    if base_family == "ExtraTrees":
+        from .extratrees_npz import save_extratrees_npz
+
+        raw_bytes = save_extratrees_npz(model)
+        return "npz", raw_bytes, "application/octet-stream", "artifact_sha256"
+
+    import joblib
+
+    buf = io.BytesIO()
+    joblib.dump(model, buf)
+    return "joblib", buf.getvalue(), "application/octet-stream", "joblib_sha256"
+
+
 def _save_universal_versioned_model(
     *,
     bucket,
@@ -433,26 +487,25 @@ def _save_universal_versioned_model(
     artifact_root: str = "universal",
 ) -> dict:
     """Save an immutable versioned model for candidate or OOF shadow use."""
-    import joblib
-
     folder = model_name.lower().replace("-", "_")
     root = artifact_root.strip().strip("/")
     if not root:
         raise ValueError("versioned_model_artifact_root_required")
-    model_path = f"{root}/{folder}/{version}.joblib"
+    ext, raw_bytes, content_type, sha_key = _serialize_tree_versioned_artifact(model_name, model)
+    model_path = f"{root}/{folder}/{version}.{ext}"
     meta_path = f"{root}/{folder}/metadata_{version}.json"
 
-    buf = io.BytesIO()
-    joblib.dump(model, buf)
+    buf = io.BytesIO(raw_bytes)
     buf.seek(0)
-    bucket.blob(model_path).upload_from_file(buf, content_type="application/octet-stream")
+    bucket.blob(model_path).upload_from_file(buf, content_type=content_type)
 
-    artifact_sha = "sha256:" + hashlib.sha256(buf.getvalue()).hexdigest()
+    artifact_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
     extra = dict(extra_metadata or {})
     extra.update({
         "stock_id": 0,
         "model_pool_version": version,
     })
+    extra.setdefault("artifact_path", model_path)
     training_run_id = str(
         extra.get("training_run_id")
         or extra.get("run_id")
@@ -464,7 +517,7 @@ def _save_universal_versioned_model(
         feature_medians=feature_medians or {},
         sample_count=sample_count,
         training_run_id=training_run_id,
-        artifact_payload={"joblib_sha256": artifact_sha},
+        artifact_payload={sha_key: artifact_sha},
         gcs_prefix="universal",
         extra_metadata=extra,
     )
@@ -640,6 +693,42 @@ def _load_active_model_pool_joblib(bucket, model_name: str) -> tuple[object, dic
     return artifact, metadata
 
 
+def _recompute_target_rank_with_score_only(
+    target_returns: np.ndarray,
+    dates: np.ndarray,
+    markets: np.ndarray | None,
+    score_only: np.ndarray | None,
+) -> np.ndarray:
+    """Rebuild global cross-sectional target rank while isolating trainable rows from score_only rows.
+
+    When `score_only` is None or all False, calls `recompute_global_cross_sectional_rank` directly
+    (bit-identical for all non-label_horizon runs). When `score_only` rows exist (Card #981),
+    trainable rows (`~score_only`) are ranked strictly among trainable rows so adding `score_only`
+    rows NEVER alters any training target `y`.
+    """
+    if score_only is None:
+        return recompute_global_cross_sectional_rank(target_returns, dates, markets)
+    so_mask = np.asarray(score_only, dtype=bool).reshape(-1)
+    if len(so_mask) != len(target_returns):
+        raise ValueError("score_only_target_rank_length_mismatch")
+    if not so_mask.any():
+        return recompute_global_cross_sectional_rank(target_returns, dates, markets)
+    y = np.empty(len(target_returns), dtype=float)
+    trainable = ~so_mask
+    if trainable.any():
+        y[trainable] = recompute_global_cross_sectional_rank(
+            target_returns[trainable],
+            dates[trainable],
+            markets[trainable] if markets is not None else None,
+        )
+    y[so_mask] = recompute_global_cross_sectional_rank(
+        target_returns[so_mask],
+        dates[so_mask],
+        markets[so_mask] if markets is not None else None,
+    )
+    return y
+
+
 def _save_oos_rank_artifact(
     *,
     bucket,
@@ -655,6 +744,7 @@ def _save_oos_rank_artifact(
     market_conditioner: dict | None = None,
     research_arm: dict | None = None,
     variant_challenger: dict | None = None,
+    score_only_test_summary: dict | None = None,
 ) -> dict | None:
     """Persist split-job OOS predictions for the final rank-stacking reducer.
 
@@ -720,6 +810,7 @@ def _save_oos_rank_artifact(
                     **({"train_label_known_max": train_label_known_max} if train_label_known_max else {}),
                     **({"market_conditioner": market_conditioner["receipt"]} if market_conditioner else {}),
                     **({"variant_challenger": variant_challenger["receipt"]} if variant_challenger else {}),
+                    **(dict(score_only_test_summary) if score_only_test_summary is not None else {}),
                     **({"research_arm": {"alias": spec["alias"], "item": spec.get("item"),
                                          "compare_to": spec.get("compare_to"),
                                          "data_transform": research_arm.get("receipt")}} if spec else {}),
@@ -751,6 +842,7 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
     from services.price_history_contract import MIN_PRICE_ROWS
 
     t0 = time.time()
+    label_horizon = _resolve_supported_label_horizon(req.label_horizon_days)
     pit_contract_sha256 = None
     pit_lags: dict[str, int] = {}
     if req.pit_contract_sha256 is not None and req.pit_contract_version is None:
@@ -818,7 +910,7 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
                 pl.lit(symbol).alias("_symbol"),
                 market_expr.alias("_market"),
                 (pl.col("sector").cast(pl.String).fill_null("unknown") if "sector" in df.columns else pl.lit("unknown")).alias("_sector"),
-                pl.col("_date").shift(-5).alias("_label_known_date"),
+                pl.col("_date").shift(-label_horizon).alias("_label_known_date"),
             )
             if req.retain_unlabeled_features and market in ("TW", "TWO", "TWSE", "OTC"):
                 from .feature_data_quality import require_technical_source_observations
@@ -1379,6 +1471,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     if len(target_returns_arr) != archive_row_count:
         raise ValueError("global_cross_sectional_rank_requires_raw_target_returns")
     output_prefix, research_receipt = gcs_prefix, None
+    score_only_arr: np.ndarray | None = None
     if research_arm is not None:
         from .research_arms import PAYLOAD_KEY, data_transform, oof_output_prefix
         arm_payload = {PAYLOAD_KEY: research_arm}
@@ -1396,6 +1489,8 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             X, target_returns_arr, dates_arr = arrays["X"], arrays["target_returns"], arrays["dates"]
             symbols_arr, markets_arr = arrays["symbols"], arrays["markets"]
             label_known_dates_arr = arrays["label_known_dates"]
+            if "score_only" in arrays:
+                score_only_arr = np.asarray(arrays["score_only"], dtype=bool).reshape(-1)
             # The batch-local rank is never trained on (rebuilt below from target_returns); keep it aligned.
             batch_local_y = np.zeros(len(X), dtype=float)
             print(f"[TrainUniversal] research arm {research_arm.get('alias')}: {research_receipt.get('transform')} "
@@ -1422,11 +1517,15 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             ctx={"bucket": bucket, "prep_prefix": gcs_prefix, "feature_names": list(raw_fn_pre)})
         X, target_returns_arr, dates_arr = arrays["X"], arrays["target_returns"], arrays["dates"]
         symbols_arr, markets_arr, label_known_dates_arr = arrays["symbols"], arrays["markets"], arrays["label_known_dates"]
+        if "score_only" in arrays:
+            score_only_arr = np.asarray(arrays["score_only"], dtype=bool).reshape(-1)
         variant_feature_names = list(arrays.get("feature_names") or raw_fn_pre)
         batch_local_y = np.zeros(len(X), dtype=float)  # never trained on (rebuilt below from target_returns)
         variant_challenger = {**variant_challenger, "receipt": variant_receipt}
         print(f"[TrainUniversal] variant {variant_challenger.get('alias')}: {variant_receipt.get('transform')} "
               f"rows {variant_receipt.get('rows_in')} -> {variant_receipt.get('rows_out')} cols={len(variant_feature_names)}")
+    if score_only_arr is not None and len(score_only_arr) != len(dates_arr):
+        raise ValueError("score_only_row_alignment_mismatch")
     scope_mask = row_mask(req.model_dump(), dates_arr, label_known_dates_arr)
     scope_all_true = bool(scope_mask.all())
     if not scope_all_true:
@@ -1438,11 +1537,19 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         symbols_arr = symbols_arr[scope_mask]
         markets_arr = markets_arr[scope_mask]
         label_known_dates_arr = label_known_dates_arr[scope_mask]
+        if score_only_arr is not None:
+            score_only_arr = score_only_arr[scope_mask]
     total_rows = int(len(dates_arr))
-    y = recompute_global_cross_sectional_rank(
+    has_score_only = bool(score_only_arr is not None and score_only_arr.any())
+    trainable_mask_full = (~score_only_arr) if has_score_only else None
+    effective_full_rows = int(trainable_mask_full.sum()) if trainable_mask_full is not None else total_rows
+    dates_for_full = dates_arr[trainable_mask_full] if trainable_mask_full is not None else dates_arr
+    lkd_for_full = label_known_dates_arr[trainable_mask_full] if trainable_mask_full is not None else label_known_dates_arr
+    y = _recompute_target_rank_with_score_only(
         target_returns_arr,
         dates_arr,
         markets_arr if len(markets_arr) == total_rows else None,
+        score_only_arr,
     )
     print(
         f"[TrainUniversal] target rank rebuilt after concat: "
@@ -1539,13 +1646,13 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         # to make the admitted count look like the original archive count.
         # Fail before any expensive fit when either boundary is invalid.
         immutable_prep_freshness = validate_immutable_oof_snapshot_for_registration(
-            req.dataset_snapshot, gcs_prefix=gcs_prefix, rows=total_rows,
-            dates=dates_arr, label_known_dates=label_known_dates_arr,
+            req.dataset_snapshot, gcs_prefix=gcs_prefix, rows=effective_full_rows,
+            dates=dates_for_full, label_known_dates=lkd_for_full,
             run_date=req.run_date, release_training_contract=req.release_training_contract,
             source_rows=archive_row_count, input_scope=bounds(req.model_dump()),
         )
     deployment_fit = validate_full_history(
-        signal_dates=dates_arr, label_known_dates=label_known_dates_arr,
+        signal_dates=dates_for_full, label_known_dates=lkd_for_full,
         cutoff=req.as_of_date or req.run_date,
     ) if full_fit else None
     if deployment_fit is not None:
@@ -1576,6 +1683,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         validation_policy,
         enable_model_cpcv=req.enable_model_cpcv,
     )
+    score_only_test_summary: dict | None = None
     if walk_forward_mode:
         print(
             f"[TrainUniversal] Walk-forward mode: train={req.train_start}..{req.train_end} "
@@ -1594,7 +1702,22 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             test_end=req.test_end,
             label_horizon_days=label_horizon_days,
             label_known_dates=label_known_dates_arr,
+            score_only=score_only_arr,
         )
+        if score_only_arr is not None:
+            if score_only_arr[train_idx].any():
+                raise RuntimeError("score_only_rows_leaked_into_outer_train")
+            so_test_mask = score_only_arr[test_idx]
+            so_test_dates = sorted({str(d)[:10] for d in dates_arr[test_idx][so_test_mask]}) if so_test_mask.any() else []
+            score_only_test_summary = {
+                "score_only_rows": int(so_test_mask.sum()),
+                "score_only_dates": int(len(so_test_dates)),
+                "score_only_date_values": so_test_dates,
+            }
+            walk_forward_split_metadata = {
+                **walk_forward_split_metadata,
+                **score_only_test_summary,
+            }
         y_train, dates_train = y[train_idx], dates_arr[train_idx]
         y_test, dates_test = y[test_idx], dates_arr[test_idx]
         symbols_test = symbols_arr[test_idx]
@@ -1655,8 +1778,8 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             },
         }
     else:
-        if total_rows < 1000:
-            raise ValueError(f"Pooled rows below 1000 ({total_rows})")
+        if effective_full_rows < 1000:
+            raise ValueError(f"Pooled rows below 1000 ({effective_full_rows})")
         from .purged_cv import (
             cpcv_split_count,
             dynamic_embargo_days,
@@ -1665,7 +1788,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         )
 
         embargo_days = dynamic_embargo_days(
-            len(np.unique(dates_arr)),
+            len(np.unique(dates_for_full)),
             base_days=int(validation_policy["embargo_base_days"]),
             embargo_pct=float(validation_policy["embargo_pct"]),
             max_days=int(validation_policy["max_embargo_days"]),
@@ -1675,6 +1798,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 dates_arr,
                 test_ratio=0.2,
                 embargo_days=embargo_days,
+                score_only=score_only_arr,
             )
             y_train, dates_train = y[train_mask], dates_arr[train_mask]
             y_test, dates_test = y[test_mask], dates_arr[test_mask]
@@ -1699,6 +1823,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 dates_arr,
                 test_ratio=0.2,
                 embargo_days=embargo_days,
+                score_only=score_only_arr,
             )
         symbols_test = np.asarray([""] * len(y_test), dtype=object)
         markets_test = np.asarray([""] * len(y_test), dtype=object)
@@ -1727,7 +1852,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
 
     validation_train_rows = int(len(X_train))
     validation_test_rows = int(len(X_test))
-    fitted_rows = total_rows if deployment_fit is not None else validation_train_rows
+    fitted_rows = effective_full_rows if deployment_fit is not None else validation_train_rows
 
     results = {}
     trained_models: dict[str, object] = {}
@@ -1897,10 +2022,13 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 )
                 gcs_io["stream_passes"] += 1
 
-            # Nested diagnostics must not see the outer test or later prep rows.
-            cpcv_X, cpcv_y, cpcv_dates = (
-                (X_train, y_train, dates_train) if walk_forward_mode else (X, y, dates_arr)
-            )
+            # Nested diagnostics must not see the outer test, score_only, or later prep rows.
+            if walk_forward_mode:
+                cpcv_X, cpcv_y, cpcv_dates = (X_train, y_train, dates_train)
+            elif trainable_mask_full is not None:
+                cpcv_X, cpcv_y, cpcv_dates = (X[trainable_mask_full], y[trainable_mask_full], dates_for_full)
+            else:
+                cpcv_X, cpcv_y, cpcv_dates = (X, y, dates_arr)
 
             def _tree_cpcv_fit_predict(model_name: str, train_idx: np.ndarray, test_idx: np.ndarray) -> np.ndarray:
                 if model_name == "XGBoost":
@@ -2069,6 +2197,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 **({"research_arm": {"spec": research_arm, "receipt": research_receipt}}
                    if research_arm is not None else {}),
                 **({"variant_challenger": variant_challenger} if variant_challenger is not None else {}),
+                **({"score_only_test_summary": score_only_test_summary} if score_only_test_summary is not None else {}),
             )
             if oos_artifact:
                 print(
@@ -2132,14 +2261,17 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     )
     manifest_path = f"{output_prefix}/manifests/{training_run_id}.json"
     req_params = req.model_dump() if hasattr(req, "model_dump") else req.dict()
-    date_min, date_max = _date_min_max_for_manifest(dates_arr)
+    manifest_dates = dates_arr if walk_forward_mode else dates_for_full
+    manifest_lkds = label_known_dates_arr if walk_forward_mode else lkd_for_full
+    manifest_rows = total_rows if walk_forward_mode else effective_full_rows
+    date_min, date_max = _date_min_max_for_manifest(manifest_dates)
     prep_lineage = collect_prep_lineage(
         bucket,
         gcs_prefix=gcs_prefix,
         batch_count=req.batch_count,
         feature_names=feature_names,
-        rows=total_rows,
-        dates=dates_arr,
+        rows=manifest_rows,
+        dates=manifest_dates,
     )
     if not walk_forward_mode and immutable_oof_mode:
         prep_freshness = immutable_prep_freshness
@@ -2147,9 +2279,9 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         prep_freshness = validate_monthly_dataset_snapshot_for_registration(
             req.dataset_snapshot,
             prep_lineage=prep_lineage,
-            rows=total_rows,
-            dates=dates_arr,
-            label_known_dates=label_known_dates_arr,
+            rows=manifest_rows,
+            dates=manifest_dates,
+            label_known_dates=manifest_lkds,
             run_date=req.run_date,
         )
     elif not walk_forward_mode and gcs_prefix != "universal":
@@ -2194,7 +2326,10 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     feature_medians: dict[str, float] = {}
     if not need_streamed_f64_medians:
         try:
-            median_source = X if full_fit else X_train
+            if full_fit:
+                median_source = X[trainable_mask_full] if trainable_mask_full is not None else X
+            else:
+                median_source = X_train
             medians_arr = _columnwise_nanmedian(median_source)
             feature_medians = {
                 feature_names[i]: float(medians_arr[i]) if not np.isnan(medians_arr[i]) else 0.0
@@ -2210,12 +2345,16 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
 
     if deployment_fit is not None:
         from sklearn.base import clone
+        # Card #981: explicitly exclude score_only rows from full-fit refit via the boolean flag.
+        X_full_fit = X[trainable_mask_full] if trainable_mask_full is not None else X
+        y_full_fit = y[trainable_mask_full] if trainable_mask_full is not None else y
         for model_name, validation_model in list(trained_models.items()):
-            print(f"[TrainUniversal] full-history refit {model_name} rows={total_rows}", flush=True)
+            print(f"[TrainUniversal] full-history refit {model_name} rows={len(X_full_fit)}", flush=True)
             deployment_model = clone(validation_model)
-            deployment_model.fit(X, y)
+            deployment_model.fit(X_full_fit, y_full_fit)
             trained_models[model_name] = deployment_model
         deployment_fit["performed"] = True
+        X_full_fit = y_full_fit = None
         X = None
         gc.collect()
     if need_streamed_f64_medians:
@@ -2246,14 +2385,14 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         f"[TrainUniversal] Prep I/O summary: stream_passes={gcs_io['stream_passes']} "
         f"gcs_downloads={gcs_io['cache'].get('gcs_downloads', 0)}"
     )
-    fitted_rows = total_rows if deployment_fit else validation_train_rows
+    fitted_rows = effective_full_rows if deployment_fit else validation_train_rows
     manifest = build_training_run_manifest(
         run_id=training_run_id,
         model_names=list(trained_models.keys()),
         feature_names=feature_names,
         dataset={
             "source": f"{gcs_prefix}/prep",
-            "rows": int(total_rows),
+            "rows": int(manifest_rows),
             "train_rows": int(fitted_rows),
             "validation_train_rows": int(validation_train_rows),
             "deployment_fit": deployment_fit,
@@ -2459,7 +2598,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 "trained_at": trained_at_iso,
                 "gcs_prefix": req.gcs_prefix or "universal",
                 "window_id": req.window_id,
-                "total_samples": total_rows,
+                "total_samples": manifest_rows,
                 "train_samples": fitted_rows,
                 "feature_count": len(feature_names),
                 "elapsed_s": elapsed,
@@ -2490,7 +2629,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
 
     return {
         "type": "universal",
-        "total_samples": total_rows,
+        "total_samples": manifest_rows,
         "train_samples": fitted_rows,
         "test_samples": validation_test_rows,
         "feature_count": len(feature_names),

@@ -103,6 +103,72 @@ test('watchdog can recover a downstream root error after upstream closure passed
   assert.deepEqual(gate.blockers, [])
 })
 
+test('watchdog allows post-pipeline recovery when ml-predict error is only a seed-drop red light', () => {
+  const gate = evaluateAllocatorEvRecoveryUpstreamGate({
+    root: {
+      status: 'error',
+      summary: 'root chain stopped in post-pipeline callback chain: allocator snapshot readback incomplete',
+      run_id: runId,
+    },
+    pipeline: { status: 'success', summary: 'pipeline completed', run_id: runId },
+    mlPredict: {
+      status: 'error',
+      summary: `${completeSummary} seed_dropped_no_stock_id=1`,
+      run_id: runId,
+    },
+  })
+
+  assert.equal(gate.ready, true)
+  assert.deepEqual(gate.blockers, [])
+})
+
+test('watchdog blocks ml-predict error when seed_dropped_no_stock_id=0', () => {
+  const gate = evaluateAllocatorEvRecoveryUpstreamGate({
+    root: { status: 'running', summary: 'post-pipeline continuation running', run_id: runId },
+    pipeline: { status: 'success', summary: 'pipeline completed', run_id: runId },
+    mlPredict: {
+      status: 'error',
+      summary: `${completeSummary} seed_dropped_no_stock_id=0`,
+      run_id: runId,
+    },
+  })
+
+  assert.equal(gate.ready, false)
+  assert(gate.blockers.includes('ml_predict_terminal_not_success:error'))
+})
+
+test('watchdog blocks seed-drop ml-predict error when active_model_closure=false', () => {
+  const gate = evaluateAllocatorEvRecoveryUpstreamGate({
+    root: { status: 'running', summary: 'post-pipeline continuation running', run_id: runId },
+    pipeline: { status: 'success', summary: 'pipeline completed', run_id: runId },
+    mlPredict: {
+      status: 'error',
+      summary: `${completeSummary.replace('active_model_closure=True', 'active_model_closure=False')} seed_dropped_no_stock_id=1`,
+      run_id: runId,
+    },
+  })
+
+  assert.equal(gate.ready, false)
+  assert(gate.blockers.includes('ml_predict_terminal_not_success:error'))
+  assert(gate.blockers.includes('active_model_closure_not_proven'))
+})
+
+test('watchdog blocks seed-drop ml-predict error when pipeline status is error', () => {
+  const gate = evaluateAllocatorEvRecoveryUpstreamGate({
+    root: { status: 'running', summary: 'post-pipeline continuation running', run_id: runId },
+    pipeline: { status: 'error', summary: 'pipeline failed', run_id: runId },
+    mlPredict: {
+      status: 'error',
+      summary: `${completeSummary} seed_dropped_no_stock_id=1`,
+      run_id: runId,
+    },
+  })
+
+  assert.equal(gate.ready, false)
+  assert(gate.blockers.includes('pipeline_terminal_not_success:error'))
+  assert(gate.blockers.includes('ml_predict_terminal_not_success:error'))
+})
+
 
 const baseSnapshot: AllocatorSnapshotClosure = {
   businessDate: '2026-08-27',

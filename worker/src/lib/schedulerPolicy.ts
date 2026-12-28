@@ -80,6 +80,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'obsidian-daily': { kind: 'trading_day', holidayGated: true, description: 'daily trading-note sync' },
   'regime-compute': { kind: 'trading_day', holidayGated: true, description: 'daily market regime compute' },
   'hmm-maintenance': { kind: 'maintenance', holidayGated: false, description: 'bounded HMM refresh outside market hours, including holidays' },
+  'regime-shadow-v4-daily': { kind: 'trading_day', holidayGated: true, description: 'daily post-evening-chain TW 23:20 HMM v4 shadow dual-run (GCS-only; holiday-gated; fail-closed calendar_missing if session absent)' },
   'allocator-ev-readiness': { kind: 'trading_day', holidayGated: true, description: 'in-chain L4 alpha and allocator EV readiness before pipeline allocation' },
   'opb-arm-prior-refresh': { kind: 'research', holidayGated: false, description: 'event-driven immutable OPB candidate registration; daily NAV owns adoption' },
   'allocator-ev-feature-snapshot-backfill': { kind: 'trading_day', holidayGated: true, description: 'post-pipeline point-in-time allocator feature snapshot before verify' },
@@ -99,6 +100,8 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
 
   'twse-holiday-sync': { kind: 'maintenance', holidayGated: false, description: 'daily bounded TWSE holiday KV sync' },
   'mops-openapi-archive': { kind: 'maintenance', holidayGated: false, description: 'daily TW 00:40 write-once GCS archive of TWSE/TPEx MOPS OpenAPI material information and trading-day mopsfin dividend CSVs' },
+  'pg-mirror-catchup': { kind: 'maintenance', holidayGated: false, description: 'every-15m Cloud SQL Stage 1 learning outbox catch-up, KV lost-marker drain, and retention purge' },
+  'pg-mirror-parity': { kind: 'maintenance', holidayGated: false, description: 'daily 05:00 TW and Saturday weekly Cloud SQL Stage 1 learning parity verification' },
   'audit-json-retention': { kind: 'maintenance', holidayGated: false, description: 'archive old D1 audit JSON blobs to R2 and scrub D1 pointers' },
   'retention-archive-only': { kind: 'maintenance', holidayGated: false, description: 'bounded checksum-verified archive-only retention; deleted_rows is always zero' },
   'retention-hot-window-drain': { kind: 'maintenance', holidayGated: false, description: 'daily dry-run of archive/checksum/exact-key bounded D1 hot-window drain' },
@@ -113,10 +116,12 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'storage-health-gate': { kind: 'maintenance', holidayGated: false, description: 'deprecated compatibility alias for storage-health-check' },
   'storage-integrity-audit': { kind: 'maintenance', holidayGated: false, description: 'manifest to R2 checksum and lineage audit' },
   'kv-config-drift': { kind: 'maintenance', holidayGated: false, description: 'read-only digest of config KV keys against config/kv/manifest.json' },
+  'tw-news-ingest': { kind: 'trading_day', holidayGated: true, description: 'TW 21:30 market-wide TW official material announcements ingest (TWSE t187ap04_L + TPEx mopsfin_t187ap04_O) before the 21:45 evening payload cutoff' },
+  'tw-news-ingest-premarket': { kind: 'trading_day', holidayGated: true, description: 'TW 06:25 market-wide TW official material announcements ingest (TWSE/TPEx) before news-analyst' },
+  'tw-news-official-daily': { kind: 'maintenance', holidayGated: false, description: 'TW 06:25 every calendar day: TWSE/TPEx material-information files on non-trading days (TWSE publishes daily; each file holds one day); no-op on trading days' },
   'paper-or-range-audit': { kind: 'maintenance', holidayGated: true, description: 'read-only check of the previous trading day latched OR15 ranges against the canonical daily bar' },
   'storage-capacity-report': { kind: 'maintenance', holidayGated: false, description: 'daily D1 and R2 retention capacity report' },
   'learning-retention-readiness': { kind: 'maintenance', holidayGated: false, description: 'daily read-only 120-day hot, 3650-day cold and NAV cold-at-write Learning retention audit' },
-  'legacy-learning-deletion-readiness': { kind: 'maintenance', holidayGated: false, description: 'daily read-only legacy Learning rollback and deletion prerequisite audit; never deletes' },
   'strategy-learning-finalize': { kind: 'maintenance', holidayGated: false, description: 'idempotent labels, marginal-edge and reward-ledger finalizer without rematerializing decisions' },
   'data-domain-shadow-backfill': { kind: 'maintenance', holidayGated: false, description: 'bounded keyset copy and checksum parity into an inactive D1 domain shard' },
   'data-domain-shadow-backfill-next': { kind: 'maintenance', holidayGated: false, description: 'sequential one-domain-at-a-time shadow backfill coordinator; never activates routing' },
@@ -530,6 +535,7 @@ export interface TwTradingSession {
   trading: boolean
   reason: 'weekend' | 'holiday_kv' | 'twse_schedule' | 'twse_adhoc_closure' | 'trading'
   adHocCheck: 'closed' | 'cached_closed' | 'open' | 'cached_open' | 'unavailable' | 'not_needed'
+  holidaySchedule?: 'loaded' | 'unavailable' | 'not_needed'
 }
 
 export type TradingSessionAlertEnv = ReportDeliveryEnv
@@ -575,22 +581,24 @@ export async function resolveTwTradingSession(
   alertEnv?: TradingSessionAlertEnv,
 ): Promise<TwTradingSession> {
   const day = new Date(`${twDate}T12:00:00+08:00`).getUTCDay()
-  if (day === 0 || day === 6) return { trading: false, reason: 'weekend', adHocCheck: 'not_needed' }
+  if (day === 0 || day === 6) return { trading: false, reason: 'weekend', adHocCheck: 'not_needed', holidaySchedule: 'not_needed' }
   const holidayKey = `holiday:${twDate}`
   const holiday = await kv.get(holidayKey)
   const adHocHoliday = Boolean(holiday && isAdHocHoliday(holiday))
-  if (holiday && !adHocHoliday) return { trading: false, reason: 'holiday_kv', adHocCheck: 'not_needed' }
+  if (holiday && !adHocHoliday) return { trading: false, reason: 'holiday_kv', adHocCheck: 'not_needed', holidaySchedule: 'not_needed' }
+  let holidaySchedule: NonNullable<TwTradingSession['holidaySchedule']> = 'not_needed'
   if (!adHocHoliday) {
     const schedule = await loadTwseHolidaySchedule(kv, Number(twDate.slice(0, 4)))
-    if (schedule?.dates.includes(twDate)) return { trading: false, reason: 'twse_schedule', adHocCheck: 'not_needed' }
+    holidaySchedule = schedule ? 'loaded' : 'unavailable'
+    if (schedule?.dates.includes(twDate)) return { trading: false, reason: 'twse_schedule', adHocCheck: 'not_needed', holidaySchedule: 'loaded' }
   }
-  const closed = (adHocCheck: TwTradingSession['adHocCheck']): TwTradingSession => ({ trading: false, reason: 'twse_adhoc_closure', adHocCheck })
+  const closed = (adHocCheck: TwTradingSession['adHocCheck']): TwTradingSession => ({ trading: false, reason: 'twse_adhoc_closure', adHocCheck, holidaySchedule })
   const checkKey = `market:twse_adhoc_closure_check:v1:${twDate}`
   const cached = await kv.get(checkKey)
-  if (cached === 'unavailable') return adHocHoliday ? closed('unavailable') : { trading: true, reason: 'trading', adHocCheck: 'unavailable' }
+  if (cached === 'unavailable') return adHocHoliday ? closed('unavailable') : { trading: true, reason: 'trading', adHocCheck: 'unavailable', holidaySchedule }
   if (adHocHoliday && cached === 'closed') return closed('cached_closed')
   // Any other cached value is an open result (older releases stored a timestamp).
-  if (!adHocHoliday && cached && cached !== 'closed') return { trading: true, reason: 'trading', adHocCheck: 'cached_open' }
+  if (!adHocHoliday && cached && cached !== 'closed') return { trading: true, reason: 'trading', adHocCheck: 'cached_open', holidaySchedule }
   // KV writes are best-effort: the decision for this run stands either way.
   const cache = (value: 'open' | 'closed' | 'unavailable', ttl = ADHOC_CLOSURE_CHECK_TTL_SECONDS) =>
     kv.put(checkKey, value, { expirationTtl: ttl })
@@ -611,7 +619,7 @@ export async function resolveTwTradingSession(
     // A recorded closure stays closed while the feed is down.
     if (adHocHoliday) return closed('unavailable')
     await alertAdHocCheckUnavailable(kv, twDate, error, alertEnv)
-    return { trading: true, reason: 'trading', adHocCheck: 'unavailable' }
+    return { trading: true, reason: 'trading', adHocCheck: 'unavailable', holidaySchedule }
   }
   const closure = notices.closures.find((row) => row.date === twDate)
   if (closure) {
@@ -632,7 +640,7 @@ export async function resolveTwTradingSession(
       .catch((error) => console.error(`[schedulerPolicy] reversed holiday key delete failed for ${twDate}:`, error))
   }
   await cache('open')
-  return { trading: true, reason: 'trading', adHocCheck: 'open' }
+  return { trading: true, reason: 'trading', adHocCheck: 'open', holidaySchedule }
 }
 
 /** Walk past known closures and check the first unknown session for an ad-hoc closure. */

@@ -20,8 +20,11 @@ import pg_error_normalizer as norm  # noqa: E402
 class TestPgErrorNormalizer(unittest.TestCase):
     def test_f2_every_contract_message_matches_reconciled_formats_and_runtime_matchers(self) -> None:
         contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(len(contract["contracts"]), 55)
-        self.assertEqual(len(norm.CONTRACT_TRIGGER_MESSAGES), 48)
+        distinct_msgs = {c["message"] for c in contract["contracts"]}
+        self.assertGreater(len(contract["contracts"]), 0)
+        self.assertEqual(len(contract["contracts"]), contract["summary"]["domain_message_pairs"])
+        self.assertEqual(len(distinct_msgs), contract["summary"]["distinct_error_messages"])
+        self.assertEqual(norm.CONTRACT_TRIGGER_MESSAGES, frozenset(distinct_msgs))
 
         runtime_matcher_hits = 0
         for entry in contract["contracts"]:

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, recoveryDeadline, recoveryDeadlineInBounds } from './paperSecondBreakout'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
 import { swingExecutionAuthorization } from './paperSwingExecution'
 import type { SwingEntryInput } from './paperSwingPolicy'
@@ -48,7 +49,7 @@ test('E1: recoveryDeadline runs to the L4 entry deadline, never shorter than 30 
 
 test('E1: a 09:20 signal stays authorized until 13:20; every price check still runs on each attempt',()=>{
   const x=input([100,100,100,101],deadline)
-  const s=assessSecondBreakout(x,0)
+  const s=assessSecondBreakout(x,atrPriorWarmupFromTrs([0,0,0,0]))
   assert.equal(s.status,'passed');assert.equal(s.triggerMs,at('09:20'))
   const saved=authorizeSecondBreakout({...x,nowMs:at('09:20')+1},s)
   assert.equal(saved.authorization?.submitUntilMs,deadline)
@@ -70,7 +71,7 @@ test('E1: a 09:20 signal stays authorized until 13:20; every price check still r
 
 test('E1: execution rejects a second-breakout deadline outside the recovery bounds',()=>{
   const x=input([100,100,100,101],deadline)
-  const saved=authorizeSecondBreakout({...x,nowMs:at('09:20')+1},assessSecondBreakout(x,0))
+  const saved=authorizeSecondBreakout({...x,nowMs:at('09:20')+1},assessSecondBreakout(x,atrPriorWarmupFromTrs([0,0,0,0])))
   const pass=recoverSecondBreakout(saved,{nowMs:at('09:30'),price:101,observedAtMs:at('09:30'),planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000})!
   for(const submitUntilMs of [at('09:49'),at('13:22')]) {
     const forged={...pass,submitUntilMs,atrOnce:{...saved,authorization:{...saved.authorization!,submitUntilMs}}}
@@ -103,17 +104,25 @@ const cfg=(position:Partial<TradingConfig['position']>):TradingConfig=>({...DEFA
 
 test('E3: quote ages and the entry deadline have one KV owner (trading:config.position)',()=>{
   assert.deepEqual(executionQuoteMaxAgeMs(DEFAULT_TRADING_CONFIG),EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT)
-  assert.deepEqual(EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT,{book:1500,l5Board:3000,l5OddLot:10_000,signal:90_000},'defaults keep today\'s values')
+  assert.deepEqual(
+    EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT,
+    {book:1500,l5Board:3000,l5OddLot:600_000,signal:90_000,oddLotConnectionAlive:60_000,oddLotStaleBoardPriceMaxTicks:5},
+    'board-lot defaults unchanged; odd-lot defaults aligned with board#816 Rules ②/③/④ + SPEC Supplement #2',
+  )
   const custom={book:2000,l5Board:4000,l5OddLot:8000,signal:60_000}
-  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:custom})),custom)
+  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:custom})),{...custom,oddLotConnectionAlive:60_000,oddLotStaleBoardPriceMaxTicks:5})
+  const custom5={...custom,l5OddLot:600_000,oddLotConnectionAlive:45_000}
+  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:custom5})),{...custom5,oddLotStaleBoardPriceMaxTicks:5})
   assert.throws(()=>executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{...custom,book:100}})),/execution_quote_max_age_invalid/)
   // Per-field bounds: an executable book can never be minutes old.
   assert.throws(()=>executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{...custom,book:180_000}})),/execution_quote_max_age_invalid/)
   assert.throws(()=>executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{...custom,signal:1000}})),/execution_quote_max_age_invalid/)
-  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{book:10_000,l5Board:30_000,l5OddLot:60_000,signal:180_000}})).book,10_000)
+  assert.throws(()=>executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{...custom,oddLotConnectionAlive:1000}})),/execution_quote_max_age_invalid/)
+  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{book:10_000,l5Board:30_000,l5OddLot:1_800_000,signal:180_000,oddLotConnectionAlive:300_000}})).book,10_000)
   assert.ok(validateTradingConfig(cfg({executionQuoteMaxAgeMs:{...custom,signal:1.5} as any})).some(e=>e.includes('executionQuoteMaxAgeMs')))
   assert.ok(validateTradingConfig(cfg({executionQuoteMaxAgeMs:{book:2000} as any})).some(e=>e.includes('executionQuoteMaxAgeMs')))
   assert.ok(!validateTradingConfig(cfg({executionQuoteMaxAgeMs:custom})).some(e=>e.includes('executionQuoteMaxAgeMs')))
+  assert.ok(!validateTradingConfig(cfg({executionQuoteMaxAgeMs:custom5})).some(e=>e.includes('executionQuoteMaxAgeMs')))
   assert.equal(l4EntryDeadlineMs(date,DEFAULT_TRADING_CONFIG),deadline)
   assert.equal(l4EntryDeadlineMs(date,cfg({l4EntryContinuationDeadline:'12:30'})),at('12:30'))
   // Merged config is grant identity: the new key is read-side defaulted, never added to the defaults.
@@ -191,12 +200,17 @@ test('E5(b): a first entry is sized at its limit price, so G5 (checked at the li
   assert.ok(entry.includes('let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, limitPrice, null)'))
 })
 
-test('#710 T1: exit quote-age fallback returns full default bundle (book/l5Board/l5OddLot/signal) on invalid cfg', () => {
+test('#710 T1: exit quote-age fallback returns full default bundle (book/l5Board/l5OddLot/signal/oddLotConnectionAlive) on invalid cfg', () => {
   const valid = { book: 2000, l5Board: 4000, l5OddLot: 5000, signal: 60_000 }
-  assert.deepEqual(resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: valid })), valid)
+  assert.deepEqual(resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: valid })), {
+    ...valid, oddLotConnectionAlive: 60_000, oddLotStaleBoardPriceMaxTicks: 5,
+  })
   const fallback = resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: { book: 100 } as any }))
   assert.deepEqual(fallback, EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT)
-  assert.deepEqual({ boardLot: fallback.l5Board, oddLot: fallback.l5OddLot }, { boardLot: 3000, oddLot: 10_000 })
+  assert.deepEqual(
+    { boardLot: fallback.l5Board, oddLot: fallback.l5OddLot, oddLotConnectionAlive: fallback.oddLotConnectionAlive },
+    { boardLot: 3000, oddLot: 600_000, oddLotConnectionAlive: 60_000 },
+  )
 })
 
 test('#710 T2: validatedBookL5 splits failure reasons and quoteQualityFromL5 keeps missing_l5_quote only for no_book', () => {

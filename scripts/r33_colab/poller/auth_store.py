@@ -179,6 +179,9 @@ class PollerRunRecord:
     lock_reason: str | None = None
     delivered_alert_seqs: dict[str, int] = field(default_factory=dict)
     preflight_notified_comment_ids: list[str] = field(default_factory=list)
+    boot_backend: str = "cli"
+    gpu_type: str = "A100"
+    max_runtime_s: int | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -220,6 +223,13 @@ class PollerRunRecord:
             ]
             if isinstance(data.get("preflight_notified_comment_ids"), list)
             else [],
+            boot_backend=str(data.get("boot_backend") or "cli").strip().lower() or "cli",
+            gpu_type=str(data.get("gpu_type") or "A100").strip().upper() or "A100",
+            max_runtime_s=(
+                int(data["max_runtime_s"])
+                if data.get("max_runtime_s") is not None
+                else None
+            ),
             created_at=str(data.get("created_at", "")),
             updated_at=str(data.get("updated_at", "")),
         )

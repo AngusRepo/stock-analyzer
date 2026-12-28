@@ -188,7 +188,17 @@ def inspect_window(bucket: Any, window_id: int) -> WindowDigestPlan:
                 evidence_status="mismatch",
                 mismatch_reason="integrity_sidecar_missing",
             )
-        sidecar_sha = str(integrity.get("sha256") or "").strip()
+        sidecar_sha = str(integrity.get("sha256") or "").strip().removeprefix("sha256:")
+        if str(integrity.get("artifact_path") or "") != artifact_path or str(integrity.get("generation") or "") != generation:
+            return WindowDigestPlan(
+                window_id=window_id,
+                artifact_path=artifact_path,
+                generation=generation,
+                sha256=actual_sha256,
+                evidence_kind="integrity.json",
+                evidence_status="mismatch",
+                mismatch_reason="integrity_binding_mismatch",
+            )
         if not hmac.compare_digest(sidecar_sha, actual_sha256):
             return WindowDigestPlan(
                 window_id=window_id,
@@ -398,6 +408,7 @@ def post_digest(
         headers={
             "Authorization": f"Bearer {auth_token}",
             "Content-Type": "application/json",
+            "User-Agent": "stockvision-m1c-tool/1.0",
         },
         method="POST",
     )

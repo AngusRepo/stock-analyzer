@@ -92,9 +92,9 @@ assert.match(page, /growBlockedAt\.current = null; setPage\(currentPage \+ 1\)/,
 assert.match(page, /disabled=\{isPlaceholderData \|\| currentPage <= 1\}/, 'pager waits for the new page before moving again')
 assert.ok(page.indexOf('title="帳戶"') < page.indexOf('title="持倉"') && page.indexOf('title="持倉"') < page.indexOf('title="成交明細"'), 'left column: account, holdings, then trade history')
 assert.ok(
-  page.indexOf('title="市場風險與進場卡控"') < page.indexOf('<TrajectorySection />') &&
+  page.indexOf('title="組合風險"') < page.indexOf('<TrajectorySection />') &&
     page.indexOf('<TrajectorySection />') < page.indexOf('title="績效比較"'),
-  'Tab 1 right column: risk then trajectory; Tab 2 review: performance chart',
+  'Tab 1 right column: portfolio risk then trajectory; Tab 2 review: performance chart',
 )
 
 const trajectory = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PitFactorTrajectoryPanel.tsx'), 'utf8')

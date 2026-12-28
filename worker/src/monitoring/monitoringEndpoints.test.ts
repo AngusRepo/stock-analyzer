@@ -10,7 +10,7 @@ import { chainStageIds } from './judgment/chainPhases'
 import { STAGES as STAGES_DAG } from './judgment/executionChainDag'
 import { FINLAB_STAGE_CARDS } from './judgment/finlabStageCards'
 import { PIPELINE_STAGE_CARDS } from './judgment/pipelineStageCards'
-import { createMonitoringHandler, CICD_ROUTES, P4_ROUTES, ROUTES, SLOW_TTL_S, TIMELINE_TTL_S, V6_ROUTES } from './index'
+import { createMonitoringHandler, CICD_ROUTES, P4_ROUTES, ROUTES, SLOW_TTL_S, TIMELINE_TTL_S, TRADING_CHANNEL_ROUTES, V6_ROUTES } from './index'
 import { kvCache } from './kvCache'
 import { day, finishedProgress, insertRows, midRunProgress, seedStageProgress, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
 import type { ExecutedQuery } from './readOnlyD1'
@@ -20,14 +20,14 @@ import { accessHeaders, accessKeys, fakeCache, TEST_AUD, TEST_TEAM, TEST_TOKEN }
 const NOW = Date.parse('2026-11-24T15:00:00Z')
 const X = '2026-11-24'
 const XPREV = '2026-11-23'
-/** P2's worker/src/lib/opsChainStageCatalog.ts: 32 stages per business date (daily-report retired 12/3), 7 of them optional. */
+/** P2's worker/src/lib/opsChainStageCatalog.ts: 34 stages per business date (daily-report retired 12/3; TW news evening and premarket added 12/5), 7 of them optional. */
 const STAGES = ['market-close-refresh', 'finlab-v4-backfill', 'finlab-backfill-watchdog', 'update', 'indicator-queue', 'regime-compute',
   'strategy-learning-mature-evidence', 'screener', 'allocator-ev-readiness', 'pipeline', 'ml-predict', 'post-pipeline-chain',
   'allocator-ev-feature-snapshot-backfill', 'verify-v2', 'post-verify-chain', 'model-ic-rolling', 'linucb-reward-ledger', 'adapt',
-  'paper-active-postmarket', 'obsidian-sync', 'meta-learning-shadow', 'strategy-learning', 'evening-closure', 'us-leading',
+  'paper-active-postmarket', 'obsidian-sync', 'meta-learning-shadow', 'strategy-learning', 'evening-closure', 'tw-news-ingest', 'us-leading',
   'news-analyst', 'morning-setup', 'recommendation', 'pre-market-warmup', 'premarket-evidence-watchdog', 'dataset-snapshot-export',
-  'active8-oof-daily', 'allocator-ev-lifecycle-watchdog']
-/** Full catalog for X and X−1. Section 5's ≤ 50 assumed 25 stages; with 32 the floor is 64 (reported to the owner). */
+  'active8-oof-daily', 'allocator-ev-lifecycle-watchdog', 'tw-news-ingest-premarket']
+/** Full catalog for X and X−1. Section 5's ≤ 50 assumed 25 stages; with 34 the floor is 68 (reported to the owner). */
 const STATE_MAX_ROWS_READ = 2 * STAGES.length
 /** Trading days of the 14 calendar days ending at X (10). The 14-day history is one state row per stage per day;
  * state and alerts read it too (ETA, failures_14d): all of it without the memo, X and X−1 only with it. */
@@ -328,9 +328,9 @@ test('/v1/chain/state: ETA from the typical finishing offset, at risk before the
     const [today, previous] = body.current
     assert.deepEqual([today.business_date, today.required_total, today.required_done, today.failed, today.root_started_at, today.elapsed_min,
       today.worst_margin_min, today.worst_margin_stage], [X, X_ROWS.length - 1, 2, 2, '2026-11-24T06:00:00.000Z', 30, -15, 'verify-v2'])
-    // X−1 ended: elapsed is root start to its last finish (i = 31: +7 h 45 min), not to now.
+    // X−1 ended: elapsed is root start to its last finish (i = 33: +8 h 15 min), not to now.
     assert.deepEqual([previous.business_date, previous.required_total, previous.required_done, previous.failed, previous.elapsed_min,
-      previous.worst_margin_min, previous.worst_margin_stage], [XPREV, STAGES.length, STAGES.length, 0, 465, null, null])
+      previous.worst_margin_min, previous.worst_margin_stage], [XPREV, STAGES.length, STAGES.length, 0, 495, null, null])
   } finally {
     await set("UPDATE ops_chain_stage_state_v1 SET expected_by = '2026-11-24T16:00:00Z' WHERE business_date = ? AND stage_id = 'verify-v2'", X)
   }
@@ -423,7 +423,8 @@ test('/v1/chain/state: the 9 sub-stage cards from pipeline_stage_runs, only for 
     const shown = day1.filter((row: any) => row.display_position != null)
     assert.deepEqual(shown.map((row: any) => row.display_position), shown.map((_: unknown, index: number) => index))
     assert.equal(shown.length, STAGES.length - 3 + 9)
-    assert.deepEqual(shown.slice(1, 4).map((row: any) => row.stage_id), FINLAB_CARDS)
+    // The panel shows TW news evening right after the root, then the FinLab cards.
+    assert.deepEqual(shown.slice(1, 5).map((row: any) => row.stage_id), ['tw-news-ingest', ...FINLAB_CARDS])
     assert.ok(PIPELINE_CARDS.includes(body.current[0].stage_id) || FINLAB_CARDS.includes(body.current[0].stage_id) || STAGES.includes(body.current[0].stage_id))
 
     // With the memo, a poll past the route TTL reads X, X−1 and the progress rows.
@@ -1208,8 +1209,8 @@ test('every query the endpoints ran is read-only and EXPLAINs without a table SC
     if (!/FROM rfs_sparse_comparisons_v1/.test(query.sql)) assert.deepEqual(sorts, [], `temp sort: ${query.sql.replace(/\s+/g, ' ').slice(0, 160)}`)
   }
   // Every route was exercised (the p4 routes in monitoringP4Endpoints.test.ts, the v6 routes in monitoringV6Endpoints.test.ts,
-  // /v1/cicd/status, which reads no D1, in monitoringCicd.test.ts).
-  for (const path of Object.keys(ROUTES).filter((path) => !(path in P4_ROUTES) && !(path in V6_ROUTES) && !(path in CICD_ROUTES))) assert.ok(path === '/v1/trading-day' || measured[path] != null || measured[`${path}?days=14`] != null
+  // /v1/cicd/status and /v1/trading/channel-health, which read no D1, in their dedicated test files).
+  for (const path of Object.keys(ROUTES).filter((path) => !(path in P4_ROUTES) && !(path in V6_ROUTES) && !(path in CICD_ROUTES) && !(path in TRADING_CHANNEL_ROUTES))) assert.ok(path === '/v1/trading-day' || measured[path] != null || measured[`${path}?days=14`] != null
     || Object.keys(measured).some((key) => key.startsWith(path)), path)
   console.log('monitoring rows_read', JSON.stringify(measured))
 })

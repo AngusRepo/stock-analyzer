@@ -17,7 +17,7 @@ export interface PendingBuyExecutionPreview {
   /** null: the env names no OR15 owner (retired S12 owner or unset); the preview then carries no entry signal. */
   entry_owner?: EntryOwner | null
   or15?: {
-    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number} | null
+    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number;firstDelta?:number;firstThreshold?:number;priorHigh?:number;evaluatedMs?:number;triggerMs?:number;triggerKind?:string;signals?:unknown[];authorization?:{submitUntilMs?:number}} | null
     conditions?: Record<string, boolean | null>
     stock_return?: number | null
     benchmark_return?: number | null
@@ -167,7 +167,7 @@ export async function loadPendingBuyExecutionPreviews(
          AND ((event_type='paper_order' AND status='blocked')
            OR (event_type='pending_buy' AND source='intraday_check'
              AND status IN ('allocator_skip','quote_unavailable','execution_blocked')
-             AND reason NOT IN ('swing_waiting_next_bar','swing_entry_window_not_open','swing_entry_window_closed','swing_opening_range_unverified')
+             AND reason NOT IN ('swing_waiting_next_bar','swing_entry_window_not_open','swing_entry_window_closed','swing_opening_range_unverified','swing_atr_waiting_first_signal','swing_second_breakout_waiting')
              AND reason NOT LIKE 'swing_waiting_%'))
     ), classified AS (
       SELECT *, CASE WHEN kind = 'or15' AND CASE WHEN json_valid(detail_json)

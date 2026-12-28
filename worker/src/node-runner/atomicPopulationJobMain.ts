@@ -1,7 +1,12 @@
-/** Read-only Node host for the unchanged full-population Atomic replay kernel. */
+/** Read-only Node host for the unchanged full-population Atomic replay kernel.
+ * Cloud SQL Stage 1 (S1-2, SPEC §3.3, SECURITY_REVIEW §10-3, CR r1 F3 SA ruling):
+ * preserves `atomic_population_read_only` (read-only OPS guard only, 0 spool files);
+ * any non-SELECT D1 attempt records an ops outbox `unmirrored_context` marker + stderr alert
+ * and fails closed with `atomic_population_read_only`. */
 import { readFileSync } from 'node:fs'
 import { webcrypto } from 'node:crypto'
 import { replayCanonicalAtomicPopulation } from '../lib/atomicStrategySource'
+import { createAtomicReadOnlyDetectionD1 } from '../lib/learningMirrorRecorder'
 import { RestAtomicArtifactReader, RestD1Database } from './cloudflareRestBindings'
 import type { Bindings } from '../types'
 
@@ -12,15 +17,40 @@ async function main() {
   if (!input || !['decisionDeadline,producerRunId,signalDate', 'continuations,decisionDeadline,producerRunId,signalDate']
     .includes(Object.keys(input).sort().join(','))) throw new Error('atomic_source_request_identity_invalid')
   const ops = RestD1Database.fromEnv('CF_D1_OPS_DB_ID')
-  const readOnly = { prepare(sql: string) {
-    if (!/^\s*SELECT\b/i.test(sql)) throw new Error('atomic_population_read_only')
-    return ops.prepare(sql)
-  } } as D1Database
+  const detection = createAtomicReadOnlyDetectionD1(ops, {
+    source: 'node:atomic',
+    logger: {
+      warn: (msg) => { process.stderr.write(`${msg}\n`) },
+      error: (msg) => { process.stderr.write(`${msg}\n`) },
+    },
+  })
+  const readOnly = new Proxy(
+    {
+      prepare(sql: string) {
+        if (!/^\s*SELECT\b/i.test(sql)) {
+          detection.recordViolation('non_select_prepare', sql)
+          throw new Error('atomic_population_read_only')
+        }
+        return ops.prepare(sql)
+      },
+    } as unknown as D1Database,
+    {
+      get(target, prop) {
+        if (prop === 'prepare') return target.prepare
+        return Reflect.get(detection.db, prop, detection.db)
+      },
+    },
+  )
   const reader = RestAtomicArtifactReader.fromEnv()
   const env = { DB: readOnly, OPS_DB: readOnly, MULTI_D1_ACTIVE_DOMAINS: 'ops', MULTI_D1_STRICT: 'true',
     ARTIFACTS: { async get(key: string) { const body = await reader.read(key)
       return body == null ? null : { text: async () => body } } } } as unknown as Bindings
-  const result = await replayCanonicalAtomicPopulation(env, input)
+  let result: Awaited<ReturnType<typeof replayCanonicalAtomicPopulation>>
+  try {
+    result = await replayCanonicalAtomicPopulation(env, input)
+  } finally {
+    await detection.flushPendingMarkers()
+  }
   // Bound stdout buffering and V8's maximum single-string length. The wire
   // value remains exactly JSON.stringify(result), including every replacement.
   async function write(text: string) {

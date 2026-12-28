@@ -10,9 +10,16 @@ export function projectPendingPlan(plan: L4PortfolioPlan | null, symbol: string,
   const target = plan.targets[symbol]
   const weight = plan.execution_review.weights[symbol]
   if (!target || !Number.isFinite(weight)) return null
+  const originalWeight = Number.isFinite(target.weight) ? target.weight : weight
+  const reviewReasons = Array.isArray(plan.execution_review.reasons?.[symbol])
+    ? plan.execution_review.reasons[symbol].filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+    : []
   return { plan_id: plan.plan_id, review_checksum: plan.execution_review.checksum,
     finalized_at: new Date(plan.execution_review.finalizedAtMs).toISOString(),
     target_weight: weight, target_value: weight * plan.nav_at_decision,
+    original_target_weight: originalWeight, original_target_value: originalWeight * plan.nav_at_decision,
+    review_reasons: reviewReasons,
+    review_revision: Number.isSafeInteger(plan.execution_review.revision) ? plan.execution_review.revision : 0,
     locked: target.locked, basis: 'sealed_plan_nav', executable: false }
 }
 export async function loadPendingDisplayContext(env: Bindings, date: string,

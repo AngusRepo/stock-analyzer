@@ -1,6 +1,5 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query'
 import {
-  dataQualityApi,
   deployGateApi,
   marketApi,
   observabilityApi,
@@ -80,7 +79,6 @@ export function prefetchWorkstationRoute(
   if (href === '/obs' && opts.isAdmin) {
     prefetchMany(queryClient, [
       { queryKey: ['obs', 'scheduler'], queryFn: schedulerApi.status, staleTime: queryTtl.realtime },
-      { queryKey: ['obs', 'data-quality'], queryFn: () => dataQualityApi.status(undefined, { reuseRecent: true }), staleTime: queryTtl.realtime },
       { queryKey: ['obs', 'deploy-gate'], queryFn: () => deployGateApi.predeploy({ reuseRecent: true }), staleTime: queryTtl.realtime },
       { queryKey: ['obs', 'events'], queryFn: () => observabilityApi.events({ reuseRecent: true }), staleTime: queryTtl.realtime },
       { queryKey: ['obs', 'system'], queryFn: systemApi.status, staleTime: queryTtl.realtime },

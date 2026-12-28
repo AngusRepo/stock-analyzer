@@ -29,7 +29,7 @@ import {
   loadCoreStockIdentitiesBySymbols,
   loadMarketPriceHistoryBySymbols,
 } from './stockIdentityMarketBridge'
-import { getTradingConfig, type TradingConfig } from './tradingConfig'
+import { getTradingConfig, resolveDispositionPrecursorConfig, type TradingConfig } from './tradingConfig'
 import { buildScreenerSeedRow, buildScreenerSeedUpsertSql } from './screenerSeedQuality'
 import { assertScreenerSeedWriteResults, writeScreenerSeedBatches, readScreenerCoreBeforeWrite } from './screenerSeedPersistence'
 import { materializeScreenerCoreSeeds, screenerCoreSeedUpsertBindings, type ScreenerCoreSeedContext } from './screenerCoreSeedMaterializer'
@@ -38,7 +38,8 @@ import { applyScreenerTechnicalOverlay } from './screenerTechnicalOverlay'
 import { materializePostOverlayStrategySeed, dedupeScreenerCandidatesBySymbol, assertCanonicalL15SeedIdentity, buildScreenerL1MergeItem } from './screenerPostOverlaySeed'
 export { dedupeScreenerCandidatesBySymbol, assertCanonicalL15SeedIdentity } from './screenerPostOverlaySeed'
 import { applyScreenerNewsSentiment, applyScreenerBuzz, applyScreenerExternalRisk, applyScreenerForeignFlow, applyScreenerSelectionHistory, applyScreenerRecentSessionSafety,
-  DELISTING_MONITOR_DEFAULT_MAX_SESSIONS, delistingMonitorWindowWeekdays, resolveDelistingMonitorMaxSessions } from './screenerPostRouteOverlays'
+  DELISTING_MONITOR_DEFAULT_MAX_SESSIONS, delistingMonitorWindowWeekdays, resolveDelistingMonitorMaxSessions,
+  type OverlayCandidate, type OverlayEvent } from './screenerPostRouteOverlays'
 import { readScreenerNewsSentiment, readScreenerForeignFlow } from './screenerOverlayReads'
 import { ADJUSTED_GAP_BAR_SOURCE, loadAdjustedGapBars, loadMarketDataFromD1, type CanonicalScreenerChip, type CanonicalScreenerPrice, type ScreenerChipFreshness } from './screenerMarketData'
 import { adjustedGapDown, volaCv90dFromCloses, type AdjustedGapBar } from './screenerPriceSignals'
@@ -46,18 +47,32 @@ import { evaluatePriceHistoryGate, loadPrepPriceHistoryCounts, MIN_PRICE_ROWS_FO
 import {
   annotateCandidatesWithStrategySpecs,
 } from './screenerStrategyConsumer'
-import { getAdaptiveParamsForRegime } from './adaptiveConfig'
+import {
+  adaptiveParamsFreshness,
+  describeAdaptiveFreshness,
+  getAdaptiveParamsForRegime,
+  type AdaptiveParams,
+  type AdaptiveParamsFreshness,
+} from './adaptiveConfig'
 import { l1EmptyPoolReason } from './l1EmptyPoolReason'
 import { hmmProvenanceShapeValid, readMarketRegimeState } from './marketRegimeState'
 import { HMM_INPUT_CONTRACT } from './marketRiskRuntime'
 import { applyRegimePolicyToSpecs, l1VetoConfirmSessions } from './regimePolicyConfig'
-import { applyScreenerScoreCalibration, resolveScreenerPolicy } from './screenerPolicy'
+import { applyScreenerScoreCalibration, resolveScreenerPolicy, type ScreenerPolicy } from './screenerPolicy'
 import { extractBreeze2WatchPoint } from './breeze2Runtime'
 import { controllerPostJson } from './controllerClient'
-import { assertTradingRestrictionPromotionAuthority, loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  assertTradingRestrictionPromotionAuthority,
+  loadL0DispositionPrecursorGate,
+  loadTradingRestrictionBuckets,
+  refreshOfficialRestrictionsForL0,
+  type ConsecutiveAttentionHit,
+} from './tradingRestrictions'
 import { isEtfPatternSymbol } from './boardTradability'
 import { buildPartialScreenerScoreV2, readScoreV2Snapshot, type ScoreV2StorageRow } from './scoreV2Taxonomy'
 import { readExternalEvidenceRiskSnapshot } from './newsThemeRiskOverlay'
+import { compareFiniteDesc } from './finiteDescCompare'
+import { spearmanRankCorrelation } from './strategyEvidenceMetrics'
 import { buildPriceActionStructure } from './priceActionStructure'
 import { FINLAB_PORTFOLIO_INTELLIGENCE_VERSION, buildStrategySimilarityEvidencePayload, type StrategySimilarityEvidencePayload } from './multiStrategyPleRouter'
 import { coerceModalStrategySimilarityGraphEvidence, modalStrategySimilarityBlockedReason, type StrategySimilarityGraphEvidence } from './strategyPortfolioMetrics'
@@ -176,6 +191,13 @@ function today(): string {
   // 用台北時間（UTC+8），確保收盤後取到當天資料
   const tw = new Date(Date.now() + 8 * 3600_000)
   return tw.toISOString().slice(0, 10)
+}
+
+export function compareScreenerCandidateScoreDesc(
+  a: { score: number; symbol: string },
+  b: { score: number; symbol: string },
+): number {
+  return compareFiniteDesc(a.score, b.score, a.symbol, b.symbol)
 }
 
 function resolveScreenerRunDate(runDate?: string | null): string {
@@ -646,18 +668,57 @@ function chunkArray<T>(items: T[], size: number): T[][] {
   return chunks
 }
 
-async function loadRestrictedScreenerSymbols(
+export function evaluateL0RestrictionUniverseDrop(
+  stockId: string,
+  punishedSet: ReadonlySet<string>,
+  precursorBlocked: ReadonlyMap<string, ConsecutiveAttentionHit>,
+): {
+  reasonCode: 'hard_trading_restriction_block' | 'disposition_precursor_block'
+  evidence: Record<string, unknown>
+} | null {
+  if (punishedSet.has(stockId)) {
+    return {
+      reasonCode: 'hard_trading_restriction_block',
+      evidence: { restricted: true, policy: 'hard_block' },
+    }
+  }
+  const precursorHit = precursorBlocked.get(stockId)
+  if (precursorHit) {
+    return {
+      reasonCode: 'disposition_precursor_block',
+      evidence: {
+        announced_dates: precursorHit.announcedDates,
+        clause: precursorHit.clause,
+        market: precursorHit.market,
+        n: precursorHit.requiredDays,
+        consecutive_days: precursorHit.consecutiveDays,
+        source: precursorHit.source,
+      },
+    }
+  }
+  return null
+}
+
+export async function loadRestrictedScreenerSymbols(
   env: Bindings,
   runDate: string,
   evidenceMode: StrategyEvidenceMode,
+  cfg?: Pick<TradingConfig, 'screener'> | null,
 ): Promise<{
   hardBlockedSymbols: Set<string>
   riskEvidenceSymbols: Set<string>
   sourceCounts: Record<string, number>
 }> {
+  const precursorCfg = resolveDispositionPrecursorConfig(cfg)
+  if (precursorCfg.warnings.length > 0) {
+    console.warn('[Screener] invalid screener.dispositionPrecursor fields degraded:', precursorCfg.warnings)
+  }
+  await refreshOfficialRestrictionsForL0(env, runDate, {
+    evidenceMode,
+    refreshTtlMinutes: precursorCfg.values.refreshTtlMinutes,
+  })
   const restricted = await loadTradingRestrictionBuckets(env, runDate, {
-    refreshOfficialIfStale: true,
-    refreshTtlMs: 12 * 60 * 60_000,
+    refreshOfficialIfStale: false,
     evidenceMode,
   })
   await env.KV.put(
@@ -1645,7 +1706,7 @@ export function buildStockData(
       entry.brokerFlow = (entry.brokerFlow ?? 0) + net
     }
     if (chipName.includes('margin_balance')) {
-      entry.marginBalance = c.margin_balance ?? net
+      entry.marginBalance = c.margin_balance ?? entry.marginBalance ?? null
       entry.shortBalance = c.short_balance ?? entry.shortBalance ?? null
       entry.marginPrevBalance = c.margin_prev_balance ?? entry.marginPrevBalance ?? null
       entry.marginLimit = c.margin_limit ?? entry.marginLimit ?? null
@@ -3634,6 +3695,45 @@ function screenerInfrastructureFingerprint(error: unknown): string {
   return parts.join(':')
 }
 
+export interface MarketScreenerPolicyResolution {
+  policy: ScreenerPolicy
+  freshness: AdaptiveParamsFreshness
+  adaptiveApplied: boolean
+  logLine: string
+}
+
+export function resolveMarketScreenerPolicy(
+  cfg: TradingConfig,
+  adaptiveParams: AdaptiveParams | null | undefined,
+  nowMs?: number,
+): MarketScreenerPolicyResolution {
+  const freshness = adaptiveParamsFreshness(
+    adaptiveParams ?? { computed_at: '' },
+    cfg.L2_formula?.adaptive_params_max_age_days,
+    nowMs,
+  )
+  const adaptiveApplied = freshness.status === 'fresh'
+  const policy = resolveScreenerPolicy(cfg, adaptiveApplied ? adaptiveParams : null)
+  const logLine =
+    `[Screener v2] adaptive screener delta ${adaptiveApplied ? 'applied' : 'retired (baseline)'}: ` +
+    `${describeAdaptiveFreshness(freshness)} ` +
+    `pool=${policy.sizing.candidatePoolSize} coarse=${policy.sizing.coarseMlQueueSize} shortlist=${policy.sizing.mlShortlistSize}`
+  return { policy, freshness, adaptiveApplied, logLine }
+}
+
+// Wei 2026-12-05 (board#32 / PR #454): TW news sentiment must not move the screener score (shadow-only).
+export const SCREENER_NEWS_SENTIMENT_SCORE_ENABLED = false
+
+export function applyFormalScreenerNewsSentiment(
+  scored: OverlayCandidate[],
+  overlayEligibleSymbols: Set<string>,
+  newsAgg: Array<{ symbol: string; sentiment: string; cnt: number }>,
+): OverlayEvent[] {
+  return applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg, {
+    enabled: SCREENER_NEWS_SENTIMENT_SCORE_ENABLED,
+  })
+}
+
 export async function runBottomUpScreener(env: Bindings, runDate?: string | null, options: BottomUpScreenerRunOptions = {}): Promise<{
   hotSectors: SectorHeatScore[]
   candidates: ScreenerCandidate[]
@@ -3676,7 +3776,17 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     throw new Error('screener_regime_hmm_provenance_unverified:expected=' + endDate)
   }
   const adaptiveParams = await getAdaptiveParamsForRegime(env.KV, canonicalRegimeState.family)
-  const screenerPolicy = resolveScreenerPolicy(cfg, adaptiveParams)
+  const {
+    policy: screenerPolicy,
+    freshness: adaptiveFreshness,
+    logLine: adaptiveFreshnessLog,
+  } = resolveMarketScreenerPolicy(cfg, adaptiveParams)
+  if (adaptiveFreshness.status === 'fresh') {
+    console.log(adaptiveFreshnessLog)
+  } else {
+    console.warn(adaptiveFreshnessLog)
+  }
+  debugLog.push(adaptiveFreshnessLog)
   const runId = resolveScreenerProducerRunId(endDate, options.producerRunId)
   const funnelItems: ScreenerFunnelItemInput[] = []
   markScreenerStage('bootstrap_config_and_regime')
@@ -3781,10 +3891,16 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   }
 
   // ── 處置股排除 ──
-  const restrictionPolicy = await loadRestrictedScreenerSymbols(env, endDate, monthlyRevenue.evidenceMode)
+  const restrictionPolicy = await loadRestrictedScreenerSymbols(env, endDate, monthlyRevenue.evidenceMode, cfg)
   const punishedSet = restrictionPolicy.hardBlockedSymbols
   const restrictionRiskSet = restrictionPolicy.riskEvidenceSymbols
-  debugLog.push(`[Guard] trading restriction policy hard_block=${punishedSet.size} risk_evidence=${restrictionRiskSet.size} (attention/notice soft; disposition/punish hard)`)
+  const precursorGate = await loadL0DispositionPrecursorGate(env, endDate, cfg)
+  debugLog.push(
+    `[Guard] trading restriction policy hard_block=${punishedSet.size} risk_evidence=${restrictionRiskSet.size} ` +
+    `disposition_precursor_block=${precursorGate.blocked.size} held_preserved=${precursorGate.heldPreserved.size}` +
+    (precursorGate.skippedReason ? ` precursor_skipped=${precursorGate.skippedReason}` : '') +
+    ` (attention/notice soft; disposition/punish hard)`,
+  )
 
   // ── 讀取官方產業 mapping + 概念標籤 ──
   const projection = await syncFinLabIndustryProjection(env)
@@ -3867,7 +3983,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   // ?? Step 1: Universe hard filter ??
   const universe: { stockId: string; prices: CanonicalScreenerPrice[]; liquidityCapacity: L05LiquidityCapacityReceipt }[] = []
-  let skipPriceHistory = 0, skipPrice = 0, skipLiquidity = 0, skipPunish = 0, skipVolZero = 0, skipEtf = 0
+  let skipPriceHistory = 0, skipPrice = 0, skipLiquidity = 0, skipPunish = 0, skipPrecursor = 0, skipVolZero = 0, skipEtf = 0
 
   // ROSTER-PREP-60: the R33 prep gives a symbol below the contract minimum no row, so it is never
   // selected. Counted in the prep's own source up to the run date (not stock_prices); a stale source or
@@ -3910,9 +4026,17 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       pushFunnelItem(funnelItems, { symbol: stockId, stage: 'universe', decision: 'drop', reasonCode: 'zero_volume', evidence: { volume: latest.Trading_Volume } })
       continue
     }
-    if (punishedSet.has(stockId)) {
-      skipPunish++
-      pushFunnelItem(funnelItems, { symbol: stockId, stage: 'universe', decision: 'drop', reasonCode: 'hard_trading_restriction_block', evidence: { restricted: true, policy: 'hard_block' } })
+    const restrictionDrop = evaluateL0RestrictionUniverseDrop(stockId, punishedSet, precursorGate.blocked)
+    if (restrictionDrop) {
+      if (restrictionDrop.reasonCode === 'hard_trading_restriction_block') skipPunish++
+      else skipPrecursor++
+      pushFunnelItem(funnelItems, {
+        symbol: stockId,
+        stage: 'universe',
+        decision: 'drop',
+        reasonCode: restrictionDrop.reasonCode,
+        evidence: restrictionDrop.evidence,
+      })
       continue
     }
     if (chipReconcileExcludedSet.has(stockId)) {
@@ -3952,7 +4076,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       },
     })
   }
-  const universeMsg = `[Step 1] L0+L0.5: ${universe.length} passed | drops: priceHistory=${skipPriceHistory} price=${skipPrice} liquidityCapacity=${skipLiquidity} restricted=${skipPunish} zeroVol=${skipVolZero} etf=${skipEtf}`
+  const universeMsg = `[Step 1] L0+L0.5: ${universe.length} passed | drops: priceHistory=${skipPriceHistory} price=${skipPrice} liquidityCapacity=${skipLiquidity} restricted=${skipPunish} precursor=${skipPrecursor} zeroVol=${skipVolZero} etf=${skipEtf}`
   debugLog.push(universeMsg)
   if (skipEtf > 0) debugLog.push(`[Step 1] hard gate excluded ETFs=${skipEtf}`)
 
@@ -4115,7 +4239,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   // Step 2 debug: top 30 scored
   debugLog.push(`[Step 2] 多因子評分完成: ${scored.length} 檔 | 大盤 5d return=${(marketReturn5d * 100).toFixed(2)}%`)
-  const scoredSorted = [...scored].sort((a, b) => b.score - a.score)
+  const scoredSorted = [...scored].sort(compareScreenerCandidateScoreDesc)
   const featureEnrichedUniverse = dedupeScreenerCandidatesBySymbol(scored)
   debugLog.push(`[Step 2] Top 15 (base_score):`)
   for (const c of scoredSorted.slice(0, 15)) {
@@ -4839,7 +4963,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           missing_identity_symbols: symbols.filter(symbol => !identities.has(symbol)) }
       })
       const newsAgg = newsRead.rows
-      applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg)
+      // Wei 2026-12-05 (board#32): TW news sentiment stays fixed off (shadow-only; no KV switch).
+      const newsEvents = applyFormalScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg)
+      for (const event of newsEvents) pushFunnelItem(funnelItems, event)
+      const wouldDelta = newsEvents.reduce((sum, event) => sum + Number(event.evidence?.wouldApplyDelta ?? 0), 0)
+      debugLog.push(`[Step 4a] news sentiment enabled=${SCREENER_NEWS_SENTIMENT_SCORE_ENABLED} candidates=${newsEvents.length}`
+        + ` would_apply_delta_sum=${wouldDelta.toFixed(1)}`
+        + ` would_apply_nonzero=${newsEvents.filter(event => Number(event.evidence?.wouldApplyDelta ?? 0) !== 0).length}`)
     }
   } catch (e) {
     console.warn('[Screener v2] News sentiment failed:', e)
@@ -4868,13 +4998,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   // Step 4 debug
   debugLog.push(`[Step 4] 情緒面加分完成 | PTT hot concepts: ${[...hotConcepts].join(', ')}`)
   debugLog.push(`[Step 4] Theme evidence now includes PTT/news/Anue plus runtime theme_signals when available`)
-  const afterSentiment = [...scored].sort((a, b) => b.score - a.score)
+  const afterSentiment = [...scored].sort(compareScreenerCandidateScoreDesc)
   debugLog.push(`[Step 4] Top 10 (with sentiment):`)
   for (const c of afterSentiment.slice(0, 10)) {
     debugLog.push(`  ${c.symbol} ${c.name} ${c.industry} | total=${c.score.toFixed(1)} | ${c.reason}`)
   }
 
-  scored.sort((a, b) => b.score - a.score)
+  scored.sort(compareScreenerCandidateScoreDesc)
 
   // ── P2-10: 外資淨買超天數佔比（大盤層級 risk overlay）──
   // P3-11: ATR V 轉指標
@@ -5144,7 +5274,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       applyScreenerScoreCalibration(emergingScored, screenerPolicy.scoreCalibration)
       emergingResearchCandidates.push(...dedupeScreenerCandidatesBySymbol(
         annotateCandidatesWithStrategySpecs(
-          emergingScored.sort((a, b) => b.score - a.score).slice(0, emergingMaxCandidates) as ScreenerCandidate[],
+          emergingScored.sort(compareScreenerCandidateScoreDesc).slice(0, emergingMaxCandidates) as ScreenerCandidate[],
           runtimeStrategySpecs,
           {
             evidenceMode: monthlyRevenue.evidenceMode,
@@ -5624,7 +5754,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           highFreqThreshold: (sc as any).highFreq20dThreshold ?? 12,
           highFreqPenalty: Number((sc as any).highFreqPenalty ?? 6),
           newMoneyBonus: Number((sc as any).newMoneyBonus ?? 2),
-          technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: delistingMonitorMaxSessions },
+          technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: delistingMonitorMaxSessions,
+          newsSentimentScoreEnabled: SCREENER_NEWS_SENTIMENT_SCORE_ENABLED },
       }))
     }
     const l0DropReasonConservation = buildL0DropReasonConservation({
@@ -5716,6 +5847,10 @@ function zScore(values: number[]): number[] {
   return values.map(v => Math.max(-3, Math.min(3, (v - mean) / std)))
 }
 
+export function spearmanCorr(x: number[], y: number[], minPairs = 3): number | null {
+  return spearmanRankCorrelation(x, y, minPairs)
+}
+
 /**
  * P2-7: 因子 IC 計算 — 各因子與未來 N 日報酬的 Spearman rank correlation
  * 用於驗證 Score V2 五構面與 finalScore 的預測力
@@ -5745,22 +5880,6 @@ export async function calcFactorIC(env: Bindings): Promise<{
   for (const r of (priceRows ?? [])) {
     if (!priceMap.has(r.symbol)) priceMap.set(r.symbol, new Map())
     priceMap.get(r.symbol)!.set(r.date, r.close)
-  }
-
-  // Spearman rank correlation
-  function spearmanCorr(x: number[], y: number[]): number {
-    const n = x.length
-    if (n < 5) return 0
-    const rankX = rankArray(x), rankY = rankArray(y)
-    let sumD2 = 0
-    for (let i = 0; i < n; i++) sumD2 += (rankX[i] - rankY[i]) ** 2
-    return 1 - (6 * sumD2) / (n * (n * n - 1))
-  }
-  function rankArray(arr: number[]): number[] {
-    const sorted = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v)
-    const ranks = new Array(arr.length)
-    sorted.forEach((s, rank) => { ranks[s.i] = rank + 1 })
-    return ranks
   }
 
   // 計算 Score V2 taxonomy 因子的 IC
@@ -5821,7 +5940,8 @@ export async function calcFactorIC(env: Bindings): Promise<{
         }
 
         if (factorValues.length >= 5) {
-          ic[horizon].push(spearmanCorr(factorValues, futureReturns))
+          const corr = spearmanCorr(factorValues, futureReturns, 5)
+          if (corr != null) ic[horizon].push(corr)
         }
       }
     }

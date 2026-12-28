@@ -10,6 +10,181 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { validateEntryAuthorization, type L4EntryContinuation } from './l4EntryContinuation'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
+import { decodeExcludedPairs, type ExcludedPairsV2 } from './l4ExcludedPairs'
+
+/**
+ * Cloudflare D1 single-row / single-string platform limit is 2,000,000 UTF-8 bytes.
+ * These are engineering guards against D1 write failure, not trading parameters (Card #927).
+ */
+export const L4_PLAN_PAYLOAD_WARN_BYTES = 1_600_000
+export const L4_PLAN_PAYLOAD_MAX_BYTES = 1_950_000
+export const L4_PLAN_PAYLOAD_SIZE_CRON = 'l4_plan_payload_size'
+export const L4_PLAN_PAYLOAD_LOG_TIMEOUT_MS = 2_000
+
+const UTF8_ENCODER = new TextEncoder()
+
+export function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength
+}
+
+export interface L4PlanPayloadBlockSize {
+  name: string
+  bytes: number
+}
+
+export function topL4PlanPayloadBlocks(plan: L4PortfolioPlan, limit = 3): L4PlanPayloadBlockSize[] {
+  const blocks: L4PlanPayloadBlockSize[] = []
+  const raw = plan as unknown as Record<string, unknown>
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue
+    if (key === 'targets' && value && typeof value === 'object' && !Array.isArray(value)) {
+      const perSubKey = new Map<string, number>()
+      for (const target of Object.values(value as Record<string, unknown>)) {
+        if (target && typeof target === 'object' && !Array.isArray(target)) {
+          for (const [subKey, subVal] of Object.entries(target as Record<string, unknown>)) {
+            if (subVal === undefined) continue
+            const subName = `targets.*.${subKey}`
+            perSubKey.set(subName, (perSubKey.get(subName) ?? 0) + utf8ByteLength(JSON.stringify(subVal)))
+          }
+        }
+      }
+      for (const [name, bytes] of perSubKey.entries()) {
+        blocks.push({ name, bytes })
+      }
+    } else if ((key === 'constraints' || key === 'risk_evidence') && value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const [subKey, subVal] of Object.entries(value as Record<string, unknown>)) {
+        if (subVal === undefined) continue
+        blocks.push({ name: `${key}.${subKey}`, bytes: utf8ByteLength(JSON.stringify(subVal)) })
+      }
+    } else {
+      blocks.push({ name: key, bytes: utf8ByteLength(JSON.stringify(value)) })
+    }
+  }
+  blocks.sort((a, b) => (b.bytes - a.bytes) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return blocks.slice(0, Math.max(0, limit))
+}
+
+export type L4PlanPayloadWriter = 'store_l4_portfolio_plan' | 'premarket_infra_halt_rebuild'
+
+async function logL4PlanPayloadSizeEvent(
+  env: Bindings,
+  level: 'warn' | 'error',
+  plan: L4PortfolioPlan,
+  payloadBytes: number,
+  writer: L4PlanPayloadWriter,
+  timeoutMs = L4_PLAN_PAYLOAD_LOG_TIMEOUT_MS,
+): Promise<L4PlanPayloadBlockSize[]> {
+  const symbolCount = Object.keys(plan.targets).length
+  const topBlocks = topL4PlanPayloadBlocks(plan, 3)
+  const topText = topBlocks.map((b) => `${b.name}=${b.bytes}`).join(', ')
+  const heading = level === 'error'
+    ? 'L4 plan payload exceeded D1 2MB guard limit'
+    : 'L4 plan payload approaching D1 2MB limit'
+  const message = `${heading}: signal_date=${plan.signal_date} symbols=${symbolCount} bytes=${payloadBytes} top3=[${topText}]`
+  const meta = {
+    event: level === 'error' ? 'l4_plan_payload_size_rejected' : 'l4_plan_payload_size_warning',
+    writer,
+    signal_date: plan.signal_date,
+    plan_id: plan.plan_id,
+    symbol_count: symbolCount,
+    payload_bytes: payloadBytes,
+    warn_bytes: L4_PLAN_PAYLOAD_WARN_BYTES,
+    max_bytes: L4_PLAN_PAYLOAD_MAX_BYTES,
+    top_blocks: topBlocks,
+  }
+  if (level === 'error') {
+    console.error(`[l4PlanPayloadSize] ${message}`)
+  } else {
+    console.warn(`[l4PlanPayloadSize] ${message}`)
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const opsDb = databaseForDataDomain(env, 'ops')
+    const writePromise = opsDb.prepare(`
+      INSERT INTO system_logs (level, cron_name, message, meta, created_at)
+      VALUES (?, ?, ?, ?, datetime('now'))
+    `).bind(level, L4_PLAN_PAYLOAD_SIZE_CRON, message, JSON.stringify(meta)).run()
+    if (timeoutMs > 0) {
+      await Promise.race([
+        writePromise,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+        }),
+      ])
+    } else {
+      await writePromise
+    }
+  } catch (err) {
+    console.warn(`[l4PlanPayloadSize] ops system_logs ${level} write failed:`, err)
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+  return topBlocks
+}
+
+/**
+ * Hard pre-write UTF-8 byte guard: rejects payloads > 1,950,000 bytes before touching D1,
+ * recording a best-effort `error` row in `ops.system_logs` (capped at 2s; never masks error).
+ */
+export async function assertL4PlanPayloadWithinMaxBytes(
+  env: Bindings,
+  plan: L4PortfolioPlan,
+  payload: string,
+  writer: L4PlanPayloadWriter,
+  timeoutMs = L4_PLAN_PAYLOAD_LOG_TIMEOUT_MS,
+): Promise<number> {
+  const payloadBytes = utf8ByteLength(payload)
+  if (payloadBytes > L4_PLAN_PAYLOAD_MAX_BYTES) {
+    await logL4PlanPayloadSizeEvent(env, 'error', plan, payloadBytes, writer, timeoutMs)
+    throw new Error(`l4_plan_payload_too_large:${payloadBytes}`)
+  }
+  return payloadBytes
+}
+
+/**
+ * Post-commit best-effort warning emitter: records `warn` in `ops.system_logs` when payload
+ * exceeds 1,600,000 UTF-8 bytes without ever delaying or blocking the trading plan write.
+ */
+export async function warnIfL4PlanPayloadExceedsThreshold(
+  env: Bindings,
+  plan: L4PortfolioPlan,
+  payloadBytes: number,
+  writer: L4PlanPayloadWriter,
+  timeoutMs = L4_PLAN_PAYLOAD_LOG_TIMEOUT_MS,
+): Promise<{ payloadBytes: number; warned: boolean; topBlocks: L4PlanPayloadBlockSize[] }> {
+  if (payloadBytes > L4_PLAN_PAYLOAD_WARN_BYTES) {
+    const topBlocks = await logL4PlanPayloadSizeEvent(env, 'warn', plan, payloadBytes, writer, timeoutMs)
+    return { payloadBytes, warned: true, topBlocks }
+  }
+  return { payloadBytes, warned: false, topBlocks: [] }
+}
+
+export async function guardL4PlanPayloadBeforeWrite(
+  env: Bindings,
+  plan: L4PortfolioPlan,
+  payload: string,
+  writer: L4PlanPayloadWriter,
+): Promise<{ payloadBytes: number; warned: boolean; topBlocks: L4PlanPayloadBlockSize[] }> {
+  const payloadBytes = await assertL4PlanPayloadWithinMaxBytes(env, plan, payload, writer)
+  return warnIfL4PlanPayloadExceedsThreshold(env, plan, payloadBytes, writer)
+}
+
+export type L4SymbolExposureGroup = { symbols: string[]; cap: number; effective_cap: number; locked_inherited_weight: number }
+export type L4WeightedExposureGroup = {
+  loadings: Record<string, number>
+  lower: number | null
+  upper: number | null
+  basis: 'invested_weight'
+  effective_lower_rhs: number | null
+  effective_upper_rhs: number | null
+  locked_contribution?: { weight: number; loading_sum: number; lower: number | null; upper: number | null }
+  realized_loading?: number | null
+}
+export type L4ExposureGroup = L4SymbolExposureGroup | L4WeightedExposureGroup
+
+export function isSymbolExposureGroup(group: L4ExposureGroup): group is L4SymbolExposureGroup {
+  return Array.isArray((group as L4SymbolExposureGroup).symbols)
+}
 
 export interface L4PortfolioPlan {
   hmm_lineage?: import('./hmmLifecycle').HmmLineage
@@ -20,7 +195,7 @@ export interface L4PortfolioPlan {
   /** Execution-only overlay. It is not part of the optimizer's sealed proof. */
   execution_review?: DailyPlanReview
   execution_scope?: 'paper' | 'private_research'
-  schema_version: 'l4-portfolio-plan-v1'
+  schema_version: 'l4-portfolio-plan-v1' | 'l4-portfolio-plan-v2'
   owner: 'l4_distribution'
   account_anchor: {order_watermark:number;cash:number;positions:Array<{symbol:string;shares:number}>;settlement:{unsettledBuyAmount:number;unsettledSellAmount:number}}
   parent_plan_id: string | null
@@ -33,10 +208,32 @@ export interface L4PortfolioPlan {
   nav_at_decision: number
   weights: Record<string, number>
   targets: Record<string, { weight: number; current_weight: number; locked: boolean; expected_return_gross: number | null }>
-  constraints: { exposure_cap: number; name_cap: number; min_weight: number; max_positions: number | null; name_caps?: Record<string,number>; exposure_groups?: Record<string,{symbols:string[];cap:number;effective_cap:number;locked_inherited_weight:number}>;
-    membership_groups?:Record<string,{symbols:string[];max_count:number;effective_count:number;inherited_count:number}>;excluded_pairs?:string[][] }
+  forbidden_buys?: string[]
+  forbidden_buy_reasons?: Record<string, string>
+  risk_limits?: {
+    buys_halted?: boolean
+    exposure_cap?: number | null
+    name_cap?: number | null
+    max_positions?: number | null
+    min_trade_value?: number | null
+  }
+  constraints: { exposure_cap: number; name_cap: number; min_weight: number; max_positions: number | null; name_caps?: Record<string,number>; exposure_groups?: Record<string,L4ExposureGroup>;
+    membership_groups?:Record<string,{symbols:string[];max_count:number;effective_count:number;inherited_count:number}>;excluded_pairs?:string[][];excluded_pairs_v2?:ExcludedPairsV2 }
   proof: { within_tolerance: boolean; absolute_objective_gap: number; tolerance: number; evaluated_candidate_count: number; preselection: boolean }
-  opb: { enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean }
+  opb: { enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean; effective_constraints?: { buy_cost?: number; sell_cost?: number; [key: string]: unknown } }
+  /** Card #208 §2.5: omitted when no holding is halted (preserves bit-for-bit parity); present with halted valuation evidence otherwise. */
+  halted_holdings?: Array<{
+    symbol: string
+    price: number
+    price_date: string
+    raw_price?: number
+    exchange_ratio?: number
+    cash_refund_per_share?: number
+    source: 'halted_last_close'
+    halt_start_date: string
+    official_source: string
+    halted_trading_days?: number
+  }>
 }
 
 function amount(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) }
@@ -45,7 +242,7 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
   const plan = raw as L4PortfolioPlan
   // forced_arm replays exist only for the learning ledger; never execute or store one.
   if ((plan as any)?.execution_scope === 'counterfactual') throw new Error('l4_counterfactual_plan_cannot_publish')
-  if (!plan || plan.schema_version !== 'l4-portfolio-plan-v1' || plan.owner !== 'l4_distribution'
+  if (!plan || (plan.schema_version !== 'l4-portfolio-plan-v1' && plan.schema_version !== 'l4-portfolio-plan-v2') || plan.owner !== 'l4_distribution'
     || plan.account_id !== 1 || !/^\d{4}-\d{2}-\d{2}$/.test(plan.signal_date)
     || !(plan.parent_plan_id === null || /^[a-f0-9]{64}$/.test(plan.parent_plan_id))
     || !/^[a-f0-9]{64}$/.test(plan.model_checksum)
@@ -108,17 +305,67 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
     if (target.weight > WEIGHT_SUPPORT) count++
   }
   for (const [id,group] of Object.entries(c.exposure_groups ?? {})) {
-    if (!id || !Array.isArray(group.symbols) || !group.symbols.length
-      || new Set(group.symbols).size!==group.symbols.length
-      || group.symbols.some(symbol=>!Object.hasOwn(plan.targets,symbol))
-      || !amount(group.cap) || group.cap<0 || group.cap>1
-      || !amount(group.effective_cap) || !amount(group.locked_inherited_weight))
+    if (!id || !group || typeof group !== 'object' || Array.isArray(group))
       throw new Error('l4_plan_exposure_group_invalid')
-    const locked=group.symbols.reduce((total,symbol)=>total+(plan.targets[symbol].locked?plan.targets[symbol].current_weight:0),0)
-    const exposure=group.symbols.reduce((total,symbol)=>total+plan.weights[symbol],0)
-    if (Math.abs(group.locked_inherited_weight-locked)>1e-8
-      || Math.abs(group.effective_cap-Math.max(group.cap,locked))>1e-8
-      || exposure>group.effective_cap+1e-8) throw new Error('l4_plan_group_limit_exceeded')
+    const rawGroup = group as Record<string, unknown>
+    const hasOld = 'symbols' in rawGroup || 'cap' in rawGroup
+    const hasNew = 'loadings' in rawGroup || 'lower' in rawGroup || 'upper' in rawGroup || 'basis' in rawGroup
+    if (hasOld && hasNew) throw new Error('l4_plan_exposure_group_invalid')
+    if (hasNew) {
+      const loadings = rawGroup.loadings
+      if (rawGroup.basis !== 'invested_weight' || !loadings || typeof loadings !== 'object' || Array.isArray(loadings))
+        throw new Error('l4_plan_exposure_group_invalid')
+      const loadingEntries = Object.entries(loadings as Record<string, unknown>)
+      if (!loadingEntries.length || loadingEntries.some(([symbol, value]) => !Object.hasOwn(plan.targets, symbol) || !amount(value)))
+        throw new Error('l4_plan_exposure_group_invalid')
+      const hasLower = rawGroup.lower !== null && rawGroup.lower !== undefined
+      const hasUpper = rawGroup.upper !== null && rawGroup.upper !== undefined
+      if ((!hasLower && !hasUpper)
+        || (hasLower && !amount(rawGroup.lower))
+        || (hasUpper && !amount(rawGroup.upper))
+        || (hasLower && hasUpper && (rawGroup.lower as number) > (rawGroup.upper as number)))
+        throw new Error('l4_plan_exposure_group_invalid')
+      if ((hasLower && !amount(rawGroup.effective_lower_rhs))
+        || (!hasLower && rawGroup.effective_lower_rhs !== null && rawGroup.effective_lower_rhs !== undefined)
+        || (hasUpper && !amount(rawGroup.effective_upper_rhs))
+        || (!hasUpper && rawGroup.effective_upper_rhs !== null && rawGroup.effective_upper_rhs !== undefined))
+        throw new Error('l4_plan_exposure_group_invalid')
+      if (hasLower) {
+        const lb = rawGroup.lower as number
+        const rLower = rawGroup.effective_lower_rhs as number
+        const cLower = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - lb) * (plan.targets[symbol].locked ? plan.targets[symbol].current_weight : 0), 0)
+        const expectedRLower = Math.min(0, cLower)
+        const lhsLower = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - lb) * plan.weights[symbol], 0)
+        if (Math.abs(rLower - expectedRLower) > 1e-8 || lhsLower < rLower - 1e-8)
+          throw new Error('l4_plan_group_limit_exceeded')
+      }
+      if (hasUpper) {
+        const ub = rawGroup.upper as number
+        const rUpper = rawGroup.effective_upper_rhs as number
+        const cUpper = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - ub) * (plan.targets[symbol].locked ? plan.targets[symbol].current_weight : 0), 0)
+        const expectedRUpper = Math.max(0, cUpper)
+        const lhsUpper = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - ub) * plan.weights[symbol], 0)
+        if (Math.abs(rUpper - expectedRUpper) > 1e-8 || lhsUpper > rUpper + 1e-8)
+          throw new Error('l4_plan_group_limit_exceeded')
+      }
+      continue
+    }
+    const symGroup = group as L4SymbolExposureGroup
+    if (!Array.isArray(symGroup.symbols) || !symGroup.symbols.length
+      || new Set(symGroup.symbols).size!==symGroup.symbols.length
+      || symGroup.symbols.some(symbol=>!Object.hasOwn(plan.targets,symbol))
+      || !amount(symGroup.cap) || symGroup.cap<0 || symGroup.cap>1
+      || !amount(symGroup.effective_cap) || !amount(symGroup.locked_inherited_weight))
+      throw new Error('l4_plan_exposure_group_invalid')
+    const locked=symGroup.symbols.reduce((total,symbol)=>total+(plan.targets[symbol].locked?plan.targets[symbol].current_weight:0),0)
+    const exposure=symGroup.symbols.reduce((total,symbol)=>total+plan.weights[symbol],0)
+    if (Math.abs(symGroup.locked_inherited_weight-locked)>1e-8
+      || Math.abs(symGroup.effective_cap-Math.max(symGroup.cap,locked))>1e-8
+      || exposure>symGroup.effective_cap+1e-8) throw new Error('l4_plan_group_limit_exceeded')
   }
   for(const group of Object.values(c.membership_groups ?? {})) {
     if(!Array.isArray(group.symbols) || !group.symbols.length || new Set(group.symbols).size!==group.symbols.length
@@ -128,11 +375,15 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
     if(group.inherited_count!==inherited || group.effective_count!==Math.max(group.max_count,inherited)
       || group.symbols.filter(s=>plan.weights[s]>WEIGHT_SUPPORT).length>group.effective_count) throw new Error('l4_membership_limit_exceeded')
   }
-  for(const pair of c.excluded_pairs ?? []) {
-    if(!Array.isArray(pair) || pair.length!==2 || pair[0]===pair[1] || pair.some(s=>!plan.targets[s]))
-      throw new Error('l4_excluded_pair_invalid')
-    const inherited=pair.every(s=>plan.targets[s].current_weight>0)
-    if(inherited ? pair.some(s=>plan.weights[s]>plan.targets[s].current_weight+1e-8) : pair.every(s=>plan.weights[s]>WEIGHT_SUPPORT))
+  const targetSymbols = entries.map(([symbol]) => symbol)
+  if (plan.schema_version === 'l4-portfolio-plan-v2'
+    && (!Object.hasOwn(c, 'excluded_pairs_v2') || c.excluded_pairs_v2 === undefined
+      || (Object.hasOwn(c, 'excluded_pairs') && c.excluded_pairs !== undefined))) {
+    throw new Error('l4_excluded_pair_invalid')
+  }
+  for (const pair of decodeExcludedPairs(c, targetSymbols)) {
+    const inherited = pair.every(s => plan.targets[s].current_weight > 0)
+    if (inherited ? pair.some(s => plan.weights[s] > plan.targets[s].current_weight + 1e-8) : pair.every(s => plan.weights[s] > WEIGHT_SUPPORT))
       throw new Error('l4_pair_limit_exceeded')
   }
   // Locked floor (Wei 11/30): locked holdings above E keep the plan alive without buying headroom; the de-risk
@@ -140,6 +391,53 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
   const lockedExposure = entries.reduce((total,[,target]) => total + (target.locked ? target.current_weight : 0), 0)
   if (sum > Math.max(c.exposure_cap, lockedExposure) + 1e-8 || (c.max_positions !== null && count > c.max_positions))
     throw new Error('l4_plan_portfolio_limit_exceeded')
+  if (plan.halted_holdings !== undefined) {
+    if (!Array.isArray(plan.halted_holdings) || plan.halted_holdings.length === 0) {
+      throw new Error('l4_plan_halted_holdings_invalid')
+    }
+    const seenHalted = new Set<string>()
+    for (const item of plan.halted_holdings) {
+      const target = item && typeof item.symbol === 'string' ? plan.targets[item.symbol] : undefined
+      const validPriceDate = typeof item?.price_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.price_date)
+      const validHaltStart = typeof item?.halt_start_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.halt_start_date)
+      // Card #208 (SPEC Appendix #10): EOD/prior-day halts require price_date < signal_date;
+      // intraday L4 context refresh on halt day 1 may have halt_start_date > signal_date and price_date <= signal_date (< halt_start_date).
+      const validDates = validPriceDate && validHaltStart
+        && item.price_date <= plan.signal_date
+        && (item.halt_start_date <= plan.signal_date
+          ? item.price_date < plan.signal_date
+          : item.price_date < item.halt_start_date)
+      const validRawPrice = item?.raw_price === undefined || (amount(item.raw_price) && item.raw_price > 0)
+      const validRatio = item?.exchange_ratio === undefined || (amount(item.exchange_ratio) && item.exchange_ratio > 0)
+      const validRefund = item?.cash_refund_per_share === undefined || (amount(item.cash_refund_per_share) && item.cash_refund_per_share >= 0)
+      if (!item || typeof item.symbol !== 'string' || !item.symbol || seenHalted.has(item.symbol)
+        || !target || !target.locked
+        || !amount(item.price) || item.price <= 0
+        || !validRawPrice || !validRatio || !validRefund
+        || item.source !== 'halted_last_close'
+        || !validDates
+        || typeof item.official_source !== 'string'
+        || !['official.twse_halt', 'official.tpex_halt', 'official.corporate_suspension'].includes(item.official_source)) {
+        throw new Error('l4_plan_halted_holdings_invalid')
+      }
+      seenHalted.add(item.symbol)
+    }
+  }
+  // Card #231: validate forbidden_buy_reasons when present on v1/v2 plans; legacy plans without it remain readable.
+  if (plan.forbidden_buy_reasons !== undefined) {
+    const reasons = plan.forbidden_buy_reasons
+    if (!reasons || typeof reasons !== 'object' || Array.isArray(reasons) || !Array.isArray(plan.forbidden_buys))
+      throw new Error('l4_plan_forbidden_buy_reasons_invalid')
+    const forbidden = plan.forbidden_buys
+    if (forbidden.some(s => typeof s !== 'string' || !s || !Object.hasOwn(plan.targets, s))
+      || new Set(forbidden).size !== forbidden.length)
+      throw new Error('l4_plan_forbidden_buy_reasons_invalid')
+    const reasonEntries = Object.entries(reasons)
+    if (reasonEntries.length !== forbidden.length
+      || reasonEntries.some(([s, r]) => typeof r !== 'string' || r.trim().length === 0 || !Object.hasOwn(plan.targets, s))
+      || forbidden.some(s => !Object.hasOwn(reasons, s)))
+      throw new Error('l4_plan_forbidden_buy_reasons_invalid')
+  }
   return plan
 }
 
@@ -172,6 +470,7 @@ export async function storeL4PortfolioPlan(env: Bindings, raw: unknown) {
   const payload = JSON.stringify(plan)
   const anchor=plan.account_anchor
   if (!anchor || !Number.isSafeInteger(anchor.order_watermark) || !amount(anchor.cash) || !Array.isArray(anchor.positions)) throw new Error('l4_plan_account_anchor_missing')
+  const payloadBytes = await assertL4PlanPayloadWithinMaxBytes(env, plan, payload, 'store_l4_portfolio_plan')
   await db.batch([
     db.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json) VALUES(?,?,?,?,?,?) ON CONFLICT(plan_id) DO NOTHING')
       .bind(plan_id, plan.account_id, plan.signal_date, plan.policy_identity, envelope.allocation_snapshot_id, payload),
@@ -196,6 +495,7 @@ export async function storeL4PortfolioPlan(env: Bindings, raw: unknown) {
     throw new Error('l4_plan_immutable_conflict')
   const head = await db.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>()
   if (head?.plan_id !== plan_id) throw new Error('l4_plan_concurrent_change_retry')
+  await warnIfL4PlanPayloadExceedsThreshold(env, plan, payloadBytes, 'store_l4_portfolio_plan')
   return { status: 'stored', plan_id }
 }
 
@@ -345,7 +645,8 @@ export function l4TargetExecutionDecision(input: {
   })
   const exposure = Math.min(p.constraints.exposure_cap, input.riskExposureCap)
   const free = Math.max(0, input.cash - (input.reservedCash ?? 0))
-  const groupRemaining = Object.values(p.constraints.exposure_groups ?? {}).filter(group=>group.symbols.includes(input.symbol))
+  const groupRemaining = Object.values(p.constraints.exposure_groups ?? {})
+    .filter((group): group is L4SymbolExposureGroup => isSymbolExposureGroup(group) && group.symbols.includes(input.symbol))
     .map(group=>group.effective_cap*input.nav-input.holdings.filter(h=>group.symbols.includes(h.symbol)).reduce((sum,h)=>sum+value(h),0))
   const continuation=input.continuation
   if(continuation) {
@@ -366,12 +667,23 @@ export function l4TargetExecutionDecision(input: {
     && continuation.authorization.requestedShares*continuation.authorization.maxPrice < input.minPositionValue+continuation.authorization.maxPrice)
   const nameRoom = minimumOrderAuthorization ? Math.max(targetValue-current, continuationBudget) : targetValue-current
   const grossBudget = Math.max(0, Math.min(nameRoom, ...accountRoom))
+  const originalTarget = p.targets[input.symbol]
+  const zeroedByDailyReview = Boolean(
+    p.execution_review
+    && !continuation
+    && target
+    && originalTarget
+    && originalTarget.weight > WEIGHT_SUPPORT
+    && target.weight === 0,
+  )
   const full = !held && input.holdings.filter(h => h.shares>0).length >= input.maxPositions
   const existingDailyPosition = Boolean(p.execution_review && held && held.shares>0 && (!continuation || continuation.remainingShares<=0))
   const blocked = !target || target.locked || input.hardVeto || full || grossBudget<=0 || existingDailyPosition
   return { symbol: input.symbol, action: blocked ? 'skip' : held ? 'add' : 'buy',
     reason: !target ? 'l4_target_missing' : target.locked ? 'l4_target_locked' : input.hardVeto ? 'l4_hard_risk_veto'
-      : existingDailyPosition ? 'daily_plan_existing_position' : full ? 'l4_unsold_position_capacity' : grossBudget<=0 ? 'l4_target_met_or_cash_reserved' : 'l4_target_reconciliation',
+      : existingDailyPosition ? 'daily_plan_existing_position'
+      : zeroedByDailyReview && grossBudget<=0 ? 'l4_target_zeroed_by_daily_review'
+      : full ? 'l4_unsold_position_capacity' : grossBudget<=0 ? 'l4_target_met_or_cash_reserved' : 'l4_target_reconciliation',
     budgetCap: blocked ? 0 : grossBudget, targetPositionValue: targetValue, currentPositionValue: current,
     // The same account room without the plan's name target, capped at maxSingleNamePct (Wei 12/07 minimum-order top-up).
     ...(input.hardNameCap === undefined ? {} : { minOrderHeadroom: blocked || !(input.hardNameCap >= 0) ? 0

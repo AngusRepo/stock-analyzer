@@ -84,12 +84,34 @@ def validate_source_schema(snapshot):
                 or exchange.get('ex_date') != action['ex_date']
                 or exchange.get('stock_per_share') != action['share_conversion_ratio']):
             raise ValueError('corporate_source_fraction_exchange_identity_mismatch')
+    suspensions = snapshot.get('suspensions')
+    if suspensions is not None:
+        if not isinstance(suspensions, list):
+            raise ValueError('corporate_source_suspensions_invalid')
+        for item in suspensions:
+            try:
+                stop_dt = date.fromisoformat(item['stop_date'])
+                resume_dt = date.fromisoformat(item['resume_date'])
+                valid_susp = (
+                    isinstance(item, dict)
+                    and item.get('symbol') in snapshot['covered_symbols']
+                    and stop_dt < resume_dt
+                    and item.get('official_source') == 'official.corporate_suspension'
+                    and item.get('kind') in ('capital_reduction', 'par_value_change', 'etf_split', 'exchange')
+                )
+            except (KeyError, TypeError, ValueError):
+                valid_susp = False
+            if not valid_susp:
+                raise ValueError('corporate_source_suspensions_invalid')
 
 
 def materialize_corporate_source(*, session_date: str, scope_id: str, symbols: list[str],
                                 outstanding_action_ids: list[str], objects, reader=None, clock=None,
-                                historical_cash_dates=None) -> dict:
+                                historical_cash_dates=None, catchup_session_date: str | None = None) -> dict:
     day = date.fromisoformat(session_date)
+    catchup_day = date.fromisoformat(catchup_session_date) if catchup_session_date is not None else None
+    if catchup_day is not None and not (day < catchup_day):
+        raise ValueError('corporate_source_catchup_date_invalid')
     if not re.fullmatch(r'paper-account-1|paired-[a-f0-9]{64}', scope_id):
         raise ValueError('corporate_source_scope_invalid')
     symbols, outstanding = sorted(set(symbols)), sorted(set(outstanding_action_ids))
@@ -118,12 +140,28 @@ def materialize_corporate_source(*, session_date: str, scope_id: str, symbols: l
         return record
     old = objects.lookup_delivery(delivery_id)
     if old:
-        return verify(objects.get(old))
+        existing = objects.get(old)
+        if catchup_day is not None:
+            # Card #208 (r3 F2 / SPEC Appendix #15): if the missed day already has a sealed
+            # delivery covering all requested symbols, reuse it without requiring identical request set.
+            if existing['identity'] != identity:
+                raise ValueError('corporate_source_frozen_scope_changed')
+            if existing['snapshot_checksum'] != digest(existing['snapshot']):
+                raise ValueError('corporate_source_snapshot_corrupt')
+            validate_source_schema(existing['snapshot'])
+            if existing['snapshot']['blockers']:
+                raise ValueError('corporate_source_blocked_delivery')
+            if not set(symbols) - set(existing['snapshot'].get('covered_symbols', [])):
+                return existing
+        else:
+            return verify(existing)
     clock = clock or (lambda: datetime.now(timezone.utc))
     started = clock()
+    live_day = catchup_day or day
+    live_session_date = catchup_session_date or session_date
     def before_open(value):
-        return (value.tzinfo is not None and value.astimezone(TW).date() == day
-                and value < _timestamp(session_date + 'T01:00:00Z'))
+        return (value.tzinfo is not None and value.astimezone(TW).date() == live_day
+                and value < _timestamp(live_session_date + 'T01:00:00Z'))
     if not before_open(started):
         raise ValueError('corporate_source_live_preopen_required')
     if symbols:
@@ -154,6 +192,10 @@ def materialize_corporate_source(*, session_date: str, scope_id: str, symbols: l
         # authority. No account has consumed it; a new preopen attempt is safe.
         objects.put({**record, 'ready_for_accounting': False})
         raise ValueError('corporate_source_blocked_before_publication')
+    if catchup_day is not None and old:
+        # Never overwrite an already-published historical delivery pointer; store as audit object and return.
+        objects.put({**record, 'catchup_for_session_date': catchup_session_date})
+        return record
     key = objects.put(record)
     authoritative = objects.publish_delivery(delivery_id, key)
     # First writer wins even when two live fetches return identical economic

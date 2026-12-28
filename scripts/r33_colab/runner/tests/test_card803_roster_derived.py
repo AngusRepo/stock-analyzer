@@ -550,11 +550,13 @@ class TestRosterMutationAndShimC3Propagation:
             assert tree_chall_slug in default_slugs
             assert tree_chall_slug not in non_tree_slugs
 
+        ff_release_models = ("MASTER", "MASTER_RESID3", "ModernNCA") if run_mode == "full_fit" else None
         c2_prefixes = default_writable_prefixes(
             run_mode=run_mode,
             cohort_id="r33-2027-01",
             prep_prefix=prep_prefix,
             window_ids=(0, 1),
+            release_models=ff_release_models,
             repo_root=repo_21,
         )
         c3_prefixes = derive_allowed_outbox_prefixes_from_shim(
@@ -562,6 +564,7 @@ class TestRosterMutationAndShimC3Propagation:
             cohort_id="r33-2027-01",
             prep_prefix=prep_prefix,
             window_ids=(0, 1),
+            release_models=ff_release_models,
             repo_root=repo_21,
         )
 
@@ -573,17 +576,21 @@ class TestRosterMutationAndShimC3Propagation:
                 writable_prefixes=c2_prefixes,
             )
         )
-        new_family_paths = (
+        new_family_paths: tuple[str, ...] = (
             "universal/master/v1.pt",
             "universal/master/metadata_r33-2027-01-w0.json",
             "universal/master_resid3/v1.pt",
             "universal/master_resid3/metadata_r33-2027-01-w0.json",
             "universal/modernnca/v1.pt",
             "universal/modernnca/metadata_r33-2027-01-w0.json",
-            f"{prep_prefix}/lightgbm_notech/metadata_r33-2027-01-w0.json",
-            f"{prep_prefix}/lightgbm_chipfund/metadata_r33-2027-01-w0.json",
-            f"{prep_prefix}/lightgbm_h20/metadata_r33-2027-01-w0.json",
         )
+        if run_mode == "oof":
+            new_family_paths = (
+                *new_family_paths,
+                f"{prep_prefix}/lightgbm_notech/metadata_r33-2027-01-w0.json",
+                f"{prep_prefix}/lightgbm_chipfund/metadata_r33-2027-01-w0.json",
+                f"{prep_prefix}/lightgbm_h20/metadata_r33-2027-01-w0.json",
+            )
         for rel in new_family_paths:
             store.write_bytes(rel, b"artifact-bytes")
             ok, reason = classify_outbox_path(rel, allowed_prefixes=c3_prefixes)
@@ -594,8 +601,9 @@ class TestRosterMutationAndShimC3Propagation:
         assert set(filtered.included) == set(new_family_paths)
         assert filtered.excluded == {}
 
-        # Under nested prep_prefix, tree challengers MUST remain blocked from `universal/<tree_slug>/`.
-        if prep_prefix != "universal":
+        # Under nested prep_prefix (OOF) or when unlisted in release_models (full_fit),
+        # tree challengers MUST remain blocked from `universal/<tree_slug>/`.
+        if prep_prefix != "universal" or run_mode == "full_fit":
             for blocked_tree in (
                 "universal/lightgbm_notech/v1.txt",
                 "universal/lightgbm_chipfund/v1.txt",

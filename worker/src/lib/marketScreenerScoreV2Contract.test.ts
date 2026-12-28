@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { scoreMultiFactor } from './marketScreener'
+import {
+  SCREENER_NEWS_SENTIMENT_SCORE_ENABLED,
+  applyFormalScreenerNewsSentiment,
+  scoreMultiFactor,
+} from './marketScreener'
 import { applyScoreV2NewsThemeAdjustment } from './screenerPostRouteOverlays'
 import type { CanonicalScreenerPrice } from './screenerMarketData'
 
@@ -169,5 +173,62 @@ for (let index = 0; index < 5; index++) {
   assert(
     !marketScreenerSource.includes('c.score += buzzBonus') && !overlaySource.includes('c.score += buzzBonus'),
     'news/theme buzz must not bypass Score V2 components',
+  )
+
+  // Wei 2026-12-05 / board#32 CR r2 F1: formal screener must keep TW news sentiment shadow-only (fixed off, no KV switch).
+  assert(
+    SCREENER_NEWS_SENTIMENT_SCORE_ENABLED === false,
+    'SCREENER_NEWS_SENTIMENT_SCORE_ENABLED must stay fixed false (shadow-only)',
+  )
+  assert(
+    marketScreenerSource.includes('applyFormalScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg)'),
+    'formal screener Step 4a must route through applyFormalScreenerNewsSentiment',
+  )
+  assert(
+    (marketScreenerSource.match(/applyScreenerNewsSentiment\(/g) ?? []).length === 1,
+    'marketScreener.ts must invoke applyScreenerNewsSentiment only inside applyFormalScreenerNewsSentiment',
+  )
+  assert(
+    marketScreenerSource.includes('newsSentimentScoreEnabled: SCREENER_NEWS_SENTIMENT_SCORE_ENABLED'),
+    'formal screener overlay packet policy must seal SCREENER_NEWS_SENTIMENT_SCORE_ENABLED',
+  )
+  assert(
+    !marketScreenerSource.includes('sc.newsSentimentScoreEnabled') &&
+      !tradingConfigSource.includes('newsSentimentScoreEnabled'),
+    'screener news sentiment must not read or declare a trading:config KV switch',
+  )
+  const kvManifestSource = readFileSync(join(process.cwd(), '../config/kv/manifest.json'), 'utf8')
+  assert(
+    !kvManifestSource.includes('newsSentimentScoreEnabled'),
+    'config/kv/manifest.json must not declare screener.newsSentimentScoreEnabled without a prepare-* flow',
+  )
+  const formalCandidates = [
+    { symbol: '2330', name: 'TSMC', score: scored.base_score, reason: 'base', score_components: scored.score_components },
+    { symbol: '2317', name: 'Hon Hai', score: scored.base_score, reason: 'base', score_components: scored.score_components },
+  ]
+  const formalBefore = JSON.stringify(formalCandidates)
+  const formalEvents = applyFormalScreenerNewsSentiment(
+    formalCandidates,
+    new Set(['2330', '2317']),
+    [
+      { symbol: '2330', sentiment: 'negative', cnt: 3 },
+      { symbol: '2317', sentiment: 'positive', cnt: 4 },
+    ],
+  )
+  assert(
+    JSON.stringify(formalCandidates) === formalBefore,
+    'formal screener news sentiment must leave candidate scores and score_components untouched',
+  )
+  assert(
+    formalEvents.length === 2 &&
+      formalEvents[0].reasonCode === 'negative_news_sentiment_shadow' &&
+      formalEvents[0].evidence?.enabled === false &&
+      formalEvents[0].evidence?.appliedDelta === 0 &&
+      formalEvents[0].evidence?.wouldApplyDelta === -3 &&
+      formalEvents[1].reasonCode === 'positive_news_sentiment_shadow' &&
+      formalEvents[1].evidence?.enabled === false &&
+      formalEvents[1].evidence?.appliedDelta === 0 &&
+      formalEvents[1].evidence?.wouldApplyDelta === 0,
+    'formal screener news sentiment must emit shadow-only events with enabled=false and appliedDelta=0',
   )
 }

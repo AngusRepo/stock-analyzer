@@ -2,6 +2,8 @@
 import type { PortfolioRiskMetric, PortfolioRiskResponse } from './api'
 import type { StatusTone } from './colorTokens'
 import { formatDateShort, formatNumber } from './format'
+import { formatSectorLabel } from './sectorLabel'
+import { marketRiskShield, tradingMarketRisk, type TradingMarketRisk } from './marketRiskLevel'
 
 export type BandKind = 'safe' | 'warn' | 'danger' | 'plain'
 export type BulletView = {
@@ -30,6 +32,48 @@ export type NavHeaderView = {
   staleNote: string | null
   warm: boolean
   levelText: string | null
+}
+
+export type MarketRiskHeaderView =
+  | { state: 'error'; label: string }
+  | { state: 'loading'; label: string }
+  | {
+      state: 'ready'
+      trading: TradingMarketRisk
+      shield: 'alert' | 'check' | 'neutral'
+      lightLabel: string | null
+      scoreText: string | null
+      summaryText: string
+      staleError: boolean
+    }
+
+/**
+ * 組合風險標題列的市場風險燈號＋分數（資料一律走 marketApi.riskRuntime ＋ tradingMarketRisk，不另算一套）。
+ * fail-closed：讀取失敗且無舊資料時明確回 state='error'，絕不顯示成正常或拿其他欄位充數；
+ * 已有舊資料但背景重抓失敗時標記 staleError=true，提醒使用者更新失敗並提供重試。
+ */
+export function marketRiskHeaderView(
+  riskPayload: unknown,
+  options: { isError?: boolean; isLoading?: boolean } = {},
+): MarketRiskHeaderView {
+  if (options.isError && !riskPayload) {
+    return { state: 'error', label: '讀取失敗' }
+  }
+  if (options.isLoading && !riskPayload) {
+    return { state: 'loading', label: '載入中' }
+  }
+  const trading = tradingMarketRisk(riskPayload)
+  const shield = marketRiskShield(trading)
+  const lightLabel = trading.level ? HEADER_LEVEL_LABEL[trading.level] ?? null : null
+  const scoreText = trading.score != null ? `${Math.round(trading.score)}／100` : null
+  const summaryText = lightLabel && scoreText
+    ? `市場風險 ${lightLabel} · ${scoreText}`
+    : lightLabel && trading.status === 'blocked'
+      ? `市場風險 ${lightLabel} · ${trading.label}`
+      : lightLabel
+        ? `市場風險 ${lightLabel}`
+        : `市場風險 ${trading.label}`
+  return { state: 'ready', trading, shield, lightLabel, scoreText, summaryText, staleError: Boolean(options.isError && riskPayload) }
 }
 
 /** 組合風險面板標頭：{收盤日} 收盤價 · NAV $x（{快照日} 快照）；快照落後時附琥珀色「快照落後」與 tooltip 說明。 */
@@ -117,7 +161,7 @@ function sectorDetail(m: PortfolioRiskMetric, risk: PortfolioRiskResponse): stri
   const topSymbols: string[] = d.symbols ?? []
   const uncategorized: string[] = d.uncategorized ?? []
   const noRow: string[] = d.no_stocks_row ?? []
-  const parts = [`${d.sector}：${topSymbols.join('、')}`]
+  const parts = [`${formatSectorLabel(d.sector)}：${topSymbols.join('、')}`]
   const blank = uncategorized.filter((s) => !noRow.includes(s))
   if (blank.length) parts.push(`${blank.join('、')} 無產業分類，不計入`)
   if (noRow.length) parts.push(`${noRow.join('、')} 無 stocks 資料，不計入`)

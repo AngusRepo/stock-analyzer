@@ -357,7 +357,7 @@ def build_oof_outbox_fixture(
 
         challenger_metrics: dict[str, Any] = {}
         for c_idx, (slot, ch_name) in enumerate(sorted(active_challengers.items())):
-            if ch_name == "LightGBM_NOETF":
+            if ch_name in ("LightGBM_NOETF", "LightGBM_NOETF_CRASH"):
                 ch_pairs = [(d, s) for d, s in zip(row_dates, row_syms) if not s.startswith("00")]
             else:
                 ch_pairs = list(zip(row_dates, row_syms))

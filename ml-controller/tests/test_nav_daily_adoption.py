@@ -52,15 +52,16 @@ def test_actual_dispatch_budget_covers_nested_verification_and_timeout_is_not_cl
     assert result['training_dispatched'] is False
 
 
-@pytest.mark.parametrize('decision,expected', [('PASS', 'incomplete'), ('HOLD', 'no_adoption_due'), ('PENDING', 'no_adoption_due')])
+@pytest.mark.parametrize('decision,expected', [('PASS', 'retired'), ('HOLD', 'no_adoption_due'), ('PENDING', 'no_adoption_due')])
 def test_l3_real_candidate_state_is_not_silently_erased_from_adoption(decision, expected):
     from services.paired_nav_daily_adoption import run_daily_ev_adoption
-    result = asyncio.run(run_daily_ev_adoption(candidates=[entry(owner='ensemble', state='candidate', decision=decision)],
-        business_date='2026-09-09'))
-    assert result['status'] == expected
+    candidates = [entry(owner='ensemble', state='candidate', decision=decision)]
     if decision == 'PASS':
-        assert result['stage'] == 'ensemble_publication'
-        assert result['error_type'] == 'KeyError'  # Deliberately incomplete fixture, no external I/O.
+        with pytest.raises(ValueError, match='^nav_ensemble_daily_adoption_retired$'):
+            asyncio.run(run_daily_ev_adoption(candidates=candidates, business_date='2026-09-09'))
+    else:
+        result = asyncio.run(run_daily_ev_adoption(candidates=candidates, business_date='2026-09-09'))
+        assert result['status'] == expected
 
 
 def acknowledged(payload, error=None):

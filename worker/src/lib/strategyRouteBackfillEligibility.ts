@@ -1,7 +1,17 @@
 import { CANONICAL_SELECTION_LABEL_SCHEMA_VERSION } from './canonicalSelectionLabels'
+import {
+  createLearningReadPacer,
+  type LearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 import { MATRIX_RUN_SUMMARY_CHALLENGER_VERSION, matrixRunSummaryUsableInline } from './strategyLabelMatrixRunSummary'
 import { buildStrategyFormalMatureCompatibilitySql } from './selectionReferenceEvidence'
 import { STRATEGY_ROUTE_AFFINITY_VERSION, STRATEGY_ROUTE_CHALLENGER_VERSION } from './strategyRouteCalibration'
+
+export type StrategyRouteBackfillEligibilityPacingOptions = Omit<
+  LearningReadPacingOptions,
+  'stage' | 'pagePauseMs' | 'assertLease'
+>
 
 type EligibilityRow = {
   signal_date: string
@@ -179,7 +189,15 @@ export async function projectStrategyRouteMaturity(
 export async function auditStrategyRouteBackfillEligibility(
   db: D1Database,
   asOfDate: string,
-  options: { startDate?: string; persist?: boolean; canonicalRunIds?: Record<string, string>; pagePauseMs?: number } = {},
+  options: {
+    startDate?: string
+    persist?: boolean
+    canonicalRunIds?: Record<string, string>
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: StrategyRouteBackfillEligibilityPacingOptions
+    pacer?: LearningReadPacer
+  } = {},
 ): Promise<StrategyRouteBackfillEligibility[]> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(asOfDate)) throw new Error(`invalid_strategy_route_eligibility_date:${asOfDate}`)
   const startDate = /^\d{4}-\d{2}-\d{2}$/.test(String(options.startDate ?? ''))
@@ -291,133 +309,146 @@ export async function auditStrategyRouteBackfillEligibility(
   `
   const heads = Object.entries(canonicalRunIds)
   const rows: EligibilityRow[] = []
-  const pagePauseMs = options.pagePauseMs ?? ROUTE_ELIGIBILITY_PAGE_PAUSE_MS
-  for (let offset = 0; offset < heads.length; offset += ROUTE_ELIGIBILITY_HEADS_PER_STATEMENT) {
-    if (offset > 0 && pagePauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pagePauseMs))
-    const page = Object.fromEntries(heads.slice(offset, offset + ROUTE_ELIGIBILITY_HEADS_PER_STATEMENT))
-    const result = await db.prepare(sql).bind(
-      JSON.stringify(page),
-      startDate,
-      asOfDate,
-      ...formalMatureCompatibility.binds,
-      CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
-      asOfDate,
-      STRATEGY_ROUTE_AFFINITY_VERSION,
-      STRATEGY_ROUTE_CHALLENGER_VERSION,
-      STRATEGY_ROUTE_CHALLENGER_VERSION,
-    ).all<EligibilityRow>()
-    rows.push(...(result.results ?? []))
-  }
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'route_backfill_eligibility',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  let completed = false
+  try {
+    for (let offset = 0; offset < heads.length; offset += ROUTE_ELIGIBILITY_HEADS_PER_STATEMENT) {
+      const page = Object.fromEntries(heads.slice(offset, offset + ROUTE_ELIGIBILITY_HEADS_PER_STATEMENT))
+      const result = await pacer.runPage(() => db.prepare(sql).bind(
+        JSON.stringify(page),
+        startDate,
+        asOfDate,
+        ...formalMatureCompatibility.binds,
+        CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
+        asOfDate,
+        STRATEGY_ROUTE_AFFINITY_VERSION,
+        STRATEGY_ROUTE_CHALLENGER_VERSION,
+        STRATEGY_ROUTE_CHALLENGER_VERSION,
+      ).all<EligibilityRow>())
+      rows.push(...(result.results ?? []))
+    }
 
-  const output = rows.map((row): StrategyRouteBackfillEligibility => {
-    const referenceRows = count(row.reference_rows)
-    const matureLabelRows = count(row.mature_label_rows)
-    const rejectedLabelRows = count(row.rejected_label_rows)
-    const matrixRows = count(row.matrix_rows)
-    const expectedMatrixRows = count(row.expected_matrix_rows)
-    const evaluableMatrixRows = count(row.evaluable_matrix_rows)
-    const matchedMatrixRows = count(row.matched_matrix_rows)
-    const challengerAffinityRows = count(row.challenger_affinity_rows)
-    const thresholdMarginRows = count(row.threshold_margin_rows)
-    const challengerRouteRows = count(row.challenger_route_rows)
-    const blockers: string[] = []
-    if (referenceRows <= 0) {
-      blockers.push('canonical_reference_empty')
-      blockers.push('canonical_reference_carrier_missing')
-      blockers.push('full_route_pit_inputs_not_persisted')
-    } else {
-      if (matureLabelRows + rejectedLabelRows < referenceRows) blockers.push('outcome_not_mature')
-      if (matureLabelRows + rejectedLabelRows > referenceRows) blockers.push('outcome_resolution_overlap')
-      if (challengerAffinityRows !== referenceRows) blockers.push('challenger_affinity_version_missing')
-      if (evaluableMatrixRows <= 0) blockers.push('strategy_matrix_no_evaluable_cells')
-      if (matchedMatrixRows <= 0) blockers.push('strategy_matrix_no_strategy_hits')
-      if (thresholdMarginRows !== matchedMatrixRows) blockers.push('threshold_margin_evidence_incomplete')
-      if (challengerRouteRows !== referenceRows) {
+    const output = rows.map((row): StrategyRouteBackfillEligibility => {
+      const referenceRows = count(row.reference_rows)
+      const matureLabelRows = count(row.mature_label_rows)
+      const rejectedLabelRows = count(row.rejected_label_rows)
+      const matrixRows = count(row.matrix_rows)
+      const expectedMatrixRows = count(row.expected_matrix_rows)
+      const evaluableMatrixRows = count(row.evaluable_matrix_rows)
+      const matchedMatrixRows = count(row.matched_matrix_rows)
+      const challengerAffinityRows = count(row.challenger_affinity_rows)
+      const thresholdMarginRows = count(row.threshold_margin_rows)
+      const challengerRouteRows = count(row.challenger_route_rows)
+      const blockers: string[] = []
+      if (referenceRows <= 0) {
+        blockers.push('canonical_reference_empty')
+        blockers.push('canonical_reference_carrier_missing')
         blockers.push('full_route_pit_inputs_not_persisted')
-        blockers.push('challenger_route_score_missing')
+      } else {
+        if (matureLabelRows + rejectedLabelRows < referenceRows) blockers.push('outcome_not_mature')
+        if (matureLabelRows + rejectedLabelRows > referenceRows) blockers.push('outcome_resolution_overlap')
+        if (challengerAffinityRows !== referenceRows) blockers.push('challenger_affinity_version_missing')
+        if (evaluableMatrixRows <= 0) blockers.push('strategy_matrix_no_evaluable_cells')
+        if (matchedMatrixRows <= 0) blockers.push('strategy_matrix_no_strategy_hits')
+        if (thresholdMarginRows !== matchedMatrixRows) blockers.push('threshold_margin_evidence_incomplete')
+        if (challengerRouteRows !== referenceRows) {
+          blockers.push('full_route_pit_inputs_not_persisted')
+          blockers.push('challenger_route_score_missing')
+        }
+      }
+      if (expectedMatrixRows <= 0 || matrixRows !== expectedMatrixRows) blockers.push('canonical_strategy_matrix_missing')
+      const status = blockers.length === 1 && blockers[0] === 'outcome_not_mature'
+        ? 'pending_maturity'
+        : blockers.length
+          ? 'unavailable'
+          : 'eligible'
+      return {
+        signalDate: row.signal_date,
+        producerRunId: row.producer_run_id,
+        status,
+        referenceRows,
+        matureLabelRows,
+        rejectedLabelRows,
+        matrixRows,
+        evaluableMatrixRows,
+        matchedMatrixRows,
+        challengerAffinityRows,
+        thresholdMarginRows,
+        challengerRouteRows,
+        blockers,
+      }
+    })
+
+    if (options.persist !== false) {
+      await options.assertLease?.()
+      await pacer.runPage(() => db.prepare(`
+        UPDATE strategy_route_backfill_eligibility_v1
+           SET status='unavailable',
+               blocker_json='["superseded_noncanonical_run"]',
+               audited_as_of_date=?,
+               updated_at=CURRENT_TIMESTAMP
+         WHERE signal_date BETWEEN ? AND ?
+           AND NOT EXISTS (
+             SELECT 1 FROM json_each(?) h
+              WHERE h.key=strategy_route_backfill_eligibility_v1.signal_date
+                AND CAST(h.value AS TEXT)=strategy_route_backfill_eligibility_v1.producer_run_id
+           )
+      `).bind(asOfDate, startDate, asOfDate, canonicalRunIdsJson).run())
+      for (let offset = 0; offset < output.length; offset += 100) {
+        const chunk = output.slice(offset, offset + 100).map((row) => db.prepare(`
+          INSERT INTO strategy_route_backfill_eligibility_v1 (
+            signal_date, producer_run_id, route_version, affinity_version,
+            status, reference_rows, mature_label_rows,
+            rejected_label_rows,
+            matrix_rows, evaluable_matrix_rows, matched_matrix_rows, challenger_affinity_rows,
+            threshold_margin_rows, challenger_route_rows, blocker_json, audited_as_of_date
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(signal_date, producer_run_id) DO UPDATE SET
+            status=excluded.status,
+            route_version=excluded.route_version,
+            affinity_version=excluded.affinity_version,
+            reference_rows=excluded.reference_rows,
+            mature_label_rows=excluded.mature_label_rows,
+            rejected_label_rows=excluded.rejected_label_rows,
+            matrix_rows=excluded.matrix_rows,
+            evaluable_matrix_rows=excluded.evaluable_matrix_rows,
+            matched_matrix_rows=excluded.matched_matrix_rows,
+            challenger_affinity_rows=excluded.challenger_affinity_rows,
+            threshold_margin_rows=excluded.threshold_margin_rows,
+            challenger_route_rows=excluded.challenger_route_rows,
+            blocker_json=excluded.blocker_json,
+            audited_as_of_date=excluded.audited_as_of_date,
+            updated_at=CURRENT_TIMESTAMP
+        `).bind(
+          row.signalDate,
+          row.producerRunId,
+          STRATEGY_ROUTE_CHALLENGER_VERSION,
+          STRATEGY_ROUTE_AFFINITY_VERSION,
+          row.status,
+          row.referenceRows,
+          row.matureLabelRows,
+          row.rejectedLabelRows,
+          row.matrixRows,
+          row.evaluableMatrixRows,
+          row.matchedMatrixRows,
+          row.challengerAffinityRows,
+          row.thresholdMarginRows,
+          row.challengerRouteRows,
+          JSON.stringify(row.blockers),
+          asOfDate,
+        ))
+        await pacer.runPage(() => db.batch(chunk))
       }
     }
-    if (expectedMatrixRows <= 0 || matrixRows !== expectedMatrixRows) blockers.push('canonical_strategy_matrix_missing')
-    const status = blockers.length === 1 && blockers[0] === 'outcome_not_mature'
-      ? 'pending_maturity'
-      : blockers.length
-        ? 'unavailable'
-        : 'eligible'
-    return {
-      signalDate: row.signal_date,
-      producerRunId: row.producer_run_id,
-      status,
-      referenceRows,
-      matureLabelRows,
-      rejectedLabelRows,
-      matrixRows,
-      evaluableMatrixRows,
-      matchedMatrixRows,
-      challengerAffinityRows,
-      thresholdMarginRows,
-      challengerRouteRows,
-      blockers,
-    }
-  })
-
-  if (options.persist !== false) {
-    await db.prepare(`
-      UPDATE strategy_route_backfill_eligibility_v1
-         SET status='unavailable',
-             blocker_json='["superseded_noncanonical_run"]',
-             audited_as_of_date=?,
-             updated_at=CURRENT_TIMESTAMP
-       WHERE signal_date BETWEEN ? AND ?
-         AND NOT EXISTS (
-           SELECT 1 FROM json_each(?) h
-            WHERE h.key=strategy_route_backfill_eligibility_v1.signal_date
-              AND CAST(h.value AS TEXT)=strategy_route_backfill_eligibility_v1.producer_run_id
-         )
-    `).bind(asOfDate, startDate, asOfDate, canonicalRunIdsJson).run()
-    for (let offset = 0; offset < output.length; offset += 100) {
-      await db.batch(output.slice(offset, offset + 100).map((row) => db.prepare(`
-        INSERT INTO strategy_route_backfill_eligibility_v1 (
-          signal_date, producer_run_id, route_version, affinity_version,
-          status, reference_rows, mature_label_rows,
-          rejected_label_rows,
-          matrix_rows, evaluable_matrix_rows, matched_matrix_rows, challenger_affinity_rows,
-          threshold_margin_rows, challenger_route_rows, blocker_json, audited_as_of_date
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(signal_date, producer_run_id) DO UPDATE SET
-          status=excluded.status,
-          route_version=excluded.route_version,
-          affinity_version=excluded.affinity_version,
-          reference_rows=excluded.reference_rows,
-          mature_label_rows=excluded.mature_label_rows,
-          rejected_label_rows=excluded.rejected_label_rows,
-          matrix_rows=excluded.matrix_rows,
-          evaluable_matrix_rows=excluded.evaluable_matrix_rows,
-          matched_matrix_rows=excluded.matched_matrix_rows,
-          challenger_affinity_rows=excluded.challenger_affinity_rows,
-          threshold_margin_rows=excluded.threshold_margin_rows,
-          challenger_route_rows=excluded.challenger_route_rows,
-          blocker_json=excluded.blocker_json,
-          audited_as_of_date=excluded.audited_as_of_date,
-          updated_at=CURRENT_TIMESTAMP
-      `).bind(
-        row.signalDate,
-        row.producerRunId,
-        STRATEGY_ROUTE_CHALLENGER_VERSION,
-        STRATEGY_ROUTE_AFFINITY_VERSION,
-        row.status,
-        row.referenceRows,
-        row.matureLabelRows,
-        row.rejectedLabelRows,
-        row.matrixRows,
-        row.evaluableMatrixRows,
-        row.matchedMatrixRows,
-        row.challengerAffinityRows,
-        row.thresholdMarginRows,
-        row.challengerRouteRows,
-        JSON.stringify(row.blockers),
-        asOfDate,
-      )))
-    }
+    completed = true
+    return output
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
-  return output
 }

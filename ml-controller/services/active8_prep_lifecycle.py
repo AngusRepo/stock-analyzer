@@ -201,11 +201,16 @@ def _r33_minimum_runnable_price_sessions() -> int:
             + _oof_test_sessions(R33_PROFILE) * _oof_training_min_folds(R33_PROFILE) + LABEL_HORIZON_SESSIONS)
 
 
-def _r33_required_price_sessions() -> int:
-    """Wei 10/25: the full window the R33 prep consumes (resolve_history rows + warmup)."""
-    from services.training_policy import R33_FEATURE_WARMUP_SESSIONS, TrainingPolicy
-    _, lookback = TrainingPolicy.from_env().resolve_history(vix=0.0, twii_bias=0.0, model_profile_schema_version=R33_PROFILE)
-    return lookback + R33_FEATURE_WARMUP_SESSIONS
+def _r33_required_price_sessions(trading_config: dict[str, Any] | None = None) -> int:
+    """Wei 10/25 + board#214: the full window the R33 prep consumes (fixed lookback + warmup)."""
+    from services.training_policy import (
+        R33_FEATURE_WARMUP_SESSIONS,
+        load_trading_config_for_lookback,
+        resolve_training_lookback,
+    )
+    cfg = load_trading_config_for_lookback() if trading_config is None else trading_config
+    lookback = resolve_training_lookback(cfg, R33_PROFILE)
+    return lookback.sessions + R33_FEATURE_WARMUP_SESSIONS
 
 
 def _sequence_price_vintage(prefix: str, manifest: dict[str, Any], source: str) -> dict[str, Any]:
@@ -246,13 +251,18 @@ def _verified_price_sessions(bucket: Any, info: dict[str, Any]) -> None:
         info.update(price_sessions=None, calendar_error=str(exc)[:300])
 
 
-def _r33_sequence_selection(bucket: Any, cutoff: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+def _r33_sequence_selection(
+    bucket: Any,
+    cutoff: str,
+    *,
+    trading_config: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """R33: freshest date_max first, then a price vintage covering the full consumed window.
 
     Never falls back to an older date_max: a long but stale capture would train on
     stale data. Too-short freshest vintages fail closed until a long one is sealed.
     """
-    required = _r33_required_price_sessions()
+    required = _r33_required_price_sessions(trading_config=trading_config)
     registered = json.loads(Path(__file__).with_name("active8_sequence_sources.json").read_text())
     found: list[tuple[dict[str, Any], dict[str, Any]]] = []
     if cutoff in registered:
@@ -450,6 +460,7 @@ async def ensure_active8_daily_prep(
     model_profile_schema_version: str = "active8-release-model-profiles-v3",
     query_fn: Callable[..., list[dict[str, Any]]] = client_proxy_for_domain(D1DataDomain.MARKET).query,
     pit_variant_versions: tuple[str, ...] = (),
+    trading_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """pit_variant_versions: feature-only prep also writes PIT-lagged copies of the same
     batches (services.pit_daily_sources). The returned legacy source is unchanged."""
@@ -543,7 +554,9 @@ async def ensure_active8_daily_prep(
     sequence_prefix, sequence_checksum, sequence_date_max = "", "", ""
     r33_selection = None
     if model_profile_schema_version == R33_PROFILE:
-        sequence_prefix, sequence_manifest, r33_selection = _r33_sequence_selection(bucket, cutoff)
+        sequence_prefix, sequence_manifest, r33_selection = _r33_sequence_selection(
+            bucket, cutoff, trading_config=trading_config,
+        )
     else:
         sequence_prefix, sequence_manifest = _latest_immutable_sequence(bucket, cutoff)
     sequence_date_max = str((sequence_manifest.get("summary") or {}).get("date_max") or "")[:10]

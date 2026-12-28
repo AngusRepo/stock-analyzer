@@ -15,6 +15,9 @@ Required Cloud Run settings:
 - `SHIOAJI_SESSION_CALL_LOCK_TIMEOUT_SECONDS=0.25`
 - `SHIOAJI_ORDERBOOK_MAX_AGE_MS<=1500`
 - `SHIOAJI_QUOTE_SESSION_RECONNECT_GRACE_SECONDS=15`
+- `SHIOAJI_ODD_LOT_BOOK_MAX_AGE_MS=600000` (optional; default `600000` ms, clamped to `[500, 1800000]`; overridable per-request via `odd_lot_book_max_age_ms`)
+- `SHIOAJI_ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS=60000` (optional; default `60000` ms, clamped to `[5000, 300000]`; overridable per-request via `odd_lot_connection_alive_max_age_ms`)
+- `SHIOAJI_ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS=5` (optional; default `5` Taiwan stock ticks, clamped to `[1, 20]`; overridable per-request via `odd_lot_stale_board_price_max_ticks`)
 
 The service must not be deployed with the observed unsafe settings
 `containerConcurrency=80`, `maxScale=2`, `timeoutSeconds=300`, or without a

@@ -33,6 +33,7 @@ REPIN_WORKFLOW_PATH = '.github/workflows/repin.yml'
 TRAILER_RE = re.compile(r'^(Repin-[A-Za-z0-9-]+):[ \t]+(.+)$')
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 HEX40_RE = re.compile(r'^[0-9a-f]{40}$')
+RELEASE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{5,90}$')
 
 
 class AuthError(RuntimeError):
@@ -117,19 +118,26 @@ def select_unique_approval(
     return approver_matches[0]
 
 
-def validate_approval_comment(comment: Any) -> tuple[bytes, str]:
+def validate_approval_comment(comment: Any, *, release_id: str) -> tuple[bytes, str]:
+    if not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id):
+        raise AuthError('release_id_invalid')
     if not isinstance(comment, str):
         raise AuthError('authorization_not_verbatim', 'comment_not_string')
     raw = comment.encode('utf-8')
     try:
-        return validate_authorization_bytes(raw)
+        raw_bytes, text = validate_authorization_bytes(raw)
     except RepinError as exc:
         raise AuthError(exc.code, exc.detail) from None
+    # SPEC §5.3: approval comment must explicitly name this release_id (not a bare 'ok' or different release).
+    if not re.search(rf'(?<![a-z0-9-]){re.escape(release_id)}(?![a-z0-9-])', text):
+        raise AuthError('authorization_missing_release_id', f'expected={release_id}')
+    return raw_bytes, text
 
 
 def read_approval(
     *,
     run_id: str,
+    release_id: str,
     environment: str = DEFAULT_ENVIRONMENT,
     out: Path,
     run_attempt: str = '1',
@@ -139,10 +147,12 @@ def read_approval(
     github_get: Callable[[str, str], Any] = default_github_get,
 ) -> dict[str, Any]:
     tok = _require_token(token)
+    if not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id):
+        raise AuthError('release_id_invalid')
     allowed = approvers if approvers is not None else parse_approvers()
     approvals = github_get(f'/repos/{repo}/actions/runs/{run_id}/approvals', tok)
     selected = select_unique_approval(approvals, environment=environment, approvers=allowed)
-    raw_bytes, _text = validate_approval_comment(selected.get('comment'))
+    raw_bytes, _text = validate_approval_comment(selected.get('comment'), release_id=release_id)
     auth_sha = hashlib.sha256(raw_bytes).hexdigest()
 
     out.mkdir(parents=True, exist_ok=True)
@@ -152,6 +162,7 @@ def read_approval(
     meta = {
         'run_id': str(run_id),
         'run_attempt': str(run_attempt),
+        'release_id': release_id,
         'approver': str((selected.get('user') or {}).get('login') or ''),
         'environment': environment,
         'authorization_sha256': auth_sha,
@@ -232,6 +243,29 @@ def verify_head(
     if not HEX64_RE.fullmatch(trailer_bundle_sha):
         raise AuthError('bundle_trailer_sha_invalid', 'invalid_bundle_hex')
 
+    # SPEC §5.1: bind approval to exact PR head commit and release id (rejects replay across commits & squash merges).
+    trailer_head = trailers.get('Repin-Head', '')
+    if not HEX40_RE.fullmatch(trailer_head):
+        raise AuthError('approval_not_bound_to_commit', 'repin_head_trailer_invalid')
+
+    trailer_release_id = trailers.get('Repin-Release-Id', '')
+    if not RELEASE_ID_RE.fullmatch(trailer_release_id):
+        raise AuthError('approval_not_bound_to_commit', 'repin_release_id_trailer_invalid')
+
+    parents_tokens = _git(source, 'rev-list', '--parents', '-n', '1', repin_commit).split()
+    parents = parents_tokens[1:]
+    if len(parents) != 1 or parents[0] != trailer_head:
+        raise AuthError('approval_not_bound_to_commit', 'repin_commit_parent_mismatch')
+
+    head_behavior_raw = _git(source, 'show', f'{head}:{admission.MANIFEST_PATHS[0]}', raw=True)
+    try:
+        head_behavior = json.loads(head_behavior_raw.decode('utf-8'))
+    except Exception:
+        raise AuthError('head_behavior_manifest_invalid') from None
+    expected_grant_key = admission.GRANT_PREFIX + trailer_release_id
+    if head_behavior.get('runtime_admission') != expected_grant_key:
+        raise AuthError('approval_not_bound_to_commit', 'release_id_manifest_mismatch')
+
     run_info = github_get(f'/repos/{repo}/actions/runs/{run_id}', tok)
     if not isinstance(run_info, dict):
         raise AuthError('repin_run_invalid')
@@ -245,15 +279,20 @@ def verify_head(
     if run_repo != repo:
         raise AuthError('repin_run_repo_mismatch', f'repo={run_repo}')
 
+    raw_title = run_info.get('display_title')
+    if raw_title is None:
+        raw_title = run_info.get('name')
+    run_title = raw_title.strip() if isinstance(raw_title, str) else ''
+    if run_title != f'repin {trailer_head}':
+        raise AuthError('approval_not_bound_to_commit', 'run_title_head_mismatch')
+
     approvals = github_get(f'/repos/{repo}/actions/runs/{run_id}/approvals', tok)
     selected = select_unique_approval(approvals, environment=environment, approvers=allowed)
-    comment_bytes, _comment_text = validate_approval_comment(selected.get('comment'))
+    comment_bytes, _comment_text = validate_approval_comment(
+        selected.get('comment'),
+        release_id=trailer_release_id,
+    )
 
-    head_behavior_raw = _git(source, 'show', f'{head}:{admission.MANIFEST_PATHS[0]}', raw=True)
-    try:
-        head_behavior = json.loads(head_behavior_raw.decode('utf-8'))
-    except Exception:
-        raise AuthError('head_behavior_manifest_invalid') from None
     manifest_auth = head_behavior.get('authorization')
     if not isinstance(manifest_auth, str) or manifest_auth.encode('utf-8') != comment_bytes:
         raise AuthError('authorization_differs_from_approval')
@@ -269,6 +308,8 @@ def verify_head(
     return {
         'verified': True,
         'repin_commit': repin_commit,
+        'repin_head': trailer_head,
+        'release_id': trailer_release_id,
         'run_id': run_id,
         'run_attempt': run_attempt,
         'approver': str((selected.get('user') or {}).get('login') or ''),
@@ -284,6 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_read = sub.add_parser('read', allow_abbrev=False)
     p_read.add_argument('--run-id', required=True)
+    p_read.add_argument('--release-id', required=True)
     p_read.add_argument('--run-attempt', default=os.environ.get('GITHUB_RUN_ATTEMPT', '1'))
     p_read.add_argument('--environment', default=DEFAULT_ENVIRONMENT)
     p_read.add_argument('--out', type=Path, required=True)
@@ -308,6 +350,7 @@ def main(
         if args.command == 'read':
             result = read_approval(
                 run_id=args.run_id,
+                release_id=args.release_id,
                 run_attempt=args.run_attempt,
                 environment=args.environment,
                 out=args.out,

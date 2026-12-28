@@ -209,7 +209,7 @@ assert.doesNotMatch(
 assert.doesNotMatch(sources.marginal, /\bSTRATEGY_FORMAL_LABELER_VERSION\b/)
 assert.doesNotMatch(sources.marginal, /\bSTRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION\b/)
 
-assert.match(sources.marginal, /m\.labeler_version=mr\.labeler_version/)
+assert.match(sources.marginal, /AND m\.labeler_version=\?[\s\S]*signalDate, producerRunId, asOfDate, readyLabelerVersion/)
 assert.match(sources.eligibility, /m\.labeler_version=mr\.labeler_version/)
 assert.match(sources.eligibility, /mr\.labeler_version=r\.strategy_labeler_version/)
 assert.match(sources.recovery, /mc\.labeler_version=mr\.labeler_version/)

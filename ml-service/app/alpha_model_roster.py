@@ -60,6 +60,13 @@ R33_VARIANT_CHALLENGER_BASE = {
     "LightGBM_CHIPFUND": ("LightGBM", "chipfund"),
     "LightGBM_H20": ("LightGBM", "h20"),
     "MASTER_RESID3": ("MASTER", "resid3"),
+    "LightGBM_NOTECH_MKT16O": ("LightGBM", "notech_mkt16o"),
+    "LightGBM_CHIPFUND_MKT16O": ("LightGBM", "chipfund_mkt16o"),
+    "LightGBM_H20_MKT16O": ("LightGBM", "h20_mkt16o"),
+    "ModernNCA_MKT16O": ("ModernNCA", "mkt16o"),
+    "MASTER_MKT16O": ("MASTER", "mkt16o"),
+    "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o"),
+    "LightGBM_NOETF_CRASH": ("LightGBM", "noetf_crash"),
 }
 R33_CHALLENGER_BASE.update(R33_VARIANT_CHALLENGER_BASE)
 R33_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
@@ -72,6 +79,13 @@ R33_CHALLENGER_SLOTS = {
     "lgbm_noetf": "LightGBM_NOETF",
     "lgbm_notech": "LightGBM_NOTECH", "lgbm_chipfund": "LightGBM_CHIPFUND",
     "lgbm_h20": "LightGBM_H20", "master_resid3": "MASTER_RESID3",
+    "lgbm_notech_mkt16o": "LightGBM_NOTECH_MKT16O",
+    "lgbm_chipfund_mkt16o": "LightGBM_CHIPFUND_MKT16O",
+    "lgbm_h20_mkt16o": "LightGBM_H20_MKT16O",
+    "modernnca_mkt16o": "ModernNCA_MKT16O",
+    "master_mkt16o": "MASTER_MKT16O",
+    "master_resid3_mkt16o": "MASTER_RESID3_MKT16O",
+    "lgbm_noetf_crash": "LightGBM_NOETF_CRASH",
 }
 # Retired slots (Wei 2026-12-06: no longer trained, candidates, released or served). A cohort trained before
 # (2026-12) still holds their fold OOF in challenger_metrics and names them in its sealed selection receipt;
@@ -110,6 +124,25 @@ def r33_slot_order(names) -> tuple[str, ...]:
 def is_r33_roster(names) -> bool:
     try:
         validate_r33_roster(names)
+        return True
+    except ValueError:
+        return False
+
+
+def validate_r33_training_model_set(names) -> tuple[str, ...]:
+    """A valid R33 cohort training model_set: non-empty, no repeats, strictly in R33_MODELS
+    slot order, and every member in R33_MODELS (base families only; never challengers,
+    XGBoost, or DLinear). Supports R33_FAMILY_DISABLED over any proper subset of R33_MODELS
+    while preserving at least one active family (Card #865 / TY-11)."""
+    order = tuple(names) if isinstance(names, (list, tuple)) else ()
+    if not order or order != tuple(name for name in R33_MODELS if name in order):
+        raise ValueError("alpha_roster_r33_training_model_set_invalid")
+    return order
+
+
+def is_r33_training_model_set(names) -> bool:
+    try:
+        validate_r33_training_model_set(names)
         return True
     except ValueError:
         return False

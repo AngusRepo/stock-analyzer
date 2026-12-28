@@ -59,7 +59,8 @@ def _valid_describe_json() -> dict:
             "denyMaintenancePeriods": [{"startDate": "2027-01-02", "endDate": "2027-01-04", "time": "00:00:00"}],
             "ipConfiguration": {
                 "sslMode": "ENCRYPTED_ONLY",
-                "authorizedNetworks": [{"value": "198.51.100.42/32"}],
+                "authorizedNetworks": [],
+                "connectorEnforcement": "REQUIRED",
             },
             "insightsConfig": {"queryInsightsEnabled": True},
             "databaseFlags": [
@@ -202,6 +203,10 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
     def test_bash_syntax_and_zero_delete_commands_in_script(self) -> None:
         proc = subprocess.run(["bash", "-n", str(RUNBOOK)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        zsh_bin = shutil.which("zsh")
+        if zsh_bin:
+            zproc = subprocess.run([zsh_bin, "-n", str(RUNBOOK)], capture_output=True, text=True)
+            self.assertEqual(zproc.returncode, 0, zproc.stderr)
         src = RUNBOOK.read_text(encoding="utf-8")
         code_lines = []
         in_plan_doc = False
@@ -244,8 +249,9 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             tdp = Path(td)
             log_path = tdp / "gcloud.jsonl"
             _make_mock_gcloud(tdp, log_path)
-            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "FORMAL_AUTHORIZED_IP": "198.51.100.42"}
+            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}"}
             env.pop("CONFIRM_RUN", None)
+            env.pop("FORMAL_AUTHORIZED_IP", None)
             proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("REFUSED", proc.stderr)
@@ -294,12 +300,12 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
                     "CONFIRM_RUN": "1",
-                    "FORMAL_AUTHORIZED_IP": "198.51.100.42",
                     "DENY_START_DATE": "2027-01-02",
                     "DENY_END_DATE": "2027-01-04",
                     "WAIT_POLL_SEC": "0.05",
                     "CLOUDSQL_ADMIN_API_BASE": f"http://127.0.0.1:{server.server_port}",
                 }
+                env.pop("FORMAL_AUTHORIZED_IP", None)
                 env.pop("PROJECT_ID", None)
                 env.pop("CLOUDSDK_CORE_PROJECT", None)
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
@@ -341,7 +347,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "--deny-maintenance-period-end-date=2027-01-04",
                     "--deny-maintenance-period-time=00:00:00",
                     "--ssl-mode=ENCRYPTED_ONLY",
-                    "--authorized-networks=198.51.100.42/32",
+                    "--connector-enforcement=REQUIRED",
                     "--insights-config-query-insights-enabled",
                     "--database-flags=log_min_duration_statement=1000,timezone=UTC",
                     "--deletion-protection",
@@ -350,6 +356,11 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "--verbosity=error",
                 ):
                     self.assertIn(flag, c_argv, f"Missing flag {flag!r} in {c_argv}")
+                # F7 / W-2: create MUST NEVER pass --authorized-networks (no /32!)
+                self.assertFalse(
+                    any(a.startswith("--authorized-networks") for a in c_argv),
+                    f"F7 violation: create MUST NOT pass --authorized-networks: {c_argv}",
+                )
 
                 self.assertEqual(len(recorded_puts), 1)
                 pw_sent = recorded_puts[0]["body"].get("password", "")
@@ -398,9 +409,9 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     **os.environ,
                     "PATH": f"{tdp}:{os.environ['PATH']}",
                     "CONFIRM_RUN": "1",
-                    "FORMAL_AUTHORIZED_IP": "198.51.100.42",
                     "CLOUDSQL_ADMIN_API_BASE": f"http://127.0.0.1:{server.server_port}",
                 }
+                env.pop("FORMAL_AUTHORIZED_IP", None)
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
                 calls = _read_calls(log_path)
@@ -473,27 +484,30 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{tdp}:{os.environ['PATH']}",
                 "CONFIRM_RUN": "1",
-                "FORMAL_AUTHORIZED_IP": "198.51.100.42",
             }
+            env.pop("FORMAL_AUTHORIZED_IP", None)
             proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
             self.assertNotIn("secret-proj-777", proc.stderr)
             self.assertEqual([c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "create"]], [])
 
-    def test_create_rejects_open_cidr_and_single_region_backup(self) -> None:
+    def test_create_rejects_any_authorized_ip_and_single_region_backup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
             log_path = tdp / "gcloud.jsonl"
             _make_mock_gcloud(tdp, log_path)
             base_env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
 
-            for bad_ip in ("0.0.0.0/0", "198.51.100.42/32,198.51.100.43/32", "198.51.100.0/24", ""):
+            # F7 / W-2: ANY FORMAL_AUTHORIZED_IP (including /32) MUST be refused in create!
+            for bad_ip in ("198.51.100.42", "198.51.100.42/32", "0.0.0.0/0", "198.51.100.42/32,198.51.100.43/32", "198.51.100.0/24"):
                 env = {**base_env, "FORMAL_AUTHORIZED_IP": bad_ip}
                 proc = subprocess.run([str(RUNBOOK), "create"], env=env, capture_output=True, text=True)
                 self.assertNotEqual(proc.returncode, 0, f"Should reject FORMAL_AUTHORIZED_IP={bad_ip!r}")
+                self.assertIn("REFUSED", proc.stderr)
             self.assertEqual(_read_calls(log_path), [])
 
-            env_bad_bkp = {**base_env, "FORMAL_AUTHORIZED_IP": "198.51.100.42", "FORMAL_BACKUP_LOCATION": "asia-east1"}
+            env_bad_bkp = {**base_env, "FORMAL_BACKUP_LOCATION": "asia-east1"}
+            env_bad_bkp.pop("FORMAL_AUTHORIZED_IP", None)
             proc2 = subprocess.run([str(RUNBOOK), "create"], env=env_bad_bkp, capture_output=True, text=True)
             self.assertNotEqual(proc2.returncode, 0)
             self.assertIn("cross-region", proc2.stderr)
@@ -564,10 +578,13 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
         cases = [
             ("expired_deny_2026_11", lambda d: d["settings"].update(denyMaintenancePeriods=[{"startDate": "2026-11-07", "endDate": "2026-11-09", "time": "00:00:00"}])),
             ("empty_deny", lambda d: d["settings"].update(denyMaintenancePeriods=[])),
+            ("single_32_authorized_network", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "198.51.100.42/32"}])),
             ("open_cidr_0000_alone", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "0.0.0.0/0"}])),
             ("split_ipv4_0000_1_and_128_1", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "0.0.0.0/1"}, {"value": "128.0.0.0/1"}])),
             ("extra_cf_cidr", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "198.51.100.42/32"}, {"value": "203.0.113.0/24"}])),
             ("non_32_cidr", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "198.51.100.0/24"}])),
+            ("connector_enforcement_missing", lambda d: d["settings"]["ipConfiguration"].pop("connectorEnforcement", None)),
+            ("connector_enforcement_not_required", lambda d: d["settings"]["ipConfiguration"].update(connectorEnforcement="NOT_REQUIRED")),
             ("enterprise_plus_edition", lambda d: d["settings"].update(edition="ENTERPRISE_PLUS")),
             ("retained_backups_365", lambda d: d["settings"]["backupConfiguration"]["backupRetentionSettings"].update(retainedBackups=365)),
             ("bad_ssl_alone", lambda d: d["settings"]["ipConfiguration"].update(sslMode="ALLOW_UNENCRYPTED_AND_ENCRYPTED")),
@@ -579,10 +596,112 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                 self.assertIn("READBACK_FAIL", proc.stderr, f"Missing READBACK_FAIL for {label}")
                 self.assertNotIn("READBACK_PASS=true", proc.stdout)
 
-        # Also verify FORMAL_AUTHORIZED_IP mismatch fails closed
-        proc_ip = self._run_readback_with_mutation(lambda d: None, extra_env={"FORMAL_AUTHORIZED_IP": "198.51.100.99/32"})
-        self.assertNotEqual(proc_ip.returncode, 0)
-        self.assertIn("READBACK_FAIL", proc_ip.stderr)
+        # Positive W-2/S-C readback prints authorizedNetworks=[] and connectorEnforcement=REQUIRED
+        proc_ok = self._run_readback_with_mutation(lambda d: None)
+        self.assertEqual(proc_ok.returncode, 0, f"stdout={proc_ok.stdout}\nstderr={proc_ok.stderr}")
+        self.assertIn("authorizedNetworks=[]", proc_ok.stdout)
+        self.assertIn("connectorEnforcement=REQUIRED", proc_ok.stdout)
+        self.assertIn("READBACK_PASS=true", proc_ok.stdout)
+
+    def test_s1_6_update_authorized_ip_clear_mode_and_forbid_readding_32(self) -> None:
+        """S1-6 (W-2 / SECURITY_REVIEW S-C): clear mode reads back authorizedNetworks=[] + connectorEnforcement; re-adding /32 is refused."""
+        # 1. --clear succeeds when describe returns authorizedNetworks=[] and connectorEnforcement=REQUIRED
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            _make_mock_gcloud(tdp, log_path, describe_json=_valid_describe_json())
+            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
+            env.pop("FORMAL_AUTHORIZED_IP", None)
+            env.pop("CLEAR_AUTHORIZED_NETWORKS", None)
+            proc = subprocess.run([str(RUNBOOK), "update-authorized-ip", "--clear"], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("AUTHORIZED_IP_CLEAR_PASS: authorizedNetworks=[] connectorEnforcement=REQUIRED", proc.stdout)
+            calls = _read_calls(log_path)
+            patch_calls = [c for c in calls if c["argv"][:3] == ["sql", "instances", "patch"]]
+            self.assertEqual(len(patch_calls), 1)
+            self.assertIn("--clear-authorized-networks", patch_calls[0]["argv"])
+            self.assertFalse(any(a.startswith("--authorized-networks=") for a in patch_calls[0]["argv"]))
+
+        # 2. CLEAR_AUTHORIZED_NETWORKS=1 + --enforce-connector patches both and verifies connectorEnforcement=REQUIRED
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            _make_mock_gcloud(tdp, log_path, describe_json=_valid_describe_json())
+            env = {
+                **os.environ,
+                "PATH": f"{tdp}:{os.environ['PATH']}",
+                "CONFIRM_RUN": "1",
+                "CLEAR_AUTHORIZED_NETWORKS": "1",
+            }
+            env.pop("FORMAL_AUTHORIZED_IP", None)
+            proc = subprocess.run(
+                [str(RUNBOOK), "update-authorized-ip", "--enforce-connector"], env=env, capture_output=True, text=True
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            calls = _read_calls(log_path)
+            patch_calls = [c for c in calls if c["argv"][:3] == ["sql", "instances", "patch"]]
+            self.assertEqual(len(patch_calls), 1)
+            self.assertIn("--clear-authorized-networks", patch_calls[0]["argv"])
+            self.assertIn("--connector-enforcement=REQUIRED", patch_calls[0]["argv"])
+
+        # 3. Fail-closed if readback still shows a lingering /32 after --clear
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            stale = _valid_describe_json()
+            stale["settings"]["ipConfiguration"]["authorizedNetworks"] = [{"value": "198.51.100.42/32"}]
+            _make_mock_gcloud(tdp, log_path, describe_json=stale)
+            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
+            env.pop("FORMAL_AUTHORIZED_IP", None)
+            proc = subprocess.run([str(RUNBOOK), "update-authorized-ip", "--clear"], env=env, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("AUTH_IP_READBACK_FAIL", proc.stderr)
+            self.assertNotIn("AUTHORIZED_IP_CLEAR_PASS", proc.stdout)
+
+        # 4. Fail-closed if --enforce-connector readback shows NOT_REQUIRED
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            log_path = tdp / "gcloud.jsonl"
+            weak_enf = _valid_describe_json()
+            weak_enf["settings"]["ipConfiguration"]["connectorEnforcement"] = "NOT_REQUIRED"
+            _make_mock_gcloud(tdp, log_path, describe_json=weak_enf)
+            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
+            env.pop("FORMAL_AUTHORIZED_IP", None)
+            proc = subprocess.run(
+                [str(RUNBOOK), "update-authorized-ip", "--clear", "--enforce-connector"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("AUTH_IP_READBACK_FAIL", proc.stderr)
+            self.assertIn("connectorEnforcement=REQUIRED", proc.stderr)
+
+        # 5. Strictly refuse re-adding /32 (with or without --clear) or omitting --clear -> 0 patch calls
+        refusal_cases = [
+            ("readd_32_bare", ["update-authorized-ip"], {"FORMAL_AUTHORIZED_IP": "198.51.100.42/32"}),
+            ("readd_32_with_clear", ["update-authorized-ip", "--clear"], {"FORMAL_AUTHORIZED_IP": "198.51.100.42/32"}),
+            ("missing_clear_flag", ["update-authorized-ip"], {}),
+            ("unknown_ip_arg", ["update-authorized-ip", "198.51.100.42/32"], {}),
+        ]
+        for label, cmd_args, extra_env in refusal_cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    tdp = Path(td)
+                    log_path = tdp / "gcloud.jsonl"
+                    _make_mock_gcloud(tdp, log_path, describe_json=_valid_describe_json())
+                    env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1", **extra_env}
+                    if "FORMAL_AUTHORIZED_IP" not in extra_env:
+                        env.pop("FORMAL_AUTHORIZED_IP", None)
+                    env.pop("CLEAR_AUTHORIZED_NETWORKS", None)
+                    proc = subprocess.run([str(RUNBOOK), *cmd_args], env=env, capture_output=True, text=True)
+                    self.assertNotEqual(proc.returncode, 0, f"Must refuse {label}")
+                    self.assertIn("REFUSED", proc.stderr)
+                    self.assertEqual(
+                        [c for c in _read_calls(log_path) if c["argv"][:3] == ["sql", "instances", "patch"]],
+                        [],
+                        f"Must make 0 patch calls on refused {label}",
+                    )
 
     def test_f3_update_deny_period_protects_active_first_weekend(self) -> None:
         with tempfile.TemporaryDirectory() as td:

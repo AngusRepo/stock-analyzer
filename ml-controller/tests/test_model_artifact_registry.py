@@ -868,6 +868,58 @@ def test_hydrate_retrain_followup_artifact_metadata_uses_immutable_metadata(monk
     assert "artifact_registrations" not in payload["stages"]["train"]
 
 
+def test_hydrate_retrain_followup_legacy_metadata_without_artifact_path_uses_joblib(monkeypatch):
+    """C13 S1 (board#715): pre-C13 tree metadata omitting artifact_path must fall back to .joblib, not .txt/.npz."""
+    metadata_by_path = {
+        "universal/lightgbm/metadata_v202612.json": {"checksum": "sha256:lgb-legacy"},
+        "universal/extratrees/metadata_v202612.json": {"checksum": "sha256:et-legacy"},
+        "universal/lightgbm_mkt0/metadata_v202612.json": {"checksum": "sha256:lgb-mkt0-legacy"},
+        "universal/tabm/metadata_v202612.json": {"checksum": "sha256:tabm-legacy"},
+        # New C13 Stage 2 metadata always carries explicit artifact_path and must be preserved.
+        "universal/lightgbm/metadata_v202701.json": {
+            "artifact_path": "universal/lightgbm/v202701.txt",
+            "checksum": "sha256:lgb-v2",
+        },
+        "universal/extratrees/metadata_v202701.json": {
+            "artifact_path": "universal/extratrees/v202701.npz",
+            "checksum": "sha256:et-v2",
+        },
+    }
+    monkeypatch.setattr(
+        registry,
+        "_load_artifact_metadata_from_gcs",
+        lambda path: metadata_by_path.get(path, {}),
+    )
+    legacy_payload = {
+        "candidate_version": "v202612",
+        "stages": {
+            "train": {
+                "ic_tracking": {
+                    "LightGBM": {"oos_ic": 0.05},
+                    "ExtraTrees": {"oos_ic": 0.04},
+                    "LightGBM_MKT0": {"oos_ic": 0.05},
+                    "TabM": {"oos_ic": 0.06},
+                }
+            }
+        },
+    }
+    hydrated_legacy = registry.hydrate_retrain_followup_artifact_metadata(legacy_payload)
+    regs_legacy = hydrated_legacy["stages"]["train"]["artifact_registrations"]
+    assert regs_legacy["LightGBM"]["gcs_path"] == "universal/lightgbm/v202612.joblib"
+    assert regs_legacy["ExtraTrees"]["gcs_path"] == "universal/extratrees/v202612.joblib"
+    assert regs_legacy["LightGBM_MKT0"]["gcs_path"] == "universal/lightgbm_mkt0/v202612.joblib"
+    assert regs_legacy["TabM"]["gcs_path"] == "universal/tabm/v202612.pt"
+
+    stage2_payload = {
+        "candidate_version": "v202701",
+        "stages": {"train": {"ic_tracking": {"LightGBM": {"oos_ic": 0.05}, "ExtraTrees": {"oos_ic": 0.04}}}},
+    }
+    hydrated_stage2 = registry.hydrate_retrain_followup_artifact_metadata(stage2_payload)
+    regs_stage2 = hydrated_stage2["stages"]["train"]["artifact_registrations"]
+    assert regs_stage2["LightGBM"]["gcs_path"] == "universal/lightgbm/v202701.txt"
+    assert regs_stage2["ExtraTrees"]["gcs_path"] == "universal/extratrees/v202701.npz"
+
+
 def test_hydrate_retrain_followup_enriches_lifecycle_metadata(monkeypatch):
     monkeypatch.setattr(
         registry,

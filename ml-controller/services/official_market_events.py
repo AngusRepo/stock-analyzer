@@ -20,6 +20,7 @@ TPEX_OPENAPI_BASE = "https://www.tpex.org.tw/openapi/v1/"
 # Allowlisted TPEX OpenAPI datasets proxied for the Worker (TPEX blocks Cloudflare egress):
 # - officialRestrictionSources.ts (3 restriction datasets)
 # - tpexFinancialsApi.ts (12 quarterly financials datasets + daily valuation)
+# - twNewsIngest.ts (1 material information dataset)
 TPEX_PROXY_DATASETS = frozenset({
     "tpex_disposal_information",
     "tpex_trading_warning_information",
@@ -37,6 +38,7 @@ TPEX_PROXY_DATASETS = frozenset({
     "mopsfin_t187ap07_O_ins",
     "mopsfin_t187ap07_O_fh",
     "mopsfin_t187ap07_O_mim",
+    "mopsfin_t187ap04_O",
 })
 
 _SYMBOL_RE = re.compile(r"^\d{4,6}$")

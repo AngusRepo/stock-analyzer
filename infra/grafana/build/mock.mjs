@@ -25,6 +25,98 @@ const HEATMAP_ALIASES = [['cloud_run', 'Cloud Run'], ['cloud_storage', 'Cloud St
   ['cloud_sql', 'Cloud SQL']]
 const CLOUD_RUN_SERVICES = [['ml-controller', 420], ['shioaji-proxy', 180], ['shioaji-research', 310], ['stockvision-execution-gateway', 110]]
 
+/** Canonical /v1/pg-mirror/learning fixture scenarios (#808 B2):
+ * healthy dual-write, backlog/poison alert, pre-0035 not_enabled, and corrupt/stale unknown. */
+export function pgMirrorMockScenarios(nowIso) {
+  const now = Date.parse(nowIso)
+  const today = new Date(now + TW).toISOString().slice(0, 10)
+  const head = { generated_at: nowIso, rows_read: 0, queries: 1, cache_ttl_s: 30 }
+  const isoAgo = (ms) => new Date(now - ms).toISOString()
+  const unknownParity = (mode, reason) => ({
+    key: `pg_mirror:parity:v1:${mode}`, mode, state: 'unknown', reason,
+    run_id: null, run_date: null, finished_at: null, age_hours: null, error_class: null,
+    tables_checked: null, tables_skipped: null, tables_with_diff: null, diff_count: null,
+    reconcile_enqueued: null, rows_read: null, diff_tables: [], diff_tables_truncated: 0,
+    skipped_tables: [], skipped_tables_truncated: 0, weekly_diff_direction: null,
+  })
+  const okParity = (mode, ageHours) => ({
+    key: `pg_mirror:parity:v1:${mode}`, mode, state: 'ok', reason: null,
+    run_id: `parity-${mode}-${today}`, run_date: today, finished_at: isoAgo(ageHours * 3600_000),
+    age_hours: ageHours, error_class: null, tables_checked: 24, tables_skipped: 0,
+    tables_with_diff: 0, diff_count: 0, reconcile_enqueued: 0, rows_read: 18420,
+    diff_tables: [], diff_tables_truncated: 0, skipped_tables: [], skipped_tables_truncated: 0,
+    weekly_diff_direction: null,
+  })
+  return {
+    healthy: {
+      ...head,
+      domain: 'learning', enabled: true, status: 'ok',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'dual_write_read_d1', status: 'dual_write_read_d1',
+        configured: true, updated_at: isoAgo(18 * 3600_000), release_ref: 'a4685b2', reason: null,
+      },
+      outbox: {
+        status: 'ok', table_present: true, pending: 0, poison: 0, quarantined_unknown_table: 0,
+        by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        pending_by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        oldest_pending_at: null, oldest_pending_age_min: null, reason: null,
+      },
+      parity: { daily: okParity('daily', 2.5), weekly: okParity('weekly', 38.0) },
+    },
+    backlog_alert: {
+      ...head, queries: 2, rows_read: 7,
+      domain: 'learning', enabled: true, status: 'alert',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'dual_write_read_d1', status: 'dual_write_read_d1',
+        configured: true, updated_at: isoAgo(18 * 3600_000), release_ref: 'a4685b2', reason: null,
+      },
+      outbox: {
+        status: 'alert', table_present: true, pending: 5, poison: 1, quarantined_unknown_table: 1,
+        by_kind: { payload: 3, table_dirty: 3, key_dirty: 1 },
+        pending_by_kind: { payload: 2, table_dirty: 2, key_dirty: 1 },
+        oldest_pending_at: isoAgo(42.5 * 60_000), oldest_pending_age_min: 42.5, reason: null,
+      },
+      parity: {
+        daily: {
+          ...okParity('daily', 3.0), state: 'diff', error_class: 'parity_diff_detected',
+          tables_with_diff: 1, diff_count: 3, reconcile_enqueued: 1, diff_tables: ['predictions'],
+        },
+        weekly: okParity('weekly', 40.0),
+      },
+    },
+    not_enabled: {
+      ...head, queries: 0,
+      domain: 'learning', enabled: false, status: 'not_enabled',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'd1_only', status: 'not_enabled',
+        configured: false, updated_at: null, release_ref: null, reason: 'missing',
+      },
+      outbox: {
+        status: 'not_enabled', table_present: false, pending: 0, poison: 0, quarantined_unknown_table: 0,
+        by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        pending_by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        oldest_pending_at: null, oldest_pending_age_min: null, reason: 'table_not_created',
+      },
+      parity: { daily: unknownParity('daily', 'missing'), weekly: unknownParity('weekly', 'missing') },
+    },
+    unknown: {
+      ...head,
+      domain: 'learning', enabled: false, status: 'unknown',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'unknown', status: 'unknown',
+        configured: false, updated_at: null, release_ref: null, reason: 'invalid_json',
+      },
+      outbox: {
+        status: 'ok', table_present: true, pending: 0, poison: 0, quarantined_unknown_table: 0,
+        by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        pending_by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        oldest_pending_at: null, oldest_pending_age_min: null, reason: null,
+      },
+      parity: { daily: unknownParity('daily', 'stale'), weekly: unknownParity('weekly', 'invalid_schema_version') },
+    },
+  }
+}
+
 export function mockResponses(nowIso) {
   const now = Date.parse(nowIso)
   const today = new Date(now + TW).toISOString().slice(0, 10)
@@ -68,6 +160,13 @@ export function mockResponses(nowIso) {
   const mtdGross = month.reduce((sum, row) => sum + row.gross, 0)
   const mtdNet = month.reduce((sum, row) => sum + row.net, 0)
   const mtdCredit = month.reduce((sum, row) => sum + row.credit, 0)
+  const yesterdayTime = midnight(date(-1))
+  const yesterdayRows = billingRows.filter((row) => row.time === yesterdayTime)
+  const yesterdayBilling = {
+    gross: round(yesterdayRows.reduce((sum, row) => sum + row.gross, 0)),
+    net: round(yesterdayRows.reduce((sum, row) => sum + row.net, 0)),
+    credit: round(yesterdayRows.reduce((sum, row) => sum + row.credit, 0)),
+  }
   const elapsed = Number(today.slice(8, 10))
   const monthDays = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).getUTCDate()
 
@@ -196,6 +295,25 @@ export function mockResponses(nowIso) {
     }))
   }).flat()
 
+  // Cloud SQL instance fixture (#807 B1): intermittent running days matching billingRows (up=1, realistic CPU/RAM/disk/connections)
+  // and STOPPED periods including today (up=0, null utilization/connections) so both 運轉中 and 未運轉 states are exercised.
+  const csqlActiveDays = new Set(billingRows.filter((row) => row.svc === 'Cloud SQL').map((row) => new Date(Date.parse(row.time) + TW).toISOString().slice(0, 10)))
+  csqlActiveDays.delete(today)
+  const cloudSqlSeries = Array.from({ length: 30 * 4 }, (_, i) => {
+    const at = now - (30 * 4 - 1 - i) * 6 * 3600_000
+    const localDay = new Date(at + TW).toISOString().slice(0, 10)
+    const active = csqlActiveDays.has(localDay)
+    return {
+      time: new Date(at).toISOString(),
+      up: active ? 1 : 0,
+      cpu: active ? round(0.14 + rand() * 0.24, 3) : null,
+      memory: active ? round(0.46 + rand() * 0.2, 3) : null,
+      disk: active ? round(0.19 + i * 0.0002, 3) : null,
+      connections: active ? Math.round(4 + rand() * 12) : null,
+    }
+  })
+  const cloudSqlStatus = [{ time: nowIso, up: 0 }]
+
   // Training and research jobs, one row per job and Taiwan day it ran: 'ok|…' or 'fail|…' with the runs and minutes that day.
   const JOB_DAYS = [['pipeline-v2', 'weekday', 42], ['screener-v2', 'weekday', 9], ['verify-v2', 'weekday', 6], ['active8-oof-materialize', 'weekday', 18],
     ['dataset-snapshot-export', 'weekday', 4], ['realtime-runtime', 'weekday', 270], ['optuna-research-sweep', 'mon-thu', 95], ['weekly-backtest-research', 'sunday', 140]]
@@ -220,8 +338,13 @@ export function mockResponses(nowIso) {
     'mock:billing-daily-service-grid': { rows: billingDailyServiceGrid },
     'mock:billing-month-daily': { rows: daily(month) },
     'mock:billing-recent-daily': { rows: daily(billingRows) },
+    'mock:billing-yesterday': { rows: [yesterdayBilling] },
     'mock:billing-forecast': { rows: [{ forecast: round(mtdGross / elapsed * monthDays), gross: round(mtdGross), net: round(mtdNet), credit: round(mtdCredit) }] },
     'mock:cloud-run-latency-p95': { rows: cloudRunLatencyP95 },
+    'mock:cloud-sql-status': { rows: cloudSqlStatus },
+    'mock:cloud-sql-up': { rows: cloudSqlSeries.map(({ time, up }) => ({ time, up })) },
+    'mock:cloud-sql-utilization': { rows: cloudSqlSeries.map(({ time, cpu, memory, disk }) => ({ time, cpu, memory, disk })) },
+    'mock:cloud-sql-connections': { rows: cloudSqlSeries.map(({ time, connections }) => ({ time, connections })) },
     // Names fit under a gauge; the period (本月, KV 今日) is in the panel description.
     'plan:cloudflare-quota': { rows: cfQuota },
     'mock:cloudflare-quota': { rows: cfQuota },
@@ -366,6 +489,36 @@ function v6Responses({ now, today, date, weekday, head }) {
       summary: { count: overloads.length, tasks: 2, last_at: overloads[0].updated_at },
       by_task: [{ task: 'daily-snapshot', count: 2, last_at: overloads[0].updated_at }, { task: 'strategy-learning-watchdog', count: 1, last_at: overloads[2].updated_at }],
       rows: overloads },
+    '/v1/trading/channel-health': {
+      ...head(30),
+      status: 'healthy',
+      reason_code: null,
+      reason_brief: '交易通道正常',
+      configured: true,
+      probed: true,
+      missing: [],
+      market_window: { open: true, reason: 'continuous', tw_date: today },
+      proxy_status: 'ok',
+      connected: true,
+      quote_session: { up: true, event_code: 16, event_at: new Date(now - 15 * 60_000).toISOString(), subscribed_count: 14, bidask_subscribed_count: 8 },
+      poisoned: { active: false, reason_brief: null, poisoned_at: null },
+      simtrade: { active: false, active_symbols: 0, bidask_symbols: 0, excluded_board_lot: 0, excluded_odd_lot: 0 },
+      orderbook: { market_hours: true, watch_count: 8, watch_capacity: 80, fresh_bidasks: 8, stale_bidasks: 0, waiting_bidasks: 0, deferred_bidasks: 0 },
+      watchdog_alive: true,
+      subscription_healthy: true,
+      execution_ready: true,
+      session_epoch: 3,
+      reconnect_count: 0,
+      last_reconnect_at: null,
+      checked_at: new Date(now).toISOString(),
+      rows: [
+        { id: 'connection', label: '券商連線', tone: 'ok', value: '已連線', tip_status: '正常・已連線', tip_note: 'Session #3｜重連 0 次', tip_meta: '檢查 09:15｜執行就緒' },
+        { id: 'quote_session', label: '報價連線', tone: 'ok', value: '正常', tip_status: '正常・報價運作中', tip_note: '訂閱 14 檔｜五檔 8 檔', tip_meta: '事件碼 16｜09:00｜監看 正常' },
+        { id: 'poisoned', label: '毒化狀態', tone: 'ok', value: '正常', tip_status: '正常・無毒化', tip_note: '行程與券商查詢正常，無毒化標記', tip_meta: '檢查 09:15｜Proxy 狀態 正常' },
+        { id: 'simtrade', label: '試撮狀態', tone: 'ok', value: '無試撮', tip_status: '正常・無活躍試撮', tip_note: '活躍試撮 0 檔｜累計排除涉及 0 檔', tip_meta: '已排除五檔：整股 0 筆｜零股 0 筆' },
+        { id: 'orderbook', label: '五檔新鮮度', tone: 'ok', value: '新鮮 8／8', tip_status: '正常・新鮮 8／8', tip_note: '監看 8／80 檔｜新鮮 8・過期 0・等待 0', tip_meta: '訂閱健康 是｜執行就緒 是' },
+      ],
+    },
     // /v1/cicd/status (cicd.ts): shaped after the 12/04 evening read of the real repo (OBS-CICD-1204).
     '/v1/cicd/status': (() => {
       const at = (min) => new Date(now - min * 60_000).toISOString()
@@ -416,5 +569,6 @@ function v6Responses({ now, today, date, weekday, head }) {
         gap_fill: { run_id: `finlab-v4-daily-${last}`, generated_at: `${last}T15:00:00.000Z`, status: 'ready', dataset_count: 9, finlab_rows: 18000,
           gap_fill_rows: 9, value_conflicts: 0, candidates_total: 9, candidates: 9, quarantined: 0, diff_lanes: 9, diff_unobserved_lanes: 3, diff_missing_in_stockvision: 388, diff_value_conflicts: 0 } }
     })(),
+    '/v1/pg-mirror/learning': pgMirrorMockScenarios(new Date(now).toISOString()).healthy,
   }
 }

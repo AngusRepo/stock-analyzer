@@ -42,7 +42,12 @@ assert(
 
 assert(
   route.includes('AND date < (SELECT date FROM latest_date)'),
-  'market risk world index change must not compare the latest date to itself when only one date is materialized',
+  'market risk futures previous_date must not compare the latest date to itself when only one date is materialized',
+)
+
+assert(
+  !route.includes('worldAdjCloseChangePct') && !route.includes('worldIndexCount'),
+  'market risk regime detail must not return dead world_index fields',
 )
 
 assert(

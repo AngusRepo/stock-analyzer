@@ -647,6 +647,11 @@ def build_colab_venv(
     install_env = dict(os.environ)
     install_env.update(REQUIRED_MODAL_ENV_VARS)
     install_env["UV_PYTHON_DOWNLOADS"] = "automatic"
+    # Force Cython to regenerate `.c`/`.cpp` from `.pyx` when building sdists (notably
+    # `scikit-learn-extra==0.3.0`, whose tarball ships `_commonnn_inner.cpp` 8s newer than
+    # `.pyx`; newer `uv` preserves tar mtimes and would otherwise skip regeneration, failing
+    # on Python 3.12 `ob_digit` changes).
+    install_env["CYTHON_FORCE_REGEN"] = "1"
 
     _run_cmd(
         [uv, "venv", "--python", python_version, "--seed", "--clear", str(vdir)],

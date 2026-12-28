@@ -110,8 +110,8 @@ def test_native_tabular_refit_preserves_oos_and_uses_all_dates(monkeypatch,name)
 def test_native_tree_artifact_is_refitted_with_same_capacity(monkeypatch):
     import io
     import json
-    import joblib
     from app import universal_training as ut
+    from app.artifact_runtime_versions import load_tree_artifact_with_health
     data=panel()
     raw=io.BytesIO()
     np.savez(raw, X=data.X, y=data.y, target_returns=data.target_returns, dates=data.dates,
@@ -147,10 +147,16 @@ def test_native_tree_artifact_is_refitted_with_same_capacity(monkeypatch):
         assert meta["sample_count"]==1200
         assert meta["deployment_fit"]["performed"] is True
         def estimator(receipt):
-            saved=joblib.load(io.BytesIO(bucket.values[receipt["gcs_path"]]))
-            return saved["model"] if isinstance(saved,dict) else saved
-        model=estimator(artifact)
-        old=estimator(previous)
-        assert json.dumps(model.get_params(),sort_keys=True)==json.dumps(old.get_params(),sort_keys=True)
-        assert model.get_params()["n_estimators"]==300
-        assert not np.array_equal(model.predict(data.X),old.predict(data.X))
+            saved, health = load_tree_artifact_with_health(
+                io.BytesIO(bucket.values[receipt["gcs_path"]]), artifact_name=receipt["gcs_path"]
+            )
+            assert health["status"] == "ok", health
+            return saved["model"] if isinstance(saved, dict) else saved
+        model = estimator(artifact)
+        old = estimator(previous)
+        if name == "LightGBM":
+            assert model.num_trees() == old.num_trees() == 300
+        else:
+            assert json.dumps(model.get_params(), sort_keys=True) == json.dumps(old.get_params(), sort_keys=True)
+            assert model.get_params()["n_estimators"] == 300
+        assert not np.array_equal(model.predict(data.X), old.predict(data.X))

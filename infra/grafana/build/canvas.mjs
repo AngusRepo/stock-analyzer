@@ -179,6 +179,63 @@ export function readinessCanvas(title, target, slots, x, y, w, h, o = {}) {
   return panel
 }
 
+/** Trading channel health strip (#800-C, Card #809): 5 compact single-row cards (connection, quote session, poisoned,
+ * simtrade, orderbook freshness), reusing canvasMappings' m_/rc_/re_/card tokens so v6 recolor6 applies unchanged.
+ * Detailed reasons and timestamps live exclusively in each card's hover tooltip. */
+export const CHANNEL_SLOTS = ['券商連線', '報價連線', '毒化狀態', '試撮狀態', '五檔新鮮度']
+
+export const channelStripPivot = `(
+  $tone := { 'ok': 'ok', 'warn': 'warn', 'bad': 'fail', 'idle': 'pending' };
+  $merge($map(rows, function($v, $i) {(
+    $t := $lookup($tone, $v.tone);
+    $st := $t ? $t : 'pending';
+    {
+      'k' & $i: 'card',
+      're' & $i: 're_' & $st,
+      'm' & $i: 'm_' & $st,
+      'rc' & $i: 'rc_' & $st,
+      'n' & $i: $v.label,
+      'v' & $i: $v.value,
+      $v.label: $v.tip_status,
+      $v.label & '~1': $v.tip_note,
+      $v.label & '~2': $v.tip_meta
+    }
+  )}))
+)`
+
+function channelStripElements(labels, [dotW, dotH]) {
+  const cols = labels.length
+  const gapX = 0.8
+  const w = (100 - gapX * (cols - 1)) / cols
+  const elements = []
+  labels.forEach((slotName, i) => {
+    const left = i * (w + gapX)
+    const box = place(left, 0, w, 100)
+    const insetX = w * 0.06
+    const valOffset = insetX + dotW + 0.45
+    elements.push(
+      { type: 'rectangle', name: `chCard${i}`, placement: box, constraint: scale,
+        background: { color: { field: `k${i}`, fixed: 'transparent' } }, border: { color: { field: `re${i}`, fixed: 'transparent' }, radius: 6, width: 2 },
+        config: { align: 'center', valign: 'middle', size: 10, color: { fixed: 'transparent' }, text: { mode: 'fixed', fixed: NBSP } }, connections: [] },
+      { ...label(`chName${i}`, '', place(left + insetX, 8, w - insetX * 2, 42), { size: 12, align: 'left' }),
+        config: { align: 'left', valign: 'middle', size: 12, color: { fixed: CARD.name }, text: { mode: 'field', field: `n${i}`, fixed: NBSP } } },
+      { type: 'ellipse', name: `chDot${i}`, placement: place(left + insetX, 72 - dotH / 2, dotW, dotH), constraint: scale,
+        background: { color: { field: `m${i}`, fixed: 'transparent' } }, border: { ...fixed('transparent'), width: 0 },
+        config: { align: 'center', valign: 'middle', size: 8, color: { fixed: 'transparent' }, text: { mode: 'fixed', fixed: NBSP } }, connections: [] },
+      { ...label(`chVal${i}`, '', place(left + valOffset, 54, w - valOffset - insetX, 36), { size: 12, align: 'left' }),
+        config: { align: 'left', valign: 'middle', size: 12, color: { field: `rc${i}`, fixed: C.sub }, text: { mode: 'field', field: `v${i}`, fixed: NBSP } } },
+      hover('rectangle', slotName, box, slotName, 'transparent', 2),
+    )
+  })
+  return elements
+}
+
+export function channelStripCanvas(title, target, x, y, w, h, o = {}) {
+  const panel = chainCanvas(title, [target], null, x, y, w, h, o)
+  panel.options.root.elements = channelStripElements(CHANNEL_SLOTS, markSize(w, h).map((size) => size * 8 / 18))
+  return panel
+}
+
 const CHAIN_PX = 1570
 /** The state mark's size in percent of a panel `gridW` × `gridH` grid units (a unit is about 1,570 / 24 px wide and
  * 38 px high, less the 50 px title), so it draws as a round 18px disc on every chain (OBS's is 21px). */

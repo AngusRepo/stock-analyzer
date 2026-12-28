@@ -973,8 +973,24 @@ def _apply_variant_challenger_predictions(
                 signal_date,
                 id(model_obj),
             )
-            score_by_sym = day_cache.get(cache_key)
-            if score_by_sym is None:
+            cached_day = day_cache.get(cache_key)
+            if cached_day is None:
+                keep_indices: list[int] = []
+                kept_syms: list[str] = []
+                row_error_by_sym: dict[str, str] = {}
+                for idx, sym in enumerate(day_syms):
+                    excl_reason = variants.serving_exclusion(alias, sym)
+                    if excl_reason:
+                        row_error_by_sym[sym] = excl_reason
+                    else:
+                        keep_indices.append(idx)
+                        kept_syms.append(sym)
+                kept_matrix = (
+                    day_matrix[keep_indices]
+                    if keep_indices
+                    else np.empty((0, len(day_names)), dtype=np.float64)
+                )
+
                 arm = variants.variant_requires_market_block(alias)
                 conditioner = None
                 if arm:
@@ -983,27 +999,49 @@ def _apply_variant_challenger_predictions(
                     conditioner, reason = conditioner_for_arm(arm, blocks)
                     if reason or conditioner is None:
                         raise ValueError(f"variant_challenger_serving_market_conditioner_failed:{reason or 'missing'}")
-                X_full, _out_names, _rec = variants.serving_transform_batch(
+                stock_block = None
+                if variants.variant_requires_stock_block(alias):
+                    stock_block = release.serving_stock_block(views, bucket_factory=_get_bucket)
+
+                X_full, _out_names, transform_rec = variants.serving_transform_batch(
                     alias,
-                    day_matrix,
+                    kept_matrix,
                     day_names,
                     signal_date=signal_date,
-                    symbols=day_syms,
+                    symbols=kept_syms,
                     meta=meta,
                     conditioner=conditioner,
-                    min_universe_size=len(day_syms),
-                    expected_universe_symbols=day_syms,
+                    stock_block=stock_block,
+                    min_universe_size=len(kept_syms),
+                    expected_universe_symbols=kept_syms,
                 )
-                preds_full = np.asarray(model_obj.predict(X_full), dtype=np.float64).reshape(-1)
-                if len(preds_full) != len(day_syms):
-                    raise ValueError(
-                        f"variant_challenger_serving_prediction_length_mismatch:{len(preds_full)}!={len(day_syms)}"
-                    )
-                score_by_sym = {sym: float(pred) for sym, pred in zip(day_syms, preds_full)}
-                day_cache[cache_key] = score_by_sym
+                unmapped_set = set(transform_rec.get("unmapped_symbols") or ())
+                valid_indices = [i for i, s in enumerate(kept_syms) if s not in unmapped_set]
+                valid_syms = [kept_syms[i] for i in valid_indices]
+                for sym in unmapped_set:
+                    row_error_by_sym[sym] = "crash_state_row_unmapped"
 
+                score_by_sym: dict[str, float] = {}
+                if valid_syms:
+                    preds_valid = np.asarray(model_obj.predict(X_full[valid_indices]), dtype=np.float64).reshape(-1)
+                    if len(preds_valid) != len(valid_syms):
+                        raise ValueError(
+                            f"variant_challenger_serving_prediction_length_mismatch:{len(preds_valid)}!={len(valid_syms)}"
+                        )
+                    score_by_sym = {sym: float(pred) for sym, pred in zip(valid_syms, preds_valid)}
+                cached_day = (score_by_sym, row_error_by_sym)
+                day_cache[cache_key] = cached_day
+
+            score_by_sym, row_error_by_sym = cached_day
             for ctx in contexts:
                 sym = str(getattr(ctx.req, "symbol", "") or "").strip()
+                excl_reason = variants.serving_exclusion(alias, sym)
+                if excl_reason:
+                    _record_feature_error(ctx, f"{alias}: {excl_reason}")
+                    continue
+                if sym in row_error_by_sym:
+                    _record_feature_error(ctx, f"{alias}: {row_error_by_sym[sym]}")
+                    continue
                 if sym not in score_by_sym:
                     _record_feature_error(ctx, f"{alias}: variant_challenger_symbol_missing_from_prep:{sym}")
                     continue

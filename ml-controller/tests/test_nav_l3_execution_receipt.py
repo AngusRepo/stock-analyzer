@@ -141,24 +141,24 @@ def test_original_write_node_projects_verified_receipt(persisted, monkeypatch):
     assert result['metrics']['active8_nav_execution']['nav_maturity_credit'] == 0
 
 
-def test_daily_recovery_observes_original_persisted_inference_without_respending(persisted, monkeypatch):
+def test_daily_recovery_observes_original_persisted_inference_without_respending(persisted):
+    from services.active8_nav_adoption import load_committed_nav_serving_grant
     from services.paired_nav_daily_adoption import run_daily_ev_adoption
     from test_nav_l3_daily_publication import candidate_entry
-    from routers import model_pool
-    db, predictions, _, _, _, _, original = persisted
-    monkeypatch.setattr(model_pool, 'LEARNING_D1_CLIENT', db)
+    db, predictions, _, query, _, _, original = persisted
     before = db.query('SELECT * FROM paired_nav_review_records_v1 ORDER BY record_id')
     writer.write_predictions_to_d1(predictions, {'2330':1,'2317':2}, '2026-09-22')
-    entry = candidate_entry(original, state='production')
-    entry['payload']['evaluation_business_date'] = '2026-09-22'  # Daily request, not a rewrite of original NAV evidence.
-    result = asyncio.run(run_daily_ev_adoption(candidates=[entry], business_date='2026-09-22'))
-    assert result['status'] == 'completed', result
-    assert result['ensemble']['completion_scope'] == 'publication'
-    assert result['ensemble']['serving_activation_verified'] is True
-    assert result['ensemble']['inference']['observation_scope'] == 'persisted_inference_only'
-    assert result['ensemble']['inference']['executed'] is True
-    assert result['ensemble']['inference']['nav_maturity_credit'] == 0
+    grant = load_committed_nav_serving_grant(query=db.query)
+    assert grant is not None
+    inference = execution.observe_published_execution(query=query, grant=grant, business_date='2026-09-22')
+    assert inference['observation_scope'] == 'persisted_inference_only'
+    assert inference['executed'] is True
+    assert inference['nav_maturity_credit'] == 0
     assert db.batches == 1 and db.query('SELECT * FROM paired_nav_review_records_v1 ORDER BY record_id') == before
+    entry = candidate_entry(original, state='production')
+    entry['payload']['evaluation_business_date'] = '2026-09-22'
+    with pytest.raises(ValueError, match='^nav_ensemble_daily_adoption_retired$'):
+        asyncio.run(run_daily_ev_adoption(candidates=[entry], business_date='2026-09-22'))
 
 
 def test_readback_exhausts_transport_pages_not_a_symbol_cap(persisted, frozen):

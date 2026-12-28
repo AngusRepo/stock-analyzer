@@ -5,6 +5,7 @@ import test from 'node:test'
 import { adminOptunaRoutes } from '../routes/adminOptunaRoutes'
 import type { Bindings } from '../types'
 import { DEFAULT_TRADING_CONFIG, invalidateConfigCache } from './tradingConfig'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { withSwingExit } from './swingExitConfig.testSupport'
 
 const SERVICE_TOKEN = 'test-drawdown-halt-owner-token'
@@ -105,10 +106,10 @@ function authHeaders(extra: Record<string, string> = {}) {
 
 async function seedTradingConfig(kv: FakeKV) {
   const base = withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG)) as Record<string, any>
-  base.circuit.drawdownHalt = 0.15
   base.circuit.maxPositionPct = 0.08
   base.circuit.drawdownScaleStart = 0.03
   await kv.put('trading:config', JSON.stringify(base))
+  await kv.put('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
   invalidateConfigCache()
 }
 
@@ -138,7 +139,7 @@ test('POST /api/admin/optuna-push?prod=1 risk_params preserves drawdownHalt and 
   assert.ok(!body.updatedFields.some((f: string) => /drawdownHalt|maxPositionPct/i.test(f)))
 
   const stored = await kv.get('trading:config', 'json') as any
-  assert.equal(stored.circuit.drawdownHalt, 0.15)
+  assert.equal('drawdownHalt' in stored.circuit, false)
   assert.equal(stored.circuit.maxPositionPct, 0.08)
   assert.equal(stored.position.riskPctPerTrade, 0.012)
 
@@ -172,7 +173,7 @@ test('POST /api/admin/optuna-push sandbox risk_params preserves drawdownHalt and
   ])
 
   const sbEntry = await kv.get(body.sandbox_id, 'json') as any
-  assert.equal(sbEntry.config.circuit.drawdownHalt, 0.15)
+  assert.equal('drawdownHalt' in sbEntry.config.circuit, false)
   assert.equal(sbEntry.config.circuit.maxPositionPct, 0.08)
   assert.equal(sbEntry.config.position.riskPctPerTrade, 0.013)
 
@@ -206,7 +207,7 @@ test('POST /api/admin/optuna-push l2_sensitivity preserves drawdownHalt and maxP
   ])
   assert.deepEqual(sbBody.updatedFields, ['circuit.drawdownScaleStart'])
   const sbEntry = await kv.get(sbBody.sandbox_id, 'json') as any
-  assert.equal(sbEntry.config.circuit.drawdownHalt, 0.15)
+  assert.equal('drawdownHalt' in sbEntry.config.circuit, false)
   assert.equal(sbEntry.config.circuit.maxPositionPct, 0.08)
   assert.equal(sbEntry.config.circuit.drawdownScaleStart, 0.04)
 
@@ -229,7 +230,7 @@ test('POST /api/admin/optuna-push l2_sensitivity preserves drawdownHalt and maxP
   ])
   assert.deepEqual(prodBody.updatedFields, ['circuit.drawdownScaleStart'])
   const stored = await kv.get('trading:config', 'json') as any
-  assert.equal(stored.circuit.drawdownHalt, 0.15)
+  assert.equal('drawdownHalt' in stored.circuit, false)
   assert.equal(stored.circuit.maxPositionPct, 0.08)
   assert.equal(stored.circuit.drawdownScaleStart, 0.04)
 
@@ -268,7 +269,7 @@ test('POST /api/admin/optuna-push research_sweep execution_risk sandbox preserve
   ])
 
   const sbEntry = await kv.get(body.sandbox_id, 'json') as any
-  assert.equal(sbEntry.config.circuit.drawdownHalt, 0.15)
+  assert.equal('drawdownHalt' in sbEntry.config.circuit, false)
   assert.equal(sbEntry.config.circuit.maxPositionPct, 0.08)
   assert.equal(sbEntry.config.sltp.slMultBase, 1.4)
   assert.equal(sbEntry.config.position.riskPctPerTrade, 0.014)

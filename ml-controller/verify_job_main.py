@@ -156,6 +156,9 @@ async def _run() -> int:
 
 
 def main() -> None:
+    from pg_mirror.hook import install as install_pg_mirror_hook
+
+    install_pg_mirror_hook(source="controller:verify-v2")
     exit_code = asyncio.run(_run())
     raise SystemExit(exit_code)
 

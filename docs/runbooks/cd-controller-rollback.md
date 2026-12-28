@@ -53,7 +53,7 @@
 - `live['status'] == 'aligned'`：所有 controller 與 jobs 均已回到 `rollout/rollback.json` 記錄的原 SHA（`basis='rollback_restored_every_component'`）；或
 - 所有觀察到的 controller 與 jobs 一致指向同一個具備非 seeded 已驗證 `current.json` 的 SHA，且 `latestReadyRevisionName` 等於 serving revision（`basis='all_on_verified_release:<sha>'`）。
 
-若 §4 查到的 `post_rollback_state.status` 為 `mismatch`（或 `unknown`），須先取得 Wei 核准後人工將落差的 Cloud Run service／jobs 還原對齊；否則 `reconcile` 會以 `reconcile_live_state_not_coherent` 拒絕（`tools/release/release.py:512-513`）。`reconcile` **不會**要求 Modal 退回舊 SHA（`tools/release/release.py:516`）。
+若 §5 查到的 `post_rollback_state.status` 為 `mismatch`（或 `unknown`），須先取得 Wei 核准後人工將落差的 Cloud Run service／jobs 還原對齊；否則 `reconcile` 會以 `reconcile_live_state_not_coherent` 拒絕（`tools/release/release.py:512-513`）。`reconcile` **不會**要求 Modal 退回舊 SHA（`tools/release/release.py:516`）。
 
 #### 步驟 B：執行 `deploy-controller` `workflow_dispatch`（`mode=reconcile`）
 
@@ -93,7 +93,28 @@
 
 ---
 
-## 4. 如何判斷要不要 Reconcile
+## 4. PIT 特徵定義檔與契約回滾限制（永久規則，KD-15）
+
+1. **永久規則**：**不可回滾到沒有 `data/feature_registry/pit_feature_definitions_v1.json` 的 commit**。2026-11-02 起訓練的模型（綁定 `pit-availability-contract-v1`）皆依此定義檔計算 `tech_gap_down`、`tech_gap_up`、`vola_cv_90d`，退回不含該檔的 commit 會破壞訓練與 serving 特徵一致性（`ml-service/app/pit_contract.py:27-31`、`ml-service/app/features/__init__.py:214-219,883-921`）。
+2. **會看到的 fail-closed 錯誤碼**（`ml-service/app/pit_contract.py:141-162`）：
+   - 缺少定義檔：`pit_feature_definitions_missing`（`ml-service/app/pit_contract.py:145,154`）。
+   - 內容被修改但未升版號：`pit_feature_definitions_changed_without_new_version`（`ml-service/app/pit_contract.py:161`）。
+   - 同組 PIT 契約檔 `pit_availability_contract_v1.json` 與 `pit_feature_windows_v1.json` 亦於 `ml-service/app/pit_contract.py:18-26,65-74,105-137` 採相同 sha 釘選與 fail-closed 檢查。
+3. **回滾前先查（須貼上完整輸出並確認三組 blob SHA 兩兩相同，才可以往下）**：
+   ```bash
+   set -e
+   # 三個檔都要在，而且和現在線上的內容相同
+   for f in pit_availability_contract_v1 pit_feature_definitions_v1 pit_feature_windows_v1; do
+     git rev-parse "$TARGET_SHA:data/feature_registry/$f.json" "$LIVE_SHA:data/feature_registry/$f.json"
+   done
+   ```
+   - `TARGET_SHA` 為目標回滾 commit、`LIVE_SHA` 為目前線上 commit；任一檔不存在時 `git rev-parse` 會直接以非零退出碼中止。
+4. **controller 與 Modal 必須是同一個 commit**：兩者 SHA 不一致時 `verify_pipeline_runtime()` 會 fail-closed（`ml-controller/services/pipeline_runtime_preflight.py:13-39`）；Modal 無法自動回滾，須照 §2 完成 `reconcile` 與正向部署收尾。
+5. **三個檔有任何一個缺失或內容不同：不要回滾，改用往前修（fix-forward）**。
+
+---
+
+## 5. 如何判斷要不要 Reconcile
 
 可從下列任一來源判斷（兩者讀的是同一份 receipt 結構）：
 

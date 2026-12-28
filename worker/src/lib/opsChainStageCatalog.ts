@@ -79,6 +79,8 @@ const ntd = (tw: string): ChainStageExpectedBy => ({ dayOffset: 0, tw, anchor: '
 export const DAILY_READINESS_STAGE_CATALOG: readonly ChainStageCatalogEntry[] = [
   // columns
   { stageId: 'market-close-refresh', label: 'Close refresh', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '18:30') },
+  // TW news evening run (21:30, before the 21:45 sentiment cutoff); the premarket run is its own stage below.
+  { stageId: 'tw-news-ingest', label: 'TW news evening', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '21:40') },
   { stageId: 'finlab-v4-backfill', label: 'FinLab canonical', optional: false, sources: ['scheduler_run_log', 'finlab_progress'], sourceDate: 'business_date', expectedBy: bd(0, '22:45') },
   { stageId: 'finlab-backfill-watchdog', label: 'FinLab watchdog', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'update', label: 'Market update', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '22:50') },
@@ -101,6 +103,9 @@ export const DAILY_READINESS_STAGE_CATALOG: readonly ChainStageCatalogEntry[] = 
   { stageId: 'meta-learning-shadow', label: 'Meta shadow', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'strategy-learning', label: 'Strategy learning', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'evening-closure', label: '全鏈完成收據', optional: false, sources: ['evening_root_closure'], sourceDate: 'business_date', expectedBy: ntd('15:30') },
+  // The premarket TW news run on T (06:25) has its own stage, so a failed evening run stays visible and a missing
+  // premarket run goes overdue; it lands before news-analyst.
+  { stageId: 'tw-news-ingest-premarket', label: 'TW news morning', optional: false, sources: ['scheduler_run_log'], sourceDate: 'trade_date', expectedBy: ntd('06:40') },
   { stageId: 'us-leading', label: 'US leading', optional: false, sources: ['scheduler_run_log'], sourceDate: 'trade_date', expectedBy: ntd('07:00') },
   { stageId: 'news-analyst', label: 'News analyst', optional: false, sources: ['scheduler_run_log'], sourceDate: 'trade_date', expectedBy: ntd('07:15') },
   { stageId: 'morning-setup', label: 'Morning setup', optional: false, sources: ['scheduler_run_log', 'premarket_event_chain'], sourceDate: 'trade_date', expectedBy: ntd('08:50') },

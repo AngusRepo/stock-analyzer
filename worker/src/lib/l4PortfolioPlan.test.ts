@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
-import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, validateL4PortfolioPlan, storeL4PortfolioPlan, readL4PortfolioPlan, l4TargetExecutionDecision, l4TargetExitShares, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, validateL4PortfolioPlan, storeL4PortfolioPlan, readL4PortfolioPlan, l4TargetExecutionDecision, l4TargetExitShares, type L4PortfolioPlan, type L4SymbolExposureGroup } from './l4PortfolioPlan'
 import { acquirePaperBuyIntent, completePaperBuyIntent } from './paperOrderIntent'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { readDomainSchema, seedPaperL4PortfolioHead } from './domainSchemaReplay.testSupport'
@@ -90,7 +90,7 @@ async function main() {
   const grouped=structuredClone(first.plan) as L4PortfolioPlan
   grouped.constraints.exposure_groups={tech:{symbols:['A','B'],cap:.5,effective_cap:.5,locked_inherited_weight:0}}
   validateL4PortfolioPlan(grouped)
-  const forgedGroup=structuredClone(grouped);forgedGroup.constraints.exposure_groups!.tech.effective_cap=.8
+  const forgedGroup=structuredClone(grouped);(forgedGroup.constraints.exposure_groups!.tech as L4SymbolExposureGroup).effective_cap=.8
   assert.throws(()=>validateL4PortfolioPlan(forgedGroup),/group_limit/)
   // Actual B exposure still occupies the group budget before any planned sell.
   assert.ok(Math.abs(l4TargetExecutionDecision({...base,plan:grouped,holdings:[

@@ -8,7 +8,7 @@
       "writes_learning_at_runtime_confidence": "inferred_static_only",
       "confidence_label_zh": "【推論】靜態 AST 與掛載範圍 import/call-graph closure 顯示 0 條可達 learning D1 寫入路徑；非執行期強制權限隔離。",
       "ml_service_direct_sql_dml_hits": [],
-      "mounted_scope_closure_files_count": 542,
+      "mounted_scope_closure_files_count": 555,
       "mounted_scope_reachable_writer_files_count": 23,
       "mounted_scope_reachable_writer_files": [
         "ml-controller/services/_predictions_schema.py",
@@ -35,8 +35,8 @@
         "ml-controller/services/recommendation_service.py",
         "ml-controller/services/rfs_comparison_store.py"
       ],
-      "services_imports_checked_count": 93,
-      "call_graph_reachable_symbols_count": 235,
+      "services_imports_checked_count": 96,
+      "call_graph_reachable_symbols_count": 256,
       "services_imports_with_d1_write": [],
       "opaque_services_module_refs": [],
       "mounted_scope_writer_modules_audit": [
@@ -54,15 +54,14 @@
         {
           "file": "ml-controller/services/active8_ensemble_repository.py",
           "import_chain": [
-            "ml-service/app/active8_ensemble_runtime.py",
-            "ml-controller/services/r33_ensemble.py",
-            "ml-controller/services/r33_crossfit_serving.py",
-            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-service/modal_app.py",
+            "ml-controller/services/active8_release_training_contract.py",
+            "ml-controller/services/r33_full_fit_epochs.py",
             "ml-controller/routers/walk_forward.py",
             "ml-controller/services/active8_ensemble_repository.py"
           ],
           "reachable_symbols": [],
-          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/active8_ensemble_repository.py)"
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/modal_app.py -> ml-controller/services/active8_release_training_contract.py -> ml-controller/services/r33_full_fit_epochs.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/active8_ensemble_repository.py)"
         },
         {
           "file": "ml-controller/services/active8_oof_cohort_materializer.py",
@@ -88,15 +87,14 @@
         {
           "file": "ml-controller/services/expected_return_candidate_forward_evaluator.py",
           "import_chain": [
-            "ml-service/app/active8_ensemble_runtime.py",
-            "ml-controller/services/r33_ensemble.py",
-            "ml-controller/services/r33_crossfit_serving.py",
-            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-service/modal_app.py",
+            "ml-controller/services/active8_release_training_contract.py",
+            "ml-controller/services/r33_full_fit_epochs.py",
             "ml-controller/routers/walk_forward.py",
             "ml-controller/services/expected_return_candidate_forward_evaluator.py"
           ],
           "reachable_symbols": [],
-          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/expected_return_candidate_forward_evaluator.py)"
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/modal_app.py -> ml-controller/services/active8_release_training_contract.py -> ml-controller/services/r33_full_fit_epochs.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/expected_return_candidate_forward_evaluator.py)"
         },
         {
           "file": "ml-controller/services/expected_return_serving_forward_guard.py",
@@ -156,15 +154,14 @@
         {
           "file": "ml-controller/services/oof_hot_archive.py",
           "import_chain": [
-            "ml-service/app/active8_ensemble_runtime.py",
-            "ml-controller/services/r33_ensemble.py",
-            "ml-controller/services/r33_crossfit_serving.py",
-            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-service/modal_app.py",
+            "ml-controller/services/active8_release_training_contract.py",
+            "ml-controller/services/r33_full_fit_epochs.py",
             "ml-controller/routers/walk_forward.py",
             "ml-controller/services/oof_hot_archive.py"
           ],
           "reachable_symbols": [],
-          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/oof_hot_archive.py)"
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/modal_app.py -> ml-controller/services/active8_release_training_contract.py -> ml-controller/services/r33_full_fit_epochs.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/oof_hot_archive.py)"
         },
         {
           "file": "ml-controller/services/oof_retention_policy.py",
@@ -207,17 +204,17 @@
           "reachable_symbols": [
             {
               "symbol": "_timestamp",
-              "lines": "99-103",
+              "lines": "102-106",
               "kind": "FunctionDef",
               "has_d1_or_sql_write": false,
               "call_chain": [
-                "ml-service/app/serving_resolver.py:690",
+                "ml-service/app/serving_resolver.py:702",
                 "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
               ]
             },
             {
               "symbol": "digest",
-              "lines": "76-84",
+              "lines": "79-87",
               "kind": "FunctionDef",
               "has_d1_or_sql_write": false,
               "call_chain": [
@@ -225,7 +222,7 @@
               ]
             }
           ],
-          "guarded_or_unreached_reason": "Only pure non-D1 helper symbol(s) reachable from ml-service: _timestamp (L99-103), digest (L76-84); 0 D1/SQL write statements in call-graph closure"
+          "guarded_or_unreached_reason": "Only pure non-D1 helper symbol(s) reachable from ml-service: _timestamp (L102-106), digest (L79-87); 0 D1/SQL write statements in call-graph closure"
         },
         {
           "file": "ml-controller/services/paired_nav_lifecycle.py",
@@ -253,7 +250,7 @@
               "kind": "FunctionDef",
               "has_d1_or_sql_write": false,
               "call_chain": [
-                "ml-service/app/serving_resolver.py:690",
+                "ml-service/app/serving_resolver.py:702",
                 "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
               ]
             }
@@ -351,6 +348,8 @@
     },
     "native_paper_host_learning_writes": {
       "writes_learning_d1": false,
+      "confidence": "verified_code_contract",
+      "confidence_label_zh": "【已證實】實碼驗證 sealed native paper host 僅操作私有 sqlite3.connect(':memory:')，clean_env 清除所有 CF/GCP 憑證，且對來源表寫入必拋 native_paper_source_write_forbidden。",
       "conclusion": "Sealed native paper host never writes to production learning D1; all SQL executes inside PrivatePaperStore sqlite3.connect(':memory:') with source-table writes raising native_paper_source_write_forbidden.",
       "evidence": [
         "worker/src/node-runner/nativePaperJobMain.ts:9-10,21-25 (stdin/stdout JSON bridge only; no REST adapter or credentials)",
@@ -362,6 +361,8 @@
       "is_read_only_on_learning": true,
       "binds_learning_db": false,
       "escalation_to_sa_required": false,
+      "confidence": "verified_code_contract",
+      "confidence_label_zh": "【已證實】atomicPopulationJobMain.ts 實碼未綁定 LEARNING_DB，僅綁定帶 SELECT-only guard 之 OPS_DB。",
       "conclusion": "Verified strictly read-only on learning: atomicPopulationJobMain.ts does NOT bind LEARNING_DB at all, binds only CF_D1_OPS_DB_ID wrapped in a SELECT-only guard throwing atomic_population_read_only on any non-SELECT SQL, and sets MULTI_D1_ACTIVE_DOMAINS='ops' / MULTI_D1_STRICT='true'. No edit to ml-controller/services/ needed.",
       "evidence": [
         "worker/src/node-runner/atomicPopulationJobMain.ts:1,14-22 (binds only read-only OPS_DB with /^\\s*SELECT\\b/i guard throwing atomic_population_read_only; LEARNING_DB absent)",
@@ -371,6 +372,9 @@
     },
     "runtime_ddl_in_pg_ddl": {
       "all_present_in_pg_ddl": true,
+      "confidence": "verified_name_existence_only",
+      "confidence_label_zh": "【已證實（只比名稱，沒比欄位定義）】靜態掃描與 PG DDL 比對只檢查表名／索引名／欄位名是否存在，沒比欄位定義、型別、預設值、約束或索引定義（完整定義比對由 S0-2 pg_catalog_diff 負責）。",
+      "comparison_scope_note": "Name-existence check only (table/index/column names); does NOT compare column definitions, types, defaults, constraints, or index expressions (covered by S0-2 pg_catalog_diff).",
       "total_runtime_ddl_statements": 43,
       "worker_runtime_ddl_statements": 42,
       "worker_create_objects": 36,
@@ -469,7 +473,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 532,
+          "line": 538,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_spec_registry",
           "on_table": null,
@@ -478,7 +482,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 554,
+          "line": 560,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_spec_registry_status",
           "on_table": "strategy_spec_registry",
@@ -487,7 +491,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 556,
+          "line": 562,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_spec_registry_bucket",
           "on_table": "strategy_spec_registry",
@@ -496,7 +500,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 558,
+          "line": 564,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_spec_registry_family",
           "on_table": "strategy_spec_registry",
@@ -505,7 +509,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 560,
+          "line": 566,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_decision_log",
           "on_table": null,
@@ -514,7 +518,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 585,
+          "line": 591,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_decision_log_date",
           "on_table": "strategy_decision_log",
@@ -523,7 +527,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 587,
+          "line": 593,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_learning_daily_stats",
           "on_table": null,
@@ -532,7 +536,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 606,
+          "line": 612,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_strategy_date",
           "on_table": "strategy_learning_daily_stats",
@@ -541,7 +545,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 608,
+          "line": 614,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_date",
           "on_table": "strategy_learning_daily_stats",
@@ -550,7 +554,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 610,
+          "line": 616,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_decision_contract",
           "on_table": "strategy_learning_daily_stats",
@@ -559,7 +563,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 612,
+          "line": 618,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_reward_contract",
           "on_table": "strategy_learning_daily_stats",
@@ -568,7 +572,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 614,
+          "line": 620,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_learning_head",
           "on_table": null,
@@ -577,7 +581,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 632,
+          "line": 638,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_reward_ledger",
           "on_table": null,
@@ -586,7 +590,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 654,
+          "line": 660,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_reward_ledger_strategy",
           "on_table": "strategy_reward_ledger",
@@ -595,7 +599,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 656,
+          "line": 662,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_reward_ledger_status",
           "on_table": "strategy_reward_ledger",
@@ -604,7 +608,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 658,
+          "line": 664,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_policy_state",
           "on_table": null,
@@ -613,7 +617,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 667,
+          "line": 673,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_adaptive_policy_history_v2",
           "on_table": null,
@@ -622,7 +626,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 680,
+          "line": 686,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_adaptive_policy_history_v2_pit",
           "on_table": "strategy_adaptive_policy_history_v2",
@@ -631,7 +635,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 682,
+          "line": 688,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_evidence_rebuild_runs_v5",
           "on_table": null,
@@ -640,7 +644,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 703,
+          "line": 709,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_evidence_rebuild_v5_status",
           "on_table": "strategy_evidence_rebuild_runs_v5",
@@ -649,7 +653,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 705,
+          "line": 711,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_evidence_rebuild_v5_producer",
           "on_table": "strategy_evidence_rebuild_runs_v5",
@@ -658,7 +662,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 707,
+          "line": 713,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_replacement_cutover_guards_v5",
           "on_table": null,
@@ -667,7 +671,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 715,
+          "line": 721,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_replacement_cutover_guards_v5_run",
           "on_table": "strategy_replacement_cutover_guards_v5",
@@ -676,7 +680,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 717,
+          "line": 723,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_replacement_decisions_v5",
           "on_table": null,
@@ -685,7 +689,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 974,
+          "line": 980,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_reward_ledger_refresh",
           "on_table": "strategy_reward_ledger",
@@ -694,7 +698,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 977,
+          "line": 983,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_reward_ledger.refresh_run_id",
           "on_table": "strategy_reward_ledger",
@@ -703,7 +707,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 978,
+          "line": 984,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.family_id",
           "on_table": "strategy_spec_registry",
@@ -712,7 +716,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 979,
+          "line": 985,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.variant_id",
           "on_table": "strategy_spec_registry",
@@ -721,7 +725,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 980,
+          "line": 986,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.owner_type",
           "on_table": "strategy_spec_registry",
@@ -730,7 +734,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 981,
+          "line": 987,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.promotion_status",
           "on_table": "strategy_spec_registry",
@@ -739,7 +743,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 982,
+          "line": 988,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.candidate_policy_json",
           "on_table": "strategy_spec_registry",
@@ -769,6 +773,8 @@
     "node_runner_ops_d1_env": {
       "has_ops_d1_env_in_deploy_and_node": true,
       "env_var_name": "CF_D1_OPS_DB_ID",
+      "confidence": "inferred_static_only",
+      "confidence_label_zh": "【推論】靜態檢視 deploy_ml_controller.sh 與 3 支 node-runner 程式碼皆已注入並讀取 CF_D1_OPS_DB_ID；尚未讀回線上 Cloud Run Jobs 實際環境變數（開啟雙寫前由 M1-c 唯讀確認 3 支 node job 的 env 名稱）。",
       "conclusion": "CF_D1_OPS_DB_ID is already defined and injected into RUNTIME_ENV_VARS, REQUIRED_ENV_VARS, and VERIFY_JOB_ENV_FILE for all Cloud Run Jobs (including screener-v2, s12-structure-batch, and jobs invoking atomic_population_runtime), and all 3 node-runner TS entrypoints already bind OPS_DB via RestD1Database.fromEnv('CF_D1_OPS_DB_ID'). Ready for S1-2 write-ahead markers.",
       "evidence": [
         "deploy_ml_controller.sh:58,124,209 (CF_D1_OPS_DB_ID in RUNTIME_ENV_VARS and REQUIRED_ENV_VARS)",
@@ -791,6 +797,8 @@
         "CF_ACCOUNT_ID",
         "CF_KV_NAMESPACE_ID"
       ],
+      "confidence": "verified_code_contract",
+      "confidence_label_zh": "【已證實】ml-controller/services/kv_client.py 實碼僅實作 HTTP GET（_get_remote/get/get_json），無任何 KV PUT/DELETE 寫入方法。",
       "conclusion": "No existing KV write client in ml-controller: services/kv_client.py is strictly read-only (HTTP GET only: _get_remote, get, get_json). Per SPEC §3.6, controller/parent outbox write failures fall back to counter + error-log alerting (or S1-4 may add a dedicated PUT helper under ml-controller/pg_mirror/ without modifying services/).",
       "evidence": [
         "ml-controller/services/kv_client.py:2,46-101 (explicitly read-only; implements only GET via _get_remote/get/get_json; zero PUT/DELETE methods)",
@@ -798,6 +806,8 @@
       ]
     },
     "multi_row_idless_inserts_s10_5": {
+      "confidence": "inferred_static_only",
+      "confidence_label_zh": "【推論】靜態掃描全庫靜態與動態 INSERT 顯示 0 筆 rowid_alias multi-row id-less INSERT（動態 backfill 皆明確帶入含 primaryKeys 之全部欄位）；屬靜態掃描結論，仰賴 S1-0 CI ratchet 持續把關。",
       "rowid_alias_tables": {
         "active8_ensemble_pointer_v1": "singleton_id",
         "config_lifecycle_events": "id",
@@ -940,7 +950,7 @@
         },
         {
           "file": "ml-controller/services/r33_monthly_lifecycle.py",
-          "line": 483,
+          "line": 633,
           "verb": "INSERT INTO",
           "expr": "{SELECTION_TABLE}",
           "resolved_learning_tables": [
@@ -970,7 +980,7 @@
         },
         {
           "file": "worker/src/lib/retentionSourceRelease.ts",
-          "line": 86,
+          "line": 93,
           "verb": "INSERT INTO",
           "expr": "${table}",
           "resolved_learning_tables": [

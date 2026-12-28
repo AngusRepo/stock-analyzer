@@ -65,11 +65,39 @@ class Recorder:
         return []
 
 
+def _fake_deployment_epochs(manifest, models, read_json, **kwargs):
+    from services.r33_full_fit_epochs import applicable_aliases
+    aliases = applicable_aliases(models)
+    return {
+        a: {
+            "fold_values": [3, 4, 4, 5, 6, 7, 9],
+            "window_ids": list(range(7)),
+            "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+            "epochs": 5,
+        }
+        for a in aliases
+    }
+
+
 def _rows(run_id="run-1"):
-    return [{"artifact_id": f"{name}:v1", "model_name": name, "version": "v1", "candidate_type": "oof_full_fit_release",
-             "state": "offline_passed", "artifact_path": f"gs://b/{name}.bin", "metadata_path": f"gs://b/{name}.json",
-             "checksum": "c" * 64, "training_run_id": run_id, "promotion_decision": "not_evaluated",
-             "approval_state": "not_required"} for name in R33_MODELS]
+    from services.r33_full_fit_epochs import requires_fold_early_stop_epochs
+    out = []
+    for name in R33_MODELS:
+        row = {"artifact_id": f"{name}:v1", "model_name": name, "version": "v1", "candidate_type": "oof_full_fit_release",
+               "state": "offline_passed", "artifact_path": f"gs://b/{name}.bin", "metadata_path": f"gs://b/{name}.json",
+               "checksum": "c" * 64, "training_run_id": run_id, "promotion_decision": "not_evaluated",
+               "approval_state": "not_required"}
+        if requires_fold_early_stop_epochs(name):
+            row["offline_evidence_json"] = json.dumps({
+                "registration": {
+                    "metadata": {
+                        "deployment_fit": {"performed": True, "epochs": 5},
+                        "fit_report": {"mode": "full_fit", "full_fit_epochs": 5, "fold_early_stop_epochs": [3, 4, 4, 5, 6, 7, 9]},
+                    },
+                },
+            })
+        out.append(row)
+    return out
 
 
 def _assert_no_pointer_write(sqls):
@@ -103,10 +131,11 @@ def _plan():
 
 def _patch_dispatch(monkeypatch):
     import routers.walk_forward as wf
-    from services import active8_full_fit_reuse
+    from services import active8_full_fit_reuse, r33_full_fit_epochs
     monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda manifest: _plan())
     monkeypatch.setattr(active8_full_fit_reuse, "find_prior_full_fit_receipt", lambda **kwargs: None)
     monkeypatch.setattr(active8_full_fit_reuse, "full_fit_input_identity", lambda manifest, plan: {"id": 1})
+    monkeypatch.setattr(r33_full_fit_epochs, "resolve_fold_early_stop_epochs", _fake_deployment_epochs)
 
     def aliases(**kwargs):
         raise AssertionError("candidate-only must not build the P3 ensemble or aliases")
@@ -180,6 +209,11 @@ def test_candidate_only_completion_registers_candidates_not_ensemble(monkeypatch
     monkeypatch.setattr(wf, "LEARNING_D1_CLIENT", Learning())
     monkeypatch.setattr(wf, "OPS_D1_CLIENT", Recorder())
     bucket = Bucket()
+    for name in R33_MODELS:
+        bucket.store[f"gs://b/{name}.json"] = json.dumps({
+            "deployment_fit": {"performed": True, "epochs": 5},
+            "fit_report": {"mode": "full_fit", "full_fit_epochs": 5, "fold_early_stop_epochs": [3, 4, 4, 5, 6, 7, 9]},
+        }).encode()
     bucket.blob("walk_forward/oof_cohorts/c-r33/full_fit/2026-10-30.json").upload_from_string(json.dumps(
         {"run_id": "run-1", "attempt": 1, "status": "dispatched", "cohort_id": "c-r33",
          "knowledge_cutoff_date": "2026-10-30"}))
@@ -285,7 +319,8 @@ def _patch_lifecycle(monkeypatch, *, checks_status="pass", full_fit=None, manife
     monkeypatch.setattr(life, "load_raw_open_close", lambda bucket, prefix, start: (
         pl.DataFrame({"date": ["2026-10-20", "2026-10-21"], "symbol": ["2330", "2330"], "open": [100.0, 111.0],
                       "close": [100.0, 110.0]}), {"rows": 2}))
-    from services import r33_roster_selection as sel
+    from services import r33_full_fit_epochs, r33_roster_selection as sel
+    monkeypatch.setattr(r33_full_fit_epochs, "resolve_fold_early_stop_epochs", _fake_deployment_epochs)
     monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: ([], {}))
     monkeypatch.setattr(sel, "family_attestations", lambda manifest, bucket: {
         m: {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}} for m in R33_MODELS})
@@ -1268,7 +1303,7 @@ def test_the_block_precheck_runs_on_the_release_prep_before_selection_and_is_sea
     assert tuple(R33_CHALLENGER_MODELS) == ALIASES
     assert seen["precheck_payloads"] == [{
         "dataset_snapshot": {"manifest_path": "universal/prep-c/prep/manifest.json", "manifest_checksum": "p" * 64},
-        "through": "2026-10-23", "aliases": [*ALIASES, "MASTER", "MASTER_RESID3"]}]
+        "through": "2026-10-23", "aliases": [*ALIASES, "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"]}]
     # Base family MASTER is NEVER refused by precheck (Wei 11/29); MASTER_RESID3 uses its own full-prep result.
     assert "MASTER" not in seen["selection_kwargs"]["block_precheck"]
     assert seen["selection_kwargs"]["block_precheck"] == {

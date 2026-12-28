@@ -43,7 +43,9 @@ def test_adaptive_params_expose_p8_governance_metadata():
     }
 
     meta = params["meta_layer"]
-    assert meta["alpha_vote_models"] == [
+    assert "alpha_vote_models" not in meta
+    assert "formal_layer3_slots" not in meta
+    assert params["ml_confidence_hook"]["active_models"] == [
         "LightGBM",
         "XGBoost",
         "ExtraTrees",

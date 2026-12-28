@@ -299,11 +299,13 @@ class ShimRuntimeConfig:
     bucket_name: str = DEFAULT_MIRROR_BUCKET_NAME
     bucket_source: BucketSource = "sentinel"
     producer_runtime: str = DEFAULT_PRODUCER_RUNTIME
+    gpu_type: str | None = None
     enable_net_guard: bool = True
     check_default_vm_credential_paths: bool = False
     credential_paths_to_check: tuple[Path, ...] = ()
     affinity_hook: Callable[[set[int]], None] | None = None
     rss_log_path: Path | None = None
+    task_preflight_check: Callable[[], None] | None = None
 
 
 class ShimRuntime:
@@ -405,6 +407,7 @@ class ShimRuntime:
             bootstrap_config=child_bootstrap,
             affinity_hook=self.config.affinity_hook,
             rss_log_path=self.config.rss_log_path,
+            preflight_check=self.config.task_preflight_check,
         )
         install_modal_shim(scheduler=self.scheduler)
         return self
@@ -490,6 +493,8 @@ class ShimRuntime:
             receipt["run_key"] = str(run_key)
         if run_id:
             receipt["run_id"] = str(run_id)
+        if self.config.gpu_type:
+            receipt["gpu_type"] = str(self.config.gpu_type)
         if self.scheduler is not None:
             receipt["scheduler"] = {
                 "gpu_tokens_total": self.scheduler.gpu_tokens_total,
@@ -500,6 +505,10 @@ class ShimRuntime:
                 "mem_map_applied": dict(sorted(self.scheduler.mem_map.items())),
                 "task_peak_rss_mb": self.scheduler.task_peak_rss_summary(),
             }
+        if self.gcs_store is not None:
+            blocked_writes = self.gcs_store.blocked_writes()
+            if blocked_writes:
+                receipt["blocked_writes"] = blocked_writes
         if extra:
             receipt["extra"] = dict(extra)
         return receipt

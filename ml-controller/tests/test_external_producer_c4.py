@@ -40,6 +40,70 @@ TEST_SOURCE_SHA = "8" * 40
 TEST_TARGET_SEMANTIC = "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4"
 TEST_PIT_SHA = "e" * 64
 TEST_PIT_CONTRACT = "pit-contract-v2"
+TEST_FOLD_EARLY_STOP_EPOCHS = [3, 4, 4, 5, 6, 7, 9]  # 7-fold median -> 5
+
+
+def _seed_7_fold_epoch_windows(
+    bucket: FakeBucket,
+    manifest: dict[str, Any],
+    *,
+    models: list[str] | tuple[str, ...] | None = None,
+    fold_values: list[int] | tuple[int, ...] = TEST_FOLD_EARLY_STOP_EPOCHS,
+    producer_sha: str = TEST_SOURCE_SHA,
+) -> dict[str, dict[str, Any]]:
+    """Seed 7 real fold-metadata blobs into `bucket`, populate `manifest['windows']`,
+    and resolve deployment_epochs via the REAL `resolve_fold_early_stop_epochs`."""
+    from services.r33_full_fit_epochs import (
+        applicable_aliases,
+        bucket_json_reader,
+        resolve_fold_early_stop_epochs,
+    )
+
+    roster = list(models) if models is not None else list(R33_MODELS)
+    targets = applicable_aliases(roster)
+    cohort_id = str(manifest.get("cohort_id") or "c-r33")
+    prep_manifest = dict(manifest.get("prep_manifest") or {})
+    prep_manifest.setdefault("producer_source_sha", producer_sha)
+    manifest["prep_manifest"] = prep_manifest
+
+    windows: list[dict[str, Any]] = []
+    for wid, ep in enumerate(fold_values):
+        model_metrics: dict[str, Any] = {}
+        win: dict[str, Any] = {
+            "window_id": wid,
+            "source_producer_source_sha": producer_sha,
+            "model_metrics": model_metrics,
+        }
+        for alias in targets:
+            meta_path = f"walk_forward/oof_cohorts/{cohort_id}/windows/w{wid}/{alias}.meta.json"
+            fold_meta = {
+                "model_name": alias,
+                "producer_source_sha": producer_sha,
+                "metrics": {
+                    "oos_ic": 0.05,
+                    "median_best_epochs_trained": int(ep),
+                },
+                "fit_report": {
+                    "mode": "fold",
+                    "window_id": wid,
+                    "median_best_epochs_trained": int(ep),
+                },
+                "deployment_fit": None,
+            }
+            bucket.store[meta_path] = json.dumps(fold_meta, sort_keys=True).encode("utf-8")
+            model_metrics[alias] = {
+                "status": "ready",
+                "metadata_path": meta_path,
+            }
+            win[f"{alias}_result"] = {"status": "ok", "metadata_path": meta_path}
+        windows.append(win)
+
+    manifest["windows"] = windows
+    return resolve_fold_early_stop_epochs(
+        manifest,
+        roster,
+        bucket_json_reader(bucket),
+    )
 
 
 class FakeBlob:
@@ -550,71 +614,100 @@ def _build_verified_r33_manifest_in_bucket(bucket: FakeBucket, *, cohort_id: str
     seq_checksum = "b" * 64
     batch_checksum = "c" * 64
 
-    # Build real .npz fold prediction files for 2 test dates across all R33_MODELS
-    test_dates = dates[-2:]
+    # Build real .npz fold prediction files for 7 expanding windows (2 disjoint test dates each)
+    # plus real fold early-stop metadata for ModernNCA/MASTER families.
+    from services.r33_full_fit_epochs import requires_fold_early_stop_epochs
+
+    n_windows = len(TEST_FOLD_EARLY_STOP_EPOCHS)
     symbols = ["2330", "2317"]
     models = list(R33_MODELS)
     windows: list[dict[str, Any]] = []
     expected_total_rows = 0
 
-    buf_w0_metrics: dict[str, Any] = {}
-    for model_name in models:
-        arr_dates = np.array([d for d in test_dates for _ in symbols])
-        arr_syms = np.array([s for _ in test_dates for s in symbols])
-        n = len(arr_dates)
-        expected_total_rows += n
-        raw_scores = np.linspace(0.01, 0.04, n, dtype=np.float64)
-        rank_scores = np.linspace(0.2, 0.8, n, dtype=np.float64)
-        targets = np.linspace(-0.01, 0.02, n, dtype=np.float64)
-        markets = np.array(["TWSE"] * n)
-        label_known_dates = np.array([test_dates[-1]] * n)
-        meta_json = json.dumps({
-            "schema_version": "active8-oof-predictions-v2",
-            "generation_mode": "purged_oof",
-            "cohort_id": cohort_id,
-            "fold_id": "w0",
-            "model_name": model_name,
-            "target_semantic_version": TEST_TARGET_SEMANTIC,
-            "feature_semantic_version": FEATURE131_SEMANTIC,
-            "feature_imputation_semantic": "prior_252_row_median_then_zero_v2",
-            "producer_source_sha": TEST_SOURCE_SHA,
-            "artifact_version": "v-r33-test",
-            "score_semantic": "cross_sectional_rank_v1",
-            "rows": n,
-        }, sort_keys=True)
-        bio = io.BytesIO()
-        np.savez_compressed(
-            bio,
-            metadata=np.array(meta_json),
-            dates=arr_dates,
-            symbols=arr_syms,
-            markets=markets,
-            label_known_dates=label_known_dates,
-            raw_scores=raw_scores,
-            rank_scores=rank_scores,
-            targets=targets,
-        )
-        raw_bytes = bio.getvalue()
-        art_path = f"walk_forward/oof_cohorts/{cohort_id}/windows/w0/{model_name}.npz"
-        bucket.store[art_path] = raw_bytes
-        buf_w0_metrics[model_name] = {
-            "status": "ready",
-            "oof_artifact": art_path,
-            "artifact_checksum": hashlib.sha256(raw_bytes).hexdigest(),
-            "rows": n,
-        }
+    for wid, fold_ep in enumerate(TEST_FOLD_EARLY_STOP_EPOCHS):
+        slice_start = len(dates) - n_windows * 2 + wid * 2
+        test_dates = dates[slice_start : slice_start + 2]
+        train_end = dates[slice_start - 1]
+        buf_w_metrics: dict[str, Any] = {}
+        win_extra: dict[str, Any] = {}
+        for model_name in models:
+            arr_dates = np.array([d for d in test_dates for _ in symbols])
+            arr_syms = np.array([s for _ in test_dates for s in symbols])
+            n = len(arr_dates)
+            expected_total_rows += n
+            raw_scores = np.linspace(0.01, 0.04, n, dtype=np.float64)
+            rank_scores = np.linspace(0.2, 0.8, n, dtype=np.float64)
+            targets = np.linspace(-0.01, 0.02, n, dtype=np.float64)
+            markets = np.array(["TWSE"] * n)
+            label_known_dates = np.array([test_dates[-1]] * n)
+            meta_json = json.dumps({
+                "schema_version": "active8-oof-predictions-v2",
+                "generation_mode": "purged_oof",
+                "cohort_id": cohort_id,
+                "fold_id": f"w{wid}",
+                "model_name": model_name,
+                "target_semantic_version": TEST_TARGET_SEMANTIC,
+                "feature_semantic_version": FEATURE131_SEMANTIC,
+                "feature_imputation_semantic": "prior_252_row_median_then_zero_v2",
+                "producer_source_sha": TEST_SOURCE_SHA,
+                "artifact_version": "v-r33-test",
+                "score_semantic": "cross_sectional_rank_v1",
+                "rows": n,
+            }, sort_keys=True)
+            bio = io.BytesIO()
+            np.savez_compressed(
+                bio,
+                metadata=np.array(meta_json),
+                dates=arr_dates,
+                symbols=arr_syms,
+                markets=markets,
+                label_known_dates=label_known_dates,
+                raw_scores=raw_scores,
+                rank_scores=rank_scores,
+                targets=targets,
+            )
+            raw_bytes = bio.getvalue()
+            art_path = f"walk_forward/oof_cohorts/{cohort_id}/windows/w{wid}/{model_name}.npz"
+            bucket.store[art_path] = raw_bytes
+            metric_entry: dict[str, Any] = {
+                "status": "ready",
+                "oof_artifact": art_path,
+                "artifact_checksum": hashlib.sha256(raw_bytes).hexdigest(),
+                "rows": n,
+            }
+            if requires_fold_early_stop_epochs(model_name):
+                fold_meta_path = f"walk_forward/oof_cohorts/{cohort_id}/windows/w{wid}/{model_name}.meta.json"
+                fold_meta_doc = {
+                    "model_name": model_name,
+                    "producer_source_sha": TEST_SOURCE_SHA,
+                    "metrics": {
+                        "oos_ic": 0.05,
+                        "median_best_epochs_trained": int(fold_ep),
+                    },
+                    "fit_report": {
+                        "mode": "fold",
+                        "window_id": wid,
+                        "median_best_epochs_trained": int(fold_ep),
+                    },
+                    "deployment_fit": None,
+                }
+                bucket.store[fold_meta_path] = json.dumps(fold_meta_doc, sort_keys=True).encode("utf-8")
+                metric_entry["metadata_path"] = fold_meta_path
+                win_extra[f"{model_name}_result"] = {"status": "ok", "metadata_path": fold_meta_path}
+            buf_w_metrics[model_name] = metric_entry
 
-    windows.append({
-        "window_id": 0,
-        "train_range": [dates[0], dates[-3]],
-        "test_range": [test_dates[0], test_dates[-1]],
-        "source_prep_gcs_prefix": prep_prefix,
-        "source_prep_manifest_checksum": prep_checksum,
-        "source_sequence_gcs_prefix": seq_prefix,
-        "source_sequence_manifest_checksum": seq_checksum,
-        "source_producer_source_sha": TEST_SOURCE_SHA,
-        "model_metrics": buf_w0_metrics,
-    })
+        windows.append({
+            "window_id": wid,
+            "train_range": [dates[0], train_end],
+            "test_range": [test_dates[0], test_dates[-1]],
+            "source_prep_gcs_prefix": prep_prefix,
+            "source_prep_manifest_checksum": prep_checksum,
+            "source_sequence_gcs_prefix": seq_prefix,
+            "source_sequence_manifest_checksum": seq_checksum,
+            "source_producer_source_sha": TEST_SOURCE_SHA,
+            "model_metrics": buf_w_metrics,
+            **win_extra,
+        })
 
     unsigned = {
         "schema_version": "active8-oof-cohort-manifest-v5",
@@ -624,7 +717,7 @@ def _build_verified_r33_manifest_in_bucket(bucket: FakeBucket, *, cohort_id: str
         "model_profile_schema_version": R33_PROFILE,
         "model_set": models,
         "start_date": dates[0],
-        "end_date": test_dates[-1],
+        "end_date": dates[-1],
         "train_window_days": 60,
         "test_window_days": 21,
         "target_semantic_version": TEST_TARGET_SEMANTIC,
@@ -795,6 +888,11 @@ def test_full_fit_colab_request_omits_webhook_and_preserves_lock_and_webhook_log
 
     from services.active8_release_training_contract import release_execution_scope
     canonical_groups, canonical_targets = release_execution_scope(R33_MODELS)
+    epoch_manifest = {
+        "cohort_id": "c-r33",
+        "model_profile_schema_version": R33_PROFILE,
+    }
+    dep_epochs = _seed_7_fold_epoch_windows(bucket, epoch_manifest, models=list(R33_MODELS))
 
     base_req_kwargs = dict(
         limit=2500,
@@ -825,6 +923,7 @@ def test_full_fit_colab_request_omits_webhook_and_preserves_lock_and_webhook_log
         register_challengers=True,
         promotion_eligible_models=list(R33_MODELS),
         oof_promotion_evidence={m: {"decision": "PASS"} for m in R33_MODELS},
+        deployment_epochs=dep_epochs,
         oof_lifecycle_resume={
             "schema_version": "active8-oof-lifecycle-resume-v1",
             "cohort_id": "c-r33",
@@ -877,6 +976,12 @@ def test_full_fit_colab_request_omits_webhook_and_preserves_lock_and_webhook_log
 
     stored = json.loads(bucket.store[req_path].decode("utf-8"))
     assert "followup_webhook_url" not in stored
+    assert "deployment_epochs" in stored["release_training_contract"]
+    assert stored["release_training_contract"]["deployment_epochs"] == dep_epochs
+    assert (
+        stored["release_training_contract"]["contract_checksum"]
+        == modal_payload["release_training_contract"]["contract_checksum"]
+    )
     expected_without_webhook = {k: v for k, v in modal_payload.items() if k != "followup_webhook_url"}
     assert {k: v for k, v in stored.items() if k != "request_sha256"} == expected_without_webhook
     assert stored["request_sha256"] == compute_request_sha256(expected_without_webhook)
@@ -896,13 +1001,14 @@ def _make_full_fit_terminal_fixture(
     cutoff: str,
     manifest_checksum: str,
     roster: list[str],
+    deployment_epochs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a realistic durable_followup_payload + PIT-bound artifact metadata blobs in GCS."""
     registrations: dict[str, Any] = {}
     for model_name in roster:
         meta_path = f"universal/artifacts/{run_id}/{model_name}.meta.json"
         art_path = f"universal/artifacts/{run_id}/{model_name}.bin"
-        meta_doc = {
+        meta_doc: dict[str, Any] = {
             "model_name": model_name,
             "version": "v-r33-1",
             "target_semantic_version": TEST_TARGET_SEMANTIC,
@@ -910,6 +1016,14 @@ def _make_full_fit_terminal_fixture(
             "pit_certification_sha256": TEST_PIT_SHA,
             "pit_contract_version": TEST_PIT_CONTRACT,
         }
+        dep_entry = (deployment_epochs or {}).get(model_name)
+        if isinstance(dep_entry, dict):
+            meta_doc["deployment_fit"] = {"performed": True, "epochs": int(dep_entry["epochs"])}
+            meta_doc["fit_report"] = {
+                "mode": "full_fit",
+                "full_fit_epochs": int(dep_entry["epochs"]),
+                "fold_early_stop_epochs": list(dep_entry["fold_values"]),
+            }
         bucket.store[meta_path] = json.dumps(meta_doc, sort_keys=True).encode("utf-8")
         bucket.store[art_path] = f"weights:{model_name}".encode("utf-8")
         registrations[model_name] = {
@@ -1004,6 +1118,9 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
         monkeypatch.setattr(wf, "OPS_D1_CLIENT", ops_d1)
         monkeypatch.setattr(model_artifact_registry, "d1_client", learning_d1)
 
+        side_manifest = dict(manifest)
+        dep_epochs = _seed_7_fold_epoch_windows(bucket, side_manifest, models=roster)
+
         terminal_payload = _make_full_fit_terminal_fixture(
             bucket,
             cohort_id=cohort_id,
@@ -1011,6 +1128,7 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
             cutoff=cutoff,
             manifest_checksum=manifest_checksum,
             roster=roster,
+            deployment_epochs=dep_epochs,
         )
 
         # Real registry repair writes rows into fake learning_d1 from terminal payload
@@ -1067,7 +1185,7 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
         if mode == "colab":
             # Before terminal blob arrives -> pending + external_compute_pending=True + 64 cap
             pending = asyncio.run(wf.dispatch_oof_full_fit_training(
-                manifest=manifest,
+                manifest=side_manifest,
                 knowledge_cutoff_date=cutoff,
                 bucket=bucket,
                 lifecycle_cadence="monthly",
@@ -1077,6 +1195,7 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
                 release_models=roster,
                 selection_stamp=selection_stamp,
                 full_fit_producer="colab",
+                deployment_epochs=dep_epochs,
             ))
             assert pending["status"] == "pending"
             assert pending["reason"] == "external_full_fit_still_running"
@@ -1089,7 +1208,7 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
             bucket.store[terminal_path] = json.dumps(terminal_payload, sort_keys=True).encode("utf-8")
 
         completed = asyncio.run(wf.dispatch_oof_full_fit_training(
-            manifest=manifest,
+            manifest=side_manifest,
             knowledge_cutoff_date=cutoff,
             bucket=bucket,
             lifecycle_cadence="monthly",
@@ -1099,6 +1218,7 @@ def test_g_c3_colab_terminal_blob_produces_identical_release_registry_to_modal(m
             release_models=roster,
             selection_stamp=selection_stamp,
             full_fit_producer=mode,
+            deployment_epochs=dep_epochs,
         ))
         return completed, bucket, learning_d1, ops_d1
 
@@ -1305,6 +1425,7 @@ def test_external_abandoned_blocks_continuation_and_colab_but_allows_modal_rollb
         "end_date": "2026-11-27",
         "model_profile_schema_version": R33_PROFILE,
     }
+    dep_epochs = _seed_7_fold_epoch_windows(bucket, manifest, models=list(R33_MODELS))
     identity = active8_full_fit_reuse.full_fit_input_identity(manifest, plan)
     receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
     bucket.store[receipt_path] = json.dumps({
@@ -1379,6 +1500,7 @@ def test_external_abandoned_blocks_continuation_and_colab_but_allows_modal_rollb
     assert rolled_back["run_id"] == "universal-modal-rollback-2"
     assert rolled_back["replaced_abandoned_run_id"] == "universal-abandoned-1"
     assert seen_req[0].full_fit_producer == "modal"
+    assert seen_req[0].deployment_epochs == dep_epochs
 
 
 def test_lifecycle_propagates_producer_env_overrides_and_direct_r33_kwargs(monkeypatch):
@@ -1724,6 +1846,7 @@ def test_b2_colab_full_fit_retry_after_terminal_error_uses_per_run_request_path(
         "prep_manifest": {"manifest_checksum": "a" * 64, "producer_source_sha": TEST_SOURCE_SHA},
         "sequence_manifest": {"artifact_checksum": "b" * 64, "batch_checksums": {"batch_0": "c" * 64}},
     }
+    dep_epochs = _seed_7_fold_epoch_windows(bucket, manifest, models=roster)
     pit_cert = {"receipt": {"contract_version": TEST_PIT_CONTRACT}, "receipt_sha256": TEST_PIT_SHA}
     monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda _m, **_kw: plan)
 
@@ -1752,6 +1875,7 @@ def test_b2_colab_full_fit_retry_after_terminal_error_uses_per_run_request_path(
         pit_certification=pit_cert,
         release_models=roster,
         full_fit_producer="colab",
+        deployment_epochs=dep_epochs,
     ))
     assert attempt1["status"] == "dispatched"
     assert attempt1["attempt"] == 1
@@ -1759,6 +1883,8 @@ def test_b2_colab_full_fit_retry_after_terminal_error_uses_per_run_request_path(
     req_path_1 = full_fit_request_path(cohort_id, cutoff, "universal-b2-attempt1")
     assert attempt1["dispatch"]["orchestrator_result"]["request_path"] == req_path_1
     assert req_path_1 in bucket.store
+    req_doc_1 = json.loads(bucket.store[req_path_1].decode("utf-8"))
+    assert req_doc_1["release_training_contract"]["deployment_epochs"] == dep_epochs
     # Verify path alignment with C6 full_fit_execution_receipt_path
     exec_receipt_1 = full_fit_execution_receipt_path(cohort_id, cutoff, "universal-b2-attempt1")
     assert req_path_1.replace(".request.json", ".execution_receipt.json") == exec_receipt_1
@@ -1789,6 +1915,7 @@ def test_b2_colab_full_fit_retry_after_terminal_error_uses_per_run_request_path(
         pit_certification=pit_cert,
         release_models=roster,
         full_fit_producer="colab",
+        deployment_epochs=dep_epochs,
     ))
     assert attempt2["status"] == "dispatched"
     assert attempt2["attempt"] == 2
@@ -1797,6 +1924,12 @@ def test_b2_colab_full_fit_retry_after_terminal_error_uses_per_run_request_path(
     assert attempt2["dispatch"]["orchestrator_result"]["request_path"] == req_path_2
     assert req_path_2 != req_path_1
     assert req_path_1 in bucket.store and req_path_2 in bucket.store
+    req_doc_2 = json.loads(bucket.store[req_path_2].decode("utf-8"))
+    assert req_doc_2["release_training_contract"]["deployment_epochs"] == dep_epochs
+    assert (
+        req_doc_2["release_training_contract"]["contract_checksum"]
+        == req_doc_1["release_training_contract"]["contract_checksum"]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1979,6 +2112,7 @@ def test_m1_external_terminal_invalid_identity_fails_closed_without_retry(
         "end_date": "2026-11-27",
         "model_profile_schema_version": R33_PROFILE,
     }
+    dep_epochs = _seed_7_fold_epoch_windows(bucket, manifest, models=roster)
     monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda _m, **_kw: plan)
 
     receipt_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
@@ -2036,6 +2170,7 @@ def test_m1_external_terminal_invalid_identity_fails_closed_without_retry(
         candidate_only=True,
         release_models=roster,
         full_fit_producer="colab",
+        deployment_epochs=dep_epochs,
     ))
     assert res["status"] == "blocked", case_name
     assert res["reason"] == "external_terminal_payload_invalid", case_name
@@ -2335,7 +2470,10 @@ def test_merged_c4_c6_modal_oof_colab_full_fit_blocked_by_cross_env_guard(monkey
 
     # Seed write-once roster_selection.json and oof_checks.json so real run_r33_monthly_lifecycle
     # proceeds cleanly all the way to C6 evaluate_cross_env_full_fit_guard!
+    from services.r33_full_fit_epochs import bucket_json_reader, resolve_fold_early_stop_epochs
+
     roster = list(R33_MODELS)
+    dep_epochs = resolve_fold_early_stop_epochs(manifest, roster, bucket_json_reader(bucket))
     sel_doc = {
         "schema_version": r33_roster_selection.SCHEMA,
         "status": "selected",
@@ -2343,6 +2481,7 @@ def test_merged_c4_c6_modal_oof_colab_full_fit_blocked_by_cross_env_guard(monkey
         "cohort_id": cohort_id,
         "manifest_checksum": manifest["manifest_checksum"],
         "selected": roster,
+        "deployment_epochs": dep_epochs,
     }
     bucket.store[f"r33/monthly_candidates/{cohort_id}/roster_selection.json"] = json.dumps(
         sel_doc, sort_keys=True
@@ -2461,6 +2600,7 @@ def test_merged_c4_c6_modal_oof_colab_full_fit_blocked_by_cross_env_guard(monkey
     assert allowed["cross_env_guard"]["allowed"] is True
     assert len(full_fit_calls) == 1
     assert full_fit_calls[0]["full_fit_producer"] == "colab"
+    assert full_fit_calls[0]["deployment_epochs"] == dep_epochs
 
 
 def test_load_cohort_dispatch_handles_dict_backed_bucket_key_error_and_fails_closed_on_corrupt_json():

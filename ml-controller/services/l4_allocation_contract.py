@@ -9,12 +9,14 @@ UNKNOWN = {'','UNKNOWN','UNCLASSIFIED','NONE','NULL'}
 # What a v1 policy (frozen-context replays only) was solved with when its constraints left a knob out.
 V1_ALLOCATOR_DEFAULTS = {'risk_aversion':2.,'alpha_strength':1.,'turnover_penalty':0.,'l2_penalty':0.}
 
-def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_packet=None):
+def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_packet=None, beta_reference=None):
     knobs = deepcopy(constraints)
     cluster_cap = finite(knobs.pop('max_cluster_weight',.55),'max_cluster_weight')
     sector_cap = knobs.pop('sector_concentration_cap',.5)
     threshold = knobs.pop('cluster_edge_threshold',None)
     quantile = finite(knobs.pop('cluster_threshold_quantile',.9),'cluster_threshold_quantile')
+    beta_window = knobs.pop('beta_window_sessions',None)
+    beta_floor = knobs.pop('beta_exposure_floor',None)
     if not 0 <= cluster_cap <= 1 or not 0 <= quantile <= 1:
         raise ValueError('l4_native_cluster_controls_invalid')
     if threshold is not None and not 0 <= finite(threshold,'cluster_threshold') <= 1:
@@ -48,6 +50,48 @@ def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_p
         'sector_unknown_symbols':unknown,'max_cluster_weight':cluster_cap,'sector_concentration_cap':sector_cap,
         'covariance_horizon_sessions':horizon,'constraints_owner':'same_full_pool_optimizer',
         'turnover_pressure_by_symbol':dict(zip(symbols,pressure))}
+    if beta_floor is not None:
+        from services.l4_dated_risk import is_dated_risk, estimate_beta
+        if isinstance(beta_floor, bool) or not 0 < finite(beta_floor, 'beta_exposure_floor') <= 2:
+            raise ValueError('l4_policy_v2_beta_exposure_floor_invalid')
+        if type(beta_window) is not int or beta_window < MIN_RETURN_OBSERVATIONS:
+            raise ValueError('l4_policy_v2_beta_window_missing')
+        if not is_dated_risk(history):
+            raise ValueError('l4_beta_requires_dated_risk')
+        if not symbols:
+            evidence['beta'] = {
+                'window': beta_window, 'reference_symbol': beta_reference, 'floor': float(beta_floor),
+                'by_symbol': {}, 'unavailable': [], 'beta_missing_held_treated_as_zero': [],
+                'forbidden_due_to_beta': [], 'halt': False,
+            }
+        else:
+            est = estimate_beta(history, symbols, reference_symbol=beta_reference, window=beta_window)
+            if not est['reference_available']:
+                evidence['beta'] = {
+                    'window': beta_window, 'reference_symbol': beta_reference, 'floor': float(beta_floor),
+                    'by_symbol': {}, 'unavailable': list(est['unavailable']),
+                    'beta_missing_held_treated_as_zero': [],
+                    'forbidden_due_to_beta': sorted(symbols), 'halt': True,
+                }
+            else:
+                unavailable = list(est['unavailable'])
+                missing_held = sorted(s for s in unavailable if s in holdings)
+                loadings = dict(est['beta'])
+                for s in missing_held:
+                    loadings[s] = 0.0
+                if loadings:
+                    groups['beta:floor'] = {
+                        'loadings': loadings,
+                        'lower': float(beta_floor),
+                        'upper': None,
+                        'basis': 'invested_weight',
+                    }
+                evidence['beta'] = {
+                    'window': beta_window, 'reference_symbol': beta_reference, 'floor': float(beta_floor),
+                    'by_symbol': dict(est['beta']), 'unavailable': unavailable,
+                    'beta_missing_held_treated_as_zero': missing_held,
+                    'forbidden_due_to_beta': sorted(unavailable), 'halt': False,
+                }
     return knobs,groups,pressure,horizon,evidence
 
 

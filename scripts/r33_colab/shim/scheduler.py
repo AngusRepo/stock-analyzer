@@ -643,6 +643,7 @@ class TaskScheduler:
         bootstrap_config: ChildBootstrapConfig | None = None,
         affinity_hook: Callable[[set[int]], None] | None = None,
         rss_log_path: Path | None = None,
+        preflight_check: Callable[[], None] | None = None,
     ) -> None:
         gpu_n = int(gpu_tokens)
         if gpu_n < 1 or gpu_n > MAX_GPU_TOKENS:
@@ -672,6 +673,7 @@ class TaskScheduler:
         self.rss_log_path: Path | None = (
             Path(rss_log_path).resolve() if rss_log_path is not None else None
         )
+        self.preflight_check = preflight_check
 
         if ipc_dir is not None:
             self._ipc_dir = Path(ipc_dir).resolve()
@@ -1066,6 +1068,8 @@ class TaskScheduler:
         *,
         parent_call_id: str | None = None,
     ) -> TaskHandle:
+        if self.preflight_check is not None:
+            self.preflight_check()
         call_kwargs = dict(kwargs or {})
         eff_ram_mb = self.resolve_memory_mb_for(spec)
         if eff_ram_mb > self.ram_budget_mb_total:

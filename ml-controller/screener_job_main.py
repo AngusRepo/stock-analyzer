@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 # One JSON object per line (Cloud Logging jsonPayload, with root_ticket_id when set).
+from pg_mirror import apply as pg_mirror_apply  # noqa: E402
+from pg_mirror.hook import install as install_pg_mirror_hook  # noqa: E402
 from services.json_logging import configure_json_logging  # noqa: E402
 from services.runtime_phase_metrics import memory_bytes  # noqa: E402
 
@@ -152,7 +154,8 @@ def _run_node_screener(run_date: str, run_id: str) -> dict:
     if not entrypoint.exists():
         raise RuntimeError(f"screener node entrypoint not found: {entrypoint}")
 
-    env = os.environ.copy()
+    spool_dir, spool_path = pg_mirror_apply.create_spool_file()
+    env = pg_mirror_apply.prepare_node_child_env(os.environ, spool_path=spool_path)
     env.setdefault("ML_CONTROLLER_URL", env.get("ML_CONTROLLER_PUBLIC_URL", ""))
 
     timeout_s = int(os.environ.get("SCREENER_JOB_TIMEOUT_SECONDS", "5400") or "5400")
@@ -179,6 +182,16 @@ def _run_node_screener(run_date: str, run_id: str) -> dict:
     finally:
         _last_node_metrics["children_peak_bytes"] = _children_peak_bytes()
         _last_node_metrics["node_wall_seconds"] = round(max(0.0, time.monotonic() - node_started_at), 3)
+        pg_mirror_apply.apply_spool_file(
+            spool_path,
+            source="node:screener",
+            job_tables=pg_mirror_apply.load_process_tables(
+                "node:screener",
+                fallback=pg_mirror_apply.SCREENER_NODE_TABLES,
+            ),
+            spool_dir=spool_dir,
+            cleanup=True,
+        )
     if completed.stdout:
         logger.info("[ScreenerJob] node stdout tail:\n%s", _tail(completed.stdout, 2000))
     if completed.stderr:
@@ -295,6 +308,7 @@ def _log_job_resource(started_at: float) -> None:
 
 
 def main() -> None:
+    install_pg_mirror_hook(source="controller:screener-v2")
     started_at = time.monotonic()
     _last_node_metrics.clear()
     try:

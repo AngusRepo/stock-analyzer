@@ -111,6 +111,8 @@ propcache==0.5.4
 proto-plus==1.29.0
 protobuf==6.33.6
 psutil==7.2.2
+psycopg==3.3.10
+psycopg-binary==3.3.10
 ptyprocess==0.7.0
 pure_eval==0.2.4
 pyarrow==24.0.0

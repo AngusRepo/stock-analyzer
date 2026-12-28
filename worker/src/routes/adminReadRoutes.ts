@@ -248,6 +248,16 @@ adminReadRoutes.get('/api/admin/observability/drilldown', async (c) => {
   return c.json(buildObservabilityDrilldown(report, { auditRows }))
 })
 
+// Read-only egress probe for tw-news-ingest: HTTP status and announcement counts of TWSE and TPEx
+// (direct and via the controller proxy) as seen from the Worker. Never reads or writes D1.
+adminReadRoutes.get('/api/admin/news/tw-source-probe', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  const { probeTwNewsSources } = await import('../lib/twNewsIngest')
+  return c.json(await probeTwNewsSources(c.env))
+})
+
 adminReadRoutes.get('/api/admin/ops/runbook', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
@@ -859,19 +869,7 @@ adminReadRoutes.get('/api/admin/research/experiments', async (c) => {
   const limit = Math.max(1, Math.min(Number.parseInt(c.req.query('limit') ?? '50', 10) || 50, 100))
   const { listResearchExperiments, buildResearchReviewPacket } = await import('../lib/researchExperimentRegistry')
   const { buildResearchEvaluationPlan } = await import('../lib/researchEvaluationPlan')
-  const {
-    buildMetaLearningDecisionPacket,
-    buildMetaLearningEvidenceMatrix,
-    listMetaLearningTracks,
-    listMetaRewardLedgerRows,
-    listMetaShadowDecisionEvidence,
-  } = await import('../lib/metaLearningResearchTrack')
   const experiments = await listResearchExperiments(c.env.KV, limit)
-  const metaLearningTracks = listMetaLearningTracks(experiments)
-  const [rewardLedger, shadowDecisions] = await Promise.all([
-    listMetaRewardLedgerRows(databaseForDataDomain(c.env, 'learning')),
-    listMetaShadowDecisionEvidence(databaseForDataDomain(c.env, 'learning')),
-  ])
   return c.json({
     success: true,
     mode: 'read_only',
@@ -880,9 +878,6 @@ adminReadRoutes.get('/api/admin/research/experiments', async (c) => {
       review_packet: buildResearchReviewPacket(record),
       evaluation_plan: buildResearchEvaluationPlan(record),
     })),
-    meta_learning_tracks: metaLearningTracks,
-    meta_learning_evidence_matrix: buildMetaLearningEvidenceMatrix(metaLearningTracks, { rewardLedger, shadowDecisions }),
-    meta_learning_decision_packet: buildMetaLearningDecisionPacket(experiments),
   })
 })
 

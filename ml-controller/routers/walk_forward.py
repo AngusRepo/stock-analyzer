@@ -363,8 +363,10 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
     from services.walk_forward_retrain import MODELS_ALL, walk_forward_model_coverage
     from services.backtest_engine import walk_forward_windows
     from services.external_producer import (
+        is_colab_cohort_artifact,
         oof_request_path,
         validate_external_producer_scope,
+        validate_modal_resume_not_from_colab,
         validate_producer_mode,
         write_once_external_request,
     )
@@ -399,6 +401,15 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
                 parent_manifest, _ = load_verified_oof_manifest(
                     req.resume_manifest_path, bucket=source_bucket, require_formal_lineage=True)
                 require_oof_training_sources(source_bucket, parent_manifest)
+                if oof_producer == "modal":
+                    try:
+                        validate_modal_resume_not_from_colab(
+                            source_bucket,
+                            req.resume_manifest_path,
+                            resume_manifest=parent_manifest,
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -439,6 +450,11 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
             f"active8-oof-{req.start_date}-{req.end_date}-"
             f"tr{req.train_window_days}-te{req.test_window_days}"
         )
+        if oof_producer == "modal" and is_colab_cohort_artifact(source_bucket, cohort_id):
+            raise HTTPException(
+                status_code=409,
+                detail=f"modal_fallback_requires_new_cohort:{cohort_id}",
+            )
         resume_plan = _load_resume_plan(
             req.resume_manifest_path,
             windows,
@@ -768,31 +784,47 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models
         if isinstance(aggregate.get("per_model_promotion_evidence"), dict)
         else {}
     )
-    from services.alpha_model_roster import model_order
+    from services.alpha_model_roster import (
+        R33_CHALLENGER_BASE,
+        is_r33_training_model_set,
+        model_order,
+    )
     from services.active8_release_model_profiles import (
         MODEL_PROFILE_SCHEMA_VERSION, challenger_profiles, model_profiles)
     profile_schema = manifest.get("model_profile_schema_version") or MODEL_PROFILE_SCHEMA_VERSION
     from services.active8_release_training_contract import release_challenger_models, release_roster
     profiles = model_profiles(schema_version=profile_schema)
-    from services.alpha_model_roster import R33_COHORT_MODEL_SETS, R33_FAMILY_ADDITIONS
-    cohort_tuple = tuple(manifest.get("model_set") or ())
+    cohort_raw = manifest.get("model_set")
+    cohort_tuple = tuple(cohort_raw) if isinstance(cohort_raw, (list, tuple)) else ()
     cohort_set = set(cohort_tuple)
-    # Any valid prior or R33_FAMILY_DISABLED subset cohort in R33_COHORT_MODEL_SETS (7, 8, 9, or 10 families)
-    # full-fits from its own profiles (the current profiles narrowed to cohort_set).
-    prior_roster = (
-        bool(cohort_set)
-        and cohort_tuple in R33_COHORT_MODEL_SETS
-        and cohort_set < set(profiles)
-        and (set(profiles) - cohort_set) <= set(R33_FAMILY_ADDITIONS)
-    )
-    if prior_roster:
-        profiles = {name: profile for name, profile in profiles.items() if name in cohort_set}
     challenger_pool = challenger_profiles(schema_version=profile_schema)
-    candidate_models = set(model_order(profiles,complete=True))
-    if manifest.get("model_set") and set(manifest["model_set"]) != candidate_models:
-        raise ValueError("oof_full_fit_roster_profile_mismatch")
-    release_order = release_roster(profiles, None if release_models is None else list(release_models),
-                                   challengers=challenger_pool)
+    if profile_schema == R33_PROFILE:
+        # Any valid non-empty R33_MODELS subset cohort (historical 7/8/core4 or R33_FAMILY_DISABLED
+        # over any proper subset of R33_MODELS, Card #865 / TY-11) full-fits only families present
+        # in its own cohort model_set plus eligible challengers.
+        if "model_set" in manifest and cohort_raw is not None:
+            if not is_r33_training_model_set(cohort_raw) or not cohort_set <= set(profiles):
+                raise ValueError("oof_full_fit_roster_profile_mismatch")
+            prior_roster = cohort_set < set(profiles)
+            candidate_order = cohort_tuple
+        else:
+            prior_roster = False
+            candidate_order = model_order(profiles, complete=True)
+        candidate_models = set(candidate_order)
+        if release_models is None:
+            release_order = candidate_order
+        else:
+            release_order = release_roster(profiles, list(release_models), challengers=challenger_pool)
+            selected_families = {name for name in release_order if name not in R33_CHALLENGER_BASE}
+            if not selected_families <= candidate_models:
+                raise ValueError("release_training_roster_not_a_candidate_subset")
+    else:
+        prior_roster = False
+        candidate_models = set(model_order(profiles, complete=True))
+        if manifest.get("model_set") and cohort_set != candidate_models:
+            raise ValueError("oof_full_fit_roster_profile_mismatch")
+        release_order = release_roster(profiles, None if release_models is None else list(release_models),
+                                       challengers=challenger_pool)
     expected_models = set(release_order)
     challenger_models = list(release_challenger_models(release_order))
     deselected_models = sorted(candidate_models - expected_models)
@@ -1359,6 +1391,7 @@ async def dispatch_oof_full_fit_training(
     release_models=None,
     selection_stamp: dict[str, Any] | None = None,
     full_fit_producer: Literal["modal", "colab"] | None = None,
+    deployment_epochs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from services.external_producer import (
         full_fit_terminal_path,
@@ -1397,6 +1430,26 @@ async def dispatch_oof_full_fit_training(
     if plan["status"] != "ready":
         return plan
 
+    from services import r33_full_fit_epochs
+    resolved_deployment_epochs: dict[str, dict[str, Any]] | None = None
+    if r33_full_fit_epochs.applicable_aliases(plan["release_models"]):
+        epoch_min_folds = max(
+            int(OOF_PROMOTION_MIN_FOLDS),
+            int(_oof_training_min_folds(str(plan.get("model_profile_schema_version") or manifest.get("model_profile_schema_version") or R33_PROFILE))),
+        )
+        recomputed = await asyncio.to_thread(
+            r33_full_fit_epochs.resolve_fold_early_stop_epochs,
+            manifest,
+            plan["release_models"],
+            r33_full_fit_epochs.bucket_json_reader(bucket),
+            min_folds=epoch_min_folds,
+        )
+        if deployment_epochs is not None and deployment_epochs != recomputed:
+            raise ValueError("r33_full_fit_epochs_dispatch_mismatch")
+        resolved_deployment_epochs = recomputed
+    elif deployment_epochs:
+        raise ValueError("r33_full_fit_epochs_unexpected")
+
     def _registry_complete(registry: dict[str, Any] | None) -> bool:
         if candidate_only:
             from services.r33_monthly_lifecycle import candidate_registry_complete
@@ -1408,7 +1461,9 @@ async def dispatch_oof_full_fit_training(
             # Seven independent candidates for Wei; no learned ensemble or alias rows.
             from services.r33_monthly_lifecycle import register_candidates
             return register_candidates(rows, release_models=plan["release_models"], expected_run_id=run_id,
-                                       selection_stamp=selection_stamp)
+                                       selection_stamp=selection_stamp,
+                                       deployment_epochs=resolved_deployment_epochs,
+                                       bucket=bucket)
         return _materialize_completed_oof_release_aliases(
             manifest=manifest,
             registry_rows=rows,
@@ -2193,6 +2248,7 @@ async def dispatch_oof_full_fit_training(
         promotion_eligible_models=plan["promotion_eligible_models"],
         oof_promotion_evidence=plan["promotion_evidence"],
         full_fit_producer=effective_producer,
+        **({"deployment_epochs": resolved_deployment_epochs} if resolved_deployment_epochs else {}),
     )
     result = await trigger_universal_retrain(request, request=None)
     if not isinstance(result, dict):
@@ -2780,7 +2836,6 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         forward_shadow_coverage = None
         serving_forward_guard = None
         candidate_forward_evaluation = None
-        ipo_shadow_maturity = None
         paired_nav_maturity = None
         if req.persist_forward_shadow_coverage:
             paired_nav_maturity = _materialize_nav_with_reviews(
@@ -3181,7 +3236,6 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
             "shadow_evaluation_packets": shadow_evaluation_packets,
             "serving_forward_guard": serving_forward_guard,
             "candidate_forward_evaluation": candidate_forward_evaluation,
-            "ipo_shadow_maturity": ipo_shadow_maturity,
             "paired_nav_maturity": paired_nav_maturity,
             "candidate_forward_promotion_response": candidate_forward_promotion_response,
             "candidate_forward_promotion_error": candidate_forward_promotion_error,
@@ -3248,6 +3302,8 @@ class OofLifecycleRequest(BaseModel):
     scheduler_run_id: str | None = None
     oof_producer: Literal["modal", "colab"] = "modal"
     full_fit_producer: Literal["modal", "colab"] = "modal"
+    # Card #996 §4: GPU the Colab full-fit must run on. Persisted in dispatch.json for continuations.
+    full_fit_gpu_type: Literal["A100", "L4"] | None = None
 
 
 # KD-03: normal load is ~6 indexed D1 reads per window (seconds); this only caps a hung D1.
@@ -3272,15 +3328,21 @@ def _oof_test_sessions(profile: str) -> int:
     return R33_OOF_TEST_SESSIONS if profile == R33_PROFILE else OOF_TEST_SESSIONS
 
 
-R33_DISABLEABLE_FAMILIES = frozenset({"ModernNCA", "MASTER"})
+from services.alpha_model_roster import R33_MODELS as _R33_ROSTER_MODELS
+
+R33_DISABLEABLE_FAMILIES = frozenset(_R33_ROSTER_MODELS)
+R33_MIN_ACTIVE_FAMILIES = 1
 
 
 def _r33_disabled_families() -> tuple[str, ...]:
-    """Parse R33_FAMILY_DISABLED env (Card #713-D4F / SPEC §3.7).
+    """Parse R33_FAMILY_DISABLED env (Card #713-D4F / Card #865 TY-11).
 
-    Accepts only a subset of {ModernNCA, MASTER}. Any other token or empty comma token raises
-    ValueError('r33_family_disable_invalid:...').
+    Accepts any comma-separated subset of R33_MODELS (all 10 base families; subtract-only).
+    Unknown tokens, retired/challenger names, case mismatches, or empty comma tokens fail closed
+    with ValueError('r33_family_disable_invalid:...').
     """
+    from services.alpha_model_roster import R33_MODELS
+
     raw = os.environ.get("R33_FAMILY_DISABLED", "")
     if not raw.strip():
         return ()
@@ -3291,16 +3353,26 @@ def _r33_disabled_families() -> tuple[str, ...]:
     if invalid:
         raise ValueError("r33_family_disable_invalid:" + ",".join(invalid))
     disabled = set(parts)
-    return tuple(name for name in ("ModernNCA", "MASTER") if name in disabled)
+    return tuple(name for name in R33_MODELS if name in disabled)
 
 
 def _r33_active_training_model_set() -> tuple[str, ...]:
-    """Effective R33 training model_set = R33_MODELS minus R33_FAMILY_DISABLED."""
-    from services.alpha_model_roster import R33_COHORT_MODEL_SETS, R33_MODELS
+    """Effective R33 training model_set = R33_MODELS minus R33_FAMILY_DISABLED.
+
+    Subtract-only: preserves canonical R33_MODELS slot order and requires at least
+    R33_MIN_ACTIVE_FAMILIES (1) remaining family; disabling all families fails closed.
+    """
+    from services.alpha_model_roster import R33_MODELS, is_r33_training_model_set
+
     disabled = set(_r33_disabled_families())
     model_set = tuple(name for name in R33_MODELS if name not in disabled)
-    if model_set not in R33_COHORT_MODEL_SETS:
-        raise ValueError("r33_family_disable_invalid:model_set_not_in_cohort_sets")
+    if len(model_set) < R33_MIN_ACTIVE_FAMILIES:
+        raise ValueError(
+            f"r33_family_disable_invalid:min_active_families_not_met:"
+            f"remaining={len(model_set)}:min={R33_MIN_ACTIVE_FAMILIES}"
+        )
+    if not is_r33_training_model_set(model_set):
+        raise ValueError("r33_family_disable_invalid:model_set_invalid")
     return model_set
 
 
@@ -3958,6 +4030,8 @@ def _oof_forward_parent_contract(
         require_object(artifact.get("metadata_path"), f"exact_tree_source_metadata_missing:{model_name}")
 
     for model_name in ("TabM", "GNN"):
+        if model_name not in roster:
+            continue
         result = latest.get(f"{model_name}_result")
         result = result if isinstance(result, dict) else {}
         if result.get("status") != "ok":
@@ -4360,10 +4434,35 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 "promotion_attempted": False}
     r33_active_models: tuple[str, ...] | None = None
     if req.model_profile_schema_version == R33_PROFILE and not req.continuation_only:
+        from services.r33_roster_selection import (
+            parse_selection_excluded,
+            planned_r33_training_models,
+            serving_snapshot,
+            validate_selection_excluded,
+        )
         try:
             r33_active_models = _r33_active_training_model_set()
+            r33_excluded = parse_selection_excluded()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if r33_excluded:
+            try:
+                serving = await asyncio.to_thread(serving_snapshot, LEARNING_D1_CLIENT.query)
+            except Exception as exc:  # noqa: BLE001 - fail closed before training dispatch
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"r33_selection_excluded_invalid:serving_snapshot_unreadable:{exc}",
+                ) from exc
+            planned = planned_r33_training_models(active_families=r33_active_models)
+            try:
+                validate_selection_excluded(
+                    r33_excluded,
+                    serving_models=serving.get("model_order") if isinstance(serving, dict) else None,
+                    trained_models=planned,
+                    candidates=planned,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
     cohort_version = OOF_COHORT_ID_VERSION
     if req.model_profile_schema_version != MODEL_PROFILE_SCHEMA_VERSION:
         cohort_version += "-" + req.model_profile_schema_version.removeprefix("active8-release-model-profiles-")
@@ -4565,7 +4664,12 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         manifest_blob, dispatch_blob = await asyncio.to_thread(
             lambda: (bucket.blob(manifest_path), bucket.blob(dispatch_path))
         )
-        if await asyncio.to_thread(manifest_blob.exists):
+        def _dispatch_abandoned() -> bool:
+            doc = json.loads(dispatch_blob.download_as_text()) if dispatch_blob.exists() else None
+            return isinstance(doc, dict) and doc.get("status") == "external_abandoned"
+
+        # An abandoned cohort stays abandoned even if its manifest is (or later becomes) ready.
+        if await asyncio.to_thread(manifest_blob.exists) and not await asyncio.to_thread(_dispatch_abandoned):
             manifest = json.loads(await asyncio.to_thread(manifest_blob.download_as_text))
             if manifest.get("status") == "ready":
                 if await asyncio.to_thread(dispatch_blob.exists):
@@ -4633,7 +4737,41 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                             "training_dispatched": False,
                             "promotion_attempted": False,
                         }
-                if dispatch.get("status") == "spawned":
+                    # Card #996 §4: Falling back from Colab to Modal MUST open a new cohort
+                    # and MUST NOT reuse any Colab-completed folds.
+                    from services.external_producer import allocate_modal_fallback_cohort_id
+
+                    abandoned_cohort_id = cohort_id
+                    cohort_id = await asyncio.to_thread(
+                        allocate_modal_fallback_cohort_id, bucket, abandoned_cohort_id
+                    )
+                    resume_manifest_path = None
+                    fallback_from_abandoned_cohort_id = abandoned_cohort_id
+                    manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
+                    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+                    manifest_blob, dispatch_blob = await asyncio.to_thread(
+                        lambda: (bucket.blob(manifest_path), bucket.blob(dispatch_path))
+                    )
+                    if await asyncio.to_thread(manifest_blob.exists):
+                        manifest = json.loads(await asyncio.to_thread(manifest_blob.download_as_text))
+                        if manifest.get("status") == "ready":
+                            selected = (manifest_path, manifest)
+                        else:
+                            return {
+                                "status": "pending",
+                                "reason": "cohort_manifest_not_ready",
+                                "cadence": cadence,
+                                "cohort_id": cohort_id,
+                                "fallback_from_abandoned_cohort_id": abandoned_cohort_id,
+                                "manifest_status": manifest.get("status"),
+                            }
+                    elif await asyncio.to_thread(dispatch_blob.exists):
+                        dispatch = json.loads(await asyncio.to_thread(dispatch_blob.download_as_text))
+                    else:
+                        dispatch = {}
+                else:
+                    fallback_from_abandoned_cohort_id = None
+                if selected is None and dispatch.get("status") == "spawned":
                     from services import modal_client
 
                     call_state = await modal_client.probe_modal_function_call(
@@ -4667,102 +4805,132 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                         }, sort_keys=True),
                         content_type="application/json",
                     )
-            if req.continuation_only:
-                return {
-                    "status": "pending",
-                    "reason": "cohort_manifest_not_ready_for_continuation",
-                    "cadence": cadence,
-                    "cohort_id": cohort_id,
-                    "training_dispatched": False,
-                    "promotion_attempted": False,
-                }
-            plan = WalkForwardRequest(
-                model_profile_schema_version=req.model_profile_schema_version,
-                models=list(r33_active_models) if r33_active_models is not None else None,
-                start_date=start_date,
-                end_date=signal_end_date,
-                train_window_days=OOF_TRAIN_SESSIONS,
-                test_window_days=test_sessions,
-                cohort_id=cohort_id,
-                confirm=not req.dry_run,
-                concurrent_windows=7,
-                prep_gcs_prefix=prep_gcs_prefix,
-                sequence_gcs_prefix=sequence_gcs_prefix,
-                resume_manifest_path=resume_manifest_path,
-                knowledge_cutoff_date=knowledge_cutoff_date,
-                expected_producer_source_sha=exact_producer_source_sha,
-                challenger_models=(_r33_challenger_models()
-                                   if req.model_profile_schema_version == R33_PROFILE else []),
-                challenger_models_disabled=(req.model_profile_schema_version == R33_PROFILE
-                                            and _r33_challengers_disabled()),
-                oof_producer=oof_producer,
-            )
-            if req.dry_run:
-                preview = await walk_forward_dry_run(plan)
-                return {"status": "dry_run", "cadence": cadence, "plan": preview}
-            def _build_dispatch(status: str, **extra: Any) -> dict[str, Any]:
-                return _oof_dispatch_doc(
-                    status,
+            else:
+                fallback_from_abandoned_cohort_id = None
+            if selected is None:
+                if req.continuation_only:
+                    return {
+                        "status": "pending",
+                        "reason": "cohort_manifest_not_ready_for_continuation",
+                        "cadence": cadence,
+                        "cohort_id": cohort_id,
+                        "training_dispatched": False,
+                        "promotion_attempted": False,
+                    }
+                plan = WalkForwardRequest(
+                    model_profile_schema_version=req.model_profile_schema_version,
+                    models=list(r33_active_models) if r33_active_models is not None else None,
+                    start_date=start_date,
+                    end_date=signal_end_date,
+                    train_window_days=OOF_TRAIN_SESSIONS,
+                    test_window_days=test_sessions,
                     cohort_id=cohort_id,
-                    cadence=cadence,
+                    confirm=not req.dry_run,
+                    concurrent_windows=7,
+                    prep_gcs_prefix=prep_gcs_prefix,
+                    sequence_gcs_prefix=sequence_gcs_prefix,
+                    resume_manifest_path=resume_manifest_path,
+                    knowledge_cutoff_date=knowledge_cutoff_date,
+                    expected_producer_source_sha=exact_producer_source_sha,
+                    challenger_models=(_r33_challenger_models()
+                                       if req.model_profile_schema_version == R33_PROFILE else []),
+                    challenger_models_disabled=(req.model_profile_schema_version == R33_PROFILE
+                                                and _r33_challengers_disabled()),
                     oof_producer=oof_producer,
-                    full_fit_producer=full_fit_producer,
-                    **({"model_set": list(r33_active_models)} if r33_active_models is not None else {}),
-                    **extra,
                 )
+                if req.dry_run:
+                    preview = await walk_forward_dry_run(plan)
+                    return {
+                        "status": "dry_run",
+                        "cadence": cadence,
+                        "plan": preview,
+                        **(
+                            {"fallback_from_abandoned_cohort_id": fallback_from_abandoned_cohort_id}
+                            if fallback_from_abandoned_cohort_id
+                            else {}
+                        ),
+                    }
+                def _build_dispatch(status: str, **extra: Any) -> dict[str, Any]:
+                    return _oof_dispatch_doc(
+                        status,
+                        cohort_id=cohort_id,
+                        cadence=cadence,
+                        oof_producer=oof_producer,
+                        full_fit_producer=full_fit_producer,
+                        **(
+                            {"full_fit_gpu_type": req.full_fit_gpu_type}
+                            if req.full_fit_gpu_type is not None and full_fit_producer == "colab"
+                            else {}
+                        ),
+                        **({"model_set": list(r33_active_models)} if r33_active_models is not None else {}),
+                        **(
+                            {"fallback_from_abandoned_cohort_id": fallback_from_abandoned_cohort_id}
+                            if fallback_from_abandoned_cohort_id
+                            else {}
+                        ),
+                        **extra,
+                    )
 
-            if oof_producer == "colab":
-                requested = await walk_forward_run(plan)
-                requested_at = datetime.now(timezone.utc).isoformat()
+                if oof_producer == "colab":
+                    requested = await walk_forward_run(plan)
+                    requested_at = datetime.now(timezone.utc).isoformat()
+                    await asyncio.to_thread(
+                        dispatch_blob.upload_from_string,
+                        json.dumps(
+                            _build_dispatch("external_requested",
+                                producer="colab",
+                                request_path=requested.get("request_path"),
+                                request_sha256=requested.get("request_sha256"),
+                                requested_at=requested_at,
+                                spawned_at=requested_at,
+                            ),
+                            sort_keys=True,
+                        ),
+                        content_type="application/json",
+                    )
+                    return {
+                        **requested,
+                        "status": "pending",
+                        "dispatch_status": "external_requested",
+                        "reason": "external_oof_requested",
+                        "external_compute_pending": True,
+                        "producer": "colab",
+                        "oof_producer": oof_producer,
+                        "full_fit_producer": full_fit_producer,
+                        "cadence": cadence,
+                    }
+                await asyncio.to_thread(
+                    dispatch_blob.upload_from_string,
+                    json.dumps(_build_dispatch("dispatching"), sort_keys=True),
+                    content_type="application/json",
+                )
+                try:
+                    spawned = await walk_forward_run(plan)
+                except Exception as exc:
+                    await asyncio.to_thread(
+                        dispatch_blob.upload_from_string,
+                        json.dumps(_build_dispatch("failed", error=str(exc)), sort_keys=True),
+                        content_type="application/json",
+                    )
+                    raise
                 await asyncio.to_thread(
                     dispatch_blob.upload_from_string,
                     json.dumps(
-                        _build_dispatch(
-                            "external_requested",
-                            producer="colab",
-                            request_path=requested.get("request_path"),
-                            request_sha256=requested.get("request_sha256"),
-                            requested_at=requested_at,
-                            spawned_at=requested_at,
-                        ),
+                        _build_dispatch("spawned", function_call_id=spawned.get("fn_call_id")),
                         sort_keys=True,
                     ),
                     content_type="application/json",
                 )
                 return {
-                    **requested,
-                    "status": "pending",
-                    "dispatch_status": "external_requested",
-                    "reason": "external_oof_requested",
-                    "external_compute_pending": True,
-                    "producer": "colab",
-                    "oof_producer": oof_producer,
-                    "full_fit_producer": full_fit_producer,
+                    "status": "spawned",
                     "cadence": cadence,
+                    **(
+                        {"fallback_from_abandoned_cohort_id": fallback_from_abandoned_cohort_id}
+                        if fallback_from_abandoned_cohort_id
+                        else {}
+                    ),
+                    **spawned,
                 }
-            await asyncio.to_thread(
-                dispatch_blob.upload_from_string,
-                json.dumps(_build_dispatch("dispatching"), sort_keys=True),
-                content_type="application/json",
-            )
-            try:
-                spawned = await walk_forward_run(plan)
-            except Exception as exc:
-                await asyncio.to_thread(
-                    dispatch_blob.upload_from_string,
-                    json.dumps(_build_dispatch("failed", error=str(exc)), sort_keys=True),
-                    content_type="application/json",
-                )
-                raise
-            await asyncio.to_thread(
-                dispatch_blob.upload_from_string,
-                json.dumps(
-                    _build_dispatch("spawned", function_call_id=spawned.get("fn_call_id")),
-                    sort_keys=True,
-                ),
-                content_type="application/json",
-            )
-            return {"status": "spawned", "cadence": cadence, **spawned}
 
     # A catch-up may have more than one batch. Preserve the residual daily
     # evidence beyond the formal cohort endpoint; never claim freshness from dates alone.
@@ -4816,7 +4984,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             manifest_path=manifest_path, cohort_id=cohort_id, as_of=knowledge_cutoff_date,
             cadence=cadence, calendar=calendar_evidence, dry_run=req.dry_run,
             poll_only=req.continuation_only, bucket=bucket, client=LEARNING_D1_CLIENT,
-            oof_producer=r33_oof_producer, full_fit_producer=r33_full_fit_producer)
+            oof_producer=r33_oof_producer, full_fit_producer=r33_full_fit_producer,
+            **({"full_fit_gpu_type": req.full_fit_gpu_type} if req.full_fit_gpu_type is not None else {}))
     from services.l4_oof_lifecycle import uses_native_l4
     if new_distribution or uses_native_l4(manifest):
         from services.l4_oof_lifecycle import materialize_native_base
@@ -5090,6 +5259,14 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
         }
         if req.expected_cohort_id:
             env_overrides["OOF_MATERIALIZE_EXPECTED_COHORT_ID"] = req.expected_cohort_id
+        if cadence == "monthly" and req.model_profile_schema_version == R33_PROFILE:
+            # Card #968 F1: propagate normalized 4-env parity snapshot to the Cloud Run Job so any
+            # divergence between controller service and active8-oof-materialize fails closed before prep/training.
+            from services.r33_roster_selection import (
+                EXPECTED_R33_ENV_VAR,
+                serialize_expected_r33_env,
+            )
+            env_overrides[EXPECTED_R33_ENV_VAR] = serialize_expected_r33_env()
         from services.external_producer import load_cohort_dispatch, resolve_persisted_producers
 
         pre_oof = req.oof_producer
@@ -5112,6 +5289,8 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
             env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = pre_oof
         if "full_fit_producer" in req.model_fields_set or pre_p_ff is not None or pre_ff != "modal":
             env_overrides["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] = pre_ff
+        if req.full_fit_gpu_type is not None:
+            env_overrides["OOF_MATERIALIZE_FULL_FIT_GPU_TYPE"] = req.full_fit_gpu_type
         if scheduler_ticket_id:
             env_overrides["OOF_MATERIALIZE_SCHEDULER_TICKET_ID"] = scheduler_ticket_id
             env_overrides["OOF_MATERIALIZE_SCHEDULER_RUN_ID"] = scheduler_run_id

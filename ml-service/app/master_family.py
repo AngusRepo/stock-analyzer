@@ -79,7 +79,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "nhead": 4,
     "seq_len": SEQ_LEN,
     "dropout": 0.2,
-    "gate_mode": "mkt16",  # "mkt16" | "none"
+    "gate_mode": "mkt16",  # "mkt16" | "mkt16o" | "none"
     "target": "5d",  # "5d" | "resid3"
     "lr": 4e-4,
     "weight_decay": 1e-4,
@@ -112,8 +112,15 @@ def median_full_fit_epochs(fold_early_stop_epochs: Sequence[int]) -> int:
     Uses Python's round-half-to-even (`round()`) when the median of an even-length sequence lands
     on `.5`; for 7 folds, the median is exact.
     """
-    vals = [int(v) for v in fold_early_stop_epochs]
-    if not vals or any(v < 1 for v in vals):
+    vals: list[int] = []
+    for v in fold_early_stop_epochs:
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+            raise ValueError("master_full_fit_epochs_invalid")
+        iv = int(v)
+        if iv < 1:
+            raise ValueError("master_full_fit_epochs_invalid")
+        vals.append(iv)
+    if not vals:
         raise ValueError("master_full_fit_epochs_invalid")
     return max(1, int(round(float(np.median(vals)))))
 
@@ -124,11 +131,18 @@ def _resolve_full_fit_epochs(
     fold_early_stop_epochs: Sequence[int] | None,
     cfg: dict[str, Any],
 ) -> int:
+    has_explicit_epochs = full_fit_epochs is not None or cfg.get("full_fit_epochs") is not None
+    if has_explicit_epochs and fold_early_stop_epochs is not None:
+        raise ValueError("master_full_fit_epochs_conflict")
     if full_fit_epochs is not None:
+        if isinstance(full_fit_epochs, bool):
+            raise ValueError("master_full_fit_epochs_invalid")
         epochs = int(full_fit_epochs)
     elif fold_early_stop_epochs is not None:
         epochs = median_full_fit_epochs(fold_early_stop_epochs)
     elif cfg.get("full_fit_epochs") is not None:
+        if isinstance(cfg["full_fit_epochs"], bool):
+            raise ValueError("master_full_fit_epochs_invalid")
         epochs = int(cfg["full_fit_epochs"])
     else:
         raise ValueError("master_full_fit_epochs_missing")
@@ -139,7 +153,7 @@ def _resolve_full_fit_epochs(
 
 def _validate_gate_mode(gate_mode: str) -> str:
     mode = str(gate_mode or "mkt16").strip().lower()
-    if mode not in ("mkt16", "none"):
+    if mode not in ("mkt16", "mkt16o", "none"):
         raise ValueError(f"master_gate_mode_invalid:{mode}")
     return mode
 
@@ -214,10 +228,13 @@ def compute_target(
 # ---------------------------------------------------------------- official mkt16 gate
 
 
-def mkt16_feature_names() -> list[str]:
-    """Canonical 16-dim mkt16 order: 2 base FEATURES131 market cols + 14 sealed mkt16 block cols."""
+def mkt16_feature_names(arm: str = "mkt16") -> list[str]:
+    """Canonical 16-dim market gate order: 2 base FEATURES131 market cols + 14 sealed arm block cols."""
     from . import market_conditioner as mc
-    added, _ = mc.arm_columns("mkt16")
+    gate_arm = _validate_gate_mode(arm)
+    if gate_arm == "none":
+        raise ValueError(f"master_gate_mode_invalid:{arm}")
+    added, _ = mc.arm_columns(gate_arm)
     names = list(MKT16_BASE_MARKET_COLS) + list(added)
     if len(names) != MKT16_DIM:
         raise ValueError(f"master_mkt16_dim_unexpected:{len(names)}")
@@ -230,13 +247,18 @@ def extract_mkt16_by_day(
     base_mkt2_by_day: np.ndarray,
     blocks: dict[str, Any] | None = None,
     conditioner: dict[str, Any] | None = None,
+    arm: str = "mkt16",
 ) -> tuple[np.ndarray, list[str], dict[str, Any]]:
-    """Resolve official 16-dim mkt16 matrix for every date in dates_vocab.
+    """Resolve official 16-dim market gate matrix (`mkt16` or `mkt16o`) for every date in dates_vocab.
 
-    Uses `market_conditioner.conditioner_for_arm("mkt16", blocks)` and fails closed if any block
+    Uses `market_conditioner.conditioner_for_arm(arm, blocks)` and fails closed if any block
     is unavailable, fails SHA256 verification, or leaves any date in dates_vocab uncovered.
     """
     from . import market_conditioner as mc
+
+    gate_arm = _validate_gate_mode(arm)
+    if gate_arm == "none":
+        raise ValueError(f"master_gate_mode_invalid:{arm}")
 
     days = [str(d)[:10] for d in dates_vocab]
     base2 = np.asarray(base_mkt2_by_day, dtype=np.float32)
@@ -246,13 +268,13 @@ def extract_mkt16_by_day(
     if conditioner is None:
         if blocks is None:
             raise ValueError("master_mkt16_blocks_missing")
-        conditioner, reason = mc.conditioner_for_arm("mkt16", blocks)
+        conditioner, reason = mc.conditioner_for_arm(gate_arm, blocks)
         if reason or conditioner is None:
             raise ValueError(f"master_mkt16_unavailable:{reason}")
-    if conditioner.get("arm") != "mkt16":
+    if conditioner.get("arm") != gate_arm:
         raise ValueError("master_mkt16_conditioner_arm_invalid")
 
-    added, _ = mc.arm_columns("mkt16")
+    added, _ = mc.arm_columns(gate_arm)
     declared = mc._declared()
     block_shas: dict[str, str] = {}
     uncovered_dates: set[str] = set()
@@ -290,7 +312,7 @@ def extract_mkt16_by_day(
     mat = np.column_stack([base2, *cols_out]).astype(np.float32)
     names = list(MKT16_BASE_MARKET_COLS) + list(added)
     receipt = {
-        "arm": "mkt16",
+        "arm": gate_arm,
         "columns": names,
         "days": int(len(days)),
         "block_sha256": block_shas,
@@ -346,7 +368,7 @@ def build_model(config: dict[str, Any] | None = None):
     F = torch.nn.functional
     cfg = {**DEFAULT_CONFIG, **(config or {})}
     gate_mode = _validate_gate_mode(cfg.get("gate_mode", "mkt16"))
-    use_gate = gate_mode == "mkt16"
+    use_gate = gate_mode != "none"
 
     class MASTERNet(nn.Module):
         def __init__(
@@ -752,7 +774,7 @@ def train_fold(
     cfg = {**DEFAULT_CONFIG, **(config or {})}
     gate_mode = _validate_gate_mode(cfg["gate_mode"])
     target_mode = _validate_target_mode(cfg["target"])
-    use_gate = gate_mode == "mkt16"
+    use_gate = gate_mode != "none"
 
     y_arr = np.asarray(y_all, dtype=np.float32).reshape(-1)
     km = np.asarray(keep_mask, dtype=bool).reshape(-1) if keep_mask is not None else None
@@ -840,7 +862,7 @@ def train_fold(
         "pool_contract_sha256": contract_sha,
         "gate_mode": gate_mode,
         "target": target_mode,
-        "mkt16_columns": mkt16_feature_names() if use_gate else [],
+        "mkt16_columns": mkt16_feature_names(arm=gate_mode) if use_gate else [],
         "architecture": _arch_config(cfg),
         "mkt_scaler": mkt_scaler,
         "seeds": seeds_payload,
@@ -870,7 +892,7 @@ def train_full(
     cfg = {**DEFAULT_CONFIG, **(config or {})}
     gate_mode = _validate_gate_mode(cfg["gate_mode"])
     target_mode = _validate_target_mode(cfg["target"])
-    use_gate = gate_mode == "mkt16"
+    use_gate = gate_mode != "none"
     epochs = _resolve_full_fit_epochs(
         full_fit_epochs=full_fit_epochs,
         fold_early_stop_epochs=fold_early_stop_epochs,
@@ -958,7 +980,7 @@ def train_full(
         "pool_contract_sha256": contract_sha,
         "gate_mode": gate_mode,
         "target": target_mode,
-        "mkt16_columns": mkt16_feature_names() if use_gate else [],
+        "mkt16_columns": mkt16_feature_names(arm=gate_mode) if use_gate else [],
         "architecture": _arch_config(cfg),
         "mkt_scaler": mkt_scaler,
         "seeds": seeds_payload,
@@ -1034,7 +1056,7 @@ def load_artifact_bytes(raw: bytes, *, expected_checksum: str | None = None) -> 
     if tuple(blob.get("channels") or ()) != master_channels():
         raise ValueError("master_artifact_channels_invalid")
     gate_mode = _validate_gate_mode(blob.get("gate_mode", ""))
-    if gate_mode == "mkt16" and not isinstance(blob.get("mkt_scaler"), dict):
+    if gate_mode != "none" and not isinstance(blob.get("mkt_scaler"), dict):
         raise ValueError("master_artifact_mkt_scaler_missing")
     seeds = blob.get("seeds") or []
     if not seeds or any(not isinstance(s.get("state_dict"), dict) for s in seeds):
@@ -1068,7 +1090,7 @@ def predict_day_windows(
     dev = _resolve_device(device)
     gate_mode = _validate_gate_mode(bundle["gate_mode"])
     x_t = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to(dev)
-    if gate_mode == "mkt16":
+    if gate_mode != "none":
         if mkt16_vec is None:
             raise ValueError("master_mkt16_dates_uncovered:missing_signal_day_vector")
         m_arr = np.asarray(mkt16_vec, dtype=np.float32).reshape(-1)
@@ -1110,7 +1132,7 @@ def predict_panel_days(
     te_days = sorted({int(d) for d in np.asarray(row_day_idx)[te_idx].tolist()})
     gate_mode = _validate_gate_mode(bundle["gate_mode"])
     mkt_arr = None
-    if gate_mode == "mkt16":
+    if gate_mode != "none":
         mkt_arr = _validate_mkt16_coverage(mkt16_by_day, te_days, dates_vocab=dates_vocab)
 
     dev = _resolve_device(device)
@@ -1384,7 +1406,7 @@ def predict_serving_universe(
     gate_mode = _validate_gate_mode(bundle["gate_mode"])
     mkt_receipt = None
     m_vec = mkt16_vec
-    if gate_mode == "mkt16" and m_vec is None:
+    if gate_mode != "none" and m_vec is None:
         base_mkt2 = serving_window.get("base_mkt2")
         if base_mkt2 is None:
             raise ValueError("master_feature_history_incomplete:base_mkt2_missing")
@@ -1393,6 +1415,7 @@ def predict_serving_universe(
             base_mkt2_by_day=np.asarray(base_mkt2, dtype=np.float32).reshape(1, 2),
             blocks=blocks,
             conditioner=conditioner,
+            arm=gate_mode,
         )
         m_vec = mkt_mat[0]
 

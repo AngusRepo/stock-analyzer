@@ -369,3 +369,89 @@ def test_streaming_digest_still_rejects_cycles():
     value.append(value)
     with pytest.raises(ValueError, match='Circular reference'):
         digest(value)
+
+
+def _same_tree(a, b):
+    # Exact types, values (repr: -0.0, float bits) and key order, not just ==.
+    assert type(a) is type(b)
+    if isinstance(a, dict):
+        assert list(a) == list(b)
+        for key in a:
+            _same_tree(a[key], b[key])
+    elif isinstance(a, list):
+        assert len(a) == len(b)
+        for x, y in zip(a, b):
+            _same_tree(x, y)
+    else:
+        assert repr(a) == repr(b)
+
+
+def test_hot_parse_memo_returns_independent_exact_parses_and_rehashes_every_read(db, monkeypatch):
+    import json
+    from services import paired_nav_journal as journal
+    monkeypatch.setattr(journal, '_parsed', type(journal._parsed)())
+    monkeypatch.setattr(journal, '_parsed_bytes', 0)
+    content = {'z': -0.0, 'a': [1e308, 5e-324, 2 ** 70, -1, True, False, None, '中文📈\n"\\'],
+               'nested': {'b': [{'y': 1.5, 'x': []}], 'a': {}}, 'text': 'x' * 20000}
+    saved = freeze_snapshot(signal_date='2026-09-07', source_run_id='memo', snapshot_kind='allocation_context',
+        content=content, query=db.query, writer=db.writer, now=datetime(2026, 9, 7, 14, tzinfo=timezone.utc))
+    raw = ''.join(r['payload_text'] for r in db.query(
+        'SELECT payload_text FROM paired_nav_frozen_parts_v1 WHERE snapshot_id=? ORDER BY part_no', [saved['snapshot_id']]))
+    first = read_snapshot(db.query, saved['snapshot_id'])['payload']
+    assert saved['payload_checksum'] in journal._parsed
+    first['content']['nested']['b'][0]['y'] = 'mutated'
+    first['content']['a'].append('mutated')
+    second = read_snapshot(db.query, saved['snapshot_id'])['payload']
+    _same_tree(second, json.loads(raw))
+    assert second['content'] == content
+    # A hit still reads and hashes the parts: changed text fails before any reuse,
+    # even a change (trailing space) that still parses to the same value.
+    def tampered(sql, params):
+        rows = db.query(sql, params)
+        if 'paired_nav_frozen_parts_v1' in sql:
+            rows[-1]['payload_text'] += ' '
+        return rows
+    with pytest.raises(RuntimeError, match='paired_nav_snapshot_checksum_mismatch'):
+        read_snapshot(tampered, saved['snapshot_id'])
+
+
+def test_hot_parse_memo_is_byte_bounded(db, monkeypatch):
+    from services import paired_nav_journal as journal
+    monkeypatch.setattr(journal, '_parsed', type(journal._parsed)())
+    monkeypatch.setattr(journal, '_parsed_bytes', 0)
+    ids = [freeze_snapshot(signal_date='2026-09-07', source_run_id='memo-%d' % i, snapshot_kind='allocation_context',
+        content={'text': str(i) * 3000}, query=db.query, writer=db.writer,
+        now=datetime(2026, 9, 7, 14, tzinfo=timezone.utc)) for i in range(4)]
+    monkeypatch.setattr(journal, '_PARSED_BYTES', 7000)
+    journal._parsed.clear()
+    monkeypatch.setattr(journal, '_parsed_bytes', 0)
+    for index, saved in enumerate(ids):
+        assert read_snapshot(db.query, saved['snapshot_id'])['payload']['content'] == {'text': str(index) * 3000}
+    assert list(journal._parsed) == [ids[-2]['payload_checksum'], ids[-1]['payload_checksum']]
+    assert journal._parsed_bytes == sum(map(len, journal._parsed.values())) <= 7000
+    monkeypatch.setattr(journal, '_PARSED_ENTRY_BYTES', 10)
+    read_snapshot(db.query, ids[0]['snapshot_id'])
+    assert ids[0]['payload_checksum'] not in journal._parsed
+
+
+def test_p9_nav_speedup_parity_script_masks_wall_clock_and_catches_data_diffs(tmp_path):
+    import importlib.util
+    import sqlite3
+    from pathlib import Path
+    script = Path(__file__).parents[2] / 'audits/p9-nav-speedup-20261221/check_parity.py'
+    spec = importlib.util.spec_from_file_location('p9_nav_check_parity', script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def make_db(path, ts, payload):
+        with sqlite3.connect(path) as conn:
+            conn.execute('CREATE TABLE paired_nav_daily_journal_v1(id INT, recorded_at TEXT, payload TEXT)')
+            conn.execute('INSERT INTO paired_nav_daily_journal_v1 VALUES(1, ?, ?)', (ts, payload))
+
+    a, b, c = tmp_path / 'a.sqlite', tmp_path / 'b.sqlite', tmp_path / 'c.sqlite'
+    make_db(a, '2026-12-22T10:00:00+00:00', '{"v":1}')
+    make_db(b, '2026-12-22T10:05:00+00:00', '{"v":1}')
+    make_db(c, '2026-12-22T10:05:00+00:00', '{"v":2}')
+    assert mod.compare_sqlite(a, b)['ok'] is True
+    diff = mod.compare_sqlite(a, c)
+    assert diff['ok'] is False and diff['diff_tables'][0]['diff_columns'] == ['payload']

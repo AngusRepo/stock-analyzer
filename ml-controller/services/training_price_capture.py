@@ -78,6 +78,8 @@ def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows:
     if len(ids)!=len(stock_rows) or len(set(ids.values()))!=len(ids):
         raise ValueError("root_price_stock_identity_duplicate")
     frames=[];checksums={}
+    official_calendar_sha256=str(manifest.get("official_calendar_sha256") or "").strip() or None
+    reference_sessions=[]
     downloads=prefetched_blobs(bucket,[f"{prefix}/{field}.parquet" for field in PRICE_FIELDS])
     for field in PRICE_FIELDS:
         expected=manifest.get("checksums",{}).get(field)
@@ -91,6 +93,9 @@ def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows:
         wide=wide.with_columns(pl.col("date").cast(pl.String).str.slice(0,10))
         if wide["date"].is_duplicated().any() or wide["date"].null_count():
             raise ValueError("root_price_capture_duplicate_or_null_dates")
+        if field=="close" and official_calendar_sha256:
+            from services.training_session_calendar import price_session_dates
+            reference_sessions=[d for d in price_session_dates(raw) if d<=run_date][-prices_lookback:]
         missing=sorted(set(ids)-set(wide.columns))
         if missing:raise ValueError(f"root_price_capture_symbol_columns_missing:{field}:{','.join(missing)}")
         cols=sorted(ids)
@@ -137,6 +142,8 @@ def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows:
         "actual_price_values_sha256":frame_json_sha256(value_rows),
         "rows":frame.height,"symbols":frame["symbol"].n_unique(),"requested_symbols":len(ids),
         "date_min":frame["date"].min(),"date_max":frame["date"].max(),
+        "official_calendar_sha256":official_calendar_sha256,
+        "reference_sessions":reference_sessions,
         "source_null_counts":{k:frame[k].null_count() for k in PRICE_FIELDS},
         "indicator_capture":indicator_proof,"symbols_without_price_rows":unavailable,"indicators_recomputed_symbols":recomputed,
         "prior_venue_scope_sha256":venue_sha,"prior_venue_comparisons":venue_comparisons,

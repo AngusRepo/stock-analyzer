@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import type { L4PortfolioPlan } from './l4PortfolioPlan'
+import { isSymbolExposureGroup, type L4PortfolioPlan, type L4SymbolExposureGroup } from './l4PortfolioPlan'
 import {
   executionQuoteMaxAgeMs,
   l4EntryDeadlineMs,
@@ -19,13 +19,17 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import { swingExecutionAuthorization } from './paperSwingExecution'
-import { batchGetExecutionOrderbooks,batchGetIntradayOHLC,type IntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks,batchGetIntradayOHLC,isCallAuctionDiagnosticText,type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs,executionBookSourceFromLotType,type ExecutionBookSource } from './executionBookTiming'
 import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
-import { assessPositionCorrelation } from './positionRiskDistribution'
+import { assessPositionCorrelation, loadCanonicalCorrelationPriceRows } from './positionRiskDistribution'
+import {
+  correlationHoldingSymbolsForRotationGate,
+  evaluateCorrelatedFullExitTrigger,
+} from './l4CorrelatedExitGuard'
 import { validateOrder } from './validateOrder'
 import { getRiskConfig } from './riskConfig'
 import { getAvailableCash, getSettlementDate } from './dateUtils'
@@ -276,8 +280,7 @@ export async function loadIntradayRotationForbiddenBuys(
 }
 
 function isSimtradeDiagOrText(value: unknown): boolean {
-  if (typeof value !== 'string' || !value) return false
-  return /simtrade_active|simtrade_only/i.test(value)
+  return isCallAuctionDiagnosticText(value)
 }
 
 function optionalPositiveEnvNum(raw: unknown, fallback: number): number {
@@ -564,11 +567,21 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       pooled_enabled: true,
     }
   }
-  const filledCoverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
-  if(filledCoverage>=1-1e-9) {
+  const filledNowMs=paperExecutionNow()
+  const filledCoverage=rotationCreditCoverage(rule.credits!,evidence,filledNowMs)
+  const filledCorrelatedTrigger=evaluateCorrelatedFullExitTrigger({
+    plan,
+    symbol,
+    credits: rule.credits!,
+    evidence,
+    nowMs: filledNowMs,
+    minPositionValue: cfg.position.minPositionValue ?? 30_000,
+  })
+  if(filledCoverage>=1-1e-9 || filledCorrelatedTrigger.triggered) {
+    const reason=filledCoverage>=1-1e-9 ? 'selected_fills_confirmed' : 'correlated_pair_buy_filled_full_exit'
     return pooledEnabled
-      ? {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence,pooled:[],pooled_enabled:true}
-      : {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence}
+      ? {satisfied:true,coverage:1,reason,evidence,pooled:[],pooled_enabled:true}
+      : {satisfied:true,coverage:1,reason,evidence}
   }
   if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1'){
     markUnfilledSkip('replacement_entry_not_allowed')
@@ -668,7 +681,8 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(!held && (after.length>=Math.min(cfg.position.maxPositions,plan.constraints.max_positions??Infinity) || entryCount>=riskCfg.order.maxDailyBuyOrders)){recordSkip('position_or_order_cap');continue}
     const sector=sectors.get(replacement)??'UNKNOWN'
     if(!held && after.filter(p=>(sectors.get(p.symbol)??'UNKNOWN')===sector).length>=riskCfg.position.maxPerSector){recordSkip('sector_cap');continue}
-    const groupBudget=Object.values(plan.constraints.exposure_groups??{}).filter(g=>g.symbols.includes(replacement))
+    const groupBudget=Object.values(plan.constraints.exposure_groups??{})
+      .filter((g): g is L4SymbolExposureGroup => isSymbolExposureGroup(g) && g.symbols.includes(replacement))
       .map(g=>g.effective_cap*nav-after.filter(p=>g.symbols.includes(p.symbol)).reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0))
     // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E; a replacement is a new buy, so P7 multiplies on top,
     // down to the minimum order on this leg's NAV and no further (Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買).
@@ -690,8 +704,18 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const onOrderbookDiagnostic=(_sym:string,diag:string)=>{
       if(isSimtradeDiagOrText(diag))liveSimtradeDetected=true
     }
+    const oddLotProxyThresholds = {
+      oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+      oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+      oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+    }
     const readExecBook=async(lot:'board_lot'|'odd_lot')=>{
-      const b=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lot,onOrderbookDiagnostic})).get(replacement)
+      const b=(await batchGetExecutionOrderbooks([replacement],{
+        ...env,
+        ...(lot==='odd_lot'?oddLotProxyThresholds:{}),
+        marketDataLotType:lot,
+        onOrderbookDiagnostic,
+      })).get(replacement)
       return b && (b.lotType??'board_lot')===lot && b.ask!=null && b.last>0 ? b : undefined
     }
     // #240(a)/(b) + ROTGATE-ODDLOT-QUOTE-1129:
@@ -709,7 +733,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     }
     const oddLotOnly=continuation!=null && continuation.remainingShares<1000
     let lotType:'board_lot'|'odd_lot'=oddLotOnly?'odd_lot':'board_lot'
-    let signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:lotType,requireBrokerQuote:true,onOrderbookDiagnostic})).get(replacement)
+    let signalBook=(await batchGetIntradayOHLC([replacement],{...env,...(lotType==='odd_lot'?oddLotProxyThresholds:{}),marketDataLotType:lotType,requireBrokerQuote:true,onOrderbookDiagnostic})).get(replacement)
     if(liveSimtradeDetected){recordSkip('simtrade_or_call_auction');continue}
     recordSignalBookSource(signalBook)
     let book=signalBook && signalBook.ask!=null && signalBook.last>0 ? await readExecBook(lotType) : undefined
@@ -717,7 +741,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     recordBookEvidence(lotType,book)
     if(!oddLotOnly && !book) {
       lotType='odd_lot'
-      signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
+      signalBook=(await batchGetIntradayOHLC([replacement],{...env,...oddLotProxyThresholds,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
       recordSignalBookSource(signalBook)
       if(!signalBook || signalBook.ask==null || signalBook.last<=0){recordBookEvidence('odd_lot',undefined);recordSkip('board_book_unavailable_odd_lot_fallback_failed');continue}
       book=await readExecBook('odd_lot')
@@ -754,7 +778,12 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(quantity<1){recordSkip('zero_target_shares');continue}
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const limitPrice=normalizeTwLimitPrice(Math.min(ceiling,book.ask),'buy')
-    const sourceMaxAgeMs={boardLot:quoteMaxAgeMs.l5Board,oddLot:quoteMaxAgeMs.l5OddLot}
+    const sourceMaxAgeMs={
+      boardLot:quoteMaxAgeMs.l5Board,
+      oddLot:quoteMaxAgeMs.l5OddLot,
+      oddLotConnectionAlive:quoteMaxAgeMs.oddLotConnectionAlive,
+      oddLotStaleBoardPriceMaxTicks:quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+    }
     const snapshot=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
       maxAgeMs:quoteMaxAgeMs.book,sourceMaxAgeMs,observations:[shioajiBookObservation(book)]})
     if(snapshot.status==='ready' && snapshot.ageMs!=null)recordBookEvidence(lotType,book,snapshot.ageMs)
@@ -762,10 +791,19 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       recordSkip(lotType==='odd_lot'?'odd_lot_snapshot_not_ready':'board_snapshot_not_ready')
       continue
     }
-    const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...after.map(p=>p.symbol)],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
-    if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:after.map(p=>p.symbol),
-      priceRows:rows.filter(r=>r.close!=null).map(r=>({symbol:r.symbol,date:r.date,close:Number(r.close)})),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked'){recordSkip('correlation_blocked');continue}
-    const avg=rows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
+    const correlationHoldings = correlationHoldingSymbolsForRotationGate({
+      plan,
+      replacementSymbol: replacement,
+      afterHoldingSymbols: after.map(p=>p.symbol),
+    })
+    const corrRows=correlationHoldings.length>0
+      ? await loadCanonicalCorrelationPriceRows(env,[replacement,...correlationHoldings],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
+      : []
+    if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:correlationHoldings,
+      priceRows:corrRows,threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap,
+      window:riskCfg.position.correlationWindow}).status==='blocked'){recordSkip('correlation_blocked');continue}
+    const volumeRows=await loadMarketPriceHistoryBySymbols(env,[replacement],{beforeDate:date,rowsPerSymbol:20})
+    const avg=volumeRows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
     // PAPER-EXEC-FILL-GAP E5: G6 is the same price collar as the swing entry path, around the live ready ask.
     const validation=await validateOrder({symbol:replacement,side:'buy',shares:quantity,limitPrice,refClose:snapshot.ask,
       avgVolume20d:avg.length?avg.reduce((n,r)=>n+Number(r.volume),0)/avg.length:null,
@@ -774,7 +812,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     quantity=Math.min(quantity,validation.adjustedOrder?.shares??quantity)
     quantity=lotType==='board_lot'?Math.floor(quantity/1000)*1000:Math.min(999,quantity)
     if(quantity<1){recordSkip('zero_target_shares');continue}
-    const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lotType,onOrderbookDiagnostic})).get(replacement)
+    const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,...(lotType==='odd_lot'?oddLotProxyThresholds:{}),marketDataLotType:lotType,onOrderbookDiagnostic})).get(replacement)
     if(liveSimtradeDetected){recordSkip('simtrade_or_call_auction');continue}
     const freshLotMatches=fresh!=null && (fresh.lotType??'board_lot')===lotType
     recordBookEvidence(lotType,freshLotMatches?fresh:undefined)
@@ -821,7 +859,26 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     else {after.push({symbol:replacement,shares:depth.filledShares,entry_date:date});entryCount++}
     afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
   }
-  const coverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
+  const evalNowMs=paperExecutionNow()
+  const coverage=rotationCreditCoverage(rule.credits!,evidence,evalNowMs)
+  const correlatedTrigger=evaluateCorrelatedFullExitTrigger({
+    plan,
+    symbol,
+    credits: rule.credits!,
+    evidence,
+    nowMs: evalNowMs,
+    minPositionValue: cfg.position.minPositionValue ?? 30_000,
+  })
+  if (correlatedTrigger.triggered && coverage < 1 - 1e-9) {
+    return {
+      satisfied: true,
+      coverage: 1,
+      ...(correlatedTrigger.validUntilMs !== undefined ? { validUntilMs: correlatedTrigger.validUntilMs } : {}),
+      reason: correlatedTrigger.confirmedOnly ? 'correlated_pair_buy_filled_full_exit' : 'correlated_pair_buy_ready_full_exit',
+      evidence,
+      ...(pooledEnabled ? { pooled: [], pooled_enabled: true } : {}),
+    }
+  }
   if (!pooledEnabled) {
     return {satisfied:coverage>=1-1e-9,coverage,
       ...(Number.isFinite(deadline)?{validUntilMs:deadline}:{}),reason:'sealed_selected_entry_readiness',evidence}

@@ -14,6 +14,9 @@ sys.path.insert(0, str(ML_CONTROLLER))
 from services.finlab_canonical_materializer import (  # noqa: E402
     materialize_finlab_canonical_outputs,
 )
+from services.training_price_venue_scope import (  # noqa: E402
+    registered_venue_entries,
+)
 
 
 def _file_sha256(path: Path) -> str:
@@ -68,6 +71,23 @@ def stocks_capture_blockers(rows: list[dict], current: dict[str, dict]) -> list[
             blockers.append(f"{row['symbol']}:capture_older_than_core:{observed}")
         elif observed == row["listing_observed_at"] and old.get("listing_checksum") != row["listing_checksum"]:
             blockers.append(f"{row['symbol']}:capture_conflict_same_clock")
+    return blockers
+
+
+def stocks_registry_blockers(rows: list[dict], registered: dict[str, dict] | None = None) -> list[str]:
+    """Refuse scoped stocks writes for symbols absent from price_venue_registry.json or with
+    a mismatched registered market so D1 venue changes can never outrun the deployed registry."""
+    registry = registered_venue_entries() if registered is None else registered
+    blockers = []
+    for row in rows:
+        symbol = str(row.get("symbol") or "").strip()
+        entry = registry.get(symbol)
+        if entry is None:
+            blockers.append(f"{symbol}:not_in_price_venue_registry")
+            continue
+        target_market = str(row.get("listing_market") or "").strip()
+        if target_market != entry.get("market"):
+            blockers.append(f"{symbol}:registry_market_mismatch:{target_market}!={entry.get('market')}")
     return blockers
 
 
@@ -131,8 +151,11 @@ def main() -> int:
     }
     if raw_pin is not None:
         summary["raw_pin"] = raw_pin
+    registry_blockers: list[str] = []
     if symbols:
+        registry_blockers = stocks_registry_blockers(outputs.security_master)
         summary["symbol_filter"] = outputs.manifest.get("symbol_filter")
+        summary["registry_blockers"] = registry_blockers
         summary["stocks_rows"] = [
             {key: row.get(key) for key in ("symbol", "name", "market", "listing_market", "listed_date",
                                            "listed_date_source", "listing_observed_at")}
@@ -142,6 +165,8 @@ def main() -> int:
         arbitration = outputs.manifest.get("venue_arbitration") or {}
         if arbitration.get("official_snapshot") is not True:
             raise SystemExit("security_master_apply_requires_official_snapshot")
+        if registry_blockers:
+            raise SystemExit("security_master_apply_unregistered_symbols:" + ",".join(registry_blockers))
         blockers = stocks_capture_blockers(outputs.security_master, _current_listing(symbols))
         if blockers:
             raise SystemExit("security_master_apply_rows_not_writable:" + ",".join(blockers))

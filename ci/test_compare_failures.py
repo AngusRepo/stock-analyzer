@@ -2,7 +2,7 @@
 
 Division of coverage:
 - `ml-controller/tests/test_ci_compare_failures.py` runs in CI (`controller` shards) and tests the
-  end-to-end subprocess gate contract (P9 scope, W3 mandatory `remove after`, `CI_TODAY`, expiry).
+  end-to-end subprocess gate contract (critical scope, W3 mandatory `remove after`, `CI_TODAY`, expiry).
 - This file tests direct Python helpers (`read_known_failures`, `find_expired_entries`, `evaluate_gate`),
   parser edge cases, Asia/Taipei timezone boundary handling, stacked-PR `main` args, and the live repo
   `ci/known_failures.txt` invariants.
@@ -32,7 +32,8 @@ def _make_fixture(
     service_head: list[str] | None = None,
     service_base: list[str] | None = None,
     known_lines: list[str] | None = None,
-    p9_modules: list[str] | None = None,
+    critical_modules: list[str] | None = None,
+    create_test_files: bool = True,
 ) -> tuple[Path, Path, Path]:
     artifacts = tmp_path / "failures"
     for suite in cf.SUITES:
@@ -46,25 +47,39 @@ def _make_fixture(
                 lines = (service_head if side == "head" else service_base) or []
             (suite_dir / "failures.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
-    p9_script = tmp_path / "p9_gate.ps1"
-    mods = p9_modules if p9_modules is not None else ["test_p9_only"]
-    p9_script.write_text("\n".join(f"tests\\{m}.py" for m in mods) + "\n", encoding="utf-8")
+    critical_file = tmp_path / "critical_controller_tests.txt"
+    mods = critical_modules if critical_modules is not None else ["test_critical_only"]
+    critical_file.write_text(
+        "\n".join(f"ml-controller/tests/{m}.py" for m in mods) + ("\n" if mods else ""),
+        encoding="utf-8",
+    )
+    if create_test_files:
+        tests_dir = tmp_path / "ml-controller" / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        for m in mods:
+            (tests_dir / f"{m}.py").write_text("", encoding="utf-8")
 
     known_path = tmp_path / "known_failures.txt"
     known_path.write_text("\n".join(known_lines or []) + "\n", encoding="utf-8")
-    return artifacts, p9_script, known_path
+    return artifacts, critical_file, known_path
 
 
 def _run_cli(
     artifacts: Path,
-    p9_script: Path,
+    critical_file: Path,
     known_path: Path,
     *extra_args: str,
+    repo_root: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_STEP_SUMMARY", "CI_TODAY")}
     env["CI_KNOWN_FAILURES"] = str(known_path)
+    cmd = [sys.executable, str(CI_DIR / "compare_failures.py"), str(artifacts), str(critical_file), *extra_args]
+    if repo_root is not None:
+        cmd.extend(["--repo-root", str(repo_root)])
+    elif critical_file.parent != CI_DIR:
+        cmd.extend(["--repo-root", str(critical_file.parent)])
     return subprocess.run(
-        [sys.executable, str(CI_DIR / "compare_failures.py"), str(artifacts), str(p9_script), *extra_args],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -84,7 +99,7 @@ def test_not_expired_before_and_on_expiry_date_passes(tmp_path: Path) -> None:
     for today_str in ("2026-12-11", "2026-12-12"):
         proc = _run_cli(artifacts, p9, known, "--today", today_str)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert "no new failures, P9 scope clean" in proc.stdout
+        assert "no new failures, critical scope clean" in proc.stdout
         assert "expired entries" not in proc.stdout
 
 
@@ -202,7 +217,7 @@ def test_cli_supports_stacked_main_positional_args(tmp_path: Path) -> None:
 
 
 REPO_KNOWN = CI_DIR / "known_failures.txt"
-P9_SCRIPT = REPO_ROOT / "scripts" / "p9_gate.ps1"
+CRITICAL_LIST = CI_DIR / "critical_controller_tests.txt"
 
 
 def _repo_allowlist() -> dict[str, date]:
@@ -242,7 +257,7 @@ def _write_lists(root: Path, head: dict[str, set[str]], base: dict[str, set[str]
 
 
 def test_repo_allowlist_admits_only_its_own_entries_and_new_failures_still_block(tmp_path: Path) -> None:
-    """Runs the gate with the live allowlist and the real P9 list: the listed failures on both sides
+    """Runs the gate with the live allowlist and the real critical list: the listed failures on both sides
     pass, and a failure the base does not have blocks whether or not it is allowlisted."""
     entries = _repo_allowlist()
     by_suite: dict[str, set[str]] = {}
@@ -253,9 +268,9 @@ def test_repo_allowlist_admits_only_its_own_entries_and_new_failures_still_block
 
     clean = tmp_path / "clean"
     _write_lists(clean, by_suite, by_suite)
-    proc = _run_cli(clean, P9_SCRIPT, REPO_KNOWN, "--today", today)
+    proc = _run_cli(clean, CRITICAL_LIST, REPO_KNOWN, "--today", today, repo_root=REPO_ROOT)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "no new failures, P9 scope clean" in proc.stdout
+    assert "no new failures, critical scope clean" in proc.stdout
     for suite, ids in by_suite.items():
         assert f"| {suite} | {len(ids)} | {len(ids)} | **0** | **0** | **0** |" in proc.stdout
 
@@ -272,9 +287,39 @@ def test_repo_allowlist_admits_only_its_own_entries_and_new_failures_still_block
     for name, fid, head, base in new_cases:
         root = tmp_path / name
         _write_lists(root, head, base)
-        proc = _run_cli(root, P9_SCRIPT, REPO_KNOWN, "--today", today)
+        proc = _run_cli(root, CRITICAL_LIST, REPO_KNOWN, "--today", today, repo_root=REPO_ROOT)
         assert proc.returncode == 1, (name, proc.stdout)
         assert f"### {_suite_of(fid)}: new failures\n- `{fid}`" in proc.stdout, (name, proc.stdout)
+
+
+def test_critical_controller_list_validation_blocks_missing_blank_or_nonexistent(tmp_path: Path) -> None:
+    """SPEC #969: missing list, blank/comment-only list, or entry pointing to nonexistent file MUST block CI."""
+    modules, errors = cf.read_critical_controller_tests(CRITICAL_LIST, repo_root=REPO_ROOT)
+    assert errors == [], errors
+    assert len(modules) >= 45
+
+    artifacts, _, known = _make_fixture(tmp_path / "missing", known_lines=[])
+    proc_missing = _run_cli(artifacts, tmp_path / "does_not_exist.txt", known, "--today", "2026-12-11")
+    assert proc_missing.returncode == 1
+    assert "file not found" in proc_missing.stdout
+
+    artifacts_blank, blank_list, known_blank = _make_fixture(
+        tmp_path / "blank", known_lines=[], critical_modules=[]
+    )
+    blank_list.write_text("# comment only\n\n   \n", encoding="utf-8")
+    proc_blank = _run_cli(artifacts_blank, blank_list, known_blank, "--today", "2026-12-11")
+    assert proc_blank.returncode == 1
+    assert "empty list" in proc_blank.stdout
+
+    artifacts_ghost, ghost_list, known_ghost = _make_fixture(
+        tmp_path / "ghost",
+        known_lines=[],
+        critical_modules=["test_does_not_exist_at_all"],
+        create_test_files=False,
+    )
+    proc_ghost = _run_cli(artifacts_ghost, ghost_list, known_ghost, "--today", "2026-12-11")
+    assert proc_ghost.returncode == 1
+    assert "missing test file `ml-controller/tests/test_does_not_exist_at_all.py`" in proc_ghost.stdout
 
 
 def test_default_clock_uses_asia_taipei_not_utc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -296,7 +341,7 @@ def test_default_clock_uses_asia_taipei_not_utc(monkeypatch: pytest.MonkeyPatch,
         controller_base=[fid],
         known_lines=[f"{fid} # board#235 tz-check; remove after 2026-12-12"],
     )
-    blocked, report = cf.evaluate_gate(artifacts, p9_script=p9, known_path=known)
+    blocked, report = cf.evaluate_gate(artifacts, critical_tests_file=p9, known_path=known, repo_root=tmp_path)
     assert blocked is True
     assert "as of 2026-12-13 Asia/Taipei" in report
     assert fid in report
@@ -311,10 +356,308 @@ def test_ci_today_env_var_fallback_and_precedence(monkeypatch: pytest.MonkeyPatc
         known_lines=[f"{fid} # board#235 env-check; remove after 2026-12-12"],
     )
     monkeypatch.setenv("CI_TODAY", "2026-12-13")
-    blocked, report = cf.evaluate_gate(artifacts, p9_script=p9, known_path=known)
+    blocked, report = cf.evaluate_gate(artifacts, critical_tests_file=p9, known_path=known, repo_root=tmp_path)
     assert blocked is True
     assert "as of 2026-12-13 Asia/Taipei" in report
 
     # Explicit `today` parameter overrides CI_TODAY.
-    blocked_override, _ = cf.evaluate_gate(artifacts, p9_script=p9, known_path=known, today=date(2026, 12, 12))
+    blocked_override, _ = cf.evaluate_gate(
+        artifacts, critical_tests_file=p9, known_path=known, today=date(2026, 12, 12), repo_root=tmp_path
+    )
     assert blocked_override is False
+
+
+# ---------------------------------------------------------------------------
+# Test-count ratchet & REMOVED-TESTS waiver coverage (board#146)
+# ---------------------------------------------------------------------------
+
+DEFAULT_COUNTS: dict[str, tuple[int, int]] = {
+    "worker": (100, 2),
+    "controller": (500, 5),
+    "frontend": (80, 1),
+    "service": (60, 0),
+    "shioaji": (30, 0),
+    "r33_colab": (40, 1),
+}
+
+
+def _make_counts_fixture(
+    tmp_path: Path,
+    *,
+    head_counts: dict[str, tuple[int, int] | None] | None = None,
+    base_counts: dict[str, tuple[int, int] | None] | None = None,
+    pr_body: str | None = None,
+    raw_head_counts: dict[str, str] | None = None,
+) -> tuple[Path, Path, Path, Path | None]:
+    artifacts, p9, known = _make_fixture(tmp_path, known_lines=[])
+    h_map = dict(DEFAULT_COUNTS)
+    b_map = dict(DEFAULT_COUNTS)
+    if head_counts:
+        h_map.update(head_counts)  # type: ignore[arg-type]
+    if base_counts:
+        b_map.update(base_counts)  # type: ignore[arg-type]
+
+    for suite in DEFAULT_COUNTS:
+        for side, cmap in (("head", h_map), ("base", b_map)):
+            suite_dir = artifacts / f"failures-{suite}-{side}"
+            if side == "head" and raw_head_counts and suite in raw_head_counts:
+                (suite_dir / "counts.txt").write_text(raw_head_counts[suite], encoding="utf-8")
+                continue
+            val = cmap.get(suite)
+            if val is not None:
+                executed, skipped = val
+                (suite_dir / "counts.txt").write_text(
+                    f"{suite}: executed={executed} skipped={skipped}\n",
+                    encoding="utf-8",
+                )
+
+    pr_body_path: Path | None = None
+    if pr_body is not None:
+        pr_body_path = tmp_path / "pr_body.md"
+        pr_body_path.write_text(pr_body, encoding="utf-8")
+    return artifacts, p9, known, pr_body_path
+
+
+def test_counts_executed_drop_without_removed_tests_blocks(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 2)},
+        base_counts={"worker": (100, 2)},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "worker" in proc.stdout
+    assert "100" in proc.stdout and "99" in proc.stdout
+    assert "deficit=1" in proc.stdout or "-1" in proc.stdout
+
+
+def test_counts_executed_drop_with_matching_removed_tests_passes_with_warning(tmp_path: Path) -> None:
+    pr_body = (
+        "Summary of change.\n\n"
+        "REMOVED-TESTS:\n"
+        "- worker: src/lib/legacy.test.ts :: old path — feature retired in board#146\n"
+    )
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=pr_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "REMOVED-TESTS" in proc.stdout
+    assert "worker" in proc.stdout
+    assert "⚠️" in proc.stdout
+
+
+def test_counts_removed_tests_insufficient_entries_blocks(tmp_path: Path) -> None:
+    pr_body = (
+        "REMOVED-TESTS:\n"
+        "- worker: src/lib/a.test.ts :: test_one — deleted obsolete endpoint\n"
+    )
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (98, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=pr_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "worker" in proc.stdout
+    assert "deficit=2" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        # Missing <suite>: prefix
+        "REMOVED-TESTS:\n- src/lib/a.test.ts — retired\n",
+        # Unknown suite prefix
+        "REMOVED-TESTS:\n- bogus: src/lib/a.test.ts — retired\n",
+        # Missing em-dash and reason
+        "REMOVED-TESTS:\n- worker: src/lib/a.test.ts\n",
+        # Empty reason after em-dash
+        "REMOVED-TESTS:\n- worker: src/lib/a.test.ts —   \n",
+        # Empty test id before em-dash
+        "REMOVED-TESTS:\n- worker:   — retired\n",
+        # Wrong suite (controller entry cannot waive worker drop)
+        "REMOVED-TESTS:\n- controller: tests/test_x.py — retired\n",
+        # Inside fenced code block (documentation example must not count)
+        "```markdown\nREMOVED-TESTS:\n- worker: src/lib/a.test.ts — example\n```\n",
+    ],
+)
+def test_counts_malformed_removed_tests_lines_do_not_count(tmp_path: Path, bad_body: str) -> None:
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=bad_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 1, (bad_body, proc.stdout)
+
+
+def test_counts_skipped_increase_with_same_executed_blocks(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (100, 3)},
+        base_counts={"worker": (100, 2)},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "worker" in proc.stdout
+    assert "skipped" in proc.stdout
+
+
+def test_counts_converting_one_test_to_skip_has_deficit_one_not_two(tmp_path: Path) -> None:
+    """Changing 1 test to test.skip causes executed -1 AND skipped +1; 1 REMOVED-TESTS entry covers it."""
+    pr_body = "REMOVED-TESTS:\n- worker: src/lib/foo.test.ts :: bar — temporarily skipped per board#999\n"
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 3)},
+        base_counts={"worker": (100, 2)},
+        pr_body=pr_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "⚠️" in proc.stdout
+
+
+def test_counts_base_missing_passes_and_prints_unavailable(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        base_counts={"worker": None},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "counts: worker base unavailable" in proc.stdout
+
+
+def test_counts_head_missing_with_failures_present_blocks(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": None},
+        base_counts={"worker": None},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "counts: worker head missing" in proc.stdout
+
+
+def test_counts_malformed_head_counts_file_blocks_as_missing(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        raw_head_counts={"worker": "corrupted garbage\n"},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "counts: worker head missing" in proc.stdout
+
+
+def test_counts_controller_one_shard_missing_counts_treated_as_missing(tmp_path: Path) -> None:
+    """When 1 of 5 controller shards lacks counts.txt, merge_shards omits controller counts."""
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"controller": None},
+        base_counts={"controller": None},
+    )
+    # Remove pre-created merged controller dirs and let merge_shards.py build them from 5 shards.
+    for side in ("head", "base"):
+        merged_dir = artifacts / f"failures-controller-{side}"
+        for child in merged_dir.iterdir():
+            child.unlink()
+        merged_dir.rmdir()
+        for shard in range(1, 6):
+            sdir = artifacts / f"failures-controller-{shard}-{side}"
+            sdir.mkdir(parents=True)
+            (sdir / "failures.txt").write_text("", encoding="utf-8")
+            # On head: shard 3 is missing counts.txt; on base: all 5 shards have counts.txt.
+            if side == "base" or shard != 3:
+                (sdir / "counts.txt").write_text(f"controller-{shard}: executed=100 skipped=1\n", encoding="utf-8")
+
+    merge_proc = subprocess.run(
+        [sys.executable, str(CI_DIR / "merge_shards.py"), str(artifacts), "5"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert merge_proc.returncode == 0, merge_proc.stdout + merge_proc.stderr
+    assert (artifacts / "failures-controller-base" / "counts.txt").exists()
+    assert not (artifacts / "failures-controller-head" / "counts.txt").exists()
+
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "counts: controller head missing" in proc.stdout
+
+
+def test_counts_head_increase_passes(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (105, 1), "controller": (520, 5)},
+        base_counts={"worker": (100, 2), "controller": (500, 5)},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "100" in proc.stdout and "105" in proc.stdout
+
+
+def test_counts_stacked_main_section_is_informational_only(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (95, 2)},
+        base_counts={"worker": (95, 2)},
+    )
+    main_cache = tmp_path / "main-cache"
+    main_cache.mkdir()
+    for suite, (ex, sk) in DEFAULT_COUNTS.items():
+        if suite == "controller":
+            (main_cache / "failures-controller-1.txt").write_text("", encoding="utf-8")
+            (main_cache / "counts-controller-1.txt").write_text(
+                f"controller-1: executed={ex} skipped={sk}\n", encoding="utf-8"
+            )
+        else:
+            (main_cache / f"failures-{suite}.txt").write_text("", encoding="utf-8")
+            (main_cache / f"counts-{suite}.txt").write_text(
+                f"{suite}: executed={ex} skipped={sk}\n", encoding="utf-8"
+            )
+    (main_cache / "failures-hygiene.txt").write_text("", encoding="utf-8")
+
+    proc = _run_cli(
+        artifacts, p9, known, str(main_cache), "4dc09f56", "--check-counts", "--today", "2026-12-11"
+    )
+    # Head matches stack base (95 == 95), even though head < main (95 < 100): must NOT block!
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "## vs main 4dc09f56 (informational, not blocking)" in proc.stdout
+    assert "-5" in proc.stdout
+
+
+def test_counts_duplicate_removed_tests_entry_does_not_double_count(tmp_path: Path) -> None:
+    dup_body = (
+        "REMOVED-TESTS:\n"
+        "- worker: src/lib/a.test.ts :: test_one — retired\n"
+        "- worker: src/lib/a.test.ts :: test_one — retired\n"
+    )
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (98, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=dup_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "entries=1" in proc.stdout

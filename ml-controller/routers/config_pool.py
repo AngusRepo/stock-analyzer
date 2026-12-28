@@ -354,6 +354,7 @@ async def _persist_parameter_candidate_evidence(
     validation_run_id: str | None = None,
 ) -> str | None:
     import json as _json
+    from services.row_image_sql import mark_row_image_sql
 
     evidence_type = "candidate_specific_validation"
     promotion_packet_id = (
@@ -371,16 +372,21 @@ async def _persist_parameter_candidate_evidence(
     }
     statements = [
         (
-            (
-                        "DELETE FROM parameter_candidate_evidence "
-                        "WHERE candidate_id = ? AND evidence_type = ? "
-                        "AND json_extract(evidence_json, '$.validation_run_id') = ?"
-                    ),
+            mark_row_image_sql(
+                (
+                    "DELETE FROM parameter_candidate_evidence "
+                    "WHERE candidate_id = ? AND evidence_type = ? "
+                    "AND json_extract(evidence_json, '$.validation_run_id') = ?"
+                ),
+                op="delete",
+                table="parameter_candidate_evidence",
+                pk=("id",),
+            ),
             [
-                        candidate_id,
-                        evidence_type,
-                        validation_run_id,
-                    ],
+                candidate_id,
+                evidence_type,
+                validation_run_id,
+            ],
         ),
         (
             (

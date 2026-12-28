@@ -1,7 +1,17 @@
 import {
   SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS,
 } from './selectionReferenceEvidence'
+import {
+  createLearningReadPacer,
+  type LearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 import { PRICE_HORIZON_PROJECTION_VERSION } from './priceHorizonProjection'
+
+export type CanonicalSelectionLabelsPacingOptions = Omit<
+  LearningReadPacingOptions,
+  'stage' | 'pagePauseMs' | 'assertLease'
+>
 
 export const CANONICAL_SELECTION_LABEL_SCHEMA_VERSION = 'canonical-strategy-selection-label-v4'
 export const CANONICAL_SELECTION_ADJUSTMENT_SOURCE =
@@ -191,61 +201,82 @@ export async function listCanonicalReferences(
   endDate?: string,
   canonicalRunIds?: Record<string, string>,
   costBps = CANONICAL_SELECTION_ROUNDTRIP_COST_BPS,
+  pacingOptions: {
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: CanonicalSelectionLabelsPacingOptions
+    pacer?: LearningReadPacer
+  } = {},
 ): Promise<ReferenceRow[]> {
-  // Recompute the whole canonical date cohort whenever any source label
-  // changes. Filtering only missing rows leaves stale returns behind and
-  // computes sector benchmarks/ranks on a partial cross-section.
-  const dirty = await withReferenceOverloadRetry(() => db.prepare(CANONICAL_DIRTY_COHORTS_SQL)
-    .bind(asOfDate, ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS,
-      PRICE_HORIZON_PROJECTION_VERSION, asOfDate, CANONICAL_SELECTION_ADJUSTMENT_SOURCE, costBps)
-    .all<{signal_date: string; producer_run_id: string}>())
-  const dirtyGroups = (dirty.results ?? []).filter(row =>
-    (!startDate || row.signal_date >= startDate) && (!endDate || row.signal_date <= endDate)
-      && (!canonicalRunIds || canonicalRunIds[row.signal_date] === row.producer_run_id))
-  if (!dirtyGroups.length) return []
-  // Page one dirty cohort at a time on the (signal_date, symbol, producer_run_id)
-  // primary key. A cursor over every date scanned the whole table per 500-row page
-  // (3.4M rows on 2026-11-04) and back-to-back pages overloaded learning-db's 10 s
-  // window. Known heads already filtered dirtyGroups above, so only the
-  // heads-table path still needs a canonical clause.
-  const groups = [...new Map(dirtyGroups.map((group) => [`${group.signal_date}|${group.producer_run_id}`, group])).values()]
-    .sort((a, b) => compareText(a.signal_date, b.signal_date) || compareText(a.producer_run_id, b.producer_run_id))
-  const rows: ReferenceRow[] = []
-  for (const [groupIndex, group] of groups.entries()) {
-    if (groupIndex > 0) await sleep(REFERENCE_GROUP_PAUSE_MS)
-    let cursorSymbol: string | null = null
-    for (;;) {
-      const clauses = [
-        "r.feature_contract_version IN (?, ?)",
-        "r.signal_date = ?",
-        "r.producer_run_id = ?",
-      ]
-      const binds: unknown[] = [
-        ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS,
-        group.signal_date,
-        group.producer_run_id,
-      ]
-      if (cursorSymbol !== null) {
-        clauses.push("r.symbol > ?")
-        binds.push(cursorSymbol)
-      }
-      if (!canonicalRunIds) {
-        clauses.push("EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || r.signal_date || ':TW:production:market_screener' AND h.run_id = r.producer_run_id)")
-      }
-      const page = await withReferenceOverloadRetry(() => db.prepare(`
-        SELECT r.signal_date, r.symbol, r.producer_run_id, r.stock_id, r.market_segment, r.sector, r.feature_contract_version
-          FROM selection_reference_snapshots_v1 r
-         WHERE ${clauses.join(' AND ')}
-         ORDER BY r.symbol
-         LIMIT 500
-      `).bind(...binds).all<ReferenceRow>())
-      const pageRows = page.results ?? []
-      rows.push(...pageRows)
-      if (pageRows.length < 500) break
-      cursorSymbol = pageRows.at(-1)!.symbol
+  const ownsPacer = !pacingOptions.pacer
+  const pacer = pacingOptions.pacer ?? createLearningReadPacer({
+    ...pacingOptions.pacing,
+    stage: 'selection_labels',
+    pagePauseMs: pacingOptions.pagePauseMs,
+    assertLease: pacingOptions.assertLease,
+  })
+  let completed = false
+  try {
+    // Recompute the whole canonical date cohort whenever any source label
+    // changes. Filtering only missing rows leaves stale returns behind and
+    // computes sector benchmarks/ranks on a partial cross-section.
+    const dirty = await pacer.runPage(() => db.prepare(CANONICAL_DIRTY_COHORTS_SQL)
+      .bind(asOfDate, ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS,
+        PRICE_HORIZON_PROJECTION_VERSION, asOfDate, CANONICAL_SELECTION_ADJUSTMENT_SOURCE, costBps)
+      .all<{signal_date: string; producer_run_id: string}>())
+    const dirtyGroups = (dirty.results ?? []).filter(row =>
+      (!startDate || row.signal_date >= startDate) && (!endDate || row.signal_date <= endDate)
+        && (!canonicalRunIds || canonicalRunIds[row.signal_date] === row.producer_run_id))
+    if (!dirtyGroups.length) {
+      completed = true
+      return []
     }
+    // Page one dirty cohort at a time on the (signal_date, symbol, producer_run_id)
+    // primary key. A cursor over every date scanned the whole table per 500-row page
+    // (3.4M rows on 2026-11-04) and back-to-back pages overloaded learning-db's 10 s
+    // window. Known heads already filtered dirtyGroups above, so only the
+    // heads-table path still needs a canonical clause.
+    const groups = [...new Map(dirtyGroups.map((group) => [`${group.signal_date}|${group.producer_run_id}`, group])).values()]
+      .sort((a, b) => compareText(a.signal_date, b.signal_date) || compareText(a.producer_run_id, b.producer_run_id))
+    const rows: ReferenceRow[] = []
+    for (const group of groups) {
+      let cursorSymbol: string | null = null
+      for (;;) {
+        const clauses = [
+          "r.feature_contract_version IN (?, ?)",
+          "r.signal_date = ?",
+          "r.producer_run_id = ?",
+        ]
+        const binds: unknown[] = [
+          ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS,
+          group.signal_date,
+          group.producer_run_id,
+        ]
+        if (cursorSymbol !== null) {
+          clauses.push("r.symbol > ?")
+          binds.push(cursorSymbol)
+        }
+        if (!canonicalRunIds) {
+          clauses.push("EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || r.signal_date || ':TW:production:market_screener' AND h.run_id = r.producer_run_id)")
+        }
+        const page = await pacer.runPage(() => db.prepare(`
+          SELECT r.signal_date, r.symbol, r.producer_run_id, r.stock_id, r.market_segment, r.sector, r.feature_contract_version
+            FROM selection_reference_snapshots_v1 r
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY r.symbol
+           LIMIT 500
+        `).bind(...binds).all<ReferenceRow>())
+        const pageRows = page.results ?? []
+        rows.push(...pageRows)
+        if (pageRows.length < 500) break
+        cursorSymbol = pageRows.at(-1)!.symbol
+      }
+    }
+    completed = true
+    return rows.sort((a, b) => compareText(a.signal_date, b.signal_date) || compareText(a.symbol, b.symbol))
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
-  return rows.sort((a, b) => compareText(a.signal_date, b.signal_date) || compareText(a.symbol, b.symbol))
 }
 
 // Binary order, matching SQLite's ORDER BY on TEXT.
@@ -276,6 +307,7 @@ export async function withReferenceOverloadRetry<T>(run: () => Promise<T>): Prom
 async function loadPriceHorizonEvidence(
   db: D1Database,
   references: ReferenceRow[],
+  pacer: LearningReadPacer,
 ): Promise<{
   labels: Map<string, PriceHorizonEvidenceRow>
   rejections: Map<string, PriceHorizonRejectionRow>
@@ -289,23 +321,21 @@ async function loadPriceHorizonEvidence(
   for (let offset = 0; offset < stockIds.length; offset += 80) {
     const chunk = stockIds.slice(offset, offset + 80)
     const placeholders = chunk.map(() => '?').join(',')
-    const [labelResult, rejectionResult] = await Promise.all([
-      db.prepare(`
-        SELECT stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor,
-               exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date
-          FROM price_horizon_labels_v1
-         WHERE stock_id IN (${placeholders})
-           AND price_date >= ? AND price_date <= ?
-           AND projection_version=?
-      `).bind(...chunk, minDate, maxDate, PRICE_HORIZON_PROJECTION_VERSION).all<PriceHorizonEvidenceRow>(),
-      db.prepare(`
-        SELECT stock_id, price_date, entry_date, exit_date, rejection_reason
-          FROM price_horizon_label_rejections_v1
-         WHERE stock_id IN (${placeholders})
-           AND price_date >= ? AND price_date <= ?
-           AND projection_version=?
-      `).bind(...chunk, minDate, maxDate, PRICE_HORIZON_PROJECTION_VERSION).all<PriceHorizonRejectionRow>(),
-    ])
+    const labelResult = await pacer.runPage(() => db.prepare(`
+      SELECT stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor,
+             exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date
+        FROM price_horizon_labels_v1
+       WHERE stock_id IN (${placeholders})
+         AND price_date >= ? AND price_date <= ?
+         AND projection_version=?
+    `).bind(...chunk, minDate, maxDate, PRICE_HORIZON_PROJECTION_VERSION).all<PriceHorizonEvidenceRow>())
+    const rejectionResult = await pacer.runPage(() => db.prepare(`
+      SELECT stock_id, price_date, entry_date, exit_date, rejection_reason
+        FROM price_horizon_label_rejections_v1
+       WHERE stock_id IN (${placeholders})
+         AND price_date >= ? AND price_date <= ?
+         AND projection_version=?
+    `).bind(...chunk, minDate, maxDate, PRICE_HORIZON_PROJECTION_VERSION).all<PriceHorizonRejectionRow>())
     for (const row of labelResult.results ?? []) {
       labels.set(`${row.stock_id}|${row.price_date}`, row)
     }
@@ -317,144 +347,181 @@ async function loadPriceHorizonEvidence(
 }
 export async function materializeCanonicalSelectionLabelsV4(
   db: D1Database,
-  options: { asOfDate: string; startDate?: string; endDate?: string; transactionCostBps?: number; canonicalRunIds?: Record<string, string> },
+  options: {
+    asOfDate: string
+    startDate?: string
+    endDate?: string
+    transactionCostBps?: number
+    canonicalRunIds?: Record<string, string>
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: CanonicalSelectionLabelsPacingOptions
+    pacer?: LearningReadPacer
+  },
 ): Promise<CanonicalSelectionLabelMaterializationResult> {
   const costBps = Number.isFinite(options.transactionCostBps)
     ? Math.max(0, Number(options.transactionCostBps))
     : CANONICAL_SELECTION_ROUNDTRIP_COST_BPS
   const runId = `selection-label-v4-${options.asOfDate}-${options.startDate ?? 'all'}-${options.endDate ?? 'all'}`
-  const references = await listCanonicalReferences(db, options.asOfDate, options.startDate, options.endDate, options.canonicalRunIds, costBps)
-  const horizonEvidence = references.length
-    ? await loadPriceHorizonEvidence(db, references)
-    : { labels: new Map<string, PriceHorizonEvidenceRow>(), rejections: new Map<string, PriceHorizonRejectionRow>() }
-  const mature: PendingLabel[] = []
-  const rejections: Array<{ reference: ReferenceRow; reason: string }> = []
-  let pending = 0
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'selection_labels',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  let completed = false
+  try {
+    const references = await listCanonicalReferences(
+      db,
+      options.asOfDate,
+      options.startDate,
+      options.endDate,
+      options.canonicalRunIds,
+      costBps,
+      { pacer },
+    )
+    const horizonEvidence = references.length
+      ? await loadPriceHorizonEvidence(db, references, pacer)
+      : { labels: new Map<string, PriceHorizonEvidenceRow>(), rejections: new Map<string, PriceHorizonRejectionRow>() }
+    const mature: PendingLabel[] = []
+    const rejections: Array<{ reference: ReferenceRow; reason: string }> = []
+    let pending = 0
 
-  for (const reference of references) {
-    const key = `${reference.stock_id}|${reference.signal_date}`
-    const horizon = horizonEvidence.labels.get(key)
-    const rejection = horizonEvidence.rejections.get(key)
-    if (!horizon) {
-      if (rejection && rejection.exit_date <= options.asOfDate) {
-        rejections.push({ reference, reason: `price_horizon_${clean(rejection.rejection_reason) || 'unavailable'}` })
-      } else {
-        pending++
+    for (const reference of references) {
+      const key = `${reference.stock_id}|${reference.signal_date}`
+      const horizon = horizonEvidence.labels.get(key)
+      const rejection = horizonEvidence.rejections.get(key)
+      if (!horizon) {
+        if (rejection && rejection.exit_date <= options.asOfDate) {
+          rejections.push({ reference, reason: `price_horizon_${clean(rejection.rejection_reason) || 'unavailable'}` })
+        } else {
+          pending++
+        }
+        continue
       }
-      continue
+      if (horizon.outcome_known_date > options.asOfDate) { pending++; continue }
+      const entryOpen = finite(horizon.entry_raw_open)
+      const entryFactor = finite(horizon.entry_adjustment_factor)
+      const exitClose = finite(horizon.exit_raw_close)
+      const exitFactor = finite(horizon.exit_adjustment_factor)
+      if (
+        entryOpen == null || entryOpen <= 0 || entryFactor == null || entryFactor <= 0
+        || exitClose == null || exitClose <= 0 || exitFactor == null || exitFactor <= 0
+      ) {
+        rejections.push({ reference, reason: 'price_horizon_materialized_values_invalid' })
+        continue
+      }
+      const grossReturn = (exitClose * exitFactor) / (entryOpen * entryFactor) - 1
+      mature.push({
+        reference,
+        entryDate: horizon.entry_date,
+        exitDate: horizon.exit_date,
+        entryRawOpen: entryOpen,
+        exitRawClose: exitClose,
+        entryFactor,
+        exitFactor,
+        grossReturn,
+        absoluteReturnNet: grossReturn - costBps / 10_000,
+      })
     }
-    if (horizon.outcome_known_date > options.asOfDate) { pending++; continue }
-    const entryOpen = finite(horizon.entry_raw_open)
-    const entryFactor = finite(horizon.entry_adjustment_factor)
-    const exitClose = finite(horizon.exit_raw_close)
-    const exitFactor = finite(horizon.exit_adjustment_factor)
-    if (
-      entryOpen == null || entryOpen <= 0 || entryFactor == null || entryFactor <= 0
-      || exitClose == null || exitClose <= 0 || exitFactor == null || exitFactor <= 0
-    ) {
-      rejections.push({ reference, reason: 'price_horizon_materialized_values_invalid' })
-      continue
+    const labels = neutralize(mature)
+    await options.assertLease?.()
+    const labelStatements = labels.map((row) => db.prepare(`
+      INSERT INTO canonical_selection_labels_v4 (
+        signal_date, symbol, label_schema_version, producer_run_id,
+        market_segment, sector, entry_date, exit_date, outcome_known_date,
+        entry_raw_open, exit_raw_close, entry_adjustment_factor, exit_adjustment_factor,
+        gross_return, transaction_cost_bps, absolute_return_net,
+        benchmark_return_net, benchmark_scope, residual_return_net, cross_section_rank,
+        adjustment_source, reference_contract_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(signal_date, symbol, producer_run_id, label_schema_version) DO UPDATE SET
+        market_segment=excluded.market_segment,
+        sector=excluded.sector,
+        entry_date=excluded.entry_date,
+        exit_date=excluded.exit_date,
+        outcome_known_date=excluded.outcome_known_date,
+        entry_raw_open=excluded.entry_raw_open,
+        exit_raw_close=excluded.exit_raw_close,
+        entry_adjustment_factor=excluded.entry_adjustment_factor,
+        exit_adjustment_factor=excluded.exit_adjustment_factor,
+        gross_return=excluded.gross_return,
+        transaction_cost_bps=excluded.transaction_cost_bps,
+        absolute_return_net=excluded.absolute_return_net,
+        benchmark_return_net=excluded.benchmark_return_net,
+        benchmark_scope=excluded.benchmark_scope,
+        residual_return_net=excluded.residual_return_net,
+        cross_section_rank=excluded.cross_section_rank,
+        adjustment_source=excluded.adjustment_source,
+        reference_contract_version=excluded.reference_contract_version
+    `).bind(
+      row.reference.signal_date, row.reference.symbol, CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
+      row.reference.producer_run_id, row.reference.market_segment, row.reference.sector,
+      row.entryDate, row.exitDate, row.exitDate, row.entryRawOpen, row.exitRawClose,
+      row.entryFactor, row.exitFactor, row.grossReturn, costBps, row.absoluteReturnNet,
+      row.benchmarkReturnNet, row.benchmarkScope, row.residualReturnNet, row.crossSectionRank,
+      CANONICAL_SELECTION_ADJUSTMENT_SOURCE, row.reference.feature_contract_version,
+    ))
+    for (let offset = 0; offset < labelStatements.length; offset += 200) {
+      const chunk = labelStatements.slice(offset, offset + 200)
+      await pacer.runPage(() => db.batch(chunk))
     }
-    const grossReturn = (exitClose * exitFactor) / (entryOpen * entryFactor) - 1
-    mature.push({
-      reference,
-      entryDate: horizon.entry_date,
-      exitDate: horizon.exit_date,
-      entryRawOpen: entryOpen,
-      exitRawClose: exitClose,
-      entryFactor,
-      exitFactor,
-      grossReturn,
-      absoluteReturnNet: grossReturn - costBps / 10_000,
-    })
-  }
-  const labels = neutralize(mature)
-  const labelStatements = labels.map((row) => db.prepare(`
-    INSERT INTO canonical_selection_labels_v4 (
-      signal_date, symbol, label_schema_version, producer_run_id,
-      market_segment, sector, entry_date, exit_date, outcome_known_date,
-      entry_raw_open, exit_raw_close, entry_adjustment_factor, exit_adjustment_factor,
-      gross_return, transaction_cost_bps, absolute_return_net,
-      benchmark_return_net, benchmark_scope, residual_return_net, cross_section_rank,
-      adjustment_source, reference_contract_version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(signal_date, symbol, producer_run_id, label_schema_version) DO UPDATE SET
-      market_segment=excluded.market_segment,
-      sector=excluded.sector,
-      entry_date=excluded.entry_date,
-      exit_date=excluded.exit_date,
-      outcome_known_date=excluded.outcome_known_date,
-      entry_raw_open=excluded.entry_raw_open,
-      exit_raw_close=excluded.exit_raw_close,
-      entry_adjustment_factor=excluded.entry_adjustment_factor,
-      exit_adjustment_factor=excluded.exit_adjustment_factor,
-      gross_return=excluded.gross_return,
-      transaction_cost_bps=excluded.transaction_cost_bps,
-      absolute_return_net=excluded.absolute_return_net,
-      benchmark_return_net=excluded.benchmark_return_net,
-      benchmark_scope=excluded.benchmark_scope,
-      residual_return_net=excluded.residual_return_net,
-      cross_section_rank=excluded.cross_section_rank,
-      adjustment_source=excluded.adjustment_source,
-      reference_contract_version=excluded.reference_contract_version
-  `).bind(
-    row.reference.signal_date, row.reference.symbol, CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
-    row.reference.producer_run_id, row.reference.market_segment, row.reference.sector,
-    row.entryDate, row.exitDate, row.exitDate, row.entryRawOpen, row.exitRawClose,
-    row.entryFactor, row.exitFactor, row.grossReturn, costBps, row.absoluteReturnNet,
-    row.benchmarkReturnNet, row.benchmarkScope, row.residualReturnNet, row.crossSectionRank,
-    CANONICAL_SELECTION_ADJUSTMENT_SOURCE, row.reference.feature_contract_version,
-  ))
-  for (let offset = 0; offset < labelStatements.length; offset += 200) {
-    await db.batch(labelStatements.slice(offset, offset + 200))
-  }
-  const resolvedRejectionDeletes = labels.map((row) => db.prepare(`
-    DELETE FROM canonical_selection_label_rejections_v4
-     WHERE signal_date=? AND symbol=? AND producer_run_id=?
-  `).bind(row.reference.signal_date, row.reference.symbol, row.reference.producer_run_id))
-  for (let offset = 0; offset < resolvedRejectionDeletes.length; offset += 200) {
-    await db.batch(resolvedRejectionDeletes.slice(offset, offset + 200))
-  }
-  const rejectedLabelDeletes = rejections.map(({ reference }) => db.prepare(`
-    DELETE FROM canonical_selection_labels_v4
-     WHERE signal_date=? AND symbol=? AND producer_run_id=?
-  `).bind(reference.signal_date, reference.symbol, reference.producer_run_id))
-  for (let offset = 0; offset < rejectedLabelDeletes.length; offset += 200) {
-    await db.batch(rejectedLabelDeletes.slice(offset, offset + 200))
-  }
-  const rejectionDeletes = rejections.map(({ reference }) => db.prepare(`
-    DELETE FROM canonical_selection_label_rejections_v4
-     WHERE signal_date=? AND symbol=? AND producer_run_id=?
-  `).bind(reference.signal_date, reference.symbol, reference.producer_run_id))
-  for (let offset = 0; offset < rejectionDeletes.length; offset += 200) {
-    await db.batch(rejectionDeletes.slice(offset, offset + 200))
-  }
-  const rejectionStatements = rejections.map(({ reference, reason }) => db.prepare(`
-    INSERT INTO canonical_selection_label_rejections_v4 (
-      signal_date, symbol, producer_run_id, reason_code, as_of_date
-    ) VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(signal_date, symbol, producer_run_id, reason_code) DO UPDATE SET
-      as_of_date=excluded.as_of_date
-  `).bind(reference.signal_date, reference.symbol, reference.producer_run_id, reason, options.asOfDate))
-  for (let offset = 0; offset < rejectionStatements.length; offset += 200) {
-    await db.batch(rejectionStatements.slice(offset, offset + 200))
-  }
+    const resolvedRejectionDeletes = labels.map((row) => db.prepare(`
+      DELETE FROM canonical_selection_label_rejections_v4
+       WHERE signal_date=? AND symbol=? AND producer_run_id=?
+    `).bind(row.reference.signal_date, row.reference.symbol, row.reference.producer_run_id))
+    for (let offset = 0; offset < resolvedRejectionDeletes.length; offset += 200) {
+      const chunk = resolvedRejectionDeletes.slice(offset, offset + 200)
+      await pacer.runPage(() => db.batch(chunk))
+    }
+    const rejectedLabelDeletes = rejections.map(({ reference }) => db.prepare(`
+      DELETE FROM canonical_selection_labels_v4
+       WHERE signal_date=? AND symbol=? AND producer_run_id=?
+    `).bind(reference.signal_date, reference.symbol, reference.producer_run_id))
+    for (let offset = 0; offset < rejectedLabelDeletes.length; offset += 200) {
+      const chunk = rejectedLabelDeletes.slice(offset, offset + 200)
+      await pacer.runPage(() => db.batch(chunk))
+    }
+    const rejectionDeletes = rejections.map(({ reference }) => db.prepare(`
+      DELETE FROM canonical_selection_label_rejections_v4
+       WHERE signal_date=? AND symbol=? AND producer_run_id=?
+    `).bind(reference.signal_date, reference.symbol, reference.producer_run_id))
+    for (let offset = 0; offset < rejectionDeletes.length; offset += 200) {
+      const chunk = rejectionDeletes.slice(offset, offset + 200)
+      await pacer.runPage(() => db.batch(chunk))
+    }
+    const rejectionStatements = rejections.map(({ reference, reason }) => db.prepare(`
+      INSERT INTO canonical_selection_label_rejections_v4 (
+        signal_date, symbol, producer_run_id, reason_code, as_of_date
+      ) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(signal_date, symbol, producer_run_id, reason_code) DO UPDATE SET
+        as_of_date=excluded.as_of_date
+    `).bind(reference.signal_date, reference.symbol, reference.producer_run_id, reason, options.asOfDate))
+    for (let offset = 0; offset < rejectionStatements.length; offset += 200) {
+      const chunk = rejectionStatements.slice(offset, offset + 200)
+      await pacer.runPage(() => db.batch(chunk))
+    }
 
-  await db.prepare(`
-    INSERT INTO canonical_selection_label_runs_v4 (
-      run_id, as_of_date, status, reference_rows, mature_rows, pending_rows, unavailable_rows, error_code
-    ) VALUES (?, ?, 'ready', ?, ?, ?, ?, NULL)
-    ON CONFLICT(run_id) DO UPDATE SET
-      status='ready', reference_rows=excluded.reference_rows, mature_rows=excluded.mature_rows,
-      pending_rows=excluded.pending_rows, unavailable_rows=excluded.unavailable_rows, error_code=NULL
-  `).bind(runId, options.asOfDate, references.length, labels.length, pending, rejections.length).run()
-  return {
-    run_id: runId,
-    as_of_date: options.asOfDate,
-    reference_rows: references.length,
-    mature_rows: labels.length,
-    pending_rows: pending,
-    unavailable_rows: rejections.length,
-    persisted_rows: labels.length,
+    await pacer.runPage(() => db.prepare(`
+      INSERT INTO canonical_selection_label_runs_v4 (
+        run_id, as_of_date, status, reference_rows, mature_rows, pending_rows, unavailable_rows, error_code
+      ) VALUES (?, ?, 'ready', ?, ?, ?, ?, NULL)
+      ON CONFLICT(run_id) DO UPDATE SET
+        status='ready', reference_rows=excluded.reference_rows, mature_rows=excluded.mature_rows,
+        pending_rows=excluded.pending_rows, unavailable_rows=excluded.unavailable_rows, error_code=NULL
+    `).bind(runId, options.asOfDate, references.length, labels.length, pending, rejections.length).run())
+    completed = true
+    return {
+      run_id: runId,
+      as_of_date: options.asOfDate,
+      reference_rows: references.length,
+      mature_rows: labels.length,
+      pending_rows: pending,
+      unavailable_rows: rejections.length,
+      persisted_rows: labels.length,
+    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }

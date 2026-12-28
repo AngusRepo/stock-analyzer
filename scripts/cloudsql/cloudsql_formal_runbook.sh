@@ -10,10 +10,10 @@
 #     - F2: fully idempotent/resumable `create` (--async + wait + skip existing
 #           secret version/instance) + standalone `set-admin-password` with
 #           operation DONE polling
-#     - F3: zero fail-open in G9 `readback` (locked spec constants, edition,
-#           retainedBackups=7, single /32 authorizedNetwork, active/upcoming
-#           first-Saturday deny coverage, safe `update-deny-period`, DB+role
-#           readback in `create-db` and `readback-db`)
+#     - F3: zero fail-open in G9/W-2 `readback` (locked spec constants, edition,
+#           retainedBackups=7, authorizedNetworks=[], connectorEnforcement=REQUIRED,
+#           active/upcoming first-Saturday deny coverage, safe `update-deny-period`,
+#           DB+role readback in `create-db` and `readback-db`)
 #     - F4: project ID resolved before first cloud call for stderr redaction;
 #           all psycopg errors sanitized (0 IP/password leaks); Secret Manager +
 #           NUL-delimited stdin pipe (0 bash 3.2 heredoc disk writes, 0 DSN argv)
@@ -32,13 +32,14 @@
 #
 # Usage:
 #   ./cloudsql_formal_runbook.sh plan                                         # default, 0 cloud calls
-#   CONFIRM_RUN=1 FORMAL_AUTHORIZED_IP=<ip/32> ./cloudsql_formal_runbook.sh create
+#   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh create                         # W-2: authorizedNetworks=[] & connectorEnforcement=REQUIRED (no /32)
 #   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh set-admin-password
 #   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh readback
 #   CONFIRM_RUN=1 APPLY_ROLES=1 ./cloudsql_formal_runbook.sh create-db
 #   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh readback-db
 #   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh update-deny-period
-#   CONFIRM_RUN=1 FORMAL_AUTHORIZED_IP=<ip/32> ./cloudsql_formal_runbook.sh update-authorized-ip
+#   CONFIRM_RUN=1 ./cloudsql_formal_runbook.sh update-authorized-ip --clear [--enforce-connector]
+#   CONFIRM_RUN=1 CLEAR_AUTHORIZED_NETWORKS=1 ./cloudsql_formal_runbook.sh update-authorized-ip
 # ==============================================================================
 
 set -euo pipefail
@@ -78,6 +79,7 @@ readonly MAINT_DAY="SAT"
 readonly MAINT_HOUR_UTC="4"
 readonly DENY_TIME="00:00:00"
 readonly SSL_MODE="ENCRYPTED_ONLY"
+readonly CONNECTOR_ENFORCEMENT="REQUIRED"
 readonly DB_FLAGS="log_min_duration_statement=1000,timezone=UTC"
 DB_NAME="${CLOUDSQL_FORMAL_DB:-stockvision}"
 ADMIN_USER="${CLOUDSQL_FORMAL_ADMIN_USER:-postgres}"
@@ -653,7 +655,7 @@ Storage:               ${STORAGE_TYPE} ${STORAGE_SIZE_GB} GiB (--storage-auto-in
 Backup / PITR:         daily ${BACKUP_START_TIME} UTC, retained=${RETAINED_BACKUPS_COUNT}, PITR=${RETAINED_TX_LOG_DAYS}d, cross-region location=${BACKUP_LOCATION}
 Maintenance Window:    ${MAINT_DAY} ${MAINT_HOUR_UTC}:00 UTC (Saturday 12:00 TW)
 Deny Maint Period:     ${DENY_START_DATE}..${DENY_END_DATE} ${DENY_TIME} UTC (active/next first Sat–Sun; monthly update via update-deny-period)
-SSL / Network:         --ssl-mode=${SSL_MODE} (never --require-ssl); Mac Studio IP/32 ONLY via FORMAL_AUTHORIZED_IP (0.0.0.0/0 forbidden)
+SSL / Network:         --ssl-mode=${SSL_MODE} (never --require-ssl); W-2/S-C posture: authorizedNetworks=[] & connectorEnforcement=${CONNECTOR_ENFORCEMENT} (M1-c via local cloud-sql-proxy; re-adding /32 is forbidden)
 Observability / Flags: --insights-config-query-insights-enabled; --database-flags=${DB_FLAGS}
 Database Collation:    CREATE DATABASE "${DB_NAME}" WITH ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0; (+ pg_stat_statements)
 Secrets Hygiene (E1):  Secret Manager + NUL-delimited stdin pipe ONLY (0 argv passwords, 0 heredoc disk writes); stderr redacted
@@ -663,11 +665,11 @@ Subcommands (mutating/live actions require CONFIRM_RUN=1):
   plan                  Show this plan (default; 0 cloud calls)
   create                Idempotent/resumable create (--async + wait + existing secret/instance reuse + set-admin-password)
   set-admin-password    Apply latest Secret Manager password via Cloud SQL Admin API v1 PUT + poll operation to DONE
-  readback              Fail-closed G9 instance readback (edition, retainedBackups=7, single /32 IP, active/upcoming deny, SSL, flags)
+  readback              Fail-closed G9/W-2 instance readback (edition, retainedBackups=7, authorizedNetworks=[], connectorEnforcement=REQUIRED, active/upcoming deny, SSL, flags)
   create-db             Create UTF8/C/C template0 DB + TimeZone=UTC + pg_stat_statements + optional APPLY_ROLES=1 + full G9 DB/role readback
   readback-db           Fail-closed G9 DB collation/TimeZone + 4-role NOLOGIN/rolconnlimit/rolconfig readback
   update-deny-period    Patch --deny-maintenance-period-* safely (refuses stripping an active deny period)
-  update-authorized-ip  Patch single Mac Studio /32 authorized network + fail-closed readback
+  update-authorized-ip  Clear mode ONLY (--clear or CLEAR_AUTHORIZED_NETWORKS=1; optional --enforce-connector) + fail-closed readback of authorizedNetworks=[] & connectorEnforcement (refuses re-adding /32)
 
 Manual Rollback / Decommission (REQUIRES explicit Wei go; NEVER automated in script):
   1. Obtain explicit Wei AQ approval; verify all domains routed to d1_only.
@@ -683,9 +685,12 @@ fi
 
 case "$ACTION" in
   create)
+    if [[ -n "${FORMAL_AUTHORIZED_IP:-}" ]]; then
+      echo "REFUSED: Re-adding /32 or any IP via FORMAL_AUTHORIZED_IP is strictly forbidden in create (W-2 / SECURITY_REVIEW S-C). Unset FORMAL_AUTHORIZED_IP; create enforces connectorEnforcement=${CONNECTOR_ENFORCEMENT} with authorizedNetworks=[]." >&2
+      exit 1
+    fi
     validate_backup_location "$BACKUP_LOCATION"
     validate_deny_dates "$DENY_START_DATE" "$DENY_END_DATE"
-    AUTHORIZED_NET="$(validate_authorized_ip "${FORMAL_AUTHORIZED_IP:-}")"
     ensure_redact_project
 
     echo "[1/4] Ensuring Cloud SQL Admin API (sqladmin.googleapis.com) is enabled..."
@@ -753,7 +758,7 @@ case "$ACTION" in
         --deny-maintenance-period-end-date="$DENY_END_DATE" \
         --deny-maintenance-period-time="$DENY_TIME" \
         --ssl-mode="$SSL_MODE" \
-        --authorized-networks="$AUTHORIZED_NET" \
+        --connector-enforcement="$CONNECTOR_ENFORCEMENT" \
         --insights-config-query-insights-enabled \
         --database-flags="$DB_FLAGS" \
         --deletion-protection \
@@ -792,13 +797,11 @@ case "$ACTION" in
     fi
 
     DESC_JSON="$DESC_JSON" \
-    EXP_AUTH_IP="${FORMAL_AUTHORIZED_IP:-}" \
     DENY_REF_DATE="${DENY_REF_DATE:-}" \
     python3 - \
       "$REGION" "$TIER" "$EDITION" "$STORAGE_SIZE_GB" "$STORAGE_AUTO_INCREASE_LIMIT_GB" \
-      "$MAINT_DAY" "$MAINT_HOUR_UTC" "$RETAINED_BACKUPS_COUNT" "$RETAINED_TX_LOG_DAYS" "$SSL_MODE" <<'PY'
+      "$MAINT_DAY" "$MAINT_HOUR_UTC" "$RETAINED_BACKUPS_COUNT" "$RETAINED_TX_LOG_DAYS" "$SSL_MODE" "$CONNECTOR_ENFORCEMENT" <<'PY'
 import datetime as dt
-import ipaddress
 import json
 import os
 import sys
@@ -814,7 +817,8 @@ import sys
     exp_retained_backups,
     exp_pitr_days,
     exp_ssl,
-) = sys.argv[1:11]
+    exp_connector_enforcement,
+) = sys.argv[1:12]
 
 data = json.loads(os.environ["DESC_JSON"])
 settings = data.get("settings") or {}
@@ -916,28 +920,28 @@ elif not deny_covered:
 if ip_cfg.get("sslMode") != exp_ssl:
     errors.append(f"ipConfiguration.sslMode={ip_cfg.get('sslMode')!r} != {exp_ssl!r}")
 
-# F3: authorizedNetworks MUST contain EXACTLY 1 valid /32 host CIDR (no 0.0.0.0/0, no /1, no extra CF CIDRs!)
-auth_nets = ip_cfg.get("authorizedNetworks") or []
-exp_auth_raw = os.environ.get("EXP_AUTH_IP", "").strip()
-exp_auth_norm = None
-if exp_auth_raw:
-    try:
-        exp_auth_norm = str(ipaddress.IPv4Network(exp_auth_raw if "/" in exp_auth_raw else f"{exp_auth_raw}/32", strict=True))
-    except Exception:
-        errors.append("invalid EXP_AUTH_IP env value")
-
-if len(auth_nets) != 1:
-    errors.append(f"authorizedNetworks count={len(auth_nets)} != 1 (Stage 0b requires exactly 1 Mac Studio /32 host)")
+# W-2 / S-C (Stage 1 S1-6): authorizedNetworks MUST be empty [] and connectorEnforcement MUST be REQUIRED!
+raw_auth_nets = ip_cfg.get("authorizedNetworks")
+if raw_auth_nets is None:
+    auth_nets = []
+elif isinstance(raw_auth_nets, list):
+    auth_nets = raw_auth_nets
 else:
-    val = str(auth_nets[0].get("value") or "").strip()
-    try:
-        net = ipaddress.IPv4Network(val, strict=True)
-        if net.prefixlen != 32 or str(net) == "0.0.0.0/32":
-            errors.append(f"authorizedNetwork prefixlen={net.prefixlen} != 32 (non-single-host CIDR forbidden)")
-        elif exp_auth_norm and str(net) != exp_auth_norm:
-            errors.append("authorizedNetwork does not match expected FORMAL_AUTHORIZED_IP")
-    except Exception:
-        errors.append("authorizedNetwork is not a valid IPv4/32 CIDR")
+    auth_nets = [raw_auth_nets]
+    errors.append(f"ipConfiguration.authorizedNetworks has unexpected type {type(raw_auth_nets).__name__}")
+
+if len(auth_nets) != 0:
+    errors.append(
+        f"authorizedNetworks count={len(auth_nets)} != 0 "
+        "(W-2/S-C requires authorizedNetworks=[]; /32 and all public CIDRs are forbidden)"
+    )
+
+conn_enf = str(ip_cfg.get("connectorEnforcement") or "").strip().upper()
+if conn_enf != exp_connector_enforcement.upper():
+    errors.append(
+        f"ipConfiguration.connectorEnforcement={conn_enf or 'UNSET'!r} != {exp_connector_enforcement!r} "
+        "(W-2/S-C requires connectorEnforcement=REQUIRED)"
+    )
 
 if insights.get("queryInsightsEnabled") is not True:
     errors.append("insightsConfig.queryInsightsEnabled != True")
@@ -953,7 +957,8 @@ print(
     f"disk_gb={settings.get('dataDiskSizeGb')}/{settings.get('storageAutoResizeLimit')} "
     f"retained_backups={retained_backups} pitr_days={pitr} backup_loc={bkp_loc} "
     f"maint=SAT@{maint.get('hour')}UTC deny_periods={len(denies)} deny_covered={deny_covered} "
-    f"ssl={ip_cfg.get('sslMode')} auth_nets_count={len(auth_nets)} insights={insights.get('queryInsightsEnabled')}"
+    f"ssl={ip_cfg.get('sslMode')} authorizedNetworks={'[]' if len(auth_nets) == 0 else f'count={len(auth_nets)}'} "
+    f"connectorEnforcement={conn_enf or 'UNSET'} insights={insights.get('queryInsightsEnabled')}"
 )
 if errors:
     for err in errors:
@@ -1073,29 +1078,83 @@ PY
     ;;
 
   update-authorized-ip)
-    AUTHORIZED_NET="$(validate_authorized_ip "${FORMAL_AUTHORIZED_IP:-}")"
-    ensure_redact_project
-    echo "[1/2] Patching single /32 authorized network on '${INSTANCE}' (IP redacted)..."
-    run_gcloud sql instances patch "$INSTANCE" \
-      --authorized-networks="$AUTHORIZED_NET" \
-      --quiet \
-      --no-user-output-enabled \
-      --verbosity=error
+    shift
+    CLEAR_MODE="${CLEAR_AUTHORIZED_NETWORKS:-0}"
+    ENFORCE_CONN_MODE="${ENFORCE_CONNECTOR:-0}"
+    while [[ "$#" -gt 0 ]]; do
+      case "$1" in
+        --clear)
+          CLEAR_MODE="1"
+          ;;
+        --enforce-connector)
+          ENFORCE_CONN_MODE="1"
+          ;;
+        *)
+          echo "REFUSED: Unsupported argument '${1}' for update-authorized-ip (re-adding /32 or arbitrary CIDRs is forbidden under W-2/S-C; only '--clear' and '--enforce-connector' are allowed)." >&2
+          exit 1
+          ;;
+      esac
+      shift
+    done
 
-    echo "[2/2] Reading back authorizedNetworks..."
-    AUTH_JSON="$(run_gcloud sql instances describe "$INSTANCE" --format='json(settings.ipConfiguration.authorizedNetworks)' --verbosity=error)"
-    AUTH_JSON="$AUTH_JSON" EXP_NET="$AUTHORIZED_NET" python3 - <<'PY'
+    # W-2 / SECURITY_REVIEW S-C: NEVER allow adding /32 (or any CIDR) back to authorizedNetworks!
+    if [[ -n "${FORMAL_AUTHORIZED_IP:-}" ]]; then
+      echo "REFUSED: Re-adding /32 or any IP via FORMAL_AUTHORIZED_IP is strictly forbidden (W-2 / SECURITY_REVIEW S-C). Unset FORMAL_AUTHORIZED_IP and run 'update-authorized-ip --clear' (M1-c connects via local cloud-sql-proxy)." >&2
+      exit 1
+    fi
+    if [[ "$CLEAR_MODE" != "1" ]]; then
+      echo "REFUSED: update-authorized-ip only supports clear mode (pass '--clear' or set CLEAR_AUTHORIZED_NETWORKS=1). Re-adding /32 authorized networks is forbidden (W-2 / S-C)." >&2
+      exit 1
+    fi
+
+    ensure_redact_project
+    PATCH_ARGS=(sql instances patch "$INSTANCE" --clear-authorized-networks)
+    if [[ "$ENFORCE_CONN_MODE" == "1" ]]; then
+      PATCH_ARGS+=(--connector-enforcement="$CONNECTOR_ENFORCEMENT")
+      echo "[1/2] Clearing authorizedNetworks=[] and setting connectorEnforcement=${CONNECTOR_ENFORCEMENT} on '${INSTANCE}'..."
+    else
+      echo "[1/2] Clearing authorizedNetworks=[] on '${INSTANCE}'..."
+    fi
+    PATCH_ARGS+=(--quiet --no-user-output-enabled --verbosity=error)
+    run_gcloud "${PATCH_ARGS[@]}"
+
+    echo "[2/2] Reading back authorizedNetworks and connectorEnforcement..."
+    IP_CFG_JSON="$(run_gcloud sql instances describe "$INSTANCE" --format='json(settings.ipConfiguration)' --verbosity=error)"
+    IP_CFG_JSON="$IP_CFG_JSON" \
+    REQUIRE_CONN_ENF="$ENFORCE_CONN_MODE" \
+    EXP_CONN_ENF="$CONNECTOR_ENFORCEMENT" \
+    python3 - <<'PY'
 import json
 import os
 import sys
 
-exp = os.environ["EXP_NET"]
-data = json.loads(os.environ.get("AUTH_JSON") or "{}")
-nets = ((data.get("settings") or {}).get("ipConfiguration") or {}).get("authorizedNetworks") or []
-if len(nets) != 1 or str(nets[0].get("value") or "").strip() != exp:
-    sys.stderr.write(f"AUTH_IP_READBACK_FAIL: expected exactly 1 matching /32 entry, got count={len(nets)}\n")
+require_conn_enf = os.environ.get("REQUIRE_CONN_ENF", "0") == "1"
+exp_conn_enf = os.environ.get("EXP_CONN_ENF", "REQUIRED").strip().upper()
+data = json.loads(os.environ.get("IP_CFG_JSON") or "{}")
+ip_cfg = (data.get("settings") or {}).get("ipConfiguration") or {}
+
+raw_nets = ip_cfg.get("authorizedNetworks")
+if raw_nets is None:
+    nets = []
+elif isinstance(raw_nets, list):
+    nets = raw_nets
+else:
+    sys.stderr.write(f"AUTH_IP_READBACK_FAIL: unexpected authorizedNetworks type {type(raw_nets).__name__}\n")
     sys.exit(1)
-print("AUTHORIZED_IP_UPDATE_PASS: count=1 (redacted)")
+
+conn_enf = str(ip_cfg.get("connectorEnforcement") or "").strip().upper()
+errors = []
+if len(nets) != 0:
+    errors.append(f"expected authorizedNetworks=[], got count={len(nets)}")
+if require_conn_enf and conn_enf != exp_conn_enf:
+    errors.append(f"expected connectorEnforcement={exp_conn_enf}, got {conn_enf or 'UNSET'!r}")
+
+print(f"ip_config_readback: authorizedNetworks={'[]' if len(nets) == 0 else f'count={len(nets)}'} connectorEnforcement={conn_enf or 'UNSET'}")
+if errors:
+    for err in errors:
+        sys.stderr.write(f"AUTH_IP_READBACK_FAIL: {err}\n")
+    sys.exit(1)
+print(f"AUTHORIZED_IP_CLEAR_PASS: authorizedNetworks=[] connectorEnforcement={conn_enf or 'UNSET'}")
 PY
     ;;
 

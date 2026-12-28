@@ -34,5 +34,5 @@ def test_metadata_failure_is_fatal_after_weights_saved(monkeypatch):
         enable_model_cpcv=False, output_model_version='fixture-sidecar-failure')
     with pytest.raises(RuntimeError, match='universal_model_artifact_save_failed:LightGBM'):
         ut.train_universal_from_gcs(request)
-    assert any(name.endswith('.joblib') for name in saved)
+    assert any(name.endswith('.txt') for name in saved)
     assert not any('/metadata_' in name for name in saved)

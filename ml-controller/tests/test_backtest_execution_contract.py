@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from services.backtest_service import _parse_formal_signals, _run_backtest_for_stock
+from services.trading_fee_rates import resolve_trading_fee_rates
 
 
 def test_parse_formal_signals_requires_prediction_date_and_keeps_latest_row() -> None:
@@ -65,7 +66,10 @@ def test_formal_signal_executes_next_session_open_without_fixed_confidence_gate(
         {"date": prices[29]["date"], "signal": "BUY", "confidence": 0.01},
         {"date": prices[30]["date"], "signal": "SELL", "confidence": 0.01},
     ]
-    trades = _run_backtest_for_stock(prices, signals)
+    buy_fee, sell_fee = resolve_trading_fee_rates(
+        {"fees": {"commission": 0.001425, "tax": 0.003}}
+    )
+    trades = _run_backtest_for_stock(prices, signals, buy_fee=buy_fee, sell_fee=sell_fee)
 
     assert len(trades) == 1
     assert trades[0]["entry_date"] == prices[30]["date"]

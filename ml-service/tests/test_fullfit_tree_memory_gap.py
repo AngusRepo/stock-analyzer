@@ -8,11 +8,11 @@ import tracemalloc
 from datetime import date, timedelta
 from types import SimpleNamespace
 
-import joblib
 import numpy as np
 import pytest
 
 from app import gcs_batch_io, universal_training as ut
+from app.artifact_runtime_versions import load_tree_artifact_with_health
 from app.purged_cv import purged_explicit_walk_forward_indices, purged_train_test_split
 from app.use_cases import UniversalTrainRequest
 
@@ -343,7 +343,10 @@ def test_a1_a7_memory_cache_and_bit_exact_parity(monkeypatch, tmp_path, scenario
 
     for m_name, ref_m in ref_models.items():
         gcs_path = res["artifact_registrations"][m_name]["gcs_path"]
-        actual_m = joblib.load(io.BytesIO(bucket.objects[gcs_path]))
+        actual_m, health = load_tree_artifact_with_health(
+            bucket.objects[gcs_path], artifact_name=gcs_path
+        )
+        assert health["status"] == "ok", health
         if m_name == "ExtraTrees":
             assert len(actual_m.estimators_) == len(ref_m.estimators_)
             for idx, (t_act, t_ref) in enumerate(zip(actual_m.estimators_, ref_m.estimators_)):
@@ -351,7 +354,7 @@ def test_a1_a7_memory_cache_and_bit_exact_parity(monkeypatch, tmp_path, scenario
                 assert np.array_equal(t_act.tree_.value, t_ref.tree_.value), f"tree {idx} value mismatch"
                 assert np.array_equal(t_act.tree_.feature, t_ref.tree_.feature), f"tree {idx} feature mismatch"
         else:
-            assert actual_m.booster_.model_to_string() == ref_m.booster_.model_to_string()
+            assert actual_m.model_to_string() == ref_m.booster_.model_to_string()
         # Metadata feature_medians must be bit-exact identical to float64 reference (必修 1)
         meta_path = res["artifact_registrations"][m_name]["metadata_path"]
         meta_doc = json.loads(bucket.objects[meta_path].decode("utf-8"))
@@ -407,9 +410,13 @@ def test_a4_non_trivial_scope_mask_streaming_is_bit_exact(monkeypatch, tmp_path,
     oos_names = [str(n) for n in oos_npz["model_names"].tolist()]
     actual_pred = oos_npz["pred_matrix"][oos_names.index(model_name)]
     expected_clipped = np.clip(np.asarray(ref_oos, dtype=float).reshape(-1), 0.0, 1.0)
+    gcs_path = res["artifact_registrations"][model_name]["gcs_path"]
     if model_name == "ExtraTrees":
         assert float(np.max(np.abs(actual_pred - expected_clipped))) <= 1e-14
-        actual_m = joblib.load(io.BytesIO(bucket.objects[res["artifact_registrations"][model_name]["gcs_path"]]))
+        actual_m, health = load_tree_artifact_with_health(
+            bucket.objects[gcs_path], artifact_name=gcs_path
+        )
+        assert health["status"] == "ok", health
         assert len(actual_m.estimators_) == len(ref_m.estimators_)
         for t_act, t_ref in zip(actual_m.estimators_, ref_m.estimators_):
             assert np.array_equal(t_act.tree_.threshold, t_ref.tree_.threshold)
@@ -417,8 +424,11 @@ def test_a4_non_trivial_scope_mask_streaming_is_bit_exact(monkeypatch, tmp_path,
             assert np.array_equal(t_act.tree_.feature, t_ref.tree_.feature)
     else:
         assert np.array_equal(actual_pred, expected_clipped)
-        actual_m = joblib.load(io.BytesIO(bucket.objects[res["artifact_registrations"][model_name]["gcs_path"]]))
-        assert actual_m.booster_.model_to_string() == ref_m.booster_.model_to_string()
+        actual_m, health = load_tree_artifact_with_health(
+            bucket.objects[gcs_path], artifact_name=gcs_path
+        )
+        assert health["status"] == "ok", health
+        assert actual_m.model_to_string() == ref_m.booster_.model_to_string()
 
     meta_doc = json.loads(bucket.objects[res["artifact_registrations"][model_name]["metadata_path"]].decode("utf-8"))
     assert meta_doc["feature_medians"] == ref_medians

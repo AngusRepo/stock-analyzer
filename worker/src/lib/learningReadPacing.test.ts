@@ -272,8 +272,9 @@ test('marginal_edge: equivalence, cost-based pauses, and single-page overload re
 
     const retried = await loadStrategyMarginalEdgeSource(
       d1(db, {
-        onQuery: ({ params }) => {
-          const date = String(params[STRATEGY_FORMAL_LABELER_VERSIONS.length])
+        onQuery: ({ sql, params }) => {
+          if (!/FROM strategy_label_matrix_v4 m/.test(sql)) return
+          const date = String(params[0])
           queriedDates.push(date)
           if (date === signalDates[2] && date3Fails === 0) {
             date3Fails += 1

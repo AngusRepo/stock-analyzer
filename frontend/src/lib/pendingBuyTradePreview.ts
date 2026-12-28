@@ -4,7 +4,7 @@ export interface PendingBuyExecutionPreview {
   last_or15_assessment?: PendingBuyExecutionPreview['or15']
   entry_owner?: 'or15_vwap_v1' | 'or15-5m-orl8-20-v1' | null
   or15?: {
-    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number;firstDelta?:number;firstThreshold?:number;priorHigh?:number;evaluatedMs?:number;triggerMs?:number;triggerKind?:string;authorization?:{submitUntilMs?:number}} | null
+    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number;firstDelta?:number;firstThreshold?:number;priorHigh?:number;evaluatedMs?:number;triggerMs?:number;triggerKind?:string;signals?:unknown[];authorization?:{submitUntilMs?:number}} | null
     conditions?: Record<string, boolean | null>
     stock_return?: number | null
     benchmark_return?: number | null
@@ -44,7 +44,15 @@ export interface PendingBuyExecutionPreview {
 }
 
 interface PendingBuyTradeInput {
-  planned_allocation?: {target_value: number; target_weight: number; locked: boolean} | null
+  planned_allocation?: {
+    target_value: number
+    target_weight: number
+    original_target_weight?: number
+    original_target_value?: number
+    review_reasons?: string[]
+    review_revision?: number
+    locked: boolean
+  } | null
   today_fills?: {shares: number} | null
   ml_entry_price?: number | null
   execution_preview?: PendingBuyExecutionPreview | null

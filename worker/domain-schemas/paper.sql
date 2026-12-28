@@ -267,19 +267,6 @@ CREATE TABLE IF NOT EXISTS decision_logs (
   UNIQUE(date, symbol, action)
 );
 
-CREATE TABLE IF NOT EXISTS debate_memory (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  symbol TEXT NOT NULL,
-  debate_date TEXT NOT NULL,
-  thesis_summary TEXT NOT NULL,
-  direction TEXT NOT NULL,
-  key_factors TEXT,
-  verdict TEXT,
-  conviction_score INTEGER,
-  llm_source TEXT,
-  created_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS exit_shadow_log (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,
   ts                  TEXT NOT NULL,
@@ -369,10 +356,6 @@ CREATE TABLE IF NOT EXISTS pending_buy_filter_audit (
 );
 
 CREATE INDEX IF NOT EXISTS idx_decision_logs_date ON decision_logs(date DESC);
-
-CREATE INDEX IF NOT EXISTS idx_debate_memory_sym_date ON debate_memory(symbol, debate_date DESC);
-
-CREATE INDEX IF NOT EXISTS idx_debate_memory_date     ON debate_memory(debate_date);
 
 CREATE INDEX IF NOT EXISTS idx_exit_shadow_date   ON exit_shadow_log(date DESC);
 
@@ -752,3 +735,21 @@ CREATE INDEX IF NOT EXISTS idx_premarket_serving_predictions_run
 
 CREATE INDEX IF NOT EXISTS idx_premarket_serving_predictions_exec
   ON premarket_serving_predictions_v1(prediction_date, execution_checksum, stock_id);
+
+CREATE TABLE IF NOT EXISTS paper_order_sizing_v1 (
+  order_id INTEGER PRIMARY KEY,
+  portfolio_value REAL NOT NULL CHECK (portfolio_value > 0),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TRIGGER IF NOT EXISTS paper_order_sizing_v1_no_update
+BEFORE UPDATE ON paper_order_sizing_v1
+BEGIN
+  SELECT RAISE(ABORT, 'paper_order_sizing_v1_append_only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS paper_order_sizing_v1_no_delete
+BEFORE DELETE ON paper_order_sizing_v1
+BEGIN
+  SELECT RAISE(ABORT, 'paper_order_sizing_v1_append_only');
+END;

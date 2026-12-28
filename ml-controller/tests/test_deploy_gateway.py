@@ -683,7 +683,7 @@ def test_verify_step_checks_what_the_decision_says(tmp_path, deploy, deployed, c
     script = tmp_path / 'verify.sh'
     script.write_text(steps[dg.SYNC_JOB][dg.SYNC_STEP]['run'], encoding='utf-8')
     result = subprocess.run(['bash', '-eo', 'pipefail', str(script)], capture_output=True, text=True, cwd=tmp_path,
-                            env={'PATH': f'{bin_dir}:/usr/bin:/bin', 'DEPLOY': deploy, 'DEPLOYED': deployed,
+                            env={'PATH': os.pathsep.join([str(bin_dir), '/usr/bin', '/bin']), 'DEPLOY': deploy, 'DEPLOYED': deployed,
                                  'LIVE': LIVE, 'GITHUB_SHA': HEAD})
     assert result.returncode == code and says in result.stdout
 

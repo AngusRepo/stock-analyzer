@@ -25,14 +25,15 @@ declined (--no-config-changes); a malformed one refuses prepare. Before the kv-c
 must serve the deployed controller source's Worker unit (deploy_units provenance); otherwise nothing is
 written. The kv-config dry-run shows the same check (worker_check) and exits non-zero when it would block.
 
-Non-regression guard (#641 / Wei 12/05 & 12/11 AQ): whenever a cutover changes cohorts, prepare reads
+Non-regression guard (#641 / #841 / Wei 12/05 & 12/21 Q3): whenever a cutover changes cohorts, prepare reads
 the fixed write-once receipt at r33/auto_promotion/<bundle cohort>/nonregression_series.json before
-rebuilding the serving table, verifies --nonregression-sha256 plus cohort and bundle bindings, requires
-n >= 20 paired days per series, and recomputes every series's HAC90 upper bound. Any upper bound < 0
-writes --out/nonregression.json, prints the summary, and exits non-zero with zero cloud writes and no
-packet.json (no override/bypass flag). Same-cohort recalibration refuses --nonregression-sha256.
-activate re-verifies the stored receipt text on every forward step; rollback skips this check for old
-packets.
+rebuilding the serving table, loads thresholds (hac_level, min_upper_bound, min_paired_days) from
+--policy (default ml-controller/services/r33_auto_promotion_policy.json; never hardcoded), verifies
+--nonregression-sha256 plus cohort and bundle bindings, and recomputes every series's HAC upper bound.
+Any upper bound < min_upper_bound writes --out/nonregression.json, prints the summary, and exits non-zero
+with zero cloud writes and no packet.json (no override/bypass flag). Same-cohort recalibration refuses
+--nonregression-sha256. activate re-verifies the stored receipt text against the policy thresholds on
+every forward step; rollback skips this check for old packets.
 """
 from __future__ import annotations
 
@@ -43,6 +44,7 @@ from importlib.machinery import all_suffixes    # before the code dirs shadow th
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 import sys
@@ -294,6 +296,57 @@ def _require_worker_serves(source_sha):
     return check['live_worker_sha']
 
 
+def _load_nonregression_thresholds(args):
+    """Fail-closed read of non-regression thresholds from --policy or default policy file."""
+    from services.r33_degradation_check import DEFAULT_AUTO_PROMOTION_POLICY_PATH, load_l3_policy_thresholds
+    policy_path = getattr(args, 'policy', None) or DEFAULT_AUTO_PROMOTION_POLICY_PATH
+    path = Path(policy_path)
+    if not path.is_file():
+        raise RuntimeError(f'r33_switch:nonregression_policy_missing:{path}')
+    try:
+        thresholds, _ = load_l3_policy_thresholds(path)
+    except Exception as exc:
+        raise RuntimeError(f'r33_switch:nonregression_policy_invalid:{path}:{exc}') from exc
+    if thresholds is None:
+        raise RuntimeError(f'r33_switch:nonregression_policy_missing:{path}')
+    return thresholds
+
+
+def _live_bundle_serving_models(bucket, live_cohort_id: str) -> list[str]:
+    """Fail-closed extraction of live serving model list from the live cohort's sealed bundle.json."""
+    from services.alpha_model_roster import r33_slot_order, validate_r33_roster
+    from services.r33_degradation_check import extract_serving_model_order
+    from services.r33_monthly_lifecycle import BUNDLE_PREFIX
+
+    live_bundle_path = f'{BUNDLE_PREFIX}/{live_cohort_id}/bundle.json'
+    blob = bucket.blob(live_bundle_path)
+    try:
+        if hasattr(blob, 'exists') and not blob.exists():
+            raise RuntimeError('r33_switch:live_bundle_missing:' + live_bundle_path)
+        live_bundle = json.loads(blob.download_as_bytes().decode('utf-8'))
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError('r33_switch:live_bundle_missing:' + live_bundle_path) from exc
+    if not isinstance(live_bundle, dict):
+        raise RuntimeError('r33_switch:live_bundle_serving_models_invalid')
+
+    cal_order = (live_bundle.get('calibration') or {}).get('model_order')
+    art_dict = live_bundle.get('artifacts')
+    cal_models = list(extract_serving_model_order(live_bundle)) if cal_order else None
+    art_models = (
+        list(validate_r33_roster(r33_slot_order(list(art_dict.keys()))))
+        if isinstance(art_dict, dict) and art_dict
+        else None
+    )
+    if cal_models is not None and art_models is not None and cal_models != art_models:
+        raise RuntimeError('r33_switch:live_bundle_serving_models_mismatch')
+    models = cal_models if cal_models is not None else art_models
+    if not models:
+        raise RuntimeError('r33_switch:live_bundle_serving_models_missing')
+    return models
+
+
 def prepare(args):
     _require_clean_checkout()
     from runtime_context import load_environment
@@ -303,6 +356,7 @@ def prepare(args):
     from services.active8_paper_admission import KEY, verify_active_approval
     from services.d1_domain_client import client_for_domain
     from services.r33_crossfit_serving import estimator_of, rebuild_and_check, table_bytes, table_name
+    from services.r33_probability_table import prepare_probability_table, probability_table_summary
     from services.alpha_framework import raw_alpha_framework
     from services.l4_extreme_vol_admission import cutover_preflight
     from services.r33_ensemble import round_trip_cost
@@ -330,7 +384,11 @@ def prepare(args):
         bucket.blob(bundle['oof_checks']['path']).download_as_bytes(), bundle)
     nonregression_sha256 = getattr(args, 'nonregression_sha256', None)
     nonregression_raw = None
+    nonregression_provenance_raw = None
+    live_serving_models = None
+    nonregression_thresholds = None
     if pointers[0]['cohort_id'] != bundle['cohort_id']:
+        nonregression_thresholds = _load_nonregression_thresholds(args)
         if not (isinstance(nonregression_sha256, str) and len(nonregression_sha256) == 64
                 and all(ch in '0123456789abcdef' for ch in nonregression_sha256)):
             raise RuntimeError('r33_switch:nonregression_sha256_required')
@@ -344,19 +402,49 @@ def prepare(args):
             raise
         except Exception as exc:
             raise RuntimeError('r33_switch:nonregression_receipt_missing:' + nr_path) from exc
+        prov_path = r33_switch.nonregression_provenance_path(bundle['cohort_id'])
+        prov_blob = bucket.blob(prov_path)
+        try:
+            if hasattr(prov_blob, 'exists') and not prov_blob.exists():
+                raise RuntimeError('r33_switch:nonregression_provenance_missing:' + prov_path)
+            nonregression_provenance_raw = prov_blob.download_as_bytes()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError('r33_switch:nonregression_provenance_missing:' + prov_path) from exc
+        live_serving_models = _live_bundle_serving_models(bucket, pointers[0]['cohort_id'])
         nr_record = r33_switch.check_nonregression_receipt(
             nonregression_raw,
             expected_sha256=nonregression_sha256,
             cohort_id=bundle['cohort_id'],
             bundle_sha256=bundle_sha256,
             roster=sorted(bundle['artifacts']),
+            hac_level=nonregression_thresholds['hac_level'],
+            min_upper=nonregression_thresholds['min_upper_bound'],
+            min_paired_days=nonregression_thresholds['min_paired_days'],
+            recipe_bh_q=nonregression_thresholds['recipe_bh_q'],
+            recipe_net_excess_insufficient=nonregression_thresholds['recipe_net_excess_insufficient'],
         )
+        nr_prov = r33_switch.check_nonregression_provenance(
+            nonregression_provenance_raw,
+            series_sha256=nr_record['sha256'],
+            cohort_id=bundle['cohort_id'],
+            prev_cohort_id=pointers[0]['cohort_id'],
+            serving_models=live_serving_models,
+        )
+        nr_record['provenance'] = nr_prov
         _save(out / 'nonregression.json', nr_record, exclusive=True)
         print(json.dumps({
             'nonregression_path': nr_record['path'],
             'nonregression_sha256': nr_record['sha256'],
+            'provenance_path': nr_prov['path'],
+            'provenance_sha256': nr_prov['sha256'],
+            'prev_cohort_id': nr_prov['prev_cohort_id'],
+            'serving_models': nr_prov['serving_models'],
             'would_block_cutover': nr_record['would_block_cutover'],
             'blocking': nr_record['blocking'],
+            'undetermined': nr_record['undetermined'],
+            'raw_upper_below_zero': nr_record['raw_upper_below_zero'],
             'members_without_recipe': nr_record['members_without_recipe'],
             'metrics': nr_record['metrics'],
         }, ensure_ascii=False))
@@ -398,6 +486,13 @@ def prepare(args):
         _require_same_cohort_rows()
     recalibration_approval = (json.loads(args.recalibration_approval.read_text())
                               if getattr(args, 'recalibration_approval', None) else None)
+    probability_table = prepare_probability_table(
+        bundle=bundle,
+        bundle_path=args.bundle_path,
+        serving_table=serving_table,
+        bucket=bucket,
+        ops_query=client_proxy_for_domain(D1DataDomain.OPS).query,
+    )
     packet = r33_switch.prepare(
         raw_config=raw, merged_config=merged, prior=prior, old_admission=old_admission, pointer=pointers[0],
         current_plan_id=heads[0]['plan_id'], bundle=bundle, bundle_path=args.bundle_path,
@@ -410,7 +505,9 @@ def prepare(args):
         archive_uri=f'gs://{bucket.name}/{args.bundle_path}', serving_sanity=sanity, oof_checks_report=oof_checks_report,
         now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval,
         config_changes=config_changes, nonregression_receipt=nonregression_raw,
-        nonregression_sha256=nonregression_sha256)
+        nonregression_sha256=nonregression_sha256, nonregression_thresholds=nonregression_thresholds,
+        nonregression_provenance=nonregression_provenance_raw, live_serving_models=live_serving_models,
+        probability_table=probability_table)
     if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
         raise RuntimeError('configuration_changed_during_prepare')
     packet['controller_source_sha'] = release['source_sha']
@@ -423,10 +520,23 @@ def prepare(args):
                       'roster': packet['roster'], 'serving_sanity': {k: sanity[k] for k in ('passed', 'reasons', 'top_block_mean_excess')},
                       'recalibration': packet['recalibration'] and {k: packet['recalibration'][k] for k in ('from', 'to')},
                       'config_changes': packet['config_changes'],
+                      'probability_table': probability_table_summary(packet.get('probability_table')),
                       # Plan A: whether serving will admit extreme-vol names under today's config.
                       'extreme_vol_admission': cutover_preflight(serving_table, policy=raw_alpha_framework(merged),
                                                                  round_trip_cost=round_trip_cost(merged['fees'])),
                       'steps': list(r33_switch.STEPS)}))
+
+
+_URL_RE = re.compile(r'(?:https?|gs)://\S+', re.IGNORECASE)
+
+
+def _format_prob_failure(exc: Exception, *, bucket_name: str | None = None) -> str:
+    """Format a probability-table upload/readback error for receipt & stderr, redacting bucket/URL."""
+    detail = _URL_RE.sub('<redacted-url>', str(exc))
+    if isinstance(bucket_name, str) and len(bucket_name) >= 3:
+        detail = re.sub(rf'(?<![A-Za-z0-9_-]){re.escape(bucket_name)}(?![A-Za-z0-9_-])', '<redacted-bucket>', detail)
+    prefix = f'{type(exc).__name__}: ' if detail else type(exc).__name__
+    return f'failed:{(prefix + detail)[:200]}'
 
 
 def _execute(step, packet, observed):
@@ -460,8 +570,9 @@ def _execute(step, packet, observed):
         return receipt
     if step == 'r33-row':
         from services.r33_crossfit_serving import table_bytes
+        bucket = _bucket()
         path = packet['approval']['approved_r33_cutover']['calibration']['serving_table_path']
-        blob, body = _bucket().blob(path), table_bytes(packet['serving_table'])
+        blob, body = bucket.blob(path), table_bytes(packet['serving_table'])
         from google.api_core.exceptions import PreconditionFailed
         try:
             blob.upload_from_string(body, content_type='application/json', if_generation_match=0)
@@ -469,6 +580,29 @@ def _execute(step, packet, observed):
             pass
         if blob.download_as_bytes() != body:
             raise RuntimeError('stored_serving_table_differs')
+        receipt = {'serving_table_path': path}
+        prob_entry = packet.get('probability_table')
+        if isinstance(prob_entry, dict) and 'payload' in prob_entry:
+            try:
+                from services.r33_probability_table import table_bytes as prob_table_bytes
+                prob_path = prob_entry['path']
+                prob_blob, prob_body = bucket.blob(prob_path), prob_table_bytes(prob_entry['payload'])
+                try:
+                    prob_blob.upload_from_string(prob_body, content_type='application/json', if_generation_match=0)
+                except PreconditionFailed:
+                    pass
+                if prob_blob.download_as_bytes() != prob_body:
+                    raise RuntimeError('stored_probability_table_differs')
+                receipt['probability_table_path'] = prob_path
+            except Exception as exc:  # noqa: BLE001 - diagnostic column must never stall r33-row cutover
+                reason = _format_prob_failure(exc, bucket_name=getattr(bucket, 'name', None))
+                receipt['probability_table'] = reason
+                print(f'warning: probability table upload failed ({reason}); continuing r33-row D1 INSERT',
+                      file=sys.stderr)
+        elif isinstance(prob_entry, dict) and prob_entry.get('error'):
+            receipt['probability_table'] = f"skipped:{prob_entry['error']}"
+        else:
+            receipt['probability_table'] = 'skipped:absent'
         row = packet['ensemble_row']
         columns = list(row)
         _learning().execute(
@@ -477,7 +611,7 @@ def _execute(step, packet, observed):
             [row[c] for c in columns])
         if r33_switch.step_states(packet, _observe(packet))['r33-row'] != 'done':
             raise RuntimeError('r33_row_readback_mismatch')
-        return {'serving_table_path': path}
+        return receipt
     if step == 'promotion':
         return _promote(packet, confirm=True)
     raise RuntimeError('unknown_step:' + step)
@@ -508,7 +642,13 @@ def activate(args, *, undo):
     out = args.out.resolve()
     packet = json.loads((out / 'packet.json').read_text())
     from services.paired_nav_journal import digest
-    r33_switch.validate_packet(packet, now=datetime.now(timezone.utc), rollback=undo)
+    nonregression_thresholds = None
+    if not undo and packet['baseline_pointer']['cohort_id'] != packet['ensemble']['cohort_id']:
+        nonregression_thresholds = _load_nonregression_thresholds(args)
+    r33_switch.validate_packet(
+        packet, now=datetime.now(timezone.utc), rollback=undo,
+        nonregression_thresholds=nonregression_thresholds,
+    )
     # Forward steps need the controller the packet was prepared against. A rollback only
     # restores the recorded `before` values, so it stays available across a new release.
     if not undo:
@@ -607,7 +747,11 @@ def activate(args, *, undo):
             raise RuntimeError('r33_row_not_removed')
     receipt.update(status='written_readback_verified', completed_at=_now())
     _save(receipt_path, receipt)
-    print(json.dumps({k: receipt[k] for k in ('status', 'action', 'step')}))
+    summary = {k: receipt[k] for k in ('status', 'action', 'step')}
+    for k in ('probability_table', 'probability_table_path'):
+        if k in receipt:
+            summary[k] = receipt[k]
+    print(json.dumps(summary))
 
 
 def _rollback_exit_rules(args):
@@ -633,6 +777,8 @@ def main():
                         help='prepare, same cohort only: Wei approval of the estimator swap (r33-recalibration-approval-v1)')
     parser.add_argument('--nonregression-sha256',
                         help='64 hex；換 cohort 時必填，值來自 Wei go cutover 那題 AQ')
+    parser.add_argument('--policy', type=Path, default=None,
+                        help='non-regression 門檻 policy JSON 路徑（預設 ml-controller/services/r33_auto_promotion_policy.json）')
     parser.add_argument('--config-changes', type=Path,
                         help='prepare: a reviewed r33-cutover-config-changes-v1 file (e.g. tools/archive/r33_cutover_config_changes_20261207.json)')
     parser.add_argument('--no-config-changes', action='store_true',

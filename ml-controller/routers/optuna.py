@@ -786,8 +786,8 @@ def run_risk_params(req: OptunaReq = Body(default=OptunaReq())):
     except ImportError as e:
         raise HTTPException(500, f"optuna_risk_params import failed: {e}")
 
-    # Fail closed before loading daily PnL: drawdownHalt is owned by trading:risk_config.portfolio.drawdownHalt
-    # (transition fallback to trading:config.circuit.drawdownHalt), never defaulted or searched.
+    # Fail closed before loading daily PnL: drawdownHalt is solely owned by trading:risk_config.portfolio.drawdownHalt
+    # (board#688 Phase 3; retired trading:config.circuit.drawdownHalt is rejected), never defaulted or searched.
     from services import kv_client
     from services.position_risk_owner import RISK_CONFIG_KEY, resolve_drawdown_halt
     from services.trading_config_loader import load_merged_trading_config_with_contract
@@ -1622,8 +1622,8 @@ class L2SensitivityReq(BaseModel):
 
 @router.post("/l2_sensitivity")
 def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq())):
-    """11-dim L2/circuit Optuna search against Mode B replay (bandit deferred; SLTP-add,
-    medium scale, sellConfThreshold and the buy-confidence dims retired, Wei 10/30).
+    """9-dim L2/circuit Optuna search against Mode B replay (bandit deferred; SLTP-add,
+    medium scale, sellConfThreshold, the buy-confidence dims, and bullAlignmentThreshold retired).
 
     Search space source-of-truth:
       trading:config.optuna_l2.search_space.dims (KV-driven, D4 citation)

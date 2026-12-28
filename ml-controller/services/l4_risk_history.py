@@ -20,6 +20,27 @@ def load_held_risk_payloads(*, holdings, payloads, signal_date, lookback):
              "role": "held_only_risk_not_l3_candidate"} for s in needed]
 
 
+def load_beta_reference_payload(*, symbol, signal_date, lookback):
+    """Load the market proxy series for L4 beta bounds (same reader as held risk payloads)."""
+    from services.domain_stock_read_models import load_core_stock_identities
+    from services.payload_builder import _bulk_load_prices
+    date.fromisoformat(signal_date)
+    if type(lookback) is not int or not 20 <= lookback <= 504:
+        raise ValueError("l4_risk_lookback_invalid")
+    identities = load_core_stock_identities(tradable_only=False)
+    by_symbol = {row["symbol"]: sid for sid, row in identities.items()}
+    sid = by_symbol.get(symbol)
+    prices = _bulk_load_prices([sid], limit=lookback + 1, as_of_date=signal_date).get(sid, []) if sid is not None else []
+    return {
+        "symbol": symbol,
+        "stock_id": sid,
+        "prices": prices,
+        "source": "market.stock_prices.adj_close",
+        "as_of_date": signal_date,
+        "role": "beta_reference_not_l3_candidate",
+    }
+
+
 def aligned_dated_history(payloads, *, signal_date, lookback):
     """Match exact return intervals; tail lengths cannot establish time alignment."""
     cutoff = date.fromisoformat(signal_date)
@@ -46,19 +67,24 @@ def aligned_dated_history(payloads, *, signal_date, lookback):
     return {symbol: [values[interval] for interval in common] for symbol, values in series.items()}, [list(x) for x in common]
 
 
-def load_canonical_risk_payloads(*,payloads,held_payloads,signal_date,lookback,query=None,capture_source=None,bucket=None):
+def load_canonical_risk_payloads(*,payloads,held_payloads,signal_date,lookback,query=None,capture_source=None,bucket=None,beta_reference_payload=None):
     """Read the canonical owner on every new decision, including later backfills.
 
     Risk inputs are separate from L3 feature payloads. A legacy mirror gap or
     raw-price overwrite cannot prevent an available canonical quote being used.
     """
+    extra_held = list(held_payloads)
+    if beta_reference_payload is not None:
+        existing_syms = {str(p.get('symbol') or '') for p in [*payloads, *extra_held]}
+        if str(beta_reference_payload.get('symbol') or '') not in existing_syms:
+            extra_held.append(beta_reference_payload)
     if query is None:
-        return _load_capture_risk_payloads(payloads=payloads,held_payloads=held_payloads,
+        return _load_capture_risk_payloads(payloads=payloads,held_payloads=extra_held,
             signal_date=signal_date,lookback=lookback,capture_source=capture_source,bucket=bucket)
     # Explicit query injection retains the legacy diagnostic replay adapter.
     # Live callers do not supply it and must use a sealed capture.
     from services.d1_domain_client import client_proxy_for_domain
-    all_rows=[*payloads,*held_payloads];symbols=[str(p.get('symbol') or '') for p in all_rows]
+    all_rows=[*payloads,*extra_held];symbols=[str(p.get('symbol') or '') for p in all_rows]
     if any(not s for s in symbols) or len(set(symbols))!=len(symbols):raise ValueError('l4_risk_duplicate_or_missing_symbol')
     date.fromisoformat(signal_date)
     days=sorted({str(r['date'])[:10] for p in all_rows for r in p.get('prices') or [] if str(r['date'])[:10]<=signal_date})

@@ -25,6 +25,7 @@ import datetime as dt
 import fcntl
 import io
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -139,7 +140,42 @@ class TestCaptureProdSchema(unittest.TestCase):
     def test_sql_master_captures_rowid_order_f3(self) -> None:
         self.assertIn("SELECT rowid,", cap.SQL_MASTER)
         self.assertIn("ORDER BY rowid", cap.SQL_MASTER)
-        self.assertEqual(cap.DEFAULT_ROWS_READ_BUDGET, 1500)
+        self.assertEqual(cap.DEFAULT_ROWS_READ_BUDGET, 3000)
+
+    def test_default_rows_read_budget_has_headroom_over_current_7_domain_schema(self) -> None:
+        """Card #944 (#799 12/22 #4): DEFAULT_ROWS_READ_BUDGET MUST keep >=1.5x headroom over current 7-domain schema."""
+        import sqlite3
+
+        repo_root = cap.find_repo_root()
+        total_master_rows = 0
+        total_autoinc_tables = 0
+        for dom in cap.EXPECTED_DOMAINS:
+            sql_path = repo_root / "worker" / "domain-schemas" / f"{dom}.sql"
+            self.assertTrue(sql_path.is_file(), f"Missing domain schema: {sql_path}")
+            con = sqlite3.connect(":memory:")
+            try:
+                con.executescript(sql_path.read_text(encoding="utf-8"))
+                cnt = con.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table','index','trigger','view')"
+                ).fetchone()[0]
+                autoinc = con.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND upper(coalesce(sql,'')) LIKE '%AUTOINCREMENT%'"
+                ).fetchone()[0]
+            finally:
+                con.close()
+            # +4 prod system objects per domain (_cf_KV, d1_migrations, sqlite_sequence, sqlite_autoindex_d1_migrations_1)
+            total_master_rows += int(cnt) + 4
+            total_autoinc_tables += int(autoinc)
+
+        # Conservative per-domain query overhead (EXPLAIN + MAX(rowid) + scan padding; 2026-12-19 observed 87 across 7 domains)
+        projected_rows_read = total_master_rows + total_autoinc_tables + (len(cap.EXPECTED_DOMAINS) * 13)
+        min_required_budget = math.ceil(projected_rows_read * 1.5)
+        self.assertGreaterEqual(
+            cap.DEFAULT_ROWS_READ_BUDGET,
+            min_required_budget,
+            f"DEFAULT_ROWS_READ_BUDGET={cap.DEFAULT_ROWS_READ_BUDGET} lacks >=1.5x headroom over "
+            f"projected_rows_read={projected_rows_read} (min required={min_required_budget})",
+        )
 
     def test_plan_mode_makes_zero_wrangler_calls_and_no_uuids(self) -> None:
         calls: list[list[str]] = []

@@ -93,7 +93,9 @@
 .simroom .sq.first, .simroom .gseg .bar i.first { outline: 2px solid #fff; outline-offset: 1px; }
 .simroom .gseg em { font-style: normal; font-size: 13px; color: var(--sr-sub); min-width: 28px; }
 .simroom .gseg em.done { color: var(--ok); }
-.simroom td.dotcell .why { white-space: normal; max-width: 380px; font-size: 13px; line-height: 1.35; color: var(--sr-sub); margin-top: 3px; }
+.simroom td.dotcell .why { white-space: normal; overflow-wrap: anywhere; max-width: 380px; font-size: 13px; line-height: 1.35; color: var(--sr-sub); margin-top: 3px; }
+.simroom td.dotcell .why.post-why { max-width: 460px; }
+.simroom td.dotcell .why.error { color: var(--fail); }
 .simroom tr.sr-row td.dotcell { padding-top: 6px; padding-bottom: 6px; }
 .simroom .chip { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 12px; }
 .simroom .chip.lock { background: color-mix(in srgb, var(--fail) 16%, transparent); color: var(--fail); }
@@ -189,7 +191,7 @@
   .simroom .sr-head .sr-kpi { border-right: 0; border-bottom: 1px solid var(--sr-border); padding: 6px 12px; white-space: normal; }
   .simroom .sr-head .sr-kpi:nth-child(odd) { border-right: 1px solid var(--sr-border); }
   .simroom .sr-head .sr-kpi.trend { grid-column: 1 / -1; border-left: 0; border-right: 0; border-bottom: 0; }
-  .simroom td.dotcell .why { max-width: none; }
+  .simroom td.dotcell .why, .simroom td.dotcell .why.post-why { max-width: none; }
   .simroom .gates { flex-wrap: wrap; row-gap: 4px; }
 }
 
@@ -220,5 +222,5 @@
   .simroom table.sr-rows td.wide, .simroom table.sr-rows td.dotcell { grid-column: 1 / -1; }
   .simroom td.dotcell .gseg { flex-wrap: wrap; row-gap: 2px; width: auto !important; }
   .simroom td.dotcell .gseg .gt { display: block; flex-basis: 100%; font-weight: 400; font-size: 0.75rem; color: var(--sr-dim); }
-  .simroom td.dotcell .why { max-width: none; }
+  .simroom td.dotcell .why, .simroom td.dotcell .why.post-why { max-width: none; }
 }

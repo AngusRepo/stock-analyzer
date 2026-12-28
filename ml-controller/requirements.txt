@@ -33,3 +33,5 @@ google-cloud-storage>=2.14.0
 google-cloud-run>=0.10.0
 
 ijson==3.4.0
+# 2026-12-19 Cloud SQL Stage 1 (Card #787 / Q5 authorization wei-go-20261219-controller-psycopg3)
+psycopg[binary]==3.3.10

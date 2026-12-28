@@ -55,10 +55,14 @@ const SYNC_REQUIRED_TASKS = new Set([
   'corporate-history-weekly',
   'gcs-prep-retention-monthly',
   'mops-openapi-archive',
+  'pg-mirror-catchup',
+  'pg-mirror-parity',
+  'tw-news-ingest', 'tw-news-ingest-premarket', 'tw-news-official-daily',
+  'regime-shadow-v4-daily',
   'weekly-drift-retrain',
   'weekly-readiness', 'monthly-readiness',
   'model-ic-full-check',
-  'weekly-optuna', 'adaptive-meta-policy-replay', 'linucb-multiplier-replay',
+  'weekly-optuna',
   'l4-alpha-ev-refresh', 'allocator-ev-fusion-refresh', 'opb-arm-prior-refresh',
   'allocator-ev-feature-snapshot-backfill',
   'monthly-optuna', 'monthly-l4-alpha-ev-refresh', 'monthly-allocator-ev-fusion-refresh', 'monthly-opb-arm-prior-refresh', 'monthly-strategy-mining',
@@ -80,7 +84,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'legacy-evidence-migration', 'legacy-strategy-evidence-migration', 'legacy-hot-data-retirement', 'artifact-reconcile', 'd1-evidence-scrub', 'r2-retention-sweep',
   'orphan-reachability-gc', 'storage-health-check', 'storage-health-gate',
   'storage-integrity-audit', 'storage-capacity-report',
-  'learning-retention-readiness', 'legacy-learning-deletion-readiness',
+  'learning-retention-readiness',
   'data-domain-shadow-backfill',
   'data-domain-shadow-backfill-next',
   'data-domain-control-revision-trigger-install',
@@ -470,7 +474,6 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       'storage-integrity-audit',
       'storage-capacity-report',
       'learning-retention-readiness',
-      'legacy-learning-deletion-readiness',
       'data-domain-shadow-backfill',
       'data-domain-writer-epoch-trigger-install',
       'weekly-optuna',
@@ -491,11 +494,6 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       'strategy-learning-finalize',
       'selection-reference-repair',
       'selection-reference-identity-repair',
-      'adaptive-meta-policy-replay',
-      'linucb-multiplier-replay',
-      'neural-ucb-shadow',
-      'neural-ts-shadow',
-      'neucb-shadow',
     ])
 
     if (longRunning.has(task) && !syncMode) {
@@ -594,6 +592,9 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         } catch (e: any) {
           await updateTicket('error', 'scheduler_http',
             redactSchedulerRunText(e?.message ?? 'Unknown error', c.env), redactSchedulerRunText(String(e), c.env))
+          const alertDedupScope = task === 'pg-mirror-parity'
+            ? (c.req.query('mode')?.trim().toLowerCase() === 'weekly' ? 'weekly' : 'daily')
+            : undefined
           await logSchedulerResult(
             c.env.KV,
             task,
@@ -604,6 +605,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
               run_id: runId,
               error: String(e),
               run_date: receiptRunDate(),
+              ...(alertDedupScope ? { alert_dedup_scope: alertDedupScope } : {}),
             },
             c.env as any,
           )
@@ -659,6 +661,9 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       await updateTicket('error', 'scheduler_http',
         redactSchedulerRunText(e?.message ?? 'Unknown error', c.env), redactSchedulerRunText(String(e), c.env))
         .catch((settleError) => console.error(`[admin-trigger] ${task} error settle failed:`, settleError))
+      const alertDedupScope = task === 'pg-mirror-parity'
+        ? (c.req.query('mode')?.trim().toLowerCase() === 'weekly' ? 'weekly' : 'daily')
+        : undefined
       await logSchedulerResult(
         c.env.KV,
         task,
@@ -669,6 +674,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           run_id: syncRunId,
           error: String(e),
           run_date: receiptRunDate(),
+          ...(alertDedupScope ? { alert_dedup_scope: alertDedupScope } : {}),
         },
         c.env as any,
       ).catch((logError) => console.error(`[admin-trigger] ${task} run log write failed:`, logError))

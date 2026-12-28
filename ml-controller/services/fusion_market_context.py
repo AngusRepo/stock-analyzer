@@ -8,6 +8,12 @@ from typing import Any, Callable
 
 
 MARKET_CONTEXT_SCHEMA_VERSION = "fusion-market-context-pit-v1"
+REQUIRED_CONTINUOUS_MARKET_CONTEXT_FEATURES = (
+    "market_return_5d",
+    "market_bias_20d",
+    "market_risk_score_norm",
+    "market_breadth_balance",
+)
 MARKET_CONTEXT_FEATURE_NAMES = [
     "market_return_5d",
     "market_bias_20d",
@@ -169,6 +175,46 @@ def missing_market_context(signal_date: str, *, reason: str) -> dict[str, Any]:
     }
 
 
+def serialize_pit_market_contexts(
+    contexts: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Convert tuple-keyed PIT contexts into a JSON-serializable map for runtime payloads."""
+    out: dict[str, dict[str, Any]] = {}
+    for key, value in (contexts or {}).items():
+        if not isinstance(value, dict):
+            continue
+        if isinstance(key, tuple) and len(key) == 2:
+            day, segment = str(key[0])[:10], str(key[1]).strip().upper()
+            if day and segment:
+                out[f"{day}|{segment}"] = dict(value)
+    return out
+
+
+def _deserialize_pit_market_contexts(
+    raw: Any,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        if isinstance(key, tuple) and len(key) == 2:
+            day, segment = str(key[0])[:10], str(key[1]).strip().upper()
+            if day and segment:
+                out[(day, segment)] = dict(value)
+        elif isinstance(key, str) and "|" in key:
+            day, segment = key.split("|", 1)
+            day, segment = day[:10], segment.strip().upper()
+            if day and segment:
+                out[(day, segment)] = dict(value)
+        elif isinstance(key, str) and key.strip().upper() in {"LISTED", "OTC"}:
+            day = str(value.get("signal_date") or value.get("source_date") or "")[:10]
+            if day:
+                out[(day, key.strip().upper())] = dict(value)
+    return out
+
+
 def build_runtime_market_context(
     *,
     signal_date: str,
@@ -178,8 +224,81 @@ def build_runtime_market_context(
     market_segment: str | None = None,
 ) -> dict[str, Any]:
     env = market_env if isinstance(market_env, dict) else {}
-    history = env.get("history") if isinstance(env.get("history"), dict) else {}
     signal_day = str(signal_date)[:10]
+    surface = dict(regime_surface or {})
+    if not surface and regime_label:
+        surface = {regime_label: 1.0}
+
+    if "fusion_market_context_pit" in env:
+        raw_pit = env.get("fusion_market_context_pit")
+        if isinstance(raw_pit, dict) and raw_pit.get("status") == "load_failed":
+            return normalize_market_context({
+                "source_date": signal_day,
+                "source": "market_regime_state_plus_runtime_pit_d1_unavailable",
+                "market_segment": market_segment or "UNKNOWN",
+                "market_return_1d": None,
+                "market_return_5d": None,
+                "market_bias_20d": None,
+                "risk_score": None,
+                "advance_ratio": None,
+                "bull_alignment_pct": None,
+                "regime_surface": surface,
+                "reconstruction": "runtime_pit_d1",
+                "source_lineage": {
+                    "risk_source_date": None,
+                    "pit_load_failed": True,
+                    "pit_load_error": raw_pit.get("error"),
+                    "future_rows_used": False,
+                    "regime_owner": "market_regime_state",
+                },
+            }, signal_date=signal_day)
+
+        pit_contexts = _deserialize_pit_market_contexts(raw_pit)
+        pit_context = context_for_market_segment(
+            pit_contexts,
+            signal_date=signal_day,
+            market_segment=market_segment,
+        )
+        regime_recorded = normalize_market_context({
+            "source_date": signal_day,
+            "source": "market_regime_state",
+            "market_segment": market_segment or "UNKNOWN",
+            "regime_surface": surface,
+            "reconstruction": "native_runtime",
+            "source_lineage": {
+                "future_rows_used": False,
+                "regime_owner": "market_regime_state",
+            },
+        }, signal_date=signal_day)
+        pit_lineage = (
+            dict(pit_context.get("source_lineage") or {})
+            if isinstance(pit_context, dict) and isinstance(pit_context.get("source_lineage"), dict)
+            else {}
+        )
+        risk_source_date = str(pit_lineage.get("risk_source_date") or "")[:10] or None
+        sanitized_pit = dict(pit_context) if isinstance(pit_context, dict) else None
+        if sanitized_pit is not None and (
+            risk_source_date != signal_day or _float_or_none(sanitized_pit.get("risk_score")) is None
+        ):
+            sanitized_pit["risk_score"] = None
+            risk_source_date = None
+            sanitized_pit["source_lineage"] = {**pit_lineage, "risk_source_date": None}
+        merged = merge_market_context(
+            regime_recorded,
+            sanitized_pit,
+            signal_date=signal_day,
+        )
+        merged["source_date"] = merged.get("source_date") or signal_day
+        merged["point_in_time"] = bool(merged["source_date"] and _date_lte(merged["source_date"], signal_day))
+        merged["reconstruction"] = "runtime_pit_d1"
+        merged_lineage = dict(merged.get("source_lineage") or {})
+        merged_lineage["risk_source_date"] = risk_source_date
+        merged_lineage["future_rows_used"] = False
+        merged_lineage["regime_owner"] = "market_regime_state"
+        merged["source_lineage"] = merged_lineage
+        return merged
+
+    history = env.get("history") if isinstance(env.get("history"), dict) else {}
     eligible_dates = sorted(
         value
         for value, row in history.items()
@@ -187,9 +306,13 @@ def build_runtime_market_context(
     )
     history_source_date = eligible_dates[-1] if eligible_dates else None
     asof = dict(history.get(history_source_date) or {}) if history_source_date else {}
-    surface = dict(regime_surface or {})
-    if not surface and regime_label:
-        surface = {regime_label: 1.0}
+    exact_date = history_source_date == signal_day
+    risk_score = asof.get("risk_score") if exact_date else None
+    risk_source_date = (
+        history_source_date
+        if exact_date and _float_or_none(risk_score) is not None
+        else None
+    )
     return normalize_market_context({
         "source_date": history_source_date or signal_day,
         "source": "market_regime_state_plus_runtime_market_env_history",
@@ -197,14 +320,15 @@ def build_runtime_market_context(
         "market_return_1d": asof.get("market_return_1d"),
         "market_return_5d": asof.get("market_return_5d"),
         "market_bias_20d": asof.get("market_bias_20d"),
-        "risk_score": asof.get("risk_score"),
+        "risk_score": risk_score,
         "advance_ratio": asof.get("advance_ratio"),
         "bull_alignment_pct": asof.get("bull_alignment_pct"),
         "regime_surface": surface,
         "reconstruction": "native_runtime",
         "source_lineage": {
             "market_env_history_source_date": history_source_date,
-            "market_env_exact_date": history_source_date == signal_day,
+            "market_env_exact_date": exact_date,
+            "risk_source_date": risk_source_date,
             "future_rows_used": False,
             "regime_owner": "market_regime_state",
         },
@@ -328,15 +452,20 @@ def load_pit_market_contexts(
     breadth_by_date = {str(row.get("date") or "")[:10]: dict(row) for row in breadth_rows or []}
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for signal_date in dates:
-        risk_dates = [value for value in risk_by_date if value <= signal_date]
+        risk = risk_by_date.get(signal_date) or {}
+        risk_score = _float_or_none(risk.get("risk_score"))
+        risk_source_date = (
+            str(risk.get("date") or "")[:10]
+            if risk_score is not None and str(risk.get("date") or "")[:10] == signal_date
+            else None
+        )
         breadth_dates = [value for value in breadth_by_date if value <= signal_date]
-        risk = risk_by_date[max(risk_dates)] if risk_dates else {}
         breadth = breadth_by_date[max(breadth_dates)] if breadth_dates else {}
         for segment, symbol in (("LISTED", "TWII"), ("OTC", "TWOII")):
             index = _index_features(by_symbol[symbol], signal_date)
             source_dates = [
                 str(value)[:10]
-                for value in (index.get("source_date"), risk.get("date"), breadth.get("date"))
+                for value in (index.get("source_date"), risk_source_date, breadth.get("date"))
                 if value and str(value)[:10] <= signal_date
             ]
             reconstructed = {
@@ -344,7 +473,7 @@ def load_pit_market_contexts(
                 "source_date": max(source_dates) if source_dates else None,
                 "source": "canonical_market_pit_counterfactual_reconstruction",
                 "market_segment": segment,
-                "risk_score": risk.get("risk_score"),
+                "risk_score": risk_score,
                 "market_bias_20d": (
                     index.get("market_bias_20d")
                     if index.get("market_bias_20d") is not None
@@ -358,7 +487,7 @@ def load_pit_market_contexts(
                     "index_symbol": symbol,
                     "index_source": index.get("index_source"),
                     "index_materialized_as_of_date": index.get("index_materialized_as_of_date"),
-                    "risk_source_date": risk.get("date"),
+                    "risk_source_date": risk_source_date,
                     "breadth_source_date": breadth.get("date"),
                     "future_rows_used": False,
                 },
@@ -390,18 +519,26 @@ def market_context_feature_values(
     )
     surface = context["regime_surface"]
     defensive = float(surface.get("bear") or 0.0) + float(surface.get("volatile") or 0.0)
+    market_return_5d = _float_or_none(context.get("market_return_5d"))
+    market_bias_20d = _float_or_none(context.get("market_bias_20d"))
+    risk_score = _float_or_none(context.get("risk_score"))
     advance_ratio = _float_or_none(context.get("advance_ratio"))
-    return {
-        "market_return_5d": float(context.get("market_return_5d") or 0.0),
-        "market_bias_20d": float(context.get("market_bias_20d") or 0.0),
-        "market_risk_score_norm": float(context.get("risk_score") or 0.0) / 100.0,
-        "market_breadth_balance": ((advance_ratio - 0.5) * 2.0) if advance_ratio is not None else 0.0,
+    values: dict[str, float] = {
         "regime_bull_probability": float(surface.get("bull") or 0.0),
         "regime_defensive_probability": defensive,
         "market_context_available": 1.0 if context.get("market_context_available") else 0.0,
         "regime_surface_available": 1.0 if context.get("regime_surface_available") else 0.0,
         "l4_defensive_regime_interaction": float(l4_value or 0.0) * defensive,
     }
+    if market_return_5d is not None:
+        values["market_return_5d"] = market_return_5d
+    if market_bias_20d is not None:
+        values["market_bias_20d"] = market_bias_20d
+    if risk_score is not None:
+        values["market_risk_score_norm"] = risk_score / 100.0
+    if advance_ratio is not None:
+        values["market_breadth_balance"] = (advance_ratio - 0.5) * 2.0
+    return values
 
 
 def market_regime_bucket(row: dict[str, Any]) -> str:

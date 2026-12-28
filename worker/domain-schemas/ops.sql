@@ -1204,3 +1204,31 @@ CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_labels_pending
 CREATE INDEX IF NOT EXISTS idx_canonical_rebase_repairs_event_open
   ON canonical_adjusted_rebase_repairs_v1 (event_id)
   WHERE event_closed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS pg_mirror_outbox_v1 (
+  flush_id TEXT PRIMARY KEY,
+  domain TEXT NOT NULL CHECK (domain = 'learning'),
+  source TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('payload', 'table_dirty', 'key_dirty')),
+  tables_json TEXT NOT NULL,
+  keys_json TEXT,
+  entry_count INTEGER NOT NULL,
+  payload_parts INTEGER NOT NULL DEFAULT 0,
+  payload_mac TEXT,
+  error_class TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK ( state IN ( 'pending', 'applied', 'reconciled', 'poison', 'dirty_recorded', 'quarantined_unknown_table' ) ),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  last_attempt_at TEXT,
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_mirror_outbox_v1_state_created
+  ON pg_mirror_outbox_v1(state, created_at);
+
+CREATE TABLE IF NOT EXISTS pg_mirror_outbox_parts_v1 (
+  flush_id TEXT NOT NULL,
+  part_no INTEGER NOT NULL,
+  payload_text TEXT NOT NULL,
+  PRIMARY KEY (flush_id, part_no)
+);

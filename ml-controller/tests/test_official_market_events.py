@@ -122,6 +122,7 @@ def test_tpex_openapi_proxy_allows_financials_and_valuation_datasets(monkeypatch
         "mopsfin_t187ap07_O_ins",
         "mopsfin_t187ap07_O_fh",
         "mopsfin_t187ap07_O_mim",
+        "mopsfin_t187ap04_O",
     }
     assert expected <= events.TPEX_PROXY_DATASETS
     sample_payload = json.dumps([{"SecuritiesCompanyCode": "3529", "Year": "115", "Season": "3"}])

@@ -272,6 +272,32 @@ def _persist_archive_ledger(
         raise RuntimeError("active8_oof_archive_ledger_write_failed")
 
 
+_OOF_HOT_ARCHIVE_TABLE_PKS: dict[str, tuple[str, ...]] = {
+    "active8_oof_predictions": (
+        "cohort_id",
+        "fold_id",
+        "prediction_date",
+        "symbol",
+        "market_segment",
+        "model_name",
+    ),
+    "allocator_ev_oof_snapshots": (
+        "cohort_id",
+        "fold_id",
+        "snapshot_date",
+        "symbol",
+        "market_segment",
+    ),
+    "l4_oof_predictions": (
+        "cohort_id",
+        "fold_id",
+        "prediction_date",
+        "symbol",
+        "market_segment",
+    ),
+}
+
+
 def _delete_hot_rows(
     *,
     cohort_id: str,
@@ -280,11 +306,20 @@ def _delete_hot_rows(
     query_fn: Callable[..., list[dict[str, Any]]],
     chunk_size: int,
 ) -> int:
+    from services.row_image_sql import mark_row_image_sql
+
+    pk_cols = _OOF_HOT_ARCHIVE_TABLE_PKS[table]
+    delete_sql = mark_row_image_sql(
+        f"DELETE FROM {table} WHERE rowid IN ("
+        f"SELECT rowid FROM {table} WHERE cohort_id=? ORDER BY rowid LIMIT ?)",
+        op="delete",
+        table=table,
+        pk=pk_cols,
+    )
     deleted = 0
     while True:
         result = execute_fn(
-            f"DELETE FROM {table} WHERE rowid IN ("
-            f"SELECT rowid FROM {table} WHERE cohort_id=? ORDER BY rowid LIMIT ?)",
+            delete_sql,
             [cohort_id, chunk_size],
             timeout=120.0,
         )

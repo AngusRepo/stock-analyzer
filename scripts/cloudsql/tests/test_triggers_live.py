@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Live PostgreSQL 16 trigger verification tests (Card #682 / S0-3).
+"""Live PostgreSQL 16 trigger verification tests (Card #682 / S0-3, updated Card #944 / X-1).
 
 Per SPEC §3 #5: reads `CLOUDSQL_TEST_PG_DSN` from the environment; if unset, FAILS (never skips!).
-Tests ALL 167 translated triggers on live PG16 (standalone table setup from S0-1 logical schemas,
-plus optional verification against S0-2's full DDL when `CLOUDSQL_S02_DDL_DIR` is provided):
-  1. Applies all 7 domains' `40_triggers.sql` (167 triggers across 67 tables) with 0 errors and
-     verifies exact `pg_trigger` count = 167.
+Tests ALL translated triggers from current repo schemas (or `CLOUDSQL_LOGICAL_DIR` / `CLOUDSQL_SCRATCH_DIR`
+when explicitly set) on live PG16 (standalone table setup from S0-1 logical schemas, plus optional
+verification against S0-2's full DDL when `CLOUDSQL_S02_DDL_DIR` is provided):
+  1. Applies all 7 domains' `40_triggers.sql` with 0 errors and verifies exact `pg_trigger` count
+     matches the current schema per-domain and total counts dynamically (no hardcoded trigger count).
   2. Every table with unconditional BEFORE UPDATE / BEFORE DELETE RAISE triggers: attempts
      UPDATE and DELETE and asserts `sqlstate == 'P0001'` with EXACT verbatim error message.
   3. BEFORE INSERT guards & special semantics:
@@ -56,7 +57,21 @@ if str(CLOUDSQL_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUDSQL_DIR))
 
 import pg_error_normalizer as norm  # noqa: E402
+import schema_logical as sl  # noqa: E402
 import translate_triggers as tt  # noqa: E402
+
+
+def _load_domain_schemas() -> dict[str, dict[str, Any]]:
+    """Load 7-domain logical schemas from explicit env override or live current repo HEAD."""
+    logical_dir_env = os.environ.get("CLOUDSQL_LOGICAL_DIR", "").strip()
+    if logical_dir_env:
+        base = Path(logical_dir_env)
+        return {dom: json.loads((base / f"{dom}.json").read_text(encoding="utf-8")) for dom in tt.DOMAINS}
+    scratch_env = os.environ.get("CLOUDSQL_SCRATCH_DIR", "").strip()
+    if scratch_env:
+        base = Path(scratch_env) / "logical_repo"
+        return {dom: json.loads((base / f"{dom}.json").read_text(encoding="utf-8")) for dom in tt.DOMAINS}
+    return {dom: sl.extract_logical_from_repo(dom, rev="HEAD", repo_root=REPO_ROOT) for dom in tt.DOMAINS}
 
 
 def _pg_type(decl: str) -> str:
@@ -119,12 +134,8 @@ class TestTriggersLivePG16(unittest.TestCase):
         # F3: Fail-closed localhost + test-dbname guard BEFORE any psycopg.connect or DROP SCHEMA CASCADE!
         tt.assert_safe_test_dsn(dsn)
         cls.dsn = dsn
-        cls.schemas = {}
-        cls.translated = {}
-        for dom in tt.DOMAINS:
-            schema = json.loads((LOGICAL_DIR / f"{dom}.json").read_text(encoding="utf-8"))
-            cls.schemas[dom] = schema
-            cls.translated[dom] = tt.translate_domain_triggers(schema)
+        cls.schemas = _load_domain_schemas()
+        cls.translated = {dom: tt.translate_domain_triggers(cls.schemas[dom]) for dom in tt.DOMAINS}
 
         s02_ddl_env = os.environ.get("CLOUDSQL_S02_DDL_DIR", "").strip()
         s02_ddl_root = Path(s02_ddl_env) if s02_ddl_env else None
@@ -151,7 +162,7 @@ class TestTriggersLivePG16(unittest.TestCase):
                     # Apply translated 40_triggers.sql for this domain
                     cur.execute(cls.translated[dom]["sql"])
 
-    def test_01_all_167_triggers_loaded_in_pg_catalog(self) -> None:
+    def test_01_all_triggers_loaded_in_pg_catalog(self) -> None:
         with psycopg.connect(self.dsn) as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -177,11 +188,13 @@ class TestTriggersLivePG16(unittest.TestCase):
                     (list(tt.DOMAINS),),
                 )
                 pg_procs = {r[0] for r in cur.fetchall()}
-        self.assertEqual(sum(counts.values()), 167)
-        self.assertEqual(
-            counts,
-            {"learning": 108, "market": 24, "research": 12, "ops": 11, "paper": 5, "core": 4, "execution": 3},
-        )
+        expected_counts = {dom: len(self.schemas[dom]["triggers"]) for dom in tt.DOMAINS}
+        expected_total = sum(expected_counts.values())
+        self.assertGreater(expected_total, 0)
+        for dom, cnt in expected_counts.items():
+            self.assertGreater(cnt, 0, f"Expected non-zero triggers for domain {dom}")
+        self.assertEqual(sum(counts.values()), expected_total)
+        self.assertEqual(counts, expected_counts)
         # Suggestion #1: Verify EVERY pg_function in translated records exists verbatim in pg_proc (0 silent truncation!)
         for dom in tt.DOMAINS:
             for rec in self.translated[dom]["records"]:
@@ -645,7 +658,24 @@ class TestTriggersLivePG16(unittest.TestCase):
                             expected_lifo_order,
                             f"PG catalog firing order != SQLite LIFO on {dom}.{tname} {timing} {event}",
                         )
-                self.assertEqual(checked_groups, 8)
+                expected_multi_groups = sum(
+                    1
+                    for dom in tt.DOMAINS
+                    for grp in (
+                        lambda trgs: [
+                            g
+                            for g in {
+                                (t["table"], t["timing"], t["event"]): [
+                                    x for x in trgs if (x["table"], x["timing"], x["event"]) == (t["table"], t["timing"], t["event"])
+                                ]
+                                for t in trgs
+                            }.values()
+                            if len(g) >= 2
+                        ]
+                    )(self.schemas[dom]["triggers"])
+                )
+                self.assertGreaterEqual(expected_multi_groups, 2)
+                self.assertEqual(checked_groups, expected_multi_groups)
 
         # 2. Replay real worker/domain-schemas/learning.sql on in-memory SQLite (preserving real creation order!)
         sq = sqlite3.connect(":memory:")

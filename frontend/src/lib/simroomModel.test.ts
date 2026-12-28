@@ -341,9 +341,12 @@ test('detail card hides a value only when a checked condition shows the same thr
   assert.equal(early.orh, null)
   assert.ok(!detailDuplicates(early).has('orh'))
 
-  // 已結束的紀錄沒有盤中證據：價格欄都不藏（計畫權重仍在計畫條件裡）。
-  const done = buildCompletedRow(item({ execution_status: 'expired' }))
-  assert.ok(['orh', 'chase', 'vwap', 'limitUp'].every((f) => !detailDuplicates(done).has(f as any)))
+  // 已結束的紀錄若沒有盤中證據，價格欄都不藏；若有最後一次完整檢查（Part B），保留其觸發價與關卡證據。
+  const doneNoPreview = buildCompletedRow(item({ execution_status: 'expired', execution_preview: null }))
+  assert.ok(['orh', 'chase', 'vwap', 'limitUp'].every((f) => !detailDuplicates(doneNoPreview).has(f as any)))
+  const doneWithPreview = buildCompletedRow(item({ execution_status: 'expired' }))
+  assert.equal(doneWithPreview.orh, 1010)
+  assert.ok(detailDuplicates(doneWithPreview).has('orh'))
 
   // 部分成交、參考價差 >20% 都不改變去重規則（參考價、股數不在條件裡，永遠照列）。
   const partial = buildSimRow(item({ execution_status: 'partially_filled', today_fills: { shares: 500, average_price: 1004 } }), quote, NOW)

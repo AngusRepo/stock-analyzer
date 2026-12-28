@@ -219,6 +219,7 @@ class LocalGcsStore:
                             "generations": {},
                             "tombstones": [],
                             "discovered_reads": [],
+                            "blocked_writes": [],
                             "content_types": {},
                             "metadata": {},
                             "digests": {},
@@ -242,6 +243,20 @@ class LocalGcsStore:
             reads = set(state.get("discovered_reads") or ())
             reads.update(new_items)
             state["discovered_reads"] = sorted(reads)
+
+    def _record_blocked_write(self, rel: str) -> None:
+        cleaned = str(rel or "").strip()
+        if not cleaned:
+            return
+        with self._locked_state(write=True) as state:
+            blocked = set(state.get("blocked_writes") or ())
+            blocked.add(cleaned)
+            state["blocked_writes"] = sorted(blocked)
+
+    def blocked_writes(self) -> list[str]:
+        """Return sorted list of GCS paths rejected by `writable_prefixes` across all processes."""
+        with self._locked_state(write=False) as state:
+            return sorted(set(state.get("blocked_writes") or ()))
 
     def _lookup_cached_digests(
         self,
@@ -452,6 +467,7 @@ class LocalGcsStore:
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"Expected bytes-like data, got {type(data).__name__}")
         if self._writable_rules and not _matches_writable_prefix(rel, self._writable_rules):
+            self._record_blocked_write(rel)
             raise PermissionError(f"gcs_write_outside_writable_prefixes:{rel}")
         raw = bytes(data)
 
@@ -524,6 +540,7 @@ class LocalGcsStore:
     def delete(self, rel_path: str, *, if_generation_match: int | None = None) -> None:
         rel = normalize_gcs_path(rel_path)
         if self._writable_rules and not _matches_writable_prefix(rel, self._writable_rules):
+            self._record_blocked_write(rel)
             raise PermissionError(f"gcs_delete_outside_writable_prefixes:{rel}")
         with self._locked_state(write=True) as state:
             existing_path, existing_src = self._current_file_locked(state, rel)

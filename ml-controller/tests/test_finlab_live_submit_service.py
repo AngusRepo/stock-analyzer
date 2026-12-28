@@ -89,12 +89,18 @@ def _packet(intent: dict | None = None, **overrides: object) -> dict:
             "broker_truth_ready": True,
         },
         "intent": intent or _intent(),
+        "execution_quote_max_age_ms": {
+            "book": 1500,
+            "l5_board": 3000,
+            "l5_odd_lot": 10_000,
+        },
         "execution_snapshots": {
             "board_lot": {
                 "schema_version": "authoritative_execution_snapshot_v1",
                 "status": "ready",
                 "lot_type": "board_lot",
                 "selected_source": "shioaji_hub",
+                "max_age_ms": 1500,
                 "age_ms": 100,
                 "bid": 142.5,
                 "ask": 143.0,
@@ -104,6 +110,7 @@ def _packet(intent: dict | None = None, **overrides: object) -> dict:
                 "status": "ready",
                 "lot_type": "odd_lot",
                 "selected_source": "shioaji_hub",
+                "max_age_ms": 1500,
                 "age_ms": 120,
                 "bid": 142.5,
                 "ask": 143.0,
@@ -366,4 +373,23 @@ def test_general_ml_controller_role_cannot_submit(tmp_path: Path) -> None:
         now=TEST_NOW,
     )
     assert result["reason"] == "dedicated_execution_gateway_service_required"
+    assert gateway.calls == []
+
+
+def test_live_submit_fails_closed_when_quote_max_age_missing_or_exceeds_hard_cap(tmp_path: Path) -> None:
+    repo = MemoryRepository()
+    gateway = FakeGateway()
+    pkt_missing = _packet()
+    pkt_missing.pop("execution_quote_max_age_ms")
+    for snap in pkt_missing["execution_snapshots"].values():
+        snap.pop("max_age_ms", None)
+    res_missing = _run(tmp_path, repo, gateway, pkt_missing)
+    assert res_missing["status"] == "blocked"
+    assert "execution_quote_max_age_unavailable" in res_missing["blocked_reasons"]
+    assert gateway.calls == []
+
+    pkt_over_cap = _packet(execution_quote_max_age_ms={"book": 10_001, "l5_board": 12_000, "l5_odd_lot": 15_000})
+    res_cap = _run(tmp_path, repo, gateway, pkt_over_cap)
+    assert res_cap["status"] == "blocked"
+    assert "execution_quote_max_age_invalid" in res_cap["blocked_reasons"]
     assert gateway.calls == []

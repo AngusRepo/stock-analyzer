@@ -18,7 +18,9 @@ import { modelRosterReport } from './modelRoster'
 import { modelServingReport, opbLedgerReport, policySealReport, servingGuardReport, signalBucketsReport } from './modelOps'
 import { opbReport } from './opb'
 import { paperNavReport } from './paperNav'
+import { pgMirrorLearningReport } from './pgMirror'
 import { d1OverloadReport, failureClassesReport, kvDriftReport } from './schedulerTickets'
+import { tradingChannelHealthReport } from './tradingChannel'
 import { isTradingDay } from './tradingDay'
 
 /** D11: state-type 30 s, timeline-type 300 s. */
@@ -78,6 +80,14 @@ function daysUpTo(query: Query, max: number, fallback: number): number {
   return value
 }
 
+function probeParam(query: Query): boolean {
+  const raw = query.get('probe')
+  if (raw == null || raw === '') return false
+  if (raw === '1' || raw === 'true') return true
+  if (raw === '0' || raw === 'false') return false
+  throw new BadRequest('probe must be 1 or 0')
+}
+
 /** Every `*_at` value through isoStamp: the p4 sources store `YYYY-MM-DD HH:MM:SS`, microseconds and `+08:00`. */
 function withIsoStampsDeep(value: unknown, key = ''): unknown {
   if (Array.isArray(value)) return value.map((item) => withIsoStampsDeep(item))
@@ -117,6 +127,7 @@ const V6_SOURCES: Record<string, Route> = {
   '/v1/data-quality/sources': { ttl: OPB_TTL_S, params: [], page: '② 頁底資料來源品質、FinLab 落地（FinLab、PTT、新聞、RSS、GDELT；取代 OBS FinLab Dagster 面板）',
     run: (env, nowMs) => dataSourcesReport(env, nowMs) },
   '/v1/d1/overloaded': { ttl: SLOW_TTL_S, params: [], page: '① D1 overloaded 次數（24h，scheduler tickets）', run: (env, nowMs) => d1OverloadReport(env, nowMs) },
+  '/v1/pg-mirror/learning': { ttl: STATE_TTL_S, params: [], page: '③ Cloud SQL 雙寫狀態（outbox／routing／parity 摘要）', run: (env, nowMs) => pgMirrorLearningReport(env, nowMs) },
 }
 export const V6_ROUTES: Record<string, Route> = withStamps(V6_SOURCES)
 
@@ -124,6 +135,16 @@ export const V6_ROUTES: Record<string, Route> = withStamps(V6_SOURCES)
 export const CICD_ROUTES: Record<string, Route> = {
   '/v1/cicd/status': { ttl: TIMELINE_TTL_S, params: [], page: '② 頁底部署與 CI（線上版本 vs main、CD 結果、等核准、CI gate）',
     run: (env, nowMs, _query, io) => cicdReport(env, nowMs, io) },
+}
+
+/** #800-C (Card #809): shioaji-proxy /health read-only status strip, no D1 (tradingChannel.ts, monitoringTradingChannel.test.ts). */
+export const TRADING_CHANNEL_ROUTES: Record<string, Route> = {
+  '/v1/trading/channel-health': {
+    ttl: STATE_TTL_S,
+    params: ['probe'],
+    page: '① 交易通道健康條（shioaji-proxy /health）',
+    run: (env, nowMs, query, io) => tradingChannelHealthReport(env, nowMs, io, { forceProbe: probeParam(query) }),
+  },
 }
 
 export const ROUTES: Record<string, Route> = {
@@ -157,6 +178,7 @@ export const ROUTES: Record<string, Route> = {
   ...P4_ROUTES,
   ...V6_ROUTES,
   ...CICD_ROUTES,
+  ...TRADING_CHANNEL_ROUTES,
 }
 
 export type MonitoringDeps = {

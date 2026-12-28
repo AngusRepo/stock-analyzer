@@ -2,8 +2,9 @@ import type { Bindings } from '../types'
 import type { PendingBuy } from './pendingBuyStore'
 import type { IntradayOHLC } from './paperIntradayData'
 import { assessSwingEntry, SWING_POLICY_VERSION, SWING_LAST_ENTRY_MINUTE_FROM_OPEN, type SwingEntryDecision } from './paperSwingPolicy'
-import { loadSwingMinuteBars, loadOr15ResearchSessionBars, loadAtrTickWarmupBars, type SwingBarDiagnostics } from './s12RuntimeBars'
-import { assessAtrOnce, applyAtrOnce, previousAtrTR } from './paperAtrOnce'
+import { loadSwingMinuteBars, loadOr15ResearchSessionBars, type SwingBarDiagnostics } from './s12RuntimeBars'
+import { assessAtrOnce, applyAtrOnce, atrPriorBlocksNeeded } from './paperAtrOnce'
+import { loadAtrPriorWarmup, type AtrPriorWarmup } from './atrPriorWarmup'
 import { readAtrOnce, latchAtrOnce } from './paperAtrOnceState'
 import { assessSecondBreakout, authorizeSecondBreakout, authorizeSecondWaitingDeadline, recoverSecondBreakout, recoverSecondWaitingDeadline, recoveryDeadline, secondBreakoutEnabled, secondWaitingDeadlineWindow, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
 import { readSecondBreakout, latchSecondBreakout, authorizeLatchedSecondBreakout, latchDeadlineAuthorization, secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
@@ -207,32 +208,18 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         let assessment=assessSwingEntry(swingInput)
         let atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
         if(!atr || atr.status==='unknown' || atr.status==='weak_waiting') {
-          const evaluate=(prior?:number)=>useSecond?assessSecondBreakout(swingInput,prior):assessAtrOnce(swingInput,prior)
+          const evaluate=(prior?:AtrPriorWarmup)=>useSecond?assessSecondBreakout(swingInput,prior):assessAtrOnce(swingInput,prior)
           let candidate=evaluate()
           if(candidate.reason==='swing_atr_warmup_missing') {
-            try {
-            // Immutable previous-session bars are cached by date, never re-fetched each minute.
-            // v3: start-labelled bars (v2 held research end labels).
-            const key=`paper:atr5-prior:v3:${previousSession}:${pending.symbol}`
-            let history:Awaited<ReturnType<typeof loadOr15ResearchSessionBars>>
-            const cached=await env.KV.get(key).catch(()=>null)
-            if(cached) history=JSON.parse(cached)
-            else {
-              history=await loadOr15ResearchSessionBars(env,pending.symbol,previousSession)
-            }
-            if(previousAtrTR(history,previousSession,1,1)==null)
-              history=await loadAtrTickWarmupBars(env,pending.symbol,previousSession)
-            if(previousAtrTR(history,previousSession,1,1)!=null)
-              await env.KV.put(key,JSON.stringify(history),{expirationTtl:86400}).catch(()=>{
-                console.warn('[ATR] prior-minute cache unavailable; using verified broker bars')
-              })
-            const prior=await loadMarketPriceHistoryBySymbols(env,[pending.symbol],{beforeDate:today,rowsPerSymbol:1,requireQuerySuccess:true})
-            const rawClose=Number(prior.find(r=>r.date===previousSession)?.close)
-            const tr=previousAtrTR(history,previousSession,rawClose,reference)
-            candidate=evaluate(tr)
-            } catch(error) {
-              barError='atr_warmup:'+String(error)
-              // Save the unknown FIRST signal even when the history provider is unavailable.
+            const neededBlocks=atrPriorBlocksNeeded(swingInput,candidate.firstSignalMs)
+            if(neededBlocks>0) {
+              try {
+                const prior=await loadAtrPriorWarmup(env,pending.symbol,previousSession,reference,neededBlocks)
+                candidate=evaluate(prior)
+              } catch(error) {
+                barError='atr_warmup:'+String(error)
+                // Save the unknown FIRST signal even when the history provider is unavailable.
+              }
             }
           }
           // An unknown first signal may only be repaired at the same timestamp.

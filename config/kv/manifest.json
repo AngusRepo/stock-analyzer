@@ -97,6 +97,18 @@
           "optuna": false,
           "note": "board#215 (Wei 2026-12-13): invested-weight normalized portfolio beta lower bound (sum(w_i * beta_i) >= floor * sum(w_i)) enforced as a hard MILP constraint in l4_portfolio.allocate (weighted exposure_groups). Also overridable per OPB v3 arm (V3_ARM_KEYS) while sharing base beta_window_sessions. 不寫＝關閉；1 月 A/B arm；改值要 Wei go."
         },
+        "l4Distribution.sealedExecution.covariance_estimator": {
+          "owner": "trading:config",
+          "type": "string",
+          "enum": [
+            "pairwise_fallback_v1",
+            "constant_correlation_lw_v1"
+          ],
+          "optional": true,
+          "absent_means": "pairwise_fallback_v1",
+          "optuna": false,
+          "note": "board#1024 (Wei 2026-12-28 AQ): five-session covariance estimator switch for L4 sealedExecution (single owner). Absent or pairwise_fallback_v1 keeps the legacy pairwise/Ledoit-Wolf estimator bit-for-bit identical; constant_correlation_lw_v1 enables the Card #1016 universal analytical Constant-Correlation Ledoit-Wolf (2004) estimator (R1) on every day including all-complete days. Unknown values fail closed. Not in any Optuna search space; flipped to constant_correlation_lw_v1 with the 2027-01-11 policy cutover."
+        },
         "alphaFramework.riskOverlay.extremeVolThreshold": {
           "owner": "trading:config",
           "type": "number",

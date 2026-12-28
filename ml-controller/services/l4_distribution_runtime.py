@@ -439,9 +439,10 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     from services.l4_sealed_execution import execution_inputs,seal_execution_evidence,aligned_covariance
     execution_config,trade_uncertainty,buy_extra,sell_extra=execution_inputs(policy,runtime,symbols,allocation_model_checksum,signal_date,horizon)
     if execution_config and execution_config.get('require_matched_risk_horizon') and 'five_session_risk_evidence' not in runtime:
-        from services.l4_execution_evidence import measured_five_session_covariance
+        from services.l4_execution_evidence import measured_five_session_covariance, policy_covariance_estimator
         runtime={**runtime,'five_session_risk_evidence':measured_five_session_covariance(
-            return_history,symbols,execution_config['minimum_covariance_windows'])}
+            return_history,symbols,execution_config['minimum_covariance_windows'],
+            estimator=policy_covariance_estimator(execution_config))}
     covariance,horizon_evidence=aligned_covariance(execution_config,runtime,symbols,signal_date,horizon,covariance)
     objective=None
     if v2:

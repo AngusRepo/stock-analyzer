@@ -59,6 +59,7 @@ def _add_common_verify_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cu-before", type=float, default=None, help="Fixed Colab CU balance before run")
     parser.add_argument("--cu-after", type=float, default=None, help="Fixed Colab CU balance after run")
     parser.add_argument("--expected-runtime", default=None, help="Expected uniform producer_runtime")
+    parser.add_argument("--gpu-type", default=None, help="Actual GPU type ('A100' or 'L4', exact uppercase)")
     parser.add_argument("--staged-inputs", type=Path, default=None, help="Optional read-only staged inputs dir")
     parser.add_argument("--receipt-out", type=Path, default=None, help="Local path to write execution_receipt.json")
     parser.add_argument(
@@ -125,6 +126,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow restricted string-only legacy .npz decoding for historical Modal reference (candidate is always strict)",
     )
     p_cmp.add_argument(
+        "--gpu-type",
+        default=None,
+        help="Optional candidate GPU type (pass 'A100' to enable Grade R rank-similar check)",
+    )
+    p_cmp.add_argument(
+        "--model-name",
+        default=None,
+        help="Official alpha_model_roster model name (required when gpu_type='A100' enables Grade R)",
+    )
+    p_cmp.add_argument(
         "--fail-on-drift",
         action="store_true",
         default=False,
@@ -188,6 +199,16 @@ def _exec_meta_from_args(args: argparse.Namespace) -> tuple[ExecutionMetadata, s
     effective_expected_runtime = cli_runtime or run_meta_runtime
     producer_runtime = effective_expected_runtime
 
+    cli_gpu = args.gpu_type if getattr(args, "gpu_type", None) is not None else None
+    run_meta_gpu = run_meta.get("gpu_type")
+    if cli_gpu is not None and run_meta_gpu is not None and str(cli_gpu) != str(run_meta_gpu):
+        raise VerificationError(
+            "run_meta_gpu_type_mismatch",
+            f"run.json gpu_type ({run_meta_gpu!r}) != --gpu-type ({cli_gpu!r})",
+            details={"run_meta_gpu_type": run_meta_gpu, "cli_gpu_type": cli_gpu},
+        )
+    effective_gpu_type = cli_gpu if cli_gpu is not None else run_meta_gpu
+
     missing = [
         name
         for name, val in (
@@ -214,6 +235,7 @@ def _exec_meta_from_args(args: argparse.Namespace) -> tuple[ExecutionMetadata, s
         cu_before=float(cu_before) if cu_before is not None else None,
         cu_after=float(cu_after) if cu_after is not None else None,
         producer_runtime=producer_runtime,
+        gpu_type=effective_gpu_type,
     )
     return exec_meta, effective_expected_runtime
 
@@ -232,6 +254,8 @@ def run_cli(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = 
                     args.reference,
                     args.candidate,
                     legacy_reference=bool(args.legacy_reference),
+                    gpu_type=getattr(args, "gpu_type", None),
+                    model_name=getattr(args, "model_name", None),
                 )
                 payload = report.to_dict()
                 print(json.dumps(payload, sort_keys=True, indent=2))

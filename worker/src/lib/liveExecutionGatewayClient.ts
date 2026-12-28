@@ -1,7 +1,16 @@
 import { paperExecutionDate, paperExecutionFetch } from './paperExecutionScope'
 import type { AuthoritativeExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import type { StockVisionOrderIntent } from './stockvisionOrderIntent'
+import { EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS, type ResolvedExecutionQuoteMaxAgeMs } from './tradingConfig'
 import type { TwOrderLotType } from './twMarketRules'
+
+export interface SignedExecutionQuoteMaxAgeMs {
+  book: number
+  l5_board: number
+  l5_odd_lot: number
+  odd_lot_connection_alive: number
+  odd_lot_stale_board_price_max_ticks: number
+}
 
 export interface LiveExecutionBrokerTruth {
   status: 'ready'
@@ -30,6 +39,7 @@ export interface LiveExecutionPacket {
     broker_truth_ready: true
   }
   intent: StockVisionOrderIntent
+  execution_quote_max_age_ms: SignedExecutionQuoteMaxAgeMs
   execution_snapshots: Partial<Record<TwOrderLotType, Record<string, unknown>>>
   broker_truth: LiveExecutionBrokerTruth
 }
@@ -49,6 +59,7 @@ export interface ExecutionShadowPacket {
     market_phase: 'continuous'
   }
   intent: StockVisionOrderIntent
+  execution_quote_max_age_ms: SignedExecutionQuoteMaxAgeMs
   execution_snapshots: Partial<Record<TwOrderLotType, Record<string, unknown>>>
   market_reference: {
     reference_price: number
@@ -108,11 +119,41 @@ export async function signExecutionPacket(packet: LiveExecutionPacket | Executio
   return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
+function inBound(field: keyof typeof EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS, value: unknown): value is number {
+  const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[field]
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max
+}
+
+export function formatSignedExecutionQuoteMaxAgeMs(
+  limits: ResolvedExecutionQuoteMaxAgeMs,
+): SignedExecutionQuoteMaxAgeMs {
+  if (
+    !limits
+    || !inBound('book', limits.book)
+    || !inBound('l5Board', limits.l5Board)
+    || !inBound('l5OddLot', limits.l5OddLot)
+    || !inBound('oddLotConnectionAlive', limits.oddLotConnectionAlive)
+    || !inBound('oddLotStaleBoardPriceMaxTicks', limits.oddLotStaleBoardPriceMaxTicks)
+    || limits.book > limits.l5Board
+    || limits.book > limits.l5OddLot
+  ) {
+    throw new Error('execution_quote_max_age_invalid')
+  }
+  return {
+    book: limits.book,
+    l5_board: limits.l5Board,
+    l5_odd_lot: limits.l5OddLot,
+    odd_lot_connection_alive: limits.oddLotConnectionAlive,
+    odd_lot_stale_board_price_max_ticks: limits.oddLotStaleBoardPriceMaxTicks,
+  }
+}
+
 export function buildExecutionShadowPacket(input: {
   intent: StockVisionOrderIntent
   idempotencyKey: string
   shadowScope: string
   snapshots: Partial<Record<TwOrderLotType, AuthoritativeExecutionSnapshot>>
+  quoteMaxAgeMs: ResolvedExecutionQuoteMaxAgeMs
   marketReference: { referencePrice: number; limitUp: number; limitDown: number }
   controls: {
     riskChecksPassed: boolean
@@ -136,12 +177,16 @@ export function buildExecutionShadowPacket(input: {
   if (![reference.referencePrice, reference.limitUp, reference.limitDown].every((value) => Number.isFinite(value) && value > 0)) {
     throw new Error('execution_shadow_market_reference_invalid')
   }
+  const signedQuoteMaxAgeMs = formatSignedExecutionQuoteMaxAgeMs(input.quoteMaxAgeMs)
   const generatedAt = input.generatedAt ?? paperExecutionDate()
   const ttlMs = Math.max(500, Math.min(Number(input.ttlMs ?? 3000), 5000))
   const executionSnapshots: Partial<Record<TwOrderLotType, Record<string, unknown>>> = {}
   for (const leg of input.intent.orderLegs) {
     const snapshot = input.snapshots[leg.lotType]
     if (!snapshot) throw new Error(`execution_shadow_snapshot_missing:${leg.lotType}`)
+    if (snapshot.maxAgeMs !== signedQuoteMaxAgeMs.book) {
+      throw new Error(`execution_snapshot_max_age_mismatch:${leg.lotType}`)
+    }
     executionSnapshots[leg.lotType] = normalizeSnapshot(snapshot)
   }
   return {
@@ -159,12 +204,77 @@ export function buildExecutionShadowPacket(input: {
       market_phase: 'continuous',
     },
     intent: input.intent,
+    execution_quote_max_age_ms: signedQuoteMaxAgeMs,
     execution_snapshots: executionSnapshots,
     market_reference: {
       reference_price: reference.referencePrice,
       limit_up: reference.limitUp,
       limit_down: reference.limitDown,
     },
+  }
+}
+
+const RETRYABLE_SHADOW_PACKET_EXPIRY_REASONS = new Set([
+  'execution_packet_expired',
+  'execution_packet_stale_or_future',
+])
+
+const RETRYABLE_SHADOW_HTTP_5XX_RE = /^execution_(?:shadow_relay|gateway_shadow)_http_5\d\d$/
+
+/**
+ * board#236 PR-B: identify gateway cold-start outcomes eligible for a single
+ * fresh-packet retry on the non-mutating SHADOW path only.
+ * Live order submission MUST NEVER use this helper or retry.
+ */
+export function isRetryableExecutionShadowColdStartResult(result: Record<string, unknown>): boolean {
+  const status = String(result.status ?? '').trim().toLowerCase()
+  const reason = String(result.reason ?? '').trim()
+  if (status === 'unknown') return true
+  if (status === 'error' && RETRYABLE_SHADOW_HTTP_5XX_RE.test(reason)) return true
+  if (status === 'blocked') {
+    const blockedReasons = Array.isArray(result.blocked_reasons) && result.blocked_reasons.length > 0
+      ? result.blocked_reasons.map((item) => String(item ?? '').trim()).filter(Boolean)
+      : reason ? [reason] : []
+    return blockedReasons.length > 0 && blockedReasons.every((item) => RETRYABLE_SHADOW_PACKET_EXPIRY_REASONS.has(item))
+  }
+  return false
+}
+
+/**
+ * board#236 PR-B: submit a signed SHADOW validation packet and, strictly on a
+ * cold-start failure (unknown timeout, 5xx, or packet-only expiry), rebuild a
+ * fresh packet (new generated_at/expires_at + fresh HMAC signature) and retry
+ * AT MOST ONCE. Never used for live order submission.
+ */
+export async function submitSignedExecutionShadowWithColdStartRetry(
+  env: ExecutionShadowClientEnv,
+  buildPacket: () => ExecutionShadowPacket,
+  fetchFn: typeof fetch = paperExecutionFetch,
+): Promise<Record<string, unknown>> {
+  const firstPacket = buildPacket()
+  const first = await submitSignedExecutionShadowPacket(env, firstPacket, fetchFn)
+  if (!isRetryableExecutionShadowColdStartResult(first)) {
+    return {
+      ...first,
+      shadow_attempts: 1,
+      shadow_cold_start_retry: false,
+      can_submit_real_order: false,
+      live_submit_enabled: false,
+    }
+  }
+  const retryPacket = buildPacket()
+  const second = await submitSignedExecutionShadowPacket(env, retryPacket, fetchFn)
+  return {
+    ...second,
+    shadow_attempts: 2,
+    shadow_cold_start_retry: true,
+    first_attempt: {
+      status: String(first.status ?? 'unknown'),
+      reason: String(first.reason ?? 'execution_shadow_unknown'),
+      ...(first.error_type ? { error_type: String(first.error_type) } : {}),
+    },
+    can_submit_real_order: false,
+    live_submit_enabled: false,
   }
 }
 
@@ -252,6 +362,7 @@ export function buildLiveExecutionPacket(input: {
   idempotencyKey: string
   approvalScope: string
   snapshots: Partial<Record<TwOrderLotType, AuthoritativeExecutionSnapshot>>
+  quoteMaxAgeMs: ResolvedExecutionQuoteMaxAgeMs
   brokerTruth: LiveExecutionBrokerTruth
   controls: {
     riskChecksPassed: boolean
@@ -271,12 +382,16 @@ export function buildLiveExecutionPacket(input: {
     throw new Error('live_execution_market_session_not_continuous')
   }
   if (!input.controls.tradingDayConfirmed) throw new Error('live_execution_trading_day_not_confirmed')
+  const signedQuoteMaxAgeMs = formatSignedExecutionQuoteMaxAgeMs(input.quoteMaxAgeMs)
   const generatedAt = input.generatedAt ?? paperExecutionDate()
   const ttlMs = Math.max(500, Math.min(Number(input.ttlMs ?? 3000), 5000))
   const executionSnapshots: Partial<Record<TwOrderLotType, Record<string, unknown>>> = {}
   for (const leg of input.intent.orderLegs) {
     const snapshot = input.snapshots[leg.lotType]
     if (!snapshot) throw new Error(`live_execution_snapshot_missing:${leg.lotType}`)
+    if (snapshot.maxAgeMs !== signedQuoteMaxAgeMs.book) {
+      throw new Error(`execution_snapshot_max_age_mismatch:${leg.lotType}`)
+    }
     executionSnapshots[leg.lotType] = normalizeSnapshot(snapshot)
   }
   return {
@@ -295,6 +410,7 @@ export function buildLiveExecutionPacket(input: {
       broker_truth_ready: true,
     },
     intent: input.intent,
+    execution_quote_max_age_ms: signedQuoteMaxAgeMs,
     execution_snapshots: executionSnapshots,
     broker_truth: input.brokerTruth,
   }

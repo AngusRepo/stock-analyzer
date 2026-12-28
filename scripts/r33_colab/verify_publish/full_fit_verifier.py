@@ -240,6 +240,7 @@ def verify_full_fit_outbox(
     code_tar_commit_sha: str,
     terminal_rel_path: str | None = None,
     expected_producer_runtime: str | None = None,
+    expected_gpu_type: str | None = None,
     release_models: Iterable[str] | None = None,
     pit_receipt_sha256: str | None = None,
     pit_contract_version: Any | None = None,
@@ -572,6 +573,18 @@ def verify_full_fit_outbox(
         optional_observations=optional_runtimes,
         expected_runtime=expected_producer_runtime,
     )
+
+    # 8b. Card #996 §4: When expected_gpu_type is specified, verify actual GPU type before publishing.
+    if expected_gpu_type is not None:
+        from .common import validate_receipt_gpu_type
+
+        exp_gpu = validate_receipt_gpu_type(expected_gpu_type, field_name="expected_gpu_type")
+        if execution_meta.gpu_type != exp_gpu:
+            raise VerificationError(
+                "full_fit_gpu_type_mismatch",
+                f"Expected full-fit gpu_type={exp_gpu!r}, got {execution_meta.gpu_type!r}",
+                details={"expected_gpu_type": exp_gpu, "actual_gpu_type": execution_meta.gpu_type},
+            )
 
     # 9. Emit deterministic execution_receipt.json (B1 & B3).
     receipt = build_execution_receipt(

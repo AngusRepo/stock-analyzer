@@ -101,6 +101,7 @@ export interface TradingRestrictionBuckets {
   riskEvidenceSymbols: Set<string>
   sourceCounts: Record<string, number>
   hardSourceCounts: Record<string, number>
+  hardSourcesBySymbol: Record<string, string[]>
   freshness: TradingRestrictionSet['freshness']
   evidenceStatus: TradingRestrictionEvidenceStatus
 }
@@ -666,12 +667,35 @@ function kvEntries(snapshot: OfficialRestrictionSnapshot): Array<string | { symb
 export const OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY = 'market:trading_restrictions:refresh_status'
 export const OFFICIAL_RESTRICTION_CHECKED_AT_KEY = 'market:trading_restrictions:checked_at'
 export const OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS = 12 * 60 * 60_000
+/**
+ * Card #973: operational wall-clock cap for premarket official restriction refresh
+ * (measured 30d Cloud Run TPEX proxy p50 0.10-0.30s, p95 1.19-2.64s, max 10.81s;
+ * paired with 8s per-source cap so >=4s headroom remains for D1/KV writes inside the 12s cap).
+ */
+export const PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS = 12_000
+/**
+ * Card #973 (CR r1 F1): per-source fetch timeout cap (8s) inside the 12s wall-clock cap,
+ * ensuring one stalling source aborts with >=4s left for fast sources and failure-status writes.
+ */
+export const PREMARKET_OFFICIAL_RESTRICTION_SOURCE_TIMEOUT_MS = 8_000
+/**
+ * Card #973 (Claude 12/26 ruling): pre-L4 restriction staleness interval (30 min) so a
+ * post-midnight evening fetch (e.g. 00:30 TW) never masks the 07:20 TW premarket refresh.
+ */
+export const PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS = 30 * 60_000
+/**
+ * Card #973: post-L4 safety-net re-check TTL in finalizeSinglePlan (1 min) so late-arriving
+ * exchange announcements during L4 allocation are still detected while immediate retries skip
+ * redundant fetches and the 5-minute per-source failure backoff stays enforced.
+ */
+export const PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS = 60_000
 
 export interface OfficialRestrictionRefreshStatus {
   status?: string
   trade_date?: string
   source_counts?: Record<string, number>
   source_dates?: Record<string, string>
+  source_succeeded_at?: Record<string, string>
   source_failed_at?: Record<string, string>
   source_failure_warned_date?: Record<string, string>
   source_recovery_logged_date?: Record<string, string>
@@ -693,8 +717,10 @@ const TRADED_UNIVERSE_LOOKBACK_DAYS = 14
  * table (finlab.price.paper_benchmark backfills) never count as fresh universe data.
  */
 const TRADED_UNIVERSE_SOURCES_SQL = `source IN ('finlab.price', 'finlab.rotc_price')`
+const OFFICIAL_TIMEOUT_ERROR_RE = /TimeoutError|aborted due to timeout|The operation was aborted|source_timeout:/i
+const EMPTY_SYMBOL_SET: ReadonlySet<string> = new Set()
 
-async function tradedUniverse(marketDb: D1Database, tradeDate: string, symbols: Iterable<string>): Promise<Set<string> | null> {
+async function findLatestTradedUniverseDate(marketDb: D1Database, tradeDate: string): Promise<string | null> {
   const since = isoAddDays(tradeDate, -TRADED_UNIVERSE_LOOKBACK_DAYS)
   // Walks idx_canonical_market_date_stock from tradeDate down and stops at the first
   // universe row (prod 2026-12-03: rows_read 1). MAX(date) with a source filter would
@@ -708,7 +734,18 @@ async function tradedUniverse(marketDb: D1Database, tradeDate: string, symbols: 
      ORDER BY date DESC
      LIMIT 1
   `).bind(since, tradeDate).first<{ date: string | null }>()
-  if (!latest?.date) return null
+  return latest?.date ?? null
+}
+
+async function tradedUniverse(
+  marketDb: D1Database,
+  tradeDate: string,
+  symbols: Iterable<string>,
+  latestDatePromise?: Promise<string | null>,
+): Promise<Set<string> | null> {
+  const since = isoAddDays(tradeDate, -TRADED_UNIVERSE_LOOKBACK_DAYS)
+  const latestDate = await (latestDatePromise ?? findLatestTradedUniverseDate(marketDb, tradeDate))
+  if (!latestDate) return null
   const wanted = [...new Set(symbols)]
   const traded = new Set<string>()
   for (let i = 0; i < wanted.length; i += 90) {
@@ -725,6 +762,33 @@ async function tradedUniverse(marketDb: D1Database, tradeDate: string, symbols: 
     for (const row of results ?? []) traded.add(row.stock_id)
   }
   return traded
+}
+
+async function runWithSourceTimeout<T>(
+  source: OfficialRestrictionSource,
+  timeoutMs: number | undefined,
+  run: (effectiveTimeoutMs: number | undefined) => Promise<T>,
+): Promise<T> {
+  if (timeoutMs == null) return run(undefined)
+  const boundedTimeoutMs = Math.floor(timeoutMs)
+  if (boundedTimeoutMs <= 0) throw new Error(`source_timeout:${source}:0ms`)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const work = run(boundedTimeoutMs)
+  try {
+    const raced = await Promise.race([
+      work.then((value) => ({ kind: 'ok' as const, value })),
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), boundedTimeoutMs)
+      }),
+    ])
+    if (raced.kind === 'timeout') {
+      work.catch(() => {})
+      throw new Error(`source_timeout:${source}:${boundedTimeoutMs}ms`)
+    }
+    return raced.value
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 /** board#802 (CR F11 / SA ruling): per-source negative-cache backoff window on official feed failure (5 minutes). */
@@ -751,72 +815,155 @@ export class OfficialRestrictionsIncompleteError extends Error {
 export async function refreshOfficialTradingRestrictions(
   env: Bindings,
   tradeDate: string,
-  refreshOptions?: { sources?: readonly OfficialRestrictionSource[] },
+  refreshOptions?: { sources?: readonly OfficialRestrictionSource[]; timeoutMs?: number; fetchDeadlineMs?: number },
 ): Promise<Record<string, number>> {
-  const options = { controllerUrl: env.ML_CONTROLLER_URL, controllerSecret: env.ML_CONTROLLER_SECRET }
+  const baseOptions = {
+    controllerUrl: env.ML_CONTROLLER_URL,
+    controllerSecret: env.ML_CONTROLLER_SECRET,
+  }
   const marketDb = databaseForDataDomain(env, 'market')
   const requestedSet = refreshOptions?.sources?.length ? new Set<OfficialRestrictionSource>(refreshOptions.sources) : null
-  const wantsHalts = !requestedSet || requestedSet.has('official.twse_halt') || requestedSet.has('official.tpex_halt')
-  const openSymbolsBySource = new Map<string, Set<string>>()
-  const untrackedOpenBySource = new Map<string, Set<string>>()
-  let oldestOpenTwseHalt: string | null = null
-  if (wantsHalts) {
-    // Halts held open in D1: resumption closures target them, and TWTAWU (which filters
-    // on the halt date) must reach back to the oldest TWSE one or its resumption is never seen.
-    const { results: openHaltRows } = await marketDb.prepare(`
-      SELECT source, symbol, start_date
-        FROM canonical_trading_restrictions
-       WHERE source IN ('official.twse_halt', 'official.tpex_halt')
-         AND active = 1
-         AND end_date IS NULL
-    `).all<{ source: string; symbol: string; start_date: string | null }>()
-    const openTraded = openHaltRows?.length ? await tradedUniverse(marketDb, tradeDate, openHaltRows.map((row) => row.symbol)) : null
-    for (const row of openHaltRows ?? []) {
-      const bucket = openTraded && !openTraded.has(row.symbol) ? untrackedOpenBySource : openSymbolsBySource
-      if (!bucket.has(row.source)) bucket.set(row.source, new Set())
-      bucket.get(row.source)!.add(row.symbol)
-      if (bucket !== openSymbolsBySource) continue
-      if (row.source === 'official.twse_halt' && row.start_date && (!oldestOpenTwseHalt || row.start_date < oldestOpenTwseHalt)) {
-        oldestOpenTwseHalt = row.start_date
+  const requestedSources = OFFICIAL_RESTRICTION_SOURCES.filter((source) => !requestedSet || requestedSet.has(source))
+  const wantsHalts = requestedSources.some((source) => HALT_SOURCES.has(source))
+  let latestUniverseDatePromise: Promise<string | null> | null = null
+  const getLatestUniverseDate = (): Promise<string | null> => {
+    if (!latestUniverseDatePromise) {
+      latestUniverseDatePromise = findLatestTradedUniverseDate(marketDb, tradeDate)
+    }
+    return latestUniverseDatePromise
+  }
+  const haltContextPromise = wantsHalts
+    ? (async () => {
+        const openSymbolsBySource = new Map<string, Set<string>>()
+        const untrackedOpenBySource = new Map<string, Set<string>>()
+        let oldestOpenTwseHalt: string | null = null
+        // Halts held open in D1: resumption closures target them, and TWTAWU (which filters
+        // on the halt date) must reach back to the oldest TWSE one or its resumption is never seen.
+        const { results: openHaltRows } = await marketDb.prepare(`
+          SELECT source, symbol, start_date
+            FROM canonical_trading_restrictions
+           WHERE source IN ('official.twse_halt', 'official.tpex_halt')
+             AND active = 1
+             AND end_date IS NULL
+        `).all<{ source: string; symbol: string; start_date: string | null }>()
+        const openTraded = openHaltRows?.length
+          ? await tradedUniverse(marketDb, tradeDate, openHaltRows.map((row) => row.symbol), getLatestUniverseDate())
+          : null
+        for (const row of openHaltRows ?? []) {
+          const bucket = openTraded && !openTraded.has(row.symbol) ? untrackedOpenBySource : openSymbolsBySource
+          if (!bucket.has(row.source)) bucket.set(row.source, new Set())
+          bucket.get(row.source)!.add(row.symbol)
+          if (bucket !== openSymbolsBySource) continue
+          if (row.source === 'official.twse_halt' && row.start_date && (!oldestOpenTwseHalt || row.start_date < oldestOpenTwseHalt)) {
+            oldestOpenTwseHalt = row.start_date
+          }
+        }
+        return { openSymbolsBySource, untrackedOpenBySource, oldestOpenTwseHalt }
+      })()
+    : null
+  haltContextPromise?.catch(() => {})
+
+  const computeSourceTimeoutMs = (): number | undefined => {
+    if (refreshOptions?.fetchDeadlineMs != null) {
+      const remaining = Math.max(0, Math.floor(refreshOptions.fetchDeadlineMs - performance.now()))
+      return refreshOptions.timeoutMs != null ? Math.min(Math.floor(refreshOptions.timeoutMs), remaining) : remaining
+    }
+    return refreshOptions?.timeoutMs != null ? Math.floor(refreshOptions.timeoutMs) : undefined
+  }
+
+  type PerSourceOutcome =
+    | { source: OfficialRestrictionSource; ok: true; count: number }
+    | { source: OfficialRestrictionSource; ok: false; error: string }
+
+  // Serialize D1 batch transactions across sources within one refresh call so concurrent
+  // completions never overlap transactions on SQLite/D1, while each source STILL writes
+  // immediately upon return without waiting for slower/stalling siblings.
+  let d1WriteTail: Promise<void> = Promise.resolve()
+  const runSerializedWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = d1WriteTail.then(fn, fn)
+    d1WriteTail = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  // Card #973 (CR r1 F1): each source writes to D1/KV immediately upon return instead of waiting
+  // for slower/stalling siblings, so a stalling source can never drop newly arrived symbols.
+  const runSourcePipeline = async (source: OfficialRestrictionSource): Promise<PerSourceOutcome> => {
+    let snapshot: OfficialRestrictionSnapshot
+    let openSymbols: ReadonlySet<string> = EMPTY_SYMBOL_SET
+    let untrackedOpenSymbols: ReadonlySet<string> = EMPTY_SYMBOL_SET
+    try {
+      if (source === 'official.twse_halt') {
+        const haltContext = await haltContextPromise!
+        openSymbols = haltContext.openSymbolsBySource.get(source) ?? EMPTY_SYMBOL_SET
+        untrackedOpenSymbols = haltContext.untrackedOpenBySource.get(source) ?? EMPTY_SYMBOL_SET
+        snapshot = await runWithSourceTimeout(source, computeSourceTimeoutMs(), (effectiveTimeoutMs) =>
+          fetchTwseHaltSnapshot(tradeDate, {
+            ...baseOptions,
+            ...(effectiveTimeoutMs != null ? { timeoutMs: effectiveTimeoutMs } : {}),
+          }, haltContext.oldestOpenTwseHalt))
+      } else {
+        const fetchSnapshot = (effectiveTimeoutMs: number | undefined): Promise<OfficialRestrictionSnapshot> => {
+          const sourceOptions = {
+            ...baseOptions,
+            ...(effectiveTimeoutMs != null ? { timeoutMs: effectiveTimeoutMs } : {}),
+          }
+          switch (source) {
+            case 'official.twse_punish': return fetchTwseDispositionSnapshot(tradeDate, sourceOptions)
+            case 'official.twse_notice': return fetchTwseAttentionSnapshot(tradeDate, sourceOptions)
+            case 'official.tpex_punish': return fetchTpexDispositionSnapshot(tradeDate, sourceOptions)
+            case 'official.tpex_notice': return fetchTpexAttentionSnapshot(tradeDate, sourceOptions)
+            case 'official.tpex_halt': return fetchTpexHaltSnapshot(tradeDate, sourceOptions)
+          }
+        }
+        snapshot = await runWithSourceTimeout(source, computeSourceTimeoutMs(), fetchSnapshot)
+        if (source === 'official.tpex_halt') {
+          const haltContext = await haltContextPromise!
+          openSymbols = haltContext.openSymbolsBySource.get(source) ?? EMPTY_SYMBOL_SET
+          untrackedOpenSymbols = haltContext.untrackedOpenBySource.get(source) ?? EMPTY_SYMBOL_SET
+        }
+      }
+    } catch (error) {
+      return {
+        source,
+        ok: false,
+        error: String(error instanceof Error ? error.message : error).slice(0, 200),
+      }
+    }
+    try {
+      if (HALT_SOURCES.has(source) && snapshot.rows.length > 0) {
+        const snapshotTraded = await tradedUniverse(
+          marketDb,
+          tradeDate,
+          snapshot.rows.map((row) => row.symbol),
+          getLatestUniverseDate(),
+        )
+        if (snapshotTraded) {
+          snapshot = { ...snapshot, rows: snapshot.rows.filter((row) => snapshotTraded.has(row.symbol)) }
+        }
+      }
+      await runSerializedWrite(() => reconcileOfficialRestrictions(env, tradeDate, snapshot, openSymbols, untrackedOpenSymbols))
+      const kvKey = OFFICIAL_KV_KEYS[source]
+      if (kvKey) await env.KV.put(kvKey, JSON.stringify(kvEntries(snapshot)), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS })
+      return { source, ok: true, count: snapshot.rows.length }
+    } catch (error) {
+      return {
+        source,
+        ok: false,
+        error: `write:${error instanceof Error ? error.message : String(error)}`.slice(0, 200),
       }
     }
   }
-  const allFetchers: Array<[OfficialRestrictionSource, () => Promise<OfficialRestrictionSnapshot>]> = [
-    ['official.twse_punish', () => fetchTwseDispositionSnapshot(tradeDate, options)],
-    ['official.twse_notice', () => fetchTwseAttentionSnapshot(tradeDate, options)],
-    ['official.tpex_punish', () => fetchTpexDispositionSnapshot(tradeDate, options)],
-    ['official.tpex_notice', () => fetchTpexAttentionSnapshot(tradeDate, options)],
-    ['official.twse_halt', () => fetchTwseHaltSnapshot(tradeDate, options, oldestOpenTwseHalt)],
-    ['official.tpex_halt', () => fetchTpexHaltSnapshot(tradeDate, options)],
-  ]
-  const fetches: Array<[OfficialRestrictionSource, Promise<OfficialRestrictionSnapshot>]> = allFetchers
-    .filter(([source]) => !requestedSet || requestedSet.has(source))
-    .map(([source, run]) => [source, run()])
-  const settled = await Promise.allSettled(fetches.map(([, promise]) => promise))
-  const haltSymbols = settled.flatMap((result, index) => result.status === 'fulfilled' && HALT_SOURCES.has(fetches[index][0])
-    ? result.value.rows.map((row) => row.symbol) : [])
-  const snapshotTraded = haltSymbols.length ? await tradedUniverse(marketDb, tradeDate, haltSymbols) : null
+
+  const outcomes = await Promise.all(requestedSources.map(runSourcePipeline))
   const counts: Record<string, number> = {}
   const failedSources: Array<{ source: string; error: string }> = []
   const refreshedSourceDates: Record<string, string> = {}
-  for (const [index, result] of settled.entries()) {
-    const source = fetches[index][0]
-    if (result.status === 'rejected') {
-      failedSources.push({ source, error: String(result.reason instanceof Error ? result.reason.message : result.reason).slice(0, 200) })
-      continue
-    }
-    try {
-      const snapshot = HALT_SOURCES.has(source) && snapshotTraded
-        ? { ...result.value, rows: result.value.rows.filter((row) => snapshotTraded.has(row.symbol)) }
-        : result.value
-      await reconcileOfficialRestrictions(env, tradeDate, snapshot,
-        openSymbolsBySource.get(source) ?? new Set(), untrackedOpenBySource.get(source) ?? new Set())
-      const kvKey = OFFICIAL_KV_KEYS[source]
-      if (kvKey) await env.KV.put(kvKey, JSON.stringify(kvEntries(snapshot)), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS })
-      counts[source] = snapshot.rows.length
-      refreshedSourceDates[source] = tradeDate
-    } catch (error) {
-      failedSources.push({ source, error: `write:${error instanceof Error ? error.message : String(error)}`.slice(0, 200) })
+  for (const outcome of outcomes) {
+    if ('error' in outcome) {
+      failedSources.push({ source: outcome.source, error: outcome.error })
+    } else {
+      counts[outcome.source] = outcome.count
+      refreshedSourceDates[outcome.source] = tradeDate
     }
   }
   const priorStatus = await env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as {
@@ -964,77 +1111,137 @@ export async function refreshOfficialSourcesIfStale(
   options: {
     refreshTtlMs?: number
     warningReason?: string
+    timeoutMs?: number
+    sourceTimeoutMs?: number
   } = {},
-): Promise<{ ok: boolean; refreshed: OfficialRestrictionSource[]; counts: Record<string, number>; error?: string }> {
+): Promise<{ ok: boolean; refreshed: OfficialRestrictionSource[]; counts: Record<string, number>; error?: string; timedOut?: boolean }> {
   const uniqueSources = [...new Set(sources)]
   if (uniqueSources.length === 0) return { ok: true, refreshed: [], counts: {} }
-  const nowMs = paperExecutionNow()
-  const refreshTtlMs = options.refreshTtlMs ?? OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS
-  const [refreshStatus, checkedAtRaw] = await Promise.all([
-    env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as Promise<OfficialRestrictionRefreshStatus | null>,
-    env.KV.get(OFFICIAL_RESTRICTION_CHECKED_AT_KEY).catch(() => null),
-  ])
-  const effectiveCheckedAt = refreshStatus?.checked_at ?? checkedAtRaw ?? null
-  const checkedAtMs = effectiveCheckedAt ? Date.parse(effectiveCheckedAt) : Number.NaN
-  const ttlExpired = !Number.isFinite(checkedAtMs) || nowMs - checkedAtMs > refreshTtlMs
+  const startedAtMs = performance.now()
+  const outerTimeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.floor(options.timeoutMs)
+    : undefined
+  const sourceTimeoutMs = outerTimeoutMs !== undefined
+    ? (typeof options.sourceTimeoutMs === 'number' && Number.isFinite(options.sourceTimeoutMs) && options.sourceTimeoutMs > 0
+        ? Math.min(Math.floor(options.sourceTimeoutMs), outerTimeoutMs)
+        : Math.min(PREMARKET_OFFICIAL_RESTRICTION_SOURCE_TIMEOUT_MS, Math.max(1, Math.floor((outerTimeoutMs * 2) / 3))))
+    : (typeof options.sourceTimeoutMs === 'number' && Number.isFinite(options.sourceTimeoutMs) && options.sourceTimeoutMs > 0
+        ? Math.floor(options.sourceTimeoutMs)
+        : undefined)
+  const fetchDeadlineMs = sourceTimeoutMs !== undefined ? startedAtMs + sourceTimeoutMs : undefined
 
-  const staleSources = uniqueSources.filter((source) => {
-    const failedAtIso = refreshStatus?.trade_date === tradeDate
-      ? refreshStatus?.source_failed_at?.[source]
-      : undefined
-    if (failedAtIso) {
-      const failedAtMs = Date.parse(failedAtIso)
-      if (Number.isFinite(failedAtMs) && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS) {
-        return false
+  const run = async (): Promise<{ ok: boolean; refreshed: OfficialRestrictionSource[]; counts: Record<string, number>; error?: string; timedOut?: boolean }> => {
+    const nowMs = paperExecutionNow()
+    const refreshTtlMs = options.refreshTtlMs ?? OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS
+    const [refreshStatus, checkedAtRaw] = await Promise.all([
+      env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as Promise<OfficialRestrictionRefreshStatus | null>,
+      env.KV.get(OFFICIAL_RESTRICTION_CHECKED_AT_KEY).catch(() => null),
+    ])
+    const effectiveCheckedAt = refreshStatus?.checked_at ?? checkedAtRaw ?? null
+
+    const staleSources = uniqueSources.filter((source) => {
+      const failedAtIso = refreshStatus?.trade_date === tradeDate
+        ? refreshStatus?.source_failed_at?.[source]
+        : undefined
+      if (failedAtIso) {
+        const failedAtMs = Date.parse(failedAtIso)
+        if (Number.isFinite(failedAtMs) && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS) {
+          return false
+        }
+        return true
       }
+      const statusDate = refreshStatus?.source_dates?.[source]
+        ?? (refreshStatus?.status === 'success' ? refreshStatus.trade_date : undefined)
+      const sourceCheckedAtIso = refreshStatus?.source_succeeded_at?.[source] ?? effectiveCheckedAt
+      const sourceCheckedAtMs = sourceCheckedAtIso ? Date.parse(sourceCheckedAtIso) : Number.NaN
+      const sourceTtlExpired = !Number.isFinite(sourceCheckedAtMs) || nowMs - sourceCheckedAtMs > refreshTtlMs
+      if (statusDate && statusDate >= tradeDate && !sourceTtlExpired) return false
       return true
-    }
-    const statusDate = refreshStatus?.source_dates?.[source]
-      ?? (refreshStatus?.status === 'success' ? refreshStatus.trade_date : undefined)
-    if (statusDate && statusDate >= tradeDate && !ttlExpired) return false
-    return true
-  })
+    })
 
-  if (staleSources.length === 0) {
-    return { ok: true, refreshed: [], counts: {} }
+    if (staleSources.length === 0) {
+      return { ok: true, refreshed: [], counts: {} }
+    }
+
+    try {
+      const counts = await refreshOfficialTradingRestrictions(env, tradeDate, {
+        sources: staleSources,
+        ...(sourceTimeoutMs != null ? { timeoutMs: sourceTimeoutMs } : {}),
+        ...(fetchDeadlineMs != null ? { fetchDeadlineMs } : {}),
+      })
+      return { ok: true, refreshed: staleSources, counts }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const timedOut = error instanceof OfficialRestrictionsIncompleteError
+        ? error.failedSources.some((row) => OFFICIAL_TIMEOUT_ERROR_RE.test(row.error))
+        : OFFICIAL_TIMEOUT_ERROR_RE.test(message)
+      console.warn(`[TradingRestrictions] stale official refresh failed (fail-open) for ${tradeDate} (${staleSources.join(',')}): ${message}`)
+      const newlyWarned = error instanceof OfficialRestrictionsIncompleteError
+        ? error.newlyWarnedSources
+        : staleSources
+      if (newlyWarned.length > 0) {
+        await recordPaperExecutionEvent(env, {
+          tradeDate,
+          eventType: 'paper_order',
+          status: 'warning',
+          reason: options.warningReason ?? 'official_restrictions_refresh_failed',
+          source: 'trading_restrictions_v1',
+          detail: { trade_date: tradeDate, stale_sources: newlyWarned, fail_open: true, error: message },
+        }).catch(() => {})
+      }
+      return { ok: false, refreshed: [], counts: {}, error: message, ...(timedOut ? { timedOut: true } : {}) }
+    }
   }
 
+  if (outerTimeoutMs === undefined) return run()
+
+  const work = run()
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const counts = await refreshOfficialTradingRestrictions(env, tradeDate, { sources: staleSources })
-    return { ok: true, refreshed: staleSources, counts }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    console.warn(`[TradingRestrictions] stale official refresh failed (fail-open) for ${tradeDate} (${staleSources.join(',')}): ${message}`)
-    const newlyWarned = error instanceof OfficialRestrictionsIncompleteError
-      ? error.newlyWarnedSources
-      : staleSources
-    if (newlyWarned.length > 0) {
-      await recordPaperExecutionEvent(env, {
-        tradeDate,
-        eventType: 'paper_order',
-        status: 'warning',
-        reason: options.warningReason ?? 'official_restrictions_refresh_failed',
-        source: 'trading_restrictions_v1',
-        detail: { trade_date: tradeDate, stale_sources: newlyWarned, fail_open: true, error: message },
-      }).catch(() => {})
+    const raceResult = await Promise.race([
+      work.then((result) => ({ kind: 'done' as const, result })),
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), outerTimeoutMs)
+      }),
+    ])
+    if (raceResult.kind === 'timeout') {
+      // Prevent unhandled rejection if the underlying refresh later rejects after outer wall-clock cap.
+      work.catch(() => {})
+      const error = `premarket_official_restrictions_timeout:${outerTimeoutMs}ms`
+      console.warn(`[TradingRestrictions] official refresh timed out after ${outerTimeoutMs}ms (fail-open) for ${tradeDate}`)
+      return { ok: false, refreshed: [], counts: {}, error, timedOut: true }
     }
-    return { ok: false, refreshed: [], counts: {}, error: message }
+    return raceResult.result
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
 /**
- * board#802 + Card #208 (r1 F1 / SPEC Appendix #1): premarket refresh for TPEX disposition AND
- * official TWSE/TPEX halt feeds, even when there are no pending buys.
- * Fail-open on failure: respects 5m backoff and emits at most one warning event per session.
+ * board#802 + Card #208 (r1 F1 / SPEC Appendix #1) + Card #973: premarket refresh for TPEX disposition AND
+ * official TWSE/TPEX halt feeds, bounded by a strict wall-clock timeout cap (default 12s, 8s per source).
+ * Fail-open on failure or timeout: respects 5m backoff and emits at most one warning event per session.
  */
 export async function refreshPremarketOfficialRestrictions(
   env: Bindings,
   tradeDate: string,
-): Promise<{ ok: boolean; counts: Record<string, number>; error?: string }> {
+  options: { timeoutMs?: number; sourceTimeoutMs?: number; refreshTtlMs?: number } = {},
+): Promise<{ ok: boolean; counts: Record<string, number>; error?: string; timedOut?: boolean }> {
+  const timeoutMs = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS
   const result = await refreshOfficialSourcesIfStale(env, tradeDate, PREMARKET_OFFICIAL_RESTRICTION_SOURCES, {
     warningReason: 'premarket_official_restrictions_refresh_failed',
+    refreshTtlMs: options.refreshTtlMs,
+    timeoutMs,
+    sourceTimeoutMs: options.sourceTimeoutMs,
   })
-  return { ok: result.ok, counts: result.counts, error: result.error }
+  return {
+    ok: result.ok,
+    counts: result.counts,
+    ...(result.error ? { error: result.error } : {}),
+    ...(result.timedOut ? { timedOut: true } : {}),
+  }
 }
 
 /**
@@ -1704,6 +1911,16 @@ export async function loadTradingRestrictionBuckets(
   const allRestrictions = await loadTradingRestrictionSet(env, tradeDate, options)
   const hardBlockedSymbols = new Set<string>()
   const hardSourceCounts: Record<string, number> = {}
+  const hardSourceSetsBySymbol = new Map<string, Set<string>>()
+  const recordHardSymbolSource = (symbol: string, source: string) => {
+    hardBlockedSymbols.add(symbol)
+    let set = hardSourceSetsBySymbol.get(symbol)
+    if (!set) {
+      set = new Set<string>()
+      hardSourceSetsBySymbol.set(symbol, set)
+    }
+    set.add(source)
+  }
   const finlabCutoff = finlabTradingRestrictionCutoff(tradeDate)
   const evidenceMode = options.evidenceMode ?? 'live_current'
   const activeClause = evidenceMode === 'live_current' ? 'AND active = 1' : ''
@@ -1727,8 +1944,9 @@ export async function loadTradingRestrictionBuckets(
     for (const row of results ?? []) {
       const symbol = cleanSymbol(row.symbol)
       if (!symbol || !isHardRestrictionType(row.restriction_type, row.source)) continue
-      hardBlockedSymbols.add(symbol)
-      addSourceCount(hardSourceCounts, row.source || 'canonical_trading_restrictions')
+      const source = row.source || 'canonical_trading_restrictions'
+      recordHardSymbolSource(symbol, source)
+      addSourceCount(hardSourceCounts, source)
     }
   } catch {
     // Canonical restriction details are additive; continue with governance/KV hard sources.
@@ -1749,8 +1967,9 @@ export async function loadTradingRestrictionBuckets(
     for (const row of results ?? []) {
       const symbol = cleanSymbol(row.symbol)
       if (!symbol) continue
-      hardBlockedSymbols.add(symbol)
-      addSourceCount(hardSourceCounts, row.source || 'stock_trading_restrictions')
+      const source = row.source || 'stock_trading_restrictions'
+      recordHardSymbolSource(symbol, source)
+      addSourceCount(hardSourceCounts, source)
     }
   } catch {
     // Older D1 snapshots may not carry restriction_type.
@@ -1763,9 +1982,14 @@ export async function loadTradingRestrictionBuckets(
       ['market:punished_stocks', currentKv.punished],
       ['market:tpex_punished_stocks', currentKv.tpexPunished],
     ] as const) {
-      for (const symbol of symbols) hardBlockedSymbols.add(symbol)
+      for (const symbol of symbols) recordHardSymbolSource(symbol, key)
       if (symbols.length) addSourceCount(hardSourceCounts, key, symbols.length)
     }
+  }
+
+  const hardSourcesBySymbol: Record<string, string[]> = {}
+  for (const symbol of [...hardSourceSetsBySymbol.keys()].sort()) {
+    hardSourcesBySymbol[symbol] = [...hardSourceSetsBySymbol.get(symbol)!].sort()
   }
 
   return {
@@ -1773,6 +1997,7 @@ export async function loadTradingRestrictionBuckets(
     riskEvidenceSymbols: allRestrictions.symbols,
     sourceCounts: allRestrictions.sourceCounts,
     hardSourceCounts,
+    hardSourcesBySymbol,
     freshness: allRestrictions.freshness,
     evidenceStatus: restrictionEvidenceStatus(
       evidenceMode,

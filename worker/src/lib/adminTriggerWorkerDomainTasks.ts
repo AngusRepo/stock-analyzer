@@ -852,6 +852,11 @@ export function buildAdminWorkerDomainTaskMap(
       const m = new Date().getUTCMinutes()
       const open = h >= 9 && (h < 13 || (h === 13 && m <= 30))
       if (!open && !c.req.query('force')) return Promise.resolve('SKIPPED: 非台股盤中時段，請加 force=1')
+      // board#236 PR-B: non-blocking intraday gateway keep-warm (< 15m interval, KV-throttled to 9m).
+      const keepWarm = import('./executionGatewayKeepWarm')
+        .then(({ maybeKeepWarmExecutionGateway }) => maybeKeepWarmExecutionGateway(c.env, { phase: 'intraday' }))
+        .catch(() => {})
+      try { c.executionCtx.waitUntil(keepWarm) } catch { /* non-Workers test context */ }
       return deps.runIntradayCheck()
     },
     'eod-exit': () => {

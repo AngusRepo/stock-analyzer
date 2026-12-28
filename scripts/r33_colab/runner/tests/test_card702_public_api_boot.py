@@ -161,6 +161,9 @@ class FakePublicApiState:
         self.delete_ignore: bool = False
         self.get_error_queue: list[Exception | int] = []  # e.g. [500, requests.Timeout("..."), 404]
         self.get_always_error: Exception | int | None = None
+        self.list_fail_after_post: Exception | int | None = None  # Card #996 SA Rule 1 test hook
+        self.list_inject_runtimes_after_post: list[dict[str, Any]] | None = None
+        self.assigned_accelerator: str | None = None
         self.usage_balance_cu: float = 2000.0
         self.usage_balance_static: bool = False
         self.usage_force_active_assignments: int | None = None
@@ -179,7 +182,7 @@ class FakePublicApiState:
             },
             "runtimeSpec": {
                 "variant": PUBLIC_API_VARIANT_L4,
-                "accelerator": PUBLIC_API_ACCELERATOR_L4,
+                "accelerator": self.assigned_accelerator or PUBLIC_API_ACCELERATOR_L4,
                 "shape": PUBLIC_API_SHAPE_STANDARD,
             },
             "_tunnel_endpoint": f"gpu-l4-tunnel-{runtime_id[-6:]}",
@@ -282,8 +285,27 @@ class FakePublicApiState:
 
         if method == "GET" and path == "runtimes":
             self.list_calls += 1
+            if self.post_calls and self.list_fail_after_post is not None:
+                err = self.list_fail_after_post
+                if isinstance(err, Exception):
+                    raise err
+                code = int(err)
+                resp.status_code = code
+                resp._content = json.dumps(
+                    {
+                        "error": {
+                            "code": code,
+                            "status": "PERMISSION_DENIED" if code == 403 else "UNAVAILABLE",
+                            "message": f"Injected list_runtimes HTTP {code} for {CANARY_ACCOUNT_EMAIL}",
+                        }
+                    }
+                ).encode("utf-8")
+                return resp
             resp.status_code = 200
-            resp._content = json.dumps({"runtimes": list(self.runtimes.values())}).encode("utf-8")
+            items = list(self.runtimes.values())
+            if self.post_calls and self.list_inject_runtimes_after_post is not None:
+                items = list(self.list_inject_runtimes_after_post)
+            resp._content = json.dumps({"runtimes": items}).encode("utf-8")
             return resp
 
         if method == "GET" and path.startswith("runtimes/"):
@@ -814,6 +836,7 @@ def _build_fixture(
         public_api_sessions_store_path=sessions_store,
         public_api_watchdog_enabled=watchdog_enabled,
         public_api_watchdog_launchd=False,
+        gpu_type="L4",
     )
     grant = AuthGrant(
         grant_id=f"grant-{uuid.uuid4().hex[:8]}",
@@ -1399,9 +1422,14 @@ def test_independent_watchdog_deletes_vm_after_runner_kill_9(tmp_path: Path) -> 
             "time.sleep(60)\n",
             encoding="utf-8",
         )
+        fake_bin = tmp_path / "_fake_osascript_bin_kill9"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        (fake_bin / "osascript").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (fake_bin / "osascript").chmod(0o755)
         env = {
             **os.environ,
             "HOME": str(fake_home),
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             "PYTHONPATH": str(repo_root),
             "COLAB_PUBLIC_API_QUOTA_PROJECT": CANARY_QUOTA_PROJECT,
         }
@@ -1496,6 +1524,7 @@ def test_watchdog_mac_sleep_and_reboot_recovery_with_zero_secret_plist(tmp_path:
         api_client=client,
         time_fn=clock.epoch,
         sleep_fn=clock.sleep,
+        notify_fn=lambda *_: False,
     )
     assert res["action"] == "force_deleted"
     assert res["verified"] is True
@@ -1515,7 +1544,11 @@ def test_watchdog_mac_sleep_and_reboot_recovery_with_zero_secret_plist(tmp_path:
         sessions_store_path=sessions_store,
     )
     swept = reconcile_expired_watchdogs_under_runs_root(
-        tmp_path / "runs", api_client=client, time_fn=clock.epoch, sleep_fn=clock.sleep
+        tmp_path / "runs",
+        api_client=client,
+        time_fn=clock.epoch,
+        sleep_fn=clock.sleep,
+        notify_fn=lambda *_: False,
     )
     assert len(swept) == 1 and swept[0]["verified"] is True
     assert rt2.endpoint in api_state.delete_calls
@@ -2062,13 +2095,13 @@ def test_f2_post_timeout_and_get_500_never_disarms_watchdog(tmp_path: Path) -> N
     assert st_doc["vm_verification_status"] == "unconfirmed"
 
 
-@pytest.mark.parametrize("status_code", [400, 403, 429])
+@pytest.mark.parametrize("status_code", [400, 403])
 def test_f2_explicit_4xx_rejection_disarms_cleanly_and_preserves_original_error(
     tmp_path: Path, status_code: int
 ) -> None:
     """CR r1 F2 + r2 F1 + Suggestion 2 + Wei 12/26 AQ Rule 5:
     Direct POST 4xx (excl. 408/409) sets `post_rejected=True`, disarms watchdog immediately & clears pending_session.
-    - 400 / 429 raise original `PublicApiHttpError` directly.
+    - 400 raises original `PublicApiHttpError` directly (429 = no capacity, see test_cr972_runner.py).
     - 403 records global BLOCKED in `boot_attempts.jsonl` and raises `BootAbuseBlockedError` with original 403 as `__cause__`!
     """
     from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError
@@ -2152,10 +2185,12 @@ def test_f2_http_409_already_exists_is_not_disarmed_as_4xx_and_attaches_existing
 
 
 def test_f2_503_boot_error_preserves_original_error_not_gone_error(tmp_path: Path) -> None:
-    """CR r1 F2 + Suggestion 2: HTTP 503 (uncertain server error) settles 5 min and preserves original 503 as __cause__ (NOT GoneError)."""
+    """CR r1 F2 + Suggestion 2 + Card #996 SA Rule 1(3): HTTP 503 when `list_runtimes()` is unreadable
+    settles 5 min and preserves original 503 as __cause__ (NOT GoneError)."""
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
     api_state.post_fail_503_no_create = True
+    api_state.list_fail_after_post = 503
     cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
     transport = FaithfulFakeColabCliTransport(
         api_state=api_state,
@@ -2416,7 +2451,8 @@ def test_f3_watchdog_delete_200_but_get_still_200_keeps_retrying_and_notifies(tm
     )
     assert res["verified"] is True
     assert res["attempts"] == 6
-    assert len(notifications) == 1  # Fired notification on 5th consecutive failure!
+    assert any("Failed 5x" in m for _, m in notifications)  # Fired notification on 5th consecutive failure!
+    assert any("Watchdog Force-Deleted" in t for t, _ in notifications)  # Also notified on verified shutdown!
     assert not is_session_registered_in_cli_store("sv-still200", sessions_store_path=sessions_store)
     assert _scan_dir_for_secrets(run_dir) == []
 
@@ -3457,6 +3493,7 @@ def test_r2_s4_watchdog_persists_triggered_deleted_status_before_launchctl_booto
         backoff_s=(0.0,),
         sleep_fn=clock.sleep,
         now_fn=clock.now,
+        notify_fn=lambda *_: False,
         unload_with_launchctl=True,
     )
     assert res["verified"] is True
@@ -4555,6 +4592,7 @@ def test_r4_1_watchdog_403_on_delete_records_global_block_and_surfaces_persist_f
         backoff_s=(0.0, 0.0),
         sleep_fn=lambda _: None,
         now_fn=lambda: now_dt,
+        notify_fn=lambda *_: False,
     )
     assert res["verified"] is True
     assert client.delete_calls == 2  # Did NOT skip shutdown after 403!
@@ -5422,10 +5460,13 @@ def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None
     Any 1-byte drift between `stock-analyzer/scripts/r33_colab/runner/` and
     `colab-mining/work/942-shared-boot-files/` MUST turn RED immediately!
     """
+    # `boot_ledger.py` and `public_api.py` stay byte-exact with Card #942 r2.1;
+    # `public_api_watchdog.py` includes Card #992 §5 (30h ceiling) + CR r1 Mandatory #8
+    # (gui/<uid> -> user/<uid> fallback, --dry-load-test, Card+Discord primary notifications).
     expected_hashes = {
         "boot_ledger.py": "ee1ae3ef151330a2ae36e24141330047b13bc36f60c2a2a840a72d47a5e12122",
         "public_api.py": "0ab47e7cbba4453c5588f6de49294a4b50f6c26a4a4edc4a3dd423fe9c17ae34",
-        "public_api_watchdog.py": "aea0ded590d68722a1f65646c6d4c9aaf5405059769e968f8c606c043629fc77",
+        "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     runner_dir = Path(__file__).resolve().parents[1]
     for filename, want_sha in expected_hashes.items():
@@ -5453,6 +5494,8 @@ def test_r4_4_h1_503_no_vm_then_watchdog_deadline_writes_machine_stopped_and_unb
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
     api_state.post_fail_503_no_create = True
+    # Card #996 SA Rule 1(3): post-503 list_runtimes unreadable keeps watchdog armed & enters UnconfirmedVmError.
+    api_state.list_fail_after_post = 503
     ledger = tmp_path / "h1_503_ledger.jsonl"
     ledger.write_text("", encoding="utf-8")
 
@@ -5476,6 +5519,8 @@ def test_r4_4_h1_503_no_vm_then_watchdog_deadline_writes_machine_stopped_and_unb
     with pytest.raises(UnconfirmedVmError):
         runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-h1-503")
 
+    api_state.list_fail_after_post = None
+
     wd_state_path = cfg.run_dir / WATCHDOG_STATE_FILENAME
     wd_before = load_watchdog_state(wd_state_path)
     assert wd_before.get("attempt_id"), "watchdog state MUST persist attempt_id matching boot_attempt!"
@@ -5488,6 +5533,7 @@ def test_r4_4_h1_503_no_vm_then_watchdog_deadline_writes_machine_stopped_and_unb
         api_client=_make_api_client(api_state, clock),
         time_fn=clock.epoch,
         sleep_fn=clock.sleep,
+        notify_fn=lambda *_: False,
     )
     assert res["verified"] is True
     assert not api_state.runtimes
@@ -5575,6 +5621,7 @@ def test_r4_4_h1_boot_succeeds_runner_killed_skipping_teardown_then_watchdog_del
         api_client=_make_api_client(api_state, clock),
         time_fn=clock.epoch,
         sleep_fn=clock.sleep,
+        notify_fn=lambda *_: False,
     )
     assert res["verified"] is True
     assert not api_state.runtimes

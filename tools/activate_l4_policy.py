@@ -14,6 +14,10 @@
                   --risk-nested-set SECTION.PATH=JSON and/or --risk-nested-file JSON_MAP). Every
                   parent must exist as a dict and existing keys are never overwritten. Starts /
                   appends / continues like prepare-risk
+  prepare-risk-retired-remove  retired-field removal risk link (board#750 B1): delete explicitly
+                  retired trading:risk_config leaves (--risk-remove SECTION.PATH, e.g.
+                  portfolio.storedRiskV2.foreignNet5dTrigger); refuses live KV-owned fields.
+                  Starts / appends / continues like prepare-risk
   prepare-risk-value  risk value-change link (board#669 / #229): update existing whitelisted
                   trading:risk_config fields (--risk-change section.key=FROM:TO, policy and
                   trading:config unchanged). Starts at the live step / appends / continues like
@@ -283,15 +287,15 @@ def _pop_nested_path(obj, path):
     return True, current.pop(parts[-1])
 
 
-def effective_risk_change_allowed(before, after, declared, *, forward, free=()):
-    """Worker effective risk config before/after one step; only `declared` ('section.path...') and
-    `free` paths may move, and forward the declared paths must show the declared values.
-    Backward the declared paths are not compared at all: the raw KV rollback is already checked
-    by step_writes and the write readback, and the Worker's view of an absent field is its own."""
+def effective_risk_change_allowed(before, after, declared, *, forward, free=(), removed=()):
+    """Worker effective risk config before/after one step; only `declared` ('section.path...'),
+    `free`, and `removed` paths may move. Forward: `declared` paths must show the declared values
+    and `removed` paths must be absent. Backward: declared/removed paths are not compared (raw KV
+    rollback is verified by step_writes and KV readback; every sibling/untouched field must match)."""
     def split(view):
         rest = json.loads(json.dumps(view))
         moved = {}
-        for path in (*declared, *free):
+        for path in (*declared, *free, *removed):
             present, value = _pop_nested_path(rest, path)
             if present:
                 moved[path] = value
@@ -300,7 +304,11 @@ def effective_risk_change_allowed(before, after, declared, *, forward, free=()):
     rest_after, moved_after = split(after)
     if rest_before != rest_after:
         return False
-    return not forward or all(path in moved_after and moved_after[path] == value for path, value in declared.items())
+    if not forward:
+        return True
+    if any(path not in moved_after or moved_after[path] != value for path, value in declared.items()):
+        return False
+    return all(path not in moved_after for path in removed)
 
 
 def risk_view_expectation(chain, start, target):
@@ -310,21 +318,44 @@ def risk_view_expectation(chain, start, target):
     and `before` was read after the write (the edge cache may show either side): the fields both
     adjacent packets declare may differ from `before`; those the target raw risk_config carries
     must show their target values (forward: the target packet's declared values)."""
-    from services.l4_policy_activation import chain_states, declared_risk_fields
+    from services.l4_policy_activation import chain_states, declared_removed_risk_fields, declared_risk_fields
     if start != target:
         return declared_risk_fields(chain[max(start, target) - 1]['activation']), (), target > start
     raw = chain_states(chain)[target]['trading:risk_config']
     touched = {}
+    removed_touched = []
     for index in (target - 1, target):
         if 0 <= index < len(chain):
-            touched.update(declared_risk_fields(chain[index]['activation']))
+            activation = chain[index]['activation']
+            touched.update(declared_risk_fields(activation))
+            for path in declared_removed_risk_fields(activation):
+                if path not in removed_touched:
+                    removed_touched.append(path)
     declared, free = {}, []
     for path in touched:
         if _has_nested_path(raw, path):
             declared[path] = _get_nested_path(raw, path)
         else:
             free.append(path)
+    for path in removed_touched:
+        if _has_nested_path(raw, path):
+            declared[path] = _get_nested_path(raw, path)
     return declared, tuple(free), True
+
+
+def risk_view_removed_expectation(chain, start, target):
+    """Dotted paths that must be absent in the Worker effective view after step start -> target."""
+    from services.l4_policy_activation import chain_states, declared_removed_risk_fields
+    if start != target:
+        return declared_removed_risk_fields(chain[max(start, target) - 1]['activation'])
+    raw = chain_states(chain)[target]['trading:risk_config']
+    removed = []
+    for index in (target - 1, target):
+        if 0 <= index < len(chain):
+            for path in declared_removed_risk_fields(chain[index]['activation']):
+                if not _has_nested_path(raw, path) and path not in removed:
+                    removed.append(path)
+    return tuple(removed)
 
 
 # The Worker reads trading:risk_config through the KV edge cache (~60 s), so its effective view
@@ -405,37 +436,47 @@ def read_worker_risk_view(fetch, **poll):
     return _poll_worker_risk_view(fetch, lambda view: True, **poll)
 
 
-def wait_for_worker_risk_view(fetch, before, declared, *, forward, free=(), **poll):
+def wait_for_worker_risk_view(fetch, before, declared, *, forward, free=(), removed=(), **poll):
     """Poll the Worker effective risk view until the step's change is visible; bounded.
 
     A view that moved outside the declared fields keeps polling (a stale edge copy) until the
     deadline, then fails."""
     return _poll_worker_risk_view(
-        fetch, lambda view: effective_risk_change_allowed(before, view, declared, forward=forward, free=free), **poll)
+        fetch, lambda view: effective_risk_change_allowed(before, view, declared, forward=forward, free=free, removed=removed), **poll)
 
 
 def verify_worker_risk_step(fetch, before, chain, start, target, **poll):
     """After the writes of one step start -> target: the Worker view shows exactly that step."""
     declared, free, forward = risk_view_expectation(chain, start, target)
-    return wait_for_worker_risk_view(fetch, before, declared, forward=forward, free=free, **poll)
+    removed = risk_view_removed_expectation(chain, start, target)
+    return wait_for_worker_risk_view(fetch, before, declared, forward=forward, free=free, removed=removed, **poll)
 
 
 def verify_risk_step_readbacks(chain, start, target, *, raw_after, worker_after):
-    """Explicit raw-KV + Worker-view readback verification for nested-add links (board#750 B1)."""
+    """Explicit raw-KV + Worker-view readback verification for nested-add and retired-remove links (board#750 B1)."""
     from services.l4_policy_activation import (
         RISK_NESTED_ADD_SCHEMA,
+        RISK_RETIRED_REMOVE_SCHEMA,
         verify_risk_nested_add_readback,
+        verify_risk_retired_remove_readback,
     )
     if target <= 0 or start > target:
         return
     packet = chain[target - 1]
     activation = packet['activation']
-    if activation.get('schema_version') == RISK_NESTED_ADD_SCHEMA:
+    schema = activation.get('schema_version')
+    if schema == RISK_NESTED_ADD_SCHEMA:
         added = activation['risk_config_added_fields']
         verify_risk_nested_add_readback(packet['rollback_risk_config'], packet['next_risk_config'], raw_after, added)
         for path, expected_value in added.items():
             if not _has_nested_path(worker_after, path) or _get_nested_path(worker_after, path) != expected_value:
                 raise RuntimeError('worker_nested_add_readback_mismatch:' + path)
+    elif schema == RISK_RETIRED_REMOVE_SCHEMA:
+        removed = activation['removed_risk_paths']
+        verify_risk_retired_remove_readback(packet['rollback_risk_config'], packet['next_risk_config'], raw_after, removed)
+        for path in removed:
+            if _has_nested_path(worker_after, path):
+                raise RuntimeError('worker_retired_remove_readback_still_present:' + path)
 
 
 STEP_WRITTEN = ('trading_config', 'risk_config')
@@ -461,8 +502,8 @@ def pinned_before_write(expected, current=None, *, include_adaptive=False):
         raise RuntimeError('runtime_configuration_not_pinned_before_write')
 
 
-LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-value',
-                 'prepare-opb', 'prepare-fees',
+LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-retired-remove',
+                 'prepare-risk-value', 'prepare-opb', 'prepare-fees',
                  'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value',
                  'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                  'prepare-intraday-dead-fields',
@@ -472,7 +513,8 @@ LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-nested-add', 'p
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk',
-                                            'prepare-risk-nested-add', 'prepare-risk-value',
+                                            'prepare-risk-nested-add', 'prepare-risk-retired-remove',
+                                            'prepare-risk-value',
                                             'prepare-opb', 'prepare-fees', 'prepare-position',
                                             'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation',
                                             'prepare-circuit-scales', 'prepare-circuit-dead-fields',
@@ -494,6 +536,8 @@ def main():
                         help='prepare-risk-nested-add: an absent nested trading:risk_config field and its JSON value')
     parser.add_argument('--risk-nested-file', type=Path, metavar='NESTED_FIELDS_JSON',
                         help='prepare-risk-nested-add: JSON object mapping dotted risk_config paths to values')
+    parser.add_argument('--risk-remove', action='append', default=[], metavar='SECTION.PATH',
+                        help='prepare-risk-retired-remove: a retired trading:risk_config dotted leaf path to delete')
     parser.add_argument('--risk-change', action='append', default=[], metavar='SECTION.KEY=FROM:TO',
                         help='prepare-risk-value: an existing whitelisted trading:risk_config field change FROM:TO')
     parser.add_argument('--fees-set', action='append', default=[], metavar='KEY=JSON',
@@ -527,6 +571,8 @@ def main():
         raise SystemExit('--risk-change goes with prepare-risk-value, and prepare-risk-value needs it')
     if (bool(args.risk_nested_set) or args.risk_nested_file is not None) != (args.command == 'prepare-risk-nested-add'):
         raise SystemExit('--risk-nested-set / --risk-nested-file go with prepare-risk-nested-add, and prepare-risk-nested-add needs at least one')
+    if bool(args.risk_remove) != (args.command == 'prepare-risk-retired-remove'):
+        raise SystemExit('--risk-remove goes with prepare-risk-retired-remove, and prepare-risk-retired-remove needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
     if args.command in ('grant', 'activate'):
@@ -595,7 +641,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-intraday-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-retired-remove', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-intraday-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -776,6 +822,33 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'risk_config_added_fields': sorted(fields), 'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-risk-retired-remove':
+        from services.l4_release_packet import prepare_policy_risk_retired_remove_packet
+        removed_paths = []
+        for item in args.risk_remove:
+            if not item or item in removed_paths:
+                raise SystemExit('--risk-remove needs distinct SECTION.PATH items')
+            removed_paths.append(item)
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_risk_retired_remove_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                removed_paths=removed_paths, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_risk_retired_remove_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                removed_paths=removed_paths, engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'removed_risk_paths': packet['activation']['removed_risk_paths'], 'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-risk-value':
         from services.l4_release_packet import prepare_policy_risk_value_packet

@@ -454,6 +454,7 @@ class TestF3MacCrashCuReconciliationAndPersistence:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,
@@ -520,6 +521,7 @@ class TestF3MacCrashCuReconciliationAndPersistence:
             cfg.run_dir,
             ImmutableRunRecord(
                 run_key=cfg.run_key, cohort_id=cfg.cohort_id, run_mode=cfg.run_mode, stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha, request_sha256=cfg.request_sha256, lock_sha256=cfg.lock_sha256,
                 code_tar_sha256=code_tar.tar_sha256, shim_sha256=cfg.shim_sha256,
                 image_id=code_tar.modal_app_image_id, stage_cu_cap=cfg.stage_cu_cap,

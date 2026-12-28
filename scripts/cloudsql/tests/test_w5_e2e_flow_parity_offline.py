@@ -5,6 +5,7 @@ Kill-Switch, Financial Redaction, Unreplayable Steps Registry, and Safe-DB Guard
 from __future__ import annotations
 
 import http.client
+import hashlib
 import json
 import socket
 import sys
@@ -528,15 +529,26 @@ def _step(fn: str, **kw):
     return {"phase": "post_market", "function": fn, "status": "ok", "rows_changed": 1, "kv_writes": 0, **kw}
 
 
+@pytest.fixture()
+def _empty_reviewed_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate tests use one-line manifests; the floor (the repo manifest) has its own test."""
+    path = tmp_path / "reviewed.json"
+    path.write_text('{"writes": []}', encoding="utf-8")
+    monkeypatch.setattr(w5, "DEFAULT_EXPECTED_DAILY_WRITES_PATH", path)
+
+
 def _evidence(d1_steps, pg_steps=None, d1_sql=(), pg_sql=(), manifest=None, **meta):
     if manifest is None:
         manifest = {}
     # One manifest line that is already explained, so each test sees only its own blocker.
-    manifest = {"writes": [{"domain": "ops", "sha8": "0", "no_effect_reason": "test"}], **manifest}
+    manifest = {"writes": [{"domain": "ops", "sha8": "0", "no_effect_reason": "test", "signed_by": "claude"}], **manifest}
     pg = {"executed_functions": d1_steps if pg_steps is None else pg_steps, "sql_errors": meta.pop("pg_errors", [])}
+    for key in ("unrecorded_http", "stubbed_calls"):
+        pg[key] = meta.pop(f"pg_{key}", meta.get(key, []))
     return w5._run_evidence({"executed_functions": d1_steps, **meta}, pg, list(d1_sql), list(pg_sql), manifest)
 
 
+@pytest.mark.usefixtures("_empty_reviewed_manifest")
 def test_flow_that_stopped_or_did_nothing_blocks_go() -> None:
     assert _evidence([_step("a::ok")])["blockers"] == []
     assert _evidence([_step("a::f", status="partial", error_code="boom")])["blockers"] == [
@@ -545,6 +557,7 @@ def test_flow_that_stopped_or_did_nothing_blocks_go() -> None:
     assert _evidence([_step("a::kv", rows_changed=0, kv_writes=2)])["blockers"] == []
 
 
+@pytest.mark.usefixtures("_empty_reviewed_manifest")
 def test_missing_inputs_and_missing_manifest_block_go_until_reviewed() -> None:
     http = [{"function": "a::f", "method": "GET", "target": "h/p", "count": 3}]
     stub = [{"function": "a::f", "op": "l4_allocate", "count": 1}]
@@ -573,10 +586,11 @@ def test_missing_inputs_and_missing_manifest_block_go_until_reviewed() -> None:
             _evidence([_step("a::f")], manifest={"accepted_gaps": [bad]})
 
 
+@pytest.mark.usefixtures("_empty_reviewed_manifest")
 def test_swallowed_sql_errors_and_different_results_block_go() -> None:
     err = [{"function": "a::f", "domain": "ops", "sha8": "1"}]
     assert _evidence([_step("a::f")], pg_errors=err)["blockers"] == ["sql_failed_only_on_pg:1"]
-    assert _evidence([_step("a::f")], pg_errors=err, sql_errors=err)["blockers"] == []
+    assert _evidence([_step("a::f")], pg_errors=err, sql_errors=err)["blockers"] == ["sql_failed_on_both:1"]
     cases = [
         (_rec("a::f", "read", "1", rows_digest="x"), _rec("a::f", "read", "1", rows_digest="y"), "read_rows"),
         (_rec("a::f", "read", "1", rows_digest="x", rows_order_digest="p"),
@@ -587,6 +601,81 @@ def test_swallowed_sql_errors_and_different_results_block_go() -> None:
         res = _evidence([_step("a::f")], d1_sql=[left], pg_sql=[right])
         assert res["blockers"] == ["statement_result_mismatch:1"] and res["statement_result_mismatches"][0][kind] == 1
     assert _evidence([_step("a::f")], d1_sql=[cases[0][0]], pg_sql=[cases[0][0]])["blockers"] == []
+
+
+@pytest.mark.usefixtures("_empty_reviewed_manifest")
+def test_paths_only_one_engine_took_block_go() -> None:
+    http = [{"function": "a::f", "method": "GET", "target": "h/p", "count": 1}]
+    stub = [{"function": "a::f", "op": "l4_allocate", "count": 1}]
+    assert _evidence([_step("a::f")], pg_unrecorded_http=http)["blockers"] == ["external_call_on_one_engine_only:GET h/p"]
+    assert _evidence([_step("a::f")], pg_stubbed_calls=stub)["blockers"] == ["external_call_on_one_engine_only:stub l4_allocate"]
+    assert _evidence([_step("a::f")], pg_sql=[_rec("a::f", "read", "7")])["blockers"] == ["statement_only_on_pg:1"]
+
+
+@pytest.mark.usefixtures("_empty_reviewed_manifest")
+def test_every_waiver_needs_a_claude_signature() -> None:
+    for gap in ("stubbed_step:l4_allocate", "flow_without_effect:f", "sql_failed_on_both:1"):
+        with pytest.raises(ValueError, match="requires_claude_signature"):
+            _evidence([_step("a::f")], manifest={"accepted_gaps": [{"gap": gap, "reason": "x"}]})
+    with pytest.raises(ValueError, match="w5_no_effect_reason_requires_claude_signature"):
+        _evidence([_step("a::f")], manifest={"writes": [{"domain": "paper", "sha8": "1", "no_effect_reason": "x"}]})
+
+
+def test_manifest_may_grow_but_not_shrink() -> None:
+    reviewed = json.loads(w5.DEFAULT_EXPECTED_DAILY_WRITES_PATH.read_text(encoding="utf-8"))["writes"]
+    extra = {"domain": "ops", "sha8": "ffffffff", "d1_sql": "DELETE FROM x"}
+    assert not any("incomplete" in b for b in _evidence([_step("a::f")], manifest={"writes": [*reviewed, extra]})["blockers"])
+    dropped = [w for w in reviewed if w["domain"] != "core"]
+    assert "daily_sql_manifest_incomplete:core:13" in _evidence([_step("a::f")], manifest={"writes": dropped})["blockers"]
+
+
+def test_gate_receipt_matches_p5_contract_and_needs_go(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.json"
+    raw.write_text("{}", encoding="utf-8")
+    report = {
+        "mode": "multi_day", "cutover_verdict": "GO", "cutover_blockers": [], "git_sha": "a" * 40, "target": "sv_test_x",
+        "started_at": "2027-01-02T01:00:00Z", "finished_at": "2027-01-02T02:00:00Z", "unexplained_diff_count": 0,
+        "days": ["2026-12-28", "2026-12-29", "2026-12-30"],
+        "domain_rollup": {d: {"unexplained_diff_count": 0} for d in w5.CUTOVER_DOMAINS},
+    }
+    rec = w5.build_w5_gate_receipt(report, raw)
+    assert rec["schema_version"] == "stockvision-w5-e2e-parity-3day-v1" and len(rec["trading_days"]) == 3
+    assert rec["unexplained_diffs"] == 0 and set(rec["unexplained_diffs_by_domain"]) == set(w5.CUTOVER_DOMAINS)
+    assert rec["raw_output_sha256"] == hashlib.sha256(b"{}").hexdigest()
+    for bad in ({"cutover_verdict": "NO_GO"}, {"cutover_blockers": ["x"]}, {"mode": "single"}):
+        with pytest.raises(ValueError, match="w5_gate_receipt_requires_go"):
+            w5.build_w5_gate_receipt({**report, **bad}, raw)
+    for lie in ("formal", "production", "sv_trial_20270102"):
+        with pytest.raises(ValueError, match="w5_receipt_target_must_be_the_local_test_db"):
+            w5._infer_target_label("postgresql://127.0.0.1/sv_test_x", lie)
+
+
+def test_uncovered_statement_blocks_its_domain_and_pattern_stays_strict() -> None:
+    timings = {p: {"status": "ok"} for p in w5.PHASES}
+    reg = w5.build_w5_pg_sql_registry(generated_registry_path=None, allow_handwritten_fallback=False)
+    cov = {"flow_mode": "production", "by_domain": {"market": {"expected_writes": 55, "uncovered_writes": 1}}}
+    _, by_dom = w5._cutover_blockers_attributed(
+        d1_timings=timings, pg_timings=timings, registry=reg, domain_tables={}, coverage=cov
+    )
+    assert by_dom["market"] == ["uncovered_daily_writes:market:1"]
+
+    item = {"domain": "ops", "sha8": "0", "match_mode": "pattern", "d1_sql": "UPDATE scheduler_locks SET owner=? WHERE lock_key IN (?,?)"}
+    other = _rec("a::f", "write", "1", canonical_sql="UPDATE scheduler_locks SET expires_at=? WHERE lock_key IN (?)")
+    assert not w5._manifest_write_matches_record(item, other)
+
+
+def test_replay_uses_the_live_worker_vars() -> None:
+    got = w5._production_worker_vars()
+    for key in ("PAPER_DAILY_PLAN_OWNER", "PAPER_INTRADAY_ENTRY_OWNER", "FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED"):
+        assert got[key]
+    assert "ENVIRONMENT" not in got and not any("://" in v for v in got.values())
+
+
+def test_probe_returns_whole_written_row() -> None:
+    assert w5._returning_all_columns("UPDATE t SET a='RETURNING x' WHERE b=? RETURNING id;") == "UPDATE t SET a='RETURNING x' WHERE b=? RETURNING *"
+    assert w5._returning_all_columns("UPDATE ops.t AS q SET a=s.a FROM ops.s WHERE q.b=s.b", "t").endswith('RETURNING "q".*')
+    assert w5._probe_row_diff_columns([{"id": 1, "v": 2.0}], [{"id": 1, "v": 3.0, "legacy_rowid": 9}], ["id"]) != []
+    assert w5._probe_row_diff_columns([{"id": 1, "v": 2.0}], [{"id": 1, "v": 2.0, "legacy_rowid": 9}], ["id"]) == []
 
 
 def test_kv_delete_and_carry_forward() -> None:
@@ -745,6 +834,7 @@ def test_s62_2_single_statement_fallback_forbidden_for_paper_core_execution() ->
             )
 
 
+@pytest.mark.usefixtures("_empty_reviewed_manifest")
 def test_s62_3_learning_non_blocking_and_cross_domain_function_attribution() -> None:
     # 1) Failure in learning-only write does NOT appear in cutover blockers (only learning_blockers)
     learning_only_manifest = {"writes": [{"domain": "learning", "sha8": "deadbeef"}]}
@@ -809,6 +899,6 @@ def test_s82_7_receipt_metadata_fields_complete() -> None:
 
     lat = w5.build_premarket_latency_receipt(stamped)
     assert lat["receipt_kind"] == "premarket_0845_latency"
-    assert lat["passed"] is True
+    assert lat["passed"] is True and lat["verdict"] == "NO_GO"  # local time is not 08:45 evidence
     for field in ("git_sha", "started_at", "finished_at", "target", "raw_output_sha256"):
         assert lat["receipt"][field]

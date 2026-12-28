@@ -58,6 +58,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.parse
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field, replace
@@ -253,6 +254,8 @@ def _resolve_git_sha(explicit_sha: str | None = None) -> str:
 
 def _infer_target_label(pg_dsn: str, explicit_target: str | None = None) -> str:
     if explicit_target and explicit_target.strip():
+        if explicit_target.strip().lower() in ("formal", "production", "prod", "trial") or explicit_target.startswith("sv_trial"):
+            raise ValueError("w5_receipt_target_must_be_the_local_test_db")  # this tool only ever connects to sv_test_*
         return explicit_target.strip()
     parsed = urllib.parse.urlsplit(pg_dsn)
     db_name = (parsed.path or "").lstrip("/")
@@ -312,11 +315,16 @@ def build_premarket_latency_receipt(
         }
         for d in per_day
     ]
-    passed = all(bool((e["pre_market_deadline_check"] or {}).get("passed")) for e in day_entries)
+    passed = bool(day_entries) and all(bool((e["pre_market_deadline_check"] or {}).get("passed")) for e in day_entries)
+    # SPEC §6.1 #6: 08:45 is measured on Cloud SQL. A local replay can fail this check, never pass it.
+    production = bool(day_entries) and all(
+        bool((e["pre_market_deadline_check"] or {}).get("represents_production_latency")) for e in day_entries
+    )
     payload: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
-        "verdict": "GO" if passed else "NO_GO",
+        "verdict": "GO" if passed and production else "NO_GO",
         "passed": passed,
+        "represents_production_latency": production,
         "days": day_entries,
         "note": LOCAL_LATENCY_NOTE,
     }
@@ -328,6 +336,29 @@ def build_premarket_latency_receipt(
         finished_at=finished_at or str(report.get("finished_at") or _utc_now_iso()),
         target=target or str(report.get("target") or "local_pg16"),
     )
+
+
+W5_GATE_RECEIPT_SCHEMA_VERSION = "stockvision-w5-e2e-parity-3day-v1"  # p5_receipt_schemas.json (PR #981)
+
+
+def build_w5_gate_receipt(report: Mapping[str, Any], raw_output_path: Path) -> dict[str, Any]:
+    """The compact receipt PR #981 reads. Built only from a GO report, so "nothing was compared" cannot pass as 0 diffs."""
+    if report.get("mode") != "multi_day" or report.get("cutover_verdict") != "GO" or report.get("cutover_blockers"):
+        raise ValueError("w5_gate_receipt_requires_go")
+    return {
+        "schema_version": W5_GATE_RECEIPT_SCHEMA_VERSION,
+        "git_sha": report["git_sha"],
+        "started_at": report["started_at"],
+        "finished_at": report["finished_at"],
+        "target": report["target"],
+        "raw_output_sha256": hashlib.sha256(raw_output_path.read_bytes()).hexdigest(),
+        "trading_days": list(report["days"]),
+        "cutover_verdict": report["cutover_verdict"],
+        "unexplained_diffs": int(report["unexplained_diff_count"]),
+        "unexplained_diffs_by_domain": {
+            dom: int(report["domain_rollup"][dom]["unexplained_diff_count"]) for dom in CUTOVER_DOMAINS
+        },
+    }
 
 
 def inject_official_market_data_for_day(
@@ -2909,6 +2940,7 @@ def _run_controller_production_flows(
     cassette: w5c.CassetteReplayer,
     *,
     phases: Sequence[str] = PHASES,
+    allow_missing_http_fallback: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Invoke REAL Controller Python production functions through `d1_client` / `pg_native_routing`.
 
@@ -2944,9 +2976,8 @@ def _run_controller_production_flows(
             )
         except Exception as exc:
             msg = str(exc)
-            if isinstance(exc, (w5c.OutboundNetworkBlockedError, prod_pg_adapter.PgSqlMissingError)):
-                raise
-            if "w5_outbound_network_blocked" in msg or "pg_sql_missing" in msg:
+            blocked = isinstance(exc, w5c.OutboundNetworkBlockedError) or "w5_outbound_network_blocked" in msg
+            if (blocked and not allow_missing_http_fallback) or isinstance(exc, prod_pg_adapter.PgSqlMissingError) or "pg_sql_missing" in msg:
                 raise
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             stmts = runtime.statement_count - before
@@ -2961,6 +2992,7 @@ def _run_controller_production_flows(
                     "statements": stmts,
                     "elapsed_ms": elapsed_ms,
                     "error_type": type(exc).__name__,
+                    **({"error_code": w5c.OUTBOUND_NETWORK_BLOCKED_CODE} if blocked else {}),
                 }
             )
 
@@ -3254,6 +3286,15 @@ def _materialize_ts_pg_registry_path(
     return out_path
 
 
+def _production_worker_vars(wrangler_toml: Path = REPO_ROOT / "worker" / "wrangler.toml") -> dict[str, str]:
+    """The live Worker `[vars]`: without them the replay takes branches production never takes.
+
+    ENVIRONMENT and every URL keep the runner's frozen local values.
+    """
+    variables = tomllib.loads(wrangler_toml.read_text(encoding="utf-8"))["vars"]
+    return {k: str(v) for k, v in variables.items() if k != "ENVIRONMENT" and "://" not in str(v)}
+
+
 def run_production_four_phase_e2e_flow(
     trade_date: str,
     runtime: DualEngineRuntime,
@@ -3306,6 +3347,7 @@ def run_production_four_phase_e2e_flow(
         if runtime.engine == "pg":
             ts_reg_path = _materialize_ts_pg_registry_path(runtime, bundle_cache_dir)
         worker_vars = {
+            **_production_worker_vars(),
             "OFFICIAL_SUPPLEMENTAL_FETCH_MODE": "disabled",
             **(dict(node_variables or {})),
         }
@@ -3371,7 +3413,9 @@ def run_production_four_phase_e2e_flow(
         runtime._sqlite.now_utc_str = day_clock_utc
     if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "fixed_now_utc"):
         runtime._pg_registry.fixed_now_utc = day_clock_utc
-    ctrl_steps, _ = _run_controller_production_flows(trade_date, runtime, cassette)
+    ctrl_steps, _ = _run_controller_production_flows(
+        trade_date, runtime, cassette, allow_missing_http_fallback=allow_missing_http_fallback
+    )
 
     # Execute optional test hooks (e.g. outbound-network kill-switch mutation RED test)
     for phase in PHASES:
@@ -3433,6 +3477,45 @@ def run_production_four_phase_e2e_flow(
     }
 
 
+def _returning_all_columns(sql: str, pg_table: str = "") -> str:
+    """Make a write return every column of the rows it wrote. PG's bare `*` would add `UPDATE ... FROM` columns."""
+    text = sql.strip().rstrip(";").rstrip()
+    masked = re.sub(r"'(?:''|[^'])*'", lambda m: "x" * len(m.group()), text)
+    hits = list(re.finditer(r"\bRETURNING\b", masked, re.IGNORECASE))
+    if hits and masked.count("(", hits[-1].start()) == masked.count(")", hits[-1].start()):
+        text = text[: hits[-1].start()].rstrip()
+    if not pg_table:
+        return f"{text} RETURNING *"
+    m = re.search(rf'\b(?:INTO|UPDATE|FROM)\s+(?:"?\w+"?\.)?"?{re.escape(pg_table)}"?(?:\s+AS\s+"?(\w+)"?)?', text, re.IGNORECASE)
+    return f"{text} RETURNING {_q((m and m.group(1)) or pg_table)}.*"
+
+
+def _probe_row_diff_columns(
+    d1_rows: Sequence[Mapping[str, Any]], pg_rows: Sequence[Mapping[str, Any]], pk_cols: Sequence[str]
+) -> list[str]:
+    """Column names whose written values differ (names only, never values)."""
+    if len(d1_rows) != len(pg_rows):
+        return ["*row_count"]
+    if not d1_rows:
+        return []
+    cols = list(d1_rows[0])
+    missing = [c for c in cols if c not in pg_rows[0]]
+    if missing:
+        return [f"*missing_on_pg:{c}" for c in missing]
+    key_cols = list(pk_cols) or cols
+
+    def _key(row: Mapping[str, Any]) -> str:
+        return repr([float(v) if isinstance(v, int) else v for v in (row[c] for c in key_cols)])
+
+    counts: dict[tuple[str, str], int] = defaultdict(int)
+    for left, right in zip(sorted(d1_rows, key=_key), sorted(pg_rows, key=_key)):
+        _compare_matched_row_pair(
+            tuple(left[c] for c in cols), tuple(right[c] for c in cols), cols,
+            clock_max_skew_seconds=0.0, redact=True, col_code_counts=counts,
+        )
+    return sorted({f"{col}:{code}" for col, code in counts})
+
+
 def run_single_statement_parity_probes(
     *,
     probes: Sequence[Mapping[str, Any]],
@@ -3465,7 +3548,12 @@ def run_single_statement_parity_probes(
             d1_sql = str(probe.get("d1_sql") or "").strip()
             params = list(probe.get("params") or [])
             canon = w5b.canonicalize_sql(d1_sql)
-            sha8 = str(probe.get("sha8") or w5b.sql_sha8(canon))
+            sha8 = w5b.sql_sha8(canon)  # never the probe's own claim: it could name a different statement
+            if probe.get("sha8") and str(probe["sha8"]) != sha8:
+                raise ValueError(f"w5_single_stmt_probe_sha8_mismatch:{dom}:{sha8}")
+            written = w5b.extract_written_tables(canon)
+            if not w5b.is_write_sql(canon) or len(written) != 1:
+                raise ValueError(f"w5_single_stmt_probe_must_write_one_table:{dom}:{sha8}")
             sp_name = f"w5_single_probe_{idx}"
 
             # D1 execution under rolled-back savepoint
@@ -3476,13 +3564,10 @@ def run_single_statement_parity_probes(
             d1_con.execute(f"SAVEPOINT {sp_name}")
             try:
                 exec_d1_sql = w5b.rewrite_sqlite_clock_sql(d1_sql, now_utc_str) if now_utc_str else d1_sql
-                cur = d1_con.execute(exec_d1_sql, params)
-                if cur.description is not None:
-                    cols = [d[0] for d in cur.description]
-                    d1_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-                    d1_changes = len(d1_rows) if w5b.is_write_sql(canon) else 0
-                else:
-                    d1_changes = max(0, int(cur.rowcount or 0))
+                cur = d1_con.execute(_returning_all_columns(exec_d1_sql), params)
+                cols = [d[0] for d in cur.description or ()]
+                d1_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+                d1_changes = len(d1_rows)
             except Exception as exc:
                 d1_error = f"{type(exc).__name__}"
             finally:
@@ -3501,8 +3586,8 @@ def run_single_statement_parity_probes(
                     pcur.execute(f"SAVEPOINT {sp_name}")
                     try:
                         with prod_pg_adapter._open_fidelity_raw_cursor(pg_conn) as fcur:
-                            fcur.execute(hit.pg_sql, hit.params or None)
-                            pg_changes = max(0, int(fcur.rowcount or 0)) if hit.direction == "write" else 0
+                            fcur.execute(_returning_all_columns(hit.pg_sql, written[0]), hit.params or None)
+                            pg_changes = max(0, int(fcur.rowcount or 0))
                             pg_rows = prod_pg_adapter._fetch_normalized_rows(fcur, dom, hit.sha8)
                     except Exception as exc:
                         pg_error = prod_pg_adapter._classify_pg_error_code(exc)
@@ -3514,14 +3599,9 @@ def run_single_statement_parity_probes(
             except Exception as exc:
                 pg_error = str(getattr(exc, "code", "") or type(exc).__name__)
 
-            d1_dig = w5b.result_digests(d1_rows) if d1_rows else ("", "")
-            pg_dig = w5b.result_digests(pg_rows) if pg_rows else ("", "")
-            matched = (
-                not d1_error
-                and not pg_error
-                and d1_changes == pg_changes
-                and d1_dig[0] == pg_dig[0]
-            )
+            pk_cols = [str(r[1]) for r in d1_con.execute(f"PRAGMA table_info({_q(written[0])})") if int(r[5]) > 0]
+            diff_columns = _probe_row_diff_columns(d1_rows, pg_rows, pk_cols)
+            matched = not d1_error and not pg_error and d1_changes == pg_changes and d1_changes > 0 and not diff_columns
             results.append(
                 {
                     "coverage_kind": "single_statement_parity",
@@ -3532,6 +3612,9 @@ def run_single_statement_parity_probes(
                     "pg_changes": pg_changes,
                     "d1_error": d1_error,
                     "pg_error": pg_error,
+                    "canonical_sql": canon,
+                    "diff_columns": diff_columns,
+                    "not_compared_reason": "" if d1_changes or d1_error else "no_row_changed_on_d1",
                     "matched": matched,
                 }
             )
@@ -4256,6 +4339,18 @@ def _manifest_write_matches_record(
     return False
 
 
+def _probe_covers_item(item: Mapping[str, Any], probe: Mapping[str, Any]) -> bool:
+    """A passed probe covers a manifest item only when its real SQL matches that item."""
+    if not bool(probe.get("matched")) or not probe.get("canonical_sql"):
+        return False
+    canon = str(probe["canonical_sql"])
+    rec = w5b.ExecutedSqlRecord(
+        phase="", function="", domain=str(probe.get("domain") or "").strip().lower(), direction="write",
+        sha8=w5b.sql_sha8(canon), canonical_sql=canon, registry_source="single_statement",
+    )
+    return _manifest_write_matches_record(item, rec)
+
+
 def _domains_for_function(
     fn_name: str,
     observed_domains_by_fn: Mapping[str, set[str]],
@@ -4342,17 +4437,12 @@ def _compute_production_coverage(
     }
 
     # Index explicitly verified single-statement parity results (ONLY valid for ops/market/research/learning)
-    ss_passed_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
     ss_all_list: list[dict[str, Any]] = []
     for item in single_statement_parity or []:
         dom = str(item.get("domain") or "").strip().lower()
         if dom in FLOW_REQUIRED_DOMAINS:
             raise ValueError(f"w5_single_stmt_fallback_forbidden_for_domain:{dom}")
-        sha = str(item.get("sha8") or "").strip()
-        rec_out = {**dict(item), "coverage_kind": "single_statement_parity"}
-        ss_all_list.append(rec_out)
-        if dom and sha and bool(item.get("matched")):
-            ss_passed_by_key[(dom, sha)] = rec_out
+        ss_all_list.append({**dict(item), "coverage_kind": "single_statement_parity"})
 
     # Expected daily writes/reads: the reviewed manifest (every statement of a real trading day) plus this run
     expected_writes: dict[tuple[str, str], dict[str, Any]] = {}
@@ -4466,7 +4556,7 @@ def _compute_production_coverage(
         if in_flow:
             dom_slot["flow_covered_writes"] += 1
             flow_covered.append({**summary_item, "coverage_kind": "flow"})
-        elif dom not in FLOW_REQUIRED_DOMAINS and key in ss_passed_by_key:
+        elif dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(info, ss) for ss in ss_all_list):
             dom_slot["single_statement_parity_writes"] += 1
             single_stmt_covered.append({**summary_item, "coverage_kind": "single_statement_parity"})
         else:
@@ -4538,7 +4628,7 @@ def _compute_production_coverage(
 
 
 # Gaps a reviewed manifest may accept with a written reason. Differences between the engines are never on it.
-_ACCEPTABLE_GAP_PREFIXES = ("unrecorded_http:", "stubbed_step:", "flow_without_effect:")
+_ACCEPTABLE_GAP_PREFIXES = ("unrecorded_http:", "stubbed_step:", "flow_without_effect:", "sql_failed_on_both:")
 
 
 def _run_evidence(
@@ -4593,6 +4683,18 @@ def _run_evidence(
     for _fn, dom, _sha in sorted(d1_err - pg_err):
         domain_blockers[dom].append(f"sql_failed_only_on_d1:{len(d1_err - pg_err)}")
 
+    for _fn, dom, sha in sorted(d1_err & pg_err):
+        domain_blockers[dom].append(f"sql_failed_on_both:{sha}")  # same failure twice is still nothing compared
+
+    # An external call or stub only one engine reached means the two runs took different paths.
+    def _external(meta: Mapping[str, Any]) -> set[tuple[str, str]]:
+        return {
+            (str(i.get("function") or ""), f"{i['method']} {i['target']}") for i in meta.get("unrecorded_http") or []
+        } | {(str(i.get("function") or ""), f"stub {i['op']}") for i in meta.get("stubbed_calls") or []}
+
+    for fn_full, what in sorted(_external(d1_meta) ^ _external(pg_meta)):
+        _add_fn_blocker(fn_full, f"external_call_on_one_engine_only:{what}")
+
     unrecorded_http_by_gap: dict[str, set[str]] = defaultdict(set)
     for item in d1_meta.get("unrecorded_http") or []:
         gap_str = f"unrecorded_http:{item['method']} {item['target']}"
@@ -4613,6 +4715,11 @@ def _run_evidence(
 
     mismatches: list[dict[str, Any]] = []
     d1_by, pg_by = _by_key(d1_sql), _by_key(pg_sql)
+    pg_only: dict[str, int] = defaultdict(int)
+    for _fn, dom, _sha in set(pg_by) - set(d1_by):
+        pg_only[dom] += 1
+    for dom, cnt in pg_only.items():
+        domain_blockers[dom].append(f"statement_only_on_pg:{cnt}")
     for key in sorted(set(d1_by) & set(pg_by)):
         left, right = d1_by[key], pg_by[key]
         kinds: dict[str, int] = defaultdict(int)
@@ -4647,6 +4754,16 @@ def _run_evidence(
 
     if not (expected_daily_sql or {}).get("writes"):
         global_blockers.append("daily_sql_manifest_missing")
+    else:
+        # The reviewed repo manifest is the floor: later exports may add statements, nobody may drop one.
+        reviewed = json.loads(DEFAULT_EXPECTED_DAILY_WRITES_PATH.read_text(encoding="utf-8"))["writes"]
+        given = {(str(i.get("domain") or "").lower(), str(i.get("sha8") or "")) for i in expected_daily_sql["writes"]}
+        dropped: dict[str, int] = defaultdict(int)
+        for i in reviewed:
+            if (str(i["domain"]), str(i["sha8"])) not in given:
+                dropped[str(i["domain"])] += 1
+        for dom, cnt in dropped.items():
+            domain_blockers[dom].append(f"daily_sql_manifest_incomplete:{dom}:{cnt}")
 
     # SPEC §6.2 #6: Validate accepted_gaps; unrecorded_http MUST be signed by Claude AND the function
     # must still have mutated rows (every write still ran).
@@ -4657,9 +4774,9 @@ def _run_evidence(
         signed_by = str(item.get("signed_by") or item.get("reviewer") or "").strip().lower()
         if not gap.startswith(_ACCEPTABLE_GAP_PREFIXES) or not reason:
             raise ValueError(f"w5_accepted_gap_invalid:{gap[:80]}")
+        if signed_by != "claude":
+            raise ValueError(f"w5_accepted_gap_invalid:requires_claude_signature:{gap[:80]}")
         if gap.startswith("unrecorded_http:"):
-            if signed_by != "claude":
-                raise ValueError(f"w5_accepted_gap_invalid:requires_claude_signature:{gap[:80]}")
             # Verify every calling function that hit this missing HTTP still mutated rows!
             for fn_full in unrecorded_http_by_gap.get(gap, ()):
                 step = d1_step_by_fn.get(fn_full)
@@ -4668,21 +4785,17 @@ def _run_evidence(
         accepted_reasons[gap] = reason
 
     changed_d1_recs = [r for r in d1_sql if r.direction == "write" and r.changes > 0]
-    ss_passed_keys = {
-        (str(ss.get("domain") or "").lower(), str(ss.get("sha8") or ""))
-        for ss in (single_statement_parity or [])
-        if bool(ss.get("matched")) and str(ss.get("domain") or "").lower() not in FLOW_REQUIRED_DOMAINS
-    }
 
     no_effect_by_domain: dict[str, int] = defaultdict(int)
     for item in (expected_daily_sql or {}).get("writes") or []:
         if str(item.get("no_effect_reason") or "").strip():
+            if str(item.get("signed_by") or "").strip().lower() != "claude":
+                raise ValueError(f"w5_no_effect_reason_requires_claude_signature:{item.get('domain')}:{item.get('sha8')}")
             continue
         dom = str(item.get("domain") or "").strip().lower()
-        sha = str(item.get("sha8") or w5b.sql_sha8(str(item.get("d1_sql") or "")))
         if any(_manifest_write_matches_record(item, r) for r in changed_d1_recs):
             continue
-        if dom not in FLOW_REQUIRED_DOMAINS and (dom, sha) in ss_passed_keys:
+        if dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(item, ss) for ss in single_statement_parity or ()):
             continue
         no_effect_by_domain[dom] += 1
     for dom, cnt in sorted(no_effect_by_domain.items()):
@@ -5113,6 +5226,9 @@ def _execute_one_day_on_loaded_engines(
             global_blockers.append("baseline_precision_manifest_missing")
         if only_written_tables:
             global_blockers.append("untouched_tables_not_compared")
+        injected = {t["table"] for t in (official_market_injected or {}).get("tables") or []}
+        if "stock_prices" not in injected:
+            global_blockers.append("official_market_data_missing")  # SPEC §6.2 #4: post-market then has no input
 
     global_blockers = sorted(set(global_blockers))
     domain_blockers_map = {dom: sorted(set(blist)) for dom, blist in domain_blockers_map.items() if blist}
@@ -5953,7 +6069,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="Pre-market PG wall-clock deadline budget in milliseconds.",
     )
     parser.add_argument("--only-written-tables", action="store_true", help="Compare only tables written during replay.")
-    parser.add_argument("--target", help="SPEC §8.2 #7: Receipt target label (e.g. sv_trial_20270102 or production).")
+    parser.add_argument("--target", help="SPEC §8.2 #7: Receipt target label (defaults to the local sv_test_* database name).")
     parser.add_argument("--git-sha", help="SPEC §8.2 #7: Override git SHA recorded in receipt.")
     parser.add_argument(
         "--receipt-kind",
@@ -5962,11 +6078,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--out-json", help="Write structured JSON receipt to this path.")
     parser.add_argument("--out-latency-receipt", help="SPEC §8.2 #7: Write standalone 08:45 latency JSON receipt.")
+    parser.add_argument("--out-gate-receipt", help="PR #981 w5_parity_receipt.json; written only when the verdict is GO (needs --out-json).")
     parser.add_argument("--out-md", help="Write concise Markdown summary to this path.")
     args = parser.parse_args(argv)
 
     # Validate DSN immediately before any file/DB operations
     pnp.assert_safe_local_test_dsn(args.pg_dsn)
+
+    if args.out_gate_receipt:
+        Path(args.out_gate_receipt).unlink(missing_ok=True)  # a stale GO receipt must not survive a NO_GO or crashed run
 
     allowlist: dict[tuple[str, str, str, str], AllowlistEntry] = {}
     if args.explained_allowlist:
@@ -6043,6 +6163,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
         out_j.parent.mkdir(parents=True, exist_ok=True)
         out_j.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
         os.chmod(out_j, 0o600)
+    if args.out_gate_receipt:
+        if not args.out_json:
+            parser.error("--out-gate-receipt requires --out-json")
+        out_g = Path(args.out_gate_receipt)
+        if report["cutover_verdict"] == "GO" and args.days:
+            out_g.parent.mkdir(parents=True, exist_ok=True)
+            out_g.write_text(json.dumps(build_w5_gate_receipt(report, Path(args.out_json)), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.chmod(out_g, 0o600)
     if args.out_latency_receipt:
         lat_receipt = build_premarket_latency_receipt(report)
         out_l = Path(args.out_latency_receipt)

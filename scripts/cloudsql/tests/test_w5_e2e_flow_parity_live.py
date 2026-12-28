@@ -418,6 +418,7 @@ _SYNTHETIC_DAY_GAPS = (
     "daily_sql_manifest_missing",
     "flow_not_completed:",
     "flow_without_effect:",
+    "official_market_data_missing",
     "production_flows_not_run:",
     "stubbed_step:",
     "unrecorded_http:",
@@ -818,6 +819,32 @@ def test_w5_s62_official_market_injection_and_single_stmt_parity_live(tmp_path: 
         assert ss_res[0]["coverage_kind"] == "single_statement_parity"
         assert ss_res[0]["matched"] is True
         assert ss_res[0]["d1_changes"] == 1 and ss_res[0]["pg_changes"] == 1
+
+        # The rows themselves are compared: a wrong value, a wrong column or zero changed rows never counts as covered
+        px_sql = "UPDATE stock_prices SET close = ? WHERE stock_id = ? AND date = ?"
+        for pg_set, sid, want in (("close = $1", 1, True), ("close = $1 + 9", 1, False), ("open = $1", 1, False), ("close = $1", 404, False)):
+            reg_doc = json.loads(reg_path.read_text(encoding="utf-8"))
+            reg_doc["static"].append(
+                {
+                    "domain": "market", "direction": "write", "d1_sql": px_sql, **_loader_fields(px_sql), "returns_id": False,
+                    "pg_sql": f"UPDATE market.stock_prices SET {pg_set} WHERE stock_id = $2 AND date = $3",
+                }
+            )
+            one_reg = tmp_path / "px_reg.json"
+            one_reg.write_text(json.dumps(reg_doc), encoding="utf-8")
+            got = w5.run_single_statement_parity_probes(
+                probes=[{"domain": "market", "d1_sql": px_sql, "params": [777.0, sid, "2026-12-28"]}],
+                sqlite_conns=sqlite_conns,
+                pg_dsn=pg_dsn,
+                pg_registry=w5.build_w5_pg_sql_registry(generated_registry_path=one_reg, allow_handwritten_fallback=False),
+                now_utc_str="2026-12-28 05:30:00",
+            )[0]
+            assert got["matched"] is want, (pg_set, sid, got["diff_columns"], got["pg_error"])
+        with pytest.raises(ValueError, match="w5_single_stmt_probe_sha8_mismatch"):
+            w5.run_single_statement_parity_probes(
+                probes=[{"domain": "ops", "sha8": "deadbeef", "d1_sql": probe_sql, "params": ["a", "b", "c"]}],
+                sqlite_conns=sqlite_conns, pg_dsn=pg_dsn, pg_registry=reg, now_utc_str="2026-12-28 05:30:00",
+            )
 
         # Forbidden for paper/core/execution
         with pytest.raises(ValueError, match="w5_single_stmt_fallback_forbidden_for_domain:paper"):

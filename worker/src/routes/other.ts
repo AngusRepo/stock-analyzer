@@ -6,6 +6,7 @@ import {
   sanitizeDailyRecommendationAuditFields,
 } from '../lib/retentionArchivedDisplay'
 import { Hono } from 'hono'
+import { isWriteFrozenD1, WRITE_FREEZE_MAINTENANCE_BANNER } from '../lib/writeFreeze'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
 import { loadCoreStockIdentitiesByIds, loadMarketPriceHistoryBySymbols } from '../lib/stockIdentityMarketBridge'
@@ -2227,7 +2228,11 @@ market.get('/indices', async (c) => {
   c.header('Cache-Control', `public, max-age=30, stale-while-revalidate=${MARKET_INDICES_STALE_SECONDS}`)
   c.header('X-SV-Cache', cached.revalidating ? `${cached.status}-stale` : cached.status)
   c.header('X-SV-Cache-Age', String(cached.ageSeconds))
-  return c.json(cached.value)
+  return c.json(
+    isWriteFrozenD1(c.env.DB)
+      ? { ...cached.value, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
+      : cached.value,
+  )
 })
 
 market.get('/news', async (c) => {
@@ -2685,7 +2690,12 @@ ml.get('/predict/:stockId', async (c) => {
 // Public: the market fields only (publicMarketRisk). The trading level, regime monitors and outlook are admin-only.
 market.get('/risk', async (c) => {
   c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
-  return c.json(publicMarketRisk(await loadMarketRiskPacket(c)))
+  const payload = publicMarketRisk(await loadMarketRiskPacket(c))
+  return c.json(
+    isWriteFrozenD1(c.env.DB)
+      ? { ...payload, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
+      : payload,
+  )
 })
 
 // GET /api/market/risk/runtime — the full packet, including runtimeRisk (the level Paper buys/halts use).
@@ -4245,6 +4255,7 @@ recommendations.get('/daily', async (c) => {
       resolved_from: resolvedFrom,
       view,
       ...pipelinePayload,
+      ...(isWriteFrozenD1(c.env.DB) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
     })
   }
   const cardDataAsOfDate = String(requestedOrToday)
@@ -4709,6 +4720,7 @@ recommendations.get('/daily', async (c) => {
     latest_funnel_attempt: pipelineSummaries.latest_funnel_attempt ?? null,
     strategy_summary: pipelineSummaries.strategy_summary,
     generated_at: recs[0]?.created_at ?? null,
+    ...(isWriteFrozenD1(c.env.DB) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
   })
 })
 

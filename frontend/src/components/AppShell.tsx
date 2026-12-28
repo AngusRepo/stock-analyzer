@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useLocation } from 'wouter'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -18,6 +18,7 @@ import { isPrimaryAdminUser } from '@/lib/adminAccess'
 import { useAuth } from '@/_core/hooks/useAuth'
 import { prefetchWorkstationRoute } from '@/lib/queryPolicy'
 import { preloadRouteModule } from '@/lib/routeModules'
+import { isMaintenanceWriteFreezeActive, WRITE_FREEZE_EVENT } from '@/lib/writeFreezeState'
 
 type NavItem = {
   label: string
@@ -131,10 +132,20 @@ function AuthButton() {
 export default function AppShell({ children }: { children: ReactNode }) {
   const [location, setLocation] = useLocation()
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [maintenanceWriteFreeze, setMaintenanceWriteFreeze] = useState(() => isMaintenanceWriteFreezeActive())
   const { user, isAuthenticated } = useAuth()
   const queryClient = useQueryClient()
   const isAdmin = isPrimaryAdminUser(user)
   const items = visibleNavItems(isAdmin)
+
+  useEffect(() => {
+    const onWriteFreeze = (event: Event) => {
+      const active = Boolean((event as CustomEvent<{ active?: boolean }>).detail?.active)
+      setMaintenanceWriteFreeze(active)
+    }
+    window.addEventListener(WRITE_FREEZE_EVENT, onWriteFreeze)
+    return () => window.removeEventListener(WRITE_FREEZE_EVENT, onWriteFreeze)
+  }, [])
 
   const prefetchRoute = (href: string) => {
     preloadRouteModule(href)
@@ -198,6 +209,15 @@ export default function AppShell({ children }: { children: ReactNode }) {
       </Sheet>
 
       <main className="sv-app-main sv-stockintelli-page min-h-screen">
+        {maintenanceWriteFreeze ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="border-b border-amber-400/35 bg-amber-500/12 px-4 py-2 text-center text-xs font-medium text-amber-200 md:px-6"
+          >
+            維護中：系統目前為唯讀狀態，部分頁面顯示先前資料，寫入與更新暫停。
+          </div>
+        ) : null}
         {children}
       </main>
     </div>

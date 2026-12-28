@@ -9,9 +9,16 @@ import {
   invalidateWriteFreezeCache,
   parseWriteFreezeRaw,
   WRITE_FREEZE_CACHE_TTL_MS,
+  WRITE_FREEZE_DISCORD_ALERT_COOLDOWN_MS,
   WRITE_FREEZE_ERROR_CODE,
   WRITE_FREEZE_KV_KEY,
+  WRITE_FREEZE_STALE_HOLD_MAX_MS,
+  writeFrozenD1,
 } from './writeFreeze'
+import { readMarketRegimeStateForDate } from './marketRegimeState'
+import { refreshOfficialSourcesIfStale } from './tradingRestrictions'
+import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
+import { signJWT } from './auth'
 import type { Bindings, UpdateQueueMsg } from '../types'
 
 function createTrackingDb() {
@@ -78,13 +85,13 @@ function createMockKv(initial: Record<string, string> = {}, options: { throwOnGe
 function makeTestEnv(kv: KVNamespace, db: D1Database): Bindings {
   return {
     DB: db,
-    DB_CORE: db,
-    DB_MARKET: db,
-    DB_LEARNING: db,
-    DB_RESEARCH: db,
-    DB_PAPER: db,
-    DB_EXECUTION: db,
-    DB_OPS: db,
+    CORE_DB: db,
+    MARKET_DB: db,
+    LEARNING_DB: db,
+    RESEARCH_DB: db,
+    PAPER_DB: db,
+    EXECUTION_DB: db,
+    OPS_DB: db,
     KV: kv,
     STOCKVISION_AUTH_TOKEN: 'test-service-token-1019',
     JWT_SECRET: 'test-jwt-secret-1019-padding-bytes-0000',
@@ -184,7 +191,10 @@ test('Worker Admin API, Queue, and Scheduled entrypoints perform 0 DB writes whe
   }
   assert.equal(queries.length, 0, 'HTTP write routes must execute 0 DB queries while frozen')
 
-  // 2. Worker Queue consumer -> ack without retry or DB writes.
+  // 2. Worker Queue consumer -> ack without retry or DB writes, logging full message payloads for replay.
+  const queueWarnings: string[] = []
+  const origWarn = console.warn
+  console.warn = (...args: unknown[]) => { queueWarnings.push(args.map(String).join(' ')) }
   const acked: string[] = []
   const retried: string[] = []
   const batch = {
@@ -201,7 +211,7 @@ test('Worker Admin API, Queue, and Scheduled entrypoints perform 0 DB writes whe
       {
         id: 'msg-2',
         timestamp: new Date(),
-        attempts: 1,
+        attempts: 2,
         body: { type: 'active8_callback_settlement', triggerTime: '2026-12-27' } as unknown as UpdateQueueMsg,
         ack: () => acked.push('msg-2'),
         retry: () => retried.push('msg-2'),
@@ -217,10 +227,22 @@ test('Worker Admin API, Queue, and Scheduled entrypoints perform 0 DB writes whe
     passThroughOnException() {},
   } as unknown as ExecutionContext
 
-  await workerEntrypoint.queue(batch, env, ctx)
+  try {
+    await workerEntrypoint.queue(batch, env, ctx)
+  } finally {
+    console.warn = origWarn
+  }
   assert.deepEqual(acked, ['msg-1', 'msg-2'])
   assert.deepEqual(retried, [])
   assert.equal(queries.length, 0, 'Queue consumer must execute 0 DB queries while frozen')
+  const droppedLog = queueWarnings
+    .map((line) => { try { return JSON.parse(line) } catch { return null } })
+    .find((entry) => entry?.event === 'write_freeze_queue_dropped')
+  assert.ok(droppedLog, 'Queue drop must log structured write_freeze_queue_dropped payload')
+  assert.deepEqual(droppedLog.messages, [
+    { id: 'msg-1', attempts: 1, body: { type: 'update_batch', stockIds: [1], triggerTime: '2026-12-27' } },
+    { id: 'msg-2', attempts: 2, body: { type: 'active8_callback_settlement', triggerTime: '2026-12-27' } },
+  ])
 
   // 3. Worker Scheduled / Cron -> skip cleanly with 0 DB writes & 0 waitUntil tasks.
   const cronEvent = { cron: '*/1 1-5 * * 1-5', scheduledTime: Date.now() } as ScheduledEvent
@@ -326,4 +348,279 @@ test('KV read failure allows writes (fail-open) and absent flag leaves intraday 
 
 test('clearWriteFreezeFlag throws when KV binding is missing', async () => {
   await assert.rejects(() => clearWriteFreezeFlag({}), /kv_binding_missing/)
+})
+
+test('Cached flag plus the 60 s KV edge cache expires inside the 120 s propagation wait', () => {
+  assert.ok(WRITE_FREEZE_CACHE_TTL_MS + 60_000 <= 90_000)
+})
+
+test('SA #2 & #3: KV outage after reading frozen holds freeze up to 6h, throttles Discord to 30m, expires after 6h, and exposes status fields', async () => {
+  invalidateWriteFreezeCache()
+  const baseNow = Date.now()
+  let now = baseNow
+  let failKv = false
+  const kv = {
+    async get(key: string) {
+      if (key !== WRITE_FREEZE_KV_KEY) return null
+      if (failKv) throw new TypeError('kv_backend_down')
+      return JSON.stringify({ frozen: true, at: '2026-12-28T00:00:00Z' })
+    },
+    async put() {},
+    async delete() {},
+  } as unknown as KVNamespace
+  const alerts: string[] = []
+  const warnings: string[] = []
+  const env = {
+    ...makeTestEnv(kv, createTrackingDb().db),
+    DISCORD_WEBHOOK_URL: 'https://discord.example.test/webhook',
+  } as Bindings
+
+  // 0. Never-frozen KV failure fails open with NO Discord alert.
+  const neverFrozenKv = createMockKv({}, { throwOnGet: new Error('routine_jitter') }).kv
+  const routineFail = await checkWriteFreeze(
+    { KV: neverFrozenKv, DISCORD_WEBHOOK_URL: 'https://discord.example.test/webhook' },
+    {
+      nowMs: () => now,
+      logger: { warn: () => {} },
+      sendDiscordAlert: (_url, msg) => { alerts.push(msg) },
+    },
+  )
+  assert.equal(routineFail.frozen, false)
+  assert.equal(routineFail.lastSuccessfulReadAtUtc, null)
+  assert.equal(routineFail.lastError, 'Error')
+  assert.equal(alerts.length, 0, 'Routine KV outage without prior freeze must NOT send Discord')
+
+  // 1. Successful read observes frozen=true.
+  const initial = await checkWriteFreeze(env, {
+    nowMs: () => now,
+    logger: { warn: (m) => warnings.push(String(m)) },
+    sendDiscordAlert: (_url, msg) => { alerts.push(msg) },
+  })
+  assert.equal(initial.frozen, true)
+  const lastOkUtc = initial.lastSuccessfulReadAtUtc
+  assert.ok(lastOkUtc && lastOkUtc.endsWith('Z'))
+  assert.equal(initial.lastError, null)
+
+  // 2. KV fails after cache expiry (within 6h) -> MUST hold freeze and send 1 Discord alert.
+  failKv = true
+  now += WRITE_FREEZE_CACHE_TTL_MS + 1_000
+  const held1 = await checkWriteFreeze(env, {
+    nowMs: () => now,
+    logger: { warn: (m) => warnings.push(String(m)) },
+    sendDiscordAlert: (_url, msg) => { alerts.push(msg) },
+  })
+  assert.equal(held1.frozen, true)
+  assert.equal(held1.rawState, 'kv_error_hold_freeze')
+  assert.equal(held1.staleFreezeHeld, true)
+  assert.equal(held1.lastSuccessfulReadAtUtc, lastOkUtc)
+  assert.equal(held1.lastError, 'TypeError')
+  assert.ok(held1.lastErrorAtUtc?.endsWith('Z'))
+  assert.equal(alerts.length, 1)
+
+  // 3. Another KV failure 10 min later (< 30 min cooldown) -> still frozen, NO 2nd Discord alert.
+  now += 10 * 60_000
+  const held2 = await checkWriteFreeze(env, {
+    nowMs: () => now,
+    logger: { warn: (m) => warnings.push(String(m)) },
+    sendDiscordAlert: (_url, msg) => { alerts.push(msg) },
+  })
+  assert.equal(held2.frozen, true)
+  assert.equal(alerts.length, 1, 'Discord alerts must be capped to 1 per 30 minutes per service')
+
+  // 4. After 30 min cooldown (still <= 6h) -> still frozen, sends 2nd Discord alert.
+  now += WRITE_FREEZE_DISCORD_ALERT_COOLDOWN_MS
+  const held3 = await checkWriteFreeze(env, {
+    nowMs: () => now,
+    logger: { warn: (m) => warnings.push(String(m)) },
+    sendDiscordAlert: (_url, msg) => { alerts.push(msg) },
+  })
+  assert.equal(held3.frozen, true)
+  assert.equal(alerts.length, 2)
+
+  // 5. Status endpoint reports last_successful_read_at_utc & last_error while holding freeze (without firing real network fetch).
+  const statusEnv = { ...env, DISCORD_WEBHOOK_URL: undefined } as Bindings
+  const statusRes = await app.request(
+    '/api/admin/trigger-health',
+    { method: 'GET', headers: { Authorization: 'Bearer test-service-token-1019' } },
+    statusEnv,
+  )
+  assert.equal(statusRes.status, 200)
+  const statusBody = await statusRes.json() as Record<string, any>
+  assert.equal(statusBody.write_freeze.last_successful_read_at_utc, lastOkUtc)
+  assert.equal(statusBody.write_freeze.last_error, 'TypeError')
+  assert.ok(typeof statusBody.write_freeze.last_error_at_utc === 'string')
+
+  // 6. Past 6h cap -> recovers to writable (frozen=false) and emits expiry Discord alert.
+  now = baseNow + WRITE_FREEZE_STALE_HOLD_MAX_MS + 60_000
+  const expired = await checkWriteFreeze(env, {
+    nowMs: () => now,
+    logger: { warn: (m) => warnings.push(String(m)) },
+    sendDiscordAlert: (_url, msg) => { alerts.push(msg) },
+  })
+  assert.equal(expired.frozen, false)
+  assert.equal(expired.rawState, 'kv_error_freeze_hold_expired')
+  assert.equal(expired.staleFreezeHeld, false)
+  assert.equal(alerts.length, 3)
+  assert.match(alerts[2], /6 小時/)
+})
+
+test('SA #5: Home and Holdings pages stay readable with stale data + maintenance marker and 0 DB writes when frozen', async () => {
+  invalidateWriteFreezeCache()
+  const writeAttempts: string[] = []
+  const db = {
+    prepare(sql: string) {
+      if (/^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i.test(sql)) {
+        writeAttempts.push(sql)
+      }
+      const stmt = {
+        bind() { return stmt },
+        async first() {
+          if (/FROM paper_accounts/i.test(sql)) {
+            return { id: 1, cash: 500000, initial_cash: 1000000 }
+          }
+          if (/FROM paper_settlements/i.test(sql)) {
+            return { unsettled_buy_amount: 0, unsettled_sell_amount: 0, invalid_amount_rows: 0 }
+          }
+          if (/FROM market_risk/i.test(sql)) {
+            return { date: '2026-12-24', risk_level: 'low', twii_close: 23000, twii_ma20: 22800, twii_bias: 0.88 }
+          }
+          if (/SELECT COUNT\(\*\) as cnt FROM daily_recommendations/i.test(sql)) {
+            return { cnt: 0 }
+          }
+          if (/SELECT date FROM daily_recommendations/i.test(sql)) {
+            return { date: '2026-12-24' }
+          }
+          return null
+        },
+        async all() {
+          if (/FROM paper_positions/i.test(sql)) {
+            return {
+              success: true,
+              results: [{
+                symbol: '2330',
+                name: '台積電',
+                shares: 1000,
+                avg_cost: 1000,
+                entry_price: 1000,
+                entry_date: '2026-12-20',
+                tp1_price: null,
+                tp2_price: null,
+                tp1_hit: 0,
+                initial_stop: 950,
+                trailing_stop: 960,
+                trade_lifecycle_json: null,
+              }],
+            }
+          }
+          if (/FROM canonical_market_index_daily/i.test(sql)) {
+            return { success: true, results: [{ date: '2026-12-24', close: 23000 }] }
+          }
+          return { success: true, results: [] }
+        },
+        async run() {
+          writeAttempts.push(`RUN:${sql}`)
+          return { success: true, meta: { changes: 0 } }
+        },
+      }
+      return stmt
+    },
+    async batch() {
+      writeAttempts.push('BATCH')
+      return []
+    },
+  } as unknown as D1Database
+
+  const { kv } = createMockKv({
+    [WRITE_FREEZE_KV_KEY]: JSON.stringify({ frozen: true, at: '2026-12-28T00:00:00Z' }),
+    'trading:config': JSON.stringify({
+      ...DEFAULT_TRADING_CONFIG,
+      exit: {
+        ...DEFAULT_TRADING_CONFIG.exit,
+        swingHardStopPct: -0.07,
+        swingMaxHoldSessions: 10,
+      },
+    }),
+    // Stale official restriction refresh status (would normally trigger refresh + D1 write).
+    'market:trading_restrictions:refresh_status': JSON.stringify({
+      status: 'success',
+      trade_date: '2026-12-20',
+      checked_at: '2026-12-20T00:00:00Z',
+    }),
+    'market_regime_state:date:2026-12-24': JSON.stringify({
+      schema_version: 'market-regime-state-v1',
+      label: 'bull_market',
+      raw_label: 'bull_market',
+      family: 'bull',
+      run_date: '2026-12-24',
+      computed_at: '2026-12-24T06:00:00Z',
+      pushed_at: '2026-12-24T06:05:00Z',
+      source: 'hmm',
+      regime_index: 0,
+      hmm_state: 0,
+      label_zh: '多頭',
+      regime_surface: {},
+      consensus_threshold: 0.5,
+      weight_multipliers: {},
+      regime_evidence: {},
+      transition_guard: {},
+      monitors: {},
+      downstream_contract: {
+        primary_kv_key: 'market_regime_state',
+        legacy_mirror_keys: ['ml:regime', 'ml:regime:meta'],
+        read_policy: 'market_regime_state_first_legacy_fallback',
+      },
+    }),
+  })
+  const env = makeTestEnv(kv, db)
+  const authHeaders = { Authorization: 'Bearer test-service-token-1019' }
+
+  // 1. Holdings page (GET /api/paper/positions): returns 200 with existing holding + 維護中 marker.
+  const posRes = await app.request('/api/paper/positions', { method: 'GET', headers: authHeaders }, env)
+  assert.equal(posRes.status, 200)
+  assert.equal(posRes.headers.get('X-Write-Freeze'), '1')
+  const posBody = await posRes.json() as Record<string, any>
+  assert.equal(posBody.status, 'success')
+  assert.equal(posBody.positions.length, 1)
+  assert.equal(posBody.positions[0].symbol, '2330')
+  assert.equal(posBody.maintenance?.active, true)
+  assert.equal(posBody.maintenance?.label, '維護中')
+
+  // 2. Home page (GET /api/market/risk & GET /api/recommendations/daily?view=card): return 200 + stale data + 維護中 marker.
+  const riskRes = await app.request('/api/market/risk', { method: 'GET' }, env)
+  assert.equal(riskRes.status, 200)
+  assert.equal(riskRes.headers.get('X-Write-Freeze'), '1')
+  const riskBody = await riskRes.json() as Record<string, any>
+  assert.equal(riskBody.maintenance?.active, true)
+  assert.equal(riskBody.maintenance?.label, '維護中')
+
+  const userJwt = await signJWT(
+    { sub: '1', email: 'viewer@example.test', role: 'user', name: 'Viewer', exp: Math.floor(Date.now() / 1000) + 3600 },
+    'test-jwt-secret-1019-padding-bytes-0000',
+  )
+  const recRes = await app.request(
+    '/api/recommendations/daily?view=card',
+    { method: 'GET', headers: { Authorization: `Bearer ${userJwt}` } },
+    env,
+  )
+  assert.equal(recRes.status, 200)
+  assert.equal(recRes.headers.get('X-Write-Freeze'), '1')
+  const recBody = await recRes.json() as Record<string, any>
+  assert.equal(recBody.date, '2026-12-24')
+  assert.equal(recBody.is_stale, true)
+  assert.equal(recBody.maintenance?.active, true)
+  assert.equal(recBody.maintenance?.label, '維護中')
+
+  // 3. Stale refresh helpers degrade cleanly when given write-frozen D1 bindings (no throw, 0 writes).
+  const frozenDb = writeFrozenD1(db)
+  const regime = await readMarketRegimeStateForDate(kv, '2026-12-24', frozenDb)
+  assert.equal(regime?.family, 'bull')
+  const staleRefresh = await refreshOfficialSourcesIfStale(
+    { ...env, DB: frozenDb, MARKET_DB: frozenDb } as Bindings,
+    '2026-12-28',
+    ['official.twse_halt'],
+  )
+  assert.equal(staleRefresh.ok, false)
+  assert.equal(staleRefresh.error, WRITE_FREEZE_ERROR_CODE)
+
+  assert.deepEqual(writeAttempts, [], 'Home/Holdings reads & stale refresh helpers must perform 0 D1 writes while frozen')
 })

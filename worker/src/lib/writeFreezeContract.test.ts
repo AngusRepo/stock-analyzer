@@ -143,13 +143,13 @@ test('CI ratchet behavioral sweep: EVERY non-allowlisted mutating Worker route r
   } as unknown as KVNamespace
   const env = {
     DB: db,
-    DB_CORE: db,
-    DB_MARKET: db,
-    DB_LEARNING: db,
-    DB_RESEARCH: db,
-    DB_PAPER: db,
-    DB_EXECUTION: db,
-    DB_OPS: db,
+    CORE_DB: db,
+    MARKET_DB: db,
+    LEARNING_DB: db,
+    RESEARCH_DB: db,
+    PAPER_DB: db,
+    EXECUTION_DB: db,
+    OPS_DB: db,
     KV: kv,
     STOCKVISION_AUTH_TOKEN: 'test-token',
   } as unknown as Bindings
@@ -179,6 +179,68 @@ test('CI ratchet behavioral sweep: EVERY non-allowlisted mutating Worker route r
 
   assert.ok(checkedCount >= 80, `Expected comprehensive sweep of mutating Worker routes, checked only ${checkedCount}`)
   assert.equal(dbCalls, 0, 'Zero DB calls allowed across entire frozen mutating route sweep')
+})
+
+test('CI ratchet behavioral sweep: no GET route can send a write statement to any D1 binding while frozen', async () => {
+  invalidateWriteFreezeCache()
+  const writes: string[] = []
+  let route = ''
+  let reads = 0
+  const statement = {
+    bind() { return statement },
+    async first() { return null },
+    async all() { return { results: [], success: true, meta: {} } },
+    async run() { return { results: [], success: true, meta: { changes: 0 } } },
+    async raw() { return [] },
+  }
+  const db = {
+    prepare(sql: string) {
+      if (/^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i.test(sql)) writes.push(`${route}: ${sql.trim().slice(0, 60)}`)
+      else reads += 1
+      return statement
+    },
+    async batch() { return [] },
+    async exec(sql: string) { writes.push(`${route}: ${sql.slice(0, 60)}`) },
+  } as unknown as D1Database
+  const env = {
+    DB: db, CORE_DB: db, MARKET_DB: db, LEARNING_DB: db, OPS_DB: db, EXECUTION_DB: db, PAPER_DB: db, RESEARCH_DB: db,
+    KV: {
+      async get(key: string) {
+        if (key === WRITE_FREEZE_KV_KEY) return JSON.stringify({ frozen: true, at: '2026-12-27T16:00:00Z' })
+        return key.startsWith('oauth:state:') ? '1' : null
+      },
+      async put() {},
+      async delete() {},
+    },
+    STOCKVISION_AUTH_TOKEN: 'test-token',
+    JWT_SECRET: 'test-jwt-secret-padding-bytes-000000',
+  } as unknown as Bindings
+
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(
+    JSON.stringify({ access_token: 'x', id: '1', email: 'a@example.test', name: 'a', picture: '' }),
+    { headers: { 'content-type': 'application/json' } },
+  )) as typeof fetch
+  try {
+    for (const path of new Set(app.routes.filter((r) => r.method === 'GET').map((r) => r.path))) {
+      route = path
+      const background: Promise<unknown>[] = []
+      const concrete = path.replace(/:([A-Za-z0-9_]+)(\{[^}]+\})?/g, '1')
+      await Promise.race([
+        app.request(`${concrete}?code=c&state=s`, { headers: { Authorization: 'Bearer test-token' } }, env, {
+          waitUntil: (p: Promise<unknown>) => { background.push(p) },
+          passThroughOnException() {},
+          props: {},
+        }),
+        new Promise((resolve) => setTimeout(resolve, 1_500)),
+      ])
+      await Promise.race([Promise.allSettled(background), new Promise((resolve) => setTimeout(resolve, 100))])
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.ok(reads > 0, 'The sweep must reach the databases')
+  assert.deepEqual(writes, [])
 })
 
 test('CI ratchet negative self-test: fails RED on unguarded route, unmounted route file, invalid allowlist, or unguarded queue/cron', () => {

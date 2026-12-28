@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 
 from fastapi.testclient import TestClient
@@ -264,3 +265,140 @@ def test_all_cloud_run_job_entrypoints_exit_cleanly_with_zero_db_writes_when_fro
     assert sm_receipt["db_writes"] == 0
 
     assert db_calls == [], f"Zero DB writes allowed across all Cloud Run jobs while frozen, saw {db_calls}"
+
+
+def test_order_requests_do_not_wait_for_a_slow_kv_read(monkeypatch):
+    from fastapi import FastAPI
+
+    release = threading.Event()
+
+    def slow_get(*_args, **_kwargs):
+        release.wait(5)
+        return '{"frozen": true}'
+
+    monkeypatch.setattr(write_freeze.kv_client, "get", slow_get)
+    app = FastAPI()
+    app.add_middleware(write_freeze.WriteFreezeMiddleware)
+    for path in sorted(write_freeze.WRITE_FREEZE_ORDER_PATHS):
+        app.post(path)(lambda: {"ok": True})
+    try:
+        with TestClient(app) as client:
+            for path in sorted(write_freeze.WRITE_FREEZE_ORDER_PATHS):
+                started = time.monotonic()
+                assert client.post(path).status_code == 200
+                assert time.monotonic() - started < 1.0
+            release.set()
+            deadline = time.monotonic() + 3
+            while write_freeze.get_cached_write_freeze_if_fresh() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert client.post("/v1/execute").status_code == 503
+    finally:
+        release.set()
+
+
+def test_order_paths_exist_on_the_live_apps():
+    live = {getattr(r, "path", "") for a in (execution_gateway_app.app, controller_main.app) for r in a.routes}
+    assert write_freeze.WRITE_FREEZE_ORDER_PATHS <= live
+
+
+def test_execution_gateway_reports_write_freeze_only_to_authenticated_callers(monkeypatch):
+    monkeypatch.setattr(execution_gateway_app, "SERVICE_ROLE", "dedicated_execution_gateway")
+    monkeypatch.setattr(execution_gateway_app, "SERVICE_TOKEN", "test-token")
+    monkeypatch.setattr(write_freeze.kv_client, "get", lambda *_a, **_k: '{"frozen": true}')
+    client = TestClient(execution_gateway_app.app)
+    assert client.get("/v1/write-freeze").status_code == 401
+    body = client.get("/v1/write-freeze", headers={"Authorization": "Bearer test-token"}).json()
+    assert body["write_freeze_active"] is True
+
+
+def test_cached_flag_plus_kv_edge_cache_expires_inside_the_120s_propagation_wait():
+    assert write_freeze.WRITE_FREEZE_CACHE_TTL_SECONDS + 60 <= 90
+
+
+def test_sa2_sa3_kv_outage_after_freeze_holds_up_to_6h_throttles_discord_30m_and_reports_status(monkeypatch):
+    clock = [10_000.0]
+    fail_kv = [False]
+    sent_alerts: list[tuple[str, str]] = []
+
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.example.test/webhook")
+    monkeypatch.setattr(write_freeze, "_send_discord_alert", lambda url, msg: sent_alerts.append((url, msg)))
+    monkeypatch.setattr(controller_main, "_CONTROLLER_TOKEN", "test-ctl-secret")
+    monkeypatch.setattr(execution_gateway_app, "SERVICE_ROLE", "dedicated_execution_gateway")
+    monkeypatch.setattr(execution_gateway_app, "SERVICE_TOKEN", "test-gw-token")
+
+    # 0. Routine KV failure (never saw frozen) -> fail-open, NO Discord alert.
+    monkeypatch.setattr(kv_client, "get", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("kv_read_http_failed:503")))
+    s_routine = write_freeze.check_write_freeze(now_monotonic=lambda: clock[0])
+    assert s_routine.frozen is False
+    assert s_routine.last_successful_read_at_utc is None
+    assert s_routine.last_error == "kv_read_http_failed:503"
+    assert sent_alerts == []
+
+    # 1. Reset and read frozen=True successfully.
+    write_freeze.invalidate_write_freeze_cache()
+
+    def flaky_get(key: str, timeout: float = 5.0, *, strict: bool = False):
+        if fail_kv[0]:
+            raise RuntimeError("kv_read_http_failed:502")
+        return '{"frozen": true, "at": "2026-12-28T00:00:00Z"}'
+
+    monkeypatch.setattr(kv_client, "get", flaky_get)
+    s_ok = write_freeze.check_write_freeze(now_monotonic=lambda: clock[0])
+    assert s_ok.frozen is True
+    last_ok_utc = s_ok.last_successful_read_at_utc
+    assert last_ok_utc is not None and last_ok_utc.endswith("Z")
+    assert s_ok.last_error is None
+
+    # 2. KV fails after TTL (within 6h) -> holds freeze, sends 1 Discord alert.
+    fail_kv[0] = True
+    clock[0] += write_freeze.WRITE_FREEZE_CACHE_TTL_SECONDS + 1.0
+    s_held1 = write_freeze.check_write_freeze(now_monotonic=lambda: clock[0])
+    assert s_held1.frozen is True
+    assert s_held1.raw_state == "kv_error_hold_freeze"
+    assert s_held1.stale_freeze_held is True
+    assert s_held1.last_successful_read_at_utc == last_ok_utc
+    assert s_held1.last_error == "kv_read_http_failed:502"
+    assert s_held1.last_error_at_utc is not None
+    assert len(sent_alerts) == 1
+
+    # 3. Within 30-minute cooldown -> still frozen, NO duplicate Discord alert.
+    clock[0] += 600.0
+    s_held2 = write_freeze.check_write_freeze(now_monotonic=lambda: clock[0])
+    assert s_held2.frozen is True
+    assert len(sent_alerts) == 1
+
+    # 4. After 30-minute cooldown -> still frozen, sends 2nd Discord alert.
+    clock[0] += write_freeze.WRITE_FREEZE_DISCORD_ALERT_COOLDOWN_SECONDS
+    s_held3 = write_freeze.check_write_freeze(now_monotonic=lambda: clock[0])
+    assert s_held3.frozen is True
+    assert len(sent_alerts) == 2
+
+    # 5. Controller /model-status and Gateway /v1/write-freeze report last_successful_read_at_utc & last_error.
+    ctl_res = TestClient(controller_main.app).get(
+        "/model-status",
+        headers={"X-Controller-Token": "test-ctl-secret"},
+    )
+    assert ctl_res.status_code == 200
+    ctl_wf = ctl_res.json()["write_freeze"]
+    assert ctl_wf["last_successful_read_at_utc"] == last_ok_utc
+    assert ctl_wf["last_error"] == "kv_read_http_failed:502"
+    assert ctl_wf["last_error_at_utc"] is not None
+
+    gw_res = TestClient(execution_gateway_app.app).get(
+        "/v1/write-freeze",
+        headers={"Authorization": "Bearer test-gw-token"},
+    )
+    assert gw_res.status_code == 200
+    gw_wf = gw_res.json()["write_freeze"]
+    assert gw_wf["last_successful_read_at_utc"] == last_ok_utc
+    assert gw_wf["last_error"] == "kv_read_http_failed:502"
+    assert gw_wf["last_error_at_utc"] is not None
+
+    # 6. Beyond 6h cap -> recovers to writable (frozen=False) and sends Discord alert.
+    clock[0] = 10_000.0 + write_freeze.WRITE_FREEZE_STALE_HOLD_MAX_SECONDS + 60.0
+    s_expired = write_freeze.check_write_freeze(now_monotonic=lambda: clock[0])
+    assert s_expired.frozen is False
+    assert s_expired.raw_state == "kv_error_freeze_hold_expired"
+    assert s_expired.stale_freeze_held is False
+    assert len(sent_alerts) == 3
+    assert "6 小時" in sent_alerts[2][1]

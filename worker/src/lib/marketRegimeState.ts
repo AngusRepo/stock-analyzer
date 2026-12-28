@@ -1,4 +1,5 @@
 import { paperExecutionDate } from './paperExecutionScope'
+import { isWriteFreezeError } from './writeFreeze'
 export const MARKET_REGIME_STATE_KEY = 'market_regime_state'
 export const MARKET_REGIME_STATE_ARCHIVE_PREFIX = 'market_regime_state:date:'
 export const LEGACY_REGIME_KEY = 'ml:regime'
@@ -307,13 +308,25 @@ export async function readMarketRegimeStateForDate(
   const archived = parseMarketRegimeState(await readJson(kv, marketRegimeStateArchiveKey(runDate)))
   if (archived?.run_date === runDate && Date.parse(archived.computed_at)<=paperExecutionDate().getTime()
       && (!archived.pushed_at||Date.parse(archived.pushed_at)<=paperExecutionDate().getTime())) {
-    if (historyDb) await persistMarketRegimeStateHistory(historyDb, archived)
+    if (historyDb) {
+      try {
+        await persistMarketRegimeStateHistory(historyDb, archived)
+      } catch (err) {
+        if (!isWriteFreezeError(err)) throw err
+      }
+    }
     return archived
   }
   const current = await readMarketRegimeState(kv)
   if (current?.run_date === runDate && Date.parse(current.computed_at)<=paperExecutionDate().getTime()
       && (!current.pushed_at||Date.parse(current.pushed_at)<=paperExecutionDate().getTime())) {
-    if (historyDb) await persistMarketRegimeStateHistory(historyDb, current)
+    if (historyDb) {
+      try {
+        await persistMarketRegimeStateHistory(historyDb, current)
+      } catch (err) {
+        if (!isWriteFreezeError(err)) throw err
+      }
+    }
     return current
   }
   return null

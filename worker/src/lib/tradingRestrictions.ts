@@ -3,6 +3,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { twToday } from './dateUtils'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
+import { isWriteFrozenD1, WRITE_FREEZE_ERROR_CODE } from './writeFreeze'
 import { listRecentTradingDays } from './l4UnfillableFeedback'
 import {
   resolveDispositionPrecursorConfig,
@@ -997,6 +998,9 @@ export async function refreshOfficialSourcesIfStale(
 
   if (staleSources.length === 0) {
     return { ok: true, refreshed: [], counts: {} }
+  }
+  if (isWriteFrozenD1(env.MARKET_DB ?? env.DB)) {
+    return { ok: false, refreshed: [], counts: {}, error: WRITE_FREEZE_ERROR_CODE }
   }
 
   try {

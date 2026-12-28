@@ -132,6 +132,7 @@ app.use('/api/*', cors({
     return allowed.has(origin) ? origin : null
   },
   allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key'],
+  exposeHeaders: ['X-Write-Freeze', 'X-Maintenance-Mode'],
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   credentials: true,
   // Every API call is cross-origin with Authorization, so each needs a preflight. Without
@@ -228,7 +229,8 @@ export default {
           event: 'write_freeze_queue_dropped',
           key: WRITE_FREEZE_KV_KEY,
           batch_size: batch.messages.length,
-          message_types: batch.messages.map((m) => m.body?.type ?? 'unknown').slice(0, 20),
+          // Acknowledged messages are gone: keep the full pointer so each one can be re-sent after unfreeze.
+          messages: batch.messages.map((m) => ({ id: m.id, attempts: m.attempts, body: m.body })),
           checked_at_utc: freeze.checkedAtUtc,
         }))
         for (const msg of batch.messages) {

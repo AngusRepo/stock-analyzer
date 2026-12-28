@@ -15,13 +15,22 @@
 
 import type { MiddlewareHandler } from 'hono'
 import type { Bindings, Variables } from '../types'
+import { assertReadOnlySql } from '../monitoring/readOnlyD1'
 import { WORKER_RUNTIME_VERSION, type WorkerVersionMetadata } from './runtimeVersion'
 
 export const WRITE_FREEZE_KV_KEY = 'db:maintenance:write_freeze'
 export const WRITE_FREEZE_CACHE_TTL_MS = 15_000
 export const WRITE_FREEZE_ERROR_CACHE_TTL_MS = 5_000
+export const WRITE_FREEZE_STALE_HOLD_MAX_MS = 6 * 60 * 60 * 1000
+export const WRITE_FREEZE_DISCORD_ALERT_COOLDOWN_MS = 30 * 60 * 1000
 export const WRITE_FREEZE_ERROR_CODE = 'maintenance_write_freeze'
 export const WRITE_FREEZE_MESSAGE = '維護中：系統停寫旗標啟用'
+export const WRITE_FREEZE_MAINTENANCE_BANNER = Object.freeze({
+  active: true,
+  code: WRITE_FREEZE_ERROR_CODE,
+  label: '維護中',
+  message: WRITE_FREEZE_MESSAGE,
+})
 
 export const WRITE_FREEZE_ALLOWLIST_METHODS: ReadonlySet<string> = new Set([
   'GET',
@@ -70,6 +79,62 @@ const ALLOWLIST_MUTATING_KEYS = new Set(
     .map((entry) => `${entry.method.toUpperCase()} ${normalizePath(entry.path)}`),
 )
 
+const STATUS_READ_PATHS = new Set(
+  WORKER_WRITE_FREEZE_ALLOWLIST
+    .filter((entry) => entry.category === 'health_status')
+    .map((entry) => normalizePath(entry.path)),
+)
+
+const D1_BINDINGS = [
+  'DB', 'CORE_DB', 'MARKET_DB', 'LEARNING_DB', 'OPS_DB', 'EXECUTION_DB', 'PAPER_DB', 'RESEARCH_DB',
+] as const satisfies readonly (keyof Bindings)[]
+
+const FROZEN_D1_INSTANCES = new WeakSet<object>()
+
+export function isWriteFreezeError(error: unknown): boolean {
+  return error instanceof Error && error.message === WRITE_FREEZE_ERROR_CODE
+}
+
+export function isWriteFrozenD1(db: unknown): boolean {
+  return Boolean(db && typeof db === 'object' && FROZEN_D1_INSTANCES.has(db))
+}
+
+/** Refuses every non-SELECT statement before it reaches D1. */
+export function writeFrozenD1(db: D1Database): D1Database {
+  if (FROZEN_D1_INSTANCES.has(db)) return db
+  const proxy = new Proxy(db, {
+    get(target, property) {
+      if (property === 'prepare') {
+        return (sql: string) => {
+          try {
+            assertReadOnlySql(sql)
+          } catch {
+            throw new Error(WRITE_FREEZE_ERROR_CODE)
+          }
+          return target.prepare(sql)
+        }
+      }
+      if (property === 'exec' || property === 'withSession') {
+        return () => { throw new Error(WRITE_FREEZE_ERROR_CODE) }
+      }
+      const value = Reflect.get(target, property)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  FROZEN_D1_INSTANCES.add(proxy)
+  return proxy
+}
+
+/** Some GET handlers write (OAuth login, stale-source refresh, ensure-table DDL), so frozen reads get SELECT-only databases. */
+export function writeFrozenBindings(env: Bindings): Bindings {
+  const frozen: Bindings = { ...env }
+  for (const name of D1_BINDINGS) {
+    const db = env[name]
+    if (db) frozen[name] = writeFrozenD1(db)
+  }
+  return frozen
+}
+
 export interface WriteFreezeState {
   key: string
   frozen: boolean
@@ -78,6 +143,10 @@ export interface WriteFreezeState {
   checkedAtUtc: string
   cacheHit: boolean
   kvError: string | null
+  lastSuccessfulReadAtUtc: string | null
+  lastError: string | null
+  lastErrorAtUtc: string | null
+  staleFreezeHeld: boolean
 }
 
 export interface WriteFreezeStatusReport extends WriteFreezeState {
@@ -90,22 +159,94 @@ export interface WriteFreezeCheckOptions {
   bypassCache?: boolean
   nowMs?: () => number
   logger?: Pick<Console, 'warn'>
+  waitUntil?: (promise: Promise<unknown>) => void
+  sendDiscordAlert?: (webhookUrl: string, message: string) => Promise<void> | void
 }
 
 export type WriteFreezeEnv = {
   KV?: Pick<KVNamespace, 'get' | 'put'>
   CF_VERSION_METADATA?: WorkerVersionMetadata
+  DISCORD_WEBHOOK_URL?: string
 }
 
-type CacheEntry = {
+type KvWriteFreezeTracker = {
   expiresAtMs: number
-  state: Omit<WriteFreezeState, 'cacheHit'>
+  state: Omit<WriteFreezeState, 'cacheHit'> | null
+  lastSuccessfulReadAtMs: number | null
+  lastSuccessfulReadAtUtc: string | null
+  lastSuccessfulFrozen: boolean
+  lastError: string | null
+  lastErrorAtUtc: string | null
+  lastDiscordAlertAtMs: number | null
 }
 
-let writeFreezeCache = new WeakMap<object, CacheEntry>()
+let writeFreezeCache = new WeakMap<object, KvWriteFreezeTracker>()
 
 export function invalidateWriteFreezeCache(): void {
-  writeFreezeCache = new WeakMap<object, CacheEntry>()
+  writeFreezeCache = new WeakMap<object, KvWriteFreezeTracker>()
+}
+
+function getOrCreateTracker(kv: object): KvWriteFreezeTracker {
+  let tracker = writeFreezeCache.get(kv)
+  if (!tracker) {
+    tracker = {
+      expiresAtMs: 0,
+      state: null,
+      lastSuccessfulReadAtMs: null,
+      lastSuccessfulReadAtUtc: null,
+      lastSuccessfulFrozen: false,
+      lastError: null,
+      lastErrorAtUtc: null,
+      lastDiscordAlertAtMs: null,
+    }
+    writeFreezeCache.set(kv, tracker)
+  }
+  return tracker
+}
+
+async function postWriteFreezeDiscordAlert(webhookUrl: string, message: string): Promise<void> {
+  try {
+    await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: message }),
+    })
+  } catch (error) {
+    console.warn(`[write_freeze] discord alert failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+async function maybeSendWriteFreezeDiscordAlert(
+  tracker: KvWriteFreezeTracker,
+  env: WriteFreezeEnv | null | undefined,
+  nowMs: number,
+  message: string,
+  options: WriteFreezeCheckOptions,
+): Promise<void> {
+  if (
+    tracker.lastDiscordAlertAtMs !== null
+    && nowMs - tracker.lastDiscordAlertAtMs < WRITE_FREEZE_DISCORD_ALERT_COOLDOWN_MS
+  ) {
+    return
+  }
+  const webhookUrl = env?.DISCORD_WEBHOOK_URL?.trim()
+  if (!webhookUrl) return
+  tracker.lastDiscordAlertAtMs = nowMs
+  const sender = options.sendDiscordAlert ?? postWriteFreezeDiscordAlert
+  const work = Promise.resolve()
+    .then(() => sender(webhookUrl, message))
+    .catch((error) => {
+      const logger = options.logger ?? console
+      logger.warn(JSON.stringify({
+        event: 'write_freeze_discord_alert_failed',
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    })
+  if (options.waitUntil) {
+    options.waitUntil(work)
+  } else {
+    await work
+  }
 }
 
 function normalizePath(path: string): string {
@@ -209,10 +350,10 @@ export async function checkWriteFreeze(
   const kv = env?.KV
 
   if (!options.bypassCache && kv && typeof kv === 'object') {
-    const cached = writeFreezeCache.get(kv)
-    if (cached && nowMs < cached.expiresAtMs) {
+    const tracker = writeFreezeCache.get(kv)
+    if (tracker?.state && nowMs < tracker.expiresAtMs) {
       return {
-        ...cached.state,
+        ...tracker.state,
         cacheHit: true,
       }
     }
@@ -236,14 +377,101 @@ export async function checkWriteFreeze(
       checkedAtUtc,
       cacheHit: false,
       kvError: 'kv_binding_missing',
+      lastSuccessfulReadAtUtc: null,
+      lastError: 'kv_binding_missing',
+      lastErrorAtUtc: checkedAtUtc,
+      staleFreezeHeld: false,
     }
   }
+
+  const tracker = getOrCreateTracker(kv)
 
   let raw: string | null
   try {
     raw = await kv.get(WRITE_FREEZE_KV_KEY, 'text')
   } catch (error) {
     const errorCode = error instanceof Error && error.name ? error.name : 'kv_read_failed'
+    tracker.lastError = errorCode
+    tracker.lastErrorAtUtc = checkedAtUtc
+
+    if (tracker.lastSuccessfulFrozen && tracker.lastSuccessfulReadAtMs !== null) {
+      const elapsedMs = Math.max(0, nowMs - tracker.lastSuccessfulReadAtMs)
+      if (elapsedMs <= WRITE_FREEZE_STALE_HOLD_MAX_MS) {
+        const elapsedMinutes = Math.floor(elapsedMs / 60_000)
+        logger.warn(JSON.stringify({
+          event: 'write_freeze_kv_error_hold_freeze',
+          key: WRITE_FREEZE_KV_KEY,
+          action: 'hold_freeze_within_6h_cap',
+          error: errorCode,
+          last_successful_read_at_utc: tracker.lastSuccessfulReadAtUtc,
+          elapsed_seconds: Math.floor(elapsedMs / 1000),
+          max_hold_seconds: WRITE_FREEZE_STALE_HOLD_MAX_MS / 1000,
+          checked_at_utc: checkedAtUtc,
+        }))
+        await maybeSendWriteFreezeDiscordAlert(
+          tracker,
+          env,
+          nowMs,
+          `[WriteFreeze][worker] 讀到凍結後 KV 讀取失敗，維持停寫保護中（已維持 ${elapsedMinutes} 分鐘／上限 360 分鐘；error=${errorCode}；last_ok=${tracker.lastSuccessfulReadAtUtc ?? 'unknown'}）`,
+          options,
+        )
+        const heldState: Omit<WriteFreezeState, 'cacheHit'> = {
+          key: WRITE_FREEZE_KV_KEY,
+          frozen: true,
+          rawValue: null,
+          rawState: 'kv_error_hold_freeze',
+          checkedAtUtc,
+          kvError: errorCode,
+          lastSuccessfulReadAtUtc: tracker.lastSuccessfulReadAtUtc,
+          lastError: tracker.lastError,
+          lastErrorAtUtc: tracker.lastErrorAtUtc,
+          staleFreezeHeld: true,
+        }
+        tracker.expiresAtMs = nowMs + WRITE_FREEZE_ERROR_CACHE_TTL_MS
+        tracker.state = heldState
+        return {
+          ...heldState,
+          cacheHit: false,
+        }
+      }
+
+      logger.warn(JSON.stringify({
+        event: 'write_freeze_kv_error_hold_expired',
+        key: WRITE_FREEZE_KV_KEY,
+        action: 'fail_open_after_6h_cap',
+        error: errorCode,
+        last_successful_read_at_utc: tracker.lastSuccessfulReadAtUtc,
+        elapsed_seconds: Math.floor(elapsedMs / 1000),
+        max_hold_seconds: WRITE_FREEZE_STALE_HOLD_MAX_MS / 1000,
+        checked_at_utc: checkedAtUtc,
+      }))
+      await maybeSendWriteFreezeDiscordAlert(
+        tracker,
+        env,
+        nowMs,
+        `[WriteFreeze][worker] 讀到凍結後 KV 連續失敗已超過 6 小時上限，已恢復可寫以避免開盤卡死（error=${errorCode}；last_ok=${tracker.lastSuccessfulReadAtUtc ?? 'unknown'}）`,
+        options,
+      )
+      const expiredState: Omit<WriteFreezeState, 'cacheHit'> = {
+        key: WRITE_FREEZE_KV_KEY,
+        frozen: false,
+        rawValue: null,
+        rawState: 'kv_error_freeze_hold_expired',
+        checkedAtUtc,
+        kvError: errorCode,
+        lastSuccessfulReadAtUtc: tracker.lastSuccessfulReadAtUtc,
+        lastError: tracker.lastError,
+        lastErrorAtUtc: tracker.lastErrorAtUtc,
+        staleFreezeHeld: false,
+      }
+      tracker.expiresAtMs = nowMs + WRITE_FREEZE_ERROR_CACHE_TTL_MS
+      tracker.state = expiredState
+      return {
+        ...expiredState,
+        cacheHit: false,
+      }
+    }
+
     logger.warn(JSON.stringify({
       event: 'write_freeze_kv_read_failed',
       key: WRITE_FREEZE_KV_KEY,
@@ -258,11 +486,13 @@ export async function checkWriteFreeze(
       rawState: 'kv_error',
       checkedAtUtc,
       kvError: errorCode,
+      lastSuccessfulReadAtUtc: tracker.lastSuccessfulReadAtUtc,
+      lastError: tracker.lastError,
+      lastErrorAtUtc: tracker.lastErrorAtUtc,
+      staleFreezeHeld: false,
     }
-    writeFreezeCache.set(kv, {
-      expiresAtMs: nowMs + WRITE_FREEZE_ERROR_CACHE_TTL_MS,
-      state: failOpenState,
-    })
+    tracker.expiresAtMs = nowMs + WRITE_FREEZE_ERROR_CACHE_TTL_MS
+    tracker.state = failOpenState
     return {
       ...failOpenState,
       cacheHit: false,
@@ -271,6 +501,8 @@ export async function checkWriteFreeze(
 
   const parsed = parseWriteFreezeRaw(raw)
   if (parsed.malformed) {
+    tracker.lastError = parsed.rawState
+    tracker.lastErrorAtUtc = checkedAtUtc
     logger.warn(JSON.stringify({
       event: 'write_freeze_malformed_value',
       key: WRITE_FREEZE_KV_KEY,
@@ -278,6 +510,10 @@ export async function checkWriteFreeze(
       raw_state: parsed.rawState,
       checked_at_utc: checkedAtUtc,
     }))
+  } else {
+    tracker.lastSuccessfulReadAtMs = nowMs
+    tracker.lastSuccessfulReadAtUtc = checkedAtUtc
+    tracker.lastSuccessfulFrozen = parsed.frozen
   }
 
   const resolved: Omit<WriteFreezeState, 'cacheHit'> = {
@@ -287,12 +523,14 @@ export async function checkWriteFreeze(
     rawState: parsed.rawState,
     checkedAtUtc,
     kvError: parsed.malformed ? parsed.rawState : null,
+    lastSuccessfulReadAtUtc: tracker.lastSuccessfulReadAtUtc,
+    lastError: tracker.lastError,
+    lastErrorAtUtc: tracker.lastErrorAtUtc,
+    staleFreezeHeld: false,
   }
 
-  writeFreezeCache.set(kv, {
-    expiresAtMs: nowMs + WRITE_FREEZE_CACHE_TTL_MS,
-    state: resolved,
-  })
+  tracker.expiresAtMs = nowMs + WRITE_FREEZE_CACHE_TTL_MS
+  tracker.state = resolved
   return {
     ...resolved,
     cacheHit: false,
@@ -326,6 +564,10 @@ export function formatWriteFreezeStatusPayload(report: WriteFreezeStatusReport) 
     checked_at_utc: report.checkedAtUtc,
     cache_hit: report.cacheHit,
     kv_error: report.kvError,
+    last_successful_read_at_utc: report.lastSuccessfulReadAtUtc,
+    last_error: report.lastError,
+    last_error_at_utc: report.lastErrorAtUtc,
+    stale_freeze_held: report.staleFreezeHeld,
   }
 }
 
@@ -348,17 +590,23 @@ export async function clearWriteFreezeFlag(
   const clearedBy = options.clearedBy ?? 'worker_admin_unfreeze'
   const serialized = JSON.stringify({ frozen: false, at, cleared_by: clearedBy })
   await kv.put(WRITE_FREEZE_KV_KEY, serialized)
-  writeFreezeCache.set(kv, {
-    expiresAtMs: nowMs + WRITE_FREEZE_CACHE_TTL_MS,
-    state: {
-      key: WRITE_FREEZE_KV_KEY,
-      frozen: false,
-      rawValue: serialized,
-      rawState: 'json_frozen_false',
-      checkedAtUtc: at,
-      kvError: null,
-    },
-  })
+  const tracker = getOrCreateTracker(kv)
+  tracker.lastSuccessfulReadAtMs = nowMs
+  tracker.lastSuccessfulReadAtUtc = at
+  tracker.lastSuccessfulFrozen = false
+  tracker.expiresAtMs = nowMs + WRITE_FREEZE_CACHE_TTL_MS
+  tracker.state = {
+    key: WRITE_FREEZE_KV_KEY,
+    frozen: false,
+    rawValue: serialized,
+    rawState: 'json_frozen_false',
+    checkedAtUtc: at,
+    kvError: null,
+    lastSuccessfulReadAtUtc: at,
+    lastError: tracker.lastError,
+    lastErrorAtUtc: tracker.lastErrorAtUtc,
+    staleFreezeHeld: false,
+  }
   return {
     ok: true,
     key: WRITE_FREEZE_KV_KEY,
@@ -388,10 +636,30 @@ export function writeFreezeMiddleware(
   options: WriteFreezeCheckOptions = {},
 ): MiddlewareHandler<{ Bindings: Bindings; Variables: Variables }> {
   return async function workerWriteFreezeGate(c, next) {
-    if (isWriteFreezeAllowlisted(c.req.method, c.req.path)) {
+    const method = c.req.method.toUpperCase()
+    const readRequest = WRITE_FREEZE_ALLOWLIST_METHODS.has(method)
+    if (method === 'OPTIONS' || (readRequest && STATUS_READ_PATHS.has(normalizePath(c.req.path)))) {
       return next()
     }
-    const state = await checkWriteFreeze(c.env, options)
+    if (!readRequest && isWriteFreezeAllowlisted(method, c.req.path)) {
+      return next()
+    }
+    let waitUntil = options.waitUntil
+    if (!waitUntil) {
+      try {
+        const ctx = c.executionCtx
+        waitUntil = (promise: Promise<unknown>) => ctx.waitUntil(promise)
+      } catch {
+        waitUntil = undefined
+      }
+    }
+    const state = await checkWriteFreeze(c.env, { ...options, waitUntil })
+    if (state.frozen && readRequest) {
+      c.env = writeFrozenBindings(c.env)
+      c.header('X-Write-Freeze', '1')
+      c.header('X-Maintenance-Mode', WRITE_FREEZE_ERROR_CODE)
+      return next()
+    }
     if (state.frozen) {
       const logger = options.logger ?? console
       logger.warn(JSON.stringify({

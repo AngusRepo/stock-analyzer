@@ -1193,6 +1193,112 @@ test('Section B.10 LIVE PG16 (premarketInfraHaltRebuild.ts): dual-head swap & ro
   }
 })
 
+test('CR r1 D1 (l4Replan.ts): a failed completion batch is recorded as delivery_failed and returns false', async () => {
+  const f = l4NativeFixture()
+  const origFetch = globalThis.fetch
+  try {
+    f.sqls.ops.exec(fs.readFileSync(new URL('../../domain-migrations/ops/0020_artifact_deletion_claims.sql', import.meta.url), 'utf8'))
+    for (const domain of DATA_DOMAINS) f.kvs.set(`db:routing:v1:${domain}`, JSON.stringify({ mode: 'd1_only' }))
+    const { plan } = buildValidL4Plan({ signalDate: '2026-10-02' })
+    f.sqls.paper.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json) VALUES(?,1,?,?,1,?,?)')
+      .run(plan.plan_id, plan.signal_date, plan.policy_identity, '4'.repeat(64), JSON.stringify(plan))
+    const paper = f.ports.databases.paper
+    let batches = 0
+    const env = { ...f.env, ML_CONTROLLER_URL: 'https://controller.test', PAPER_DB: {
+      ...paper,
+      batch: async (statements: D1PreparedStatement[]) => {
+        if (++batches === 1) throw new Error('D1_ERROR: overloaded')
+        return paper.batch(statements)
+      },
+    } } as unknown as Bindings
+    globalThis.fetch = async () => Response.json({ status: 'replanned', plan_id: 'c'.repeat(64) })
+    const flushed = await runWithDbRouting(env, 'cr_r1_flush_d1', async () => {
+      await requestL4Replan(env, plan.plan_id, ['2317'], 'execution_hard_risk_veto')
+      return flushL4Replans(env, '2026-10-02')
+    })
+    assert.equal(flushed, false)
+    const row = f.sqls.paper.prepare('SELECT status,attempts,last_error FROM l4_replan_outbox_v1').get()
+    assert.deepEqual({ ...row }, { status: 'pending', attempts: 1, last_error: 'delivery_failed' })
+  } finally {
+    globalThis.fetch = origFetch
+    f.close()
+  }
+})
+
+test('CR r1 D1 (paperOrderIntent.ts): a failed continuation read is never reported as a missing intent table', async () => {
+  const f = l4NativeFixture()
+  try {
+    for (const domain of DATA_DOMAINS) f.kvs.set(`db:routing:v1:${domain}`, JSON.stringify({ mode: 'd1_only' }))
+    f.sqls.paper.exec('ALTER TABLE paper_orders RENAME TO paper_orders_moved')
+    await assert.rejects(
+      runWithDbRouting(f.env, 'cr_r1_continuation_d1', () => acquirePaperBuyIntent(f.env, '2026-10-05', '2317', {
+        planId: 'a'.repeat(64), currentShares: 1000, dailyReview: 'b'.repeat(64),
+      })),
+      /no such table: paper_orders/,
+    )
+  } finally {
+    f.close()
+  }
+})
+
+test('CR r1 LIVE PG16 (premarketInfraHaltRebuild.ts): rollback retries a busy account lock instead of staying half swapped', { skip: SKIP_LIVE_PG }, async () => {
+  const admin = await openPgClient(LIVE_PG_URL)
+  const blocker = await openPgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(createW3PackAPgRegistry())
+  let released: Promise<unknown> = Promise.resolve()
+  try {
+    const { plan: oldPlan, payloadJson: oldPayload, snapshotId: oldSnap } = buildValidL4Plan({ signalDate: '2026-10-02' })
+    const { plan: newPlan, canonicalPayload: newCanon, snapshotId: newSnap } = buildValidL4Plan({
+      signalDate: '2026-10-02', parentPlanId: oldPlan.plan_id, weights: { '2330': 0.2, '2317': 0.05 }, extraSeed: 'rollback_busy_lock',
+    })
+    const oldReview = await sealDailyReview({
+      plan: oldPlan, tradeDate: '2026-10-05', contextHash: '2'.repeat(64),
+      nowMs: Date.parse('2026-10-05T08:25:00+08:00'), restrictions: [],
+    })
+    await seedBasePaperAccount(admin, oldPlan.plan_id)
+    await admin.query(
+      'INSERT INTO paper.l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json) VALUES($1,1,$2,$3,1,$4,$5)',
+      [oldPlan.plan_id, oldPlan.signal_date, oldPlan.policy_identity, oldSnap, oldPayload],
+    )
+    await admin.query(
+      'INSERT INTO paper.paper_daily_plan_reviews_v1(account_id,trade_date,checksum,plan_id,previous_hash,revision,payload_json) VALUES(1,$1,$2,$3,NULL,0,$4)',
+      ['2026-10-05', oldReview.checksum, oldPlan.plan_id, JSON.stringify(oldReview)],
+    )
+    await admin.query('INSERT INTO paper.paper_daily_plan_heads_v1(account_id,trade_date,checksum,plan_id) VALUES(1,$1,$2,$3)', ['2026-10-05', oldReview.checksum, oldPlan.plan_id])
+    await admin.query(
+      "INSERT INTO paper.pending_buy_runs(trade_date,source_reco_date,status,debate_status,candidate_count,error_message,created_at,updated_at) VALUES('2026-10-05','2026-10-02','halted','skipped',0,'[P3] P3: P3 risk check unavailable: timeout','2026-10-05 00:25:00','2026-10-05 00:25:00')",
+    )
+    const env = await makePgEnv(LIVE_PG_URL, { 'trading:config': JSON.stringify(SWING_TEST_CFG) })
+    const factory = createInstrumentedPgClientFactory(LIVE_PG_URL, { overrideLockTimeoutMs: 100 })
+    await assert.rejects(
+      runWithDbRouting(env, 'cr_r1_rollback_busy', () => rebuildPremarketAfterInfraHalt(
+        env,
+        { caller: 'test', reason: 'rollback_busy_lock', tradeDate: '2026-10-05' },
+        {
+          nowMs: () => Date.parse('2026-10-05T08:35:00+08:00'),
+          checkRisk: async () => ({ halt: false, triggeredCount: 0 } as any),
+          recomputePlan: async (): Promise<ControllerRecomputeEnvelope> => ({
+            status: 'computed', plan: newPlan, canonical_payload: newCanon, allocation_snapshot_id: newSnap,
+          }),
+          setupPendingBuys: async () => {
+            await blocker.query('BEGIN')
+            await blocker.query({ text: PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL, values: [1] })
+            released = new Promise((resolve) => setTimeout(resolve, 200)).then(() => blocker.query('ROLLBACK'))
+            throw new Error('setup_pending_boom')
+          },
+        },
+      ), { clientFactory: factory }),
+      (err: any) => err?.outcome === 'rolled_back',
+    )
+    const l4Head = (await admin.query('SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id=1')).rows[0] as any
+    assert.equal(l4Head.plan_id, oldPlan.plan_id)
+  } finally {
+    await released.catch(() => {})
+    await blocker.end()
+    await admin.end()
+  }
+})
+
 // ═════════════════════════════════════════════════════════════════════════════
 // SECTION C: MUTATION / NO-LOCK PROOF (REMOVING LOCKS FAILS RED!)
 // ═════════════════════════════════════════════════════════════════════════════

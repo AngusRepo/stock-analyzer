@@ -590,7 +590,8 @@ async function rollbackDualHeadAndPending(input: {
     await paperDb.batch(paperStatements)
   }
     },
-    { onLockTimeout: 'fail_fast' },
+    // The swap is already live: a busy account lock must not leave it half undone. The CAS makes a retry safe.
+    { onLockTimeout: 'retry' },
   )
 
   let currentL4PlanId: string | null = null
@@ -635,7 +636,7 @@ async function rollbackDualHeadAndPending(input: {
                 .bind(oldRunId),
             ])
           },
-          { onLockTimeout: 'fail_fast' },
+          { onLockTimeout: 'retry' },
         )
       } catch (pendingErr) {
         return {

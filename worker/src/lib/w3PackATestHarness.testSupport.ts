@@ -1011,9 +1011,10 @@ export async function makePgEnv(
 export function createInstrumentedPgClientFactory(
   livePgUrl: string,
   hooks: {
-    failQueryWhen?: (sql: string, callIndex: number) => Error | null
+    failQueryWhen?: (sql: string, callIndex: number, values: readonly unknown[]) => Error | null
     failCommitUnknown?: boolean
     overrideLockTimeoutMs?: number
+    onLockTimeoutRequested?: (sql: string) => void
     onAfterLockAcquired?: () => Promise<void> | void
     onCommitCount?: () => void
     onAfterCommit?: () => void
@@ -1036,6 +1037,7 @@ export function createInstrumentedPgClientFactory(
         const text = typeof config === 'string' ? config : config.text
         queryIdx += 1
 
+        if (/^SET LOCAL lock_timeout\b/i.test(text.trim())) hooks.onLockTimeoutRequested?.(text.trim())
         if (hooks.overrideLockTimeoutMs != null && /^SET LOCAL lock_timeout\b/i.test(text.trim())) {
           return await real.query(`SET LOCAL lock_timeout = '${hooks.overrideLockTimeoutMs}ms'`)
         }
@@ -1052,7 +1054,7 @@ export function createInstrumentedPgClientFactory(
         }
 
         if (hooks.failQueryWhen) {
-          const err = hooks.failQueryWhen(text, queryIdx)
+          const err = hooks.failQueryWhen(text, queryIdx, typeof config === 'string' ? [] : config.values ?? [])
           if (err) {
             // Put real PG tx into aborted state via invalid SQL or throw classified PG error
             const pgErr = Object.assign(err, { code: (err as any).code ?? 'P0001' })

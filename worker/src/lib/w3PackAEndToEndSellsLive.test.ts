@@ -531,3 +531,98 @@ test('E2E LIVE PG16 #6: Sell failure modes (55P03, mid-tx SQL failure, pg_commit
     await admin.end()
   }
 })
+
+// ─── 7–8. CR r1: a stuck state write must not stall EOD or cancel a risk sell ──
+
+const seedHeldSwing = async (admin: PgTestClient, symbol: string, shares: number): Promise<void> => {
+  const lifecycle = writeSwingState(
+    { version: 'canonical_trade_lifecycle_v1' },
+    { policy: SWING_POLICY_VERSION, entryDate: '2026-09-11', entryPrice: 100, entryOrLow: 80 },
+    swingExitRules(SWING_CFG),
+  )
+  await admin.query(`
+    INSERT INTO paper.paper_positions(
+      account_id, symbol, name, shares, avg_cost, entry_price, entry_date,
+      initial_stop, trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json
+    ) VALUES (1, $1, $1, $2, 100, 100, '2026-09-11', 80, 80, 100, 2.0, 150, 160, 0, $2, $3)
+  `, [symbol, shares, lifecycle])
+}
+
+test('E2E LIVE PG16 #7: EOD pass 1 waits at most 2s once per holding on the -8% state write', { skip: SKIP_LIVE_PG, timeout: 60_000 }, async () => {
+  const admin = await openPgClient(LIVE_PG_URL)
+  const blocker = await openPgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(createW3PackAPgRegistry())
+  const origNow = Date.now
+  const origErr = console.error
+  console.error = () => {}
+  const quoteIso = '2026-09-14T05:20:00.000Z'
+  const restoreFetch = installMockFetch({ '2330': makeQuote('2330', 91, 100, quoteIso), '2317': makeQuote('2317', 91, 100, quoteIso) }, [])
+  const requested: string[] = []
+  try {
+    await seedFullMarketAndRiskOnPg(admin)
+    await seedHeldSwing(admin, '2330', 1000)
+    await seedHeldSwing(admin, '2317', 1000)
+    Date.now = () => Date.parse('2026-09-14T13:20:00+08:00')
+    const env = await makeExitPgEnv()
+    await blocker.query('BEGIN')
+    await blocker.query({ text: PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL, values: [1] })
+    const factory = createInstrumentedPgClientFactory(LIVE_PG_URL, {
+      overrideLockTimeoutMs: 60,
+      onLockTimeoutRequested: (sql) => { requested.push(sql.replace(/^.*'(.*)'$/, '$1')) },
+    })
+    await assert.rejects(
+      runWithDbRouting(env, 'e2e_pg16_eod_pass1_wait', () => runEODExit(env), { clientFactory: factory }),
+      /paper_eod_exit_incomplete/,
+    )
+    assert.deepEqual(requested.slice(0, 3), ['2s', '2s', '5s'], 'each holding is tried once for 2s before any retry')
+  } finally {
+    await blocker.query('ROLLBACK').catch(() => {})
+    await blocker.end()
+    console.error = origErr
+    Date.now = origNow
+    restoreFetch()
+    await admin.end()
+  }
+})
+
+for (const mode of ['price_history_read', 'evidence_state_write'] as const) {
+  test(`E2E LIVE PG16 #8: P9 de-risk still sells when the swing daily evidence fails (${mode})`, { skip: SKIP_LIVE_PG }, async () => {
+    const admin = await openPgClient(LIVE_PG_URL)
+    registerPgSqlRegistry(createW3PackAPgRegistry())
+    const origNow = Date.now
+    const origErr = console.error
+    console.error = () => {}
+    const restoreFetch = installMockFetch({ '2330': makeQuote('2330', 100, 100, '2026-09-14T02:20:00.000Z') }, [])
+    let injected = 0
+    try {
+      await seedFullMarketAndRiskOnPg(admin)
+      await admin.query("INSERT INTO core.stocks (id, symbol, name, market, listing_market, sector) VALUES (50, '0050', 'ETF', 'TWSE', 'TWSE', 'ETF') ON CONFLICT DO NOTHING")
+      await admin.query("INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, volume) VALUES (50, '2026-09-11', 100, 100, 100, 100, 1), (1, '2026-09-11', 100, 100, 100, 100, 1) ON CONFLICT DO NOTHING")
+      await admin.query("INSERT INTO paper.paper_intraday_nav_risk_v1(account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-09-14', 2000000, 2000000, 0, '2026-09-14T01:05:00.000Z')")
+      await seedHeldSwing(admin, '2330', 5000)
+      Date.now = () => Date.parse('2026-09-14T10:20:00+08:00')
+      const env = await makeExitPgEnv()
+      const target = mode === 'price_history_read'
+        ? /jsonb_array_elements_text[\s\S]*market\.stock_prices/i
+        : /UPDATE\s+paper\.paper_positions\s+SET\s+trade_lifecycle_json/i
+      const factory = createInstrumentedPgClientFactory(LIVE_PG_URL, {
+        failQueryWhen: (sql, _index, values) => {
+          // The swing evidence is the only read asking for 260 rows per symbol.
+          if (!target.test(sql) || (mode === 'price_history_read' && !values.map(Number).includes(260))) return null
+          injected += 1
+          return Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+        },
+      })
+      await runWithDbRouting(env, `e2e_pg16_p9_evidence_${mode}`, () => pollIntradayStopLoss(env), { clientFactory: factory })
+      const orders = (await admin.query("SELECT note FROM paper.paper_orders WHERE account_id=1 AND side='sell'")).rows as any[]
+      assert.ok(injected > 0, 'the failure must really be injected')
+      assert.equal(orders.length, 1, 'missing daily evidence must never cancel a portfolio-risk sell')
+      assert.match(String(orders[0].note), /p9_intraday_drawdown/)
+    } finally {
+      console.error = origErr
+      Date.now = origNow
+      restoreFetch()
+      await admin.end()
+    }
+  })
+}

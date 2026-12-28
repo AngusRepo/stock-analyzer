@@ -25,12 +25,20 @@ export async function activatedPlan(env:Bindings,signalDate:string) {
 // so this caps the alert at one row per date per isolate rather than one per poll.
 const rulesAlertedDates=new Set<string>()
 
+export interface SwingEvaluateOptions {
+  /** PG lock wait / retries for the state write; EOD pass 1 uses 2s and 0 retries (SPEC §4.1 #3). */
+  readonly lockTimeoutMs?: number
+  readonly maxRetries?: number
+  /** This symbol already has a portfolio-risk sell that does not depend on the daily evidence. */
+  readonly riskSellPending?: boolean
+}
+
 /** One batch of daily prices per polling invocation; no LLM/optimizer calls. */
 export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_lifecycle_json?:unknown}[], date:string,
   cfg:Parameters<typeof swingExitRules>[0]) {
   let evidence: ReturnType<typeof loadMarketPriceHistoryBySymbols> | undefined
   const plans=new Map<string,ReturnType<typeof activatedPlan>>()
-  return async (pos:{symbol:string;trade_lifecycle_json?:unknown}, price:number):Promise<ExitDecision|null> => {
+  return async (pos:{symbol:string;trade_lifecycle_json?:unknown}, price:number, options:SwingEvaluateOptions={}):Promise<ExitDecision|null> => {
     let state=readSwingState(pos.trade_lifecycle_json)
     if(!state) return null
     let rules:SwingExitRules
@@ -59,7 +67,7 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
         async () => paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
         WHERE account_id=? AND symbol=? AND trade_lifecycle_json=? AND shares>0`)
           .bind(json,paperAccountId(),pos.symbol,pos.trade_lifecycle_json).run(),
-        { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+        { onLockTimeout: 'retry', maxRetries: options.maxRetries ?? DEFAULT_SELL_LOCK_MAX_RETRIES, lockTimeoutMs: options.lockTimeoutMs },
       )
       if(!result.success||result.meta.changes!==1) return {action:'hold',reason:'swing_exit_state_conflict'}
       pos.trade_lifecycle_json=json
@@ -122,7 +130,7 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
           async () => paperDomainDatabase(env).prepare(`UPDATE paper_positions SET trade_lifecycle_json=?
           WHERE account_id=? AND symbol=? AND trade_lifecycle_json=? AND shares>0`)
             .bind(json,paperAccountId(),pos.symbol,previous).run(),
-          { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+          { onLockTimeout: 'retry', maxRetries: options.maxRetries ?? DEFAULT_SELL_LOCK_MAX_RETRIES, lockTimeoutMs: options.lockTimeoutMs },
         )
         if(!result.success || result.meta.changes!==1) throw new Error('swing_exit_state_conflict')
         pos.trade_lifecycle_json=json
@@ -130,8 +138,9 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
       }
       return decision
     } catch(error) {
-      // PG transaction / lock / commit-unknown failures must propagate to the exit caller so it alerts instead of silently holding.
-      if (error instanceof PgD1AdapterError || error instanceof PgSqlMissingError) throw error
+      // PG transaction / lock / commit-unknown failures must propagate to the exit caller so it alerts instead of
+      // silently holding, except when a risk sell is due: missing daily evidence must never cancel that sell.
+      if (!options.riskSellPending && (error instanceof PgD1AdapterError || error instanceof PgSqlMissingError)) throw error
       // No fall-through to legacy TP/ML exits on a missing calendar or daily bar.
       return {action:'hold',reason:'swing_daily_evidence_wait:'+String(error)}
     }

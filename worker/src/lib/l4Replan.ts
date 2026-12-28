@@ -108,6 +108,19 @@ async function flushL4ReplansOwned(env: Bindings, signalDate: string): Promise<b
     }
     if (result.status === 'in_progress') return false
     if (result.status !== 'replanned' || !/^[a-f0-9]{64}$/.test(result.plan_id ?? '')) throw new Error('receipt_missing')
+    // Complete only the captured request IDs; arrivals during execution belong
+    // to the next information batch and must not be silently acknowledged.
+    // Stays inside the try: a failed D1 completion is recorded as delivery_failed and buys wait.
+    await withDomainTransaction(
+      env,
+      'paper',
+      [paperAccountHeadLock(paperAccountId())],
+      async () => {
+        await db.batch(results.map(row => db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=?,attempts=attempts+1,last_error=NULL WHERE request_id=? AND status='pending'")
+          .bind(result.plan_id!, row.request_id)))
+      },
+      { onLockTimeout: 'fail_fast' },
+    )
   } catch (err) {
     if (err instanceof PgD1AdapterError || err instanceof PgSqlMissingError) throw err
     await withDomainTransaction(
@@ -122,19 +135,7 @@ async function flushL4ReplansOwned(env: Bindings, signalDate: string): Promise<b
     )
     return false
   }
-  // Complete only the captured request IDs; arrivals during execution belong
-  // to the next information batch and must not be silently acknowledged.
-  return await withDomainTransaction(
-    env,
-    'paper',
-    [paperAccountHeadLock(paperAccountId())],
-    async () => {
-      await db.batch(results.map(row => db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=?,attempts=attempts+1,last_error=NULL WHERE request_id=? AND status='pending'")
-        .bind(result.plan_id!, row.request_id)))
-      const remaining = await db.prepare("SELECT COUNT(*) AS n FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE o.status='pending' AND p.signal_date=?")
-        .bind(signalDate).first<{ n: number }>()
-      return Number(remaining?.n ?? 0) === 0
-    },
-    { onLockTimeout: 'fail_fast' },
-  )
+  const remaining = await db.prepare("SELECT COUNT(*) AS n FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE o.status='pending' AND p.signal_date=?")
+    .bind(signalDate).first<{ n: number }>()
+  return Number(remaining?.n ?? 0) === 0
 }

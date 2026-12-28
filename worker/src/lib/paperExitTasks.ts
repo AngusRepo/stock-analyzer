@@ -1311,7 +1311,10 @@ export async function runEODExit(
     const currentPrice = quote.last
 
     const atr14 = exitAtrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+    let decision = await evaluateSwingExit(pos,currentPrice,{
+      riskSellPending: eodDeRiskSymbols.has(String(pos.symbol)),
+      ...(pass === 1 ? { lockTimeoutMs: DEFAULT_SELL_PASS1_LOCK_TIMEOUT_MS, maxRetries: 0 } : {}),
+    }) ?? checkExitConditions(
       pos,
       currentPrice,
       atr14,
@@ -2081,7 +2084,7 @@ export async function pollIntradayStopLoss(
 
     holdingStage = 'evaluate_exit'
     const atr14 = atrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+    let decision = await evaluateSwingExit(pos,currentPrice,{ riskSellPending: intradayDeRiskSymbols.has(String(pos.symbol)) }) ?? checkExitConditions(
       pos,
       currentPrice,
       atr14,

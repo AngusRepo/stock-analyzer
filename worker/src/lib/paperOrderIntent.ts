@@ -58,6 +58,7 @@ export async function acquirePaperBuyIntent(
   if (targetRevision?.dailyReview && !/^[a-f0-9]{64}$/.test(targetRevision.dailyReview))
     throw new Error('daily_plan_buy_revision_invalid')
   const intentKey = buildPaperBuyIntentKey(tradeDate, symbol) + (targetRevision ? `:l4:${targetRevision.planId}:from:${targetRevision.currentShares}` : '')
+  let continuationError: unknown = null
   try {
     return await withDomainTransaction(
       env,
@@ -67,6 +68,7 @@ export async function acquirePaperBuyIntent(
         let continuing=false
         if(targetRevision?.dailyReview && targetRevision.currentShares>0) {
           const original=await readL4EntryContinuation(env,tradeDate,symbol,targetRevision.planId,targetRevision.dailyReview)
+            .catch(error=>{ continuationError=error; throw error })
           if(!original || original.remainingShares<=0 || original.filledShares!==targetRevision.currentShares)
             return {acquired:false,intentKey:buildPaperBuyIntentKey(tradeDate,symbol),fallback:false,reason:'daily_plan_no_original_remainder'}
           continuing=true
@@ -110,7 +112,8 @@ export async function acquirePaperBuyIntent(
       { onLockTimeout: 'fail_fast' },
     )
   } catch (error) {
-    if (!isMissingTableError(error)) throw error
+    // Only a missing intent table is a soft refusal; a failed continuation read always propagates.
+    if (error === continuationError || !isMissingTableError(error)) throw error
     return { acquired: false, intentKey, fallback: false, reason: 'paper_order_intents_missing' }
   }
 }

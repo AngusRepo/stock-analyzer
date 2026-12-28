@@ -4,6 +4,7 @@ import json
 import os
 import asyncio
 import re
+import time
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -1174,7 +1175,11 @@ def relay_finlab_execution_live_route(
     )
 
 
-def _with_execution_routing(fn):
+PAUSE_ROUTING_ATTEMPTS = 3
+PAUSE_ROUTING_BUDGET_SECONDS = 6.0
+
+
+def _with_execution_routing(fn, *, attempts: int = 1):
     """Freeze `db:routing:v1:execution` ONCE per request if caller has not already frozen it."""
     from services.pg_native_routing import (
         current_flow_routing,
@@ -1185,7 +1190,16 @@ def _with_execution_routing(fn):
     ctx = current_flow_routing()
     if ctx is not None and "execution" in ctx.domains:
         return fn()
-    with flow_routing_scope(freeze_flow_routing(["execution"])):
+    started = time.monotonic()
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            frozen = freeze_flow_routing(["execution"])
+            break
+        except Exception:
+            if attempt >= attempts or time.monotonic() - started >= PAUSE_ROUTING_BUDGET_SECONDS:
+                raise
+            time.sleep(0.3)
+    with flow_routing_scope(frozen):
         return fn()
 
 
@@ -1209,7 +1223,8 @@ def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
                 "reason_detail": "paper_return_unconfirmed_read_submission_state",
             }
     try:
-        return _with_execution_routing(_run)
+        # 停止鍵不可以因為 KV 抖一下就沒寫進去。
+        return _with_execution_routing(_run, attempts=PAUSE_ROUTING_ATTEMPTS)
     except HTTPException:
         raise
     except Exception:

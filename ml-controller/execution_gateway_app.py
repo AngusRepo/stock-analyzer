@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from services.broker_execution_repository import D1BrokerExecutionRepository
 from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
-from services.finlab_live_submit_service import run_finlab_live_submit
+from services.finlab_live_submit_service import _blocked, run_finlab_live_submit
 from services.finlab_execution_shadow_service import run_finlab_execution_shadow
 from services.live_trial import inspect_trial_authorization_status, is_trial_enabled
 from services.pg_native_routing import (
@@ -137,7 +137,20 @@ def execute(
             repository=repository,
             gateway=gateway,
         )
-    with flow_routing_scope(freeze_flow_routing(["execution"])):
+    try:
+        frozen = freeze_flow_routing(["execution"])
+    except Exception:
+        # 這次沒有碰券商，擋下並告警。但帳本也讀不到，不能確認這張單以前送過沒有，
+        # 所以不可標 blocked_before_reservation，否則上游會當成從沒送過而重送。
+        intent = req.packet.get("intent") if isinstance(req.packet.get("intent"), dict) else {}
+        reason = "live_submission_control_routing_unavailable"
+        gateway._notify_unreadable_block(
+            reason,
+            side=str(intent.get("side") or "").lower() or None,
+            trading_date=str(req.packet.get("trade_date") or intent.get("tradeDate") or "") or None,
+        )
+        return _blocked(req.packet or None, reason, before_reservation=False)
+    with flow_routing_scope(frozen):
         return run_finlab_live_submit(
             packet=req.packet or None,
             signature=x_execution_signature,

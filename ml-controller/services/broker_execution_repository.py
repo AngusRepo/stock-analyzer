@@ -451,17 +451,27 @@ _EXEC_SQL_OPEN_BUY_SYMBOLS = DualSql(
 _EXEC_SQL_EVENTS_FOR_LEG = DualSql(
     statement_id="exec.events.for_leg",
     d1_sql=(
-        "SELECT * FROM broker_execution_events "
-        "WHERE (? IS NOT NULL AND leg_id = ?) "
-        "OR (? IS NOT NULL AND broker_order_id = ?) "
-        "OR (? IS NOT NULL AND client_tag = ?) "
+        "SELECT * FROM broker_execution_events WHERE leg_id = ? "
+        "UNION SELECT * FROM broker_execution_events WHERE broker_order_id = ? "
+        "UNION SELECT * FROM broker_execution_events WHERE client_tag = ? "
         "ORDER BY event_time, received_at, event_id"
     ),
     pg_sql=(
         f"SELECT {_EXEC_EVENT_COLS} FROM execution.broker_execution_events "
-        "WHERE ($1::text IS NOT NULL AND leg_id = $2::text) "
-        "OR ($3::text IS NOT NULL AND broker_order_id = $4::text) "
-        "OR ($5::text IS NOT NULL AND client_tag = $6::text) "
+        "WHERE leg_id = $1::text OR broker_order_id = $2::text OR client_tag = $3::text "
+        "ORDER BY event_time, received_at, event_id"
+    ),
+)
+_EXEC_SQL_EVENTS_FOR_LEG_NO_ORDER = DualSql(
+    statement_id="exec.events.for_leg_no_order",
+    d1_sql=(
+        "SELECT * FROM broker_execution_events WHERE leg_id = ? "
+        "UNION SELECT * FROM broker_execution_events WHERE client_tag = ? "
+        "ORDER BY event_time, received_at, event_id"
+    ),
+    pg_sql=(
+        f"SELECT {_EXEC_EVENT_COLS} FROM execution.broker_execution_events "
+        "WHERE leg_id = $1::text OR client_tag = $2::text "
         "ORDER BY event_time, received_at, event_id"
     ),
 )
@@ -508,6 +518,7 @@ EXECUTION_REPO_DUAL_SQLS: tuple[DualSql, ...] = (
     _EXEC_SQL_SCOPE_BUY_NOTIONAL_SINCE,
     _EXEC_SQL_OPEN_BUY_SYMBOLS,
     _EXEC_SQL_EVENTS_FOR_LEG,
+    _EXEC_SQL_EVENTS_FOR_LEG_NO_ORDER,
     _EXEC_SQL_MATCH_LEG_BY_ORDER_ID,
     _EXEC_SQL_MATCH_LEG_BY_CLIENT_TAG,
 )
@@ -1061,11 +1072,10 @@ class D1BrokerExecutionRepository:
         client_tag = str(leg.get("client_tag") or "").strip() or None
         if not (leg_id or broker_order_id or client_tag):
             return []
-        return self._run_query(
-            _EXEC_SQL_EVENTS_FOR_LEG,
-            [leg_id, leg_id, broker_order_id, broker_order_id, client_tag, client_tag],
-            5.0,
-        )
+        # D1 只送有值的子句，和 PR #917 一字不差（還沒拿到券商單號時少一段）。
+        if leg_id and client_tag and not broker_order_id:
+            return self._run_query(_EXEC_SQL_EVENTS_FOR_LEG_NO_ORDER, [leg_id, client_tag], 5.0)
+        return self._run_query(_EXEC_SQL_EVENTS_FOR_LEG, [leg_id, broker_order_id, client_tag], 5.0)
 
     def _apply_event_to_leg(self, leg: Mapping[str, Any], event_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         requested = int(leg.get("requested_shares") or 0)

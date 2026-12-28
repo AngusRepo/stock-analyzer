@@ -93,3 +93,10 @@ SELECT 1, 'pause', 'initial_seed', 'migration:0005', 'live_submission_closed_unt
   '0000000000000000000000000000000000000000000000000000000000000000',
   'e68bdd3b291c7771b50e3e2c9892002d0ef4fb98c9c69f1b67b012a90e1ec9dd'
 WHERE NOT EXISTS (SELECT 1 FROM "execution"."live_submission_control_v1");
+
+-- PG 的 TRUNCATE 不會觸發逐列 DELETE trigger，要另外擋。
+DROP TRIGGER IF EXISTS "live_submission_control_v1_no_truncate" ON "execution"."live_submission_control_v1";
+CREATE TRIGGER "live_submission_control_v1_no_truncate"
+BEFORE TRUNCATE ON "execution"."live_submission_control_v1"
+FOR EACH STATEMENT
+EXECUTE FUNCTION "execution"."trg_live_submission_control_v1_immutable"();

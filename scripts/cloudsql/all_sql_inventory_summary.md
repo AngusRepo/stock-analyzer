@@ -2,10 +2,10 @@
 
 - Schema version: `stockvision-cloudsql-p0-all-sql-inventory-v2`
 - Spec: `output/cloudsql-pg-native-cutover-20261225/SPEC.md`
-- Total statements (deduplicated per statement, line-number-independent): **3433** (Reads: **2446**, Writes: **987**, Files: **569**)
-- Machine-translatable (`yes`): **2432** (70.8%)
+- Total statements (deduplicated per statement, line-number-independent): **3434** (Reads: **2447**, Writes: **987**, Files: **569**)
+- Machine-translatable (`yes`): **2433** (70.9%)
 - Manual PG rewrite (`no`): **1001**
-- PG-native migrated & parity-verified (catalog-matched): **142** (offline tool exempt: **8**, pending: **3283**)
+- PG-native migrated & parity-verified (catalog-matched): **143** (offline tool exempt: **8**, pending: **3283**)
 - Allowlisted non-domain SQL (explicit rationale): **33**
 - Unclassified: **0**
 
@@ -19,7 +19,7 @@
 | `core` | 185 | 51 | 236 | 101 | 157 | 79 | 66.5% | 0 | 236 | 2 |
 | `paper` | 326 | 132 | 458 | 116 | 394 | 64 | 86.0% | 0 | 458 | 25 |
 | `research` | 32 | 19 | 51 | 15 | 41 | 10 | 80.4% | 50 | 0 | 2 |
-| `execution` | 64 | 34 | 98 | 16 | 88 | 10 | 89.8% | 91 | 0 | 3 |
+| `execution` | 65 | 34 | 99 | 16 | 89 | 10 | 89.9% | 92 | 0 | 3 |
 | `multi_domain` | 71 | 19 | 90 | 35 | 0 | 90 | 0.0% | 0 | 90 | 4 |
 | `system_meta` | 87 | 2 | 89 | 53 | 0 | 89 | 0.0% | 1 | 88 | 0 |
 
@@ -64,15 +64,16 @@
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_intents` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_intents, broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_intents, broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
+| `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_intents, broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_intents, broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
-| `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_intents, broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |
+| `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `read` | `SELECT` | `broker_execution_legs` | `yes` | `migrated_verified` | `-` | `-` |

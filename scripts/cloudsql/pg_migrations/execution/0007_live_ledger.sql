@@ -82,3 +82,17 @@ CREATE TRIGGER "live_daily_snapshots_v1_no_delete"
 BEFORE DELETE ON "execution"."live_daily_snapshots_v1"
 FOR EACH ROW
 EXECUTE FUNCTION "execution"."trg_live_daily_snapshots_v1_immutable"();
+
+-- PG 的 TRUNCATE 不會觸發逐列 DELETE trigger，要另外擋。
+DROP TRIGGER IF EXISTS "live_cash_flows_v1_no_truncate" ON "execution"."live_cash_flows_v1";
+CREATE TRIGGER "live_cash_flows_v1_no_truncate"
+BEFORE TRUNCATE ON "execution"."live_cash_flows_v1"
+FOR EACH STATEMENT
+EXECUTE FUNCTION "execution"."trg_live_cash_flows_v1_immutable"();
+
+-- PG 的 TRUNCATE 不會觸發逐列 DELETE trigger，要另外擋。
+DROP TRIGGER IF EXISTS "live_daily_snapshots_v1_no_truncate" ON "execution"."live_daily_snapshots_v1";
+CREATE TRIGGER "live_daily_snapshots_v1_no_truncate"
+BEFORE TRUNCATE ON "execution"."live_daily_snapshots_v1"
+FOR EACH STATEMENT
+EXECUTE FUNCTION "execution"."trg_live_daily_snapshots_v1_immutable"();

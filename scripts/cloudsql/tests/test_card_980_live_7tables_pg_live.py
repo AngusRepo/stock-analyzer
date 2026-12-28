@@ -1339,6 +1339,78 @@ class TestCard980Live7TablesPgLive(unittest.TestCase):
         finally:
             sconn_sha.close()
 
+    def test_08_stuck_reader_cannot_block_stop_and_read_has_total_deadline(self) -> None:
+        """讀取者停在交易中：伺服器要自己放鎖，停止鍵才寫得進去；讀取本身最多 1.5 秒。"""
+        import psycopg
+
+        transport = self._pg_routing().get_pg_transport("execution")
+        entered, release = threading.Event(), threading.Event()
+
+        def stuck_reader() -> None:
+            try:
+                with transport.transaction(timeout=1.5, lock_timeout=1.2) as tx:
+                    tx.query("SELECT pg_advisory_xact_lock_shared(hashtextextended('execution:live_submission_control:v1', 0))", ())
+                    entered.set()
+                    release.wait(8)
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=stuck_reader, daemon=True)
+        reader.start()
+        self.assertTrue(entered.wait(4))
+        try:
+            with flow_routing_scope(self._pg_routing()):
+                stopped = D1SubmissionControl(env=TEST_APPROVAL_ENV, now=lambda: TEST_NOW).pause(
+                    request_id="stop-while-stuck", actor="wei", reason="stop"
+                )
+            self.assertEqual(stopped["status"], "live_submission_paused")
+        finally:
+            release.set()
+            reader.join(5)
+
+        def hanging_connect() -> Any:
+            time.sleep(4)
+            raise psycopg.OperationalError("unreachable")
+
+        routing = create_frozen_flow_routing(
+            {"execution": "pg"},
+            pg_transports={"execution": PsycopgPgTransport(connect_fn=hanging_connect, domain="execution")},
+        )
+        started = time.monotonic()
+        with flow_routing_scope(routing):
+            reason = D1SubmissionControl(env=TEST_APPROVAL_ENV, now=lambda: TEST_NOW).closed_reason_for_side("sell")
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertIn("live_submission_control_timeout", str(reason))
+
+    def test_09_broker_write_waits_for_ledger_lock(self) -> None:
+        """券商寫入也要排在帳本鎖後面。"""
+        import psycopg
+
+        done = threading.Event()
+
+        def reserve() -> None:
+            with flow_routing_scope(self._pg_routing()):
+                D1BrokerExecutionRepository(lambda *_a: [], lambda *_a: {}).reserve_intent(_make_packet("lock-check"))
+            done.set()
+
+        with psycopg.connect(self.dsn) as holder:
+            holder.execute("SELECT pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))")
+            writer = threading.Thread(target=reserve, daemon=True)
+            writer.start()
+            self.assertFalse(done.wait(1.0))
+            holder.commit()
+        self.assertTrue(done.wait(5))
+
+    def test_10_truncate_is_rejected(self) -> None:
+        import psycopg
+
+        for table in (
+            "live_submission_control_v1", "live_account_observations_v1", "live_cash_flows_v1",
+            "live_daily_snapshots_v1", "live_intake_orders_v1",
+        ):
+            with psycopg.connect(self.dsn) as conn, self.assertRaises(psycopg.errors.RaiseException):
+                conn.execute(f"TRUNCATE execution.{table}")
+
 
 if __name__ == "__main__":
     unittest.main()

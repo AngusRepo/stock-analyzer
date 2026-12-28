@@ -938,11 +938,13 @@ def collect_live_readonly_snapshot(
                             for r in raw_chain
                         ):
                             from services.live_position_alignment import check_broker_ledger_alignment
+                            from services.pg_native_routing import freeze_flow_routing
 
                             alignment = check_broker_ledger_alignment(
                                 exec_client.query,
                                 obs,
                                 broker_open_orders=raw_open_orders,
+                                routing=freeze_flow_routing(["execution"]),
                             )
                             snapshot["broker_ledger_alignment"] = {
                                 "aligned": bool(alignment.get("aligned")),

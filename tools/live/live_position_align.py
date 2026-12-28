@@ -24,6 +24,7 @@ Backends (explicit --target required unless --sqlite-path is provided):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -234,6 +235,26 @@ def _open_backend(
 
     client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
     return client.query, client.execute, (lambda: None)
+
+
+def _routing_for_target(*, target: str | None, sqlite_path: str | None, pg_dsn: str | None, pg_schema: str) -> Any:
+    """對齊的 SQL 走使用者指定的庫；正式庫已切到 PG 時，不准再寫舊的 D1。"""
+    from services.pg_native_routing import PsycopgPgTransport, create_frozen_flow_routing, freeze_flow_routing
+
+    if sqlite_path:
+        return create_frozen_flow_routing({"execution": "d1"})
+    if str(target or "").strip().lower() == "pg":
+        if pg_schema != "execution":
+            raise ValueError("live_position_align_pg_schema_invalid")
+        import psycopg
+
+        dsn = (pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
+        transport = PsycopgPgTransport(connect_fn=lambda: psycopg.connect(dsn, connect_timeout=5))
+        return create_frozen_flow_routing({"execution": "pg"}, pg_transports={"execution": transport})
+    routing = freeze_flow_routing(["execution"])
+    if routing.get_engine("execution") != "d1":
+        raise ValueError("live_position_align_target_mismatch:execution_is_on_pg")
+    return routing
 
 
 def _resolve_broker_holdings(
@@ -501,6 +522,7 @@ def run_cli(
         return 2, {"ok": False, "mode": mode, "applied": False, "reason": str(exc)}
 
     close_fn: Callable[[], None] = lambda: None
+    scope = contextlib.ExitStack()
     try:
         if query_fn is not None and execute_fn is not None:
             q_fn, x_fn = query_fn, execute_fn
@@ -510,6 +532,18 @@ def run_cli(
                 sqlite_path=args.sqlite_path or None,
                 pg_dsn=args.pg_dsn or None,
                 pg_schema=args.pg_schema or "execution",
+            )
+            from services.pg_native_routing import flow_routing_scope
+
+            scope.enter_context(
+                flow_routing_scope(
+                    _routing_for_target(
+                        target=args.target or None,
+                        sqlite_path=args.sqlite_path or None,
+                        pg_dsn=args.pg_dsn or None,
+                        pg_schema=args.pg_schema or "execution",
+                    )
+                )
             )
 
         broker_holdings = _resolve_broker_holdings(
@@ -605,6 +639,7 @@ def run_cli(
     except (ValueError, json.JSONDecodeError, TimeoutError, RuntimeError) as exc:
         return 1, {"ok": False, "mode": mode, "applied": False, "reason": str(exc)}
     finally:
+        scope.close()
         close_fn()
 
 

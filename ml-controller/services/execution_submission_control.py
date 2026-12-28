@@ -22,6 +22,7 @@ Wei 12/25 AQ (Card #160):
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
 import inspect
@@ -1076,6 +1077,43 @@ class D1SubmissionControl:
         return rows
 
     # ---- reads -------------------------------------------------------------
+    def _read_pg_chain_rows(self, eff_timeout: float) -> list[dict[str, Any]]:
+        """在另一個 thread 讀，連線、等鎖、查詢合計不超過 eff_timeout（伺服器端逾時擋不住斷網）。"""
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _read() -> None:
+            try:
+                with routed_pg_transaction(
+                    "execution",
+                    routing=self._routing,
+                    timeout=eff_timeout,
+                    lock_timeout=max(0.05, eff_timeout * 0.85),
+                ) as tx:
+                    tx.query(
+                        LIVE_SUBMISSION_CONTROL_PG_SHARED_LOCK_SQL,
+                        (),
+                        statement_id="exec.live_submission_control.shared_lock",
+                    )
+                    rows = tx.query(
+                        _CTRL_SQL_READ_CHAIN.pg_sql,
+                        (),
+                        statement_id=_CTRL_SQL_READ_CHAIN.statement_id,
+                    )
+                box["rows"] = rows
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
+                box["error"] = exc
+            finally:
+                done.set()
+
+        ctx = contextvars.copy_context()
+        threading.Thread(target=ctx.run, args=(_read,), name="live-control-pg-read", daemon=True).start()
+        if not done.wait(eff_timeout):
+            raise TimeoutError("live_submission_control_timeout")
+        if "error" in box:
+            raise box["error"]
+        return box["rows"]
+
     def _chain(
         self,
         *,
@@ -1088,26 +1126,7 @@ class D1SubmissionControl:
             # 1 attempt on PG; cap fast-fail reads at timeout (<= 1.5s on order path)
             # and acquire shared advisory lock so concurrent stop/pause commits are observed.
             eff_timeout = max(0.05, float(timeout))
-            eff_lock_timeout = max(0.05, min(eff_timeout, eff_timeout * 0.85))
-            with routed_pg_transaction(
-                "execution",
-                routing=self._routing,
-                timeout=eff_timeout,
-                lock_timeout=eff_lock_timeout,
-            ) as tx:
-                tx.query(
-                    LIVE_SUBMISSION_CONTROL_PG_SHARED_LOCK_SQL,
-                    (),
-                    statement_id="exec.live_submission_control.shared_lock",
-                )
-                raw_rows = tx.query(
-                    _CTRL_SQL_READ_CHAIN.pg_sql,
-                    (),
-                    statement_id=_CTRL_SQL_READ_CHAIN.statement_id,
-                )
-            if max_attempts is not None and (time.monotonic() - started) > eff_timeout:
-                raise TimeoutError("live_submission_control_timeout")
-            return self._validate_chain_rows(raw_rows)
+            return self._validate_chain_rows(self._read_pg_chain_rows(eff_timeout))
 
         d1_query, _ = self._d1_transports()
         sql = _CTRL_SQL_READ_CHAIN.d1_sql

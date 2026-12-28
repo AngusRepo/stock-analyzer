@@ -7,7 +7,7 @@ Transfers all 7 live control/ledger/intake/lease tables in one batch with:
   2. Atomic single-transaction insert into PostgreSQL `execution.*` while preserving ALL
      PG triggers (never drops/disables triggers, never TRUNCATEs; verifies genesis seed row
      and replays chained rows in strict sequence order).
-  3. Independent post-commit readback verification across all 7 tables comparing BOTH
+  3. Readback verification BEFORE commit across all 7 tables comparing BOTH
      exact row count AND canonical content SHA-256 (fails closed on ANY mismatch before
      reporting ready_to_resume=True).
   4. Zero leakage of amounts, account numbers, SQL, bound params, or DSNs in reports/logs.
@@ -206,7 +206,10 @@ def _normalize_cell(spec: TableSpec, col: str, value: Any) -> Any:
     if value is None:
         return None
     if col in spec.int_columns:
-        return int(value)
+        num = int(value)
+        if num != value:  # 不可以把 10.7 股默默搬成 10 股
+            raise CutoverVerificationError(f"non_integer_value:{spec.name}:{col}")
+        return num
     if col in spec.float_columns:
         num = float(value)
         if not math.isfinite(num):
@@ -283,6 +286,7 @@ def migrate_and_verify_live_7tables(
     pg_conn: Any,
     require_lease_idle: bool = True,
     post_copy_hook: Callable[[Any], None] | None = None,
+    apply: bool = True,
 ) -> dict[str, Any]:
     """Copy all 7 live tables from D1 to PG `execution.*` and fail-closed verify parity.
 
@@ -290,7 +294,7 @@ def migrate_and_verify_live_7tables(
         d1_query_fn: Read-only query function `(sql, params) -> list[dict]` on execution D1.
         pg_conn: Live psycopg 3 connection to target PG16 database.
         require_lease_idle: If True (default), refuse cutover while `live_intake_lease_v1` is `active`.
-        post_copy_hook: Optional test hook executed after commit and before readback verification
+        post_copy_hook: Optional test hook executed after the copy and before readback verification
             (used in negative tests to inject row-count or content tampering and prove fail-closed).
     """
     # 1. Read all 7 tables from D1 source and enforce pause/idle preconditions BEFORE any PG write.
@@ -344,11 +348,12 @@ def migrate_and_verify_live_7tables(
                     else:
                         rows_to_insert = src_rows
                 else:
-                    if existing_pg:
+                    # 重跑：內容已經一模一樣就不再寫；不一樣才停下。
+                    if existing_pg and existing_pg != src_rows:
                         raise CutoverPreconditionError(
                             f"pg_target_not_empty:{spec.name}:pg_rows={len(existing_pg)}"
                         )
-                    rows_to_insert = src_rows
+                    rows_to_insert = [] if existing_pg else src_rows
 
                 if rows_to_insert:
                     col_list = ", ".join(f'"{c}"' for c in spec.columns)
@@ -356,7 +361,55 @@ def migrate_and_verify_live_7tables(
                     insert_sql = f'INSERT INTO "execution"."{spec.name}" ({col_list}) VALUES ({placeholders})'
                     for row in rows_to_insert:
                         cur.execute(insert_sql, tuple(row[c] for c in spec.columns))
-        pg_conn.commit()
+
+        if post_copy_hook is not None:
+            post_copy_hook(pg_conn)
+
+        # 3. 提交前先讀回比對；不對就整批退掉，才能重跑。Readback verification across all 7 tables (row count + SHA-256).
+        table_reports: list[dict[str, Any]] = []
+        mismatches: list[str] = []
+        pg_control_rows: list[dict[str, Any]] = []
+        with pg_conn.cursor() as cur:
+            for spec in LIVE_7_TABLES:
+                pg_rows = _fetch_pg_table(cur, spec)
+                if spec.name == "live_submission_control_v1":
+                    pg_control_rows = pg_rows
+                pg_sha = compute_table_content_sha256(spec, pg_rows)
+                d1_rows = d1_rows_by_table[spec.name]
+                d1_sha = d1_sha_by_table[spec.name]
+                count_ok = len(d1_rows) == len(pg_rows)
+                sha_ok = d1_sha == pg_sha
+                matched = count_ok and sha_ok
+                if not matched:
+                    mismatches.append(
+                        f"{spec.name}:count({len(d1_rows)}!={len(pg_rows)})"
+                        if not count_ok
+                        else f"{spec.name}:sha256_mismatch"
+                    )
+                table_reports.append(
+                    {
+                        "table": spec.name,
+                        "d1_rows": len(d1_rows),
+                        "pg_rows": len(pg_rows),
+                        "d1_sha256": d1_sha,
+                        "pg_sha256": pg_sha,
+                        "count_matched": count_ok,
+                        "sha256_matched": sha_ok,
+                        "matched": matched,
+                    }
+                )
+
+        if mismatches:
+            raise CutoverVerificationError(f"backfill_parity_mismatch:{','.join(mismatches)}")
+
+        pg_control_summary = verify_control_chain_paused(pg_control_rows, label="pg_readback")
+        if pg_control_summary != d1_control_summary:
+            raise CutoverVerificationError("backfill_control_chain_summary_mismatch")
+
+        if apply:
+            pg_conn.commit()
+        else:
+            pg_conn.rollback()
     except Exception:
         try:
             pg_conn.rollback()
@@ -364,55 +417,12 @@ def migrate_and_verify_live_7tables(
             pass
         raise
 
-    if post_copy_hook is not None:
-        post_copy_hook(pg_conn)
-
-    # 3. Independent post-commit readback verification across all 7 tables (row count + SHA-256).
-    table_reports: list[dict[str, Any]] = []
-    mismatches: list[str] = []
-    pg_control_rows: list[dict[str, Any]] = []
-    with pg_conn.cursor() as cur:
-        for spec in LIVE_7_TABLES:
-            pg_rows = _fetch_pg_table(cur, spec)
-            if spec.name == "live_submission_control_v1":
-                pg_control_rows = pg_rows
-            pg_sha = compute_table_content_sha256(spec, pg_rows)
-            d1_rows = d1_rows_by_table[spec.name]
-            d1_sha = d1_sha_by_table[spec.name]
-            count_ok = len(d1_rows) == len(pg_rows)
-            sha_ok = d1_sha == pg_sha
-            matched = count_ok and sha_ok
-            if not matched:
-                mismatches.append(
-                    f"{spec.name}:count({len(d1_rows)}!={len(pg_rows)})"
-                    if not count_ok
-                    else f"{spec.name}:sha256_mismatch"
-                )
-            table_reports.append(
-                {
-                    "table": spec.name,
-                    "d1_rows": len(d1_rows),
-                    "pg_rows": len(pg_rows),
-                    "d1_sha256": d1_sha,
-                    "pg_sha256": pg_sha,
-                    "count_matched": count_ok,
-                    "sha256_matched": sha_ok,
-                    "matched": matched,
-                }
-            )
-    pg_conn.commit()
-
-    if mismatches:
-        raise CutoverVerificationError(f"backfill_parity_mismatch:{','.join(mismatches)}")
-
-    pg_control_summary = verify_control_chain_paused(pg_control_rows, label="pg_readback")
-    if pg_control_summary != d1_control_summary:
-        raise CutoverVerificationError("backfill_control_chain_summary_mismatch")
 
     return {
         "schema_version": "live-7tables-cutover-verification-v1",
-        "status": "VERIFIED_READY_FOR_CUTOVER",
-        "ready_to_resume": True,
+        "status": "VERIFIED_READY_FOR_CUTOVER" if apply else "DRY_RUN_VERIFIED_NOTHING_WRITTEN",
+        "applied": apply,
+        "ready_to_resume": apply,
         "submission_paused_verified": True,
         "table_count": len(table_reports),
         "d1_control": d1_control_summary,
@@ -446,6 +456,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Skip live_intake_lease_v1 idle check (default: require idle)",
     )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write to PG (default: preview, copy + verify inside one transaction, then roll back)",
+    )
     args = parser.parse_args(argv)
 
     dsn = os.environ.get(args.pg_dsn_env, "").strip()
@@ -462,6 +477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 d1_query_fn=make_sqlite_query_fn(sqlite_conn),
                 pg_conn=pg_conn,
                 require_lease_idle=not args.allow_active_lease,
+                apply=args.apply,
             )
     finally:
         sqlite_conn.close()

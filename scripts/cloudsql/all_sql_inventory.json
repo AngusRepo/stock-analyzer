@@ -11,13 +11,13 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3433,
-    "total_reads": 2446,
+    "total_statements": 3434,
+    "total_reads": 2447,
     "total_writes": 987,
     "total_files": 569,
-    "machine_translatable_yes": 2432,
+    "machine_translatable_yes": 2433,
     "machine_translatable_no": 1001,
-    "pg_native_migrated_verified": 142,
+    "pg_native_migrated_verified": 143,
     "pg_native_offline_tool_exempt": 8,
     "pg_native_pending": 3283,
     "unclassified_count": 0,
@@ -117,15 +117,15 @@
         "writes_missing_lock": 0
       },
       "execution": {
-        "total": 98,
-        "reads": 64,
+        "total": 99,
+        "reads": 65,
         "writes": 34,
         "files": 16,
-        "machine_translatable_yes": 88,
+        "machine_translatable_yes": 89,
         "machine_translatable_no": 10,
-        "reads_translatable_yes": 57,
+        "reads_translatable_yes": 58,
         "writes_translatable_yes": 31,
-        "pg_native_migrated_verified": 91,
+        "pg_native_migrated_verified": 92,
         "pg_native_offline_tool_exempt": 7,
         "pg_native_pending": 0,
         "writes_requiring_lock": 3,
@@ -5577,6 +5577,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "execution:read:55537bf9d416b08b",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "execution:read:56ce34d4e4bfb62f",
       "file": "ml-controller/services/broker_execution_repository.py",
       "function": "<module>",
@@ -5689,28 +5711,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "execution:read:a81d63d68b761bff",
-      "file": "ml-controller/services/broker_execution_repository.py",
-      "function": "<module>",
-      "runtime": "controller",
-      "domain": "execution",
-      "domains": [
-        "execution"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "broker_execution_events"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "migrated_verified",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "execution:read:a862a2df54307c26",
       "file": "ml-controller/services/broker_execution_repository.py",
       "function": "<module>",
@@ -5779,6 +5779,28 @@
     },
     {
       "statement_key": "execution:read:c91f34d8603066af",
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "broker_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "migrated_verified",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:d380ddca4871808a",
       "file": "ml-controller/services/broker_execution_repository.py",
       "function": "<module>",
       "runtime": "controller",

@@ -908,6 +908,7 @@ class PsycopgPgTransport:
             try:
                 with self._open_raw_cursor(conn) as cur:
                     cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = {max(1000, timeout_ms)}")
                     cur.execute(sql, tuple(params) if params else None)
                     rows = self._cursor_rows(cur)
                 conn.commit()
@@ -937,6 +938,7 @@ class PsycopgPgTransport:
             try:
                 with self._open_raw_cursor(conn) as cur:
                     cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = {max(1000, timeout_ms)}")
                     cur.execute(sql, tuple(params) if params else None)
                     rows = self._cursor_rows(cur)
                     changes = max(0, int(cur.rowcount or 0))
@@ -1024,6 +1026,8 @@ class PsycopgPgTransport:
             try:
                 with self._open_raw_cursor(conn) as cur:
                     cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    # 連線端斷網或當機時，伺服器要自己放掉鎖；不然一個掛住的讀取者會讓停止鍵一直寫不進去。
+                    cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = {max(1000, timeout_ms)}")
                     if lock_timeout_ms is not None:
                         cur.execute(f"SET LOCAL lock_timeout = {lock_timeout_ms}")
                     yield _PsycopgPgTransaction(cur, self._domain)

@@ -182,14 +182,22 @@ class Run:
         return any(s["step"] == name and s["status"] == "pass" for s in self.steps)
 
 
+def _local_routing() -> Any:
+    """這支只用自己的本機 SQLite，不看正式設定。"""
+    from services.pg_native_routing import create_frozen_flow_routing
+
+    return create_frozen_flow_routing({"execution": "d1"})
+
+
 def build_gateway(out_dir: Path, env: dict[str, str], account_factory: Callable[[], Any]) -> tuple[Any, LocalSqlite]:
     from services.broker_execution_repository import D1BrokerExecutionRepository
     from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
 
     store = LocalSqlite(out_dir / "t8_local.sqlite3", GATEWAY_MIGRATION, OBSERVATION_MIGRATION)
-    repository = D1BrokerExecutionRepository(store.query, store.execute)
+    repository = D1BrokerExecutionRepository(store.query, store.execute, routing=_local_routing())
     gateway = PersistentFinlabExecutionGateway(repository, env={**env, **GATEWAY_ENV},
                                                account_factory=account_factory, submission_control=OpenControl())
+    gateway._freeze_flow_routing_with_retry = lambda *_a, **_k: _local_routing()  # 本機模擬不讀正式 KV
     return gateway, store
 
 
@@ -253,7 +261,7 @@ def run(args: argparse.Namespace, *, shioaji_module: Any, account_class: Callabl
                         "contracts_refreshed": gateway._contracts_refreshed_at is not None}
             record.step(f"broker_truth:{expected}", truth)
         record.step("marks", lambda: {"marks": gateway.marks(symbols=[args.tse, args.otc])["marks"]})
-        observations = LiveAccountObservations(query=store.query, execute=store.execute)
+        observations = LiveAccountObservations(query=store.query, execute=store.execute, routing=_local_routing())
 
         def observe() -> dict[str, Any]:
             got = gateway.capture_account_observation(request_id=f"t8-{_tag()}", repository=observations)

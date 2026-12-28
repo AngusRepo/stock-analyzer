@@ -12,6 +12,7 @@ import {
   completeExitRefillOrNull,
   forceDayTradeClose,
   isConfirmedLimitDownNoBid,
+  resolvePositionExitSellFill,
   runEODExit,
   sendSellFailureDiscordAlertOnce,
   SELL_FAILURE_ALERT_DEDUP_PREFIX,
@@ -25,6 +26,7 @@ import {
 import { advancePaperExecutionClock, withPaperExecutionScope } from './paperExecutionScope'
 import { createStaticPgSqlRegistry, PgD1AdapterError, registerPgSqlRegistry, runWithDbRouting } from './pgD1Adapter'
 import { PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL } from './pgDomainTransaction'
+import type { IntradayOHLC } from './paperIntradayData'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
@@ -90,6 +92,7 @@ function buildFixture(entryDate: string) {
 async function runScenario(s: Scenario, run: (env: Bindings) => Promise<unknown>) {
   const f = buildFixture(s.entryDate)
   const attempts: string[] = []
+  const sources: string[] = []
   const inner = f.ports.databases.paper
   const paper = {
     prepare(sql: string) {
@@ -107,6 +110,7 @@ async function runScenario(s: Scenario, run: (env: Bindings) => Promise<unknown>
       if (order) {
         const symbol = String(order.__args[1])
         attempts.push(symbol)
+        if (symbol === '2317' && /'eod_tp1'/.test(String(order.__sql))) sources.push('eod_tp1')
         await s.onSell?.(symbol, attempts.filter((x) => x === symbol).length)
       }
       return inner.batch(stmts)
@@ -141,7 +145,7 @@ async function runScenario(s: Scenario, run: (env: Bindings) => Promise<unknown>
   )
   const all = (sql: string) => f.sqls.paper.prepare(sql).all() as any[]
   return {
-    f, attempts, error, fetches,
+    f, attempts, sources, error, fetches,
     alerts: scoped.notifications.filter((n) => /sell failed for/.test(n.message)).map((n) => n.message),
     orders: all('SELECT symbol, shares, price, total_cost FROM paper_orders ORDER BY id'),
     settlements: all('SELECT symbol, amount FROM paper_settlements ORDER BY id'),
@@ -212,6 +216,28 @@ for (const [name, loop] of Object.entries(loops)) {
     assert.match(r.error, /_incomplete:2317/)
     assert.equal(r.alerts.length, 1)
     assert.match(r.alerts[0], /tw_equity_limit_down_unfilled/)
+  })
+
+  test(`${name}: limit-down lock is confirmed from the previous close when the broker quote has no reference price`, async () => {
+    // shioaji-proxy /orderbooks, /snapshots and /quotes never send reference_price; the band must come from the last close.
+    const r = await runScenario({
+      ...loop,
+      onSell: (symbol, n) => {
+        if (symbol !== '2317' || n !== 1) return
+        advancePaperExecutionClock(at(loop.start) + 6_000)
+        throw lockTimeout()
+      },
+      quote: (symbol, n) => ({
+        reference_price: undefined,
+        ...(symbol === '2317' && n > 1
+          ? { last: 45, price: 45, bid: null, ask: 45, bid_prices: [0, 0, 0, 0, 0], bid_volume: 0, bid_volumes: [0, 0, 0, 0, 0], ask_prices: [45], ask_volumes: [500] }
+          : {}),
+      }),
+    }, loop.run)
+    assert.deepEqual(r.left, ['2317'], 'a locked holding must not be booked as sold at the old price')
+    assert.deepEqual(r.orders.map((o) => o.symbol), ['2330'])
+    assert.match(r.error, /_incomplete:2317/)
+    assert.equal(r.alerts.length, 1)
   })
 
   test(`${name}: missing/failed quote refresh falls back to original price and still sells (SA §6)`, async () => {
@@ -319,6 +345,68 @@ for (const [name, loop] of Object.entries(loops)) test(`${name}: a slow Discord 
   assert.equal(r.alerts.length, 1, 'the task ends only after the alert was sent')
 })
 
+test('eod TP1: a limit-down lock without a broker reference price aborts the partial sell too', async () => {
+  const r = await runScenario({
+    ...loops.eod,
+    onSell: (symbol, n) => {
+      if (symbol !== '2317' || n !== 1) return
+      advancePaperExecutionClock(at(loops.eod.start) + 6_000)
+      throw lockTimeout()
+    },
+    quote: (symbol, n) => ({
+      reference_price: undefined,
+      ...(symbol !== '2317' ? {} : n > 1
+        ? { last: 45, price: 45, bid: null, ask: 45, bid_prices: [0], bid_volume: 0, bid_volumes: [0], ask_prices: [45], ask_volumes: [500] }
+        : { last: 55, price: 55, high: 55, bid: 55, ask: 55.1, bid_prices: [55], bid_volumes: [100], ask_prices: [55.1], ask_volumes: [100] }),
+    }),
+  }, async (env) => {
+    await env.PAPER_DB!.prepare("UPDATE paper_positions SET shares=2000, original_shares=2000 WHERE symbol='2317'").run()
+    return loops.eod.run(env)
+  })
+  assert.deepEqual(r.attempts, ['2317', '2330'], 'the retry stops before any write')
+  assert.deepEqual(r.orders.map((o) => o.symbol), ['2330'])
+  assert.deepEqual({ ...r.f.sqls.paper.prepare("SELECT shares, tp1_hit FROM paper_positions WHERE symbol='2317'").get() }, { shares: 2000, tp1_hit: 0 })
+  assert.deepEqual(r.sources, ['eod_tp1'], 'the aborted order was the TP1 partial sell')
+  assert.match(r.error, /paper_eod_exit_incomplete:2317/)
+  assert.equal(r.alerts.length, 1)
+})
+
+test('eod: an unreadable previous close never blocks the retry; the holding still sells', async () => {
+  let failing = false
+  let failed = 0
+  const r = await runScenario({
+    ...loops.eod,
+    onSell: (symbol, n) => {
+      if (symbol === '2330') failing = true
+      if (symbol !== '2317' || n !== 1) return
+      advancePaperExecutionClock(at(loops.eod.start) + 6_000)
+      throw lockTimeout()
+    },
+    quote: () => ({ reference_price: undefined }),
+  }, (env) => {
+    const prepare = env.MARKET_DB!.prepare.bind(env.MARKET_DB)
+    env.MARKET_DB!.prepare = (sql: string) => {
+      if (failing && /stock_prices/.test(sql)) { failed += 1; throw new Error('market_unreadable') }
+      return prepare(sql)
+    }
+    return loops.eod.run(env)
+  })
+  assert.ok(failed > 0, 'the previous-close read was attempted and failed')
+  assert.equal(r.error, '')
+  assert.deepEqual(r.left, [])
+})
+
+test('every sell-retry refresh aborts on a confirmed limit-down lock and can fall back to the previous close', () => {
+  const source = fs.readFileSync(new URL('./paperExitTasks.ts', import.meta.url), 'utf8')
+  const refreshes = source.split('refreshSellOnRetry: async () => {').slice(1).map((chunk) => chunk.slice(0, chunk.indexOf('statements: ')))
+  assert.equal(refreshes.length, 5)
+  for (const [i, body] of refreshes.entries()) {
+    assert.match(body, /isConfirmedLimitDownNoBid\([\s\S]*throw new PaperSellAbortError\(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR\)/, `refresh ${i}`)
+    assert.match(body, /quote\.referencePrice \?\? (prevCloseRow\?\.close|pass2PrevCloses\.get|prevCloseMapSell\.get)/, `refresh ${i}`)
+    if (body.includes('refreshedBooks')) assert.match(body, /NoBid\(refreshedBooks\.boardLot, fallbackRef\) \|\|\s+isConfirmedLimitDownNoBid\(refreshedBooks\.oddLot, fallbackRef\)/, `refresh ${i}`)
+  }
+})
+
 test('isConfirmedLimitDownNoBid distinguishes confirmed limit-down no-bid from fillable or broken quotes (SA §6)', () => {
   assert.equal(isConfirmedLimitDownNoBid({ last: 45, referencePrice: 50, bid: undefined, ask: 45, bidVolume: 0, bidPrices: [], bidVolumes: [], askPrices: [45] }), true)
   assert.equal(isConfirmedLimitDownNoBid({ last: 45, bid: 0, ask: 45, bidVolume: 0, bidPrices: [0], bidVolumes: [0] }, 50), true)
@@ -336,6 +424,24 @@ test('a refreshed book that covers only part of the shares is not used for the w
   assert.equal(completeExitRefillOrNull(fill(3000, true), 3500), null, 'board leg filled, odd-lot leg missing')
   assert.equal(completeExitRefillOrNull({ ...fill(0, false), fillable: false }, 3000), null)
   assert.deepEqual(completeExitRefillOrNull(fill(3000, true), 3000), { price: 90, limitPrice: 89.9 })
+})
+
+test('retry leg rule: a confirmed no-bid leg makes the whole order unfillable; a leg the order does not use never matters', () => {
+  const now = at('10:50:00')
+  const iso = new Date(now).toISOString()
+  const book = (lotType: 'board_lot' | 'odd_lot', locked: boolean): IntradayOHLC => ({
+    last: 45, bid: locked ? undefined : 45, ask: 45.05, bidPrices: locked ? [] : [45], bidVolumes: locked ? [] : [9_000], askPrices: [45.05], askVolumes: [9_000],
+    volumeUnit: lotType === 'odd_lot' ? 'shares' : 'lots', lotType, source: 'shioaji', quoteTime: iso, confirmationTime: iso,
+    confirmationMode: 'symbol_event', quoteAgeMs: 0, sourceAgeMs: 0, sessionEpoch: 1,
+  })
+  for (const boardLocked of [false, true]) for (const oddLocked of [false, true]) for (const shares of [3000, 331, 3331]) {
+    const books = { boardLot: book('board_lot', boardLocked), oddLot: book('odd_lot', oddLocked) }
+    const fill = completeExitRefillOrNull(resolvePositionExitSellFill(shares, books, {
+      slippageTicks: 1, limitDown: 45, sourceMaxAgeMs: { boardLot: 3_000, oddLot: 10_000 }, nowMs: now }), shares)
+    const usedLegLocked = (shares >= 1000 && isConfirmedLimitDownNoBid(books.boardLot, 50))
+      || (shares % 1000 !== 0 && isConfirmedLimitDownNoBid(books.oddLot, 50))
+    assert.equal(fill === null, usedLegLocked, `${shares} board=${boardLocked} odd=${oddLocked}`)
+  }
 })
 
 // ─── Live PG16: retry inside one executePaperSellBatch (intraday stop-loss path) ─────────────

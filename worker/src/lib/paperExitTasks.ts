@@ -1232,6 +1232,8 @@ export async function runEODExit(
   const failedSymbols: string[] = []
   const failureAlerts: Promise<boolean>[] = []
   const pass2RetryPositions: any[] = []
+  // Broker quotes carry no reference price; the pass-2 refresh needs the last close to know the limit-down price.
+  let pass2PrevCloses: Awaited<ReturnType<typeof loadPreviousMarketCloseBySymbols>> = new Map()
   const runEodExitForPosition = async (pos: any, pass: 1 | 2): Promise<void> => {
     let sold = false
     try {
@@ -1403,7 +1405,7 @@ export async function runEODExit(
           refreshSellOnRetry: async () => {
             const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
             if (!freshQuote) return null
-            if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice)) {
+            if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice ?? pass2PrevCloses.get(pos.symbol)?.close)) {
               throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
             }
             const refreshedCalc = computeEodFullSell(freshQuote)
@@ -1510,7 +1512,7 @@ export async function runEODExit(
         refreshSellOnRetry: async () => {
           const freshQuote = await refreshSingleExitQuote(env, pos.symbol)
           if (!freshQuote) return null
-          if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice)) {
+          if (isConfirmedLimitDownNoBid(freshQuote, quote.referencePrice ?? pass2PrevCloses.get(pos.symbol)?.close)) {
             throw new PaperSellAbortError(PAPER_SELL_LIMIT_DOWN_NO_BID_ERROR)
           }
           const refreshedCalc = computeEodPartialSell(freshQuote)
@@ -1574,6 +1576,13 @@ export async function runEODExit(
   }
   // SPEC §4.1 #3: Pass 1 tries each symbol once (lock_timeout=2s); Pass 2 retries only lock-deferred symbols.
   for (const pos of exitPositions) await runEodExitForPosition(pos, 1)
+  if (pass2RetryPositions.length) {
+    pass2PrevCloses = await loadPreviousMarketCloseBySymbols(env, pass2RetryPositions.map((pos) => pos.symbol), eodToday)
+      .catch((error) => {
+        console.warn(`[EODExit/W3] previous close unavailable; limit-down cannot be confirmed on retry: ${error instanceof Error ? error.message : String(error)}`)
+        return new Map()
+      })
+  }
   for (const pos of pass2RetryPositions) await runEodExitForPosition(pos, 2)
   await Promise.all(failureAlerts)
 

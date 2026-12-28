@@ -20,7 +20,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
@@ -162,6 +162,24 @@ REGISTERED_ROUTING_KV_KEYS: tuple[str, ...] = tuple(
     f"{ROUTING_KEY_PREFIX}{d}" for d in ALL_7_DOMAINS
 ) + (ROUTING_STRICT_KEY,)
 WRITE_FREEZE_KV_KEY = "db:maintenance:write_freeze"
+
+# SPEC §8.5 (12/28): Cloudflare Queues paused/resumed during freeze/unfreeze + paired DLQs.
+CLOUDFLARE_QUEUES_TO_PAUSE: tuple[str, ...] = (
+    "stockvision-update-queue",
+    "stockvision-news-queue",
+)
+CLOUDFLARE_QUEUE_DLQ_MAP: dict[str, str] = {
+    "stockvision-update-queue": "stockvision-update-queue-dlq",
+    "stockvision-news-queue": "stockvision-news-queue-dlq",
+}
+
+# SA #4 (12/28): Official TWSE market closures covering 2026-12-24..2027-01-08 (aligned with r4_gate_policy_v2.json).
+TW_OFFICIAL_CLOSURES_DEFAULT: frozenset[str] = frozenset(
+    {
+        "2026-12-25",
+        "2027-01-01",
+    }
+)
 
 # #798 SPEC §6 Rule 3: Post-T0 retention artifacts excluded from PG->D1 backfill.
 RETENTION_RELEASE_TABLES: frozenset[str] = frozenset(
@@ -663,6 +681,48 @@ def load_scheduler_jobs(scheduler_json_path: Path | None = None) -> list[dict[st
     else:
         jobs = []
     return [j for j in jobs if isinstance(j, dict)]
+
+
+def trading_days_in_window(
+    start_date: str,
+    end_date: str,
+    *,
+    official_closures: Iterable[str] | None = None,
+    read_holiday: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """Compute every Taiwan trading day in `[start_date, end_date]` inclusive (SA #4).
+
+    Rule aligned with `ml-controller/services/tw_trading_calendar.py` and `r4_gate_policy_v2.json`:
+      - Weekends (Sat/Sun) are closed.
+      - `official_closures` (defaults to `TW_OFFICIAL_CLOSURES_DEFAULT`, e.g. 2026-12-25 & 2027-01-01) are closed.
+      - When `read_holiday` is provided, every remaining weekday checks `holiday:YYYY-MM-DD`; a truthy string
+        marks an ad-hoc closure, and any error or non-str/non-None return raises fail-closed!
+    """
+    start = dt.date.fromisoformat(str(start_date).strip())
+    end = dt.date.fromisoformat(str(end_date).strip())
+    if end < start:
+        raise ValueError(f"Invalid trading window: end {end_date!r} < start {start_date!r}")
+    closures = (
+        {str(d).strip() for d in official_closures}
+        if official_closures is not None
+        else set(TW_OFFICIAL_CLOSURES_DEFAULT)
+    )
+    out: list[str] = []
+    cur = start
+    while cur <= end:
+        if cur.weekday() < 5:
+            iso = cur.isoformat()
+            if iso not in closures:
+                if read_holiday is not None:
+                    val = read_holiday(f"holiday:{iso}")
+                    if val is not None and not isinstance(val, str):
+                        raise ValueError(f"tw_trading_calendar_holiday_value_invalid:{iso}")
+                    if bool(val and val.strip()):
+                        cur += dt.timedelta(days=1)
+                        continue
+                out.append(iso)
+        cur += dt.timedelta(days=1)
+    return out
 
 
 def classify_freeze_targets(scheduler_jobs: Sequence[Mapping[str, Any]]) -> dict[str, list[str]]:

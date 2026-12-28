@@ -285,15 +285,88 @@ def assert_verify_receipt_is_go(
         )
 
 
-def check_r4_d1_receipt(path: Path, expected_sha256: str | None, window: Sequence[str]) -> str:
-    """Card #958: the R4 receipt taken from D1 must be the file whose sha256 was written down, and hold both window ends."""
+_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _extract_r4_covered_dates(doc: Any) -> set[str]:
+    """Extract YYYY-MM-DD trading dates recorded in an R4 D1 receipt JSON object."""
+    found: set[str] = set()
+
+    def _visit(node: Any) -> None:
+        if isinstance(node, str):
+            s = node.strip()
+            if _ISO_DAY_RE.fullmatch(s):
+                found.add(s)
+            elif len(s) >= 10 and _ISO_DAY_RE.fullmatch(s[:10]):
+                found.add(s[:10])
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, str):
+                    _visit(item)
+                elif isinstance(item, Mapping):
+                    for key in ("trading_date", "trade_date", "date", "day", "business_date"):
+                        if key in item:
+                            _visit(item[key])
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                ks = str(k).strip()
+                if _ISO_DAY_RE.fullmatch(ks) and v is not None:
+                    found.add(ks)
+                elif ks in (
+                    "days",
+                    "dates",
+                    "trading_days",
+                    "daily_receipts",
+                    "daily_records",
+                    "records",
+                    "sessions",
+                    "entries",
+                    "by_date",
+                    "per_day",
+                ):
+                    _visit(v)
+
+    _visit(doc)
+    return found
+
+
+def check_r4_d1_receipt(
+    path: Path,
+    expected_sha256: str | None,
+    window: Sequence[str],
+    *,
+    read_holiday: Callable[[str], str | None] | None = None,
+    official_closures: Sequence[str] | frozenset[str] | None = None,
+) -> str:
+    """Card #958 (SA #4): verify exact sha256 AND day-by-day Taiwan trading calendar coverage across the window."""
     body = path.read_bytes()
     sha = hashlib.sha256(body).hexdigest()
     if sha != str(expected_sha256 or "").strip().lower().removeprefix("sha256:"):
         raise CutoverGateNotGoError("REFUSED: R4 receipt sha256 differs from the recorded one")
-    missing = [d for d in window if d.encode() not in body]
-    if missing or not isinstance(json.loads(body), dict):
-        raise CutoverGateNotGoError(f"REFUSED: R4 receipt does not cover {missing or window}")
+    try:
+        parsed = json.loads(body)
+    except ValueError as exc:
+        raise CutoverGateNotGoError(f"REFUSED: R4 receipt is not valid JSON ({type(exc).__name__})") from exc
+    if not isinstance(parsed, dict):
+        raise CutoverGateNotGoError("REFUSED: R4 receipt must be a JSON object")
+    clean_window = [str(w).strip() for w in window if str(w).strip()]
+    if len(clean_window) < 2:
+        raise CutoverGateNotGoError(f"REFUSED: R4 window must specify start and end dates; got {clean_window!r}")
+    expected_days = common.trading_days_in_window(
+        clean_window[0],
+        clean_window[-1],
+        official_closures=official_closures,
+        read_holiday=read_holiday,
+    )
+    if not expected_days:
+        raise CutoverGateNotGoError(f"REFUSED: R4 window {clean_window[0]}..{clean_window[-1]} has 0 trading days")
+    covered = _extract_r4_covered_dates(parsed)
+    missing = [d for d in expected_days if d not in covered]
+    if missing:
+        raise CutoverGateNotGoError(
+            f"REFUSED: R4 receipt does not cover trading day(s) {missing} "
+            f"(expected {len(expected_days)} trading days in {clean_window[0]}..{clean_window[-1]})"
+        )
     return sha
 
 
@@ -1021,6 +1094,12 @@ def main(argv: list[str] | None = None) -> int:
     p_cut.add_argument("--gateway-freeze-status-url", default=None)
     p_cut.add_argument("--worker-health-url", default=None, help="Main Worker /api/health URL reporting `pg_routing`")
     p_cut.add_argument("--monitoring-status-url", default=None, help="Monitoring Worker /v1/cicd/status URL reporting `pg_routing`")
+    p_cut.add_argument(
+        "--strict-exempt-jobs-json",
+        type=Path,
+        default=None,
+        help="Optional JSON mapping `{job_name: reason}` of non-DB Cloud Run Jobs exempt from DB_ROUTING_STRICT (SA #6)",
+    )
     p_cut.add_argument("--r4-d1-receipt", type=Path, default=None, help="Full R4 receipt read from D1 before the cutover")
     p_cut.add_argument("--r4-d1-receipt-sha256", default=None, help="Its sha256 as written down when it was taken")
     p_cut.add_argument("--r4-window", default="2026-12-24,2027-01-08", help="First and last trading day the R4 receipt must hold")
@@ -1102,10 +1181,15 @@ def main(argv: list[str] | None = None) -> int:
                     gateway_status_url=args.gateway_freeze_status_url,
                     expected_freeze_version=frz["write_freeze_version"],
                 )["admin_apis"]
+                strict_exempt = (
+                    json.loads(args.strict_exempt_jobs_json.read_text(encoding="utf-8"))
+                    if args.strict_exempt_jobs_json is not None
+                    else None
+                )
                 worker_pg_ready_fn = freeze_mod.build_prod_worker_pg_ready_check(
                     worker_health_url=args.worker_health_url,
                     monitoring_status_url=args.monitoring_status_url,
-                    cloud_run_check=freeze_mod.assert_cloud_run_strict,
+                    cloud_run_check=lambda: freeze_mod.assert_cloud_run_strict(exempt_jobs=strict_exempt),
                 )
             res = run_switch_routing(
                 domains=domains,
@@ -1118,7 +1202,12 @@ def main(argv: list[str] | None = None) -> int:
                 freeze_check_fn=freeze_check_fn,
                 worker_pg_ready_fn=worker_pg_ready_fn,
                 r4_d1_receipt_sha256=(
-                    check_r4_d1_receipt(args.r4_d1_receipt, args.r4_d1_receipt_sha256, args.r4_window.split(","))
+                    check_r4_d1_receipt(
+                        args.r4_d1_receipt,
+                        args.r4_d1_receipt_sha256,
+                        args.r4_window.split(","),
+                        read_holiday=(kv_get if args.target == "prod" else None),
+                    )
                     if args.r4_d1_receipt is not None
                     else None
                 ),

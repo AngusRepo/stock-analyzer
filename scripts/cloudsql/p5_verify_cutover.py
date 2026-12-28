@@ -857,6 +857,19 @@ def evaluate_cutover_gates(
         )
         failures = prior.get("failures")
         trading_date = str(prior.get("trading_date") or "").strip()
+        if raw_mode:
+            from p5_prior_day_health_check import REQUIRED_HEALTH_CHECKS
+
+            if prior.get("verdict") != "GO":
+                prior_problems.append("prior_day_verdict_not_go")
+            checks_map = prior.get("checks")
+            if not isinstance(checks_map, Mapping):
+                prior_problems.append("prior_day_checks_missing")
+            else:
+                for chk in REQUIRED_HEALTH_CHECKS:
+                    entry = checks_map.get(chk)
+                    if not isinstance(entry, Mapping) or entry.get("ok") is not True:
+                        prior_problems.append(f"prior_day_check_failed:{chk}")
         # SPEC 6.3 #2: the formal health check and the W5 replay of the same day are both needed.
         w5_prev_problems: list[str] = []
         if raw_mode:

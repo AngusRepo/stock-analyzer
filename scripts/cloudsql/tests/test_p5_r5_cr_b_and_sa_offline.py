@@ -227,13 +227,22 @@ def test_g2_emergency_rollback_freezes_first_waits_120s_and_drains_nonempty_queu
 
     def _sleep(sec: float) -> None:
         events.append(f"sleep:{sec}")
+        now_t[0] += sec
 
-    def _queue_probe() -> int:
-        val = queue_values.pop(0) if len(queue_values) > 1 else queue_values[0]
-        events.append(f"queue:{val}")
+    now_t = [0.0]
+    ticket_values = [2, 1, 0, 0]
+
+    def _tickets_probe() -> int:
+        val = ticket_values.pop(0) if len(ticket_values) > 1 else ticket_values[0]
+        events.append(f"tickets:{val}")
         return val
 
-    probes = {**r4.QUIET, "cloudflare_queues": _queue_probe}
+    class _TrackedQCtrl(r4._FakeQCtrl):
+        def pause_delivery(self, q: str) -> None:
+            events.append(f"pause_delivery:{q}")
+            super().pause_delivery(q)
+
+    probes = {**r4.QUIET, "cloudflare_queues": lambda: 5, "worker_running_tickets": _tickets_probe}
     out = tmp_path / "rb_freeze.json"
     rec = fz.run_freeze_writes(
         target="prod",
@@ -245,18 +254,24 @@ def test_g2_emergency_rollback_freezes_first_waits_120s_and_drains_nonempty_queu
         kv_put=_kv_put,
         kv_get=kv.get,
         writer_probes=probes,
+        queue_delivery_controller=_TrackedQCtrl(backlog=5),
+        write_activity_probe_fn=lambda: "wm:stable",
+        quiet_write_window_sec=60.0,
         sleeper=_sleep,
+        clock=lambda: now_t[0],
         out_path=out,
     )
     assert rec["status"] == "FROZEN_OK"
-    assert rec["queue_drain_mode"] == "freeze_first_then_drain_up_to_15m"
+    assert rec["queue_drain_mode"] == "pause_delivery_and_quiet_60s"
+    assert rec["queue_delivery"]["delivery_paused_verified"] is True
     assert rec["queue_drain_timeout_sec"] == 900.0
     assert rec["write_freeze_propagation_wait_sec"] >= 120.0
-    # Strict ordering: freeze flag written -> >=120s propagation sleep -> queue polling until 0!
+    # SPEC §8.5 strict ordering: freeze flag written -> queue pause-delivery -> >=120s wait -> active-work + 60s quiet!
     idx_flag = events.index(f"kv_put:{common.WRITE_FREEZE_KV_KEY}")
+    idx_qpause = next(i for i, e in enumerate(events) if e.startswith("pause_delivery:"))
     idx_wait = events.index("sleep:120.0")
-    idx_first_q = next(i for i, e in enumerate(events) if e.startswith("queue:"))
-    assert idx_flag < idx_wait < idx_first_q, events
+    idx_first_t = next(i for i, e in enumerate(events) if e.startswith("tickets:"))
+    assert idx_flag < idx_qpause < idx_wait < idx_first_t, events
 
 
 def test_g2_emergency_rollback_queue_drain_timeout_15m_stays_frozen_notifies_wei_and_blocks_rollback(
@@ -276,7 +291,7 @@ def test_g2_emergency_rollback_queue_drain_timeout_15m_stays_frozen_notifies_wei
         "run_pg_to_d1_backfill",
         lambda **kw: backfill_called.__setitem__(0, True) or {},
     )
-    probes = {**r4.QUIET, "cloudflare_queues": lambda: 4}  # Never drains!
+    probes = {**r4.QUIET, "worker_running_tickets": lambda: 2}  # Active ticket never drains!
     rb_out = tmp_path / "rb.json"
     with pytest.raises(fz.FreezeDrainTimeoutError, match="notify Wei"):
         rollback_mod.run_rollback_to_d1(
@@ -291,6 +306,9 @@ def test_g2_emergency_rollback_queue_drain_timeout_15m_stays_frozen_notifies_wei
             list_scheduler_states_fn=lambda: dict(states),
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
             writer_probes=probes,
+            queue_delivery_controller=r4._FakeQCtrl(backlog=4),
+            write_activity_probe_fn=lambda: "wm:0",
+            quiet_write_window_sec=60.0,
             pg_retention_readback_fn=lambda: True,
             kv_fallback_check_fn=lambda: None,
             sleeper=_fake_sleep,
@@ -371,6 +389,9 @@ def test_g3_rollback_restores_four_d1_jobs_only_if_originally_enabled_and_only_a
         pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
         resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
         writer_probes=r4.QUIET,
+        queue_delivery_controller=r4._FakeQCtrl(),
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
         pg_retention_readback_fn=lambda: True,
         kv_fallback_check_fn=lambda: None,
         resume_d1_retention=True,

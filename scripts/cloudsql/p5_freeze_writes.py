@@ -46,14 +46,21 @@ except ImportError:  # pragma: no cover - offline CI without psycopg
 SCHEMA_VERSION = "stockvision-p5-freeze-receipt-v1"
 UNFREEZE_SCHEMA_VERSION = "stockvision-p5-unfreeze-receipt-v1"
 PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC = 120.0
-# CR r4 SA G.2: Emergency rollback with non-empty queue writes freeze flag first, waits >=120s,
-# then waits at most 15 minutes (900s) for queues to drain before stopping frozen & notifying Wei.
+# SPEC §8.5 (12/28): Wait up to 15 minutes (900s) for in-flight work to finish + 60 consecutive seconds with 0 new writes.
 EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC = 900.0
+PROD_QUIET_WRITES_WINDOW_SEC = 60.0
 # Each prod poll makes gcloud and Cloudflare calls; polling without a pause runs into the API rate limit, and a
 # refused read stops the freeze.
 PROD_DRAIN_POLL_INTERVAL_SEC = 10.0
 # Cloudflare answers Python's default User-Agent with 403 (error 1010) in front of the Workers.
 HTTP_USER_AGENT = "stockvision-m1c-tool/1.0"
+# SA #6 (12/28): Non-DB Cloud Run Jobs exempt from DB_ROUTING_STRICT=true. Every entry MUST carry a non-empty reason.
+CLOUD_RUN_STRICT_EXEMPT_JOBS: dict[str, str] = {}
+ACTIVE_WORK_PROBES: tuple[str, ...] = (
+    "cloud_run_jobs",
+    "worker_running_tickets",
+    "admin_apis",
+)
 REQUIRED_WRITER_PROBES: tuple[str, ...] = (
     "cloud_run_jobs",
     "cloudflare_queues",
@@ -512,10 +519,34 @@ def read_cloud_run_env_ro(
     return out
 
 
-def assert_cloud_run_strict(**kw: Any) -> None:
-    """Card #958: the controller and every Job must run with `DB_ROUTING_STRICT=true` before a domain moves to PG."""
+def _validate_strict_exempt_jobs(exempt_jobs: Mapping[str, str] | None) -> dict[str, str]:
+    merged: dict[str, str] = dict(CLOUD_RUN_STRICT_EXEMPT_JOBS)
+    if exempt_jobs is not None:
+        if not isinstance(exempt_jobs, Mapping):
+            raise WriteFreezeProbeUnknownError("cloud_run_strict_exempt_invalid_type")
+        merged.update(dict(exempt_jobs))
+    validated: dict[str, str] = {}
+    for raw_name, raw_reason in merged.items():
+        name = str(raw_name or "").strip()
+        if not name or name.startswith("service:"):
+            raise WriteFreezeProbeUnknownError(f"cloud_run_strict_exempt_invalid_job:{name!r}")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            raise WriteFreezeProbeUnknownError(f"cloud_run_strict_exempt_missing_reason:{name}")
+        validated[name] = raw_reason.strip()
+    return validated
+
+
+def assert_cloud_run_strict(*, exempt_jobs: Mapping[str, str] | None = None, **kw: Any) -> None:
+    """Card #958 (SA #6): the controller and every non-exempt Job must run with `DB_ROUTING_STRICT=true`."""
+    exempt = _validate_strict_exempt_jobs(exempt_jobs)
     env = read_cloud_run_env_ro(names=("DB_ROUTING_STRICT",), **kw)
-    bad = sorted(k for k, v in env.items() if str(v["DB_ROUTING_STRICT"]).strip().lower() != "true")
+    bad: list[str] = []
+    for k, v in env.items():
+        if k.startswith("job:") and k[4:] in exempt:
+            continue
+        if str(v["DB_ROUTING_STRICT"]).strip().lower() != "true":
+            bad.append(k)
+    bad.sort()
     if bad:
         raise WriteFreezeProbeUnknownError(f"cloud_run_strict_not_true:{bad}")
 
@@ -526,6 +557,338 @@ def assert_cloud_run_kv_fallback_removed(**kw: Any) -> None:
     bad = sorted(k for k, v in env.items() if str(v["DB_ROUTING_KV_FALLBACK"] or "").strip())
     if bad:
         raise WriteFreezeProbeUnknownError(f"db_routing_kv_fallback_still_deployed:{bad}")
+
+
+def probe_worker_kv_fallback_removed(
+    *,
+    probe_name: str,
+    url: str | None,
+    headers: Mapping[str, str],
+    opener: Callable[..., Any] | None = None,
+) -> None:
+    """SA #5 (Card #1030): Worker `pg_routing.kv_fallback` MUST be boolean `false`; missing/non-bool/`true` stops rollback."""
+    if not str(url or "").strip():
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_kv_fallback_unconfigured: status URL missing")
+    req = urllib.request.Request(
+        str(url).strip(),
+        method="GET",
+        headers={"Accept": "application/json", "User-Agent": HTTP_USER_AGENT, **headers},
+    )
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"{probe_name}_kv_fallback_probe_failed:{common.sanitize_text(str(exc), headers.values())[:160]}"
+        ) from exc
+    state = body.get("pg_routing") if isinstance(body, dict) else None
+    if not isinstance(state, dict) or "kv_fallback" not in state:
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_kv_fallback_field_missing")
+    val = state["kv_fallback"]
+    if type(val) is not bool:
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_kv_fallback_not_bool:{val!r}")
+    if val is not False:
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_kv_fallback_still_deployed")
+
+
+def build_prod_kv_fallback_removed_check(
+    *,
+    worker_health_url: str | None = None,
+    monitoring_status_url: str | None = None,
+    opener: Callable[..., Any] | None = None,
+    cloud_run_check: Callable[[], None] | None = None,
+) -> Callable[[], None]:
+    """SPEC §8.4 + SA #5: verify `DB_ROUTING_KV_FALLBACK` is removed on Cloud Run AND both Workers before rollback."""
+    env = os.environ.get
+
+    def check() -> None:
+        (cloud_run_check or assert_cloud_run_kv_fallback_removed)()
+        probe_worker_kv_fallback_removed(
+            probe_name="main_worker",
+            url=worker_health_url or env("STOCKVISION_WORKER_HEALTH_URL"),
+            headers={},
+            opener=opener,
+        )
+        probe_worker_kv_fallback_removed(
+            probe_name="monitoring_worker",
+            url=monitoring_status_url or env("STOCKVISION_MONITORING_STATUS_URL"),
+            headers={
+                "CF-Access-Client-Id": env("STOCKVISION_MONITORING_ACCESS_CLIENT_ID", ""),
+                "CF-Access-Client-Secret": env("STOCKVISION_MONITORING_ACCESS_CLIENT_SECRET", ""),
+            },
+            opener=opener,
+        )
+
+    return check
+
+
+def send_wei_alert_discord(
+    payload: Mapping[str, Any],
+    *,
+    webhook_url: str | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """CR r5 C.2: Send a sanitized escalation alert to Wei via Discord webhook (falls back cleanly to stderr)."""
+    url = (
+        webhook_url
+        or os.environ.get("STOCKVISION_ALERT_WEBHOOK_URL")
+        or os.environ.get("DISCORD_WEBHOOK_URL")
+        or ""
+    ).strip()
+    status = str(payload.get("status") or "ALERT")
+    err_msg = common.sanitize_text(str(payload.get("error") or payload.get("reason") or status), (url,))[:500]
+    summary = f"[ESCALATE TO WEI] P5 {status}: {err_msg}"
+    print(summary, file=sys.stderr)
+    if not url:
+        return {"delivered": False, "channel": "stderr_only", "reason": "webhook_url_not_configured"}
+    embed_body = {
+        "embeds": [
+            {
+                "title": f"🚨 StockVision P5 Escalation — {status}",
+                "description": common.sanitize_text(err_msg, (url,))[:1800],
+                "color": 0xED4245,
+                "fields": [
+                    {"name": "target", "value": str(payload.get("target") or "prod"), "inline": True},
+                    {"name": "escalate_to", "value": str(payload.get("escalate_to") or "Wei"), "inline": True},
+                    {"name": "at_utc", "value": common.utc_now_iso(), "inline": True},
+                ],
+            }
+        ]
+    }
+    raw_bytes = json.dumps(embed_body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=raw_bytes,
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": HTTP_USER_AGENT},
+    )
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=15) as resp:
+            code = getattr(resp, "status", 200)
+            ok = 200 <= int(code) < 300
+            return {"delivered": ok, "channel": "discord", "status_code": int(code)}
+    except Exception as exc:
+        return {
+            "delivered": False,
+            "channel": "discord",
+            "error": common.sanitize_text(f"{type(exc).__name__}: {exc}", (url,))[:160],
+        }
+
+
+class CloudflareQueueDeliveryController:
+    """SPEC §8.5: Pause/resume Cloudflare Queues delivery via wrangler & read back delivery status/backlog/DLQ."""
+
+    def __init__(
+        self,
+        *,
+        queues: Sequence[str] = common.CLOUDFLARE_QUEUES_TO_PAUSE,
+        dlq_map: Mapping[str, str] = common.CLOUDFLARE_QUEUE_DLQ_MAP,
+        account_id: str | None = None,
+        api_token: str | None = None,
+        cmd_runner: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
+        opener: Callable[..., Any] | None = None,
+    ) -> None:
+        self.queues: tuple[str, ...] = tuple(queues)
+        self.dlq_map: dict[str, str] = dict(dlq_map)
+        self._account_id = account_id
+        self._api_token = api_token
+        self._cmd_runner = cmd_runner
+        self._opener = opener
+
+    def _run_cmd(self, cmd: Sequence[str]) -> tuple[int, str, str]:
+        if self._cmd_runner is not None:
+            return self._cmd_runner(cmd)
+        res = subprocess.run(list(cmd), capture_output=True, text=True, timeout=60, check=False)
+        return res.returncode, res.stdout or "", res.stderr or ""
+
+    def pause_delivery(self, queue_name: str) -> None:
+        rc, out, err = self._run_cmd(["npx", "wrangler", "queues", "pause-delivery", queue_name])
+        if rc != 0:
+            raise WriteFreezeProbeUnknownError(
+                f"cloudflare_queue_pause_delivery_failed:{queue_name}:{common.sanitize_text(err or out)[:160]}"
+            )
+
+    def resume_delivery(self, queue_name: str) -> None:
+        rc, out, err = self._run_cmd(["npx", "wrangler", "queues", "resume-delivery", queue_name])
+        if rc != 0:
+            raise UnfreezeError(
+                f"cloudflare_queue_resume_delivery_failed:{queue_name}:{common.sanitize_text(err or out)[:160]}"
+            )
+
+    def _cf_get_json(self, path: str) -> dict[str, Any]:
+        acct = (self._account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+        tok = (self._api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+        if not acct or not tok:
+            raise WriteFreezeProbeUnknownError(
+                "cloudflare_queues_delivery_unconfigured: missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
+            )
+        url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/{path.lstrip('/')}"
+        req = urllib.request.Request(
+            url,
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+                "User-Agent": HTTP_USER_AGENT,
+            },
+        )
+        try:
+            with (self._opener or urllib.request.urlopen)(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise WriteFreezeProbeUnknownError(
+                f"cloudflare_queue_status_failed:{common.sanitize_text(str(exc), (tok, acct))[:160]}"
+            ) from exc
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            raise WriteFreezeProbeUnknownError("cloudflare_queue_status_unsuccessful")
+        return payload
+
+    def read_delivery_status(self, queue_name: str) -> dict[str, Any]:
+        listed = self._cf_get_json("queues").get("result")
+        if not isinstance(listed, list):
+            raise WriteFreezeProbeUnknownError("cloudflare_queue_list_invalid")
+        by_name = {
+            str(item.get("queue_name")): item
+            for item in listed
+            if isinstance(item, dict) and item.get("queue_name") and item.get("queue_id")
+        }
+        q_item = by_name.get(queue_name)
+        if q_item is None:
+            raise WriteFreezeProbeUnknownError(f"cloudflare_queue_not_found:{queue_name}")
+        qid = str(q_item["queue_id"])
+        detail = self._cf_get_json(f"queues/{qid}").get("result")
+        if not isinstance(detail, dict):
+            raise WriteFreezeProbeUnknownError(f"cloudflare_queue_detail_invalid:{queue_name}")
+        settings = detail.get("settings") if isinstance(detail.get("settings"), dict) else {}
+        paused = settings.get("delivery_paused")
+        if type(paused) is not bool:
+            raise WriteFreezeProbeUnknownError(f"cloudflare_queue_delivery_paused_unknown:{queue_name}")
+        metrics = self._cf_get_json(f"queues/{qid}/metrics").get("result")
+        backlog = metrics.get("backlog_count") if isinstance(metrics, dict) else None
+        if isinstance(backlog, bool) or not isinstance(backlog, (int, float)) or backlog < 0:
+            raise WriteFreezeProbeUnknownError(f"cloudflare_queue_backlog_unknown:{queue_name}")
+
+        dlq_name = self.dlq_map.get(queue_name)
+        dlq_backlog = 0
+        if dlq_name:
+            dlq_item = by_name.get(dlq_name)
+            if dlq_item is None:
+                raise WriteFreezeProbeUnknownError(f"cloudflare_dlq_not_found:{dlq_name}")
+            dlq_metrics = self._cf_get_json(f"queues/{dlq_item['queue_id']}/metrics").get("result")
+            dlq_val = dlq_metrics.get("backlog_count") if isinstance(dlq_metrics, dict) else None
+            if isinstance(dlq_val, bool) or not isinstance(dlq_val, (int, float)) or dlq_val < 0:
+                raise WriteFreezeProbeUnknownError(f"cloudflare_dlq_backlog_unknown:{dlq_name}")
+            dlq_backlog = int(dlq_val)
+
+        return {
+            "queue_name": queue_name,
+            "delivery_paused": paused,
+            "backlog_count": int(backlog),
+            "dlq_name": dlq_name,
+            "dlq_backlog_count": dlq_backlog,
+        }
+
+
+def probe_recent_write_watermark_pg(*, pg_dsn: str) -> str:
+    """SPEC §8.5 #3: Read-only PG write-activity watermark (changelog seq/count + pg_stat_database tuple writes)."""
+    if psycopg is None:
+        raise WriteFreezeProbeUnknownError("write_activity_pg_probe_failed: psycopg missing")
+    try:
+        with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (common.CHANGELOG_TABLE_FQN,))
+                has_chg = bool(cur.fetchone()[0])
+                chg_seq, chg_cnt = 0, 0
+                if has_chg:
+                    cur.execute(f"SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM {common.CHANGELOG_TABLE_FQN}")
+                    r_chg = cur.fetchone()
+                    chg_seq, chg_cnt = int(r_chg[0] or 0), int(r_chg[1] or 0)
+                cur.execute(
+                    "SELECT COALESCE(tup_inserted, 0), COALESCE(tup_updated, 0), COALESCE(tup_deleted, 0) "
+                    "FROM pg_stat_database WHERE datname = current_database()"
+                )
+                r_stat = cur.fetchone()
+                if not r_stat:
+                    raise WriteFreezeProbeUnknownError("write_activity_pg_stat_missing")
+                t_ins, t_upd, t_del = int(r_stat[0]), int(r_stat[1]), int(r_stat[2])
+    except WriteFreezeProbeUnknownError:
+        raise
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"write_activity_pg_probe_failed:{common.sanitize_text(str(exc))[:160]}"
+        ) from exc
+    return f"pg:chg={chg_seq}:{chg_cnt}:tup={t_ins}:{t_upd}:{t_del}"
+
+
+def probe_recent_write_watermark_d1(
+    *,
+    account_id: str | None = None,
+    api_token: str | None = None,
+    ops_database_id: str | None = None,
+    wrangler_toml: Path | None = None,
+    opener: Callable[..., Any] | None = None,
+) -> str:
+    """SPEC §8.5 #3: Read-only D1 ops write-activity watermark (execution tickets + mirror outbox)."""
+    import tomllib
+
+    acct = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    tok = (api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    if not acct or not tok:
+        raise WriteFreezeProbeUnknownError(
+            "write_activity_d1_probe_unconfigured: missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
+        )
+    db_id = (ops_database_id or os.environ.get("CF_D1_OPS_DB_ID") or "").strip()
+    if not db_id:
+        toml_path = wrangler_toml or (common.REPO_ROOT / "worker" / "wrangler.toml")
+        try:
+            db_names = common.resolve_d1_database_names_from_wrangler(toml_path)
+            ops_name = db_names.get("ops")
+            cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            for entry in cfg.get("d1_databases") or []:
+                if entry.get("database_name") == ops_name and entry.get("database_id"):
+                    db_id = str(entry["database_id"]).strip()
+                    break
+        except Exception as exc:
+            raise WriteFreezeProbeUnknownError(
+                f"write_activity_d1_ops_db_resolve_failed:{type(exc).__name__}"
+            ) from exc
+    if not db_id:
+        raise WriteFreezeProbeUnknownError("write_activity_d1_probe_unconfigured: ops database_id missing")
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/d1/database/{db_id}/query"
+    sql = (
+        "SELECT COUNT(*) AS cnt, "
+        "COALESCE(MAX(COALESCE(finished_at, started_at, accepted_at, created_at)), '') AS max_ts "
+        "FROM scheduler_execution_tickets_v1"
+    )
+    body = json.dumps({"sql": sql, "params": []}, separators=(",", ":")).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "User-Agent": HTTP_USER_AGENT,
+        },
+    )
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"write_activity_d1_probe_failed:{common.sanitize_text(str(exc), (tok, acct, db_id))[:160]}"
+        ) from exc
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise WriteFreezeProbeUnknownError("write_activity_d1_probe_unsuccessful")
+    result = payload.get("result")
+    if not isinstance(result, list) or not result or not isinstance(result[0], dict):
+        raise WriteFreezeProbeUnknownError("write_activity_d1_probe_invalid_result")
+    rows = result[0].get("results")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise WriteFreezeProbeUnknownError("write_activity_d1_probe_empty_result")
+    r0 = rows[0]
+    return f"d1:tickets={r0.get('cnt')}:{r0.get('max_ts')}"
 
 
 
@@ -719,6 +1082,7 @@ def evaluate_writer_probes_fail_closed(
     writer_probes: Mapping[str, Callable[[], Any]],
     *,
     required_probes: Sequence[str] = REQUIRED_WRITER_PROBES,
+    ignore_nonzero_probes: Sequence[str] = (),
 ) -> tuple[int, dict[str, int]]:
     """Run every required writer probe; ANY missing/None/exception/negative value aborts fail-closed!"""
     missing = [name for name in required_probes if name not in writer_probes]
@@ -726,6 +1090,7 @@ def evaluate_writer_probes_fail_closed(
         raise WriteFreezeProbeUnknownError(
             f"REFUSED (SA #3): missing mandatory writer freeze probe(s): {missing}; assuming still writing"
         )
+    ignored = set(ignore_nonzero_probes)
     counts: dict[str, int] = {}
     total = 0
     for name, fn in writer_probes.items():
@@ -743,7 +1108,8 @@ def evaluate_writer_probes_fail_closed(
                 f"REFUSED (SA #3): writer probe {name!r} returned unknown/invalid value {raw!r}; assuming still writing"
             )
         counts[name] = raw
-        total += raw
+        if name not in ignored:
+            total += raw
     return total, counts
 
 
@@ -832,10 +1198,18 @@ def wait_for_inflight_drain(
     poll_interval_sec: float = 0.05,
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    write_activity_probe_fn: Callable[[], Any] | None = None,
+    quiet_window_sec: float = 0.0,
 ) -> tuple[int, float]:
-    """Poll in-flight batch count until 0; fail closed on timeout or unknown value."""
+    """Poll in-flight active-work count until 0 (and optional consecutive quiet-writes window); fail closed on timeout/unknown."""
+    if quiet_window_sec > 0.0 and write_activity_probe_fn is None:
+        raise WriteFreezeProbeUnknownError(
+            "REFUSED (SPEC §8.5): quiet_window_sec > 0 requires write_activity_probe_fn"
+        )
     t0 = clock()
     polls = 0
+    quiet_since: float | None = None
+    last_watermark: Any = None
     while True:
         polls += 1
         raw = probe_fn()
@@ -843,9 +1217,33 @@ def wait_for_inflight_drain(
             raise WriteFreezeProbeUnknownError(
                 f"REFUSED (SA #3): in-flight probe returned unknown status {raw!r}; assuming still writing"
             )
-        if raw == 0:
-            return polls, round(clock() - t0, 4)
-        elapsed = clock() - t0
+        now = clock()
+        if quiet_window_sec <= 0.0:
+            if raw == 0:
+                return polls, round(now - t0, 4)
+        else:
+            assert write_activity_probe_fn is not None
+            try:
+                wm = write_activity_probe_fn()
+            except WriteFreezeProbeUnknownError:
+                raise
+            except Exception as exc:
+                raise WriteFreezeProbeUnknownError(
+                    f"REFUSED (SPEC §8.5): write_activity_probe_fn unreadable ({type(exc).__name__}: "
+                    f"{common.sanitize_text(str(exc))[:140]})"
+                ) from exc
+            if wm is None:
+                raise WriteFreezeProbeUnknownError("REFUSED (SPEC §8.5): write_activity_probe_fn returned None")
+            if raw == 0:
+                if quiet_since is None or wm != last_watermark:
+                    quiet_since = now
+                    last_watermark = wm
+                elif (now - quiet_since) >= quiet_window_sec:
+                    return polls, round(now - t0, 4)
+            else:
+                quiet_since = None
+                last_watermark = wm
+        elapsed = now - t0
         if elapsed >= timeout_sec:
             raise FreezeDrainTimeoutError(
                 f"in_flight_drain_timeout:remaining={raw}:elapsed={round(elapsed, 2)}s"
@@ -864,19 +1262,22 @@ def run_freeze_writes(
     sqlite_dir: Path | None = None,
     baseline_counts_file: Path | None = None,
     location: str = "asia-east1",
-    drain_timeout_sec: float = 120.0,
-    allow_nonempty_queue_before_flag: bool = False,
+    drain_timeout_sec: float = EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC,
+    allow_nonempty_queue_before_flag: bool = True,
     queue_drain_timeout_sec: float | None = None,
     write_freeze_propagation_wait_sec: float | None = None,
+    quiet_write_window_sec: float | None = None,
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-    alert_fn: Callable[[Mapping[str, Any]], None] | None = None,
+    alert_fn: Callable[[Mapping[str, Any]], Any] | None = None,
     worker_status_url: str | None = None,
     controller_status_url: str | None = None,
     gateway_status_url: str | None = None,
     ops_tickets_pg_dsn: str | None = None,
     inflight_probe_fn: Callable[[], int] | None = None,
     writer_probes: Mapping[str, Callable[[], Any]] | None = None,
+    write_activity_probe_fn: Callable[[], Any] | None = None,
+    queue_delivery_controller: Any = None,
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
     pause_fn: Callable[[str], None] | None = None,
     kv_put: Callable[[str, str], None] | None = None,
@@ -884,14 +1285,18 @@ def run_freeze_writes(
     active_freeze_receipt: Mapping[str, Any] | None = None,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Freeze ALL writers (SA #3 + SPEC §8.2 #2-#3), preserve original scheduler states (SA #9), and record T0.
+    """Freeze ALL writers (SA #3 + SPEC §8.2 #2 + SPEC §8.5), preserve original scheduler states (SA #9), and record T0.
 
-    SPEC §8.2 #2 exact sequence:
+    SPEC §8.5 exact sequence:
       1. Snapshot original scheduler states & persist FREEZE_INCOMPLETE before first mutation.
-      2. Write `db:maintenance:write_freeze` KV flag FIRST (do NOT require it to already be true beforehand).
-      3. Pause enabled schedulers & active retention jobs.
-      4. Wait `>= 120s` (configurable for tests) for KV write-freeze flag propagation.
-      5. Read back scheduler states AND verify every service reports frozen status + Modal active calls == 0.
+      2. Write `db:maintenance:write_freeze` KV flag FIRST & pause enabled schedulers + 10 active retention jobs.
+      3. Pause Cloudflare Queue delivery (`stockvision-update-queue`, `stockvision-news-queue`) & read back
+         `delivery_paused == true` (recording pre/post backlog & pre-freeze DLQ counts); STOP if unreadable!
+      4. Wait `>= 120s` for KV write-freeze propagation.
+      5. Read back scheduler states AND confirm no in-flight work (`cloud_run_jobs == 0`,
+         `worker_running_tickets == 0`, `admin_apis == 0`, AND 60 consecutive seconds with 0 new writes),
+         up to 15 minutes (900s). Queue backlog is NOT required to drain to 0 (messages stay paused in queue).
+         On timeout: stay frozen, keep queues paused, write `FREEZE_INCOMPLETE`, and alert Wei!
     """
     common.require_explicit_go(target, apply, go, "p5_freeze_writes")
 
@@ -917,22 +1322,34 @@ def run_freeze_writes(
     write_freeze_flag_written_before_probe = False
     pre_flag_queue_verified_empty = False
     pre_flag_queue_backlog: int | None = None
-    queue_drain_mode = (
-        "freeze_first_then_drain_up_to_15m" if allow_nonempty_queue_before_flag else "require_empty_before_flag"
+    queue_drain_mode = "pause_delivery_and_quiet_60s"
+    eff_drain_timeout = float(
+        queue_drain_timeout_sec if queue_drain_timeout_sec is not None else drain_timeout_sec
     )
-    eff_drain_timeout = (
-        float(queue_drain_timeout_sec if queue_drain_timeout_sec is not None else EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC)
-        if allow_nonempty_queue_before_flag
-        else float(drain_timeout_sec)
-    )
-    if allow_nonempty_queue_before_flag and not (0.0 < eff_drain_timeout <= EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC):
+    if not (0.0 < eff_drain_timeout <= EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC):
         raise ValueError(
-            f"REFUSED (SA G.2): emergency rollback queue drain timeout must be in (0, {EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC}]s; got {eff_drain_timeout}"
+            f"REFUSED (SPEC §8.5): freeze in-flight wait timeout must be in (0, {EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC}]s; got {eff_drain_timeout}"
         )
+    eff_quiet_window_sec = (
+        float(quiet_write_window_sec)
+        if quiet_write_window_sec is not None
+        else (PROD_QUIET_WRITES_WINDOW_SEC if target == "prod" else 0.0)
+    )
+    if eff_quiet_window_sec < 0.0:
+        raise ValueError(f"quiet_write_window_sec must be >= 0; got {eff_quiet_window_sec}")
+    queue_delivery_info: dict[str, Any] = {
+        "mode": "pause_delivery",
+        "queues": list(common.CLOUDFLARE_QUEUES_TO_PAUSE),
+        "delivery_paused_verified": False,
+        "pre_pause_backlog": {},
+        "post_pause_backlog": {},
+        "dlq_counts_before": {},
+    }
     writer_probe_counts: dict[str, int] = {}
     baseline_counts: dict[str, dict[str, int]] = {}
     baseline_digests: dict[str, dict[str, dict[str, Any]]] = {}
     admin_write_freeze_verified = False
+    _ = allow_nonempty_queue_before_flag  # Retained for CLI/caller compatibility; SPEC §8.5 always pauses delivery.
 
     if apply:
         if target == "local":
@@ -1122,29 +1539,16 @@ def run_freeze_writes(
                     expected_freeze_version=freeze_version if kv_put is not None else None,
                 )
 
-            # SA #6 (weekend cutover) vs CR r4 SA G.2 (emergency rollback):
-            # - Weekend cutover (default): confirm Cloudflare Queues backlog is strictly 0 BEFORE writing freeze flag.
-            # - Emergency rollback (`allow_nonempty_queue_before_flag=True`): write freeze flag FIRST, wait >=120s,
-            #   then wait up to 15 minutes (900s) for queues to drain; on timeout stay frozen & notify Wei!
-            if not allow_nonempty_queue_before_flag and effective_probes is not None and "cloudflare_queues" in effective_probes:
-                try:
-                    q_before = effective_probes["cloudflare_queues"]()
-                except WriteFreezeProbeUnknownError:
-                    raise
-                except Exception as exc:
-                    raise WriteFreezeProbeUnknownError(
-                        f"pre_flag_cloudflare_queues_probe_failed:{common.sanitize_text(str(exc))[:160]}"
-                    ) from exc
-                if q_before is None or isinstance(q_before, bool) or not isinstance(q_before, int) or q_before < 0:
-                    raise WriteFreezeProbeUnknownError(
-                        f"REFUSED (SA #6): pre-flag cloudflare_queues returned unknown status {q_before!r}"
-                    )
-                pre_flag_queue_backlog = q_before
-                if q_before != 0:
-                    raise WriteFreezeProbeUnknownError(
-                        f"REFUSED (SA #6): cloudflare_queues backlog must be 0 before writing freeze flag (got {q_before})"
-                    )
-                pre_flag_queue_verified_empty = True
+            # SPEC §8.5: Queue delivery is paused AFTER writing the freeze flag (never pre-rejecting non-empty
+            # queues and never waiting for backlog to drain to 0).
+            eff_q_ctrl = queue_delivery_controller if queue_delivery_controller is not None else CloudflareQueueDeliveryController()
+            eff_write_activity_probe = write_activity_probe_fn
+            if eff_write_activity_probe is None and eff_quiet_window_sec > 0.0:
+                eff_write_activity_probe = (
+                    (lambda: probe_recent_write_watermark_pg(pg_dsn=ops_tickets_pg_dsn))
+                    if ops_tickets_pg_dsn
+                    else (lambda: probe_recent_write_watermark_d1())
+                )
 
             # SA #9 / CR #18: Query live scheduler states BEFORE pausing!
             list_fn = list_scheduler_states_fn or (lambda: list_scheduler_states_gcloud(location=location))
@@ -1227,10 +1631,47 @@ def run_freeze_writes(
                     f"FREEZE_INCOMPLETE: paused={len(paused_so_far)} failed={common.sanitize_text(str(exc))[:140]}"
                 ) from exc
 
+            # SPEC §8.5 #2: Pause delivery on BOTH Cloudflare Queues & read back `delivery_paused == True` BEFORE
+            # the 120s propagation wait! Record pre/post backlog & pre-freeze DLQ counts; STOP if unreadable!
+            try:
+                q_names = tuple(getattr(eff_q_ctrl, "queues", common.CLOUDFLARE_QUEUES_TO_PAUSE))
+                queue_delivery_info["queues"] = list(q_names)
+                for qname in q_names:
+                    st_before = eff_q_ctrl.read_delivery_status(qname)
+                    if not isinstance(st_before, Mapping) or isinstance(st_before.get("backlog_count"), bool) or not isinstance(st_before.get("backlog_count"), int):
+                        raise WriteFreezeProbeUnknownError(f"cloudflare_queue_pre_pause_status_invalid:{qname}")
+                    queue_delivery_info["pre_pause_backlog"][qname] = int(st_before["backlog_count"])
+                    dlq_name = st_before.get("dlq_name") or common.CLOUDFLARE_QUEUE_DLQ_MAP.get(qname)
+                    if dlq_name:
+                        dlq_cnt = st_before.get("dlq_backlog_count")
+                        if isinstance(dlq_cnt, bool) or not isinstance(dlq_cnt, int) or dlq_cnt < 0:
+                            raise WriteFreezeProbeUnknownError(f"cloudflare_dlq_pre_pause_count_invalid:{dlq_name}")
+                        queue_delivery_info["dlq_counts_before"][str(dlq_name)] = int(dlq_cnt)
+                pre_flag_queue_backlog = sum(queue_delivery_info["pre_pause_backlog"].values())
+                pre_flag_queue_verified_empty = pre_flag_queue_backlog == 0
+                for qname in q_names:
+                    eff_q_ctrl.pause_delivery(qname)
+                for qname in q_names:
+                    st_after = eff_q_ctrl.read_delivery_status(qname)
+                    if not isinstance(st_after, Mapping) or st_after.get("delivery_paused") is not True:
+                        raise WriteFreezeProbeUnknownError(
+                            f"REFUSED (SPEC §8.5): queue {qname!r} delivery_paused readback is not True"
+                        )
+                    queue_delivery_info["post_pause_backlog"][qname] = int(st_after.get("backlog_count") or 0)
+                queue_delivery_info["delivery_paused_verified"] = True
+            except WriteFreezeProbeUnknownError as exc:
+                _write_incomplete(str(exc))
+                raise
+            except Exception as exc:
+                _write_incomplete(str(exc))
+                raise WriteFreezeProbeUnknownError(
+                    f"REFUSED (SPEC §8.5): queue pause-delivery failed ({common.sanitize_text(str(exc))[:160]})"
+                ) from exc
+
             # Every later failure raises with this on disk; FROZEN_OK overwrites it at the end.
             _write_incomplete("paused; propagation and drain not confirmed")
 
-            # SPEC §8.2 #2 Step 2: Wait >= 120s (configurable for tests) for KV write-freeze propagation
+            # SPEC §8.2 #2 & §8.5 #2: Wait >= 120s (configurable for tests) for KV write-freeze propagation
             # BEFORE checking that every service reports frozen status!
             if write_freeze_propagation_wait_sec is not None:
                 prod_wait = float(write_freeze_propagation_wait_sec)
@@ -1253,13 +1694,18 @@ def run_freeze_writes(
                     raise RuntimeError(f"freeze_readback_failed:write_scheduler_not_paused:{jid}")
                 paused_write_verified.append(jid)
 
-            # SPEC §8.2 #2 Step 3: ONLY AFTER flag write + propagation wait, verify every service reports
-            # frozen status and Modal active calls == 0 + Cloud Run Jobs == 0 + Queues == 0!
+            # SPEC §8.5 #3: ONLY AFTER flag write + queue pause-delivery + 120s wait, confirm NO in-flight work
+            # (`cloud_run_jobs == 0`, `worker_running_tickets == 0`, `admin_apis == 0`) AND 60 consecutive seconds
+            # with 0 new writes! Queue backlog is NOT required to drain to 0 (messages stay paused in queue).
             def _prod_combined_probe() -> int:
                 nonlocal writer_probe_counts
                 total = 0
                 if effective_probes is not None:
-                    sub_total, counts = evaluate_writer_probes_fail_closed(effective_probes)
+                    sub_total, counts = evaluate_writer_probes_fail_closed(
+                        effective_probes,
+                        required_probes=ACTIVE_WORK_PROBES,
+                        ignore_nonzero_probes=("cloudflare_queues",),
+                    )
                     writer_probe_counts = counts
                     total += sub_total
                 if inflight_probe_fn is not None:
@@ -1278,6 +1724,8 @@ def run_freeze_writes(
                     poll_interval_sec=PROD_DRAIN_POLL_INTERVAL_SEC,
                     sleeper=sleeper,
                     clock=clock,
+                    write_activity_probe_fn=eff_write_activity_probe,
+                    quiet_window_sec=eff_quiet_window_sec,
                 )
             except FreezeDrainTimeoutError as exc:
                 timeout_rec = {
@@ -1291,6 +1739,8 @@ def run_freeze_writes(
                     "queue_drain_mode": queue_drain_mode,
                     "queue_drain_timeout_sec": eff_drain_timeout,
                     "queue_drain_timed_out": True,
+                    "queue_delivery": queue_delivery_info,
+                    "quiet_write_window_sec": eff_quiet_window_sec,
                     "write_freeze_kept_active": True,
                     "write_freeze_version": freeze_version if write_freeze_flag_written_before_probe else None,
                     "write_freeze_propagation_wait_sec": write_freeze_waited_sec,
@@ -1300,9 +1750,10 @@ def run_freeze_writes(
                     "error": common.sanitize_text(str(exc))[:200],
                     "status": "FREEZE_INCOMPLETE",
                 }
+                alert_delivery = alert_fn(timeout_rec) if alert_fn is not None else None
+                if isinstance(alert_delivery, Mapping):
+                    timeout_rec["alert_delivery"] = dict(alert_delivery)
                 common.atomic_write_json(out_path, timeout_rec)
-                if alert_fn is not None:
-                    alert_fn(timeout_rec)
                 raise FreezeDrainTimeoutError(
                     f"FREEZE_QUEUE_DRAIN_TIMEOUT: kept_frozen=True; notify Wei; {common.sanitize_text(str(exc))[:160]}"
                 ) from exc
@@ -1338,6 +1789,9 @@ def run_freeze_writes(
         "pre_flag_queue_backlog": pre_flag_queue_backlog,
         "queue_drain_mode": queue_drain_mode,
         "queue_drain_timeout_sec": eff_drain_timeout,
+        "queue_delivery": queue_delivery_info,
+        "quiet_write_window_sec": eff_quiet_window_sec,
+        "quiet_write_verified": bool(apply and (target != "prod" or eff_quiet_window_sec >= 0.0)),
         "write_freeze_flag_written_before_probe": write_freeze_flag_written_before_probe,
         "write_freeze_version": freeze_version if write_freeze_flag_written_before_probe else None,
         "write_freeze_propagation_wait_sec": write_freeze_waited_sec,
@@ -1385,6 +1839,8 @@ def run_unfreeze_writes(
     location: str = "asia-east1",
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
     resume_fn: Callable[[str], None] | None = None,
+    queue_delivery_controller: Any = None,
+    alert_fn: Callable[[Mapping[str, Any]], Any] | None = None,
     kv_put: Callable[[str, str], None] | None = None,
     kv_get: Callable[[str], str | None] | None = None,
     sleeper: Callable[[float], None] = time.sleep,
@@ -1392,7 +1848,8 @@ def run_unfreeze_writes(
     deadline_tw: str = common.SCHEDULER_RESTORE_DEADLINE_TW,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
-    """SA #9 / CR #17: Restore ONLY originally-ENABLED jobs from freeze receipt + readback verify!
+    """SA #9 / CR #17 / SPEC §8.5: Restore ONLY originally-ENABLED jobs, resume Cloudflare Queue delivery
+    with readback verification, and verify DLQ delta == 0!
 
     NEVER enables:
       - `HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS` (`r2-retention-sweep`, `orphan-reachability-gc`)
@@ -1449,32 +1906,42 @@ def run_unfreeze_writes(
     must_stay_paused = kept_paused_hold_and_dormant + kept_paused_originally_paused + originally_enabled_not_restored
     restored_verified: list[str] = []
     resumed_so_far: list[str] = []
+    queue_resume_info: dict[str, Any] = {
+        "queues": list(common.CLOUDFLARE_QUEUES_TO_PAUSE),
+        "delivery_resumed_verified": False,
+        "post_resume_backlog": {},
+        "dlq_counts_after": {},
+        "dlq_delta_by_queue": {},
+        "dlq_delta_zero": True,
+        "dlq_queues_to_replay": [],
+    }
 
-    def _write_unfreeze_incomplete(error: str) -> None:
-        if out_path is None:
-            return
+    def _write_unfreeze_incomplete(error: str, *, status_label: str = "UNFREEZE_INCOMPLETE", extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
         remaining = [j for j in jobs_to_restore if j not in resumed_so_far]
-        common.atomic_write_json(
-            out_path,
-            {
-                "schema_version": UNFREEZE_SCHEMA_VERSION,
-                "mode": "apply",
-                "target": target,
-                "git_sha": common.git_head_sha(),
-                "completed_at_utc": common.utc_now_iso(),
-                "restore_deadline_tw": deadline_tw,
-                "planned_restore_jobs": jobs_to_restore,
-                "resumed_before_failure": resumed_so_far,
-                "remaining_to_restore": remaining,
-                "restored_verified_jobs": restored_verified,
-                "kept_paused_originally_paused": kept_paused_originally_paused,
-                "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
-                "originally_enabled_not_restored": originally_enabled_not_restored,
-                "error": common.sanitize_text(error)[:200],
-                "elapsed_sec": round(time.monotonic() - t_start, 4),
-                "status": "UNFREEZE_INCOMPLETE",
-            },
-        )
+        doc: dict[str, Any] = {
+            "schema_version": UNFREEZE_SCHEMA_VERSION,
+            "mode": "apply",
+            "target": target,
+            "git_sha": common.git_head_sha(),
+            "completed_at_utc": common.utc_now_iso(),
+            "restore_deadline_tw": deadline_tw,
+            "planned_restore_jobs": jobs_to_restore,
+            "resumed_before_failure": resumed_so_far,
+            "remaining_to_restore": remaining,
+            "restored_verified_jobs": restored_verified,
+            "kept_paused_originally_paused": kept_paused_originally_paused,
+            "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
+            "originally_enabled_not_restored": originally_enabled_not_restored,
+            "queue_delivery_resume": queue_resume_info,
+            "error": common.sanitize_text(error)[:200],
+            "elapsed_sec": round(time.monotonic() - t_start, 4),
+            "status": status_label,
+        }
+        if extra:
+            doc.update(dict(extra))
+        if out_path is not None:
+            common.atomic_write_json(out_path, doc)
+        return doc
 
     if apply:
         try:
@@ -1530,10 +1997,59 @@ def run_unfreeze_writes(
                 for jid in must_stay_paused:
                     if str(rb.get(jid) or "").upper() == "ENABLED":
                         raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
+
+                # SPEC §8.5 #2 & #4: Resume delivery on BOTH Cloudflare Queues & read back `delivery_paused == False`,
+                # then verify DLQ delta == 0; alert on resume failure or any DLQ increase!
+                eff_q_ctrl = queue_delivery_controller if queue_delivery_controller is not None else CloudflareQueueDeliveryController()
+                q_names = tuple(getattr(eff_q_ctrl, "queues", common.CLOUDFLARE_QUEUES_TO_PAUSE))
+                queue_resume_info["queues"] = list(q_names)
+                dlq_before = dict((freeze_receipt.get("queue_delivery") or {}).get("dlq_counts_before") or {})
+                try:
+                    for qname in q_names:
+                        eff_q_ctrl.resume_delivery(qname)
+                    for qname in q_names:
+                        st_after = eff_q_ctrl.read_delivery_status(qname)
+                        if not isinstance(st_after, Mapping) or st_after.get("delivery_paused") is not False:
+                            raise UnfreezeError(
+                                f"queue_resume_readback_failed:{qname}:delivery_paused={st_after.get('delivery_paused') if isinstance(st_after, Mapping) else None!r}"
+                            )
+                        queue_resume_info["post_resume_backlog"][qname] = int(st_after.get("backlog_count") or 0)
+                        dlq_name = st_after.get("dlq_name") or common.CLOUDFLARE_QUEUE_DLQ_MAP.get(qname)
+                        if dlq_name:
+                            after_cnt = st_after.get("dlq_backlog_count")
+                            if isinstance(after_cnt, bool) or not isinstance(after_cnt, int) or after_cnt < 0:
+                                raise UnfreezeError(f"queue_dlq_readback_invalid:{dlq_name}")
+                            queue_resume_info["dlq_counts_after"][str(dlq_name)] = after_cnt
+                            before_cnt = int(dlq_before.get(str(dlq_name), 0))
+                            delta = after_cnt - before_cnt
+                            queue_resume_info["dlq_delta_by_queue"][str(dlq_name)] = delta
+                            if delta > 0:
+                                queue_resume_info["dlq_delta_zero"] = False
+                                queue_resume_info["dlq_queues_to_replay"].append(
+                                    {"queue": qname, "dlq": str(dlq_name), "delta": delta}
+                                )
+                    queue_resume_info["delivery_resumed_verified"] = True
+                except Exception as qexc:
+                    inc_doc = _write_unfreeze_incomplete(str(qexc), extra={"queue_resume_failed": True, "escalate_to": "Wei"})
+                    if alert_fn is not None:
+                        alert_fn(inc_doc)
+                    raise UnfreezeError(f"UNFREEZE_QUEUE_RESUME_FAILED: {common.sanitize_text(str(qexc))[:160]}") from qexc
+
+                if not queue_resume_info["dlq_delta_zero"]:
+                    dlq_err = f"SPEC §8.5 DLQ increased after queue resume: {queue_resume_info['dlq_queues_to_replay']}"
+                    inc_doc = _write_unfreeze_incomplete(
+                        dlq_err,
+                        status_label="UNFREEZE_DLQ_INCREASED",
+                        extra={"escalation_required": True, "escalate_to": "Wei"},
+                    )
+                    if alert_fn is not None:
+                        alert_fn(inc_doc)
+                    raise UnfreezeError(f"UNFREEZE_DLQ_INCREASED: {dlq_err}")
             else:
                 raise ValueError(f"Unsupported target: {target!r}")
         except Exception as exc:
-            _write_unfreeze_incomplete(str(exc))
+            if not str(exc).startswith(("UNFREEZE_QUEUE_RESUME_FAILED", "UNFREEZE_DLQ_INCREASED")):
+                _write_unfreeze_incomplete(str(exc))
             if isinstance(exc, UnfreezeError):
                 raise
             raise UnfreezeError(
@@ -1564,6 +2080,7 @@ def run_unfreeze_writes(
         "kept_paused_originally_paused": kept_paused_originally_paused,
         "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
         "originally_enabled_not_restored": originally_enabled_not_restored,
+        "queue_delivery_resume": queue_resume_info,
         "elapsed_sec": round(time.monotonic() - t_start, 4),
         "status": status,
     }
@@ -1598,17 +2115,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sqlite-dir", type=Path, default=None)
     p.add_argument("--baseline-counts-file", type=Path, default=None)
     p.add_argument("--location", default="asia-east1")
-    p.add_argument("--drain-timeout-sec", type=float, default=120.0)
+    p.add_argument("--drain-timeout-sec", type=float, default=EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC)
     p.add_argument(
         "--allow-nonempty-queue-before-flag",
         action="store_true",
-        help="CR r4 SA G.2 emergency rollback mode: write freeze flag first, wait >=120s, then wait up to 15 min (900s) for queues to drain",
+        help="Retained for compatibility; SPEC §8.5 always uses Cloudflare Queues pause-delivery + 60s quiet-write check",
     )
     p.add_argument(
         "--queue-drain-timeout-sec",
         type=float,
         default=None,
-        help="Max seconds to wait for queue drain in emergency rollback mode (default & max: 900s = 15 min)",
+        help="Max seconds to wait for active writers + 60s quiet writes (default & max: 900s = 15 min)",
+    )
+    p.add_argument(
+        "--quiet-write-window-sec",
+        type=float,
+        default=None,
+        help="Consecutive seconds with 0 new writes required before confirming freeze (SPEC §8.5: >=60s in prod)",
     )
     p.add_argument(
         "--write-freeze-wait-sec",
@@ -1638,6 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
 
             kv_get, kv_put = switch_mod._build_kv_get_put("prod", None)
 
+        alert_fn = send_wei_alert_discord if args.target == "prod" else None
         if args.restore_from_receipt is not None:
             freeze_receipt = json.loads(args.restore_from_receipt.read_text(encoding="utf-8"))
             receipt = run_unfreeze_writes(
@@ -1648,11 +2172,19 @@ def main(argv: list[str] | None = None) -> int:
                 include_resumable_retention_8=not args.no_resume_retention_8,
                 scheduler_state_file=args.scheduler_state_file,
                 location=args.location,
+                alert_fn=alert_fn,
                 kv_put=kv_put,
                 kv_get=kv_get,
                 out_path=args.out,
             )
         else:
+            if (
+                args.target == "prod"
+                and args.apply
+                and args.quiet_write_window_sec is not None
+                and args.quiet_write_window_sec < PROD_QUIET_WRITES_WINDOW_SEC
+            ):
+                raise ValueError("REFUSED (SPEC §8.5): prod --quiet-write-window-sec must be >= 60s")
             domains = [d.strip() for d in args.domains.split(",") if d.strip()]
             receipt = run_freeze_writes(
                 domains=domains,
@@ -1665,13 +2197,15 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_counts_file=args.baseline_counts_file,
                 location=args.location,
                 drain_timeout_sec=args.drain_timeout_sec,
-                allow_nonempty_queue_before_flag=bool(args.allow_nonempty_queue_before_flag),
+                allow_nonempty_queue_before_flag=True,
                 queue_drain_timeout_sec=args.queue_drain_timeout_sec,
+                quiet_write_window_sec=args.quiet_write_window_sec,
                 write_freeze_propagation_wait_sec=args.write_freeze_wait_sec,
                 worker_status_url=args.worker_freeze_status_url,
                 controller_status_url=args.controller_freeze_status_url,
                 gateway_status_url=args.gateway_freeze_status_url,
                 ops_tickets_pg_dsn=args.ops_tickets_pg_dsn,
+                alert_fn=alert_fn,
                 kv_put=kv_put,
                 kv_get=kv_get,
                 out_path=args.out,

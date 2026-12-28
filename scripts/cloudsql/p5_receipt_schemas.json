@@ -105,7 +105,7 @@
     },
     "prior_day_receipt": {
       "schema_version": "stockvision-p5-prior-day-health-v1",
-      "producer": "Card #991 (prior trading day clean healthcheck tool)",
+      "producer": "Card #958 (p5_prior_day_health_check.py — read-only formal Cloud SQL health check, SPEC §8.5 SA #3)",
       "filename": "prior_day_receipt.json",
       "gate_id": "prior_trading_day_clean",
       "allowed_targets": ["formal"],
@@ -116,9 +116,27 @@
           "type": "string",
           "format": "YYYY-MM-DD recent weekday"
         },
+        "verdict": {
+          "type": "string",
+          "const": "GO"
+        },
         "failures": {
           "type": "integer",
           "const": 0
+        },
+        "checks": {
+          "type": "object",
+          "required_keys": [
+            "pg_server_settings",
+            "role_logins",
+            "migration_manifest_sha",
+            "catalog_and_indexes",
+            "sv_compat_functions_and_triggers",
+            "permission_matrix",
+            "cloudsql_backup_and_pitr",
+            "connection_headroom",
+            "autovacuum_enabled"
+          ]
         }
       }
     },

@@ -72,6 +72,9 @@ def run_rollback_to_d1(
     drain_timeout_sec: float = freeze_mod.EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC,
     inflight_probe_fn: Callable[[], int] | None = None,
     writer_probes: Mapping[str, Callable[[], Any]] | None = None,
+    write_activity_probe_fn: Callable[[], Any] | None = None,
+    queue_delivery_controller: Any = None,
+    quiet_write_window_sec: float | None = None,
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
     pause_fn: Callable[[str], None] | None = None,
     resume_fn: Callable[[str], None] | None = None,
@@ -85,7 +88,7 @@ def run_rollback_to_d1(
     readback_retry_interval_sec: float | None = None,
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-    alert_fn: Callable[[Mapping[str, Any]], None] | None = None,
+    alert_fn: Callable[[Mapping[str, Any]], Any] | None = None,
     kv_fallback_check_fn: Callable[[], None] | None = None,
     location: str = "asia-east1",
     allow_custom_order: bool = False,
@@ -135,8 +138,11 @@ def run_rollback_to_d1(
             drain_timeout_sec=drain_timeout_sec,
             allow_nonempty_queue_before_flag=True,
             queue_drain_timeout_sec=drain_timeout_sec,
+            quiet_write_window_sec=quiet_write_window_sec,
             inflight_probe_fn=inflight_probe_fn,
             writer_probes=writer_probes,
+            write_activity_probe_fn=write_activity_probe_fn,
+            queue_delivery_controller=queue_delivery_controller,
             list_scheduler_states_fn=list_scheduler_states_fn,
             pause_fn=pause_fn,
             kv_put=kv_put,
@@ -435,6 +441,8 @@ def run_rollback_to_d1(
                 location=location,
                 list_scheduler_states_fn=list_scheduler_states_fn,
                 resume_fn=resume_fn,
+                queue_delivery_controller=queue_delivery_controller,
+                alert_fn=alert_fn,
                 kv_put=kv_put,
                 kv_get=kv_get,
                 sleeper=sleeper,
@@ -493,6 +501,7 @@ def run_rollback_to_d1(
         "pre_unfreeze_full_table_compare": (
             {
                 "tables_checked": pre_unfreeze_compare["tables_checked"],
+                "elapsed_sec": step_timings["step4b_pre_unfreeze_full_table_compare"]["elapsed_sec"],
                 "d1_requests": pre_unfreeze_compare.get("d1_requests"),
                 "estimated_sec": round(int(pre_unfreeze_compare.get("d1_requests") or 0) * effective_d1_batch_latency_sec, 2),
                 "diff_count": pre_unfreeze_compare["diff_count"],
@@ -552,6 +561,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional floor for pre-flip comparison D1 REST request count in 30-min extrapolation (CR r4 #15)",
     )
     p.add_argument("--max-rollback-sec", type=float, default=common.ROLLBACK_SLA_MAX_SECONDS)
+    p.add_argument("--worker-health-url", default=None, help="Main Worker /api/health URL reporting pg_routing.kv_fallback (SA #5)")
+    p.add_argument("--monitoring-status-url", default=None, help="Monitoring Worker /v1/cicd/status URL reporting pg_routing.kv_fallback (SA #5)")
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--out", type=Path, default=None)
     return p
@@ -610,7 +621,15 @@ def main(argv: list[str] | None = None) -> int:
             assumed_d1_batch_latency_sec=args.measured_d1_batch_latency_sec,
             pre_flip_compare_requests=args.pre_flip_compare_requests,
             pg_retention_readback_fn=(freeze_mod.all_retention_jobs_paused if args.target == "prod" else None),
-            kv_fallback_check_fn=(freeze_mod.assert_cloud_run_kv_fallback_removed if args.target == "prod" else None),
+            kv_fallback_check_fn=(
+                freeze_mod.build_prod_kv_fallback_removed_check(
+                    worker_health_url=args.worker_health_url,
+                    monitoring_status_url=args.monitoring_status_url,
+                )
+                if args.target == "prod"
+                else None
+            ),
+            alert_fn=(freeze_mod.send_wei_alert_discord if args.target == "prod" else None),
             rev=args.rev,
             out_path=args.out,
         )

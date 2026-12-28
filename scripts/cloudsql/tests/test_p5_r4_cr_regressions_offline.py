@@ -212,6 +212,7 @@ def test_four_d1_cleanup_jobs_stay_paused_after_cutover(tmp_path: Path, kv: dict
         target="prod", apply=True, go=True,
         kv_get=None if kv is None else kv.get, kv_put=None if kv is None else kv.__setitem__,
         resume_fn=lambda j: states.__setitem__(j, "ENABLED"), list_scheduler_states_fn=lambda: dict(states),
+        queue_delivery_controller=r4._FakeQCtrl(),
         sleeper=lambda _s: None, now_utc=common.parse_utc_iso("2027-01-10T04:00:00Z"), out_path=tmp_path / "u.json",
     )
     assert rec["status"] == "UNFROZEN_OK"
@@ -319,6 +320,7 @@ def test_rollback_hands_its_freeze_check_to_the_switch(tmp_path: Path, monkeypat
             pg_dsn="host=127.0.0.1 dbname=sv_test_dummy", d1_backend=backfill.SqliteD1BatchWriter(tmp_path),
             kv_get=kv.get, kv_put=kv.__setitem__, list_scheduler_states_fn=lambda: dict(states),
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"), writer_probes=probes,
+            queue_delivery_controller=r4._FakeQCtrl(), write_activity_probe_fn=lambda: "wm:0", quiet_write_window_sec=0.0,
             pg_retention_readback_fn=lambda: True, kv_fallback_check_fn=lambda: None, sleeper=lambda _s: None, out_path=tmp_path / "rb.json",
         )
     assert seen["mode"] == "d1_only" and seen["freeze_check_fn"] is probes["admin_apis"]

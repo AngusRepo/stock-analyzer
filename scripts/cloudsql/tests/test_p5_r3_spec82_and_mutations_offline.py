@@ -50,6 +50,28 @@ class _Resp:
         return None
 
 
+class _FakeQCtrl:
+    queues = common.CLOUDFLARE_QUEUES_TO_PAUSE
+
+    def __init__(self) -> None:
+        self.paused = {q: False for q in self.queues}
+
+    def pause_delivery(self, q: str) -> None:
+        self.paused[q] = True
+
+    def resume_delivery(self, q: str) -> None:
+        self.paused[q] = False
+
+    def read_delivery_status(self, q: str) -> dict[str, Any]:
+        return {
+            "queue_name": q,
+            "delivery_paused": self.paused[q],
+            "backlog_count": 0,
+            "dlq_name": common.CLOUDFLARE_QUEUE_DLQ_MAP[q],
+            "dlq_backlog_count": 0,
+        }
+
+
 def _job_states() -> dict[str, str]:
     k = common.classify_freeze_targets(common.load_scheduler_jobs())
     states = {j: "ENABLED" for j in k["active_retention_jobs_10"] + k["write_schedulers"]}
@@ -122,6 +144,9 @@ def test_spec82_2_write_freeze_flag_written_first_then_wait_120s_then_probe_serv
         kv_get=kv.get,
         sleeper=sleeper,
         writer_probes=probes,
+        queue_delivery_controller=_FakeQCtrl(),
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
         out_path=out,
     )
     assert rec["status"] == "FROZEN_OK"
@@ -248,6 +273,9 @@ def test_cr22_unfreeze_past_deadline_is_not_unfrozen_ok_and_midway_failure_write
         list_scheduler_states_fn=lambda: dict(states),
         pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
         writer_probes=QUIET,
+        queue_delivery_controller=_FakeQCtrl(),
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
         out_path=tmp_path / "freeze.json",
     )
 
@@ -269,6 +297,7 @@ def test_cr22_unfreeze_past_deadline_is_not_unfrozen_ok_and_midway_failure_write
             go=True,
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=boom_resume,
+            queue_delivery_controller=_FakeQCtrl(),
             out_path=inc_out,
         )
     inc = json.loads(inc_out.read_text(encoding="utf-8"))
@@ -286,6 +315,7 @@ def test_cr22_unfreeze_past_deadline_is_not_unfrozen_ok_and_midway_failure_write
             go=True,
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
+            queue_delivery_controller=_FakeQCtrl(),
             now_utc=dt.datetime(2027, 1, 10, 12, 5, tzinfo=dt.timezone.utc),  # 20:05 TW > 20:00 TW!
             out_path=late_out,
         )
@@ -482,7 +512,27 @@ def test_spec82_7_verify_cutover_strictly_rejects_bad_envelope_on_all_6_receipts
             "d1_batch_latency_source": "measured",
             "reconciliation_diff_count": 0,
         },
-        "prior_day_receipt.json": {**env, "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION, "trading_date": "2027-01-08", "failures": 0},
+        "prior_day_receipt.json": {
+            **env,
+            "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION,
+            "trading_date": "2027-01-08",
+            "verdict": "GO",
+            "failures": 0,
+            "checks": {
+                k: {"ok": True}
+                for k in (
+                    "pg_server_settings",
+                    "role_logins",
+                    "migration_manifest_sha",
+                    "catalog_and_indexes",
+                    "sv_compat_functions_and_triggers",
+                    "permission_matrix",
+                    "cloudsql_backup_and_pitr",
+                    "connection_headroom",
+                    "autovacuum_enabled",
+                )
+            },
+        },
         "w5_prev_day_receipt.json": {
             **env,
             "schema_version": verify_cutover.W5_PREV_DAY_SCHEMA_VERSION,
@@ -623,6 +673,9 @@ def test_cr_r2_mut2_prod_freeze_readback_catches_unpaused_write_scheduler(tmp_pa
             list_scheduler_states_fn=lambda: dict(states),
             pause_fn=pause_except_one,
             writer_probes=QUIET,
+            queue_delivery_controller=_FakeQCtrl(),
+            write_activity_probe_fn=lambda: "wm:0",
+            quiet_write_window_sec=0.0,
             out_path=tmp_path / "freeze.json",
         )
 
@@ -638,6 +691,9 @@ def test_cr_r2_mut3_prod_probe_returning_none_fails_closed(tmp_path: Path) -> No
             list_scheduler_states_fn=lambda: dict(states),
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
             writer_probes={**QUIET, "worker_running_tickets": lambda: None},
+            queue_delivery_controller=_FakeQCtrl(),
+            write_activity_probe_fn=lambda: "wm:0",
+            quiet_write_window_sec=0.0,
             out_path=tmp_path / "freeze_none1.json",
         )
     states2 = _job_states()
@@ -650,6 +706,9 @@ def test_cr_r2_mut3_prod_probe_returning_none_fails_closed(tmp_path: Path) -> No
             pause_fn=lambda j: states2.__setitem__(j, "PAUSED"),
             writer_probes=QUIET,
             inflight_probe_fn=lambda: None,  # type: ignore[return-value]
+            queue_delivery_controller=_FakeQCtrl(),
+            write_activity_probe_fn=lambda: "wm:0",
+            quiet_write_window_sec=0.0,
             out_path=tmp_path / "freeze_none2.json",
         )
 
@@ -664,6 +723,9 @@ def test_cr_r2_mut4_prod_unfreeze_readback_catches_failed_resume_and_accidental_
         list_scheduler_states_fn=lambda: dict(states),
         pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
         writer_probes=QUIET,
+        queue_delivery_controller=_FakeQCtrl(),
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
         out_path=tmp_path / "freeze.json",
     )
 
@@ -676,6 +738,7 @@ def test_cr_r2_mut4_prod_unfreeze_readback_catches_failed_resume_and_accidental_
             go=True,
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=lambda _j: None,
+            queue_delivery_controller=_FakeQCtrl(),
             out_path=tmp_path / "unf_a.json",
         )
 
@@ -692,6 +755,7 @@ def test_cr_r2_mut4_prod_unfreeze_readback_catches_failed_resume_and_accidental_
             go=True,
             list_scheduler_states_fn=lambda: dict(states),
             resume_fn=resume_and_leak_hold,
+            queue_delivery_controller=_FakeQCtrl(),
             out_path=tmp_path / "unf_b.json",
         )
 
@@ -726,6 +790,9 @@ def test_cr_r2_mut5_prod_rollback_enforces_paper_rollback_guard(tmp_path: Path, 
             list_scheduler_states_fn=lambda: dict(states),
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
             writer_probes=QUIET,
+            queue_delivery_controller=_FakeQCtrl(),
+            write_activity_probe_fn=lambda: "wm:0",
+            quiet_write_window_sec=0.0,
             pg_retention_readback_fn=lambda: True,
             kv_fallback_check_fn=lambda: None,
             paper_rollback_readback_payload=None,  # Missing paper guard!
@@ -784,6 +851,9 @@ def test_cr_r2_mut7_prod_freeze_persists_original_states_before_first_pause(tmp_
         list_scheduler_states_fn=lambda: dict(states),
         pause_fn=pause_and_assert_persisted,
         writer_probes=QUIET,
+        queue_delivery_controller=_FakeQCtrl(),
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
         out_path=out,
     )
     assert checked_first is True

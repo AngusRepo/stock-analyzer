@@ -88,13 +88,15 @@ def test_paper_and_ops_need_the_r4_receipt(monkeypatch: pytest.MonkeyPatch, doma
 
 def test_r4_receipt_is_checked_against_the_recorded_sha_and_window(tmp_path: Path) -> None:
     f, window = tmp_path / "r4.json", ("2026-12-24", "2027-01-08")
-    f.write_text(json.dumps({"days": list(window)}), encoding="utf-8")
+    all_trading_days = common.trading_days_in_window(window[0], window[1])
+    f.write_text(json.dumps({"days": all_trading_days}), encoding="utf-8")
     sha = hashlib.sha256(f.read_bytes()).hexdigest()
     assert switch_mod.check_r4_d1_receipt(f, sha, window) == sha
     for bad in (None, "", "0" * 64):
         with pytest.raises(switch_mod.CutoverGateNotGoError, match="sha256"):
             switch_mod.check_r4_d1_receipt(f, bad, window)
-    f.write_text(json.dumps({"days": ["2026-12-24"]}), encoding="utf-8")
+    # Endpoints alone (missing middle trading days) MUST be rejected under SA #4!
+    f.write_text(json.dumps({"days": list(window)}), encoding="utf-8")
     with pytest.raises(switch_mod.CutoverGateNotGoError, match="cover"):
         switch_mod.check_r4_d1_receipt(f, hashlib.sha256(f.read_bytes()).hexdigest(), window)
 
@@ -173,7 +175,10 @@ def test_prod_drain_pauses_between_polls(tmp_path: Path) -> None:
         target="prod", apply=True, go=True, allow_nonempty_queue_before_flag=True,
         list_scheduler_states_fn=lambda: dict(states), pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
         kv_put=kv.__setitem__, kv_get=kv.get, sleeper=slept.append, out_path=tmp_path / "f.json",
-        writer_probes={**r4.QUIET, "cloudflare_queues": lambda: left.pop(0)},
+        writer_probes={**r4.QUIET, "worker_running_tickets": lambda: left.pop(0)},
+        queue_delivery_controller=r4._FakeQCtrl(),
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
     )
     assert slept == [120.0, 10.0, 10.0, 10.0]
 

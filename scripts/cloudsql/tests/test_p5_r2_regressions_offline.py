@@ -49,6 +49,28 @@ def _job_states() -> dict[str, str]:
     return states
 
 
+class _FakeQCtrl:
+    queues = common.CLOUDFLARE_QUEUES_TO_PAUSE
+
+    def __init__(self) -> None:
+        self.paused = {q: False for q in self.queues}
+
+    def pause_delivery(self, q: str) -> None:
+        self.paused[q] = True
+
+    def resume_delivery(self, q: str) -> None:
+        self.paused[q] = False
+
+    def read_delivery_status(self, q: str) -> dict[str, Any]:
+        return {
+            "queue_name": q,
+            "delivery_paused": self.paused[q],
+            "backlog_count": 0,
+            "dlq_name": common.CLOUDFLARE_QUEUE_DLQ_MAP[q],
+            "dlq_backlog_count": 0,
+        }
+
+
 def _freeze(states: dict[str, str], out: Path, **kw: Any) -> dict[str, Any]:
     return freeze_writes.run_freeze_writes(
         **{
@@ -58,6 +80,10 @@ def _freeze(states: dict[str, str], out: Path, **kw: Any) -> dict[str, Any]:
             "list_scheduler_states_fn": lambda: dict(states),
             "pause_fn": lambda j: states.__setitem__(j, "PAUSED"),
             "writer_probes": QUIET,
+            "queue_delivery_controller": _FakeQCtrl(),
+            "write_activity_probe_fn": lambda: "wm:0",
+            "quiet_write_window_sec": 0.0,
+            "sleeper": lambda _s: None,
             "out_path": out,
             **kw,
         }
@@ -72,6 +98,7 @@ def _unfreeze(states: dict[str, str], receipt: dict[str, Any], **kw: Any) -> dic
         go=True,
         list_scheduler_states_fn=lambda: dict(states),
         resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
+        queue_delivery_controller=_FakeQCtrl(),
         **kw,
     )
 

@@ -1291,6 +1291,26 @@ _BENCH_DATE_COL_CANDIDATES: tuple[str, ...] = (
     "signal_date",
     "prediction_date",
     "business_date",
+    "trading_date",
+    "as_of_date",
+    "as_of",
+    "price_date",
+    "report_date",
+    "bar_date",
+    "run_date",
+    "created_at",
+    "updated_at",
+    "recorded_at",
+    "computed_at",
+    "published_at",
+    "fetched_at",
+    "synced_at",
+    "executed_at",
+    "started_at",
+    "accepted_at",
+    "event_time",
+    "timestamp",
+    "ts",
 )
 _BENCH_TRIGGER_NAMES: tuple[str, ...] = ("p5_chg_trg_ins", "p5_chg_trg_upd", "p5_chg_trg_del")
 
@@ -1380,15 +1400,31 @@ def assert_safe_benchmark_dsn(pg_dsn: str, *, require_trial_db: bool = True) -> 
 
 
 def _measure_table_real_max_daily_batch(conn: Any, schema: str, table: str) -> tuple[str | None, int]:
-    """Measure the real largest single-day row count for `schema.table` (recent 60 distinct days)."""
+    """Measure the real largest single-day row count for `schema.table` (recent 60 distinct days).
+
+    CR r5 C.3: recognizes standard date AND timestamp columns (`date`, `trade_date`, `created_at`,
+    `updated_at`, `recorded_at`, etc.), plus PG `date`/`timestamp*` data types and `*_date`/`*_at`
+    column names.
+    """
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT column_name FROM information_schema.columns "
+            "SELECT column_name, data_type FROM information_schema.columns "
             "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position",
             (schema, table),
         )
-        cols = [str(r[0]) for r in cur.fetchall()]
+        col_rows = [(str(r[0]), str(r[1] or "").lower()) for r in cur.fetchall()]
+        cols = [c for c, _ in col_rows]
         date_col = next((c for c in _BENCH_DATE_COL_CANDIDATES if c in cols), None)
+        if date_col is None:
+            date_col = next(
+                (c for c, dt_name in col_rows if dt_name == "date" or dt_name.startswith("timestamp")),
+                None,
+            )
+        if date_col is None:
+            date_col = next(
+                (c for c in cols if c.lower().endswith("_date") or c.lower().endswith("_at")),
+                None,
+            )
         if date_col is None:
             return None, 0
         q_dom, q_tbl, q_col = common.qident(schema), common.qident(table), common.qident(date_col)

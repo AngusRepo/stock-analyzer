@@ -51,6 +51,35 @@ def _states() -> dict[str, str]:
     return states
 
 
+class _FakeQCtrl:
+    queues = common.CLOUDFLARE_QUEUES_TO_PAUSE
+
+    def __init__(self, *, backlog: int = 0) -> None:
+        self.paused = {q: False for q in self.queues}
+        self.backlog = backlog
+
+    def pause_delivery(self, q: str) -> None:
+        self.paused[q] = True
+
+    def resume_delivery(self, q: str) -> None:
+        self.paused[q] = False
+
+    def read_delivery_status(self, q: str) -> dict[str, Any]:
+        return {
+            "queue_name": q,
+            "delivery_paused": self.paused[q],
+            "backlog_count": self.backlog,
+            "dlq_name": common.CLOUDFLARE_QUEUE_DLQ_MAP[q],
+            "dlq_backlog_count": 0,
+        }
+
+
+def _valid_prior_day_checks() -> dict[str, dict[str, Any]]:
+    from p5_prior_day_health_check import REQUIRED_HEALTH_CHECKS
+
+    return {k: {"ok": True} for k in REQUIRED_HEALTH_CHECKS}
+
+
 def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None:
     now_iso = common.utc_now_iso()
     sha = git_sha or common.git_head_sha()
@@ -121,7 +150,9 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
             **env,
             "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION,
             "trading_date": "2026-12-25",
+            "verdict": "GO",
             "failures": 0,
+            "checks": _valid_prior_day_checks(),
         },
         "w5_prev_day_receipt.json": {
             **env,
@@ -332,24 +363,30 @@ def test_d2_sa4_prod_freeze_does_not_require_modal_url(monkeypatch: pytest.Monke
 
 
 def test_sa6_prod_freeze_refuses_before_writing_flag_when_queue_non_empty(tmp_path: Path) -> None:
+    """SPEC §8.5 supersedes old §8.3 #6: non-empty queue is paused via pause-delivery (NOT rejected pre-flag),
+    and freeze succeeds once delivery_paused is verified and active work == 0."""
     states = _states()
-    before = dict(states)
     kv: dict[str, str] = {}
-    with pytest.raises(fz.WriteFreezeProbeUnknownError, match="SA #6"):
-        fz.run_freeze_writes(
-            target="prod",
-            apply=True,
-            go=True,
-            list_scheduler_states_fn=lambda: dict(states),
-            pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
-            kv_put=kv.__setitem__,
-            kv_get=kv.get,
-            writer_probes={**QUIET, "cloudflare_queues": lambda: 3},
-            sleeper=lambda _s: None,
-            out_path=tmp_path / "f.json",
-        )
-    assert kv == {}, "freeze flag must NOT be written when queue backlog > 0"
-    assert states == before, "schedulers must NOT be paused when queue backlog > 0"
+    qctrl = _FakeQCtrl(backlog=3)
+    rec = fz.run_freeze_writes(
+        target="prod",
+        apply=True,
+        go=True,
+        list_scheduler_states_fn=lambda: dict(states),
+        pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
+        kv_put=kv.__setitem__,
+        kv_get=kv.get,
+        writer_probes={**QUIET, "cloudflare_queues": lambda: 3},
+        queue_delivery_controller=qctrl,
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
+        sleeper=lambda _s: None,
+        out_path=tmp_path / "f.json",
+    )
+    assert rec["status"] == "FROZEN_OK"
+    assert rec["queue_delivery"]["delivery_paused_verified"] is True
+    assert all(qctrl.paused.values())
+    assert rec["queue_delivery"]["pre_pause_backlog"]["stockvision-update-queue"] == 3
 
 
 # ── D3: All 48 indexed dated tables use B-tree index SEARCH (0 table scans!) ──

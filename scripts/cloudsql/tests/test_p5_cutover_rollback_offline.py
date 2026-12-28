@@ -639,7 +639,22 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
                 **ext_env,
                 "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION,
                 "trading_date": "2027-01-08",
+                "verdict": "GO",
                 "failures": 0,
+                "checks": {
+                    k: {"ok": True}
+                    for k in (
+                        "pg_server_settings",
+                        "role_logins",
+                        "migration_manifest_sha",
+                        "catalog_and_indexes",
+                        "sv_compat_functions_and_triggers",
+                        "permission_matrix",
+                        "cloudsql_backup_and_pitr",
+                        "connection_headroom",
+                        "autovacuum_enabled",
+                    )
+                },
             }
         ),
         encoding="utf-8",
@@ -1267,6 +1282,27 @@ def test_freeze_pauses_every_writer_and_takes_t0_after_drain(
             drained_at.append(common.utc_now_iso())
         return n
 
+    class _FakeQCtrl:
+        queues = common.CLOUDFLARE_QUEUES_TO_PAUSE
+
+        def __init__(self) -> None:
+            self.paused = {q: False for q in self.queues}
+
+        def pause_delivery(self, q: str) -> None:
+            self.paused[q] = True
+
+        def resume_delivery(self, q: str) -> None:
+            self.paused[q] = False
+
+        def read_delivery_status(self, q: str) -> dict[str, Any]:
+            return {
+                "queue_name": q,
+                "delivery_paused": self.paused[q],
+                "backlog_count": 0,
+                "dlq_name": common.CLOUDFLARE_QUEUE_DLQ_MAP[q],
+                "dlq_backlog_count": 0,
+            }
+
     receipt = freeze_writes.run_freeze_writes(
         target=target,
         apply=True,
@@ -1275,6 +1311,10 @@ def test_freeze_pauses_every_writer_and_takes_t0_after_drain(
         list_scheduler_states_fn=lambda: dict(live_states),
         writer_probes={k: (lambda: 0) for k in freeze_writes.REQUIRED_WRITER_PROBES},
         inflight_probe_fn=probe,
+        queue_delivery_controller=_FakeQCtrl(),
+        write_activity_probe_fn=lambda: "wm:0",
+        quiet_write_window_sec=0.0,
+        sleeper=lambda _s: None,
         scheduler_state_file=tmp_path / "s.json",
         out_path=tmp_path / "freeze.json",
     )

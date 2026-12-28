@@ -48,6 +48,7 @@ for _p in (str(SCRIPT_DIR), str(ML_CONTROLLER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import card_980_live_7tables_sql_catalog as card980_cat  # noqa: E402
 import p0_pilot_sql_catalog as pilot_cat  # noqa: E402
 import pg_read_draft_generator as rdg  # noqa: E402
 import scan_domain_writers as sdw  # noqa: E402
@@ -1309,7 +1310,10 @@ def _build_verified_catalog_matcher(repo_root: Path) -> tuple[set[tuple[str, str
     """Build exact `(file, normalized_d1_sql)` lookup from `p0_pilot_sql_catalog.load_all_pilot_dual_sql`
     so `pg_native_status = 'migrated_verified'` is strictly catalog-driven (CR r2 F3!).
     """
-    catalog = pilot_cat.load_all_pilot_dual_sql(repo_root)
+    catalog = {
+        **pilot_cat.load_all_pilot_dual_sql(repo_root),
+        **card980_cat.load_all_card_980_dual_sql(repo_root),
+    }
     exact_pairs: set[tuple[str, str]] = set()
     by_file: dict[str, list[str]] = defaultdict(list)
     for spec in catalog.values():

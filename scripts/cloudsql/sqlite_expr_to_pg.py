@@ -468,6 +468,39 @@ def _translate_tokens(toks: list[_Tok], ctx: dict[str, Any]) -> str:
                     i = close_i + 1
                     continue
 
+                if low in ("coalesce", "ifnull") and len(arg_lists) >= 2:
+                    # In SQLite, comparison predicates return 0/1/NULL, so `COALESCE(a > 0, 0)`
+                    # is idiomatic. In PostgreSQL, comparisons return boolean/NULL, so the
+                    # fallback literal 0/1 must be emitted as FALSE/TRUE to avoid DatatypeMismatch.
+                    first_toks = _strip_outer_space(arg_lists[0])
+                    depth = 0
+                    first_is_bool = False
+                    for ft in first_toks:
+                        if ft.kind == "PUNC":
+                            if ft.text == "(":
+                                depth += 1
+                            elif ft.text == ")":
+                                depth -= 1
+                        elif depth == 0 and (
+                            (ft.kind == "OP" and ft.text in ("=", "==", "!=", "<>", "<", "<=", ">", ">="))
+                            or (ft.kind == "WORD" and ft.text.upper() in ("IS", "IN", "BETWEEN", "LIKE", "GLOB", "AND", "OR"))
+                        ):
+                            first_is_bool = True
+                            break
+                    if first_is_bool:
+                        coerced_args = [rendered_args[0]]
+                        for ra in rendered_args[1:]:
+                            s_ra = ra.strip()
+                            if s_ra == "0":
+                                coerced_args.append("FALSE")
+                            elif s_ra == "1":
+                                coerced_args.append("TRUE")
+                            else:
+                                coerced_args.append(ra)
+                        out.append(f"coalesce({', '.join(coerced_args)})")
+                        i = close_i + 1
+                        continue
+
                 if low in _FUNC_RENAME:
                     out.append(f"{_FUNC_RENAME[low]}({', '.join(rendered_args)})")
                     i = close_i + 1

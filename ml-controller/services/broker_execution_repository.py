@@ -226,8 +226,7 @@ _EXEC_SQL_MATCH_LEG_BY_ORDER_OR_TAG = DualSql(
     pg_sql=(
         f"SELECT {_EXEC_LEG_COLS} FROM execution.broker_execution_legs "
         "WHERE ($1::text IS NOT NULL AND broker_order_id = $2::text) "
-        "OR ($3::text IS NOT NULL AND client_tag = $4::text) "
-        "ORDER BY leg_id LIMIT 1"
+        "OR ($3::text IS NOT NULL AND client_tag = $4::text) LIMIT 1"
     ),
 )
 _EXEC_SQL_BACKFILL_LEG_ORDER_ID = DualSql(
@@ -271,7 +270,7 @@ _EXEC_SQL_RECOVERABLE_LEGS = DualSql(
         "FROM execution.broker_execution_legs l "
         "JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id "
         "WHERE l.status IN ('SUBMITTING', 'UNKNOWN') "
-        "ORDER BY l.updated_at, l.leg_id"
+        "ORDER BY l.updated_at"
     ),
 )
 _EXEC_SQL_PRE_SUBMIT_STATS = DualSql(

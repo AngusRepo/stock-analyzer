@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 import threading
 import traceback
@@ -266,9 +267,9 @@ def _submit(
         # Parallelize the 3 independent default KV reads (risk/live/fees) to save 2 KV RTTs (~480ms).
         if risk_loader is None and live_config_loader is None and fees_loader is None:
             with ThreadPoolExecutor(max_workers=3) as pool:
-                f_risk = pool.submit(_default_risk_loader)
-                f_live = pool.submit(load_live_config)
-                f_fees = pool.submit(load_trading_fees)
+                f_risk = pool.submit(contextvars.copy_context().run, _default_risk_loader)
+                f_live = pool.submit(contextvars.copy_context().run, load_live_config)
+                f_fees = pool.submit(contextvars.copy_context().run, load_trading_fees)
                 risk_config = f_risk.result()
                 live_config = f_live.result()
                 fees = f_fees.result()

@@ -409,9 +409,9 @@ class TestExecutionDomainParityLive(unittest.TestCase):
         )
         _run_catalog_case(
             self, self.runner, executed, "exec.legs.apply_event",
-            params=("PARTIALLY_FILLED", 500, 1051.0, None, "leg-1"),
-            verify_d1_sql="SELECT leg_id, status, filled_shares, average_fill_price, completed_at FROM broker_execution_legs WHERE leg_id=?",
-            verify_pg_sql="SELECT leg_id, status, filled_shares, average_fill_price, completed_at FROM execution.broker_execution_legs WHERE leg_id=$1",
+            params=("PARTIALLY_FILLED", 500, 1051.0, None, "partial_fill_note", "leg-1"),
+            verify_d1_sql="SELECT leg_id, status, filled_shares, average_fill_price, completed_at, last_error FROM broker_execution_legs WHERE leg_id=?",
+            verify_pg_sql="SELECT leg_id, status, filled_shares, average_fill_price, completed_at, last_error FROM execution.broker_execution_legs WHERE leg_id=$1",
             verify_params=("leg-1",),
             clock_columns=("completed_at",),
             redact_values=True,

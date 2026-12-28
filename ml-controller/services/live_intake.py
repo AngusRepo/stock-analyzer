@@ -130,7 +130,7 @@ _INTAKE_SQL_ALERT_LIST = DualSql(
     d1_sql="SELECT reason FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? ORDER BY updated_at, reason",
     pg_sql=(
         "SELECT reason FROM execution.live_intake_alert_state_v1 "
-        "WHERE alert = $1 AND alert_day = $2 ORDER BY updated_at, alert, alert_day, reason"
+        "WHERE alert = $1 AND alert_day = $2 ORDER BY updated_at, reason"
     ),
 )
 _INTAKE_SQL_ORDER_GET = DualSql(

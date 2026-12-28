@@ -17,7 +17,10 @@ for _p in (str(SCRIPT_DIR), str(CONTROLLER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import p0_pilot_sql_catalog as catalog  # noqa: E402
+import card_980_live_7tables_sql_catalog as card980_catalog  # noqa: E402
+from pg_mirror.translate import load_domain_schema  # noqa: E402
+from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
+from tests.test_p0_pilot_coverage_offline import validate_pilot_dual_sql_pair  # noqa: E402
 
 
 EXEC_PG_MIGRATIONS = REPO_ROOT / "scripts" / "cloudsql" / "pg_migrations" / "execution"
@@ -46,8 +49,8 @@ class TestCard980Live7TablesOffline(unittest.TestCase):
             if "RETURNS TRIGGER" in sql.upper():
                 self.assertIn("SET search_path = execution, pg_temp", sql)
 
-    def test_02_all_card980_files_in_pilot_catalog_and_no_sqlite_is_placeholder_in_pg(self) -> None:
-        items = catalog.load_all_pilot_dual_sql(REPO_ROOT)
+    def test_02_all_card980_files_in_catalog_pass_parity_guards_and_sha_lock(self) -> None:
+        items = card980_catalog.load_all_card_980_dual_sql(REPO_ROOT)
         expected_files = {
             "ml-controller/services/execution_submission_control.py",
             "ml-controller/services/live_account_snapshot.py",
@@ -59,15 +62,28 @@ class TestCard980Live7TablesOffline(unittest.TestCase):
             "worker/src/lib/liveIntakeHeartbeat.ts",
         }
         present_files = {v.file for v in items.values()}
-        self.assertTrue(expected_files.issubset(present_files), f"Missing from catalog: {expected_files - present_files}")
+        self.assertEqual(present_files, expected_files, f"Catalog file mismatch: {present_files ^ expected_files}")
+        self.assertEqual(len(items), 63, f"Expected 63 Card #980 statements, got {len(items)}")
 
-        for sid, item in items.items():
-            if item.file in expected_files:
-                self.assertNotRegex(item.pg_sql, r"\bIS\s+\?", f"{sid} leaked SQLite IS ? into pg_sql")
-                self.assertNotRegex(item.pg_sql, r"\bIS\s+\$\d+", f"{sid} used bare IS $N instead of IS NOT DISTINCT FROM")
+        schemas = {
+            "execution": load_domain_schema("execution", REPO_ROOT / "worker/domain-schemas/execution.sql"),
+        }
+        all_errors: dict[str, list[str]] = {}
+        for sid, item in sorted(items.items()):
+            self.assertNotRegex(item.pg_sql, r"\bIS\s+\?", f"{sid} leaked SQLite IS ? into pg_sql")
+            self.assertNotRegex(item.pg_sql, r"\bIS\s+\$\d+", f"{sid} used bare IS $N instead of IS NOT DISTINCT FROM")
+            errs = validate_pilot_dual_sql_pair(item, schemas)
+            if errs:
+                all_errors[sid] = errs
+        self.assertEqual(all_errors, {}, f"Card #980 offline SQL parity violations: {all_errors}")
 
         append_snap = items["exec.live_daily_snapshots.append"]
         self.assertIn("IS NOT DISTINCT FROM", append_snap.pg_sql)
+
+        lock_path = SCRIPT_DIR / "card_980_live_7tables_parity_sha_lock.json"
+        pairs = {sid: (spec.d1_sql, spec.pg_sql) for sid, spec in items.items()}
+        lock_errs = verify_parity_sha_lockfile(lock_path, pairs)
+        self.assertEqual(lock_errs, [], f"Card #980 SHA lockfile drift: {lock_errs}")
 
     def test_03_shared_ledger_nav_alignment_lock_key_and_timeout_present(self) -> None:
         lock_key = "execution:live_ledger_and_nav:v1"

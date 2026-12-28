@@ -575,7 +575,12 @@ def _send_discord_webhook(
         finally:
             done.set()
 
-    worker = threading.Thread(target=_run, name="discord-alert-http", daemon=True)
+    worker = threading.Thread(
+        target=contextvars.copy_context().run,
+        args=(_run,),
+        name="discord-alert-http",
+        daemon=True,
+    )
     worker.start()
     remaining = max(0.0, deadline - time.monotonic())
     if not done.wait(timeout=remaining):
@@ -644,7 +649,8 @@ class AsyncSubmissionControlAlertDispatcher:
     def _ensure_worker_locked(self) -> None:
         if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(
-                target=self._worker_loop,
+                target=contextvars.copy_context().run,
+                args=(self._worker_loop,),
                 name="submission-control-alerter",
                 daemon=True,
             )
@@ -1404,8 +1410,12 @@ class D1SubmissionControl:
             finally:
                 done.set()
 
-        ctx = contextvars.copy_context()
-        threading.Thread(target=ctx.run, args=(_read,), name="live-control-pg-read", daemon=True).start()
+        threading.Thread(
+            target=contextvars.copy_context().run,
+            args=(_read,),
+            name="live-control-pg-read",
+            daemon=True,
+        ).start()
         if not done.wait(eff_timeout):
             raise TimeoutError("live_submission_control_timeout")
         if "error" in box:

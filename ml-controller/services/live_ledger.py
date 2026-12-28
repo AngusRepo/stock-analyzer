@@ -179,7 +179,7 @@ _LEDGER_SQL_PREVIOUS_SNAPSHOT = DualSql(
     pg_sql=(
         f"SELECT {_LIVE_LEDGER_SNAPSHOT_COLS} FROM execution.live_daily_snapshots_v1 "
         "WHERE account_scope = $1 AND business_date < $2 "
-        "ORDER BY business_date DESC, account_scope DESC LIMIT 1"
+        "ORDER BY business_date DESC LIMIT 1"
     ),
 )
 
@@ -212,7 +212,7 @@ _LEDGER_SQL_APPEND_SNAPSHOT = DualSql(
         ") "
         "AND (SELECT payload_sha256 FROM execution.live_daily_snapshots_v1 "
         "WHERE account_scope = $21 AND business_date < $22 "
-        "ORDER BY business_date DESC, account_scope DESC LIMIT 1) IS NOT DISTINCT FROM $23::text "
+        "ORDER BY business_date DESC LIMIT 1) IS NOT DISTINCT FROM $23::text "
         "ON CONFLICT (account_scope, business_date) DO NOTHING"
     ),
 )

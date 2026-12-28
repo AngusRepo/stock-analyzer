@@ -1527,6 +1527,32 @@ class TestCard980Live7TablesPgLive(unittest.TestCase):
         finally:
             sconn_frac.close()
 
+    def test_13_all_63_card980_catalog_pg_sql_prepare_on_live_pg16_and_sha_lock_matches(self) -> None:
+        """Live PG16 catalog verification: every one of Card #980's 63 pg_sql statements parses,
+        type-checks, and PREPAREs cleanly against the real execution schema on PG16, and the
+        committed SHA lockfile matches 100% of those live-verified (d1_sql, pg_sql) pairs."""
+        import card_980_live_7tables_sql_catalog as card980_catalog
+        from pg_native_parity import verify_parity_sha_lockfile
+
+        items = card980_catalog.load_all_card_980_dual_sql(REPO_ROOT)
+        self.assertEqual(len(items), 63)
+
+        with psycopg.connect(self.dsn, autocommit=False) as conn:
+            with conn.cursor() as cur:
+                for idx, (sid, spec) in enumerate(sorted(items.items())):
+                    stmt_name = f"c980_stmt_{idx}"
+                    try:
+                        cur.execute(f"PREPARE {stmt_name} AS {spec.pg_sql}")
+                        cur.execute(f"DEALLOCATE {stmt_name}")
+                    except Exception as exc:  # noqa: BLE001
+                        self.fail(f"PG16 PREPARE failed for {sid}: {exc}\nSQL: {spec.pg_sql}")
+            conn.rollback()
+
+        lock_path = SCRIPT_DIR / "card_980_live_7tables_parity_sha_lock.json"
+        pairs = {sid: (spec.d1_sql, spec.pg_sql) for sid, spec in items.items()}
+        errs = verify_parity_sha_lockfile(lock_path, pairs)
+        self.assertEqual(errs, [], f"Card #980 live SHA lockfile drift: {errs}")
+
 
 if __name__ == "__main__":
     unittest.main()

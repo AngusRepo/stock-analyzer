@@ -2185,9 +2185,9 @@ test('r3 F1 (換股後停牌估值價調整): ratios 0.75, 0.5+cash, and 4 prese
       const navBeforeQuote = f.sqls.paper.prepare(
         "SELECT peak_nav, last_nav, halted FROM paper_intraday_nav_risk_v1 WHERE account_id=1 AND trade_date='2026-09-16'",
       ).get() as any
-      assert.ok(Math.abs(Number(navBeforeQuote.peak_nav) - 1_100_000) < 1e-4, `${tc.label}: peak_nav before quote must be 1,100,000 (got ${navBeforeQuote.peak_nav})`)
-      assert.ok(Math.abs(Number(navBeforeQuote.last_nav) - 1_100_000) < 1e-4, `${tc.label}: last_nav before quote must be 1,100,000 (got ${navBeforeQuote.last_nav})`)
-      assert.equal(navBeforeQuote.halted, 0, `${tc.label}: P9 must NOT halt before quote`)
+      // Card #1023 #4: on a resume day's first round without live quote, exit must NOT seed/raise P9 peak
+      // using pre-halt close (matching entry). Live quote arrival below seeds peak_nav and last_nav cleanly.
+      assert.equal(navBeforeQuote, undefined, `${tc.label}: exit must NOT seed P9 peak with pre-halt close before live quote`)
 
       // 4. For ratio 4 (and all ratios): when live quote arrives at nearest valid TWSE tick of post-exchange price, P9 MUST NOT false-trigger!
       liveQuotePrice = tc.expectedPrice >= 100 ? Math.round(tc.expectedPrice * 2) / 2 : tc.expectedPrice

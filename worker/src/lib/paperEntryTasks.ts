@@ -19,7 +19,7 @@ import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSlt
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, isCallAuctionOrderbookStatus, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs, executionBookSourceFromLotType, executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
-import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
+import { batchGetAtrByDomain } from './paperMarketDomainData'
 import { calcCommission, calcTax, resolveLimitBuyFill } from './paperTradeMath'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { forceDayTradeClose, pollIntradayStopLoss, type IntradayStopLossPollResult } from './paperExitTasks'
@@ -92,10 +92,13 @@ import { loadTradingRestrictionBuckets } from './tradingRestrictions'
 import {
   recordHaltedHoldingNoOrderEventOnce,
   resolveConfirmedHaltedHoldings,
-  resolvePriorSessionHaltedValuationFallback,
-  type HaltedHoldingBlocker,
   type HaltedHoldingRecord,
 } from './haltedHoldings'
+import {
+  computeP9UpperBoundProofNav,
+  recordSubstituteValuationAuditOnce,
+  resolveHoldingValuations,
+} from './holdingValuation'
 import { readScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   buildFiveSlotCapitalPlan,
@@ -1036,74 +1039,23 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     if (price != null && Number.isFinite(observedAtMs) && holdingQuoteNowMs - observedAtMs <= quoteMaxAgeMs.signal)
       posQuotePriceMap.set(symbol, price)
   }
-  const quoteMissingPosSymbols = posSymbols.filter((symbol: string) => !posQuotePriceMap.has(symbol))
   const previousSession = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, today)
-  // Card #208 §2.1-2.3 & r1 F1/F4/F6: check confirmed halted holdings among positions without a fresh live quote
-  // (refreshing stale official halt sources once with 5m backoff and reusing the per-symbol intraday cache).
-  // Confirmed halted holdings mark at their verified prior last close even across multi-day halts.
-  // F4 / SPEC Appendix #6: when halt source is stale/unreadable (no confirmed valuation blocker), preserve
-  // main's previousSession exact-close rule; ONLY block previousSession fallback when an official halt row
-  // is confirmed AND corporate-action / prior-trading-day continuity guards failed.
-  const posHaltedResolution = quoteMissingPosSymbols.length > 0
-    ? await resolveConfirmedHaltedHoldings(env, {
-      sessionDate: today,
-      symbols: quoteMissingPosSymbols,
-      mode: 'intraday',
-      liveQuotes: posQuoteMap,
-      reuseIntradayCache: true,
-      refreshIfStale: true,
-    })
-    : {
-      sessionDate: today,
-      halted: new Map<string, HaltedHoldingRecord>(),
-      confirmedHaltSymbols: new Set<string>(),
-      confirmedHaltMeta: new Map(),
-      blockers: [] as HaltedHoldingBlocker[],
-      cacheHit: false,
-    }
-  const posHaltedBlockedSymbols = new Set<string>(
-    posHaltedResolution.blockers
-      .filter((b) => b.reason === 'halt_corporate_action_during_suspension'
-        || b.reason === 'halt_missing_prior_trading_day'
-        || b.reason === 'halt_corporate_action_check_failed'
-        || b.reason === 'halt_post_exchange_valuation_uncomputable')
-      .map((b) => b.symbol),
-  )
-  // AUD-20: a non-halted holding without a live quote is marked only at the previous session's exact close.
-  const posFallbackPriceMap = quoteMissingPosSymbols.length > 0
-    ? await withD1ReadRetry(
-      'position_price_fallback',
-      'stock_prices_session_close',
-      () => batchGetClosingPricesByDomain(env, quoteMissingPosSymbols, previousSession),
-    )
-    : new Map<string, number>()
-  for (const blockedSymbol of posHaltedBlockedSymbols) {
-    posFallbackPriceMap.delete(blockedSymbol)
-  }
-  for (const [symbol, record] of posHaltedResolution.halted) {
-    posFallbackPriceMap.set(symbol, record.last_close)
-  }
-  // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the stock is no longer halted
-  // today (premarket set end_date=previousSession, active=0), has no live quote yet, and has no
-  // previousSession close because it was halted yesterday, re-evaluate against previousSession
-  // for VALUATION ONLY (never lock orders or emit halted_holding_no_order on a resumed stock).
-  const resumeFallbackCandidates = quoteMissingPosSymbols.filter(
-    (symbol: string) =>
-      !posFallbackPriceMap.has(symbol)
-      && !posHaltedResolution.halted.has(symbol)
-      && !posHaltedResolution.confirmedHaltSymbols.has(symbol)
-      && !posHaltedBlockedSymbols.has(symbol),
-  )
-  if (resumeFallbackCandidates.length > 0) {
-    const priorHaltedMarks = await resolvePriorSessionHaltedValuationFallback(env, {
-      previousSession,
-      symbols: resumeFallbackCandidates,
-      refreshTradeDate: today,
-    })
-    for (const [symbol, record] of priorHaltedMarks) {
-      posFallbackPriceMap.set(symbol, record.last_close)
-    }
-  }
+  // Card #1023 #1: share ONE unified holding valuation resolver with paperExitTasks.ts
+  // (live quote [fresh within quoteMaxAgeMs.signal] -> confirmed halted -> today's intraday_last -> prev_close -> resume-day pre-halt close).
+  const entryHoldingValuation = await resolveHoldingValuations(env, {
+    sessionDate: today,
+    positions: (positions ?? []).map((pos: any) => ({
+      symbol: String(pos.symbol ?? ''),
+      shares: Number(pos.shares ?? 0),
+    })),
+    quoteMap: posQuoteMap,
+    liveQuotePrices: posQuotePriceMap,
+    requireExecutableLiveQuoteForSubstitutes: false,
+    prevTradingDay: previousSession,
+    useD1RetryForPrevClose: true,
+    logPrefix: '[Allocator]',
+  })
+  const posHaltedResolution = entryHoldingValuation.haltedResult
   if (posHaltedResolution.halted.size > 0) {
     await Promise.all([...posHaltedResolution.halted.values()].map((record) => recordHaltedHoldingNoOrderEventOnce(env, {
       tradeDate: today,
@@ -1118,8 +1070,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       symbol: String(pos.symbol ?? ''),
       shares: Number(pos.shares ?? 0),
     })),
-    quotePrices: posQuotePriceMap,
-    fallbackPrices: posFallbackPriceMap,
+    quotePrices: entryHoldingValuation.liveQuotePrices,
+    fallbackPrices: entryHoldingValuation.fallbackPrices,
   })
   const posValueMap = positionValuation.symbolPrices
   if (positionValuation.missingSymbols.length > 0) {
@@ -1181,9 +1133,25 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   {
     // Seed/evaluate NAV before ANY new entry, including empty accounts and uncertain retained rights.
-    // When any holding uses previous-session close fallback (not today's live price), P9 may trigger
-    // against an already-committed peak, but MUST NOT seed or raise today's peak (otherwise an overnight
-    // gap down would read as an intraday drawdown). When no peak exists yet, skip writing and proceed.
+    // Card #1017 + Card #1023: whenever any holding uses `prev_close` (including resume-day
+    // `prior_session_halted_close`) or `intraday_last` KV read failed:
+    //  1) NEVER seed or raise today's peak (`allowPeakUpdate = false`).
+    //  2) NEVER newly trigger P9 unless a committed peak already exists AND the conservative
+    //     upper-bound NAV (missing `prev_close` holdings at TWSE/OTC daily limit-up) still
+    //     proves drawdown >= threshold. Already-latched P9 (`halted=1`) stays latched.
+    const prevCloseGuardActive = entryHoldingValuation.usesPrevCloseFallback || entryHoldingValuation.intradayCacheReadFailed
+    const proof = prevCloseGuardActive
+      ? await computeP9UpperBoundProofNav(env, {
+        positions: (positions ?? []).map((pos: any) => ({
+          symbol: String(pos.symbol ?? ''),
+          shares: Number(pos.shares ?? 0),
+        })),
+        valuation: entryHoldingValuation,
+        settledCash,
+        netUnsettledSettlement: settlement.netUnsettledSettlement,
+        corporateReceivablesUpper: corporateBounds.upper,
+      })
+      : null
     const risk = await checkP9IntradayDrawdown(
       paperDomainDatabase(env),
       env.KV,
@@ -1193,10 +1161,50 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       riskCfg,
       { defaults: cb, effectiveBuy: cb.buyConfThreshold, effectiveSell: cb.sellConfThreshold },
       {
-        allowPeakUpdate: positionValuation.fallbackSymbols.length === 0,
+        allowPeakUpdate: !prevCloseGuardActive,
         currentNavUpperBound: totalPortfolio + corporateBounds.upper - corporateBounds.lower,
+        ...(prevCloseGuardActive ? { newTriggerProofNav: proof?.upperBoundNav ?? null } : {}),
       },
     )
+    if (risk.newTriggerDeferred) {
+      const deferredSymbols = [...new Set([
+        ...entryHoldingValuation.prevCloseSymbols,
+        ...entryHoldingValuation.intradayCacheFailedSymbols,
+        ...entryHoldingValuation.substituteValuations.map((v) => v.symbol),
+      ])].sort()
+      console.warn(
+        `[Allocator] P9 new trigger deferred due to prev_close fallback: `
+        + `symbols=${deferredSymbols.join(',')} substitutes=${entryHoldingValuation.substituteValuations.map((v) => `${v.symbol}:${v.source}@${v.price}`).join(',') || 'none'}`,
+      )
+      await recordSubstituteValuationAuditOnce(env, {
+        kind: 'p9_deferred',
+        sessionDate: today,
+        symbols: deferredSymbols,
+        side: 'buy',
+        status: 'p9_deferred_prev_close',
+        reason: 'p9_new_trigger_deferred_prev_close',
+        detail: {
+          mode: 'intraday_entry',
+          p9_triggered: false,
+          p9_new_trigger_deferred: true,
+          prev_close_symbols: entryHoldingValuation.prevCloseSymbols,
+          intraday_cache_read_failed: entryHoldingValuation.intradayCacheReadFailed,
+          intraday_cache_failed_symbols: entryHoldingValuation.intradayCacheFailedSymbols,
+          substitute_prices: entryHoldingValuation.substituteValuations,
+          locked_symbols: [...entryHoldingValuation.lockedSymbols].sort(),
+          peak_nav: risk.deferredDetail?.peakNav ?? null,
+          current_nav: risk.deferredDetail?.currentNav ?? totalPortfolio,
+          upper_bound_nav: proof?.upperBoundNav ?? null,
+          upper_bound_computable: proof?.computable ?? false,
+          upper_bound_reason: proof?.reason ?? null,
+          uncomputable_symbols: proof?.uncomputableSymbols ?? [],
+          apparent_drawdown: risk.deferredDetail?.apparentDrawdown ?? null,
+          proof_drawdown: risk.deferredDetail?.proofDrawdown ?? null,
+          threshold: risk.deferredDetail?.threshold ?? riskCfg.portfolio.intradayDrawdownHalt,
+        },
+        source: 'paper_entry_p9_guard',
+      })
+    }
     if (risk.state?.halt) {
       const reason = risk.evaluation ? 'p9_intraday_drawdown_halt' : 'p9_state_unavailable'
       const detail = JSON.stringify({ lower: totalPortfolio,

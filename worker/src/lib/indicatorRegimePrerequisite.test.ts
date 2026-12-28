@@ -33,6 +33,10 @@ async function main() {
   const f = l4NativeFixture(), nativeMarket = f.env.MARKET_DB, originalFetch = globalThis.fetch
   // recomputeDailyMarketRisk fails closed without a readable trading:risk_config.
   f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+  f.kvs.set('market:twse_holiday_schedule:v2:2026', JSON.stringify({
+    schemaVersion: 'twse-holiday-schedule-v2', dates: ['2026-01-01'], loadedAt: '2026-01-01T00:00:00Z', source: 'twse.rwd.holidaySchedule',
+  }))
+  f.kvs.set(`market:twse_adhoc_closure_check:v1:${frozen.date}`, 'open')
   try {
     globalThis.fetch = (async (input: unknown) => {
       const url = String(input)

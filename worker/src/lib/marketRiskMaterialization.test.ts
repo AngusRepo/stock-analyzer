@@ -8,6 +8,8 @@ const frozen=JSON.parse(fs.readFileSync(new URL('../../test-fixtures/daily-marke
 const f=l4NativeFixture(),nativeMarket=f.env.MARKET_DB,nativeCore=f.env.CORE_DB
 // Materialization needs a readable trading:risk_config (it fails closed without one).
 f.kvs.set('trading:risk_config',JSON.stringify(RISK_CONFIG_FIXTURE))
+f.kvs.set('market:twse_holiday_schedule:v2:2026',JSON.stringify({schemaVersion:'twse-holiday-schedule-v2',dates:['2026-01-01'],loadedAt:'2026-01-01T00:00:00Z',source:'twse.rwd.holidaySchedule'}))
+f.kvs.set('market:twse_adhoc_closure_check:v1:'+frozen.date,'open')
 const realFetch=globalThis.fetch;let fault=false
 globalThis.fetch=(async(input:unknown)=>{
  const url=String(input)

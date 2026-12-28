@@ -25,6 +25,15 @@ export async function activatedPlan(env:Bindings,signalDate:string) {
 // so this caps the alert at one row per date per isolate rather than one per poll.
 const rulesAlertedDates=new Set<string>()
 
+// Tracks PG errors originating from swing daily-evidence reads/writes (not -8% hard-stop writes)
+// so callers count daily-evidence alerts under their own dedup key instead of consuming the symbol's
+// once-per-day sell-failure alert.
+const swingDailyEvidenceErrors=new WeakSet<object>()
+
+export function isSwingDailyEvidenceError(error:unknown):boolean {
+  return typeof error==='object' && error!==null && swingDailyEvidenceErrors.has(error)
+}
+
 export interface SwingEvaluateOptions {
   /** PG lock wait / retries for the state write; EOD pass 1 uses 2s and 0 retries (SPEC §4.1 #3). */
   readonly lockTimeoutMs?: number
@@ -140,7 +149,10 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
     } catch(error) {
       // PG transaction / lock / commit-unknown failures must propagate to the exit caller so it alerts instead of
       // silently holding, except when a risk sell is due: missing daily evidence must never cancel that sell.
-      if (!options.riskSellPending && (error instanceof PgD1AdapterError || error instanceof PgSqlMissingError)) throw error
+      if (!options.riskSellPending && (error instanceof PgD1AdapterError || error instanceof PgSqlMissingError)) {
+        swingDailyEvidenceErrors.add(error)
+        throw error
+      }
       // No fall-through to legacy TP/ML exits on a missing calendar or daily bar.
       return {action:'hold',reason:'swing_daily_evidence_wait:'+String(error)}
     }

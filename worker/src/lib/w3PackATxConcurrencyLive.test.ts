@@ -1299,6 +1299,85 @@ test('CR r1 LIVE PG16 (premarketInfraHaltRebuild.ts): rollback retries a busy ac
   }
 })
 
+test('CR r1 §5 LIVE PG16 (pendingBuyStore.ts): unchanged content still backfills KV with same runId after KV failure or real-COMMIT pg_commit_unknown', { skip: SKIP_LIVE_PG }, async () => {
+  const admin = await openPgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(createW3PackAPgRegistry())
+  try {
+    const tradeDate = '2026-10-05'
+    const params = {
+      tradeDate,
+      sourceRecoDate: '2026-10-02',
+      status: 'ready' as const,
+      debateStatus: 'completed' as const,
+      pendingBuys: [makePendingBuy('2330')],
+    }
+
+    // (a) Post-PG-commit KV write failure -> rerun with unchanged content MUST keep same runId and backfill KV.
+    await seedBasePaperAccount(admin)
+    const envA = await makePgEnv(LIVE_PG_URL)
+    let failKvPut = true
+    const rawKvPut = envA.KV.put.bind(envA.KV)
+    envA.KV = {
+      ...envA.KV,
+      get: envA.KV.get.bind(envA.KV),
+      delete: envA.KV.delete.bind(envA.KV),
+      list: envA.KV.list.bind(envA.KV),
+      put: async (key: string, value: string, opts?: any) => {
+        if (failKvPut && key.startsWith('paper:pending_buys')) {
+          throw new Error('synthetic_kv_put_failure')
+        }
+        return rawKvPut(key, value, opts)
+      },
+    } as any
+
+    await assert.rejects(
+      runWithDbRouting(envA, 'cr_r1_pbs_kv_fail', () => replacePendingBuyState(envA, params)),
+      /synthetic_kv_put_failure/,
+    )
+    const runsAfterKvFail = (await admin.query('SELECT id, status FROM paper.pending_buy_runs WHERE trade_date=$1', [tradeDate])).rows as any[]
+    assert.equal(runsAfterKvFail.length, 1, 'PG run must already be durably committed before KV failed')
+    const firstRunId = Number(runsAfterKvFail[0].id)
+    assert.equal(await envA.KV.get(`paper:pending_buys:${tradeDate}`), null, 'KV snapshot must be absent after failed KV put')
+    assert.equal(await envA.KV.get(`paper:pending_buys_meta:${tradeDate}`), null, 'KV meta must be absent after failed KV put')
+
+    failKvPut = false
+    const rerunRunId = await runWithDbRouting(envA, 'cr_r1_pbs_unchanged_backfill', () => replacePendingBuyState(envA, params))
+    assert.equal(rerunRunId, firstRunId, 'Unchanged rerun MUST keep the durable run ID')
+    const runsAfterRerun = (await admin.query('SELECT id, status FROM paper.pending_buy_runs WHERE trade_date=$1', [tradeDate])).rows as any[]
+    assert.equal(runsAfterRerun.length, 1, 'Unchanged rerun MUST NOT insert a second pending_buy_runs row')
+    const backfilledListRaw = await envA.KV.get(`paper:pending_buys:${tradeDate}`)
+    const backfilledMetaRaw = await envA.KV.get(`paper:pending_buys_meta:${tradeDate}`)
+    assert.ok(backfilledListRaw, 'Unchanged rerun MUST backfill paper:pending_buys KV snapshot')
+    assert.ok(backfilledMetaRaw, 'Unchanged rerun MUST backfill paper:pending_buys_meta KV snapshot')
+    assert.deepEqual(JSON.parse(backfilledListRaw).map((x: any) => x.symbol), ['2330'])
+    assert.equal(JSON.parse(backfilledMetaRaw).run_id, firstRunId, 'Backfilled KV meta MUST carry the durable run_id')
+
+    // (b) Real-COMMIT pg_commit_unknown (server committed, reply lost) -> KV untouched -> rerun with unchanged content
+    //     keeps the same runId and reconciles KV without duplicating pending_buy_runs.
+    await seedBasePaperAccount(admin)
+    const envB = await makePgEnv(LIVE_PG_URL)
+    const cfRealCommitLost = createInstrumentedPgClientFactory(LIVE_PG_URL, { failCommitUnknownAfterRealCommit: true })
+    await assert.rejects(
+      runWithDbRouting(envB, 'cr_r1_pbs_real_commit_unknown', () => replacePendingBuyState(envB, params), { clientFactory: cfRealCommitLost }),
+      (err: any) => err instanceof PgD1AdapterError && err.code === 'pg_commit_unknown',
+    )
+    const runsAfterLostCommit = (await admin.query('SELECT id, status FROM paper.pending_buy_runs WHERE trade_date=$1', [tradeDate])).rows as any[]
+    assert.equal(runsAfterLostCommit.length, 1, 'Server really committed run #1 before reply was lost')
+    const committedRunId = Number(runsAfterLostCommit[0].id)
+    assert.equal(await envB.KV.get(`paper:pending_buys:${tradeDate}`), null, 'KV must remain untouched when COMMIT reply was lost')
+
+    const recoveredRunId = await runWithDbRouting(envB, 'cr_r1_pbs_real_commit_recover', () => replacePendingBuyState(envB, params))
+    assert.equal(recoveredRunId, committedRunId, 'Recovery rerun MUST reuse the already-committed run_id')
+    const runsAfterRecovery = (await admin.query('SELECT id FROM paper.pending_buy_runs WHERE trade_date=$1', [tradeDate])).rows as any[]
+    assert.equal(runsAfterRecovery.length, 1, 'Recovery rerun MUST NOT create a duplicate pending_buy_runs row')
+    const recoveredMetaRaw = await envB.KV.get(`paper:pending_buys_meta:${tradeDate}`)
+    assert.ok(recoveredMetaRaw, 'Recovery rerun MUST backfill KV meta after real-COMMIT pg_commit_unknown')
+    assert.equal(JSON.parse(recoveredMetaRaw).run_id, committedRunId)
+  } finally {
+    await admin.end()
+  }
+})
+
 // ═════════════════════════════════════════════════════════════════════════════
 // SECTION C: MUTATION / NO-LOCK PROOF (REMOVING LOCKS FAILS RED!)
 // ═════════════════════════════════════════════════════════════════════════════

@@ -19,7 +19,13 @@ import { after, before, test } from 'node:test'
 import type { Bindings } from '../types'
 import { registerPgSqlRegistry, runWithDbRouting } from './pgD1Adapter'
 import { PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL } from './pgDomainTransaction'
-import { forceDayTradeClose, pollIntradayStopLoss, runEODExit } from './paperExitTasks'
+import {
+  forceDayTradeClose,
+  pollIntradayStopLoss,
+  runEODExit,
+  SELL_FAILURE_ALERT_DEDUP_PREFIX,
+  SWING_EVIDENCE_ALERT_DEDUP_PREFIX,
+} from './paperExitTasks'
 import { writeSwingState } from './paperSwingLifecycle'
 import { SWING_POLICY_VERSION, swingExitRules } from './paperSwingPolicy'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
@@ -197,6 +203,12 @@ async function makeExitPgEnv(): Promise<Bindings> {
   )
 }
 
+function failureAlertsOnly(discordAlerts: readonly string[]): string[] {
+  return discordAlerts.filter((body) =>
+    /sell failed|lock timeout|holding_exception|sold_but_followup_failed|swing daily evidence failed/i.test(body),
+  )
+}
+
 function installMockFetch(quotesBySymbol: Record<string, ReturnType<typeof makeQuote>>, discordAlerts: string[]) {
   const orig = globalThis.fetch
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -248,6 +260,9 @@ test('E2E LIVE PG16 #1: Intraday stop-loss (pollIntradayStopLoss + paperSwingRun
     assert.match(String(orders[0].note), /swing_hard_stop_8/)
     assert.equal(settlements.length, 1, 'Intraday stop-loss MUST produce EXACTLY 1 settlement credit')
     assert.equal(positions.length, 0, 'Position MUST be fully closed')
+    assert.equal(failureAlertsOnly(discordAlerts).length, 0, 'Successful intraday stop-loss MUST emit 0 failure alerts')
+    const errEvents = (await admin.query("SELECT reason FROM paper.paper_execution_events WHERE status='error'")).rows as any[]
+    assert.equal(errEvents.length, 0, 'Successful intraday stop-loss MUST record 0 error events')
   } finally {
     Date.now = origNow
     restoreFetch()
@@ -289,6 +304,9 @@ test('E2E LIVE PG16 #2: P9 intraday drawdown de-risk (pollIntradayStopLoss) prod
     assert.equal(orders.length, 1, 'P9 intraday de-risk MUST produce EXACTLY 1 sell order')
     assert.match(String(orders[0].note), /p9_intraday_drawdown/, 'Sell order MUST be attributed to p9_intraday_drawdown')
     assert.equal(settlements.length, 1, 'P9 intraday de-risk MUST produce EXACTLY 1 settlement credit')
+    assert.equal(failureAlertsOnly(discordAlerts).length, 0, 'Successful P9 intraday de-risk MUST emit 0 failure alerts')
+    const errEvents = (await admin.query("SELECT reason FROM paper.paper_execution_events WHERE status='error'")).rows as any[]
+    assert.equal(errEvents.length, 0, 'Successful P9 intraday de-risk MUST record 0 error events')
   } finally {
     Date.now = origNow
     restoreFetch()
@@ -326,6 +344,9 @@ test('E2E LIVE PG16 #3: 13:24 day-trade close (forceDayTradeClose) produces EXAC
     assert.equal(orders[0].side, 'sell')
     assert.equal(settlements.length, 1, '13:24 day-trade close MUST produce EXACTLY 1 settlement credit')
     assert.equal(positions.length, 0)
+    assert.equal(failureAlertsOnly(discordAlerts).length, 0, 'Successful 13:24 day-trade close MUST emit 0 failure alerts')
+    const errEvents = (await admin.query("SELECT reason FROM paper.paper_execution_events WHERE status='error'")).rows as any[]
+    assert.equal(errEvents.length, 0, 'Successful 13:24 day-trade close MUST record 0 error events')
   } finally {
     Date.now = origNow
     restoreFetch()
@@ -363,6 +384,9 @@ test('E2E LIVE PG16 #4: EOD exit (runEODExit) produces EXACTLY 1 sell order & 1 
     assert.equal(orders[0].side, 'sell')
     assert.equal(settlements.length, 1, 'EOD exit MUST produce EXACTLY 1 settlement credit')
     assert.equal(positions.length, 0)
+    assert.equal(failureAlertsOnly(discordAlerts).length, 0, 'Successful EOD exit MUST emit 0 failure alerts')
+    const errEvents = (await admin.query("SELECT reason FROM paper.paper_execution_events WHERE status='error'")).rows as any[]
+    assert.equal(errEvents.length, 0, 'Successful EOD exit MUST record 0 error events')
   } finally {
     Date.now = origNow
     restoreFetch()
@@ -618,6 +642,8 @@ for (const mode of ['price_history_read', 'evidence_state_write'] as const) {
       assert.ok(injected > 0, 'the failure must really be injected')
       assert.equal(orders.length, 1, 'missing daily evidence must never cancel a portfolio-risk sell')
       assert.match(String(orders[0].note), /p9_intraday_drawdown/)
+      const errEvents = (await admin.query("SELECT reason FROM paper.paper_execution_events WHERE status='error'")).rows as any[]
+      assert.equal(errEvents.length, 0, `P9 de-risk (${mode}) MUST record 0 error events when sell succeeds`)
     } finally {
       console.error = origErr
       Date.now = origNow
@@ -626,3 +652,169 @@ for (const mode of ['price_history_read', 'evidence_state_write'] as const) {
     }
   })
 }
+
+// ─── 9. SA r1: Real-COMMIT pg_commit_unknown (server committed, reply lost) ──
+
+test('E2E LIVE PG16 #9: Real-COMMIT pg_commit_unknown (server committed, reply lost) alerts once and next poll/EOD never double-sells or double-credits', { skip: SKIP_LIVE_PG, timeout: 45_000 }, async () => {
+  const admin = await openPgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(createW3PackAPgRegistry())
+  const origNow = Date.now
+  const origErr = console.error
+  const origFetch = globalThis.fetch
+  console.error = () => {}
+  const discordAlerts: string[] = []
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input)
+    if (url.includes('discord.test')) {
+      discordAlerts.push(typeof init?.body === 'string' ? init.body : '')
+      return new Response(null, { status: 204 })
+    }
+    const q = makeQuote('2330', 91, 100, new Date(Date.now()).toISOString())
+    return Response.json({ status: 'ok', quotes: { '2330': q }, orderbooks: { '2330': q }, data: { '2330': q } })
+  }
+  const restoreFetch = () => { globalThis.fetch = origFetch }
+  try {
+    // (a) -8% hard-stop state write REALLY commits on PG server, reply is lost ->
+    //     first poll alerts & leaves state persisted; next minute re-reads and sells EXACTLY ONCE.
+    await seedFullMarketAndRiskOnPg(admin)
+    await seedHeldSwing(admin, '2330', 1000)
+    Date.now = () => Date.parse('2026-09-14T10:15:00+08:00')
+    const envA = await makeExitPgEnv()
+    const cfStateCommitLost = createInstrumentedPgClientFactory(LIVE_PG_URL, { failCommitUnknownAfterRealCommit: true })
+    await runWithDbRouting(envA, 'e2e_real_commit_unknown_hard_stop_1', () => pollIntradayStopLoss(envA), { clientFactory: cfStateCommitLost })
+    assert.equal(failureAlertsOnly(discordAlerts).length, 1, '-8% real-COMMIT lost reply MUST alert once')
+    const posAfterStateCommit = (await admin.query("SELECT trade_lifecycle_json FROM paper.paper_positions WHERE account_id=1 AND symbol='2330'")).rows as any[]
+    assert.equal(posAfterStateCommit.length, 1, 'position must still exist before sell batch runs')
+    assert.match(String(posAfterStateCommit[0].trade_lifecycle_json), /swing_hard_stop_8/, 'hard-stop state was really committed on PG')
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_orders WHERE account_id=1 AND side='sell'")).rows as any[]).length, 0)
+
+    discordAlerts.length = 0
+    Date.now = () => Date.parse('2026-09-14T10:16:00+08:00')
+    await runWithDbRouting(envA, 'e2e_real_commit_unknown_hard_stop_2', () => pollIntradayStopLoss(envA))
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_orders WHERE account_id=1 AND side='sell'")).rows as any[]).length, 1, 'next poll sells exactly once')
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_settlements WHERE account_id=1 AND side='sell'")).rows as any[]).length, 1, 'next poll credits exactly once')
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_positions WHERE account_id=1")).rows as any[]).length, 0)
+    assert.equal(failureAlertsOnly(discordAlerts).length, 0, 'recovery poll MUST emit 0 failure alerts')
+
+    // (b) Sell batch REALLY commits on PG server, reply is lost ->
+    //     first poll alerts, PG already has 1 sell + 1 settlement + 0 positions; next poll & EOD NEVER double-sell!
+    await seedFullMarketAndRiskOnPg(admin)
+    await admin.query(`
+      INSERT INTO paper.paper_positions(
+        account_id, symbol, name, shares, avg_cost, entry_price, entry_date,
+        initial_stop, trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares
+      ) VALUES (1, '2330', 'TSMC', 1000, 100, 100, '2026-09-10', 95, 95, 100, 2.0, 110, 120, 0, 1000)
+    `)
+    discordAlerts.length = 0
+    Date.now = () => Date.parse('2026-09-14T10:15:00+08:00')
+    const envB = await makeExitPgEnv()
+    const cfSellCommitLost = createInstrumentedPgClientFactory(LIVE_PG_URL, { failCommitUnknownAfterRealCommit: true })
+    await runWithDbRouting(envB, 'e2e_real_commit_unknown_sell_1', () => pollIntradayStopLoss(envB), { clientFactory: cfSellCommitLost })
+    assert.equal(failureAlertsOnly(discordAlerts).length, 1, 'sell real-COMMIT lost reply MUST alert once')
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_orders WHERE account_id=1 AND side='sell'")).rows as any[]).length, 1, 'PG really committed the sell order')
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_settlements WHERE account_id=1 AND side='sell'")).rows as any[]).length, 1, 'PG really committed the settlement')
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_positions WHERE account_id=1")).rows as any[]).length, 0)
+
+    // Subsequent intraday poll AND EOD exit must NOT double-sell or double-credit.
+    discordAlerts.length = 0
+    Date.now = () => Date.parse('2026-09-14T10:16:00+08:00')
+    await runWithDbRouting(envB, 'e2e_real_commit_unknown_sell_2', () => pollIntradayStopLoss(envB))
+    Date.now = () => Date.parse('2026-09-14T13:20:00+08:00')
+    await runWithDbRouting(envB, 'e2e_real_commit_unknown_sell_eod', () => runEODExit(envB))
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_orders WHERE account_id=1 AND side='sell'")).rows as any[]).length, 1, 'MUST remain exactly 1 sell order')
+    assert.equal(((await admin.query("SELECT * FROM paper.paper_settlements WHERE account_id=1 AND side='sell'")).rows as any[]).length, 1, 'MUST remain exactly 1 settlement')
+    assert.equal(failureAlertsOnly(discordAlerts).length, 0)
+  } finally {
+    console.error = origErr
+    Date.now = origNow
+    restoreFetch()
+    await admin.end()
+  }
+})
+
+// ─── 10. SA r1: Daily-evidence alert dedup is separate from sell-failure alert ─
+
+test('E2E LIVE PG16 #10: Swing daily-evidence failure alert uses its own dedup key and NEVER consumes the symbol sell-failure alert', { skip: SKIP_LIVE_PG, timeout: 45_000 }, async () => {
+  const admin = await openPgClient(LIVE_PG_URL)
+  const blocker = await openPgClient(LIVE_PG_URL)
+  registerPgSqlRegistry(createW3PackAPgRegistry())
+  const origNow = Date.now
+  const origErr = console.error
+  console.error = () => {}
+  const discordAlerts: string[] = []
+  let activeQuotePrice = 100
+  const quoteIso = '2026-09-14T02:20:00.000Z'
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input)
+    if (url.includes('discord.test')) {
+      discordAlerts.push(typeof init?.body === 'string' ? init.body : '')
+      return new Response(null, { status: 204 })
+    }
+    const q = makeQuote('2330', activeQuotePrice, 100, quoteIso)
+    return Response.json({ status: 'ok', quotes: { '2330': q }, orderbooks: { '2330': q }, data: { '2330': q } })
+  }
+  try {
+    await seedFullMarketAndRiskOnPg(admin)
+    await admin.query("INSERT INTO core.stocks (id, symbol, name, market, listing_market, sector) VALUES (50, '0050', 'ETF', 'TWSE', 'TWSE', 'ETF') ON CONFLICT DO NOTHING")
+    await admin.query("INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, volume) VALUES (50, '2026-09-11', 100, 100, 100, 100, 1), (1, '2026-09-11', 100, 100, 100, 100, 1) ON CONFLICT DO NOTHING")
+    await seedHeldSwing(admin, '2330', 1000)
+
+    const env = await makeExitPgEnv()
+    const tradeDate = '2026-09-14'
+    const evidenceKey = `${SWING_EVIDENCE_ALERT_DEDUP_PREFIX}1:${tradeDate}:2330`
+    const sellFailKey = `${SELL_FAILURE_ALERT_DEDUP_PREFIX}1:${tradeDate}:2330`
+
+    // Step 1: Daily-evidence state write fails (price=100, NOT -8%, NO risk sell) ->
+    //         emits 1 daily-evidence alert under SWING_EVIDENCE_ALERT_DEDUP_PREFIX, leaves SELL_FAILURE_ALERT_DEDUP_PREFIX untouched!
+    Date.now = () => Date.parse('2026-09-14T10:20:00+08:00')
+    const cfEvidenceFail = createInstrumentedPgClientFactory(LIVE_PG_URL, {
+      failQueryWhen: (sql) => /UPDATE\s+paper\.paper_positions\s+SET\s+trade_lifecycle_json/i.test(sql)
+        ? Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+        : null,
+    })
+    await runWithDbRouting(env, 'e2e_evidence_alert_1', () => pollIntradayStopLoss(env), { clientFactory: cfEvidenceFail })
+    assert.equal(failureAlertsOnly(discordAlerts).length, 1, 'First daily-evidence failure MUST emit 1 alert')
+    assert.match(failureAlertsOnly(discordAlerts)[0], /swing daily evidence failed/i)
+    assert.equal(await env.KV.get(evidenceKey), '1', 'Daily-evidence dedup key MUST be set')
+    assert.equal(await env.KV.get(sellFailKey), null, 'Daily-evidence failure MUST NOT consume sell-failure dedup key')
+
+    // Step 2: Second daily-evidence failure same day -> deduped (0 new alerts).
+    await runWithDbRouting(env, 'e2e_evidence_alert_2', () => pollIntradayStopLoss(env), { clientFactory: cfEvidenceFail })
+    assert.equal(failureAlertsOnly(discordAlerts).length, 1, 'Second daily-evidence failure same day MUST be deduped')
+
+    // Step 3: Later same day, price drops to 91 (-8% hard stop) and lock is held (55P03) ->
+    //         MUST STILL emit the symbol's once-per-day sell-failure alert!
+    activeQuotePrice = 91
+    Date.now = () => Date.parse('2026-09-14T11:00:00+08:00')
+    await blocker.query('BEGIN')
+    await blocker.query({ text: PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL, values: [1] })
+    const cfSellLockFail = createInstrumentedPgClientFactory(LIVE_PG_URL, { overrideLockTimeoutMs: 100 })
+    try {
+      await runWithDbRouting(env, 'e2e_sell_fail_after_evidence', () => pollIntradayStopLoss(env), { clientFactory: cfSellLockFail })
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => {})
+    }
+    const alertsAfterSellFail = failureAlertsOnly(discordAlerts)
+    assert.equal(alertsAfterSellFail.length, 2, 'Sell-failure alert MUST still fire after earlier daily-evidence alert!')
+    assert.match(alertsAfterSellFail[1], /sell lock timeout exhausted|sell failed/i)
+    assert.equal(await env.KV.get(sellFailKey), '1', 'Sell-failure dedup key MUST now be set')
+
+    // Step 4: Second sell failure same day -> deduped (still 2 total).
+    await blocker.query('BEGIN')
+    await blocker.query({ text: PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL, values: [1] })
+    try {
+      await runWithDbRouting(env, 'e2e_sell_fail_dedup_2', () => pollIntradayStopLoss(env), { clientFactory: cfSellLockFail })
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => {})
+    }
+    assert.equal(failureAlertsOnly(discordAlerts).length, 2, 'Second sell failure same day MUST be deduped')
+  } finally {
+    await blocker.query('ROLLBACK').catch(() => {})
+    await blocker.end()
+    globalThis.fetch = origFetch
+    console.error = origErr
+    Date.now = origNow
+    await admin.end()
+  }
+})

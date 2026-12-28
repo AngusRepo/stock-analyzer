@@ -834,6 +834,15 @@ export function createW3PackAPgRegistry(options?: {
         /json_extract\s*\(\s*([a-zA-Z0-9_.]+)\s*,\s*'\$\.([a-zA-Z0-9_]+)'\s*\)/gi,
         "($1::jsonb->>'$2')",
       )
+      // 10b. SQLite `json_set(COALESCE(detail_json, '{}'), ...)` in paperExitTasks.ts
+      pg = pg.replace(
+        /json_set\s*\(\s*COALESCE\s*\(\s*detail_json\s*,\s*'\{\}'\s*\)\s*,\s*'\$\.resolved_at'\s*,\s*\?\s*,\s*'\$\.resolution_status'\s*,\s*\?\s*,\s*'\$\.resolution_order_id'\s*,\s*\?\s*\)/gi,
+        "(COALESCE(NULLIF(detail_json, ''), '{}')::jsonb || jsonb_build_object('resolved_at', ?::text, 'resolution_status', ?::text, 'resolution_order_id', ?::bigint))::text",
+      )
+      pg = pg.replace(
+        /json_set\s*\(\s*COALESCE\s*\(\s*detail_json\s*,\s*'\{\}'\s*\)\s*,\s*'\$\.resolved_at'\s*,\s*\?\s*,\s*'\$\.resolution_status'\s*,\s*'superseded'\s*,\s*'\$\.superseded_by_exit_intent_key'\s*,\s*\?\s*\)/gi,
+        "(COALESCE(NULLIF(detail_json, ''), '{}')::jsonb || jsonb_build_object('resolved_at', ?::text, 'resolution_status', 'superseded', 'superseded_by_exit_intent_key', ?::text))::text",
+      )
       // 11. SQLite `json_array_length(?)` -> `jsonb_array_length(?::jsonb)`
       pg = pg.replace(/json_array_length\s*\(\s*\?\s*\)/gi, 'jsonb_array_length(?::jsonb)')
       // 12. SQLite `json_each(?) AS ids` (marketPriceHistorySql) & `json_each(?) j`
@@ -1013,6 +1022,8 @@ export function createInstrumentedPgClientFactory(
   hooks: {
     failQueryWhen?: (sql: string, callIndex: number, values: readonly unknown[]) => Error | null
     failCommitUnknown?: boolean
+    /** Server ACTUALLY executes `COMMIT`, then reply is lost (`Query read timeout` -> `pg_commit_unknown`). */
+    failCommitUnknownAfterRealCommit?: boolean
     overrideLockTimeoutMs?: number
     onLockTimeoutRequested?: (sql: string) => void
     onAfterLockAcquired?: () => Promise<void> | void
@@ -1042,11 +1053,17 @@ export function createInstrumentedPgClientFactory(
           return await real.query(`SET LOCAL lock_timeout = '${hooks.overrideLockTimeoutMs}ms'`)
         }
 
-        if (hooks.failCommitUnknown && text.trim() === 'COMMIT' && !commitBroken) {
+        if ((hooks.failCommitUnknown || hooks.failCommitUnknownAfterRealCommit) && text.trim() === 'COMMIT' && !commitBroken) {
           commitBroken = true
           hooks.onCommitCount?.()
-          // Simulate lost network reply on COMMIT (server may have committed; client receives read timeout)
-          await real.query('ROLLBACK').catch(() => {})
+          if (hooks.failCommitUnknownAfterRealCommit) {
+            // Simulate lost network reply AFTER the PG server actually committed the transaction.
+            await real.query('COMMIT')
+            hooks.onAfterCommit?.()
+          } else {
+            // Simulate lost network reply on COMMIT when the server rolled back.
+            await real.query('ROLLBACK').catch(() => {})
+          }
           throw new Error('Query read timeout')
         }
         if (text.trim() === 'COMMIT') {

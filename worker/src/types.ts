@@ -20,6 +20,8 @@ export type Bindings = {
   RESEARCH_DB?: D1Database
   /** Cloudflare Hyperdrive PostgreSQL binding (Card #988 W1). Optional: D1 mode runs unchanged when absent. */
   HYPERDRIVE?: HyperdriveBinding
+  /** Deploy-time cutover marker (SPEC §2.7 / §8.3 #2): when "true", PG routing is read from KV and fails closed if HYPERDRIVE is missing. */
+  DB_ROUTING_STRICT?: string
   MULTI_D1_STRICT?: string
   MULTI_D1_ACTIVE_DOMAINS?: string
   /** Where the multi-D1 cutover control plane lives: 'legacy' (DB, default) or 'ops' (OPS_DB). */

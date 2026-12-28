@@ -45,6 +45,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from pg_mirror import connect as pg_connect
 from pg_mirror import mac as pg_mac
+from services.pg_env_sanitize import strip_pg_env
 
 logger = logging.getLogger("pg_mirror.apply")
 
@@ -2153,14 +2154,7 @@ def apply_flush(
 
 
 # ── Node-runner parent spool helpers (SPEC §3.3, SECURITY_REVIEW §10-3) ──────
-
-def strip_pg_env(base_env: Mapping[str, str]) -> dict[str, str]:
-    """Return a copy of `base_env` with ALL `PG_*` and `PG_MIRROR_*` keys removed."""
-    return {
-        key: value
-        for key, value in base_env.items()
-        if not key.startswith("PG_")
-    }
+# `strip_pg_env` lives in `services.pg_env_sanitize` (single owner, re-exported above).
 
 
 def _is_under_dir(path: Path, forbidden_root: str) -> bool:

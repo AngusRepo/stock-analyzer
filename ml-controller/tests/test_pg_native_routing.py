@@ -13,6 +13,7 @@ ML_CONTROLLER_DIR = Path(__file__).resolve().parents[1]
 if str(ML_CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(ML_CONTROLLER_DIR))
 
+from services import pg_native_routing  # noqa: E402
 from services.pg_native_routing import (  # noqa: E402
     DomainRoutingConfigError,
     DualSql,
@@ -77,6 +78,12 @@ class _RecordingPgTransport:
 
 
 class TestPgNativeRouting(unittest.TestCase):
+    def setUp(self) -> None:
+        # `import main` in another test of the same process registers a process-wide PG transport.
+        patcher = mock.patch.object(pg_native_routing, "_DEFAULT_PG_TRANSPORT_RESOLVER", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_routing_keys_and_invalid_domain_fail_closed(self) -> None:
         self.assertEqual(routing_kv_key("execution"), "db:routing:v1:execution")
         self.assertEqual(routing_kv_key("research"), "db:routing:v1:research")

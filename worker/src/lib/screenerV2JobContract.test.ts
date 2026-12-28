@@ -73,23 +73,43 @@ assert(
   'Cloud Run producer run id must be the exact screener funnel identity used by callback closure',
 )
 
-for (const [binding, envName] of [
-  ['CORE_DB', 'CF_D1_CORE_DB_ID'],
-  ['MARKET_DB', 'CF_D1_MARKET_DB_ID'],
-  ['LEARNING_DB', 'CF_D1_LEARNING_DB_ID'],
-  ['OPS_DB', 'CF_D1_OPS_DB_ID'],
-  ['EXECUTION_DB', 'CF_D1_EXECUTION_DB_ID'],
-  ['PAPER_DB', 'CF_D1_PAPER_DB_ID'],
-  ['RESEARCH_DB', 'CF_D1_RESEARCH_DB_ID'],
-] as const) {
-  assert(
-    screenerJobMain.includes(`${binding}: RestD1Database.fromEnv('${envName}')`),
-    `Cloud Run screener must bind active ${binding} through ${envName}`,
-  )
+const EXPECTED_SCREENER_DOMAIN_BINDINGS = [
+  ['CORE_DB', 'CF_D1_CORE_DB_ID', 'core'],
+  ['MARKET_DB', 'CF_D1_MARKET_DB_ID', 'market'],
+  ['LEARNING_DB', 'CF_D1_LEARNING_DB_ID', 'learning'],
+  ['OPS_DB', 'CF_D1_OPS_DB_ID', 'ops'],
+  ['EXECUTION_DB', 'CF_D1_EXECUTION_DB_ID', 'execution'],
+  ['PAPER_DB', 'CF_D1_PAPER_DB_ID', 'paper'],
+  ['RESEARCH_DB', 'CF_D1_RESEARCH_DB_ID', 'research'],
+] as const
+
+function assertScreenerDomainRestBindings(source: string): void {
+  for (const [binding, envName, domain] of EXPECTED_SCREENER_DOMAIN_BINDINGS) {
+    assert(
+      source.includes(`${binding}: RestD1Database.fromEnvForDomain('${envName}', '${domain}', frozenRouting)`),
+      `Cloud Run screener must bind active ${binding} through RestD1Database.fromEnvForDomain('${envName}', '${domain}', frozenRouting)`,
+    )
+  }
+}
+
+assertScreenerDomainRestBindings(screenerJobMain)
+{
+  let wrongDomainFailed = false
+  try {
+    assertScreenerDomainRestBindings(
+      screenerJobMain.replace(
+        "LEARNING_DB: RestD1Database.fromEnvForDomain('CF_D1_LEARNING_DB_ID', 'learning', frozenRouting)",
+        "LEARNING_DB: RestD1Database.fromEnvForDomain('CF_D1_LEARNING_DB_ID', 'ops', frozenRouting)",
+      ),
+    )
+  } catch {
+    wrongDomainFailed = true
+  }
+  assert(wrongDomainFailed, 'Cloud Run screener domain binding contract must fail RED when a domain name is wrong')
 }
 
 assert(
-  screenerJobMain.includes("LEARNING_DB: RestD1Database.fromEnv('CF_D1_LEARNING_DB_ID')") &&
+  screenerJobMain.includes("LEARNING_DB: RestD1Database.fromEnvForDomain('CF_D1_LEARNING_DB_ID', 'learning', frozenRouting)") &&
     screenerJobMain.includes("MULTI_D1_ACTIVE_DOMAINS: env.MULTI_D1_ACTIVE_DOMAINS ?? 'learning'") &&
     screenerJobMain.includes("MULTI_D1_STRICT: env.MULTI_D1_STRICT ?? 'true'") &&
     marketScreener.includes("databaseForDataDomain(env, 'learning')") &&

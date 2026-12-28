@@ -51,13 +51,57 @@ test('board#736 /api/health flag is the needsRepair of the /api/admin/risk-confi
   assert.match(index, /app\.get\('\/api\/health', async \(c\) => c\.json\(await buildWorkerHealthResponse\(c\.env\)\)\)/)
 })
 
-test('board#736 /api/health adds one boolean and no config value or reason', async () => {
+test('board#736 /api/health adds riskConfigNeedsRepair and pg_routing booleans with no config value or reason', async () => {
   const raw = complete(); delete raw.portfolio.storedRiskV2
   const health = await buildWorkerHealthResponse({ CF_VERSION_METADATA: META, KV: kvOf(raw) })
-  const { riskConfigNeedsRepair, time, ...rest } = health
+  const { riskConfigNeedsRepair, pg_routing, time, ...rest } = health
   const { time: _baseTime, ...base } = buildWorkerHealthPayload(META)
   assert.deepEqual(rest, base)
   assert.equal(typeof riskConfigNeedsRepair, 'boolean')
+  assert.deepEqual(pg_routing, { strict: false, hyperdrive_bound: false })
   const text = JSON.stringify(health)
   assert.doesNotMatch(text, /storedRiskV2|missing_|portfolio|slotFloor|0\.75/)
+})
+
+test('Card #988 SA #2 / SPEC §8.3 #5: /api/health reports pg_routing { strict, hyperdrive_bound } and never leaks DSN', async () => {
+  const secretToken = 'synthetic_health_pw_never_leaked'
+  const secretDsn = ['postgres://sv_trade', `${secretToken}@127.0.0.1:5432/sv_test`].join(':')
+  const kv = kvOf(complete())
+
+  const bothTrue = await buildWorkerHealthResponse({
+    KV: kv,
+    DB_ROUTING_STRICT: 'true',
+    HYPERDRIVE: { connectionString: secretDsn },
+  })
+  assert.deepEqual(bothTrue.pg_routing, { strict: true, hyperdrive_bound: true })
+  assert.ok(!JSON.stringify(bothTrue).includes(secretToken))
+  assert.ok(!JSON.stringify(bothTrue).includes('postgres://'))
+
+  const strictOnly = await buildWorkerHealthResponse({
+    KV: kv,
+    DB_ROUTING_STRICT: 'true',
+  })
+  assert.deepEqual(strictOnly.pg_routing, { strict: true, hyperdrive_bound: false })
+
+  const hdOnly = await buildWorkerHealthResponse({
+    KV: kv,
+    DB_ROUTING_STRICT: 'false',
+    HYPERDRIVE: { connectionString: secretDsn },
+  })
+  assert.deepEqual(hdOnly.pg_routing, { strict: false, hyperdrive_bound: true })
+
+  const blankDsn = await buildWorkerHealthResponse({
+    KV: kv,
+    DB_ROUTING_STRICT: 'true',
+    HYPERDRIVE: { connectionString: '   ' },
+  })
+  assert.deepEqual(blankDsn.pg_routing, { strict: true, hyperdrive_bound: false })
+
+  const brokenEnv = {
+    get KV(): KVNamespace { throw new Error('kv_boom') },
+    get DB_ROUTING_STRICT(): string { throw new Error('strict_boom') },
+    get HYPERDRIVE(): { connectionString: string } { throw new Error('hd_boom') },
+  }
+  const broken = await buildWorkerHealthResponse(brokenEnv)
+  assert.deepEqual(broken.pg_routing, { strict: false, hyperdrive_bound: false })
 })

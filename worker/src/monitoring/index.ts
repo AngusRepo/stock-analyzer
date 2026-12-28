@@ -5,6 +5,7 @@
  * Every response carries generated_at and rows_read (sum of D1 meta.rows_read of the reads behind it). */
 import type { Bindings } from '../types'
 import {
+  buildPgRoutingStatus,
   runWithDbRouting,
   type PgClientFactory,
   type PgSqlRegistryLookup,
@@ -250,10 +251,21 @@ export function createMonitoringHandler(deps: MonitoringDeps) {
     const url = new URL(request.url)
     const route = ROUTES[url.pathname]
     if (!route) return json(404, { error: 'not_found', routes: Object.keys(ROUTES) })
+    const pgRouting = buildPgRoutingStatus(env, 'HYPERDRIVE_MONITORING')
     const key = cacheKey(url, route)
     if (deps.cache) {
       const hit = await deps.cache.match(key)
-      if (hit) return served(hit, 'HIT')
+      if (hit) {
+        try {
+          const cachedBody = await hit.clone().json() as Record<string, unknown>
+          if (cachedBody && typeof cachedBody === 'object' && !Array.isArray(cachedBody)) {
+            return served(json(hit.status, { ...cachedBody, pg_routing: pgRouting }), 'HIT')
+          }
+        } catch {
+          // fall through to original cached body
+        }
+        return served(hit, 'HIT')
+      }
     }
     const ledger = new ReadLedger(deps.onQuery)
     let body: Record<string, unknown>
@@ -285,7 +297,7 @@ export function createMonitoringHandler(deps: MonitoringDeps) {
     }
     const response = json(200, {
       generated_at: new Date(nowMs).toISOString(), rows_read: ledger.rowsRead, queries: ledger.queries.length,
-      cache_ttl_s: route.ttl, ...body,
+      cache_ttl_s: route.ttl, pg_routing: pgRouting, ...body,
     }, { 'cache-control': `max-age=${route.ttl}` })
     if (deps.cache) {
       const stored = deps.cache.put(key, response.clone())

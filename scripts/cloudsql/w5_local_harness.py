@@ -179,12 +179,6 @@ def is_write_sql(sql: str) -> bool:
     return bool(_WRITE_VERB_RE.match(text) or _CTE_WRITE_RE.match(text))
 
 
-# Written by the database clock, so the two runs legitimately differ by a few seconds.
-_READ_CLOCK_COLUMNS = frozenset(
-    {"created_at", "updated_at", "recorded_at", "received_at", "started_at", "completed_at", "claimed_at", "generated_at"}
-)
-
-
 def _digest_row(row: Mapping[str, Any]) -> str:
     if "cid" in row and "dflt_value" in row:  # PRAGMA table_info: SQLite and PG type names always differ
         return json.dumps(row.get("name"), ensure_ascii=False, separators=(",", ":"))
@@ -193,7 +187,6 @@ def _digest_row(row: Mapping[str, Any]) -> str:
             # 0 and 0.0 are the same number to the TypeScript caller (SUM over nothing differs only in this)
             k: int(v) if isinstance(v, float) and v.is_integer() else v
             for k, v in row.items()
-            if k not in _READ_CLOCK_COLUMNS
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -238,58 +231,24 @@ def rewrite_sqlite_clock_sql(sql: str, now_utc_str: str) -> str:
     return "".join(output)
 
 
-_SQLITE_CLOCK_DEFAULT_CACHE: dict[tuple[int, str], list[tuple[str, str]]] = {}
 _INSERT_HEAD_RE = re.compile(
     r"""^\s*(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO)\s+(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\.)?["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\s*""",
     re.IGNORECASE,
 )
 
 
-def _eval_sqlite_clock_default_literal(dflt_kind: str, now_utc_str: str) -> str:
-    """Format a pinned UTC timestamp to match the SQLite column DEFAULT expression."""
-    base = dt.datetime.strptime(now_utc_str[:19], "%Y-%m-%d %H:%M:%S")
-    if dflt_kind == "iso_ms":
-        return base.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    if dflt_kind.startswith("days:"):
-        offset = int(dflt_kind.split(":", 1)[1])
-        return (base + dt.timedelta(days=offset)).strftime("%Y-%m-%d %H:%M:%S")
-    if dflt_kind.startswith("hours:"):
-        offset = int(dflt_kind.split(":", 1)[1])
-        return (base + dt.timedelta(hours=offset)).strftime("%Y-%m-%d %H:%M:%S")
-    return base.strftime("%Y-%m-%d %H:%M:%S")
+def _sqlite_table_clock_defaults(conn: Any, table_name: str, now_utc_str: str) -> list[tuple[str, str]]:
+    """Return `[(col_name, pinned_default_expr), ...]` for columns whose SQLite DEFAULT reads the wall clock.
 
-
-def _sqlite_table_clock_defaults(conn: Any, table_name: str) -> list[tuple[str, str]]:
-    """Return `[(col_name, default_kind), ...]` for columns whose SQLite DEFAULT uses real wall-clock time."""
-    key = (id(conn), table_name.lower())
-    cached = _SQLITE_CLOCK_DEFAULT_CACHE.get(key)
-    if cached is not None:
-        return cached
+    Only `'now'` / `CURRENT_TIMESTAMP` is replaced; SQLite still evaluates the column's own expression, so a
+    format or offset difference between the D1 and PG defaults stays visible.
+    """
     out: list[tuple[str, str]] = []
-    try:
-        rows = conn.execute(f'PRAGMA table_info("{table_name.replace(chr(34), chr(34)*2)}")').fetchall()
-    except Exception:
-        return out
-    for row in rows:
-        col_name = str(row[1])
+    for row in conn.execute(f'PRAGMA table_info("{table_name.replace(chr(34), chr(34)*2)}")').fetchall():
         dflt = str(row[4] or "").strip()
-        if not dflt:
-            continue
-        low = dflt.lower()
-        if low == "current_timestamp":
-            out.append((col_name, "utc_sec"))
-        elif "strftime" in low and "'now'" in low:
-            out.append((col_name, "iso_ms" if "%f" in low or "t%h" in low else "utc_sec"))
-        elif "datetime" in low and "'now'" in low:
-            m_days = re.search(r"'\s*([+-]?\d+)\s+days?\s*'", low)
-            m_hours = re.search(r"'\s*([+-]?\d+)\s+hours?\s*'", low)
-            if m_days:
-                out.append((col_name, f"days:{int(m_days.group(1))}"))
-            elif m_hours:
-                out.append((col_name, f"hours:{int(m_hours.group(1))}"))
-            else:
-                out.append((col_name, "utc_sec"))
-    _SQLITE_CLOCK_DEFAULT_CACHE[key] = out
+        pinned = rewrite_sqlite_clock_sql(dflt, now_utc_str)
+        if pinned != dflt:
+            out.append((str(row[1]), f"({pinned})"))
     return out
 
 
@@ -341,7 +300,7 @@ def inject_sqlite_clock_defaults(conn: Any, sql: str, now_utc_str: str) -> str:
     if not m:
         return sql
     table_name = m.group(2)
-    clock_cols = _sqlite_table_clock_defaults(conn, table_name)
+    clock_cols = _sqlite_table_clock_defaults(conn, table_name, now_utc_str)
     if not clock_cols:
         return sql
     pos = m.end()
@@ -356,7 +315,7 @@ def inject_sqlite_clock_defaults(conn: Any, sql: str, now_utc_str: str) -> str:
         m_dv = re.match(r"DEFAULT\s+VALUES\b", sql[pos:], re.IGNORECASE)
         assert m_dv is not None
         cols_s = ", ".join(f'"{c}"' for c, _ in clock_cols)
-        vals_s = ", ".join(f"'{_eval_sqlite_clock_default_literal(k, now_utc_str)}'" for _, k in clock_cols)
+        vals_s = ", ".join(k for _, k in clock_cols)
         return f"{sql[:pos]}({cols_s}) VALUES ({vals_s}){sql[pos + m_dv.end():]}"
 
     # Case 2: Explicit column list INSERT INTO tbl (col1, col2, ...) VALUES (...) / SELECT ...
@@ -380,7 +339,7 @@ def inject_sqlite_clock_defaults(conn: Any, sql: str, now_utc_str: str) -> str:
         after_cols += 1
 
     add_cols_sql = ", " + ", ".join(f'"{c}"' for c, _ in missing)
-    add_vals_sql = ", " + ", ".join(f"'{_eval_sqlite_clock_default_literal(k, now_utc_str)}'" for _, k in missing)
+    add_vals_sql = ", " + ", ".join(k for _, k in missing)
 
     # Subcase 2a: VALUES (...), (...) [ON CONFLICT ... | RETURNING ...]
     m_vals = re.match(r"VALUES\b", sql[after_cols:], re.IGNORECASE)

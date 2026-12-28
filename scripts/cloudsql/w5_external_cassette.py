@@ -610,6 +610,10 @@ def _decode_gcs_object_value(value: str | bytes) -> bytes:
     return value.encode("utf-8")
 
 
+# Files the pre-market run itself seals: it probes for them (NotFound), then creates them.
+_GCS_SELF_SEALED_OUTPUT_RE = re.compile(r"/pipeline-v2/premarket/[^/]+/[^/]+/(?:phases/[^/]+\.json\.gz|serving-publication\.json)$")
+
+
 class InMemoryGcsStore:
     """Isolated per-engine in-memory GCS store seeded from `ExternalCassette.gcs_objects` (CR r3 #10)."""
 
@@ -667,7 +671,7 @@ class InMemoryGcsStore:
         self._blobs[uri] = payload
         self._generations[uri] = new_gen
         self.write_count += 1
-        if self.on_write is not None:
+        if self.on_write is not None and if_generation_match == 0:
             self.on_write(uri)
         return new_gen
 
@@ -898,9 +902,8 @@ class CassetteReplayer:
         self.unrecorded_http: dict[tuple[str, str, str], int] = {}
         # (function, method, target, sha of what was sent) -> count; both engines must send the same things.
         self.external_calls: dict[tuple[str, str, str, str], int] = {}
-        # Track raw GCS miss URIs so check-before-create idempotency probes (download -> NotFound -> upload
-        # of the exact same output artifact, e.g. phases/node_write_d1.json.gz) do not cause false-positive
-        # missing-input gaps, while genuine missing GCS inputs remain NO_GO.
+        # Only the run's own sealed outputs may clear a miss. Any other file that was missing and then written
+        # (a state file read, defaulted and saved back) is a missing input and stays NO_GO.
         self._pending_gcs_misses: dict[str, tuple[str, str, str]] = {}
 
         def _on_gcs_missing(uri: str) -> None:
@@ -909,6 +912,8 @@ class CassetteReplayer:
             self._pending_gcs_misses[uri] = miss
 
         def _on_gcs_write(uri: str) -> None:
+            if not _GCS_SELF_SEALED_OUTPUT_RE.search(uri):
+                return
             miss = self._pending_gcs_misses.pop(uri, None)
             if miss is not None and miss in self.unrecorded_http:
                 rem = self.unrecorded_http[miss] - 1

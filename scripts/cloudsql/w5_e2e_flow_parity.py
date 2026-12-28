@@ -104,6 +104,13 @@ ALL_DOMAINS: tuple[str, ...] = (
     "research",
 )
 FLOW_REQUIRED_DOMAINS: frozenset[str] = frozenset({"paper", "core", "execution"})
+# SA ruling #3 (12/28): the login update stays in the denominator and is proven by its own PG test. No replayed
+# flow logs a user in, so this one statement may be compared alone; every other core statement still may not.
+SINGLE_STMT_SIGNED_STATEMENTS: frozenset[tuple[str, str]] = frozenset({("core", "36f3e4e9")})
+
+
+def _single_stmt_allowed(domain: str, sha8: str) -> bool:
+    return domain not in FLOW_REQUIRED_DOMAINS or (domain, sha8.lower()) in SINGLE_STMT_SIGNED_STATEMENTS
 SINGLE_STMT_FALLBACK_ALLOWED_DOMAINS: frozenset[str] = frozenset({"ops", "market", "research"})
 BASELINE_IMPRECISE_CAVEAT = "不能證明數值正確"
 DEFAULT_EXPECTED_DAILY_WRITES_PATH = SCRIPT_DIR / "w5_expected_daily_writes.json"
@@ -393,9 +400,7 @@ def _sanitize_premarket_profile_param(val: Any) -> Any:
         return val
     if isinstance(val, float):
         return val if math.isfinite(val) else None
-    if isinstance(val, str):
-        return val[:128]
-    return str(val)[:128]
+    return str(val)  # never cut: a shortened JSON list fails or runs faster than the real one
 
 
 def build_pre_market_sql_profile(executed_sql: Sequence[w5b.ExecutedSqlRecord]) -> list[dict[str, Any]]:
@@ -404,9 +409,7 @@ def build_pre_market_sql_profile(executed_sql: Sequence[w5b.ExecutedSqlRecord]) 
     for rec in executed_sql:
         if rec.phase != "pre_market":
             continue
-        pg_sql = (rec.pg_sql or "").strip()
-        if not pg_sql:
-            continue
+        pg_sql = (rec.pg_sql or "").strip()  # empty stays in the profile: the 08:45 probe must refuse it
         key = (rec.domain, rec.sha8, rec.direction)
         slot = grouped.get(key)
         if slot is None:
@@ -494,7 +497,7 @@ def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> 
     if replay_report.get("pre_market_sql_profile") and not any(d.get("pre_market_sql_profile") for d in candidates):
         candidates = [replay_report]
     for day in candidates:
-        prof = [dict(e) for e in (day.get("pre_market_sql_profile") or []) if isinstance(e, Mapping) and str(e.get("pg_sql") or "").strip()]
+        prof = [dict(e) for e in (day.get("pre_market_sql_profile") or []) if isinstance(e, Mapping)]
         if not prof:
             continue
         stmts = sum(max(1, int(e.get("count") or 1)) for e in prof)
@@ -562,6 +565,7 @@ def run_premarket_latency_probe(
     executed_select_count = 0
     planned_write_count = 0
     failed_sql_count = 0
+    missing_text_count = 0
 
     with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
         with conn.cursor() as cur:
@@ -615,6 +619,9 @@ def run_premarket_latency_probe(
                 pg_sql = str(entry.get("pg_sql") or "").strip().rstrip(";")
                 count = max(1, int(entry.get("count") or 1))
                 sample_params = list(entry.get("sample_params") or [])
+                if not pg_sql:
+                    missing_text_count += count
+                    continue
                 try:
                     cur.execute("SAVEPOINT w5_pm_sql")
                     if direction == "read":
@@ -643,9 +650,8 @@ def run_premarket_latency_probe(
                         )
                     else:
                         # Strictly read-only: EXPLAIN (without ANALYZE) plans the write without mutating sv_trial_*
-                        # Replace $N placeholders with NULL for generic plan timing when sample_params absent
-                        plan_sql = re.sub(r"\$\d+", "NULL", pg_sql)
-                        cur.execute(f"EXPLAIN (FORMAT JSON) {plan_sql}")
+                        # GENERIC_PLAN keeps $N as is; without SUMMARY PG reports no Planning Time at all
+                        cur.execute(f"EXPLAIN (GENERIC_PLAN, SUMMARY, FORMAT JSON) {pg_sql}")
                         plan_json = cur.fetchone()[0]
                         plan_node = plan_json[0] if isinstance(plan_json, list) and plan_json else {}
                         plan_ms = round(float(plan_node.get("Planning Time") or 0.0), 3)
@@ -688,16 +694,19 @@ def run_premarket_latency_probe(
     if failed_sql_count > 0:
         blockers.append(f"pre_market_sql_trial_exec_failed:{failed_sql_count}")
 
+    if missing_text_count > 0:
+        blockers.append(f"pre_market_sql_text_missing:{missing_text_count}")
+
     eff_cr_rtt = round(float(cloud_run_rtt_ms), 3) if has_valid_cr_rtt else 0.0
     total_statements = executed_select_count + planned_write_count
     added_network_rtt_ms = round(total_statements * eff_cr_rtt, 3) if has_valid_cr_rtt and total_statements > 0 else 0.0
     write_db_component_ms = round(max(measured_write_plan_ms, local_write_exec_ms), 3)
     projected_ms = (
         round(measured_select_db_exec_ms + write_db_component_ms + added_network_rtt_ms, 3)
-        if (profile_total_stmts > 0 and has_valid_cr_rtt and failed_sql_count == 0)
+        if (profile_total_stmts > 0 and has_valid_cr_rtt and failed_sql_count == 0 and missing_text_count == 0)
         else 0.0
     )
-    represents_prod = bool(profile_total_stmts > 0 and has_valid_cr_rtt and failed_sql_count == 0 and executed_select_count > 0)
+    represents_prod = bool(profile_total_stmts > 0 and has_valid_cr_rtt and failed_sql_count == 0 and missing_text_count == 0 and executed_select_count > 0)
     within_budget = represents_prod and projected_ms <= float(budget_ms)
     if represents_prod and not within_budget:
         blockers.append("pre_market_deadline_exceeded")
@@ -1899,8 +1908,9 @@ class DualEngineSnapshotLoader:
             self._tmpdir = None
 
 
-_PG_CLOCK_OFFSET_RE = re.compile(r"\+\s*'([^']+)'::interval", re.IGNORECASE)
-_PG_CLOCK_FMT_RE = re.compile(r",\s*'([^']+)'::text\s*\)", re.IGNORECASE)
+_PG_CLOCK_CALL_RE = re.compile(
+    r"\b(?:statement_timestamp|transaction_timestamp|clock_timestamp|now)\s*\(\s*\)|\bCURRENT_TIMESTAMP\b", re.IGNORECASE
+)
 
 
 def _install_pg_replay_clock_defaults(
@@ -1909,12 +1919,16 @@ def _install_pg_replay_clock_defaults(
     initial_utc_str: str = "2026-01-01 00:00:00",
 ) -> int:
     """CR r4 #5/#16 + SA #5: Replace dynamic wall-clock column DEFAULTs in the local `sv_test_*`
-    PG16 schemas with `public._w5_pinned_now_utc(fmt, offset)` reading `public._w5_replay_clock`.
+    PG16 schemas with `public._w5_replay_now()` reading `public._w5_replay_clock`.
 
-    Only runs inside the isolated local `sv_test_*` database (after `assert_safe_parity_test_database`).
-    Registers `public._w5_replay_clock` in `public._sv_parity_test_db_marker` so subsequent reloads
-    preserve strict marker ownership.
+    Only the clock call itself is replaced. The column's own time zone, format, offset and type stay, so a
+    PG default that differs from D1 (8 hours off, milliseconds, `+00`) still shows up as a difference.
+    Refuses any database that is not `sv_test_*`. Registers `public._w5_replay_clock` in
+    `public._sv_parity_test_db_marker` so subsequent reloads preserve strict marker ownership.
     """
+    live_db = str(pg_conn.execute("SELECT current_database()").fetchone()[0])
+    if not pnp.PARITY_TEST_DB_NAME_RE.fullmatch(live_db):
+        raise pnp.UnsafeParityDatabaseError(f"REFUSED: replay clock defaults only install in sv_test_* (got {live_db!r})")
     altered = 0
     with pg_conn.cursor() as cur:
         cur.execute(
@@ -1935,38 +1949,21 @@ def _install_pg_replay_clock_defaults(
             (initial_utc_str,),
         )
         cur.execute(
-            "CREATE OR REPLACE FUNCTION public._w5_pinned_now_utc("
-            "  fmt text, offset_interval interval DEFAULT INTERVAL '0 seconds'"
-            ") RETURNS text LANGUAGE sql STABLE AS $$ "
-            "  SELECT to_char("
-            "    COALESCE((SELECT pinned_utc FROM public._w5_replay_clock WHERE id = 1), "
-            "             statement_timestamp() AT TIME ZONE 'UTC') + offset_interval, "
-            "    fmt"
-            "  ); "
+            "CREATE OR REPLACE FUNCTION public._w5_replay_now() RETURNS timestamptz LANGUAGE sql STABLE AS $$ "
+            "  SELECT pinned_utc AT TIME ZONE 'UTC' FROM public._w5_replay_clock WHERE id = 1 "
             "$$"
         )
         cur.execute(
             "SELECT table_schema, table_name, column_name, column_default "
-            "FROM information_schema.columns "
-            "WHERE table_schema = ANY(%s) AND column_default IS NOT NULL "
-            "  AND (column_default ILIKE '%%statement_timestamp%%' "
-            "       OR column_default ILIKE '%%now()%%' "
-            "       OR column_default ILIKE '%%current_timestamp%%')",
+            "FROM information_schema.columns WHERE table_schema = ANY(%s) AND column_default IS NOT NULL",
             (list(domains),),
         )
-        cols = cur.fetchall()
-        for schema_name, table_name, col_name, col_default in cols:
-            dflt_s = str(col_default or "")
-            m_fmt = _PG_CLOCK_FMT_RE.search(dflt_s)
-            fmt = m_fmt.group(1) if m_fmt else "YYYY-MM-DD HH24:MI:SS"
-            m_off = _PG_CLOCK_OFFSET_RE.search(dflt_s)
-            off = m_off.group(1) if m_off else "0 seconds"
-            safe_fmt = fmt.replace("'", "''")
-            safe_off = off.replace("'", "''")
+        for schema_name, table_name, col_name, col_default in cur.fetchall():
+            pinned = _PG_CLOCK_CALL_RE.sub("public._w5_replay_now()", str(col_default))
+            if pinned == str(col_default):
+                continue
             cur.execute(
-                f'ALTER TABLE "{schema_name}"."{table_name}" '
-                f'ALTER COLUMN "{col_name}" '
-                f"SET DEFAULT public._w5_pinned_now_utc('{safe_fmt}', INTERVAL '{safe_off}')"
+                f"ALTER TABLE {_q(schema_name)}.{_q(table_name)} ALTER COLUMN {_q(col_name)} SET DEFAULT {pinned}"
             )
             altered += 1
     pg_conn.commit()
@@ -1981,18 +1978,14 @@ def _set_pg_replay_clock(pg_dsn: str | None, now_utc_str: str) -> None:
         return
     import psycopg  # type: ignore[import-not-found]
 
+    pnp.assert_safe_local_test_dsn(pg_dsn)
     try:
         with psycopg.connect(pg_dsn) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO public._w5_replay_clock (id, pinned_utc) VALUES (1, %s::timestamp) "
-                    "ON CONFLICT (id) DO UPDATE SET pinned_utc = EXCLUDED.pinned_utc",
-                    (now_utc_str,),
-                )
-            conn.commit()
-    except Exception:
-        # Tables without `_w5_replay_clock` (e.g. unit-test minimal DBs) safely skip
-        pass
+            conn.execute(
+                "UPDATE public._w5_replay_clock SET pinned_utc = %s::timestamp WHERE id = 1", (now_utc_str,)
+            )
+    except psycopg.errors.UndefinedTable:
+        pass  # a unit-test database that never installed the replay clock
 
 
 @contextlib.contextmanager
@@ -4433,9 +4426,9 @@ def run_single_statement_parity_probes(
     with psycopg.connect(pg_dsn) as pg_conn:
         for idx, probe in enumerate(probes):
             dom = str(probe.get("domain") or "").strip().lower()
-            if dom in FLOW_REQUIRED_DOMAINS:
+            if not _single_stmt_allowed(dom, w5b.sql_sha8(str(probe.get("d1_sql") or ""))):
                 raise ValueError(f"w5_single_stmt_fallback_forbidden_for_domain:{dom}")
-            if dom not in SINGLE_STMT_FALLBACK_ALLOWED_DOMAINS and dom not in NON_BLOCKING_DOMAINS:
+            if dom not in {*SINGLE_STMT_FALLBACK_ALLOWED_DOMAINS, *NON_BLOCKING_DOMAINS, *FLOW_REQUIRED_DOMAINS}:
                 raise ValueError(f"w5_single_stmt_fallback_unknown_domain:{dom}")
             d1_sql = str(probe.get("d1_sql") or "").strip()
             params = list(probe.get("params") or [])
@@ -5425,7 +5418,7 @@ def _compute_production_coverage(
     ss_all_list: list[dict[str, Any]] = []
     for item in single_statement_parity or []:
         dom = str(item.get("domain") or "").strip().lower()
-        if dom in FLOW_REQUIRED_DOMAINS:
+        if not _single_stmt_allowed(dom, str(item.get("sha8") or "")):
             raise ValueError(f"w5_single_stmt_fallback_forbidden_for_domain:{dom}")
         ss_all_list.append({**dict(item), "coverage_kind": "single_statement_parity"})
 
@@ -5566,7 +5559,7 @@ def _compute_production_coverage(
             scenario_covered.append(
                 {**summary_item, "coverage_kind": "scenario_day_flow", "scenario_name": matched_scenario}
             )
-        elif dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(info, ss) for ss in ss_all_list):
+        elif _single_stmt_allowed(dom, sha) and any(_probe_covers_item(info, ss) for ss in ss_all_list):
             dom_slot["single_statement_parity_writes"] += 1
             single_stmt_covered.append({**summary_item, "coverage_kind": "single_statement_parity"})
         else:
@@ -5830,7 +5823,7 @@ def _run_evidence(
             continue
         if any(_manifest_write_matches_record(item, r) for r in changed_d1_recs):
             continue
-        if dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(item, ss) for ss in single_statement_parity or ()):
+        if _single_stmt_allowed(dom, sha) and any(_probe_covers_item(item, ss) for ss in single_statement_parity or ()):
             continue
         no_effect_by_domain[dom] += 1
     for dom, cnt in sorted(no_effect_by_domain.items()):
@@ -5989,6 +5982,28 @@ def _cutover_blockers_attributed(
                 global_out.append(f"unexplained_uncovered_reads:{unexplained_reads}")
 
     return sorted(set(global_out)), {d: sorted(set(v)) for d, v in by_dom.items() if v}
+
+
+def _domain_not_compared_reason(
+    domain: str,
+    domain_tables: Mapping[str, Sequence[TableComparisonResult]],
+    written_tables: set[tuple[str, str]],
+) -> str:
+    """Why this domain's "0 differences" proves nothing, or "" when it really was compared."""
+    if domain not in domain_tables:
+        return "not_in_run"
+    results = domain_tables[domain]
+    if not results:
+        return "no_tables"
+    excluded, sys_tables = _load_exclusions()
+    compared = {t.table for t in results}
+    skipped = sorted(
+        tbl for dom, tbl in written_tables
+        if dom == domain and tbl not in compared and tbl not in sys_tables and (dom, tbl) not in excluded
+    )
+    if skipped:
+        return f"written_tables_skipped:{','.join(skipped)}"
+    return "" if any(t.sqlite_row_count or t.pg_row_count or t.diffs for t in results) else "no_rows"
 
 
 def _cutover_blockers(
@@ -6279,6 +6294,12 @@ def _execute_one_day_on_loaded_engines(
         if "stock_prices" not in injected:
             global_blockers.append("official_market_data_missing")  # SPEC §6.2 #4: post-market then has no input
 
+    report_domains = [*domains, *(d for d in CUTOVER_DOMAINS if d not in domains)]
+    not_compared = {d: _domain_not_compared_reason(d, domain_tables, written_union) for d in report_domains}
+    for dom, reason in not_compared.items():
+        if reason:
+            domain_blockers_map.setdefault(dom, []).append(f"domain_not_compared:{dom}:{reason}")
+
     global_blockers = sorted(set(global_blockers))
     domain_blockers_map = {dom: sorted(set(blist)) for dom, blist in domain_blockers_map.items() if blist}
 
@@ -6290,9 +6311,9 @@ def _execute_one_day_on_loaded_engines(
     cutover_comparison_go = len(kv_diffs) == 0
     cutover_overall_go = len(global_blockers) == 0 and len(kv_diffs) == 0 and pre_deadline_ok
 
-    for domain in domains:
+    for domain in report_domains:
         in_cutover = domain in CUTOVER_DOMAINS
-        tbl_results = domain_tables[domain]
+        tbl_results = domain_tables.get(domain, [])
         dom_diffs = [d.to_dict() for t in tbl_results for d in t.diffs]
         dom_unexplained = [d for d in dom_diffs if not d["explained"]]
         dom_written_count = sum(1 for t in tbl_results if t.was_written)
@@ -6310,7 +6331,7 @@ def _execute_one_day_on_loaded_engines(
         imprecise_tables_out.extend(dom_imprecise)
         # SPEC §6.2 #3: baseline_imprecise tables are still compared for engine parity;
         # matching rows pass engine parity with explicit "不能證明數值正確" caveat.
-        dom_compare_verdict = "GO" if len(dom_unexplained) == 0 else "NO_GO"
+        dom_compare_verdict = "GO" if not dom_unexplained and not not_compared[domain] else "NO_GO"
         dom_specific_blockers = list(domain_blockers_map.get(domain, ()))
         if dom_unexplained:
             dom_specific_blockers.append(f"unexplained_diffs:{domain}:{len(dom_unexplained)}")
@@ -6376,7 +6397,7 @@ def _execute_one_day_on_loaded_engines(
         "cutover_blockers": cutover_blockers,
         "global_blockers": global_blockers,
         "learning_blockers": learning_blockers,
-        "domain_verdicts": {dom: domain_reports[dom]["cutover_verdict"] for dom in domains},
+        "domain_verdicts": {dom: domain_reports[dom]["cutover_verdict"] for dom in report_domains},
         "coverage": coverage,
         "run_evidence": run_evidence,
         "official_market_data_injected": official_market_injected,
@@ -6770,7 +6791,7 @@ def run_multi_day_e2e_parity(
                 continue
             if any(_manifest_write_matches_record(item, r) for r in union_changed_d1):
                 continue
-            if dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(item, ss) for ss in all_ss_parity):
+            if _single_stmt_allowed(dom, sha) and any(_probe_covers_item(item, ss) for ss in all_ss_parity):
                 continue
             union_no_effect[dom] += 1
         for dom, cnt in sorted(union_no_effect.items()):
@@ -6792,7 +6813,8 @@ def run_multi_day_e2e_parity(
     # SPEC §6.2 #3 & SA D2: Per-domain rollup with 3-day (+ scenario) union coverage;
     # learning reported independently without blocking the 6 cutover domains.
     domain_rollup: dict[str, Any] = {}
-    for domain in domains:
+    report_domains = [*domains, *(d for d in CUTOVER_DOMAINS if d not in domains)]
+    for domain in report_domains:
         in_cutover = domain in CUTOVER_DOMAINS
         day_verdicts = {r["trade_date"]: r["domains"][domain]["cutover_verdict"] for r in per_day}
         day_compare = {r["trade_date"]: r["domains"][domain]["comparison_verdict"] for r in per_day}
@@ -6843,15 +6865,14 @@ def run_multi_day_e2e_parity(
 
     blockers = sorted(
         set(multi_global_blockers)
-        | {b for dom in domains if dom in CUTOVER_DOMAINS for b in domain_rollup[dom]["blockers"]}
+        | {b for dom in CUTOVER_DOMAINS for b in domain_rollup[dom]["blockers"]}
     )
     learning_blockers = sorted(domain_rollup["learning"]["blockers"]) if "learning" in domain_rollup else []
     overall_go = (
         not blockers
         and all(
             domain_rollup[dom]["cutover_verdict"] == "GO"
-            for dom in domains
-            if dom in CUTOVER_DOMAINS
+            for dom in CUTOVER_DOMAINS
         )
     )
     all_unexplained = [
@@ -6892,7 +6913,7 @@ def run_multi_day_e2e_parity(
         "cutover_blockers": blockers,
         "global_blockers": multi_global_blockers,
         "learning_blockers": learning_blockers,
-        "domain_verdicts": {dom: domain_rollup[dom]["cutover_verdict"] for dom in domains},
+        "domain_verdicts": {dom: domain_rollup[dom]["cutover_verdict"] for dom in report_domains},
         "coverage": union_coverage,
         "official_market_data_injected": official_market_by_day,
         "quote_source": per_day[0].get("quote_source", "recorded_cassette") if per_day else "recorded_cassette",

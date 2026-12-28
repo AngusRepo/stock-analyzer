@@ -58,7 +58,7 @@
 - [ ] **5. 12/28 – 12/30 盤後 D1 Query Insights 新寫入清單**（用來合併進 `w5_expected_daily_writes.json`，只會增加、不允許減少）。
 - [ ] **6. D1 非每日句子清單審查**（`w5_expected_daily_writes.json` 的 `non_daily_exclusions`）：預設 `signed_by: null` 仍算在分母內；僅在 **Claude** 於 CR 逐句填上 `"signed_by": "claude"` 後才會移出分母。
 - [ ] **7. 情境日定義 JSON（選配，SA D2）**：針對三天真資料不會自然觸發的低頻條件（如停牌、除權息），在獨立資料副本上構造條件並跑真實函式（不可用單句 SQL 取代）。
-- [ ] **8. 單句比對清單 JSON（選配，僅限 `ops`/`market`/`research`/`learning`）**：`paper`、`core`、`execution` 嚴禁使用單句 fallback（會直接報錯拒絕）。
+- [ ] **8. 單句比對清單 JSON（必備，Step 3b 產生）**：限 `ops`/`market`/`research`/`learning`；`paper`、`core`、`execution` 會直接報錯拒絕，唯一例外是登入更新 `core:36f3e4e9`（SA 裁示 #3）。
 - [ ] **9. 本機 Cloud SQL Auth Proxy 轉接至 `sv_trial_*`**（僅 Step 6 的 08:45 延遲量測使用，嚴禁連正式庫）。
 
 ---
@@ -68,8 +68,8 @@
 ```bash
 export REPO="/path/to/w5-worktree"          # 見 §2-1，不是主 repo
 export PYTHON="/path/to/w5-venv/bin/python"  # 見 §2-1
-export TMPDIR="$WORK_DIR/tmp"; mkdir -p "$TMPDIR"
 export WORK_DIR="/path/to/private-w5-work"
+export TMPDIR="$WORK_DIR/tmp"; mkdir -p "$TMPDIR"
 export PG_TEST_DSN="postgresql://postgres@127.0.0.1:55620/sv_test_w5_replay"
 ```
 
@@ -100,6 +100,7 @@ for D in 2026-12-28 2026-12-29 2026-12-30; do
 done
 ```
 > 若當天需執行 `run_pipeline_v2_from_premarket`（寫入 `core.daily_recommendations`），請將該日 GCS 的 `morning-input.json`、`l3-receipt.json`、`l3-<checksum>.json.gz` 寫入對應 cassette 的 `gcs_objects`（可用 `CassetteRecorder.record_gcs_object(gs_uri, raw_bytes)`）並在 `metadata.premarket_input_gcs_uri` 指定 `morning-input.json` URI。
+> **不要**放同一批的 `phases/*` 檢查點或 `serving-publication.json`：放了程式會從檢查點接續，推薦／寫回那段等於沒跑。
 
 ### Step 3 — 合併 12/28–12/30 新寫入清單（只增不減）
 ```bash
@@ -108,6 +109,38 @@ $PYTHON "$REPO/scripts/cloudsql/w5_build_daily_writes_manifest.py" \
   --out "$WORK_DIR/w5_expected_daily_writes_merged.json"
 ```
 > 預設以 repo 內的 `w5_expected_daily_writes.json` 為底，只會加句子；已簽名的 `non_daily_exclusions` 和 `accepted_gaps` 會一起帶過來。「移出分母」的簽名只認 repo 內那份檔案。
+
+### Step 3b — 產生單句比對輸入（登入 1 句＋清理 9 句）
+重播的 18 支函式不會跑到這 10 句；沒帶這份檔，`core`、`ops` 一定是 `uncovered_daily_writes` → NO_GO。
+```bash
+$PYTHON - "$WORK_DIR/w5_expected_daily_writes_merged.json" "$WORK_DIR/baseline_sqlite" "$WORK_DIR/w5_single_statement_probes.json" <<'PY'
+import json, sqlite3, sys
+from pathlib import Path
+manifest, base, out = sys.argv[1:4]
+sql = {(w["domain"], w["sha8"]): w["d1_sql"] for w in json.loads(Path(manifest).read_text())["writes"]}
+def one(db, q):
+    row = sqlite3.connect(f"file:{base}/{db}.sqlite?mode=ro", uri=True).execute(q).fetchone()
+    if row is None: raise SystemExit(f"{db} 基準快照沒有可用的列：{q}")
+    return row
+uid = one("core", "SELECT MIN(id) FROM users")[0]
+run, policy = one("ops", "SELECT run_id, policy_id FROM data_retention_runs LIMIT 1")
+D = "2026-12-28"
+params = {
+    ("core", "36f3e4e9"): ["w5 probe", "https://example.invalid/w5.png", uid],
+    ("ops", "22799f1c"): ["w5-probe-bf", D + "T05:30:00Z", 5, 3, 1000, 10, 0, "a" * 64, "completed", "{}"],
+    ("ops", "dc105900"): ["w5-probe-1", policy, D],
+    ("ops", "44b39238"): ["w5-probe-2", policy, D],
+    ("ops", "144ecafb"): ["w5-probe-3", policy, D, "w5 probe"],
+    ("ops", "9fa9d790"): [policy, "w5-probe", "running", "2026-08-01", "100", 1, 250, 250, 0, 250, 0, run, None],
+    ("ops", "6fb3017e"): [policy, "w5-probe", "2026-08-01", "200", 0],
+    ("ops", "e5a27e07"): ["success", 10, 10, 0, 10, 4096, "w5 probe", run],
+    ("ops", "ed4fe32a"): [run, "w5-probe", "success", 10, 10, 0, 10, 4096, "2026-08-01", "100", 0, "{}", None],
+    ("ops", "0e30bbcd"): [run, "w5-probe", 10, 10, 4096, "{}"],
+}
+Path(out).write_text(json.dumps([{"domain": d, "sha8": s, "d1_sql": sql[d, s], "params": v} for (d, s), v in params.items()]))
+PY
+```
+> 每句都在兩邊的 savepoint 內執行後還原，不會留下資料。Step 4、5、7 都要帶 `--single-statement-probes`。
 
 ### Step 4 — 第一次單日診斷試跑（1/1 執行，列出全部缺漏外部回應）
 ```bash
@@ -118,6 +151,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --cassette "$WORK_DIR/cassettes/2026-12-28.json" \
   --official-market-sqlite "$WORK_DIR/official_20270101/market.sqlite" \
   --expected-daily-sql "$WORK_DIR/w5_expected_daily_writes_merged.json" \
+  --single-statement-probes "$WORK_DIR/w5_single_statement_probes.json" \
   --allow-missing-http-diagnostic \
   --out-json "$WORK_DIR/out/day1_diag.json" \
   --out-md "$WORK_DIR/out/day1_diag.md"
@@ -134,6 +168,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --carry-forward \
   --official-market-sqlite "$WORK_DIR/official_20270101/market.sqlite" \
   --expected-daily-sql "$WORK_DIR/w5_expected_daily_writes_merged.json" \
+  --single-statement-probes "$WORK_DIR/w5_single_statement_probes.json" \
   --out-json "$WORK_DIR/out/w5_3day_full.json" \
   --out-gate-receipt "$WORK_DIR/out/w5_parity_receipt.json" \
   --out-md "$WORK_DIR/out/w5_3day_report.md"
@@ -179,6 +214,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --cassette "$WORK_DIR/cassettes/2027-01-08.json" \
   --official-market-sqlite "$WORK_DIR/official_20270108/market.sqlite" \
   --expected-daily-sql "$WORK_DIR/w5_expected_daily_writes_merged.json" \
+  --single-statement-probes "$WORK_DIR/w5_single_statement_probes.json" \
   --receipt-kind prev_trading_day_parity \
   --prior-parity-report "$WORK_DIR/out/w5_3day_full.json" \
   --out-json "$WORK_DIR/out/w5_t1_20270108.json" \
@@ -214,7 +250,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
 | PG16 基準快照載入（carry-forward 僅載一次） | 約 1 – 3 分鐘 | 僅 Day 1 載入一次 |
 | 單日 18 支真實函式重播（D1 + PG16） | **1/1 單日試跑實測為準** | Worker 12 + Controller 6；預設 `--node-timeout-seconds 600`，真資料量大時可調高（例如 `1800`） |
 | 單日全表 chunked 比對 | 約 1 – 3 分鐘 / 天 | 未變動表走 chunk hash fastpath |
-| Step 6 08:45 `sv_trial_*` 唯讀延遲探測 | < 10 秒 | 7 條唯讀查詢透過本機 Cloud SQL Auth Proxy |
+| Step 6 08:45 `sv_trial_*` 唯讀延遲探測 | 以實測為準 | 盤前重播跑過的每一種句子各跑一次，不是固定幾句 |
 
 ---
 
@@ -226,6 +262,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
 |---|---|---|
 | `missing_from_production_registry:<n>` | `pg_sql_registry.json` 缺少某句 SQL 的 PG 翻譯 | 查 `coverage.missing_registry_details` 的 `(domain, sha8)`，補齊翻譯與測試後重跑 |
 | `uncovered_daily_writes:<dom>:<n>` | 該組在三天合計（＋情境日）仍有分母內寫入未執行 | 查 `coverage.uncovered_write_statements`：<br>• 若屬非每日句（`d1_migrations` / 登入 / 週清）→ 交 Claude 審查並在 `non_daily_exclusions` 簽 `signed_by: "claude"`<br>• 若屬低頻交易事件（停牌/除權息）→ 用 `--scenario-days` 跑真實函式補齊<br>• 若為 `ops`/`market`/`research` 可用單句 probe 補測；`paper`/`core`/`execution` **不可**用單句 |
+| `domain_not_compared:<dom>:<why>` | 該組沒有真的比對：`not_in_run` 沒放進這次比對、`no_tables`／`no_rows` 沒有表或兩邊都是空表、`written_tables_skipped` 有寫入的表漏比 | 補齊該組快照與流程輸入後重跑；不可豁免 |
 | `daily_write_without_effect:<n>` | 句子有跑但三天合計 `changes == 0` | 確認基準資料/當日行情是否觸發寫入條件；切勿自填 `no_effect_reason`（必須 Claude 簽名） |
 | `unrecorded_http:<METHOD> <target>` | 缺少外部 HTTP 錄影 | 查 `run_evidence.unrecorded_http`，將該回應補入當天 cassette 的 `http_fixtures` |
 | `premarket_input_gcs_uri_missing` | `run_pipeline_v2_from_premarket` 缺少當日 GCS `morning-input.json` | 補齊 cassette 的 `gcs_objects` 與 `metadata.premarket_input_gcs_uri` |

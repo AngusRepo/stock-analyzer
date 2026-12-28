@@ -1352,3 +1352,37 @@ def test_sa_ruling_2_pre_market_sql_profile_and_dollar_param_conversion() -> Non
     assert psy_sql == "SELECT * FROM core.stocks WHERE id = %s AND symbol <> 'a$1b'"
     assert psy_params == [1]
     assert w5.CLOCK_MAX_SKEW_SECONDS == 2.0
+
+
+def test_cr_r5_sqlite_clock_default_keeps_the_columns_own_expression() -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE t (id INTEGER, a TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')), "
+        "b TEXT DEFAULT (strftime('%s','now')), c TEXT DEFAULT (datetime('now','-1 month')))"
+    )
+    sql = w5b.inject_sqlite_clock_defaults(conn, "INSERT INTO t (id) VALUES (1)", "2026-12-28 05:30:00")
+    conn.execute(sql)
+    assert conn.execute("SELECT a, b, c FROM t").fetchone() == (
+        "2026-12-28T05:30:00Z", "1798435800", "2026-11-28 05:30:00",
+    )
+
+
+def test_cr_r5_read_digest_sees_clock_column_differences() -> None:
+    good = [{"id": 1, "created_at": "2026-12-28 05:30:00"}]
+    bad = [{"id": 1, "created_at": "2026-12-28T13:30:00+08:00"}]
+    assert w5b.result_digests(good) == w5b.result_digests([dict(good[0])])
+    assert w5b.result_digests(good) != w5b.result_digests(bad)
+
+
+def test_cr_r5_missing_gcs_input_stays_a_gap_when_the_flow_writes_it_back() -> None:
+    base = "pipeline-v2/premarket/2026-12-28/run/"
+    for name, is_gap in (
+        ("phases/node_write_d1.json.gz", False), ("l3-receipt.json", True), ("state/latest.json", True),
+    ):
+        rep = w5c.CassetteReplayer(w5c.ExternalCassette(trade_date="2026-12-28"))
+        with pytest.raises(Exception):
+            rep.gcs_store.download_bytes("b", base + name)
+        rep.gcs_store.upload_bytes("b", base + name, b"x", if_generation_match=0)
+        assert bool(rep.unrecorded_http) is is_gap, name

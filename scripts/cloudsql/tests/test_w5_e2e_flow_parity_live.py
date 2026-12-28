@@ -637,7 +637,10 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
         for d in rep["unexplained_diff_rows"]
     )
     blob = json.dumps(rep) + w5.render_markdown_report(rep)
-    assert "987654" not in blob and "77.77" not in blob
+    assert "987654" not in blob
+    # 77.77 is this test's own SQL literal: it may appear in the profiled statement text, never as a data value
+    no_sql = {**rep, "pre_market_sql_profile": [{**e, "pg_sql": ""} for e in rep["pre_market_sql_profile"]]}
+    assert "77.77" not in json.dumps(no_sql) + w5.render_markdown_report(rep)
 
     # 2) Unexplained uncovered read in expected_daily_sql -> NO_GO; explicit reason -> passes that gate
     reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
@@ -1755,6 +1758,9 @@ def test_w5_cr_r3_10_premarket_pipeline_v2_gcs_replay_writes_daily_recommendatio
         assert report["comparison_verdict"] == "GO", json.dumps(
             {"diffs": report["unexplained_diff_rows"], "kv_diffs": report["kv_diffs"]}, indent=2
         )
+        profile = report["pre_market_sql_profile"]
+        assert all(e["pg_sql"] for e in profile)
+        assert len({(e["domain"], e["pg_sql"]) for e in profile}) == len(profile), "batch statements share one PG text"
         assert report["domains"]["core"]["comparison_verdict"] == "GO"
         assert report["domains"]["core"]["unexplained_diff_count"] == 0
         # Verify PG16 core.daily_recommendations REALLY received the real premarket update!
@@ -2103,6 +2109,10 @@ def test_w5_sa_d3_login_update_36f3e4e9_and_single_stmt_retention_parity_live(tm
         "(policy_id, domain, dataset_pattern, hot_retention_days, cold_retention_days, archive_store, action, hard_reference_protected, version, status, approved_reason) "
         "VALUES ('learning_lineage_v1', 'learning', 'predictions', 120, 3650, 'r2', 'archive_delete', 1, 2, 'active', 'w5_test')"
     )
+    ocon.execute(
+        "INSERT OR REPLACE INTO data_retention_runs (run_id, policy_id, business_date, status) "
+        "VALUES ('ret-run-0', 'learning_lineage_v1', '2026-12-27', 'running')"
+    )
     ocon.commit()
     ocon.close()
 
@@ -2137,6 +2147,38 @@ def test_w5_sa_d3_login_update_36f3e4e9_and_single_stmt_retention_parity_live(tm
             )
             assert res_users.ok and not res_users.diffs, res_users.to_dict()
 
+        # The same statement must be able to leave the "never ran" list, or `core` can never be GO
+        login_probe = {"domain": "core", "d1_sql": login_d1_sql, "params": ["Trader 2", "https://cdn.example/b.png", 1]}
+        login_reg = tmp_path / "login_reg.json"
+        login_reg.write_text(
+            json.dumps(
+                {
+                    "schema_version": "stockvision-cloudsql-pg-sql-registry-v1",
+                    "static": [
+                        {"domain": "core", "direction": "write", "d1_sql": login_d1_sql, **_loader_fields(login_d1_sql),
+                         "pg_sql": login_pg_sql, "returns_id": False}
+                    ],
+                    "templates": [],
+                    "optional_where_templates": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        reg = w5.build_w5_pg_sql_registry(generated_registry_path=login_reg, allow_handwritten_fallback=False)
+        probe_kw = {"sqlite_conns": conns, "pg_dsn": pg_dsn, "pg_registry": reg, "now_utc_str": pinned_utc}
+        done = w5.run_single_statement_parity_probes(probes=[login_probe], **probe_kw)
+        assert done[0]["matched"] is True, done
+        cov = w5._compute_production_coverage(
+            flow_mode="production", registry=reg, d1_executed_sql=[], pg_executed_sql=[], executed_functions=[],
+            missing_registry_sql=[], single_statement_parity=done,
+            expected_daily_sql={"writes": [{"domain": "core", "sha8": "36f3e4e9", "d1_sql": login_d1_sql, "tables": ["users"]}]},
+        )
+        assert cov["by_domain"]["core"]["uncovered_writes"] == 0
+        with pytest.raises(ValueError, match="forbidden_for_domain:core"):
+            w5.run_single_statement_parity_probes(
+                probes=[{"domain": "core", "d1_sql": "UPDATE users SET name=? WHERE id=?", "params": ["x", 1]}], **probe_kw
+            )
+
         # 2) Single-statement D1-vs-PG16 parity for `ops:22799f1c` + active `ops` retention writes
         manifest = json.loads((w5.SCRIPT_DIR / "w5_expected_daily_writes.json").read_text(encoding="utf-8"))
         sql_by_sha = {w["sha8"]: w["d1_sql"] for w in manifest["writes"]}
@@ -2155,6 +2197,9 @@ def test_w5_sa_d3_login_update_36f3e4e9_and_single_stmt_retention_parity_live(tm
             ("144ecafb", ["ret-run-3", "learning_lineage_v1", "2026-12-28", "deferred_guard"]),
             ("9fa9d790", ["learning_lineage_v1", "hot-drain:predictions", "running", "2026-08-01", "100", 1, 250, 250, 0, 250, 0, "ret-run-1", None]),
             ("6fb3017e", ["learning_lineage_v1", "hot-drain:strategy_decision_log", "2026-08-01", "200", 0]),
+            ("e5a27e07", ["success", 10, 10, 0, 10, 4096, None, "ret-run-0"]),
+            ("ed4fe32a", ["ret-run-0", "predictions", "success", 10, 10, 0, 10, 4096, "2026-08-01", "100", 0, "{}", None]),
+            ("0e30bbcd", ["ret-run-0", "strategy_decision_log", 10, 10, 4096, "{}"]),
         ]
 
         # Build test v1 registry entries for these exact statements
@@ -2209,3 +2254,85 @@ def test_w5_sa_d3_login_update_36f3e4e9_and_single_stmt_retention_parity_live(tm
             assert r["matched"] is True, json.dumps(r, indent=2)
     finally:
         loader.close()
+
+
+@pytest.mark.parametrize("case", ["not_in_run", "no_tables", "written_tables_skipped"])
+def test_cr_r5_domain_that_was_not_compared_is_no_go_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """"0 differences" of a domain nobody compared must be NO_GO with the reason, on the day and in the 3-day rollup."""
+    pg_dsn = _get_live_pg_dsn()
+    snap_dir = tmp_path / "snap"
+    w5.seed_synthetic_trading_day_snapshot(snap_dir, "2026-12-28")
+    real_flow, real_compare = w5.run_four_phase_e2e_flow, w5.compare_all_domain_tables
+
+    def _flow(day: str, runtime: Any, cassette: Any, **kw: Any) -> Any:
+        out = real_flow(day, runtime, cassette, **kw)
+        if case == "not_in_run":
+            runtime.written_tables = {t for t in runtime.written_tables if t[0] != "research"}
+        return out
+
+    def _compare(*a: Any, **kw: Any) -> Any:
+        out = real_compare(*a, **kw)
+        if case == "not_in_run":
+            out.pop("research")
+        elif case == "no_tables":
+            out["research"] = []
+        else:
+            out["research"] = [t for t in out["research"] if not t.was_written]
+        return out
+
+    monkeypatch.setattr(w5, "run_four_phase_e2e_flow", _flow)
+    monkeypatch.setattr(w5, "compare_all_domain_tables", _compare)
+    days = ["2026-12-28", "2026-12-29", "2026-12-30"]
+    cas_dir = tmp_path / "cas"
+    cas_dir.mkdir()
+    for day in days:
+        w5.seed_synthetic_trading_day_snapshot(tmp_path / day, day).save(cas_dir / f"{day}.json")
+    rep = w5.run_multi_day_e2e_parity(
+        days=days, snapshot_root=snap_dir, cassette_root=cas_dir, carry_forward=True, pg_dsn=pg_dsn,
+        flow_mode="legacy_sample", require_all_domains_written=False,
+    )
+    for part in (rep, rep["per_day"][0]):
+        assert part["comparison_verdict"] == part["cutover_verdict"] == part["domain_verdicts"]["research"] == "NO_GO"
+        assert any(b.startswith(f"domain_not_compared:research:{case}") for b in part["cutover_blockers"]), part["cutover_blockers"]
+        assert part["domain_verdicts"]["learning"] in ("GO", "NO_GO")
+
+
+@pytest.mark.parametrize("wrong_default", [
+    "to_char(statement_timestamp() AT TIME ZONE 'Asia/Taipei', 'YYYY-MM-DD HH24:MI:SS')",
+    "to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '8 hours', 'YYYY-MM-DD HH24:MI:SS')",
+    "(now())::text",
+])
+def test_cr_r5_pinned_pg_default_still_shows_a_wrong_default_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrong_default: str
+) -> None:
+    """Pinning the clock must not repair a PG column DEFAULT whose time zone, offset or format is wrong."""
+    pg_dsn = _get_live_pg_dsn()
+    snap_dir = tmp_path / "snap"
+    cas = w5.seed_synthetic_trading_day_snapshot(snap_dir, "2026-12-28")
+    real = pnp.bootstrap_domain_schemas_for_parity
+
+    def _bootstrap(domain: str, pg_conn: Any, **kw: Any) -> Any:
+        out = real(domain, pg_conn, **kw)
+        if domain == "paper":
+            pg_conn.execute(f"ALTER TABLE paper.paper_daily_snapshots ALTER COLUMN created_at SET DEFAULT {wrong_default}")
+        return out
+
+    monkeypatch.setattr(pnp, "bootstrap_domain_schemas_for_parity", _bootstrap)
+    rep = w5.run_single_day_e2e_parity(
+        trade_date="2026-12-28", snapshot_dir=snap_dir, cassette=cas, pg_dsn=pg_dsn, flow_mode="legacy_sample",
+    )
+    assert rep["domains"]["paper"]["comparison_verdict"] == "NO_GO"
+    assert ("paper_daily_snapshots", "created_at") in {(d["table"], d["column"]) for d in rep["unexplained_diff_rows"]}
+
+
+def test_cr_r5_replay_clock_refuses_non_test_database_live() -> None:
+    import psycopg
+
+    dsn = _get_live_pg_dsn().rsplit("/", 1)[0] + "/postgres"
+    with pytest.raises(pnp.UnsafeParityDatabaseError):
+        w5._set_pg_replay_clock(dsn, "2026-12-28 05:30:00")
+    with psycopg.connect(dsn) as conn:
+        with pytest.raises(pnp.UnsafeParityDatabaseError):
+            w5._install_pg_replay_clock_defaults(conn, ("paper",))
+        conn.rollback()
+        assert conn.execute("SELECT to_regclass('public._w5_replay_clock')").fetchone()[0] is None

@@ -6153,13 +6153,19 @@ def update_recommendations_in_d1(recommendations: list[dict], run_date: str) -> 
     statements = build_recommendation_update_statements(recommendations, run_date)
     if not statements:
         return 0
-    result = CORE_D1_CLIENT.batch_execute(statements)
-    changes = int(result if isinstance(result, int) else (result or {}).get("changes_total") or 0)
-    if changes < len(statements):
-        raise RuntimeError(
-            f"Recommendation update touched {changes}/{len(statements)} rows; "
-            "screener seed ownership may be broken"
-        )
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "core",
+        [advisory_lock("core", f"core:daily_recommendations:date:{run_date}")],
+    ):
+        result = CORE_D1_CLIENT.batch_execute(statements)
+        changes = int(result if isinstance(result, int) else (result or {}).get("changes_total") or 0)
+        if changes < len(statements):
+            raise RuntimeError(
+                f"Recommendation update touched {changes}/{len(statements)} rows; "
+                "screener seed ownership may be broken"
+            )
     logger.info(f"[recommendation_service] Updated {len(statements)} daily_recommendations rows")
     return len(statements)
 
@@ -6189,7 +6195,13 @@ def delete_filtered_recommendations(
     statements = build_filtered_recommendation_update_statements(
         filtered_symbols, run_date, filtered_diagnostics=filtered_diagnostics,
         rfs_shadow_packet=rfs_shadow_packet)
-    CORE_D1_CLIENT.batch_execute(statements)
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        "core",
+        [advisory_lock("core", f"core:daily_recommendations:date:{run_date}")],
+    ):
+        CORE_D1_CLIENT.batch_execute(statements)
     logger.info(f"[recommendation_service] Preserved {len(filtered_symbols)} ML-filtered screener seed rows")
     return len(statements)
 

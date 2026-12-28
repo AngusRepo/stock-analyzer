@@ -108,6 +108,8 @@ before(async () => {
       pgSql: 'UPDATE core.stocks SET in_current_watchlist=1, name=$1, sector=$2 WHERE id=$3', locks: [watchlistLock] },
     { domain: 'core', direction: 'write', d1Sql: 'INSERT INTO stocks (symbol, name, market, sector) VALUES (?,?,?,?) RETURNING id',
       pgSql: 'INSERT INTO core.stocks (symbol, name, market, sector) VALUES ($1,$2,$3,$4) RETURNING id', locks: [watchlistLock] },
+    { domain: 'core', direction: 'write', d1Sql: 'UPDATE stocks SET in_current_watchlist=0 WHERE id=?',
+      pgSql: 'UPDATE core.stocks SET in_current_watchlist=0 WHERE id=$1', locks: [watchlistLock] },
     { domain: 'core', direction: 'read', d1Sql: 'SELECT * FROM stocks WHERE id=?',
       pgSql: 'SELECT * FROM core.stocks WHERE id=$1' },
   ]
@@ -238,7 +240,7 @@ test('SA #2: other.ts alerts.post holds core:alert_rules:user:<id> lock and enfo
   assert.equal(resFull.status, 400)
 })
 
-test('SA #2: stocks.ts stocks.post holds core:stocks:screener_watchlist lock on PG (insert, reactivate, 409)', { skip: SKIP }, async () => {
+test('SA #2: stocks.ts stocks.post holds core:stocks:screener_watchlist lock on PG (insert, reactivate, 409, delete)', { skip: SKIP }, async () => {
   await raw.query("DELETE FROM core.stocks WHERE symbol IN ('2330','2317')")
   const env = await pgEnv()
   const jwt = await adminJwt(env)
@@ -272,4 +274,10 @@ test('SA #2: stocks.ts stocks.post holds core:stocks:screener_watchlist lock on 
     }, env))
   assert.equal(resReactivate.status, 201)
   assert.equal((await raw.query("SELECT name FROM core.stocks WHERE symbol='2330'")).rows[0].name, '台積電新名')
+
+  // Admin removes the stock again: same watchlist lock rule as the add
+  const resDelete = await runWithDbRouting(env, 'test_stocks_delete', () =>
+    stocks.request(`/${inserted.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${jwt}` } }, env))
+  assert.equal(resDelete.status, 200)
+  assert.equal(Number((await raw.query("SELECT in_current_watchlist w FROM core.stocks WHERE symbol='2330'")).rows[0].w), 0)
 })

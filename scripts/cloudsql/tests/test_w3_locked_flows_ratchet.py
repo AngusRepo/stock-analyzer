@@ -162,7 +162,7 @@ def evaluate_w3_locked_flows_ratchet(
                 errors.append(f"unwired_flow_missing_deferral_metadata:{flow['flow_id']}:{flow['file']}")
             if not str(flow.get("caller_or_schedule") or "").strip():
                 errors.append(f"unwired_flow_missing_caller_or_schedule:{flow['flow_id']}:{flow['file']}")
-            if not isinstance(flow.get("runs_on_2026_01_11"), bool) or not str(flow.get("runs_on_2026_01_11_reason") or "").strip():
+            if not isinstance(flow.get("runs_on_2027_01_11"), bool) or not str(flow.get("runs_on_2027_01_11_reason") or "").strip():
                 errors.append(f"unwired_flow_missing_jan11_audit:{flow['flow_id']}:{flow['file']}")
 
     # 5. Summary counts MUST match flows exactly.

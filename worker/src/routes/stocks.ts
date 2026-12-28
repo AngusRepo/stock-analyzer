@@ -240,7 +240,8 @@ stocks.post('/', rateLimitMiddleware('api'), authMiddleware, adminMiddleware, as
 stocks.delete('/:id', authMiddleware, adminMiddleware, async (c) => {
   const id = parseId(c.req.param('id'))
   if (!id) return c.json({ error: '無效 ID' }, 400)
-  await databaseForDataDomain(c.env, 'core').prepare('UPDATE stocks SET in_current_watchlist=0 WHERE id=?').bind(id).run()
+  await withDomainTransaction(c.env, 'core', [advisoryLock('core', 'core:stocks:screener_watchlist')], () =>
+    databaseForDataDomain(c.env, 'core').prepare('UPDATE stocks SET in_current_watchlist=0 WHERE id=?').bind(id).run())
   return c.json({ success: true })
 })
 

@@ -263,7 +263,6 @@ export function fiveSlotHoldingWeaknessScore(holding: FiveSlotHolding): number {
   const pnlPct = avgCost > 0 ? (lastPrice - avgCost) / avgCost : 0
   const lossScore = Math.max(0, -pnlPct * 100) * 3
   const staleScore = clamp(finiteNumber(holding.daysHeld, 0), 0, 20)
-  const tp1Score = holding.tp1Hit === false ? 20 : 0
   const distance = stopDistancePct(holding)
   const nearStopScore = distance == null
     ? 0
@@ -277,7 +276,7 @@ export function fiveSlotHoldingWeaknessScore(holding: FiveSlotHolding): number {
   const givebackScore = mfePct >= 0.03 && givebackPct >= 0.015
     ? Math.min(15, givebackPct * 220)
     : 0
-  return lossScore + staleScore + tp1Score + nearStopScore + givebackScore
+  return lossScore + staleScore + nearStopScore + givebackScore
 }
 
 function weakestHolding(holdings: FiveSlotHolding[]): { holding: FiveSlotHolding; weakness: number } | null {
@@ -425,7 +424,7 @@ export function buildFiveSlotCapitalPlan(input: {
   const cash = finiteNumber(input.account.cash, 0)
   const dailyRemaining = finiteNumber(input.account.dailyRemaining, finiteNumber(input.config.dailyBuyLimit, 0))
   const replacementThreshold = finiteNumber(input.config.swapThreshold, 1.15)
-  const minReplacementWeakness = finiteNumber(input.config.minReplacementWeakness, 35)
+  const minReplacementWeakness = finiteNumber(input.config.minReplacementWeakness, 15)
   const weakest = weakestHolding(holdings)
 
   for (const candidate of candidates) {

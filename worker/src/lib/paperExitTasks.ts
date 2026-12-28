@@ -36,7 +36,7 @@ import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
 import type { CircuitBreakerState, LegacyLayerDeps, ValuationSubstituteEvidence } from './riskTypes'
 import { getRiskConfig } from './riskConfig'
 import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk, readP9IntradayHalt } from './intradayPortfolioRisk'
-import { buildPortfolioDeRiskPlan, type PortfolioDeRiskPlan } from './portfolioDeRisk'
+import { buildPortfolioDeRiskPlan, type PortfolioDeRiskOrderingMode, type PortfolioDeRiskPlan } from './portfolioDeRisk'
 import { exitCategory } from './paperExitAttribution'
 import { checkL4RotationGate, loadIntradayRotationForbiddenBuys, summarizeRotationGateBookTelemetry } from './l4RotationGate'
 import { fiveSlotHoldingWeaknessScore } from './fiveSlotCapitalAllocator'
@@ -854,6 +854,7 @@ export interface PortfolioExitRiskEvaluation {
   effectivePriceMap: Map<string, number>
   effectivePortfolioRisk: CircuitBreakerState
   deRiskPlan: PortfolioDeRiskPlan | null
+  deRiskOrderingMode: PortfolioDeRiskOrderingMode | null
   deRiskSymbols: Set<string>
   deRiskEvidenceMissing: boolean
   l4CurrentNav: number | null
@@ -893,22 +894,58 @@ function buildPortfolioDeRiskExitDecision(params: {
   }
 }
 
-function buildDeRiskHoldingsInput(positions: any[], priceMap: Map<string, number>) {
-  return positions.map((position: any) => ({
-    symbol: String(position.symbol),
-    shares: Number(position.shares ?? 0),
-    price: Number(priceMap.get(position.symbol) ?? 0),
-    weakness: fiveSlotHoldingWeaknessScore({
-      symbol: String(position.symbol),
+async function loadApplicableL4PlanForExit(
+  env: Bindings,
+  cfg: TradingConfig,
+  prevTradingDay?: string,
+): Promise<L4PortfolioPlan | null> {
+  if (!cfg.l4Distribution) return null
+  try {
+    const plan = await readL4PortfolioPlan(env)
+    const expectedSignalDate = prevTradingDay ?? await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
+    if (plan?.signal_date === expectedSignalDate) {
+      await assertL4PlanCurrentPolicy(env, plan, cfg)
+      return plan
+    }
+  } catch {
+    console.warn('[L4Target] target unavailable; holding risk exits remain active')
+  }
+  return null
+}
+
+function buildDeRiskHoldingsInput(
+  positions: any[],
+  priceMap: Map<string, number>,
+  applicableL4Plan?: L4PortfolioPlan | null,
+) {
+  const nowTwMs = paperExecutionNow() + 8 * 3600_000
+  return positions.map((position: any) => {
+    const symbol = String(position.symbol)
+    const daysHeld = position.entry_date
+      ? Math.max(0, Math.floor((nowTwMs - Date.parse(`${String(position.entry_date).slice(0, 10)}T00:00:00+08:00`)) / 86400_000))
+      : 0
+    const planTarget = applicableL4Plan?.targets?.[symbol]
+    const expectedReturnGross = planTarget && typeof planTarget.expected_return_gross === 'number' && Number.isFinite(planTarget.expected_return_gross)
+      ? planTarget.expected_return_gross
+      : null
+    return {
+      symbol,
       shares: Number(position.shares ?? 0),
-      avgCost: Number(position.avg_cost ?? position.entry_price ?? 0),
-      lastPrice: Number(priceMap.get(position.symbol) ?? 0),
-      initialStop: finiteNumber(position.initial_stop),
-      trailingStop: finiteNumber(position.trailing_stop),
-      highestSinceEntry: finiteNumber(position.highest_since_entry),
-      tp1Hit: Boolean(position.tp1_hit),
-    }),
-  }))
+      price: Number(priceMap.get(symbol) ?? 0),
+      expectedReturnGross,
+      weakness: fiveSlotHoldingWeaknessScore({
+        symbol,
+        shares: Number(position.shares ?? 0),
+        avgCost: Number(position.avg_cost ?? position.entry_price ?? 0),
+        lastPrice: Number(priceMap.get(symbol) ?? 0),
+        initialStop: finiteNumber(position.initial_stop),
+        trailingStop: finiteNumber(position.trailing_stop),
+        highestSinceEntry: finiteNumber(position.highest_since_entry),
+        daysHeld,
+        tp1Hit: Boolean(position.tp1_hit),
+      }),
+    }
+  })
 }
 
 /**
@@ -938,6 +975,7 @@ export async function evaluatePortfolioExitRisk(
     cfg: TradingConfig
     baseRisk: CircuitBreakerState
     prevTradingDay?: string
+    applicableL4Plan?: L4PortfolioPlan | null
   },
 ): Promise<PortfolioExitRiskEvaluation> {
   const { mode, sessionDate, positions, quoteMap, cfg } = params
@@ -1108,6 +1146,7 @@ export async function evaluatePortfolioExitRisk(
       effectivePriceMap,
       effectivePortfolioRisk: params.baseRisk,
       deRiskPlan: null,
+      deRiskOrderingMode: null,
       deRiskSymbols: new Set<string>(),
       deRiskEvidenceMissing,
       l4CurrentNav: null,
@@ -1144,6 +1183,7 @@ export async function evaluatePortfolioExitRisk(
   let p9StatePresent = latchedP9State != null
   let l4CurrentNav: number | null = null
   let deRiskPlan: PortfolioDeRiskPlan | null = null
+  let deRiskOrderingMode: PortfolioDeRiskOrderingMode | null = null
   const allValued = effectivePriceMap.size === positions.length
   const canRunLatchedP9PartialLiquidation = !allValued && p9Latched && hasExecutableLiveQuote
   let deRiskEvidenceMissing = Boolean(
@@ -1211,13 +1251,24 @@ export async function evaluatePortfolioExitRisk(
       }
 
       if (effectivePortfolioRisk.deRiskExistingPositions && effectivePortfolioRisk.targetExposurePct != null) {
+        const resolvedPlan = params.applicableL4Plan !== undefined
+          ? params.applicableL4Plan
+          : await loadApplicableL4PlanForExit(env, cfg, params.prevTradingDay)
+        deRiskOrderingMode = resolvedPlan != null ? 'plan_ehat' : 'weakness_fallback'
         deRiskPlan = buildPortfolioDeRiskPlan({
           totalPortfolio,
           targetExposure: canRunLatchedP9PartialLiquidation ? 0 : effectivePortfolioRisk.targetExposurePct,
           minTradeValue: cfg.position.minPositionValue,
           lockedSymbols: lockedSymbols.size > 0 ? lockedSymbols : undefined,
-          holdings: buildDeRiskHoldingsInput(valuedPositions, effectivePriceMap),
+          orderingMode: deRiskOrderingMode,
+          holdings: buildDeRiskHoldingsInput(valuedPositions, effectivePriceMap, resolvedPlan),
         })
+        if (deRiskOrderingMode === 'weakness_fallback' && deRiskPlan.required) {
+          console.warn(
+            `[PortfolioRisk:${mode}] no active L4 plan for today; de-risk ordering fell back to weakness score `
+            + `(reductions=${JSON.stringify(deRiskPlan.reductions)})`,
+          )
+        }
       }
     }
   }
@@ -1299,6 +1350,7 @@ export async function evaluatePortfolioExitRisk(
     effectivePriceMap,
     effectivePortfolioRisk,
     deRiskPlan,
+    deRiskOrderingMode,
     deRiskSymbols: new Set(Object.keys(deRiskPlan?.reductions ?? {})),
     deRiskEvidenceMissing,
     l4CurrentNav,
@@ -1344,6 +1396,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
   const prevDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
   const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
   const cb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
+  const eodApplicableL4Plan = await loadApplicableL4PlanForExit(env, cfg, prevDay)
   const eodRiskEval = await evaluatePortfolioExitRisk(env, {
     mode: 'eod',
     sessionDate: eodToday,
@@ -1352,6 +1405,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
     cfg,
     baseRisk: cb,
     prevTradingDay: prevDay,
+    applicableL4Plan: eodApplicableL4Plan,
   })
   const eodHaltedRes = eodRiskEval.haltedResult
   const eodHaltedMap = eodHaltedRes.halted
@@ -1705,6 +1759,7 @@ export async function pollIntradayStopLoss(
     if (quote) quoteMap.set(pos.symbol, quote)
   }
   const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const applicableL4Plan = await loadApplicableL4PlanForExit(env, cfg)
   const intradayRiskEval = await evaluatePortfolioExitRisk(env, {
     mode: 'intraday',
     sessionDate: intradayToday,
@@ -1712,6 +1767,7 @@ export async function pollIntradayStopLoss(
     quoteMap,
     cfg,
     baseRisk: effectivePortfolioRisk,
+    applicableL4Plan,
   })
   const confirmedHaltedMap = intradayRiskEval.haltedResult.halted
   const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
@@ -1774,16 +1830,6 @@ export async function pollIntradayStopLoss(
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
 
-  let applicableL4Plan: Awaited<ReturnType<typeof readL4PortfolioPlan>> = null
-  try {
-    const plan = cfg.l4Distribution ? await readL4PortfolioPlan(env) : null
-    if (plan?.signal_date === await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)) {
-      await assertL4PlanCurrentPolicy(env,plan,cfg)
-      applicableL4Plan=plan
-    }
-  } catch {
-    console.warn('[L4Target] target unavailable; holding risk exits remain active')
-  }
   let intradayForbiddenBuysPromise: Promise<Set<string>> | null = null
   const getIntradayForbiddenBuys = (): Promise<Set<string>> | undefined => {
     if (!applicableL4Plan) return undefined

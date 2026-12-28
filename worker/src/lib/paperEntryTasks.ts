@@ -88,7 +88,11 @@ import { runLiveExecutionShadow } from './liveExecutionShadow'
 import { computeProjectedVolumeRatio } from './preTradeMomentum'
 import { computePaperPositionValuation, computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
-import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  isTradingRestrictionEvidenceComplete,
+  loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
+} from './tradingRestrictions'
 import {
   recordHaltedHoldingNoOrderEventOnce,
   resolveConfirmedHaltedHoldings,
@@ -171,12 +175,28 @@ function positiveNumber(value: unknown): number | null {
   return n != null && n > 0 ? n : null
 }
 
-async function loadExecutionBlockedSymbols(env: Bindings, tradeDate: string): Promise<Set<string>> {
-  const policy = await loadTradingRestrictionBuckets(env, tradeDate, {
-    refreshOfficialIfStale: true,
-    refreshTtlMs: EXECUTION_RESTRICTED_REFRESH_TTL_MS,
-  }).catch(() => null)
-  return policy?.hardBlockedSymbols ?? new Set<string>()
+async function loadExecutionBlockedSymbols(
+  env: Bindings,
+  tradeDate: string,
+): Promise<{ ok: boolean; blockedSymbols: Set<string>; reason: string | null }> {
+  try {
+    const policy = await loadTradingRestrictionBuckets(env, tradeDate, {
+      refreshOfficialIfStale: true,
+      refreshTtlMs: EXECUTION_RESTRICTED_REFRESH_TTL_MS,
+    })
+    if (!isTradingRestrictionEvidenceComplete(policy.evidenceStatus)) {
+      const reason = policy.evidenceStatus.reason ?? policy.evidenceStatus.completeness
+      await notifyTradingRestrictionEvidenceIncomplete(
+        env, tradeDate, 'paper_entry_tasks', reason, policy.evidenceStatus.completeness,
+      )
+      return { ok: false, blockedSymbols: policy.hardBlockedSymbols, reason }
+    }
+    return { ok: true, blockedSymbols: policy.hardBlockedSymbols, reason: null }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    await notifyTradingRestrictionEvidenceIncomplete(env, tradeDate, 'paper_entry_tasks', reason, 'READ_ERROR')
+    return { ok: false, blockedSymbols: new Set<string>(), reason }
+  }
 }
 
 export interface IntradayTechnicalBaseline {
@@ -1236,7 +1256,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   if (distributionEnabled && pendingBuys.some(item => !planIdFromWatchPoints(item.watch_points))) {
     throw new Error('l4_distribution_pending_plan_missing')
   }
-  const blockedSymbols = await loadExecutionBlockedSymbols(env, today)
+  const restrictionGate = await loadExecutionBlockedSymbols(env, today)
+  if (!restrictionGate.ok) {
+    console.warn(`[Intraday] halting new buys for this round: trading restrictions unavailable (${restrictionGate.reason})`)
+    return holdingPoll
+  }
+  const blockedSymbols = restrictionGate.blockedSymbols
   // board#249 Part B Arm ①: one-shot in-plan L4 backfill at cutoff C (default OFF: backfillCutoff === null).
   // Rotation owner is strictly L4 DailyPlanReview (never fiveSlotCapitalAllocator.replaceSymbol).
   const backfilledTransfers: { fromSymbol: string; toSymbol: string; weight: number; cutoff: string }[] = []

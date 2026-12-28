@@ -57,10 +57,11 @@ export interface FactorPacketPolicy {
 export interface RiskConfig {
   system: {
     killSwitch: boolean                     // emergency stop (manual)
-    quoteStalenessTolerance: number         // seconds, S2 intraday quote
-    dailyDataStalenessTolerance: number     // seconds, S2 daily OHLCV
-    haltOnProxyFailure: boolean             // S3 block when Shioaji proxy down
-    clockSkewTolerance: number              // seconds, S4 TW time drift
+    // SPEC §F.3: 以下 4 個欄位目前無 runtime 讀取端；保留於 schema 避免改動 trading:risk_config digest，不改名、不刪除。
+    quoteStalenessTolerance: number         // [unused] 保留欄位；實際盤中報價逾期由 trading:config.position.maxQuoteAgeMs 等控制
+    dailyDataStalenessTolerance: number     // [unused] 保留欄位；實際日線新鮮度由各資料管線與品質檢查各自驗證
+    haltOnProxyFailure: boolean             // [unused] 保留欄位；實際 Shioaji proxy 失敗處理由各報價／下單路徑各自 fail-closed
+    clockSkewTolerance: number              // [unused] 保留欄位；目前無 runtime 讀取端
   }
   portfolio: {
     dailyPnlLossLimit: number               // NT$ absolute, P8
@@ -149,10 +150,11 @@ export type RiskConfigDefaults = Omit<RiskConfig, 'position' | 'portfolio'> & {
 export const DEFAULT_RISK_CONFIG: RiskConfigDefaults = {
   system: {
     killSwitch: false,
-    quoteStalenessTolerance: 120,
-    dailyDataStalenessTolerance: 86400,
-    haltOnProxyFailure: true,
-    clockSkewTolerance: 30,
+    // SPEC §F.3: 以下 4 個預設值目前無任何 runtime 讀取端；保留欄位與預設值避免破壞既有 KV config digest，不改名、不刪除。
+    quoteStalenessTolerance: 120,           // [unused] 目前未讀取
+    dailyDataStalenessTolerance: 86400,     // [unused] 目前未讀取
+    haltOnProxyFailure: true,               // [unused] 目前未讀取
+    clockSkewTolerance: 30,                 // [unused] 目前未讀取
   },
   portfolio: {
     dailyPnlLossLimit: -30000,

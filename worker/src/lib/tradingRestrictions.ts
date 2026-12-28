@@ -3,6 +3,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { twToday } from './dateUtils'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
+import { sendDiscordNotification } from './discordWebhook'
 import { listRecentTradingDays } from './l4UnfillableFeedback'
 import {
   resolveDispositionPrecursorConfig,
@@ -337,10 +338,65 @@ export function assertTradingRestrictionPromotionAuthority(
   tradeDate: string,
   status: TradingRestrictionEvidenceStatus,
 ): void {
-  if (status.evidenceMode !== 'historical_replay' || status.promotionEligible) return
+  if (status.promotionEligible) return
+  if (status.evidenceMode === 'historical_replay') {
+    throw new Error(
+      `trading_restriction_pit_authority_blocked:run_date=${tradeDate}:authority=${status.authority}:completeness=${status.completeness}:reason=${status.reason ?? 'unknown'}`,
+    )
+  }
   throw new Error(
-    `trading_restriction_pit_authority_blocked:run_date=${tradeDate}:authority=${status.authority}:completeness=${status.completeness}:reason=${status.reason ?? 'unknown'}`,
+    `trading_restriction_evidence_incomplete:run_date=${tradeDate}:authority=${status.authority}:completeness=${status.completeness}:reason=${status.reason ?? 'unknown'}`,
   )
+}
+
+/** SPEC §F.2: live new-buy gates require complete D1 restriction evidence (official HTTP refresh failure
+ * with a valid prior D1 snapshot still yields completeness === 'COMPLETE' and only warns). */
+export function isTradingRestrictionEvidenceComplete(
+  status: TradingRestrictionEvidenceStatus | null | undefined,
+): boolean {
+  return Boolean(status && status.completeness === 'COMPLETE')
+}
+
+export async function notifyTradingRestrictionEvidenceIncomplete(
+  env: Partial<Bindings>,
+  tradeDate: string,
+  caller: string,
+  reason: string,
+  completeness: string = 'READ_ERROR',
+): Promise<void> {
+  const detailReason = String(reason || 'unknown').slice(0, 240)
+  console.error(
+    `[TradingRestrictions] ${caller} fail-closed buy halt (${tradeDate}): completeness=${completeness} reason=${detailReason}`,
+  )
+  await recordPaperExecutionEvent(env as Bindings, {
+    tradeDate,
+    side: 'buy',
+    eventType: 'paper_order',
+    status: 'warning',
+    reason: 'trading_restrictions_unavailable',
+    source: caller,
+    detail: { trade_date: tradeDate, caller, completeness, reason: detailReason },
+  }).catch(() => {})
+  const dedupKey = `alert:trading_restrictions_unavailable:${tradeDate}:${caller}`
+  let shouldSend = true
+  if (env.KV) {
+    try {
+      const existing = await env.KV.get(dedupKey)
+      if (existing) {
+        shouldSend = false
+      } else {
+        await env.KV.put(dedupKey, detailReason, { expirationTtl: 86400 })
+      }
+    } catch {
+      // KV unavailable: best-effort send alert anyway.
+    }
+  }
+  if (shouldSend) {
+    await sendDiscordNotification(
+      env.DISCORD_WEBHOOK_URL,
+      `⚠️ [風控] 停牌／下市名單讀取失敗或不完整，本輪暫停新買（${tradeDate} / ${caller}）：completeness=${completeness} ${detailReason}`,
+    )
+  }
 }
 
 export interface OfficialAttentionAnnouncement {

@@ -12,7 +12,9 @@ import { loadPendingBuySnapshot } from './pendingBuyStore'
 import type { PremarketPayload } from './premarketEventChain'
 import { verifyStoredPublication,type ServingPublication } from './premarketPublicationReceipt'
 import {
+  isTradingRestrictionEvidenceComplete,
   loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
   PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
   PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS,
   refreshPremarketOfficialRestrictions,
@@ -116,8 +118,9 @@ export async function finalizeSinglePlan(
    if(!String(error).includes('daily_plan_not_finalized'))throw error
  }
  if(!review) {
-   // board#802 + Card #208 (r1 F1) + Card #973 (SPEC Part A #3): keep a post-L4 safety-net check (bounded, fail-open).
-   // Skip live external HTTP fetches inside sealed private-research replay (offline preopen contract).
+   // board#802 + Card #208 (r1 F1) + Card #973 (SPEC Part A #3) + Card #1018 (§F.2):
+   // refresh official feeds (bounded, skipped in sealed replay) and require complete D1 restriction
+   // evidence before sealing; unreadable/incomplete evidence waits & retries instead of failing open.
    // Any non-held symbol with positive L4 target weight that first appears restricted here is zeroed and logged with its late source(s).
    if (!privateL4ResearchAllowed(env.KV)) {
      await refreshPremarketOfficialRestrictions(env,date,{
@@ -125,9 +128,21 @@ export async function finalizeSinglePlan(
        refreshTtlMs: options?.restrictionRefreshTtlMs ?? PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS,
      }).catch(()=>{})
    }
+   let restrictionPolicy
+   try {
+     restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false})
+   } catch(error) {
+     const reason=error instanceof Error?error.message:String(error)
+     await notifyTradingRestrictionEvidenceIncomplete(env,date,'premarket_single_plan',reason,'READ_ERROR')
+     throw new Error('premarket_wait:trading_restrictions_unavailable:'+reason.slice(0,160))
+   }
+   if(!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
+     const reason=restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness
+     await notifyTradingRestrictionEvidenceIncomplete(env,date,'premarket_single_plan',reason,restrictionPolicy.evidenceStatus.completeness)
+     throw new Error('premarket_wait:trading_restrictions_unavailable:'+reason.slice(0,160))
+   }
    const lateRestrictions: Array<{ symbol: string; previous_weight: number; late_sources: string[] }> = []
-   const restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false}).catch(()=>null)
-   if(restrictionPolicy?.hardBlockedSymbols.size) {
+   if(restrictionPolicy.hardBlockedSymbols.size) {
      for(const [symbol,t]of Object.entries(plan.targets)) {
        if(!t.locked&&t.current_weight===0&&restrictionPolicy.hardBlockedSymbols.has(symbol)) {
          restrictions.push({symbol,maxWeight:0,reason:'premarket_disposition_restricted'})

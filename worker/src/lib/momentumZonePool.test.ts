@@ -75,8 +75,11 @@ test('a pool change starts a new history: GREEN until MIN_HISTORY comparable row
   // 100 rows of the old definition, all RED-crowded, then a bump to a new definition.
   seed(sql, Array.from({ length: 100 }, (_, i) => [day(i), 640, 0.2 + i / 1000, i === 99 ? 'RED' : 'GREEN', MOMENTUM_POOL_DEFINITION]))
   const NEXT = 'screener-v2.final-candidates.v2'
-  assert.deepEqual(await readCurrentZone(db, NEXT), { zone: 'GREEN', date: null, percentile_rank: null },
-    'no row of the new definition is neutral, not the old pool\'s RED')
+  await assert.rejects(
+    () => readCurrentZone(db, NEXT),
+    /momentum_zone_snapshot_missing/,
+    'SPEC §F.1: missing snapshot of the new definition must throw (fail closed in P6), not return GREEN or the old pool\'s RED',
+  )
 
   for (let i = 100; i < 100 + MIN_HISTORY + 1; i++) {
     const date = day(i)

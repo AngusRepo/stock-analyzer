@@ -1,0 +1,545 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { test } from 'node:test'
+import {
+  MOMENTUM_POOL_DEFINITION,
+  assessZone,
+  readCurrentZone,
+  writeMomentumSnapshot,
+} from './momentumZone'
+import { checkP6Momentum } from './riskChecks/p6Momentum'
+import { expectedP6SnapshotDates, runPortfolioChecks } from './riskChain'
+import {
+  assertTradingRestrictionPromotionAuthority,
+  loadTradingRestrictionBuckets,
+} from './tradingRestrictions'
+import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { assessSwingExit, swingExitRules, SWING_POLICY_VERSION } from './paperSwingPolicy'
+import { finalizeSinglePlan } from './premarketSinglePlan'
+import { checkL4RotationGate } from './l4RotationGate'
+import { onPostExit } from './postExit'
+import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
+import { runIntradayCheck } from './paperEntryTasks'
+import { replacePendingBuyState } from './pendingBuyStore'
+import { buildMarketRegimeState } from './marketRegimeState'
+import { hmmLineage } from './hmmLifecycle'
+import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { withPaperExecutionScope } from './paperExecutionScope'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
+import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
+
+const deps = {
+  defaults: {
+    halt: false,
+    maxPositionPct: 0.08,
+    buyConfThreshold: 0.6,
+    sellConfThreshold: 0.65,
+  },
+  effectiveBuy: 0.6,
+  effectiveSell: 0.65,
+}
+
+const indicator = (pct_oversold: number) => ({
+  avg_5d_return: 0,
+  pct_oversold,
+  pct_overbought: 0,
+  avg_dist_from_high: 0,
+  breadth_score: 0,
+  candidate_count: 600,
+})
+
+function setupReadyMarketRisk(f: ReturnType<typeof l4NativeFixture>, prevDate = '2026-09-11') {
+  f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+  f.kvs.set('ml:adaptive_params', JSON.stringify({
+    ...DEFAULT_ADAPTIVE_PARAMS,
+    recent_accuracy_30d: 0.6,
+    computed_at: prevDate + 'T14:40:00+08:00',
+    provenance: { ...DEFAULT_ADAPTIVE_PARAMS.provenance, source: 'ml-controller', fallback: false },
+  }))
+  f.sqls.core.prepare(`
+    INSERT OR REPLACE INTO market_risk (date, twii_close, risk_level, risk_score, vix, twii_bias, foreign_net_5d, margin_ratio, limit_down_pct)
+    VALUES (?, 30000, 'green', 10, 15, 0.5, 50, 2.5, 0.001), ('2026-09-10', 30000, 'green', 10, 15, 0.5, 50, 2.5, 0.001)
+  `).run(prevDate)
+  f.sqls.market.prepare(`
+    INSERT OR REPLACE INTO market_breadth (date, advance_ratio, bull_alignment_pct)
+    VALUES (?, 0.65, 60)
+  `).run(prevDate)
+  f.sqls.market.prepare(`
+    INSERT OR REPLACE INTO market_regime_factor_packets(date,schema_version,score,level,factor_json,contribution_json,source_json,freshness_json,missing_reason_json,lineage_json,generated_at)
+    VALUES (?,'market-regime-factor-packet-v1',10,'green','[]','{}','{}','{}','{}','{}',?)
+  `).run(prevDate, prevDate + 'T14:00:00Z')
+  f.kvs.set('market_regime_state', JSON.stringify(buildMarketRegimeState({ label: 'bull_market', runDate: prevDate, computedAt: prevDate + 'T14:00:00Z' })))
+  f.seedRiskQuality(prevDate, 10)
+  f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
+  f.sqls.learning.prepare('INSERT OR REPLACE INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)')
+    .run('l3-fixture', 'cohort-fixture', 'a'.repeat(64), 'b'.repeat(64))
+}
+
+async function seedSimpleL4Plan(f: ReturnType<typeof l4NativeFixture>, scope: 'paper' | 'private_research') {
+  const snapId = '0'.repeat(64)
+  const l3 = { artifact_id: 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
+  const modelChecksum = 'c'.repeat(64)
+  const regimeState = JSON.parse(f.kvs.get('market_regime_state')!)
+  const unsignedPlan: Record<string, unknown> = {
+    schema_version: 'l4-portfolio-plan-v1',
+    owner: 'l4_distribution',
+    execution_scope: scope,
+    account_id: 1,
+    signal_date: '2026-09-11',
+    parent_plan_id: null,
+    policy_identity: 'b'.repeat(64),
+    model_checksum: modelChecksum,
+    l3_identity: l3,
+    hmm_lineage: hmmLineage(regimeState),
+    nav_at_decision: 1_000_000,
+    account_anchor: {
+      order_watermark: 0,
+      cash: 1_000_000,
+      positions: [],
+      settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+    },
+    weights: { '2330': 0.2 },
+    targets: { '2330': { weight: 0.2, current_weight: 0, locked: false, expected_return_gross: 0.05 } },
+    constraints: { exposure_cap: 0.8, name_cap: 0.25, min_weight: 0.03, max_positions: 5 },
+    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 1, preselection: false },
+    opb: { enabled: false, status: 'disabled', arm_id: 'base' },
+  }
+  const canonicalPayload = JSON.stringify(unsignedPlan)
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalPayload))
+  const planId = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('')
+  const plan = { ...unsignedPlan, plan_id: planId }
+  f.sqls.paper.prepare(`
+    INSERT OR IGNORE INTO allocation_context_manifests_v1 (
+      snapshot_id, signal_date, source_run_id, snapshot_kind, manifest_checksum,
+      cold_locator, payload_bytes, part_count, prospective, frozen_at
+    ) VALUES (?, '2026-09-11', 'fixture-2026-09-11', 'allocation_context', ?, 'gs://bucket/snap', 100, 1, 1, '2026-09-11T14:00:00Z')
+  `).run(snapId, snapId)
+  f.sqls.paper.prepare(`
+    INSERT OR REPLACE INTO l4_portfolio_plans_v1 (plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
+    VALUES (?, 1, '2026-09-11', ?, 1, ?, ?)
+  `).run(planId, 'b'.repeat(64), snapId, JSON.stringify(plan))
+  f.sqls.paper.prepare(`
+    INSERT OR REPLACE INTO l4_portfolio_head_v1 (account_id, plan_id) VALUES (1, ?)
+  `).run(planId)
+  return planId
+}
+
+// ── §F.1: P6 Momentum Zone fail-closed tests ─────────────────────────────────
+
+test('§F.1: P6 missing snapshot throws in readCurrentZone and fails closed in checkP6Momentum without RED or exposure drop', async () => {
+  const f = l4NativeFixture()
+  try {
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+
+    await assert.rejects(
+      () => readCurrentZone(f.env.MARKET_DB),
+      /momentum_zone_snapshot_missing/,
+    )
+
+    const p6 = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, { expectedDates: ['2026-09-11'] })
+    assert.equal(p6?.halt, true)
+    assert.equal(p6?.maxPositionPct, 0)
+    assert.equal(p6?.momentumZone, undefined, 'must NEVER fabricate RED zone on missing snapshot')
+    assert.equal(p6?.haltExposureScale, undefined, 'fail-closed P6 must stay out of E (never sell)')
+    assert.match(p6?.reason ?? '', /P6 risk check unavailable:.*momentum_zone_snapshot_missing/)
+
+    const agg = (await withPaperExecutionScope(f.ports, () =>
+      runPortfolioChecks({
+        paper: f.env.PAPER_DB,
+        core: f.env.CORE_DB,
+        market: f.env.MARKET_DB,
+        learning: f.env.LEARNING_DB,
+      }, f.cfg, f.env.KV, deps, { newBuyScale: false }),
+    )).result
+    assert.equal(agg.halt, true, 'new buys must halt')
+    assert.equal(agg.momentumZone, undefined, 'must not fabricate RED zone')
+    assert.equal(agg.accountExposureScale, 1, 'fail-closed P6 must NOT scale down targetExposurePct (no forced selling)')
+    assert.equal(agg.targetExposurePct, agg.marketTargetExposurePct)
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.1: P6 corrupt zone, corrupt date, and corrupt percentile_rank all fail closed (halt buys, no RED)', async () => {
+  const f = l4NativeFixture()
+  try {
+    const cases: Array<[string, string, number | null, RegExp]> = [
+      ['2026-09-11', 'PURPLE', 0.5, /momentum_zone_corrupt/],
+      ['2026-09-11', '', 0.5, /momentum_zone_corrupt/],
+      ['not-a-date', 'GREEN', 0.5, /momentum_zone_date_invalid/],
+      ['2026-09-11', 'GREEN', 1.5, /momentum_zone_rank_corrupt/],
+    ]
+    for (const [date, zone, rank, pattern] of cases) {
+      f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+      f.sqls.market.prepare(`
+        INSERT INTO screener_momentum_snapshots (date, candidate_count, pct_oversold, percentile_rank, zone, pool_definition)
+        VALUES (?, 600, 0.1, ?, ?, ?)
+      `).run(date, rank, zone, MOMENTUM_POOL_DEFINITION)
+
+      await assert.rejects(() => readCurrentZone(f.env.MARKET_DB, MOMENTUM_POOL_DEFINITION, { expectedDates: ['2026-09-11'] }), pattern)
+      const p6 = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, { expectedDates: ['2026-09-11'] })
+      assert.equal(p6?.halt, true, `case ${date}/${zone}/${rank} must halt`)
+      assert.equal(p6?.momentumZone, undefined, `case ${date}/${zone}/${rank} must not set RED`)
+      assert.equal(p6?.haltExposureScale, undefined, `case ${date}/${zone}/${rank} must not scale down E`)
+      assert.match(p6?.reason ?? '', pattern)
+    }
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.1: P6 stale date (2 trading days ago) and future date fail closed; holiday-adjusted previous trading day passes', async () => {
+  const f = l4NativeFixture()
+  try {
+    // 2026-09-14 is Monday; 2026-09-11 is Friday (previous trading day).
+    f.ports.nowMs = Date.parse('2026-09-14T09:30:00+08:00')
+
+    // Stale snapshot (Thursday 2026-09-10 instead of Friday 2026-09-11) -> fail closed
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+    await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-10', indicator(0.1), {
+      zone: 'GREEN', percentile_rank: 0.5, n_history: 100, reason: 'normal',
+    })
+    const expectedNormal = await expectedP6SnapshotDates(f.env.CORE_DB, f.env.KV, f.ports.nowMs)
+    assert.deepEqual(expectedNormal, ['2026-09-11'])
+    const staleRes = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, { expectedDates: expectedNormal })
+    assert.equal(staleRes?.halt, true)
+    assert.equal(staleRes?.momentumZone, undefined)
+    assert.match(staleRes?.reason ?? '', /momentum_zone_date_stale:got=2026-09-10:expected=2026-09-11/)
+
+    // Future date (today 2026-09-14 during intraday) -> fail closed
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+    await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-14', indicator(0.1), {
+      zone: 'GREEN', percentile_rank: 0.5, n_history: 100, reason: 'normal',
+    })
+    const futureRes = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, { expectedDates: expectedNormal })
+    assert.equal(futureRes?.halt, true)
+    assert.match(futureRes?.reason ?? '', /momentum_zone_date_stale:got=2026-09-14/)
+
+    // If Friday 2026-09-11 was a holiday, previous trading day is Thursday 2026-09-10 -> passes!
+    f.kvs.set('holiday:2026-09-11', 'Mid-Autumn Festival')
+    const expectedWithHoliday = await expectedP6SnapshotDates(f.env.CORE_DB, f.env.KV, f.ports.nowMs)
+    assert.deepEqual(expectedWithHoliday, ['2026-09-10'])
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+    await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-10', indicator(0.1), {
+      zone: 'GREEN', percentile_rank: 0.5, n_history: 100, reason: 'normal',
+    })
+    const holidayRes = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, { expectedDates: expectedWithHoliday })
+    assert.equal(holidayRes, null, 'valid previous trading day GREEN snapshot passes')
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.1: intentional GREEN with insufficient history (< MIN_HISTORY) still passes when snapshot row exists for previous trading day', async () => {
+  const f = l4NativeFixture()
+  try {
+    const assessment = assessZone(0.95, [0.1, 0.2, 0.3])
+    assert.equal(assessment.zone, 'GREEN')
+    assert.match(assessment.reason, /^insufficient_history/)
+    await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-11', indicator(0.95), assessment)
+    const p6 = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, { expectedDates: ['2026-09-11'] })
+    assert.equal(p6, null, 'insufficient-history GREEN row for previous trading day remains neutral')
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.1: normal GREEN / YELLOW / RED snapshots match baseline scaling behavior identically', async () => {
+  const f = l4NativeFixture()
+  try {
+    for (const [zone, expectedMult] of [['GREEN', null], ['YELLOW', 0.7], ['RED', 0.3]] as const) {
+      f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+      await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-11', indicator(0.5), {
+        zone, percentile_rank: 0.85, n_history: 100, reason: 'test',
+      })
+      const p6 = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, { expectedDates: ['2026-09-11'] })
+      if (expectedMult === null) {
+        assert.equal(p6, null)
+      } else {
+        assert.equal(p6?.halt, false)
+        assert.equal(p6?.momentumZone, zone)
+        assert.ok(Math.abs((p6?.maxPositionPct ?? 0) - deps.defaults.maxPositionPct * expectedMult) < 1e-12)
+      }
+    }
+  } finally {
+    f.close()
+  }
+})
+
+// ── §F.2: Trading restrictions fail-closed tests ─────────────────────────────
+
+test('§F.2: assertTradingRestrictionPromotionAuthority blocks live_current DEGRADED_KV_FALLBACK and allows COMPLETE', () => {
+  assert.doesNotThrow(() =>
+    assertTradingRestrictionPromotionAuthority('2026-09-14', {
+      evidenceMode: 'live_current',
+      authority: 'LIVE_CURRENT',
+      completeness: 'COMPLETE',
+      promotionEligible: true,
+      reason: null,
+    }),
+  )
+  assert.throws(
+    () => assertTradingRestrictionPromotionAuthority('2026-09-14', {
+      evidenceMode: 'live_current',
+      authority: 'LIVE_CURRENT',
+      completeness: 'DEGRADED_KV_FALLBACK',
+      promotionEligible: false,
+      reason: 'live_restriction_d1_incomplete_using_current_kv_safety_fallback',
+    }),
+    /trading_restriction_evidence_incomplete/,
+  )
+  assert.throws(
+    () => assertTradingRestrictionPromotionAuthority('2026-09-14', {
+      evidenceMode: 'historical_replay',
+      authority: 'UNKNOWN_LEGACY',
+      completeness: 'DATA_BLOCKED',
+      promotionEligible: false,
+      reason: 'historical_restriction_rows_lack_verified_available_at_or_append_only_revision_lineage',
+    }),
+    /trading_restriction_pit_authority_blocked/,
+  )
+})
+
+test('§F.2: official HTTP refresh failure with readable prior D1 snapshot stays COMPLETE (alert-only, does not halt buys)', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.ports.fetchFrozen = async () => new Response('upstream unavailable', { status: 503 })
+    f.sqls.market.prepare(`
+      INSERT INTO canonical_trading_restrictions (symbol, restriction_type, source, source_date, start_date, end_date, active, lineage_json)
+      VALUES ('2330', 'punished', 'official.twse_punish', '2026-09-11', '2026-09-10', '2026-09-20', 1, '{}')
+    `).run()
+    const buckets = (await withPaperExecutionScope(f.ports, () =>
+      loadTradingRestrictionBuckets(f.env, '2026-09-14', { refreshOfficialIfStale: true }),
+    )).result
+    assert.equal(buckets.evidenceStatus.completeness, 'COMPLETE')
+    assert.ok(buckets.hardBlockedSymbols.has('2330'), 'prior D1 snapshot still blocks 2330')
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.2: finalizeSinglePlan throws premarket_wait and alerts when restriction DB is unreadable (retries next round)', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.sqls.paper.exec(fs.readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    setupReadyMarketRisk(f, '2026-09-11')
+    const planId = await seedSimpleL4Plan(f, 'paper')
+    f.sqls.paper.prepare(`
+      INSERT INTO pending_buy_runs (id, trade_date, source_reco_date, status, debate_status, candidate_count)
+      VALUES (1, '2026-09-14', '2026-09-11', 'ready', 'skipped', 0)
+    `).run()
+
+    // Break restriction DB table -> DEGRADED_KV_FALLBACK
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    const run = await withPaperExecutionScope(f.ports, async () => {
+      await assert.rejects(
+        () => finalizeSinglePlan(f.env, '2026-09-14', { plan_id: planId, signal_date: '2026-09-11', context_hash: 'a'.repeat(64) }),
+        /premarket_wait:trading_restrictions_unavailable/,
+      )
+    })
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('停牌／下市名單')))
+    const review = f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_daily_plan_reviews_v1').get() as { n: number }
+    assert.equal(review.n, 0, 'must not seal daily plan when restriction DB is unreadable')
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.2: checkL4RotationGate halts replacement readiness and alerts when restriction DB is unreadable', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+
+    const plan: any = {
+      plan_id: 'plan-rot',
+      signal_date: '2026-09-11',
+      execution_review: { tradeDate: '2026-09-14', weights: { '2317': 0.2 } },
+      targets: {
+        '2330': { current_weight: 0.2, weight: 0, locked: false },
+        '2317': { current_weight: 0, weight: 0.2, locked: false },
+      },
+      sealed_execution: {
+        exit_rules: {
+          '2330': {
+            mode: 'selected_ready_or_filled',
+            credits: [{ symbol: '2317', credit_start: 0, credit_end: 100_000 }],
+          },
+        },
+      },
+    }
+    const run = await withPaperExecutionScope(f.ports, () =>
+      checkL4RotationGate(f.env, {
+        plan,
+        symbol: '2330',
+        reduceShares: 100,
+        positions: [{ symbol: '2330', shares: 100, entry_date: '2026-09-01' }],
+        prices: new Map([['2330', 1000], ['2317', 200]]),
+        nav: 1_000_000,
+        cfg: f.cfg,
+        risk: { halt: false, maxPositionPct: 0.08, buyConfThreshold: 0.6, sellConfThreshold: 0.65 },
+      }),
+    )
+    assert.equal(run.result.satisfied, false)
+    assert.equal(run.result.reason, 'trading_restrictions_unavailable')
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('l4_rotation_gate')))
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.2: onPostExit re-rank halts re-rank buy and alerts when restriction DB is unreadable', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.sqls.core.prepare(`
+      INSERT INTO daily_recommendations (
+        date, rank, symbol, name, score, signal, confidence, current_price, reason,
+        score_components, has_buy_signal, eligible_for_ml, eligible_for_pending_buy, alpha_allocation
+      ) VALUES (
+        '2026-09-14', 1, '2317', '鴻海', 80, 'BUY', 0.8, 200, 'test',
+        '{"schema_version":"score_v2","finalScore":80,"components":{"mlEdge":80,"chipFlow":70,"technicalStructure":75}}',
+        1, 1, 1, '{"selected":1,"engine":"sparse_tangent_inverse_risk"}'
+      )
+    `).run()
+    f.sqls.market.exec('DROP TABLE stock_trading_restrictions')
+
+    const run = await withPaperExecutionScope(f.ports, () =>
+      onPostExit({
+        env: f.env,
+        today: '2026-09-14',
+        soldSymbol: '2330',
+        exitReason: 'take_profit',
+        exitAction: 'full_sell',
+        accountId: 1,
+      }, { maxPositions: 5, cooldownDays: f.cfg.position.cooldownDays, enableRerank: true }),
+    )
+    assert.equal(run.result.rerank_queued, false)
+    assert.equal(run.result.reason, 'trading_restrictions_unavailable')
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('post_exit_rerank')))
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.2: setupMorningPendingBuys halts new buys and alerts when restriction DB is unreadable', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.kvs.set('trading:config', JSON.stringify(f.cfg))
+    f.sqls.core.prepare(`INSERT OR IGNORE INTO stocks (id, symbol, name, market, in_current_watchlist) VALUES (1, '2330', '台積電', 'TWSE', 1)`).run()
+    f.sqls.market.prepare(`INSERT OR REPLACE INTO stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES (1, '2026-09-11', 1000, 1010, 995, 1000, 1000, 100000)`).run()
+    const regimeState = JSON.parse(f.kvs.get('market_regime_state')!)
+    f.sqls.core.prepare(`
+      INSERT INTO daily_recommendations (
+        date, rank, stock_id, symbol, name, score, signal, confidence, current_price, reason,
+        score_components, has_buy_signal, eligible_for_ml, eligible_for_pending_buy, alpha_allocation
+      ) VALUES (
+        '2026-09-11', 1, 1, '2330', '台積電', 80, 'BUY', 0.8, 1000, 'test',
+        '{"schema_version":"score_v2","finalScore":80,"components":{"mlEdge":80,"chipFlow":70,"technicalStructure":75}}',
+        1, 1, 1, ?
+      )
+    `).run(JSON.stringify({
+      selected: true,
+      engine: 'sparse_tangent_inverse_risk',
+      allocation_weight: 0.2,
+      hmm_lineage: hmmLineage(regimeState),
+    }))
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+
+    const run = await withPaperExecutionScope(f.ports, () => setupMorningPendingBuys(f.env))
+    const latestRun = f.sqls.paper.prepare(
+      `SELECT status, candidate_count, error_message FROM pending_buy_runs WHERE trade_date='2026-09-14' ORDER BY id DESC LIMIT 1`,
+    ).get() as any
+    assert.equal(latestRun?.status, 'halted')
+    assert.equal(latestRun?.candidate_count, 0)
+    assert.match(String(latestRun?.error_message ?? ''), /trading_restrictions_unavailable/)
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('pending_buy_orchestrator')))
+  } finally {
+    f.close()
+  }
+})
+
+test('§F.2: runIntradayCheck (paperEntryTasks) halts new buys for the round and alerts when restriction DB is unreadable, without selling', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.ports.nowMs = Date.parse('2026-09-14T09:20:00+08:00')
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
+    f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+    f.env.FINLAB_L5_MARKET_DATA_ENABLED = 'true'
+    const nowIso = new Date(f.ports.nowMs).toISOString()
+    const quote = {
+      symbol: '2330', status: 'ok', source_time: nowIso, received_at: nowIso, confirmed_at: nowIso,
+      quote_age_ms: 0, source_age_ms: 0, lot_type: 'board_lot', volume_unit: 'lots',
+      last: 1000, price: 1000, open: 995, high: 1005, low: 990, reference_price: 995, total_volume: 10000,
+      bid: 999, ask: 1000, bid_prices: [999, 998, 997, 996, 995], ask_prices: [1000, 1001, 1002, 1003, 1004],
+      bid_volume: 10, ask_volume: 10, bid_volumes: [10, 10, 10, 10, 10], ask_volumes: [10, 10, 10, 10, 10],
+    }
+    f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/quotes') || url.includes('/orderbooks') || url.includes('/snapshots')) return Response.json({ data: { '2330': quote } })
+      if (url.includes('/l5-market-data')) return Response.json({ status: 'ok', quotes: { '2330': { ...quote, provider: 'shioaji_proxy_orderbook' } } })
+      if (url.includes('/kbars/')) return Response.json({ status: 'ok', source: 'streaming_tick_accumulator', completed_only: true, subscribed_at: '2026-09-14T08:55:00.000+08:00', data: [] })
+      return new Response('', { status: 503 })
+    }
+    setupReadyMarketRisk(f, '2026-09-11')
+    await withPaperExecutionScope(f.ports, () =>
+      replacePendingBuyState(f.env, {
+        tradeDate: '2026-09-14',
+        sourceRecoDate: '2026-09-11',
+        status: 'ready',
+        debateStatus: 'skipped',
+        pendingBuys: [{
+          symbol: '2330',
+          name: '台積電',
+          signal: 'BUY',
+          confidence: 0.8,
+          ml_entry_price: 1000,
+          ml_stop_loss: 900,
+          ml_target1: 1100,
+          ml_target2: 1200,
+          reason: 'test',
+          debate_verdict: 'skipped',
+          risk_pct: 0.01,
+          kelly_pct: null,
+        } as any],
+      }),
+    )
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+
+    const run = await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+    assert.equal(run.result.status, 'healthy_empty', 'holding poll still completes cleanly')
+    const buyOrders = f.sqls.paper.prepare(`SELECT COUNT(*) AS n FROM paper_orders WHERE side='buy'`).get() as { n: number }
+    assert.equal(buyOrders.n, 0, 'must NOT place any new buy orders when restriction DB is unreadable')
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('paper_entry_tasks')))
+  } finally {
+    f.close()
+  }
+})
+
+// ── §F.3: Comments-only contract check (no renames, no deletions) ────────────
+
+test('§F.3: unused riskConfig fields and legacy swing exit reason strings remain intact', () => {
+  assert.equal(DEFAULT_RISK_CONFIG.system.quoteStalenessTolerance, 120)
+  assert.equal(DEFAULT_RISK_CONFIG.system.dailyDataStalenessTolerance, 86400)
+  assert.equal(DEFAULT_RISK_CONFIG.system.haltOnProxyFailure, true)
+  assert.equal(DEFAULT_RISK_CONFIG.system.clockSkewTolerance, 30)
+
+  const rules = swingExitRules({ exit: { swingHardStopPct: -0.10, swingMaxHoldSessions: 10 } })
+  const state = { policy: 'or15-5m-orl8-20-v1' as const, entryDate: '2026-09-01', entryPrice: 100, entryOrLow: 98 }
+  assert.equal(
+    assessSwingExit(state, { date: '2026-09-02', nowMs: Date.parse('2026-09-02T10:00:00+08:00'), price: 89, calendar: ['2026-09-01', '2026-09-02'] }, rules).reason,
+    'swing_hard_stop_8',
+  )
+  const cal = Array.from({ length: 11 }, (_, i) => `2026-09-${String(i + 1).padStart(2, '0')}`)
+  assert.equal(
+    assessSwingExit(state, { date: cal[10], nowMs: Date.parse(`${cal[10]}T13:24:00+08:00`), price: 105, calendar: cal }, rules).reason,
+    'swing_20_sessions',
+  )
+})

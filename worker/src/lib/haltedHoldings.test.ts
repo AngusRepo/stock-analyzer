@@ -1533,9 +1533,10 @@ test('r1 F8 (M11 pending-buy halted skip): halted pending buy 2317 emits 0 quote
   } finally { x.f.close() }
 })
 
-// ─── r1 F4 / SPEC Appendix #6: No new buy-halt path when halt source unreadable/stale ─
-test('r1 F4 (不新增停買路徑): unreadable halt DB or stale day-1 halt falls back to previousSession close & buys; corporate-action blocker still blocks', async () => {
-  // Repro 1: Non-halted holding (no live quote, previousSession close exists) + halt DB read throws -> STILL BUYS!
+// ─── r1 F4 / SPEC Appendix #6 + Card #1018 SPEC §F.2 ─────────────────────────────────
+test('r1 F4 + Card #1018 §F.2: unreadable restriction DB halts new buys for the round; stale official HTTP refresh with readable D1 snapshot still buys; corporate-action blocker still blocks', async () => {
+  // Repro 1 (updated by Card #1018 SPEC §F.2): canonical_trading_restrictions DB read throws ->
+  // restriction evidence is incomplete, so paperEntryTasks halts new buys for this round + alerts (never sells).
   const x1 = await createNativeEntryHarness({
     signalDate: '2026-09-15',
     tradeDate: '2026-09-16',
@@ -1562,8 +1563,11 @@ test('r1 F4 (不新增停買路徑): unreadable halt DB or stale day-1 halt fall
     }
     x1.at('09:25:00')
     await x1.runIntraday()
-    assert.equal(x1.buys().length, 1, 'F4 repro 1: non-halted holding with previousSession close must still allow buys on halt DB outage')
-    assert.equal(x1.buys()[0].symbol, '2330')
+    assert.equal(x1.buys().length, 0, 'Card #1018 §F.2: canonical_trading_restrictions D1 outage must halt new buys for this round')
+    const restrictionAlerts = x1.f.sqls.paper.prepare(
+      "SELECT reason FROM paper_execution_events WHERE reason = 'trading_restrictions_unavailable'",
+    ).all()
+    assert.ok(restrictionAlerts.length >= 1, 'Card #1018 §F.2: must emit trading_restrictions_unavailable warning event')
   } finally { x1.f.close() }
 
   // Repro 2: Day-1 halt (previousSession close exists), halt source stale + refresh fails (503) -> falls back to main's previousSession close & STILL BUYS!

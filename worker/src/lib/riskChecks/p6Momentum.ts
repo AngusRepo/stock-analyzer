@@ -8,16 +8,29 @@ import type { LegacyLayerDeps, LegacyLayerResult, MomentumZone } from '../riskTy
 import { failClosedRiskCheck } from './failClosed'
 import { circuitPositionScales } from '../circuitPositionScales'
 
+export interface P6MomentumOptions {
+  expectedDates?: readonly string[]
+  resolveExpectedDates?: () => Promise<readonly string[]>
+}
+
 export async function checkP6Momentum(
   db: D1Database,
   deps: LegacyLayerDeps,
   circuit?: { positionScales?: unknown },
+  options?: P6MomentumOptions,
 ): Promise<LegacyLayerResult> {
   const { defaults } = deps
 
   try {
-    const { readCurrentZone, ZONE_MULTIPLIER } = await import('../momentumZone')
-    const zoneInfo = await readCurrentZone(db)
+    const { readCurrentZone, MOMENTUM_POOL_DEFINITION, ZONE_MULTIPLIER } = await import('../momentumZone')
+    const expectedDates = options?.resolveExpectedDates
+      ? await options.resolveExpectedDates()
+      : options?.expectedDates
+    const zoneInfo = await readCurrentZone(
+      db,
+      MOMENTUM_POOL_DEFINITION,
+      expectedDates && expectedDates.length > 0 ? { expectedDates } : undefined,
+    )
     if (zoneInfo.zone === 'GREEN') return null
 
     const zone = zoneInfo.zone as MomentumZone

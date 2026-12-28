@@ -32,7 +32,12 @@ import type { CircuitBreakerState as _CBState, LegacyLayerDeps } from './riskTyp
 import type { PortfolioCheckOptions, PortfolioRiskDatabases } from './riskChain'
 import { recordPendingBuyPaperAttribution } from './paperActiveAttributionWiring'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
-import { loadTradingRestrictionBuckets, refreshPremarketOfficialRestrictions } from './tradingRestrictions'
+import {
+  isTradingRestrictionEvidenceComplete,
+  loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
+  refreshPremarketOfficialRestrictions,
+} from './tradingRestrictions'
 import { readScoreV2Snapshot, serializeScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   batchLoadOhlcvTradePlanLevels,
@@ -330,22 +335,40 @@ async function loadMacroContext(env: Bindings, tradeDate: string): Promise<{
 }
 
 async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string): Promise<{
+  ok: boolean
   hardBlockedSymbols: Set<string>
   riskEvidenceSymbols: Set<string>
+  reason: string | null
 }> {
-  // board#802 + Card #208 (r1 F1): live premarket refresh for TPEX disposition + TWSE/TPEX halts (fail-open).
-  // Skip live external HTTP fetches inside sealed private-research replay (no look-ahead / offline preopen).
+  // board#802 + Card #208 (r1 F1): live premarket refresh for TPEX disposition + TWSE/TPEX halts (alert-only on refresh fail
+  // when a valid prior D1 snapshot exists). Skip live external HTTP fetches inside sealed private-research replay.
   if (!privateL4ResearchAllowed(env.KV)) {
     await refreshPremarketOfficialRestrictions(env, tradeDate).catch(() => {})
   }
   try {
     const policy = await loadTradingRestrictionBuckets(env, tradeDate, { refreshOfficialIfStale: false })
+    if (!isTradingRestrictionEvidenceComplete(policy.evidenceStatus)) {
+      const reason = policy.evidenceStatus.reason ?? policy.evidenceStatus.completeness
+      await notifyTradingRestrictionEvidenceIncomplete(
+        env, tradeDate, 'pending_buy_orchestrator', reason, policy.evidenceStatus.completeness,
+      )
+      return {
+        ok: false,
+        hardBlockedSymbols: policy.hardBlockedSymbols,
+        riskEvidenceSymbols: policy.riskEvidenceSymbols,
+        reason,
+      }
+    }
     return {
+      ok: true,
       hardBlockedSymbols: policy.hardBlockedSymbols,
       riskEvidenceSymbols: policy.riskEvidenceSymbols,
+      reason: null,
     }
-  } catch {
-    return { hardBlockedSymbols: new Set(), riskEvidenceSymbols: new Set() }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    await notifyTradingRestrictionEvidenceIncomplete(env, tradeDate, 'pending_buy_orchestrator', reason, 'READ_ERROR')
+    return { ok: false, hardBlockedSymbols: new Set(), riskEvidenceSymbols: new Set(), reason }
   }
 }
 
@@ -758,6 +781,14 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     }
 
     const restrictionPolicy = await loadPendingBuyRestrictionPolicy(env, pendingDate)
+    if (!restrictionPolicy.ok) {
+      await persistPendingBuys(env, pendingDate, [], {
+        status: 'halted',
+        reason: `trading_restrictions_unavailable:${restrictionPolicy.reason ?? 'incomplete'}`,
+        prev_day: prevDay,
+      })
+      return
+    }
     const { cooldownSet, stopDayFrozen } = await collectCooldownSet(env.KV, pendingDate, buyRecs)
     if (stopDayFrozen) {
       await persistPendingBuys(env, pendingDate, [], {

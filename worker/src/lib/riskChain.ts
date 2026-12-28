@@ -40,6 +40,7 @@ import { getRiskConfig } from './riskConfig'
 import { resolveCanonicalMarketRisk } from './marketRiskRuntime'
 import { paperExecutionNow } from './paperExecutionScope'
 import { isTwIntradayTradingMinute } from './twMarketSession'
+import { getPrevTradingDay } from './paperMarketData'
 
 export interface AggregatedPortfolioState extends CircuitBreakerState {
   triggeredLayers: string[]
@@ -103,6 +104,29 @@ export function accountRiskCutoff(nowMs: number): { sellsBefore: string | null; 
     snapshotsBefore: today }
 }
 
+/**
+ * Expected date(s) for P6 `screener_momentum_snapshots` (SPEC §F.1).
+ * - Premarket & intraday (< 13:30 TW): MUST match the previous trading day.
+ * - Post-close (>= 13:30 TW) on a trading day: accepts previous trading day (before evening screener)
+ *   or today (after evening screener writes today's snapshot).
+ * - Non-trading days: strictly the previous trading day.
+ */
+export async function expectedP6SnapshotDates(
+  coreDb: D1Database,
+  kv: KVNamespace | undefined,
+  nowMs: number,
+): Promise<string[]> {
+  const tw = new Date(nowMs + 8 * 3600_000)
+  const today = tw.toISOString().slice(0, 10)
+  const minutes = tw.getUTCHours() * 60 + tw.getUTCMinutes()
+  const prevTradingDay = await getPrevTradingDay(coreDb, kv, today)
+  if (minutes < 13 * 60 + 30) return [prevTradingDay]
+  const dow = tw.getUTCDay()
+  if (dow === 0 || dow === 6) return [prevTradingDay]
+  if (kv && await kv.get(`holiday:${today}`)) return [prevTradingDay]
+  return [prevTradingDay, today]
+}
+
 export interface PortfolioRiskDatabases {
   paper: D1Database
   core: D1Database
@@ -148,7 +172,9 @@ export async function runPortfolioChecks(
     cfg.circuit.lossGuard && p5Sessions
       ? checkP5Losses(databases.paper, deps, { policy: cfg.circuit.lossGuard, sessions: p5Sessions }, accountRiskAsOf.sellsBefore)
       : Promise.resolve(failClosedRiskCheck('P5', new Error('p5_loss_guard_missing'), deps)),
-    checkP6Momentum(databases.market, deps, cfg.circuit),
+    checkP6Momentum(databases.market, deps, cfg.circuit, {
+      resolveExpectedDates: () => expectedP6SnapshotDates(databases.core, kv, paperExecutionNow()),
+    }),
     newBuyScale ? checkP7Streak(databases.learning, cfg, deps, kv) : null,
     checkP8DailyPnl(databases.paper, riskCfg, deps),
   ])

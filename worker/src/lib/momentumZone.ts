@@ -243,14 +243,35 @@ export async function writeMomentumSnapshot(
   }
 }
 
+export interface ReadCurrentZoneOptions {
+  /**
+   * Allowed snapshot dates (YYYY-MM-DD). Typically the previous trading day during
+   * premarket/intraday (SPEC §F.1). A snapshot whose date is not in this list throws
+   * so P6 enters failClosedRiskCheck (halts new buys, never sells).
+   */
+  expectedDates?: readonly string[]
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false
+  const ms = Date.parse(`${value}T00:00:00Z`)
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value
+}
+
 /**
  * Read the most recent zone of one pool definition (for consumers like circuit breakers).
- * No comparable row is neutral; query failures are surfaced to the caller.
+ * SPEC §F.1: missing snapshot, corrupt/unparseable zone/date/rank, or stale date (not matching
+ * expectedDates) MUST throw so P6 enters failClosedRiskCheck (halt new buys, never sell, never
+ * fabricate RED or GREEN). Intentional GREEN from insufficient history still writes a valid
+ * 'GREEN' snapshot row via assessZone + writeMomentumSnapshot.
  */
 export async function readCurrentZone(
   db: D1Database,
   poolDefinition: string = MOMENTUM_POOL_DEFINITION,
-): Promise<{ zone: MomentumZone; date: string | null; percentile_rank: number | null }> {
+  options?: ReadCurrentZoneOptions,
+): Promise<{ zone: MomentumZone; date: string; percentile_rank: number | null }> {
   try {
     // A zone computed against another pool (or before pool_definition existed) is not current.
     const row = await db.prepare(`
@@ -259,15 +280,33 @@ export async function readCurrentZone(
        WHERE pool_definition = ?
        ORDER BY date DESC
        LIMIT 1
-    `).bind(poolDefinition).first<{ date: string; zone: string; percentile_rank: number }>()
-    if (!row) return { zone: 'GREEN', date: null, percentile_rank: null }
-    const validZones = new Set(['RED', 'YELLOW', 'GREEN'])
-    const rawZone = (row.zone ?? '').toUpperCase()
-    if (!validZones.has(rawZone)) {
-      console.warn(`[MomentumZone] corrupt zone value "${row.zone}" in DB (date=${row.date}); defaulting to GREEN`)
+    `).bind(poolDefinition).first<{ date: string; zone: string; percentile_rank: number | null }>()
+    if (!row) {
+      throw new Error(`momentum_zone_snapshot_missing:pool=${poolDefinition}`)
     }
-    const z: MomentumZone = (rawZone === 'RED' || rawZone === 'YELLOW') ? rawZone : 'GREEN'
-    return { zone: z, date: row.date, percentile_rank: row.percentile_rank ?? null }
+    if (!isValidIsoDate(row.date)) {
+      throw new Error(`momentum_zone_date_invalid:${String(row.date ?? '')}`)
+    }
+    const rawZone = typeof row.zone === 'string' ? row.zone.trim().toUpperCase() : ''
+    if (rawZone !== 'RED' && rawZone !== 'YELLOW' && rawZone !== 'GREEN') {
+      throw new Error(`momentum_zone_corrupt:date=${row.date}:zone=${String(row.zone ?? '')}`)
+    }
+    let percentileRank: number | null = null
+    if (row.percentile_rank !== null && row.percentile_rank !== undefined) {
+      const parsedRank = Number(row.percentile_rank)
+      if (!Number.isFinite(parsedRank) || parsedRank < 0 || parsedRank > 1) {
+        throw new Error(`momentum_zone_rank_corrupt:date=${row.date}:rank=${String(row.percentile_rank)}`)
+      }
+      percentileRank = parsedRank
+    }
+    if (options?.expectedDates && options.expectedDates.length > 0) {
+      if (!options.expectedDates.includes(row.date)) {
+        throw new Error(
+          `momentum_zone_date_stale:got=${row.date}:expected=${options.expectedDates.join('|')}`,
+        )
+      }
+    }
+    return { zone: rawZone, date: row.date, percentile_rank: percentileRank }
   } catch (e) {
     console.error('[MomentumZone] readCurrentZone failed:', e)
     throw e

@@ -13,7 +13,11 @@ import { readScoreV2Snapshot, serializeScoreV2Snapshot } from './scoreV2Taxonomy
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  isTradingRestrictionEvidenceComplete,
+  loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
+} from './tradingRestrictions'
 import {
   DEFAULT_COOLDOWN_DAYS,
   resolveCooldownDays,
@@ -245,12 +249,25 @@ export async function onPostExit(
     heldSet.add(ctx.soldSymbol)
 
     // Same hard-block policy as the pending-buy gate: TWSE/TPEX disposition, halts
-    // and governance blocks, with KV entries whose official period ended dropped.
-    let hardBlockedSet = new Set<string>()
+    // and governance blocks. SPEC §F.2: DB read failure or incomplete restriction evidence
+    // halts re-rank buys for this round + alerts (retry next round).
+    let hardBlockedSet: Set<string>
     try {
-      hardBlockedSet = (await loadTradingRestrictionBuckets(ctx.env, ctx.today, { refreshOfficialIfStale: false })).hardBlockedSymbols
-    } catch {
-      hardBlockedSet = new Set()
+      const policy = await loadTradingRestrictionBuckets(ctx.env, ctx.today, { refreshOfficialIfStale: false })
+      if (!isTradingRestrictionEvidenceComplete(policy.evidenceStatus)) {
+        const reason = policy.evidenceStatus.reason ?? policy.evidenceStatus.completeness
+        await notifyTradingRestrictionEvidenceIncomplete(
+          ctx.env, ctx.today, 'post_exit_rerank', reason, policy.evidenceStatus.completeness,
+        )
+        outcome.reason = 'trading_restrictions_unavailable'
+        return outcome
+      }
+      hardBlockedSet = policy.hardBlockedSymbols
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      await notifyTradingRestrictionEvidenceIncomplete(ctx.env, ctx.today, 'post_exit_rerank', reason, 'READ_ERROR')
+      outcome.reason = 'trading_restrictions_unavailable'
+      return outcome
     }
 
     const candidates = recs.filter((row: any) => !heldSet.has(row.symbol) && !hardBlockedSet.has(row.symbol)) as any[]

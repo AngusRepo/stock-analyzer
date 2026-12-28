@@ -45,6 +45,8 @@ export function l4NativeFixture() {
     const q=fixtureQuality(date,score)
     sqls.core.prepare('INSERT OR REPLACE INTO market_risk_quality_v1(date,schema_version,status,known_score,upper_score,json,checksum,updated_at) VALUES(?,?,?,?,?,?,?,?)')
       .run(date,q.schema_version,q.status,score,score,q.json,q.checksum,date+'T14:00:00Z')
+    sqls.market.prepare(`INSERT OR IGNORE INTO screener_momentum_snapshots(date,candidate_count,pct_oversold,percentile_rank,zone,pool_definition) VALUES(?,600,0.1,0.5,'GREEN','screener-v2.final-candidates.v1')`)
+      .run(date)
     const state=JSON.parse(kvs.get('market_regime_state')!)
     state.regime_evidence.hmm_provenance=fixtureProvenance(date)
     kvs.set('market_regime_state',JSON.stringify(state))

@@ -10,7 +10,12 @@ import {
 } from './tradingConfig'
 import { quoteQualityFromL5 } from './finlabL5MarketData'
 import { shioajiBookObservation, validatedBookL5 } from './paperExecutionBook'
-import { loadConsecutiveAttentionSymbols, loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  isTradingRestrictionEvidenceComplete,
+  loadConsecutiveAttentionSymbols,
+  loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
+} from './tradingRestrictions'
 import { isOnCooldown, listActiveCooldownSymbols } from './postExit'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
@@ -460,10 +465,19 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const db=paperDomainDatabase(env),date=plan.execution_review.tradeDate,evidence:Record<string,RotationCandidateEvidence>={}
   const targets=[...new Set(rule.credits!.map(c=>c.symbol))]
   const allPlanLegs=[...new Set([...targets,...pooledRotationLegSymbols(plan)])]
+  let restrictionLoadError: string | null = null
   const [restrictionPolicy, consecutiveAttentionSymbols] = await Promise.all([
-    loadTradingRestrictionBuckets(env, date, { refreshOfficialIfStale: false }).catch(() => null),
+    loadTradingRestrictionBuckets(env, date, { refreshOfficialIfStale: false }).catch((error) => {
+      restrictionLoadError = error instanceof Error ? error.message : String(error)
+      return null
+    }),
     loadConsecutiveAttentionSymbols(env, date, rotationCfg.values.consecutiveAttentionDays, allPlanLegs).catch(() => new Set<string>()),
   ])
+  const restrictionsComplete = Boolean(
+    restrictionPolicy && isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus),
+  )
+  const restrictionsUnavailableReason = restrictionLoadError
+    ?? (!restrictionPolicy ? 'restriction_policy_missing' : (restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness))
   const hardBlockedSymbols = restrictionPolicy?.hardBlockedSymbols ?? new Set<string>()
   const excludedRotationLegs = new Set<string>([...hardBlockedSymbols, ...consecutiveAttentionSymbols])
   for(const replacement of targets) {
@@ -582,6 +596,19 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     return pooledEnabled
       ? {satisfied:true,coverage:1,reason,evidence,pooled:[],pooled_enabled:true}
       : {satisfied:true,coverage:1,reason,evidence}
+  }
+  if(!restrictionsComplete){
+    await notifyTradingRestrictionEvidenceIncomplete(
+      env,
+      date,
+      'l4_rotation_gate',
+      restrictionsUnavailableReason,
+      restrictionPolicy?.evidenceStatus.completeness ?? 'READ_ERROR',
+    )
+    markUnfilledSkip('restricted_hard_blocked')
+    return pooledEnabled
+      ? {satisfied:false,coverage:filledCoverage,reason:'trading_restrictions_unavailable',evidence,pooled:[],pooled_enabled:true}
+      : {satisfied:false,coverage:filledCoverage,reason:'trading_restrictions_unavailable',evidence}
   }
   if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1'){
     markUnfilledSkip('replacement_entry_not_allowed')

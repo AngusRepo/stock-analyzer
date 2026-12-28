@@ -6,7 +6,7 @@ import { executeContinuousPaperBatch } from './paperContinuousExecution'
 import { writeSwingState, readSwingFillExit } from './paperSwingLifecycle'
 import { swingExecutionAuthorization, swingExecutionRejection } from './paperSwingExecution'
 import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
-import { selectL4InPlanBackfills } from './paperDailyPlan'
+import { checkL4BackfillPlanGuard, evaluateL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
 import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
@@ -107,7 +107,7 @@ import {
 } from './fiveSlotCapitalAllocator'
 import { l4SparseSizingFromWatchPoints, resolveL4SparseBudgetFloor } from './l4SparseAllocationSizing'
 import { withD1ReadRetry } from './d1TransientRetry'
-import { getRiskConfig } from './riskConfig'
+import { getRiskConfig, riskConfigUnavailable } from './riskConfig'
 import { normalizeCanonicalMarketRiskLevel } from './marketRiskRuntime'
 
 /** L2 medium-risk sizing scale for a canonical level; levels outside medium_risk_levels (default none) get 1. */
@@ -1269,78 +1269,76 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             && isEligibleBackfillDonor(swingSidecars.get(b.symbol), or15BarErrors.get(b.symbol)),
           )
           .map((b) => b.symbol)
-        const backupCandidates = Object.entries(activePlan.targets as Record<string, {
-          locked?: boolean
-          current_weight: number
-          weight: number
-          expected_return_gross?: number | null
-        }>)
-          .filter(([sym, target]) =>
-            !target.locked
-            && target.current_weight === 0
-            && target.weight <= 1e-8
-            && (activePlan.execution_review!.weights[sym] ?? 0) <= 1e-8
-            && !heldSet.has(sym)
-            && !blockedSymbols.has(sym)
-            && !pendingSet.has(sym)
-            && Number.isFinite(target.expected_return_gross)
-            && (target.expected_return_gross as number) > roundTripCost,
-          )
-          .map(([sym]) => sym)
-        if (donorSymbols.length > 0 && backupCandidates.length > 0) {
-          const backupQuotes = await batchGetIntradayOHLC(backupCandidates, {
-            SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-            PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-            requireBrokerQuote: true,
-          })
+        if (donorSymbols.length > 0) {
+          const backfillRiskLimits = {
+            buys_halted: Boolean(cb.halt || riskCfg.system.killSwitch || riskConfigUnavailable(riskCfg)),
+          }
+          const guardBlockedReason = checkL4BackfillPlanGuard(activePlan, backfillRiskLimits)
+          const planForbiddenSet = guardBlockedReason === null
+            ? new Set(activePlan.forbidden_buys!)
+            : new Set<string>()
+          const backupCandidates = guardBlockedReason === null
+            ? Object.entries(activePlan.targets as Record<string, {
+              locked?: boolean
+              current_weight: number
+              weight: number
+              expected_return_gross?: number | null
+            }>)
+              .filter(([sym, target]) =>
+                !target.locked
+                && target.current_weight === 0
+                && target.weight <= 1e-8
+                && (activePlan.execution_review!.weights[sym] ?? 0) <= 1e-8
+                && !heldSet.has(sym)
+                && !blockedSymbols.has(sym)
+                && !planForbiddenSet.has(sym)
+                && !pendingSet.has(sym)
+                && Number.isFinite(target.expected_return_gross)
+                && (target.expected_return_gross as number) > roundTripCost,
+              )
+              .map(([sym]) => sym)
+            : []
           const candidatesWithFirstSignal = new Set<string>()
           const evaluatedBackups = new Map<string, {
             quote: IntradayOHLC
             receipt: Awaited<ReturnType<typeof swingEntryAssessor>>
           }>()
-          // Bounded concurrency + noLatch=true so unselected backup candidates never write D1 latches.
-          for (let i = 0; i < backupCandidates.length; i += BACKFILL_EVAL_CONCURRENCY) {
-            const chunk = backupCandidates.slice(i, i + BACKFILL_EVAL_CONCURRENCY)
-            await Promise.all(chunk.map(async (sym) => {
-              const quote = backupQuotes.get(sym)
-              if (!quote || !(quote.last > 0)) return
-              const syntheticPending: PendingBuy = {
-                symbol: sym,
-                name: sym,
-                signal: 'BUY',
-                confidence: 0.8,
-                ml_entry_price: quote.last,
-                ml_stop_loss: null,
-                ml_target1: null,
-                ml_target2: null,
-                reason: 'l4_in_plan_backfill_candidate',
-                watch_points: [`l4_plan:${activePlan.plan_id}`],
-                debate_verdict: 'l4_distribution',
-                risk_pct: 0,
-                kelly_pct: null,
-              }
-              const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote, { noLatch: true })
-              evaluatedBackups.set(sym, { quote, receipt })
-              if (isEligibleBackfillCandidate(receipt.assessment, receipt.barError, cutoffMs)) {
-                candidatesWithFirstSignal.add(sym)
-              }
-            }))
+          if (guardBlockedReason === null && backupCandidates.length > 0) {
+            const backupQuotes = await batchGetIntradayOHLC(backupCandidates, {
+              SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+              PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+              requireBrokerQuote: true,
+            })
+            // Bounded concurrency + noLatch=true so unselected backup candidates never write D1 latches.
+            for (let i = 0; i < backupCandidates.length; i += BACKFILL_EVAL_CONCURRENCY) {
+              const chunk = backupCandidates.slice(i, i + BACKFILL_EVAL_CONCURRENCY)
+              await Promise.all(chunk.map(async (sym) => {
+                const quote = backupQuotes.get(sym)
+                if (!quote || !(quote.last > 0)) return
+                const syntheticPending: PendingBuy = {
+                  symbol: sym,
+                  name: sym,
+                  signal: 'BUY',
+                  confidence: 0.8,
+                  ml_entry_price: quote.last,
+                  ml_stop_loss: null,
+                  ml_target1: null,
+                  ml_target2: null,
+                  reason: 'l4_in_plan_backfill_candidate',
+                  watch_points: [`l4_plan:${activePlan.plan_id}`],
+                  debate_verdict: 'l4_distribution',
+                  risk_pct: 0,
+                  kelly_pct: null,
+                }
+                const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote, { noLatch: true })
+                evaluatedBackups.set(sym, { quote, receipt })
+                if (isEligibleBackfillCandidate(receipt.assessment, receipt.barError, cutoffMs)) {
+                  candidatesWithFirstSignal.add(sym)
+                }
+              }))
+            }
           }
-          if (evalKey) {
-            await env.KV.put(
-              evalKey,
-              JSON.stringify({
-                tradeDate: today,
-                planId: activePlan.plan_id,
-                cutoff: backfillCutoff,
-                evaluatedAtMs: nowMs,
-                donors: donorSymbols,
-                eligibleCandidates: [...candidatesWithFirstSignal],
-              }),
-              { expirationTtl: 86400 },
-            ).catch(() => {})
-          }
-          const transfers = selectL4InPlanBackfills({
+          const { transfers, diagnostics } = evaluateL4InPlanBackfills({
             plan: activePlan,
             review: activePlan.execution_review,
             tradeDate: today,
@@ -1352,7 +1350,27 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             maxPositions: maxPos,
             activePositionSymbols: heldSet,
             blockedSymbols,
+            riskLimits: backfillRiskLimits,
           })
+          if (evalKey && (guardBlockedReason !== null || backupCandidates.length > 0 || diagnostics.excludedBackupsCount > 0)) {
+            await env.KV.put(
+              evalKey,
+              JSON.stringify({
+                tradeDate: today,
+                planId: activePlan.plan_id,
+                cutoff: backfillCutoff,
+                evaluatedAtMs: nowMs,
+                donors: donorSymbols,
+                eligibleCandidates: [...candidatesWithFirstSignal],
+                transfersCount: transfers.length,
+                blockedReason: diagnostics.blockedReason,
+                excludedBackupsCount: diagnostics.excludedBackupsCount,
+                excludedReasonCounts: diagnostics.excludedReasonCounts,
+                excludedReasonCodes: diagnostics.excludedReasonCodes,
+              }),
+              { expirationTtl: 86400 },
+            ).catch(() => {})
+          }
           if (transfers.length > 0) {
             await applyBackfillsToDailyExecutionPlan(env, activePlan.plan_id, transfers, today)
             const promotedSymbols = transfers.map((t) => t.toSymbol)
@@ -1427,6 +1445,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
                   expected_return_gross: transfer.expectedReturnGross,
                   round_trip_cost: transfer.roundTripCost,
                   plan_id: activePlan.plan_id,
+                  excluded_backups_count: diagnostics.excludedBackupsCount,
+                  excluded_backup_reasons: diagnostics.excludedReasonCounts,
+                  excluded_backup_reason_codes: diagnostics.excludedReasonCodes,
                 },
                 pendingRunId,
                 source: SWING_POLICY_VERSION,
@@ -1454,6 +1475,28 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
               })
             }
             pendingSymbols = pendingBuys.map((b) => b.symbol)
+          } else if (diagnostics.blockedReason !== null || diagnostics.excludedBackupsCount > 0) {
+            await recordPaperExecutionEvent(env, {
+              tradeDate: today,
+              symbol: null,
+              side: 'buy',
+              eventType: 'pending_buy',
+              status: 'skipped',
+              reason: diagnostics.blockedReason
+                ? `l4_in_plan_backfill_${diagnostics.blockedReason}`
+                : 'l4_in_plan_backfill_no_eligible_backup',
+              detail: {
+                cutoff: backfillCutoff,
+                plan_id: activePlan.plan_id,
+                donors: donorSymbols,
+                blocked_reason: diagnostics.blockedReason,
+                excluded_backups_count: diagnostics.excludedBackupsCount,
+                excluded_backup_reasons: diagnostics.excludedReasonCounts,
+                excluded_backup_reason_codes: diagnostics.excludedReasonCodes,
+              },
+              pendingRunId,
+              source: SWING_POLICY_VERSION,
+            })
           }
         }
       }

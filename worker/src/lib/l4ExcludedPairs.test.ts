@@ -646,6 +646,7 @@ test('Legacy v1 excluded_pairs and v2 excluded_pairs_v2 behave identically acros
     constraints: useV2
       ? { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5, excluded_pairs_v2: encodeExcludedPairsV2(symbols, [['2454', '2308']]) }
       : { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5, excluded_pairs: [['2454', '2308']] },
+    forbidden_buys: [],
     proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 4, preselection: false },
     opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
   })

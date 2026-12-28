@@ -113,6 +113,9 @@ function makeSwingInput(overrides: Partial<SwingEntryInput> = {}): SwingEntryInp
 async function setupIntradayHarness(opts: {
   symbols: string[]
   backupTargets?: Record<string, { expected_return_gross: number }>
+  forbiddenBuys?: string[] | null
+  forbiddenBuyReasons?: Record<string, string>
+  planRiskLimits?: { buys_halted?: boolean }
   clock: string
   swingEntry?: unknown
   orderbooksHandler: (url: string, init?: RequestInit) => Response | Promise<Response>
@@ -207,6 +210,9 @@ async function setupIntradayHarness(opts: {
     account_anchor: { order_watermark: 0, cash: 1_000_000, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
     weights,
     targets,
+    ...(opts.forbiddenBuys === null ? {} : { forbidden_buys: opts.forbiddenBuys ?? [] }),
+    ...(opts.forbiddenBuyReasons ? { forbidden_buy_reasons: opts.forbiddenBuyReasons } : {}),
+    ...(opts.planRiskLimits ? { risk_limits: opts.planRiskLimits } : {}),
     constraints: { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5 },
     proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: Object.keys(targets).length, preselection: false },
     opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
@@ -971,6 +977,7 @@ test('Part B-7 (Arm ①): L4 in-plan backfill transfers budget at cutoff respect
       max_positions: 2,
       excluded_pairs: [['2454', '2308']],
     },
+    forbidden_buys: [],
     proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 6, preselection: false },
     opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
   }
@@ -1256,6 +1263,7 @@ test('Part B-8 (Arm ① CR r2 mutation killers R3-R10, R17, R18 + §3-2/§3-3/§
     nav_at_decision: 1_000_000,
     weights: overrides.weights,
     targets: overrides.targets,
+    forbidden_buys: [],
     constraints: overrides.constraints,
     proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: Object.keys(overrides.targets).length, preselection: false },
     opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
@@ -1865,5 +1873,228 @@ test('board#822: unified call-auction status helper covers simtrade_only + simtr
     assert.equal(gate.satisfied, false, `l4RotationGate (${mode}) must block readiness on simtrade_only`)
     assert.equal(gate.evidence!['8932'].skip_stage, 'simtrade_or_call_auction', `l4RotationGate (${mode}) must classify simtrade_only as simtrade_or_call_auction`)
     fRot.close()
+  }
+})
+
+test('board#998 e2e: runIntradayCheck excludes plan.forbidden_buys, fail-closes missing field & risk_limits halt, logs excluded counts/reasons, and preserves backfillCutoff=null parity', async () => {
+  const benchBars = makeBarsFromCloses(DAY, Array.from({ length: 19 }, () => ({ open: 100, high: 100, low: 100, close: 100 })))
+  const noSignalBars = makeBarsFromCloses(DAY, [
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    ...Array.from({ length: 16 }, () => ({ open: 99.6, high: 99.9, low: 99.4, close: 99.7 })),
+  ])
+  const breakoutBars = makeBarsFromCloses(DAY, [
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.5, low: 99.5, close: 100 },
+    { open: 100, high: 100.3, low: 99.8, close: 100.2 },
+    { open: 100.2, high: 102.0, low: 100.0, close: 102.0 },
+    ...Array.from({ length: 14 }, () => ({ open: 101.8, high: 102.0, low: 101.5, close: 101.8 })),
+  ])
+  const makeBook = (sym: string, price: number) => ({
+    status: 'ok', symbol: sym, lot_type: 'board_lot',
+    bid_prices: [price - 0.5, price - 1, price - 1.5, price - 2, price - 2.5], bid_volumes: [500, 500, 500, 500, 500],
+    ask_prices: [price, price + 0.5, price + 1, price + 1.5, price + 2], ask_volumes: [500, 500, 500, 500, 500],
+    last: price, reference_price: 100, quote_age_ms: 100,
+    source_time: `${DAY}T10:30:02+08:00`, confirmed_at: `${DAY}T10:30:02+08:00`,
+  })
+  const makeHandler = (priceBySym: Record<string, number>, seenOrderbooks: string[]) => (url: string, init?: RequestInit) => {
+    const singleMatch = url.match(/\/orderbook\/([^?]+)/)
+    if (singleMatch) {
+      const sym = singleMatch[1]
+      seenOrderbooks.push(sym)
+      return new Response(JSON.stringify({ status: 'ok', data: makeBook(sym, priceBySym[sym] ?? 100) }), { status: 200 })
+    }
+    const parsed = init?.body ? JSON.parse(String(init.body)) : { symbols: Object.keys(priceBySym) }
+    const data: Record<string, any> = {}
+    for (const s of parsed.symbols ?? []) {
+      seenOrderbooks.push(s)
+      data[s] = makeBook(s, priceBySym[s] ?? 100)
+    }
+    return new Response(JSON.stringify({ status: 'ok', data, errors: {} }), { status: 200 })
+  }
+  const evalKey = `paper:l4-backfill-evaluated:${DAY}:${'1'.repeat(64)}`
+
+  // 1. Top backup 2317 (E=0.05) is in forbidden_buys -> skips 2317, selects next eligible 2303 (E=0.04), logs count & reason code.
+  {
+    const seen: string[] = []
+    const f = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: {
+        '2317': { expected_return_gross: 0.05 },
+        '2303': { expected_return_gross: 0.04 },
+      },
+      forbiddenBuys: ['2317'],
+      forbiddenBuyReasons: { '2317': 'post_exit_cooldown' },
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeHandler({ '2330': 99.7, '2317': 102.0, '2303': 102.0 }, seen),
+      kbarsHandler: (sym) => (sym === '2330' ? noSignalBars : sym === '0050' ? benchBars : breakoutBars),
+    })
+    await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+    const planAfter = await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 1)
+    assert.equal(planAfter.result?.execution_review?.weights['2330'], 0)
+    assert.equal(planAfter.result?.execution_review?.weights['2317'], 0, 'forbidden top backup 2317 must never be selected')
+    assert.equal(planAfter.result?.execution_review?.weights['2303'], 0.10, 'next eligible backup 2303 must be selected')
+    assert.equal(seen.includes('2317'), false, 'forbidden backup 2317 should not even be polled for orderbook')
+
+    const evalRec = JSON.parse(f.kvs.get(evalKey) ?? 'null')
+    assert.ok(evalRec, 'backfill evaluation KV log must exist')
+    assert.equal(evalRec.excludedBackupsCount, 1)
+    assert.deepEqual(evalRec.excludedReasonCounts, { post_exit_cooldown: 1 })
+    assert.deepEqual(evalRec.excludedReasonCodes, ['post_exit_cooldown'])
+
+    const bfEvent = f.sqls.paper.prepare(
+      "SELECT detail_json FROM paper_execution_events WHERE event_type='pending_buy' AND status='backfilled' AND symbol='2303'",
+    ).get() as any
+    assert.ok(bfEvent)
+    const detail = JSON.parse(bfEvent.detail_json)
+    assert.equal(detail.excluded_backups_count, 1)
+    assert.deepEqual(detail.excluded_backup_reasons, { post_exit_cooldown: 1 })
+    assert.deepEqual(detail.excluded_backup_reason_codes, ['post_exit_cooldown'])
+    f.close()
+  }
+
+  // 2. All backups in forbidden_buys -> no backfill, excluded count & reason codes written to KV + paper_execution_events.
+  {
+    const seen: string[] = []
+    const f = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: {
+        '2317': { expected_return_gross: 0.05 },
+        '2303': { expected_return_gross: 0.04 },
+      },
+      forbiddenBuys: ['2317', '2303'],
+      forbiddenBuyReasons: { '2317': 'post_exit_cooldown', '2303': 'unfillable' },
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeHandler({ '2330': 99.7, '2317': 102.0, '2303': 102.0 }, seen),
+      kbarsHandler: (sym) => (sym === '2330' ? noSignalBars : sym === '0050' ? benchBars : breakoutBars),
+    })
+    await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+    const planAfter = await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 0)
+    assert.equal(planAfter.result?.execution_review?.weights['2330'], 0.10)
+    assert.equal(seen.includes('2317'), false)
+    assert.equal(seen.includes('2303'), false)
+
+    const evalRec = JSON.parse(f.kvs.get(evalKey) ?? 'null')
+    assert.ok(evalRec)
+    assert.equal(evalRec.transfersCount, 0)
+    assert.equal(evalRec.excludedBackupsCount, 2)
+    assert.deepEqual(evalRec.excludedReasonCounts, { post_exit_cooldown: 1, unfillable: 1 })
+    assert.deepEqual(evalRec.excludedReasonCodes, ['post_exit_cooldown', 'unfillable'])
+
+    const skipEvent = f.sqls.paper.prepare(
+      "SELECT status, reason, detail_json FROM paper_execution_events WHERE event_type='pending_buy' AND reason='l4_in_plan_backfill_no_eligible_backup'",
+    ).get() as any
+    assert.ok(skipEvent)
+    assert.equal(skipEvent.status, 'skipped')
+    const detail = JSON.parse(skipEvent.detail_json)
+    assert.equal(detail.excluded_backups_count, 2)
+    assert.deepEqual(detail.excluded_backup_reason_codes, ['post_exit_cooldown', 'unfillable'])
+    f.close()
+  }
+
+  // 3. Legacy plan missing forbidden_buys field -> fail-closed (no backfill) + reason logged.
+  {
+    const seen: string[] = []
+    const f = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: { '2317': { expected_return_gross: 0.05 } },
+      forbiddenBuys: null,
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeHandler({ '2330': 99.7, '2317': 102.0 }, seen),
+      kbarsHandler: (sym) => (sym === '2330' ? noSignalBars : sym === '0050' ? benchBars : breakoutBars),
+    })
+    await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+    const planAfter = await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 0)
+    assert.equal(planAfter.result?.execution_review?.weights['2317'], 0)
+    assert.equal(seen.includes('2317'), false)
+
+    const evalRec = JSON.parse(f.kvs.get(evalKey) ?? 'null')
+    assert.ok(evalRec)
+    assert.equal(evalRec.blockedReason, 'plan_forbidden_buys_missing')
+    assert.deepEqual(evalRec.excludedReasonCodes, ['plan_forbidden_buys_missing'])
+
+    const skipEvent = f.sqls.paper.prepare(
+      "SELECT status, reason, detail_json FROM paper_execution_events WHERE event_type='pending_buy' AND reason='l4_in_plan_backfill_plan_forbidden_buys_missing'",
+    ).get() as any
+    assert.ok(skipEvent)
+    assert.equal(skipEvent.status, 'skipped')
+    assert.equal(JSON.parse(skipEvent.detail_json).blocked_reason, 'plan_forbidden_buys_missing')
+    f.close()
+  }
+
+  // 4. Plan risk_limits.buys_halted === true -> fail-closed (no backfill) + reason logged.
+  {
+    const seen: string[] = []
+    const f = await setupIntradayHarness({
+      symbols: ['2330'],
+      backupTargets: { '2317': { expected_return_gross: 0.05 } },
+      forbiddenBuys: [],
+      planRiskLimits: { buys_halted: true },
+      clock: '10:30:05',
+      swingEntry: { backfillCutoff: '10:30' },
+      orderbooksHandler: makeHandler({ '2330': 99.7, '2317': 102.0 }, seen),
+      kbarsHandler: (sym) => (sym === '2330' ? noSignalBars : sym === '0050' ? benchBars : breakoutBars),
+    })
+    await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+    const planAfter = await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env))
+    assert.equal(planAfter.result?.execution_review?.revision, 0)
+    assert.equal(planAfter.result?.execution_review?.weights['2317'], 0)
+    assert.equal(seen.includes('2317'), false)
+
+    const evalRec = JSON.parse(f.kvs.get(evalKey) ?? 'null')
+    assert.ok(evalRec)
+    assert.equal(evalRec.blockedReason, 'risk_limits_buys_halted')
+    assert.deepEqual(evalRec.excludedReasonCodes, ['risk_limits_buys_halted'])
+
+    const skipEvent = f.sqls.paper.prepare(
+      "SELECT status, reason, detail_json FROM paper_execution_events WHERE event_type='pending_buy' AND reason='l4_in_plan_backfill_risk_limits_buys_halted'",
+    ).get() as any
+    assert.ok(skipEvent)
+    assert.equal(skipEvent.status, 'skipped')
+    assert.equal(JSON.parse(skipEvent.detail_json).blocked_reason, 'risk_limits_buys_halted')
+    f.close()
+  }
+
+  // 5. backfillCutoff === null -> zero backfill evaluation, zero KV eval key, bit-for-bit identical events & review across normal vs legacy plan.
+  {
+    const runOff = async (forbiddenBuys: string[] | null) => {
+      const seen: string[] = []
+      const f = await setupIntradayHarness({
+        symbols: ['2330'],
+        backupTargets: { '2317': { expected_return_gross: 0.05 } },
+        forbiddenBuys,
+        clock: '10:30:05',
+        swingEntry: { backfillCutoff: null },
+        orderbooksHandler: makeHandler({ '2330': 99.7, '2317': 102.0 }, seen),
+        kbarsHandler: (sym) => (sym === '2330' ? noSignalBars : sym === '0050' ? benchBars : breakoutBars),
+      })
+      await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+      const planAfter = await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env))
+      const events = f.sqls.paper.prepare(
+        'SELECT symbol, side, event_type, status, reason, detail_json FROM paper_execution_events ORDER BY id',
+      ).all()
+      const out = {
+        seen,
+        evalKv: f.kvs.get(evalKey) ?? null,
+        review: planAfter.result?.execution_review,
+        events,
+      }
+      f.close()
+      return out
+    }
+    const offNormal = await runOff([])
+    const offLegacy = await runOff(null)
+    assert.equal(offNormal.evalKv, null)
+    assert.equal(offNormal.review?.revision, 0)
+    assert.equal(offNormal.seen.includes('2317'), false)
+    assert.equal(JSON.stringify(offLegacy), JSON.stringify(offNormal), 'backfillCutoff=null must stay bit-for-bit identical')
   }
 })

@@ -32,6 +32,237 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "COALESCE((SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%'), ?)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL",
+        "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
+      ],
+      "rationale": "Reads MAX(period) across market.financials rows for stock_id before upserting valuation columns; serialized per stock_id with shared market:financials advisory xact lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions) + ORDER BY period ASC, id ASC FOR UPDATE under 5s lock_timeout (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "UPDATE financials SET pe=?, pb=?, dividend_yield=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL",
+        "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
+      ],
+      "rationale": "Selects MAX(period) from market.financials for stock_id to target latest quarterly row; serialized per stock_id with shared market:financials advisory xact lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions; lock param is stock_id, 4th bind of UPDATE) + FOR UPDATE row lock under 5s lock_timeout (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM financials WHERE stock_id=? AND period LIKE '%Q%')",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_ROW_LOCK_PG_SQL",
+        "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
+      ],
+      "rationale": "NOT EXISTS guard on market.financials quarterly rows for stock_id; without shared market:financials per-stock advisory lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions), concurrent READ COMMITTED transactions race between quarterly insert and valuation fallback insert (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "INSERT INTO financials ( stock_id, period, period_type, eps, revenue, roe,",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "UPDATE_ORCHESTRATOR_LOCK_TIMEOUT_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_ADVISORY_LOCK_PG_SQL",
+        "UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL",
+        "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))"
+      ],
+      "rationale": "Quarterly financial upsert on market.financials creates/updates quarterly periods inspected by MAX(period) and NOT EXISTS valuation writes in the same sole-writer file; shares per-stock market:financials advisory xact lock (batch-locked in ascending stock_id order via UPDATE_ORCHESTRATOR_FINANCIALS_BATCH_ADVISORY_LOCK_PG_SQL for multi-stock transactions) under 5s lock_timeout (SPEC 12/26 #2, PG009 symmetry; transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "INSERT INTO stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price)",
+      "lock": "single_row",
+      "rationale": "Single-row UNIQUE(stock_id, date) upsert on market.stock_prices; inspects no other rows (aligned with PR #945 routes/stocks.ts & PR #952 twseApi.ts)."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "INSERT INTO chip_data (",
+      "lock": "single_row",
+      "rationale": "Single-row UNIQUE(symbol, date) upsert on market.chip_data; inspects no other rows (aligned with PR #952 twseApi.ts)."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "INSERT INTO margin_data (",
+      "lock": "single_row",
+      "rationale": "Single-row UNIQUE(stock_id, date) upsert on market.margin_data; inspects no other rows (aligned with PR #952 twseApi.ts)."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "INSERT INTO market_breadth (",
+      "lock": "single_row",
+      "rationale": "Single-row PK(date) upsert on market.market_breadth; inspects no other rows."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "INSERT INTO monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom)",
+      "lock": "single_row",
+      "rationale": "Single-row UNIQUE(stock_id, date) upsert on market.monthly_revenue; inspects no other rows."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "INSERT INTO scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)",
+      "lock": "single_row",
+      "rationale": "Atomic conditional single-row PK(lock_key) lease acquisition on ops.scheduler_locks; ON CONFLICT WHERE predicate inspects only the conflicting row."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "UPDATE scheduler_locks SET expires_at = ?",
+      "lock": "single_row",
+      "rationale": "Atomic single-row PK(lock_key) lease renewal fenced by owner, run_date, run_id, and expires_at on ops.scheduler_locks."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "UPDATE scheduler_locks SET owner = ?, expires_at = ?",
+      "lock": "single_row",
+      "rationale": "Atomic single-row PK(lock_key) lease takeover fenced by prior owner, run_date, run_id, and expires_at on ops.scheduler_locks."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "UPDATE scheduler_execution_tickets_v1 SET metadata_json=json_set",
+      "lock": "single_row",
+      "rationale": "Single-row PK(ticket_id) metadata timestamp update on ops.scheduler_execution_tickets_v1; does not transition status or inspect other rows."
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "sql_contains": "UPDATE pipeline_stage_runs SET cursor_key=?,updated_at=CURRENT_TIMESTAMP",
+      "lock": "single_row",
+      "rationale": "Single-row PK(business_date, stage) cursor heartbeat fenced by canonical_run_id, lease_owner, and lease_expires_at on ops.pipeline_stage_runs."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "WHERE NOT EXISTS ( SELECT 1 FROM external_evidence_items",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_BACKFILL_LOCK_TIMEOUT_PG_SQL",
+        "FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_PG_SQL",
+        "market:external_evidence_items:upsert"
+      ],
+      "rationale": "Aligned verbatim with PR #902 (tools/materialize_external_evidence_once.py): market.external_evidence_items lacks UNIQUE(source_id, source_url, published_at), so concurrent NOT EXISTS inserts (primary + fallback) must acquire pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert')) under 5s lock_timeout (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO canonical_trading_restrictions (",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_BACKFILL_LOCK_TIMEOUT_PG_SQL",
+        "FINLAB_TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL",
+        "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))"
+      ],
+      "rationale": "Aligned verbatim with PR #952 (worker/src/lib/tradingRestrictions.ts): shares per-source 'market:canonical_trading_restrictions:' advisory xact lock under 5s lock_timeout across all writers of market.canonical_trading_restrictions (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "DELETE FROM canonical_trading_restrictions",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_BACKFILL_LOCK_TIMEOUT_PG_SQL",
+        "FINLAB_TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL",
+        "FINLAB_TRADING_RESTRICTIONS_CLEANUP_ROW_LOCK_PG_SQL",
+        "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))"
+      ],
+      "rationale": "Aligned verbatim with PR #952 (worker/src/lib/tradingRestrictions.ts): acquires shared per-source 'market:canonical_trading_restrictions:' advisory xact lock + standalone ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE row lock before pruning old rows (transaction wrapping tracked in Card #1010; Claude SA Decision #1)."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT OR REPLACE INTO finlab_backfill_runs",
+      "lock": "single_row",
+      "rationale": "Single-row PK(run_id) upsert on ops.finlab_backfill_runs; inspects no other rows."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO source_diff_report",
+      "lock": "single_row",
+      "rationale": "Append-only surrogate-PK insert on ops.source_diff_report."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO gap_fill_candidates",
+      "lock": "single_row",
+      "rationale": "Append-only surrogate-PK insert on ops.gap_fill_candidates."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO source_quality_metrics",
+      "lock": "single_row",
+      "rationale": "Single-row UNIQUE(source, dataset, as_of_date) upsert on market.source_quality_metrics for disjoint per-lane/trading_restrictions datasets; inspects no other rows."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO source_key_attempts",
+      "lock": "single_row",
+      "rationale": "Append-only surrogate-PK insert on ops.source_key_attempts."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO source_key_report",
+      "lock": "single_row",
+      "rationale": "Single-row PK(target_date, lane, field, api_key) monotonic upsert on ops.source_key_report; ON CONFLICT CASE inspects only the conflicting row."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "UPDATE stock_prices SET adj_close=? WHERE stock_id=? AND date=?",
+      "lock": "single_row",
+      "rationale": "Single-row UNIQUE(stock_id, date) adj_close repair UPDATE on market.stock_prices."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO system_logs",
+      "lock": "single_row",
+      "rationale": "Append-only operational alert insert on ops.system_logs (aligned with PR #945 & PR #952)."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "canonical_adjusted_rebase_repairs_v1",
+      "lock": "single_row",
+      "rationale": "Per-run_id/event_id ledger state upsert/update on ops.canonical_adjusted_rebase_repairs_v1; inspects only target ledger row(s)."
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "sql_contains": "INSERT INTO stocks\\b",
+      "lock": "single_row",
+      "rationale": "Non-SQL Python regex pattern literal used in re.match() statement partitioning; never executed against D1 or PG."
+    },
+    {
+      "file": "tools/finlab_macro_context_snapshot.py",
+      "sql_contains": "INSERT INTO source_quality_metrics",
+      "lock": "single_row",
+      "rationale": "Single-row UNIQUE(source, dataset, as_of_date) upsert on market.source_quality_metrics for macro datasets; inspects no other rows."
+    },
+    {
+      "file": "tools/finlab_macro_context_snapshot.py",
+      "sql_contains": "INSERT INTO canonical_regime_context_daily",
+      "lock": "single_row",
+      "rationale": "Single-row PK(date, dataset, field, category, source) upsert on market.canonical_regime_context_daily; inspects no other rows."
     }
   ]
 }

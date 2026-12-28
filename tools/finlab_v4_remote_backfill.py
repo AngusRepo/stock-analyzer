@@ -5718,5 +5718,439 @@ def main() -> int:
     return 0 if manifest.get("backfill_status") == "ready" else 2
 
 
+# ============================================================================
+# Card #955 Item B (955-tool active prod) — Additive PG-Native SQL Constants & Builders
+# (0 deleted lines; D1 execution path untouched byte-for-byte)
+#
+# Shared write-lock contracts (SPEC 12/25 & 12/26):
+#   - market.external_evidence_items: aligned verbatim with PR #902
+#     (tools/materialize_external_evidence_once.py):
+#       FINLAB_BACKFILL_LOCK_TIMEOUT_PG_SQL +
+#       FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_PG_SQL('market:external_evidence_items:upsert')
+#   - market.canonical_trading_restrictions: aligned verbatim with PR #952
+#     (worker/src/lib/tradingRestrictions.ts):
+#       FINLAB_BACKFILL_LOCK_TIMEOUT_PG_SQL +
+#       FINLAB_TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL('finlab.trading_attention') +
+#       FINLAB_TRADING_RESTRICTIONS_CLEANUP_ROW_LOCK_PG_SQL (before DELETE)
+# ============================================================================
+
+FINLAB_BACKFILL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtext($1::text))"
+)
+FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_KEY = "market:external_evidence_items:upsert"
+
+FINLAB_TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))"
+)
+
+FINLAB_TRADING_RESTRICTIONS_CLEANUP_ROW_LOCK_PG_SQL = """
+SELECT symbol, restriction_type, source, source_date
+  FROM market.canonical_trading_restrictions
+ WHERE source = 'finlab.trading_attention'
+   AND source_date < $1
+ ORDER BY symbol ASC, restriction_type ASC, source_date ASC
+ FOR UPDATE
+""".strip()
+
+
+def _finlab_pg_placeholders(count: int, start: int = 1) -> str:
+    if count <= 0:
+        raise ValueError("finlab_pg_placeholder_count_must_be_positive")
+    return ",".join(f"${i}" for i in range(start, start + count))
+
+
+def build_read_ready_source_key_artifacts_pg_sql(field_count: int) -> str:
+    ph = _finlab_pg_placeholders(field_count, start=3)
+    return (
+        "SELECT field, api_key, status, rows, target_rows, latest_date, "
+        "       artifact_uri, artifact_path, artifact_checksum, last_run_id "
+        "  FROM ops.source_key_report "
+        " WHERE target_date = $1 "
+        "   AND lane = $2 "
+        f"   AND field IN ({ph}) "
+        "   AND status IN ('ok', 'skipped_reused') "
+        "   AND COALESCE(target_rows, rows, 0) > 0"
+    )
+
+
+D1_COUNT_STOCK_PRICES_PG_SQL = "SELECT COUNT(*) AS n FROM market.stock_prices WHERE date >= $1"
+D1_COUNT_CHIP_DATA_PG_SQL = "SELECT COUNT(*) AS n FROM market.chip_data WHERE date >= $1"
+D1_COUNT_MONTHLY_REVENUE_PG_SQL = "SELECT COUNT(*) AS n FROM market.monthly_revenue WHERE date >= $1"
+D1_COUNT_CANONICAL_MARKET_DAILY_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_market_daily WHERE date >= $1 AND source = 'finlab.price'"
+)
+D1_COUNT_CANONICAL_CHIP_DAILY_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_chip_daily "
+    "WHERE date >= $1 AND market_segment = 'LISTED_OTC' AND source LIKE 'finlab.%'"
+)
+D1_COUNT_CANONICAL_INSTITUTIONAL_AMOUNT_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_institutional_amount_daily WHERE date >= $1"
+)
+D1_COUNT_CANONICAL_MARKET_INDEX_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_market_index_daily WHERE date >= $1"
+)
+D1_COUNT_CANONICAL_FUTURES_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_futures_daily "
+    "WHERE date >= CASE WHEN $1::text IS NULL THEN NULL "
+    "WHEN $1::text >= COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 "
+    "WHERE dataset_id = 'canonical_futures_daily:released_floor'), '') THEN $1::text "
+    "ELSE COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 "
+    "WHERE dataset_id = 'canonical_futures_daily:released_floor'), '') END"
+)
+D1_COUNT_CANONICAL_MARKET_SUMMARY_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_market_summary_daily WHERE date >= $1"
+)
+D1_COUNT_CANONICAL_REGIME_CONTEXT_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_regime_context_daily "
+    "WHERE date >= CASE WHEN $1::text IS NULL THEN NULL "
+    "WHEN $1::text >= COALESCE((SELECT MIN(floor_date) FROM ("
+    "SELECT right(MAX(artifact_id), 10) AS floor_date FROM market.market_retention_releases_v1 "
+    "WHERE dataset_id IN ('canonical_regime_context_daily:released_floor',"
+    "'canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id) AS floors), '') THEN $1::text "
+    "ELSE COALESCE((SELECT MIN(floor_date) FROM ("
+    "SELECT right(MAX(artifact_id), 10) AS floor_date FROM market.market_retention_releases_v1 "
+    "WHERE dataset_id IN ('canonical_regime_context_daily:released_floor',"
+    "'canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id) AS floors), '') END"
+)
+D1_COUNT_CANONICAL_REVENUE_MONTHLY_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_revenue_monthly WHERE revenue_month >= $1"
+)
+D1_COUNT_CANONICAL_BROKER_FLOW_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_broker_flow_daily WHERE date >= $1"
+)
+D1_COUNT_CANONICAL_BROKER_RANK_PG_SQL = (
+    "SELECT COUNT(*) AS n FROM market.canonical_broker_rank_daily "
+    "WHERE date >= CASE WHEN $1::text IS NULL THEN NULL "
+    "WHEN $1::text >= COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 "
+    "WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), '') THEN $1::text "
+    "ELSE COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 "
+    "WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), '') END"
+)
+
+# D1 is INSERT OR REPLACE: a rerun of the same run_id gets a new created_at and a new rowid, and the
+# monitoring "latest run" read takes MAX(rowid). EXCLUDED carries the column defaults for both.
+FINLAB_BACKFILL_RUNS_UPSERT_PG_SQL = """
+INSERT INTO ops.finlab_backfill_runs (
+  run_id, generated_at, lookback_years, dataset_count, finlab_rows,
+  gap_fill_rows, value_conflicts, checksum, status, metadata_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT(run_id) DO UPDATE SET
+  generated_at=EXCLUDED.generated_at,
+  lookback_years=EXCLUDED.lookback_years,
+  dataset_count=EXCLUDED.dataset_count,
+  finlab_rows=EXCLUDED.finlab_rows,
+  gap_fill_rows=EXCLUDED.gap_fill_rows,
+  value_conflicts=EXCLUDED.value_conflicts,
+  checksum=EXCLUDED.checksum,
+  status=EXCLUDED.status,
+  metadata_json=EXCLUDED.metadata_json,
+  created_at=EXCLUDED.created_at,
+  legacy_rowid=EXCLUDED.legacy_rowid
+""".strip()
+
+FINLAB_SOURCE_DIFF_REPORT_INSERT_PG_SQL = """
+INSERT INTO ops.source_diff_report (
+  run_id, dataset_lane, source, generated_at, finlab_rows, stockvision_rows,
+  matched_rows, missing_in_stockvision, missing_in_finlab, value_conflicts,
+  schema_extra_fields, report_json, checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+""".strip()
+
+FINLAB_GAP_FILL_CANDIDATES_INSERT_PG_SQL = """
+INSERT INTO ops.gap_fill_candidates (
+  run_id, dataset_lane, canonical_table, stock_id, symbol, date, market_segment,
+  field, finlab_value, stockvision_value, source, lineage_json, decision, generated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+""".strip()
+
+FINLAB_SOURCE_QUALITY_METRICS_UPSERT_PG_SQL = """
+INSERT INTO market.source_quality_metrics (
+  source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,
+  schema_drift_status, entity_link_confidence, latest_materialization, metrics_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT(source, dataset, as_of_date) DO UPDATE SET
+  freshness_status=EXCLUDED.freshness_status,
+  missing_rate=EXCLUDED.missing_rate,
+  duplicate_rate=EXCLUDED.duplicate_rate,
+  schema_drift_status=EXCLUDED.schema_drift_status,
+  entity_link_confidence=EXCLUDED.entity_link_confidence,
+  latest_materialization=EXCLUDED.latest_materialization,
+  metrics_json=EXCLUDED.metrics_json
+""".strip()
+
+FINLAB_SOURCE_KEY_ATTEMPTS_INSERT_PG_SQL = """
+INSERT INTO ops.source_key_attempts (
+  run_id, target_date, lane, canonical_dataset, field, api_key, source, required,
+  status, rows, target_rows, latest_date, artifact_uri, artifact_path,
+  artifact_checksum, error_code, error_message, generated_at, metadata_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+""".strip()
+
+FINLAB_SOURCE_KEY_REPORT_UPSERT_PG_SQL = """
+INSERT INTO ops.source_key_report (
+  target_date, lane, field, api_key, source, canonical_dataset, required, status,
+  rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum,
+  last_run_id, attempt_count, error_code, error_message, generated_at, updated_at,
+  metadata_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16, $17, $18, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $19)
+ON CONFLICT(target_date, lane, field, api_key) DO UPDATE SET
+  source=EXCLUDED.source,
+  canonical_dataset=EXCLUDED.canonical_dataset,
+  required=EXCLUDED.required,
+  status=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.status ELSE EXCLUDED.status END,
+  rows=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.rows ELSE EXCLUDED.rows END,
+  target_rows=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.target_rows ELSE EXCLUDED.target_rows END,
+  latest_date=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.latest_date ELSE EXCLUDED.latest_date END,
+  artifact_uri=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.artifact_uri ELSE EXCLUDED.artifact_uri END,
+  artifact_path=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.artifact_path ELSE EXCLUDED.artifact_path END,
+  artifact_checksum=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.artifact_checksum ELSE EXCLUDED.artifact_checksum END,
+  last_run_id=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.last_run_id ELSE EXCLUDED.last_run_id END,
+  attempt_count=ops.source_key_report.attempt_count + 1,
+  error_code=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.error_code ELSE EXCLUDED.error_code END,
+  error_message=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.error_message ELSE EXCLUDED.error_message END,
+  generated_at=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.generated_at ELSE EXCLUDED.generated_at END,
+  updated_at=to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  metadata_json=CASE
+    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')
+     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0
+     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')
+    THEN ops.source_key_report.metadata_json ELSE EXCLUDED.metadata_json END
+""".strip()
+
+FINLAB_TRADING_RESTRICTIONS_UPSERT_PG_SQL = """
+INSERT INTO market.canonical_trading_restrictions (
+  symbol, restriction_type, market_segment, start_date, end_date, source,
+  source_date, title, source_url, lineage_json, active, updated_at
+)
+VALUES ($1, $2, NULL, $3, $4, 'finlab.trading_attention', $5, $6, $7, $8, 1, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET
+  title=EXCLUDED.title,
+  end_date=EXCLUDED.end_date,
+  source_url=EXCLUDED.source_url,
+  lineage_json=EXCLUDED.lineage_json,
+  active=EXCLUDED.active,
+  updated_at=to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+""".strip()
+
+FINLAB_TRADING_RESTRICTIONS_CLEANUP_DELETE_PG_SQL = """
+DELETE FROM market.canonical_trading_restrictions
+ WHERE source = 'finlab.trading_attention'
+   AND source_date < $1
+""".strip()
+
+FINLAB_CNYES_EXTERNAL_EVIDENCE_INSERT_PG_SQL = """
+INSERT INTO market.external_evidence_items (
+  source_id, source_kind, title, published_at, source_url, symbols_json, themes_json,
+  allowed_use, decision_effect, source_quality_score, entity_linking_confidence,
+  spam_filter_status, accepted, packet_checksum, raw_json
+)
+SELECT 'anue', 'finlab_tw_news_cnyes', $1, $2, $3, $4, '[]',
+       'theme_context', 'theme_context', 0.86, $5, 'clean', 1, $6, $7
+ WHERE NOT EXISTS (
+   SELECT 1 FROM market.external_evidence_items
+    WHERE source_id = 'anue' AND source_url = $8 AND published_at = $9
+ )
+""".strip()
+
+_CANONICAL_LINEAGE_PROBE_PG_SUBQUERY: dict[str, str] = {
+    "canonical_lineage_runs": "(SELECT lineage_id FROM market.canonical_lineage_runs ORDER BY lineage_id ASC LIMIT 0) AS canonical_lineage_runs",
+    "canonical_broker_flow_daily": "(SELECT lineage_id FROM market.canonical_broker_flow_daily ORDER BY stock_id ASC, date ASC, source ASC LIMIT 0) AS canonical_broker_flow_daily",
+    "canonical_broker_rank_daily": "(SELECT lineage_id FROM market.canonical_broker_rank_daily ORDER BY stock_id ASC, date ASC, source ASC, rank_side ASC, rank_no ASC LIMIT 0) AS canonical_broker_rank_daily",
+    "canonical_chip_daily": "(SELECT lineage_id FROM market.canonical_chip_daily ORDER BY stock_id ASC, date ASC, source ASC LIMIT 0) AS canonical_chip_daily",
+    "canonical_fundamental_features": "(SELECT lineage_id FROM market.canonical_fundamental_features ORDER BY stock_id ASC, period ASC, source ASC LIMIT 0) AS canonical_fundamental_features",
+    "canonical_regime_context_daily": "(SELECT lineage_id FROM market.canonical_regime_context_daily ORDER BY date ASC, dataset ASC, field ASC, category ASC, source ASC LIMIT 0) AS canonical_regime_context_daily",
+}
+
+
+def build_canonical_lineage_storage_probe_pg_sql(tables: Iterable[str]) -> str:
+    cols: list[str] = []
+    for table in tables:
+        subquery = _CANONICAL_LINEAGE_PROBE_PG_SUBQUERY.get(table)
+        if not subquery:
+            raise ValueError(f"invalid_canonical_lineage_probe_table:{table}")
+        cols.append(subquery)
+    if not cols:
+        raise ValueError("canonical_lineage_probe_tables_empty")
+    prefix = "SELECT "
+    return prefix + ", ".join(cols)
+
+
+LOAD_OPEN_REBASE_EVENTS_PG_SQL = (
+    "SELECT run_id, event_id, anchor_dates_json, remaining_count "
+    "FROM ops.canonical_adjusted_rebase_repairs_v1 "
+    "WHERE event_closed_at IS NULL AND remaining_count > 0 "
+    "ORDER BY created_at ASC, run_id ASC"
+)
+
+REBASE_MAX_DATE_PG_SQL = (
+    "SELECT MAX(date) AS max_date FROM market.canonical_market_daily "
+    "WHERE source = 'finlab.price' AND adj_close IS NOT NULL"
+)
+
+
+def build_rebase_anchor_rows_pg_sql(date_count: int) -> str:
+    ph = _finlab_pg_placeholders(date_count, start=1)
+    return (
+        "SELECT stock_id, date, adj_close FROM market.canonical_market_daily "
+        f"WHERE source = 'finlab.price' AND adj_close IS NOT NULL AND date IN ({ph})"
+    )
+
+
+def build_rebase_kbreak_rows_pg_sql(symbol_count: int) -> str:
+    ph = _finlab_pg_placeholders(symbol_count, start=1)
+    p_lo = symbol_count + 1
+    p_hi = symbol_count + 2
+    return (
+        "SELECT stock_id, date, adj_close FROM market.canonical_market_daily "
+        f"WHERE source = 'finlab.price' AND stock_id IN ({ph}) "
+        f"AND date >= ${p_lo} AND date < ${p_hi}"
+    )
+
+
+def build_rebase_core_identities_pg_sql(symbol_count: int) -> str:
+    ph = _finlab_pg_placeholders(symbol_count, start=1)
+    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({ph})"
+
+
+REBASE_STOCK_PRICES_MIRROR_UPDATE_PG_SQL = (
+    "UPDATE market.stock_prices SET adj_close = $1 WHERE stock_id = $2 AND date = $3"
+)
+
+REPORT_ADJUSTED_REBASE_SYSTEM_LOG_INSERT_PG_SQL = (
+    "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) "
+    "VALUES ($1, $2, $3, $4, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+)
+
+LOAD_REGIME_CONTEXT_RELEASED_FLOORS_PG_SQL = (
+    "SELECT dataset_id, right(MAX(artifact_id), 10) AS floor_date "
+    "FROM market.market_retention_releases_v1 "
+    "WHERE dataset_id IN ('canonical_regime_context_daily:released_floor', "
+    "'canonical_regime_context_tw_business_indicators:released_floor') "
+    "GROUP BY dataset_id"
+)
+
+CORE_STOCKS_LISTING_COLUMNS_PROBE_PG_SQL = (
+    "SELECT listing_market, listed_date_source, listing_observed_at, listing_checksum "
+    "FROM core.stocks ORDER BY id ASC LIMIT 0"
+)
+
+CORE_STOCKS_LISTING_CONFLICT_TRIGGER_PROBE_PG_SQL = """
+SELECT pg_catalog.pg_get_triggerdef(t.oid) || E'\n' || pg_catalog.pg_get_functiondef(t.tgfoid) AS sql
+  FROM pg_catalog.pg_trigger t
+  JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'core'
+   AND c.relname = 'stocks'
+   AND NOT t.tgisinternal
+   AND t.tgenabled IN ('O', 'A')
+   AND t.tgname = 'stocks_listing_capture_conflict'
+""".strip()
+
+
+def verify_stocks_listing_capture_conflict_pg_trigger(sql_text: str) -> bool:
+    normalized = " ".join(str(sql_text or "").lower().split())
+    return all(
+        part in normalized
+        for part in (
+            "before update of listing_observed_at, listing_checksum on core.stocks",
+            "new.listing_observed_at = old.listing_observed_at",
+            "new.listing_checksum is distinct from old.listing_checksum",
+            # The trigger name alone does not prove the abort: the function body must raise.
+            "begin raise exception using errcode = 'p0001', message = 'stocks_listing_capture_conflict';",
+        )
+    )
+
+
+REBASE_CLOSE_EVENT_PG_SQL = (
+    "UPDATE ops.canonical_adjusted_rebase_repairs_v1 "
+    "SET event_closed_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+    "WHERE event_id = $1 AND event_closed_at IS NULL"
+)
+
+REBASE_PLAN_UPSERT_PG_SQL = (
+    "INSERT INTO ops.canonical_adjusted_rebase_repairs_v1 ("
+    "run_id, event_id, business_date, window_start, status, "
+    "rebased_total, repaired_count, remaining_count, "
+    "repair_statements, remaining_statements_estimate, "
+    "anchor_dates_json, kbreak_dates_json, repaired_symbols_json"
+    ") VALUES ($1, $2, $3, $4, 'planned', $5, $6, $7, $8, $9, $10, $11, $12) "
+    "ON CONFLICT(run_id) DO UPDATE SET "
+    "event_id=EXCLUDED.event_id, business_date=EXCLUDED.business_date, "
+    "window_start=EXCLUDED.window_start, status='planned', "
+    "rebased_total=EXCLUDED.rebased_total, repaired_count=EXCLUDED.repaired_count, "
+    "remaining_count=EXCLUDED.remaining_count, repair_statements=EXCLUDED.repair_statements, "
+    "remaining_statements_estimate=EXCLUDED.remaining_statements_estimate, "
+    "anchor_dates_json=EXCLUDED.anchor_dates_json, kbreak_dates_json=EXCLUDED.kbreak_dates_json, "
+    "repaired_symbols_json=EXCLUDED.repaired_symbols_json, "
+    "applied_at=NULL, labels_done_at=NULL, event_closed_at=NULL"
+)
+
+REBASE_MARK_APPLIED_CLOSE_PG_SQL = (
+    "UPDATE ops.canonical_adjusted_rebase_repairs_v1 "
+    "SET status = 'applied', "
+    "applied_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), "
+    "event_closed_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+    "WHERE run_id = $1"
+)
+
+REBASE_MARK_APPLIED_OPEN_PG_SQL = (
+    "UPDATE ops.canonical_adjusted_rebase_repairs_v1 "
+    "SET status = 'applied', "
+    "applied_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+    "WHERE run_id = $1"
+)
+
+REBASE_MARK_WRITE_FAILED_PG_SQL = (
+    "UPDATE ops.canonical_adjusted_rebase_repairs_v1 "
+    "SET status = 'write_failed' WHERE run_id = $1"
+)
+
+
 if __name__ == "__main__":
     sys.exit(main())

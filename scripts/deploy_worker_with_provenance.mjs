@@ -111,3 +111,55 @@ run(process.execPath, [
   '--tag', sourceSha,
   '--message', `source=${sourceSha},scheduler=${schedulerSha256}`,
 ], { cwd: workerDir })
+
+// ============================================================================
+// Card #955 Item B (955-tool active CI/CD) — Additive PG-Native SQL Constants
+// ============================================================================
+
+export const DEPLOY_PREFLIGHT_OPS_TICKETS_PG_SQL =
+  'SELECT ticket_id FROM ops.scheduler_execution_tickets_v1 ORDER BY ticket_id ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_CORE_MARKET_RISK_QUALITY_PG_SQL =
+  'SELECT date, schema_version, status, known_score, upper_score, json, checksum FROM core.market_risk_quality_v1 ORDER BY date ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_MARKET_REGIME_REVISIONS_PG_SQL =
+  'SELECT run_date, state_checksum, state_json, computed_at, recorded_at FROM market.market_regime_state_revisions_v1 ORDER BY run_date ASC, state_checksum ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_MARKET_MOMENTUM_POOL_DEF_PG_SQL =
+  'SELECT pool_definition FROM market.screener_momentum_snapshots ORDER BY date ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_PAPER_INTRADAY_NAV_RISK_PG_SQL =
+  'SELECT account_id, trade_date, peak_nav, last_nav, halted, updated_at FROM paper.paper_intraday_nav_risk_v1 ORDER BY account_id ASC, trade_date ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_OPS_ARTIFACT_DELETION_CLAIMS_PG_SQL =
+  'SELECT artifact_id, owner_id, lease_until, next_attempt_at, status FROM ops.artifact_deletion_claims_v1 ORDER BY artifact_id ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_LEARNING_S12_COLD_BATCHES_PG_SQL =
+  'SELECT artifact_id, source_checksum, projection_checksum FROM learning.s12_replay_cold_batches_v1 ORDER BY artifact_id ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_LEARNING_S12_COLD_IDENTITIES_PG_SQL =
+  'SELECT id, row_checksum, producer_checksum FROM learning.s12_replay_cold_identities_v1 ORDER BY id ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_LEARNING_S12_COLD_REWARDS_PG_SQL =
+  'SELECT r.signal_date, r.outcome_known_date, b.cost_bps FROM learning.s12_replay_cold_rewards_v1 r JOIN learning.s12_replay_cold_batches_v1 b USING (artifact_id) ORDER BY r.artifact_id ASC, r.signal_date ASC, r.outcome_known_date ASC, r.engine_signature ASC LIMIT 0'
+
+export const DEPLOY_PREFLIGHT_OPS_ALLOCATOR_INDEX_PG_SQL = `
+SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS sql
+  FROM pg_catalog.pg_index i
+  JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+  JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace
+ WHERE n.nspname = 'ops'
+   AND tc.relname = 'artifact_hard_references'
+   AND ic.relname = 'idx_allocator_forecast_active_refs_v1'
+   AND i.indisvalid
+`.trim()
+
+export function isValidAllocatorForecastIndexPgDef(indexdef) {
+  const normalized = String(indexdef ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+  // Exact tail, like the D1 check: an extra predicate or `active = 10` is a different partial index.
+  return normalized.startsWith('create index idx_allocator_forecast_active_refs_v1 on ops.artifact_hard_references ')
+    && normalized.endsWith(
+      "(owner_id, artifact_id) where ((owner_type = 'allocator_ev_forecast_run'::text) and (active = 1))",
+    )
+}

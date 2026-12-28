@@ -1,11 +1,13 @@
 import { dailyPlanOwner, restrictDailyExecutionPlan } from './paperDailyPlanRuntime'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { runWithMaintenanceLease, isMaintenanceLeaseBusy } from './maintenanceLease'
-import { scopedPaperAccountId } from './paperExecutionScope'
+import { paperAccountId, scopedPaperAccountId } from './paperExecutionScope'
 import { replanPrivateL4 } from './l4PrivateExecution'
 import type { Bindings } from '../types'
 import { controllerFetch } from './controllerClient'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { PgD1AdapterError, PgSqlMissingError } from './pgD1Adapter'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 
 /** Persist a veto before removing pending buys; delivery may safely retry. */
 export async function requestL4Replan(env: Bindings, planId: string, vetoSymbols: string[], reason: string, weightCaps: Record<string,number> = {}) {
@@ -14,8 +16,16 @@ export async function requestL4Replan(env: Bindings, planId: string, vetoSymbols
   const payload = JSON.stringify(request)
   const id = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(payload))))
     .map(b=>b.toString(16).padStart(2,'0')).join('')
-  await paperDomainDatabase(env).prepare('INSERT INTO l4_replan_outbox_v1(request_id,source_plan_id,request_json) VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING')
-    .bind(id,planId,payload).run()
+  await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(paperAccountId())],
+    async () => {
+      await paperDomainDatabase(env).prepare('INSERT INTO l4_replan_outbox_v1(request_id,source_plan_id,request_json) VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING')
+        .bind(id,planId,payload).run()
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
   return id
 }
 
@@ -57,16 +67,25 @@ export async function flushL4Replans(
 
 async function flushL4ReplansOwned(env: Bindings, signalDate: string): Promise<boolean> {
   const db = paperDomainDatabase(env)
-  await db.prepare("UPDATE l4_replan_outbox_v1 SET status='expired' WHERE status='pending' AND source_plan_id IN (SELECT plan_id FROM l4_portfolio_plans_v1 WHERE signal_date<?)")
-    .bind(signalDate).run()
-  // Debate is advisory. Expire legacy requests before they can alter a plan.
-  await db.prepare("UPDATE l4_replan_outbox_v1 SET status='expired' WHERE status='pending' AND substr(json_extract(request_json,'$.reason'),1,7)='debate_'").run()
-  const { results } = await db.prepare("SELECT o.request_id,o.request_json FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE o.status='pending' AND p.signal_date=? ORDER BY o.created_at,o.request_id")
-    .bind(signalDate).all<ReplanRow>()
+  const results = await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(paperAccountId())],
+    async () => {
+      await db.prepare("UPDATE l4_replan_outbox_v1 SET status='expired' WHERE status='pending' AND source_plan_id IN (SELECT plan_id FROM l4_portfolio_plans_v1 WHERE signal_date<?)")
+        .bind(signalDate).run()
+      // Debate is advisory. Expire legacy requests before they can alter a plan.
+      await db.prepare("UPDATE l4_replan_outbox_v1 SET status='expired' WHERE status='pending' AND substr(json_extract(request_json,'$.reason'),1,7)='debate_'").run()
+      const { results: pendingRows } = await db.prepare("SELECT o.request_id,o.request_json FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE o.status='pending' AND p.signal_date=? ORDER BY o.created_at,o.request_id")
+        .bind(signalDate).all<ReplanRow>()
+      return pendingRows
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
   if (!results.length) return true
+  let result: { status?: string; plan_id?: string }
   try {
     const request = mergeRequests(results)
-    let result: { status?: string; plan_id?: string }
     if (dailyPlanOwner(env)) {
       // One frozen candidate set: deliver reductions, never call an optimizer.
       if (results.some(row=>JSON.parse(row.request_json).plan_id!==request.plan_id)) throw new Error('daily_plan_mixed_sources')
@@ -91,11 +110,29 @@ async function flushL4ReplansOwned(env: Bindings, signalDate: string): Promise<b
     if (result.status !== 'replanned' || !/^[a-f0-9]{64}$/.test(result.plan_id ?? '')) throw new Error('receipt_missing')
     // Complete only the captured request IDs; arrivals during execution belong
     // to the next information batch and must not be silently acknowledged.
-    await db.batch(results.map(row => db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=?,attempts=attempts+1,last_error=NULL WHERE request_id=? AND status='pending'")
-      .bind(result.plan_id!, row.request_id)))
-  } catch {
-    await db.batch(results.map(row => db.prepare("UPDATE l4_replan_outbox_v1 SET attempts=attempts+1,last_error='delivery_failed' WHERE request_id=? AND status='pending'")
-      .bind(row.request_id)))
+    // Stays inside the try: a failed D1 completion is recorded as delivery_failed and buys wait.
+    await withDomainTransaction(
+      env,
+      'paper',
+      [paperAccountHeadLock(paperAccountId())],
+      async () => {
+        await db.batch(results.map(row => db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=?,attempts=attempts+1,last_error=NULL WHERE request_id=? AND status='pending'")
+          .bind(result.plan_id!, row.request_id)))
+      },
+      { onLockTimeout: 'fail_fast' },
+    )
+  } catch (err) {
+    if (err instanceof PgD1AdapterError || err instanceof PgSqlMissingError) throw err
+    await withDomainTransaction(
+      env,
+      'paper',
+      [paperAccountHeadLock(paperAccountId())],
+      async () => {
+        await db.batch(results.map(row => db.prepare("UPDATE l4_replan_outbox_v1 SET attempts=attempts+1,last_error='delivery_failed' WHERE request_id=? AND status='pending'")
+          .bind(row.request_id)))
+      },
+      { onLockTimeout: 'fail_fast' },
+    )
     return false
   }
   const remaining = await db.prepare("SELECT COUNT(*) AS n FROM l4_replan_outbox_v1 o JOIN l4_portfolio_plans_v1 p ON p.plan_id=o.source_plan_id WHERE o.status='pending' AND p.signal_date=?")

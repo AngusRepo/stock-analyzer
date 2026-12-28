@@ -1,5 +1,5 @@
 import { rotationDecision } from './paperRotationAudit'
-import { swingExitEvaluator } from './paperSwingRuntime'
+import { isSwingDailyEvidenceError, swingExitEvaluator } from './paperSwingRuntime'
 import { swingExitRules } from './paperSwingPolicy'
 import { readSwingState, writeSwingState } from './paperSwingLifecycle'
 import { readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
@@ -708,7 +708,28 @@ async function runPostExitDiscipline(
 }
 
 export const SELL_FAILURE_ALERT_DEDUP_PREFIX = 'paper:sell_failure_alert:v1:'
+export const SWING_EVIDENCE_ALERT_DEDUP_PREFIX = 'paper:swing_evidence_alert:v1:'
 const SELL_FAILURE_ALERT_DEDUP_TTL_SECONDS = 86_400
+
+async function sendSymbolDiscordAlertOnce(
+  env: Bindings,
+  dedupPrefix: string,
+  tradeDate: string,
+  symbol: string,
+  message: string,
+): Promise<boolean> {
+  const dedupKey = `${dedupPrefix}${paperAccountId()}:${tradeDate}:${symbol}`
+  try {
+    if (await env.KV.get(dedupKey)) return false
+  } catch { /* unreadable dedup state must not hide the alert */ }
+  // Only a delivered alert uses up the day's one message; a Discord error is tried again on the next failure.
+  const delivered = await sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, message).catch(() => false)
+  if (!delivered) return false
+  try {
+    await env.KV.put(dedupKey, '1', { expirationTtl: SELL_FAILURE_ALERT_DEDUP_TTL_SECONDS })
+  } catch { /* worst case: one more alert */ }
+  return true
+}
 
 /**
  * SPEC §4.1 #4 & #5: Emit a Discord alert for ANY sell failure (lock or non-lock),
@@ -721,17 +742,20 @@ export async function sendSellFailureDiscordAlertOnce(
   symbol: string,
   message: string,
 ): Promise<boolean> {
-  const dedupKey = `${SELL_FAILURE_ALERT_DEDUP_PREFIX}${paperAccountId()}:${tradeDate}:${symbol}`
-  try {
-    if (await env.KV.get(dedupKey)) return false
-  } catch { /* unreadable dedup state must not hide the alert */ }
-  // Only a delivered alert uses up the day's one message; a Discord error is tried again on the next failure.
-  const delivered = await sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, message).catch(() => false)
-  if (!delivered) return false
-  try {
-    await env.KV.put(dedupKey, '1', { expirationTtl: SELL_FAILURE_ALERT_DEDUP_TTL_SECONDS })
-  } catch { /* worst case: one more alert */ }
-  return true
+  return sendSymbolDiscordAlertOnce(env, SELL_FAILURE_ALERT_DEDUP_PREFIX, tradeDate, symbol, message)
+}
+
+/**
+ * Separate daily dedup bucket for swing daily-evidence read/write failures so a daily-evidence
+ * error never consumes the symbol's once-per-day sell-failure alert.
+ */
+export async function sendSwingEvidenceFailureDiscordAlertOnce(
+  env: Bindings,
+  tradeDate: string,
+  symbol: string,
+  message: string,
+): Promise<boolean> {
+  return sendSymbolDiscordAlertOnce(env, SWING_EVIDENCE_ALERT_DEDUP_PREFIX, tradeDate, symbol, message)
 }
 
 /** A refreshed book is used only when it fills every share the order was built for; otherwise keep the held quote. */
@@ -1311,7 +1335,10 @@ export async function runEODExit(
     const currentPrice = quote.last
 
     const atr14 = exitAtrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+    let decision = await evaluateSwingExit(pos,currentPrice,{
+      riskSellPending: eodDeRiskSymbols.has(String(pos.symbol)),
+      ...(pass === 1 ? { lockTimeoutMs: DEFAULT_SELL_PASS1_LOCK_TIMEOUT_MS, maxRetries: 0 } : {}),
+    }) ?? checkExitConditions(
       pos,
       currentPrice,
       atr14,
@@ -1624,10 +1651,17 @@ export async function runEODExit(
         pass2RetryPositions.push(pos)
         return
       }
-      const alertMsg = `[EODExit/W3] sell failed for ${pos.symbol} (${sold ? 'sold_but_followup_failed' : isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
+      const isSwingEvidenceErr = isSwingDailyEvidenceError(error)
+      const alertMsg = isSwingEvidenceErr
+        ? `[EODExit/W3] swing daily evidence failed for ${pos.symbol} (${isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
+        : `[EODExit/W3] sell failed for ${pos.symbol} (${sold ? 'sold_but_followup_failed' : isLockErr ? 'lock_timeout_exhausted' : 'holding_exception'}): ${msg}; continuing remaining holdings.`
       console.error(alertMsg)
       failedSymbols.push(pos.symbol)
-      failureAlerts.push(sendSellFailureDiscordAlertOnce(env, eodToday, pos.symbol, alertMsg)) // awaited after every sell
+      failureAlerts.push(
+        isSwingEvidenceErr
+          ? sendSwingEvidenceFailureDiscordAlertOnce(env, eodToday, pos.symbol, alertMsg)
+          : sendSellFailureDiscordAlertOnce(env, eodToday, pos.symbol, alertMsg),
+      ) // awaited after every sell
       await recordPaperExecutionEvent(env, {
         tradeDate: eodToday,
         symbol: pos.symbol,
@@ -2081,7 +2115,7 @@ export async function pollIntradayStopLoss(
 
     holdingStage = 'evaluate_exit'
     const atr14 = atrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+    let decision = await evaluateSwingExit(pos,currentPrice,{ riskSellPending: intradayDeRiskSymbols.has(String(pos.symbol)) }) ?? checkExitConditions(
       pos,
       currentPrice,
       atr14,
@@ -2655,12 +2689,22 @@ export async function pollIntradayStopLoss(
       const msg = error instanceof Error ? error.message : String(error)
       if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
       const isLockErr = isPgRetryableLockError(error)
+      const isSwingEvidenceErr = isSwingDailyEvidenceError(error)
       console.error(`[Intraday] holding exit exception for ${pos.symbol} at ${holdingStage}: ${msg}`)
-      const alertMsg = isLockErr
-        ? `[Intraday/W3] sell lock timeout exhausted for ${pos.symbol} at ${holdingStage}: ${msg}; continuing remaining holdings.`
-        : `[Intraday/W3] sell failed for ${pos.symbol} at ${holdingStage} (holding_exception): ${msg}; continuing remaining holdings.`
+      const alertMsg = isSwingEvidenceErr
+        ? `[Intraday/W3] swing daily evidence failed for ${pos.symbol} at ${holdingStage}: ${msg}; continuing remaining holdings.`
+        : isLockErr
+          ? `[Intraday/W3] sell lock timeout exhausted for ${pos.symbol} at ${holdingStage}: ${msg}; continuing remaining holdings.`
+          : `[Intraday/W3] sell failed for ${pos.symbol} at ${holdingStage} (holding_exception): ${msg}; continuing remaining holdings.`
       // A failed high-water-mark write is not a missed sell; it must not use up the symbol's one alert today.
-      if (holdingStage !== 'hold_update') failureAlerts.push(sendSellFailureDiscordAlertOnce(env, intradayToday, pos.symbol, alertMsg))
+      // Likewise, swing daily-evidence failures use a separate dedup key so they never consume the sell-failure alert.
+      if (holdingStage !== 'hold_update') {
+        failureAlerts.push(
+          isSwingEvidenceErr
+            ? sendSwingEvidenceFailureDiscordAlertOnce(env, intradayToday, pos.symbol, alertMsg)
+            : sendSellFailureDiscordAlertOnce(env, intradayToday, pos.symbol, alertMsg),
+        )
+      }
       await recordPaperExecutionEvent(env, {
         tradeDate: intradayToday,
         symbol: pos.symbol,

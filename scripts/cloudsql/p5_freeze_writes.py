@@ -49,6 +49,11 @@ PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC = 120.0
 # CR r4 SA G.2: Emergency rollback with non-empty queue writes freeze flag first, waits >=120s,
 # then waits at most 15 minutes (900s) for queues to drain before stopping frozen & notifying Wei.
 EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC = 900.0
+# Each prod poll makes gcloud and Cloudflare calls; polling without a pause runs into the API rate limit, and a
+# refused read stops the freeze.
+PROD_DRAIN_POLL_INTERVAL_SEC = 10.0
+# Cloudflare answers Python's default User-Agent with 403 (error 1010) in front of the Workers.
+HTTP_USER_AGENT = "stockvision-m1c-tool/1.0"
 REQUIRED_WRITER_PROBES: tuple[str, ...] = (
     "cloud_run_jobs",
     "cloudflare_queues",
@@ -317,7 +322,7 @@ def probe_http_inflight_endpoint(
     clean_url = str(url or "").strip()
     if not clean_url:
         raise WriteFreezeProbeUnknownError(f"{probe_name}_probe_unconfigured: status URL missing")
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT}
     if bearer_token:
         headers[auth_header] = f"Bearer {bearer_token}" if auth_header == "Authorization" else bearer_token
     req = urllib.request.Request(clean_url, method="GET", headers=headers)
@@ -419,7 +424,7 @@ def probe_worker_pg_ready(*, probe_name: str, url: str | None, headers: Mapping[
     """
     if not str(url or "").strip():
         raise WriteFreezeProbeUnknownError(f"{probe_name}_pg_ready_unconfigured: status URL missing")
-    req = urllib.request.Request(str(url).strip(), method="GET", headers={"Accept": "application/json", **headers})
+    req = urllib.request.Request(str(url).strip(), method="GET", headers={"Accept": "application/json", "User-Agent": HTTP_USER_AGENT, **headers})
     try:
         with (opener or urllib.request.urlopen)(req, timeout=30) as resp:
             body = json.loads(resp.read().decode("utf-8"))
@@ -434,16 +439,20 @@ def probe_worker_pg_ready(*, probe_name: str, url: str | None, headers: Mapping[
 
 
 def build_prod_worker_pg_ready_check(
-    *, worker_status_url: str | None, monitoring_status_url: str | None, opener: Callable[..., Any] | None = None
+    *,
+    worker_health_url: str | None,
+    monitoring_status_url: str | None,
+    opener: Callable[..., Any] | None = None,
+    cloud_run_check: Callable[[], None] | None = None,
 ) -> Callable[[], None]:
-    """Both Workers: the main one by service token, the monitoring one behind Cloudflare Access."""
+    """Both Workers (main `/api/health`, monitoring `/v1/cicd/status` behind Cloudflare Access), then Cloud Run."""
     env = os.environ.get
 
     def check() -> None:
         probe_worker_pg_ready(
             probe_name="main_worker",
-            url=worker_status_url or env("STOCKVISION_WORKER_FREEZE_STATUS_URL"),
-            headers={"Authorization": f"Bearer {env('STOCKVISION_ADMIN_API_TOKEN', '')}"},
+            url=worker_health_url or env("STOCKVISION_WORKER_HEALTH_URL"),  # public route: no token is sent
+            headers={},
             opener=opener,
         )
         probe_worker_pg_ready(
@@ -455,8 +464,69 @@ def build_prod_worker_pg_ready_check(
             },
             opener=opener,
         )
+        if cloud_run_check is not None:
+            cloud_run_check()
 
     return check
+
+
+def read_cloud_run_env_ro(
+    *,
+    names: Sequence[str],
+    service_name: str = "ml-controller",
+    region: str = "asia-east1",
+    cmd_runner: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
+) -> dict[str, dict[str, str | None]]:
+    """Read-only: the values of `names` (only those) on the controller service and on every Cloud Run Job."""
+    from p5_infra_prereqs_probe import _run_ro_command
+
+    run = cmd_runner or _run_ro_command
+
+    def _doc(cmd: list[str], kind: type) -> Any:
+        rc, out, err = run(cmd)
+        try:
+            doc = json.loads(out) if rc == 0 else None
+        except ValueError:
+            doc = None
+        if not isinstance(doc, kind) or not doc:
+            raise WriteFreezeProbeUnknownError(f"cloud_run_env_unreadable:{common.sanitize_text(err)[:160]}")
+        return doc
+
+    def _env(pod_spec: Any) -> dict[str, str | None]:
+        containers = (pod_spec or {}).get("containers") if isinstance(pod_spec, dict) else None
+        if not containers:
+            raise WriteFreezeProbeUnknownError("cloud_run_env_unreadable:no_containers")
+        found: dict[str, str | None] = dict.fromkeys(names)
+        for cont in containers:
+            for entry in cont.get("env") or []:
+                if entry.get("name") in found:
+                    found[entry["name"]] = str(entry.get("value", "<secret-ref>"))
+        return found
+
+    svc = _doc(["gcloud", "run", "services", "describe", service_name, f"--region={region}", "--format=json"], dict)
+    jobs = _doc(["gcloud", "run", "jobs", "list", f"--region={region}", "--format=json"], list)
+    out = {f"service:{service_name}": _env(((svc.get("spec") or {}).get("template") or {}).get("spec"))}
+    for job in jobs:
+        execution = (((job.get("spec") or {}).get("template") or {}).get("spec") or {}).get("template") or {}
+        out[f"job:{(job.get('metadata') or {}).get('name')}"] = _env(execution.get("spec"))
+    return out
+
+
+def assert_cloud_run_strict(**kw: Any) -> None:
+    """Card #958: the controller and every Job must run with `DB_ROUTING_STRICT=true` before a domain moves to PG."""
+    env = read_cloud_run_env_ro(names=("DB_ROUTING_STRICT",), **kw)
+    bad = sorted(k for k, v in env.items() if str(v["DB_ROUTING_STRICT"]).strip().lower() != "true")
+    if bad:
+        raise WriteFreezeProbeUnknownError(f"cloud_run_strict_not_true:{bad}")
+
+
+def assert_cloud_run_kv_fallback_removed(**kw: Any) -> None:
+    """SPEC 8.4: with `DB_ROUTING_KV_FALLBACK` still deployed, a KV read failure sends writes back to PG after the rollback."""
+    env = read_cloud_run_env_ro(names=("DB_ROUTING_KV_FALLBACK",), **kw)
+    bad = sorted(k for k, v in env.items() if str(v["DB_ROUTING_KV_FALLBACK"] or "").strip())
+    if bad:
+        raise WriteFreezeProbeUnknownError(f"db_routing_kv_fallback_still_deployed:{bad}")
+
 
 
 def probe_worker_running_tickets_d1(
@@ -1205,6 +1275,7 @@ def run_freeze_writes(
                 drain_polls, drain_elapsed_sec = wait_for_inflight_drain(
                     _prod_combined_probe,
                     timeout_sec=eff_drain_timeout,
+                    poll_interval_sec=PROD_DRAIN_POLL_INTERVAL_SEC,
                     sleeper=sleeper,
                     clock=clock,
                 )

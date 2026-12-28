@@ -1092,6 +1092,8 @@ def test_rollback_over_sla_leaves_a_receipt_saying_routing_moved(tmp_path: Path)
         )
     receipt = json.loads(out.read_text(encoding="utf-8"))
     assert receipt["status"] == "ROLLED_BACK_SLA_MISSED" and receipt["routing_flipped_to_d1"] is True
+    # Routing already points at D1, so the full compare must have run before the error is raised.
+    assert receipt["pre_unfreeze_full_table_compare"]["exact_match"] is True
     assert json.loads(kv["db:routing:v1:core"])["mode"] == "d1_only"
 
 

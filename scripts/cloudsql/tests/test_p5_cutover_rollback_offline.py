@@ -549,7 +549,7 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
         "target": "formal",
         "raw_output_sha256": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
     }
-    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "premarket_latency", "infra_prereqs"):
+    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "w5_prev_day", "premarket_latency", "infra_prereqs"):
         (rdir / f"{name}_raw.json").write_text("{}", encoding="utf-8")
     (rdir / "export_import_receipt.json").write_text(
         json.dumps(
@@ -626,6 +626,7 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
                 "extrapolated_full_day_sec": 420.0,
                 "extrapolated_from_rows": 50000,
                 "mutated_rows": 1200,
+                "pre_flip_compare_requests": 300,
                 "d1_batch_latency_source": "measured",
                 "reconciliation_diff_count": 0,
             }
@@ -643,6 +644,16 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
         ),
         encoding="utf-8",
     )
+    (rdir / "w5_prev_day_receipt.json").write_text(json.dumps({
+            **ext_env,
+            "schema_version": verify_cutover.W5_PREV_DAY_SCHEMA_VERSION,
+            "target": "local_replay",
+            "trading_days": ["2027-01-08"],
+            "unexplained_diffs": 0,
+            "cutover_verdict": "GO",
+            "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
+            "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+        }), encoding="utf-8")
     (rdir / "premarket_latency_receipt.json").write_text(
         json.dumps(
             {
@@ -861,7 +872,7 @@ def test_sa11_preseed_and_strict_precondition_and_retry_readback(tmp_path: Path)
 
 
 def test_sa10_partial_switch_never_auto_rolls_back_and_writes_incomplete_receipt(tmp_path: Path) -> None:
-    kv = _preseeded_kv()
+    kv = {**_preseeded_kv(), common.ROUTING_STRICT_KEY: "true"}
     out = tmp_path / "switch.json"
 
     def put(key: str, value: str) -> None:
@@ -880,6 +891,7 @@ def test_sa10_partial_switch_never_auto_rolls_back_and_writes_incomplete_receipt
             kv_put=put,
             freeze_check_fn=lambda: 0,
             worker_pg_ready_fn=lambda: None,
+            r4_d1_receipt_sha256="0" * 64,
             verify_receipt=_go_receipt(),
             readback_retry_timeout_sec=0.02,
             post_switch_ttl_wait_sec=0.0,
@@ -993,7 +1005,8 @@ def test_switch_rejects_split_mode_partial_go_receipt_and_stale_readback(tmp_pat
             require_verify_go=False,
         )
     # Readback mismatch caught:
-    with pytest.raises(switch_routing.RoutingReadbackError):
+    kv[common.ROUTING_STRICT_KEY] = "true"
+    with pytest.raises(switch_routing.RoutingReadbackError, match="SWITCH_INCOMPLETE"):
         switch_routing.run_switch_routing(
             domains=common.CUTOVER_DOMAIN_ORDER,
             mode="pg_only",
@@ -1004,6 +1017,7 @@ def test_switch_rejects_split_mode_partial_go_receipt_and_stale_readback(tmp_pat
             kv_put=lambda _k, _v: None,
             freeze_check_fn=lambda: 0,
             worker_pg_ready_fn=lambda: None,
+            r4_d1_receipt_sha256="0" * 64,
             verify_receipt=_go_receipt(),
             readback_retry_timeout_sec=0.02,
         )

@@ -332,6 +332,7 @@ def test_spec82_7_receipt_schemas_json_covers_all_6_external_receipts() -> None:
         "registry_receipt",
         "w5_parity_receipt",
         "prior_day_receipt",
+        "w5_prev_day_receipt",
         "premarket_latency_receipt",
         "infra_prereqs_receipt",
     }
@@ -400,6 +401,7 @@ def test_spec82_7_infra_prereqs_probe_ro_generates_valid_receipt_and_catches_fai
         ("registry_receipt.json", "registry_missing"),
         ("w5_parity_receipt.json", "w5_e2e_parity_3day"),
         ("prior_day_receipt.json", "prior_trading_day_clean"),
+        ("w5_prev_day_receipt.json", "prior_trading_day_clean"),
         ("premarket_latency_receipt.json", "premarket_latency_budget"),
         ("infra_prereqs_receipt.json", "db_routing_strict_precheck"),
     ],
@@ -430,7 +432,7 @@ def test_spec82_7_verify_cutover_strictly_rejects_bad_envelope_on_all_6_receipts
         "target": "formal",
         "raw_output_sha256": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
     }
-    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "premarket_latency", "infra_prereqs"):
+    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "w5_prev_day", "premarket_latency", "infra_prereqs"):
         (rdir / f"{name}_raw.json").write_text("{}", encoding="utf-8")
     docs = {
         "export_import_receipt.json": {
@@ -476,10 +478,21 @@ def test_spec82_7_verify_cutover_strictly_rejects_bad_envelope_on_all_6_receipts
             "extrapolated_full_day_sec": 420.0,
             "extrapolated_from_rows": 50000,
             "mutated_rows": 1200,
+            "pre_flip_compare_requests": 300,
             "d1_batch_latency_source": "measured",
             "reconciliation_diff_count": 0,
         },
         "prior_day_receipt.json": {**env, "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION, "trading_date": "2027-01-08", "failures": 0},
+        "w5_prev_day_receipt.json": {
+            **env,
+            "schema_version": verify_cutover.W5_PREV_DAY_SCHEMA_VERSION,
+            "target": "local_replay",
+            "trading_days": ["2027-01-08"],
+            "unexplained_diffs": 0,
+            "cutover_verdict": "GO",
+            "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
+            "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
+        },
         "premarket_latency_receipt.json": {
             **env,
             "schema_version": verify_cutover.PREMARKET_LATENCY_SCHEMA_VERSION,
@@ -714,6 +727,7 @@ def test_cr_r2_mut5_prod_rollback_enforces_paper_rollback_guard(tmp_path: Path, 
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"),
             writer_probes=QUIET,
             pg_retention_readback_fn=lambda: True,
+            kv_fallback_check_fn=lambda: None,
             paper_rollback_readback_payload=None,  # Missing paper guard!
             sleeper=lambda _s: None,
             out_path=tmp_path / "rb_prod.json",

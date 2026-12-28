@@ -1782,6 +1782,26 @@ def benchmark_changelog_trigger_overhead(
             finally:
                 conn.rollback()
 
+    def _server_trigger_ms(sql: str, *, seed: bool) -> float:
+        """Trigger time as PG itself reports it. The client difference also carries the proxy's network jitter."""
+        sample = rows_data[: min(200, len(rows_data))]
+        total = 0.0
+        with psycopg.connect(pg_dsn, autocommit=False) as conn:
+            try:
+                with conn.cursor() as cur:
+                    if seed:
+                        cur.executemany(ins_sql, sample)
+                    for row in sample:
+                        cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", row)
+                        plan = cur.fetchone()[0]
+                        plan = json.loads(plan) if isinstance(plan, str) else plan
+                        total += sum(
+                            float(t["Time"]) for t in plan[0].get("Triggers", ()) if t.get("Trigger Name") in _BENCH_TRIGGER_NAMES
+                        )
+                return round(total / len(sample), 6)
+            finally:
+                conn.rollback()
+
     results: dict[str, dict[str, Any]] = {}
     all_ok = True
     try:
@@ -1802,8 +1822,12 @@ def benchmark_changelog_trigger_overhead(
             delta_sec = max(0.0, med_wi - med_wo)
             per_stmt_ms = round((delta_sec * 1000.0) / float(single_row_stmts), 6)
             daily_batch_sec = round((delta_sec / float(single_row_stmts)) * float(eff_daily_batch), 4)
-            per_stmt_ok = per_stmt_ms <= max_per_stmt_ms
-            daily_batch_ok = daily_batch_sec <= max_daily_batch_sec
+            server_ms = _server_trigger_ms(
+                ins_sql if op_name == "single_row_insert" else upsert_sql, seed=op_name != "single_row_insert"
+            )
+            server_batch_sec = round(server_ms * eff_daily_batch / 1000.0, 4)
+            per_stmt_ok = max(per_stmt_ms, server_ms) <= max_per_stmt_ms
+            daily_batch_ok = max(daily_batch_sec, server_batch_sec) <= max_daily_batch_sec
             op_ok = per_stmt_ok and daily_batch_ok
             if not op_ok:
                 all_ok = False
@@ -1813,6 +1837,8 @@ def benchmark_changelog_trigger_overhead(
                 "median_without_trigger_ms": round(med_wo * 1000.0, 3),
                 "median_with_trigger_ms": round(med_wi * 1000.0, 3),
                 "overhead_per_stmt_ms": per_stmt_ms,
+                "server_trigger_ms_per_stmt": server_ms,
+                "client_noise_ms_per_stmt": round((max(wo) - min(wo)) * 1000.0 / single_row_stmts, 6),
                 "max_per_stmt_ms": max_per_stmt_ms,
                 "per_stmt_ok": per_stmt_ok,
                 "projected_daily_batch_overhead_sec": daily_batch_sec,

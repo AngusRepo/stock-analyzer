@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -284,6 +285,18 @@ def assert_verify_receipt_is_go(
         )
 
 
+def check_r4_d1_receipt(path: Path, expected_sha256: str | None, window: Sequence[str]) -> str:
+    """Card #958: the R4 receipt taken from D1 must be the file whose sha256 was written down, and hold both window ends."""
+    body = path.read_bytes()
+    sha = hashlib.sha256(body).hexdigest()
+    if sha != str(expected_sha256 or "").strip().lower().removeprefix("sha256:"):
+        raise CutoverGateNotGoError("REFUSED: R4 receipt sha256 differs from the recorded one")
+    missing = [d for d in window if d.encode() not in body]
+    if missing or not isinstance(json.loads(body), dict):
+        raise CutoverGateNotGoError(f"REFUSED: R4 receipt does not cover {missing or window}")
+    return sha
+
+
 class LocalFileKvStore:
     """Deterministic local JSON KV store for rehearsal and offline/live tests."""
 
@@ -540,6 +553,7 @@ def run_switch_routing(
     kv_put: Callable[[str, str], None],
     freeze_check_fn: Callable[[], Any] | None = None,
     worker_pg_ready_fn: Callable[[], Any] | None = None,
+    r4_d1_receipt_sha256: str | None = None,
     release_ref: str | None = None,
     set_strict: bool | None = None,
     require_strict_true: bool = False,
@@ -583,6 +597,10 @@ def run_switch_routing(
             raise CutoverGateNotGoError("REFUSED: prod cutover needs the three write-freeze status endpoints")
         if target == "prod" and apply and worker_pg_ready_fn is None:
             raise CutoverGateNotGoError("REFUSED: prod cutover needs both Workers' strict/Hyperdrive status")
+        if target == "prod":
+            require_strict_true = True  # the Workers' `pg_routing` answer does not replace the KV strict readback
+        if target == "prod" and apply and {"paper", "ops"} & set(target_domains) and r4_d1_receipt_sha256 is None:
+            raise CutoverGateNotGoError("REFUSED: paper/ops cutover needs the R4 receipt taken from D1 (card #958)")
 
     retry_timeout = (
         readback_retry_timeout_sec
@@ -819,6 +837,7 @@ def run_switch_routing(
         "strict_readback": strict_readback,
         "learning_mirror_queue_guard": mirror_queue_guard,
         "paper_rollback_guard": paper_guard_result,
+        "r4_d1_receipt_sha256": r4_d1_receipt_sha256,
         "post_switch_ttl_waited_sec": post_wait,
         "auto_rollback_attempted": False,
         "elapsed_sec": round(time.monotonic() - t0, 4),
@@ -1000,7 +1019,11 @@ def main(argv: list[str] | None = None) -> int:
     p_cut.add_argument("--worker-freeze-status-url", default=None)
     p_cut.add_argument("--controller-freeze-status-url", default=None)
     p_cut.add_argument("--gateway-freeze-status-url", default=None)
-    p_cut.add_argument("--monitoring-status-url", default=None, help="Monitoring Worker status URL reporting `pg_routing`")
+    p_cut.add_argument("--worker-health-url", default=None, help="Main Worker /api/health URL reporting `pg_routing`")
+    p_cut.add_argument("--monitoring-status-url", default=None, help="Monitoring Worker /v1/cicd/status URL reporting `pg_routing`")
+    p_cut.add_argument("--r4-d1-receipt", type=Path, default=None, help="Full R4 receipt read from D1 before the cutover")
+    p_cut.add_argument("--r4-d1-receipt-sha256", default=None, help="Its sha256 as written down when it was taken")
+    p_cut.add_argument("--r4-window", default="2026-12-24,2027-01-08", help="First and last trading day the R4 receipt must hold")
     p_cut.add_argument("--skip-verify-receipt-check", action="store_true")
     p_cut.add_argument("--set-strict", choices=("true", "false"), default=None)
     p_cut.add_argument("--require-strict-true", action="store_true")
@@ -1080,7 +1103,9 @@ def main(argv: list[str] | None = None) -> int:
                     expected_freeze_version=frz["write_freeze_version"],
                 )["admin_apis"]
                 worker_pg_ready_fn = freeze_mod.build_prod_worker_pg_ready_check(
-                    worker_status_url=args.worker_freeze_status_url, monitoring_status_url=args.monitoring_status_url
+                    worker_health_url=args.worker_health_url,
+                    monitoring_status_url=args.monitoring_status_url,
+                    cloud_run_check=freeze_mod.assert_cloud_run_strict,
                 )
             res = run_switch_routing(
                 domains=domains,
@@ -1092,6 +1117,11 @@ def main(argv: list[str] | None = None) -> int:
                 kv_put=kv_put,
                 freeze_check_fn=freeze_check_fn,
                 worker_pg_ready_fn=worker_pg_ready_fn,
+                r4_d1_receipt_sha256=(
+                    check_r4_d1_receipt(args.r4_d1_receipt, args.r4_d1_receipt_sha256, args.r4_window.split(","))
+                    if args.r4_d1_receipt is not None
+                    else None
+                ),
                 release_ref=args.release_ref,
                 set_strict=set_strict,
                 require_strict_true=bool(args.require_strict_true),

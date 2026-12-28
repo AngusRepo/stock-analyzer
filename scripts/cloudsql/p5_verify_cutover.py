@@ -59,8 +59,10 @@ STRICT_PRECHECK_SCHEMA_VERSION = "stockvision-p5-strict-precheck-v1"
 SCOPE_AUDIT_SCHEMA_VERSION = "stockvision-p5-scope-audit-v1"
 REGISTRY_AUDIT_SCHEMA_VERSION = "stockvision-p5-registry-audit-v1"
 W5_PARITY_SCHEMA_VERSION = "stockvision-w5-e2e-parity-3day-v1"
+W5_PREV_DAY_SCHEMA_VERSION = "stockvision-w5-e2e-parity-prev-day-v1"
 PRIOR_DAY_SCHEMA_VERSION = "stockvision-p5-prior-day-health-v1"
 PREMARKET_LATENCY_SCHEMA_VERSION = "stockvision-p5-premarket-latency-v1"
+D1_COMPARE_PAGE_ROWS = 2000  # p5_pg_to_d1_backfill.STREAM_CHUNK_SIZE
 PREREQ_CHECKS_SCHEMA_VERSION = "stockvision-p5-infra-prereqs-v1"
 
 RECEIPT_SCHEMAS_PATH: Path = SCRIPT_DIR / "p5_receipt_schemas.json"
@@ -74,6 +76,7 @@ EXTERNAL_RECEIPT_MAX_AGE_HOURS: dict[str, int] = {
     "registry_receipt": 48,
     "w5_parity_receipt": 14 * 24,
     "prior_day_receipt": 48,
+    "w5_prev_day_receipt": 48,
     "premarket_latency_receipt": 14 * 24,
     "infra_prereqs_receipt": 24,
 }
@@ -358,6 +361,7 @@ def load_evidence_from_raw_receipts(
     w5_parity_receipt_path: Path | None = None,
     rollback_drill_receipt_path: Path | None = None,
     prior_day_receipt_path: Path | None = None,
+    w5_prev_day_receipt_path: Path | None = None,
     premarket_latency_receipt_path: Path | None = None,
     strict_precheck_receipt_path: Path | None = None,
     infra_prereqs_receipt_path: Path | None = None,
@@ -377,6 +381,7 @@ def load_evidence_from_raw_receipts(
         ("registry_receipt", registry_receipt_path),
         ("w5_parity_receipt", w5_parity_receipt_path),
         ("prior_day_receipt", prior_day_receipt_path),
+        ("w5_prev_day_receipt", w5_prev_day_receipt_path),
         ("premarket_latency_receipt", premarket_latency_receipt_path),
         ("infra_prereqs_receipt", infra_prereqs_receipt_path),
     ):
@@ -399,6 +404,7 @@ def load_evidence_from_raw_receipts(
         "w5_e2e_parity_3day": _read_json(w5_parity_receipt_path),
         "rollback_drill_receipt": _read_json(rollback_drill_receipt_path),
         "prior_trading_day": _read_json(prior_day_receipt_path),
+        "w5_prev_day": _read_json(w5_prev_day_receipt_path),
         "premarket_latency": _read_json(premarket_latency_receipt_path),
         "strict_precheck_receipt": _read_json(strict_precheck_receipt_path),
         "infra_prereqs_receipt": _read_json(infra_prereqs_receipt_path),
@@ -784,6 +790,17 @@ def evaluate_cutover_gates(
             drill_rows = rb.get("mutated_rows")
             if not (type(day_rows) is int and type(drill_rows) is int and day_rows >= max(drill_rows, 1)):
                 drill_problems.append("extrapolated_from_rows")
+            # execution and paper are read in full before the flip; a drill on a small copy sends far fewer requests.
+            loaded = {
+                str(t.get("domain")): t.get("rows_loaded")
+                for t in ((evidence.get("export_import_receipt") or {}).get("domain_timings") or ())
+                if isinstance(t, Mapping)
+            }
+            formal_rows = sum(int(loaded.get(d) or 0) for d in ("execution", "paper"))
+            need = -(-formal_rows // D1_COMPARE_PAGE_ROWS)
+            sent = rb.get("pre_flip_compare_requests")
+            if not (type(sent) is int and sent >= max(need, 1)):
+                drill_problems.append("pre_flip_compare_requests_below_formal_size")
         extrap_ok = not raw_mode
         if extrapolated is not None:
             extrap_ok = (
@@ -840,8 +857,34 @@ def evaluate_cutover_gates(
         )
         failures = prior.get("failures")
         trading_date = str(prior.get("trading_date") or "").strip()
+        # SPEC 6.3 #2: the formal health check and the W5 replay of the same day are both needed.
+        w5_prev_problems: list[str] = []
+        if raw_mode:
+            prev = evidence.get("w5_prev_day")
+            if not isinstance(prev, Mapping):
+                w5_prev_problems = ["missing_w5_prev_day_receipt"]
+            else:
+                w5_prev_problems = validate_external_receipt_envelope(
+                    prev,
+                    receipt_name="w5_prev_day_receipt",
+                    raw_file_sha256=raw_shas.get("w5_prev_day_receipt"),
+                    raw_payload=raw_payloads.get("w5_prev_day_receipt"),
+                    check_raw_file=True,
+                    expected_schema_version=W5_PREV_DAY_SCHEMA_VERSION,
+                    diff_files_fn=diff_files_fn,
+                    changed_files_out=prior_changed_files,
+                )
+                verdicts, by_dom = prev.get("domain_verdicts") or {}, prev.get("unexplained_diffs_by_domain") or {}
+                if prev.get("trading_days") != [trading_date]:
+                    w5_prev_problems.append("trading_days")
+                if prev.get("cutover_verdict") != "GO" or not _is_int_zero(prev.get("unexplained_diffs")):
+                    w5_prev_problems.append("cutover_verdict")
+                w5_prev_problems += [
+                    f"domain:{d}" for d in target_domains if verdicts.get(d) != "GO" or not _is_int_zero(by_dom.get(d))
+                ]
         prior_ok = (
             not prior_problems
+            and not w5_prev_problems
             and _past_weekday(trading_date, 14) is not None
             and _is_int_zero(failures)
         )
@@ -852,6 +895,7 @@ def evaluate_cutover_gates(
                 "trading_date": trading_date,
                 "failures": failures,
                 "provenance_problems": prior_problems,
+                "w5_prev_day_problems": w5_prev_problems,
                 "changed_relevant_files": prior_changed_files,
             },
         )
@@ -1025,6 +1069,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w5-parity-receipt", type=Path, default=None)
     p.add_argument("--rollback-drill-receipt", type=Path, default=None)
     p.add_argument("--prior-day-receipt", type=Path, default=None)
+    p.add_argument("--w5-prev-day-receipt", type=Path, default=None)
     p.add_argument("--premarket-latency-receipt", type=Path, default=None)
     p.add_argument("--strict-precheck-receipt", type=Path, default=None)
     p.add_argument("--infra-prereqs-receipt", type=Path, default=None)
@@ -1050,6 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.w5_parity_receipt,
                 args.rollback_drill_receipt,
                 args.prior_day_receipt,
+                args.w5_prev_day_receipt,
                 args.premarket_latency_receipt,
                 args.strict_precheck_receipt,
                 args.infra_prereqs_receipt,
@@ -1063,6 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
                 w5_parity_receipt_path=args.w5_parity_receipt or (rdir / "w5_parity_receipt.json" if rdir else None),
                 rollback_drill_receipt_path=args.rollback_drill_receipt or (rdir / "rollback_drill_receipt.json" if rdir else None),
                 prior_day_receipt_path=args.prior_day_receipt or (rdir / "prior_day_receipt.json" if rdir else None),
+                w5_prev_day_receipt_path=args.w5_prev_day_receipt or (rdir / "w5_prev_day_receipt.json" if rdir else None),
                 premarket_latency_receipt_path=args.premarket_latency_receipt or (rdir / "premarket_latency_receipt.json" if rdir else None),
                 strict_precheck_receipt_path=args.strict_precheck_receipt or (rdir / "strict_precheck_receipt.json" if rdir else None),
                 infra_prereqs_receipt_path=args.infra_prereqs_receipt or (rdir / "infra_prereqs_receipt.json" if rdir else None),

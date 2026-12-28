@@ -86,6 +86,7 @@ def run_rollback_to_d1(
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     alert_fn: Callable[[Mapping[str, Any]], None] | None = None,
+    kv_fallback_check_fn: Callable[[], None] | None = None,
     location: str = "asia-east1",
     allow_custom_order: bool = False,
     extrapolate_full_day_rows: int | None = None,
@@ -108,6 +109,10 @@ def run_rollback_to_d1(
 
         if out_path is None:
             raise ValueError("REFUSED: prod rollback needs --out for its freeze and rollback receipts")
+        # SPEC 8.4: before anything is frozen or moved, the fallback that points at PG must be gone from Cloud Run.
+        if kv_fallback_check_fn is None:
+            raise freeze_mod.WriteFreezeProbeUnknownError("REFUSED: prod rollback needs the DB_ROUTING_KV_FALLBACK check")
+        kv_fallback_check_fn()
 
     t_rollback_start = time.monotonic()
     started_at_utc = common.utc_now_iso()
@@ -338,28 +343,6 @@ def run_rollback_to_d1(
         "sla_max_sec": max_rollback_sec,
         "sla_met": rollback_wall_clock_sec < max_rollback_sec,
     }
-    if rollback_wall_clock_sec >= max_rollback_sec:
-        if out_path is not None:
-            common.atomic_write_json(
-                out_path,
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "action": "apply" if apply else "plan",
-                    "target": target,
-                    "domains": ordered_domains,
-                    "routing_flipped_to_d1": bool(apply),
-                    "reconciliation_diff_count": reconcile_diff,
-                    "rollback_wall_clock_sec": rollback_wall_clock_sec,
-                    "sla_max_sec": max_rollback_sec,
-                    "sla_met": False,
-                    "step_timings": step_timings,
-                    "status": "ROLLED_BACK_SLA_MISSED",
-                },
-            )
-        raise RollbackSlaExceededError(
-            f"REFUSED: rollback wall-clock {rollback_wall_clock_sec}s exceeded SLA {max_rollback_sec}s"
-        )
-
     # ── Step 4B (CR r3 SA #3): Full-table exact 0-diff compare AFTER write-back finishes,
     #    BEFORE unfreezing / re-enabling schedulers! Must be 0-diff before Step 5 unfreeze! ──
     pre_unfreeze_compare: dict[str, Any] | None = None
@@ -382,6 +365,7 @@ def run_rollback_to_d1(
             "end_utc": common.utc_now_iso(),
             "elapsed_sec": round(time.monotonic() - s4b_t0, 4),
             "tables_checked": pre_unfreeze_compare["tables_checked"],
+            "d1_requests": pre_unfreeze_compare.get("d1_requests"),
             "diff_count": pre_unfreeze_compare["diff_count"],
             "exact_match": pre_unfreeze_compare["exact_match"],
             "status": pre_unfreeze_compare["status"],
@@ -406,6 +390,30 @@ def run_rollback_to_d1(
                 f"pre_unfreeze_full_table_diff_found:{pre_unfreeze_compare['diff_count']}:"
                 f"{json.dumps(pre_unfreeze_compare['diffs'][:10], ensure_ascii=False)}"
             )
+
+    # Too slow is reported only after the compare: routing already points at D1, and M1-c needs the answer to unfreeze.
+    if rollback_wall_clock_sec >= max_rollback_sec:
+        if out_path is not None:
+            common.atomic_write_json(
+                out_path,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "action": "apply" if apply else "plan",
+                    "target": target,
+                    "domains": ordered_domains,
+                    "routing_flipped_to_d1": bool(apply),
+                    "reconciliation_diff_count": reconcile_diff,
+                    "rollback_wall_clock_sec": rollback_wall_clock_sec,
+                    "sla_max_sec": max_rollback_sec,
+                    "sla_met": False,
+                    "pre_unfreeze_full_table_compare": step_timings.get("step4b_pre_unfreeze_full_table_compare"),
+                    "step_timings": step_timings,
+                    "status": "ROLLED_BACK_SLA_MISSED",
+                },
+            )
+        raise RollbackSlaExceededError(
+            f"REFUSED: rollback wall-clock {rollback_wall_clock_sec}s exceeded SLA {max_rollback_sec}s"
+        )
 
     # ── Step 5 (outside 30-min SLA per #798 §6 #7 & SA #9): Restore ONLY originally-enabled jobs ──
     resumed_d1_retention_jobs: list[str] = []
@@ -485,6 +493,8 @@ def run_rollback_to_d1(
         "pre_unfreeze_full_table_compare": (
             {
                 "tables_checked": pre_unfreeze_compare["tables_checked"],
+                "d1_requests": pre_unfreeze_compare.get("d1_requests"),
+                "estimated_sec": round(int(pre_unfreeze_compare.get("d1_requests") or 0) * effective_d1_batch_latency_sec, 2),
                 "diff_count": pre_unfreeze_compare["diff_count"],
                 "exact_match": pre_unfreeze_compare["exact_match"],
                 "status": pre_unfreeze_compare["status"],
@@ -600,6 +610,7 @@ def main(argv: list[str] | None = None) -> int:
             assumed_d1_batch_latency_sec=args.measured_d1_batch_latency_sec,
             pre_flip_compare_requests=args.pre_flip_compare_requests,
             pg_retention_readback_fn=(freeze_mod.all_retention_jobs_paused if args.target == "prod" else None),
+            kv_fallback_check_fn=(freeze_mod.assert_cloud_run_kv_fallback_removed if args.target == "prod" else None),
             rev=args.rev,
             out_path=args.out,
         )

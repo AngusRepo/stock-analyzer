@@ -415,7 +415,8 @@ class SqliteD1BatchWriter:
                             f"WHERE {q_col} >= ? AND {q_col} < ? AND {ks_where} "
                             f"ORDER BY {order_sql} LIMIT ?"
                         )
-                        params = [lo, hi, *ks_params, int(eff_page)]
+                        # Start at the last date seen: `lo` would re-read every earlier day on every page.
+                        params = [last_vals[0], hi, *ks_params, int(eff_page)]
                     rows = conn.execute(sql, params).fetchall()
                     for r in rows:
                         rec = {c: v for c, v in zip(cols, r)}
@@ -840,7 +841,8 @@ class D1RestBatchWriter:
                         f"WHERE {q_col} >= ? AND {q_col} < ? AND {ks_where} "
                         f"ORDER BY {order_sql} LIMIT ?"
                     )
-                    params = [lo, hi, *[_coerce_for_d1_rest_param(v) for v in ks_params], int(page_size)]
+                    # Start at the last date seen: `lo` would re-read every earlier day on every page.
+                    params = [last_vals[0], hi, *[_coerce_for_d1_rest_param(v) for v in ks_params], int(page_size)]
                 res = self._post_query(domain, {"sql": sql, "params": params})
                 rows = (res[0].get("results") or []) if res else []
                 for r in rows:
@@ -3246,6 +3248,7 @@ def run_pre_unfreeze_full_table_compare(
         backend = SqliteD1BatchWriter(sqlite_dir)
         owns_sqlite = True
 
+    requests_before = _backend_request_counter(backend)
     diffs: list[dict[str, Any]] = []
     tables_checked = 0
     try:
@@ -3299,6 +3302,7 @@ def run_pre_unfreeze_full_table_compare(
         "t0_utc": t0_utc,
         "domains": list(domains),
         "tables_checked": tables_checked,
+        "d1_requests": _backend_request_counter(backend) - requests_before,
         "diff_count": len(diffs),
         "diffs": diffs,
         "exact_match": len(diffs) == 0,

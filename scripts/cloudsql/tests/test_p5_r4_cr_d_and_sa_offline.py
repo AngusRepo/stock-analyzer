@@ -56,7 +56,7 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
     sha = git_sha or common.git_head_sha()
     raw_bytes = b'{"ok":true}'
     raw_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
-    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "premarket_latency", "infra_prereqs"):
+    for name in ("scope_audit", "registry", "w5_parity", "prior_day", "w5_prev_day", "premarket_latency", "infra_prereqs"):
         (rdir / f"{name}_raw.json").write_bytes(raw_bytes)
     env = {
         "git_sha": sha,
@@ -113,6 +113,7 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
             "extrapolated_full_day_sec": 420.0,
             "extrapolated_from_rows": 50000,
             "mutated_rows": 1200,
+            "pre_flip_compare_requests": 300,
             "d1_batch_latency_source": "measured",
             "reconciliation_diff_count": 0,
         },
@@ -121,6 +122,16 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
             "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION,
             "trading_date": "2026-12-25",
             "failures": 0,
+        },
+        "w5_prev_day_receipt.json": {
+            **env,
+            "schema_version": verify_cutover.W5_PREV_DAY_SCHEMA_VERSION,
+            "target": "local_replay",
+            "trading_days": ["2026-12-25"],
+            "unexplained_diffs": 0,
+            "cutover_verdict": "GO",
+            "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
+            "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         },
         "premarket_latency_receipt.json": {
             **env,
@@ -428,6 +439,7 @@ def test_sa1_trial_target_with_database_name_allowed_only_for_premarket(tmp_path
         w5_parity_receipt_path=rdir / "w5_parity_receipt.json",
         rollback_drill_receipt_path=rdir / "rollback_drill_receipt.json",
         prior_day_receipt_path=rdir / "prior_day_receipt.json",
+        w5_prev_day_receipt_path=rdir / "w5_prev_day_receipt.json",
         premarket_latency_receipt_path=rdir / "premarket_latency_receipt.json",
         strict_precheck_receipt_path=rdir / "strict_precheck_receipt.json",
         infra_prereqs_receipt_path=rdir / "infra_prereqs_receipt.json",
@@ -470,6 +482,7 @@ def test_sa2_semantic_git_sha_freshness_allows_irrelevant_changes_blocks_sensiti
         w5_parity_receipt_path=rdir / "w5_parity_receipt.json",
         rollback_drill_receipt_path=rdir / "rollback_drill_receipt.json",
         prior_day_receipt_path=rdir / "prior_day_receipt.json",
+        w5_prev_day_receipt_path=rdir / "w5_prev_day_receipt.json",
         premarket_latency_receipt_path=rdir / "premarket_latency_receipt.json",
         strict_precheck_receipt_path=rdir / "strict_precheck_receipt.json",
         infra_prereqs_receipt_path=rdir / "infra_prereqs_receipt.json",

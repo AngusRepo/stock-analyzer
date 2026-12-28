@@ -122,6 +122,40 @@
         }
       }
     },
+    "w5_prev_day_receipt": {
+      "schema_version": "stockvision-w5-e2e-parity-prev-day-v1",
+      "producer": "Card #991 (W5 single-day D1-vs-PG replay of the prior trading day)",
+      "filename": "w5_prev_day_receipt.json",
+      "gate_id": "prior_trading_day_clean",
+      "allowed_targets": ["local_replay"],
+      "require_database_name_when_trial": false,
+      "max_age_hours": 48,
+      "required_fields": {
+        "trading_days": {
+          "type": "array",
+          "min_items": 1,
+          "item_format": "the same day as prior_day_receipt.trading_date"
+        },
+        "cutover_verdict": {
+          "type": "string",
+          "const": "GO"
+        },
+        "domain_verdicts": {
+          "type": "object",
+          "required_keys": ["core", "market", "research", "execution", "ops", "paper"],
+          "value_const": "GO"
+        },
+        "unexplained_diffs": {
+          "type": "integer",
+          "const": 0
+        },
+        "unexplained_diffs_by_domain": {
+          "type": "object",
+          "required_keys": ["core", "market", "research", "execution", "ops", "paper"],
+          "value_const": 0
+        }
+      }
+    },
     "premarket_latency_receipt": {
       "schema_version": "stockvision-p5-premarket-latency-v1",
       "producer": "Card #991 (08:45 TW pre-market latency benchmark tool)",

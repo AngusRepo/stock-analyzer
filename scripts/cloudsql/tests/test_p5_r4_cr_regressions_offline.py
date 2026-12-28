@@ -21,7 +21,7 @@ import pg_native_routing_switch as switch_mod
 import test_p5_r3_cr_regressions_offline as r3
 import test_p5_r4_cr_d_and_sa_offline as r4
 
-RECEIPTS = ("export_import", "scope_audit", "registry", "w5_parity", "rollback_drill", "prior_day", "premarket_latency",
+RECEIPTS = ("export_import", "scope_audit", "registry", "w5_parity", "rollback_drill", "prior_day", "w5_prev_day", "premarket_latency",
             "strict_precheck", "infra_prereqs")
 
 
@@ -131,7 +131,7 @@ def _switch(kv: dict[str, str], monkeypatch: pytest.MonkeyPatch, **kw: Any) -> d
     return switch_mod.run_switch_routing(
         domains=common.CUTOVER_DOMAIN_ORDER, mode="pg_only", target="prod", apply=True, go=True,
         kv_get=kv.get, kv_put=kv.__setitem__, set_strict=True, require_strict_true=True,
-        **{"sleeper": lambda _s: None, "worker_pg_ready_fn": lambda: None, **kw},
+        **{"sleeper": lambda _s: None, "worker_pg_ready_fn": lambda: None, "r4_d1_receipt_sha256": "0" * 64, **kw},
     )
 
 
@@ -248,7 +248,7 @@ def test_worker_pg_ready_check_treats_a_missing_field_as_stop(worker: str, state
     good = {"pg_routing": {"strict": True, "hyperdrive_bound": True}}
     bodies: dict[str, Any] = {"main": good, "mon": good}
     check = fz.build_prod_worker_pg_ready_check(
-        worker_status_url="https://main.invalid/s", monitoring_status_url="https://mon.invalid/s",
+        worker_health_url="https://main.invalid/s", monitoring_status_url="https://mon.invalid/s",
         opener=lambda req, timeout=30: io.BytesIO(json.dumps(bodies[req.host.split(".")[0]]).encode()),
     )
     check()
@@ -319,7 +319,7 @@ def test_rollback_hands_its_freeze_check_to_the_switch(tmp_path: Path, monkeypat
             pg_dsn="host=127.0.0.1 dbname=sv_test_dummy", d1_backend=backfill.SqliteD1BatchWriter(tmp_path),
             kv_get=kv.get, kv_put=kv.__setitem__, list_scheduler_states_fn=lambda: dict(states),
             pause_fn=lambda j: states.__setitem__(j, "PAUSED"), writer_probes=probes,
-            pg_retention_readback_fn=lambda: True, sleeper=lambda _s: None, out_path=tmp_path / "rb.json",
+            pg_retention_readback_fn=lambda: True, kv_fallback_check_fn=lambda: None, sleeper=lambda _s: None, out_path=tmp_path / "rb.json",
         )
     assert seen["mode"] == "d1_only" and seen["freeze_check_fn"] is probes["admin_apis"]
 
@@ -346,6 +346,11 @@ def test_prod_cutover_command_refuses_without_a_frozen_receipt(
     frz.write_text(json.dumps({"status": "FROZEN_OK", "write_freeze_version": "wf-1"}), encoding="utf-8")
     for k in ("WORKER_FREEZE", "ADMIN_FREEZE", "CONTROLLER_FREEZE", "GATEWAY_FREEZE", "MONITORING"):
         monkeypatch.delenv(f"STOCKVISION_{k}_STATUS_URL", raising=False)
+    before = dict(kv)
+    # Without KV strict the prod switch stops, even when the flag is left out.
+    assert switch_mod.main([*argv, "--freeze-receipt", str(frz)]) == 2
+    assert "strict readback" in capsys.readouterr().err and kv == before
+    kv[common.ROUTING_STRICT_KEY] = "true"
     # A valid receipt gets as far as the endpoints, and an unset URL stops it there.
     assert switch_mod.main([*argv, "--freeze-receipt", str(frz)]) == 2
-    assert "SWITCH_INCOMPLETE" in capsys.readouterr().err and kv == _d1_only_kv()
+    assert "SWITCH_INCOMPLETE" in capsys.readouterr().err and kv == {**before, common.ROUTING_STRICT_KEY: "true"}

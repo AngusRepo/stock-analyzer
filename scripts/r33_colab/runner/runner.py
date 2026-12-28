@@ -124,10 +124,10 @@ from .transport import (
     shield_termination_signals,
 )
 
-# Card #702 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
+# Card #702 / Card #992 §5 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
 DEFAULT_PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
 DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
-HARD_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
+HARD_PUBLIC_API_MAX_RUNTIME_S = MAX_VM_WALL_S  # 30h = 108,000s (Card #992 §5: configurable for ~24h 30-model monthly runs)
 DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
 HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
@@ -1214,6 +1214,10 @@ class RunnerConfig:
     public_api_watchdog_launchd: bool | None = None
     public_api_watchdog_launchd_dir: Path | None = None
     public_api_watchdog_require_launchagent_ready: bool | None = None
+    public_api_watchdog_card_issue_number: int | None = None
+    public_api_watchdog_board_repo: str | None = None
+    public_api_watchdog_gh_bin: str | None = None
+    public_api_watchdog_secrets_config_path: Path | None = None
     public_api_boot_settle_window_s: float = DEFAULT_PUBLIC_API_BOOT_SETTLE_WINDOW_S
     public_api_boot_settle_interval_s: float = DEFAULT_PUBLIC_API_BOOT_SETTLE_INTERVAL_S
     public_api_preflight_usage_retries: int = DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRIES
@@ -1223,6 +1227,7 @@ class RunnerConfig:
     boot_cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S
     assign_retries: int = 0
     boot_card_id: str = ""
+    gpu_type: str | None = None
 
     def __post_init__(self) -> None:
         raw_siblings = self.sibling_runs_roots
@@ -6088,6 +6093,10 @@ class R33ColabRunner:
             boot_attempts_ledger=boot_ledger_path,
             card_id=boot_card_label,
             accelerator=ALLOWED_GPU_TYPE,
+            notification_card_issue_number=self.config.public_api_watchdog_card_issue_number,
+            notification_board_repo=self.config.public_api_watchdog_board_repo,
+            notification_gh_bin=self.config.public_api_watchdog_gh_bin,
+            notification_secrets_config_path=self.config.public_api_watchdog_secrets_config_path,
         )
         self._public_api_watchdog_state_path = watchdog_state_path
         self._public_api_boot_requested_mono = boot_requested_mono

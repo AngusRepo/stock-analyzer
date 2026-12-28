@@ -807,10 +807,12 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
                 self.assertEqual(ctx_use.exception.error_code, "destructive_table_still_in_use_live")
                 self.assertIn(stale_svc, str(ctx_use.exception))
 
-            # If ANY required service version is missing/unreadable/unknown commit -> BLOCKED!
+            # If ANY required service version is missing/unreadable/short/unknown commit -> BLOCKED!
             for bad_label, bad_versions in (
                 ("missing_monitoring", {"worker": sha_v2, "controller": sha_v2}),
                 ("empty_worker", {"worker": "", "monitoring": sha_v2, "controller": sha_v2}),
+                ("short_sha_worker", {"worker": sha_v2[:12], "monitoring": sha_v2, "controller": sha_v2}),
+                ("sha39_controller", {"worker": sha_v2, "monitoring": sha_v2, "controller": sha_v2[:39]}),
                 ("unknown_commit", {"worker": sha_v2, "monitoring": sha_v2, "controller": "f" * 40}),
             ):
                 with self.subTest(bad=bad_label), self.assertRaises(pm.PgMigrateError) as ctx_unk:
@@ -897,6 +899,255 @@ class TestSpecSupplementPrerequisitesOffline(unittest.TestCase):
             ):
                 pm.check_commit_sql_manifest_for_tables(Path("."), "a" * 40, service="worker", dropped_tables=["learning.old"])
             self.assertEqual(ctx.exception.error_code, "destructive_sql_manifest_missing")
+
+    def test_monitoring_live_version_refuses_when_latest_deploy_not_success(self) -> None:
+        """SA 12/28 #1: monitoring live version is inferred from deploy-cloudflare.yml, but MUST refuse
+        if the latest deploy run (or any intervening cloudflare job) did not conclude success."""
+        sha_good = "a" * 40
+        sha_older = "b" * 40
+
+        def _make_fake_mod(runs: list[dict], jobs_by_run: dict[int, list[dict]]) -> object:
+            class _FakeDeployUnits:
+                WORKFLOW = "deploy-cloudflare.yml"
+                MONITORING_SYNC_JOB = "cloudflare"
+                MONITORING_SYNC_STEP = "Verify monitoring Worker"
+                SYNC_SCAN_RUNS = 50
+
+                @staticmethod
+                def gh(path: str) -> dict:
+                    if "/actions/workflows/" in path:
+                        return {"workflow_runs": runs}
+                    for rid, jlist in jobs_by_run.items():
+                        if f"/actions/runs/{rid}/jobs" in path:
+                            return {"jobs": jlist}
+                    return {"jobs": []}
+
+            return _FakeDeployUnits()
+
+        ok_cf_job = {
+            "name": "cloudflare",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [{"name": "Verify monitoring Worker", "conclusion": "success"}],
+        }
+        failed_cf_job = {
+            "name": "cloudflare",
+            "status": "completed",
+            "conclusion": "failure",
+            "steps": [{"name": "Verify monitoring Worker", "conclusion": "failure"}],
+        }
+        skipped_cf_job = {"name": "cloudflare", "status": "completed", "conclusion": "skipped", "steps": []}
+
+        with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "AngusRepo/stock-analyzer"}, clear=False):
+            # 1. Latest run failed -> REFUSED (even though older run succeeded!)
+            mod_fail = _make_fake_mod(
+                runs=[
+                    {"id": 202, "run_number": 202, "status": "completed", "conclusion": "failure", "head_sha": sha_good},
+                    {"id": 201, "run_number": 201, "status": "completed", "conclusion": "success", "head_sha": sha_older},
+                ],
+                jobs_by_run={202: [failed_cf_job], 201: [ok_cf_job]},
+            )
+            with mock.patch.object(pm, "_load_repo_tool_module", return_value=mod_fail):
+                with self.assertRaises(pm.PgMigrateError) as ctx_fail:
+                    pm.fetch_live_service_versions(["monitoring"], repo_root=REPO_ROOT)
+            self.assertEqual(ctx_fail.exception.error_code, "destructive_live_version_unknown")
+
+            # 2. Latest run still in_progress -> REFUSED!
+            mod_prog = _make_fake_mod(
+                runs=[
+                    {"id": 203, "run_number": 203, "status": "in_progress", "conclusion": None, "head_sha": sha_good},
+                    {"id": 201, "run_number": 201, "status": "completed", "conclusion": "success", "head_sha": sha_older},
+                ],
+                jobs_by_run={201: [ok_cf_job]},
+            )
+            with mock.patch.object(pm, "_load_repo_tool_module", return_value=mod_prog):
+                with self.assertRaises(pm.PgMigrateError) as ctx_prog:
+                    pm.fetch_live_service_versions(["monitoring"], repo_root=REPO_ROOT)
+            self.assertEqual(ctx_prog.exception.error_code, "destructive_live_version_unknown")
+
+            # 3. Latest run skipped cloudflare (doc-only push = success), but previous run failed cloudflare -> REFUSED!
+            mod_intervening = _make_fake_mod(
+                runs=[
+                    {"id": 204, "run_number": 204, "status": "completed", "conclusion": "success", "head_sha": sha_good},
+                    {"id": 202, "run_number": 202, "status": "completed", "conclusion": "failure", "head_sha": sha_good},
+                    {"id": 201, "run_number": 201, "status": "completed", "conclusion": "success", "head_sha": sha_older},
+                ],
+                jobs_by_run={204: [skipped_cf_job], 202: [failed_cf_job], 201: [ok_cf_job]},
+            )
+            with mock.patch.object(pm, "_load_repo_tool_module", return_value=mod_intervening):
+                with self.assertRaises(pm.PgMigrateError) as ctx_int:
+                    pm.fetch_live_service_versions(["monitoring"], repo_root=REPO_ROOT)
+            self.assertEqual(ctx_int.exception.error_code, "destructive_live_version_unknown")
+
+            # 4. Latest run completed/success and Verify monitoring Worker succeeded -> PASSES!
+            mod_ok = _make_fake_mod(
+                runs=[
+                    {"id": 205, "run_number": 205, "status": "completed", "conclusion": "success", "head_sha": sha_good},
+                    {"id": 201, "run_number": 201, "status": "completed", "conclusion": "success", "head_sha": sha_older},
+                ],
+                jobs_by_run={205: [ok_cf_job], 201: [ok_cf_job]},
+            )
+            with mock.patch.object(pm, "_load_repo_tool_module", return_value=mod_ok):
+                resolved = pm.fetch_live_service_versions(["monitoring"], repo_root=REPO_ROOT)
+            self.assertEqual(resolved, {"monitoring": sha_good})
+
+        # Runbook documents manual deploy/rollback prerequisite before dropping tables.
+        runbook = (REPO_ROOT / "docs" / "runbooks" / "cd-monitoring-worker.md").read_text(encoding="utf-8")
+        self.assertIn("apply-destructive", runbook)
+        self.assertIn("Verify monitoring Worker", runbook)
+
+    def test_source_fulltext_search_blocks_manifest_gap_and_requires_receipt_ack(self) -> None:
+        """SA 12/28 #2: full-text table search across live Worker, monitoring, controller, gateway,
+        scripts/, and tools/ runs alongside the SQL manifest check; unacknowledged hits block with
+        file:line, confirmed hits must be recorded in receipt {file, line, reason}, and receipt ack
+        NEVER overrides a SQL manifest hit."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+
+            # Manifest intentionally has 0 mentions of `paper_order_sizing_v1` (mimicking dynamic SQL gap!)
+            inv_path = root / "scripts" / "cloudsql" / "all_sql_inventory.json"
+            inv_path.parent.mkdir(parents=True, exist_ok=True)
+            inv_clean = {
+                "schema_version": "stockvision-cloudsql-p0-all-sql-inventory-v2",
+                "statements": [
+                    {"file": "worker/src/routes/health.ts", "runtime": "worker", "domain": "paper", "domains": ["paper"], "tables": ["active_tbl"]},
+                    {"file": "worker/src/monitoring/ops.ts", "runtime": "monitoring_worker", "domain": "paper", "domains": ["paper"], "tables": ["active_tbl"]},
+                    {"file": "ml-controller/services/repo.py", "runtime": "controller", "domain": "paper", "domains": ["paper"], "tables": ["active_tbl"]},
+                ],
+            }
+            inv_path.write_text(json.dumps(inv_clean), encoding="utf-8")
+
+            # Add real source hits across Worker, monitoring, controller, scripts/, and tools/!
+            for rel, content in (
+                ("worker/src/lib/paperEntryTasks.ts", "// line 1\nconst sql = 'INSERT INTO paper_order_sizing_v1 VALUES (?)';\n"),
+                ("worker/src/monitoring/checkSizing.ts", "// line 1\n// line 2\nconst note = 'paper_order_sizing_v1';\n"),
+                ("ml-controller/services/sizing_audit.py", "TBL = 'paper_order_sizing_v1'\n"),
+                ("scripts/backfill_sizing.py", "# line 1\nTARGET = 'paper_order_sizing_v1'\n"),
+                ("tools/audit_sizing.py", "x = 1\ny = 2\nLEGACY = 'paper_order_sizing_v1'\n"),
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "v1-manifest-clean-but-source-has-hits"], check=True)
+            sha_v1 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            versions = {"worker": sha_v1, "monitoring": sha_v1, "controller": sha_v1}
+
+            # 1. Without receipt acknowledgement -> BLOCKED with file:line for every scope!
+            with self.assertRaises(pm.PgMigrateError) as ctx_hit:
+                pm.verify_live_services_not_using_dropped_tables(
+                    root,
+                    dropped_tables=["paper.paper_order_sizing_v1"],
+                    live_service_versions=versions,
+                )
+            self.assertEqual(ctx_hit.exception.error_code, "destructive_table_source_ref_found")
+            err_msg = str(ctx_hit.exception)
+            for expected_ref in (
+                "worker/src/lib/paperEntryTasks.ts:2",
+                "worker/src/monitoring/checkSizing.ts:3",
+                "ml-controller/services/sizing_audit.py:1",
+                "scripts/backfill_sizing.py:2",
+                "tools/audit_sizing.py:3",
+            ):
+                self.assertIn(expected_ref, err_msg)
+
+            # 2. Partial acknowledgement (missing tools/audit_sizing.py:3) -> STILL BLOCKED!
+            partial_acks = [
+                {"file": "worker/src/lib/paperEntryTasks.ts", "line": 2, "reason": "verified dead code"},
+                {"file": "worker/src/monitoring/checkSizing.ts", "line": 3, "reason": "comment only"},
+                {"file": "ml-controller/services/sizing_audit.py", "line": 1, "reason": "unused constant"},
+                {"file": "scripts/backfill_sizing.py", "line": 2, "reason": "retired one-off script"},
+            ]
+            with self.assertRaises(pm.PgMigrateError) as ctx_partial:
+                pm.verify_live_services_not_using_dropped_tables(
+                    root,
+                    dropped_tables=["paper.paper_order_sizing_v1"],
+                    live_service_versions=versions,
+                    acknowledged_source_refs=partial_acks,
+                )
+            self.assertEqual(ctx_partial.exception.error_code, "destructive_table_source_ref_found")
+            self.assertIn("tools/audit_sizing.py:3", str(ctx_partial.exception))
+
+            # 3. Blank reason or invalid line in acknowledgement -> REFUSED!
+            for bad_ack in (
+                [{"file": "tools/audit_sizing.py", "line": 3, "reason": "   "}],
+                [{"file": "tools/audit_sizing.py", "line": "3", "reason": "valid"}],
+                [{"file": "tools/audit_sizing.py", "line": 0, "reason": "valid"}],
+            ):
+                with self.subTest(bad_ack=bad_ack), self.assertRaises(pm.PgMigrateError) as ctx_bad_ack:
+                    pm.parse_acknowledged_source_refs(bad_ack)
+                self.assertEqual(ctx_bad_ack.exception.error_code, "destructive_export_receipt_invalid_source_ref_ack")
+
+            # 4. Complete receipt acknowledgement -> PASSES and records acknowledged_count!
+            full_acks = [*partial_acks, {"file": "tools/audit_sizing.py", "line": 3, "reason": "historical audit only"}]
+            ok = pm.verify_live_services_not_using_dropped_tables(
+                root,
+                dropped_tables=["paper.paper_order_sizing_v1"],
+                live_service_versions=versions,
+                acknowledged_source_refs=full_acks,
+            )
+            self.assertTrue(ok["verified"])
+            self.assertTrue(ok["source_search"]["verified"])
+            self.assertEqual(ok["source_search"]["acknowledged_count"], 5)
+
+            # 5. Gateway live commit full-text search for `execution.*` table!
+            (root / "Dockerfile.execution-gateway").write_text(
+                "FROM python:3.11-slim\nCOPY ml-controller/execution_gateway_app.py /app/execution_gateway_app.py\n",
+                encoding="utf-8",
+            )
+            (root / "ml-controller" / "execution_gateway_app.py").write_text(
+                "LINE1 = 1\nGW_TBL = 'old_exec_shadow'\n",
+                encoding="utf-8",
+            )
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "v2-gateway-source-hit"], check=True)
+            sha_v2 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            with self.assertRaises(pm.PgMigrateError) as ctx_gw:
+                pm.verify_live_services_not_using_dropped_tables(
+                    root,
+                    dropped_tables=["execution.old_exec_shadow"],
+                    live_service_versions={"worker": sha_v1, "monitoring": sha_v1, "controller": sha_v1, "gateway": sha_v2},
+                )
+            self.assertEqual(ctx_gw.exception.error_code, "destructive_table_source_ref_found")
+            self.assertIn("ml-controller/execution_gateway_app.py:2", str(ctx_gw.exception))
+
+            # 6. Mutual non-replacement: when manifest STILL references the table, full receipt ack MUST STILL BLOCK!
+            inv_in_use = {
+                **inv_clean,
+                "statements": [
+                    *inv_clean["statements"],
+                    {"file": "worker/src/lib/paperEntryTasks.ts", "runtime": "worker", "domain": "paper", "domains": ["paper"], "tables": ["paper_order_sizing_v1"]},
+                ],
+            }
+            inv_path.write_text(json.dumps(inv_in_use), encoding="utf-8")
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "v3-manifest-still-in-use"], check=True)
+            sha_v3 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            with self.assertRaises(pm.PgMigrateError) as ctx_both:
+                pm.verify_live_services_not_using_dropped_tables(
+                    root,
+                    dropped_tables=["paper.paper_order_sizing_v1"],
+                    live_service_versions={"worker": sha_v3, "monitoring": sha_v1, "controller": sha_v1},
+                    acknowledged_source_refs=full_acks,
+                )
+            self.assertEqual(ctx_both.exception.error_code, "destructive_table_still_in_use_live")
+
+    def test_outside_window_message_includes_manual_rerun_instructions(self) -> None:
+        """SA 12/28 #4: weekday outside-window failure MUST instruct operator to manually rerun inside window."""
+        # Monday 10:00 Asia/Taipei (= 02:00 UTC) -> outside 15:05-21:30 window.
+        mon_morning_utc = dt.datetime(2026, 12, 28, 2, 0, tzinfo=dt.timezone.utc)
+        with self.assertRaises(pm.PgMigrateError) as ctx:
+            pm._require_window(mon_morning_utc, allow_outside_window=False)
+        self.assertEqual(ctx.exception.error_code, "outside_pg_migrate_window")
+        msg = str(ctx.exception)
+        self.assertIn("時段內請手動重跑", msg)
+        self.assertIn("pg-migrate", msg)
+        self.assertIn("mode=apply", msg)
+        self.assertIn("Re-run failed jobs", msg)
 
     def test_base_ref_ci_check_catches_mixed_pr_in_real_git_repo(self) -> None:
         with tempfile.TemporaryDirectory() as td:

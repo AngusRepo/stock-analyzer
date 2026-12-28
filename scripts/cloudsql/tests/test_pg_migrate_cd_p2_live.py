@@ -628,6 +628,358 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 conn.execute(f'REVOKE CONNECT ON DATABASE "{db}" FROM {login}')
                 conn.execute(f"DROP ROLE {login}")
 
+    def test_5_drop_table_blocked_by_pg_function_or_trigger_body_referencing_table(self) -> None:
+        """SA 12/28 #3: live PG16 inspect-destructive and apply-destructive MUST scan pg_get_functiondef
+        and pg_get_triggerdef and block dropping a table referenced by any database function or trigger body."""
+        self._reset_schemas()
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE learning.legacy_fn_target (id BIGINT PRIMARY KEY, note TEXT)")
+            conn.execute("INSERT INTO learning.legacy_fn_target VALUES (1, 'a'), (2, 'b')")
+            conn.execute("CREATE TABLE learning.other_events (id BIGINT PRIMARY KEY, payload TEXT)")
+            # A self-attached generic guard trigger whose body does NOT mention legacy_fn_target must not false-block.
+            conn.execute(
+                """
+                CREATE OR REPLACE FUNCTION learning.generic_append_only_guard() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                  RAISE EXCEPTION 'append only';
+                END $$;
+                CREATE TRIGGER legacy_fn_target_no_update BEFORE UPDATE ON learning.legacy_fn_target
+                  FOR EACH ROW EXECUTE FUNCTION learning.generic_append_only_guard();
+                """
+            )
+            # Standalone function whose body queries learning.legacy_fn_target (PG does not track this in pg_depend!).
+            conn.execute(
+                """
+                CREATE OR REPLACE FUNCTION learning.read_legacy_fn() RETURNS BIGINT
+                LANGUAGE plpgsql AS $$
+                DECLARE
+                  c BIGINT;
+                BEGIN
+                  SELECT COUNT(*) INTO c FROM learning.legacy_fn_target;
+                  RETURN c;
+                END $$;
+                """
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            inv_path = root / "scripts" / "cloudsql" / "all_sql_inventory.json"
+            inv_path.parent.mkdir(parents=True, exist_ok=True)
+            inv_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "stockvision-cloudsql-p0-all-sql-inventory-v2",
+                        "statements": [
+                            {"file": "worker/src/routes/health.ts", "runtime": "worker", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                            {"file": "worker/src/monitoring/ops.ts", "runtime": "monitoring_worker", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                            {"file": "ml-controller/services/repo.py", "runtime": "controller", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "clean-services"], check=True)
+            sha_clean = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            clean_versions = {"worker": sha_clean, "monitoring": sha_clean, "controller": sha_clean}
+
+            mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            mig_path = _write_mig(
+                mroot,
+                "learning",
+                "0092_drop_legacy_fn_target.sql",
+                "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\n"
+                "DROP TABLE learning.legacy_fn_target;\n",
+            )
+            ret_path = root / "retired_domains.json"
+            ret_path.write_text('["learning"]\n', encoding="utf-8")
+
+            archive_file = root / "legacy_fn_target.parquet"
+            archive_file.write_bytes(b"parquet-2-rows-fn-test")
+            archive_size = archive_file.stat().st_size
+            archive_sha = hashlib.sha256(archive_file.read_bytes()).hexdigest()
+            fresh_end = (WEEKEND_UTC - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+            probe_script = root / "probe_ok.py"
+            probe_script.write_text(
+                "import json; print(json.dumps({"
+                "'instance': {'state': 'RUNNABLE', 'settings': {'backupConfiguration': {'enabled': True, 'pointInTimeRecoveryEnabled': True}}},"
+                f"'backups': [{{'id': 'bk-74-fn', 'status': 'SUCCESSFUL', 'endTime': '{fresh_end}'}}]"
+                "}))\n",
+                encoding="utf-8",
+            )
+            receipt_path = root / "receipt.json"
+            receipt_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": pm.EXPORT_RECEIPT_SCHEMA_VERSION,
+                        "migration_file": "pg_migrations/learning/0092_drop_legacy_fn_target.sql",
+                        "migration_sha256": afs.sha256_file(mig_path),
+                        "exported_at": fresh_end,
+                        "tables": [
+                            {
+                                "table": "learning.legacy_fn_target",
+                                "row_count": 2,
+                                "size_bytes": archive_size,
+                                "sha256": archive_sha,
+                                "archive_path": f"file://{archive_file}",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 5a. Function body references dropped table -> BOTH inspect-destructive and apply-destructive REFUSE!
+            with self.assertRaises(pm.PgMigrateError) as ctx_insp_fn:
+                pm.cmd_inspect_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="learning/0092_drop_legacy_fn_target.sql",
+                    backup_probe_cmd=[sys.executable, str(probe_script)],
+                    export_receipt_path=receipt_path,
+                    live_service_versions=clean_versions,
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_insp_fn.exception.error_code, "destructive_db_function_refs_dropped_table")
+            self.assertIn("learning.read_legacy_fn()", str(ctx_insp_fn.exception))
+
+            with self.assertRaises(pm.PgMigrateError) as ctx_apply_fn:
+                pm.cmd_apply_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="learning/0092_drop_legacy_fn_target.sql",
+                    execute=True,
+                    confirm_destructive=True,
+                    backup_probe_cmd=[sys.executable, str(probe_script)],
+                    export_receipt_path=receipt_path,
+                    live_service_versions=clean_versions,
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    git_sha=sha_clean,
+                    run_id="gh-74p2-fn:wei-go-20261228-fn-test",
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_apply_fn.exception.error_code, "destructive_db_function_refs_dropped_table")
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM learning.legacy_fn_target").fetchone()[0], 2)
+
+            # 5b. Drop standalone function, attach a trigger function on another table referencing legacy_fn_target -> REFUSED!
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("DROP FUNCTION learning.read_legacy_fn()")
+                conn.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION learning.audit_to_legacy_fn() RETURNS trigger
+                    LANGUAGE plpgsql AS $$
+                    BEGIN
+                      INSERT INTO learning.legacy_fn_target (id, note) VALUES (NEW.id, NEW.payload);
+                      RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER trg_audit_other AFTER INSERT ON learning.other_events
+                      FOR EACH ROW EXECUTE FUNCTION learning.audit_to_legacy_fn();
+                    """
+                )
+
+            with self.assertRaises(pm.PgMigrateError) as ctx_trg:
+                pm.cmd_apply_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="learning/0092_drop_legacy_fn_target.sql",
+                    execute=True,
+                    confirm_destructive=True,
+                    backup_probe_cmd=[sys.executable, str(probe_script)],
+                    export_receipt_path=receipt_path,
+                    live_service_versions=clean_versions,
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    git_sha=sha_clean,
+                    run_id="gh-74p2-fn:wei-go-20261228-trg-test",
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_trg.exception.error_code, "destructive_db_function_refs_dropped_table")
+            self.assertIn("learning.audit_to_legacy_fn()", str(ctx_trg.exception))
+            self.assertIn("trg_audit_other", str(ctx_trg.exception))
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM learning.legacy_fn_target").fetchone()[0], 2)
+
+            # 5c. Drop trigger + trigger function -> self-attached generic guard does NOT false-block; apply-destructive SUCCEEDS!
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                conn.execute("DROP TRIGGER trg_audit_other ON learning.other_events")
+                conn.execute("DROP FUNCTION learning.audit_to_legacy_fn()")
+
+            res = pm.cmd_apply_destructive(
+                self.pg_spec,
+                repo_root=root,
+                target_file="learning/0092_drop_legacy_fn_target.sql",
+                execute=True,
+                confirm_destructive=True,
+                backup_probe_cmd=[sys.executable, str(probe_script)],
+                export_receipt_path=receipt_path,
+                live_service_versions=clean_versions,
+                migrations_dir=mroot,
+                retired_path=ret_path,
+                git_sha=sha_clean,
+                run_id="gh-74p2-fn:wei-go-20261228-ok-test",
+                now_utc=WEEKEND_UTC,
+            )
+            self.assertEqual(res["status"], "APPLY_DESTRUCTIVE_OK")
+            self.assertTrue(res["db_functions_triggers"]["verified"])
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                self.assertIsNone(conn.execute("SELECT to_regclass('learning.legacy_fn_target')").fetchone()[0])
+
+    def test_6_live_drop_table_source_fulltext_ack_persisted_in_ledger(self) -> None:
+        """SA 12/28 #2 live PG16 end-to-end: clean manifest + unindexed source hit blocks apply-destructive,
+        and valid receipt acknowledged_source_refs allows drop and is persisted in sv_mirror.applied_sql_v1."""
+        self._reset_schemas()
+        with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE paper.legacy_sizing_gap (id BIGINT PRIMARY KEY)")
+            conn.execute("INSERT INTO paper.legacy_sizing_gap VALUES (1)")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            inv_path = root / "scripts" / "cloudsql" / "all_sql_inventory.json"
+            inv_path.parent.mkdir(parents=True, exist_ok=True)
+            inv_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "stockvision-cloudsql-p0-all-sql-inventory-v2",
+                        "statements": [
+                            {"file": "worker/src/routes/health.ts", "runtime": "worker", "domain": "paper", "domains": ["paper"], "tables": ["active_tbl"]},
+                            {"file": "worker/src/monitoring/ops.ts", "runtime": "monitoring_worker", "domain": "paper", "domains": ["paper"], "tables": ["active_tbl"]},
+                            {"file": "ml-controller/services/repo.py", "runtime": "controller", "domain": "paper", "domains": ["paper"], "tables": ["active_tbl"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            src_file = root / "worker" / "src" / "lib" / "legacyComment.ts"
+            src_file.parent.mkdir(parents=True, exist_ok=True)
+            src_file.write_text("// line 1\n// historical note: legacy_sizing_gap was removed\n", encoding="utf-8")
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "clean-manifest-comment-hit"], check=True)
+            sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            versions = {"worker": sha, "monitoring": sha, "controller": sha}
+
+            mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            mig_path = _write_mig(
+                mroot,
+                "paper",
+                "0093_drop_legacy_sizing_gap.sql",
+                "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\nDROP TABLE paper.legacy_sizing_gap;\n",
+            )
+            ret_path = root / "retired_domains.json"
+            ret_path.write_text('["paper"]\n', encoding="utf-8")
+
+            archive_file = root / "legacy_sizing_gap.parquet"
+            archive_file.write_bytes(b"parquet-1-row")
+            archive_size = archive_file.stat().st_size
+            archive_sha = hashlib.sha256(archive_file.read_bytes()).hexdigest()
+            fresh_end = (WEEKEND_UTC - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+            probe_script = root / "probe_ok.py"
+            probe_script.write_text(
+                "import json; print(json.dumps({"
+                "'instance': {'state': 'RUNNABLE', 'settings': {'backupConfiguration': {'enabled': True, 'pointInTimeRecoveryEnabled': True}}},"
+                f"'backups': [{{'id': 'bk-74-s2', 'status': 'SUCCESSFUL', 'endTime': '{fresh_end}'}}]"
+                "}))\n",
+                encoding="utf-8",
+            )
+            base_receipt = {
+                "schema_version": pm.EXPORT_RECEIPT_SCHEMA_VERSION,
+                "migration_file": "pg_migrations/paper/0093_drop_legacy_sizing_gap.sql",
+                "migration_sha256": afs.sha256_file(mig_path),
+                "exported_at": fresh_end,
+                "tables": [
+                    {
+                        "table": "paper.legacy_sizing_gap",
+                        "row_count": 1,
+                        "size_bytes": archive_size,
+                        "sha256": archive_sha,
+                        "archive_path": f"file://{archive_file}",
+                    }
+                ],
+            }
+            no_ack_receipt = root / "no_ack.json"
+            no_ack_receipt.write_text(json.dumps(base_receipt), encoding="utf-8")
+
+            # Without acknowledged_source_refs -> REFUSED and table stays!
+            with self.assertRaises(pm.PgMigrateError) as ctx_no_ack:
+                pm.cmd_apply_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="paper/0093_drop_legacy_sizing_gap.sql",
+                    execute=True,
+                    confirm_destructive=True,
+                    backup_probe_cmd=[sys.executable, str(probe_script)],
+                    export_receipt_path=no_ack_receipt,
+                    live_service_versions=versions,
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    git_sha=sha,
+                    run_id="gh-74p2-s2:wei-go-20261228-noack",
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_no_ack.exception.error_code, "destructive_table_source_ref_found")
+            self.assertIn("worker/src/lib/legacyComment.ts:2", str(ctx_no_ack.exception))
+
+            # With acknowledged_source_refs in receipt -> SUCCEEDS and persists ack in ledger!
+            ack_receipt = root / "ack.json"
+            ack_receipt.write_text(
+                json.dumps(
+                    {
+                        **base_receipt,
+                        "acknowledged_source_refs": [
+                            {
+                                "file": "worker/src/lib/legacyComment.ts",
+                                "line": 2,
+                                "reason": "historical comment only, no SQL query",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = pm.cmd_apply_destructive(
+                self.pg_spec,
+                repo_root=root,
+                target_file="paper/0093_drop_legacy_sizing_gap.sql",
+                execute=True,
+                confirm_destructive=True,
+                backup_probe_cmd=[sys.executable, str(probe_script)],
+                export_receipt_path=ack_receipt,
+                live_service_versions=versions,
+                migrations_dir=mroot,
+                retired_path=ret_path,
+                git_sha=sha,
+                run_id="gh-74p2-s2:wei-go-20261228-ack",
+                now_utc=WEEKEND_UTC,
+            )
+            self.assertEqual(res["status"], "APPLY_DESTRUCTIVE_OK")
+            self.assertEqual(res["live_services"]["source_search"]["acknowledged_count"], 1)
+            with self.psycopg.connect(self.dsn, autocommit=True) as conn:
+                self.assertIsNone(conn.execute("SELECT to_regclass('paper.legacy_sizing_gap')").fetchone()[0])
+                stored = json.loads(
+                    conn.execute(
+                        "SELECT export_receipt_json FROM sv_mirror.applied_sql_v1 "
+                        "WHERE filename = 'pg_migrations/paper/0093_drop_legacy_sizing_gap.sql'"
+                    ).fetchone()[0]
+                )
+                self.assertEqual(
+                    stored["acknowledged_source_refs"],
+                    [
+                        {
+                            "file": "worker/src/lib/legacyComment.ts",
+                            "line": 2,
+                            "reason": "historical comment only, no SQL query",
+                        }
+                    ],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

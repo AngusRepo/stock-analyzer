@@ -21,3 +21,8 @@
 - **live 讀成空字串**（沒有 100% 流量的版本、tag 不是 SHA，或 `wrangler deployments status` 暫時失敗）時，視為「要部署」，會用 HEAD 覆蓋，gate 只檢查 HEAD。`wrangler versions view` 失敗則不同：`--live` 會直接報錯，走的是上面「Decide 失敗」那條路，不會部署。
 - **刻意 rollback**：用 wrangler 把監控 Worker 退回舊版、但沒有 revert main 的話，只要舊版到 HEAD 之間動過 monitoring，下一個會檢查 monitoring 的 run 就會把它覆蓋回 HEAD。任何 Worker 或 Pages 部署都會檢查 monitoring，所以通常就是下一次 Worker/Pages 部署。
 - 要保留 rollback，請在 main 上 revert 對應的 commit，不要只在 Cloudflare 上退版。
+
+## 刪表前前置條件（`pg_migrate.py apply-destructive`）
+
+- 刪表前檢查（`pg_migrate.py`）會從 `deploy-cloudflare.yml` 最近一次 `Verify monitoring Worker` 成功的 `main` run 推算監控 Worker 的線上版本。
+- 若曾**手動部署**、**手動退版**，或最近一次 `deploy-cloudflare.yml` 部署失敗／未完成（例如部署成功但驗證失敗），**必須先成功跑完一次正常的 `deploy-cloudflare.yml`（最近一次 run 結論為 `success` 且 `Verify monitoring Worker` 綠燈）**，才可以執行 PG `apply-destructive` 刪表；否則工具會直接以 `destructive_live_version_unknown` 擋下。

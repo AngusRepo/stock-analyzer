@@ -1442,6 +1442,9 @@ class TestCard980Live7TablesPgLive(unittest.TestCase):
             "--reason", "stock dividend PG16 live test",
         ]
 
+        routing = align_cli._routing_for_target(target="pg", sqlite_path=None, pg_dsn=self.dsn, pg_schema="execution")
+        self.assertEqual(routing.get_engine("execution"), "pg")
+
         # 1. Dry-run succeeds and writes 0 rows.
         rc_dry, out_dry = align_cli.run_cli(argv, now=TEST_NOW)
         self.assertEqual(rc_dry, 0, f"dry-run failed: {out_dry}")

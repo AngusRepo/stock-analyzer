@@ -11,6 +11,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from services.pause_pending_store import attach_to_controller
 from services.finlab_execution_smoke import run_finlab_execution_smoke
 from services.finlab_execution_preview_service import run_finlab_execution_preview
 from services.finlab_live_submit_service import run_finlab_live_submit
@@ -1174,6 +1175,8 @@ def relay_finlab_execution_live_route(
         allow_live_submit=req.allow_live_submit,
     )
 
+
+attach_to_controller()  # 停止沒停成的標記存 GCS，換 instance 也找得到
 
 PAUSE_ROUTING_ATTEMPTS = 3
 PAUSE_ROUTING_BUDGET_SECONDS = 6.0

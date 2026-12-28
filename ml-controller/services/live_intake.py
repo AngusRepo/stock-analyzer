@@ -681,10 +681,10 @@ class D1IntakeRepository:
 
     def _run_query(self, dual_sql: DualSql, params: list[Any], timeout: float = 5.0) -> list[dict[str, Any]]:
         if active_routing_engine("execution", routing=self._routing) == "d1":
-            d1_query, _ = self._d1_transports()
+            d1_read, _ = self._d1_transports()
             return routed_query(
                 "execution",
-                lambda sql, p=None: d1_query(sql, p, timeout),
+                lambda sql, p=None: d1_read(sql, p, timeout),
                 dual_sql,
                 params,
                 routing=self._routing,

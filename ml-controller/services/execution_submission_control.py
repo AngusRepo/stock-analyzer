@@ -436,6 +436,11 @@ def build_trial_opened_alert_payload(
     }
 
 
+PAUSE_WRITE_FAILED_REASON = "pause_write_failed"
+PAUSE_REMINDER_MAX_ATTEMPTS = 3
+PAUSE_REMINDER_RETRY_SECONDS = 60.0
+
+
 def build_pause_unconfirmed_alert_payload(
     *,
     reason: str,
@@ -444,16 +449,23 @@ def build_pause_unconfirmed_alert_payload(
     """SA #1 (12/28): Discord alert when one-click stop could not be persisted (e.g. KV outage)."""
     tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
     safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "pause_routing_unavailable"))[:120]
+    if safe_reason == PAUSE_WRITE_FAILED_REASON:
+        # KV 讀得到時下單檢查照常放行，不可以說「系統自動 0 單」。
+        title = "🚨 實盤一鍵停止沒有停成 — 系統可能還在送單，請立刻再按一次停止"
+        advice = "停止紀錄寫不進資料庫，但設定讀得到，**系統可能還在送單，請立刻再按一次停止**。"
+    else:
+        title = "⚠️ 實盤一鍵停止沒有停成 — KV 恢復後請再按一次停止"
+        advice = "KV 設定讀不到期間系統自動 0 單（不送任何買賣委託），但 **KV 一恢復就會繼續送單，務必再按一次停止**。"
     description = "\n".join([
         f"**原因：** `{safe_reason}`",
         f"**時間：** {tw_stamp}",
         "剛剛按下的一鍵停止**沒有停成**（尚未寫入正式停止紀錄）。",
-        "KV 設定讀不到期間系統自動 0 單（不送任何買賣委託），但 **KV 恢復後務必再按一次停止**。",
+        advice,
     ])
     return {
         "embeds": [
             {
-                "title": "⚠️ 實盤一鍵停止沒有停成 — KV 恢復後請再按一次停止",
+                "title": title,
                 "description": description,
                 "color": 0xED4245,
                 "footer": {"text": "StockVision · Live Submission Control (R17 / SA #1)"},
@@ -472,16 +484,17 @@ def build_pause_retry_reminder_alert_payload(
     failed_tw = failed_at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
     recovered_tw = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
     safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "pause_routing_unavailable"))[:120]
+    lead = "先前停止寫入失敗" if safe_reason == PAUSE_WRITE_FAILED_REASON else "KV 已恢復"
     description = "\n".join([
         f"**先前失敗時間：** {failed_tw}",
         f"**先前失敗原因：** `{safe_reason}`",
-        f"**KV 恢復檢查時間：** {recovered_tw}",
-        "KV 設定現已恢復可讀，且目前資料庫尚未寫入永久停止紀錄；**請立即至頁面再按一次停止**。",
+        f"**檢查時間：** {recovered_tw}",
+        "KV 設定可讀，但資料庫沒有停止紀錄，**系統可能正在送單，請立即至頁面再按一次停止**。",
     ])
     return {
         "embeds": [
             {
-                "title": "🔔 KV 已恢復 — 請立即再按一次停止（先前停止沒有停成）",
+                "title": f"🔔 {lead} — 請立即再按一次停止（先前停止沒有停成）",
                 "description": description,
                 "color": 0xF0B232,
                 "footer": {"text": "StockVision · Live Submission Control (R17 / SA #1)"},
@@ -969,8 +982,10 @@ _DEFAULT_ALERTER = SubmissionControlAlerter()
 
 
 class PendingPauseRetryTracker:
-    """SA #1 (12/28): Tracks an unconfirmed stop (e.g. during KV outage), sends immediate Discord
-    notification, and reminds Wei once KV recovers until a durable pause is confirmed."""
+    """SA #1 (12/28): 停止沒有停成時立刻告警，並在 KV 恢復後提醒再按一次，直到確認停成。
+
+    標記同時放記憶體和 GCS；多台 instance 用 GCS generation 搶，同一次提醒只有一台會發。
+    """
 
     def __init__(
         self,
@@ -978,10 +993,12 @@ class PendingPauseRetryTracker:
         now: Callable[[], datetime] | None = None,
         env: Mapping[str, str] | None = None,
         sender: Callable[[dict[str, Any]], Any] | None = None,
+        store: Any = None,
     ) -> None:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._env = env
         self._sender = sender
+        self._store = store  # controller 啟動時接上 GCS；gateway 沒有停止入口，不需要
         self._lock = threading.Lock()
         self._pending: dict[str, Any] | None = None
 
@@ -1014,6 +1031,48 @@ class PendingPauseRetryTracker:
             )
             return False
 
+    def use_store(self, store: Any) -> None:
+        self._store = store
+
+    def _aware_now(self, now: datetime | None) -> datetime:
+        current = now if now is not None else self._now()
+        return current.replace(tzinfo=timezone.utc) if current.tzinfo is None else current
+
+    def _save(self, doc: Mapping[str, Any], *, generation: int | None = None) -> str:
+        """回 ok / lost（別台先改了）/ error（GCS 不能用，退回只靠記憶體）。"""
+        if self._store is None:
+            return "ok"
+        try:
+            self._store.save(doc, generation=generation)
+            return "ok"
+        except Exception as exc:
+            if exc.__class__.__name__ == "PreconditionFailed":
+                return "lost"
+            logger.error("[LiveSubmissionControl] pause pending marker write failed (%s)", exc.__class__.__name__)
+            return "error"
+
+    def _load(self) -> tuple[dict[str, Any] | None, int | None]:
+        """合併記憶體和 GCS，以時間較新的為準。generation=None 代表 GCS 讀不到。"""
+        with self._lock:
+            local = dict(self._pending) if self._pending is not None else None
+        if self._store is None:
+            return local, None
+        try:
+            stored, generation = self._store.load()
+        except Exception as exc:
+            logger.error("[LiveSubmissionControl] pause pending marker read failed (%s)", exc.__class__.__name__)
+            return local, None
+        if stored is None:
+            return local, generation
+        if local is not None and (
+            str(local["failed_at"]) > str(stored.get("at") or "")
+            # GCS 寫不進去時，提醒次數以記憶體為準，才不會重複發。
+            or (stored.get("pending") is True and stored.get("failed_at") == local["failed_at"]
+                and (int(local["attempts"]) > int(stored.get("attempts") or 0) or local["reminded"] is True))
+        ):
+            return local, generation
+        return (stored if stored.get("pending") is True else None), generation
+
     def record_failure(
         self,
         *,
@@ -1022,16 +1081,14 @@ class PendingPauseRetryTracker:
         env: Mapping[str, str] | None = None,
         sender: Callable[[dict[str, Any]], Any] | None = None,
     ) -> bool:
-        current = now if now is not None else self._now()
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
+        current = self._aware_now(now)
         safe_reason = str(reason or "pause_routing_unavailable").strip() or "pause_routing_unavailable"
+        stamp = current.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        doc = {"pending": True, "at": stamp, "failed_at": stamp, "reason": safe_reason,
+               "attempts": 0, "last_attempt_at": None, "reminded": False}
         with self._lock:
-            self._pending = {
-                "failed_at": current,
-                "reason": safe_reason,
-                "reminded": False,
-            }
+            self._pending = dict(doc)
+        self._save(doc)
         payload = build_pause_unconfirmed_alert_payload(reason=safe_reason, at=current)
         day = current.astimezone(TW).date().isoformat()
         return self._dispatch(payload, reason=safe_reason, day=day, env=env, sender=sender)
@@ -1039,10 +1096,11 @@ class PendingPauseRetryTracker:
     def clear(self) -> None:
         with self._lock:
             self._pending = None
+        stamp = self._aware_now(None).astimezone(timezone.utc).isoformat(timespec="microseconds")
+        self._save({"pending": False, "at": stamp})
 
     def is_pending(self) -> bool:
-        with self._lock:
-            return self._pending is not None
+        return self._load()[0] is not None
 
     def on_routing_recovered(
         self,
@@ -1053,41 +1111,56 @@ class PendingPauseRetryTracker:
         sender: Callable[[dict[str, Any]], Any] | None = None,
     ) -> bool:
         """Called ONLY when KV routing read succeeded. Returns True while UI should remind Wei to stop again."""
+        doc, generation = self._load()
+        if doc is None:
+            with self._lock:
+                self._pending = None
+            return False
         receipt = state_payload.get("receipt") if isinstance(state_payload.get("receipt"), Mapping) else None
-        durably_paused = (
+        if (
             state_payload.get("status") == PAUSED
             and state_payload.get("durable_pause") is True
             and receipt is not None
             and receipt.get("action") == "pause"
             and bool(receipt.get("sha256"))
-        )
-        with self._lock:
-            if self._pending is None:
-                return False
-            if durably_paused:
-                self._pending = None
-                return False
-            should_remind = not bool(self._pending.get("reminded"))
-            failed_at = self._pending["failed_at"]
-            reason = str(self._pending["reason"])
-            if should_remind:
-                self._pending["reminded"] = True
+        ):
+            self.clear()
+            return False
 
-        if should_remind:
-            current = now if now is not None else self._now()
-            if current.tzinfo is None:
-                current = current.replace(tzinfo=timezone.utc)
-            payload = build_pause_retry_reminder_alert_payload(
-                failed_at=failed_at,
-                reason=reason,
-                at=current,
-            )
-            day = current.astimezone(TW).date().isoformat()
-            sent = self._dispatch(payload, reason="pause_retry_reminder_after_kv_recovery", day=day, env=env, sender=sender)
-            if not sent:
-                with self._lock:
-                    if self._pending is not None and self._pending.get("failed_at") == failed_at:
-                        self._pending["reminded"] = False
+        current = self._aware_now(now)
+        attempts = int(doc.get("attempts") or 0)
+        last = _parse_time(doc.get("last_attempt_at"))
+        if (
+            doc.get("reminded") is True
+            or attempts >= PAUSE_REMINDER_MAX_ATTEMPTS
+            or (last is not None and (current - last).total_seconds() < PAUSE_REMINDER_RETRY_SECONDS)
+        ):
+            return True
+
+        # 先登記再送：同一台的多個請求用 lock 擋，別台用 GCS generation 擋。
+        claim = {**doc, "attempts": attempts + 1,
+                 "last_attempt_at": current.astimezone(timezone.utc).isoformat(timespec="microseconds")}
+        with self._lock:
+            if self._pending is not None and int(self._pending.get("attempts") or 0) > attempts:
+                return True
+            self._pending = dict(claim)
+        if generation is not None and self._save(claim, generation=generation) == "lost":
+            return True
+        reason = str(doc["reason"])
+        payload = build_pause_retry_reminder_alert_payload(
+            failed_at=_parse_time(doc["failed_at"]) or current,
+            reason=reason,
+            at=current,
+        )
+        day = current.astimezone(TW).date().isoformat()
+        if self._dispatch(payload, reason="pause_retry_reminder_after_kv_recovery", day=day, env=env, sender=sender):
+            done = {**claim, "reminded": True}
+            with self._lock:
+                still_mine = self._pending is not None and self._pending.get("failed_at") == doc["failed_at"]
+                if still_mine:
+                    self._pending = dict(done)
+            if still_mine and generation is not None:
+                self._save(done)
         return True
 
 
@@ -1121,6 +1194,18 @@ def check_pending_pause_retry_on_recovery(
 ) -> bool:
     target = tracker if tracker is not None else _DEFAULT_PAUSE_RETRY_TRACKER
     return target.on_routing_recovered(state_payload=state_payload, now=now, env=env, sender=sender)
+
+
+def remind_pending_pause_retry(*, env: Mapping[str, str] | None = None) -> bool:
+    """每分鐘的實盤送單輪詢也會檢查，不必等 Wei 打開頁面。KV 已確認可讀才呼叫；絕不丟例外。"""
+    try:
+        if not _DEFAULT_PAUSE_RETRY_TRACKER.is_pending():
+            return False
+        state = D1SubmissionControl(env=env).state(fast_fail=True)
+        return _DEFAULT_PAUSE_RETRY_TRACKER.on_routing_recovered(state_payload=state, env=env)
+    except Exception as exc:
+        logger.error("[LiveSubmissionControl] pause retry reminder check failed (%s)", exc.__class__.__name__)
+        return False
 
 
 def reset_pending_pause_retry_for_tests() -> None:
@@ -1341,12 +1426,12 @@ class D1SubmissionControl:
             eff_timeout = max(0.05, float(timeout))
             return self._validate_chain_rows(self._read_pg_chain_rows(eff_timeout))
 
-        d1_query, _ = self._d1_transports()
+        d1_read, _ = self._d1_transports()
         sql = _CTRL_SQL_READ_CHAIN.d1_sql
         if max_attempts is not None and self._query_accepts_max_attempts:
-            raw_rows = d1_query(sql, [], timeout, max_attempts=max_attempts)
+            raw_rows = d1_read(sql, [], timeout, max_attempts=max_attempts)
         else:
-            raw_rows = d1_query(sql, [], timeout)
+            raw_rows = d1_read(sql, [], timeout)
         if max_attempts is not None and (time.monotonic() - started) > timeout:
             raise TimeoutError("live_submission_control_timeout")
         return self._validate_chain_rows(raw_rows)
@@ -2009,10 +2094,10 @@ class D1SubmissionControl:
                 raise SubmissionControlConflict("live_resume_request_id_replayed")
             return
 
-        d1_query, d1_execute = self._d1_transports()
+        d1_read, d1_execute = self._d1_transports()
         # Also reject any request_id already recorded in the durable control chain.
         try:
-            existing_chain = d1_query(
+            existing_chain = d1_read(
                 _CTRL_SQL_REQUEST_ID_EXISTS.d1_sql,
                 [clean_id],
                 5.0,
@@ -2030,7 +2115,7 @@ class D1SubmissionControl:
                 [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id, claim_token, now_iso],
                 5.0,
             )
-            rows = d1_query(
+            rows = d1_read(
                 _CTRL_SQL_READ_CLAIM_TOKEN.d1_sql,
                 [RESUME_REQUEST_ID_ALERT_KEY, RESUME_REQUEST_ID_SENTINEL_DAY, clean_id],
                 5.0,

@@ -495,3 +495,26 @@ test('R5: Worker rejects mode=close before continuous_close (09:15 & 13:29 TW) E
   assert.equal(fetchCalls, 1)
   assert.equal(JSON.parse(okRes).status, 'ok')
 })
+
+test('W3: default reader really reads the execution DB, so a never-started intake still alerts while live is open', async () => {
+  const kv = new MemoryKv()
+  await kv.put('db:routing:v1:execution', '{"mode":"d1_only"}')
+  const db = {
+    prepare: (sql: string) => ({
+      first: async () => (sql.includes('live_submission_control_v1') ? { action: 'resume' } : null),
+    }),
+  }
+  const alerts: string[] = []
+  const result = await checkLiveIntakeIntradayHeartbeat(
+    makeEnv(kv, { DB: db, EXECUTION_DB: db }),
+    {
+      now: new Date('2027-01-15T01:03:00Z'),
+      sendAlert: async (_e: unknown, _s: string, message: string) => {
+        alerts.push(message)
+        return 'discord'
+      },
+    },
+  )
+  assert.equal(result.status, 'alerted')
+  assert.equal(alerts.length, 1)
+})

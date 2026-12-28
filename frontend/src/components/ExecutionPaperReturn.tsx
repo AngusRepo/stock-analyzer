@@ -55,8 +55,8 @@ export type ExecutionSubmissionState = {
 
 export const EXECUTION_SUBMISSION_STATE_QUERY_KEY = ['execution', 'submission-state'] as const
 export const STOP_CONFIRMED_NOTICE = '已停止新 Live 買單與賣單；已送出的委託持續對帳。'
-export const STOP_UNCONFIRMED_NOTICE = '沒有停成（停止尚未確認）：設定暫時讀不到或寫入失敗，恢復連線後請再按一次停止。'
-export const STOP_RETRY_REMINDER_NOTICE = '提醒：先前按下停止沒有停成，KV 設定現已恢復，請立即再按一次停止。'
+export const STOP_UNCONFIRMED_NOTICE = '沒有停成（停止尚未確認）：設定讀不到或寫入失敗，系統可能還在送單，請再按一次停止。'
+export const STOP_RETRY_REMINDER_NOTICE = '提醒：先前按下停止沒有停成，系統可能正在送單，請立即再按一次停止。'
 export const TRIAL_AUTH_CHANGED_NOTICE = '試單授權內容已變更，已自動關閉確認視窗；請重新檢視最新授權上限後再決定是否開始試單。'
 export const TRIAL_BROKER_UNREADABLE_NOTICE = '券商讀不到：無法連線至券商或查詢逾時，請稍後重試。'
 
@@ -348,7 +348,7 @@ export function ExecutionPaperReturnBody({
         <p
           role="alert"
           data-testid="execution-pause-retry-reminder"
-          className="mt-2 rounded border border-red-400/50 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200"
+          className="mt-2 rounded border border-fail/50 bg-fail/10 px-2.5 py-1.5 text-xs font-medium text-fail"
         >
           {STOP_RETRY_REMINDER_NOTICE}
         </p>

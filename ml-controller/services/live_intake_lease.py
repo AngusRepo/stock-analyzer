@@ -183,10 +183,10 @@ class D1IntakeLease:
 
     def _read_row(self) -> dict[str, Any] | None:
         if active_routing_engine("execution", routing=self._routing) == "d1":
-            d1_query, _ = self._d1_transports()
+            d1_read, _ = self._d1_transports()
             rows = routed_query(
                 "execution",
-                lambda sql, p=None: d1_query(sql, p, 5.0),
+                lambda sql, p=None: d1_read(sql, p, 5.0),
                 _LEASE_SQL_READ,
                 [LEASE_KEY],
                 routing=self._routing,

@@ -43,6 +43,7 @@ from starlette.concurrency import run_in_threadpool
 from services.live_intake import SUMMARY_LISTS
 from services.live_intake_alerts import dispatch_intake_warnings
 from services.live_intake_lease import DEFAULT_LEASE_TTL_SECONDS, D1IntakeLease
+from services.execution_submission_control import remind_pending_pause_retry
 from services.live_intake_runner import run_live_intake_pass
 from services.pg_native_routing import (
     DomainRoutingConfigError,
@@ -204,7 +205,7 @@ def execute_live_intake_run(
             duration_ms=int((mono() - started) * 1000),
         )
     with flow_routing_scope(frozen_ctx):
-        return _execute_live_intake_run_with_frozen_routing(
+        response = _execute_live_intake_run_with_frozen_routing(
             mode=mode,
             values=values,
             started=started,
@@ -218,6 +219,9 @@ def execute_live_intake_run(
             pass_runner=pass_runner,
             pass_deadline_seconds=pass_deadline_seconds,
         )
+        # SA #1：送單輪次做完才提醒，不拖慢下單。
+        remind_pending_pause_retry(env=values)
+        return response
 
 
 def _execute_live_intake_run_with_frozen_routing(

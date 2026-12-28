@@ -214,25 +214,23 @@ async function defaultReadExecutionControlAndLease(
   let controlOpen = false
   let leaseLastSuccessAt: string | null = null
   try {
-    const ctrl = await routedQueryFirst<{ action?: string }>(
-      ctx,
-      'execution',
-      db,
-      LIVE_INTAKE_HEARTBEAT_CONTROL_SQL,
-      [],
-    )
+    const ctrl = await routedQueryFirst<{ action?: string }>({
+      domain: 'execution',
+      db: db as D1Database,
+      routing: ctx,
+      sql: LIVE_INTAKE_HEARTBEAT_CONTROL_SQL,
+    })
     controlOpen = ctrl?.action === 'resume'
   } catch {
     controlOpen = false
   }
   try {
-    const lease = await routedQueryFirst<{ last_success_at?: string | null }>(
-      ctx,
-      'execution',
-      db,
-      LIVE_INTAKE_HEARTBEAT_LEASE_SQL,
-      [],
-    )
+    const lease = await routedQueryFirst<{ last_success_at?: string | null }>({
+      domain: 'execution',
+      db: db as D1Database,
+      routing: ctx,
+      sql: LIVE_INTAKE_HEARTBEAT_LEASE_SQL,
+    })
     leaseLastSuccessAt = typeof lease?.last_success_at === 'string' ? lease.last_success_at : null
   } catch {
     leaseLastSuccessAt = null

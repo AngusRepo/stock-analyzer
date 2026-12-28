@@ -493,10 +493,10 @@ class LiveLedger:
 
     def _run_query(self, dual_sql: DualSql, params: list[Any], timeout: float = 5.0) -> list[dict[str, Any]]:
         if active_routing_engine("execution", routing=self._routing) == "d1":
-            d1_query, _ = self._d1_transports()
+            d1_read, _ = self._d1_transports()
             return routed_query(
                 "execution",
-                lambda sql, p=None: d1_query(sql, p, timeout),
+                lambda sql, p=None: d1_read(sql, p, timeout),
                 dual_sql,
                 params,
                 routing=self._routing,
@@ -686,10 +686,10 @@ class LiveLedger:
                 5.0,
             )
             return [dict(row) for row in rows]
-        d1_query, _ = self._d1_transports()
+        d1_read, _ = self._d1_transports()
         placeholders = ",".join("?" for _ in selected)
         params: list[Any] = [scope, business_date, after_str, *selected]
-        rows = d1_query(
+        rows = d1_read(
             "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
             f"FROM live_cash_flows_v1 WHERE account_scope=? AND flow_date<=? AND flow_date>? AND kind IN ({placeholders}) "
             "ORDER BY flow_date ASC, recorded_at ASC, flow_id ASC",

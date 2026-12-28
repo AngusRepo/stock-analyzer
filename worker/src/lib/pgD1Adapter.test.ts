@@ -34,7 +34,7 @@ import { DomainRoutingConfigError, freezeFlowRouting } from './pgNativeRouting'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from '../monitoring/monitoringAuth.testSupport'
 import { createMonitoringHandler } from '../monitoring/index'
-import type { MonitoringEnv } from '../monitoring/env'
+import { withAllowlistedMonitoringKv, type MonitoringEnv } from '../monitoring/env'
 import { OUTBOX_ACTIVE_COUNTS_SQL, OUTBOX_OLDEST_PENDING_SQL } from '../monitoring/pgMirror'
 
 function makeFakeD1(label: string): D1Database {
@@ -472,6 +472,7 @@ test('CR r1: an unknown strict value is strict, and unscoped lookups refresh str
   const state = { reads: 0 }
   const unbound = makeBaseEnv(kvFailing({}, () => false, state))
   assert.strictEqual(databaseForDataDomain(unbound, 'ops'), unbound.OPS_DB)
+  await new Promise((resolve) => setImmediate(resolve)) // the refresh starts in a microtask
   assert.equal(state.reads, 0, 'no Hyperdrive binding: PG cannot be active, so no KV read')
   const job = makeBaseEnv(kvFailing({}, () => false, state), { HYPERDRIVE: { connectionString: FAKE_DSN } } as Partial<Bindings>)
   for (let i = 0; i < 50; i += 1) {
@@ -602,6 +603,81 @@ test('Card #988 SA: unbound PG performs 0 KV reads; bound PG reads all 8 keys in
   })
   assert.equal(peakInFlight, 8, 'recovery after KV outage must re-read KV immediately without waiting 30s')
 
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4: without a PG binding, one failed KV read does not stop routed helpers; two still fail closed', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let failures = 0
+  const env = makeBaseEnv(kvFailing({ 'db:routing:v1:execution': '{"mode":"d1_only"}' }, () => failures-- > 0))
+  await runWithDbRouting(env, 'scheduled', async () => {
+    failures = 1
+    assert.equal((await freezeFlowRouting(env, ['execution'])).getEngine('execution'), 'd1')
+    failures = 2
+    await assert.rejects(freezeFlowRouting(env, ['execution']), /routing_config_unreadable:execution/)
+  })
+})
+
+test('CR r4: a snapshot read while the strict key was unreadable is not cached', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const state = { reads: 0 }
+  let strictDown = true
+  const env = makeBaseEnv(
+    kvFailing(
+      Object.fromEntries(DATA_DOMAINS.map((domain) => [`db:routing:v1:${domain}`, '{"mode":"d1_only"}'])),
+      (key) => strictDown && key === DB_ROUTING_STRICT_KV_KEY,
+      state,
+    ),
+    { HYPERDRIVE: { connectionString: FAKE_DSN } },
+  )
+  await runWithDbRouting(env, 'fetch', () => undefined)
+  strictDown = false
+  state.reads = 0
+  await runWithDbRouting(env, 'fetch', () => assert.equal(currentDbRoutingScope()?.strict, false))
+  assert.equal(state.reads, 8)
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('CR r4: the monitoring Worker shares the 30s routing cache across requests', async () => {
+  resetDbRoutingScopeMissingCounts()
+  const state = { reads: 0 }
+  const env = makeBaseEnv(kvFailing({}, () => false, state)) as unknown as MonitoringEnv
+  const hyperdriveBinding = { connectionString: FAKE_DSN }
+  for (let i = 0; i < 3; i += 1) {
+    await runWithDbRouting(
+      withAllowlistedMonitoringKv(env) as unknown as Partial<Bindings>, 'monitoring:fetch', () => undefined,
+      { hyperdriveBinding, readOnly: true },
+    )
+  }
+  assert.equal(state.reads, 8)
+})
+
+test('CR r4: a slow older routing read never replaces a newer cached snapshot', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let nowMs = 0
+  setDbRoutingClockForTesting(() => nowMs)
+  let mode = 'd1_only'
+  let release!: () => void
+  let gate: Promise<void> | null = new Promise((resolve) => { release = resolve })
+  const kv = {
+    async get(key: string) {
+      const value = key === DB_ROUTING_STRICT_KV_KEY ? null : JSON.stringify({ mode })
+      if (gate) await gate
+      return value
+    },
+  } as unknown as KVNamespace
+  const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: FAKE_DSN } })
+  const engine = () => runWithDbRouting(env, 'fetch', () => currentDbRoutingScope()?.getEngine('core'))
+  const slow = engine()
+  await new Promise((resolve) => setImmediate(resolve))
+  gate = null
+  mode = 'pg_only'
+  nowMs = 5_000
+  assert.equal(await engine(), 'pg')
+  nowMs = 20_000
+  release()
+  assert.equal(await slow, 'd1')
+  assert.equal(await engine(), 'pg')
   resetDbRoutingScopeMissingCounts()
 })
 

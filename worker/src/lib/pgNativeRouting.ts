@@ -258,9 +258,11 @@ export async function resolveDomainRouting(
     throw new DomainRoutingConfigError('routing_kv_binding_missing', domain)
   }
 
+  // Same rule as `runWithDbRouting`: one failed KV read must not halt buying.
+  const key = pgNativeRoutingKvKey(domain)
   let raw: string | null = null
   try {
-    raw = await kv.get(pgNativeRoutingKvKey(domain), 'text')
+    raw = await Promise.resolve(kv.get(key, 'text')).catch(() => kv.get(key, 'text'))
   } catch {
     throw new DomainRoutingConfigError('routing_config_unreadable', domain)
   }

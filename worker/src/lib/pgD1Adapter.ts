@@ -1427,11 +1427,11 @@ async function readRoutingStateOnce(
 
   const frozenSlots = Object.freeze(slots)
   if (allClean && _strictModeExplicitOverride === null) {
-    _routingConfigCache.set(kv, {
-      strict,
-      domains: frozenSlots,
-      cachedAt: readCompletedAt,
-    })
+    // Age counts from the start of the read, and a slow older read never replaces a newer snapshot.
+    const newer = _routingConfigCache.get(kv)
+    if (!newer || newer.cachedAt <= now) {
+      _routingConfigCache.set(kv, { strict, domains: frozenSlots, cachedAt: now })
+    }
   } else {
     _routingConfigCache.delete(kv)
   }

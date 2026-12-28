@@ -910,6 +910,89 @@ def liquidity_gate(payload: dict | None, pool: dict | None, ratio: float) -> dic
 
 
 LIQUIDITY_FLAGS = {"low": "low_liquidity", "thin": "thin_liquidity", "normal": None}
+VOLATILITY_FLAGS = frozenset({"volatility_expansion", "extreme_volatility", "adj_close_missing", "high_volatility"})
+
+
+def volatility_tier(payload: dict | None, overlay_policy: dict) -> tuple[str, float, list[str], dict[str, Any], bool]:
+    """(level, penalty, flags, volatility_detail, adj_close_missing) from canonical adj_close.
+
+    The one rule build_risk_overlay and the OPB warm-start replay both apply (SPEC §C.1 / §C.3).
+    Never falls back to unadjusted close: missing adj_close is treated as extreme_volatility.
+    """
+    adj_closes, adj_close_missing = _extract_adj_closes_for_volatility(payload)
+    if adj_close_missing:
+        vol = 0.0
+        volatility_detail: dict[str, Any] = {
+            "vol_3d": 0.0,
+            "vol_10d": 0.0,
+            "vol_20d": 0.0,
+            "expansion_ratio": 0.0,
+            "adj_close_missing": True,
+            "price_basis": "adj_close",
+        }
+        symbol_label = (payload or {}).get("symbol") or (payload or {}).get("stock_id") or "unknown"
+        logger.warning(
+            "[AlphaFramework] adj_close missing for volatility calculation; "
+            "treating as extreme_volatility (forbid buy): symbol=%s rows=%d",
+            symbol_label,
+            len(_sorted_price_rows(payload)),
+        )
+    else:
+        vol, raw_detail = overlay_volatility(adj_closes)
+        volatility_detail = {**raw_detail, "adj_close_missing": False, "price_basis": "adj_close"}
+
+    flags: list[str] = []
+    penalty = 0.0
+    if (
+        not adj_close_missing
+        and volatility_detail["expansion_ratio"] >= overlay_policy["volatility_expansion_ratio"]
+        and volatility_detail["vol_3d"] >= overlay_policy["volatility_expansion_min_3d"]
+    ):
+        penalty += float(overlay_policy["volatility_expansion_penalty"])
+        flags.append("volatility_expansion")
+
+    if adj_close_missing:
+        volatility_level = "extreme"
+        penalty += float(overlay_policy["extreme_vol_penalty"])
+        flags.append("extreme_volatility")
+        flags.append("adj_close_missing")
+    elif vol >= stored_extreme_vol_threshold(overlay_policy["extreme_vol_threshold"]):
+        volatility_level = "extreme"
+        penalty += float(overlay_policy["extreme_vol_penalty"])
+        flags.append("extreme_volatility")
+    elif vol >= overlay_policy["high_vol_threshold"]:
+        volatility_level = "high"
+        penalty += float(overlay_policy["high_vol_penalty"])
+        flags.append("high_volatility")
+    else:
+        volatility_level = "normal"
+
+    return volatility_level, penalty, flags, volatility_detail, adj_close_missing
+
+
+def blocked_adj_close_missing_admission(
+    expected_excess: float | None,
+    extreme_vol_admission: dict | None,
+) -> dict[str, Any]:
+    """Fail-closed admission record when adj_close is missing (never admitted by any E* gate)."""
+    from services.l4_extreme_vol_admission import VIEW_SCHEMA
+
+    finite_ehat = (
+        isinstance(expected_excess, (int, float))
+        and not isinstance(expected_excess, bool)
+        and math.isfinite(expected_excess)
+    )
+    gate_checksum = (
+        extreme_vol_admission.get("gate_checksum")
+        if isinstance(extreme_vol_admission, dict) and extreme_vol_admission.get("schema_version") == VIEW_SCHEMA
+        else None
+    )
+    return {
+        "status": "blocked_adj_close_missing",
+        "ehat": float(expected_excess) if finite_ehat else None,
+        "ehat_floor": None,
+        "gate_checksum": gate_checksum,
+    }
 
 
 def liquidity_tier(gate: dict, median_volume: Any, overlay_policy: dict) -> tuple[str, float, str | None]:
@@ -1182,57 +1265,15 @@ def build_risk_overlay(
         admission_params = policy_params_or_none(policy)
     policy = normalize_alpha_policy(policy)
     overlay_policy = policy["risk_overlay"]
-    adj_closes, adj_close_missing = _extract_adj_closes_for_volatility(payload)
-    adj_tail = _extract_adj_closes(payload) if adj_close_missing else adj_closes
+    volatility_level, vol_penalty, vol_flags, volatility_detail, adj_close_missing = volatility_tier(
+        payload, overlay_policy
+    )
+    adj_tail = _extract_adj_closes(payload)
     volumes = _extract_volumes(payload)
-    if adj_close_missing:
-        vol = 0.0
-        volatility_detail: dict[str, Any] = {
-            "vol_3d": 0.0,
-            "vol_10d": 0.0,
-            "vol_20d": 0.0,
-            "expansion_ratio": 0.0,
-            "adj_close_missing": True,
-            "price_basis": "adj_close",
-        }
-        symbol_label = (payload or {}).get("symbol") or (payload or {}).get("stock_id") or "unknown"
-        logger.warning(
-            "[AlphaFramework] adj_close missing for volatility calculation; "
-            "treating as extreme_volatility (forbid buy): symbol=%s rows=%d",
-            symbol_label,
-            len(_sorted_price_rows(payload)),
-        )
-    else:
-        vol, raw_detail = overlay_volatility(adj_closes)
-        volatility_detail = {**raw_detail, "adj_close_missing": False, "price_basis": "adj_close"}
     liquidity_detail = _liquidity_detail(volumes)
     structure_detail = _structure_detail(payload, policy=policy, expected_current_price=expected_current_price)
-    flags: list[str] = []
-    penalty = 0.0
-
-    if (
-        not adj_close_missing
-        and volatility_detail["expansion_ratio"] >= overlay_policy["volatility_expansion_ratio"]
-        and volatility_detail["vol_3d"] >= overlay_policy["volatility_expansion_min_3d"]
-    ):
-        penalty += overlay_policy["volatility_expansion_penalty"]
-        flags.append("volatility_expansion")
-
-    if adj_close_missing:
-        volatility_level = "extreme"
-        penalty += overlay_policy["extreme_vol_penalty"]
-        flags.append("extreme_volatility")
-        flags.append("adj_close_missing")
-    elif vol >= stored_extreme_vol_threshold(overlay_policy["extreme_vol_threshold"]):
-        volatility_level = "extreme"
-        penalty += overlay_policy["extreme_vol_penalty"]
-        flags.append("extreme_volatility")
-    elif vol >= overlay_policy["high_vol_threshold"]:
-        volatility_level = "high"
-        penalty += overlay_policy["high_vol_penalty"]
-        flags.append("high_volatility")
-    else:
-        volatility_level = "normal"
+    flags: list[str] = list(vol_flags)
+    penalty = vol_penalty
 
     gate = liquidity_gate(payload, liquidity_pool, overlay_policy["liquidity_pool_median_ratio"])
     liquidity_level, liquidity_penalty, liquidity_flag = liquidity_tier(
@@ -1258,20 +1299,7 @@ def build_risk_overlay(
 
     admission = None
     if adj_close_missing:
-        from services.l4_extreme_vol_admission import VIEW_SCHEMA
-        finite_ehat = (isinstance(expected_excess, (int, float))
-                       and not isinstance(expected_excess, bool)
-                       and math.isfinite(expected_excess))
-        gate_checksum = (extreme_vol_admission.get("gate_checksum")
-                         if isinstance(extreme_vol_admission, dict)
-                         and extreme_vol_admission.get("schema_version") == VIEW_SCHEMA
-                         else None)
-        admission = {
-            "status": "blocked_adj_close_missing",
-            "ehat": float(expected_excess) if finite_ehat else None,
-            "ehat_floor": None,
-            "gate_checksum": gate_checksum,
-        }
+        admission = blocked_adj_close_missing_admission(expected_excess, extreme_vol_admission)
     elif volatility_level == "extreme":
         from services.l4_extreme_vol_admission import decide
         # An invalid KV parameter blocks every extreme-vol name (params_invalid), never a default.

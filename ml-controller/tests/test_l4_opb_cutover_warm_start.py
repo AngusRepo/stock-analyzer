@@ -102,16 +102,22 @@ def test_warm_rank_pool_scores_like_serving_with_the_past_only_hinge():
     assert validate_rank_pool(snapshot) is snapshot
 
 
-def _market(volumes=None, sessions=20):
-    """canonical_market_daily volume reads: `volumes` per symbol (default 1e6 shares every session)."""
+def _market(volumes=None, sessions=20, adj_closes=None):
+    """canonical_market_daily volume + adj_close reads (default 1e6 shares, calm adj_close=100.0)."""
     days = [f'2026-10-{d:02d}' for d in range(10, 10 + sessions - 1)] + [DAY]
     calls = []
+
+    def _price(symbol, idx):
+        spec = (adj_closes or {}).get(symbol, 100.0)
+        if isinstance(spec, (list, tuple)):
+            return spec[idx]
+        return spec
 
     def query(sql, params):
         calls.append((sql, list(params)))
         assert 'canonical_market_daily' in sql and "source='finlab.price'" in sql and params[-1] == DAY
-        return [{'stock_id': s, 'date': d, 'volume': (volumes or {}).get(s, 1e6)}
-                for s in params[:-2] for d in days if (volumes or {}).get(s, 1e6) is not None]
+        return [{'stock_id': s, 'date': d, 'volume': (volumes or {}).get(s, 1e6), 'adj_close': _price(s, i)}
+                for s in params[:-2] for i, d in enumerate(days) if (volumes or {}).get(s, 1e6) is not None]
     query.calls = calls
     return query
 
@@ -151,26 +157,34 @@ def _overlay_row(symbol, *, level='extreme', liquidity='normal', skip=False):
 
 def test_warm_day_extreme_vol_skips_follow_the_gate_not_the_frozen_rule():
     # A pre-plan-A frozen day admitted an extreme-vol name on confidence >= 0.70. Replayed under
-    # the new L3, the same judgment as live applies: the new gate's labels run past the day, so
-    # every extreme-vol name is skipped; other names keep their frozen overlay.
+    # the new L3, the same judgment as live applies: volatility is recomputed from canonical
+    # adj_close, and the new gate's labels run past the day so every extreme-vol name is skipped;
+    # other names stay admitted.
     symbols, raws = _book()
     runtime = {'signal_date': DAY, 'l3_identity': {'cohort_id': 'old'},
                'r33_rank_pool': {'screener_run_id': 'run-1', 'pool_membership_sha256': 'p' * 64},
                'account': {'holdings': []}, 'predictions': {}}
+    extreme_px = [100.0 * (1.12 if i % 2 else 0.90) for i in range(20)]
+    high_px = [100.0 * (1.03 if i % 2 else 0.97) for i in range(20)]
     frozen = [_overlay_row(symbols[0]), _overlay_row(symbols[1], level='normal'),
               _overlay_row(symbols[2], level='high', liquidity='thin')]
     out, recommendations = warm.frozen_override(
         day=DAY, scores=raws, pool=_pool(symbols), ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
         curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, alpha_policy={},
-        round_trip_cost=0.00585, market_query=_market())(deepcopy(runtime), deepcopy(frozen))
+        round_trip_cost=0.00585,
+        market_query=_market(adj_closes={symbols[0]: extreme_px, symbols[2]: high_px}))(
+        deepcopy(runtime), deepcopy(frozen))
     extreme = recommendations[0]['alpha_context']['risk_overlay']
+    assert extreme['volatility_level'] == 'extreme'
     assert extreme['skip'] is True and extreme['extreme_vol_admission']['status'].startswith('blocked_gate_')
-    # Equal volumes: every name is at the pool median, so liquidity admits all and the rest keep
-    # their frozen overlay (plus the liquidity record).
-    for row, before in zip(recommendations[1:], frozen[1:]):
-        overlay = dict(row['alpha_context']['risk_overlay'])
-        assert overlay.pop('liquidity_gate')['status'] == 'admitted'
-        assert overlay == before['alpha_context']['risk_overlay']
+    # Equal volumes: every name is at the pool median, so liquidity admits all and non-extreme
+    # names stay unskipped with recomputed adj_close volatility_detail.
+    for row, want_level, want_liq in zip(recommendations[1:], ('normal', 'high'), ('normal', 'thin')):
+        overlay = row['alpha_context']['risk_overlay']
+        assert overlay['liquidity_gate']['status'] == 'admitted'
+        assert overlay['volatility_level'] == want_level and overlay['liquidity_level'] == want_liq
+        assert overlay['volatility_detail']['price_basis'] == 'adj_close'
+        assert overlay['skip'] is False and overlay['extreme_vol_admission'] is None
     views = {json.dumps(p['extreme_vol_admission'], sort_keys=True) for p in out['predictions'].values()}
     assert len(views) == 1 and json.loads(views.pop())['signal_date'] == DAY
 
@@ -194,6 +208,135 @@ def test_redecide_uses_the_live_decision_on_a_gate_that_precedes_the_day():
         again = [_overlay_row('A')]
         warm.redecide_extreme_vol(again, day=DAY, evidence=evidence, calibration=calibration, **kwargs)
         assert again[0]['alpha_context']['risk_overlay']['skip'] is True, kwargs
+
+
+def test_redecide_never_admits_a_name_whose_adjusted_close_was_missing():
+    # Same admitting gate and E-hat as above: a frozen adj_close_missing row has no measured
+    # volatility, so it keeps its own block instead of going through the gate.
+    from test_l4_extreme_vol_admission import COST, _calibration, _fit, _table
+    row = _overlay_row('A', skip=True)
+    overlay = row['alpha_context']['risk_overlay']
+    overlay['flags'] = ['extreme_volatility', 'adj_close_missing']
+    overlay['extreme_vol_admission'] = {'status': 'blocked_adj_close_missing', 'ehat': 0.02,
+                                        'ehat_floor': None, 'gate_checksum': None}
+    warm.redecide_extreme_vol([row], day=DAY, evidence={'A': {'expected_excess': 0.02}},
+                              calibration=_calibration(_fit(*_table())), alpha_policy={}, round_trip_cost=COST)
+    assert overlay['skip'] is True and overlay['extreme_vol_admission']['status'] == 'blocked_adj_close_missing'
+
+
+def test_warm_day_recomputes_volatility_from_adj_close_both_directions():
+    # SA 12/28 ruling #4: pre-cutover warm days were frozen under raw close; redecide_extreme_vol
+    # with canonical adj_close payloads must flip both directions (high->extreme and extreme->normal)
+    # and fail closed on missing adj_close even when an admitting E* gate precedes the day.
+    from test_l4_extreme_vol_admission import COST, _calibration, _fit, _table
+    days = [f'2026-10-{d:02d}' for d in range(10, 29)] + [DAY]
+    wild = [100.0 * (1.12 if i % 2 else 0.90) for i in range(20)]
+    calm = [100.0 + 0.1 * i for i in range(20)]
+    missing_tail = [100.0] * 18 + [None, 100.0]
+    payloads = [
+        {'symbol': 'UP', 'prices': [{'date': d, 'adj_close': c} for d, c in zip(days, wild)]},
+        {'symbol': 'DOWN', 'prices': [{'date': d, 'adj_close': c} for d, c in zip(days, calm)]},
+        {'symbol': 'MISS', 'prices': [{'date': d, 'adj_close': c} for d, c in zip(days, missing_tail)]},
+    ]
+    rows = [
+        _overlay_row('UP', level='high', skip=False),          # frozen raw close was below 0.07, adj_close is extreme
+        _overlay_row('DOWN', level='extreme', skip=True),      # frozen raw close had ex-div drop, adj_close is calm
+        _overlay_row('MISS', level='normal', skip=False),      # missing adj_close in 11-bar window -> fail closed
+    ]
+    rows[0]['alpha_context']['risk_overlay']['flags'] = ['high_volatility']
+    rows[0]['alpha_context']['risk_overlay']['penalty'] = 3.0
+    rows[1]['alpha_context']['risk_overlay']['flags'] = ['extreme_volatility']
+    rows[1]['alpha_context']['risk_overlay']['penalty'] = 8.0
+    rows[1]['alpha_context']['risk_overlay']['extreme_vol_admission'] = {'status': 'blocked_gate_missing'}
+
+    # Non-preceding gate (real warm-start case): UP becomes skipped, DOWN becomes buyable, MISS blocked.
+    cal_live = _ensemble()['serving_calibration']
+    warm.redecide_extreme_vol(rows, day=DAY, evidence={'UP': {'expected_excess': 0.05},
+                                                       'DOWN': {'expected_excess': 0.05},
+                                                       'MISS': {'expected_excess': 0.05}},
+                              calibration=cal_live, alpha_policy={}, round_trip_cost=COST, payloads=payloads)
+    ov_up = rows[0]['alpha_context']['risk_overlay']
+    ov_down = rows[1]['alpha_context']['risk_overlay']
+    ov_miss = rows[2]['alpha_context']['risk_overlay']
+    assert ov_up['volatility_level'] == 'extreme' and ov_up['skip'] is True
+    assert 'extreme_volatility' in ov_up['flags'] and 'high_volatility' not in ov_up['flags']
+    assert ov_up['extreme_vol_admission']['status'].startswith('blocked_gate_')
+    assert ov_down['volatility_level'] == 'normal' and ov_down['skip'] is False
+    assert 'extreme_volatility' not in ov_down['flags'] and ov_down['extreme_vol_admission'] is None
+    assert ov_miss['volatility_level'] == 'extreme' and ov_miss['skip'] is True
+    assert 'adj_close_missing' in ov_miss['flags']
+    assert ov_miss['extreme_vol_admission']['status'] == 'blocked_adj_close_missing'
+
+    # Preceding admitting gate (E* = 0.01, E-hat = 0.05): UP is admitted, MISS still blocked (SPEC §C.3).
+    cal_preceding = _calibration(_fit(*_table()))
+    warm.redecide_extreme_vol(rows, day=DAY, evidence={'UP': {'expected_excess': 0.05},
+                                                       'DOWN': {'expected_excess': 0.05},
+                                                       'MISS': {'expected_excess': 0.05}},
+                              calibration=cal_preceding, alpha_policy={}, round_trip_cost=COST, payloads=payloads)
+    assert ov_up['skip'] is False and ov_up['extreme_vol_admission']['status'] == 'admitted'
+    assert ov_miss['skip'] is True and ov_miss['extreme_vol_admission']['status'] == 'blocked_adj_close_missing'
+
+
+def test_warm_day_volatility_parity_with_live_build_risk_overlay():
+    # Live overlays for calm, high, extreme (admitted/blocked) and missing-adj names; frozen copies
+    # carry opposite volatility tiers. Replayed through redecide_liquidity + redecide_extreme_vol,
+    # level, detail, flags, penalty, admission and skip match live build_risk_overlay exactly.
+    from services.alpha_framework import build_liquidity_pool, build_risk_overlay
+    from services.l4_extreme_vol_admission import serving_view
+    from test_l4_extreme_vol_admission import COST, _calibration, _fit, _table
+    days = [f'2026-10-{d:02d}' for d in range(1, 21)]
+    cal = _calibration(_fit(*_table()))
+    view = serving_view(cal, round_trip_cost=COST, signal_date=days[-1])
+    series = {
+        'CALM': [100.0 + 0.1 * i for i in range(20)],
+        'HIGH': [100.0 * (1.03 if i % 2 else 0.97) for i in range(20)],
+        'EXT_OK': [100.0 * (1.12 if i % 2 else 0.90) for i in range(20)],
+        'EXT_NO': [100.0 * (1.12 if i % 2 else 0.90) for i in range(20)],
+        'MISS': [100.0] * 15 + [None] * 5,
+    }
+    ehats = {'CALM': 0.02, 'HIGH': 0.02, 'EXT_OK': 0.02, 'EXT_NO': 0.0, 'MISS': 0.05}
+    payloads = [
+        {'symbol': s, 'prices': [{'date': d, 'close': 100.0, 'adj_close': c, 'high': 101.0, 'low': 99.0, 'volume': 5e6}
+                                 for d, c in zip(days, px)]}
+        for s, px in series.items()
+    ]
+    pool = build_liquidity_pool(payloads, signal_date=days[-1])
+    live = {
+        p['symbol']: build_risk_overlay(
+            p, liquidity_pool=pool, expected_excess=ehats[p['symbol']], extreme_vol_admission=view
+        ).to_dict()
+        for p in payloads
+    }
+    # Construct stale frozen copies with opposite volatility levels (simulating raw-close freeze).
+    rows = []
+    for s in series:
+        o = deepcopy(live[s])
+        o['volatility_level'] = 'extreme' if s in ('CALM', 'HIGH') else 'normal'
+        o['flags'] = (['extreme_volatility'] if s in ('CALM', 'HIGH') else []) + [
+            f for f in o['flags'] if f not in ('volatility_expansion', 'extreme_volatility', 'adj_close_missing', 'high_volatility')
+        ]
+        old_vol_pen = 8.0 if s in ('CALM', 'HIGH') else 0.0
+        # Recompute base penalty without original volatility penalty
+        orig_vol_pen = (8.0 if live[s]['volatility_level'] == 'extreme' else 3.0 if live[s]['volatility_level'] == 'high' else 0.0)
+        orig_vol_pen += 1.5 if 'volatility_expansion' in live[s]['flags'] else 0.0
+        o['penalty'] = round(o['penalty'] - orig_vol_pen + old_vol_pen, 2)
+        o['extreme_vol_admission'] = None
+        o['skip'] = not live[s]['skip']
+        rows.append({'symbol': s, 'alpha_context': {'risk_overlay': o}})
+
+    warm.redecide_liquidity(rows, day=days[-1], pool_symbols=list(series), payloads=payloads, alpha_policy={})
+    warm.redecide_extreme_vol(rows, day=days[-1],
+                              evidence={s: {'expected_excess': e} for s, e in ehats.items()},
+                              calibration=cal, alpha_policy={}, round_trip_cost=COST, payloads=payloads)
+    for row in rows:
+        s = row['symbol']
+        got, want = row['alpha_context']['risk_overlay'], live[s]
+        assert got['volatility_level'] == want['volatility_level'], s
+        assert got['volatility_detail'] == want['volatility_detail'], s
+        assert got['flags'] == want['flags'], s
+        assert got['penalty'] == want['penalty'], s
+        assert got['extreme_vol_admission'] == want['extreme_vol_admission'], s
+        assert got['skip'] == want['skip'], s
 
 
 def test_warm_day_liquidity_follows_the_relative_ban_not_the_frozen_rule():
@@ -721,7 +864,7 @@ def test_c3_rebuilds_five_session_risk_from_canonical_without_ffill_and_keeps_fo
         if sql.startswith('SELECT date FROM canonical_market_daily'):
             assert params[0] == MARKET_PROXY_DEFAULT
             return [{'date': d} for d in reversed(sessions) if d <= params[1]][:params[2]]
-        if 'adj_close' in sql:
+        if 'finlab.rotc_price' in sql:
             chunk, start_d, end_d = params[:-2], params[-2], params[-1]
             rows = []
             for s in chunk:
@@ -738,8 +881,9 @@ def test_c3_rebuilds_five_session_risk_from_canonical_without_ffill_and_keeps_fo
                     if s == symbols[0]:
                         rows.append({'stock_id': s, 'date': d, 'source': 'finlab.rotc_price', 'adj_close': 99999.0})
             return rows
-        # Volume query for liquidity
-        return [{'stock_id': s, 'date': d, 'volume': 1e6} for s in params[:-2] for d in sessions[-20:]]
+        # Volume + adj_close query for liquidity & extreme-vol warm-start
+        return [{'stock_id': s, 'date': d, 'volume': 1e6, 'adj_close': float(base_prices[s][i])}
+                for s in params[:-2] for i, d in enumerate(sessions[-20:], start=len(sessions) - 20)]
 
     runtime = {
         'signal_date': DAY,
@@ -806,6 +950,9 @@ def test_c3_canonical_risk_sql_uses_pk_search_no_scan():
 
     payloads = warm.load_canonical_risk_payloads(explaining_query, ['2330'], day=DAY, lookback=25)
     assert len(plans) == 2 and len(payloads) == 1 and len(payloads[0]['prices']) == 26
+    pool_payloads = warm.load_pool_volumes(explaining_query, ['2330'], day=DAY)
+    assert len(plans) == 3 and len(pool_payloads) == 1 and len(pool_payloads[0]['prices']) == 30
+    assert pool_payloads[0]['prices'][-1]['adj_close'] == 500.0
 
 
 def test_c4_fold_guard_uses_manifest_label_known_max_and_falls_back_fail_closed():

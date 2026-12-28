@@ -664,3 +664,44 @@ def test_kv_manifest_registers_covariance_estimator_switch_without_optuna():
     assert field['optuna'] is False
     assert field['absent_means'] == COVARIANCE_ESTIMATOR_LEGACY
     assert tuple(field['enum']) == COVARIANCE_ESTIMATORS
+
+
+@pytest.mark.parametrize('matched', [None, False])
+def test_r1_without_matched_risk_horizon_fails_closed(matched):
+    """R1 requested but the five-session matrix switched off: reject, never use the daily matrix silently."""
+    cfg = {
+        'schema_version': SCHEMA,
+        'rotation_mode': 'selected_ready_or_filled',
+        'expiry': 'retain_until_next_seal',
+        'covariance_estimator': COVARIANCE_ESTIMATOR_R1,
+    }
+    if matched is not None:
+        cfg['require_matched_risk_horizon'] = matched
+    with pytest.raises(ValueError, match='l4_sealed_execution_policy_invalid'):
+        execution_inputs({'sealedExecution': cfg}, {}, ['A'], 'a' * 64, '2023-05-01', 5)
+    cfg['covariance_estimator'] = COVARIANCE_ESTIMATOR_LEGACY
+    assert execution_inputs({'sealedExecution': cfg}, {}, ['A'], 'a' * 64, '2023-05-01', 5)[0] is cfg
+
+
+@pytest.mark.parametrize('shape', ['mean_corr_above_0_99', 'mean_corr_below_lower_bound'])
+def test_r1_matches_reference_when_average_correlation_is_clipped(shape):
+    """Both r_bar bounds (0.99 and -0.95/(n-1)) must be the Card #1016 values."""
+    rng = np.random.default_rng(102406)
+    n_sessions = 150
+    days = [str(date(2022, 1, 3) + timedelta(days=i)) for i in range(n_sessions + 1)]
+    base = rng.normal(0.0, 0.02, size=n_sessions)
+    noise = rng.normal(0.0, 0.0002, size=(n_sessions, 2))
+    sign = 1.0 if shape == 'mean_corr_above_0_99' else -1.0
+    # Different scales so the clipped target differs from the sample matrix.
+    ret = {'A': (base + noise[:, 0]).tolist(), 'B': (sign * 0.5 * base + noise[:, 1]).tolist()}
+    pkt = {'schema_version': 'l4-dated-risk-v1', 'signal_date': days[-1],
+           'intervals': [[days[i], days[i + 1]] for i in range(n_sessions)], 'returns': ret}
+    pkt['checksum'] = digest(pkt)
+    out = measured_five_session_covariance(pkt, ['A', 'B'], 20, estimator=COVARIANCE_ESTIMATOR_R1)
+    ref = _reference_estimate_r1(pkt, ['A', 'B'], 20)
+    cov = np.asarray(out['covariance'])
+    raw_corr = np.corrcoef(np.asarray([np.prod(1.0 + np.asarray(v).reshape(-1, 5), axis=1) for v in ret.values()]))[0, 1]
+    assert raw_corr > 0.99 if sign > 0 else raw_corr < -0.95
+    assert out['shrinkage'] > 0.0          # otherwise the target (and its clip) would not matter
+    assert float(np.max(np.abs(cov - ref['covariance']))) <= 1e-12
+    assert abs(out['shrinkage'] - ref['shrinkage']) <= 1e-14

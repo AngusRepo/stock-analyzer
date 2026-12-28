@@ -2714,6 +2714,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         errors.push('l4Distribution.sealedExecution must preserve immutable selected legs and next-seal expiry')
       if(Object.hasOwn(execution,'covariance_estimator') && (typeof execution.covariance_estimator!=='string' || !validCovarianceEstimators.has(execution.covariance_estimator)))
         errors.push('l4Distribution.sealedExecution.covariance_estimator must be pairwise_fallback_v1 or constant_correlation_lw_v1')
+      if(execution.covariance_estimator==='constant_correlation_lw_v1' && execution.require_matched_risk_horizon!==true)
+        errors.push('l4Distribution.sealedExecution.covariance_estimator constant_correlation_lw_v1 requires require_matched_risk_horizon=true')
       if(execution.require_matched_risk_horizon===true && (!Number.isSafeInteger(execution.minimum_covariance_windows) || Number(execution.minimum_covariance_windows)<2 || c?.covariance_horizon_sessions!==5))
         errors.push('l4Distribution.sealedExecution requires an explicit measured covariance window minimum')
       for(const [checksum,minimum] of [['uncertainty_calibration_checksum','minimum_calibration_dates'],['execution_cost_calibration_checksum','minimum_cost_observations']])

@@ -53,3 +53,18 @@ test('sealed policy covariance_estimator accepts absent/legacy/R1 and fails clos
     assert.ok(validateTradingConfig(cfg).some(s=>s.includes('covariance_estimator')), `expected reject for ${JSON.stringify(bad)}`)
   }
 })
+
+test('sealed policy R1 covariance_estimator requires the matched five-session horizon',()=>{
+  for (const matched of [undefined, false]) {
+    const cfg=buildChampionTradingConfig(null)
+    const sealed: Record<string, unknown>={
+      schema_version:'l4-sealed-execution-v1',
+      rotation_mode:'selected_ready_or_filled',
+      expiry:'retain_until_next_seal',
+      covariance_estimator:'constant_correlation_lw_v1',
+    }
+    if (matched !== undefined) sealed.require_matched_risk_horizon=matched
+    cfg.l4Distribution={scope:'paper',artifact:{},constraints:{covariance_horizon_sessions:5},sealedExecution:sealed} as any
+    assert.ok(validateTradingConfig(cfg).some(s=>s.includes('requires require_matched_risk_horizon=true')))
+  }
+})

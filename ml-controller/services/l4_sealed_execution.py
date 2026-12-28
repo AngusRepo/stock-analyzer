@@ -33,8 +33,10 @@ def execution_inputs(policy, runtime, symbols, model_checksum, signal_date, cova
     if (config.get('schema_version')!=SCHEMA or config.get('rotation_mode')!='selected_ready_or_filled'
         or config.get('expiry')!='retain_until_next_seal'):
         raise ValueError('l4_sealed_execution_policy_invalid')
-    if 'covariance_estimator' in config:
-        policy_covariance_estimator(config)
+    if (policy_covariance_estimator(config)==COVARIANCE_ESTIMATOR_R1
+        and config.get('require_matched_risk_horizon') is not True):
+        # R1 only exists for the matched five-session matrix; never fall back to the daily one silently.
+        raise ValueError('l4_sealed_execution_policy_invalid')
     if config.get('require_matched_risk_horizon') and covariance_horizon!=5:
         raise ValueError('l4_sealed_risk_horizon_not_matched')
     uncertainty=np.zeros(len(symbols))

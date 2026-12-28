@@ -8,12 +8,9 @@ Enforces:
      (every single write SQL statement across Worker + Controller + Tools).
   2. Committed `scripts/cloudsql/per_statement_write_lock_audit.json` matches live
      `audit_per_statement_write_locks.audit_repository()` (zero silent drift).
-  3. Daily CI Red Gate: ANY write statement with `runs_daily == True` on a 1/9
-     cutover domain whose status is NOT `verified` (`unproven` or `missing_lock`)
-     FAILS CI RED — except explicitly tracked sibling-card items (`#1009` Paper
-     trading path, `#1027` external-evidence) and the 5 pre-existing `b31e14068`
-     defects surfaced by Card #1028 for Claude triage (listed explicitly by
-     `statement_id` so ZERO new daily gaps can ever enter CI!).
+  3. Daily CI Red Gate: ANY write statement with `runs_daily == True` whose status is NOT
+     `verified` FAILS CI RED unless that exact statement is listed with owner + reason in
+     `per_statement_write_lock_exemptions.json`. The list may only shrink.
   4. Honest Static Uncertainty + PG16 Runtime Merge: dynamic/cross-file writes
      (`finlab_canonical_materializer.py`) are `unproven` without PG16 runtime
      evidence and upgrade to `verified (pg16_runtime)` ONLY with valid `in_tx=True`
@@ -27,6 +24,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -46,62 +44,38 @@ RUNTIME_EVIDENCE_PATH = SCRIPT_DIR / "pg16_runtime_lock_evidence.json"
 
 PRE_FIX_COMMIT = "6bc92ad96"
 
-# Domains excluded from the 1/9 PG-only cutover gate: `learning` stays `dual_write_read_d1` on 1/9-1/11.
-NON_CUTOVER_DAILY_DOMAINS = frozenset({"learning"})
+# Every daily statement that is not verified, one entry per statement: {statement_id: {"owner", "reason"}}.
+# A whole file, category or domain is never excused: a new unverified daily statement is not listed and fails CI.
+EXEMPTIONS_PATH = SCRIPT_DIR / "per_statement_write_lock_exemptions.json"
+# The list may only shrink. Lower this number when entries are removed; raising it needs a CR decision.
+EXEMPTION_CEILING = 135
 
-# Manifest deferral categories explicitly owned by sibling/child cards tracked outside PR #992.
-TRACKED_SIBLING_CARD_DEFERRALS = frozenset(
-    {
-        "card_1009_paper_trading_path",         # Card #1009 (Paper trading path tx pack A)
-        "daily_unwired_blocks_market_cutover",  # Card #1027 (materialize_external_evidence_once.py)
-        "learning_dual_write_1230",             # Learning dual-write only through 1/11
-    }
-)
 
-# Pre-existing real daily gaps discovered by Card #1028 on PR #992 r3 (`b31e14068`)
-# and reported on Card #1028 for Claude to assign (Card #1028 forbids modifying prod code).
-# Removing a fixed item is allowed; adding ANY new daily unverified statement FAILS CI RED.
-KNOWN_PREEXISTING_B31E_GAPS_FOR_CLAUDE: dict[str, str] = {
-    "core:write:c6d04793923d2c7e": "worker/src/routes/other.ts:2479 alerts.delete('/:id') missing core:alert_rules:user:<userId> lock",
-    "ops:write:b0b9a4d49c226866": "worker/src/lib/pipelineStageLease.ts:170 closePipelineExecutionChildRows EXISTS write outside withDomainTransaction",
-    "ops:write:12b6390a1dc9d941": "worker/src/lib/schedulerExecutionTickets.ts:537 admitSchedulerChildTicket INSERT OR IGNORE missing ops:scheduler_ticket:<id> lock",
-    "market:write:b4b61d51ab427520": "tools/finlab_v4_remote_backfill.py:4554 unreachable fallback d1_exec external_evidence_items outside lock tx",
-    "multi_domain:write:ee7ea6e0343c5085": "worker/src/lib/auditJsonArchive.ts:809 dynamic sqlite_sequence retention rewrite (SQLite-only, paused 30d append-only)",
-}
+def load_exemptions() -> dict[str, dict[str, str]]:
+    return json.loads(EXEMPTIONS_PATH.read_text(encoding="utf-8-sig"))["exemptions"]
+
+
+def _without_line_numbers(st: dict[str, Any]) -> dict[str, Any]:
+    """Moving code up or down is not drift."""
+    out = {k: v for k, v in st.items() if k != "line"}
+    out["static_detail"] = re.sub(r"\bL\d+\b", "L", st["static_detail"])
+    out["missing_paths"] = sorted(re.sub(r"\bL\d+\b", "L", p) for p in st["missing_paths"])
+    return out
 
 
 def evaluate_daily_write_lock_gate(
     audit: dict[str, Any],
     *,
-    allow_tracked_sibling_deferrals: bool = True,
-    known_preexisting_gaps: dict[str, str] | None = None,
+    exemptions: dict[str, dict[str, str]] | None = None,
 ) -> list[str]:
-    """Return CI red-gate violation strings (empty list == PASS).
-
-    Fails RED on ANY `runs_daily == True` statement on a 1/9 cutover domain whose
-    `status != "verified"` (`unproven` or `missing_lock`) unless explicitly accounted
-    for by a tracked sibling card or known pre-existing gap awaiting assignment.
-    """
-    gaps = KNOWN_PREEXISTING_B31E_GAPS_FOR_CLAUDE if known_preexisting_gaps is None else known_preexisting_gaps
-    violations: list[str] = []
-    for st in audit.get("statements", []):
-        if not st.get("runs_daily"):
-            continue
-        if st.get("domain") in NON_CUTOVER_DAILY_DOMAINS:
-            continue
-        if st.get("status") == "verified":
-            continue
-        if allow_tracked_sibling_deferrals and any(
-            cat in TRACKED_SIBLING_CARD_DEFERRALS for cat in (st.get("deferral_categories") or [])
-        ):
-            continue
-        if st["statement_id"] in gaps:
-            continue
-        violations.append(
-            f"daily_write_unverified:{st['status']}:{st['domain']}:{st['statement_id']}:"
-            f"{st['file']}:{st['line']}:{st['function']}"
-        )
-    return violations
+    """Violations (empty list == PASS): every daily statement that is neither verified nor listed one by one."""
+    listed = load_exemptions() if exemptions is None else exemptions
+    return [
+        f"daily_write_unverified:{st['status']}:{st['domain']}:{st['statement_id']}:"
+        f"{st['file']}:{st['line']}:{st['function']}"
+        for st in audit.get("statements", [])
+        if st.get("runs_daily") and st.get("status") != "verified" and st["statement_id"] not in listed
+    ]
 
 
 def _load_prefix_source(rel_path: str) -> str | None:
@@ -205,7 +179,6 @@ class TestPerStatementWriteLockRatchet(unittest.TestCase):
         aud_writes = {st["statement_id"] for st in self.live_audit["statements"]}
         self.assertEqual(inv_writes - aud_writes, set(), "Missing write statements in per-statement audit")
         self.assertEqual(aud_writes - inv_writes, set(), "Extra write statements in per-statement audit")
-        self.assertEqual(len(aud_writes), 972)
 
     def test_committed_audit_report_matches_live_computation(self) -> None:
         self.assertEqual(
@@ -218,8 +191,8 @@ class TestPerStatementWriteLockRatchet(unittest.TestCase):
             len(self.live_audit["statements"]),
             len(self.committed_audit["statements"]),
         )
-        live_by_id = {s["statement_id"]: s for s in self.live_audit["statements"]}
-        comm_by_id = {s["statement_id"]: s for s in self.committed_audit["statements"]}
+        live_by_id = {s["statement_id"]: _without_line_numbers(s) for s in self.live_audit["statements"]}
+        comm_by_id = {s["statement_id"]: _without_line_numbers(s) for s in self.committed_audit["statements"]}
         self.assertEqual(live_by_id, comm_by_id, "Per-statement audit entries drifted from committed snapshot")
 
     def test_daily_cutover_write_lock_ci_gate_is_green(self) -> None:
@@ -229,9 +202,14 @@ class TestPerStatementWriteLockRatchet(unittest.TestCase):
             [],
             f"Daily write lock CI gate failed RED ({len(violations)} unverified daily statements): {violations[:10]}",
         )
-        # Ensure our 5 reported pre-existing b31e14068 gaps are genuinely caught if zero-allowlist gate runs
-        strict_violations = evaluate_daily_write_lock_gate(self.live_audit, known_preexisting_gaps={})
-        self.assertEqual(len(strict_violations), len(KNOWN_PREEXISTING_B31E_GAPS_FOR_CLAUDE))
+        exemptions = load_exemptions()
+        unverified = {
+            st["statement_id"] for st in self.live_audit["statements"] if st["runs_daily"] and st["status"] != "verified"
+        }
+        self.assertEqual(set(exemptions) - unverified, set(), "fixed or removed statements must leave the exemption list")
+        self.assertEqual(len(exemptions), EXEMPTION_CEILING, "the exemption list may only shrink (lower the ceiling with it)")
+        for sid, entry in exemptions.items():
+            self.assertTrue(entry.get("owner") and entry.get("reason"), f"exemption without owner/reason: {sid}")
 
     def test_mutation_red_daily_unproven_or_missing_lock_fails_ci(self) -> None:
         # 1. Injecting a daily `unproven` statement MUST fail CI RED!
@@ -420,13 +398,104 @@ class TestPerStatementWriteLockRatchet(unittest.TestCase):
         self.assertEqual(post_stocks_unverified, [])
 
         # Confirm the CI daily gate goes RED on pre-fix 6bc92ad96 and GREEN on post-fix HEAD!
-        pre_gate = evaluate_daily_write_lock_gate(pre_audit, known_preexisting_gaps={})
+        pre_gate = evaluate_daily_write_lock_gate(pre_audit, exemptions={})
         self.assertTrue(any("recommendation_service.py" in v for v in pre_gate))
         self.assertTrue(any("sector_flow_service.py" in v for v in pre_gate))
         self.assertTrue(any("stocks.ts" in v for v in pre_gate))
 
-        post_gate = evaluate_daily_write_lock_gate(post_audit, known_preexisting_gaps={})
+        post_gate = evaluate_daily_write_lock_gate(post_audit)
         self.assertEqual(post_gate, [])
+
+    def _statuses(self, rel: str, source: str) -> dict[str, dict[str, Any]]:
+        audit = audit_mod.audit_repository(
+            REPO_ROOT, runtime_evidence_path=RUNTIME_EVIDENCE_PATH, file_overrides={rel: source}, only_files={rel}
+        )
+        return {st["statement_id"]: st for st in audit["statements"]}
+
+    def _assert_injection_is_red(self, rel: str, extra: str, replace: tuple[str, str] | None = None) -> None:
+        source = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+        if replace:
+            self.assertIn(replace[0], source)
+            source = source.replace(*replace)
+        audit = {"statements": list(self._statuses(rel, source + extra).values())}
+        self.assertTrue(evaluate_daily_write_lock_gate(audit), f"unlocked write not caught in {rel}: {extra[:120]}")
+
+    def test_file_without_its_own_flow_must_lock_a_table_other_files_lock(self) -> None:
+        self._assert_injection_is_red(
+            "worker/src/routes/scheduleReadRoutes.ts",
+            "\nexport async function probe(db: any) {\n"
+            "  await db.prepare('UPDATE daily_recommendations SET score=0 WHERE date=?').bind('d').run()\n}\n",
+        )
+
+    def test_reviewed_single_statement_does_not_excuse_the_rest_of_the_file(self) -> None:
+        self._assert_injection_is_red(
+            "worker/src/lib/postScreenerContinuation.ts",
+            "\nexport async function probe(db: any) {\n  await db.prepare(\"INSERT INTO pipeline_stage_runs (run_id, stage) "
+            "SELECT ?, 'x' WHERE NOT EXISTS (SELECT 1 FROM pipeline_stage_runs WHERE stage='x')\").bind('r').run()\n}\n",
+        )
+
+    def test_new_paper_write_is_not_excused_by_a_sibling_card(self) -> None:
+        self._assert_injection_is_red(
+            "worker/src/lib/paperOrderIntent.ts",
+            "\nexport async function probe(db: any) {\n"
+            "  await db.prepare('UPDATE paper_accounts SET cash=cash-1 WHERE id=?').bind(1).run()\n}\n",
+        )
+
+    def test_statement_run_outside_the_lock_is_red_however_it_is_built(self) -> None:
+        rec = "ml-controller/services/recommendation_service.py"
+        lock = 'with with_domain_transaction("core", [advisory_lock("core", f"core:daily_recommendations:date:{d}")]):'
+        imp = "    from services.pg_d1_adapter import advisory_lock, with_domain_transaction\n"
+        sql = '"UPDATE daily_recommendations SET score=1 WHERE date=? AND rank=77"'
+        for extra in (
+            f"\nP_SQL = {sql}\n\ndef p_build(d):\n    return [(P_SQL, [d])]\n\n"
+            "def p_run(d):\n    stmts = p_build(d)\n    CORE_D1_CLIENT.batch_execute(stmts)\n",
+            f"\ndef p_run(d):\n{imp}    {lock}\n        stmts = [({sql}, [d])]\n    CORE_D1_CLIENT.batch_execute(stmts)\n",
+            f"\ndef p_run(d):\n{imp}    {lock.replace('daily_recommendations:date', 'daily_recommendation:date')}\n"
+            f"        CORE_D1_CLIENT.execute({sql}, [d])\n",
+        ):
+            with self.subTest(extra=extra[:60]):
+                self._assert_injection_is_red(rec, "\n" + extra)
+        self._assert_injection_is_red(
+            "worker/src/routes/stocks.ts",
+            "\nfunction probeStmt(env: any, id: number) {\n"
+            "  return databaseForDataDomain(env, 'core').prepare('UPDATE stocks SET pinned=0 WHERE id=?').bind(id)\n}\n"
+            "stocks.put('/:id/probe', async (c) => {\n"
+            "  await withDomainTransaction(c.env, 'core', [advisoryLock('core', 'core:stocks:screener_watchlist')], async () => 1)\n"
+            "  const s = probeStmt(c.env, 1)\n  await s.run()\n  return c.json({})\n})\n",
+        )
+
+    def test_writes_the_inventory_cannot_see_are_red(self) -> None:
+        self.assertEqual(self.live_audit["invisible_writes"], [])
+        rel = "ml-controller/services/recommendation_service.py"
+        source = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+        for sql in (
+            "COPY daily_recommendations (date, symbol) FROM STDIN",
+            "TRUNCATE daily_recommendations",
+            "WITH d AS (DELETE FROM daily_recommendations WHERE date=? RETURNING symbol) SELECT symbol FROM d",
+        ):
+            audit = audit_mod.audit_repository(
+                REPO_ROOT,
+                runtime_evidence_path=None,
+                file_overrides={rel: f'{source}\n\ndef probe(cur):\n    cur.execute("{sql}")\n'},
+                only_files={rel},
+            )
+            self.assertEqual(len(audit["invisible_writes"]), 1, sql)
+
+    def test_committed_pg16_evidence_expires_when_the_lock_code_changes(self) -> None:
+        self._assert_injection_is_red(
+            "ml-controller/services/finlab_canonical_materializer.py",
+            "",
+            ('with with_domain_transaction("market", [lock]):\n                res = executor(chunk)', "if True:\n                res = executor(chunk)"),
+        )
+
+    def test_moving_code_is_not_drift(self) -> None:
+        rel = "ml-controller/services/recommendation_service.py"
+        source = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+        moved = self._statuses(rel, source.replace("from __future__", "# moved\n\nfrom __future__", 1))
+        committed = {
+            s["statement_id"]: _without_line_numbers(s) for s in self.committed_audit["statements"] if s["file"] == rel
+        }
+        self.assertEqual({k: _without_line_numbers(v) for k, v in moved.items()}, committed)
 
 
 if __name__ == "__main__":

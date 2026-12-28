@@ -1,0 +1,680 @@
+{
+  "spec_ref": "stockvision-board#1028",
+  "exemptions": {
+    "core:write:13f96ef079cfa7f8": {
+      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "core:write:28317979392fb3f6": {
+      "where": "ml-controller/services/screener_core_replay.py replay_core_upsert",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "core:write:2c082f876e6efddc": {
+      "where": "ml-controller/services/screener_core_replay.py replay_core_upsert",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "core:write:3a11cf991e375c5d": {
+      "where": "worker/src/lib/screenerSeedQuality.ts buildScreenerSeedPruneSql",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "core:write:40a6206e1bf56499": {
+      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "core:write:66c632a512b8484b": {
+      "where": "worker/src/lib/finlabTaxonomy.ts syncFinLabIndustryProjection",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "core:write:7b782ffdbbe57685": {
+      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "core:write:930b9046e7a07090": {
+      "where": "worker/src/lib/screenerSeedQuality.ts buildScreenerSeedPruneSql",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "core:write:c6d04793923d2c7e": {
+      "where": "worker/src/routes/other.ts route:DELETE /:id",
+      "owner": "SA 待分派",
+      "reason": "alerts DELETE /:id 沒拿 core:alert_rules:user:<userId>"
+    },
+    "core:write:c7a04186339eb9fe": {
+      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "core:write:df92868df30af596": {
+      "where": "ml-controller/services/screener_core_replay.py replay_core_upsert",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "learning:write:003e06b80e812e66": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:00cc01bd139b4c01": {
+      "where": "worker/src/lib/strategyLearningCutoverContinuity.ts repairStrategyLearningCutoverContinuity",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:01d496080c307a7e": {
+      "where": "ml-controller/services/paired_nav_sequential_state.py nominate_allocation",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0a1ae60d952a9fa0": {
+      "where": "worker/src/lib/strategyProductionPolicyStore.ts prepareStrategyProductionPolicyWrite",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0a86f96aafabf334": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0b539c208f26c8ad": {
+      "where": "ml-controller/services/paired_nav_journal.py materialize_pair",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0b701b75fef01f1b": {
+      "where": "ml-controller/services/_predictions_schema.py <module>",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:0db65616e1f63120": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:14d273ef0c9cac62": {
+      "where": "worker/src/lib/strategyMarginalEdgeV4.ts persistStrategyMarginalEdgeV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1b587618ae5471ad": {
+      "where": "ml-controller/services/expected_return_candidate_forward_evaluator.py _persist_candidate_gate_state",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1bc8b752a2ba747a": {
+      "where": "ml-controller/services/paired_nav_sequential_state.py persist",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1cac6875e18d5d63": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:1dbe00122435b7e6": {
+      "where": "worker/src/lib/strategyRouteBackfillEligibility.ts auditStrategyRouteBackfillEligibility",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:2034e4335ea9ac92": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:2538d3737ca8700b": {
+      "where": "worker/src/lib/parameterCandidateRegistry.ts recordParameterCandidateEvidence",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:2a31198018b0b999": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:4818c874305e9a6a": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:49ba2613f500c31e": {
+      "where": "ml-controller/services/retention_prediction_projection.py read_latest_prediction_projection",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "learning:write:4bf4ac9cffe9af58": {
+      "where": "worker/src/lib/allocatorEvDailyLifecycle.ts recordAllocatorEvLifecycle",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:4f4e97caf03f714a": {
+      "where": "worker/src/lib/strategyRouteCalibration.ts refreshStrategyRouteCalibration",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:58f5ab68d9e58908": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:59374cbd579477a2": {
+      "where": "worker/src/lib/strategyRouteBackfillEligibility.ts auditStrategyRouteBackfillEligibility",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:59ce581eef6924c0": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:59ff889899c26ef3": {
+      "where": "ml-controller/services/recommendation_service.py prune_predictions_outside_universe",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:5d75199604edb336": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:605ad1a6bce9a6ba": {
+      "where": "worker/src/lib/strategyMarginalEdgeV4.ts persistStrategyMarginalEdgeV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:6828038d83a6dee3": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:6829dda4b912aebe": {
+      "where": "worker/src/lib/gaProductionShadow.ts enrollGaProductionShadowCandidate",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:68a5f4449211e1a1": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:6a700d0872d0f88d": {
+      "where": "ml-controller/services/recommendation_service.py prune_predictions_outside_universe",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:704238d136c2db6c": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:714dc090017337fb": {
+      "where": "ml-controller/services/retention_prediction_projection.py flush",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "learning:write:736b9ce1e6dcab4b": {
+      "where": "worker/src/lib/strategyLabelMatrixRunSummary.ts matrixRunSummaryRefreshSql",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:844180c253746c12": {
+      "where": "worker/src/lib/strategyLearning.ts materializeStrategyDecisionDailyStats",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:860e0814e4db2bce": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:8c08320ccec49e88": {
+      "where": "worker/src/routes/other.ts route:POST /predict/:stockId",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:8e51704bc531ac54": {
+      "where": "worker/src/lib/strategyMetricSnapshots.ts publishMetricSnapshot",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:8e5f0105176c850a": {
+      "where": "ml-controller/services/paired_nav_journal.py freeze_snapshot",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:923c1b16b4db18ef": {
+      "where": "ml-controller/services/l4_oof_lifecycle.py persist_base_index",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:929ff26124eb6ff3": {
+      "where": "worker/src/lib/retentionS12ReplayRelease.ts replayReleaseStatements",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:9a270716a1b85271": {
+      "where": "ml-controller/services/_predictions_schema.py <module>",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:9e5bce04100ed35c": {
+      "where": "ml-controller/services/active8_oof_cohort_materializer.py persist_oof_cohort",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:a7ff8d5dae93b236": {
+      "where": "worker/src/lib/strategyLearning.ts strategyDecisionGridRepairUpsertSql",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:a8de1d16cd5e1841": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:b69de55e0ac34c32": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:b823bab2ee2d1d5a": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:ba1752849c989250": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:be62a945f9b345d1": {
+      "where": "worker/src/lib/strategyLearning.ts refreshStrategyRewardLedger",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:bfd330dd56da0a43": {
+      "where": "worker/src/lib/strategyLabelMatrixRunSummary.ts MATRIX_RUN_SUMMARY_CLEAR_SQL",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:bff0b6ef4fae9141": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:c397e6f87baceb0f": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:cd0d4523fbbf3a72": {
+      "where": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py _snapshot_publish_statements",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:d8186c05fdef1a58": {
+      "where": "worker/src/lib/strategyMultiHorizonOutcomes.ts retireRejectedOutcomes",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:dc205e10b2fe24a9": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:dffd8ac2379126be": {
+      "where": "worker/src/lib/strategyEvidenceMetrics.ts metricWriteStatements",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:e23ee6fbbd05c18c": {
+      "where": "worker/src/lib/strategyLearning.ts seedDefaultStrategySpecRegistry",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:eb5bdc06dba857e0": {
+      "where": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py _snapshot_staging_statement",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:eb5cb27d82315967": {
+      "where": "ml-controller/services/ga_production_shadow_service.py _persist_evidence",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:edf9dade93cc1716": {
+      "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:f3344643dc43fe92": {
+      "where": "worker/src/lib/strategyMultiHorizonOutcomes.ts persistOutcomes",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:f9eb0c50db79dea9": {
+      "where": "worker/src/lib/strategyLearning.ts persistStrategyDecisionRows",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "learning:write:fd04235fa4a2ca54": {
+      "where": "worker/src/lib/strategyMarginalEdgeV4.ts persistStrategyMarginalEdgeV4",
+      "owner": "learning 切換前",
+      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
+    },
+    "market:write:78bc931f769b7488": {
+      "where": "tools/materialize_external_evidence_once.py upsert_external",
+      "owner": "card #1027",
+      "reason": "外部證據尚未改走共用連線"
+    },
+    "market:write:b4b61d51ab427520": {
+      "where": "tools/finlab_v4_remote_backfill.py insert_finlab_cnyes_evidence",
+      "owner": "SA 待分派",
+      "reason": "return 之後跑不到的舊寫法"
+    },
+    "multi_domain:write:01a6353097434f11": {
+      "where": "ml-controller/services/retention_archive.py restore_archives",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "multi_domain:write:1e1eacbc3ff314e8": {
+      "where": "worker/src/lib/legacyHotDataRetirement.ts deleteByKeys",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "multi_domain:write:3f2d1dc924838cef": {
+      "where": "ml-controller/services/retention_archive.py insert_history_projection_row",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "multi_domain:write:4f1e2a0a844f3048": {
+      "where": "worker/src/lib/datasetSnapshots.ts buildDatasetRetentionPlan",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "multi_domain:write:a6b46f103198bc2d": {
+      "where": "worker/src/lib/legacyHotDataRetirement.ts deleteLegacyCutoverRows",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "multi_domain:write:ee7ea6e0343c5085": {
+      "where": "worker/src/lib/auditJsonArchive.ts scrubArchivedRows",
+      "owner": "SA 待分派",
+      "reason": "sqlite_sequence 只存在於 SQLite"
+    },
+    "ops:write:12b6390a1dc9d941": {
+      "where": "worker/src/lib/schedulerExecutionTickets.ts admitSchedulerChildTicket",
+      "owner": "SA 待分派",
+      "reason": "INSERT 沒拿 ops:scheduler_ticket:<id>"
+    },
+    "ops:write:8ef28618be5e87a3": {
+      "where": "worker/src/lib/strategyMarginalEdgeV4.ts persistStrategyMarginalEdgeV4",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "ops:write:b0b9a4d49c226866": {
+      "where": "worker/src/lib/pipelineStageLease.ts closePipelineExecutionChildRows",
+      "owner": "SA 待分派",
+      "reason": "跨列 EXISTS 更新沒包交易"
+    },
+    "ops:write:e1244a287b543bd5": {
+      "where": "worker/src/lib/marketScreener.ts writeScreenerFunnel",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "paper:write:0143b11648d6b8dc": {
+      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:032f8ad4e87f3ed0": {
+      "where": "worker/src/lib/paperOrderIntent.ts completePaperBuyIntent",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:04fc4017e3aabc73": {
+      "where": "worker/src/lib/premarketSinglePlan.ts finalizeSinglePlan",
+      "owner": "SA 待分派",
+      "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
+    },
+    "paper:write:1207c7aa7195ca5f": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:152e613706df94d7": {
+      "where": "worker/src/lib/paperSwingRuntime.ts swingExitEvaluator",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:1b7ed79bf7309f51": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:36df8140d362db37": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:40a9a78adf8ebc1c": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:4458fe8c8c56592f": {
+      "where": "worker/src/lib/pendingBuyStore.ts replacePendingBuyState",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:4809a34f0543e1b4": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:54313efed5b3c38f": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:565af2fecf2e0475": {
+      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:59a6f7dc6b3b1b60": {
+      "where": "worker/src/lib/paperWorkerTasks.ts executeRescoreSell",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:5a770f9a6327d17b": {
+      "where": "worker/src/lib/paperWorkerTasks.ts executeRescoreSell",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:7061f47bb6711b43": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:748c593fa45f760c": {
+      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
+      "owner": "不適用",
+      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
+    },
+    "paper:write:74c5569aa500743a": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:7749572fa0598484": {
+      "where": "worker/src/lib/intradayPortfolioRisk.ts checkP9IntradayDrawdown",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:84bb4f3e09ba2378": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:8519548be413a32b": {
+      "where": "worker/src/lib/paperOrderIntent.ts acquirePaperBuyIntent",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:891104829488e2ae": {
+      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:8b4df942fcd801d9": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:92cbc29ae74620d3": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:92fbb1acbc44cb43": {
+      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:93fb7bc66667afea": {
+      "where": "worker/src/lib/l4Replan.ts requestL4Replan",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:983feeda8deaf3dd": {
+      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:9edfb6e4be23e919": {
+      "where": "worker/src/lib/p5Recovery.ts applyP5Recovery",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:9f0d91306c59af14": {
+      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:a089dcef17638656": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:a8ac79b5c887ec6c": {
+      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:adb02b0d70c0d02c": {
+      "where": "worker/src/lib/paperOrderIntent.ts acquirePaperBuyIntent",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:b0f8a7299ca2a146": {
+      "where": "worker/src/lib/paperSettlementTasks.ts settlePaperT2",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:b8ab38fda4abf3ba": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:b96c6ce2e4738135": {
+      "where": "worker/src/lib/paperWorkerTasks.ts runDailySnapshot",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:bc88256c7c426480": {
+      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:bfca10aad15d8921": {
+      "where": "worker/src/lib/paperWorkerTasks.ts executeRescoreSell",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:c17a5ca51dc1c870": {
+      "where": "worker/src/lib/paperSettlementTasks.ts settlePaperT2",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:c35ff33bf50a877e": {
+      "where": "worker/src/lib/paperSwingRuntime.ts swingExitEvaluator",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:c3994fec621b8215": {
+      "where": "worker/src/lib/paperOrderIntent.ts l4BuySettlementStatements",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:ceb3f1ea28e245a7": {
+      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:d34d1caa799b3a91": {
+      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:d78ca8555231d69f": {
+      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:d86fcf89f8120a43": {
+      "where": "worker/src/lib/pendingBuyStore.ts replacePendingBuyState",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:dabf0b440c9c5bc7": {
+      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:dcda8b04e680ea24": {
+      "where": "worker/src/lib/pendingBuyStore.ts replacePendingBuyState",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:de4a89c9a15f6085": {
+      "where": "worker/src/lib/intradayPortfolioRisk.ts readOrAdoptP9",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:e20e4b350109d9bb": {
+      "where": "worker/src/lib/paperOrderIntent.ts l4BuySettlementStatements",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:e9a0e5db7504b5b5": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:e9cda3f3130ac9a4": {
+      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    },
+    "paper:write:ff1672189d224311": {
+      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
+      "owner": "card #1009",
+      "reason": "Paper 交易路徑尚未接鎖"
+    }
+  }
+}

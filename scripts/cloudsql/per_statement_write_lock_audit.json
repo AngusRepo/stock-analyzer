@@ -3,32 +3,32 @@
   "spec_ref": "stockvision-board#1028",
   "summary": {
     "total_write_statements": 972,
-    "total_locked_write_statements": 326,
-    "total_single_row_write_statements": 646,
+    "total_locked_write_statements": 363,
+    "total_single_row_write_statements": 609,
     "by_status": {
-      "verified": 817,
-      "unproven": 40,
-      "missing_lock": 115
+      "verified": 780,
+      "unproven": 57,
+      "missing_lock": 135
     },
     "locked_by_status": {
       "verified": 171,
-      "unproven": 40,
-      "missing_lock": 115
+      "unproven": 57,
+      "missing_lock": 135
     },
     "daily_by_status": {
       "total": 790,
-      "verified": 676,
-      "unproven": 21,
-      "missing_lock": 93
+      "verified": 655,
+      "unproven": 28,
+      "missing_lock": 107
     },
     "daily_locked_by_status": {
-      "total": 254,
+      "total": 275,
       "verified": 140,
-      "unproven": 21,
-      "missing_lock": 93
+      "unproven": 28,
+      "missing_lock": 107
     },
     "pg16_runtime_executed_count": 27,
-    "pg16_runtime_lock_verified_count": 27,
+    "pg16_runtime_lock_verified_count": 26,
     "by_runtime": {
       "controller": 221,
       "tools_scripts": 73,
@@ -36,22 +36,22 @@
       "controller_script": 7
     },
     "by_proof_source": {
-      "both": 22,
-      "static_single_row": 642,
+      "none": 192,
       "static_ast": 148,
-      "none": 155,
+      "both": 20,
+      "static_single_row": 607,
       "pg16_runtime": 5
     },
     "by_domain": {
       "core": {
         "total_writes": 51,
-        "locked_writes": 20,
-        "verified": 49,
-        "unproven": 1,
-        "missing_lock": 1,
+        "locked_writes": 32,
+        "verified": 37,
+        "unproven": 3,
+        "missing_lock": 11,
         "pg16_runtime_executed": 11,
         "daily_total": 46,
-        "daily_unverified": 1
+        "daily_unverified": 11
       },
       "execution": {
         "total_writes": 15,
@@ -65,53 +65,53 @@
       },
       "learning": {
         "total_writes": 302,
-        "locked_writes": 103,
-        "verified": 221,
-        "unproven": 22,
-        "missing_lock": 59,
+        "locked_writes": 108,
+        "verified": 216,
+        "unproven": 24,
+        "missing_lock": 62,
         "pg16_runtime_executed": 0,
         "daily_total": 230,
-        "daily_unverified": 59
+        "daily_unverified": 62
       },
       "market": {
         "total_writes": 107,
-        "locked_writes": 37,
-        "verified": 100,
-        "unproven": 3,
-        "missing_lock": 4,
+        "locked_writes": 44,
+        "verified": 93,
+        "unproven": 6,
+        "missing_lock": 8,
         "pg16_runtime_executed": 11,
         "daily_total": 74,
         "daily_unverified": 2
       },
       "multi_domain": {
         "total_writes": 19,
-        "locked_writes": 5,
-        "verified": 15,
-        "unproven": 4,
+        "locked_writes": 10,
+        "verified": 10,
+        "unproven": 9,
         "missing_lock": 0,
         "pg16_runtime_executed": 2,
         "daily_total": 16,
-        "daily_unverified": 1
+        "daily_unverified": 6
       },
       "ops": {
         "total_writes": 326,
-        "locked_writes": 75,
-        "verified": 313,
-        "unproven": 4,
-        "missing_lock": 9,
+        "locked_writes": 81,
+        "verified": 307,
+        "unproven": 9,
+        "missing_lock": 10,
         "pg16_runtime_executed": 1,
         "daily_total": 269,
-        "daily_unverified": 3
+        "daily_unverified": 4
       },
       "paper": {
         "total_writes": 131,
-        "locked_writes": 85,
-        "verified": 83,
+        "locked_writes": 87,
+        "verified": 81,
         "unproven": 6,
-        "missing_lock": 42,
+        "missing_lock": 44,
         "pg16_runtime_executed": 2,
         "daily_total": 131,
-        "daily_unverified": 48
+        "daily_unverified": 50
       },
       "research": {
         "total_writes": 19,
@@ -135,6 +135,194 @@
       }
     }
   },
+  "invisible_writes": [],
+  "pg_native_writes_not_audited": [
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price) VALUES ($1, $2, $"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "SYNC_LEGACY_CHIP_DATA_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.chip_data ( symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell, trust_net, d"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "SYNC_LEGACY_MARGIN_DATA_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.margin_data ( stock_id, date, margin_buy, margin_sell, margin_balance, short_buy, short_sell, short_b"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "SYNC_MARKET_BREADTH_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.market_breadth ( date, advance_count, decline_count, unchanged_count, advance_ratio, sample_size, lim"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "SYNC_LEGACY_MONTHLY_REVENUE_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom) VALUES ($1, $2, $3, $4, $5) ON CO"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "SYNC_LEGACY_FINANCIALS_VALUATION_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield) VALUES ( $1, COALESCE((SELECT MAX("
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "ACQUIRE_FINALIZE_LOCK_PG_SQL",
+      "sql_preview": "INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, "
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "RENEW_FINALIZE_LOCK_PG_SQL",
+      "sql_preview": "UPDATE ops.scheduler_locks SET expires_at = $1 WHERE lock_key = $2 AND owner = $3 AND run_date = $4 AND run_id = $5 AND "
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "TAKE_OVER_FINALIZE_LOCK_PG_SQL",
+      "sql_preview": "UPDATE ops.scheduler_locks SET owner = $1, expires_at = $2 WHERE lock_key = $3 AND owner = $4 AND run_date = $5 AND run_"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "OFFICIAL_MARKET_BREADTH_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio) VALUES ($1, $2, $"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "OFFICIAL_FINANCIALS_VALUATION_UPDATE_PG_SQL",
+      "sql_preview": "UPDATE market.financials SET pe = $1, pb = $2, dividend_yield = $3 WHERE stock_id = $4 AND period = (SELECT MAX(period) "
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "OFFICIAL_FINANCIALS_VALUATION_INSERT_IF_MISSING_PG_SQL",
+      "sql_preview": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield) SELECT $1, $2, 'quarterly', $3, $4"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "OFFICIAL_MONTHLY_REVENUE_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom) VALUES ($1, $2, $3, $4, $5) ON CO"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "OFFICIAL_FINANCIALS_QUARTERLY_UPSERT_PG_SQL",
+      "sql_preview": "INSERT INTO market.financials ( stock_id, period, period_type, eps, revenue, roe, operating_income, net_income, total_as"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "EXECUTION_TICKET_UPDATE_AUTH_REMINDER_PG_SQL",
+      "sql_preview": "UPDATE ops.scheduler_execution_tickets_v1 SET metadata_json = jsonb_set( COALESCE(NULLIF(metadata_json, ''), '{}')::json"
+    },
+    {
+      "file": "worker/src/lib/updateOrchestrator.ts",
+      "function": "POST_SCREENER_GUARD_CURSOR_UPDATE_PG_SQL",
+      "sql_preview": "UPDATE ops.pipeline_stage_runs SET cursor_key = $1, updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-"
+    },
+    {
+      "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
+      "function": "_pg_sql",
+      "sql_preview": "INSERT INTO research.{table}(receipt_id,run_key,logical_id,payload_json,recorded_at) SELECT {EXPR} WHERE NOT EXISTS (SEL"
+    },
+    {
+      "file": "ml-controller/services/backtest_result_store.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO research.backtest_results (run_date, strategy, timerange, total_trades, win_rate, sharpe, sortino, calmar, m"
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO research.pbo_results (run_date, source, n_partitions, n_combinations, n_trades, pbo, n_oos_negative, oos_mea"
+    },
+    {
+      "file": "tools/finlab_macro_context_snapshot.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO market.source_quality_metrics ( source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,"
+    },
+    {
+      "file": "tools/finlab_macro_context_snapshot.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO market.canonical_regime_context_daily ( date, dataset, field, category, value, text_value, source, lineage_j"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO ops.finlab_backfill_runs ( run_id, generated_at, lookback_years, dataset_count, finlab_rows, gap_fill_rows, "
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO ops.source_diff_report ( run_id, dataset_lane, source, generated_at, finlab_rows, stockvision_rows, matched_"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO ops.gap_fill_candidates ( run_id, dataset_lane, canonical_table, stock_id, symbol, date, market_segment, fie"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO market.source_quality_metrics ( source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO ops.source_key_attempts ( run_id, target_date, lane, canonical_dataset, field, api_key, source, required, st"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO ops.source_key_report ( target_date, lane, field, api_key, source, canonical_dataset, required, status, rows"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO market.canonical_trading_restrictions ( symbol, restriction_type, market_segment, start_date, end_date, sour"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "DELETE FROM market.canonical_trading_restrictions WHERE source = 'finlab.trading_attention' AND source_date < $1"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO market.external_evidence_items ( source_id, source_kind, title, published_at, source_url, symbols_json, them"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "UPDATE market.stock_prices SET adj_close = $1 WHERE stock_id = $2 AND date = $3"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) VALUES ($1, $2, $3, $4, to_char(CURRENT_TIMEST"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET event_closed_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYY"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "INSERT INTO ops.canonical_adjusted_rebase_repairs_v1 (run_id, event_id, business_date, window_start, status, rebased_tot"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME Z"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME Z"
+    },
+    {
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "function": "<module>",
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'write_failed' WHERE run_id = $1"
+    }
+  ],
   "statements": [
     {
       "statement_id": "core:write:13f96ef079cfa7f8",
@@ -155,24 +343,28 @@
       "normalized_sql_sha8": "9ecbe3ee",
       "sql_preview": "UPDATE stocks SET {EXPR} WHERE id=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:marketScreener:056"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:prepare_native_state:L42",
       "pg16_runtime_executed": true,
       "pg16_runtime_lock_verified": true,
       "pg16_runtime_test_files": [
         "worker/src/lib/perStatementLockEvidence.test.ts"
       ],
-      "status": "verified",
-      "proof_source": "both",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/native_paper_state.py:L42:prepare_native_state (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:7b782ffdbbe57685",
@@ -193,22 +385,26 @@
       "normalized_sql_sha8": "39c69f0f",
       "sql_preview": "INSERT INTO stocks({EXPR}) VALUES({EXPR})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:marketScreener:056"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:prepare_native_state:L47",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/native_paper_state.py:L47:prepare_native_state (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:c7a04186339eb9fe",
@@ -229,22 +425,26 @@
       "normalized_sql_sha8": "b5e3eba2",
       "sql_preview": "DELETE FROM daily_recommendations WHERE date=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:recommendation_service:022"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:prepare_native_state:L74",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/native_paper_state.py:L74:prepare_native_state (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:40a6206e1bf56499",
@@ -265,22 +465,26 @@
       "normalized_sql_sha8": "8885f714",
       "sql_preview": "INSERT INTO daily_recommendations({EXPR}) VALUES({EXPR})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:recommendation_service:022"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:prepare_native_state:L77",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/native_paper_state.py:L77:prepare_native_state (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:d1a1c3e5f411f388",
@@ -455,22 +659,26 @@
       "normalized_sql_sha8": "05c667dc",
       "sql_preview": "INSERT INTO DAILY_RECOMMENDATIONS",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:recommendation_service:022"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:replay_core_upsert:L20",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/screener_core_replay.py:L20:replay_core_upsert (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:df92868df30af596",
@@ -491,22 +699,26 @@
       "normalized_sql_sha8": "121ea91d",
       "sql_preview": "INSERT INTO stocks VALUES(?,?,?,?,?)",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:marketScreener:056"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:replay_core_upsert:L79",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/screener_core_replay.py:L79:replay_core_upsert (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:28317979392fb3f6",
@@ -527,22 +739,26 @@
       "normalized_sql_sha8": "41afa60a",
       "sql_preview": "INSERT INTO daily_recommendations ({EXPR}) VALUES ({EXPR})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:recommendation_service:022"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:replay_core_upsert:L85",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/screener_core_replay.py:L85:replay_core_upsert (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:8721f671b34dcafa",
@@ -599,22 +815,26 @@
       "normalized_sql_sha8": "cd821d89",
       "sql_preview": "INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source, added_at, updated_at) VALUES (?, ?, 'TWSE', NULL, 0, 'finlab",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:marketScreener:056"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:ensure_stock:L115",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "tools/finlab_paper_benchmark_backfill.py:L115:ensure_stock (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:c2a1005421c5399b",
@@ -635,11 +855,13 @@
       "normalized_sql_sha8": "76fb736c",
       "sql_preview": "INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source, added_at, updated_at) SELECT {EXPR}, {EXPR}, 'TWSE', NULL, 0",
       "required_locks": [
-        "UNDECLARED_CHECK_THEN_WRITE_LOCK"
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "undeclared_check_then_write",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:marketScreener:056"
+      ],
       "deferral_categories": [],
       "static_status": "unproven",
       "static_detail": "builder_caller_unproven:main:L266->write_sql_file",
@@ -743,22 +965,26 @@
       "normalized_sql_sha8": "d08dffcb",
       "sql_preview": "UPDATE stocks SET sector=?, updated_at=CURRENT_TIMESTAMP WHERE symbol=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:marketScreener:056"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "deferred_local_var_unlocked:_sync_core_projection:statements",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "tools/repair_finlab_taxonomy_owner.py:L301:_sync_core_projection (deferred `statements` executed without required lock)"
+      ]
     },
     {
       "statement_id": "core:write:66c632a512b8484b",
@@ -779,22 +1005,26 @@
       "normalized_sql_sha8": "2b6210c2",
       "sql_preview": "UPDATE stocks SET sector=?, updated_at=datetime('now') WHERE symbol=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "core:marketScreener:056"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_ts_write:syncFinLabIndustryProjection:L175",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "worker/src/lib/finlabTaxonomy.ts:L175:syncFinLabIndustryProjection (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "core:write:5bbff8212164d086",
@@ -1310,25 +1540,23 @@
       "normalized_sql_sha8": "29cdb832",
       "sql_preview": "DELETE FROM daily_recommendations WHERE date = ?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
+      "lock_rule_source": "w3_locked_flows_manifest.json",
       "manifest_flow_ids": [
-        "core:screenerSeedQuality:137"
+        "core:recommendation_service:022"
       ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
-      "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "deferral_categories": [],
+      "static_status": "unproven",
+      "static_detail": "exported_ts_sql_builder:buildScreenerSeedPruneSql",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -1350,25 +1578,23 @@
       "normalized_sql_sha8": "9cd6a54f",
       "sql_preview": "DELETE FROM daily_recommendations WHERE date = ? AND symbol NOT IN (${placeholders})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
+      "lock_rule_source": "w3_locked_flows_manifest.json",
       "manifest_flow_ids": [
-        "core:screenerSeedQuality:137"
+        "core:recommendation_service:022"
       ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
-      "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "deferral_categories": [],
+      "static_status": "unproven",
+      "static_detail": "exported_ts_sql_builder:buildScreenerSeedPruneSql",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -2824,19 +3050,21 @@
       "normalized_sql_sha8": "f8efd2e2",
       "sql_preview": "UPDATE predictions SET forecast_data=? WHERE id=? AND forecast_data=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "learning:_predictions_schema:001"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "module_const_builder_unproven:main:L79->plan",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
       "missing_paths": []
@@ -2860,19 +3088,21 @@
       "normalized_sql_sha8": "f8efd2e2",
       "sql_preview": "UPDATE predictions SET forecast_data=? WHERE id=? AND forecast_data=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "learning:_predictions_schema:001"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "module_const_builder_unproven:main:L125->plan_decompact",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
       "missing_paths": []
@@ -6742,22 +6972,26 @@
       "normalized_sql_sha8": "512f03bb",
       "sql_preview": "DELETE FROM predictions",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "learning:_predictions_schema:001"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:flush:L42",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/retention_prediction_projection.py:L42:flush (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "learning:write:49ba2613f500c31e",
@@ -6778,22 +7012,26 @@
       "normalized_sql_sha8": "20137a24",
       "sql_preview": "INSERT INTO predictions ({EXPR}) VALUES ({EXPR})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "learning:_predictions_schema:001"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:read_latest_prediction_projection:L50",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/retention_prediction_projection.py:L50:read_latest_prediction_projection (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "learning:write:a3b1dda892e0320e",
@@ -13875,22 +14113,26 @@
       "normalized_sql_sha8": "f791a144",
       "sql_preview": "INSERT INTO predictions (stock_id, model_name, horizon, direction_accuracy, forecast_data, trade_signal, entry_price, stop_loss, target1, ta",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "learning:_predictions_schema:001"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_ts_write:route:POST /predict/:stockId:L2636",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": []
+      "missing_paths": [
+        "worker/src/routes/other.ts:L2636:route:POST /predict/:stockId (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "market:write:480685915aedf300",
@@ -15665,19 +15907,23 @@
       "normalized_sql_sha8": "249c3a88",
       "sql_preview": "DELETE FROM sector_taxonomy_membership_snapshots_v1 WHERE snapshot_date=? AND tag_type=? AND source<>?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "builder_caller_unproven:main:L456->_apply_snapshot_repairs",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
       "missing_paths": []
@@ -15701,11 +15947,15 @@
       "normalized_sql_sha8": "148b4371",
       "sql_preview": "DELETE FROM sector_taxonomy_membership_snapshots_v1 WHERE rowid IN (SELECT victim.rowid FROM sector_taxonomy_membership_snapshots_v1 victim ",
       "required_locks": [
-        "UNDECLARED_CHECK_THEN_WRITE_LOCK"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "undeclared_check_then_write",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
       "static_status": "unproven",
       "static_detail": "builder_caller_unproven:main:L456->_apply_snapshot_repairs",
@@ -15737,19 +15987,23 @@
       "normalized_sql_sha8": "97cafd8e",
       "sql_preview": "UPDATE sector_taxonomy_membership_snapshots_v1 SET snapshot_id=?, membership_checksum=? WHERE snapshot_date=? AND tag_type=? AND source=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "builder_caller_unproven:main:L456->_apply_snapshot_repairs",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
       "missing_paths": []
@@ -15773,19 +16027,23 @@
       "normalized_sql_sha8": "7bcb561e",
       "sql_preview": "UPDATE sector_taxonomy_snapshot_runs_v1 SET snapshot_id=?, membership_checksum=?, expected_row_count=?, persisted_row_count=?, status='ready",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "builder_caller_unproven:main:L456->_apply_snapshot_repairs",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
       "missing_paths": []
@@ -15810,11 +16068,15 @@
       "normalized_sql_sha8": "4d97c074",
       "sql_preview": "DELETE FROM sector_flow WHERE classification IN ('industry','industry_theme','subindustry') AND NOT EXISTS ( SELECT 1 FROM sector_taxonomy_s",
       "required_locks": [
-        "UNDECLARED_CHECK_THEN_WRITE_LOCK"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "undeclared_check_then_write",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
       "static_status": "missing_lock",
       "static_detail": "private_helper_unlocked_caller:_rebuild_sector_flow",
@@ -15884,22 +16146,28 @@
       "normalized_sql_sha8": "80564ca0",
       "sql_preview": "DELETE FROM sector_taxonomy_membership_snapshots_v1 WHERE tag_type='concept'",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "private_helper_unlocked_caller:_cleanup_legacy_taxonomy",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "tools/repair_finlab_taxonomy_owner.py:L481:main -> _cleanup_legacy_taxonomy (missing lock)"
+      ]
     },
     {
       "statement_id": "market:write:fbf8acffe89a4ecd",
@@ -15920,22 +16188,28 @@
       "normalized_sql_sha8": "3d9239fa",
       "sql_preview": "DELETE FROM sector_taxonomy_snapshot_runs_v1 WHERE tag_type='concept'",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "private_helper_unlocked_caller:_cleanup_legacy_taxonomy",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "tools/repair_finlab_taxonomy_owner.py:L481:main -> _cleanup_legacy_taxonomy (missing lock)"
+      ]
     },
     {
       "statement_id": "market:write:4b23f0893108eef7",
@@ -15956,22 +16230,28 @@
       "normalized_sql_sha8": "a4e4afaf",
       "sql_preview": "DELETE FROM finlab_taxonomy_tags WHERE tag_type IN ('industry','industry_theme','subindustry') AND NOT ( (tag_type='industry' AND source='fi",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "private_helper_unlocked_caller:_cleanup_legacy_taxonomy",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "tools/repair_finlab_taxonomy_owner.py:L481:main -> _cleanup_legacy_taxonomy (missing lock)"
+      ]
     },
     {
       "statement_id": "market:write:a80eba3f24a26198",
@@ -16028,22 +16308,28 @@
       "normalized_sql_sha8": "5163240e",
       "sql_preview": "DELETE FROM sector_flow WHERE classification='theme'",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "private_helper_unlocked_caller:_cleanup_legacy_taxonomy",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "tools/repair_finlab_taxonomy_owner.py:L481:main -> _cleanup_legacy_taxonomy (missing lock)"
+      ]
     },
     {
       "statement_id": "market:write:96fd3d61bcd5499c",
@@ -16065,11 +16351,15 @@
       "normalized_sql_sha8": "23a3a78c",
       "sql_preview": "DELETE FROM sector_flow_stocks WHERE NOT EXISTS ( SELECT 1 FROM sector_taxonomy_snapshot_runs_v1 runs WHERE runs.snapshot_date=sector_flow_s",
       "required_locks": [
-        "UNDECLARED_CHECK_THEN_WRITE_LOCK"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "undeclared_check_then_write",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
       "static_status": "missing_lock",
       "static_detail": "private_helper_unlocked_caller:_cleanup_legacy_taxonomy",
@@ -16103,11 +16393,15 @@
       "normalized_sql_sha8": "f762f2f8",
       "sql_preview": "DELETE FROM finlab_taxonomy_tags WHERE rowid IN ( SELECT victim.rowid FROM finlab_taxonomy_tags victim WHERE victim.tag_type='industry' AND ",
       "required_locks": [
-        "UNDECLARED_CHECK_THEN_WRITE_LOCK"
+        "pg_advisory_xact_lock(hashtext($1::text))"
       ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "undeclared_check_then_write",
-      "manifest_flow_ids": [],
+      "required_lock_key_literals": {
+        "pg_advisory_xact_lock(hashtext($1::text))": "market:finlab_taxonomy_owner:repair"
+      },
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "market:sector_flow_pit_history:026"
+      ],
       "deferral_categories": [],
       "static_status": "missing_lock",
       "static_detail": "unlocked_direct_write:main:L458",
@@ -18052,19 +18346,21 @@
       "normalized_sql_sha8": "ca9fc2a2",
       "sql_preview": "INSERT INTO {EXPR} (rowid,{EXPR}) VALUES ({EXPR})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "dynamic_table_template_requires_pg16_runtime",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
       "missing_paths": []
@@ -18138,22 +18434,24 @@
       "normalized_sql_sha8": "ef279784",
       "sql_preview": "INSERT INTO {EXPR} ({projection}) VALUES ({EXPR})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "dynamic_table_template_requires_pg16_runtime",
       "pg16_runtime_executed": true,
-      "pg16_runtime_lock_verified": true,
+      "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [
         "scripts/cloudsql/tests/test_per_statement_write_lock_live.py",
         "worker/src/lib/perStatementLockEvidence.test.ts"
       ],
-      "status": "verified",
-      "proof_source": "both",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
       "missing_paths": []
@@ -18276,11 +18574,13 @@
       "normalized_sql_sha8": "159e123e",
       "sql_preview": "UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE((SELECT MAX(${target.keyColumn}) FROM ${target.table}), 0)) + ? WHERE name = ?",
       "required_locks": [
-        "UNDECLARED_CHECK_THEN_WRITE_LOCK"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "undeclared_check_then_write",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
       "static_status": "unproven",
       "static_detail": "dynamic_table_template_requires_pg16_runtime",
@@ -18610,19 +18910,21 @@
       "normalized_sql_sha8": "45883dec",
       "sql_preview": "DELETE FROM ${spec.table} WHERE ${spec.dateColumn} IS NOT NULL AND ${spec.dateColumn} < ?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "dynamic_table_template_requires_pg16_runtime",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
       "missing_paths": []
@@ -18653,19 +18955,21 @@
       "normalized_sql_sha8": "ab7526f1",
       "sql_preview": "DELETE FROM ${table} WHERE ${keyColumn} IN (${chunk.map(() => '?').join(',')})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "dynamic_table_template_requires_pg16_runtime",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
       "missing_paths": []
@@ -18696,19 +19000,21 @@
       "normalized_sql_sha8": "dfa2bcd9",
       "sql_preview": "DELETE FROM \"${table}\" WHERE \"${keyColumn}\" IN (${placeholders})",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "dynamic_table_template_requires_pg16_runtime",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
       "missing_paths": []
@@ -20676,19 +20982,21 @@
       "normalized_sql_sha8": "daefc990",
       "sql_preview": "DELETE FROM screener_funnel_items WHERE run_id = ${sqlString(runId)} AND stage = 'universe' AND symbol IN (${symbols.map(sqlString).join(', ",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "exported_ts_sql_builder:rollbackDeleteSql",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_auxiliary_path",
       "missing_paths": []
@@ -20712,19 +21020,21 @@
       "normalized_sql_sha8": "13c660b2",
       "sql_preview": "UPDATE screener_funnel_items SET evidence = json_set(evidence, '$.${RECEIPT_KEY}', json(${sqlString(receiptJson(receipt))})) WHERE id = ${Nu",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "exported_ts_sql_builder:forwardUpdateSql",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_auxiliary_path",
       "missing_paths": []
@@ -20748,19 +21058,21 @@
       "normalized_sql_sha8": "40f25d37",
       "sql_preview": "UPDATE screener_funnel_items SET evidence = ${sqlString(row.evidence)} WHERE id = ${Number(row.id)} AND run_id = ${sqlString(row.run_id)} AN",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "exported_ts_sql_builder:rollbackRestoreSql",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_auxiliary_path",
       "missing_paths": []
@@ -20784,19 +21096,21 @@
       "normalized_sql_sha8": "96b972bf",
       "sql_preview": "UPDATE screener_funnel_items SET evidence = json_remove(evidence, '$.${RECEIPT_KEY}') WHERE id = ${Number(row.id)} AND run_id = ${sqlString(",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "exported_ts_sql_builder:rollbackJsonRemoveSql",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_auxiliary_path",
       "missing_paths": []
@@ -21910,19 +22224,21 @@
       "normalized_sql_sha8": "ede9c363",
       "sql_preview": "UPDATE ${row.target_table} SET ${row.target_column}=? WHERE ${row.target_pk_column}=?",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "unproven",
+      "static_detail": "dynamic_table_template_requires_pg16_runtime",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "unproven",
+      "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
       "missing_paths": []
@@ -24121,22 +24437,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:finlabCompletionOutbox:131"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -24161,22 +24473,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:finlabCompletionOutbox:131"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -24201,22 +24509,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:finlabCompletionOutbox:131"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -24241,22 +24545,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:finlabCompletionOutbox:131"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -25564,22 +25864,26 @@
       "normalized_sql_sha8": "0ce61442",
       "sql_preview": "INSERT INTO screener_funnel_items (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence) VALU",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:recommendation_service:024"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "deferred_var_unlocked:writeScreenerFunnel:batch",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": []
+      "missing_paths": [
+        "worker/src/lib/marketScreener.ts:L1294:writeScreenerFunnel (deferred `batch` executed without required lock)"
+      ]
     },
     {
       "statement_id": "ops:write:9955ea1276a7b572",
@@ -25861,22 +26165,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:opsChainStageState:133"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -25901,22 +26201,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:opsChainStageState:133"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -25941,22 +26237,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:opsChainStageState:133"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -25981,22 +26273,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:opsChainStageState:133"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -26021,22 +26309,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:opsChainStageState:133"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -26061,22 +26345,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:opsChainStageState:133"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -26101,22 +26381,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:opsChainStageState:133"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -27332,22 +27608,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:postScreenerContinuation:134"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -29584,22 +29856,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:screenerRecoveryWatchdog:136"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -29664,22 +29932,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:screenerRecoveryWatchdog:136"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -29704,22 +29968,18 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "manifest:daily_single_statement_no_lock",
-      "manifest_flow_ids": [
-        "ops:screenerRecoveryWatchdog:136"
-      ],
-      "deferral_categories": [
-        "daily_single_statement_no_lock"
-      ],
+      "lock_rule_source": "single_row_default",
+      "manifest_flow_ids": [],
+      "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "manifest:daily_single_statement_no_lock",
+      "static_detail": "single_row_default",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:daily_single_statement_no_lock",
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -31033,22 +31293,26 @@
       "normalized_sql_sha8": "0c6b2366",
       "sql_preview": "INSERT OR IGNORE INTO l4_portfolio_head_v1(account_id,plan_id) VALUES(1,NULL)",
       "required_locks": [
-        "single_row"
+        "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "paper:l4PortfolioPlan:045"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_direct_write:prepare_native_state:L112",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/services/native_paper_state.py:L112:prepare_native_state (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "paper:write:7da561becc87cc38",
@@ -35586,22 +35850,26 @@
       "normalized_sql_sha8": "3ef4382b",
       "sql_preview": "UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=? WHERE request_id=? AND status='pending'",
       "required_locks": [
-        "single_row"
+        "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "paper:l4PortfolioPlan:045"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "missing_lock",
+      "static_detail": "unlocked_ts_write:finalizeSinglePlan:L124",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_single_row",
+      "status": "missing_lock",
+      "proof_source": "none",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": []
+      "missing_paths": [
+        "worker/src/lib/premarketSinglePlan.ts:L124:finalizeSinglePlan (outside required lock tx)"
+      ]
     },
     {
       "statement_id": "paper:write:99a532256f5b0ec6",

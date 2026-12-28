@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Iterator
@@ -237,9 +238,21 @@ def merge_jsonl_to_evidence_snapshot(
         dedup.values(),
         key=lambda r: (r["runtime"], r["domain"], r["test_file"], r["normalized_sql_sha8"], r["sql_sha8"]),
     )
+    # Bind the snapshot to the lock code it was recorded with: a later edit makes it stale, not silently valid.
+    import audit_per_statement_write_locks as audit_mod  # local import: only needed when merging
+
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", encoding="utf-8") as tmp:
+        tmp.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records))
+        tmp.flush()
+        audit = audit_mod.audit_repository(audit_mod.REPO_ROOT, runtime_evidence_path=Path(tmp.name))
+    proven_files = sorted({st["file"] for st in audit["statements"] if st["proof_source"] == "pg16_runtime"})
     payload = {
         "schema_version": "stockvision-cloudsql-pg16-runtime-lock-evidence-v1",
         "spec_ref": "stockvision-board#1028",
+        "lock_code_fingerprints": {
+            rel: audit_mod.lock_code_fingerprint(rel, (audit_mod.REPO_ROOT / rel).read_text(encoding="utf-8-sig"))
+            for rel in proven_files
+        },
         "record_count": len(records),
         "records": records,
     }

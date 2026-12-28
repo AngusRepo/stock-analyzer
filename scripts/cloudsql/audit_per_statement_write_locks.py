@@ -287,6 +287,14 @@ def normalize_lock_expr(text: str) -> str:
     return re.sub(r"^SELECT\s+(?=pg_advisory)", "", str(text or "").strip(), flags=re.IGNORECASE)
 
 
+# Writes the SQL inventory cannot see (it reads them as SELECT, or not as SQL at all).
+_INVISIBLE_WRITE_RE = re.compile(
+    r"""(["'`])\s*(?:COPY\s+[\w."]+[^"'`]{0,400}?\bFROM\s+STDIN\b|TRUNCATE\s+(?:TABLE\s+)?[a-z_][\w.]*\s*(?:;|\1)|(?-i:MERGE)\s+INTO\s+\w+"""
+    r"""|WITH\b[^"'`]{0,2000}?\bAS\s*(?:(?:NOT\s+)?MATERIALIZED\s*)?\(\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b)""",
+    re.IGNORECASE,
+)
+
+
 def _strip_leading_sql_comments(raw_sql: str) -> str:
     return re.sub(r"^\s*(?:--[^\n]*(?:\n|$)\s*)+", "", raw_sql).strip()
 
@@ -1071,6 +1079,13 @@ class PyFileAnalyzer:
 
         direct_locks = self.occ_direct_locks.get(id(occ.node), [])
         if direct_locks and all_required_locks_satisfied(direct_locks, required_locks, required_key_literals):
+            ran = (
+                self._trace_local_var_execution_in_fn(occ.true_function, occ.local_var, required_locks, required_key_literals)
+                if occ.local_var
+                else None
+            )
+            if ran is not None and ran[0] == "missing_lock":
+                return "missing_lock", sorted(set(ran[1])), f"built_in_tx_executed_outside:{occ.true_function}:{occ.local_var}"
             return "proven", [], f"direct_with_domain_transaction:{occ.true_function}:L{occ.line}"
 
         # Case A: Module-level SQL constant
@@ -1083,6 +1098,22 @@ class PyFileAnalyzer:
             missing: list[str] = []
             for caller_fn, locks_at_ref, ref_line in refs:
                 if not self.func_executes_sql.get(caller_fn, False):
+                    if all_required_locks_satisfied(locks_at_ref, required_locks, required_key_literals):
+                        continue
+                    # The function only builds the statement: every function that runs it must hold the lock.
+                    builder_callers = self.func_calls.get(caller_fn, [])
+                    if not builder_callers:
+                        return "unproven", [], f"module_const_builder_no_local_callers:{occ.const_name}->{caller_fn}"
+                    for exec_fn, locks_at_call, call_line in builder_callers:
+                        if all_required_locks_satisfied(locks_at_call, required_locks, required_key_literals):
+                            continue
+                        b_status, b_missing = self._check_builder_caller_exec_locked(
+                            exec_fn, caller_fn, required_locks, required_key_literals
+                        )
+                        if b_status == "missing_lock":
+                            missing.extend(b_missing)
+                        elif b_status != "proven":
+                            return "unproven", [], f"module_const_builder_unproven:{exec_fn}:L{call_line}->{caller_fn}"
                     continue
                 if all_required_locks_satisfied(locks_at_ref, required_locks, required_key_literals):
                     continue
@@ -2072,7 +2103,11 @@ class TsFileAnalyzer:
                         if caller_locks and all_required_locks_satisfied(
                             caller_locks, required_locks, required_key_literals
                         ):
-                            if not self._has_unlocked_batch_in_scope(caller_scope, required_locks, required_key_literals):
+                            if not self._has_unlocked_batch_in_scope(
+                                caller_scope, required_locks, required_key_literals
+                            ) and not self._runs_returned_statement_unlocked(
+                                fn_name, call_pos, caller_scope, required_locks, required_key_literals
+                            ):
                                 continue
                     missing_callers.append(
                         f"{self.rel_path}:L{self._line_of(call_pos)}:{caller_scope.name} -> {fn_name} (missing lock)"
@@ -2121,6 +2156,31 @@ class TsFileAnalyzer:
                 return True
         return False
 
+    def _runs_returned_statement_unlocked(
+        self,
+        fn_name: str,
+        call_pos: int,
+        sc: TsScope,
+        required_locks: list[str],
+        required_key_literals: dict[str, str],
+    ) -> bool:
+        """True when `fn(...).run()` or `const s = fn(...); s.run()` executes outside the lock."""
+        run_re = r"\s*\.\s*(?:run|all|first)\s*(?:<[^>]*>)?\s*\("
+        close_p = _find_matching_delim(self.clean, self.clean.index("(", call_pos + len(fn_name)), "(", ")")
+        if close_p > 0 and re.match(run_re, self.clean[close_p + 1 : sc.end_pos]):
+            return True  # the call site itself is already known to be outside the lock
+        assigned = re.search(
+            r"\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]+)?=\s*(?:await\s+)?$", self.clean[sc.start_pos : call_pos]
+        )
+        if not assigned:
+            return False
+        for m in re.finditer(rf"\b{re.escape(assigned.group(1))}{run_re}", self.clean[call_pos : sc.end_pos]):
+            if not all_required_locks_satisfied(
+                self._held_locks_at_pos(call_pos + m.start()), required_locks, required_key_literals
+            ):
+                return True
+        return False
+
     def _find_intrafile_callers(self, fn_name: str, exclude_scope: TsScope) -> list[tuple[TsScope, int]]:
         callers: list[tuple[TsScope, int]] = []
         pat = re.compile(rf"(?<![A-Za-z0-9_$.]){re.escape(fn_name)}\s*\(")
@@ -2150,6 +2210,31 @@ def load_runtime_evidence(path: Path | None) -> list[dict[str, Any]]:
     if isinstance(data, list):
         return data
     return []
+
+
+def lock_code_fingerprint(rel_path: str, source: str) -> str:
+    """Hash of the code that takes locks in a file. Python: every function that opens a domain transaction.
+    TypeScript: the whole file."""
+    if not rel_path.endswith(".py"):
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()
+    parts = [
+        ast.get_source_segment(source, node) or ""  # source text: `ast.dump` differs between Python versions
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(
+            isinstance(sub, ast.Name) and sub.id in ("with_domain_transaction", "run_in_domain_transaction")
+            for sub in ast.walk(node)
+        )
+    ]
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def load_evidence_fingerprints(path: Path | None) -> dict[str, str] | None:
+    """`{file: lock_code_fingerprint}` of a committed snapshot; None for a raw JSONL log of the current run."""
+    if path is None or not path.is_file() or path.suffix == ".jsonl":
+        return None
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    return dict(data.get("lock_code_fingerprints") or {}) if isinstance(data, dict) else {}
 
 
 def _evidence_held_locks(rec: dict[str, Any]) -> list[HeldLockSpec]:
@@ -2294,6 +2379,7 @@ def audit_repository(
     lock_rules = inv_mod._load_write_lock_rules(repo_root / "scripts" / "cloudsql" / "sql_write_locks.json")
     manifest = json.loads((repo_root / "scripts" / "cloudsql" / "w3_locked_flows_manifest.json").read_text(encoding="utf-8-sig"))
     evidence_records = load_runtime_evidence(runtime_evidence_path)
+    evidence_fingerprints = load_evidence_fingerprints(runtime_evidence_path)
     cross_file_ts_helpers = _discover_cross_file_ts_locked_helpers(repo_root)
 
     flows_by_file_dom: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -2304,6 +2390,8 @@ def audit_repository(
 
     overrides = file_overrides or {}
     audited_statements: list[dict[str, Any]] = []
+    invisible_writes: list[str] = []
+    pg_native_writes: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
 
     for sr in inv_mod.SCAN_ROOTS:
@@ -2320,6 +2408,9 @@ def audit_repository(
                 continue
 
             txt = overrides[rel] if rel in overrides else fpath.read_text(encoding="utf-8-sig")
+            invisible_writes.extend(
+                f"{rel}: {' '.join(m.group(0).split())[:80]}" for m in _INVISIBLE_WRITE_RE.finditer(txt)
+            )
             runtime = inv_mod._classify_runtime(rel)
             is_py = fpath.suffix == ".py"
 
@@ -2335,6 +2426,11 @@ def audit_repository(
 
             for occ in occurrences:
                 if inv_mod._is_pg_native_sql(occ.raw_sql):
+                    # Runs without the registry, so neither this audit nor `pg_lock_required` checks its lock.
+                    if inv_mod._determine_direction_and_verb(occ.norm_sql)[0] == "write":
+                        pg_native_writes.append(
+                            {"file": rel, "function": occ.true_function, "sql_preview": occ.norm_sql[:120]}
+                        )
                     continue
                 norm_sql = occ.norm_sql
                 if len(norm_sql) < 12:
@@ -2400,12 +2496,39 @@ def audit_repository(
                 stmt_table_set = set(tables)
                 for fl in candidate_flows:
                     if fl.get("binding_status") == "daily_single_statement_no_lock":
-                        matched_flows.append(fl)
+                        # Reviewed per statement: the exemption covers only the statement keys its rationale names.
+                        if stmt_key in str(fl.get("rationale") or ""):
+                            matched_flows.append(fl)
                         continue
                     if _flow_matches_statement(
                         fl, norm_sql, stmt_table_set, inv_requires_lock, all_known_tables, direct_held
                     ):
                         matched_flows.append(fl)
+
+                # A file without its own flow still races with the lock owners of the same table.
+                if not matched_flows and explicit_rule is None and not is_comment_prefixed_read:
+                    table_owner_flows = [
+                        fl for fl in manifest.get("flows", [])
+                        if fl.get("domain") in domains_list
+                        and stmt_table_set & WHOLE_TABLE_LOCK_FAMILIES.get(_flow_lock_family_key(fl), frozenset())
+                    ]
+                    held_owner = [
+                        fl for fl in table_owner_flows
+                        if lock_satisfies_requirement(
+                            direct_held, normalize_lock_expr(fl.get("lock_expression") or ""), str(fl.get("lock_key_literal") or "")
+                        )
+                    ]
+                    if table_owner_flows:
+                        owner = (held_owner or table_owner_flows)[0]
+                        # Only the lock is borrowed: another file's deferral or schedule must not excuse this statement.
+                        matched_flows = [
+                            {
+                                "flow_id": owner["flow_id"],
+                                "lock_expression": owner.get("lock_expression"),
+                                "lock_key_literal": owner.get("lock_key_literal"),
+                                "binding_status": "table_owner_lock",
+                            }
+                        ]
 
                 if is_comment_prefixed_read:
                     required_locks = ["single_row"]
@@ -2491,7 +2614,13 @@ def audit_repository(
                     status = "verified"
                     proof_source = "both" if pg16_verified else "static_ast"
                 else:
-                    if pg16_verified:
+                    evidence_is_current = (
+                        evidence_fingerprints is None
+                        or evidence_fingerprints.get(rel) == lock_code_fingerprint(rel, txt)
+                    )
+                    if pg16_verified and not evidence_is_current:
+                        static_detail = "pg16_evidence_stale_rerun_live_test"
+                    if pg16_verified and evidence_is_current:
                         status = "verified"
                         proof_source = "pg16_runtime"
                     else:
@@ -2597,6 +2726,8 @@ def audit_repository(
             "by_proof_source": dict(Counter(s["proof_source"] for s in audited_statements)),
             "by_domain": by_domain,
         },
+        "invisible_writes": sorted(invisible_writes),
+        "pg_native_writes_not_audited": pg_native_writes,
         "statements": audited_statements,
     }
 

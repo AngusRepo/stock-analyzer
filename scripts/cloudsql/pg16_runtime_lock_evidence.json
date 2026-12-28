@@ -1,6 +1,9 @@
 {
   "schema_version": "stockvision-cloudsql-pg16-runtime-lock-evidence-v1",
   "spec_ref": "stockvision-board#1028",
+  "lock_code_fingerprints": {
+    "ml-controller/services/finlab_canonical_materializer.py": "9c2397c830f4f987e4ea5a2eea17e33fb16552a01411b20c06444a64d7e46e07"
+  },
   "record_count": 24,
   "records": [
     {

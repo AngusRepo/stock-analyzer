@@ -28,6 +28,59 @@ const JSON_REGISTRY_PATH = join(
   'ml-controller/services/generated/pg_sql_registry.json',
 )
 
+const DYNAMIC_SLOT_TOKEN_RE = /IN \(\?\*\)|VALUES \(\?tuple:(\d+)\*\)/g
+const PG_PARAM_RE = /\$(\d+)/g
+
+interface RawJsonTemplate {
+  template_id: string
+  domain: 'core' | 'market' | 'learning' | 'paper' | 'execution' | 'ops' | 'research'
+  d1_pattern: string
+  sample_arities: number[]
+  slot_base_starts: number[]
+  slot_cols: number[]
+  slot_kinds: string[]
+  sample_total_d1: number
+}
+
+function instantiateD1Pattern(pattern: string, arities: readonly number[]): string {
+  let idx = 0
+  const rendered = pattern.replace(DYNAMIC_SLOT_TOKEN_RE, (_m, colsStr) => {
+    const arity = arities[idx++]
+    assert.ok(arity !== undefined, `missing arity for slot ${idx - 1}`)
+    if (colsStr !== undefined) {
+      const cols = Number(colsStr)
+      const row = `(${Array.from({ length: cols }, () => '?').join(', ')})`
+      return `VALUES ${Array.from({ length: arity }, () => row).join(', ')}`
+    }
+    return `IN (${Array.from({ length: arity }, () => '?').join(', ')})`
+  })
+  assert.equal(idx, arities.length, `expected ${arities.length} dynamic slots, replaced ${idx}`)
+  return rendered
+}
+
+function expectedSlotStart(tpl: RawJsonTemplate, arities: readonly number[], slotIdx: number): number {
+  const baseStart = tpl.slot_base_starts[slotIdx]
+  let shift = 0
+  for (let i = 0; i < arities.length; i++) {
+    if (tpl.slot_base_starts[i] < baseStart) {
+      shift += (arities[i] - tpl.sample_arities[i]) * tpl.slot_cols[i]
+    }
+  }
+  return baseStart + shift
+}
+
+function expectedTotalParams(tpl: RawJsonTemplate, arities: readonly number[]): number {
+  let total = tpl.sample_total_d1
+  for (let i = 0; i < arities.length; i++) {
+    total += (arities[i] - tpl.sample_arities[i]) * tpl.slot_cols[i]
+  }
+  return total
+}
+
+function extractPgPlaceholderNumbers(pgSql: string): number[] {
+  return [...pgSql.matchAll(PG_PARAM_RE)].map((m) => Number(m[1]))
+}
+
 test('sha256HexSync matches node:crypto sha256 bit-for-bit', () => {
   const samples = [
     '',
@@ -104,6 +157,137 @@ test('dynamic IN (?*) templates dispatch cleanly at arity 1, 2, 250, 500 and rej
       return true
     },
   )
+})
+
+test('all committed templates resolve at arity 1, 2, 250, 500 with slot-accurate arity tuples and contiguous $1..$N', () => {
+  const jsonPayload = JSON.parse(readFileSync(JSON_REGISTRY_PATH, 'utf8')) as {
+    templates: RawJsonTemplate[]
+  }
+  assert.ok(jsonPayload.templates.length >= 6)
+
+  for (const tpl of jsonPayload.templates) {
+    const slotCount = [...tpl.d1_pattern.matchAll(DYNAMIC_SLOT_TOKEN_RE)].length
+    assert.ok(slotCount >= 1, tpl.template_id)
+    assert.equal(slotCount, tpl.slot_kinds.length, tpl.template_id)
+
+    for (const arity of [1, 2, 250, 500]) {
+      const expectedArities = Array.from({ length: slotCount }, () => arity)
+      const d1Sql = instantiateD1Pattern(tpl.d1_pattern, expectedArities)
+      const totalParams = expectedTotalParams(tpl, expectedArities)
+      const params = Array.from({ length: totalParams }, (_, i) => `p_${i + 1}`)
+
+      const hit = lookupPgSql(tpl.domain, d1Sql, params)
+      assert.equal(hit.kind, 'template', tpl.template_id)
+      assert.deepEqual(hit.arities, expectedArities, tpl.template_id)
+      assert.equal(hit.expectedParams, totalParams, tpl.template_id)
+      assert.deepEqual(hit.params, params, tpl.template_id)
+      assert.deepEqual(
+        extractPgPlaceholderNumbers(hit.pgSql),
+        Array.from({ length: totalParams }, (_, i) => i + 1),
+        tpl.template_id,
+      )
+    }
+  }
+})
+
+test('multi-IN (?*) templates with unequal arities (1,3), (3,1), (250,2), (2,250) preserve contiguous placeholders and param order', () => {
+  const jsonPayload = JSON.parse(readFileSync(JSON_REGISTRY_PATH, 'utf8')) as {
+    templates: RawJsonTemplate[]
+  }
+  const multiIn = jsonPayload.templates.filter(
+    (t) => t.slot_kinds.length === 2 && t.slot_kinds[0] === 'in' && t.slot_kinds[1] === 'in',
+  )
+  assert.ok(multiIn.length >= 5)
+
+  const unequalCases: ReadonlyArray<readonly [number, number]> = [
+    [1, 3],
+    [3, 1],
+    [250, 2],
+    [2, 250],
+  ]
+
+  for (const tpl of multiIn) {
+    for (const arities of unequalCases) {
+      const d1Sql = instantiateD1Pattern(tpl.d1_pattern, arities)
+      const totalParams = expectedTotalParams(tpl, arities)
+      const params = Array.from({ length: totalParams }, (_, i) => `v_${i + 1}`)
+
+      const hit = lookupPgSql(tpl.domain, d1Sql, params)
+      assert.equal(hit.kind, 'template', `${tpl.template_id} ${arities}`)
+      assert.deepEqual(hit.arities, arities, `${tpl.template_id} ${arities}`)
+      assert.equal(hit.expectedParams, totalParams, `${tpl.template_id} ${arities}`)
+      assert.deepEqual(hit.params, params, `${tpl.template_id} ${arities}`)
+      assert.deepEqual(
+        extractPgPlaceholderNumbers(hit.pgSql),
+        Array.from({ length: totalParams }, (_, i) => i + 1),
+        `${tpl.template_id} ${arities}`,
+      )
+
+      for (let slotIdx = 0; slotIdx < arities.length; slotIdx++) {
+        const start = expectedSlotStart(tpl, arities, slotIdx)
+        const expectedIn = Array.from({ length: arities[slotIdx] }, (_, j) => `$${start + j}`).join(', ')
+        assert.ok(
+          hit.pgSql.includes(`IN (${expectedIn})`),
+          `${tpl.template_id} slot=${slotIdx} arities=${arities} missing IN (${expectedIn})`,
+        )
+      }
+    }
+  }
+
+  // Explicit interleaved-scalar anchor on market:tpl:38e406fd (two IN lists with scalars between & after)
+  const anchor = multiIn.find((t) => t.template_id === 'market:tpl:38e406fd')
+  assert.ok(anchor, 'expected market:tpl:38e406fd in committed multi-IN templates')
+  for (const [a0, a1] of unequalCases) {
+    const d1Sql = instantiateD1Pattern(anchor.d1_pattern, [a0, a1])
+    const slot0Vals = Array.from({ length: a0 }, (_, i) => `rev_date_${i}`)
+    const slot1Vals = Array.from({ length: a1 }, (_, i) => `hist_date_${i}`)
+    const params = [...slot0Vals, 'rev_comp', 'rev_rec', ...slot1Vals, 'hist_comp', 'hist_pers']
+
+    const hit = lookupPgSql('market', d1Sql, params)
+    assert.deepEqual(hit.arities, [a0, a1])
+    assert.equal(hit.expectedParams, a0 + a1 + 4)
+    assert.deepEqual(hit.params, params)
+
+    const in0 = Array.from({ length: a0 }, (_, i) => `$${i + 1}`).join(', ')
+    const c1 = a0 + 1
+    const r1 = a0 + 2
+    const in1 = Array.from({ length: a1 }, (_, j) => `$${a0 + 3 + j}`).join(', ')
+    const c2 = a0 + a1 + 3
+    const p2 = a0 + a1 + 4
+
+    assert.ok(
+      hit.pgSql.includes(
+        `WHERE run_date IN (${in0}) AND sv_compat.julianday(computed_at) <= sv_compat.julianday($${c1}) AND sv_compat.julianday(recorded_at) <= sv_compat.julianday($${r1})`,
+      ),
+    )
+    assert.ok(
+      hit.pgSql.includes(
+        `WHERE run_date IN (${in1}) AND sv_compat.julianday(computed_at) <= sv_compat.julianday($${c2}) AND sv_compat.julianday(persisted_at) <= sv_compat.julianday($${p2})`,
+      ),
+    )
+    assert.deepEqual(hit.params?.slice(0, a0), slot0Vals)
+    assert.equal(hit.params?.[c1 - 1], 'rev_comp')
+    assert.equal(hit.params?.[r1 - 1], 'rev_rec')
+    assert.deepEqual(hit.params?.slice(a0 + 2, a0 + 2 + a1), slot1Vals)
+    assert.equal(hit.params?.[c2 - 1], 'hist_comp')
+    assert.equal(hit.params?.[p2 - 1], 'hist_pers')
+  }
+
+  // Fail-closed when either slot exceeds max_arity (500)
+  for (const badArities of [
+    [501, 1],
+    [1, 501],
+  ] as const) {
+    const badSql = instantiateD1Pattern(anchor.d1_pattern, badArities)
+    assert.throws(
+      () => lookupPgSql('market', badSql),
+      (err: unknown) => {
+        assert.ok(err instanceof PgSqlRegistryError)
+        assert.equal(err.code, 'pg_sql_template_arity_out_of_range')
+        return true
+      },
+    )
+  }
 })
 
 test('dynamic multi-row VALUES + PG cast + reordered CTE template rendering at arity 1, 2, 250, 500', () => {

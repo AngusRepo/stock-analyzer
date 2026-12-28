@@ -1,35 +1,47 @@
 /**
- * creditSpreadFree.ts — 首頁信用風險（HY OAS / HYG-IEI 代理）免費零金鑰抓取與 KV 讀取
+ * creditSpreadFree.ts — 首頁信用風險（FRED API HY OAS 紀錄與 Yahoo HYG/IEI 備援）KV 讀寫與告警
  *
- * - KV single owner：只有本檔的 `refreshCreditSpreadFree` 會寫入
- *   `market:credit:hy_oas:latest` 與 `market:credit:hyg_iei:latest`（TTL 14 天）。
- * - 唯一讀者：`worker/src/routes/other.ts` 的 `loadMarketRiskPacket`。
- * - 隔離邊界：不 import `usLeading` 或 `paperExecutionScope`（維持 PR-A 為 reuse 軌道），
- *   也不寫入任何盤前或 ML 交易用資料表／快取。
- * - 反擋爬紀律（Wei / Claude C1 12/11 拍板）：FRED 與 Yahoo 皆僅做一般 HTTPS GET + 10s timeout，
- *   不偽裝瀏覽器 User-Agent、不帶 Cookie、不繞過 challenge；失敗時不重試且保留既有 KV。
- * - 代理邊界（Wei W2 12/11 拍板）：HYG/IEI 代理僅供首頁文字顯示，不計入貪婪指數或避險情緒分數，
- *   亦絕不寫入任何 OAS 利差數值欄位。
+ * - KV single owner：只有本檔會寫入
+ *   `market:credit:hy_oas:latest`（由 us-leading 同一輪正式 FRED API 結果寫入，不重複抓取）、
+ *   `market:credit:hyg_iei:latest`（Yahoo HYG/IEI 備援，TTL 14 天）、
+ *   `credit:alert:fred_api:<date>`（FRED 每日告警去重）與
+ *   `market:credit:hyg_iei:failure_streak`（Yahoo 連續失敗交易日計數）。
+ * - 唯一首頁讀者：`worker/src/routes/other.ts` 的 `loadMarketRiskPacket`。
+ * - 隔離邊界：不 import `usLeading` 或 `paperExecutionScope`，也不寫入任何盤前或 ML 交易用資料表／快取。
+ * - 反擋爬紀律（12/28 SPEC 補充）：Yahoo HYG/IEI 帶誠實程式名稱 `User-Agent: StockVisionBot/1.0`
+ *   （與 `marketRisk.ts` 共用常數，絕不假裝成瀏覽器），失敗重試 1 次，429 遵守 `Retry-After`（≤20s 才等，>20s 放棄）。
+ * - 代理邊界（Wei W2 + 12/28 #6）：HYG/IEI 代理僅供首頁文字顯示，不計入貪婪指數或避險情緒分數，
+ *   亦絕不填入任何 `hy_spread` 欄位。
  */
+
+import { STOCKVISION_BOT_USER_AGENT } from './httpUserAgent'
 
 export const CREDIT_HY_OAS_KV_KEY = 'market:credit:hy_oas:latest'
 export const CREDIT_HY_OAS_SCHEMA_VERSION = 'credit-hy-oas-v1'
 export const CREDIT_HY_OAS_SERIES = 'BAMLH0A0HYM2'
-export const CREDIT_HY_OAS_SOURCE_FRED_CSV = 'fred:fredgraph_csv'
+export const CREDIT_HY_OAS_SOURCE_FRED_API = 'fred:api'
 
 export const CREDIT_PROXY_KV_KEY = 'market:credit:hyg_iei:latest'
 export const CREDIT_PROXY_SCHEMA_VERSION = 'credit-hyg-iei-proxy-v1'
 export const CREDIT_PROXY_SOURCE_YAHOO = 'yahoo:HYG/IEI'
 
+export const CREDIT_FRED_ALERT_DEDUP_PREFIX = 'credit:alert:fred_api:'
+export const CREDIT_YAHOO_STREAK_KV_KEY = 'market:credit:hyg_iei:failure_streak'
+export const CREDIT_YAHOO_ALERT_CONSECUTIVE_DAYS = 3
+
 export const CREDIT_KV_TTL_SECONDS = 14 * 86400
+export const CREDIT_ALERT_DEDUP_TTL_SECONDS = 7 * 86400
+export const CREDIT_YAHOO_STREAK_TTL_SECONDS = 30 * 86400
 export const CREDIT_FRESHNESS_DAYS = 7
 export const CREDIT_D1_LOOKBACK_DAYS = 10
 
-const FRED_CSV_BASE_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv'
-const FRED_LOOKBACK_CALENDAR_DAYS = 30
 const YAHOO_HYG_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/HYG?interval=1d&range=2mo'
 const YAHOO_IEI_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/IEI?interval=1d&range=2mo'
 const CREDIT_FETCH_TIMEOUT_MS = 10_000
+const YAHOO_MAX_ATTEMPTS = 2
+const YAHOO_DEFAULT_RETRY_DELAY_MS = 1_000
+const YAHOO_MAX_RETRY_AFTER_SECONDS = 20
+const DISCORD_ALERT_TIMEOUT_MS = 5_000
 
 // Display-only sanity bounds (not trading decision constants; used solely for homepage credit stress display).
 const HY_OAS_MIN_VALUE = 0.5
@@ -41,6 +53,18 @@ const HY_PROXY_MIN_COMMON_DAYS_20D = 21
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
+let yahooSleepOverrideForTest: ((ms: number) => Promise<void>) | null = null
+
+/** Tests only: override default sleep used by Yahoo retry when no deps.sleep is passed. */
+export function setYahooCreditSleepForTest(sleepFn: ((ms: number) => Promise<void>) | null = null): void {
+  yahooSleepOverrideForTest = sleepFn
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  if (yahooSleepOverrideForTest) return yahooSleepOverrideForTest(ms)
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 export interface CreditHyOasRecord {
   schema_version: typeof CREDIT_HY_OAS_SCHEMA_VERSION
   series: typeof CREDIT_HY_OAS_SERIES
@@ -48,7 +72,7 @@ export interface CreditHyOasRecord {
   prev_value: number
   change: number
   observation_date: string
-  source: typeof CREDIT_HY_OAS_SOURCE_FRED_CSV
+  source: typeof CREDIT_HY_OAS_SOURCE_FRED_API
   fetched_at: string
 }
 
@@ -61,12 +85,28 @@ export interface CreditProxyRecord {
   fetched_at: string
 }
 
+export interface CreditFredApiInput {
+  data: { value: number; prevValue: number; observedAt: string } | null
+  source: 'fred_api' | 'none'
+  reason: string | null
+  attempts: number
+}
+
+export type CreditProxyRefreshResult =
+  | { status: 'ok'; record: CreditProxyRecord }
+  | { status: 'failed'; reason: string }
+
+export type CreditAlertStatus = 'none' | 'logged_only' | 'sent' | 'deduped' | 'send_failed'
+
 export interface CreditSpreadRefreshResult {
   oas: 'ok' | 'failed'
   proxy: 'ok' | 'failed'
   oasRecord?: CreditHyOasRecord
   proxyRecord?: CreditProxyRecord
   reasons: string[]
+  fredAlert?: CreditAlertStatus
+  yahooAlert?: CreditAlertStatus
+  yahooConsecutiveFailedDays?: number
 }
 
 export interface CreditFreeSummary {
@@ -92,6 +132,11 @@ export interface ResolvedCreditStress {
   sourceDate: string | null
 }
 
+export interface CreditKvStore {
+  get(key: string): Promise<string | null>
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>
+}
+
 export interface CreditKvWriter {
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>
 }
@@ -100,10 +145,19 @@ export interface CreditKvReader {
   get(key: string): Promise<string | null>
 }
 
+export interface CreditHomepageEnv {
+  KV?: CreditKvStore | null
+  DISCORD_WEBHOOK_URL?: string
+  FRED_API_KEY?: string
+}
+
 export interface CreditRefreshDeps {
   fetch?: typeof fetch
   now?: () => number
+  sleep?: (ms: number) => Promise<void>
   timeoutMs?: number
+  retryDelayMs?: number
+  sendDiscord?: (message: string) => Promise<boolean>
 }
 
 const CREDIT_FREE_REASON_CODE_RE = /^(?:fred|yahoo|proxy|credit_free)_[a-z0-9_]{1,52}$/
@@ -119,6 +173,19 @@ function isTimeoutError(error: unknown): boolean {
 export function sanitizeCreditFreeReasonCode(raw: string): string {
   const head = raw.split(':', 1)[0]?.trim().toLowerCase() ?? ''
   return CREDIT_FREE_REASON_CODE_RE.test(head) ? head : 'credit_free_unknown_error'
+}
+
+export function scrubCreditLogText(text: string, secret?: string): string {
+  let out = String(text ?? '')
+  if (typeof secret === 'string' && secret.trim().length > 0) {
+    const trimmed = secret.trim()
+    out = out.split(trimmed).join('***')
+    const encoded = encodeURIComponent(trimmed)
+    if (encoded !== trimmed) out = out.split(encoded).join('***')
+  }
+  out = out.replace(/api_key=[^&\s"'<>]+/gi, 'api_key=***')
+  out = out.replace(/https?:\/\/\S+/gi, '[redacted-url]')
+  return out
 }
 
 export function summarizeCreditFreeResult(result: CreditSpreadRefreshResult): CreditFreeSummary {
@@ -182,7 +249,7 @@ export function isValidCreditHyOasRecord(value: unknown): value is CreditHyOasRe
   if (!isHyOasInRange(rec.value) || !isHyOasInRange(rec.prev_value)) return false
   if (typeof rec.change !== 'number' || !Number.isFinite(rec.change) || Math.abs(rec.change) > HY_OAS_MAX_ABS_CHANGE) return false
   if (typeof rec.observation_date !== 'string' || parseIsoUtcMs(rec.observation_date) == null) return false
-  if (rec.source !== CREDIT_HY_OAS_SOURCE_FRED_CSV) return false
+  if (rec.source !== CREDIT_HY_OAS_SOURCE_FRED_API) return false
   if (typeof rec.fetched_at !== 'string' || rec.fetched_at.trim().length === 0) return false
   return true
 }
@@ -197,61 +264,6 @@ export function isValidCreditProxyRecord(value: unknown): value is CreditProxyRe
   if (rec.source !== CREDIT_PROXY_SOURCE_YAHOO) return false
   if (typeof rec.fetched_at !== 'string' || rec.fetched_at.trim().length === 0) return false
   return true
-}
-
-export type ParsedFredHyOas =
-  | { ok: true; value: number; prev_value: number; change: number; observation_date: string }
-  | { ok: false; reason: string }
-
-export function parseFredHyOasCsv(rawBody: string): ParsedFredHyOas {
-  const cleaned = rawBody.replace(/^\uFEFF/, '').trimStart()
-  if (!cleaned) return { ok: false, reason: 'fred_empty_body' }
-  if (cleaned.startsWith('<')) return { ok: false, reason: 'fred_body_html' }
-
-  const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0)
-  if (lines.length < 2) return { ok: false, reason: 'fred_insufficient_rows' }
-
-  const headerCols = lines[0].split(',').map((col) => col.trim())
-  if (
-    headerCols.length < 2
-    || (headerCols[0] !== 'observation_date' && headerCols[0] !== 'DATE')
-    || headerCols[1] !== CREDIT_HY_OAS_SERIES
-  ) {
-    return { ok: false, reason: 'fred_invalid_header' }
-  }
-
-  const valid: Array<{ date: string; value: number }> = []
-  for (let i = 1; i < lines.length; i++) {
-    const parts = lines[i].split(',')
-    if (parts.length < 2) continue
-    const date = parts[0].trim()
-    const rawVal = parts[1].trim()
-    if (!date || !rawVal || rawVal === '.') continue
-    if (parseIsoUtcMs(date) == null) continue
-    const num = Number(rawVal)
-    if (!Number.isFinite(num)) continue
-    valid.push({ date, value: num })
-  }
-
-  if (valid.length < 2) return { ok: false, reason: 'fred_insufficient_rows' }
-
-  const prev = valid[valid.length - 2]
-  const curr = valid[valid.length - 1]
-  if (!isHyOasInRange(curr.value) || !isHyOasInRange(prev.value)) {
-    return { ok: false, reason: 'fred_value_out_of_range' }
-  }
-  const change = round4(curr.value - prev.value)
-  if (Math.abs(change) > HY_OAS_MAX_ABS_CHANGE) {
-    return { ok: false, reason: 'fred_change_out_of_range' }
-  }
-
-  return {
-    ok: true,
-    value: curr.value,
-    prev_value: prev.value,
-    change,
-    observation_date: curr.date,
-  }
 }
 
 function extractYahooAdjCloseByDate(payload: unknown, expectedSymbol: string): { ok: true; byDate: Map<string, number> } | { ok: false; reason: string } {
@@ -323,99 +335,151 @@ export function computeHygIeiProxy(hygPayload: unknown, ieiPayload: unknown): Co
   }
 }
 
-async function fetchPlainJson(
+export function parseRetryAfterSeconds(headerValue: string | null | undefined, nowMs: number): number | null {
+  if (typeof headerValue !== 'string') return null
+  const trimmed = headerValue.trim()
+  if (!trimmed) return null
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed)
+    return Number.isFinite(secs) && secs >= 0 ? secs : null
+  }
+  const parsedMs = Date.parse(trimmed)
+  if (!Number.isFinite(parsedMs)) return null
+  return Math.max(0, (parsedMs - nowMs) / 1000)
+}
+
+async function fetchYahooJsonWithRetry(
   fetchFn: typeof fetch,
   url: string,
   tag: string,
-  timeoutMs: number,
+  opts: { timeoutMs: number; retryDelayMs: number; now: () => number; sleep: (ms: number) => Promise<void> },
 ): Promise<{ ok: true; json: unknown } | { ok: false; reason: string }> {
-  let res: Response
-  try {
-    // Claude C1: never spoof User-Agent or bypass challenges on Yahoo or FRED.
-    res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) })
-  } catch (error) {
-    return { ok: false, reason: isTimeoutError(error) ? `${tag}_timeout` : `${tag}_fetch_error` }
+  let lastReason = `${tag}_fetch_error`
+
+  for (let attempt = 1; attempt <= YAHOO_MAX_ATTEMPTS; attempt++) {
+    let res: Response
+    try {
+      res = await fetchFn(url, {
+        headers: { 'User-Agent': STOCKVISION_BOT_USER_AGENT },
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      })
+    } catch (error) {
+      lastReason = isTimeoutError(error) ? `${tag}_timeout` : `${tag}_fetch_error`
+      if (attempt < YAHOO_MAX_ATTEMPTS) {
+        if (opts.retryDelayMs > 0) await opts.sleep(opts.retryDelayMs)
+        continue
+      }
+      return { ok: false, reason: lastReason }
+    }
+
+    if (!res.ok) {
+      lastReason = `${tag}_http_${res.status}`
+      if (attempt >= YAHOO_MAX_ATTEMPTS) return { ok: false, reason: lastReason }
+
+      if (res.status === 429) {
+        const retryAfterSec = parseRetryAfterSeconds(res.headers.get('retry-after'), opts.now())
+        if (retryAfterSec != null) {
+          if (retryAfterSec > YAHOO_MAX_RETRY_AFTER_SECONDS) {
+            return { ok: false, reason: lastReason }
+          }
+          if (retryAfterSec > 0) await opts.sleep(Math.ceil(retryAfterSec * 1000))
+          continue
+        }
+      }
+      if (opts.retryDelayMs > 0) await opts.sleep(opts.retryDelayMs)
+      continue
+    }
+
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+    if (contentType.includes('text/html')) {
+      lastReason = `${tag}_content_type_html`
+      if (attempt < YAHOO_MAX_ATTEMPTS) {
+        if (opts.retryDelayMs > 0) await opts.sleep(opts.retryDelayMs)
+        continue
+      }
+      return { ok: false, reason: lastReason }
+    }
+
+    let text: string
+    try {
+      text = await res.text()
+    } catch (error) {
+      lastReason = isTimeoutError(error) ? `${tag}_timeout` : `${tag}_read_error`
+      if (attempt < YAHOO_MAX_ATTEMPTS) {
+        if (opts.retryDelayMs > 0) await opts.sleep(opts.retryDelayMs)
+        continue
+      }
+      return { ok: false, reason: lastReason }
+    }
+
+    if (text.replace(/^\uFEFF/, '').trimStart().startsWith('<')) {
+      lastReason = `${tag}_body_html`
+      if (attempt < YAHOO_MAX_ATTEMPTS) {
+        if (opts.retryDelayMs > 0) await opts.sleep(opts.retryDelayMs)
+        continue
+      }
+      return { ok: false, reason: lastReason }
+    }
+
+    try {
+      return { ok: true, json: JSON.parse(text) }
+    } catch {
+      lastReason = `${tag}_invalid_json`
+      if (attempt < YAHOO_MAX_ATTEMPTS) {
+        if (opts.retryDelayMs > 0) await opts.sleep(opts.retryDelayMs)
+        continue
+      }
+      return { ok: false, reason: lastReason }
+    }
   }
-  if (!res.ok) return { ok: false, reason: `${tag}_http_${res.status}` }
-  const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
-  if (contentType.includes('text/html')) return { ok: false, reason: `${tag}_content_type_html` }
-  let text: string
-  try {
-    text = await res.text()
-  } catch (error) {
-    return { ok: false, reason: isTimeoutError(error) ? `${tag}_timeout` : `${tag}_read_error` }
-  }
-  if (text.replace(/^\uFEFF/, '').trimStart().startsWith('<')) {
-    return { ok: false, reason: `${tag}_body_html` }
-  }
-  try {
-    return { ok: true, json: JSON.parse(text) }
-  } catch {
-    return { ok: false, reason: `${tag}_invalid_json` }
-  }
+
+  return { ok: false, reason: lastReason }
 }
 
-async function refreshFredOas(
+export async function writeCreditHyOasFromFredApi(
   env: { KV?: CreditKvWriter | null },
-  fetchFn: typeof fetch,
+  fredData: { value: number; prevValue: number; observedAt: string },
+  todayTw: string,
   nowMs: number,
-  timeoutMs: number,
 ): Promise<{ status: 'ok'; record: CreditHyOasRecord } | { status: 'failed'; reason: string }> {
-  const todayUtc = new Date(nowMs).toISOString().slice(0, 10)
-  const cosd = shiftIsoDate(todayUtc, -FRED_LOOKBACK_CALENDAR_DAYS)
-  const url = `${FRED_CSV_BASE_URL}?id=${CREDIT_HY_OAS_SERIES}&cosd=${cosd}`
-
-  let res: Response
-  try {
-    // Claude C1: default fetch only, no spoofed User-Agent / Cookie.
-    res = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs) })
-  } catch (error) {
-    return { status: 'failed', reason: isTimeoutError(error) ? 'fred_timeout' : 'fred_fetch_error' }
-  }
-  if (!res.ok) return { status: 'failed', reason: `fred_http_${res.status}` }
-  const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
-  if (contentType.includes('text/html')) return { status: 'failed', reason: 'fred_content_type_html' }
-
-  let body: string
-  try {
-    body = await res.text()
-  } catch (error) {
-    return { status: 'failed', reason: isTimeoutError(error) ? 'fred_timeout' : 'fred_read_error' }
-  }
-
-  const parsed = parseFredHyOasCsv(body)
-  if ('reason' in parsed) return { status: 'failed', reason: parsed.reason }
-
+  const change = round4(fredData.value - fredData.prevValue)
   const record: CreditHyOasRecord = {
     schema_version: CREDIT_HY_OAS_SCHEMA_VERSION,
     series: CREDIT_HY_OAS_SERIES,
-    value: parsed.value,
-    prev_value: parsed.prev_value,
-    change: parsed.change,
-    observation_date: parsed.observation_date,
-    source: CREDIT_HY_OAS_SOURCE_FRED_CSV,
+    value: fredData.value,
+    prev_value: fredData.prevValue,
+    change,
+    observation_date: fredData.observedAt,
+    source: CREDIT_HY_OAS_SOURCE_FRED_API,
     fetched_at: new Date(nowMs).toISOString(),
   }
 
+  if (!isValidCreditHyOasRecord(record) || !isWithinFreshnessWindow(record.observation_date, todayTw, CREDIT_FRESHNESS_DAYS)) {
+    return { status: 'failed', reason: 'fred_invalid_record' }
+  }
   if (!env?.KV) return { status: 'failed', reason: 'fred_kv_binding_missing' }
   try {
     await env.KV.put(CREDIT_HY_OAS_KV_KEY, JSON.stringify(record), { expirationTtl: CREDIT_KV_TTL_SECONDS })
   } catch {
     return { status: 'failed', reason: 'fred_kv_put_error' }
   }
-
   return { status: 'ok', record }
 }
 
-async function refreshHygIeiProxy(
+export async function refreshHygIeiProxy(
   env: { KV?: CreditKvWriter | null },
-  fetchFn: typeof fetch,
-  nowMs: number,
-  timeoutMs: number,
-): Promise<{ status: 'ok'; record: CreditProxyRecord } | { status: 'failed'; reason: string }> {
+  deps?: CreditRefreshDeps,
+): Promise<CreditProxyRefreshResult> {
+  const fetchFn = deps?.fetch ?? fetch
+  const nowFn = deps?.now ?? Date.now
+  const sleepFn = deps?.sleep ?? defaultSleep
+  const timeoutMs = deps?.timeoutMs ?? CREDIT_FETCH_TIMEOUT_MS
+  const retryDelayMs = deps?.retryDelayMs ?? YAHOO_DEFAULT_RETRY_DELAY_MS
+  const fetchOpts = { timeoutMs, retryDelayMs, now: nowFn, sleep: sleepFn }
+
   const [hygRes, ieiRes] = await Promise.all([
-    fetchPlainJson(fetchFn, YAHOO_HYG_URL, 'yahoo_hyg', timeoutMs),
-    fetchPlainJson(fetchFn, YAHOO_IEI_URL, 'yahoo_iei', timeoutMs),
+    fetchYahooJsonWithRetry(fetchFn, YAHOO_HYG_URL, 'yahoo_hyg', fetchOpts),
+    fetchYahooJsonWithRetry(fetchFn, YAHOO_IEI_URL, 'yahoo_iei', fetchOpts),
   ])
   if ('reason' in hygRes) return { status: 'failed', reason: hygRes.reason }
   if ('reason' in ieiRes) return { status: 'failed', reason: ieiRes.reason }
@@ -429,7 +493,7 @@ async function refreshHygIeiProxy(
     proxy_20d_pct: computed.proxy_20d_pct,
     observation_date: computed.observation_date,
     source: CREDIT_PROXY_SOURCE_YAHOO,
-    fetched_at: new Date(nowMs).toISOString(),
+    fetched_at: new Date(nowFn()).toISOString(),
   }
 
   if (!env?.KV) return { status: 'failed', reason: 'proxy_kv_binding_missing' }
@@ -442,31 +506,266 @@ async function refreshHygIeiProxy(
   return { status: 'ok', record }
 }
 
-export async function refreshCreditSpreadFree(
-  env: { KV?: CreditKvWriter | null },
-  deps?: CreditRefreshDeps,
-): Promise<CreditSpreadRefreshResult> {
+// ─── Discord Alerts & Failure Streak Tracking ────────────────────────────────
+
+export async function postCreditDiscordAlert(
+  webhookUrl: string | undefined,
+  message: string,
+  deps?: { fetch?: typeof fetch; timeoutMs?: number },
+): Promise<boolean> {
+  if (!webhookUrl) return false
   const fetchFn = deps?.fetch ?? fetch
-  const nowMs = (deps?.now ?? Date.now)()
-  const timeoutMs = deps?.timeoutMs ?? CREDIT_FETCH_TIMEOUT_MS
-
-  const [oasResult, proxyResult] = await Promise.all([
-    refreshFredOas(env, fetchFn, nowMs, timeoutMs),
-    refreshHygIeiProxy(env, fetchFn, nowMs, timeoutMs),
-  ])
-
-  const reasons: string[] = []
-  if ('reason' in oasResult) reasons.push(oasResult.reason)
-  if ('reason' in proxyResult) reasons.push(proxyResult.reason)
-
-  return {
-    oas: oasResult.status,
-    proxy: proxyResult.status,
-    oasRecord: 'record' in oasResult ? oasResult.record : undefined,
-    proxyRecord: 'record' in proxyResult ? proxyResult.record : undefined,
-    reasons,
+  const timeoutMs = deps?.timeoutMs ?? DISCORD_ALERT_TIMEOUT_MS
+  try {
+    const res = await fetchFn(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: message.slice(0, 1900) }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) {
+      console.warn(`[credit-alert] discord HTTP ${res.status}`)
+      return false
+    }
+    return true
+  } catch (error) {
+    console.warn(`[credit-alert] discord failed: ${isTimeoutError(error) ? 'timeout' : 'fetch_error'}`)
+    return false
   }
 }
+
+async function deliverDiscord(
+  env: CreditHomepageEnv,
+  rawMessage: string,
+  deps?: CreditRefreshDeps,
+): Promise<boolean> {
+  const safeMessage = scrubCreditLogText(rawMessage, env.FRED_API_KEY)
+  if (deps?.sendDiscord) {
+    try {
+      return await deps.sendDiscord(safeMessage)
+    } catch {
+      return false
+    }
+  }
+  return postCreditDiscordAlert(env.DISCORD_WEBHOOK_URL, safeMessage, { fetch: deps?.fetch })
+}
+
+export async function maybeSendFredApiFailureAlert(
+  env: CreditHomepageEnv,
+  params: {
+    todayTw: string
+    fredReason: string
+    attempts: number
+    proxySucceeded: boolean
+    proxyReason?: string | null
+  },
+  deps?: CreditRefreshDeps,
+): Promise<CreditAlertStatus> {
+  const kv = env.KV
+  const dedupKey = `${CREDIT_FRED_ALERT_DEDUP_PREFIX}${params.todayTw}`
+  if (kv) {
+    try {
+      const existing = await kv.get(dedupKey)
+      if (existing) return 'deduped'
+    } catch {
+      // Proceed cautiously if read fails? Actually avoid spamming on KV outage, or fail closed.
+      return 'send_failed'
+    }
+  }
+
+  const safeFredReason = sanitizeCreditFreeReasonCode(params.fredReason)
+  const safeProxyStatus = params.proxySucceeded
+    ? '成功'
+    : `失敗（${sanitizeCreditFreeReasonCode(params.proxyReason ?? 'proxy_unknown_error')}）`
+  const message = `[credit-risk] ${params.todayTw} FRED 正式 API 失敗（原因：${safeFredReason}，嘗試 ${params.attempts} 次），今天盤前的利差是空的。首頁備援（Yahoo HYG/IEI）：${safeProxyStatus}。`
+
+  const delivered = await deliverDiscord(env, message, deps)
+  if (!delivered) return 'send_failed'
+
+  if (kv) {
+    const nowIso = new Date((deps?.now ?? Date.now)()).toISOString()
+    try {
+      await kv.put(
+        dedupKey,
+        JSON.stringify({ date: params.todayTw, reason: safeFredReason, sent_at: nowIso }),
+        { expirationTtl: CREDIT_ALERT_DEDUP_TTL_SECONDS },
+      )
+    } catch {
+      console.warn('[credit-alert] dedup marker write failed')
+    }
+  }
+  return 'sent'
+}
+
+interface YahooFailureStreakState {
+  failed_dates: string[]
+  alerted: boolean
+  last_alerted_date?: string | null
+}
+
+function parseYahooStreakState(raw: string | null): YahooFailureStreakState {
+  if (!raw) return { failed_dates: [], alerted: false }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const dates = Array.isArray(parsed?.failed_dates)
+      ? parsed.failed_dates.filter((d): d is string => typeof d === 'string' && parseIsoUtcMs(d) != null)
+      : []
+    const uniqueSorted = [...new Set(dates)].sort().slice(-30)
+    return {
+      failed_dates: uniqueSorted,
+      alerted: Boolean(parsed?.alerted),
+      last_alerted_date: typeof parsed?.last_alerted_date === 'string' ? parsed.last_alerted_date : null,
+    }
+  } catch {
+    return { failed_dates: [], alerted: false }
+  }
+}
+
+export async function recordYahooProxyOutcomeAndMaybeAlert(
+  env: CreditHomepageEnv,
+  params: {
+    todayTw: string
+    proxy: CreditProxyRefreshResult
+  },
+  deps?: CreditRefreshDeps,
+): Promise<{ consecutiveDays: number; alertStatus: CreditAlertStatus }> {
+  const kv = env.KV
+  let state: YahooFailureStreakState = { failed_dates: [], alerted: false }
+  if (kv) {
+    try {
+      state = parseYahooStreakState(await kv.get(CREDIT_YAHOO_STREAK_KV_KEY))
+    } catch {
+      console.warn('[credit-proxy] streak state read failed')
+    }
+  }
+
+  if (params.proxy.status === 'ok') {
+    if (kv && (state.failed_dates.length > 0 || state.alerted)) {
+      try {
+        await kv.put(
+          CREDIT_YAHOO_STREAK_KV_KEY,
+          JSON.stringify({ failed_dates: [], alerted: false, last_alerted_date: null }),
+          { expirationTtl: CREDIT_YAHOO_STREAK_TTL_SECONDS },
+        )
+      } catch {
+        console.warn('[credit-proxy] streak reset write failed')
+      }
+    }
+    return { consecutiveDays: 0, alertStatus: 'none' }
+  }
+
+  const safeReason = sanitizeCreditFreeReasonCode(params.proxy.reason)
+  console.warn(`[credit-proxy] Yahoo HYG/IEI failed (${params.todayTw}): ${safeReason}`)
+
+  const failedDates = state.failed_dates.includes(params.todayTw)
+    ? state.failed_dates
+    : [...state.failed_dates, params.todayTw].sort().slice(-30)
+  const consecutiveDays = failedDates.length
+
+  const nextState: YahooFailureStreakState = {
+    failed_dates: failedDates,
+    alerted: state.alerted,
+    last_alerted_date: state.last_alerted_date ?? null,
+  }
+
+  if (kv) {
+    try {
+      await kv.put(CREDIT_YAHOO_STREAK_KV_KEY, JSON.stringify(nextState), { expirationTtl: CREDIT_YAHOO_STREAK_TTL_SECONDS })
+    } catch {
+      console.warn('[credit-proxy] streak write failed')
+    }
+  }
+
+  if (consecutiveDays < CREDIT_YAHOO_ALERT_CONSECUTIVE_DAYS) {
+    return { consecutiveDays, alertStatus: 'logged_only' }
+  }
+  if (nextState.alerted) {
+    return { consecutiveDays, alertStatus: 'deduped' }
+  }
+
+  const recentDates = failedDates.slice(-CREDIT_YAHOO_ALERT_CONSECUTIVE_DAYS).join('、')
+  const message = `[credit-proxy] Yahoo HYG/IEI 首頁備援連續 ${consecutiveDays} 個交易日失敗（${recentDates}，原因：${safeReason}），不影響盤前 hy_spread。`
+  const delivered = await deliverDiscord(env, message, deps)
+  if (!delivered) {
+    return { consecutiveDays, alertStatus: 'send_failed' }
+  }
+
+  if (kv) {
+    try {
+      await kv.put(
+        CREDIT_YAHOO_STREAK_KV_KEY,
+        JSON.stringify({ failed_dates: failedDates, alerted: true, last_alerted_date: params.todayTw }),
+        { expirationTtl: CREDIT_YAHOO_STREAK_TTL_SECONDS },
+      )
+    } catch {
+      console.warn('[credit-proxy] streak alert marker write failed')
+    }
+  }
+  return { consecutiveDays, alertStatus: 'sent' }
+}
+
+export async function finalizeCreditSpreadHomepage(
+  env: CreditHomepageEnv,
+  params: {
+    todayTw: string
+    fred: CreditFredApiInput
+    proxy: CreditProxyRefreshResult
+  },
+  deps?: CreditRefreshDeps,
+): Promise<CreditSpreadRefreshResult> {
+  const nowMs = (deps?.now ?? Date.now)()
+  const reasons: string[] = []
+
+  let oasStatus: 'ok' | 'failed' = 'failed'
+  let oasRecord: CreditHyOasRecord | undefined
+  let fredAlert: CreditAlertStatus = 'none'
+
+  if (params.fred.source === 'fred_api' && params.fred.data) {
+    const written = await writeCreditHyOasFromFredApi(env, params.fred.data, params.todayTw, nowMs)
+    if (written.status === 'ok') {
+      oasStatus = 'ok'
+      oasRecord = written.record
+    } else {
+      reasons.push(written.reason)
+    }
+  } else {
+    const fredReason = sanitizeCreditFreeReasonCode(params.fred.reason ?? 'fred_fetch_error')
+    reasons.push(fredReason)
+    fredAlert = await maybeSendFredApiFailureAlert(
+      env,
+      {
+        todayTw: params.todayTw,
+        fredReason,
+        attempts: params.fred.attempts,
+        proxySucceeded: params.proxy.status === 'ok',
+        proxyReason: params.proxy.status === 'failed' ? params.proxy.reason : null,
+      },
+      deps,
+    )
+  }
+
+  if (params.proxy.status === 'failed') {
+    reasons.push(sanitizeCreditFreeReasonCode(params.proxy.reason))
+  }
+  const yahooOutcome = await recordYahooProxyOutcomeAndMaybeAlert(
+    env,
+    { todayTw: params.todayTw, proxy: params.proxy },
+    deps,
+  )
+
+  return {
+    oas: oasStatus,
+    proxy: params.proxy.status,
+    oasRecord,
+    proxyRecord: params.proxy.status === 'ok' ? params.proxy.record : undefined,
+    reasons,
+    fredAlert,
+    yahooAlert: yahooOutcome.alertStatus,
+    yahooConsecutiveFailedDays: yahooOutcome.consecutiveDays,
+  }
+}
+
+// ─── KV Readers & Homepage Resolution ────────────────────────────────────────
 
 export async function readCreditHyOas(kv: CreditKvReader | null | undefined): Promise<CreditHyOasRecord | null> {
   if (!kv) return null
@@ -510,7 +809,7 @@ export function resolveCreditStress(
   proxyRecord: CreditProxyRecord | null | undefined,
   today: string,
 ): ResolvedCreditStress {
-  const csvFresh = isValidCreditHyOasRecord(oasRecord)
+  const apiFresh = isValidCreditHyOasRecord(oasRecord)
     && isWithinFreshnessWindow(oasRecord.observation_date, today, CREDIT_FRESHNESS_DAYS)
 
   const d1Spread = d1Signal?.hySpread
@@ -523,9 +822,7 @@ export function resolveCreditStress(
     ? d1Signal.source
     : 'd1_hy_spread'
 
-  // Claude SPEC 更正 (12/11 D3 S1): D1 `date` is Taipei pre-open date, not FRED observation date.
-  // When both are OAS, fresh keyless FRED CSV always takes priority over D1.
-  if (csvFresh) {
+  if (apiFresh) {
     return {
       mode: 'oas',
       hySpread: oasRecord.value,

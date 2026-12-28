@@ -5,13 +5,39 @@ import { databaseForDataDomain } from './dataDomainRegistry'
  *
  * 每日 06:30 TW (22:30 UTC) 抓取美股前夜收盤，寫入 D1 + KV。
  * 標的：SOX, TSM(TSMC ADR), ^GSPC, DXY, HY OAS, VIX
- * 數據源：Yahoo Finance（免費）+ FRED API（HY spread，免費）
+ * 數據源：Yahoo Finance（免費）+ 正式 FRED API（HY OAS）
  */
 
 import type { Bindings } from '../types'
 import { runPremarketEvidenceStage } from './premarketEvidenceStage'
 
-export type HySpreadSource = 'fred_csv' | 'fred_api' | 'none'
+export type HySpreadSource = 'fred_api' | 'none'
+
+export interface FredHySpreadObservation {
+  value: number
+  prevValue: number
+  observedAt: string
+}
+
+export interface FredHySpreadFetchResult {
+  data: FredHySpreadObservation | null
+  source: HySpreadSource
+  reason: string | null
+  attempts: number
+}
+
+export interface FredApiFetchDeps {
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+  attemptTimeoutMs?: number
+  totalBudgetMs?: number
+  backoffMs?: readonly number[]
+}
+
+export interface USLeadingRunOptions {
+  fredDeps?: FredApiFetchDeps
+  onFredResult?: (result: FredHySpreadFetchResult) => void
+}
 
 interface USSignal {
   date: string
@@ -64,18 +90,43 @@ async function fetchYahooMA5(symbol: string): Promise<number | null> {
   } catch { return null }
 }
 
-// ─── FRED（HY OAS 信用利差：免金鑰 CSV 為主，FRED API 備援）─────────────────
+// ─── 正式 FRED API（HY OAS 信用利差）─────────────────────────────────────────
 
 const FRED_HY_SERIES = 'BAMLH0A0HYM2'
-const FRED_CSV_BASE_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv'
-const FRED_CSV_LOOKBACK_DAYS = 30
+const FRED_API_BASE_URL = 'https://api.stlouisfed.org/fred/series/observations'
 const HY_OAS_MIN_VALUE = 0.5
 const HY_OAS_MAX_VALUE = 25
 const HY_OAS_MAX_ABS_CHANGE = 3
+const HY_OAS_MAX_AGE_DAYS = 7
+const FRED_API_MAX_ATTEMPTS = 3
+const FRED_API_DEFAULT_BACKOFF_MS: readonly number[] = [2_000, 5_000]
+const FRED_API_DEFAULT_ATTEMPT_TIMEOUT_MS = 8_000
+const FRED_API_DEFAULT_TOTAL_BUDGET_MS = 30_000
+const FRED_NON_RETRYABLE_STATUSES = new Set([400, 401, 403])
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
+let fredSleepOverrideForTest: ((ms: number) => Promise<void>) | null = null
+
+/** Tests only: override default sleep used by fetchHYSpreadFromFredApi when no deps.sleep is passed. */
+export function setFredApiSleepForTest(sleepFn: ((ms: number) => Promise<void>) | null = null): void {
+  fredSleepOverrideForTest = sleepFn
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  if (fredSleepOverrideForTest) return fredSleepOverrideForTest(ms)
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function isTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const name = 'name' in error ? String((error as { name?: unknown }).name ?? '') : ''
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  const message = 'message' in error ? String((error as { message?: unknown }).message ?? '') : ''
+  return /\b(?:timed?\s*out|timeout|aborted)\b/i.test(message)
+}
+
 function parseIsoUtcMs(isoDate: string): number | null {
-  if (!ISO_DATE_RE.test(isoDate)) return null
+  if (typeof isoDate !== 'string' || !ISO_DATE_RE.test(isoDate)) return null
   const [y, m, d] = isoDate.split('-').map(Number)
   const ms = Date.UTC(y, m - 1, d)
   const check = new Date(ms)
@@ -83,86 +134,167 @@ function parseIsoUtcMs(isoDate: string): number | null {
   return ms
 }
 
-export function parseFredHyOasCsvForUSLeading(rawBody: string): { value: number; prevValue: number; observedAt: string } | null {
-  const cleaned = rawBody.replace(/^\uFEFF/, '').trimStart()
-  if (!cleaned || cleaned.startsWith('<')) return null
-  const lines = cleaned.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0)
-  if (lines.length < 2) return null
-  const headerCols = lines[0].split(',').map(col => col.trim())
+export type ParsedFredApiHyOas =
+  | { ok: true; data: FredHySpreadObservation }
+  | { ok: false; reason: string }
+
+export function parseFredHyOasApiPayload(payload: unknown, todayIso: string): ParsedFredApiHyOas {
+  const rawObs = (payload as { observations?: unknown } | null | undefined)?.observations
+  if (!Array.isArray(rawObs)) return { ok: false, reason: 'fred_invalid_payload' }
+
+  // Skip FRED '.' missing markers (weekends/holidays); keep malformed rows so they fail validation
+  // rather than silently falling back to yesterday's observation.
+  const nonDot = rawObs.filter((o) => {
+    if (!o || typeof o !== 'object') return true
+    const rawVal = (o as { value?: unknown }).value
+    return !(typeof rawVal === 'string' && rawVal.trim() === '.')
+  })
+  if (nonDot.length < 2) return { ok: false, reason: 'fred_insufficient_rows' }
+
+  const curr = nonDot[0] as { date?: unknown; value?: unknown } | null
+  const prev = nonDot[1] as { date?: unknown; value?: unknown } | null
+  if (!curr || typeof curr !== 'object' || !prev || typeof prev !== 'object') {
+    return { ok: false, reason: 'fred_invalid_payload' }
+  }
+
+  const currDate = typeof curr.date === 'string' ? curr.date.trim() : ''
+  const prevDate = typeof prev.date === 'string' ? prev.date.trim() : ''
+  const currMs = parseIsoUtcMs(currDate)
+  const prevMs = parseIsoUtcMs(prevDate)
+  const todayMs = parseIsoUtcMs(todayIso)
+  if (currMs == null || prevMs == null || todayMs == null || currMs <= prevMs) {
+    return { ok: false, reason: 'fred_invalid_date' }
+  }
+
+  const ageDays = (todayMs - currMs) / 86_400_000
+  if (ageDays < -1) return { ok: false, reason: 'fred_invalid_date' }
+  if (ageDays > HY_OAS_MAX_AGE_DAYS) return { ok: false, reason: 'fred_stale_observation' }
+
+  const currRaw = typeof curr.value === 'string' || typeof curr.value === 'number' ? String(curr.value).trim() : ''
+  const prevRaw = typeof prev.value === 'string' || typeof prev.value === 'number' ? String(prev.value).trim() : ''
+  if (!currRaw || !prevRaw) return { ok: false, reason: 'fred_value_out_of_range' }
+
+  const currVal = Number(currRaw)
+  const prevVal = Number(prevRaw)
   if (
-    headerCols.length < 2
-    || (headerCols[0] !== 'observation_date' && headerCols[0] !== 'DATE')
-    || headerCols[1] !== FRED_HY_SERIES
+    !Number.isFinite(currVal) || !Number.isFinite(prevVal)
+    || currVal < HY_OAS_MIN_VALUE || currVal > HY_OAS_MAX_VALUE
+    || prevVal < HY_OAS_MIN_VALUE || prevVal > HY_OAS_MAX_VALUE
   ) {
-    return null
+    return { ok: false, reason: 'fred_value_out_of_range' }
   }
-  const valid: Array<{ date: string; value: number }> = []
-  for (let i = 1; i < lines.length; i++) {
-    const parts = lines[i].split(',')
-    if (parts.length < 2) continue
-    const date = parts[0].trim()
-    const rawVal = parts[1].trim()
-    if (!date || !rawVal || rawVal === '.') continue
-    if (parseIsoUtcMs(date) == null) continue
-    const num = Number(rawVal)
-    if (!Number.isFinite(num)) continue
-    valid.push({ date, value: num })
+
+  const change = Math.round((currVal - prevVal) * 10_000) / 10_000
+  if (Math.abs(change) > HY_OAS_MAX_ABS_CHANGE) {
+    return { ok: false, reason: 'fred_change_out_of_range' }
   }
-  if (valid.length < 2) return null
-  const prev = valid[valid.length - 2]
-  const curr = valid[valid.length - 1]
-  if (
-    curr.value < HY_OAS_MIN_VALUE || curr.value > HY_OAS_MAX_VALUE
-    || prev.value < HY_OAS_MIN_VALUE || prev.value > HY_OAS_MAX_VALUE
-  ) {
-    return null
+
+  return {
+    ok: true,
+    data: { value: currVal, prevValue: prevVal, observedAt: currDate },
   }
-  const change = Math.round((curr.value - prev.value) * 10_000) / 10_000
-  if (Math.abs(change) > HY_OAS_MAX_ABS_CHANGE) return null
-  return { value: curr.value, prevValue: prev.value, observedAt: curr.date }
 }
 
-export async function fetchHYSpreadKeyless(): Promise<{ value: number; prevValue: number; observedAt: string } | null> {
-  try {
-    const cosd = new Date(paperExecutionNow() - FRED_CSV_LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10)
-    // Claude C1: default paperExecutionFetch only, no spoofed User-Agent / Cookie / retry.
-    const res = await paperExecutionFetch(
-      `${FRED_CSV_BASE_URL}?id=${FRED_HY_SERIES}&cosd=${cosd}`,
-      { signal: AbortSignal.timeout(10000) },
-    )
-    if (!res.ok) return null
-    const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
-    if (contentType.includes('text/html')) return null
-    const body = await res.text()
-    return parseFredHyOasCsvForUSLeading(body)
-  } catch { return null }
-}
-
-async function fetchHYSpread(apiKey: string): Promise<{ value: number; prevValue: number; observedAt: string } | null> {
-  try {
-    // BAMLH0A0HYM2 = ICE BofA US High Yield OAS
-    const res = await paperExecutionFetch(
-      `https://api.stlouisfed.org/fred/series/observations?series_id=BAMLH0A0HYM2&sort_order=desc&limit=5&file_type=json&api_key=${apiKey}`,
-      { signal: AbortSignal.timeout(10000) },
-    )
-    if (!res.ok) return null
-    const json = await res.json() as any
-    const obs = (json?.observations ?? []).filter((o: any) => o.value !== '.')
-    if (obs.length < 2) return null
-    return { value: parseFloat(obs[0].value), prevValue: parseFloat(obs[1].value), observedAt: obs[0].date }
-  } catch { return null }
-}
-
-export async function fetchHYSpreadWithFallback(
+export async function fetchHYSpreadFromFredApi(
   apiKey?: string,
-): Promise<{ data: { value: number; prevValue: number; observedAt: string } | null; source: HySpreadSource }> {
-  const keyless = await fetchHYSpreadKeyless()
-  if (keyless) return { data: keyless, source: 'fred_csv' }
-  if (apiKey) {
-    const api = await fetchHYSpread(apiKey)
-    if (api) return { data: api, source: 'fred_api' }
+  deps?: FredApiFetchDeps,
+): Promise<FredHySpreadFetchResult> {
+  const trimmedKey = typeof apiKey === 'string' ? apiKey.trim() : ''
+  if (!trimmedKey) {
+    console.warn('[USLeading] FRED API skipped: fred_api_key_missing')
+    return { data: null, source: 'none', reason: 'fred_api_key_missing', attempts: 0 }
   }
-  return { data: null, source: 'none' }
+
+  const nowFn = deps?.now ?? paperExecutionNow
+  const sleepFn = deps?.sleep ?? defaultSleep
+  const attemptTimeoutMs = deps?.attemptTimeoutMs ?? FRED_API_DEFAULT_ATTEMPT_TIMEOUT_MS
+  const totalBudgetMs = deps?.totalBudgetMs ?? FRED_API_DEFAULT_TOTAL_BUDGET_MS
+  const backoffMs = deps?.backoffMs ?? FRED_API_DEFAULT_BACKOFF_MS
+
+  const startedAt = nowFn()
+  const todayTw = new Date(startedAt + 8 * 3600_000).toISOString().slice(0, 10)
+  const url = `${FRED_API_BASE_URL}?series_id=${FRED_HY_SERIES}&sort_order=desc&limit=10&file_type=json&api_key=${encodeURIComponent(trimmedKey)}`
+
+  let attempts = 0
+  let sleptMs = 0
+  let lastReason = 'fred_fetch_error'
+
+  for (let attempt = 1; attempt <= FRED_API_MAX_ATTEMPTS; attempt++) {
+    const elapsed = Math.max(Math.max(0, nowFn() - startedAt), sleptMs)
+    const remainingMs = totalBudgetMs - elapsed
+    if (remainingMs <= 0) {
+      if (attempts === 0) lastReason = 'fred_budget_exhausted'
+      break
+    }
+
+    attempts = attempt
+    const perAttemptTimeout = Math.min(attemptTimeoutMs, remainingMs)
+    let nonRetryable = false
+
+    try {
+      const res = await paperExecutionFetch(url, { signal: AbortSignal.timeout(perAttemptTimeout) })
+      if (!res.ok) {
+        lastReason = `fred_http_${res.status}`
+        if (FRED_NON_RETRYABLE_STATUSES.has(res.status)) {
+          nonRetryable = true
+        }
+      } else {
+        const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+        if (contentType.includes('text/html')) {
+          lastReason = 'fred_content_type_html'
+        } else {
+          let bodyText = ''
+          let readOk = false
+          try {
+            bodyText = await res.text()
+            readOk = true
+          } catch (readErr) {
+            lastReason = isTimeoutError(readErr) ? 'fred_timeout' : 'fred_read_error'
+          }
+          if (readOk) {
+            if (!bodyText.trim()) {
+              lastReason = 'fred_empty_body'
+            } else if (bodyText.replace(/^\uFEFF/, '').trimStart().startsWith('<')) {
+              lastReason = 'fred_body_html'
+            } else {
+              let json: unknown
+              let jsonOk = false
+              try {
+                json = JSON.parse(bodyText)
+                jsonOk = true
+              } catch {
+                lastReason = 'fred_invalid_json'
+              }
+              if (jsonOk) {
+                const parsed = parseFredHyOasApiPayload(json, todayTw)
+                if ('data' in parsed) {
+                  return { data: parsed.data, source: 'fred_api', reason: null, attempts }
+                }
+                lastReason = parsed.reason
+              }
+            }
+          }
+        }
+      }
+    } catch (error) {
+      // Never log raw error or URL (URL carries api_key in query string).
+      lastReason = isTimeoutError(error) ? 'fred_timeout' : 'fred_fetch_error'
+    }
+
+    if (nonRetryable || attempt >= FRED_API_MAX_ATTEMPTS) break
+
+    const delayMs = backoffMs[attempt - 1] ?? 0
+    const elapsedAfter = Math.max(Math.max(0, nowFn() - startedAt), sleptMs)
+    if (totalBudgetMs - elapsedAfter <= delayMs) break
+
+    if (delayMs > 0) {
+      await sleepFn(delayMs)
+      sleptMs += delayMs
+    }
+  }
+
+  console.warn(`[USLeading] FRED API failed after ${attempts} attempt(s): ${lastReason}`)
+  return { data: null, source: 'none', reason: lastReason, attempts }
 }
 
 // ─── Main: 蒐集 + 存儲 ──────────────────────────────────────────────────────
@@ -181,19 +313,23 @@ export function isReadyUSSignal(signal: any, date: string, now = paperExecutionN
     }))
 }
 
-export async function fetchAndStoreUSLeading(env: Bindings): Promise<USSignal | null> {
+export async function fetchAndStoreUSLeading(env: Bindings, options?: USLeadingRunOptions): Promise<USSignal | null> {
   const date = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   return runPremarketEvidenceStage(env, date, 'us-leading', async () => {
     const cached = await env.KV.get(`us:leading:${date}`, 'json')
     return isReadyUSSignal(cached, date) ? cached : null
-  }, assertOwner => produceUSLeading(env, assertOwner))
+  }, assertOwner => produceUSLeading(env, assertOwner, options))
 }
 
-async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>): Promise<USSignal> {
+async function produceUSLeading(
+  env: Bindings,
+  assertOwner: () => Promise<void>,
+  options?: USLeadingRunOptions,
+): Promise<USSignal> {
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10) // TW date
   console.log(`[USLeading] Fetching US market signals for ${today}...`)
 
-  // 平行抓 6 支標的
+  // 平行抓 6 支標的 + 正式 FRED API（與行情平行，不額外拖慢盤前）
   const [sox, tsm, gspc, dxy, vix, soxMa5, hyResult] = await Promise.all([
     fetchYahooQuote('%5ESOX'),     // ^SOX 費半
     fetchYahooQuote('TSM'),        // TSMC ADR
@@ -201,7 +337,7 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
     fetchYahooQuote('DX-Y.NYB'),   // DXY 美元指數
     fetchYahooQuote('%5EVIX'),     // VIX
     fetchYahooMA5('%5ESOX'),       // SOX 5日均線
-    fetchHYSpreadWithFallback(env.FRED_API_KEY),  // HY OAS (keyless CSV primary, FRED API fallback)
+    fetchHYSpreadFromFredApi(env.FRED_API_KEY, options?.fredDeps),
   ])
   const hy = hyResult.data
 
@@ -268,11 +404,13 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
             signal.hy_spread, signal.hy_spread_chg,
             signal.vix_close, signal.sentiment,
             signal.us_session_date ?? null, signal.available_at ?? null, JSON.stringify(signal.source_times ?? {})).run()
-  } catch (e) { console.warn(`[USLeading] D1 write failed:`, e) }
+  } catch (e) { console.warn('[USLeading] D1 write failed:', e instanceof Error ? e.name : typeof e) }
 
   await assertOwner()
   // 存 KV（供 Screener/Debate 快速讀取）
   await env.KV.put(`us:leading:${today}`, JSON.stringify(signal), { expirationTtl: 86400 })
+
+  options?.onFredResult?.(hyResult)
 
   const summary = [
     sox ? `SOX ${soxReturn! >= 0 ? '+' : ''}${((soxReturn ?? 0) * 100).toFixed(1)}%` : null,

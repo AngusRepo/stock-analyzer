@@ -19,6 +19,7 @@
 
 import { parseTwseOfficialDate, parseTwseOfficialNumber } from './twseOfficialParse'
 import { scoreToRiskLevel, validRiskLevelThresholds } from './marketRiskStressV2'
+import { STOCKVISION_BOT_USER_AGENT } from './httpUserAgent'
 
 // ── 型別 ───────────────────────────────────────────────────────────────────────
 export interface MarketRiskResult {
@@ -108,7 +109,7 @@ async function fetchTwseOfficialTwiiHistory(runDate: string): Promise<TwiiHistor
   for (const queryDate of monthQueryDates(runDate)) {
     try {
       const res = await fetch(`https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST?date=${queryDate}&response=json`, {
-        headers: { Accept: 'application/json', 'User-Agent': 'StockVisionBot/1.0' },
+        headers: { Accept: 'application/json', 'User-Agent': STOCKVISION_BOT_USER_AGENT },
         signal: AbortSignal.timeout(10_000),
       })
       if (!res.ok) continue

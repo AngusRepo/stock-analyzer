@@ -266,7 +266,7 @@ import { finLabRegimeContextD1CategoryScope, finLabRegimeContextScopePredicate }
 import { readUsdTwdRate, resolveUsdTwd } from '../lib/usdTwdRate'
 import {
   CREDIT_D1_LOOKBACK_DAYS,
-  CREDIT_HY_OAS_SOURCE_FRED_CSV,
+  CREDIT_HY_OAS_SOURCE_FRED_API,
   CREDIT_PROXY_SOURCE_YAHOO,
   formatCreditProxyText,
   readCreditHyOas,
@@ -274,6 +274,7 @@ import {
   resolveCreditStress,
   shiftIsoDate,
 } from '../lib/creditSpreadFree'
+import { STOCKVISION_BOT_USER_AGENT } from '../lib/httpUserAgent'
 
 // ════════════════════════════════════════════════════════════════════════════
 // MARKET routes
@@ -461,7 +462,7 @@ async function loadFinlabSeries(
 async function fetchTwseTaiexOfficialPoints(queryIsoDate: string): Promise<MarketSeriesPoint[]> {
   const queryDate = queryIsoDate.replace(/-/g, '')
   const res = await fetch(`https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST?date=${queryDate}&response=json`, {
-    headers: { Accept: 'application/json', 'User-Agent': 'StockVisionBot/1.0' },
+    headers: { Accept: 'application/json', 'User-Agent': STOCKVISION_BOT_USER_AGENT },
   })
   if (!res.ok) return []
   const body = await res.json() as any
@@ -1210,7 +1211,7 @@ function fearGreedFactor(
 }
 
 function creditSourceLabel(source: string | null | undefined): string | null {
-  if (source === CREDIT_HY_OAS_SOURCE_FRED_CSV) return 'FRED 免金鑰 CSV'
+  if (source === CREDIT_HY_OAS_SOURCE_FRED_API) return 'FRED 官方 API'
   if (source === 'us_market_signals.hy_spread') return 'D1 us_market_signals'
   if (source === CREDIT_PROXY_SOURCE_YAHOO) return 'Yahoo HYG/IEI'
   return null

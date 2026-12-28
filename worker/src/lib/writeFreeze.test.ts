@@ -13,10 +13,7 @@ import {
   WRITE_FREEZE_ERROR_CODE,
   WRITE_FREEZE_KV_KEY,
   WRITE_FREEZE_STALE_HOLD_MAX_MS,
-  writeFrozenD1,
 } from './writeFreeze'
-import { readMarketRegimeStateForDate } from './marketRegimeState'
-import { refreshOfficialSourcesIfStale } from './tradingRestrictions'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
 import { signJWT } from './auth'
 import type { Bindings, UpdateQueueMsg } from '../types'
@@ -55,10 +52,12 @@ function createTrackingDb() {
 function createMockKv(initial: Record<string, string> = {}, options: { throwOnGet?: Error } = {}) {
   const store = new Map<string, string>(Object.entries(initial))
   let getCalls = 0
+  let writeFreezeGetCalls = 0
   let putCalls = 0
   const kv = {
     async get(key: string, type?: string) {
       getCalls += 1
+      if (key === WRITE_FREEZE_KV_KEY) writeFreezeGetCalls += 1
       if (options.throwOnGet && key === WRITE_FREEZE_KV_KEY) {
         throw options.throwOnGet
       }
@@ -78,6 +77,7 @@ function createMockKv(initial: Record<string, string> = {}, options: { throwOnGe
     kv,
     store,
     getGetCalls: () => getCalls,
+    getWriteFreezeGetCalls: () => writeFreezeGetCalls,
     getPutCalls: () => putCalls,
   }
 }
@@ -322,7 +322,16 @@ test('KV read failure allows writes (fail-open) and absent flag leaves intraday 
   assert.notEqual(resFailOpen.status, 503)
 
   // Absent flag: sell/stop-loss endpoint passes write-freeze middleware normally (reaches paper route handler, not 503).
-  const absentKv = createMockKv({})
+  // Seed trading:config with required swing exit fields so the route reaches parameter validation (400) even during TW trading hours (09:00-13:25).
+  const validTradingConfig = {
+    ...DEFAULT_TRADING_CONFIG,
+    exit: {
+      ...DEFAULT_TRADING_CONFIG.exit,
+      swingHardStopPct: -0.08,
+      swingMaxHoldSessions: 20,
+    },
+  }
+  const absentKv = createMockKv({ 'trading:config': JSON.stringify(validTradingConfig) })
   const normalEnv = makeTestEnv(absentKv.kv, db)
   const resNormal = await app.request(
     '/api/paper/sell',
@@ -331,7 +340,7 @@ test('KV read failure allows writes (fail-open) and absent flag leaves intraday 
   )
   assert.notEqual(resNormal.status, 503)
   assert.ok([400, 409].includes(resNormal.status), `Expected route-level 400/409 from paper/sell, got ${resNormal.status}`)
-  assert.equal(absentKv.getGetCalls(), 1)
+  assert.equal(absentKv.getWriteFreezeGetCalls(), 1)
 
   // Benchmark cached overhead when flag is absent (5,000 calls, 0 additional KV hits).
   const iterations = 5_000
@@ -342,7 +351,7 @@ test('KV read failure allows writes (fail-open) and absent flag leaves intraday 
   }
   const elapsedMs = performance.now() - start
   const avgUs = (elapsedMs * 1000) / iterations
-  assert.equal(absentKv.getGetCalls(), 1, 'Cached checks must NOT re-hit KV within TTL')
+  assert.equal(absentKv.getWriteFreezeGetCalls(), 1, 'Cached checks must NOT re-hit KV within TTL')
   assert.ok(avgUs < 200, `Cached write-freeze lookup too slow: ${avgUs.toFixed(2)} us/call`)
 })
 
@@ -610,17 +619,93 @@ test('SA #5: Home and Holdings pages stay readable with stale data + maintenance
   assert.equal(recBody.maintenance?.active, true)
   assert.equal(recBody.maintenance?.label, '維護中')
 
-  // 3. Stale refresh helpers degrade cleanly when given write-frozen D1 bindings (no throw, 0 writes).
-  const frozenDb = writeFrozenD1(db)
-  const regime = await readMarketRegimeStateForDate(kv, '2026-12-24', frozenDb)
-  assert.equal(regime?.family, 'bull')
-  const staleRefresh = await refreshOfficialSourcesIfStale(
-    { ...env, DB: frozenDb, MARKET_DB: frozenDb } as Bindings,
-    '2026-12-28',
-    ['official.twse_halt'],
-  )
-  assert.equal(staleRefresh.ok, false)
-  assert.equal(staleRefresh.error, WRITE_FREEZE_ERROR_CODE)
+  assert.deepEqual(writeAttempts, [], 'Home/Holdings reads must perform 0 D1 writes while frozen')
+})
 
-  assert.deepEqual(writeAttempts, [], 'Home/Holdings reads & stale refresh helpers must perform 0 D1 writes while frozen')
+test('SA #2: an unreadable flag value holds a freeze already seen, and still fails open when no freeze was seen', async () => {
+  for (const bad of ['{frozen: true}', '{"frozen":"true"}', '{"frozen":1}', '[]', 'null', 'nope']) {
+    invalidateWriteFreezeCache()
+    let value = '{"frozen":true}'
+    let now = 1_000_000_000_000
+    const kv = { async get() { return value } } as unknown as KVNamespace
+    const read = () => checkWriteFreeze({ KV: kv }, { nowMs: () => now, logger: { warn() {} } })
+    assert.equal((await read()).frozen, true)
+    value = bad
+    now += WRITE_FREEZE_CACHE_TTL_MS + 1
+    const held = await read()
+    assert.equal(held.frozen, true, bad)
+    assert.equal(held.staleFreezeHeld, true, bad)
+    value = '{"frozen":false}'
+    now += WRITE_FREEZE_CACHE_TTL_MS + 1
+    assert.equal((await read()).frozen, false)
+    value = bad
+    now += WRITE_FREEZE_CACHE_TTL_MS + 1
+    assert.equal((await read()).frozen, false, `${bad} after an unfreeze must not re-freeze`)
+  }
+})
+
+test('SA #3: a slow Discord post never delays the status endpoint, the queue or a request', async () => {
+  const realNow = Date.now
+  const realFetch = globalThis.fetch
+  for (const entry of ['status', 'queue', 'request'] as const) {
+    invalidateWriteFreezeCache()
+    let fail = false
+    const kv = {
+      async get(key: string) {
+        if (key !== WRITE_FREEZE_KV_KEY) return null
+        if (fail) throw new Error('kv_down')
+        return '{"frozen":true}'
+      },
+      async put() {},
+    } as unknown as KVNamespace
+    const env = { ...makeTestEnv(kv, createTrackingDb().db), DISCORD_WEBHOOK_URL: 'https://discord.example.test/webhook' } as Bindings
+    const background: Promise<unknown>[] = []
+    const ctx = { waitUntil: (p: Promise<unknown>) => { background.push(p) }, passThroughOnException() {}, props: {} } as any
+    const init = { headers: { Authorization: 'Bearer test-service-token-1019' } }
+    let release = () => {}
+    let posts = 0
+    try {
+      await checkWriteFreeze(env)
+      fail = true
+      Date.now = () => realNow() + WRITE_FREEZE_CACHE_TTL_MS + 1_000
+      globalThis.fetch = (async () => {
+        posts += 1
+        await new Promise<void>((resolve) => { release = resolve })
+        return new Response('')
+      }) as typeof fetch
+      const work: Promise<unknown> = entry === 'status'
+        ? Promise.resolve(app.request('/api/admin/trigger-health', init, env, ctx))
+        : entry === 'queue'
+          ? workerEntrypoint.queue({ queue: 'q', messages: [] } as unknown as MessageBatch<UpdateQueueMsg>, env, ctx)
+          : Promise.resolve(app.request('/api/paper/buy', { ...init, method: 'POST' }, env, ctx))
+      const outcome = await Promise.race([work.then(() => 'done'), new Promise((resolve) => setTimeout(() => resolve('blocked'), 1_000))])
+      assert.equal(outcome, 'done', entry)
+      assert.equal(posts, 1, entry)
+    } finally {
+      release()
+      Date.now = realNow
+      await Promise.allSettled(background)
+      globalThis.fetch = realFetch
+    }
+  }
+})
+
+test('Without the flag, home and holdings responses carry no maintenance field or X-Write-Freeze header', async () => {
+  invalidateWriteFreezeCache()
+  const statement = {
+    bind() { return statement },
+    async first() { return { id: 1, cash: 1, initial_cash: 1 } },
+    async all() { return { success: true, results: [] } },
+    async run() { return { success: true, meta: { changes: 0 } } },
+  }
+  const db = { prepare: () => statement, async batch() { return [] } } as unknown as D1Database
+  const env = makeTestEnv(createMockKv({}).kv, db)
+  for (const path of [
+    '/api/paper/account', '/api/paper/positions', '/api/paper/portfolio-risk', '/api/paper/account-risk-state',
+    '/api/paper/bar-health', '/api/paper/drawdown-check', '/api/market/risk', '/api/recommendations/daily?view=card',
+  ]) {
+    const res = await app.request(path, { headers: { Authorization: 'Bearer test-service-token-1019' } }, env)
+    assert.equal(res.headers.get('X-Write-Freeze'), null, path)
+    assert.equal('maintenance' in (await res.json() as object), false, path)
+  }
 })

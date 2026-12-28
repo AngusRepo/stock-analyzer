@@ -7,8 +7,8 @@
  *   (also accepts scalar `"true"` / `"1"` / `"on"` / `"yes"` and `"false"` / `"0"` / `"off"` / `"no"`).
  * - Caching: per-isolate `WeakMap<KVNamespace, ...>` short-TTL cache (15 s) so we do NOT hit KV on
  *   every SQL statement or request, while converging well within the 120 s P5 propagation window.
- * - Fail-open on KV read failure or malformed value: treat as NOT frozen (`frozen: false`) and emit
- *   a structured warning/alert so routine KV jitter never halts production trading.
+ * - KV read failure or malformed value: fail open (`frozen: false`) with a structured warning, so routine
+ *   KV jitter never halts trading. If the last valid read said frozen, hold the freeze for at most 6 h instead.
  * - Hardcoded allowlist: read-only methods (`GET`/`HEAD`/`OPTIONS`), health/status endpoints, and
  *   the explicit authenticated unfreeze endpoint (`POST /api/admin/maintenance/write-freeze/unfreeze`).
  */
@@ -90,13 +90,11 @@ const D1_BINDINGS = [
 ] as const satisfies readonly (keyof Bindings)[]
 
 const FROZEN_D1_INSTANCES = new WeakSet<object>()
+const FROZEN_ENVS = new WeakSet<object>()
 
-export function isWriteFreezeError(error: unknown): boolean {
-  return error instanceof Error && error.message === WRITE_FREEZE_ERROR_CODE
-}
-
-export function isWriteFrozenD1(db: unknown): boolean {
-  return Boolean(db && typeof db === 'object' && FROZEN_D1_INSTANCES.has(db))
+/** True inside a GET served under the write freeze (the middleware swapped in SELECT-only databases). */
+export function isWriteFrozenEnv(env: object): boolean {
+  return FROZEN_ENVS.has(env)
 }
 
 /** Refuses every non-SELECT statement before it reaches D1. */
@@ -132,6 +130,7 @@ export function writeFrozenBindings(env: Bindings): Bindings {
     const db = env[name]
     if (db) frozen[name] = writeFrozenD1(db)
   }
+  FROZEN_ENVS.add(frozen)
   return frozen
 }
 
@@ -210,6 +209,7 @@ async function postWriteFreezeDiscordAlert(webhookUrl: string, message: string):
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: message }),
+      signal: AbortSignal.timeout(3_000),
     })
   } catch (error) {
     console.warn(`[write_freeze] discord alert failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -386,11 +386,17 @@ export async function checkWriteFreeze(
 
   const tracker = getOrCreateTracker(kv)
 
-  let raw: string | null
+  let raw: string | null = null
+  let errorCode: string | null = null
   try {
     raw = await kv.get(WRITE_FREEZE_KV_KEY, 'text')
   } catch (error) {
-    const errorCode = error instanceof Error && error.name ? error.name : 'kv_read_failed'
+    errorCode = error instanceof Error && error.name ? error.name : 'kv_read_failed'
+  }
+  const parsed = parseWriteFreezeRaw(raw)
+  // A value nobody can read must not lift a freeze that was already seen: same 6 h hold as a failed read.
+  if (parsed.malformed && tracker.lastSuccessfulFrozen) errorCode = parsed.rawState
+  if (errorCode !== null) {
     tracker.lastError = errorCode
     tracker.lastErrorAtUtc = checkedAtUtc
 
@@ -412,7 +418,7 @@ export async function checkWriteFreeze(
           tracker,
           env,
           nowMs,
-          `[WriteFreeze][worker] 讀到凍結後 KV 讀取失敗，維持停寫保護中（已維持 ${elapsedMinutes} 分鐘／上限 360 分鐘；error=${errorCode}；last_ok=${tracker.lastSuccessfulReadAtUtc ?? 'unknown'}）`,
+          `[WriteFreeze][worker] 讀到凍結後 KV 讀取失敗或內容看不懂，維持停寫保護中（已維持 ${elapsedMinutes} 分鐘／上限 360 分鐘；error=${errorCode}；last_ok=${tracker.lastSuccessfulReadAtUtc ?? 'unknown'}）`,
           options,
         )
         const heldState: Omit<WriteFreezeState, 'cacheHit'> = {
@@ -499,7 +505,6 @@ export async function checkWriteFreeze(
     }
   }
 
-  const parsed = parseWriteFreezeRaw(raw)
   if (parsed.malformed) {
     tracker.lastError = parsed.rawState
     tracker.lastErrorAtUtc = checkedAtUtc

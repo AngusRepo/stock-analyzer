@@ -402,3 +402,24 @@ def test_sa2_sa3_kv_outage_after_freeze_holds_up_to_6h_throttles_discord_30m_and
     assert s_expired.stale_freeze_held is False
     assert len(sent_alerts) == 3
     assert "6 小時" in sent_alerts[2][1]
+
+
+@pytest.mark.parametrize("bad", ["{frozen: true}", '{"frozen":"true"}', '{"frozen":1}', "[]", "null", "nope"])
+def test_sa2_unreadable_value_holds_a_seen_freeze_and_fails_open_otherwise(monkeypatch, bad):
+    clock = [1_000.0]
+    value = ['{"frozen": true}']
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(kv_client, "get", lambda *a, **k: value[0])
+    write_freeze.invalidate_write_freeze_cache()
+
+    def read(raw):
+        value[0] = raw
+        clock[0] += write_freeze.WRITE_FREEZE_CACHE_TTL_SECONDS + 1
+        return write_freeze.check_write_freeze(now_monotonic=lambda: clock[0])
+
+    assert read('{"frozen": true}').frozen is True
+    held = read(bad)
+    assert held.frozen is True
+    assert held.stale_freeze_held is True
+    assert read('{"frozen": false}').frozen is False
+    assert read(bad).frozen is False

@@ -12,7 +12,7 @@
  */
 
 import { readThroughWorkerCache, requestWaitUntil, workerReadCacheKey } from '../lib/workerReadCache'
-import { isWriteFrozenD1, WRITE_FREEZE_MAINTENANCE_BANNER } from '../lib/writeFreeze'
+import { isWriteFrozenEnv, WRITE_FREEZE_MAINTENANCE_BANNER } from '../lib/writeFreeze'
 import { Hono, type Context } from 'hono'
 import { loadPositionL4Context, positionL4Assessment } from '../lib/positionL4Assessment'
 import { loadPendingDisplayContext } from '../lib/pendingBuyDisplayContext'
@@ -758,7 +758,7 @@ if (!acc) return c.json({ error: '找不到 paper account，請先完成 migrati
   return c.json({
     status: 'success',
     account: acc,
-    ...(isWriteFrozenD1(c.env.DB) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
+    ...(isWriteFrozenEnv(c.env) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
   })
 })
 
@@ -995,7 +995,7 @@ paper.get('/positions', async (c) => {
       total_pnl:        corporateBounds.complete ? Math.round(totalPnl) : null,
       total_pnl_pct:    corporateBounds.complete ? Math.round(totalPnlPct * 100) / 100 : null,
     },
-    ...(isWriteFrozenD1(c.env.DB) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
+    ...(isWriteFrozenEnv(c.env) ? { maintenance: WRITE_FREEZE_MAINTENANCE_BANNER } : {}),
   })
 })
 
@@ -1290,7 +1290,7 @@ paper.get('/display-quotes', async (c) => {
     const result = {prices:projectDisplayQuotes(payload.data??{},symbols,Date.now()),market:projectDisplayMarket(payload.market,Date.now()),status:'ok',observed_at:new Date().toISOString()}
     c.executionCtx.waitUntil(cache.put(key,new Response(JSON.stringify(result),{headers:{'Content-Type':'application/json','Cache-Control':'public, max-age=10'}})))
     return c.json(
-      isWriteFrozenD1(c.env.DB)
+      isWriteFrozenEnv(c.env)
         ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
         : result,
     )
@@ -1432,7 +1432,7 @@ paper.get('/bar-health', async (c) => {
     const result = await cachedPaperRead(c, 'paper:bar-health:v1', today, 60,
       () => loadBarHealth(paperDomainDatabase(c.env), { accountId: ACCOUNT_ID, today }), undefined, { memoryOnly: true })
     return c.json(
-      isWriteFrozenD1(c.env.DB)
+      isWriteFrozenEnv(c.env)
         ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
         : result,
     )
@@ -1497,7 +1497,7 @@ paper.get('/drawdown-check', async (c) => {
         && !('status' in value.own_trades)
         && ![value.references.backtest_mdd, value.references.mc_p95].some((r) => r.status === 'missing' && /_query_failed$/.test(r.reason)))
     return c.json(
-      isWriteFrozenD1(c.env.DB)
+      isWriteFrozenEnv(c.env)
         ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
         : result,
     )
@@ -1548,7 +1548,7 @@ paper.get('/portfolio-risk', async (c) => {
       }
     }, () => !degraded)
     return c.json(
-      isWriteFrozenD1(c.env.DB)
+      isWriteFrozenEnv(c.env)
         ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
         : result,
     )
@@ -1580,7 +1580,7 @@ paper.get('/account-risk-state', async (c) => {
       { memoryOnly: true },
     )
     return c.json(
-      isWriteFrozenD1(c.env.DB)
+      isWriteFrozenEnv(c.env)
         ? { ...result, maintenance: WRITE_FREEZE_MAINTENANCE_BANNER }
         : result,
     )

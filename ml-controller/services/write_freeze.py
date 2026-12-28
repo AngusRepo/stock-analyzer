@@ -7,8 +7,9 @@ Contract (aligned with PR #981 `scripts/cloudsql/p5_freeze_writes.py` and Worker
 - Caching: process-level thread-safe TTL cache (15 s; 5 s on KV read error) so hot requests do NOT
   hit Cloudflare KV REST API on every SQL statement or HTTP call, while converging well within the
   120 s P5 propagation window.
-- Fail-open on KV read failure, missing KV env vars, or malformed value: treat as NOT frozen
-  (`frozen=False`) and emit a structured warning so routine KV jitter never halts production.
+- KV read failure, missing KV env vars, or malformed value: fail open (`frozen=False`) with a structured
+  warning, so routine KV jitter never halts production. If the last valid read said frozen, hold the
+  freeze for at most 6 h instead.
 - Hardcoded allowlist: read-only HTTP methods (`GET`/`HEAD`/`OPTIONS`) and health/status endpoints.
 """
 from __future__ import annotations
@@ -316,10 +317,18 @@ def check_write_freeze(
     checked_at_utc = utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     read_fn = fetcher if fetcher is not None else _fetch_write_freeze_raw
+    raw: str | None = None
+    error_code: str | None = None
     try:
         raw = read_fn()
     except Exception as exc:  # noqa: BLE001 - SA #2: hold freeze <=6h if previously frozen, else fail-open
         error_code = _classify_kv_error(exc)
+    frozen, raw_state, raw_value, malformed = parse_write_freeze_raw(raw)
+    # A value nobody can read must not lift a freeze that was already seen: same 6 h hold as a failed read.
+    with _CACHE_LOCK:
+        if malformed and _LAST_SUCCESSFUL_FROZEN:
+            error_code = raw_state
+    if error_code is not None:
         with _CACHE_LOCK:
             _LAST_ERROR = error_code
             _LAST_ERROR_AT_UTC = checked_at_utc
@@ -349,7 +358,7 @@ def check_write_freeze(
                 )
                 _maybe_send_discord_alert(
                     now_mono,
-                    f"[WriteFreeze][{service_name}] 讀到凍結後 KV 讀取失敗，維持停寫保護中"
+                    f"[WriteFreeze][{service_name}] 讀到凍結後 KV 讀取失敗或內容看不懂，維持停寫保護中"
                     f"（已維持 {elapsed_min} 分鐘／上限 360 分鐘；error={error_code}；last_ok={last_ok_utc}）",
                 )
                 held = WriteFreezeState(
@@ -447,7 +456,6 @@ def check_write_freeze(
                 )
         return fail_open
 
-    frozen, raw_state, raw_value, malformed = parse_write_freeze_raw(raw)
     if malformed:
         logger.warning(
             json.dumps(

@@ -3,7 +3,7 @@ import { twToday } from '../lib/dateUtils'
 import { resolveEveningWatchdogBusinessDate } from '../lib/eveningWatchdogBusinessDate'
 import { resolveActive8DailyBusinessDate } from '../lib/active8DailyBusinessDate'
 import { requireServiceToken } from '../lib/auth'
-import { shouldBypassWorkerReadCache } from '../lib/workerReadCache'
+import { requestWaitUntil, shouldBypassWorkerReadCache } from '../lib/workerReadCache'
 import {
   formatWriteFreezeStatusPayload,
   getWriteFreezeStatusReport,
@@ -669,7 +669,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     const authError = await requireServiceToken(c)
     if (authError) return authError
     const bypassCache = shouldBypassWorkerReadCache(c.req.query('fresh'))
-    const report = await getWriteFreezeStatusReport(c.env, { bypassCache })
+    const report = await getWriteFreezeStatusReport(c.env, { bypassCache, waitUntil: requestWaitUntil(c) })
     c.header('Cache-Control', 'private, no-store')
     return c.json({
       ok: true,

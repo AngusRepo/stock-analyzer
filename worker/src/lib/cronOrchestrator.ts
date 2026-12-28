@@ -211,7 +211,7 @@ export async function handleScheduledCron(
   env: Bindings,
   ctx: ExecutionContext,
 ) {
-  const freeze = await checkWriteFreeze(env)
+  const freeze = await checkWriteFreeze(env, { waitUntil: (promise) => ctx.waitUntil(promise) })
   if (freeze.frozen) {
     console.warn(JSON.stringify({
       event: 'write_freeze_scheduled_skipped',

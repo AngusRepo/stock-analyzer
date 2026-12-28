@@ -202,7 +202,7 @@ export default {
     }
     await withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
       withOpsRuntimeScope(effectiveEnv, async () => {
-        const freeze = await checkWriteFreeze(effectiveEnv)
+        const freeze = await checkWriteFreeze(effectiveEnv, { waitUntil: (promise) => ctx.waitUntil(promise) })
         if (freeze.frozen) {
           console.warn(JSON.stringify({
             event: 'write_freeze_scheduled_skipped',
@@ -223,7 +223,7 @@ export default {
     ctx: ExecutionContext,
   ): Promise<void> {
     await withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
-      const freeze = await checkWriteFreeze(effectiveEnv)
+      const freeze = await checkWriteFreeze(effectiveEnv, { waitUntil: (promise) => ctx.waitUntil(promise) })
       if (freeze.frozen) {
         console.warn(JSON.stringify({
           event: 'write_freeze_queue_dropped',

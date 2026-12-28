@@ -1135,6 +1135,13 @@ def evaluate(policy: Any, evidence: Any, generated_at: datetime, expected_policy
         try:
             if not isinstance(evidence, dict) or evidence.get("schema_version") != "r4-gate-evidence-v1":
                 raise EvidenceError("evidence_schema_invalid")
+            # A day that was not received drops out of paper_days, which only shortens the G1 streak and
+            # would hide that day from G2/G4. An incomplete collection never passes: collect again.
+            not_received = evidence.get("not_received_days", [])
+            if evidence.get("collection_status", "ok") != "ok" or not_received != []:
+                listed = [r.get("date") for r in not_received if isinstance(r, dict)] \
+                    if isinstance(not_received, list) else []
+                gates["collection"] = {"status": "FAIL", "error": "evidence_not_received", "days": listed}
             passed, details, window = gate_identity(policy, evidence, generated_at)
             gates["G1_identity"] = {"status": "PASS" if passed else "FAIL", **details}
         except Exception as exc:  # noqa: BLE001

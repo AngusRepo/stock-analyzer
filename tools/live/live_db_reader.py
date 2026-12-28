@@ -324,6 +324,22 @@ def default_pg_connect() -> Any:
     return pg_connect.connect()
 
 
+def unrouted_d1_refusal(domain: str, kv_get: Callable[[str], Any]) -> str | None:
+    """Why a D1-only query function may not read `domain`, or None when D1 is still the owner."""
+    try:
+        decision = resolve_domain_routing_from_kv(domain, kv_reader=kv_get)
+    except DomainRoutingConfigError as exc:
+        return None if exc.code == "routing_config_missing" else exc.code
+    return None if decision.engine == "d1" else "d1_query_after_cutover"
+
+
+def read_only_pg_connect() -> Any:
+    """`default_pg_connect` with every transaction on the session forced READ ONLY."""
+    conn = default_pg_connect()
+    conn.read_only = True
+    return conn
+
+
 def summarize_overall_data_source(domain_sources: Mapping[str, str]) -> str:
     """Summarize per-domain source labels into a single receipt-level provenance value."""
     values = set(domain_sources.values())

@@ -421,6 +421,7 @@ class Collector:
         )
         self._prior_evidence = prior_evidence
         self._preserve_through = preserve_through
+        self._refused_domains: dict[str, str] = {}
         if domain_sources is not None:
             self._domain_sources = {d: str(domain_sources[d]) for d in COLLECTOR_DOMAINS if d in domain_sources}
             for d in COLLECTOR_DOMAINS:
@@ -429,7 +430,14 @@ class Collector:
             raw_sources = getattr(query, "domain_sources")
             self._domain_sources = {d: str(raw_sources.get(d, live_db.SOURCE_NOT_RECEIVED)) for d in COLLECTOR_DOMAINS}
         else:
+            # A caller-supplied D1 query function does not route. Refuse any domain whose routing key says
+            # it left D1 (or cannot be read); no key at all means the cutover has not started.
             self._domain_sources = {d: live_db.SOURCE_D1 for d in COLLECTOR_DOMAINS}
+            for d in COLLECTOR_DOMAINS:
+                reason = live_db.unrouted_d1_refusal(d, kv_get)
+                if reason is not None:
+                    self._refused_domains[d] = reason
+                    self._domain_sources[d] = live_db.SOURCE_NOT_RECEIVED
         self._routing_decisions: dict[str, dict[str, Any]] = (
             query.routing_decisions_dict()
             if hasattr(query, "routing_decisions_dict") and callable(getattr(query, "routing_decisions_dict"))
@@ -448,6 +456,9 @@ class Collector:
         self._runtime_domain_failures: dict[str, str] = {}
 
     def q(self, domain: str, sql: str, params: list[Any]) -> list[Mapping[str, Any]]:
+        refused = self._refused_domains.get(domain)
+        if refused is not None:
+            raise live_db.DomainReadUnavailableError(domain=domain, reason=refused, source=live_db.SOURCE_NOT_RECEIVED)
         return self._query(domain, sql, params)
 
     def _effective_domain_sources(self) -> dict[str, str]:
@@ -504,13 +515,25 @@ class Collector:
             else prior_as_of
         )
         prior_source = str(prior.get("data_source") or live_db.SOURCE_D1)
+        # The prior as_of row is final only when its evening-chain root had already succeeded. Otherwise it is
+        # that evening's provisional view (root still running) and must be collected again.
+        prior_collector = prior.get("collector")
+        basis = prior_collector.get("evening_chain_basis") if isinstance(prior_collector, Mapping) else None
+        as_of_final = (isinstance(basis, Mapping) and basis.get("day") == prior_as_of
+                       and basis.get("basis") == "root" and basis.get("root_status") == "success")
+
+        def keep(row: Any) -> bool:
+            if not isinstance(row, Mapping) or not isinstance(row.get("date"), str) or row["date"] > cutoff:
+                return False
+            return row["date"] < prior_as_of or (row["date"] == prior_as_of and as_of_final)
+
         preserved_paper: dict[str, dict[str, Any]] = {}
         for row in prior.get("paper_days") or []:
-            if isinstance(row, Mapping) and isinstance(row.get("date"), str) and row["date"] <= cutoff:
+            if keep(row):
                 preserved_paper[row["date"]] = copy.deepcopy(dict(row))
         preserved_net: dict[str, dict[str, Any]] = {}
         for row in prior.get("net_excess_days") or []:
-            if isinstance(row, Mapping) and isinstance(row.get("date"), str) and row["date"] <= cutoff:
+            if keep(row):
                 preserved_net[row["date"]] = copy.deepcopy(dict(row))
         return cutoff, preserved_paper, preserved_net, gate.sha256_of(prior), prior_source
 

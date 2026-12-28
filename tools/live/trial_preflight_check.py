@@ -1012,13 +1012,21 @@ def collect_live_readonly_snapshot(
                                 for r in raw_chain
                             ):
                                 from services.live_position_alignment import check_broker_ledger_alignment
-                                from services.pg_native_routing import freeze_flow_routing
+                                from services.pg_native_routing import PsycopgPgTransport, create_frozen_flow_routing
 
+                                # Same engine as the reads above; this CLI has no registered PG pool.
+                                on_pg = exec_reader.domain_sources.get("execution") == live_db.SOURCE_CLOUDSQL
+                                routing = create_frozen_flow_routing(
+                                    {"execution": "pg" if on_pg else "d1"},
+                                    pg_transports={
+                                        "execution": PsycopgPgTransport(connect_fn=live_db.read_only_pg_connect)
+                                    } if on_pg else None,
+                                )
                                 alignment = check_broker_ledger_alignment(
                                     lambda sql, params=None, timeout=5.0: exec_reader.query("execution", sql, params, timeout=timeout),
                                     obs,
                                     broker_open_orders=raw_open_orders,
-                                    routing=freeze_flow_routing(["execution"]),
+                                    routing=routing,
                                 )
                                 snapshot["broker_ledger_alignment"] = {
                                     "aligned": bool(alignment.get("aligned")),

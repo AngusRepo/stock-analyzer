@@ -700,4 +700,110 @@ def test_tools_live_audit_inventory_complete_and_sanitized():
     by_path = {entry["path"]: entry for entry in audit["tools"]}
     assert by_path["tools/live/r4_gate_collect.py"]["disposition"] == "migrated_in_card_1021"
     assert by_path["tools/live/trial_preflight_check.py"]["disposition"] == "migrated_in_card_1021"
-    assert by_path["tools/live/t8_sim_harness.py"]["used_after_2026_01_11"] is False
+    assert by_path["tools/live/t8_sim_harness.py"]["used_after_2027_01_11"] is False
+
+
+# ---- CR r1 regressions -------------------------------------------------------
+
+SETTLE_DAY = "2027-01-25"
+SETTLE_NOW = datetime(2027, 1, 25, 13, 0, tzinfo=timezone.utc)
+SECOND_DAY = "2026-12-25"  # a session in this fixture calendar; 20 sessions remain after it
+
+
+def _d1_reader(world: SqliteDomainWorld):
+    return live_db.RoutedReadOnlyDbReader(
+        collect.COLLECTOR_DOMAINS, kv_get=world.kv_get, d1_query_factory=world.make_d1_factory()
+    )
+
+
+def _with_unsourced_inputs(evidence: dict[str, Any]) -> dict[str, Any]:
+    """Fill the inputs the collector has no source for yet, so every gate can reach PASS."""
+    ev = copy.deepcopy(evidence)
+    for row in ev["paper_days"]:
+        row["health"].setdefault("ledger_cross_write", 0)
+    days = gate.trading_days(START, SETTLE_DAY, {OFFICIAL})
+    ev["signal"] = {
+        "oos_days": [{"date": d, "tails": {"1.5": 0.01 + 0.001 * (i % 3), "2.0": 0.02 + 0.001 * (i % 2)}}
+                     for i, d in enumerate(days)],
+        "oof": {tail: {"point": 0.015, "ci_low": 0.0, "ci_high": 0.05} for tail in ("1.5", "2.0")},
+    }
+    return ev
+
+
+def _settle(evidence: dict[str, Any]) -> dict[str, Any]:
+    return _eval_gate(_with_unsourced_inputs(evidence), SETTLE_NOW)
+
+
+def test_complete_collection_can_pass():
+    world = SqliteDomainWorld(SETTLE_DAY)
+    result = _settle(_run_collect(_d1_reader(world), world.kv_get, now=SETTLE_NOW))
+    assert result["overall"] == "PASS"
+    assert "collection" not in result["gates"]
+
+
+def test_unreceived_early_day_cannot_hide_a_breach_by_shortening_the_window():
+    world = SqliteDomainWorld(SETTLE_DAY)
+    world.dbs["ops"].execute(
+        "UPDATE scheduler_execution_tickets_v1 SET status='error' WHERE business_date=?", [SECOND_DAY])
+    assert _settle(_run_collect(_d1_reader(world), world.kv_get, now=SETTLE_NOW))["overall"] == "FAIL"
+
+    class Flaky:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __call__(self, domain, sql, params):
+            if domain == "ops" and SECOND_DAY in params:
+                raise live_db.DomainReadUnavailableError(
+                    domain=domain, reason="pg_unavailable:timeout", source=live_db.SOURCE_CLOUDSQL)
+            return self._inner(domain, sql, params)
+
+    ev = _run_collect(Flaky(_d1_reader(world)), world.kv_get, now=SETTLE_NOW)
+    assert [r["date"] for r in ev["not_received_days"]] == [SECOND_DAY]
+    result = _settle(ev)
+    assert result["gates"]["G1_identity"]["trading_days"] == 20  # the shortened streak alone still reaches 20
+    assert result["gates"]["collection"] == {
+        "status": "FAIL", "error": "evidence_not_received", "days": [SECOND_DAY]}
+    assert result["overall"] == "FAIL"
+
+
+def test_provisional_as_of_row_is_collected_again_not_preserved():
+    pre = SqliteDomainWorld(CUTOVER_BEFORE_END)
+    pre.dbs["ops"].execute(
+        "UPDATE scheduler_execution_tickets_v1 SET status='running' WHERE business_date=?", [CUTOVER_BEFORE_END])
+    for stage in collect.SAME_EVENING_REQUIRED_STAGES:
+        pre.dbs["ops"].execute("INSERT INTO ops_chain_stage_state_v1 VALUES (?,'daily_readiness',?,'success')",
+                               [CUTOVER_BEFORE_END, stage])
+    prior = _run_collect(_d1_reader(pre), pre.kv_get, now=datetime(2027, 1, 8, 13, 0, tzinfo=timezone.utc))
+    assert prior["collector"]["evening_chain_basis"]["basis"] == "same_evening_stages"
+    assert prior["paper_days"][-1]["health"]["evening_chain_incomplete"] == 0
+
+    post = SqliteDomainWorld(SETTLE_DAY)
+    post.dbs["ops"].execute(
+        "UPDATE scheduler_execution_tickets_v1 SET status='error' WHERE business_date=?", [CUTOVER_BEFORE_END])
+    ev = _run_collect(_d1_reader(post), post.kv_get, now=SETTLE_NOW, prior_evidence=prior)
+    by_day = {r["date"]: r for r in ev["paper_days"]}
+    assert by_day[CUTOVER_BEFORE_END]["health"]["evening_chain_incomplete"] == 1
+    assert ev["collector"]["day_data_sources"][CUTOVER_BEFORE_END]["preserved"] is False
+    assert ev["collector"]["day_data_sources"]["2027-01-07"]["preserved"] is True
+    assert _settle(ev)["overall"] == "FAIL"
+
+
+@pytest.mark.parametrize("raw", [json.dumps({"mode": "pg_native"}), "{broken", RuntimeError("kv_down")])
+def test_caller_supplied_d1_query_is_refused_once_the_domain_left_d1(raw):
+    world = SqliteDomainWorld(SETTLE_DAY)
+    factory = world.make_d1_factory()
+    clients = {d: factory(d) for d in collect.COLLECTOR_DOMAINS}
+
+    def plain_query(domain, sql, params):
+        return clients[domain](sql, params, 30.0)
+
+    assert _settle(_run_collect(plain_query, world.kv_get, now=SETTLE_NOW))["overall"] == "PASS"
+    world.queries.clear()
+    world.kv["db:routing:v1:ops"] = raw
+    ev = _run_collect(plain_query, world.kv_get, now=SETTLE_NOW)
+    assert not [q for q in world.queries if q[0] == "ops"]
+    assert ev["domain_sources"]["ops"] == "not_received"
+    assert _settle(ev)["overall"] == "FAIL"

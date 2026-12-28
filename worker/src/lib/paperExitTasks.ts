@@ -59,6 +59,17 @@ import {
   resolvePriorSessionHaltedValuationFallback,
   type HaltedHoldingRecord,
 } from './haltedHoldings'
+import {
+  DELISTING_FORCED_EXIT_REASON,
+  isDelistingForcedExitReason,
+  notifyDelistingEventOnce,
+  shouldTriggerDelistingAutoSell,
+  type ActiveDelistingRecord,
+} from './delistingEvents'
+import {
+  loadActiveDelistingAnnouncements,
+  refreshDelistingAnnouncementsIfStale,
+} from './tradingRestrictions'
 
 function finiteNumber(value: unknown): number | null {
   const n = Number(value)
@@ -1000,7 +1011,10 @@ export async function runEODExit(env: Bindings): Promise<void> {
   }
 
   const evaluateSwingExit=swingExitEvaluator(env,exitPositions,eodToday,cfg)
+  const eodActiveDelistings = await loadActiveDelistingAnnouncements(env, eodToday)
   for (const pos of exitPositions) {
+    const eodDelisting = eodActiveDelistings.get(String(pos.symbol)) ?? null
+    const eodDueDelistingSell = shouldTriggerDelistingAutoSell(eodDelisting, eodToday)
     const haltedRecord = eodHaltedMap.get(pos.symbol) ?? eodHaltedRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
       await recordHaltedHoldingNoOrderEventOnce(env, {
@@ -1010,23 +1024,49 @@ export async function runEODExit(env: Bindings): Promise<void> {
         source: 'run_eod_exit',
         skippedPaths: ['eod_exit', 'eod_derisk'],
       })
+      if (eodDueDelistingSell && eodDelisting) {
+        await notifyDelistingEventOnce(env, {
+          symbol: pos.symbol,
+          name: pos.name,
+          eventType: 'unsellable',
+          tradeDate: eodToday,
+          level: 'warn',
+          message: `⚠️ [下市持股尾盤無法賣出] ${pos.name}(${pos.symbol}) 處於停牌狀態，將於下一交易日繼續重試全數賣出（公告日 ${eodDelisting.announcementDate}，終止日 ${eodDelisting.terminationDate ?? '未知'}）。`,
+          meta: { cause: 'halted', announcement_date: eodDelisting.announcementDate, termination_date: eodDelisting.terminationDate, shares: pos.shares },
+        })
+      }
       continue
     }
     const quote = exitQuoteMap.get(pos.symbol)
-    if (!quote) continue
+    if (!quote) {
+      if (eodDueDelistingSell && eodDelisting) {
+        await notifyDelistingEventOnce(env, {
+          symbol: pos.symbol,
+          name: pos.name,
+          eventType: 'unsellable',
+          tradeDate: eodToday,
+          level: 'warn',
+          message: `⚠️ [下市持股尾盤無法賣出] ${pos.name}(${pos.symbol}) 無可用報價，將於下一交易日繼續重試全數賣出（公告日 ${eodDelisting.announcementDate}，終止日 ${eodDelisting.terminationDate ?? '未知'}）。`,
+          meta: { cause: 'quote_unavailable', announcement_date: eodDelisting.announcementDate, termination_date: eodDelisting.terminationDate, shares: pos.shares },
+        })
+      }
+      continue
+    }
     const currentPrice = quote.last
 
     const atr14 = exitAtrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
-      pos,
-      currentPrice,
-      atr14,
-      sellRecMap.has(pos.symbol),
-      true,
-      cfg,
-      resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
-    )
-    if (eodDeRiskSymbols.has(String(pos.symbol)) && decision.action !== 'full_sell') {
+    let decision: ExitDecision = eodDueDelistingSell
+      ? { action: 'full_sell', reason: DELISTING_FORCED_EXIT_REASON, exitIntentKind: 'forced_close' }
+      : await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+          pos,
+          currentPrice,
+          atr14,
+          sellRecMap.has(pos.symbol),
+          true,
+          cfg,
+          resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
+        )
+    if (!eodDueDelistingSell && eodDeRiskSymbols.has(String(pos.symbol)) && decision.action !== 'full_sell') {
       const sellShares = eodDeRiskPlan!.reductions[String(pos.symbol)]
       decision = {
         action: sellShares === Number(pos.shares) ? 'full_sell' : 'partial_sell',
@@ -1036,9 +1076,11 @@ export async function runEODExit(env: Bindings): Promise<void> {
       }
     }
 
-    const positionTakeProfit = preparePositionTakeProfit({ lifecycle: pos.trade_lifecycle_json,
-      entryDate: String(pos.entry_date), tp1Hit: Boolean(pos.tp1_hit),
-      positionShares: Number(pos.shares), decision })
+    const positionTakeProfit = eodDueDelistingSell
+      ? { decision, progress: null }
+      : preparePositionTakeProfit({ lifecycle: pos.trade_lifecycle_json,
+          entryDate: String(pos.entry_date), tp1Hit: Boolean(pos.tp1_hit),
+          positionShares: Number(pos.shares), decision })
     decision = positionTakeProfit.decision
 
     if (decision.action !== 'hold' && !isPaperContinuousSession()) {
@@ -1098,6 +1140,17 @@ export async function runEODExit(env: Bindings): Promise<void> {
           detail: { shares, exit_reason: decision.reason, ...sellFill.detail },
           source: 'eod_exit',
         })
+        if (isDelistingForcedExitReason(decision.reason) && eodDelisting) {
+          await notifyDelistingEventOnce(env, {
+            symbol: pos.symbol,
+            name: pos.name,
+            eventType: 'unsellable',
+            tradeDate: eodToday,
+            level: 'warn',
+            message: `⚠️ [下市持股尾盤無法賣出] ${pos.name}(${pos.symbol}) 委買不足／無法成交，將於下一交易日繼續重試全數賣出（公告日 ${eodDelisting.announcementDate}）。`,
+            meta: { cause: 'eod_sell_unfillable', shares, announcement_date: eodDelisting.announcementDate },
+          })
+        }
         continue
       }
       const fillPrice = sellFill.price
@@ -1160,10 +1213,22 @@ export async function runEODExit(env: Bindings): Promise<void> {
       })
       const exitPnl = (fillPrice - entryPx) / entryPx
       console.log(`[EODExit] full sell ${pos.symbol} ${shares} @ ${fillPrice} entry=${entryPx} days=${daysHeld} pnl=${(exitPnl * 100).toFixed(1)}% ${decision.reason}`)
-      void sendDiscordNotification(
-        (env as any).DISCORD_WEBHOOK_URL,
-        formatTradeNotification('sell', pos.symbol, pos.name, shares, fillPrice, `${decision.reason} | entry=${entryPx} held=${daysHeld}d`, exitPnl),
-      )
+      if (isDelistingForcedExitReason(decision.reason)) {
+        await notifyDelistingEventOnce(env, {
+          symbol: pos.symbol,
+          name: pos.name,
+          eventType: 'sold',
+          tradeDate: eodToday,
+          level: 'warn',
+          message: formatTradeNotification('sell', pos.symbol, pos.name, shares, fillPrice, `下市強制賣出 (${DELISTING_FORCED_EXIT_REASON})`, exitPnl),
+          meta: { shares, fill_price: fillPrice, exit_reason: DELISTING_FORCED_EXIT_REASON, announcement_date: eodDelisting?.announcementDate ?? null },
+        })
+      } else {
+        void sendDiscordNotification(
+          (env as any).DISCORD_WEBHOOK_URL,
+          formatTradeNotification('sell', pos.symbol, pos.name, shares, fillPrice, `${decision.reason} | entry=${entryPx} held=${daysHeld}d`, exitPnl),
+        )
+      }
       await runPostExitDiscipline(env, cfg, pos.symbol, decision.reason, 'full_sell', 'EODExit')
     } else if (decision.action === 'partial_sell' && decision.sellShares) {
       const sellShares = decision.sellShares
@@ -1331,6 +1396,66 @@ export async function pollIntradayStopLoss(
     if (quote) quoteMap.set(pos.symbol, quote)
   }
   const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  // Card #1014 (SPEC §B.1/§B.4/§B.5/§B.6): ensure today's delisting announcements are loaded
+  // (non-blocking; failures alert once/day without halting trading).
+  await refreshDelistingAnnouncementsIfStale(env, intradayToday).catch(() => undefined)
+  const intradayActiveDelistings = await loadActiveDelistingAnnouncements(env, intradayToday)
+  for (const pos of positions) {
+    const delisting = intradayActiveDelistings.get(String(pos.symbol))
+    if (!delisting) continue
+    await notifyDelistingEventOnce(env, {
+      symbol: String(pos.symbol),
+      name: pos.name,
+      eventType: 'announced',
+      tradeDate: intradayToday,
+      level: 'warn',
+      message: `🚨 [持股下市公告] ${pos.name}(${pos.symbol}) 已公告下市（公告日 ${delisting.announcementDate}，終止日 ${delisting.terminationDate ?? '未知'}），已擋買並將於公告日後首個可交易日開盤全數自動賣出。`,
+      meta: {
+        announcement_date: delisting.announcementDate,
+        termination_date: delisting.terminationDate,
+        source: delisting.source,
+      },
+    })
+  }
+  const recordIntradayDelistingUnsellable = async (
+    pos: any,
+    delisting: ActiveDelistingRecord,
+    cause: string,
+    detail: Record<string, unknown> = {},
+  ): Promise<void> => {
+    await recordPaperExecutionEvent(env, {
+      tradeDate: intradayToday,
+      symbol: String(pos.symbol),
+      side: 'sell',
+      eventType: 'paper_order',
+      status: 'pending',
+      reason: 'delisting_forced_exit_unsellable',
+      detail: {
+        cause,
+        shares: Number(pos.shares ?? 0),
+        exit_reason: DELISTING_FORCED_EXIT_REASON,
+        announcement_date: delisting.announcementDate,
+        termination_date: delisting.terminationDate,
+        ...detail,
+      },
+      source: 'delisting_auto_sell_v1',
+    }).catch(() => undefined)
+    await notifyDelistingEventOnce(env, {
+      symbol: String(pos.symbol),
+      name: pos.name,
+      eventType: 'unsellable',
+      tradeDate: intradayToday,
+      level: 'warn',
+      message: `⚠️ [下市持股無法賣出] ${pos.name}(${pos.symbol}) 今日因 ${cause} 無法成交（持有 ${pos.shares} 股，公告日 ${delisting.announcementDate}，終止日 ${delisting.terminationDate ?? '未知'}），將持續於每交易日重試全數賣出。`,
+      meta: {
+        cause,
+        shares: Number(pos.shares ?? 0),
+        announcement_date: delisting.announcementDate,
+        termination_date: delisting.terminationDate,
+        ...detail,
+      },
+    })
+  }
   const rawMissingQuotePositions = positions.filter((pos: any) => !quoteMap.has(pos.symbol))
   const intradayHaltedResult = rawMissingQuotePositions.length > 0
     ? await resolveConfirmedHaltedHoldings(env, {
@@ -1445,6 +1570,16 @@ export async function pollIntradayStopLoss(
   // have dead-connection read-only prices, confirmed halted last closes, or resume-day valuation marks,
   // so stop-loss / TP / P9 evaluation still runs).
   if (effectivePriceMap.size === 0) {
+    for (const pos of positions) {
+      const delisting = intradayActiveDelistings.get(String(pos.symbol))
+      if (delisting && shouldTriggerDelistingAutoSell(delisting, intradayToday)) {
+        await recordIntradayDelistingUnsellable(
+          pos,
+          delisting,
+          confirmedHaltedSymbols.has(String(pos.symbol)) ? 'halted' : 'quote_unavailable',
+        )
+      }
+    }
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
@@ -1547,9 +1682,21 @@ export async function pollIntradayStopLoss(
   for (const pos of positions) {
     let holdingStage = 'quote_lookup'
     try {
-    if (confirmedHaltedSymbols.has(String(pos.symbol))) continue
+    const activeDelisting = intradayActiveDelistings.get(String(pos.symbol)) ?? null
+    const dueForDelistingSell = shouldTriggerDelistingAutoSell(activeDelisting, intradayToday)
+    if (confirmedHaltedSymbols.has(String(pos.symbol))) {
+      if (dueForDelistingSell && activeDelisting) {
+        await recordIntradayDelistingUnsellable(pos, activeDelisting, 'halted')
+      }
+      continue
+    }
     const quote = quoteMap.get(pos.symbol)
-    if (!quote) continue
+    if (!quote) {
+      if (dueForDelistingSell && activeDelisting) {
+        await recordIntradayDelistingUnsellable(pos, activeDelisting, 'quote_unavailable')
+      }
+      continue
+    }
     const currentPrice = quote.last
     holdingStage = 'or15_advisory'
 
@@ -1592,46 +1739,67 @@ export async function pollIntradayStopLoss(
 
     holdingStage = 'evaluate_exit'
     const atr14 = atrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
-      pos,
-      currentPrice,
-      atr14,
-      false,
-      false,
-      cfg,
-      resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
-    )
-    let riskDecision: ExitDecision | null = null
-    if (intradayDeRiskSymbols.has(String(pos.symbol))) {
-      const sellShares = intradayDeRiskPlan!.reductions[String(pos.symbol)]
-      riskDecision = {
-        action: sellShares === Number(pos.shares) ? 'full_sell' : 'partial_sell',
-        sellShares,
-        exitIntentKind: 'risk_stop',
-        reason: `[PortfolioRisk] ${effectivePortfolioRisk.marketRiskLevel ?? (p9Triggered ? 'p9' : 'unknown')} current=${((intradayDeRiskPlan?.currentExposure ?? 0) * 100).toFixed(1)}% target=${((intradayDeRiskPlan?.targetExposure ?? 0) * 100).toFixed(1)}% owner=${p9Triggered ? 'p9_intraday_drawdown' : 'canonical_market_risk_runtime_v1'}`,
+    let decision: ExitDecision
+    let positionTakeProfit: { decision: ExitDecision; progress: ReturnType<typeof preparePositionTakeProfit>['progress'] }
+    let exitResolution: ReturnType<typeof resolvePositionExit>
+    if (dueForDelistingSell) {
+      // Card #1014 (SPEC §B.4): confirmed delisting overrides swing/hard-stop/L4/PortfolioRisk
+      // so the position sells 100% right from market open ONCE with fixed reason delisting_forced_exit.
+      decision = {
+        action: 'full_sell',
+        reason: DELISTING_FORCED_EXIT_REASON,
+        exitIntentKind: 'forced_close',
       }
+      positionTakeProfit = { decision, progress: null }
+      exitResolution = resolvePositionExit({
+        positionShares: Number(pos.shares),
+        positionDecision: decision,
+        l4Decision: null,
+        riskDecision: null,
+      })
+      decision = exitResolution.decision
+    } else {
+      decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+        pos,
+        currentPrice,
+        atr14,
+        false,
+        false,
+        cfg,
+        resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
+      )
+      let riskDecision: ExitDecision | null = null
+      if (intradayDeRiskSymbols.has(String(pos.symbol))) {
+        const sellShares = intradayDeRiskPlan!.reductions[String(pos.symbol)]
+        riskDecision = {
+          action: sellShares === Number(pos.shares) ? 'full_sell' : 'partial_sell',
+          sellShares,
+          exitIntentKind: 'risk_stop',
+          reason: `[PortfolioRisk] ${effectivePortfolioRisk.marketRiskLevel ?? (p9Triggered ? 'p9' : 'unknown')} current=${((intradayDeRiskPlan?.currentExposure ?? 0) * 100).toFixed(1)}% target=${((intradayDeRiskPlan?.targetExposure ?? 0) * 100).toFixed(1)}% owner=${p9Triggered ? 'p9_intraday_drawdown' : 'canonical_market_risk_runtime_v1'}`,
+        }
+      }
+      positionTakeProfit = intradayDeRiskSymbols.has(String(pos.symbol))
+        ? { decision, progress: null }
+        : preparePositionTakeProfit({ lifecycle: pos.trade_lifecycle_json,
+          entryDate: String(pos.entry_date), tp1Hit: Boolean(pos.tp1_hit),
+          positionShares: Number(pos.shares), decision })
+      decision = positionTakeProfit.decision
+      holdingStage = 'l4_rotation_gate'
+      const l4Decision = await evaluateL4ExitDecision(env, {
+        tradeDate: intradayToday, symbol: pos.symbol,
+        shares: Number(pos.shares), originalShares: Number(pos.original_shares),
+        currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
+        positions, prices: effectivePriceMap,
+        cfg, risk: effectivePortfolioRisk,
+        forbiddenBuys: applicableL4Plan?.sealed_execution?.exit_rules[pos.symbol] && !riskDecision && decision.action !== 'full_sell'
+          ? await getIntradayForbiddenBuys()
+          : undefined,
+      })
+      exitResolution = resolvePositionExit({
+        positionShares: Number(pos.shares), positionDecision: decision, l4Decision, riskDecision,
+      })
+      decision = exitResolution.decision
     }
-    const positionTakeProfit = intradayDeRiskSymbols.has(String(pos.symbol))
-      ? { decision, progress: null }
-      : preparePositionTakeProfit({ lifecycle: pos.trade_lifecycle_json,
-        entryDate: String(pos.entry_date), tp1Hit: Boolean(pos.tp1_hit),
-        positionShares: Number(pos.shares), decision })
-    decision = positionTakeProfit.decision
-    holdingStage = 'l4_rotation_gate'
-    const l4Decision = await evaluateL4ExitDecision(env, {
-      tradeDate: intradayToday, symbol: pos.symbol,
-      shares: Number(pos.shares), originalShares: Number(pos.original_shares),
-      currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
-      positions, prices: effectivePriceMap,
-      cfg, risk: effectivePortfolioRisk,
-      forbiddenBuys: applicableL4Plan?.sealed_execution?.exit_rules[pos.symbol] && !riskDecision && decision.action !== 'full_sell'
-        ? await getIntradayForbiddenBuys()
-        : undefined,
-    })
-    const exitResolution = resolvePositionExit({
-      positionShares: Number(pos.shares), positionDecision: decision, l4Decision, riskDecision,
-    })
-    decision = exitResolution.decision
 
     if (decision.action !== 'hold') {
       const prevC = prevCloseMapSell.get(pos.symbol)
@@ -1649,6 +1817,13 @@ export async function pollIntradayStopLoss(
             detail: { current_price: currentPrice, reference_price: referencePrice, limit_down: priceBand.limitDown },
             source: 'poll_intraday_stop_loss',
           })
+          if (dueForDelistingSell && activeDelisting) {
+            await recordIntradayDelistingUnsellable(pos, activeDelisting, 'limit_down_locked', {
+              current_price: currentPrice,
+              reference_price: referencePrice,
+              limit_down: priceBand.limitDown,
+            })
+          }
           continue
         }
       }
@@ -1717,6 +1892,9 @@ export async function pollIntradayStopLoss(
           detail: { shares: requestedExitShares, exit_reason: decision.reason, ...sellFill.detail },
           source: 'intraday_exit',
         })
+        if (dueForDelistingSell && activeDelisting) {
+          await recordIntradayDelistingUnsellable(pos, activeDelisting, sellFill.reason, sellFill.detail ?? {})
+        }
         continue
       }
       const shares = Math.max(0, Math.floor(sellFill.filledShares ?? requestedExitShares))
@@ -1848,10 +2026,37 @@ export async function pollIntradayStopLoss(
       })
       console.warn(`[Intraday] full sell ${pos.symbol} ${shares} @ ${sellFillPrice} (mkt ${currentPrice}) ${decision.reason}`)
       const intradayPnl = calcRealizedPnlSnapshot({ entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: sellFillPrice, shares, commission, tax }).realized_pnl_pct / 100
-      void sendDiscordNotification(
-        env.DISCORD_WEBHOOK_URL,
-        formatTradeNotification('sell', pos.symbol, pos.name, shares, sellFillPrice, `盤中賣出: ${decision.reason}`, intradayPnl),
-      )
+      if (isDelistingForcedExitReason(decision.reason)) {
+        await notifyDelistingEventOnce(env, {
+          symbol: pos.symbol,
+          name: pos.name,
+          eventType: 'sold',
+          tradeDate: intradayToday,
+          level: 'warn',
+          message: formatTradeNotification(
+            'sell',
+            pos.symbol,
+            pos.name,
+            shares,
+            sellFillPrice,
+            `下市強制賣出 (${DELISTING_FORCED_EXIT_REASON})${remainingExitShares > 0 ? `，剩餘 ${remainingExitShares} 股將續試` : ''}`,
+            intradayPnl,
+          ),
+          meta: {
+            shares,
+            remaining_shares: remainingExitShares,
+            fill_price: sellFillPrice,
+            exit_reason: DELISTING_FORCED_EXIT_REASON,
+            announcement_date: activeDelisting?.announcementDate ?? null,
+            termination_date: activeDelisting?.terminationDate ?? null,
+          },
+        })
+      } else {
+        void sendDiscordNotification(
+          env.DISCORD_WEBHOOK_URL,
+          formatTradeNotification('sell', pos.symbol, pos.name, shares, sellFillPrice, `盤中賣出: ${decision.reason}`, intradayPnl),
+        )
+      }
       if (remainingExitShares === 0) {
         await runPostExitDiscipline(env, cfg, pos.symbol, decision.reason, 'full_sell', 'Intraday')
       }

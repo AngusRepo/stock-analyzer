@@ -36,6 +36,7 @@ export interface ExitDecision {
 }
 
 export function categorizeExitReason(reason: string): string {
+  if (reason.includes('delisting_forced_exit')) return 'DelistingExit'
   if (reason.includes('Hard stop') || reason.includes('HardStop') || reason.includes('蝖砌')) return 'HardStop'
   if (reason.includes('ATR 初始停損') || reason.includes('InitStop') || reason.includes('ATR')) return 'InitStop'
   if (reason.includes('Trailing Stop') || reason.includes('TrailStop')) return 'TrailStop'

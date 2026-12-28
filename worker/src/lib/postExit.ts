@@ -14,6 +14,7 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import { isDelistingForcedExitReason } from './delistingEvents'
 import {
   DEFAULT_COOLDOWN_DAYS,
   resolveCooldownDays,
@@ -184,9 +185,14 @@ export async function onPostExit(
     rerank_queued: false,
   }
 
-  outcome.cooldown_days = await setCooldown(ctx.env.KV, ctx.soldSymbol, category, opts.cooldownDays)
+  const delistingForcedExit = isDelistingForcedExitReason(ctx.exitReason)
+  // SPEC §B.4: delisting forced exits do not need cooldown because canonical_trading_restrictions
+  // already hard-blocks buys for the delisting symbol.
+  outcome.cooldown_days = delistingForcedExit
+    ? 0
+    : await setCooldown(ctx.env.KV, ctx.soldSymbol, category, opts.cooldownDays)
 
-  if (category === 'HardStop' || category === 'InitStop') {
+  if (!delistingForcedExit && (category === 'HardStop' || category === 'InitStop')) {
     await markStopDayFreeze(ctx.env.KV, ctx.today, ctx.soldSymbol, category)
     outcome.freeze_applied = true
     outcome.reason = `stop_day_freeze(${category})`
@@ -194,7 +200,7 @@ export async function onPostExit(
   }
 
   if (!opts.enableRerank) {
-    outcome.reason = 'rerank_disabled'
+    outcome.reason = delistingForcedExit ? 'delisting_forced_exit_no_cooldown' : 'rerank_disabled'
     return outcome
   }
 

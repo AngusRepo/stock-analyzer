@@ -234,7 +234,7 @@ def test_warm_day_liquidity_penalty_and_flags_match_live():
     from services.alpha_framework import build_liquidity_pool, build_risk_overlay
     days = [f'2026-10-{d:02d}' for d in range(1, 31)]
     closes = [100, 103, 99, 104, 98, 105] * 5      # high volatility: a volatility flag precedes the liquidity one
-    payloads = [{'symbol': s, 'prices': [{'date': d, 'close': c, 'high': c * 1.01, 'low': c * 0.99, 'volume': v}
+    payloads = [{'symbol': s, 'prices': [{'date': d, 'close': c, 'adj_close': c, 'high': c * 1.01, 'low': c * 0.99, 'volume': v}
                                          for d, c in zip(days, closes)]}
                 for s, v in (('A', 1e5), ('B', 2e5), ('C', 9e6), ('D', 8e6))]
     pool = build_liquidity_pool(payloads, signal_date=days[-1])

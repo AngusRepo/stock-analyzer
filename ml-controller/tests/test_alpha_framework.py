@@ -30,6 +30,7 @@ def _payload(symbol: str, closes: list[float], rsi: float = 58.0, volume: float 
         {
             "date": f"2026-04-{idx + 1:02d}",
             "close": close,
+            "adj_close": close,
             "open": close * 0.99,
             "high": close * 1.02,
             "low": close * 0.98,
@@ -51,6 +52,7 @@ def _payload_with_volumes(symbol: str, closes: list[float], volumes: list[float]
         {
             "date": (start + timedelta(days=idx)).isoformat(),
             "close": close,
+            "adj_close": close,
             "open": close * 0.995,
             "high": close * 1.01,
             "low": close * 0.99,
@@ -1002,3 +1004,102 @@ def test_normalize_regime_surface_falls_back_to_one_hot_label():
         "volatile": 1.0,
         "sideways": 0.0,
     }
+
+
+def test_build_risk_overlay_uses_adj_close_and_ignores_ex_dividend_raw_drop():
+    # Raw close suffers a -22% ex-dividend drop (would exceed extreme_vol_threshold=0.07),
+    # while canonical adj_close is steady: overlay must use adj_close and remain normal.
+    start = date(2026, 6, 1)
+    prices = []
+    for idx in range(25):
+        raw_close = 100.0 if idx < 20 else 78.0
+        adj_close = 78.0 + idx * 0.05
+        prices.append({
+            "date": (start + timedelta(days=idx)).isoformat(),
+            "close": raw_close,
+            "adj_close": adj_close,
+            "open": raw_close,
+            "high": raw_close * 1.005,
+            "low": raw_close * 0.995,
+            "volume": 2_000_000,
+        })
+    payload = {"symbol": "2330", "prices": prices, "indicators": [{}], "chips": []}
+    overlay = build_risk_overlay(payload, liquidity_pool=build_liquidity_pool([payload]))
+
+    assert overlay.volatility_level == "normal"
+    assert overlay.skip is False
+    assert "extreme_volatility" not in overlay.flags
+    assert overlay.volatility_detail["price_basis"] == "adj_close"
+    assert overlay.volatility_detail["adj_close_missing"] is False
+    assert overlay.volatility_detail["vol_10d"] < 0.01
+
+
+def test_build_risk_overlay_missing_adj_close_treats_as_extreme_forbid_buy_and_logs(caplog):
+    # SPEC §C.3: missing adj_close must be treated as extreme_volatility (forbid buy), logged,
+    # never fall back to raw close, and never be admitted even if a valid E* gate is supplied.
+    start = date(2026, 6, 1)
+    calm_raw_only = {
+        "symbol": "2330",
+        "prices": [
+            {
+                "date": (start + timedelta(days=idx)).isoformat(),
+                "close": 100.0 + idx * 0.05,
+                "volume": 2_000_000,
+            }
+            for idx in range(25)
+        ],
+        "indicators": [{}],
+        "chips": [],
+    }
+    pool = build_liquidity_pool([calm_raw_only])
+    valid_view = {
+        "schema_version": "l4-extreme-vol-admission-view-v1",
+        "status": "valid",
+        "reason": None,
+        "ehat_floor": 0.005,
+        "gate_checksum": "a" * 64,
+        "params_checksum": "b" * 64,
+        "label_known_date_max": "2026-05-01",
+        "signal_date": "2026-06-25",
+    }
+    with caplog.at_level("WARNING", logger="services.alpha_framework"):
+        overlay = build_risk_overlay(
+            calm_raw_only,
+            expected_excess=0.05,
+            extreme_vol_admission=valid_view,
+            liquidity_pool=pool,
+        )
+    assert overlay.volatility_level == "extreme"
+    assert overlay.skip is True
+    assert "extreme_volatility" in overlay.flags
+    assert "adj_close_missing" in overlay.flags
+    assert overlay.volatility_detail["adj_close_missing"] is True
+    assert overlay.extreme_vol_admission["status"] == "blocked_adj_close_missing"
+    assert any("adj_close missing" in rec.message and "2330" in rec.message for rec in caplog.records)
+
+    # A single None adj_close inside the 11-bar window also fails closed.
+    gap_in_window = _payload("2317", [100.0 + i * 0.1 for i in range(25)], volume=2_000_000)
+    gap_in_window["prices"][-5]["adj_close"] = None
+    overlay_gap = build_risk_overlay(
+        gap_in_window,
+        expected_excess=0.05,
+        extreme_vol_admission=valid_view,
+        liquidity_pool=build_liquidity_pool([gap_in_window]),
+    )
+    assert overlay_gap.volatility_level == "extreme"
+    assert overlay_gap.skip is True
+    assert overlay_gap.extreme_vol_admission["status"] == "blocked_adj_close_missing"
+
+    # An older pre-window gap (outside last 11 bars) does not invalidate recent valid adj_close.
+    old_gap = _payload("2454", [100.0 + i * 0.1 for i in range(25)], volume=2_000_000)
+    old_gap["prices"][2]["adj_close"] = None
+    overlay_old_gap = build_risk_overlay(old_gap, liquidity_pool=build_liquidity_pool([old_gap]))
+    assert overlay_old_gap.volatility_level == "normal"
+    assert overlay_old_gap.skip is False
+    assert overlay_old_gap.volatility_detail["adj_close_missing"] is False
+
+    # Empty prices also fail closed as extreme_volatility / adj_close_missing.
+    overlay_empty = build_risk_overlay({"symbol": "9999", "prices": []})
+    assert overlay_empty.volatility_level == "extreme"
+    assert overlay_empty.skip is True
+    assert "adj_close_missing" in overlay_empty.flags

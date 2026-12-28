@@ -25,7 +25,7 @@ def _candidate(symbol: str, score: float) -> Candidate:
 def _payload(closes: list[float], volumes: list[float]) -> dict:
     return {
         "prices": [
-            {"close": close, "high": close, "low": close, "volume": volume}
+            {"close": close, "adj_close": close, "high": close, "low": close, "volume": volume}
             for close, volume in zip(closes, volumes)
         ],
     }

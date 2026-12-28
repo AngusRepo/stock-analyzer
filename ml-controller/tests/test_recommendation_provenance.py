@@ -169,7 +169,7 @@ def test_listed_broker_cash_billion_normalizes_legacy_lot_amounts():
 def _payload(symbol: str) -> dict:
     return {
         "symbol": symbol,
-        "prices": [{"date": "2026-04-21", "close": 100.0, "open": 99.0, "high": 101.0, "low": 98.0}],
+        "prices": [{"date": "2026-04-21", "close": 100.0, "adj_close": 100.0, "open": 99.0, "high": 101.0, "low": 98.0}],
         "indicators": [{"date": "2026-04-21", "rsi14": 58.0, "macdHist": 0.4, "ma20": 96.0}],
         "chips": [{"date": "2026-04-21", "foreign_net": 1200, "trust_net": 300}],
         "market_env": {},

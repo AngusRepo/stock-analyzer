@@ -11,7 +11,8 @@ from services.alpha_framework import build_alpha_context, build_liquidity_pool, 
 
 COST = 0.005
 COHORT = dict(prediction_date_min="2026-06-01", prediction_date_max="2026-08-31", label_known_date_max="2026-09-07")
-RECEIPT = {"price_capture_manifest": "p/manifest.json", "manifest_sha256": "0" * 64, "rows": 1, "start": "2026-04-01"}
+RECEIPT = {"price_capture_manifest": "p/manifest.json", "manifest_sha256": "0" * 64,
+           "adj_close_sha256": "a" * 64, "price_basis": "adj_close", "rows": 1, "start": "2026-04-01"}
 
 
 def _params(**over):
@@ -256,7 +257,7 @@ def _extreme_payload():
     closes = [100.0]
     for i in range(30):
         closes.append(closes[-1] * (1.12 if i % 2 else 0.9))
-    return {"symbol": "3265", "prices": [{"date": f"2026-11-{i + 1:02d}", "close": c, "volume": 3_000_000}
+    return {"symbol": "3265", "prices": [{"date": f"2026-11-{i + 1:02d}", "close": c, "adj_close": c, "volume": 3_000_000}
                                          for i, c in enumerate(closes)], "indicators": [{}], "chips": []}
 
 
@@ -303,7 +304,8 @@ def test_low_liquidity_still_skips_and_normal_vol_has_no_admission_record():
     assert ctx.risk_overlay.extreme_vol_admission["status"] == "admitted" and ctx.risk_overlay.skip is True
     assert ctx.risk_overlay.liquidity_gate["reason"] == "lots20_below_pool_median_ratio"
     calm = {"symbol": "2330", "prices": [{"date": f"2026-11-{i + 1:02d}", "close": 100.0 + i * 0.1,
-                                          "volume": 3_000_000} for i in range(30)], "indicators": [{}]}
+                                          "adj_close": 100.0 + i * 0.1, "volume": 3_000_000}
+                                         for i in range(30)], "indicators": [{}]}
     ctx = build_alpha_context({"current_price": 0.0}, _ml(None, None, 0.0), calm, "bull", liquidity_pool=_pool(calm))
     assert ctx.risk_overlay.skip is False and ctx.risk_overlay.extreme_vol_admission is None
 
@@ -410,12 +412,33 @@ def test_an_invalid_kv_value_is_rejected_not_defaulted(overlay):
 def test_row_volatility_matches_the_overlay_definition():
     closes = [100.0, 104.0, 99.0, 108.0, 101.0, 111.0, 103.0, 99.0, 115.0, 102.0, 118.0, 120.0, 90.0]
     dates = [f"2026-10-{i + 1:02d}" for i in range(len(closes))]
-    prices = pl.DataFrame({"date": dates, "symbol": ["6290"] * len(closes), "close": closes})
+    prices = pl.DataFrame({"date": dates, "symbol": ["6290"] * len(closes), "adj_close": closes})
     vol = gate.row_volatility(["2026-10-12", "2026-10-13", "2026-10-31", "2026-09-01"], ["6290", "6290", "6290", "6290"],
                               prices)
     assert vol[0] == overlay_volatility(closes[:12])[0] and vol[1] == overlay_volatility(closes)[0]
-    assert vol[2] == vol[1]               # last close on or before the date
+    assert vol[2] == vol[1]               # last adj_close on or before the date
     assert math.isnan(vol[3])             # nothing on or before the date
+
+
+def test_row_volatility_requires_adj_close_and_handles_missing_window_values():
+    raw_only = pl.DataFrame({"date": ["2026-10-01", "2026-10-02", "2026-10-03"],
+                             "symbol": ["2330", "2330", "2330"], "close": [100.0, 101.0, 102.0]})
+    with pytest.raises(ValueError, match="extreme_vol_admission_adj_close_required"):
+        gate.row_volatility(["2026-10-03"], ["2330"], raw_only)
+    # Missing adj_close inside the 11-bar window yields NaN (never bridges across missing bar or falls back to close).
+    adj = [100.0 + i * 0.5 for i in range(15)]
+    adj_with_gap = list(adj)
+    adj_with_gap[10] = None
+    dates = [f"2026-10-{i + 1:02d}" for i in range(15)]
+    prices = pl.DataFrame({"date": dates, "symbol": ["2330"] * 15, "close": [100.0] * 15, "adj_close": adj_with_gap})
+    vol = gate.row_volatility(["2026-10-10", "2026-10-15"], ["2330", "2330"], prices)
+    assert vol[0] == overlay_volatility(adj[:10])[0]
+    assert math.isnan(vol[1])             # 2026-10-11 (index 10) is None inside last 11 bars of 2026-10-15
+    # Ex-div jump in raw close is ignored when adj_close is steady.
+    raw_drop = [100.0] * 12 + [75.0, 75.5, 76.0]
+    ex_div = pl.DataFrame({"date": dates, "symbol": ["2330"] * 15, "close": raw_drop, "adj_close": adj})
+    vol_ex = gate.row_volatility(["2026-10-15"], ["2330"], ex_div)
+    assert vol_ex[0] == overlay_volatility(adj)[0] and vol_ex[0] < 0.01
 
 
 # ---------- serving table and ensemble wiring ----------
@@ -433,7 +456,7 @@ def _crossfit_fixtures():
         for i, day in enumerate(["2026-05-%02d" % d for d in range(1, 29)] + fixtures.DATES):
             close *= (1.1 if i % 2 else 0.92) if j % 3 == 0 else 1.001
             rows.append((day, symbol, close))
-    prices = pl.DataFrame(rows, schema=["date", "symbol", "close"], orient="row")
+    prices = pl.DataFrame(rows, schema=["date", "symbol", "adj_close"], orient="row")
     return fixtures, oof, fixtures._source(oof), prices
 
 
@@ -562,15 +585,19 @@ def test_cutover_preflight_reports_what_serving_will_do():
     assert none["reason"] == "gate_missing" and none["ehat_floor"] is None and not none["params_match"]
 
 
-@pytest.mark.parametrize("old", ["l4-extreme-vol-admission-v1", "l4-extreme-vol-admission-v2"])
-def test_an_older_schema_gate_is_invalid_under_v3(old):
-    # v1: Newey-West lag; v2: floors from every extreme row (collapsed on the flat hinge part).
+@pytest.mark.parametrize("old", ["l4-extreme-vol-admission-v1", "l4-extreme-vol-admission-v2", "l4-extreme-vol-admission-v3"])
+def test_an_older_schema_gate_is_invalid_under_v4(old):
+    # v1: Newey-West lag; v2: floors from every extreme row; v3: raw closes; v4: canonical adj_close.
     from services.r33_isotonic_calibration import checksum
     table, ehat, vol = _table()
     body = {k: v for k, v in _fit(table, ehat, vol).items() if k != "checksum"}
     stale = dict(body, schema_version=old)
     view = _view(dict(stale, checksum=checksum(stale)))
     assert view["status"] == "invalid" and view["reason"].startswith("extreme_vol_admission_")
+    # A v4 payload carrying the old raw-close VOL_DEFINITION must also fail closed.
+    raw_def = dict(body, vol_definition="alpha_framework.overlay_volatility(raw closes through the signal date)")
+    view_raw = _view(dict(raw_def, checksum=checksum(raw_def)))
+    assert view_raw["status"] == "invalid" and view_raw["reason"] == "extreme_vol_admission_vol_definition_invalid"
 
 
 def test_sealed_gate_does_not_move_with_the_last_ulp_of_scipy(monkeypatch):
@@ -608,3 +635,62 @@ def test_out_refuses_fees_outside_the_gate_cost_domain(monkeypatch, tmp_path, fe
     monkeypatch.setattr(serving, "build_serving_table", lambda **_: pytest.fail("built with invalid fees"))
     with pytest.raises(ValueError, match=reason):
         serving.main(["--bundle", "b.json", "--out", str(tmp_path / "t.json")])
+
+
+def test_load_admission_prices_reads_sealed_adj_close_and_verifies_checksum(monkeypatch):
+    import hashlib
+    import io
+    import types
+    from services import active8_oof_cohort_materializer as materializer
+    from services import r33_crossfit_serving as serving
+    from services import training_source_preflight as preflight
+
+    close_df = pl.DataFrame({"date": ["2026-05-01", "2026-05-02"], "2330": [100.0, 80.0], "2317": [50.0, 51.0]})
+    adj_df = pl.DataFrame({"date": ["2026-05-01", "2026-05-02"], "2330": [80.0, 80.0], "2317": [50.0, None]})
+    close_buf, adj_buf = io.BytesIO(), io.BytesIO()
+    close_df.write_parquet(close_buf)
+    adj_df.write_parquet(adj_buf)
+    close_bytes, adj_bytes = close_buf.getvalue(), adj_buf.getvalue()
+    close_sha = hashlib.sha256(close_bytes).hexdigest()
+    adj_sha = hashlib.sha256(adj_bytes).hexdigest()
+    manifest_bytes = json.dumps({"checksums": {"close": close_sha, "adj_close": adj_sha}}).encode("utf-8")
+
+    blobs = {
+        "captures/p1/manifest.json": manifest_bytes,
+        "captures/p1/close.parquet": close_bytes,
+        "captures/p1/adj_close.parquet": adj_bytes,
+    }
+    bucket = types.SimpleNamespace(
+        name="stockvision-models",
+        blob=lambda path: types.SimpleNamespace(download_as_bytes=lambda p=path: blobs[p]),
+    )
+    monkeypatch.setattr(
+        materializer,
+        "load_verified_oof_manifest",
+        lambda path, **_: ({"sequence_gcs_prefix": "seq/c1"}, b""),
+    )
+    monkeypatch.setattr(
+        preflight,
+        "_sealed_manifest",
+        lambda b, prefix, name, compact=True: {
+            "lane_reports": [{
+                "lane": "daily_price",
+                "source_uri": {
+                    "close": "gs://stockvision-models/captures/p1/close.parquet",
+                    "checksums": {"close": close_sha, "adj_close": adj_sha},
+                },
+            }]
+        },
+    )
+    oof = pl.DataFrame({"prediction_date": ["2026-06-01"]})
+    prices, receipt = serving.load_admission_prices({"manifest_path": "m.json"}, bucket=bucket, oof=oof, start="2026-05-01")
+    assert prices.columns == ["date", "symbol", "adj_close"]
+    assert receipt["price_basis"] == "adj_close" and receipt["adj_close_sha256"] == adj_sha
+    by_key = {(r["date"], r["symbol"]): r["adj_close"] for r in prices.to_dicts()}
+    assert by_key[("2026-05-01", "2330")] == 80.0 and by_key[("2026-05-02", "2330")] == 80.0
+    assert by_key[("2026-05-01", "2317")] == 50.0 and by_key[("2026-05-02", "2317")] is None  # never raw close
+
+    # Tampered adj_close.parquet must fail closed on checksum mismatch.
+    blobs["captures/p1/adj_close.parquet"] = adj_bytes + b"tamper"
+    with pytest.raises(ValueError, match="r33_price_capture_checksum_mismatch:adj_close"):
+        serving.load_admission_prices({"manifest_path": "m.json"}, bucket=bucket, oof=oof, start="2026-05-01")

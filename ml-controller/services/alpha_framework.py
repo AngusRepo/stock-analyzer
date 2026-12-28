@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from statistics import median
 from typing import Any
+
+logger = logging.getLogger(__name__)
+OVERLAY_VOL_REQUIRED_WINDOW = 11  # vol_10d reads 11 closes (vol_3d reads 4)
 
 
 class AlphaBucket(StrEnum):
@@ -630,7 +634,7 @@ class RiskOverlay:
     skip: bool
     penalty: float
     flags: list[str]
-    volatility_detail: dict[str, float]
+    volatility_detail: dict[str, Any]
     liquidity_detail: dict[str, float]
     structure_detail: dict[str, Any]
     # Extreme-vol only: whether the E* evidence floor admitted the name (None otherwise).
@@ -681,6 +685,16 @@ def _sorted_price_rows(payload: dict | None) -> list[dict]:
     return rows
 
 
+def _finite_positive(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) and out > 0 else None
+
+
 def _extract_closes(payload: dict | None) -> list[float]:
     closes: list[float] = []
     for row in _sorted_price_rows(payload):
@@ -688,6 +702,35 @@ def _extract_closes(payload: dict | None) -> list[float]:
         if close > 0:
             closes.append(close)
     return closes
+
+
+def _extract_adj_closes(payload: dict | None) -> list[float]:
+    """Contiguous tail of finite positive adj_close values (never falls back to raw close)."""
+    tail: list[float] = []
+    for row in reversed(_sorted_price_rows(payload)):
+        value = _finite_positive(row.get("adj_close"))
+        if value is None:
+            break
+        tail.append(value)
+    tail.reverse()
+    return tail
+
+
+def _extract_adj_closes_for_volatility(payload: dict | None) -> tuple[list[float], bool]:
+    """Extract canonical adjusted closes (adj_close) for overlay volatility.
+
+    Never falls back to unadjusted `close`. Returns `(adj_closes, missing)`: `missing` is True
+    when there are no price rows or any row in the required overlay-volatility window
+    (`rows[-11:]`, feeding vol_10d and vol_3d) lacks a finite positive `adj_close`.
+    """
+    rows = _sorted_price_rows(payload)
+    if not rows:
+        return [], True
+    required = min(len(rows), OVERLAY_VOL_REQUIRED_WINDOW)
+    tail = _extract_adj_closes(payload)
+    if len(tail) < required:
+        return [], True
+    return tail, False
 
 
 def _extract_volumes(payload: dict | None) -> list[float]:
@@ -1147,21 +1190,47 @@ def build_risk_overlay(
     policy = normalize_alpha_policy(policy)
     overlay_policy = policy["risk_overlay"]
     closes = _extract_closes(payload)
+    adj_closes, adj_close_missing = _extract_adj_closes_for_volatility(payload)
     volumes = _extract_volumes(payload)
-    vol, volatility_detail = overlay_volatility(closes)
+    if adj_close_missing:
+        vol = 0.0
+        volatility_detail: dict[str, Any] = {
+            "vol_3d": 0.0,
+            "vol_10d": 0.0,
+            "vol_20d": 0.0,
+            "expansion_ratio": 0.0,
+            "adj_close_missing": True,
+            "price_basis": "adj_close",
+        }
+        symbol_label = (payload or {}).get("symbol") or (payload or {}).get("stock_id") or "unknown"
+        logger.warning(
+            "[AlphaFramework] adj_close missing for volatility calculation; "
+            "treating as extreme_volatility (forbid buy): symbol=%s rows=%d",
+            symbol_label,
+            len(_sorted_price_rows(payload)),
+        )
+    else:
+        vol, raw_detail = overlay_volatility(adj_closes)
+        volatility_detail = {**raw_detail, "adj_close_missing": False, "price_basis": "adj_close"}
     liquidity_detail = _liquidity_detail(volumes)
     structure_detail = _structure_detail(payload, policy=policy, expected_current_price=expected_current_price)
     flags: list[str] = []
     penalty = 0.0
 
     if (
-        volatility_detail["expansion_ratio"] >= overlay_policy["volatility_expansion_ratio"]
+        not adj_close_missing
+        and volatility_detail["expansion_ratio"] >= overlay_policy["volatility_expansion_ratio"]
         and volatility_detail["vol_3d"] >= overlay_policy["volatility_expansion_min_3d"]
     ):
         penalty += overlay_policy["volatility_expansion_penalty"]
         flags.append("volatility_expansion")
 
-    if vol >= stored_extreme_vol_threshold(overlay_policy["extreme_vol_threshold"]):
+    if adj_close_missing:
+        volatility_level = "extreme"
+        penalty += overlay_policy["extreme_vol_penalty"]
+        flags.append("extreme_volatility")
+        flags.append("adj_close_missing")
+    elif vol >= stored_extreme_vol_threshold(overlay_policy["extreme_vol_threshold"]):
         volatility_level = "extreme"
         penalty += overlay_policy["extreme_vol_penalty"]
         flags.append("extreme_volatility")
@@ -1195,11 +1264,26 @@ def build_risk_overlay(
         flags.append("fragile_structure")
 
     admission = None
-    if volatility_level == "extreme":
+    if adj_close_missing:
+        from services.l4_extreme_vol_admission import VIEW_SCHEMA
+        finite_ehat = (isinstance(expected_excess, (int, float))
+                       and not isinstance(expected_excess, bool)
+                       and math.isfinite(expected_excess))
+        gate_checksum = (extreme_vol_admission.get("gate_checksum")
+                         if isinstance(extreme_vol_admission, dict)
+                         and extreme_vol_admission.get("schema_version") == VIEW_SCHEMA
+                         else None)
+        admission = {
+            "status": "blocked_adj_close_missing",
+            "ehat": float(expected_excess) if finite_ehat else None,
+            "ehat_floor": None,
+            "gate_checksum": gate_checksum,
+        }
+    elif volatility_level == "extreme":
         from services.l4_extreme_vol_admission import decide
         # An invalid KV parameter blocks every extreme-vol name (params_invalid), never a default.
         admission = decide(extreme_vol_admission, ehat=expected_excess, policy_params=admission_params)
-    skip = liquidity_level == "low" or (admission is not None and admission["status"] != "admitted")
+    skip = liquidity_level == "low" or adj_close_missing or (admission is not None and admission["status"] != "admitted")
     return RiskOverlay(
         volatility_level=volatility_level,
         liquidity_level=liquidity_level,

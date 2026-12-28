@@ -349,11 +349,13 @@ async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string)
   }
 }
 
-async function collectCooldownSet(kv: KVNamespace, buyRecs: BuyRecommendationRow[]): Promise<Set<string>> {
-  const { isOnCooldown } = await import('./postExit')
+async function collectCooldownSet(env: Bindings, tradeDate: string, buyRecs: BuyRecommendationRow[]): Promise<Set<string>> {
+  const { checkSymbolCooldown, createEnvCooldownAlertHandler } = await import('./postExit')
+  const onAlert = createEnvCooldownAlertHandler(env, 'pending_buy_orchestrator', tradeDate)
   const cooldownSet = new Set<string>()
   for (const rec of buyRecs) {
-    if (await isOnCooldown(kv, rec.symbol)) cooldownSet.add(rec.symbol)
+    const check = await checkSymbolCooldown(env.KV, rec.symbol, { today: tradeDate, onAlert })
+    if (check.blocked) cooldownSet.add(rec.symbol)
   }
   return cooldownSet
 }
@@ -753,7 +755,7 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     }
 
     const restrictionPolicy = await loadPendingBuyRestrictionPolicy(env, pendingDate)
-    const cooldownSet = await collectCooldownSet(env.KV, buyRecs)
+    const cooldownSet = await collectCooldownSet(env, pendingDate, buyRecs)
 
     const quadrantFilterLog: QuadrantFilterLogEntry[] = []
     const pendingBuys: PendingBuy[] = []

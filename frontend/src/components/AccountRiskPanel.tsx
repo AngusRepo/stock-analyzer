@@ -304,14 +304,18 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
 }
 
 function cooldownItemTip(item: AccountRiskStateResponse['cooldowns_state']['items'][number]): string {
-  const ttlText = item.days != null
-    ? `設定天數 ${item.days} × 1.5 個日曆天 ＝ TTL ${(item.days * 1.5).toFixed(1)} 天`
-    : '依 KV expiration 判定'
+  const durationText = item.blocked_until_trading_date
+    ? `設定 ${item.days ?? '—'} 個交易日（最後禁買日 ${item.blocked_until_trading_date}）`
+    : item.days != null
+      ? `舊版 TTL ${item.days} × 1.5 日曆天 ＝ ${(item.days * 1.5).toFixed(1)} 天`
+      : '依 KV expiration 判定'
   return [
     `KV key：paper:cooldown:${item.symbol}（postExit.ts）`,
-    `出場類別：${item.category}（${ttlText}）`,
+    `出場類別：${item.category}（${durationText}）`,
     `設定時間：${formatTwDateTimeShort(item.set_at)} TW`,
-    `KV 到期時間：${formatTwDateTimeShort(item.expires_at)} TW（直讀 KV expiration，到期前禁止 L4 回買）`,
+    item.blocked_until_trading_date
+      ? `禁買期限：至 ${item.blocked_until_trading_date} 收盤（含當日，下個交易日起解除）`
+      : `KV 到期時間：${formatTwDateTimeShort(item.expires_at)} TW（到期前禁止 L4 回買）`,
   ].join('\n')
 }
 

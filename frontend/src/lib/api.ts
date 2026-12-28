@@ -2072,6 +2072,7 @@ export interface AccountRiskStateResponse {
       set_at: string | null
       expires_at: string | null
       expires_date_tw: string | null
+      blocked_until_trading_date?: string | null
     }>
   }
 }

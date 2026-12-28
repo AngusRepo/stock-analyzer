@@ -89,6 +89,7 @@ import { computeProjectedVolumeRatio } from './preTradeMomentum'
 import { computePaperPositionValuation, computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import { checkSymbolCooldown, createEnvCooldownAlertHandler } from './postExit'
 import {
   recordHaltedHoldingNoOrderEventOnce,
   resolveConfirmedHaltedHoldings,
@@ -1903,6 +1904,33 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       console.warn(`[Intraday] ${pending.symbol} restricted execution gate`)
       recordExecutionEvent(pending.symbol, 'skipped', 'restricted_execution_gate', 'delisting_or_execution_block')
       stateChanged = true
+      continue
+    }
+
+    // Card #1013 A.2 + A.2 補充: share the exact same trading-day cooldown evaluator as L4 premarket
+    // forbidden_buys, and fail-closed (+ alert) if the cooldown KV record is unreadable/malformed.
+    const cooldownCheck = await checkSymbolCooldown(env.KV, pending.symbol, {
+      today,
+      nowMs: paperExecutionNow(),
+      onAlert: createEnvCooldownAlertHandler(env, 'intraday_entry_cooldown_gate', today),
+    })
+    if (cooldownCheck.blocked) {
+      const isReadErr = cooldownCheck.reason === 'kv_read_error' || cooldownCheck.reason === 'record_malformed'
+      console.warn(
+        `[Intraday] ${pending.symbol} blocked by post-exit cooldown gate (${cooldownCheck.reason}`
+        + `${cooldownCheck.blockedUntilTradingDate ? ` until=${cooldownCheck.blockedUntilTradingDate}` : ''})`,
+      )
+      if (isReadErr) {
+        recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'post_exit_cooldown_read_failed')
+      } else {
+        recordExecutionEvent(
+          pending.symbol,
+          'skipped',
+          'post_exit_cooldown_active',
+          `cooldown_until_${cooldownCheck.blockedUntilTradingDate ?? 'legacy_ttl'}`,
+        )
+        stateChanged = true
+      }
       continue
     }
 

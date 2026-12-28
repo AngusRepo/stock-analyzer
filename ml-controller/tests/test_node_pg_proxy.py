@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,13 +60,36 @@ from services.pg_native_routing import (  # noqa: E402
     DomainRoutingDecision,
     FlowRoutingContext,
     VALID_DOMAINS,
+    current_flow_routing,
     flow_routing_scope,
 )
 
-LIVE_PG_HOST = os.environ.get("TEST_PG988NODE_HOST", "127.0.0.1")
-LIVE_PG_PORT = int(os.environ.get("TEST_PG988NODE_PORT", "55547"))
-LIVE_PG_DB = os.environ.get("TEST_PG988NODE_DB", "sv_test_988node")
-LIVE_PG_USER = os.environ.get("TEST_PG988NODE_USER", "postgres")
+
+def _require_live_pg_dsn() -> str:
+    """Resolve live PG16 test DSN following the Cloud SQL fail-closed convention.
+
+    Matches `conftest.py` (`@pytest.mark.live_pg`) and all other `ml-controller/tests/`
+    and `scripts/cloudsql/tests/` live PG16 suites: NEVER hardcodes a port and NEVER
+    silently skips when executed without a configured local test DSN.
+    """
+    dsn = (
+        os.environ.get("CLOUDSQL_TEST_PG_DSN")
+        or os.environ.get("PG16_TEST_URL")
+        or os.environ.get("PG988_TEST_DSN")
+        or ""
+    ).strip()
+    if not dsn:
+        raise AssertionError(
+            "FAIL-CLOSED (SPEC §2.5 / §8): CLOUDSQL_TEST_PG_DSN MUST be set for live_pg tests (never skip)!"
+        )
+    parsed = urllib.parse.urlsplit(dsn)
+    host = (parsed.hostname or "").strip().lower()
+    dbname = parsed.path.lstrip("/").strip()
+    if host not in {"127.0.0.1", "localhost", "::1", ""}:
+        raise AssertionError(f"FAIL-CLOSED: refusing non-local live_pg host={host!r}")
+    if "test" not in dbname.lower():
+        raise AssertionError(f"FAIL-CLOSED: refusing live_pg database without 'test' in name: {dbname!r}")
+    return dsn
 
 
 def _make_routing_ctx(**overrides: tuple[str, str]) -> FlowRoutingContext:
@@ -84,41 +108,19 @@ def _make_routing_ctx(**overrides: tuple[str, str]) -> FlowRoutingContext:
     return FlowRoutingContext(decisions, flow_id="test-988-w1b")
 
 
-def _can_connect_live_pg16() -> bool:
-    try:
-        import psycopg  # type: ignore[import-not-found]
-    except ImportError:
-        return False
-    try:
-        conn = psycopg.connect(
-            host=LIVE_PG_HOST,
-            port=LIVE_PG_PORT,
-            dbname=LIVE_PG_USER if False else LIVE_PG_DB,
-            user=LIVE_PG_USER,
-            connect_timeout=2,
-        )
-        conn.close()
-        return True
-    except Exception:
-        return False
-
-
 def _live_pg_connect():
     import psycopg  # type: ignore[import-not-found]
 
-    return psycopg.connect(
-        host=LIVE_PG_HOST,
-        port=LIVE_PG_PORT,
-        dbname=LIVE_PG_DB,
-        user=LIVE_PG_USER,
-        connect_timeout=5,
-    )
+    return psycopg.connect(_require_live_pg_dsn(), connect_timeout=5)
 
 
-requires_live_pg16 = pytest.mark.skipif(
-    not _can_connect_live_pg16(),
-    reason=f"Live PG16 not reachable on {LIVE_PG_HOST}:{LIVE_PG_PORT}/{LIVE_PG_DB}",
-)
+def _require_worker_tsx() -> Path:
+    tsx_bin = WORKER_ROOT / "node_modules" / ".bin" / "tsx"
+    if not tsx_bin.is_file():
+        raise AssertionError(
+            f"FAIL-CLOSED: {tsx_bin} missing for live_pg Node proxy E2E test (install worker dependencies first)"
+        )
+    return tsx_bin
 
 
 def _post_json(
@@ -440,10 +442,50 @@ def test_incomplete_routing_context_fails_before_listener_starts() -> None:
     assert threading.active_count() == before
 
 
+def test_proxy_server_and_request_threads_inherit_frozen_routing_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r3 #3: both the server accept thread and per-request handler threads see the caller's exact frozen routing."""
+    caller_ctx = _make_routing_ctx(market=("pg", "pg_native"), ops=("d1", "d1_only"))
+    reg = PgSqlRegistry(
+        entries=[PgSqlRegistryEntry(d1_sql="SELECT 1", pg_sql="SELECT 1", domain="market", direction="read")]
+    )
+    observed_accept_ctx: list[FlowRoutingContext | None] = []
+    observed_handler_ctx: list[FlowRoutingContext | None] = []
+
+    from services import node_pg_proxy as npp
+
+    orig_serve_forever = npp._LoopbackThreadingHTTPServer.serve_forever
+
+    def _recording_serve_forever(self, *args, **kwargs):
+        observed_accept_ctx.append(current_flow_routing())
+        return orig_serve_forever(self, *args, **kwargs)
+
+    def _recording_run_tx(self, **kw):
+        observed_handler_ctx.append(current_flow_routing())
+        return [{"success": True, "results": [{"ok": 1}], "meta": {}}]
+
+    monkeypatch.setattr(npp._LoopbackThreadingHTTPServer, "serve_forever", _recording_serve_forever)
+    monkeypatch.setattr(LocalPgD1ProxyServer, "_run_resolved_in_tx", _recording_run_tx)
+
+    env = {"CF_D1_MARKET_DB_ID": "db-market-ctx"}
+    with flow_routing_scope(caller_ctx):
+        with node_pg_proxy_session(env, registry=reg) as session:
+            url = f"{session.url}/client/v4/accounts/a/d1/database/db-market-ctx/query"
+            status, body = _post_json(url, {"sql": "SELECT 1", "params": []}, token=session._token)
+            assert status == 200 and body["success"] is True
+
+    assert observed_accept_ctx == [caller_ctx], f"Accept thread lost caller routing context: {observed_accept_ctx}"
+    assert observed_handler_ctx == [caller_ctx], f"Handler thread lost caller routing context: {observed_handler_ctx}"
+    assert observed_handler_ctx[0] is caller_ctx
+    assert observed_handler_ctx[0].get_engine("market") == "pg"
+    assert observed_handler_ctx[0].get_engine("ops") == "d1"
+
+
 # ── LIVE PG16 TESTS (§2.5 #2, #4, #5 Mutation RED, #6, #7, #9, #10) ──────────
 
 
-@requires_live_pg16
+@pytest.mark.live_pg
 def test_live_pg16_atomic_batch_concurrency_cap_drain_and_crash_rollback() -> None:
     conn = _live_pg_connect()
     try:
@@ -611,8 +653,7 @@ def test_live_pg16_atomic_batch_concurrency_cap_drain_and_crash_rollback() -> No
                 with check_conn.cursor() as cur:
                     cur.execute(
                         "SELECT COUNT(*) FROM pg_stat_activity "
-                        "WHERE datname = %s AND state = 'idle in transaction'",
-                        (LIVE_PG_DB,),
+                        "WHERE datname = current_database() AND state = 'idle in transaction'"
                     )
                     assert cur.fetchone()[0] == 0, "Lingering idle-in-transaction session detected after crash!"
             finally:
@@ -687,7 +728,7 @@ def test_live_pg16_atomic_batch_concurrency_cap_drain_and_crash_rollback() -> No
         pool.close_all()
 
 
-@requires_live_pg16
+@pytest.mark.live_pg
 def test_live_pg16_commit_failure_is_an_error_and_statement_timeout_applies() -> None:
     conn = _live_pg_connect()
     try:
@@ -732,14 +773,13 @@ def test_live_pg16_commit_failure_is_an_error_and_statement_timeout_applies() ->
         conn.close()
 
 
+@pytest.mark.live_pg
 def test_live_pg16_e2e_node_rest_d1_screener_rw_mixed_routing_and_atomic_ops_pg(tmp_path: Path) -> None:
     """End-to-end live PG16 test driving REAL Node (`RestD1Database` + `runWithDbRouting` + `databaseForDataDomain`)
-    through Python `LocalPgD1ProxyServer` -> `pg_d1_adapter` -> live PG16 (`sv_test_988node`),
+    through Python `LocalPgD1ProxyServer` -> `pg_d1_adapter` -> live PG16 (`CLOUDSQL_TEST_PG_DSN`),
     PLUS a mock Cloudflare D1 server for a `d1` domain in the same mixed-routing run!
     """
-    tsx_bin = WORKER_ROOT / "node_modules" / ".bin" / "tsx"
-    if not tsx_bin.is_file():
-        pytest.skip("worker/node_modules/.bin/tsx not installed")
+    tsx_bin = _require_worker_tsx()
 
     # Seed realistic screener + atomic tables on live PG16
     conn = _live_pg_connect()
@@ -1016,16 +1056,14 @@ main().catch((err) => {{ console.error(err); process.exit(1) }})
         mock_cf.server_close()
 
 
-@requires_live_pg16
+@pytest.mark.live_pg
 def test_live_pg16_mutation_red_write_no_retry_on_commit_then_disconnect(tmp_path: Path) -> None:
     """SPEC §2.5 #5 & #9 live PG16 test:
     When the proxy commits a non-idempotent INSERT to PG16 and then drops the TCP socket before
     sending HTTP 200, real Node `RestD1Database` MUST NOT retry the write (exactly 1 row in PG16
     and `d1CommitOutcome === 'commit_unknown'`).
     """
-    tsx_bin = WORKER_ROOT / "node_modules" / ".bin" / "tsx"
-    if not tsx_bin.is_file():
-        pytest.skip("worker/node_modules/.bin/tsx not installed")
+    tsx_bin = _require_worker_tsx()
 
     conn = _live_pg_connect()
     try:

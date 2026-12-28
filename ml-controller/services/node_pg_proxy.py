@@ -28,6 +28,7 @@ Invariants:
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hmac
 import json
 import logging
@@ -42,7 +43,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from pg_mirror import apply as pg_mirror_apply
+from services.pg_env_sanitize import strip_pg_env
 from services.pg_d1_adapter import (
     MAX_POOL_CONNECTIONS,
     PgConnectionPool,
@@ -66,6 +67,7 @@ from services.pg_native_routing import (
     PgExecutionError,
     VALID_DOMAINS,
     current_flow_routing,
+    flow_routing_scope,
 )
 
 logger = logging.getLogger("node_pg_proxy")
@@ -279,8 +281,10 @@ class LocalPgD1ProxyServer:
         server = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self._server = server
         self._port = int(server.server_address[1])
+        # Propagate caller contextvars (including frozen FlowRoutingContext) into the server thread.
         thread = threading.Thread(
-            target=server.serve_forever,
+            target=contextvars.copy_context().run,
+            args=(server.serve_forever,),
             kwargs={"poll_interval": 0.05},
             name=f"node-pg-proxy-{self._port}",
             daemon=True,
@@ -438,34 +442,35 @@ class LocalPgD1ProxyServer:
             self._inflight += 1
 
         try:
-            if not self._authenticate(handler):
-                self._send_redacted_error(handler, 401, code="proxy_unauthorized", d1_code=10000)
-                return
+            with flow_routing_scope(self._routing_ctx):
+                if not self._authenticate(handler):
+                    self._send_redacted_error(handler, 401, code="proxy_unauthorized", d1_code=10000)
+                    return
 
-            match = _D1_REST_PATH_RE.match(handler.path.split("?", 1)[0])
-            if not match:
-                self._send_redacted_error(handler, 404, code="proxy_endpoint_not_found")
-                return
+                match = _D1_REST_PATH_RE.match(handler.path.split("?", 1)[0])
+                if not match:
+                    self._send_redacted_error(handler, 404, code="proxy_endpoint_not_found")
+                    return
 
-            _account_id, database_id, endpoint = match.groups()
-            domain = self._resolve_pg_domain(database_id, handler.headers.get("X-SV-Domain"))
-            if domain is None:
-                self._send_redacted_error(handler, 403, code="proxy_domain_not_pg")
-                return
+                _account_id, database_id, endpoint = match.groups()
+                domain = self._resolve_pg_domain(database_id, handler.headers.get("X-SV-Domain"))
+                if domain is None:
+                    self._send_redacted_error(handler, 403, code="proxy_domain_not_pg")
+                    return
 
-            body = self._read_json_body(handler)
-            if body is None:
-                return
+                body = self._read_json_body(handler)
+                if body is None:
+                    return
 
-            if endpoint == "raw":
-                self._execute_raw_request(handler, domain, body)
-            elif endpoint == "pg-registered":
-                self._execute_pg_registered_request(handler, domain, body)
-            else:
-                if "batch" in body:
-                    self._execute_batch_request(handler, domain, body)
+                if endpoint == "raw":
+                    self._execute_raw_request(handler, domain, body)
+                elif endpoint == "pg-registered":
+                    self._execute_pg_registered_request(handler, domain, body)
                 else:
-                    self._execute_single_query_request(handler, domain, body)
+                    if "batch" in body:
+                        self._execute_batch_request(handler, domain, body)
+                    else:
+                        self._execute_single_query_request(handler, domain, body)
         except PgSqlMissingError as exc:
             self._send_redacted_error(
                 handler,
@@ -745,7 +750,7 @@ class NodePgProxySession:
         if not self.proxy_active:
             return dict(base_child_env)
         saved_spool = None if self.learning_is_pg else base_child_env.get("PG_MIRROR_SPOOL")
-        child_env = pg_mirror_apply.strip_pg_env(base_child_env)
+        child_env = strip_pg_env(base_child_env)
         if saved_spool is not None:
             child_env["PG_MIRROR_SPOOL"] = saved_spool
         assert self.url is not None and self._token is not None and self.routing_json is not None

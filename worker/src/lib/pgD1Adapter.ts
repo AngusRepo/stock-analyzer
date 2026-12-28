@@ -1074,7 +1074,15 @@ interface DbRoutingScopeState {
 
 const routingStorage = new AsyncLocalStorage<DbRoutingScopeState>()
 
-// Isolate-level telemetry & strict-mode cache (for unscoped fallback enforcement)
+// Isolate-level telemetry, 30s routing cache & strict-mode cache (for unscoped fallback enforcement)
+export const DB_ROUTING_CACHE_TTL_MS = 30_000
+interface CachedRoutingSnapshot {
+  readonly strict: boolean
+  readonly domains: Readonly<Record<DataDomain, DomainRoutingSlot>>
+  readonly cachedAt: number
+}
+let _routingConfigCache = new WeakMap<KVNamespace, CachedRoutingSnapshot>()
+let _routingClock: () => number = () => performance.now()
 let _cachedStrictMode: boolean | null = null
 let _strictModeExplicitOverride: boolean | null = null
 let _strictRefreshInFlight = false
@@ -1113,6 +1121,10 @@ export function setDbRoutingStrictForTesting(enabled: boolean | null): void {
   if (enabled !== null) _cachedStrictMode = enabled
 }
 
+export function setDbRoutingClockForTesting(clock: (() => number) | null): void {
+  _routingClock = clock ?? (() => performance.now())
+}
+
 export function setDbRoutingTelemetrySink(
   sink: ((metric: string, detail: { entry: string; domain: DataDomain }) => void) | null,
 ): void {
@@ -1130,7 +1142,11 @@ export function resetDbRoutingScopeMissingCounts(): void {
   _strictModeExplicitOverride = null
   _strictRefreshedAt = -Infinity
   _lastGoodPg.clear()
+  _routingConfigCache = new WeakMap<KVNamespace, CachedRoutingSnapshot>()
+  _routingClock = () => performance.now()
 }
+
+type KvReadOutcome = { readonly ok: true; readonly raw: string | null } | { readonly ok: false }
 
 /** One retry: a single failed KV read must not change what the invocation does. */
 async function readKvText(kv: KVNamespace, key: string): Promise<string | null> {
@@ -1138,6 +1154,14 @@ async function readKvText(kv: KVNamespace, key: string): Promise<string | null> 
     return await kv.get(key, 'text')
   } catch {
     return await kv.get(key, 'text')
+  }
+}
+
+async function readKvTextSettled(kv: KVNamespace, key: string): Promise<KvReadOutcome> {
+  try {
+    return { ok: true, raw: await readKvText(kv, key) }
+  } catch {
+    return { ok: false }
   }
 }
 
@@ -1179,8 +1203,9 @@ function triggerBackgroundStrictRefresh(kv: KVNamespace | undefined): void {
     return
   }
   // Unscoped callers may loop over thousands of lookups (Node job runners): at most one refresh a minute.
-  if (performance.now() - _strictRefreshedAt < 60_000) return
-  _strictRefreshedAt = performance.now()
+  const now = _routingClock()
+  if (now - _strictRefreshedAt < 60_000) return
+  _strictRefreshedAt = now
   _strictRefreshInFlight = true
   Promise.resolve()
     .then(() => kv.get(DB_ROUTING_STRICT_KV_KEY, 'text'))
@@ -1257,99 +1282,165 @@ async function readRoutingStateOnce(
 
   const kv = env?.KV
   const failClosed = pgMayBeInUse(env, options)
-  let strict = _strictModeExplicitOverride ?? _cachedStrictMode ?? failClosed
-  if (kv && typeof kv.get === 'function') {
-    try {
-      const strictRaw = await readKvText(kv, DB_ROUTING_STRICT_KV_KEY)
-      if (_strictModeExplicitOverride === null) {
-        strict = parseDbRoutingStrictRaw(strictRaw)
-        _cachedStrictMode = strict
-      }
-    } catch {
-      // Unreadable: keep the last value seen by this isolate, else the deploy-time marker.
+  const hyperdrive = options.hyperdriveBinding ?? (env as Partial<Bindings> | undefined)?.HYPERDRIVE
+
+  // Card #988 SA #3: No Hyperdrive binding and no DB_ROUTING_STRICT marker -> PG cannot be active,
+  // so D1 mode performs 0 KV reads (zero latency / KV read cost before PG is wired).
+  if (!failClosed && _strictModeExplicitOverride === null) {
+    const d1Slots = {} as Record<DataDomain, DomainRoutingSlot>
+    for (const domain of PG_ADAPTER_DOMAINS) {
+      d1Slots[domain] = { decision: d1Decision(domain), error: null }
+    }
+    return {
+      entryName,
+      strict: false,
+      domains: Object.freeze(d1Slots),
+      hyperdrive: undefined,
+      clientFactory: options.clientFactory ?? createDefaultPgClient,
+      registry: options.registry,
+      readOnly: options.readOnly === true,
+      transportMode: 'hyperdrive',
+      connection: null,
+      adapters: {},
     }
   }
 
+  const hasKv = Boolean(kv && typeof kv.get === 'function')
+  const now = _routingClock()
+
+  // Card #988 SA #1: Per-isolate 30s cache keyed by KVNamespace. A request captures a frozen
+  // snapshot at entry so routing never flips mid-request even if the cache expires later.
+  if (hasKv && kv && _strictModeExplicitOverride === null) {
+    const cached = _routingConfigCache.get(kv)
+    if (cached) {
+      if (now - cached.cachedAt < DB_ROUTING_CACHE_TTL_MS) {
+        return {
+          entryName,
+          strict: cached.strict,
+          domains: cached.domains,
+          hyperdrive,
+          clientFactory: options.clientFactory ?? createDefaultPgClient,
+          registry: options.registry,
+          readOnly: options.readOnly === true,
+          transportMode: 'hyperdrive',
+          connection: null,
+          adapters: {},
+        }
+      }
+      // Expired: evict immediately so a subsequent KV failure can never serve stale cache as success.
+      _routingConfigCache.delete(kv)
+    }
+  }
+
+  let strict = _strictModeExplicitOverride ?? _cachedStrictMode ?? failClosed
   const slots = {} as Record<DataDomain, DomainRoutingSlot>
-  await Promise.all(
-    PG_ADAPTER_DOMAINS.map(async (domain) => {
-      if (!kv || typeof kv.get !== 'function') {
-        slots[domain] = strict
-          ? { decision: null, error: new DomainRoutingConfigError('routing_kv_binding_missing', domain) }
-          : {
-              decision: Object.freeze({
-                domain,
-                engine: 'd1' as const,
-                rawMode: 'd1' as const,
-                updatedAt: null,
-                releaseRef: null,
-              }),
-              error: null,
-            }
-        return
+
+  if (!hasKv || !kv) {
+    for (const domain of PG_ADAPTER_DOMAINS) {
+      slots[domain] = strict
+        ? { decision: null, error: new DomainRoutingConfigError('routing_kv_binding_missing', domain) }
+        : { decision: d1Decision(domain), error: null }
+    }
+    return {
+      entryName,
+      strict,
+      domains: Object.freeze(slots),
+      hyperdrive,
+      clientFactory: options.clientFactory ?? createDefaultPgClient,
+      registry: options.registry,
+      readOnly: options.readOnly === true,
+      transportMode: 'hyperdrive',
+      connection: null,
+      adapters: {},
+    }
+  }
+
+  // Card #988 SA #2: Read all 8 KV keys (db:routing:strict + 7 domains) concurrently in ONE batch.
+  const [strictOutcome, ...domainOutcomes] = await Promise.all([
+    readKvTextSettled(kv, DB_ROUTING_STRICT_KV_KEY),
+    ...PG_ADAPTER_DOMAINS.map((domain) => readKvTextSettled(kv, pgNativeRoutingKvKey(domain))),
+  ])
+
+  if (strictOutcome.ok && _strictModeExplicitOverride === null) {
+    strict = parseDbRoutingStrictRaw(strictOutcome.raw)
+    _cachedStrictMode = strict
+  }
+
+  const readCompletedAt = _routingClock()
+  let allClean = strictOutcome.ok
+
+  for (let i = 0; i < PG_ADAPTER_DOMAINS.length; i += 1) {
+    const domain = PG_ADAPTER_DOMAINS[i]
+    const outcome = domainOutcomes[i]
+    if (!outcome.ok) {
+      allClean = false
+      const lastGood = _lastGoodPg.get(domain)
+      if (lastGood && readCompletedAt - lastGood.at <= LAST_GOOD_PG_MAX_AGE_MS) {
+        slots[domain] = { decision: lastGood.decision, error: null }
+        continue
       }
-      let raw: string | null = null
-      try {
-        raw = await readKvText(kv, pgNativeRoutingKvKey(domain))
-      } catch {
-        const lastGood = _lastGoodPg.get(domain)
-        if (lastGood && performance.now() - lastGood.at <= LAST_GOOD_PG_MAX_AGE_MS) {
-          slots[domain] = { decision: lastGood.decision, error: null }
-          return
-        }
-        if (!strict && !failClosed) {
-          console.warn(`[pgD1Adapter] routing_config_unreadable:${domain} entry=${entryName} engine=d1`)
-          slots[domain] = { decision: d1Decision(domain, 'kv_unreadable_pg_not_enabled'), error: null }
-          return
-        }
+      if (!strict && !failClosed) {
+        console.warn(`[pgD1Adapter] routing_config_unreadable:${domain} entry=${entryName} engine=d1`)
+        slots[domain] = { decision: d1Decision(domain, 'kv_unreadable_pg_not_enabled'), error: null }
+        continue
+      }
+      slots[domain] = {
+        decision: null,
+        error: new DomainRoutingConfigError('routing_config_unreadable', domain),
+      }
+      continue
+    }
+
+    const raw = outcome.raw
+    if (raw == null || raw.trim() === '') {
+      if (strict) {
+        allClean = false
         slots[domain] = {
           decision: null,
-          error: new DomainRoutingConfigError('routing_config_unreadable', domain),
+          error: new DomainRoutingConfigError('routing_config_missing', domain),
         }
-        return
-      }
-      if (raw == null || raw.trim() === '') {
-        if (strict) {
-          slots[domain] = {
-            decision: null,
-            error: new DomainRoutingConfigError('routing_config_missing', domain),
-          }
-        } else {
-          slots[domain] = {
-            decision: Object.freeze({
-              domain,
-              engine: 'd1' as const,
-              rawMode: 'd1' as const,
-              updatedAt: null,
-              releaseRef: null,
-            }),
-            error: null,
-          }
-        }
-        return
-      }
-      try {
-        const decision = parseDomainRoutingRaw(domain, raw)
-        if (decision.engine === 'pg') _lastGoodPg.set(domain, { decision, at: performance.now() })
-        else _lastGoodPg.delete(domain)
-        slots[domain] = { decision, error: null, fromKv: true }
-      } catch (err) {
+      } else {
         slots[domain] = {
-          decision: null,
-          error:
-            err instanceof DomainRoutingConfigError
-              ? err
-              : new DomainRoutingConfigError('routing_config_invalid_shape', domain),
+          decision: d1Decision(domain),
+          error: null,
         }
       }
-    }),
-  )
+      continue
+    }
+
+    try {
+      const decision = parseDomainRoutingRaw(domain, raw)
+      if (decision.engine === 'pg') _lastGoodPg.set(domain, { decision, at: readCompletedAt })
+      else _lastGoodPg.delete(domain)
+      slots[domain] = { decision, error: null, fromKv: true }
+    } catch (err) {
+      allClean = false
+      slots[domain] = {
+        decision: null,
+        error:
+          err instanceof DomainRoutingConfigError
+            ? err
+            : new DomainRoutingConfigError('routing_config_invalid_shape', domain),
+      }
+    }
+  }
+
+  const frozenSlots = Object.freeze(slots)
+  if (allClean && _strictModeExplicitOverride === null) {
+    _routingConfigCache.set(kv, {
+      strict,
+      domains: frozenSlots,
+      cachedAt: readCompletedAt,
+    })
+  } else {
+    _routingConfigCache.delete(kv)
+  }
 
   return {
     entryName,
     strict,
-    domains: Object.freeze(slots),
-    hyperdrive: options.hyperdriveBinding ?? (env as Partial<Bindings> | undefined)?.HYPERDRIVE,
+    domains: frozenSlots,
+    hyperdrive,
     clientFactory: options.clientFactory ?? createDefaultPgClient,
     registry: options.registry,
     readOnly: options.readOnly === true,
@@ -1549,7 +1640,8 @@ export function resolvePgD1AdapterForDomain(
     if (effectiveStrictFlag(env)) {
       throw new DbRoutingScopeMissingError(entry, domain)
     }
-    triggerBackgroundStrictRefresh(env?.KV)
+    // No Hyperdrive binding and no DB_ROUTING_STRICT marker: PG cannot be active, so D1 mode reads no KV here.
+    if (pgMayBeInUse(env, {})) triggerBackgroundStrictRefresh(env?.KV)
     return null
   }
 

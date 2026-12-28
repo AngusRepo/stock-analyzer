@@ -3,6 +3,8 @@ import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { evaluatePortfolioExitRisk, pollIntradayStopLoss, runEODExit } from './paperExitTasks'
+import { runIntradayCheck } from './paperEntryTasks'
+import { persistPendingBuyActiveState } from './pendingBuyStore'
 import { buildPortfolioDeRiskPlan } from './portfolioDeRisk'
 import { putIntradayPrice } from './paperIntradayPriceCache'
 import { fiveSlotHoldingWeaknessScore } from './fiveSlotCapitalAllocator'
@@ -253,7 +255,7 @@ function setupScenario(opts: ScenarioOpts) {
     seedIntradayCache,
     sells: () => f.sqls.paper.prepare("SELECT symbol, shares, price, note FROM paper_orders WHERE side='sell' ORDER BY id").all() as Array<{ symbol: string; shares: number; price: number; note: string }>,
     p9Rows: () => f.sqls.paper.prepare('SELECT trade_date, peak_nav, last_nav, halted FROM paper_intraday_nav_risk_v1').all() as Array<{ trade_date: string; peak_nav: number; last_nav: number; halted: number }>,
-    events: () => f.sqls.paper.prepare('SELECT symbol, event_type, status, reason, detail_json, source FROM paper_execution_events ORDER BY id').all() as Array<{ symbol: string | null; event_type: string; status: string; reason: string; detail_json: string | null; source: string | null }>,
+    events: () => f.sqls.paper.prepare('SELECT symbol, side, event_type, status, reason, detail_json, source FROM paper_execution_events ORDER BY id').all() as Array<{ symbol: string | null; side: string | null; event_type: string; status: string; reason: string; detail_json: string | null; source: string | null }>,
     audits: () => f.sqls.execution.prepare('SELECT trigger_event, decision, halt, risk_state_json FROM risk_audit_log ORDER BY id').all() as Array<{ trigger_event: string; decision: string; halt: number; risk_state_json: string }>,
   }
 }
@@ -407,6 +409,7 @@ test('E.1 fallback priority: today intraday_last > prev_close > missing evidence
       missing: ['2206'],
       risk: RED_RISK,
       prevClose: { '2206': 38 },
+      p9Row: { peakNav: 500_000, lastNav: 500_000, halted: 0 },
     })
     try {
       const res = (await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, RED_RISK))).result
@@ -428,6 +431,7 @@ test('E.1 fallback priority: today intraday_last > prev_close > missing evidence
       missing: ['2206'],
       risk: RED_RISK,
       prevClose: { '2206': 38 },
+      p9Row: { peakNav: 500_000, lastNav: 500_000, halted: 0 },
       intradayCache: {
         '2206': {
           price: 49,
@@ -773,5 +777,328 @@ test('E.9 parity: all holdings with live quotes produce bit-for-bit identical pl
     const parsedState = JSON.parse(intradayAudit.risk_state_json)
     assert.equal(parsedState.valuationSubstitutes, undefined)
     assert.equal(parsedState.evidenceNotes, undefined)
+  } finally { s.f.close() }
+})
+
+test('E.3: a prev_close round never seeds or raises the P9 peak, so an overnight gap is not an intraday drawdown', async () => {
+  const live = (s: ReturnType<typeof setupScenario>, px: Record<string, number>, iso: string) => {
+    s.f.ports.nowMs = Date.parse(iso)
+    s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+      if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+        return Response.json({ data: Object.fromEntries((body.symbols ?? []).map((x: string) => [x, makeBrokerQuote(s.f.ports.nowMs, x, px[x], lot)])) })
+      }
+      const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+      return m ? Response.json({ data: makeBrokerQuote(s.f.ports.nowMs, m[2], px[m[2]], lot) }) : new Response('x', { status: 404 })
+    }
+  }
+  const opened = { '2330': 99.5, '2206': 36, '2454': 72 }
+  // No peak yet: 09:01 has one live quote, 09:03 the other two open 10% below the previous close.
+  // seeded peak: a committed peak of 480k must not be raised to 490k by the prev_close marks either.
+  for (const p9Row of [undefined, { peakNav: 480_000, lastNav: 480_000, halted: 0 as const }]) {
+    const s = setupScenario({
+      px: { '2330': 100, '2206': 40, '2454': 80 },
+      missing: ['2206', '2454'],
+      cash: 50_000,
+      nowIso: `${TRADE_DATE}T09:01:00+08:00`,
+      risk: BASE_RISK,
+      prevClose: { '2206': 40, '2454': 80 },
+      p9Row,
+    })
+    try {
+      await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+      assert.equal(s.p9Rows()[0]?.peak_nav, p9Row?.peakNav)
+      live(s, opened, `${TRADE_DATE}T09:03:00+08:00`)
+      await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+      assert.equal(s.p9Rows()[0].peak_nav, p9Row?.peakNav ?? 465_000)
+      assert.equal(s.p9Rows()[0].halted, 0)
+      assert.ok(s.sells().every((o) => !o.note.includes('PortfolioRisk')), 'no account liquidation on an overnight gap')
+    } finally { s.f.close() }
+  }
+})
+
+test('E.9: a latched P9 with every quote live records one P9 reason, as before Card #1017', async () => {
+  const s = setupScenario({
+    px: { '2330': 100, '2206': 40, '2454': 80 },
+    cash: 550_000,
+    risk: BASE_RISK,
+    p9Row: { peakNav: 1_000_000, lastNav: 900_000, halted: 1 },
+  })
+  try {
+    await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+    const state = JSON.parse(s.audits()[0].risk_state_json)
+    assert.deepEqual(state.haltReasons, [`[P9] P9 intraday drawdown halt latched for ${TRADE_DATE}: 1.00%`])
+    assert.equal(state.reason, `P9 intraday drawdown halt latched for ${TRADE_DATE}: 1.00%`)
+  } finally { s.f.close() }
+})
+
+test('unified helper: other-day cache, dead connection lock, and no L4 NAV from substitute prices', async () => {
+  const px = { '2330': 100, '2206': 40, '2454': 80 }
+  const evaluate = async (opts: Partial<ScenarioOpts>, dead: string[] = []) => {
+    const s = setupScenario({ px, risk: RED_RISK, prevClose: { '2206': 38 }, ...opts })
+    try {
+      await withPaperExecutionScope(s.f.ports, () => s.seedIntradayCache())
+      const quoteMap = new Map(Object.entries(px).filter(([sym]) => !(opts.missing ?? []).includes(sym)).map(([sym, price]) => [sym, {
+        last: price, source: 'shioaji' as const, ...(dead.includes(sym) ? { connectionAlive: false } : {}),
+      }]))
+      return (await withPaperExecutionScope(s.f.ports, () => evaluatePortfolioExitRisk(s.f.env, {
+        mode: 'intraday', sessionDate: TRADE_DATE, quoteMap, cfg: s.f.cfg, baseRisk: RED_RISK,
+        positions: s.f.sqls.paper.prepare('SELECT * FROM paper_positions WHERE account_id=1').all() as any[],
+      }))).result
+    } finally { s.f.close() }
+  }
+  // 14h50m old: inside the cache lifetime, but not today's trade.
+  const otherDay = await evaluate({ missing: ['2206'],
+    intradayCache: { '2206': { price: 49, quoteTime: '2026-09-13T20:00:00+08:00', updatedAt: '2026-09-13T12:00:00Z' } } })
+  assert.deepEqual(otherDay.substituteValuations.map((v) => [v.source, v.price]), [['prev_close', 38]])
+  assert.equal(otherDay.l4CurrentNav, null, 'L4 targets are never sized on a substitute NAV')
+
+  const dead = await evaluate({}, ['2206'])
+  assert.deepEqual(dead.missingQuotePositions.map((p) => p.symbol), ['2206'])
+  assert.ok(dead.deRiskPlan?.required && dead.deRiskPlan.reductions['2206'] === undefined, 'a dead-connection holding is not sold this round')
+
+  const live = await evaluate({})
+  assert.ok(live.deRiskPlan!.reductions['2206'] > 0, 'control: with a live quote the weakest holding is reduced')
+  assert.equal(live.l4CurrentNav, 490_000)
+})
+
+test('SA 12/28 entry-side P9 peak guard: prev_close fallback on entry never seeds or raises peak, continues buy flow, and all-quoted entry writes exact main peak', async () => {
+  const px = { '2330': 100, '2206': 40, '2454': 80 }
+  const opened = { '2330': 99.5, '2206': 36, '2454': 72 }
+
+  const setupEntryScenario = async (opts: {
+    missing?: string[]
+    p9Row?: { peakNav: number; lastNav: number; halted: 0 | 1 }
+    livePx?: Record<string, number>
+  }) => {
+    const s = setupScenario({
+      px: opts.livePx ?? px,
+      missing: opts.missing,
+      cash: 50_000,
+      nowIso: `${TRADE_DATE}T09:01:00+08:00`,
+      prevClose: { '2330': 100, '2206': 40, '2454': 80 },
+      eodMarketRiskLevel: 'green',
+      p9Row: opts.p9Row,
+    })
+    // Seed pending buy symbol 2317 (not currently held) with a live quote and fresh corporate/restriction metadata.
+    s.f.sqls.core.prepare('INSERT INTO stocks(id,symbol,name,market,listing_market) VALUES(99,?,?,?,?)')
+      .run('2317', '2317', 'TWSE', 'TWSE')
+    s.f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,volume) VALUES(99,?,?,?,?,?,?)')
+      .run(PREV_TRADE_DATE, 100, 100, 100, 100, 50_000)
+    const checkedAt = `${TRADE_DATE}T00:30:00Z`
+    s.f.kvs.set(OFFICIAL_RESTRICTION_CHECKED_AT_KEY, checkedAt)
+    s.f.kvs.set(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY, JSON.stringify({
+      trade_date: TRADE_DATE,
+      status: 'success',
+      checked_at: checkedAt,
+      source_dates: { 'official.twse_halt': TRADE_DATE, 'official.tpex_halt': TRADE_DATE },
+      source_failed_at: {},
+    }))
+    s.f.kvs.set(`market:corporate_actions:v1:${TRADE_DATE}`, JSON.stringify({
+      schema_version: 'paper-corporate-source-v1',
+      session_date: TRADE_DATE,
+      observed_at: checkedAt,
+      source_checksum: '0'.repeat(64),
+      covered_symbols: ['2330', '2206', '2454', '2317'],
+      actions: [],
+      suspensions: [],
+      blockers: {},
+      tax_basis: 'gross_before_personal_tax',
+    }))
+    const origFetch = s.f.ports.fetchFrozen
+    const missingSet = new Set(opts.missing ?? [])
+    const priceTable: Record<string, number> = { ...(opts.livePx ?? px), '2317': 100 }
+    s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      const req: string[] = body.symbols ?? []
+      const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+      if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+        const live = req.filter((sym) => !missingSet.has(sym) && priceTable[sym] != null)
+        return Response.json({
+          data: Object.fromEntries(live.map((sym) => [sym, makeBrokerQuote(s.f.ports.nowMs, sym, priceTable[sym], lot)])),
+        })
+      }
+      const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+      if (m && !missingSet.has(m[2]) && priceTable[m[2]] != null) {
+        return Response.json({ data: makeBrokerQuote(s.f.ports.nowMs, m[2], priceTable[m[2]], lot) })
+      }
+      return origFetch(input, init)
+    }
+    await withPaperExecutionScope(s.f.ports, () => persistPendingBuyActiveState(s.f.env, TRADE_DATE, [{
+      symbol: '2317',
+      name: '2317',
+      signal: 'BUY',
+      confidence: 0.85,
+      score: 80,
+      ml_entry_price: 100,
+      ml_stop_loss: 92,
+      ml_target1: 115,
+      ml_target2: 125,
+      atr14: 2,
+      reason: 'fixture',
+      watch_points: JSON.stringify({ entry_low: 99, entry_high: 101 }),
+    } as any]))
+    return s
+  }
+
+  // (a) Entry runs first at 09:01 (2 holdings 2206/2454 use prev_close fallback, 2330 quoted) ->
+  //     exit runs next at 09:03 (those 2 gap down 10%, 2330 drops 0.5%) -> P9 does NOT trigger and 2330 is NOT sold!
+  //     Also verify both no-peak-yet AND pre-existing committed peak (480k): entry never seeds or raises peak,
+  //     and never turns into p9_state_unavailable halt!
+  for (const p9Row of [undefined, { peakNav: 480_000, lastNav: 480_000, halted: 0 as const }]) {
+    const s = await setupEntryScenario({ missing: ['2206', '2454'], p9Row })
+    try {
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.equal(
+        s.p9Rows()[0]?.peak_nav,
+        p9Row?.peakNav,
+        'entry with prev_close fallback must never seed or raise P9 peak',
+      )
+      assert.equal(
+        s.events().filter((e) => e.reason === 'p9_state_unavailable' || e.reason === 'p9_intraday_drawdown_halt').length,
+        0,
+        'entry with no peak yet (or NAV above existing peak) must NOT halt buy as P9 unavailable',
+      )
+
+      // 09:03: all 3 holdings now have live quotes (2206/2454 gap down -10%, 2330 -0.5%).
+      s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T09:03:00+08:00`)
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+          return Response.json({
+            data: Object.fromEntries((body.symbols ?? []).filter((x: string) => opened[x as keyof typeof opened] != null)
+              .map((x: string) => [x, makeBrokerQuote(s.f.ports.nowMs, x, opened[x as keyof typeof opened], lot)])),
+          })
+        }
+        const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+        const price = m ? opened[m[2] as keyof typeof opened] : undefined
+        return m && price != null ? Response.json({ data: makeBrokerQuote(s.f.ports.nowMs, m[2], price, lot) }) : new Response('x', { status: 404 })
+      }
+      await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, BASE_RISK))
+      assert.equal(s.p9Rows()[0].peak_nav, p9Row?.peakNav ?? 465_000)
+      assert.equal(s.p9Rows()[0].halted, 0, 'P9 must NOT trigger on overnight gap after entry ran with prev_close')
+      assert.ok(s.sells().every((o) => o.symbol !== '2330'), '3rd holding (2330, -0.5%) must NOT be sold')
+    } finally { s.f.close() }
+  }
+
+  // (a2) Entry-side line 1184 with prev_close fallback CAN still compare against an existing committed peak and trigger P9!
+  //      Earlier today peak reached 520k (yesterday close 490k). During pollIntradayStopLoss, 2330=105 (NAV=500k, dd=3.85% < 5%,
+  //      exit does NOT trigger P9); during entry's holding quote fetch, 2330 drops to 97.5 (NAV=485k: only -1.02% vs yesterday 490k
+  //      so P8 passes, while drawdown vs 520k peak is 6.73% >= 5%) -> ENTRY line 1184 itself triggers P9!
+  {
+    const s = await setupEntryScenario({
+      missing: ['2206', '2454'],
+      p9Row: { peakNav: 520_000, lastNav: 520_000, halted: 0 },
+    })
+    try {
+      let holdingFetchCount = 0
+      const baseFetch = s.f.ports.fetchFrozen
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const req: string[] = body.symbols ?? []
+        const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url) && req.includes('2330')) {
+          holdingFetchCount++
+          const px2330 = holdingFetchCount >= 2 ? 97.5 : 105
+          return Response.json({ data: { '2330': makeBrokerQuote(s.f.ports.nowMs, '2330', px2330, lot) } })
+        }
+        return baseFetch(input, init)
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.ok(holdingFetchCount >= 2, 'must have executed both exit and entry holding quote fetches')
+      assert.equal(s.p9Rows()[0].peak_nav, 520_000, 'peak must stay at 520k')
+      assert.equal(s.p9Rows()[0].last_nav, 485_000, 'entry must evaluate NAV=485k with 2330=97.5 + prev_close fallbacks')
+      assert.equal(s.p9Rows()[0].halted, 1, 'entry P9 must trigger against existing committed peak even with prev_close fallback')
+      assert.ok(
+        s.events().some((e) => e.side === 'buy' && e.reason === 'p9_intraday_drawdown_halt'),
+        'pending buy must be halted with p9_intraday_drawdown_halt by entry-side checkP9IntradayDrawdown',
+      )
+    } finally { s.f.close() }
+  }
+
+  // (b) When ALL holdings have live quotes, entry itself writes the EXACT same intraday peak as main!
+  //     During exit poll 2330=100 (NAV=490k), during entry poll 2330=105 (NAV=500k) -> entry raises peak to 500,000!
+  {
+    const s = await setupEntryScenario({ missing: [] })
+    try {
+      let holdingFetchCount = 0
+      const baseFetch = s.f.ports.fetchFrozen
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const req: string[] = body.symbols ?? []
+        const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url) && req.includes('2330')) {
+          holdingFetchCount++
+          const livePx: Record<string, number> = { '2330': holdingFetchCount >= 2 ? 105 : 100, '2206': 40, '2454': 80 }
+          return Response.json({
+            data: Object.fromEntries(req.filter((sym) => livePx[sym] != null)
+              .map((sym) => [sym, makeBrokerQuote(s.f.ports.nowMs, sym, livePx[sym], lot)])),
+          })
+        }
+        return baseFetch(input, init)
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.ok(holdingFetchCount >= 2, 'must have executed both exit and entry holding quote fetches')
+      assert.equal(s.p9Rows().length, 1, 'all-quoted entry must write P9 row')
+      assert.equal(s.p9Rows()[0].peak_nav, 500_000, 'all-quoted entry must write exact same intraday peak (500,000) as main')
+      assert.equal(s.p9Rows()[0].halted, 0)
+    } finally { s.f.close() }
+  }
+})
+
+test('SA 12/28 substitute-price snapshot_audit dedup: 3 rounds with same missing set emit 1 record; round 4 with changed set emits 2nd', async () => {
+  const px = { '2330': 100, '2206': 40, '2454': 80 }
+  const s = setupScenario({
+    px,
+    cash: 50_000,
+    risk: RED_RISK,
+    prevClose: { '2206': 40, '2454': 80 },
+    p9Row: { peakNav: 500_000, lastNav: 500_000, halted: 0 },
+  })
+  try {
+    const positions = s.f.sqls.paper.prepare('SELECT * FROM paper_positions WHERE account_id=1').all() as any[]
+    const runEval = async (missing: string[]) => {
+      const quoteMap = new Map(
+        Object.entries(px)
+          .filter(([sym]) => !missing.includes(sym))
+          .map(([sym, price]) => [sym, { last: price, source: 'shioaji' as const }]),
+      )
+      return (await withPaperExecutionScope(s.f.ports, () => evaluatePortfolioExitRisk(s.f.env, {
+        mode: 'intraday',
+        sessionDate: TRADE_DATE,
+        positions,
+        quoteMap,
+        cfg: s.f.cfg,
+        baseRisk: RED_RISK,
+        prevTradingDay: PREV_TRADE_DATE,
+      }))).result
+    }
+
+    // Rounds 1-3: same missing set ['2206'] -> only 1 snapshot_audit record written!
+    for (let round = 1; round <= 3; round++) {
+      s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T10:${50 + round}:00+08:00`)
+      const res = await runEval(['2206'])
+      assert.ok(res.deRiskPlan?.required, `round ${round}: de-risk must be required`)
+      const auditEvents = s.events().filter((e) => e.event_type === 'snapshot_audit')
+      assert.equal(auditEvents.length, 1, `round ${round}: same missing set ['2206'] must stay deduplicated at 1 record`)
+    }
+
+    // Round 4: missing set changes to ['2206', '2454'] -> 2nd snapshot_audit record written!
+    s.f.ports.nowMs = Date.parse(`${TRADE_DATE}T10:54:00+08:00`)
+    const res4 = await runEval(['2206', '2454'])
+    assert.ok(res4.deRiskPlan?.required, 'round 4: de-risk must be required')
+    const auditEventsAfter4 = s.events().filter((e) => e.event_type === 'snapshot_audit')
+    assert.equal(auditEventsAfter4.length, 2, 'round 4: changed missing set [2206,2454] must emit 2nd snapshot_audit record')
+    assert.deepEqual(
+      JSON.parse(auditEventsAfter4[1].detail_json!).substitute_prices.map((v: any) => v.symbol).sort(),
+      ['2206', '2454'],
+    )
   } finally { s.f.close() }
 })

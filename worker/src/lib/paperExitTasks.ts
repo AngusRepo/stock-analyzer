@@ -1182,6 +1182,10 @@ export async function evaluatePortfolioExitRisk(
         if (corporateBounds.complete && !hasNonHaltedSubstitutes) {
           l4CurrentNav = totalPortfolio
         }
+        // A previous-session close is not a price of today: when the holding later opens lower, the overnight gap would
+        // read as an intraday drawdown and P9 would empty the account. Such a round may trigger P9 against a peak that is
+        // already committed, but it never seeds or raises the peak.
+        const usesPrevSessionClose = substituteValuations.some((v) => v.via === 'prev_session_close')
         const riskConfig = await getRiskConfig(env.KV)
         const p9 = await checkP9IntradayDrawdown(
           paperDomainDatabase(env),
@@ -1191,13 +1195,19 @@ export async function evaluatePortfolioExitRisk(
           totalPortfolio,
           riskConfig,
           p9Deps,
-          totalPortfolio + corporateBounds.upper - corporateBounds.lower,
+          {
+            allowPeakUpdate: !usesPrevSessionClose,
+            currentNavUpperBound: totalPortfolio + corporateBounds.upper - corporateBounds.lower,
+          },
         )
         const p9CheckTriggered = Boolean(p9.state?.deRiskExistingPositions && p9.state.targetExposurePct === 0)
-        p9StatePresent = p9StatePresent || p9.state != null
+        p9StatePresent = p9Latched || p9.state != null
         p9NewlyTriggered = !p9Latched && p9CheckTriggered
         p9Triggered = p9Latched || p9CheckTriggered
-        effectivePortfolioRisk = mergeIntradayPortfolioRisk(effectivePortfolioRisk, p9.state)
+        // The check re-reads the latch, so its state replaces the earlier read (one P9 reason, as before Card #1017).
+        // Only a failed check keeps the latch that was already read.
+        effectivePortfolioRisk = mergeIntradayPortfolioRisk(
+          p9.evaluation || !p9Latched ? params.baseRisk : effectivePortfolioRisk, p9.state)
       }
 
       if (effectivePortfolioRisk.deRiskExistingPositions && effectivePortfolioRisk.targetExposurePct != null) {
@@ -1232,26 +1242,35 @@ export async function evaluatePortfolioExitRisk(
       + (missingValuationSymbols.length > 0 ? ` unvalued_locked=${missingValuationSymbols.join(',')}` : ''),
     )
     if (p9Triggered || deRiskPlan?.required) {
-      await recordPaperExecutionEvent(env, {
-        tradeDate: sessionDate,
-        symbol: null,
-        side: 'sell',
-        eventType: 'snapshot_audit',
-        status: p9Triggered ? 'p9_substitute_valuation' : 'derisk_substitute_valuation',
-        reason: p9Triggered ? 'p9_evaluated_with_substitute_prices' : 'derisk_evaluated_with_substitute_prices',
-        detail: {
-          mode,
-          p9_triggered: p9Triggered,
-          p9_newly_triggered: p9NewlyTriggered,
-          p9_latched: p9Latched,
-          substitute_prices: substituteValuations,
-          locked_symbols: [...lockedSymbols].sort(),
-          unvalued_missing_symbols: missingValuationSymbols,
-          de_risk_required: Boolean(deRiskPlan?.required),
-          de_risk_reductions: deRiskPlan?.reductions ?? {},
-        },
-        source: mode === 'eod' ? 'run_eod_exit' : 'poll_intraday_stop_loss',
-      })
+      const substituteAuditSymbols = [...new Set([
+        ...substituteValuations.map((v) => v.symbol),
+        ...(canRunLatchedP9PartialLiquidation ? missingValuationSymbols : []),
+      ])].sort()
+      const dedupKey = `paper:substitute_valuation_audit:${paperAccountId()}:${sessionDate}:${substituteAuditSymbols.join(',')}`
+      const alreadyRecorded = await env.KV.get(dedupKey).catch(() => null)
+      if (!alreadyRecorded) {
+        await recordPaperExecutionEvent(env, {
+          tradeDate: sessionDate,
+          symbol: null,
+          side: 'sell',
+          eventType: 'snapshot_audit',
+          status: p9Triggered ? 'p9_substitute_valuation' : 'derisk_substitute_valuation',
+          reason: p9Triggered ? 'p9_evaluated_with_substitute_prices' : 'derisk_evaluated_with_substitute_prices',
+          detail: {
+            mode,
+            p9_triggered: p9Triggered,
+            p9_newly_triggered: p9NewlyTriggered,
+            p9_latched: p9Latched,
+            substitute_prices: substituteValuations,
+            locked_symbols: [...lockedSymbols].sort(),
+            unvalued_missing_symbols: missingValuationSymbols,
+            de_risk_required: Boolean(deRiskPlan?.required),
+            de_risk_reductions: deRiskPlan?.reductions ?? {},
+          },
+          source: mode === 'eod' ? 'run_eod_exit' : 'poll_intraday_stop_loss',
+        })
+        await env.KV.put(dedupKey, '1', { expirationTtl: 36 * 3600 }).catch(() => undefined)
+      }
     }
   }
 

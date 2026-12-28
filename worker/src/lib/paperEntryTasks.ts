@@ -1181,9 +1181,22 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   {
     // Seed/evaluate NAV before ANY new entry, including empty accounts and uncertain retained rights.
-    const risk = await checkP9IntradayDrawdown(paperDomainDatabase(env), env.KV, paperAccountId(), today, totalPortfolio, riskCfg,
+    // When any holding uses previous-session close fallback (not today's live price), P9 may trigger
+    // against an already-committed peak, but MUST NOT seed or raise today's peak (otherwise an overnight
+    // gap down would read as an intraday drawdown). When no peak exists yet, skip writing and proceed.
+    const risk = await checkP9IntradayDrawdown(
+      paperDomainDatabase(env),
+      env.KV,
+      paperAccountId(),
+      today,
+      totalPortfolio,
+      riskCfg,
       { defaults: cb, effectiveBuy: cb.buyConfThreshold, effectiveSell: cb.sellConfThreshold },
-      totalPortfolio + corporateBounds.upper - corporateBounds.lower)
+      {
+        allowPeakUpdate: positionValuation.fallbackSymbols.length === 0,
+        currentNavUpperBound: totalPortfolio + corporateBounds.upper - corporateBounds.lower,
+      },
+    )
     if (risk.state?.halt) {
       const reason = risk.evaluation ? 'p9_intraday_drawdown_halt' : 'p9_state_unavailable'
       const detail = JSON.stringify({ lower: totalPortfolio,

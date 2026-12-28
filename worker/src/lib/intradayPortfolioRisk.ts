@@ -124,16 +124,31 @@ export async function readP9IntradayHalt(
   } catch { return unavailableP9Risk(deps,'authoritative_state_read_failed') }
 }
 
+export interface CheckP9IntradayDrawdownOptions {
+  /**
+   * Whether this round's NAV may seed or raise today's committed P9 peak.
+   * Must be `false` whenever any holding is valued via a previous-session close fallback
+   * (so an overnight gap down is never misread as an intraday drawdown).
+   */
+  allowPeakUpdate: boolean
+  currentNavUpperBound?: number
+}
+
 export async function checkP9IntradayDrawdown(
   db: D1Database, kv: KVNamespace, accountId: number, tradeDate: string, currentNav: number,
-  riskConfig: RiskConfig, deps: LegacyLayerDeps, currentNavUpperBound?: number,
+  riskConfig: RiskConfig, deps: LegacyLayerDeps, options: CheckP9IntradayDrawdownOptions,
 ): Promise<{state: CircuitBreakerState | null; evaluation: IntradayDrawdownEvaluation | null}> {
   try {
     if (!Number.isInteger(accountId) || accountId <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) throw new Error('p9_scope_invalid')
-    const lower = finitePositive(currentNav), upper = finitePositive(currentNavUpperBound ?? currentNav)
+    const lower = finitePositive(currentNav), upper = finitePositive(options.currentNavUpperBound ?? currentNav)
     const threshold = riskConfig.portfolio.intradayDrawdownHalt
     if (lower == null || upper == null || upper < lower || !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) throw new Error('p9_input_invalid')
-    await readOrAdoptP9(db,kv,accountId,tradeDate)
+    const existing = await readOrAdoptP9(db,kv,accountId,tradeDate)
+    if (!options.allowPeakUpdate && !existing) {
+      return {state:null,evaluation:null}
+    }
+    const effectiveLower = options.allowPeakUpdate ? lower : Math.min(lower, existing!.peakNav)
+    const effectiveUpper = options.allowPeakUpdate ? upper : Math.min(upper, existing!.peakNav)
     const now = paperExecutionDate().toISOString()
     // A single write evaluates the latest committed peak and OR-latches halt. Concurrent/stale callers cannot lower either.
     const row = await primaryP9(db).prepare(`INSERT INTO paper_intraday_nav_risk_v1
@@ -145,7 +160,7 @@ export async function checkP9IntradayDrawdown(
           CASE WHEN (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)>=? THEN 1 ELSE 0 END),
         updated_at=excluded.updated_at
       RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at`)
-      .bind(accountId,tradeDate,upper,lower,(upper-lower)/upper >= threshold ? 1 : 0,now,threshold).first<P9Row>()
+      .bind(accountId,tradeDate,effectiveUpper,effectiveLower,(effectiveUpper-effectiveLower)/effectiveUpper >= threshold ? 1 : 0,now,threshold).first<P9Row>()
     if (!row) throw new Error('p9_write_unacknowledged')
     const state = navState(row)
     const evaluation = {state, drawdown:(state.peakNav-state.lastNav)/state.peakNav, triggered:state.halted}

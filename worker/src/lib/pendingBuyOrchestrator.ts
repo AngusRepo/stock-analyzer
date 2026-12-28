@@ -323,10 +323,16 @@ async function loadMacroContext(env: Bindings, tradeDate: string): Promise<{
   }
 
   const { fetchTaifexNightClose } = await import('./twseApi')
-  taifex ??= await fetchTaifexNightClose(env.ML_CONTROLLER_URL, env.ML_CONTROLLER_SECRET).catch((error) => {
-    console.warn('[PendingBuyOrchestrator] TAIFEX fetch failed:', error)
-    return null
-  })
+  if (!taifex) {
+    const night = await fetchTaifexNightClose(env.ML_CONTROLLER_URL, env.ML_CONTROLLER_SECRET).catch((error) => {
+      console.warn('[PendingBuyOrchestrator] TAIFEX fetch failed:', error)
+      return null
+    })
+    // SPEC §G.3: a stale session is absent, never today's night move.
+    const { isReadyNight, validSessionFloor } = await import('./newsAnalyst')
+    if (night && (isReadyNight(night) || isReadyNight(night, undefined, validSessionFloor(
+      await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, tradeDate).catch(() => null), tradeDate)))) taifex = night
+  }
   const taifexContextStr = taifex
     ? `TAIFEX ${taifex.lastPrice.toLocaleString()} ${taifex.changePct >= 0 ? '+' : ''}${taifex.changePct.toFixed(2)}% ${taifex.changePoints >= 0 ? '+' : ''}${taifex.changePoints.toFixed(0)}pt`
     : undefined
@@ -509,7 +515,10 @@ export async function checkCircuitBreakersForDomains(
     core: databaseForDataDomain(env, 'core'),
     market: databaseForDataDomain(env, 'market'),
     learning: databaseForDataDomain(env, 'learning'),
-  }, cfg, kv, options)
+  }, cfg, kv, {
+    ...options,
+    discordWebhookUrl: options?.discordWebhookUrl ?? env.DISCORD_WEBHOOK_URL,
+  })
 }
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
@@ -548,6 +557,16 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   }
 
   if (cb.halt) {
+    if (cb.dataUnavailable) {
+      // SA #1 (Card #1018): Premarket P1–P8 data-unreadable failure must NOT write a permanent day-long
+      // `halted` decision (which materializePaperPendingDecision keeps for the whole day). Retry next
+      // round via premarket_wait; write `halted` ONLY when risk control genuinely triggers. If still
+      // unreadable at the publication deadline, premarketEventChain records no-decision (no buys,
+      // sells unaffected) and emits a Discord alert.
+      const layers = (cb.unavailableLayers ?? []).join(',') || 'risk'
+      const reasonText = (cb.reason ?? 'risk_data_unavailable').slice(0, 180)
+      throw new Error(`premarket_wait:risk_data_unavailable:${layers}:${reasonText}`)
+    }
     await persistPendingBuys(env, pendingDate, [], {
       status: 'halted',
       reason: cb.reason ?? 'circuit_breaker',
@@ -782,12 +801,9 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
 
     const restrictionPolicy = await loadPendingBuyRestrictionPolicy(env, pendingDate)
     if (!restrictionPolicy.ok) {
-      await persistPendingBuys(env, pendingDate, [], {
-        status: 'halted',
-        reason: `trading_restrictions_unavailable:${restrictionPolicy.reason ?? 'incomplete'}`,
-        prev_day: prevDay,
-      })
-      return
+      // A 'halted' run is a day-long decision (materializePaperPendingDecision keeps it, finalizeSinglePlan zeroes the
+      // weights), so an unreadable list must stay a wait: this round has no buys, the next round reads again.
+      throw new Error(`premarket_wait:trading_restrictions_unavailable:${(restrictionPolicy.reason ?? 'incomplete').slice(0, 160)}`)
     }
     const { cooldownSet, stopDayFrozen } = await collectCooldownSet(env.KV, pendingDate, buyRecs)
     if (stopDayFrozen) {

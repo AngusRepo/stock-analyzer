@@ -10,7 +10,10 @@ export async function checkCanonicalMarketRestriction(context:CanonicalMarketRis
   const components=[{id:'P3',state:p3},{id:'P4',state:p4}].filter(c=>c.state!==null)
   if(!components.length) return null
   const states=components.map(c=>c.state!)
-  return {...deps.defaults,...(p3 ?? p4!),halt:states.some(s=>s.halt),
+  const haltedStates=states.filter(s=>s.halt)
+  const dataUnavailable=haltedStates.length>0 && haltedStates.every(s=>s.dataUnavailable===true)
+  return {...deps.defaults,...(p3 ?? p4!),halt:haltedStates.length>0,
+    ...(dataUnavailable ? { dataUnavailable: true } : { dataUnavailable: undefined }),
     maxPositionPct:Math.min(...states.map(s=>s.maxPositionPct)),
     buyConfThreshold:Math.max(...states.map(s=>s.buyConfThreshold)),
     sellConfThreshold:Math.max(...states.map(s=>s.sellConfThreshold)),

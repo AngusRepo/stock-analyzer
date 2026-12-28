@@ -77,9 +77,17 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
           return null
         })
       } else {
-        const us = await deps.fetchAndStoreUSLeading(env)
+        // Single plan only: three non-wait failures (e.g. LLM 5xx) would end the context stage before the deadline,
+        // and an ended stage never reaches the 08:00 degraded path.
+        const waitFor = async <T>(source: string, run: () => Promise<T>): Promise<T> => {
+          try { return await run() } catch (error) {
+            if (!dailyPlanOwner(env) || String(error).includes('premarket_wait:')) throw error
+            throw new Error(`premarket_wait:${source}:${String(error).slice(0, 300)}`)
+          }
+        }
+        const us = await waitFor('us-leading', () => deps.fetchAndStoreUSLeading(env))
         if (!isReadyUSSignal(us,date)) throw new Error('premarket_wait:us-leading')
-        await deps.runDailyNewsAnalysis(env)
+        await waitFor('news-analyst', () => deps.runDailyNewsAnalysis(env))
       }
       const signalDate = await deps.getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,date)
       if(dailyPlanOwner(env)) {

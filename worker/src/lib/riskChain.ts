@@ -137,7 +137,10 @@ export interface PortfolioRiskDatabases {
 /** `newBuyScale: false` skips the new-buy-only layers (P7) for callers that never size a new buy, such as the
  * L4 account read: it uses only halt and E, and P7's cohort SQL must not sit on that path. The result then
  * carries no newBuyNameScale. */
-export interface PortfolioCheckOptions { newBuyScale?: boolean }
+export interface PortfolioCheckOptions {
+  newBuyScale?: boolean
+  discordWebhookUrl?: string
+}
 
 export async function runPortfolioChecks(
   db: D1Database | PortfolioRiskDatabases,
@@ -160,20 +163,22 @@ export async function runPortfolioChecks(
   // Wei 11/30 "帳戶層只在盤前定 E": in session the account layers read only what existed at today's open, so
   // every poll that day gets the pre-open scale; an intraday stop-out reaches E at the next pre-open run.
   const accountRiskAsOf = accountRiskCutoff(paperExecutionNow())
-  const p5Sessions = cfg.circuit.lossGuard
-    ? await p5WindowSessions(databases.core, kv, cfg.circuit.lossGuard, paperExecutionNow())
-    : null
+  const p5Check = cfg.circuit.lossGuard
+    ? p5WindowSessions(databases.core, kv, cfg.circuit.lossGuard, paperExecutionNow())
+      .then((sessions) => checkP5Losses(databases.paper, deps, { policy: cfg.circuit.lossGuard!, sessions }, accountRiskAsOf.sellsBefore))
+      .catch((error) => failClosedRiskCheck('P5', error, deps))
+    : Promise.resolve(failClosedRiskCheck('P5', new Error('p5_loss_guard_missing'), deps))
 
   // Run the checks in parallel — none depend on each other's output.
   const [s1, p1, marketRestriction, p5, p6, p7, p8] = await Promise.all([
     checkS1KillSwitch(kv, deps),
     checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore, riskCfg),
     checkCanonicalMarketRestriction(marketRisk, cfg, deps),
-    cfg.circuit.lossGuard && p5Sessions
-      ? checkP5Losses(databases.paper, deps, { policy: cfg.circuit.lossGuard, sessions: p5Sessions }, accountRiskAsOf.sellsBefore)
-      : Promise.resolve(failClosedRiskCheck('P5', new Error('p5_loss_guard_missing'), deps)),
+    p5Check,
     checkP6Momentum(databases.market, deps, cfg.circuit, {
       resolveExpectedDates: () => expectedP6SnapshotDates(databases.core, kv, paperExecutionNow()),
+      kv,
+      discordWebhookUrl: options.discordWebhookUrl,
     }),
     newBuyScale ? checkP7Streak(databases.learning, cfg, deps, kv) : null,
     checkP8DailyPnl(databases.paper, riskCfg, deps),
@@ -186,6 +191,8 @@ export async function runPortfolioChecks(
 
   let halt = false
   const haltReasons: string[] = []
+  const unavailableLayers: string[] = []
+  const genuineHaltLayers: string[] = []
   let minPosPct = deps.defaults.maxPositionPct
   let maxBuyConf = deps.defaults.buyConfThreshold
   let maxSellConf = deps.defaults.sellConfThreshold
@@ -205,6 +212,8 @@ export async function runPortfolioChecks(
     if (r.halt) {
       halt = true
       if (r.reason) haltReasons.push(`[${id}] ${r.reason}`)
+      if (r.dataUnavailable) unavailableLayers.push(id)
+      else genuineHaltLayers.push(id)
     }
     minPosPct = Math.min(minPosPct, r.maxPositionPct)
     maxBuyConf = Math.max(maxBuyConf, r.buyConfThreshold)
@@ -224,9 +233,14 @@ export async function runPortfolioChecks(
     )
   }
 
+  const dataUnavailable = halt && unavailableLayers.length > 0 && genuineHaltLayers.length === 0
+
   return {
     halt,
     haltReasons,
+    ...(dataUnavailable ? { dataUnavailable: true } : {}),
+    ...(unavailableLayers.length ? { unavailableLayers } : {}),
+    ...(genuineHaltLayers.length ? { genuineHaltLayers } : {}),
     maxPositionPct: halt ? 0 : minPosPct,
     buyConfThreshold: maxBuyConf,
     sellConfThreshold: maxSellConf,

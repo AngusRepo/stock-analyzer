@@ -1258,7 +1258,19 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   const restrictionGate = await loadExecutionBlockedSymbols(env, today)
   if (!restrictionGate.ok) {
-    console.warn(`[Intraday] halting new buys for this round: trading restrictions unavailable (${restrictionGate.reason})`)
+    const reason = 'trading_restrictions_unavailable'
+    const detail = restrictionGate.reason ?? 'trading_restrictions_unavailable'
+    console.warn(`[Intraday] halting new buys for this round: trading restrictions unavailable (${detail})`)
+    const transition = applyPendingBuyExecutionStatusUpdates(pendingBuys, pendingBuys.map(item => ({
+      symbol: item.symbol, status: 'checked_waiting' as const, reason, detail,
+    })))
+    await persistPendingBuyActiveState(env, today, transition.activeItems as PendingBuy[],
+      { stage: 'intraday_risk_gate', reason, detail })
+    await Promise.all(pendingBuys.map(item => recordPaperExecutionEvent(env, {
+      tradeDate: today, symbol: item.symbol, side: 'buy', eventType: 'paper_order', status: 'blocked',
+      reason, detail: { restriction_reason: detail }, pendingRunId,
+      source: 'trading_restrictions_gate',
+    })))
     return holdingPoll
   }
   const blockedSymbols = restrictionGate.blockedSymbols

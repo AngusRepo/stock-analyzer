@@ -7,20 +7,24 @@ import {
   readCurrentZone,
   writeMomentumSnapshot,
 } from './momentumZone'
-import { checkP6Momentum } from './riskChecks/p6Momentum'
+import { checkP6Momentum, notifyP6RiskDataUnavailable } from './riskChecks/p6Momentum'
 import { expectedP6SnapshotDates, runPortfolioChecks } from './riskChain'
 import {
+  OFFICIAL_KV_SNAPSHOT_DATE_KEY,
   assertTradingRestrictionPromotionAuthority,
   loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
 } from './tradingRestrictions'
+import { loadRestrictedScreenerSymbols } from './marketScreener'
+import { processPremarketEvent } from './premarketEventChain'
 import { DEFAULT_RISK_CONFIG } from './riskConfig'
 import { assessSwingExit, swingExitRules, SWING_POLICY_VERSION } from './paperSwingPolicy'
 import { finalizeSinglePlan } from './premarketSinglePlan'
 import { checkL4RotationGate } from './l4RotationGate'
 import { onPostExit } from './postExit'
-import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
+import { materializePaperPendingDecision } from './paperMorningRecovery'
 import { runIntradayCheck } from './paperEntryTasks'
-import { replacePendingBuyState } from './pendingBuyStore'
+import { loadPendingBuySnapshot, replacePendingBuyState } from './pendingBuyStore'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { hmmLineage } from './hmmLifecycle'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
@@ -425,7 +429,7 @@ test('§F.2: onPostExit re-rank halts re-rank buy and alerts when restriction DB
   }
 })
 
-test('§F.2: setupMorningPendingBuys halts new buys and alerts when restriction DB is unreadable', async () => {
+test('§F.2: setupMorningPendingBuys waits and alerts when restriction DB is unreadable, and recovers next round', async () => {
   const f = l4NativeFixture()
   try {
     f.ports.fetchFrozen = async () => new Response('', { status: 503 })
@@ -450,19 +454,76 @@ test('§F.2: setupMorningPendingBuys halts new buys and alerts when restriction 
       allocation_weight: 0.2,
       hmm_lineage: hmmLineage(regimeState),
     }))
-    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    f.sqls.market.exec('ALTER TABLE canonical_trading_restrictions RENAME TO restrictions_offline')
 
-    const run = await withPaperExecutionScope(f.ports, () => setupMorningPendingBuys(f.env))
-    const latestRun = f.sqls.paper.prepare(
+    const latest = () => f.sqls.paper.prepare(
       `SELECT status, candidate_count, error_message FROM pending_buy_runs WHERE trade_date='2026-09-14' ORDER BY id DESC LIMIT 1`,
     ).get() as any
-    assert.equal(latestRun?.status, 'halted')
-    assert.equal(latestRun?.candidate_count, 0)
-    assert.match(String(latestRun?.error_message ?? ''), /trading_restrictions_unavailable/)
+    const run = await withPaperExecutionScope(f.ports, () =>
+      assert.rejects(() => materializePaperPendingDecision(f.env, '2026-09-14'), /premarket_wait:trading_restrictions_unavailable/))
+    // A 'halted' (or empty/ready) run would be kept as the whole day's decision.
+    assert.ok(!['ready', 'empty', 'halted'].includes(String(latest()?.status)), `one failed read must not decide the day: ${latest()?.status}`)
+    // The list is readable again: the next round replaces the failure with a real decision.
+    f.sqls.market.exec('ALTER TABLE restrictions_offline RENAME TO canonical_trading_restrictions')
+    const recovered = (await withPaperExecutionScope(f.ports, () => materializePaperPendingDecision(f.env, '2026-09-14'))).result
+    assert.equal(recovered, 'recovered_missing_morning_decision')
+    assert.notEqual(latest()?.status, 'halted')
     assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('pending_buy_orchestrator')))
   } finally {
     f.close()
   }
+})
+
+test('§F.1: runPortfolioChecks passes the expected snapshot date, so a stale P6 row halts buys end to end', async () => {
+  const f = l4NativeFixture()
+  try {
+    setupReadyMarketRisk(f, '2026-09-11')
+    const dbs = { paper: f.env.PAPER_DB, core: f.env.CORE_DB, market: f.env.MARKET_DB, learning: f.env.LEARNING_DB }
+    const run = async () => (await withPaperExecutionScope(f.ports, () =>
+      runPortfolioChecks(dbs, f.cfg, f.env.KV, deps, { newBuyScale: false }))).result
+    assert.doesNotMatch(String((await run()).reason), /\[P6\]/)
+    f.sqls.market.exec("UPDATE screener_momentum_snapshots SET date='2026-09-10'")
+    const stale = await run()
+    assert.equal(stale.halt, true)
+    assert.match(String(stale.reason), /\[P6\] P6 risk check unavailable: momentum_zone_date_stale/)
+    assert.equal(stale.momentumZone, undefined)
+  } finally {
+    f.close()
+  }
+})
+
+test('§G.3: a stale TAIFEX night never adjusts the morning entry price; a current one still does', async () => {
+  const entryWith = async (cdate: string) => {
+    const f = l4NativeFixture()
+    try {
+      f.ports.fetchFrozen = async (url: any) => String(url).includes('getQuoteList')
+        ? Response.json({ RtData: { QuoteList: [{ SymbolID: 'TXF202609-M', CLastPrice: '21000', CRefPrice: '22000', CDate: cdate, CTime: '045959' }] } })
+        : new Response('', { status: 503 })
+      setupReadyMarketRisk(f, '2026-09-11')
+      f.sqls.core.prepare(`INSERT OR IGNORE INTO stocks (id, symbol, name, market, in_current_watchlist) VALUES (1, '2330', '台積電', 'TWSE', 1)`).run()
+      f.sqls.market.prepare(`INSERT OR REPLACE INTO stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES (1, '2026-09-11', 1000, 1010, 995, 1000, 1000, 100000)`).run()
+      f.sqls.paper.prepare(`INSERT INTO premarket_serving_predictions_v1 (prediction_date, stock_id, producer_run_id, entry_price, stop_loss, target1, target2, forecast_data)
+        VALUES ('2026-09-11', 1, 'r', 1000, 900, 1100, 1200, '{}')`).run()
+      f.sqls.core.prepare(`
+        INSERT INTO daily_recommendations (
+          date, rank, stock_id, symbol, name, score, signal, confidence, current_price, reason,
+          score_components, has_buy_signal, eligible_for_ml, eligible_for_pending_buy, alpha_allocation
+        ) VALUES (
+          '2026-09-11', 1, 1, '2330', '台積電', 80, 'BUY', 0.8, 1000, 'test',
+          '{"schema_version":"score_v2","finalScore":80,"components":{"mlEdge":80,"chipFlow":70,"technicalStructure":75}}',
+          1, 1, 1, ?
+        )
+      `).run(JSON.stringify({ selected: true, engine: 'sparse_tangent_inverse_risk', allocation_weight: 0.2, expected_return_owner: 'l4_distribution', plan_id: 'a'.repeat(64),
+        hmm_lineage: hmmLineage(JSON.parse(f.kvs.get('market_regime_state')!)) }))
+      await withPaperExecutionScope(f.ports, () => materializePaperPendingDecision(f.env, '2026-09-14'))
+      const snapshot = (await withPaperExecutionScope(f.ports, () => loadPendingBuySnapshot(f.env, '2026-09-14', { allowFallbackRecent: false }))).result
+      return snapshot.pendingBuys[0]?.ml_entry_price
+    } finally {
+      f.close()
+    }
+  }
+  assert.equal(await entryWith('20260901'), 1000)
+  assert.ok(Number(await entryWith('20260911')) < 1000)
 })
 
 test('§F.2: runIntradayCheck (paperEntryTasks) halts new buys for the round and alerts when restriction DB is unreadable, without selling', async () => {
@@ -518,6 +579,290 @@ test('§F.2: runIntradayCheck (paperEntryTasks) halts new buys for the round and
     const buyOrders = f.sqls.paper.prepare(`SELECT COUNT(*) AS n FROM paper_orders WHERE side='buy'`).get() as { n: number }
     assert.equal(buyOrders.n, 0, 'must NOT place any new buy orders when restriction DB is unreadable')
     assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('paper_entry_tasks')))
+    // SA #4: buy-halt reason must be persisted into pending buys list (matching P8/P9 UI visibility)
+    const snap = (await withPaperExecutionScope(f.ports, () =>
+      loadPendingBuySnapshot(f.env, '2026-09-14', { allowFallbackRecent: false }),
+    )).result
+    assert.equal(snap.pendingBuys[0]?.execution_status, 'checked_waiting')
+    assert.ok(
+      snap.pendingBuys[0]?.watch_points?.some((wp) => wp.startsWith('execution:checked_waiting:trading_restrictions_unavailable')),
+      `expected trading_restrictions_unavailable watch_point, got: ${JSON.stringify(snap.pendingBuys[0]?.watch_points)}`,
+    )
+    const gateEvent = f.sqls.paper.prepare(
+      `SELECT status, reason, source FROM paper_execution_events WHERE symbol='2330' AND source='trading_restrictions_gate' ORDER BY id DESC LIMIT 1`,
+    ).get() as any
+    assert.equal(gateEvent?.status, 'blocked')
+    assert.equal(gateEvent?.reason, 'trading_restrictions_unavailable')
+  } finally {
+    f.close()
+  }
+})
+
+// ── SA #1: Premarket P1-P8 unreadable -> retryable wait (recover next round), genuine risk -> halted ──
+
+test('SA #1: premarket P1-P8 data unreadable throws premarket_wait (not halted) and recovers next round, while genuine risk trigger writes halted', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.kvs.set('trading:config', JSON.stringify(f.cfg))
+    f.sqls.core.prepare(`INSERT OR IGNORE INTO stocks (id, symbol, name, market, in_current_watchlist) VALUES (1, '2330', '台積電', 'TWSE', 1)`).run()
+    f.sqls.market.prepare(`INSERT OR REPLACE INTO stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES (1, '2026-09-11', 1000, 1010, 995, 1000, 1000, 100000)`).run()
+    const regimeState = JSON.parse(f.kvs.get('market_regime_state')!)
+    f.sqls.core.prepare(`
+      INSERT INTO daily_recommendations (
+        date, rank, stock_id, symbol, name, score, signal, confidence, current_price, reason,
+        score_components, has_buy_signal, eligible_for_ml, eligible_for_pending_buy, alpha_allocation
+      ) VALUES (
+        '2026-09-11', 1, 1, '2330', '台積電', 80, 'BUY', 0.8, 1000, 'test',
+        '{"schema_version":"score_v2","finalScore":80,"components":{"mlEdge":80,"chipFlow":70,"technicalStructure":75}}',
+        1, 1, 1, ?
+      )
+    `).run(JSON.stringify({
+      selected: true,
+      engine: 'sparse_tangent_inverse_risk',
+      allocation_weight: 0.2,
+      hmm_lineage: hmmLineage(regimeState),
+    }))
+
+    const latest = () => f.sqls.paper.prepare(
+      `SELECT status, candidate_count, error_message FROM pending_buy_runs WHERE trade_date='2026-09-14' ORDER BY id DESC LIMIT 1`,
+    ).get() as any
+
+    // 1) Make P6 snapshot missing -> premarket must throw retryable wait, NOT write permanent 'halted', and emit P6 alert!
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+    const waitRun = await withPaperExecutionScope(f.ports, () =>
+      assert.rejects(
+        () => materializePaperPendingDecision(f.env, '2026-09-14'),
+        /premarket_wait:risk_data_unavailable:P6/,
+      ))
+    assert.ok(!['ready', 'empty', 'halted'].includes(String(latest()?.status)), `unreadable P6 must not write halted/day-long decision: ${latest()?.status}`)
+    assert.ok(waitRun.notifications.some((n) => n.channel === 'discord' && n.message.includes('P6')))
+
+    // 2) Restore P6 snapshot -> next round recovers and emits real plan (not halted)
+    await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-11', indicator(0.1), {
+      zone: 'GREEN', percentile_rank: 0.5, n_history: 100, reason: 'recovered',
+    })
+    const recovered = (await withPaperExecutionScope(f.ports, () => materializePaperPendingDecision(f.env, '2026-09-14'))).result
+    assert.equal(recovered, 'recovered_missing_morning_decision')
+    assert.notEqual(latest()?.status, 'halted')
+    assert.ok(['ready', 'empty'].includes(String(latest()?.status)))
+
+    // 3) Genuine risk trigger (P1 MDD drawdown 20% > 15% halt threshold) MUST still write permanent 'halted'
+    f.sqls.paper.exec(`DELETE FROM pending_buy_runs`)
+    f.sqls.paper.prepare(`
+      INSERT OR REPLACE INTO paper_daily_snapshots (account_id, date, cash, positions_value, total_value, pnl, pnl_pct)
+      VALUES (1, '2026-09-09', 1000000, 0, 1000000, 0, 0),
+             (1, '2026-09-10', 900000, 0, 900000, -100000, -0.1),
+             (1, '2026-09-11', 800000, 0, 800000, -200000, -0.2)
+    `).run()
+    const genuineHalt = (await withPaperExecutionScope(f.ports, () => materializePaperPendingDecision(f.env, '2026-09-14'))).result
+    assert.equal(genuineHalt, 'recovered_missing_morning_decision')
+    assert.equal(latest()?.status, 'halted', 'genuine P1 drawdown trigger must write halted')
+    assert.match(String(latest()?.error_message ?? ''), /\[P1\]/)
+  } finally {
+    f.close()
+  }
+})
+
+test('SA #1: premarket risk data still unreadable at deadline writes no-decision error (no buys) and emits Discord alert', async () => {
+  const f = l4NativeFixture()
+  try {
+    const date = '2026-09-14'
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.sqls.ops.prepare(`
+      INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status, cursor_key, attempt_count, last_error)
+      VALUES (?, 'premarket_v3:allocate', ?, 'waiting', '{}', 1, 'Error: premarket_wait:risk_data_unavailable:P6:momentum_zone_snapshot_missing')
+    `).run(date, `${date}:premarket-v3`)
+
+    const pastDeadlineMs = Date.parse(`${date}T08:46:00+08:00`)
+    f.ports.nowMs = pastDeadlineMs
+    const run = await withPaperExecutionScope(f.ports, () =>
+      processPremarketEvent(
+        f.env,
+        { type: 'premarket_stage', cursor: 0, triggerTime: date, runId: `${date}:premarket-v3`, premarketStage: 'allocate' },
+        async () => { throw new Error('should not execute past deadline') },
+        pastDeadlineMs,
+      ))
+    const pendingRun = f.sqls.paper.prepare(
+      `SELECT status, candidate_count, error_message FROM pending_buy_runs WHERE trade_date=? ORDER BY id DESC LIMIT 1`,
+    ).get(date) as any
+    assert.equal(pendingRun?.status, 'error')
+    assert.equal(pendingRun?.candidate_count, 0)
+    assert.match(String(pendingRun?.error_message ?? ''), /premarket_no_decision:allocate:premarket_session_expired:Error: premarket_wait:risk_data_unavailable:P6/)
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('盤前停買') && n.message.includes('賣出照常')))
+    assert.ok(f.kvs.has(`alert:premarket_risk_wait_expired:${date}`), 'dedup marker set after successful alert')
+  } finally {
+    f.close()
+  }
+})
+
+// ── SA #2 & CR必修 6: Webhook failure must NOT burn dedup marker ──────────────
+
+test('SA #2: P6 unreadable Discord alert writes dedup marker ONLY after webhook delivery succeeds (failed webhook retries next round)', async () => {
+  const f = l4NativeFixture()
+  const origFetch = globalThis.fetch
+  const tradeDate = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const dedupKey = `alert:p6_risk_data_unavailable:${tradeDate}`
+  let webhookCalls = 0
+  let mode: 'http500' | 'throw' | 'ok' = 'http500'
+  globalThis.fetch = (async () => {
+    webhookCalls++
+    if (mode === 'http500') return new Response('webhook error', { status: 500 })
+    if (mode === 'throw') throw new Error('network reset')
+    return new Response(null, { status: 204 })
+  }) as typeof fetch
+  try {
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+
+    // 1) Webhook HTTP 500 -> fails closed, does NOT burn dedup marker
+    const r1 = await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, {
+      expectedDates: ['2026-09-11'],
+      kv: f.env.KV,
+      discordWebhookUrl: 'https://discord.test/p6-hook',
+    })
+    assert.equal(r1?.halt, true)
+    assert.equal(r1?.dataUnavailable, true)
+    assert.equal(webhookCalls, 1)
+    assert.equal(f.kvs.get(dedupKey), undefined, 'HTTP 500 must NOT burn P6 dedup marker')
+
+    // 2) Webhook network throw -> still does NOT burn dedup marker
+    mode = 'throw'
+    await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, {
+      expectedDates: ['2026-09-11'],
+      kv: f.env.KV,
+      discordWebhookUrl: 'https://discord.test/p6-hook',
+    })
+    assert.equal(webhookCalls, 2)
+    assert.equal(f.kvs.get(dedupKey), undefined, 'network error must NOT burn P6 dedup marker')
+
+    // 3) Webhook HTTP 204 -> succeeds and writes dedup marker
+    mode = 'ok'
+    await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, {
+      expectedDates: ['2026-09-11'],
+      kv: f.env.KV,
+      discordWebhookUrl: 'https://discord.test/p6-hook',
+    })
+    assert.equal(webhookCalls, 3)
+    assert.ok(f.kvs.get(dedupKey), 'successful webhook must write P6 dedup marker')
+
+    // 4) Subsequent call same day -> deduped (0 extra webhook calls)
+    await checkP6Momentum(f.env.MARKET_DB, deps, f.cfg.circuit, {
+      expectedDates: ['2026-09-11'],
+      kv: f.env.KV,
+      discordWebhookUrl: 'https://discord.test/p6-hook',
+    })
+    assert.equal(webhookCalls, 3, 'same-day P6 alert must be deduped after delivery')
+
+    // Also verify missing webhook URL returns false and does not write dedup key
+    const sentMissing = await notifyP6RiskDataUnavailable({ kv: f.env.KV, discordWebhookUrl: undefined }, 'test', '2026-09-15')
+    assert.equal(sentMissing, false)
+    assert.equal(f.kvs.get('alert:p6_risk_data_unavailable:2026-09-15'), undefined)
+  } finally {
+    globalThis.fetch = origFetch
+    f.close()
+  }
+})
+
+test('CR必修 6: restriction-unavailable Discord alert does NOT burn dedup marker on webhook failure', async () => {
+  const f = l4NativeFixture()
+  const origFetch = globalThis.fetch
+  const dedupKey = 'alert:trading_restrictions_unavailable:2026-09-14:paper_entry_tasks'
+  let webhookCalls = 0
+  let ok = false
+  globalThis.fetch = (async () => {
+    webhookCalls++
+    return ok ? new Response(null, { status: 204 }) : new Response('down', { status: 503 })
+  }) as typeof fetch
+  try {
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/restrict-hook'
+    // 1) Webhook fails -> dedup key must stay unset
+    await notifyTradingRestrictionEvidenceIncomplete(f.env, '2026-09-14', 'paper_entry_tasks', 'd1_down', 'READ_ERROR')
+    assert.equal(webhookCalls, 1)
+    assert.equal(f.kvs.get(dedupKey), undefined, 'failed webhook must NOT burn restriction dedup key')
+
+    // 2) Webhook recovers -> delivers & sets dedup key
+    ok = true
+    await notifyTradingRestrictionEvidenceIncomplete(f.env, '2026-09-14', 'paper_entry_tasks', 'd1_down', 'READ_ERROR')
+    assert.equal(webhookCalls, 2)
+    assert.ok(f.kvs.get(dedupKey), 'successful webhook must set restriction dedup key')
+
+    // 3) Third call same day -> deduped
+    await notifyTradingRestrictionEvidenceIncomplete(f.env, '2026-09-14', 'paper_entry_tasks', 'd1_down', 'READ_ERROR')
+    assert.equal(webhookCalls, 2, 'deduped after successful delivery')
+  } finally {
+    globalThis.fetch = origFetch
+    f.close()
+  }
+})
+
+// ── SA #3: Night screener restriction-list KV fallback (3 cases) ─────────────
+
+test('SA #3 (a): night screener uses valid recent KV fallback (>= prev trading day) and alerts when restriction D1 is unreadable', async () => {
+  const f = l4NativeFixture()
+  try {
+    // 2026-09-14 is Monday; previous trading day is Friday 2026-09-11
+    f.ports.nowMs = Date.parse('2026-09-14T22:20:00+08:00')
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/screener-hook'
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    f.kvs.set('market:punished_stocks', JSON.stringify([{ symbol: '2330', end_date: '2026-09-20' }]))
+    f.kvs.set('market:tpex_punished_stocks', JSON.stringify([{ symbol: '6488', end_date: '2026-09-20' }]))
+    f.kvs.set('market:attention_stocks', JSON.stringify(['2317']))
+    f.kvs.set(OFFICIAL_KV_SNAPSHOT_DATE_KEY, JSON.stringify({ date: '2026-09-11', updated_at: '2026-09-11T10:15:00.000Z' }))
+
+    const run = await withPaperExecutionScope(f.ports, () =>
+      loadRestrictedScreenerSymbols(f.env, '2026-09-14', 'live_current', f.cfg))
+    assert.ok(run.result.hardBlockedSymbols.has('2330'), 'TWSE KV fallback symbol must remain hard-blocked')
+    assert.ok(run.result.hardBlockedSymbols.has('6488'), 'TPEX KV fallback symbol must remain hard-blocked')
+    assert.ok(run.result.riskEvidenceSymbols.has('2317'), 'attention KV fallback symbol must remain in riskEvidence')
+    assert.ok(
+      run.notifications.some((n) => n.channel === 'discord' && n.message.includes('選股備援') && n.message.includes('2026-09-11')),
+      'must emit Discord alert when night screener uses KV fallback',
+    )
+    const summary = JSON.parse(f.kvs.get('market:trading_restrictions:summary:2026-09-14') ?? '{}')
+    assert.equal(summary.kv_fallback_used, true)
+    assert.equal(summary.kv_fallback_snapshot_date, '2026-09-11')
+  } finally {
+    f.close()
+  }
+})
+
+test('SA #3 (b): night screener errors into backfill when restriction D1 is unreadable and no KV fallback exists', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.ports.nowMs = Date.parse('2026-09-14T22:20:00+08:00')
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    // No KV lists seeded at all
+
+    await withPaperExecutionScope(f.ports, () =>
+      assert.rejects(
+        () => loadRestrictedScreenerSymbols(f.env, '2026-09-14', 'live_current', f.cfg),
+        /trading_restriction_evidence_incomplete/,
+      ))
+  } finally {
+    f.close()
+  }
+})
+
+test('SA #3 (c): night screener errors into backfill when restriction D1 is unreadable and KV fallback is stale (< prev trading day)', async () => {
+  const f = l4NativeFixture()
+  try {
+    // 2026-09-14 is Monday; prev trading day is Friday 2026-09-11; snapshot is Thursday 2026-09-10 (stale!)
+    f.ports.nowMs = Date.parse('2026-09-14T22:20:00+08:00')
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    f.kvs.set('market:punished_stocks', JSON.stringify([{ symbol: '2330', end_date: '2026-09-20' }]))
+    f.kvs.set(OFFICIAL_KV_SNAPSHOT_DATE_KEY, JSON.stringify({ date: '2026-09-10', updated_at: '2026-09-10T10:15:00.000Z' }))
+
+    await withPaperExecutionScope(f.ports, () =>
+      assert.rejects(
+        () => loadRestrictedScreenerSymbols(f.env, '2026-09-14', 'live_current', f.cfg),
+        /trading_restriction_evidence_incomplete/,
+      ))
   } finally {
     f.close()
   }

@@ -607,7 +607,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     )
     markUnfilledSkip('restricted_hard_blocked')
     return pooledEnabled
-      ? {satisfied:false,coverage:filledCoverage,reason:'trading_restrictions_unavailable',evidence,pooled:[],pooled_enabled:true}
+      ? await applyPooledFallback(filledCoverage, 'trading_restrictions_unavailable', Infinity, filledCoverage)
       : {satisfied:false,coverage:filledCoverage,reason:'trading_restrictions_unavailable',evidence}
   }
   if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1'){

@@ -9,6 +9,7 @@ export function failClosedRiskCheck(
   return {
     ...deps.defaults,
     halt: true,
+    dataUnavailable: true,
     maxPositionPct: 0,
     buyConfThreshold: 1,
     sellConfThreshold: 1,

@@ -63,11 +63,14 @@ import { extractBreeze2WatchPoint } from './breeze2Runtime'
 import { controllerPostJson } from './controllerClient'
 import {
   assertTradingRestrictionPromotionAuthority,
+  evaluateKvRestrictionFallbackFreshness,
   loadL0DispositionPrecursorGate,
   loadTradingRestrictionBuckets,
+  notifyScreenerRestrictionKvFallback,
   refreshOfficialRestrictionsForL0,
   type ConsecutiveAttentionHit,
 } from './tradingRestrictions'
+import { getPrevTradingDay } from './paperMarketData'
 import { isEtfPatternSymbol } from './boardTradability'
 import { buildPartialScreenerScoreV2, readScoreV2Snapshot, type ScoreV2StorageRow } from './scoreV2Taxonomy'
 import { readExternalEvidenceRiskSnapshot } from './newsThemeRiskOverlay'
@@ -721,6 +724,25 @@ export async function loadRestrictedScreenerSymbols(
     refreshOfficialIfStale: false,
     evidenceMode,
   })
+  let kvFallback: { used: boolean; snapshotDate: string | null; prevTradingDay: string | null; reason: string | null } = {
+    used: false,
+    snapshotDate: null,
+    prevTradingDay: null,
+    reason: null,
+  }
+  if (
+    evidenceMode === 'live_current'
+    && restricted.evidenceStatus.completeness === 'DEGRADED_KV_FALLBACK'
+  ) {
+    const prevTradingDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, runDate)
+    const freshness = await evaluateKvRestrictionFallbackFreshness(env.KV, runDate, prevTradingDay)
+    kvFallback = {
+      used: freshness.valid,
+      snapshotDate: freshness.snapshotDate,
+      prevTradingDay,
+      reason: freshness.reason,
+    }
+  }
   await env.KV.put(
     `market:trading_restrictions:summary:${runDate}`,
     JSON.stringify({
@@ -731,10 +753,37 @@ export async function loadRestrictedScreenerSymbols(
       hard_source_counts: restricted.hardSourceCounts,
       freshness: restricted.freshness,
       evidence_status: restricted.evidenceStatus,
+      ...(kvFallback.prevTradingDay
+        ? {
+            kv_fallback_used: kvFallback.used,
+            kv_fallback_snapshot_date: kvFallback.snapshotDate,
+            kv_fallback_prev_trading_day: kvFallback.prevTradingDay,
+            kv_fallback_reason: kvFallback.reason,
+          }
+        : {}),
       generated_at: new Date().toISOString(),
     }),
     { expirationTtl: 7 * 86400 },
   ).catch(() => {})
+  if (kvFallback.used && kvFallback.snapshotDate && kvFallback.prevTradingDay) {
+    await notifyScreenerRestrictionKvFallback(
+      env,
+      runDate,
+      kvFallback.snapshotDate,
+      kvFallback.prevTradingDay,
+      restricted.evidenceStatus.reason ?? 'd1_unreadable',
+    )
+    return {
+      hardBlockedSymbols: restricted.hardBlockedSymbols,
+      riskEvidenceSymbols: restricted.riskEvidenceSymbols,
+      sourceCounts: restricted.sourceCounts,
+    }
+  }
+  if (kvFallback.reason) {
+    console.error(
+      `[Screener] trading restriction D1 unreadable and KV fallback unusable (${kvFallback.reason}; snapshotDate=${kvFallback.snapshotDate ?? 'none'} prevTradingDay=${kvFallback.prevTradingDay ?? 'unknown'})`,
+    )
+  }
   assertTradingRestrictionPromotionAuthority(runDate, restricted.evidenceStatus)
   return {
     hardBlockedSymbols: restricted.hardBlockedSymbols,

@@ -22,6 +22,7 @@ export async function checkP4Breadth(
     return {
       ...defaults,
       halt: true,
+      dataUnavailable: true,
       reason: `P4 risk check unavailable: ${breadthBlockers.join(',')}`,
       maxPositionPct: 0,
       buyConfThreshold: 1,

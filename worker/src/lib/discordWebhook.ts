@@ -10,16 +10,18 @@ import { capturePaperNotification, paperExecutionFetch } from './paperExecutionS
 export async function sendDiscordNotification(
   webhookUrl: string | undefined,
   message: string,
-): Promise<void> {
-  if (capturePaperNotification('discord', message)) return
-  if (!webhookUrl) return
+): Promise<boolean> {
+  if (capturePaperNotification('discord', message)) return true
+  if (!webhookUrl) return false
   try {
-    await paperExecutionFetch(webhookUrl, {
+    const response = await paperExecutionFetch(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: message }),
     })
+    return response.ok
   } catch (e) {
     console.warn(`[Discord] webhook failed: ${e}`)
+    return false
   }
 }

@@ -381,22 +381,166 @@ export async function notifyTradingRestrictionEvidenceIncomplete(
   let shouldSend = true
   if (env.KV) {
     try {
-      const existing = await env.KV.get(dedupKey)
-      if (existing) {
-        shouldSend = false
-      } else {
-        await env.KV.put(dedupKey, detailReason, { expirationTtl: 86400 })
-      }
+      shouldSend = !(await env.KV.get(dedupKey))
     } catch {
       // KV unavailable: best-effort send alert anyway.
     }
   }
   if (shouldSend) {
-    await sendDiscordNotification(
+    const sent = await sendDiscordNotification(
       env.DISCORD_WEBHOOK_URL,
       `⚠️ [風控] 停牌／下市名單讀取失敗或不完整，本輪暫停新買（${tradeDate} / ${caller}）：completeness=${completeness} ${detailReason}`,
     )
+    // Dedup only a delivered alert, so a failed webhook is retried next round.
+    if (sent) await env.KV?.put(dedupKey, detailReason, { expirationTtl: 86400 }).catch(() => {})
   }
+}
+
+export interface KvRestrictionFallbackFreshness {
+  valid: boolean
+  snapshotDate: string | null
+  reason: string | null
+}
+
+const KV_SNAPSHOT_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+/**
+ * SA #3 (Card #1018): Night screener may continue with the prior KV restriction snapshot when D1 is
+ * unreadable ONLY if a valid KV snapshot exists AND its verified date is >= previous trading day.
+ * Missing or stale (< prevTradingDay) KV snapshots remain rejected so night screener enters backfill.
+ */
+export async function evaluateKvRestrictionFallbackFreshness(
+  kv: KVNamespace | undefined,
+  runDate: string,
+  prevTradingDay: string,
+): Promise<KvRestrictionFallbackFreshness> {
+  if (!kv) return { valid: false, snapshotDate: null, reason: 'kv_binding_missing' }
+  const [
+    punishedRaw,
+    tpexPunishedRaw,
+    attentionRaw,
+    tpexAttentionRaw,
+    snapshotDateRaw,
+    refreshStatusRaw,
+    checkedAtRaw,
+    prevSummaryRaw,
+    todaySummaryRaw,
+  ] = await Promise.all([
+    kv.get('market:punished_stocks', 'json').catch(() => null),
+    kv.get('market:tpex_punished_stocks', 'json').catch(() => null),
+    kv.get('market:attention_stocks', 'json').catch(() => null),
+    kv.get('market:tpex_attention_stocks', 'json').catch(() => null),
+    kv.get(OFFICIAL_KV_SNAPSHOT_DATE_KEY, 'json').catch(() => null),
+    kv.get(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY, 'json').catch(() => null),
+    kv.get(OFFICIAL_RESTRICTION_CHECKED_AT_KEY).catch(() => null),
+    kv.get(`market:trading_restrictions:summary:${prevTradingDay}`, 'json').catch(() => null),
+    kv.get(`market:trading_restrictions:summary:${runDate}`, 'json').catch(() => null),
+  ])
+
+  const hasAnyList = [punishedRaw, tpexPunishedRaw, attentionRaw, tpexAttentionRaw].some((v) => Array.isArray(v))
+  if (!hasAnyList) return { valid: false, snapshotDate: null, reason: 'kv_snapshot_missing' }
+
+  const candidates: string[] = []
+  const addCandidate = (value: unknown) => {
+    if (typeof value === 'string' && KV_SNAPSHOT_ISO_DATE_RE.test(value) && value <= runDate) {
+      candidates.push(value)
+    }
+  }
+
+  if (typeof snapshotDateRaw === 'string') {
+    addCandidate(snapshotDateRaw)
+  } else if (snapshotDateRaw && typeof snapshotDateRaw === 'object') {
+    addCandidate((snapshotDateRaw as { date?: unknown }).date)
+  }
+
+  if (refreshStatusRaw && typeof refreshStatusRaw === 'object') {
+    const status = refreshStatusRaw as OfficialRestrictionRefreshStatus
+    if (status.status === 'success') addCandidate(status.trade_date)
+    const sd = status.source_dates
+    if (sd && typeof sd === 'object') {
+      const twseDate = typeof sd['official.twse_punish'] === 'string' && KV_SNAPSHOT_ISO_DATE_RE.test(sd['official.twse_punish'])
+        ? sd['official.twse_punish']
+        : null
+      const tpexDate = typeof sd['official.tpex_punish'] === 'string' && KV_SNAPSHOT_ISO_DATE_RE.test(sd['official.tpex_punish'])
+        ? sd['official.tpex_punish']
+        : null
+      if (twseDate && tpexDate) {
+        addCandidate(twseDate <= tpexDate ? twseDate : tpexDate)
+      }
+    }
+  }
+
+  if (typeof checkedAtRaw === 'string' && checkedAtRaw.trim()) {
+    const ms = Date.parse(checkedAtRaw)
+    if (Number.isFinite(ms)) {
+      addCandidate(new Date(ms + 8 * 3600_000).toISOString().slice(0, 10))
+    }
+  }
+
+  if ((prevSummaryRaw as { evidence_status?: { completeness?: string } } | null)?.evidence_status?.completeness === 'COMPLETE') {
+    addCandidate(prevTradingDay)
+  }
+  if ((todaySummaryRaw as { evidence_status?: { completeness?: string } } | null)?.evidence_status?.completeness === 'COMPLETE') {
+    addCandidate(runDate)
+  }
+
+  if (candidates.length === 0) {
+    return { valid: false, snapshotDate: null, reason: 'kv_snapshot_date_missing' }
+  }
+  candidates.sort()
+  const snapshotDate = candidates[candidates.length - 1]
+  if (snapshotDate < prevTradingDay) {
+    return {
+      valid: false,
+      snapshotDate,
+      reason: `kv_snapshot_stale:got=${snapshotDate}:min=${prevTradingDay}`,
+    }
+  }
+  return { valid: true, snapshotDate, reason: null }
+}
+
+/**
+ * SA #3 (Card #1018): Emit warning event and once-per-day Discord alert when night screener continues
+ * using a recent KV restriction snapshot after D1 read failure. Dedup written ONLY after webhook succeeds.
+ */
+export async function notifyScreenerRestrictionKvFallback(
+  env: Partial<Bindings>,
+  runDate: string,
+  snapshotDate: string,
+  prevTradingDay: string,
+  reason: string,
+): Promise<boolean> {
+  const detailReason = String(reason || 'd1_unreadable').slice(0, 240)
+  console.warn(
+    `[TradingRestrictions] market_screener using KV restriction fallback (${runDate}): snapshotDate=${snapshotDate} prevTradingDay=${prevTradingDay} reason=${detailReason}`,
+  )
+  await recordPaperExecutionEvent(env as Bindings, {
+    tradeDate: runDate,
+    side: 'buy',
+    eventType: 'paper_order',
+    status: 'warning',
+    reason: 'screener_restriction_kv_fallback',
+    source: 'market_screener_l0',
+    detail: { trade_date: runDate, snapshot_date: snapshotDate, prev_trading_day: prevTradingDay, reason: detailReason },
+  }).catch(() => {})
+  const dedupKey = `alert:screener_restriction_kv_fallback:${runDate}`
+  let shouldSend = true
+  if (env.KV) {
+    try {
+      shouldSend = !(await env.KV.get(dedupKey))
+    } catch {
+      // KV unavailable: best-effort send alert anyway.
+    }
+  }
+  if (!shouldSend) return false
+  const sent = await sendDiscordNotification(
+    env.DISCORD_WEBHOOK_URL,
+    `⚠️ [選股備援] ${runDate} 晚間選股讀取停牌／處置名單 D1 失敗，改用前一份 KV 備援名單（快照日 ${snapshotDate}，前一交易日 ${prevTradingDay}）繼續選股：${detailReason}`,
+  )
+  if (sent && env.KV) {
+    await env.KV.put(dedupKey, `${snapshotDate}:${detailReason}`, { expirationTtl: 86400 }).catch(() => {})
+  }
+  return sent
 }
 
 export interface OfficialAttentionAnnouncement {
@@ -722,6 +866,7 @@ function kvEntries(snapshot: OfficialRestrictionSnapshot): Array<string | { symb
 
 export const OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY = 'market:trading_restrictions:refresh_status'
 export const OFFICIAL_RESTRICTION_CHECKED_AT_KEY = 'market:trading_restrictions:checked_at'
+export const OFFICIAL_KV_SNAPSHOT_DATE_KEY = 'market:trading_restrictions:kv_snapshot_date'
 export const OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS = 12 * 60 * 60_000
 /**
  * Card #973: operational wall-clock cap for premarket official restriction refresh
@@ -1152,6 +1297,11 @@ export async function refreshOfficialTradingRestrictions(
   await env.KV.put(REFRESH_STATUS_KEY, JSON.stringify(nextStatus), { expirationTtl: 86400 })
   await env.KV.put('market:restricted_execution_checked_at', checkedAt, { expirationTtl: 3600 })
   await env.KV.put('market:trading_restrictions:checked_at', checkedAt, { expirationTtl: 86400 })
+  await env.KV.put(
+    OFFICIAL_KV_SNAPSHOT_DATE_KEY,
+    JSON.stringify({ date: tradeDate, source_dates: mergedSourceDates, updated_at: checkedAt }),
+    { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS },
+  )
   return counts
 }
 

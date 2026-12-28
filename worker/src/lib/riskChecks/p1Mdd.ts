@@ -62,11 +62,18 @@ export async function checkP1Mdd(
   }
 
   // In session the account layers see only what existed at today's open (riskChain accountRiskAsOf).
-  const { results: snapshots } = await (snapshotsBefore == null
-    ? db.prepare('SELECT total_value FROM paper_daily_snapshots WHERE account_id=? ORDER BY date DESC LIMIT 30')
-      .bind(paperAccountId())
-    : db.prepare('SELECT total_value FROM paper_daily_snapshots WHERE account_id=? AND date<? ORDER BY date DESC LIMIT 30')
-      .bind(paperAccountId(), snapshotsBefore)).all<any>()
+  let snapshots: any[] | undefined
+  try {
+    const res = await (snapshotsBefore == null
+      ? db.prepare('SELECT total_value FROM paper_daily_snapshots WHERE account_id=? ORDER BY date DESC LIMIT 30')
+        .bind(paperAccountId())
+      : db.prepare('SELECT total_value FROM paper_daily_snapshots WHERE account_id=? AND date<? ORDER BY date DESC LIMIT 30')
+        .bind(paperAccountId(), snapshotsBefore)).all<any>()
+    snapshots = res.results
+  } catch (error) {
+    console.error('[CircuitBreaker] Layer1 check failed; fail closed:', error)
+    return failClosedRiskCheck('P1', error, deps)
+  }
 
   if (!snapshots || snapshots.length < 3) return null
 

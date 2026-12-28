@@ -9,7 +9,7 @@ import { gatherNewsEvidence, parseNewsAssessments, filterNewsEvidence, type News
 import { runPremarketEvidenceStage } from './premarketEvidenceStage'
 import { isReadyUSSignal } from './usLeading'
 import { getPrevTradingDay } from './paperMarketData'
-import { isPastPremarketOptionalSourcesDeadline } from './tradingConfig'
+import { isPastPremarketOptionalSourcesDeadline, premarketOptionalSourcesLastChance } from './tradingConfig'
 import { normalizePremarketMissingSources, type PremarketOptionalSource } from './premarketOptionalSources'
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -407,7 +407,7 @@ export async function runDailyNewsAnalysis(env: NewsAnalystEnv): Promise<NewsAna
       await assertOwner()
       await env.KV.put(`market:news_analyst:${today}`, JSON.stringify(report), { expirationTtl: 86400 })
       return report
-    })
+    }, await premarketOptionalSourcesLastChance(env.KV, today))
 }
 
 /** news-analyst run summary; evidence warnings (a failed macro feed) are part of it. */

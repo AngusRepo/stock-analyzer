@@ -2688,9 +2688,9 @@ export const PREMARKET_CONFIG_DEFAULTS = Object.freeze({
 })
 export const PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS = Object.freeze({
   minTw: '06:45',
-  maxTw: '08:30',
+  maxTw: '08:15',
   minMinutes: 6 * 60 + 45,
-  maxMinutes: 8 * 60 + 30,
+  maxMinutes: 8 * 60 + 15,
 })
 
 export function parsePremarketOptionalSourcesDeadlineTw(raw: unknown): {
@@ -2747,6 +2747,12 @@ export function isPastPremarketOptionalSourcesDeadline(
     deadlineTw: optionalSourcesDeadlineTw,
     deadlineMs,
   }
+}
+
+/** Past the deadline each optional-source producer gets one last attempt: its three regular attempts end by ~07:10. */
+export async function premarketOptionalSourcesLastChance(kv: KVNamespace, tradeDate: string): Promise<boolean> {
+  const cfg = await kv.get('trading:config', 'json').catch(() => null) as TradingConfig | null
+  return isPastPremarketOptionalSourcesDeadline(tradeDate, paperExecutionNow(), cfg).past
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {

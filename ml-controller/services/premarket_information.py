@@ -7,9 +7,12 @@ WARNING (Card #1018 SPEC §G.10 — Mandatory Re-coupling Guard):
 Currently `us-leading`, `news`, and `taifex-night` are treated as optional past the
 configured premarket deadline (default 08:00 TW) ONLY because they do NOT alter L3
 model scores, E-hat, or L4 portfolio weights (`scores_modified=False`).
-Any future code that uses `us-leading`, `news`, or `taifex-night` to alter model
-scores, expected returns, or portfolio weights MUST revert those sources back to
-`required_sources` (fail-closed) before shipping!
+Note on downstream Worker effects (outside L3/L4 weights): `taifex-night` can adjust
+morning entry prices for some stocks (without OHLCV entry plans), and bearish `news`
+raises the morning buy confidence threshold.
+Any future code that uses `us-leading`, `news`, or `taifex-night` to alter L3 model
+scores, expected returns (E-hat), or L4 portfolio weights MUST revert those sources
+back to `required_sources` (fail-closed) before shipping!
 """
 from datetime import datetime, timezone, timedelta
 from copy import deepcopy
@@ -88,9 +91,11 @@ def build_information_delta(*, baseline, current_records, cutoff, trade_date, re
     For prices include the original market session in each receipt. payload deltas
     are NOT blindly subtracted; the trained consumer controls feature semantics.
 
-    SPEC §G.10: `optional_sources` may ONLY contain sources that do not alter model
-    scores or portfolio weights (`scores_modified=False`). Any future consumer using
-    an optional source to alter scores or weights MUST move it back to `required_sources`.
+    SPEC §G.10: `optional_sources` may ONLY contain sources that do not alter L3 model
+    scores or L4 portfolio weights (`scores_modified=False`). Downstream in the Worker,
+    `taifex-night` can adjust morning entry prices for some stocks and bearish `news`
+    raises the morning buy confidence threshold. Any future consumer using an optional
+    source to alter L3 scores or L4 weights MUST move it back to `required_sources`.
     """
     now, prior_time = _ts(cutoff), _ts(baseline["available_at"])
     if now.astimezone(timezone(timedelta(hours=8))).date().isoformat() != trade_date:
@@ -99,7 +104,7 @@ def build_information_delta(*, baseline, current_records, cutoff, trade_date, re
         raise ValueError("premarket_baseline_identity_invalid")
     required = set(required_sources)
     optional = set(optional_sources) - required
-    prior, _ = _index(baseline["sources"], prior_time)
+    prior, _ = _index(baseline["sources"], prior_time, optional_keys=optional)
     current, degraded = _index(current_records, now, optional_keys=optional)
     absent = sorted(required - set(current))
     if absent:

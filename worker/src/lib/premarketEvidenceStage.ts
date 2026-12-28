@@ -2,9 +2,9 @@ import { paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import type { Bindings } from '../types'
 
-/** One fenced producer per TW date. Failed attempts cool down; successes are immutable. */
+/** One fenced producer per TW date. Failed attempts cool down; successes are immutable. `lastChance` (past the optional-source deadline): one 4th attempt, no cooldown. */
 export async function runPremarketEvidenceStage<T>(env: Bindings, date: string, stage: string,
-  read: () => Promise<T | null>, produce: (assertOwner: () => Promise<void>) => Promise<T>,
+  read: () => Promise<T | null>, produce: (assertOwner: () => Promise<void>) => Promise<T>, lastChance = false,
 ): Promise<T> {
   const db = databaseForDataDomain(env, 'ops')
   const owner = paperExecutionUUID()
@@ -19,16 +19,16 @@ export async function runPremarketEvidenceStage<T>(env: Bindings, date: string, 
       status='running', attempt_count=pipeline_stage_runs.attempt_count+1,
       lease_owner=excluded.lease_owner, lease_expires_at=excluded.lease_expires_at,
       started_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
-    WHERE (pipeline_stage_runs.attempt_count < 3
+    WHERE (pipeline_stage_runs.attempt_count < ?
       OR (pipeline_stage_runs.business_date='2026-10-12'
         AND pipeline_stage_runs.stage='premarket_v2:news-analyst'
         AND pipeline_stage_runs.attempt_count IN (3, 4)
         AND pipeline_stage_runs.status='error'
         AND pipeline_stage_runs.last_error='Error: premarket_wait:taifex-night'))
       AND pipeline_stage_runs.status != 'success'
-      AND pipeline_stage_runs.lease_expires_at < CURRENT_TIMESTAMP
+      AND (pipeline_stage_runs.lease_expires_at < CURRENT_TIMESTAMP OR (? = 1 AND pipeline_stage_runs.status IN ('waiting','error')))
     RETURNING attempt_count
-  `).bind(date, key, `${date}:${key}`, owner).first<{ attempt_count: number }>()
+  `).bind(date, key, `${date}:${key}`, owner, lastChance ? 4 : 3, lastChance ? 1 : 0).first<{ attempt_count: number }>()
   if (!claim) {
     // A crashed final attempt must terminate visibly rather than wait forever.
     await db.prepare(`UPDATE pipeline_stage_runs SET status='error', last_error='attempts_exhausted_after_lease_expiry',

@@ -16,6 +16,7 @@ import {
 import {
   formatPremarketMissingSourcesLabel,
   readPremarketMissingSourcesRecord,
+  recordPremarketMissingSourcesAndAlert,
 } from './premarketOptionalSources'
 import { loadPremarketProgress, premarketReadinessDisplay } from './schedulerPremarketProgress'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
@@ -123,16 +124,22 @@ test('SPEC §G.2: deadline lives in trading:config (default 08:00), never hardco
   assert.equal(isPastPremarketOptionalSourcesDeadline(TRADE_DATE, Date.parse('2026-09-14T07:29:00+08:00'), customCfg).past, false)
   assert.equal(isPastPremarketOptionalSourcesDeadline(TRADE_DATE, Date.parse('2026-09-14T07:30:00+08:00'), customCfg).past, true)
 
-  // Bounds validation [06:45, 08:30]
+  // Bounds validation [06:45, 08:15] (SA #4: lowered from 08:30 so L4 has runway before 08:45 cutoff)
   const validBase = {
     ...DEFAULT_TRADING_CONFIG,
     exit: { ...DEFAULT_TRADING_CONFIG.exit, swingHardStopPct: -0.1, swingMaxHoldSessions: 10 },
   }
   assert.deepEqual(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: '06:45' } }), [])
-  assert.deepEqual(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: '08:30' } }), [])
+  assert.deepEqual(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: '08:15' } }), [])
   assert.ok(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: '06:44' } }).length > 0)
-  assert.ok(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: '08:31' } }).length > 0)
+  assert.ok(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: '08:16' } }).length > 0)
+  assert.ok(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: '08:30' } }).length > 0)
   assert.ok(validateTradingConfig({ ...validBase, premarket: { optionalSourcesDeadlineTw: 'not-a-time' } }).length > 0)
+  assert.deepEqual(resolvePremarketConfig({ premarket: { optionalSourcesDeadlineTw: '08:16' } }), {
+    optionalSourcesDeadlineTw: '08:00',
+    deadlineMinutes: 480,
+    fromKv: false,
+  })
 })
 
 test('SPEC §G.1/G.2/G.3/G.4/G.7/G.9: wait before deadline, proceed & alert after deadline for each 1 missing and all 3 missing', async () => {
@@ -423,7 +430,7 @@ test('SPEC §G.8: newsAnalyst produces LLM report past deadline when US or night
   ).run(headline.title, headline.summary, headline.url, headline.source, headline.published_at, headline.observed_at)
   const mockFetch = (async (url: any, init?: any) => {
     const u = String(url)
-    if (u.includes('yahoo.com')) return new Response('<rss/>')
+    if (new URL(u).hostname.endsWith('.yahoo.com')) return new Response('<rss/>')
     if (u.includes('taifex')) return new Response('', { status: 503 })
     if (u === 'https://controller.test/news/analyze') {
       assert.ok(String(init?.body ?? '').includes('缺少盤前資料'), 'prompt must declare missing macro sources')
@@ -570,6 +577,49 @@ test('SPEC §G: premarketWork context stage degrades optional source fetch failu
     assert.equal(result.next, 'setup')
     assert.deepEqual(result.receipt.missing_sources, ['news-headlines', 'taifex-night', 'us-leading'])
     assert.equal(typeof finalizeSinglePlan, 'function')
+  } finally {
+    globalThis.fetch = origFetch
+    f.close()
+  }
+})
+
+test('CR必修 6: optional-source missing Discord alert does NOT burn dedup marker when webhook fails', async () => {
+  const f = l4NativeFixture()
+  const origFetch = globalThis.fetch
+  const dedupKey = `alert:premarket_missing_source:${TRADE_DATE}:taifex-night`
+  let webhookCalls = 0
+  let ok = false
+  globalThis.fetch = (async () => {
+    webhookCalls++
+    return ok ? new Response(null, { status: 204 }) : new Response('discord down', { status: 500 })
+  }) as typeof fetch
+  try {
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/optional-hook'
+    const record = {
+      date: TRADE_DATE,
+      missing_sources: ['taifex-night' as const],
+      deadline_tw: '08:00',
+      cutoff: new Date(AFTER_DEADLINE).toISOString(),
+      context_hash: 'h'.repeat(64),
+    }
+
+    // 1) Webhook HTTP 500 -> alerted is empty, dedup marker NOT burned
+    const r1 = await recordPremarketMissingSourcesAndAlert(f.env, record)
+    assert.deepEqual(r1.alerted, [])
+    assert.equal(webhookCalls, 1)
+    assert.equal(f.kvs.get(dedupKey), undefined, 'failed webhook must NOT burn optional-source dedup key')
+
+    // 2) Webhook HTTP 204 -> delivers and writes dedup marker
+    ok = true
+    const r2 = await recordPremarketMissingSourcesAndAlert(f.env, record)
+    assert.deepEqual(r2.alerted, ['taifex-night'])
+    assert.equal(webhookCalls, 2)
+    assert.equal(f.kvs.get(dedupKey), record.cutoff)
+
+    // 3) Third call same day -> deduped
+    const r3 = await recordPremarketMissingSourcesAndAlert(f.env, record)
+    assert.deepEqual(r3.alerted, [])
+    assert.equal(webhookCalls, 2, 'deduped after successful delivery')
   } finally {
     globalThis.fetch = origFetch
     f.close()

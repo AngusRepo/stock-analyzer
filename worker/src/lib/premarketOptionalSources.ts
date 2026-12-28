@@ -91,23 +91,21 @@ export async function recordPremarketMissingSourcesAndAlert(
     let shouldSend = true
     if (env.KV) {
       try {
-        const existing = await env.KV.get(dedupKey)
-        if (existing) {
-          shouldSend = false
-        } else {
-          await env.KV.put(dedupKey, record.cutoff, { expirationTtl: 86400 })
-        }
+        shouldSend = !(await env.KV.get(dedupKey))
       } catch {
         // KV unavailable: best-effort send alert anyway.
       }
     }
     if (shouldSend) {
-      alerted.push(source)
       const sourceLabel = PREMARKET_OPTIONAL_SOURCE_LABELS[source]
-      await sendDiscordNotification(
+      const sent = await sendDiscordNotification(
         env.DISCORD_WEBHOOK_URL,
         `⚠️ [盤前降級] ${record.date} 超過期限（${record.deadline_tw}）仍缺「${sourceLabel}」資料，已以現有資料照常產生交易計畫（${label}）`,
       )
+      if (sent) {
+        alerted.push(source)
+        await env.KV?.put(dedupKey, record.cutoff, { expirationTtl: 86400 }).catch(() => {})
+      }
     }
   }
   return { alerted }

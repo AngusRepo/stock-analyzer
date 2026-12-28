@@ -197,6 +197,7 @@ def build_daily_writes_manifest(
     *,
     inventory_path: str | Path = SCRIPT_DIR / "all_sql_inventory.json",
     include_inventory_supplements: bool = True,
+    base_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge one or more D1 query-insights daily-writes JSON files and cross-check inventory."""
     if not input_paths:
@@ -306,6 +307,20 @@ def build_daily_writes_manifest(
                     }
                 )
 
+    # The reviewed manifest is the floor: later exports only add statements.
+    base = dict(base_manifest or {})
+    for entry in base.get("writes") or []:
+        key = (str(entry["domain"]), str(entry["sha8"]))
+        if key in merged:
+            entry = {
+                **entry,
+                "runs_7d_estimated": int(entry.get("runs_7d_estimated") or 0) + int(merged[key].get("runs_7d_estimated") or 0),
+                "rows_written_7d_estimated": int(entry.get("rows_written_7d_estimated") or 0)
+                + int(merged[key].get("rows_written_7d_estimated") or 0),
+            }
+        merged[key] = dict(entry)
+    source_files = list(base.get("source_files") or []) + source_files
+
     ordered_writes = sorted(
         merged.values(),
         key=lambda e: (
@@ -367,8 +382,9 @@ def build_daily_writes_manifest(
             "supplements_added": supplements_added,
         },
         "writes": ordered_writes,
-        "reads": [],
-        "accepted_gaps": [],
+        "reads": list(base.get("reads") or []),
+        "accepted_gaps": list(base.get("accepted_gaps") or []),
+        "non_daily_exclusions": list(base.get("non_daily_exclusions") or []),
     }
     rendered = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False)
     _assert_zero_secrets(rendered)
@@ -400,12 +416,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Skip adding documented execution lifecycle inventory supplements.",
     )
+    parser.add_argument(
+        "--base",
+        default=str(SCRIPT_DIR / "w5_expected_daily_writes.json"),
+        help="Reviewed manifest to extend (writes, signed exclusions and gaps are carried over); 'none' builds from --input only.",
+    )
     args = parser.parse_args(argv)
 
     manifest = build_daily_writes_manifest(
         args.input,
         inventory_path=args.inventory,
         include_inventory_supplements=not args.no_supplements,
+        base_manifest=None if args.base == "none" else json.loads(Path(args.base).read_text(encoding="utf-8")),
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

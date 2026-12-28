@@ -654,6 +654,7 @@ class W5LocalSupportServer:
         if op == "frozen_fetch":
             method = str(payload.get("method") or "GET").upper()
             url = str(payload.get("url") or "")
+            self.cassette.note_external_call(self._current_function, method, url, payload.get("body"))
             try:
                 resp = self.cassette.request_http(method, url)
                 return {
@@ -670,6 +671,8 @@ class W5LocalSupportServer:
                 if self.allow_missing_http_fallback or gap_key in self._allowed_missing_http_targets:
                     return {"status": 503, "headers": {"Content-Type": "application/json"}, "body": '{"error":"unrecorded_fixture"}'}
                 raise
+        if op in ("l4_allocate", "frozen_ai"):
+            self.cassette.note_external_call(self._current_function, "BRIDGE", op, dict(payload))
         if op == "l4_allocate":
             recorded = self.cassette.cassette.modal_inference.get(f"l4_allocate::{self.trade_date}")
             if isinstance(recorded, Mapping):

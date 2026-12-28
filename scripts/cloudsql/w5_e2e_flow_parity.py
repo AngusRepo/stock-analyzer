@@ -340,6 +340,7 @@ def build_premarket_latency_receipt(
 
 
 W5_GATE_RECEIPT_SCHEMA_VERSION = "stockvision-w5-e2e-parity-3day-v1"  # p5_receipt_schemas.json (PR #981)
+W5_LATENCY_GATE_RECEIPT_SCHEMA_VERSION = "stockvision-p5-premarket-latency-v1"  # p5_receipt_schemas.json (PR #981)
 W5_PREV_DAY_GATE_RECEIPT_SCHEMA_VERSION = "stockvision-w5-e2e-parity-prev-day-v1"
 _TRIAL_DB_NAME_RE = re.compile(r"^sv_trial_[a-z0-9_]+$")
 _LOOPBACK_PG_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -379,12 +380,31 @@ def _assert_safe_local_trial_dsn(pg_dsn: str) -> str:
     return db_name
 
 
+PREMARKET_RTT_SAMPLES = 50
+
+
+def project_premarket_ms(replay_report: Mapping[str, Any] | None, rtt_ms: float, probe_ms: float) -> tuple[float, int]:
+    """Slowest replayed day: its local PG pre-market time + one Cloud SQL round trip per statement it ran.
+
+    Returns `(0.0, 0)` when no replayed day carries pre-market statements; the caller must treat that as NO_GO.
+    """
+    best = (0.0, 0)
+    for day in (replay_report or {}).get("per_day") or ([replay_report] if replay_report else []):
+        steps = (day.get("coverage") or {}).get("executed_functions") or []
+        statements = sum(int(s.get("statements") or 0) for s in steps if s.get("phase") == "pre_market")
+        local_ms = float((day.get("pre_market_deadline_check") or {}).get("pg_ms") or 0.0)
+        if statements > 0:
+            best = max(best, (round(local_ms + statements * rtt_ms + probe_ms, 3), statements))
+    return best
+
+
 def run_premarket_latency_probe(
     *,
     pg_dsn: str,
     trade_date: str | None = None,
     budget_ms: float = DEFAULT_PRE_MARKET_BUDGET_MS,
     git_sha: str | None = None,
+    replay_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """SA Decision D3/D5: Strict read-only 08:45 premarket latency measurement against local-proxied `sv_trial_*`.
 
@@ -413,6 +433,14 @@ def run_premarket_latency_probe(
             if not _TRIAL_DB_NAME_RE.fullmatch(live_db) or live_db != expected_db:
                 raise ValueError(f"w5_trial_live_db_mismatch:{live_db}")
 
+            rtt_samples: list[float] = []
+            for _ in range(PREMARKET_RTT_SAMPLES):
+                t0 = time.perf_counter()
+                cur.execute("SELECT 1")
+                cur.fetchall()
+                rtt_samples.append((time.perf_counter() - t0) * 1000.0)
+            rtt_p95_ms = round(sorted(rtt_samples)[int(len(rtt_samples) * 0.95) - 1], 3)
+
             for dom, probe_name, sql in PREMARKET_LATENCY_PROBES:
                 t0 = time.perf_counter()
                 try:
@@ -440,17 +468,30 @@ def run_premarket_latency_probe(
 
     total_ms = round((time.perf_counter() - t_all) * 1000.0, 3)
     all_ok = bool(probe_results) and all(p["status"] == "ok" for p in probe_results)
-    within_budget = total_ms <= float(budget_ms)
+    # A handful of COUNT(*) says nothing about the pre-market run; project its real statement count.
+    projected_ms, replayed_statements = project_premarket_ms(
+        replay_report, rtt_p95_ms, sum(float(p["elapsed_ms"]) for p in probe_results)
+    )
+    within_budget = replayed_statements > 0 and projected_ms <= float(budget_ms)
     passed = all_ok and within_budget
+    deadline = dt.datetime(2000, 1, 1, 8, 45)
+    projected_finish = deadline - dt.timedelta(milliseconds=float(budget_ms)) + dt.timedelta(milliseconds=projected_ms)
     eff_date = trade_date or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
 
     payload: dict[str, Any] = {
-        "schema_version": REPORT_SCHEMA_VERSION,
+        "schema_version": W5_LATENCY_GATE_RECEIPT_SCHEMA_VERSION,
         "mode": "premarket_latency_only",
+        "database_name": live_db,
+        "deadline_tw": "08:45",
+        "deadline_met": passed,
+        "projected_finish_tw": projected_finish.strftime("%H:%M") if replayed_statements else "",
+        "projected_ms": projected_ms,
+        "replayed_pre_market_statements": replayed_statements,
+        "rtt_p95_ms": rtt_p95_ms,
         "verdict": "GO" if passed else "NO_GO",
         "cutover_verdict": "GO" if passed else "NO_GO",
         "passed": passed,
-        "represents_production_latency": True,
+        "represents_production_latency": replayed_statements > 0,
         "read_only_verified": True,
         "trial_db_name": live_db,
         "budget_ms": float(budget_ms),
@@ -461,9 +502,9 @@ def run_premarket_latency_probe(
                 "pre_market_deadline_check": {
                     "deadline_tw": "08:45",
                     "budget_ms": float(budget_ms),
-                    "pg_ms": total_ms,
+                    "pg_ms": projected_ms,
                     "passed": passed,
-                    "represents_production_latency": True,
+                    "represents_production_latency": replayed_statements > 0,
                     "trial_db_name": live_db,
                 },
             }
@@ -480,6 +521,32 @@ def run_premarket_latency_probe(
     )
 
 
+def _gate_receipt_disclosures(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Everything a person waived for this GO, so the switch decision never rests on a hidden waiver."""
+    days = [*(report.get("per_day") or [report])]
+    return {
+        "expected_daily_sql_sha256": report.get("expected_daily_sql_sha256", ""),
+        "explained_diffs": sorted(
+            {f"{d['domain']}.{d['table']}.{d['column']}:{d['diff_code']}" for r in days for d in r.get("diffs") or [] if d["explained"]}
+        ),
+        "accepted_gaps": sorted({g["gap"] for r in days for g in (r.get("run_evidence") or {}).get("accepted_gaps") or []}),
+        "signed_non_daily_exclusions": sorted(
+            f"{e['domain']}:{e['sha8']}" for e in (report.get("coverage") or {}).get("signed_non_daily_exclusions") or []
+        ),
+    }
+
+
+def _companion_raw_path(receipt_path: Path) -> Path:
+    """PR #981 reads `<name>_raw.json` next to `<name>_receipt.json` and re-hashes it."""
+    if not receipt_path.name.endswith("_receipt.json"):
+        raise ValueError("w5_out_gate_receipt_must_end_with_receipt_json")
+    return receipt_path.with_name(receipt_path.name.replace("_receipt.json", "_raw.json"))
+
+
+def _manifest_sha256(manifest: Mapping[str, Any] | None) -> str:
+    return hashlib.sha256(json.dumps(manifest or {}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def build_w5_gate_receipt(report: Mapping[str, Any], raw_output_path: Path) -> dict[str, Any]:
     """The compact receipt PR #981 reads. Built only from a GO report, so "nothing was compared" cannot pass as 0 diffs.
 
@@ -491,7 +558,7 @@ def build_w5_gate_receipt(report: Mapping[str, Any], raw_output_path: Path) -> d
         raise ValueError("w5_gate_receipt_requires_go")
     dom_rollup = report.get("domain_rollup") or {}
     for dom in CUTOVER_DOMAINS:
-        if dom in dom_rollup and dom_rollup[dom].get("cutover_verdict") not in (None, "GO"):
+        if (dom_rollup.get(dom) or {}).get("cutover_verdict") != "GO" or (report.get("domain_verdicts") or {}).get(dom) != "GO":
             raise ValueError(f"w5_gate_receipt_requires_all_cutover_domains_go:{dom}")
     return {
         "schema_version": W5_GATE_RECEIPT_SCHEMA_VERSION,
@@ -500,12 +567,12 @@ def build_w5_gate_receipt(report: Mapping[str, Any], raw_output_path: Path) -> d
         "finished_at": report["finished_at"],
         "target": "local_replay",
         "local_db_name": report["target"],
+        "database_name": report["target"],
         "raw_output_sha256": hashlib.sha256(raw_output_path.read_bytes()).hexdigest(),
         "trading_days": list(report["days"]),
         "cutover_verdict": report["cutover_verdict"],
-        "domain_verdicts": {
-            dom: str((dom_rollup.get(dom) or {}).get("cutover_verdict") or "GO") for dom in CUTOVER_DOMAINS
-        },
+        "domain_verdicts": dict(report["domain_verdicts"]),  # verbatim: PR #981 rejects a receipt that contradicts its raw file
+        **_gate_receipt_disclosures(report),
         "unexplained_diffs": int(report["unexplained_diff_count"]),
         "unexplained_diffs_by_domain": {
             dom: int(dom_rollup[dom]["unexplained_diff_count"]) for dom in CUTOVER_DOMAINS
@@ -519,7 +586,7 @@ def build_w5_prev_day_gate_receipt(report: Mapping[str, Any], raw_output_path: P
         raise ValueError("w5_prev_day_gate_receipt_requires_go")
     dom_reports = report.get("domains") or {}
     for dom in CUTOVER_DOMAINS:
-        if dom in dom_reports and dom_reports[dom].get("cutover_verdict") != "GO":
+        if (dom_reports.get(dom) or {}).get("cutover_verdict") != "GO" or (report.get("domain_verdicts") or {}).get(dom) != "GO":
             raise ValueError(f"w5_prev_day_gate_receipt_requires_all_cutover_domains_go:{dom}")
     return {
         "schema_version": W5_PREV_DAY_GATE_RECEIPT_SCHEMA_VERSION,
@@ -528,15 +595,15 @@ def build_w5_prev_day_gate_receipt(report: Mapping[str, Any], raw_output_path: P
         "finished_at": report["finished_at"],
         "target": "local_replay",
         "local_db_name": report["target"],
+        "database_name": report["target"],
         "raw_output_sha256": hashlib.sha256(raw_output_path.read_bytes()).hexdigest(),
         "trading_days": [str(report["trade_date"])],
         "cutover_verdict": report["cutover_verdict"],
-        "domain_verdicts": {
-            dom: str((dom_reports.get(dom) or {}).get("cutover_verdict") or "GO") for dom in CUTOVER_DOMAINS
-        },
+        "domain_verdicts": dict(report["domain_verdicts"]),
+        **_gate_receipt_disclosures(report),
         "unexplained_diffs": int(report["unexplained_diff_count"]),
         "unexplained_diffs_by_domain": {
-            dom: int((dom_reports.get(dom) or {}).get("unexplained_diff_count", 0)) for dom in CUTOVER_DOMAINS
+            dom: int(dom_reports[dom]["unexplained_diff_count"]) for dom in CUTOVER_DOMAINS
         },
     }
 
@@ -3782,6 +3849,10 @@ def run_production_four_phase_e2e_flow(
         "node_pg_proxy": node_pg_proxy_info,
         "missing_registry_sql": pg_missing_reg,
         "sql_errors": pg_sql_errors,
+        "external_calls": [
+            {"function": fn, "method": method, "target": target, "payload_sha16": sha, "count": count}
+            for (fn, method, target, sha), count in sorted(cassette.external_calls.items())
+        ],
         "unrecorded_http": [
             {"function": fn, "method": method, "target": target, "count": count}
             for (fn, method, target), count in sorted(merged_unrecorded_http.items())
@@ -4606,6 +4677,8 @@ def _parse_explained_allowlist(
         reason = str(item.get("reason", "")).strip()
         if not (all(key) and reason):
             continue
+        if str(item.get("signed_by") or "").strip().lower() != "claude":
+            raise ValueError(f"w5_allowlist_requires_claude_signature:{key[0]}.{key[1]}.{key[2]}:{key[3]}")
         raw_cap = item.get("max_diff_count")
         if raw_cap is None or isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
             raise ValueError(
@@ -4699,6 +4772,13 @@ def _extract_non_daily_exclusions(
     pending_entries: list[dict[str, Any]] = []
     if not expected_daily_sql:
         return signed_keys, signed_entries, pending_entries
+    # A signature only counts when the reviewed repo manifest carries it too; a local file cannot sign for Claude.
+    reviewed_doc = json.loads(DEFAULT_EXPECTED_DAILY_WRITES_PATH.read_text(encoding="utf-8"))
+    reviewed_signed = {
+        (str(i.get("domain") or "").lower(), str(i.get("sha8") or "").lower())
+        for i in reviewed_doc.get("non_daily_exclusions") or []
+        if str(i.get("signed_by") or "").strip().lower() == "claude"
+    }
 
     def _inspect(dom_raw: Any, sha_raw: Any, reason_raw: Any, cadence_raw: Any, signed_raw: Any, tables_raw: Any = None) -> None:
         dom = str(dom_raw or "").strip().lower()
@@ -4716,7 +4796,7 @@ def _extract_non_daily_exclusions(
             "cadence": cadence,
             "signed_by": signed_by or None,
         }
-        if signed_by == "claude" and reason and cadence:
+        if signed_by == "claude" and reason and cadence and (dom, sha) in reviewed_signed:
             signed_keys.add((dom, sha))
             signed_entries.append(entry)
         else:
@@ -5127,6 +5207,14 @@ def _run_evidence(
 
     for fn_full, what in sorted(_external(d1_meta) ^ _external(pg_meta)):
         _add_fn_blocker(fn_full, f"external_call_on_one_engine_only:{what}")
+
+    # A recorded reply hides what was sent: the same URL answers a wrong order size just as happily.
+    d1_calls, pg_calls = (
+        {(str(c["function"]), str(c["method"]), str(c["target"]), str(c["payload_sha16"]), int(c["count"])) for c in m.get("external_calls") or []}
+        for m in (d1_meta, pg_meta)
+    )
+    for fn_full, method, target, _sha, _cnt in sorted(d1_calls ^ pg_calls):
+        _add_fn_blocker(fn_full, f"external_request_mismatch:{method} {target.split('?', 1)[0][:120]}")
 
     unrecorded_http_by_gap: dict[str, set[str]] = defaultdict(set)
     for item in d1_meta.get("unrecorded_http") or []:
@@ -5675,6 +5763,11 @@ def _execute_one_day_on_loaded_engines(
             global_blockers.append("baseline_precision_manifest_missing")
         if only_written_tables:
             global_blockers.append("untouched_tables_not_compared")
+        if allow_missing_http_fallback:
+            global_blockers.append("diagnostic_mode:missing_http_answered_503")  # a diagnostic run is never evidence
+        proxy = pg_prod_meta.get("node_pg_proxy") or {}
+        if not proxy.get("active") or int(proxy.get("sql_count") or 0) <= 0:
+            global_blockers.append("node_pg_proxy_not_exercised")  # SPEC §6.2 #5: screener must go through PR #980's proxy
         injected = {t["table"] for t in (official_market_injected or {}).get("tables") or []}
         if "stock_prices" not in injected:
             global_blockers.append("official_market_data_missing")  # SPEC §6.2 #4: post-market then has no input
@@ -5800,7 +5893,7 @@ def _execute_one_day_on_loaded_engines(
         },
         "domains": domain_reports,
         "diffs": all_diffs,
-        "unexplained_diffs": unexplained_diffs,
+        "unexplained_diff_rows": unexplained_diffs,
         "unexplained_diff_count": sum(int(d["diff_count"]) for d in unexplained_diffs),
         "kv_diffs": kv_diffs,
         "cassette_stats": {
@@ -5817,6 +5910,45 @@ def _execute_one_day_on_loaded_engines(
         "unreplayable_steps": d1_cassette.list_unreplayable_steps(),
     }
     return report, d1_cassette.kv_store, pg_cassette.kv_store
+
+
+_COVERAGE_BLOCKER_PREFIXES = ("uncovered_daily_writes:", "daily_write_without_effect:")
+
+
+def apply_prior_parity_coverage(report: dict[str, Any], prior: Mapping[str, Any], expected_daily_sql: Mapping[str, Any] | None) -> None:
+    """SA D2 + D5 (T-1 day): one day cannot reach every low-frequency statement; the GO 3-day run already did.
+
+    Only coverage blockers may go, only for the same manifest, and never for a statement D1 ran today that PG did not.
+    """
+    if (
+        prior.get("mode") != "multi_day"
+        or prior.get("cutover_verdict") != "GO"
+        or prior.get("expected_daily_sql_sha256") != _manifest_sha256(expected_daily_sql)
+    ):
+        raise ValueError("w5_prior_parity_report_must_be_go_with_same_manifest")
+    manifest_keys = {
+        (str(i.get("domain") or "").lower(), str(i.get("sha8") or w5b.sql_sha8(str(i.get("d1_sql") or ""))).lower())
+        for i in (expected_daily_sql or {}).get("writes") or []
+    }
+    left = {
+        str(i["domain"])
+        for i in report["coverage"]["uncovered_write_statements"]
+        if (str(i["domain"]), str(i["sha8"]).lower()) not in manifest_keys
+    }
+
+    def _keep(dom: str, blocker: str) -> bool:
+        return dom in left or not blocker.startswith(_COVERAGE_BLOCKER_PREFIXES)
+
+    for dom, slot in report["domains"].items():
+        slot["blockers"] = [b for b in slot["blockers"] if _keep(dom, b)]
+        slot["domain_blockers"] = [b for b in slot["domain_blockers"] if _keep(dom, b)]
+        slot["cutover_verdict"] = "GO" if slot["comparison_verdict"] == "GO" and not slot["blockers"] else "NO_GO"
+        report["domain_verdicts"][dom] = slot["cutover_verdict"]
+    report["cutover_blockers"] = sorted({b for d in CUTOVER_DOMAINS for b in report["domains"][d]["blockers"]})
+    report["cutover_verdict"] = (
+        "GO" if all(report["domains"][d]["cutover_verdict"] == "GO" for d in CUTOVER_DOMAINS) else "NO_GO"
+    )
+    report["coverage_proven_by_prior_report_sha256"] = str(prior.get("raw_output_sha256") or "")
 
 
 def run_single_day_e2e_parity(
@@ -5846,6 +5978,7 @@ def run_single_day_e2e_parity(
     git_sha: str | None = None,
     receipt_kind: str = "prev_trading_day_parity",
     sql_collector: list[dict[str, Any]] | None = None,
+    prior_parity_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one trading day's full 4-phase E2E D1 vs PG16 parity replay and return structured report."""
     started_at = _utc_now_iso()
@@ -5886,6 +6019,9 @@ def run_single_day_e2e_parity(
             node_timeout_seconds=node_timeout_seconds,
             sql_collector=sql_collector,
         )
+        report["expected_daily_sql_sha256"] = _manifest_sha256(expected_daily_sql)
+        if prior_parity_report is not None:
+            apply_prior_parity_coverage(report, prior_parity_report, expected_daily_sql)
         return _attach_receipt_metadata(
             report,
             receipt_kind=receipt_kind,
@@ -5944,6 +6080,8 @@ def run_multi_day_e2e_parity(
         raise ValueError("days_must_not_be_empty")
     if len({str(d).strip() for d in days}) != len(days):
         raise ValueError("days_must_be_distinct")
+    if [str(d).strip() for d in days] != sorted(str(d).strip() for d in days):
+        raise ValueError("days_must_be_ascending")  # each day starts from the previous day's own result
     pnp.assert_safe_local_test_dsn(pg_dsn)
 
     snap_root = Path(snapshot_root)
@@ -6211,7 +6349,7 @@ def run_multi_day_e2e_parity(
     all_unexplained = [
         {"trade_date": r["trade_date"], **d}
         for r in per_day + scenario_reports
-        for d in r["unexplained_diffs"]
+        for d in r["unexplained_diff_rows"]
     ]
     quote_disclosures = sorted({r.get("quote_source_disclosure", "") for r in per_day if r.get("quote_source_disclosure")})
     imprecise_all = per_day[0].get("baseline_imprecise_tables") or [] if per_day else []
@@ -6224,6 +6362,7 @@ def run_multi_day_e2e_parity(
     multi_report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "mode": "multi_day",
+        "expected_daily_sql_sha256": _manifest_sha256(expected_daily_sql),
         "flow_mode": flow_mode,
         "pg_adapter_mode": per_day[-1].get("pg_adapter_mode", "ts_pgD1Adapter_direct") if per_day else "ts_pgD1Adapter_direct",
         "node_pg_proxy": per_day[-1].get("node_pg_proxy") if per_day else {"active": False, "proxy_class": None, "port": None, "sql_count": 0},
@@ -6250,7 +6389,7 @@ def run_multi_day_e2e_parity(
         "quote_source_disclosure": " | ".join(quote_disclosures),
         "baseline_imprecise_tables": imprecise_all,
         "domain_rollup": domain_rollup,
-        "unexplained_diffs": all_unexplained,
+        "unexplained_diff_rows": all_unexplained,
         "unexplained_diff_count": sum(int(d["diff_count"]) for d in all_unexplained),
         "per_day": per_day,
         "unreplayable_steps": per_day[0]["unreplayable_steps"] if per_day else [s.to_dict() for s in w5c.UNREPLAYABLE_STEPS],
@@ -6473,7 +6612,7 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         lines.append("## Production Flows NOT Run By This Tool")
         lines.extend(f"- `{flow}`" for flow in not_run)
 
-    unexplained = report.get("unexplained_diffs") or []
+    unexplained = report.get("unexplained_diff_rows") or []
     lines.append("")
     lines.append("## Unexplained Diffs")
     if not unexplained:
@@ -6690,6 +6829,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="SA D3/D5: Strict read-only 08:45 latency measurement over loopback Cloud SQL proxy against sv_trial_* ONLY.",
     )
     parser.add_argument(
+        "--replay-report",
+        help="With --premarket-latency-only: the 3-day --out-json report whose pre-market statement counts are projected.",
+    )
+    parser.add_argument(
+        "--prior-parity-report",
+        help="Single-day T-1 mode: the GO 3-day --out-json report that already covered statements this one day does not reach.",
+    )
+    parser.add_argument(
         "--allow-missing-http-diagnostic",
         action="store_true",
         help="Return 503 on unrecorded HTTP instead of aborting immediately (gaps remain NO_GO unless Claude-signed).",
@@ -6733,6 +6880,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
             trade_date=args.trade_date,
             budget_ms=args.pre_market_budget_ms,
             git_sha=args.git_sha,
+            replay_report=json.loads(Path(args.replay_report).read_text(encoding="utf-8")) if args.replay_report else None,
         )
         for out_path_str in (args.out_latency_receipt, args.out_json):
             if out_path_str:
@@ -6762,6 +6910,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     pnp.assert_safe_local_test_dsn(args.pg_dsn)
 
     if args.out_gate_receipt:
+        _companion_raw_path(Path(args.out_gate_receipt)).unlink(missing_ok=True)
         Path(args.out_gate_receipt).unlink(missing_ok=True)  # a stale GO receipt must not survive a NO_GO or crashed run
 
     allowlist: dict[tuple[str, str, str, str], AllowlistEntry] = {}
@@ -6837,6 +6986,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
             target=args.target,
             git_sha=args.git_sha,
             receipt_kind=args.receipt_kind or "prev_trading_day_parity",
+            prior_parity_report=(
+                json.loads(Path(args.prior_parity_report).read_text(encoding="utf-8")) if args.prior_parity_report else None
+            ),
         )
 
     md_text = render_markdown_report(report)
@@ -6856,6 +7008,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 else build_w5_prev_day_gate_receipt(report, Path(args.out_json))
             )
             out_g.parent.mkdir(parents=True, exist_ok=True)
+            raw_copy = _companion_raw_path(out_g)
+            raw_copy.write_bytes(Path(args.out_json).read_bytes())
+            os.chmod(raw_copy, 0o600)
             out_g.write_text(json.dumps(gate_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             os.chmod(out_g, 0o600)
     if args.out_latency_receipt:

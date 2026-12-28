@@ -204,7 +204,7 @@ def test_markdown_report_renders_verdict_diffs_and_unreplayable_steps() -> None:
             }
             for dom in w5.ALL_DOMAINS
         },
-        "unexplained_diffs": [
+        "unexplained_diff_rows": [
             {
                 "domain": "paper",
                 "table": "paper_daily_snapshots",
@@ -330,7 +330,11 @@ def test_allowlist_enforces_max_diff_count_cap() -> None:
     """CR Minor #1: Allowlist MUST require `max_diff_count` and reject entries without it."""
     with pytest.raises(ValueError, match="w5_allowlist_missing_or_invalid_max_diff_count"):
         w5._parse_explained_allowlist(
-            [{"domain": "ops", "table": "system_logs", "column": "meta", "diff_code": "text_mismatch", "reason": "ok"}]
+            [{"domain": "ops", "table": "system_logs", "column": "meta", "diff_code": "text_mismatch", "reason": "ok", "signed_by": "claude"}]
+        )
+    with pytest.raises(ValueError, match="w5_allowlist_requires_claude_signature"):
+        w5._parse_explained_allowlist(
+            [{"domain": "ops", "table": "system_logs", "column": "meta", "diff_code": "text_mismatch", "reason": "ok", "max_diff_count": 2}]
         )
     parsed = w5._parse_explained_allowlist(
         [
@@ -341,6 +345,7 @@ def test_allowlist_enforces_max_diff_count_cap() -> None:
                 "diff_code": "text_mismatch",
                 "reason": "known benign formatting",
                 "max_diff_count": 2,
+                "signed_by": "claude",
             }
         ]
     )
@@ -636,7 +641,8 @@ def test_gate_receipt_matches_p5_contract_and_needs_go(tmp_path: Path) -> None:
         "mode": "multi_day", "cutover_verdict": "GO", "cutover_blockers": [], "git_sha": "a" * 40, "target": "sv_test_x",
         "started_at": "2027-01-02T01:00:00Z", "finished_at": "2027-01-02T02:00:00Z", "unexplained_diff_count": 0,
         "days": ["2026-12-28", "2026-12-29", "2026-12-30"],
-        "domain_rollup": {d: {"unexplained_diff_count": 0} for d in w5.CUTOVER_DOMAINS},
+        "domain_rollup": {d: {"unexplained_diff_count": 0, "cutover_verdict": "GO"} for d in w5.CUTOVER_DOMAINS},
+        "domain_verdicts": {d: "GO" for d in w5.CUTOVER_DOMAINS},
     }
     rec = w5.build_w5_gate_receipt(report, raw)
     assert rec["schema_version"] == "stockvision-w5-e2e-parity-3day-v1" and len(rec["trading_days"]) == 3
@@ -1026,11 +1032,10 @@ def test_cr_r3_12_m1c_runbook_present_and_complete() -> None:
 
 
 @pytest.mark.usefixtures("_empty_reviewed_manifest")
-def test_sa_d1_non_daily_exclusions_require_claude_signature() -> None:
-    # Committed manifest candidates MUST all be unsigned (signed_by=None) pending Claude review
+def test_sa_d1_non_daily_exclusions_require_claude_signature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     committed = json.loads((w5.SCRIPT_DIR / "w5_expected_daily_writes.json").read_text(encoding="utf-8"))
     assert len(committed.get("non_daily_exclusions") or []) >= 4
-    assert all(e.get("signed_by") is None for e in committed["non_daily_exclusions"])
+    assert all(e.get("signed_by") in (None, "claude") and e["reason"] and e["cadence"] for e in committed["non_daily_exclusions"])
 
     reg = w5.build_w5_pg_sql_registry(generated_registry_path=None, allow_handwritten_fallback=False)
     manifest_unsigned = {
@@ -1058,11 +1063,21 @@ def test_sa_d1_non_daily_exclusions_require_claude_signature() -> None:
     )
     assert cov_agy["by_domain"]["paper"]["uncovered_writes"] == 1
 
-    # Claude signature removes it cleanly from both coverage denominator and no-effect check
+    # A signature that only exists in a local file is not a signature
     manifest_claude = {
         **manifest_unsigned,
         "non_daily_exclusions": [{**manifest_unsigned["non_daily_exclusions"][0], "signed_by": "claude"}],
     }
+    cov_claude = w5._compute_production_coverage(
+        flow_mode="production", registry=reg, d1_executed_sql=[], pg_executed_sql=[],
+        executed_functions=[], missing_registry_sql=[], expected_daily_sql=manifest_claude,
+    )
+    assert cov_claude["by_domain"]["paper"]["uncovered_writes"] == 1
+
+    # Signed in the reviewed repo manifest: leaves both the coverage denominator and the no-effect check
+    repo = tmp_path / "reviewed.json"
+    repo.write_text(json.dumps(manifest_claude), encoding="utf-8")
+    monkeypatch.setattr(w5, "DEFAULT_EXPECTED_DAILY_WRITES_PATH", repo)
     cov_claude = w5._compute_production_coverage(
         flow_mode="production", registry=reg, d1_executed_sql=[], pg_executed_sql=[],
         executed_functions=[], missing_registry_sql=[], expected_daily_sql=manifest_claude,
@@ -1119,6 +1134,7 @@ def test_sa_d3_d4_gate_receipt_target_local_replay_and_prev_day(tmp_path: Path) 
         "started_at": "2027-01-02T01:00:00Z", "finished_at": "2027-01-02T02:00:00Z", "unexplained_diff_count": 0,
         "days": ["2026-12-28", "2026-12-29", "2026-12-30"],
         "domain_rollup": {d: {"unexplained_diff_count": 0, "cutover_verdict": "GO"} for d in w5.CUTOVER_DOMAINS},
+        "domain_verdicts": {d: "GO" for d in w5.CUTOVER_DOMAINS},
     }
     rec = w5.build_w5_gate_receipt(report, raw)
     assert rec["target"] == "local_replay" and rec["local_db_name"] == "sv_test_x"
@@ -1134,6 +1150,7 @@ def test_sa_d3_d4_gate_receipt_target_local_replay_and_prev_day(tmp_path: Path) 
         "trade_date": "2027-01-08", "cutover_verdict": "GO", "cutover_blockers": [], "git_sha": "b" * 40, "target": "sv_test_t1",
         "started_at": "2027-01-08T08:00:00Z", "finished_at": "2027-01-08T08:15:00Z", "unexplained_diff_count": 0,
         "domains": {d: {"unexplained_diff_count": 0, "cutover_verdict": "GO"} for d in w5.CUTOVER_DOMAINS},
+        "domain_verdicts": {d: "GO" for d in w5.CUTOVER_DOMAINS},
     }
     prev_rec = w5.build_w5_prev_day_gate_receipt(prev_report, raw)
     assert prev_rec["schema_version"] == "stockvision-w5-e2e-parity-prev-day-v1"
@@ -1152,3 +1169,113 @@ def test_sa_d5_trial_latency_dsn_guard_fail_closed() -> None:
     ):
         with pytest.raises(ValueError, match="w5_trial_dsn_"):
             w5._assert_safe_local_trial_dsn(bad_dsn)
+
+
+# ---------------------------------------------------------------------------
+# CR r4：會誤判通過的路
+# ---------------------------------------------------------------------------
+
+
+def test_swallowed_external_failures_are_still_recorded() -> None:
+    cas = w5c.CassetteReplayer(w5c.ExternalCassette(trade_date="2026-12-28"))
+    cas.active_function = "a::f"
+    with cas.active(allow_loopback=True):
+        for call in (
+            lambda: cas.fetch_modal_inference("batch_predict", "2026-12-28"),
+            lambda: cas.gcs_store.download_bytes("b", "x/y1.json"),
+            lambda: socket.create_connection(("203.0.113.9", 443), timeout=1),
+        ):
+            with pytest.raises(Exception):
+                call()
+    assert {k[1] for k in cas.unrecorded_http} == {"MODAL", "GCS", "SOCKET"}
+    assert all(k[0] == "a::f" for k in cas.unrecorded_http)
+
+
+def test_same_url_with_different_payload_blocks_go() -> None:
+    def calls(body: str) -> dict:
+        cas = w5c.CassetteReplayer(
+            w5c.ExternalCassette(trade_date="2026-12-28", http_fixtures={"POST https://x.invalid/order": {"status_code": 200, "body": "{}"}})
+        )
+        srv = w5b.W5LocalSupportServer(engine="d1", cassette=cas, sql_executor=None, trade_date="2026-12-28")  # type: ignore[arg-type]
+        srv._handle_bridge_op("frozen_fetch", {"method": "POST", "url": "https://x.invalid/order", "body": body})
+        return {
+            "executed_functions": [_step("a::f")],
+            "external_calls": [
+                {"function": "a::f", "method": m, "target": t, "payload_sha16": h, "count": c}
+                for (_f, m, t, h), c in cas.external_calls.items()
+            ],
+        }
+
+    same = w5._run_evidence(calls('{"qty":1}'), calls('{"qty":1}'), [], [], None)
+    diff = w5._run_evidence(calls('{"qty":1}'), calls('{"qty":999}'), [], [], None)
+    assert not any("external_request_mismatch" in b for b in same["blockers"])
+    assert "external_request_mismatch:POST https://x.invalid/order" in diff["blockers"]
+
+
+def test_gate_receipts_never_default_a_missing_domain_to_go(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.json"
+    raw.write_text("{}", encoding="utf-8")
+    base = {
+        "cutover_verdict": "GO", "cutover_blockers": [], "git_sha": "a" * 40, "target": "sv_test_x", "unexplained_diff_count": 0,
+        "started_at": "2027-01-02T01:00:00Z", "finished_at": "2027-01-02T02:00:00Z",
+        "domain_verdicts": {d: "GO" for d in w5.CUTOVER_DOMAINS},
+    }
+    partial = {d: {"unexplained_diff_count": 0, "cutover_verdict": "GO"} for d in w5.CUTOVER_DOMAINS if d != "paper"}
+    with pytest.raises(ValueError, match="all_cutover_domains_go:paper"):
+        w5.build_w5_gate_receipt({**base, "mode": "multi_day", "days": ["a", "b", "c"], "domain_rollup": partial}, raw)
+    with pytest.raises(ValueError, match="all_cutover_domains_go:paper"):
+        w5.build_w5_prev_day_gate_receipt({**base, "trade_date": "2027-01-08", "domains": partial}, raw)
+
+
+def test_days_must_run_in_calendar_order(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="days_must_be_ascending"):
+        w5.run_multi_day_e2e_parity(
+            days=["2026-12-30", "2026-12-28", "2026-12-29"], snapshot_root=tmp_path, cassette_root=tmp_path,
+            pg_dsn="postgresql://127.0.0.1/sv_test_x",
+        )
+
+
+def test_latency_projection_needs_replayed_statements() -> None:
+    assert w5.project_premarket_ms(None, 2.0, 10.0) == (0.0, 0)
+    day = {
+        "coverage": {"executed_functions": [{"phase": "pre_market", "statements": 400}, {"phase": "intraday", "statements": 9}]},
+        "pre_market_deadline_check": {"pg_ms": 1000.0},
+    }
+    assert w5.project_premarket_ms({"per_day": [day]}, 2.0, 10.0) == (1810.0, 400)
+
+
+def test_manifest_builder_extends_the_reviewed_manifest(tmp_path: Path) -> None:
+    repo = json.loads((w5.SCRIPT_DIR / "w5_expected_daily_writes.json").read_text(encoding="utf-8"))
+    new = tmp_path / "new.json"
+    new.write_text(
+        json.dumps({"source": "t", "statements": [{"domain": "ops", "sql": "UPDATE brand_new SET a=? WHERE b=?", "runs_7d_estimated": 1}]}),
+        encoding="utf-8",
+    )
+    out = tmp_path / "merged.json"
+    assert w5m.main(["--input", str(new), "--out", str(out)]) == 0
+    merged = json.loads(out.read_text(encoding="utf-8"))
+    assert len(merged["writes"]) == len(repo["writes"]) + 1
+    assert merged["non_daily_exclusions"] == repo["non_daily_exclusions"]
+    assert w5._run_evidence({}, {}, [], [], merged)["blockers"] and not any(
+        "daily_sql_manifest_incomplete" in b for b in w5._run_evidence({}, {}, [], [], merged)["blockers"]
+    )
+
+
+def test_gate_receipt_never_contradicts_its_raw_file(tmp_path: Path) -> None:
+    """PR #981 `raw_conflict_problems`: a field present in both files must be identical."""
+    report = {
+        "mode": "multi_day", "cutover_verdict": "GO", "cutover_blockers": [], "git_sha": "a" * 40, "target": "sv_test_x",
+        "started_at": "2027-01-02T01:00:00Z", "finished_at": "2027-01-02T02:00:00Z",
+        "unexplained_diff_count": 0, "unexplained_diff_rows": [], "days": ["2026-12-28", "2026-12-29", "2026-12-30"],
+        "domain_rollup": {d: {"unexplained_diff_count": 0, "cutover_verdict": "GO"} for d in w5.CUTOVER_DOMAINS},
+        "domain_verdicts": {**{d: "GO" for d in w5.CUTOVER_DOMAINS}, "learning": "NO_GO"},
+    }
+    raw = tmp_path / "raw.json"
+    raw.write_text(json.dumps(report), encoding="utf-8")
+    rec = w5.build_w5_gate_receipt(report, raw)
+    checked = ("git_sha", "trading_days", "cutover_verdict", "domain_verdicts", "unexplained_diffs", "unexplained_diffs_by_domain")
+    assert [k for k in checked if k in report and report[k] != rec[k]] == []
+    # The real report builders must not reuse a receipt field name for something of another shape
+    src = Path(w5.__file__).read_text(encoding="utf-8")
+    assert '"unexplained_diffs": all_unexplained' not in src and '"unexplained_diffs": unexplained_diffs' not in src
+    assert w5._companion_raw_path(tmp_path / "w5_parity_receipt.json").name == "w5_parity_raw.json"

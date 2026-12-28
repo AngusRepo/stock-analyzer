@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import hashlib
 import http.client
 import io
 import ipaddress
@@ -231,7 +232,8 @@ def _scrub_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
 def outbound_network_kill_switch(
     *,
     allow_loopback: bool = True,
-    http_interceptor: Callable[[str, str], HttpFixtureResponse | None] | None = None,
+    http_interceptor: Callable[..., HttpFixtureResponse | None] | None = None,
+    on_block: Callable[[str, str], None] | None = None,
 ) -> Iterator[None]:
     """Fail-closed context manager blocking ANY non-loopback socket/HTTP/HTTPS call.
 
@@ -251,6 +253,11 @@ def outbound_network_kill_switch(
     orig_https_connect = http.client.HTTPSConnection.connect
     orig_urlopen = urllib.request.urlopen
 
+    def _blocked(reason: str, host: str) -> OutboundNetworkBlockedError:
+        if on_block is not None:  # production code may swallow the error; the run must still remember it
+            on_block(reason, host)
+        return OutboundNetworkBlockedError(reason, host=host)
+
     def _guard_sock_addr(sock: socket.socket, address: Any) -> None:
         if getattr(sock, "family", None) == getattr(socket, "AF_UNIX", -1):
             if allow_loopback:
@@ -259,7 +266,7 @@ def outbound_network_kill_switch(
         is_lb, label = _is_loopback_address(address)
         if allow_loopback and is_lb:
             return
-        raise OutboundNetworkBlockedError("socket_connect_blocked", host=label)
+        raise _blocked("socket_connect_blocked", label)
 
     def _guarded_connect(self: socket.socket, address: Any) -> Any:
         _guard_sock_addr(self, address)
@@ -276,19 +283,19 @@ def outbound_network_kill_switch(
     def _guarded_create_connection(address: tuple[Any, Any], *args: Any, **kwargs: Any) -> socket.socket:
         host = str(address[0] if isinstance(address, tuple) and address else "")
         if not (allow_loopback and _is_loopback_host_str(host)):
-            raise OutboundNetworkBlockedError("create_connection_blocked", host=host[:64])
+            raise _blocked("create_connection_blocked", host[:64])
         return orig_create_connection(address, *args, **kwargs)
 
     def _guarded_http_connect(self: http.client.HTTPConnection) -> Any:
         host = str(getattr(self, "host", "") or "")
         if not (allow_loopback and _is_loopback_host_str(host)):
-            raise OutboundNetworkBlockedError("http_connect_blocked", host=host[:64])
+            raise _blocked("http_connect_blocked", host[:64])
         return orig_http_connect(self)
 
     def _guarded_https_connect(self: http.client.HTTPSConnection) -> Any:
         host = str(getattr(self, "host", "") or "")
         if not (allow_loopback and _is_loopback_host_str(host)):
-            raise OutboundNetworkBlockedError("https_connect_blocked", host=host[:64])
+            raise _blocked("https_connect_blocked", host[:64])
         return orig_https_connect(self)
 
     class _CassetteUrllibResponse:
@@ -335,7 +342,7 @@ def outbound_network_kill_switch(
         host = _sanitize_url_host(raw_url)
         if not (allow_loopback and _is_loopback_host_str(host)):
             if http_interceptor is not None:
-                hit = http_interceptor(method, raw_url)
+                hit = http_interceptor(method, raw_url, kwargs.get("data") or (args[0] if args else getattr(url, "data", None)))
                 if hit is not None:
                     return _CassetteUrllibResponse(hit, raw_url)
             raise OutboundNetworkBlockedError("urlopen_blocked", host=host[:64])
@@ -380,7 +387,7 @@ def outbound_network_kill_switch(
             host = _sanitize_url_host(raw_url)
             if not (allow_loopback and _is_loopback_host_str(host)):
                 if http_interceptor is not None:
-                    hit = http_interceptor(method, raw_url)
+                    hit = http_interceptor(method, raw_url, getattr(request, "content", None))
                     if hit is not None:
                         return _build_httpx_response(hit, request)
                 raise OutboundNetworkBlockedError("httpx_send_blocked", host=host[:64])
@@ -393,7 +400,7 @@ def outbound_network_kill_switch(
             host = _sanitize_url_host(raw_url)
             if not (allow_loopback and _is_loopback_host_str(host)):
                 if http_interceptor is not None:
-                    hit = http_interceptor(method, raw_url)
+                    hit = http_interceptor(method, raw_url, getattr(request, "content", None))
                     if hit is not None:
                         return _build_httpx_response(hit, request)
                 raise OutboundNetworkBlockedError("httpx_async_send_blocked", host=host[:64])
@@ -618,6 +625,7 @@ class InMemoryGcsStore:
         self.read_hits = 0
         self.read_misses = 0
         self.write_count = 0
+        self.on_missing: Callable[[str], None] | None = None
 
     @staticmethod
     def _uri(bucket_name: str, blob_name: str) -> str:
@@ -633,6 +641,8 @@ class InMemoryGcsStore:
         uri = self._uri(bucket_name, blob_name)
         if uri not in self._blobs:
             self.read_misses += 1
+            if self.on_missing is not None:
+                self.on_missing(uri)
             not_found_cls, _ = _gcs_exception_classes()
             raise not_found_cls(f"gcs_cassette_not_found:{uri}")
         self.read_hits += 1
@@ -875,8 +885,22 @@ class CassetteReplayer:
         self.modal_hits = 0
         self.http_hits = 0
         self.unrecorded_http: dict[tuple[str, str, str], int] = {}
+        # (function, method, target, sha of what was sent) -> count; both engines must send the same things.
+        self.external_calls: dict[tuple[str, str, str, str], int] = {}
+        self.gcs_store.on_missing = lambda uri: self.note_unrecorded("GCS", uri[5:])
         self.active_function: str = "unscoped"
         self.unreplayable_encounters: list[dict[str, str]] = []
+
+    def note_unrecorded(self, method: str, target: str) -> None:
+        miss = (self.active_function, method, re.sub(r"/[^/]*\d[^/]*(?=/|$)", "/<id>", target))
+        self.unrecorded_http[miss] = self.unrecorded_http.get(miss, 0) + 1
+
+    def note_external_call(self, function: str, method: str, target: str, payload: Any) -> None:
+        raw = payload if isinstance(payload, bytes) else (
+            payload.encode("utf-8") if isinstance(payload, str) else json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        )
+        key = (function, method, target, hashlib.sha256(raw).hexdigest()[:16] if payload else "")
+        self.external_calls[key] = self.external_calls.get(key, 0) + 1
 
     @staticmethod
     def _compound_key(endpoint: str, key: str) -> str:
@@ -895,6 +919,7 @@ class CassetteReplayer:
     def fetch_modal_inference(self, endpoint: str, key: str) -> Any:
         ckey = self._compound_key(endpoint, key)
         if ckey not in self.cassette.modal_inference:
+            self.note_unrecorded("MODAL", endpoint.strip())
             raise OutboundNetworkBlockedError(
                 f"unrecorded_modal_inference:{endpoint}:{key}",
                 host="modal_serving",
@@ -1008,12 +1033,15 @@ class CassetteReplayer:
                     orig_modal_attrs[attr_name] = getattr(modal_mod, attr_name)
 
             async def _replay_batch_predict(*_a: Any, **_kw: Any) -> Any:
+                replayer_ref.note_external_call(replayer_ref.active_function, "MODAL", "batch_predict", [_a, _kw])
                 return replayer_ref.fetch_modal_inference("batch_predict", replayer_ref.cassette.trade_date)
 
             async def _replay_batch_predict_contract(*_a: Any, **_kw: Any) -> Any:
+                replayer_ref.note_external_call(replayer_ref.active_function, "MODAL", "batch_predict_contract", [_a, _kw])
                 return replayer_ref.fetch_modal_inference("batch_predict_contract", replayer_ref.cassette.trade_date)
 
             def _replay_spawn_bundle(*_a: Any, **_kw: Any) -> Any:
+                replayer_ref.note_external_call(replayer_ref.active_function, "MODAL", "spawn_pipeline_prediction_bundle", [_a, _kw])
                 return replayer_ref.fetch_modal_inference("spawn_pipeline_prediction_bundle", replayer_ref.cassette.trade_date)
 
             if "batch_predict" in orig_modal_attrs:
@@ -1026,7 +1054,8 @@ class CassetteReplayer:
         allowed_targets = set(allowed_missing_http_targets or ())
         url_id_re = re.compile(r"/[^/]*\d[^/]*(?=/|$)")
 
-        def _http_intercept(method: str, url: str) -> HttpFixtureResponse | None:
+        def _http_intercept(method: str, url: str, body: Any = None) -> HttpFixtureResponse | None:
+            self.note_external_call(self.active_function, method, url, body)
             try:
                 return self.request_http(method, url)
             except OutboundNetworkBlockedError:
@@ -1044,7 +1073,11 @@ class CassetteReplayer:
                 raise
 
         try:
-            with outbound_network_kill_switch(allow_loopback=allow_loopback, http_interceptor=_http_intercept):
+            with outbound_network_kill_switch(
+                allow_loopback=allow_loopback,
+                http_interceptor=_http_intercept,
+                on_block=lambda reason, host: self.note_unrecorded("SOCKET", host),
+            ):
                 yield self
         finally:
             if kv_mod is not None:

@@ -9,17 +9,18 @@
 
 | 日期 | 任務 | 模式 / 指令 | 產出收據 (`target`) |
 |---|---|---|---|
-| **1/1（五）** | 單日試跑（抓缺漏外部回應、量測單日耗時） | `--trade-date 2026-12-28 --allow-missing-http-diagnostic` | 診斷 JSON / MD（不產 GO gate receipt） |
+| **1/1（五）** | 單日試跑（抓缺漏外部回應、量測單日耗時） | `--trade-date 2026-12-28 --allow-missing-http-diagnostic` | 診斷 JSON / MD（開診斷旗標一律 NO_GO） |
 | **1/2 – 1/5** | 正式三天連續重播 (`12/28 → 12/29 → 12/30`) + 選配情境日補測 | `--days 2026-12-28,2026-12-29,2026-12-30 --carry-forward --out-gate-receipt ...` | `w5_parity_receipt.json` (`target="local_replay"`) |
 | **1/2 – 1/5** | 08:45 盤前延遲專用量測（Cloud SQL Auth Proxy 唯讀探測） | `--premarket-latency-only --pg-dsn postgresql://...@127.0.0.1:<proxy_port>/sv_trial_<name>` | `premarket_0845_latency.json` (`target="trial"`, 寫明 `trial_db_name`) |
-| **1/8（四）盤後** | 前一交易日 (T-1) 單日比對 | `--trade-date 2027-01-08 --receipt-kind prev_trading_day_parity --out-gate-receipt ...` | `w5_prev_day_receipt.json` (`target="local_replay"`) |
-| **1/9（五）切換** | PR #981 切換閘門驗收 | 驗證 `cutover_verdict == "GO"` 且 6 組全 GO | — |
+| **1/8（五）盤後** | 前一交易日 (T-1) 單日比對 | `--trade-date 2027-01-08 --prior-parity-report w5_3day_full.json --out-gate-receipt ...` | `w5_prev_day_receipt.json` (`target="local_replay"`) |
+| **1/9（六）切換** | PR #981 切換閘門驗收 | 驗證 `cutover_verdict == "GO"` 且 6 組全 GO | — |
 
 ---
 
 ## 2. 環境前置檢查
 
-1. **Python 環境**（必須同時具備以下套件；`venv-deps1130-ctl-star` 補裝 `psycopg[binary]` 可直接運作）：
+1. **程式碼**：用自己的 worktree（`git worktree add --detach <路徑> <PR #982 合併後的 commit>`），不要在主 repo 目錄跑；開跑前 `git status --short` 必須是空的，否則收據的 `git_sha` 不代表實際跑的程式。
+   **Python 環境**：另開一個新的 venv，不要在共用的 venv 裡加裝套件。必須同時具備以下套件（和 controller 的 `requirements.txt` 同版，再加 `psycopg[binary]`）：
    ```bash
    $PYTHON -c "import psycopg, numpy, httpx, langgraph; from google.cloud import storage; print('PYTHON_ENV_OK')"
    ```
@@ -33,10 +34,12 @@
    ```bash
    initdb -D "$PG_DIR" --locale=C --encoding=UTF8 -U postgres --auth=trust
    pg_ctl -D "$PG_DIR" -l "$PG_DIR/pg.log" -o "-k $PG_DIR -h 127.0.0.1 -p 55620" start
+   # PG_DIR、WORK_DIR、TMPDIR 都要在 FireCuda（工具會把 7 個庫各複製一份到 TMPDIR）
    createdb -h 127.0.0.1 -p 55620 -U postgres --locale=C --template=template0 sv_test_w5_replay
    ```
    - 連線字串**必須**寫成 `postgresql://postgres@127.0.0.1:55620/sv_test_w5_replay`（**禁止**加 `?host=...`，安全檢查只認 URL hostname）。
 4. **完整 SQL 對照表 (`pg_sql_registry.json`)**：
+   - 12/28 的入庫版只有 `execution` 和 `research`；其餘 4 組要等登記表的 PR 合併後才跑得到。
    - 確認 `ml-controller/services/generated/pg_sql_registry.json`（或 `--registry <path>`）已包含全部 6 個 cutover domains（`core` / `market` / `ops` / `execution` / `paper` / `research`）翻譯；若缺少 domain，工具會 fail-closed 報 `pg_sql_missing`。
 
 ---
@@ -63,8 +66,9 @@
 ## 4. 指令執行順序
 
 ```bash
-export REPO="/Volumes/FireCuda/CloudCode/stockvision-cloudflare-v12"
-export PYTHON="/Volumes/FireCuda/CloudCode/venv-deps1130-ctl-star/bin/python"
+export REPO="/path/to/w5-worktree"          # 見 §2-1，不是主 repo
+export PYTHON="/path/to/w5-venv/bin/python"  # 見 §2-1
+export TMPDIR="$WORK_DIR/tmp"; mkdir -p "$TMPDIR"
 export WORK_DIR="/path/to/private-w5-work"
 export PG_TEST_DSN="postgresql://postgres@127.0.0.1:55620/sv_test_w5_replay"
 ```
@@ -103,6 +107,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_build_daily_writes_manifest.py" \
   --input "$WORK_DIR/d1_insights_20261228_20261230.json" \
   --out "$WORK_DIR/w5_expected_daily_writes_merged.json"
 ```
+> 預設以 repo 內的 `w5_expected_daily_writes.json` 為底，只會加句子；已簽名的 `non_daily_exclusions` 和 `accepted_gaps` 會一起帶過來。「移出分母」的簽名只認 repo 內那份檔案。
 
 ### Step 4 — 第一次單日診斷試跑（1/1 執行，列出全部缺漏外部回應）
 ```bash
@@ -117,7 +122,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --out-json "$WORK_DIR/out/day1_diag.json" \
   --out-md "$WORK_DIR/out/day1_diag.md"
 ```
-檢查 `day1_diag.json` 的 `run_evidence.unrecorded_http` 與 `coverage.missing_registry_details`，補齊 cassette 後再進 Step 5（正式跑**禁止**開 `--allow-missing-http-diagnostic`）。
+檢查 `day1_diag.json` 的 `run_evidence.unrecorded_http` 與 `coverage.missing_registry_details`，補齊 cassette 後再進 Step 5（正式跑**禁止**開 `--allow-missing-http-diagnostic`；開了一律 `diagnostic_mode:…` NO_GO）。
 
 ### Step 5 — 正式三天連續重播 (1/2 – 1/5)
 ```bash
@@ -153,9 +158,11 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --pg-dsn "postgresql://readonly_user@127.0.0.1:<cloud_sql_proxy_port>/sv_trial_20270102" \
   --trade-date 2027-01-02 \
   --pre-market-budget-ms 300000 \
+  --replay-report "$WORK_DIR/out/w5_3day_full.json" \
   --out-latency-receipt "$WORK_DIR/out/premarket_0845_latency.json"
 ```
 - 強制驗證：host 必須為 `127.0.0.1`/`localhost`/`::1`、DB 名必須符合 `^sv_trial_[a-z0-9_]+$`、連線強制 `default_transaction_read_only=on` + `SET TRANSACTION READ ONLY` + `SHOW transaction_read_only == 'on'`。
+- 算法：三天重播裡最慢那天的「本機盤前時間＋盤前句數 × Cloud SQL 來回時間 p95」＋7 條查詢的時間，和 08:45 比。沒給 `--replay-report` 就沒有句數可推算，一律 NO_GO。這是推算，不是真的在 Cloud SQL 上跑一次盤前。
 - 產出收據：`target="trial"`、`trial_db_name="sv_trial_..."`、`represents_production_latency=true`。
 
 ### Step 7 — 1/8 盤後前一交易日 (T-1) 單日收據
@@ -168,10 +175,23 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   --official-market-sqlite "$WORK_DIR/official_20270108/market.sqlite" \
   --expected-daily-sql "$WORK_DIR/w5_expected_daily_writes_merged.json" \
   --receipt-kind prev_trading_day_parity \
+  --prior-parity-report "$WORK_DIR/out/w5_3day_full.json" \
   --out-json "$WORK_DIR/out/w5_t1_20270108.json" \
   --out-gate-receipt "$WORK_DIR/out/w5_prev_day_receipt.json" \
   --out-md "$WORK_DIR/out/w5_t1_20270108.md"
 ```
+
+> 單日不可能跑到每一句低頻寫入。`--prior-parity-report` 必須是同一份清單、結論 GO 的三天報告；只有「這天沒跑到」可以由它補，差異、失敗、缺錄影都不行。`baseline_20270108_sqlite` 用 1/8 盤後匯出、`--cutoff-date 2027-01-08` 切出來。
+
+### 交給 PR #981 切換關卡
+- `w5_parity_receipt.json` 旁邊會自動多一份 `w5_parity_raw.json`（`--out-json` 的原樣複本），兩個檔要一起放進 `receipts/`，不能改名、不能改內容。
+- 08:45 那份要再包一次，關卡才讀得到：
+```bash
+"$PYTHON" "$REPO/scripts/cloudsql/p5_wrap_receipt.py" --kind premarket_latency_receipt \
+  --raw-file "$WORK_DIR/out/premarket_0845_latency.json" --target trial --database-name "<sv_trial_…>" \
+  --started-at "<檔內 started_at>" --finished-at "<檔內 finished_at>" --out-dir "$WORK_DIR/receipts"
+```
+- 關卡的 `prior_day_receipt` 是「前一交易日正式環境健檢」，不是本工具的 `w5_prev_day_receipt.json`；後者目前沒有關卡會讀，要人工確認是 GO。
 
 ---
 
@@ -202,9 +222,13 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
 | `official_market_data_missing` | 未傳 `--official-market-sqlite` 或當日無 `stock_prices` 列 | 確認傳入未過濾日期的 1/1 `market.sqlite` 且含該交易日行情 |
 | `flow_not_completed:<eng>:<fn>:<why>` | 真實函式中途報錯或回傳未完成狀態 | 查該函式的 `error_code` / `error_type`，先補齊缺失的 KV/HTTP/GCS 輸入再排查程式 bug |
 | `statement_result_mismatch:<n>` | 同一句 SQL 在 D1 與 PG 回傳列或異動列數不同 | **真正 parity 缺陷**：查 `run_evidence.statement_result_mismatches` 的 `(function, domain, sha8)` 修正 SQL 翻譯或 adapter |
-| `unexplained_diffs:<dom>:<n>` | D1 與 PG 表內容不一致 | **真正 parity 缺陷**：查 `unexplained_diffs` 的 `(domain, table, column, diff_code)` 定位根因，不得直接把 bug 加進 allowlist |
+| `unexplained_diffs:<dom>:<n>` | D1 與 PG 表內容不一致 | **真正 parity 缺陷**：查 `unexplained_diff_rows` 的 `(domain, table, column, diff_code)` 定位根因，不得直接把 bug 加進 allowlist |
 | `sql_failed_only_on_pg` / `sql_failed_on_both` | 函式內被吞掉的 SQL 錯誤 | 查 `run_evidence.sql_errors` 的 `(function, domain, sha8)` 修復 |
 | `daily_sql_manifest_incomplete:<dom>:<n>` | 自訂清單比 repo 內 325 句基準少了句子 | 用 `w5_build_daily_writes_manifest.py` 合併，不可刪減基準句（除非 Claude 簽名 D1 exclusion） |
+| `diagnostic_mode:missing_http_answered_503` | 開了診斷旗標 | 補齊錄影後拿掉旗標重跑 |
+| `unrecorded_http:MODAL …` / `GCS …` / `SOCKET …` | 缺 Modal、GCS 錄影，或程式直接連外被擋（就算例外被吞掉也會列） | 補 `modal_inference`／`gcs_objects`；SOCKET 要查是哪支程式 |
+| `external_request_mismatch:…` | 兩邊送出去的內容或次數不同 | **真正 parity 缺陷**：先查該函式前面讀到的資料 |
+| `node_pg_proxy_not_exercised` | 選股沒有真的走 PR #980 的代轉 | 查 `runBottomUpScreener` 的狀態和登記表 |
 | `pre_market_deadline_exceeded` | 盤前階段超過 `--pre-market-budget-ms` | 檢查耗時瓶頸（注意：本機重播永遠不會給 08:45 GO，08:45 收據必須用 Step 6 跑 `sv_trial_*`） |
 | `w5_outbound_network_blocked` | 流程嘗試打外網（已由 kill-switch 攔截） | 補齊對應的 `http_fixtures` / `gcs_objects` / `modal_inference` cassette |
 

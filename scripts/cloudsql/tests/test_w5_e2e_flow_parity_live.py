@@ -416,8 +416,10 @@ def _build_test_v1_registry_for_production_day(
 # The synthetic day records almost no external answers, so most flows stop half way: that must read as NO_GO.
 _SYNTHETIC_DAY_GAPS = (
     "daily_sql_manifest_missing",
+    "diagnostic_mode:",
     "flow_not_completed:",
     "flow_without_effect:",
+    "node_pg_proxy_not_exercised",
     "official_market_data_missing",
     "production_flows_not_run:",
     "stubbed_step:",
@@ -453,6 +455,7 @@ def test_w5_production_real_4phase_worker_and_controller_parity_live(tmp_path: P
                 "diff_code": "pk_only_in_d1",
                 "reason": "paper_daily_closure artifact_id hashes paper_accounts.updated_at (<=2s wall-clock skew)",
                 "max_diff_count": 1,
+                "signed_by": "claude",
             },
             {
                 "domain": "ops",
@@ -461,6 +464,7 @@ def test_w5_production_real_4phase_worker_and_controller_parity_live(tmp_path: P
                 "diff_code": "pk_only_in_pg",
                 "reason": "paper_daily_closure artifact_id hashes paper_accounts.updated_at (<=2s wall-clock skew)",
                 "max_diff_count": 1,
+                "signed_by": "claude",
             },
         ]
     )
@@ -481,7 +485,7 @@ def test_w5_production_real_4phase_worker_and_controller_parity_live(tmp_path: P
     assert report["flow_mode"] == "production"
     assert report["pg_adapter_mode"] == "ts_pgD1Adapter_direct"
     assert report["comparison_verdict"] == "GO", json.dumps(
-        {"diffs": report["unexplained_diffs"], "kv_diffs": report["kv_diffs"]}, indent=2
+        {"diffs": report["unexplained_diff_rows"], "kv_diffs": report["kv_diffs"]}, indent=2
     )
     assert report["cutover_verdict"] == "NO_GO"
     _assert_only_synthetic_gaps(report["cutover_blockers"])
@@ -573,6 +577,7 @@ def test_w5_production_3day_carry_forward_rows_match_but_synthetic_day_stays_no_
                         "diff_code": "pk_only_in_d1",
                         "reason": "paper_daily_closure hashes updated_at (<=2s clock skew)",
                         "max_diff_count": 3,
+                        "signed_by": "claude",
                     },
                     {
                         "domain": "ops",
@@ -581,6 +586,7 @@ def test_w5_production_3day_carry_forward_rows_match_but_synthetic_day_stays_no_
                         "diff_code": "pk_only_in_pg",
                         "reason": "paper_daily_closure hashes updated_at (<=2s clock skew)",
                         "max_diff_count": 3,
+                        "signed_by": "claude",
                     },
                 ]
             }
@@ -664,7 +670,7 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
     assert rep["cutover_verdict"] == "NO_GO"
     assert any(
         d["domain"] == "paper" and d["table"] == "paper_accounts" and d["column"] == "cash"
-        for d in rep["unexplained_diffs"]
+        for d in rep["unexplained_diff_rows"]
     )
     blob = json.dumps(rep) + w5.render_markdown_report(rep)
     assert "987654" not in blob and "77.77" not in blob
@@ -974,7 +980,7 @@ def test_w5_f12_chunked_diff_hash_fastpath_and_allowlist_cap_live(tmp_path: Path
 
             # 3) CR Minor #1: allowlist with max_diff_count=1 MUST reject count=3, while max_diff_count=3 accepts!
             allow_small = w5._parse_explained_allowlist(
-                [{"domain": "core", "table": "stocks", "column": "sector", "diff_code": sector_diffs[0].diff_code, "reason": "cap 1", "max_diff_count": 1}]
+                [{"domain": "core", "table": "stocks", "column": "sector", "diff_code": sector_diffs[0].diff_code, "reason": "cap 1", "max_diff_count": 1, "signed_by": "claude"}]
             )
             res_cap_fail = w5.compare_single_table(
                 "core", "stocks", conns["core"], pg_conn, was_written=True, chunk_size=10, explained_allowlist=allow_small
@@ -984,7 +990,7 @@ def test_w5_f12_chunked_diff_hash_fastpath_and_allowlist_cap_live(tmp_path: Path
             assert any("allowlist_max_diff_count_exceeded:count=3:max=1" in d.reason for d in res_cap_fail.diffs)
 
             allow_ok = w5._parse_explained_allowlist(
-                [{"domain": "core", "table": "stocks", "column": "sector", "diff_code": sector_diffs[0].diff_code, "reason": "cap 3", "max_diff_count": 3}]
+                [{"domain": "core", "table": "stocks", "column": "sector", "diff_code": sector_diffs[0].diff_code, "reason": "cap 3", "max_diff_count": 3, "signed_by": "claude"}]
             )
             res_cap_ok = w5.compare_single_table(
                 "core", "stocks", conns["core"], pg_conn, was_written=True, chunk_size=10, explained_allowlist=allow_ok
@@ -1012,9 +1018,9 @@ def test_w5_full_4phase_e2e_parity_go_live(tmp_path: Path) -> None:
         flow_mode="legacy_sample",
     )
 
-    assert report["comparison_verdict"] == "GO", json.dumps(report["unexplained_diffs"], indent=2)
+    assert report["comparison_verdict"] == "GO", json.dumps(report["unexplained_diff_rows"], indent=2)
     assert report["unexplained_diff_count"] == 0
-    assert report["unexplained_diffs"] == []
+    assert report["unexplained_diff_rows"] == []
     assert report["kv_diffs"] == []
     # Equal rows from the hand-written sample must never read as "safe to cut over".
     assert report["cutover_verdict"] == "NO_GO"
@@ -1076,7 +1082,7 @@ def test_w5_mutation_red_1_pg_sql_value_and_row_mutation_detected(tmp_path: Path
     assert report["domains"]["market"]["comparison_verdict"] == "GO"
 
     core_diffs = [
-        d for d in report["unexplained_diffs"]
+        d for d in report["unexplained_diff_rows"]
         if d["domain"] == "core" and d["table"] == "daily_recommendations" and d["column"] == "score"
     ]
     assert len(core_diffs) == 1
@@ -1102,7 +1108,7 @@ def test_w5_mutation_red_1_pg_sql_value_and_row_mutation_detected(tmp_path: Path
     assert exec_report["cutover_verdict"] == "NO_GO"
     assert exec_report["domains"]["execution"]["comparison_verdict"] == "NO_GO"
     exec_diffs = [
-        d for d in exec_report["unexplained_diffs"]
+        d for d in exec_report["unexplained_diff_rows"]
         if d["domain"] == "execution"
         and d["table"] == "broker_execution_intents"
         and d["column"] == "requested_shares"
@@ -1219,7 +1225,7 @@ def test_w5_mutation_red_3_financial_redaction_zero_dollar_leakage(tmp_path: Pat
     assert report["cutover_verdict"] == "NO_GO"
     assert report["domains"]["paper"]["comparison_verdict"] == "NO_GO"
 
-    paper_diff_tables = {(d["table"], d["column"]) for d in report["unexplained_diffs"] if d["domain"] == "paper"}
+    paper_diff_tables = {(d["table"], d["column"]) for d in report["unexplained_diff_rows"] if d["domain"] == "paper"}
     assert ("paper_accounts", "cash") in paper_diff_tables
     assert ("paper_daily_snapshots", "cash") in paper_diff_tables
     assert ("paper_daily_snapshots", "total_value") in paper_diff_tables
@@ -1358,7 +1364,7 @@ def test_w5_identical_old_rows_are_not_diffs_live(tmp_path: Path) -> None:
         pg_dsn=pg_dsn,
         flow_mode="legacy_sample",
     )
-    assert report["unexplained_diffs"] == []
+    assert report["unexplained_diff_rows"] == []
 
 
 def test_w5_cli_failure_never_prints_amounts_live(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
@@ -1565,6 +1571,9 @@ def test_w5_cr_r3_10_premarket_pipeline_v2_gcs_replay_writes_daily_recommendatio
 
     pm_mod.validate_context = _stub_validate  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "services.premarket_pipeline", pm_mod)
+    import services  # `from services import x` prefers the package attribute once the real module was imported
+
+    monkeypatch.setattr(services, "premarket_pipeline", pm_mod, raising=False)
 
     async def _verified_premarket_run(uri: str) -> dict[str, Any]:
         # Prove GCS_BUCKET_NAME was wired and InMemoryGcsClient serves the recorded morning-input.json
@@ -1592,7 +1601,7 @@ def test_w5_cr_r3_10_premarket_pipeline_v2_gcs_replay_writes_daily_recommendatio
     dpv2_mod = types.ModuleType("graphs.daily_pipeline_v2")
     dpv2_mod.run_pipeline_v2_from_premarket = _verified_premarket_run  # type: ignore[attr-defined]
     dpv2_mod.run_pipeline_v2 = _stub_run_v2  # type: ignore[attr-defined]
-    graphs_pkg.daily_pipeline_v2 = dpv2_mod  # type: ignore[attr-defined]
+    monkeypatch.setattr(graphs_pkg, "daily_pipeline_v2", dpv2_mod, raising=False)
     monkeypatch.setitem(sys.modules, "graphs", graphs_pkg)
     monkeypatch.setitem(sys.modules, "graphs.daily_pipeline_v2", dpv2_mod)
 
@@ -1633,7 +1642,8 @@ def test_w5_cr_r3_10_premarket_pipeline_v2_gcs_replay_writes_daily_recommendatio
         flow_mode="production",
         allow_missing_http_fallback=True,
     )
-    assert len(observed_calls) == 2  # Ran once on D1 and once on PG16 with isolated GCS stores
+    pm_all = [s for s in report["coverage"]["executed_functions"] if "run_pipeline_v2" in s["function"]]
+    assert len(observed_calls) == 2, pm_all  # Ran once on D1 and once on PG16 with isolated GCS stores
     assert len(validate_calls) == 2  # Premarket clock pinned on both D1 and PG16
     pm_steps = [
         s for s in report["coverage"]["executed_functions"]
@@ -1687,6 +1697,27 @@ def test_w5_sa_d5_premarket_latency_only_sv_trial_readonly_live(tmp_path: Path) 
                 str(out_lat),
             ]
         )
+        # Seven COUNT(*) alone prove nothing about the pre-market run
+        assert rc == 2
+        assert json.loads(out_lat.read_text(encoding="utf-8"))["represents_production_latency"] is False
+
+        replay = tmp_path / "w5_3day_full.json"
+        replay.write_text(
+            json.dumps(
+                {
+                    "per_day": [
+                        {
+                            "coverage": {"executed_functions": [{"phase": "pre_market", "statements": 400}]},
+                            "pre_market_deadline_check": {"pg_ms": 1000.0},
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        latency_args = ["--premarket-latency-only", "--pg-dsn", trial_dsn, "--replay-report", str(replay), "--out-latency-receipt", str(out_lat)]
+        assert w5.main([*latency_args, "--pre-market-budget-ms", "500"]) == 2  # the projection can fail
+        rc = w5.main(latency_args)
         assert rc == 0
         receipt = json.loads(out_lat.read_text(encoding="utf-8"))
         assert receipt["verdict"] == "GO"
@@ -1695,6 +1726,9 @@ def test_w5_sa_d5_premarket_latency_only_sv_trial_readonly_live(tmp_path: Path) 
         assert receipt["trial_db_name"] == trial_db
         assert receipt["read_only_verified"] is True
         assert receipt["represents_production_latency"] is True
+        assert receipt["schema_version"] == "stockvision-p5-premarket-latency-v1" and receipt["database_name"] == trial_db
+        assert receipt["deadline_met"] is True and receipt["projected_finish_tw"] <= receipt["deadline_tw"] == "08:45"
+        assert receipt["replayed_pre_market_statements"] == 400 and receipt["projected_ms"] > 1000.0
         assert len(receipt["probes"]) == len(w5.PREMARKET_LATENCY_PROBES)
         assert all(p["status"] == "ok" for p in receipt["probes"])
 

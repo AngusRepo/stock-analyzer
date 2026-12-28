@@ -2123,15 +2123,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         cfg = _load_non_secret_config(args.config_file)
-        leaked_cfg_keys = [
-            k for k in FORBIDDEN_NON_SECRET_CONFIG_KEYS
-            if k in cfg and str(cfg.get(k) or "").strip()
-        ]
-        if leaked_cfg_keys:
+        forbidden_field_count = 0
+        for field_name in FORBIDDEN_NON_SECRET_CONFIG_KEYS:
+            if field_name in cfg and str(cfg.get(field_name) or "").strip():
+                forbidden_field_count += 1
+        if forbidden_field_count > 0:
+            config_label = str(args.config_file) if args.config_file is not None else "<config-file>"
             logger.error(
-                "Non-secret poller config MUST NOT store credentials or quota project keys (%s); "
-                "move them to r33poller 0600 secrets file or r33poller env.",
-                ",".join(leaked_cfg_keys),
+                "Non-secret poller config (%s) contains %d forbidden credential or quota-project field(s); "
+                "remove them and move them to r33poller 0600 secrets file or r33poller env "
+                "(see scripts/r33_colab/poller/INSTALL_RUNBOOK.md §1.3).",
+                config_label,
+                forbidden_field_count,
             )
             return 2
 

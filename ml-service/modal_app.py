@@ -5687,6 +5687,32 @@ def _write_finlab_macro_context_to_d1() -> dict:
     return {"rows": len(rows), "canonical_rows": len(canonical_rows), "writeback": result}
 
 
+def _write_external_evidence_via_controller(payload: dict, target_date: str) -> dict:
+    """Run the materializer on the controller: Modal has no PostgreSQL driver, so after the cutover
+    a write from here could only fail or go to the stale D1."""
+    from tools.finlab_v4_remote_backfill import d1_post_json
+
+    base = str(payload["controller_d1_query_url"]).split("/finlab/", 1)[0]
+    body = {"trigger_source": "modal_finlab_backfill", "dry_run": False}
+    if target_date:
+        body.update(target_date=target_date, as_of_date=target_date)
+    summary = d1_post_json(
+        f"{base}/external-evidence/materialize",
+        body,
+        {"X-Controller-Token": str(payload["controller_token"])},
+        timeout=300,
+        label="external_evidence_materialize",
+    )
+    if summary.get("status") != "ok":
+        raise RuntimeError(f"external_evidence_controller_status:{summary.get('status')}")
+    return {
+        "status": "ok",
+        "target_date": summary.get("target_date"),
+        "as_of_date": summary.get("as_of_date"),
+        "summary": summary.get("summary"),
+    }
+
+
 def _write_external_evidence_to_d1(payload: dict, result: dict | None = None) -> dict:
     import contextlib
     import io
@@ -5698,6 +5724,8 @@ def _write_external_evidence_to_d1(payload: dict, result: dict | None = None) ->
             sys.path.insert(0, path)
 
     target_date = str(payload.get("run_date") or (result or {}).get("target_date") or "").strip()
+    if payload.get("controller_d1_query_url") and payload.get("controller_token"):
+        return _write_external_evidence_via_controller(payload, target_date)
     if target_date:
         os.environ["TARGET_DATE"] = target_date
         os.environ.setdefault("AS_OF_DATE", target_date)

@@ -478,7 +478,7 @@ def test_external_evidence_rejects_unlocked_write_with_pg_lock_required(pg_live)
     assert len(pg_live["d1_http_calls"]) == 0
 
 
-def test_external_evidence_fails_closed_when_routing_config_unreadable_zero_d1(pg_live):
+def test_external_evidence_fails_closed_when_routing_config_unreadable_zero_d1(pg_live, monkeypatch):
     ext_mod = _load_tool("tools/materialize_external_evidence_once.py", "card1027_ext_ev_kv_fail")
 
     # 1. KV reader raises error -> MUST fail closed, 0 D1 calls
@@ -494,7 +494,8 @@ def test_external_evidence_fails_closed_when_routing_config_unreadable_zero_d1(p
         ext_mod.main(kv_reader=lambda _key: "{not-valid-json")
     assert len(pg_live["d1_http_calls"]) == 0
 
-    # 3. KV key missing -> MUST fail closed, 0 D1 calls
+    # 3. KV key missing once the cutover marker is deployed -> MUST fail closed, 0 D1 calls
+    monkeypatch.setenv("DB_ROUTING_STRICT", "true")
     with pytest.raises(DomainRoutingConfigError):
         ext_mod.main(kv_reader=lambda _key: None)
     assert len(pg_live["d1_http_calls"]) == 0

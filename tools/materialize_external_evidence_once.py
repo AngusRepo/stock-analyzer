@@ -41,13 +41,17 @@ from services.external_evidence_runtime import (  # noqa: E402
     theme_signal_d1_rows,
 )
 from services.pg_d1_adapter import (  # noqa: E402
+    _default_d1_decision,
+    _is_strict_enabled,
+    _pg_marker_deployed,
     advisory_lock,
     controller_db_routing_scope,
     with_domain_transaction,
 )
 from services.pg_native_routing import (  # noqa: E402
+    DomainRoutingConfigError,
+    DomainRoutingDecision,
     FlowRoutingContext,
-    current_flow_routing,
     flow_routing_scope,
     is_routing_default,
     resolve_domain_routing_from_kv,
@@ -111,37 +115,39 @@ def _is_write_sql(sql: str) -> bool:
     return first == "with" and bool(_MUTATING_CTE_RE.search(sql or ""))
 
 
+def _required_routing(domain: str, kv_reader: Callable[[str], str | None] | None) -> DomainRoutingDecision:
+    """KV routing for one domain. Unreadable or corrupt KV always raises.
+
+    A key that does not exist yet means D1 only while PG cannot be in use: the six keys are created on the
+    cutover weekend (SPEC 8.1 #11), and `DB_ROUTING_STRICT` is deployed just before it (SPEC 8.4). After
+    that a missing key raises too, so this never writes the stale D1.
+    """
+    try:
+        return resolve_domain_routing_from_kv(domain, kv_reader)
+    except DomainRoutingConfigError as exc:
+        if exc.code != "routing_config_missing" or _is_strict_enabled() or _pg_marker_deployed():
+            raise
+        return _default_d1_decision(domain)
+
+
 @contextlib.contextmanager
 def external_evidence_routing_scope(
     *,
     kv_reader: Callable[[str], str | None] | None = None,
 ) -> Iterator[FlowRoutingContext]:
-    """Freeze `core` and `market` routing fail-closed (never silently fall back to D1 on KV error)."""
-    existing = current_flow_routing()
-    if existing is not None:
-        missing_or_defaulted = [
-            dom
-            for dom in EXTERNAL_EVIDENCE_REQUIRED_ROUTING_DOMAINS
-            if dom not in existing.domains or is_routing_default(existing.get_decision(dom))
-        ]
-        if not missing_or_defaulted:
-            yield existing
-            return
+    """Freeze `core` and `market` routing (never silently fall back to D1 on a KV error)."""
+    with controller_db_routing_scope("tool:materialize_external_evidence_once", kv_reader=kv_reader) as frozen:
         resolved = {
-            dom: resolve_domain_routing_from_kv(dom, kv_reader)
-            for dom in missing_or_defaulted
+            dom: _required_routing(dom, kv_reader)
+            for dom in EXTERNAL_EVIDENCE_REQUIRED_ROUTING_DOMAINS
+            if is_routing_default(frozen.get_decision(dom))
         }
-        ctx = FlowRoutingContext({**existing.domains, **resolved}, flow_id=existing.flow_id)
+        if not resolved:
+            yield frozen
+            return
+        ctx = FlowRoutingContext({**frozen.domains, **resolved}, flow_id=frozen.flow_id)
         with flow_routing_scope(ctx):
             yield ctx
-        return
-
-    with controller_db_routing_scope(
-        "tool:materialize_external_evidence_once",
-        kv_reader=kv_reader,
-        require=EXTERNAL_EVIDENCE_REQUIRED_ROUTING_DOMAINS,
-    ) as ctx:
-        yield ctx
 
 
 def d1(sql: str, params: list[Any] | None = None, *, domain: str | None = None) -> list[dict[str, Any]]:

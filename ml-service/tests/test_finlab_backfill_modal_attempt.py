@@ -196,3 +196,26 @@ def test_f1_modal_backfill_forwards_stock_id_validation_alerts_in_http_callback_
     assert len(terminal_posts) == 1
     assert terminal_posts[0]["result"]["stock_id_validation_alerts"] == expected_alerts
     assert "stock_id_validation_alerts=1" in terminal_posts[0]["summary"]
+
+
+def test_external_evidence_writeback_runs_on_the_controller(monkeypatch):
+    """Modal has no PostgreSQL driver: the evening evidence write goes through the controller route."""
+    import modal_app
+    from tools import finlab_v4_remote_backfill
+
+    posts: list[tuple] = []
+    reply = {'status': 'ok', 'target_date': '2027-01-11', 'as_of_date': '2027-01-11', 'summary': {'gdelt_status': 'ok'}}
+    monkeypatch.setattr(finlab_v4_remote_backfill, 'd1_post_json',
+                        lambda url, body, headers, **kw: posts.append((url, body, headers)) or reply)
+    payload = {'run_date': '2027-01-11', 'controller_token': 'test-token',
+               'controller_d1_query_url': 'https://controller.test/finlab/backfill/d1/query'}
+    assert modal_app._write_external_evidence_to_d1(payload)['status'] == 'ok'
+    assert posts == [(
+        'https://controller.test/external-evidence/materialize',
+        {'trigger_source': 'modal_finlab_backfill', 'dry_run': False,
+         'target_date': '2027-01-11', 'as_of_date': '2027-01-11'},
+        {'X-Controller-Token': 'test-token'},
+    )]
+    reply['status'] = 'failed'
+    with pytest.raises(RuntimeError, match='external_evidence_controller_status:failed'):
+        modal_app._write_external_evidence_to_d1(payload)

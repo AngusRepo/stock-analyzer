@@ -191,12 +191,12 @@ test('Worker Admin API, Queue, and Scheduled entrypoints perform 0 DB writes whe
   }
   assert.equal(queries.length, 0, 'HTTP write routes must execute 0 DB queries while frozen')
 
-  // 2. Worker Queue consumer -> ack without retry or DB writes, logging full message payloads for replay.
+  // 2. Worker Queue consumer -> defer every message via retry({ delaySeconds: 3600 }) with 0 acks and 0 DB writes (SPEC §8.5).
   const queueWarnings: string[] = []
   const origWarn = console.warn
   console.warn = (...args: unknown[]) => { queueWarnings.push(args.map(String).join(' ')) }
   const acked: string[] = []
-  const retried: string[] = []
+  const retried: Array<{ id: string; options?: { delaySeconds?: number } }> = []
   const batch = {
     queue: 'update-queue',
     messages: [
@@ -206,7 +206,7 @@ test('Worker Admin API, Queue, and Scheduled entrypoints perform 0 DB writes whe
         attempts: 1,
         body: { type: 'update_batch', stockIds: [1], triggerTime: '2026-12-27' } as unknown as UpdateQueueMsg,
         ack: () => acked.push('msg-1'),
-        retry: () => retried.push('msg-1'),
+        retry: (options?: { delaySeconds?: number }) => retried.push({ id: 'msg-1', options }),
       },
       {
         id: 'msg-2',
@@ -214,7 +214,7 @@ test('Worker Admin API, Queue, and Scheduled entrypoints perform 0 DB writes whe
         attempts: 2,
         body: { type: 'active8_callback_settlement', triggerTime: '2026-12-27' } as unknown as UpdateQueueMsg,
         ack: () => acked.push('msg-2'),
-        retry: () => retried.push('msg-2'),
+        retry: (options?: { delaySeconds?: number }) => retried.push({ id: 'msg-2', options }),
       },
     ],
     ackAll() {},
@@ -232,14 +232,19 @@ test('Worker Admin API, Queue, and Scheduled entrypoints perform 0 DB writes whe
   } finally {
     console.warn = origWarn
   }
-  assert.deepEqual(acked, ['msg-1', 'msg-2'])
-  assert.deepEqual(retried, [])
+  assert.deepEqual(acked, [], 'Frozen queue consumer must call ack() 0 times')
+  assert.deepEqual(retried, [
+    { id: 'msg-1', options: { delaySeconds: 3600 } },
+    { id: 'msg-2', options: { delaySeconds: 3600 } },
+  ], 'Frozen queue consumer must defer every message in the batch with retry({ delaySeconds: 3600 })')
   assert.equal(queries.length, 0, 'Queue consumer must execute 0 DB queries while frozen')
-  const droppedLog = queueWarnings
+  const deferredLog = queueWarnings
     .map((line) => { try { return JSON.parse(line) } catch { return null } })
-    .find((entry) => entry?.event === 'write_freeze_queue_dropped')
-  assert.ok(droppedLog, 'Queue drop must log structured write_freeze_queue_dropped payload')
-  assert.deepEqual(droppedLog.messages, [
+    .find((entry) => entry?.event === 'write_freeze_queue_deferred')
+  assert.ok(deferredLog, 'Queue defer must log structured write_freeze_queue_deferred payload')
+  assert.equal(deferredLog.delay_seconds, 3600)
+  assert.equal(deferredLog.batch_size, 2)
+  assert.deepEqual(deferredLog.messages, [
     { id: 'msg-1', attempts: 1, body: { type: 'update_batch', stockIds: [1], triggerTime: '2026-12-27' } },
     { id: 'msg-2', attempts: 2, body: { type: 'active8_callback_settlement', triggerTime: '2026-12-27' } },
   ])
@@ -707,5 +712,118 @@ test('Without the flag, home and holdings responses carry no maintenance field o
     const res = await app.request(path, { headers: { Authorization: 'Bearer test-service-token-1019' } }, env)
     assert.equal(res.headers.get('X-Write-Freeze'), null, path)
     assert.equal('maintenance' in (await res.json() as object), false, path)
+  }
+})
+
+test('SPEC §8.5 queue write-freeze: multi-message batch defers on active freeze & KV unreadable hold, and processes normally when unfrozen', async () => {
+  const realNow = Date.now
+  const origWarn = console.warn
+  const makeBatch = (ids: string[], bodyFactory: (id: string) => unknown) => {
+    const acked: string[] = []
+    const retried: Array<{ id: string; options?: { delaySeconds?: number } }> = []
+    const batch = {
+      queue: 'stockvision-update-queue',
+      messages: ids.map((id, idx) => ({
+        id,
+        timestamp: new Date(),
+        attempts: idx + 1,
+        body: bodyFactory(id) as UpdateQueueMsg,
+        ack: () => acked.push(id),
+        retry: (options?: { delaySeconds?: number }) => retried.push({ id, options }),
+      })),
+      ackAll() {},
+      retryAll() {},
+    } as unknown as MessageBatch<UpdateQueueMsg>
+    return { batch, acked, retried }
+  }
+  const makeCtx = () => {
+    const background: Promise<unknown>[] = []
+    const ctx = {
+      waitUntil: (p: Promise<unknown>) => { background.push(p) },
+      passThroughOnException() {},
+      props: {},
+    } as unknown as ExecutionContext
+    return { ctx, background }
+  }
+
+  // 1. Active freeze -> KV becomes unreadable (throw AND malformed) while freeze is held:
+  //    every message in the batch MUST be deferred via retry({ delaySeconds: 3600 }), 0 acks, 0 DB writes.
+  for (const outageMode of ['throw', 'malformed'] as const) {
+    invalidateWriteFreezeCache()
+    const { db, queries } = createTrackingDb()
+    let mode: 'frozen' | 'outage' = 'frozen'
+    const kv = {
+      async get(key: string) {
+        if (key !== WRITE_FREEZE_KV_KEY) return null
+        if (mode === 'frozen') return JSON.stringify({ frozen: true, at: '2026-12-28T04:00:00Z' })
+        if (outageMode === 'throw') throw new Error('kv_unreadable_during_freeze')
+        return '{not-valid-json'
+      },
+      async put() {},
+      async delete() {},
+    } as unknown as KVNamespace
+    const env = makeTestEnv(kv, db)
+    const warnings: string[] = []
+    const { ctx, background } = makeCtx()
+    try {
+      // Prime the tracker with an observed active freeze, then expire cache and trigger KV outage.
+      const primed = await checkWriteFreeze(env)
+      assert.equal(primed.frozen, true)
+      mode = 'outage'
+      Date.now = () => realNow() + WRITE_FREEZE_CACHE_TTL_MS + 1_000
+      console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')) }
+
+      const { batch, acked, retried } = makeBatch(
+        ['hold-1', 'hold-2', 'hold-3'],
+        (id) => ({ type: 'update_batch', stockIds: [1], runId: id, triggerTime: '2026-12-28' }),
+      )
+      await workerEntrypoint.queue(batch, env, ctx)
+
+      assert.deepEqual(acked, [], `KV ${outageMode} during held freeze must call ack() 0 times`)
+      assert.deepEqual(retried, [
+        { id: 'hold-1', options: { delaySeconds: 3600 } },
+        { id: 'hold-2', options: { delaySeconds: 3600 } },
+        { id: 'hold-3', options: { delaySeconds: 3600 } },
+      ], `KV ${outageMode} during held freeze must defer every message with delaySeconds=3600`)
+      assert.equal(queries.length, 0, `KV ${outageMode} during held freeze must execute 0 DB queries`)
+      const deferredLog = warnings
+        .map((line) => { try { return JSON.parse(line) } catch { return null } })
+        .find((entry) => entry?.event === 'write_freeze_queue_deferred')
+      assert.ok(deferredLog, `KV ${outageMode} during held freeze must emit write_freeze_queue_deferred`)
+      assert.equal(deferredLog.batch_size, 3)
+      assert.equal(deferredLog.delay_seconds, 3600)
+    } finally {
+      Date.now = realNow
+      console.warn = origWarn
+      await Promise.allSettled(background)
+    }
+  }
+
+  // 2. Unfrozen (absent flag AND explicit frozen=false): normal queue processing is unchanged (acks, 0 retries, no defer log).
+  for (const kvSeed of [{}, { [WRITE_FREEZE_KV_KEY]: JSON.stringify({ frozen: false, at: '2026-12-28T05:00:00Z' }) }] as Array<Record<string, string>>) {
+    invalidateWriteFreezeCache()
+    const { db } = createTrackingDb()
+    const { kv } = createMockKv(kvSeed)
+    const env = makeTestEnv(kv, db)
+    const warnings: string[] = []
+    const { ctx, background } = makeCtx()
+    try {
+      console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')) }
+      const { batch, acked, retried } = makeBatch(
+        ['normal-1', 'normal-2'],
+        () => ({ type: 'data_domain_shadow_backfill', dataDomain: 'ops', triggerTime: '2026-12-28' }),
+      )
+      await workerEntrypoint.queue(batch, env, ctx)
+
+      assert.deepEqual(acked, ['normal-1', 'normal-2'], 'Unfrozen queue consumer must still process and ack messages normally')
+      assert.deepEqual(retried, [], 'Unfrozen queue consumer must not defer/retry messages')
+      const deferredLog = warnings
+        .map((line) => { try { return JSON.parse(line) } catch { return null } })
+        .find((entry) => entry?.event === 'write_freeze_queue_deferred')
+      assert.equal(deferredLog, undefined, 'Unfrozen queue consumer must not emit write_freeze_queue_deferred')
+    } finally {
+      console.warn = origWarn
+      await Promise.allSettled(background)
+    }
   }
 })

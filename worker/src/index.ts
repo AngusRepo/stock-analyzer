@@ -226,15 +226,16 @@ export default {
       const freeze = await checkWriteFreeze(effectiveEnv, { waitUntil: (promise) => ctx.waitUntil(promise) })
       if (freeze.frozen) {
         console.warn(JSON.stringify({
-          event: 'write_freeze_queue_dropped',
+          event: 'write_freeze_queue_deferred',
           key: WRITE_FREEZE_KV_KEY,
           batch_size: batch.messages.length,
-          // Acknowledged messages are gone: keep the full pointer so each one can be re-sent after unfreeze.
+          delay_seconds: 3600,
+          // SPEC §8.5: never drop/ack messages during write_freeze; defer with 3,600s retry delay.
           messages: batch.messages.map((m) => ({ id: m.id, attempts: m.attempts, body: m.body })),
           checked_at_utc: freeze.checkedAtUtc,
         }))
         for (const msg of batch.messages) {
-          msg.ack()
+          msg.retry({ delaySeconds: 3600 })
         }
         return
       }

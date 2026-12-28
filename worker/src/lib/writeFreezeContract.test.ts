@@ -97,6 +97,19 @@ export function auditWorkerWriteFreezeCoverage(params: {
   }
   if (!queueSection.includes('checkWriteFreeze(')) {
     violations.push('unguarded_worker_queue_entrypoint')
+  } else {
+    const freezeBranchStart = queueSection.indexOf('if (freeze.frozen)')
+    const freezeBranchEnd = freezeBranchStart >= 0 ? queueSection.indexOf('return', freezeBranchStart) : -1
+    const freezeBranch = freezeBranchStart >= 0 && freezeBranchEnd > freezeBranchStart
+      ? queueSection.slice(freezeBranchStart, freezeBranchEnd)
+      : ''
+    if (
+      !freezeBranch.includes("event: 'write_freeze_queue_deferred'")
+      || !freezeBranch.includes('msg.retry({ delaySeconds: 3600 })')
+      || freezeBranch.includes('msg.ack(')
+    ) {
+      violations.push('worker_queue_freeze_must_defer_not_ack')
+    }
   }
   if (!params.cronSource.includes('checkWriteFreeze(')) {
     violations.push('unguarded_cron_orchestrator_entrypoint')
@@ -269,4 +282,13 @@ test('CI ratchet negative self-test: fails RED on unguarded route, unmounted rou
   assert.ok(routeViolations.includes('unguarded_worker_scheduled_entrypoint'))
   assert.ok(routeViolations.includes('unguarded_worker_queue_entrypoint'))
   assert.ok(routeViolations.includes('unguarded_cron_orchestrator_entrypoint'))
+
+  const ackOnFreezeViolations = auditWorkerWriteFreezeCoverage({
+    routes: [],
+    allowlist: [],
+    indexSource: `async scheduled() { checkWriteFreeze() } async queue() { const freeze = await checkWriteFreeze(); if (freeze.frozen) { console.warn({ event: 'write_freeze_queue_dropped' }); msg.ack(); return } }`,
+    cronSource: 'export async function handleScheduledCron() { checkWriteFreeze() }',
+    routeFiles: [],
+  })
+  assert.ok(ackOnFreezeViolations.includes('worker_queue_freeze_must_defer_not_ack'))
 })

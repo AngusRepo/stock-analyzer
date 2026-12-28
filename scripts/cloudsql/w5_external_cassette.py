@@ -43,6 +43,19 @@ from typing import Any, Callable, Iterator, Mapping
 CASSETTE_SCHEMA_VERSION = "w5-external-cassette-v1"
 OUTBOUND_NETWORK_BLOCKED_CODE = "w5_outbound_network_blocked"
 
+# 12/28 12:12 SA ruling: every cassette fixture must disclose whether it was rebuilt from D1
+# rows, synthetically generated, or directly recorded — never mislabeled as live website capture.
+FIXTURE_SOURCE_REBUILT_FROM_D1 = "rebuilt_from_d1"
+FIXTURE_SOURCE_SYNTHETIC = "synthetic"
+FIXTURE_SOURCE_RECORDED = "recorded"
+VALID_FIXTURE_SOURCES: frozenset[str] = frozenset(
+    {
+        FIXTURE_SOURCE_REBUILT_FROM_D1,
+        FIXTURE_SOURCE_SYNTHETIC,
+        FIXTURE_SOURCE_RECORDED,
+    }
+)
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"})
 _SENSITIVE_HEADER_KEYS = frozenset(
     {
@@ -770,6 +783,51 @@ class ExternalCassette:
     def clone_gcs_store(self) -> InMemoryGcsStore:
         return InMemoryGcsStore(copy.deepcopy(self.gcs_objects))
 
+    def fixture_provenance(self) -> list[dict[str, Any]]:
+        """Return normalized per-fixture provenance entries from `metadata.fixture_provenance`."""
+        raw = (self.metadata or {}).get("fixture_provenance")
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            fkey = str(item.get("fixture_key") or "").strip()
+            src = str(item.get("source") or "").strip()
+            if not fkey:
+                continue
+            out.append(
+                {
+                    "fixture_key": fkey,
+                    "source": src,
+                    "source_table": str(item.get("source_table") or ""),
+                    "source_filter": str(item.get("source_filter") or ""),
+                    "row_count": int(item["row_count"]) if item.get("row_count") is not None else None,
+                    "parser_verified": item.get("parser_verified"),
+                    "parser_name": str(item.get("parser_name") or ""),
+                }
+            )
+        return sorted(out, key=lambda e: e["fixture_key"])
+
+    def input_source_kind(self) -> str:
+        """Summarize whether this cassette uses rebuilt_from_d1, synthetic, or recorded inputs."""
+        prov = self.fixture_provenance()
+        sources = {e["source"] for e in prov if e.get("source")}
+        if sources:
+            if sources == {FIXTURE_SOURCE_REBUILT_FROM_D1}:
+                return FIXTURE_SOURCE_REBUILT_FROM_D1
+            if sources == {FIXTURE_SOURCE_SYNTHETIC}:
+                return FIXTURE_SOURCE_SYNTHETIC
+            if FIXTURE_SOURCE_REBUILT_FROM_D1 in sources and FIXTURE_SOURCE_SYNTHETIC in sources:
+                return "rebuilt_from_d1_and_synthetic"
+            if FIXTURE_SOURCE_REBUILT_FROM_D1 in sources:
+                return "mixed_rebuilt_from_d1"
+            if FIXTURE_SOURCE_SYNTHETIC in sources:
+                return "mixed_synthetic"
+            return FIXTURE_SOURCE_RECORDED
+        meta_src = str((self.metadata or {}).get("input_source") or (self.metadata or {}).get("quote_source") or "").strip()
+        return meta_src or FIXTURE_SOURCE_RECORDED
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -863,6 +921,12 @@ class CassetteRecorder:
         status_code: int = 200,
         body: Any = None,
         headers: Mapping[str, Any] | None = None,
+        source: str | None = None,
+        source_table: str = "",
+        source_filter: str = "",
+        row_count: int | None = None,
+        parser_verified: bool | None = None,
+        parser_name: str = "",
     ) -> None:
         fkey = f"{method.strip().upper()} {url.strip()}"
         self._cassette.http_fixtures[fkey] = HttpFixtureResponse(
@@ -870,6 +934,24 @@ class CassetteRecorder:
             body=copy.deepcopy(body),
             headers=_scrub_headers(headers),
         ).to_dict()
+        if source is not None:
+            norm_src = str(source).strip()
+            if norm_src not in VALID_FIXTURE_SOURCES:
+                raise ValueError(f"invalid_fixture_source:{norm_src}")
+            prov = list(self._cassette.metadata.get("fixture_provenance") or [])
+            prov = [p for p in prov if not (isinstance(p, Mapping) and p.get("fixture_key") == fkey)]
+            prov.append(
+                {
+                    "fixture_key": fkey,
+                    "source": norm_src,
+                    "source_table": source_table,
+                    "source_filter": source_filter,
+                    "row_count": row_count,
+                    "parser_verified": parser_verified,
+                    "parser_name": parser_name,
+                }
+            )
+            self._cassette.metadata["fixture_provenance"] = prov
 
     def record_gcs_object(self, gs_uri: str, data: bytes | str) -> None:
         uri = str(gs_uri).strip()

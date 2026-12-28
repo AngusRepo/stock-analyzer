@@ -56,6 +56,22 @@ import {
   seedDefaultStrategySpecRegistry,
 } from '../../worker/src/lib/strategyLearning'
 import { DEFAULT_TRADING_CONFIG } from '../../worker/src/lib/tradingConfig'
+import {
+  tpexAttentionSnapshot,
+  tpexDispositionSnapshot,
+  tpexHaltSnapshot,
+  twseAttentionSnapshot,
+  twseDispositionSnapshot,
+  twseHaltSnapshot,
+} from '../../worker/src/lib/officialRestrictionSources'
+import { parseTaifexQuoteBody } from '../../worker/src/lib/twseApi'
+import {
+  openApiRowsToTwseRows,
+  parseTwseClosures,
+  rwdPayloadToTwseRows,
+  validateTwseClosures,
+} from '../../worker/src/lib/twseHolidayCalendar'
+import { parseTwseAdHocClosures } from '../../worker/src/lib/schedulerPolicy'
 
 if (!globalThis.crypto) {
   Object.defineProperty(globalThis, 'crypto', { value: webcrypto })
@@ -91,7 +107,7 @@ console.error = (...args: unknown[]) => {
 }
 
 interface RunnerInput {
-  action?: 'run_day' | 'probe_network' | 'default_trading_config'
+  action?: 'run_day' | 'probe_network' | 'default_trading_config' | 'verify_official_fixtures'
   engine?: 'd1' | 'pg'
   pg_dsn?: string
   pg_registry_path?: string
@@ -100,6 +116,7 @@ interface RunnerInput {
   phases?: string[]
   variables?: Record<string, string>
   probe_target?: 'fetch' | 'tcp' | 'udp'
+  payloads?: Record<string, any>
 }
 
 interface FlowStepReceipt {
@@ -484,6 +501,8 @@ interface PgTelemetryCollector {
   last_query_rows: Record<string, unknown>[]
   last_query_row_count: number
   pg_queries: PgQueryTelemetry[]
+  pre_market_tx_begin_count: number
+  pre_market_tx_commit_count: number
 }
 
 function sanitizePremarketParam(v: unknown): unknown {
@@ -518,7 +537,16 @@ function createObservedPgClientFactory(collector: PgTelemetryCollector) {
         const t0 = performance.now()
         const res = await realClient.query(config)
         const elapsed = Math.round((performance.now() - t0) * 1000) / 1000
-        if (typeof config !== 'string') {
+        if (typeof config === 'string') {
+          if (activePhaseName === 'pre_market') {
+            const trimmed = config.trim().toUpperCase()
+            if (trimmed.startsWith('BEGIN')) {
+              collector.pre_market_tx_begin_count += 1
+            } else if (trimmed.startsWith('COMMIT') || trimmed.startsWith('ROLLBACK')) {
+              collector.pre_market_tx_commit_count += 1
+            }
+          }
+        } else {
           if (activePhaseName === 'pre_market') {
             collector.pg_queries.push({
               sql: typeof config.text === 'string' ? config.text : '',
@@ -1078,6 +1106,71 @@ async function main(): Promise<void> {
     rawStdoutWrite(JSON.stringify({ ok: true, config: cfg }) + '\n')
     process.exit(0)
   }
+  if (input.action === 'verify_official_fixtures') {
+    const tradeDate = String(input.trade_date || '')
+    const payloads = input.payloads || {}
+    const results: Record<string, unknown> = {}
+    const errors: Record<string, string> = {}
+    const runCheck = (key: string, fn: () => unknown) => {
+      try {
+        results[key] = fn()
+      } catch (err: any) {
+        errors[key] = err instanceof Error ? err.message : String(err)
+      }
+    }
+    if ('official.twse_punish' in payloads) {
+      runCheck('official.twse_punish', () => twseDispositionSnapshot(payloads['official.twse_punish'], tradeDate))
+    }
+    if ('official.twse_notice' in payloads) {
+      runCheck('official.twse_notice', () => twseAttentionSnapshot(payloads['official.twse_notice'], tradeDate))
+    }
+    if ('official.twse_halt' in payloads) {
+      const item = payloads['official.twse_halt']
+      const body = item && typeof item === 'object' && 'body' in item ? item.body : item
+      const winStart = item && typeof item === 'object' && typeof item.window_start === 'string' ? item.window_start : undefined
+      runCheck('official.twse_halt', () => twseHaltSnapshot(body, tradeDate, winStart))
+    }
+    if ('official.tpex_punish' in payloads) {
+      runCheck('official.tpex_punish', () => tpexDispositionSnapshot(payloads['official.tpex_punish'], tradeDate))
+    }
+    if ('official.tpex_notice' in payloads) {
+      runCheck('official.tpex_notice', () => tpexAttentionSnapshot(payloads['official.tpex_notice'], tradeDate))
+    }
+    if ('official.tpex_halt' in payloads) {
+      runCheck('official.tpex_halt', () => tpexHaltSnapshot(payloads['official.tpex_halt'], tradeDate))
+    }
+    if ('taifex_day' in payloads) {
+      runCheck('taifex_day', () => parseTaifexQuoteBody(payloads['taifex_day'], '0'))
+    }
+    if ('taifex_night' in payloads) {
+      runCheck('taifex_night', () => parseTaifexQuoteBody(payloads['taifex_night'], '1'))
+    }
+    if ('twse_news_list' in payloads) {
+      runCheck('twse_news_list', () => parseTwseAdHocClosures(payloads['twse_news_list']))
+    }
+    if ('twse_holiday_rwd' in payloads) {
+      const items = Array.isArray(payloads['twse_holiday_rwd']) ? payloads['twse_holiday_rwd'] : [payloads['twse_holiday_rwd']]
+      runCheck('twse_holiday_rwd', () =>
+        items.map((it: any) => {
+          const year = Number(it.year)
+          const rows = rwdPayloadToTwseRows(it.body)
+          const closures = parseTwseClosures(rows, year)
+          return { year, closure_count: closures.length, dates: closures.map((c) => c.date), validation_error: validateTwseClosures(closures, year) }
+        }),
+      )
+    }
+    if ('twse_holiday_openapi' in payloads) {
+      const it = payloads['twse_holiday_openapi']
+      runCheck('twse_holiday_openapi', () => {
+        const year = Number(it.year)
+        const rows = openApiRowsToTwseRows(it.body)
+        const closures = parseTwseClosures(rows, year)
+        return { year, closure_count: closures.length, dates: closures.map((c) => c.date), validation_error: validateTwseClosures(closures, year) }
+      })
+    }
+    rawStdoutWrite(JSON.stringify({ ok: Object.keys(errors).length === 0, results, errors }) + '\n')
+    process.exit(0)
+  }
   if (input.action === 'probe_network') {
     try {
       await runNetworkProbe(input.probe_target || 'fetch')
@@ -1131,6 +1224,8 @@ async function main(): Promise<void> {
     last_query_rows: [],
     last_query_row_count: 0,
     pg_queries: [],
+    pre_market_tx_begin_count: 0,
+    pre_market_tx_commit_count: 0,
   }
   let ports = basePorts
 
@@ -1383,6 +1478,9 @@ async function main(): Promise<void> {
       pg_written_tables: engine === 'pg' ? [...pgTelemetry.written_tables].map((k) => k.split('\0')) : [],
       pg_missing_registry_sql: engine === 'pg' ? pgTelemetry.missing_registry_sql : [],
       pg_sql_errors: engine === 'pg' ? pgTelemetry.sql_errors : [],
+      pg_pre_market_tx_count: engine === 'pg' ? pgTelemetry.pre_market_tx_begin_count : 0,
+      pg_pre_market_tx_round_trips:
+        engine === 'pg' ? pgTelemetry.pre_market_tx_begin_count + pgTelemetry.pre_market_tx_commit_count : 0,
     }) + '\n',
   )
 }

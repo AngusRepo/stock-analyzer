@@ -2336,3 +2336,183 @@ def test_cr_r5_replay_clock_refuses_non_test_database_live() -> None:
             w5._install_pg_replay_clock_defaults(conn, ("paper",))
         conn.rollback()
         assert conn.execute("SELECT to_regclass('public._w5_replay_clock')").fetchone()[0] is None
+
+
+def test_sa_1228_ruling_4_premarket_latency_begin_commit_and_2x_write_live(tmp_path: Path) -> None:
+    """SA 12/28 #4: 08:45 latency probe counts BEGIN + COMMIT round-trips (2 * tx_count * cloud_run_rtt_ms),
+    multiplies local write exec time by 2x conservatively, and discloses estimation in receipt.
+    """
+    import psycopg
+
+    base_dsn = _get_live_pg_dsn()
+    admin_dsn = base_dsn.rsplit("/", 1)[0] + "/postgres"
+    trial_db = "sv_trial_w5_sa4_test"
+    trial_dsn = base_dsn.rsplit("/", 1)[0] + f"/{trial_db}"
+    with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+        admin_conn.execute(f'DROP DATABASE IF EXISTS "{trial_db}"')
+        admin_conn.execute(f"CREATE DATABASE \"{trial_db}\" LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0")
+    try:
+        with psycopg.connect(trial_dsn) as tconn:
+            with tconn.cursor() as cur:
+                for dom in w5.CUTOVER_DOMAINS:
+                    cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{dom}"')
+                cur.execute("CREATE TABLE core.stocks (id INTEGER PRIMARY KEY)")
+                cur.execute("CREATE TABLE core.daily_recommendations (id INTEGER PRIMARY KEY, date TEXT)")
+                cur.execute("CREATE TABLE market.stock_prices (id INTEGER PRIMARY KEY, date TEXT)")
+                cur.execute("CREATE TABLE paper.paper_accounts (id INTEGER PRIMARY KEY)")
+                cur.execute("CREATE TABLE execution.broker_execution_intents (id TEXT PRIMARY KEY)")
+                cur.execute("CREATE TABLE ops.canonical_run_heads (logical_run_key TEXT PRIMARY KEY)")
+                cur.execute("CREATE TABLE research.research_trial_runs_v1 (id INTEGER PRIMARY KEY)")
+            tconn.commit()
+        replay = {
+            "per_day": [
+                {
+                    "pre_market_tx_count": 10,
+                    "pre_market_sql_profile": [
+                        {
+                            "domain": "core",
+                            "sha8": "11111111",
+                            "direction": "read",
+                            "pg_sql": "SELECT COUNT(*) FROM core.stocks WHERE id >= $1",
+                            "sample_params": [1],
+                            "count": 200,
+                            "local_exec_ms": 20.0,
+                        },
+                        {
+                            "domain": "paper",
+                            "sha8": "33333333",
+                            "direction": "write",
+                            "pg_sql": "INSERT INTO paper.paper_accounts (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+                            "sample_params": [],
+                            "count": 50,
+                            "local_exec_ms": 30.0,
+                        },
+                    ],
+                }
+            ]
+        }
+        res = w5.run_premarket_latency_probe(
+            pg_dsn=trial_dsn,
+            trade_date="2027-01-02",
+            budget_ms=300_000.0,
+            replay_report=replay,
+            cloud_run_rtt_ms=1.5,
+            cloud_run_rtt_source="sa4_unit_test",
+        )
+        assert res["verdict"] == "GO", res
+        assert res["pre_market_transaction_count"] == 10
+        assert res["tx_boundary_round_trips"] == 20
+        assert res["write_latency_is_estimated"] is True
+        assert res["write_latency_multiplier"] == 2.0
+        assert "推算" in res["write_latency_disclosure"]
+        bd = res["latency_breakdown"]
+        # (250 statements + 10*2 BEGIN/COMMIT) * 1.5ms = 405.0ms
+        assert bd["computed_projection"]["tx_boundary_rtt_ms"] == 30.0
+        assert bd["computed_projection"]["added_network_rtt_ms"] == 405.0
+        # local_write_exec_ms=30.0 * 2 = 60.0 conservative floor
+        assert bd["measured_inputs_external"]["conservative_local_write_exec_ms"] == 60.0
+        assert bd["computed_projection"]["write_db_component_ms"] >= 60.0
+        assert bd["computed_projection"]["write_latency_is_estimated"] is True
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (trial_db,),
+            )
+            admin_conn.execute(f'DROP DATABASE IF EXISTS "{trial_db}"')
+
+
+def test_sa_1228_1212_disposal_added_and_released_across_days_and_nogo_on_mismatch_live(tmp_path: Path) -> None:
+    """12/28 12:12 SA ruling #4: synthetic 2-day test where a disposal stock is ADDED on Day 2 (2330)
+    and another is RELEASED on Day 2 (3231), rebuilt from D1 snapshots, verified by real TS parsers,
+    and replayed D1 vs PG16; plus verifies a cassette with round-trip mismatch -> NO_GO.
+    """
+    import sqlite3
+
+    pg_dsn = _get_live_pg_dsn()
+    snap_d1 = tmp_path / "snap_d1"
+    snap_d2 = tmp_path / "snap_d2"
+    w5.seed_synthetic_trading_day_snapshot(snap_d1, "2026-12-28")
+    w5.seed_synthetic_trading_day_snapshot(snap_d2, "2026-12-29")
+
+    # Day 1 official market: 3231 is active disposal (2026-12-22..2026-12-28), 2330 not disposed
+    with sqlite3.connect(str(snap_d1 / "market.sqlite")) as c1:
+        c1.execute(
+            "INSERT OR REPLACE INTO intraday_minute_bars (trade_date, symbol, minute_start, open, high, low, close, volume, source) "
+            "VALUES ('2026-12-28', '2330', '2026-12-28T13:25:00+08:00', 1050.0, 1060.0, 1048.0, 1058.0, 1200, 'test')"
+        )
+        c1.execute(
+            "INSERT OR REPLACE INTO canonical_trading_restrictions "
+            "(symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, source_url, lineage_json, active) VALUES "
+            "('3231', 'disposition', 'OTC', '2026-12-22', '2026-12-28', 'official.tpex_punish', '2026-12-22', 'disposition:3231:處置期間', 'https://www.tpex.org.tw/', '{\"name\":\"緯創\",\"announced_date\":\"2026-12-22\"}', 1),"
+            "('2454', 'attention', 'LISTED', '2026-12-28', NULL, 'official.twse_notice', '2026-12-28', 'attention:2454:第一款', 'https://www.twse.com.tw/', '{\"name\":\"聯發科\",\"announced_date\":\"2026-12-28\"}', 1)"
+        )
+        c1.commit()
+
+    # Day 2 official market: 2330 is ADDED to disposal (2026-12-29..2027-01-12); 3231 is RELEASED (active=0, ended 2026-12-28)
+    with sqlite3.connect(str(snap_d2 / "market.sqlite")) as c2:
+        c2.execute(
+            "INSERT OR REPLACE INTO intraday_minute_bars (trade_date, symbol, minute_start, open, high, low, close, volume, source) "
+            "VALUES ('2026-12-29', '2330', '2026-12-29T13:25:00+08:00', 1058.0, 1065.0, 1052.0, 1062.0, 1400, 'test')"
+        )
+        c2.execute(
+            "INSERT OR REPLACE INTO canonical_trading_restrictions "
+            "(symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, source_url, lineage_json, active) VALUES "
+            "('3231', 'disposition', 'OTC', '2026-12-22', '2026-12-28', 'official.tpex_punish', '2026-12-22', 'disposition:3231:處置期間', 'https://www.tpex.org.tw/', '{\"name\":\"緯創\",\"announced_date\":\"2026-12-22\"}', 0),"
+            "('2330', 'disposition', 'LISTED', '2026-12-29', '2027-01-12', 'official.twse_punish', '2026-12-29', 'disposition:2330:新增處置', 'https://www.twse.com.tw/', '{\"name\":\"台積電\",\"announced_date\":\"2026-12-29\"}', 1),"
+            "('2454', 'attention', 'LISTED', '2026-12-29', NULL, 'official.twse_notice', '2026-12-29', 'attention:2454:第一款', 'https://www.twse.com.tw/', '{\"name\":\"聯發科\",\"announced_date\":\"2026-12-29\"}', 1)"
+        )
+        c2.commit()
+
+    kv_path = tmp_path / "kv.json"
+    kv_path.write_text(json.dumps({"trading:config": json.dumps({"position": {"maxPositions": 5}})}), encoding="utf-8")
+
+    cas_d1_path = tmp_path / "2026-12-28.json"
+    cas_d2_path = tmp_path / "2026-12-29.json"
+    w5j.build_day_cassette(snap_d1 / "market.sqlite", snap_d1 / "core.sqlite", kv_path, "2026-12-28", cas_d1_path, verify_with_real_parsers=True)
+    w5j.build_day_cassette(snap_d2 / "market.sqlite", snap_d2 / "core.sqlite", kv_path, "2026-12-29", cas_d2_path, verify_with_real_parsers=True)
+
+    cas_d1 = w5c.ExternalCassette.load(cas_d1_path)
+    cas_d2 = w5c.ExternalCassette.load(cas_d2_path)
+    # Day 1 rebuilt fixtures: 3231 present in TPEx disposal, 2330 absent from TWSE disposal
+    assert [r["SecuritiesCompanyCode"] for r in cas_d1.http_fixtures["GET https://w5-frozen-controller.local/tpex/openapi/tpex_disposal_information"]["body"]] == ["3231"]
+    assert cas_d1.http_fixtures["GET https://www.twse.com.tw/rwd/zh/announcement/punish"]["body"]["data"] == []
+    # Day 2 rebuilt fixtures: 3231 RELEASED ([]), 2330 ADDED to TWSE disposal
+    assert cas_d2.http_fixtures["GET https://w5-frozen-controller.local/tpex/openapi/tpex_disposal_information"]["body"] == []
+    assert [r[1] for r in cas_d2.http_fixtures["GET https://www.twse.com.tw/rwd/zh/announcement/punish"]["body"]["data"]] == ["2330"]
+
+    # Live D1 vs PG16 parity on Day 2 snapshot with rebuilt disposal-add/release cassette
+    # Attach legacy sample payloads so legacy_sample mode runs cleanly alongside fixture provenance verification
+    sample_cas = w5.seed_synthetic_trading_day_snapshot(tmp_path / "s2", "2026-12-29")
+    cas_d2.broker_quotes = sample_cas.broker_quotes
+    cas_d2.modal_inference = sample_cas.modal_inference
+    for k, v in sample_cas.kv_snapshot.items():
+        cas_d2.kv_snapshot.setdefault(k, v)
+    rep_ok = w5.run_single_day_e2e_parity(
+        trade_date="2026-12-29",
+        snapshot_dir=snap_d2,
+        cassette=cas_d2,
+        pg_dsn=pg_dsn,
+        flow_mode="legacy_sample",
+    )
+    assert rep_ok["comparison_verdict"] == "GO", rep_ok["unexplained_diff_rows"]
+    assert rep_ok["input_source"] != "recorded_cassette"
+    assert len(rep_ok["fixture_provenance"]) > 0
+    disc = w5._gate_receipt_disclosures(rep_ok)
+    assert any(
+        d["fixture_key"] == "GET https://www.twse.com.tw/rwd/zh/announcement/punish" and d["source"] == "rebuilt_from_d1"
+        for d in disc["cassette_fixture_disclosures"]
+    )
+
+    # Now tamper roundtrip verification status -> MUST become NO_GO with official_fixture_roundtrip_mismatch!
+    cas_bad = w5c.ExternalCassette.from_dict(cas_d2.to_dict())
+    cas_bad.metadata["official_fixture_roundtrip"] = {"verified": False, "checked_count": 1, "mismatches": [{"source": "official.twse_punish"}]}
+    rep_bad = w5.run_single_day_e2e_parity(
+        trade_date="2026-12-29",
+        snapshot_dir=snap_d2,
+        cassette=cas_bad,
+        pg_dsn=pg_dsn,
+        flow_mode="legacy_sample",
+    )
+    assert rep_bad["cutover_verdict"] == "NO_GO"
+    assert any(b.startswith("official_fixture_roundtrip_mismatch:") for b in rep_bad["cutover_blockers"]), rep_bad["cutover_blockers"]

@@ -1037,14 +1037,14 @@ def test_cr_r3_12_m1c_runbook_present_and_complete() -> None:
 def test_sa_d1_non_daily_exclusions_require_claude_signature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     committed = json.loads((w5.SCRIPT_DIR / "w5_expected_daily_writes.json").read_text(encoding="utf-8"))
     excl = committed.get("non_daily_exclusions") or []
-    assert len(excl) == 17  # 4 deploy (Claude-signed) + 13 retention (pending); 36f3e4e9 & 22799f1c removed per SA #3
+    assert len(excl) == 17  # 4 deploy + 2 market retention (Claude-signed per SA 12/28 #1) + 11 pending; 36f3e4e9 & 22799f1c removed per SA #3
     assert all(e.get("signed_by") in (None, "claude") and e["reason"] and e["cadence"] for e in excl)
     signed_shas = {e["sha8"] for e in excl if e.get("signed_by") == "claude"}
-    assert signed_shas == {"01618cfc", "63d8ba1e", "f827b779", "8bb91cb0"}
+    assert signed_shas == {"01618cfc", "63d8ba1e", "f827b779", "8bb91cb0", "4d28e42b", "8190743f"}
     all_excl_shas = {e["sha8"] for e in excl}
     assert "36f3e4e9" not in all_excl_shas and "22799f1c" not in all_excl_shas
     only_non_restored = {e["sha8"] for e in excl if e.get("only_non_restored_jobs") is True}
-    assert only_non_restored == {"4d28e42b", "8190743f"}
+    assert only_non_restored == {"4d28e42b", "8190743f", "144ecafb"}
 
     reg = w5.build_w5_pg_sql_registry(generated_registry_path=None, allow_handwritten_fallback=False)
     manifest_unsigned = {
@@ -1386,3 +1386,177 @@ def test_cr_r5_missing_gcs_input_stays_a_gap_when_the_flow_writes_it_back() -> N
             rep.gcs_store.download_bytes("b", base + name)
         rep.gcs_store.upload_bytes("b", base + name, b"x", if_generation_match=0)
         assert bool(rep.unrecorded_http) is is_gap, name
+
+
+def test_sa_1228_ruling_1_2_market_signed_exclusions_and_paused_job_enforcement() -> None:
+    """SA 12/28 #1 & #2: market:4d28e42b/8190743f are Claude-signed ONLY when all 5 cleanup jobs are PAUSED;
+    ops:144ecafb remains unsigned (single_statement_parity) with corrected caller note.
+    """
+    manifest = json.loads(w5.DEFAULT_EXPECTED_DAILY_WRITES_PATH.read_text(encoding="utf-8"))
+    by_key = {(e["domain"], e["sha8"]): e for e in manifest["non_daily_exclusions"]}
+
+    for sha in ("4d28e42b", "8190743f"):
+        entry = by_key[("market", sha)]
+        assert entry["signed_by"] == "claude"
+        assert set(entry["required_paused_jobs"]) == set(w5.MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS)
+
+    ops_144 = by_key[("ops", "144ecafb")]
+    assert ops_144["signed_by"] is None
+    assert ops_144["recommended_action"] == "single_statement_parity"
+    assert "不會觸發" in ops_144["callers"]
+
+    lrn_104 = by_key[("learning", "10432722")]
+    assert lrn_104["signed_by"] is None
+    assert "手動" in lrn_104["callers"]
+
+    signed_keys, signed_list, _pending = w5._extract_non_daily_exclusions(manifest)
+    assert ("market", "4d28e42b") in signed_keys and ("market", "8190743f") in signed_keys
+    assert ("ops", "144ecafb") not in signed_keys
+
+    # Missing scheduler states in production mode -> fail closed
+    blockers_missing, cond_missing = w5._evaluate_market_exclusion_paused_jobs(signed_list, None, flow_mode="production")
+    assert blockers_missing == ["required_paused_jobs_unverified:market"]
+    assert cond_missing is not None and cond_missing["all_paused"] is None
+
+    # All 5 required jobs PAUSED (gcloud list JSON format) -> pass
+    gcloud_all_paused = [
+        {"name": f"projects/p/locations/asia-east1/jobs/{j}", "state": "PAUSED"}
+        for j in w5.MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS
+    ]
+    blockers_ok, cond_ok = w5._evaluate_market_exclusion_paused_jobs(
+        signed_list, w5._parse_scheduler_states(gcloud_all_paused), flow_mode="production"
+    )
+    assert blockers_ok == []
+    assert cond_ok is not None and cond_ok["all_paused"] is True
+
+    # Any ONE job ENABLED (e.g. market-short or weekly-cleanup) -> NO_GO blocker
+    for bad_job in ("retention-hot-window-drain-market-short", "weekly-cleanup"):
+        states = {j: "PAUSED" for j in w5.MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS}
+        states[bad_job] = "ENABLED"
+        blockers_bad, cond_bad = w5._evaluate_market_exclusion_paused_jobs(signed_list, states, flow_mode="production")
+        assert blockers_bad == [f"required_paused_job_not_paused:{bad_job}:ENABLED"]
+        assert cond_bad is not None and cond_bad["all_paused"] is False
+
+
+def test_sa_1228_1212_rebuilt_official_fixtures_roundtrip_and_mismatch_nogo(tmp_path: Path) -> None:
+    """12/28 12:12 SA ruling: rebuild official HTTP fixtures from D1 rows, verify via real TS+Python parsers,
+    reject round-trip mismatch (-> NO_GO), tag provenance (rebuilt_from_d1 / synthetic), and disclose in receipt.
+    """
+    import sqlite3
+
+    trade_date = "2026-12-28"
+    snap_dir = tmp_path / "snap"
+    w5.seed_synthetic_trading_day_snapshot(snap_dir, trade_date)
+
+    # Seed official canonical_trading_restrictions + canonical_futures_daily + intraday_minute_bars into market.sqlite
+    mcon = sqlite3.connect(str(snap_dir / "market.sqlite"))
+    mcon.execute(
+        "INSERT OR REPLACE INTO intraday_minute_bars (trade_date, symbol, minute_start, open, high, low, close, volume, source) "
+        "VALUES ('2026-12-28', '2330', '2026-12-28T13:25:00+08:00', 1050.0, 1060.0, 1048.0, 1058.0, 1200, 'test')"
+    )
+    mcon.execute(
+        "INSERT OR REPLACE INTO canonical_trading_restrictions "
+        "(symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, source_url, lineage_json, active) VALUES "
+        "('2330', 'disposition', 'LISTED', '2026-12-28', '2027-01-12', 'official.twse_punish', '2026-12-28', 'disposition:2330:連續三個營業日', 'https://www.twse.com.tw/', '{\"name\":\"台積電\",\"announced_date\":\"2026-12-28\"}', 1),"
+        "('2454', 'attention', 'LISTED', '2026-12-28', NULL, 'official.twse_notice', '2026-12-28', 'attention:2454:第一款', 'https://www.twse.com.tw/', '{\"name\":\"聯發科\",\"announced_date\":\"2026-12-28\"}', 1),"
+        "('3231', 'disposition', 'OTC', '2026-12-22', '2026-12-28', 'official.tpex_punish', '2026-12-22', 'disposition:3231:處置期間', 'https://www.tpex.org.tw/', '{\"name\":\"緯創\",\"announced_date\":\"2026-12-22\"}', 1),"
+        "('6488', 'attention', 'OTC', '2026-12-28', NULL, 'official.tpex_notice', '2026-12-28', 'attention:6488:第一款', 'https://www.tpex.org.tw/', '{\"name\":\"環球晶\",\"announced_date\":\"2026-12-28\"}', 1)"
+    )
+    mcon.execute(
+        "INSERT OR REPLACE INTO canonical_futures_daily "
+        "(symbol, date, contract_month, session, open, high, low, close, change, change_pct, volume, open_interest, source, lineage_json, as_of_date) "
+        "VALUES ('TXF', '2026-12-28', '202701', 'day', 23100.0, 23250.0, 23050.0, 23200.0, 120.0, 0.52, 50000, 80000, 'finlab.futures', '{}', '2026-12-28')"
+    )
+    mcon.commit()
+    mcon.close()
+
+    # Seed ops.finlab_backfill_runs
+    ocon = sqlite3.connect(str(snap_dir / "ops.sqlite"))
+    ocon.execute(
+        "INSERT OR REPLACE INTO finlab_backfill_runs "
+        "(run_id, generated_at, lookback_years, dataset_count, finlab_rows, gap_fill_rows, value_conflicts, checksum, status, metadata_json) "
+        "VALUES ('finlab-run-20261228', '2026-12-28T10:30:00Z', 5, 6, 1200, 0, 0, 'abc123', 'ok', '{}')"
+    )
+    ocon.commit()
+    ocon.close()
+
+    kv_path = tmp_path / "kv.json"
+    kv_path.write_text(
+        json.dumps(
+            {
+                "trading:config": json.dumps({"position": {"maxPositions": 5}}),
+                "market:ex_dividend_forecast": json.dumps(
+                    [{"symbol": "2330", "ex_date": "2026-12-30", "type": "cash", "cash_dividend": 4.5, "stock_dividend": None}]
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_cas = tmp_path / "2026-12-28.json"
+    summary = w5j.build_day_cassette(
+        snap_dir / "market.sqlite",
+        snap_dir / "core.sqlite",
+        kv_path,
+        trade_date,
+        out_cas,
+        ops_sqlite_path=snap_dir / "ops.sqlite",
+        verify_with_real_parsers=True,
+    )
+    assert summary["official_roundtrip_verified"] is True
+    assert summary["official_roundtrip_checked"] >= 10
+    assert summary["input_source"] in ("rebuilt_from_d1", "rebuilt_from_d1_and_synthetic")
+
+    cas = w5c.ExternalCassette.load(out_cas)
+    assert cas.input_source_kind() != "recorded_cassette"
+    prov_by_key = {p["fixture_key"]: p for p in cas.fixture_provenance()}
+    assert prov_by_key["GET https://w5-frozen-controller.local/tpex/openapi/tpex_disposal_information"]["source"] == "rebuilt_from_d1"
+    assert prov_by_key["GET https://w5-frozen-controller.local/tpex/openapi/tpex_disposal_information"]["parser_verified"] is True
+    assert prov_by_key["POST https://mis.taifex.com.tw/futures/api/getQuoteList"]["source"] == "rebuilt_from_d1"
+    assert prov_by_key["GET https://openapi.twse.com.tw/v1/news/newsList"]["source"] == "synthetic"
+    assert prov_by_key["POST https://w5-frozen-controller.local/finlab/backfill/run"]["source"] == "rebuilt_from_d1"
+    assert prov_by_key["GET https://w5-frozen-controller.local/twse/ex-dividend"]["source"] == "rebuilt_from_d1"
+    assert prov_by_key["GET https://w5-frozen-pages.local/"]["source"] == "synthetic"
+
+    # Receipt disclosure must list every rebuilt/synthetic fixture individually
+    fake_report = {
+        "trade_date": trade_date,
+        "fixture_provenance": cas.fixture_provenance(),
+        "exclusion_conditions": {"market_retention_exclusions": {"all_paused": True}},
+        "diffs": [],
+        "coverage": {"signed_non_daily_exclusions": [{"domain": "market", "sha8": "4d28e42b"}]},
+    }
+    disc = w5._gate_receipt_disclosures(fake_report)
+    disc_keys = {d["fixture_key"] for d in disc["cassette_fixture_disclosures"]}
+    assert "GET https://w5-frozen-controller.local/tpex/openapi/tpex_disposal_information" in disc_keys
+    assert "POST https://mis.taifex.com.tw/futures/api/getQuoteList" in disc_keys
+    assert disc["exclusion_conditions"]["market_retention_exclusions"]["all_paused"] is True
+
+    # Tampered rebuilt payload MUST fail real parser round-trip verification!
+    def _corrupt_tpex(payloads: dict[str, Any]) -> None:
+        payloads["official.tpex_punish"][0]["SecuritiesCompanyCode"] = "9999"
+
+    with pytest.raises(w5j.JsonlConversionError) as exc_info:
+        w5j.rebuild_official_http_fixtures(
+            snap_dir / "market.sqlite",
+            trade_date,
+            kv_snapshot={"trading:config": "{}"},
+            verify_with_real_parsers=True,
+            payload_mutator=_corrupt_tpex,
+        )
+    assert exc_info.value.code == "official_fixture_roundtrip_mismatch"
+
+    # Missing canonical_futures_daily row -> TAIFEX falls back to synthetic and tags source="synthetic"
+    mcon2 = sqlite3.connect(str(snap_dir / "market.sqlite"))
+    mcon2.execute("DELETE FROM canonical_futures_daily")
+    mcon2.commit()
+    mcon2.close()
+    res_no_fut = w5j.rebuild_official_http_fixtures(
+        snap_dir / "market.sqlite",
+        trade_date,
+        kv_snapshot={"trading:config": "{}"},
+        verify_with_real_parsers=True,
+    )
+    fut_prov = {p["fixture_key"]: p for p in res_no_fut["fixture_provenance"]}
+    assert fut_prov["POST https://mis.taifex.com.tw/futures/api/getQuoteList"]["source"] == "synthetic"
+    assert fut_prov["POST https://w5-frozen-controller.local/taifex-quote"]["source"] == "synthetic"

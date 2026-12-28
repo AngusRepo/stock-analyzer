@@ -135,10 +135,17 @@
       "callers": "worker/src/lib/learningReleasedDateFloor.ts:89 -> retentionSourceRelease.ts -> retentionHotWindowDrain.ts (market_short_hot_v1 ONLY: retention-hot-window-drain-market-broker-rank [不恢復], retention-hot-window-drain-market-theme [不恢復], retention-hot-window-drain-market-short [PAUSED])",
       "domain": "market",
       "only_non_restored_jobs": true,
-      "reason": "Cold-storage retention release ledger written by weekly/periodic archive scrub (R2/GCS retention job), not daily trading flows",
-      "recommended_action": "request_claude_signature",
+      "reason": "只有暫停或不恢復的清理工作會用 (Claude SA 12/28 簽名移出；條件：weekly-cleanup、audit-json-retention、retention-hot-window-drain-market-broker-rank、retention-hot-window-drain-market-theme、retention-hot-window-drain-market-short 均須 PAUSED，任一啟用即 NO_GO)",
+      "recommended_action": "signed_out_conditional",
+      "required_paused_jobs": [
+        "weekly-cleanup",
+        "audit-json-retention",
+        "retention-hot-window-drain-market-broker-rank",
+        "retention-hot-window-drain-market-theme",
+        "retention-hot-window-drain-market-short"
+      ],
       "sha8": "4d28e42b",
-      "signed_by": null,
+      "signed_by": "claude",
       "tables": [
         "market_retention_releases_v1"
       ]
@@ -148,10 +155,17 @@
       "callers": "worker/src/lib/retentionSourceRelease.ts:94 -> retentionHotWindowDrain.ts (market_short_hot_v1 ONLY: retention-hot-window-drain-market-broker-rank [不恢復], retention-hot-window-drain-market-theme [不恢復], retention-hot-window-drain-market-short [PAUSED])",
       "domain": "market",
       "only_non_restored_jobs": true,
-      "reason": "Cold-storage retention release row-count update written by weekly/periodic archive scrub, not daily trading flows",
-      "recommended_action": "request_claude_signature",
+      "reason": "只有暫停或不恢復的清理工作會用 (Claude SA 12/28 簽名移出；條件：weekly-cleanup、audit-json-retention、retention-hot-window-drain-market-broker-rank、retention-hot-window-drain-market-theme、retention-hot-window-drain-market-short 均須 PAUSED，任一啟用即 NO_GO)",
+      "recommended_action": "signed_out_conditional",
+      "required_paused_jobs": [
+        "weekly-cleanup",
+        "audit-json-retention",
+        "retention-hot-window-drain-market-broker-rank",
+        "retention-hot-window-drain-market-theme",
+        "retention-hot-window-drain-market-short"
+      ],
       "sha8": "8190743f",
-      "signed_by": null,
+      "signed_by": "claude",
       "tables": [
         "market_retention_releases_v1"
       ]
@@ -197,10 +211,10 @@
     },
     {
       "cadence": "weekly_retention_scrub",
-      "callers": "worker/src/lib/retentionEveningChainGuard.ts:279 -> adminTriggerWorkerDomainTasks.ts:1087,1876 (audit-json-retention + retention-hot-window-drain incl. ENABLED jobs)",
+      "callers": "worker/src/lib/retentionEveningChainGuard.ts:279 -> adminTriggerWorkerDomainTasks.ts:1876 (EVENING_CHAIN_GUARDED_DRAIN_POLICIES: 目前啟用中僅 retention-hot-window-drain-market-broker-rank [不恢復]、retention-hot-window-drain-market-theme [不恢復] 會觸發，其餘受守門 PR-1 工作皆 PAUSED；已啟用之 audit-json-retention 預設目標不在 EVENING_CHAIN_GUARDED_AUDIT_TARGETS，不會觸發。SA 12/28 裁示維持單句比對、不簽名移出)",
       "domain": "ops",
-      "only_non_restored_jobs": false,
-      "reason": "Data retention run ledger summary insert; executed by weekly retention scrub cron, not daily trading flows",
+      "only_non_restored_jobs": true,
+      "reason": "Data retention evening-chain guard deferred receipt insert; SA 12/28 ruling: keep in denominator and verify via single-statement parity",
       "recommended_action": "single_statement_parity",
       "sha8": "144ecafb",
       "signed_by": null,
@@ -287,11 +301,11 @@
       ]
     },
     {
-      "cadence": "weekly_retention_scrub",
-      "callers": "worker/src/lib/retentionSourceRelease.ts + retentionColdRestamp.ts:256 -> ENABLED learning job (retention-hot-window-drain-predictions)",
+      "cadence": "manual_maintenance",
+      "callers": "worker/src/lib/retentionColdRestamp.ts:256 -> adminTriggerWorkerDomainTasks.ts (手動執行之 retention-cold-restamp 修復工作，非每日排程；learning 不擋 Stage 2 切換)",
       "domain": "learning",
       "only_non_restored_jobs": false,
-      "reason": "Learning predictions retention release insert; executed by weekly retention scrub cron (learning is also non-blocking)",
+      "reason": "Learning predictions cold-restamp receipt insert; manual maintenance job only (learning is non-blocking for Stage 2 cutover)",
       "recommended_action": "single_statement_parity",
       "sha8": "10432722",
       "signed_by": null,

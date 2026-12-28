@@ -108,6 +108,84 @@ FLOW_REQUIRED_DOMAINS: frozenset[str] = frozenset({"paper", "core", "execution"}
 # flow logs a user in, so this one statement may be compared alone; every other core statement still may not.
 SINGLE_STMT_SIGNED_STATEMENTS: frozenset[tuple[str, str]] = frozenset({("core", "36f3e4e9")})
 
+# SA ruling #1 (12/28): market:4d28e42b & market:8190743f are signed out ONLY under the condition that
+# the 4 non-restored cleanup jobs + retention-hot-window-drain-market-short are ALL PAUSED; any ENABLED -> NO_GO.
+MARKET_CONDITIONAL_EXCLUSION_KEYS: frozenset[tuple[str, str]] = frozenset(
+    {("market", "4d28e42b"), ("market", "8190743f")}
+)
+MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS: tuple[str, ...] = (
+    "weekly-cleanup",
+    "audit-json-retention",
+    "retention-hot-window-drain-market-broker-rank",
+    "retention-hot-window-drain-market-theme",
+    "retention-hot-window-drain-market-short",
+)
+
+
+def _parse_scheduler_states(raw: Any) -> dict[str, str]:
+    """Normalize Cloud Scheduler job states from dict `{id: state}`, `{"jobs": {...}}`, or gcloud list JSON."""
+    out: dict[str, str] = {}
+    if isinstance(raw, Mapping):
+        jobs_obj = raw.get("jobs") if isinstance(raw.get("jobs"), (Mapping, list)) else raw
+        if isinstance(jobs_obj, Mapping):
+            for k, v in jobs_obj.items():
+                out[str(k).strip()] = str(v or "").strip().upper()
+            return out
+        raw = jobs_obj
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("id") or item.get("name") or "").strip()
+            if "/jobs/" in name:
+                name = name.rsplit("/jobs/", 1)[-1]
+            state = str(item.get("state") or item.get("desiredState") or "").strip().upper()
+            if name:
+                out[name] = state
+    return out
+
+
+def _evaluate_market_exclusion_paused_jobs(
+    signed_non_daily_list: Sequence[Mapping[str, Any]],
+    scheduler_job_states: Mapping[str, str] | None,
+    *,
+    flow_mode: str,
+) -> tuple[list[str], dict[str, Any] | None]:
+    """SA ruling #1 (12/28): Enforce that all 5 required cleanup jobs are PAUSED whenever
+    `market:4d28e42b` or `market:8190743f` is excluded from the denominator.
+    """
+    active_keys = sorted(
+        f"{str(e.get('domain') or '').lower()}:{str(e.get('sha8') or '').lower()}"
+        for e in signed_non_daily_list
+        if (str(e.get("domain") or "").lower(), str(e.get("sha8") or "").lower()) in MARKET_CONDITIONAL_EXCLUSION_KEYS
+    )
+    if not active_keys:
+        return [], None
+    if scheduler_job_states is None:
+        blockers = ["required_paused_jobs_unverified:market"] if flow_mode == "production" else []
+        return blockers, {
+            "statements": active_keys,
+            "rule": "all_required_jobs_must_be_PAUSED_else_NO_GO",
+            "required_paused_jobs": list(MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS),
+            "verified_states": None,
+            "all_paused": None,
+        }
+    norm_states = _parse_scheduler_states(scheduler_job_states)
+    verified_states: dict[str, str] = {}
+    blockers: list[str] = []
+    for job_id in MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS:
+        st = norm_states.get(job_id, "MISSING")
+        verified_states[job_id] = st
+        if st != "PAUSED":
+            blockers.append(f"required_paused_job_not_paused:{job_id}:{st}")
+    return blockers, {
+        "statements": active_keys,
+        "rule": "all_required_jobs_must_be_PAUSED_else_NO_GO",
+        "required_paused_jobs": list(MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS),
+        "verified_states": verified_states,
+        "all_paused": len(blockers) == 0,
+    }
+
 
 def _single_stmt_allowed(domain: str, sha8: str) -> bool:
     return domain not in FLOW_REQUIRED_DOMAINS or (domain, sha8.lower()) in SINGLE_STMT_SIGNED_STATEMENTS
@@ -486,13 +564,14 @@ def _pg_dollar_to_psycopg_params(pg_sql: str, params: Sequence[Any]) -> tuple[st
     return "".join(out), ordered
 
 
-def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], int, float]:
-    """Select the heaviest replayed day's `pre_market_sql_profile` from a 3-day or single-day report."""
+def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], int, float, int]:
+    """Select the heaviest replayed day's `pre_market_sql_profile` and transaction count from a 3-day or single-day report."""
     if not replay_report:
-        return [], 0, 0.0
+        return [], 0, 0.0, 0
     best_profile: list[dict[str, Any]] = []
     best_stmts = 0
     best_write_ms = 0.0
+    best_tx_count = 0
     candidates = list(replay_report.get("per_day") or []) or [replay_report]
     if replay_report.get("pre_market_sql_profile") and not any(d.get("pre_market_sql_profile") for d in candidates):
         candidates = [replay_report]
@@ -502,11 +581,13 @@ def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> 
             continue
         stmts = sum(max(1, int(e.get("count") or 1)) for e in prof)
         write_ms = sum(float(e.get("local_exec_ms") or 0.0) for e in prof if str(e.get("direction") or "") == "write")
+        tx_cnt = max(0, int(day.get("pre_market_tx_count") or 0))
         if stmts > best_stmts:
             best_profile = prof
             best_stmts = stmts
             best_write_ms = round(write_ms, 3)
-    return best_profile, best_stmts, best_write_ms
+            best_tx_count = tx_cnt
+    return best_profile, best_stmts, best_write_ms, best_tx_count
 
 
 def project_premarket_ms(replay_report: Mapping[str, Any] | None, rtt_ms: float, probe_ms: float) -> tuple[float, int]:
@@ -553,7 +634,7 @@ def run_premarket_latency_probe(
     blockers: list[str] = []
     t_all = time.perf_counter()
 
-    profile, profile_total_stmts, local_write_exec_ms = _extract_pre_market_sql_profile(replay_report)
+    profile, profile_total_stmts, local_write_exec_ms, pre_market_tx_count = _extract_pre_market_sql_profile(replay_report)
     if not profile or profile_total_stmts <= 0:
         blockers.append("pre_market_sql_profile_missing")
     has_valid_cr_rtt = cloud_run_rtt_ms is not None and math.isfinite(float(cloud_run_rtt_ms)) and float(cloud_run_rtt_ms) > 0.0
@@ -697,10 +778,24 @@ def run_premarket_latency_probe(
     if missing_text_count > 0:
         blockers.append(f"pre_market_sql_text_missing:{missing_text_count}")
 
+    # SA ruling #4 (12/28):
+    #   - Count BEGIN and COMMIT each as one same-region RTT (2 * pre_market_tx_count * cloud_run_rtt_ms).
+    #   - Multiply local PG16 write exec time by 2x as conservative estimate (disclosed explicitly in receipt).
     eff_cr_rtt = round(float(cloud_run_rtt_ms), 3) if has_valid_cr_rtt else 0.0
     total_statements = executed_select_count + planned_write_count
-    added_network_rtt_ms = round(total_statements * eff_cr_rtt, 3) if has_valid_cr_rtt and total_statements > 0 else 0.0
-    write_db_component_ms = round(max(measured_write_plan_ms, local_write_exec_ms), 3)
+    tx_boundary_round_trips = pre_market_tx_count * 2
+    tx_boundary_rtt_ms = round(tx_boundary_round_trips * eff_cr_rtt, 3) if has_valid_cr_rtt and tx_boundary_round_trips > 0 else 0.0
+    added_network_rtt_ms = (
+        round((total_statements + tx_boundary_round_trips) * eff_cr_rtt, 3)
+        if has_valid_cr_rtt and (total_statements + tx_boundary_round_trips) > 0
+        else 0.0
+    )
+    write_latency_multiplier = 2.0
+    conservative_local_write_exec_ms = round(local_write_exec_ms * write_latency_multiplier, 3)
+    write_db_component_ms = round(max(measured_write_plan_ms, conservative_local_write_exec_ms), 3)
+    write_latency_disclosure = (
+        "寫入句因 sv_trial_* 唯讀限制，以本機 PG16 寫入時間 × 2 保守推算（非試搬庫實測寫入）"
+    )
     projected_ms = (
         round(measured_select_db_exec_ms + write_db_component_ms + added_network_rtt_ms, 3)
         if (profile_total_stmts > 0 and has_valid_cr_rtt and failed_sql_count == 0 and missing_text_count == 0)
@@ -725,6 +820,11 @@ def run_premarket_latency_probe(
         "projected_finish_tw": projected_finish.strftime("%H:%M") if represents_prod else "",
         "projected_ms": projected_ms,
         "replayed_pre_market_statements": total_statements,
+        "pre_market_transaction_count": pre_market_tx_count,
+        "tx_boundary_round_trips": tx_boundary_round_trips,
+        "write_latency_is_estimated": True,
+        "write_latency_multiplier": write_latency_multiplier,
+        "write_latency_disclosure": write_latency_disclosure,
         "rtt_p95_ms": rtt_p95_ms,
         "cloud_run_rtt_ms": eff_cr_rtt if has_valid_cr_rtt else None,
         "blockers": sorted(set(blockers)),
@@ -749,12 +849,23 @@ def run_premarket_latency_probe(
                 "cloud_run_same_region_rtt_ms": eff_cr_rtt if has_valid_cr_rtt else None,
                 "cloud_run_rtt_source": cloud_run_rtt_source or ("cli:--cloud-run-rtt-ms" if has_valid_cr_rtt else "missing"),
                 "local_replay_pre_market_write_exec_ms": local_write_exec_ms,
+                "conservative_write_exec_multiplier": write_latency_multiplier,
+                "conservative_local_write_exec_ms": conservative_local_write_exec_ms,
+                "write_latency_is_estimated": True,
+                "write_latency_disclosure": write_latency_disclosure,
+                "pre_market_transaction_count": pre_market_tx_count,
+                "tx_boundary_round_trips": tx_boundary_round_trips,
+                "tx_boundary_rtt_ms": tx_boundary_rtt_ms,
                 "local_proxy_select1_rtt_p95_ms": rtt_p95_ms,
             },
             "computed_projection": {
-                "formula": "measured_select_db_exec_ms + max(measured_write_plan_ms, local_replay_pre_market_write_exec_ms) + (total_pre_market_statements * cloud_run_same_region_rtt_ms)",
+                "formula": "measured_select_db_exec_ms + max(measured_write_plan_ms, 2 * local_replay_pre_market_write_exec_ms) + ((total_pre_market_statements + 2 * pre_market_transaction_count) * cloud_run_same_region_rtt_ms)",
                 "total_pre_market_statements": total_statements,
+                "pre_market_transaction_count": pre_market_tx_count,
+                "tx_boundary_round_trips": tx_boundary_round_trips,
+                "tx_boundary_rtt_ms": tx_boundary_rtt_ms,
                 "write_db_component_ms": write_db_component_ms,
+                "write_latency_is_estimated": True,
                 "added_network_rtt_ms": added_network_rtt_ms,
                 "projected_ms": projected_ms,
                 "projected_finish_tw": projected_finish.strftime("%H:%M") if represents_prod else "",
@@ -788,8 +899,37 @@ def run_premarket_latency_probe(
 
 
 def _gate_receipt_disclosures(report: Mapping[str, Any]) -> dict[str, Any]:
-    """Everything a person waived for this GO, so the switch decision never rests on a hidden waiver."""
+    """Everything a person waived or rebuilt for this GO, so the switch decision never rests on a hidden waiver.
+
+    12/28 12:12 SA ruling: lists every rebuilt (`rebuilt_from_d1`) / `synthetic` cassette fixture individually.
+    12/28 SA ruling #1: lists the paused-job condition for `market:4d28e42b` & `market:8190743f`.
+    """
     days = [*(report.get("per_day") or [report])]
+    fixture_disclosures: list[dict[str, Any]] = []
+    for r in days:
+        td = str(r.get("trade_date") or "")
+        for p in r.get("fixture_provenance") or []:
+            if not isinstance(p, Mapping):
+                continue
+            fixture_disclosures.append(
+                {
+                    "trade_date": td,
+                    "fixture_key": str(p.get("fixture_key") or ""),
+                    "source": str(p.get("source") or ""),
+                    "source_table": str(p.get("source_table") or ""),
+                    "source_filter": str(p.get("source_filter") or ""),
+                    "row_count": p.get("row_count"),
+                    "parser_verified": p.get("parser_verified"),
+                    "parser_name": str(p.get("parser_name") or ""),
+                }
+            )
+    fixture_disclosures.sort(key=lambda e: (e["trade_date"], e["fixture_key"]))
+    excl_conds = report.get("exclusion_conditions")
+    if not excl_conds:
+        for r in days:
+            if r.get("exclusion_conditions"):
+                excl_conds = r["exclusion_conditions"]
+                break
     return {
         "expected_daily_sql_sha256": report.get("expected_daily_sql_sha256", ""),
         "explained_diffs": sorted(
@@ -799,6 +939,8 @@ def _gate_receipt_disclosures(report: Mapping[str, Any]) -> dict[str, Any]:
         "signed_non_daily_exclusions": sorted(
             f"{e['domain']}:{e['sha8']}" for e in (report.get("coverage") or {}).get("signed_non_daily_exclusions") or []
         ),
+        "exclusion_conditions": excl_conds or {},
+        "cassette_fixture_disclosures": fixture_disclosures,
     }
 
 
@@ -2254,6 +2396,7 @@ class DualEngineRuntime:
         self.routing_ctx: prod_routing.FlowRoutingContext | None = None
         self.written_tables: set[tuple[str, str]] = set()
         self.statement_count = 0
+        self.pre_market_tx_count = 0
         self.executed_sql: list[w5b.ExecutedSqlRecord] = []
         self._trace_phase: str = "unscoped"
         self._trace_function: str = "unscoped"
@@ -2416,6 +2559,8 @@ class DualEngineRuntime:
         if now_utc_str and hasattr(self._pg_registry, "fixed_now_utc"):
             self._pg_registry.fixed_now_utc = now_utc_str
         # One PG transaction, one result per statement (same contract as PgD1Adapter.batch and PR #980).
+        if self._trace_phase == "pre_market":
+            self.pre_market_tx_count += 1
         domains_in_batch = {str(dom or "core").strip().lower() for dom, _s, _p in statements}
         if len(domains_in_batch) != 1:
             raise RuntimeError("w5_batch_spans_domains")  # D1 cannot do this either
@@ -4280,6 +4425,7 @@ def run_production_four_phase_e2e_flow(
             runtime.written_tables.add((str(pair[0]), str(pair[1])))
     pg_missing_reg.extend(node_receipt.get("pg_missing_registry_sql") or [])
     pg_sql_errors.extend(node_receipt.get("pg_sql_errors") or [])
+    runtime.pre_market_tx_count += max(0, int(node_receipt.get("pg_pre_market_tx_count") or 0))
 
     # Run real Controller Python production services (with pinned trading-day clock)
     if runtime._sqlite is not None:
@@ -6088,6 +6234,7 @@ def _execute_one_day_on_loaded_engines(
     allow_missing_http_fallback: bool = False,
     node_timeout_seconds: float = DEFAULT_NODE_TIMEOUT_SECONDS,
     sql_collector: list[dict[str, Any]] | None = None,
+    scheduler_job_states: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], w5c.InMemoryKvStore, w5c.InMemoryKvStore]:
     """Run one trading day against already-loaded D1 (SQLite) & PG16 state (supports SA #2 carry-forward)."""
     import psycopg  # type: ignore[import-not-found]
@@ -6294,6 +6441,33 @@ def _execute_one_day_on_loaded_engines(
         if "stock_prices" not in injected:
             global_blockers.append("official_market_data_missing")  # SPEC §6.2 #4: post-market then has no input
 
+    # 12/28 12:12 SA ruling: verify rebuilt cassette round-trip status & provenance sources
+    fixture_provenance = cassette.fixture_provenance()
+    official_roundtrip = (cassette.metadata or {}).get("official_fixture_roundtrip")
+    if isinstance(official_roundtrip, Mapping):
+        if official_roundtrip.get("verified") is False or bool(official_roundtrip.get("mismatches")):
+            global_blockers.append(
+                f"official_fixture_roundtrip_mismatch:{len(official_roundtrip.get('mismatches') or []) or 1}"
+            )
+    for prov_item in fixture_provenance:
+        src_val = str(prov_item.get("source") or "").strip()
+        if src_val not in w5c.VALID_FIXTURE_SOURCES:
+            global_blockers.append(f"invalid_fixture_provenance_source:{prov_item.get('fixture_key')}")
+        elif src_val == w5c.FIXTURE_SOURCE_REBUILT_FROM_D1 and prov_item.get("parser_verified") is False:
+            global_blockers.append(f"official_fixture_roundtrip_mismatch:{prov_item.get('fixture_key')}")
+
+    # 12/28 SA ruling #1: enforce PAUSED condition for conditional market exclusions
+    exclusion_conditions: dict[str, Any] = {}
+    mkt_paused_blockers, mkt_cond = _evaluate_market_exclusion_paused_jobs(
+        coverage.get("signed_non_daily_exclusions") or [],
+        scheduler_job_states,
+        flow_mode=flow_mode,
+    )
+    if mkt_cond is not None:
+        exclusion_conditions["market_retention_exclusions"] = mkt_cond
+        if mkt_paused_blockers:
+            domain_blockers_map.setdefault("market", []).extend(mkt_paused_blockers)
+
     report_domains = [*domains, *(d for d in CUTOVER_DOMAINS if d not in domains)]
     not_compared = {d: _domain_not_compared_reason(d, domain_tables, written_union) for d in report_domains}
     for dom, reason in not_compared.items():
@@ -6370,7 +6544,7 @@ def _execute_one_day_on_loaded_engines(
     )
     learning_blockers = sorted(domain_blockers_map.get("learning", ()))
 
-    quote_source = str((cassette.metadata or {}).get("quote_source") or "recorded_cassette")
+    quote_source = str((cassette.metadata or {}).get("quote_source") or cassette.input_source_kind())
     quote_disclosure = str((cassette.metadata or {}).get("quote_source_disclosure") or "")
 
     if sql_collector is not None:
@@ -6403,6 +6577,10 @@ def _execute_one_day_on_loaded_engines(
         "official_market_data_injected": official_market_injected,
         "quote_source": quote_source,
         "quote_source_disclosure": quote_disclosure,
+        "input_source": cassette.input_source_kind(),
+        "fixture_provenance": fixture_provenance,
+        "official_fixture_roundtrip": dict(official_roundtrip) if isinstance(official_roundtrip, Mapping) else None,
+        "exclusion_conditions": exclusion_conditions,
         "baseline_imprecise_tables": imprecise_tables_out,
         "export_window_utc": dict(export_window_utc) if export_window_utc else None,
         "phases_executed": [
@@ -6410,6 +6588,7 @@ def _execute_one_day_on_loaded_engines(
         ],
         "phase_latency": phase_latency,
         "pre_market_sql_profile": build_pre_market_sql_profile(pg_runtime.executed_sql),
+        "pre_market_tx_count": int(pg_runtime.pre_market_tx_count),
         "pre_market_deadline_check": {
             "deadline_tw": "08:45",
             "budget_ms": float(pre_market_budget_ms),
@@ -6508,6 +6687,7 @@ def run_single_day_e2e_parity(
     receipt_kind: str = "prev_trading_day_parity",
     sql_collector: list[dict[str, Any]] | None = None,
     prior_parity_report: Mapping[str, Any] | None = None,
+    scheduler_job_states: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run one trading day's full 4-phase E2E D1 vs PG16 parity replay and return structured report."""
     started_at = _utc_now_iso()
@@ -6547,6 +6727,7 @@ def run_single_day_e2e_parity(
             allow_missing_http_fallback=allow_missing_http_fallback,
             node_timeout_seconds=node_timeout_seconds,
             sql_collector=sql_collector,
+            scheduler_job_states=scheduler_job_states,
         )
         report["expected_daily_sql_sha256"] = _manifest_sha256(expected_daily_sql)
         if prior_parity_report is not None:
@@ -6590,6 +6771,7 @@ def run_multi_day_e2e_parity(
     git_sha: str | None = None,
     receipt_kind: str = "three_day_parity",
     scenario_days: Sequence[Mapping[str, Any]] | None = None,
+    scheduler_job_states: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run W5 4-phase E2E parity across multiple trading days (e.g. 12/28 -> 12/29 -> 12/30).
 
@@ -6671,6 +6853,7 @@ def run_multi_day_e2e_parity(
                     allow_missing_http_fallback=allow_missing_http_fallback,
                     node_timeout_seconds=node_timeout_seconds,
                     sql_collector=real_day_sql_runs,
+                    scheduler_job_states=scheduler_job_states,
                 )
                 per_day.append(res)
         finally:
@@ -6702,6 +6885,7 @@ def run_multi_day_e2e_parity(
                 allow_missing_http_fallback=allow_missing_http_fallback,
                 node_timeout_seconds=node_timeout_seconds,
                 sql_collector=real_day_sql_runs,
+                scheduler_job_states=scheduler_job_states,
             )
             per_day.append(res)
 
@@ -6740,6 +6924,7 @@ def run_multi_day_e2e_parity(
             allow_missing_http_fallback=allow_missing_http_fallback,
             node_timeout_seconds=node_timeout_seconds,
             sql_collector=sc_sql_runs,
+            scheduler_job_states=scheduler_job_states,
         )
         sc_rep["scenario_name"] = sc_name
         scenario_reports.append(sc_rep)
@@ -6888,12 +7073,15 @@ def run_multi_day_e2e_parity(
         if r.get("official_market_data_injected")
     ]
 
-    heaviest_pm_profile, _, _ = _extract_pre_market_sql_profile({"per_day": per_day})
+    heaviest_pm_profile, _, _, heaviest_pm_tx_count = _extract_pre_market_sql_profile({"per_day": per_day})
+    multi_excl_conds = per_day[-1].get("exclusion_conditions") if per_day else {}
     multi_report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "mode": "multi_day",
         "expected_daily_sql_sha256": _manifest_sha256(expected_daily_sql),
         "pre_market_sql_profile": heaviest_pm_profile,
+        "pre_market_tx_count": heaviest_pm_tx_count,
+        "exclusion_conditions": multi_excl_conds or {},
         "flow_mode": flow_mode,
         "pg_adapter_mode": per_day[-1].get("pg_adapter_mode", "ts_pgD1Adapter_direct") if per_day else "ts_pgD1Adapter_direct",
         "node_pg_proxy": per_day[-1].get("node_pg_proxy") if per_day else {"active": False, "proxy_class": None, "port": None, "sql_count": 0},
@@ -7143,6 +7331,28 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         lines.append("## Production Flows NOT Run By This Tool")
         lines.extend(f"- `{flow}`" for flow in not_run)
 
+    excl_conds = report.get("exclusion_conditions") or {}
+    if excl_conds:
+        lines.append("")
+        lines.append("## Signed Exclusion Preconditions (SA 12/28 #1)")
+        for cname, cdata in sorted(excl_conds.items()):
+            lines.append(
+                f"- `{cname}`: rule=`{cdata.get('rule', '')}`, statements=`{','.join(cdata.get('statements') or [])}`, "
+                f"all_paused=`{cdata.get('all_paused')}`, required_paused_jobs=`{','.join(cdata.get('required_paused_jobs') or [])}`"
+            )
+
+    disclosures = _gate_receipt_disclosures(report).get("cassette_fixture_disclosures") or []
+    if disclosures:
+        lines.append("")
+        lines.append("## Cassette Fixture Provenance (12/28 12:12 SA Ruling — Never Mislabeled as Live Capture)")
+        lines.append("| Trade Date | Source | Rows | Parser Verified | Fixture Key |")
+        lines.append("|---|---|---:|---|---|")
+        for fd in disclosures:
+            lines.append(
+                f"| `{fd.get('trade_date', '')}` | `{fd.get('source', '')}` | {fd.get('row_count') if fd.get('row_count') is not None else '-'} | "
+                f"`{fd.get('parser_verified')}` | `{fd.get('fixture_key', '')}` |"
+            )
+
     unexplained = report.get("unexplained_diff_rows") or []
     lines.append("")
     lines.append("## Unexplained Diffs")
@@ -7355,6 +7565,10 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="SA D2: Optional JSON list of isolated scenario-day definitions (name, trade_date, snapshot_dir, cassette) run via REAL functions.",
     )
     parser.add_argument(
+        "--scheduler-states",
+        help="SA 12/28 #1: JSON file of Cloud Scheduler job states (e.g. `gcloud scheduler jobs list --format=json` or {job_id: 'PAUSED'}) verifying the 4 non-restored jobs + market-short are PAUSED.",
+    )
+    parser.add_argument(
         "--premarket-latency-only",
         action="store_true",
         help="SA D3/D5: Strict read-only 08:45 latency measurement over loopback Cloud SQL proxy against sv_trial_* ONLY.",
@@ -7478,6 +7692,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
         if args.scenario_days
         else None
     )
+    scheduler_states = (
+        _parse_scheduler_states(json.loads(Path(args.scheduler_states).read_text(encoding="utf-8")))
+        if args.scheduler_states
+        else None
+    )
 
     reg_path = Path(args.registry) if args.registry else DEFAULT_GENERATED_REGISTRY_PATH
 
@@ -7506,6 +7725,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
             git_sha=args.git_sha,
             receipt_kind=args.receipt_kind or "three_day_parity",
             scenario_days=scenario_day_specs,
+            scheduler_job_states=scheduler_states,
         )
     else:
         if not args.trade_date or not args.snapshot_dir or not args.cassette:
@@ -7533,6 +7753,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
             prior_parity_report=(
                 json.loads(Path(args.prior_parity_report).read_text(encoding="utf-8")) if args.prior_parity_report else None
             ),
+            scheduler_job_states=scheduler_states,
         )
 
     md_text = render_markdown_report(report)

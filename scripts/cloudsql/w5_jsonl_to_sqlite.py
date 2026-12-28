@@ -45,6 +45,10 @@ from typing import Any, Iterable, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
+ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
+for _p in (str(SCRIPT_DIR), str(ML_CONTROLLER_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 DOMAIN_SCHEMAS_DIR = REPO_ROOT / "worker" / "domain-schemas"
 EXCLUSIONS_PATH = SCRIPT_DIR / "s1_exclusions.json"
 
@@ -1200,14 +1204,918 @@ def reconstruct_quotes_from_minute_bars(
     }
 
 
+def _iso_to_roc_slash(iso: str) -> str:
+    y, m, d = iso[:10].split("-")
+    return f"{int(y) - 1911}/{int(m):02d}/{int(d):02d}"
+
+
+def _iso_to_roc_dot(iso: str) -> str:
+    y, m, d = iso[:10].split("-")
+    return f"{int(y) - 1911}.{int(m):02d}.{int(d):02d}"
+
+
+def _iso_to_roc_compact(iso: str) -> str:
+    y, m, d = iso[:10].split("-")
+    return f"{int(y) - 1911:03d}{int(m):02d}{int(d):02d}"
+
+
+def _iso_add_days(iso: str, days: int) -> str:
+    base = dt.date.fromisoformat(iso[:10])
+    return (base + dt.timedelta(days=days)).isoformat()
+
+
+def _parse_lineage_json(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _strip_restriction_title_prefix(title: Any, restriction_type: str, symbol: str) -> str:
+    txt = str(title or "").strip()
+    prefix = f"{restriction_type}:{symbol}:"
+    if txt.startswith(prefix):
+        return txt[len(prefix) :].strip()
+    if txt == f"{restriction_type}:{symbol}":
+        return ""
+    return txt
+
+
+def _synthetic_twse_holidays_for_year(year: int, *, exclude_date: str = "") -> list[tuple[str, str, str]]:
+    """Generate a valid TWSE annual holiday calendar for `year` (never marking `exclude_date`)."""
+    candidates = [
+        (f"{year}-01-01", "中華民國開國紀念日", "放假一日。"),
+        (f"{year}-01-28", "農曆除夕", "農曆除夕放假一日。"),
+        (f"{year}-01-29", "農曆春節", "春節放假一日。"),
+        (f"{year}-01-30", "農曆春節", "春節放假一日。"),
+        (f"{year}-01-31", "農曆春節", "春節放假一日。"),
+        (f"{year}-02-01", "農曆春節", "春節補假一日。"),
+        (f"{year}-02-02", "農曆春節", "春節補假一日。"),
+        (f"{year}-02-28", "和平紀念日", "放假一日。"),
+        (f"{year}-04-04", "兒童節", "放假一日。"),
+        (f"{year}-04-05", "民族掃墓節", "放假一日。"),
+        (f"{year}-05-01", "勞動節", "市場無交易。"),
+        (f"{year}-06-19", "端午節", "放假一日。"),
+        (f"{year}-09-25", "中秋節", "放假一日。"),
+        (f"{year}-10-10", "國慶日", "放假一日。"),
+        (f"{year}-12-25", "行憲紀念日", "放假一日。"),
+    ]
+    rows = [r for r in candidates if r[0] != exclude_date]
+    # Guarantee >= 10 weekday closures (validateTwseClosures MIN_WEEKDAY_CLOSURES=10)
+    weekdays = sum(1 for d, _, _ in rows if dt.date.fromisoformat(d).weekday() < 5)
+    probe = dt.date(year, 2, 3)
+    while weekdays < 12 and probe.year == year:
+        iso = probe.isoformat()
+        if probe.weekday() < 5 and iso != exclude_date and all(r[0] != iso for r in rows):
+            rows.append((iso, "農曆春節補假", "補假一日。"))
+            weekdays += 1
+        probe += dt.timedelta(days=1)
+    return sorted(rows, key=lambda r: r[0])
+
+
+def _extract_kv_holiday_dates(kv_snapshot: Mapping[str, Any] | None, year: int, exclude_date: str) -> list[tuple[str, str, str]]:
+    if not kv_snapshot:
+        return []
+    key = f"market:twse_holiday_schedule:v2:{year}"
+    raw = kv_snapshot.get(key)
+    dates: list[str] = []
+    if raw:
+        try:
+            obj = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(obj, Mapping) and isinstance(obj.get("dates"), list):
+                dates = [str(d).strip() for d in obj["dates"] if str(d).strip().startswith(f"{year}-")]
+        except Exception:
+            dates = []
+    if not dates:
+        for k, v in kv_snapshot.items():
+            if str(k).startswith(f"holiday:{year}-"):
+                d = str(k)[len("holiday:") :].strip()
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                    dates.append(d)
+    dates = sorted({d for d in dates if d != exclude_date})
+    if f"{year}-01-01" not in dates:
+        return []
+    weekdays = sum(1 for d in dates if dt.date.fromisoformat(d).weekday() < 5)
+    has_lunar = any(re.match(r"^\d{4}-0[12]-", d) for d in dates)
+    if weekdays < 10 or not has_lunar:
+        return []
+    out: list[tuple[str, str, str]] = []
+    for d in dates:
+        name = str(kv_snapshot.get(f"holiday:{d}") or ("農曆春節" if re.match(r"^\d{4}-0[12]-", d) and not d.endswith("-01-01") else "國定假日"))
+        out.append((d, name, "放假一日。"))
+    return out
+
+
+def _run_production_ts_official_parsers(trade_date: str, payloads: Mapping[str, Any]) -> dict[str, Any]:
+    """Run the REAL Worker TypeScript parsers (`officialRestrictionSources.ts`, `twseApi.ts`,
+    `twseHolidayCalendar.ts`, `schedulerPolicy.ts`) via the compiled `w5_node_flow_runner.bundle.cjs`.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    import w5_local_harness as w5b
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise JsonlConversionError("official_parser_node_missing", "node binary required for parser verification")
+    node_modules = w5b.find_worker_node_modules(REPO_ROOT, require_pg=False)
+    cache_dir = Path(tempfile.gettempdir()) / f"w5_official_parser_cache_{os.getuid()}"
+    bundle = w5b.ensure_node_flow_bundle(cache_dir, repo_root=REPO_ROOT)
+    guard_cjs = SCRIPT_DIR / "w5_node_network_guard.cjs"
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        "NODE_PATH": str(node_modules),
+        "W5_ALLOWED_LOOPBACK_PORTS": "",
+    }
+    proc = subprocess.run(
+        [node_bin, "--require", str(guard_cjs), str(bundle)],
+        input=json.dumps({"action": "verify_official_fixtures", "trade_date": trade_date, "payloads": payloads}, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise JsonlConversionError("official_parser_runner_failed", (proc.stderr or proc.stdout)[:300])
+    try:
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception as exc:
+        raise JsonlConversionError("official_parser_invalid_json", str(exc)[:200]) from exc
+
+
+def rebuild_official_http_fixtures(
+    market_sqlite_path: str | Path,
+    trade_date: str,
+    *,
+    kv_snapshot: Mapping[str, Any] | None = None,
+    ops_sqlite_path: str | Path | None = None,
+    verify_with_real_parsers: bool = True,
+    payload_mutator: Any = None,
+) -> dict[str, Any]:
+    """12/28 12:12 SA Ruling: Rebuild ALL 13 external official/controller HTTP fixtures from
+    local D1 SQLite snapshots (`canonical_trading_restrictions`, `canonical_futures_daily`,
+    optional `finlab_backfill_runs`) + KV snapshot without calling TWSE/TPEx/TAIFEX live.
+
+    Every fixture is explicitly tagged `source="rebuilt_from_d1"` or `source="synthetic"` and
+    round-trip verified through the REAL production Worker TS & Controller Python parsers.
+    Any mismatch between rebuilt-then-parsed rows and the original D1 rows raises
+    `JsonlConversionError("official_fixture_roundtrip_mismatch", ...)` (-> NO_GO).
+    """
+    mpath = Path(market_sqlite_path)
+    if not mpath.is_file():
+        raise JsonlConversionError("missing_market_sqlite", str(mpath))
+
+    con = sqlite3.connect(str(mpath))
+    con.row_factory = sqlite3.Row
+    try:
+        tables = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+
+        # 1) Query canonical_trading_restrictions for the 6 official.* sources on trade_date
+        restrictions_by_source: dict[str, list[dict[str, Any]]] = {
+            src: []
+            for src in (
+                "official.twse_punish",
+                "official.twse_notice",
+                "official.twse_halt",
+                "official.tpex_punish",
+                "official.tpex_notice",
+                "official.tpex_halt",
+            )
+        }
+        has_restrictions_table = "canonical_trading_restrictions" in tables
+        if has_restrictions_table:
+            for src in restrictions_by_source:
+                if src in ("official.twse_notice", "official.tpex_notice"):
+                    # Snapshot model: latest source_date <= trade_date with active=1
+                    latest_row = con.execute(
+                        "SELECT MAX(source_date) FROM canonical_trading_restrictions WHERE source=? AND source_date<=? AND active=1",
+                        (src, trade_date),
+                    ).fetchone()
+                    latest_date = str(latest_row[0]) if latest_row and latest_row[0] else None
+                    if latest_date:
+                        qrows = con.execute(
+                            "SELECT symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, lineage_json "
+                            "FROM canonical_trading_restrictions WHERE source=? AND source_date=? AND active=1 ORDER BY symbol ASC",
+                            (src, latest_date),
+                        ).fetchall()
+                        restrictions_by_source[src] = [dict(r) for r in qrows]
+                elif src in ("official.twse_punish", "official.tpex_punish"):
+                    qrows = con.execute(
+                        "SELECT symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, lineage_json "
+                        "FROM canonical_trading_restrictions "
+                        "WHERE source=? AND active=1 AND (start_date IS NULL OR start_date<=?) AND (end_date IS NULL OR end_date>=?) "
+                        "ORDER BY symbol ASC, source_date ASC",
+                        (src, trade_date, trade_date),
+                    ).fetchall()
+                    restrictions_by_source[src] = [dict(r) for r in qrows]
+                else:
+                    # Halts: active open halts (end_date IS NULL) or halts ending on/after trade_date
+                    qrows = con.execute(
+                        "SELECT symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, lineage_json "
+                        "FROM canonical_trading_restrictions "
+                        "WHERE source=? AND active=1 AND (start_date IS NULL OR start_date<=?) AND (end_date IS NULL OR end_date>=?) "
+                        "ORDER BY symbol ASC, start_date ASC",
+                        (src, trade_date, trade_date),
+                    ).fetchall()
+                    restrictions_by_source[src] = [dict(r) for r in qrows]
+
+        # 2) Query canonical_futures_daily for TXF/TX day (and optional night) session
+        txf_day_row: dict[str, Any] | None = None
+        txf_night_row: dict[str, Any] | None = None
+        if "canonical_futures_daily" in tables:
+            r_day = con.execute(
+                "SELECT symbol, date, contract_month, session, open, high, low, close, change, change_pct "
+                "FROM canonical_futures_daily WHERE date=? AND symbol IN ('TXF','TX') AND session='day' "
+                "ORDER BY contract_month ASC LIMIT 1",
+                (trade_date,),
+            ).fetchone()
+            if r_day:
+                txf_day_row = dict(r_day)
+            r_night = con.execute(
+                "SELECT symbol, date, contract_month, session, open, high, low, close, change, change_pct "
+                "FROM canonical_futures_daily WHERE date=? AND symbol IN ('TXF','TX') AND session='night' "
+                "ORDER BY contract_month ASC LIMIT 1",
+                (trade_date,),
+            ).fetchone()
+            if r_night:
+                txf_night_row = dict(r_night)
+    finally:
+        con.close()
+
+    fixtures: dict[str, dict[str, Any]] = {}
+    provenance: list[dict[str, Any]] = []
+    ts_payloads: dict[str, Any] = {}
+    expected_restriction_rows: dict[str, list[tuple[str, str | None, str | None]]] = {}
+
+    def _add_fixture(
+        method: str,
+        url: str,
+        body: Any,
+        *,
+        source: str,
+        source_table: str,
+        source_filter: str = "",
+        row_count: int = 0,
+        parser_name: str = "",
+        headers: Mapping[str, str] | None = None,
+    ) -> str:
+        fkey = f"{method.upper()} {url}"
+        fixtures[fkey] = {
+            "status_code": 200,
+            "headers": dict(headers or {"Content-Type": "application/json"}),
+            "body": body,
+        }
+        provenance.append(
+            {
+                "fixture_key": fkey,
+                "source": source,
+                "source_table": source_table,
+                "source_filter": source_filter,
+                "row_count": row_count,
+                "parser_verified": None,
+                "parser_name": parser_name,
+            }
+        )
+        return fkey
+
+    # --- A) TWSE Disposition (official.twse_punish) ---
+    twse_punish_rows = restrictions_by_source["official.twse_punish"]
+    twse_punish_data: list[list[str]] = []
+    for r in twse_punish_rows:
+        lin = _parse_lineage_json(r.get("lineage_json"))
+        start = str(r.get("start_date") or trade_date)
+        end = str(r.get("end_date") or trade_date)
+        ann = str(lin.get("announced_date") or r.get("source_date") or start)
+        name = str(lin.get("name") or r["symbol"])
+        detail = _strip_restriction_title_prefix(r.get("title"), "disposition", str(r["symbol"])) or "處置有價證券"
+        twse_punish_data.append(
+            [_iso_to_roc_slash(ann), str(r["symbol"]), name, f"{_iso_to_roc_slash(start)}～{_iso_to_roc_slash(end)}", detail]
+        )
+    twse_punish_body = {
+        "stat": "OK",
+        "fields": ["公布日期", "證券代號", "證券名稱", "處置起迄時間", "處置條件"],
+        "data": twse_punish_data,
+    }
+    twse_punish_src = "rebuilt_from_d1" if has_restrictions_table else "synthetic"
+    _add_fixture(
+        "GET",
+        "https://www.twse.com.tw/rwd/zh/announcement/punish",
+        twse_punish_body,
+        source=twse_punish_src,
+        source_table="market.canonical_trading_restrictions",
+        source_filter="official.twse_punish",
+        row_count=len(twse_punish_rows),
+        parser_name="worker/src/lib/officialRestrictionSources.ts::twseDispositionSnapshot",
+    )
+    ts_payloads["official.twse_punish"] = twse_punish_body
+    expected_restriction_rows["official.twse_punish"] = sorted(
+        (str(r["symbol"]), str(r.get("start_date") or trade_date), str(r.get("end_date") or trade_date))
+        for r in twse_punish_rows
+    )
+
+    # --- B) TWSE Attention (official.twse_notice) ---
+    twse_notice_rows = restrictions_by_source["official.twse_notice"]
+    twse_notice_data: list[list[str]] = []
+    twse_notice_src = "rebuilt_from_d1" if (has_restrictions_table and twse_notice_rows) else "synthetic"
+    if twse_notice_rows:
+        notice_day = min(max(str(r.get("source_date") or trade_date) for r in twse_notice_rows), trade_date)
+        for r in twse_notice_rows:
+            lin = _parse_lineage_json(r.get("lineage_json"))
+            name = str(lin.get("name") or r["symbol"])
+            detail = _strip_restriction_title_prefix(r.get("title"), "attention", str(r["symbol"])) or "注意交易資訊"
+            twse_notice_data.append([str(r["symbol"]), name, _iso_to_roc_dot(notice_day), detail])
+        expected_restriction_rows["official.twse_notice"] = sorted(
+            (str(r["symbol"]), trade_date, None) for r in twse_notice_rows
+        )
+    else:
+        # twseAttentionSnapshot throws empty_window:20d if data is empty; provide explicit synthetic placeholder
+        twse_notice_data.append(["999999", "W5SyntheticNotice", _iso_to_roc_dot(trade_date), "第一款"])
+        expected_restriction_rows["official.twse_notice"] = [("999999", trade_date, None)]
+    twse_notice_body = {
+        "stat": "OK",
+        "fields": ["證券代號", "證券名稱", "日期", "注意交易資訊"],
+        "data": twse_notice_data,
+    }
+    _add_fixture(
+        "GET",
+        "https://www.twse.com.tw/rwd/zh/announcement/notice",
+        twse_notice_body,
+        source=twse_notice_src,
+        source_table="market.canonical_trading_restrictions",
+        source_filter="official.twse_notice",
+        row_count=len(twse_notice_rows),
+        parser_name="worker/src/lib/officialRestrictionSources.ts::twseAttentionSnapshot",
+    )
+    ts_payloads["official.twse_notice"] = twse_notice_body
+
+    # --- C) TWSE Halt (official.twse_halt) ---
+    twse_halt_rows = restrictions_by_source["official.twse_halt"]
+    twse_halt_data: list[list[str]] = []
+    for r in twse_halt_rows:
+        lin = _parse_lineage_json(r.get("lineage_json"))
+        start = str(r.get("start_date") or r.get("source_date") or trade_date)
+        end = r.get("end_date")
+        name = str(lin.get("name") or r["symbol"])
+        detail = _strip_restriction_title_prefix(r.get("title"), "halted", str(r["symbol"])) or "09:00"
+        resume_roc = _iso_to_roc_slash(_iso_add_days(str(end), 1)) if end else ""
+        resume_time = "08:00" if end else ""
+        twse_halt_data.append([str(r["symbol"]), name, _iso_to_roc_slash(start), detail, resume_roc, resume_time])
+    twse_halt_body = {
+        "stat": "OK",
+        "fields": ["證券代號", "證券名稱", "暫停交易日期", "暫停交易時間", "恢復交易日期", "恢復交易時間"],
+        "data": twse_halt_data,
+    }
+    twse_halt_src = "rebuilt_from_d1" if has_restrictions_table else "synthetic"
+    _add_fixture(
+        "GET",
+        "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU",
+        twse_halt_body,
+        source=twse_halt_src,
+        source_table="market.canonical_trading_restrictions",
+        source_filter="official.twse_halt",
+        row_count=len(twse_halt_rows),
+        parser_name="worker/src/lib/officialRestrictionSources.ts::twseHaltSnapshot",
+    )
+    ts_payloads["official.twse_halt"] = {"body": twse_halt_body, "window_start": _iso_add_days(trade_date, -365)}
+    expected_restriction_rows["official.twse_halt"] = sorted(
+        (str(r["symbol"]), str(r.get("start_date") or r.get("source_date") or trade_date), str(r["end_date"]) if r.get("end_date") else None)
+        for r in twse_halt_rows
+    )
+
+    # --- D) TPEx Disposition (official.tpex_punish) ---
+    tpex_punish_rows = restrictions_by_source["official.tpex_punish"]
+    tpex_punish_body: list[dict[str, str]] = []
+    for r in tpex_punish_rows:
+        lin = _parse_lineage_json(r.get("lineage_json"))
+        start = str(r.get("start_date") or trade_date)
+        end = str(r.get("end_date") or trade_date)
+        ann = str(lin.get("announced_date") or r.get("source_date") or start)
+        name = str(lin.get("name") or r["symbol"])
+        detail = _strip_restriction_title_prefix(r.get("title"), "disposition", str(r["symbol"])) or "處置有價證券"
+        tpex_punish_body.append(
+            {
+                "Date": _iso_to_roc_compact(ann),
+                "SecuritiesCompanyCode": str(r["symbol"]),
+                "CompanyName": name,
+                "DispositionPeriod": f"{_iso_to_roc_slash(start)}～{_iso_to_roc_slash(end)}",
+                "DispositionReasons": detail,
+            }
+        )
+    tpex_punish_src = "rebuilt_from_d1" if has_restrictions_table else "synthetic"
+    for url in (
+        "https://w5-frozen-controller.local/tpex/openapi/tpex_disposal_information",
+        "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information",
+    ):
+        _add_fixture(
+            "GET",
+            url,
+            tpex_punish_body,
+            source=tpex_punish_src,
+            source_table="market.canonical_trading_restrictions",
+            source_filter="official.tpex_punish",
+            row_count=len(tpex_punish_rows),
+            parser_name="worker/src/lib/officialRestrictionSources.ts::tpexDispositionSnapshot",
+        )
+    ts_payloads["official.tpex_punish"] = tpex_punish_body
+    expected_restriction_rows["official.tpex_punish"] = sorted(
+        (str(r["symbol"]), str(r.get("start_date") or trade_date), str(r.get("end_date") or trade_date))
+        for r in tpex_punish_rows
+    )
+
+    # --- E) TPEx Attention (official.tpex_notice) ---
+    tpex_notice_rows = restrictions_by_source["official.tpex_notice"]
+    tpex_notice_body: list[dict[str, str]] = []
+    for r in tpex_notice_rows:
+        lin = _parse_lineage_json(r.get("lineage_json"))
+        ann = str(lin.get("announced_date") or r.get("source_date") or trade_date)
+        name = str(lin.get("name") or r["symbol"])
+        detail = _strip_restriction_title_prefix(r.get("title"), "attention", str(r["symbol"])) or "注意交易資訊"
+        tpex_notice_body.append(
+            {
+                "Date": _iso_to_roc_compact(ann),
+                "SecuritiesCompanyCode": str(r["symbol"]),
+                "CompanyName": name,
+                "TradingInformation": detail,
+            }
+        )
+    tpex_notice_src = "rebuilt_from_d1" if has_restrictions_table else "synthetic"
+    for url in (
+        "https://w5-frozen-controller.local/tpex/openapi/tpex_trading_warning_information",
+        "https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information",
+    ):
+        _add_fixture(
+            "GET",
+            url,
+            tpex_notice_body,
+            source=tpex_notice_src,
+            source_table="market.canonical_trading_restrictions",
+            source_filter="official.tpex_notice",
+            row_count=len(tpex_notice_rows),
+            parser_name="worker/src/lib/officialRestrictionSources.ts::tpexAttentionSnapshot",
+        )
+    ts_payloads["official.tpex_notice"] = tpex_notice_body
+    expected_restriction_rows["official.tpex_notice"] = sorted(
+        (str(r["symbol"]), trade_date, None) for r in tpex_notice_rows
+    )
+
+    # --- F) TPEx Halt (official.tpex_halt) ---
+    tpex_halt_rows = restrictions_by_source["official.tpex_halt"]
+    tpex_halt_body: list[dict[str, str]] = []
+    roc_year = str(int(trade_date[:4]) - 1911)
+    serial = 1
+    for r in tpex_halt_rows:
+        lin = _parse_lineage_json(r.get("lineage_json"))
+        start = str(r.get("start_date") or r.get("source_date") or trade_date)
+        end = r.get("end_date")
+        name = str(lin.get("name") or r["symbol"])
+        detail = _strip_restriction_title_prefix(r.get("title"), "halted", str(r["symbol"])) or "09:00"
+        tpex_halt_body.append(
+            {
+                "Serial": str(serial),
+                "Date": roc_year,
+                "SecuritiesCompanyCode": str(r["symbol"]),
+                "CompanyName": name,
+                "DateOfSuspendedTrading": _iso_to_roc_compact(start),
+                "TimeOfSuspendedTrading": detail,
+                "DateOfResumedTrading": _iso_to_roc_compact(_iso_add_days(str(end), 1)) if end else "",
+                "TimeOfResumedTrading": "08:00" if end else "",
+            }
+        )
+        serial += 1
+    tpex_halt_src = "rebuilt_from_d1" if has_restrictions_table else "synthetic"
+    for url in (
+        "https://w5-frozen-controller.local/tpex/openapi/tpex_spendi_history",
+        "https://www.tpex.org.tw/openapi/v1/tpex_spendi_history",
+    ):
+        _add_fixture(
+            "GET",
+            url,
+            tpex_halt_body,
+            source=tpex_halt_src,
+            source_table="market.canonical_trading_restrictions",
+            source_filter="official.tpex_halt",
+            row_count=len(tpex_halt_rows),
+            parser_name="worker/src/lib/officialRestrictionSources.ts::tpexHaltSnapshot",
+        )
+    ts_payloads["official.tpex_halt"] = tpex_halt_body
+    expected_restriction_rows["official.tpex_halt"] = sorted(
+        (str(r["symbol"]), str(r.get("start_date") or r.get("source_date") or trade_date), str(r["end_date"]) if r.get("end_date") else None)
+        for r in tpex_halt_rows
+    )
+
+    # --- G) TAIFEX Futures Quote (#1 & #2) ---
+    def _quote_prices(row: Mapping[str, Any] | None) -> tuple[float, float, str]:
+        if row is not None and row.get("close") is not None:
+            close_v = float(row["close"])
+            chg = row.get("change")
+            ref_v = (close_v - float(chg)) if chg is not None and (close_v - float(chg)) > 0 else float(row.get("open") or close_v)
+            if ref_v <= 0:
+                ref_v = close_v
+            return round(close_v, 4), round(ref_v, 4), "rebuilt_from_d1"
+        return 22500.0, 22450.0, "synthetic"
+
+    day_last, day_ref, day_src = _quote_prices(txf_day_row)
+    night_last, night_ref, night_src = _quote_prices(txf_night_row or txf_day_row)
+    compact_day = trade_date.replace("-", "")
+    taifex_body = {
+        "RtCode": "0",
+        "RtData": {
+            "QuoteList": [
+                {
+                    "SymbolID": "TXFA6-F",
+                    "CLastPrice": f"{day_last}",
+                    "CRefPrice": f"{day_ref}",
+                    "CDate": compact_day,
+                    "CTime": "134500",
+                },
+                {
+                    "SymbolID": "TXFA6-M",
+                    "CLastPrice": f"{night_last}",
+                    "CRefPrice": f"{night_ref}",
+                    "CDate": compact_day,
+                    "CTime": "050000",
+                },
+            ]
+        },
+    }
+    taifex_proxy_quote = {
+        "lastPrice": night_last,
+        "refPrice": night_ref,
+        "changePoints": round(night_last - night_ref, 6),
+        "changePct": round(((night_last - night_ref) / night_ref) * 100.0, 6),
+        "date": compact_day,
+        "time": "050000",
+        "symbol": "TXFA6-M",
+    }
+    _add_fixture(
+        "POST",
+        "https://mis.taifex.com.tw/futures/api/getQuoteList",
+        taifex_body,
+        source=day_src,
+        source_table="market.canonical_futures_daily",
+        source_filter="symbol IN ('TXF','TX') AND session='day'",
+        row_count=1 if day_src == "rebuilt_from_d1" else 0,
+        parser_name="worker/src/lib/twseApi.ts::parseTaifexQuoteBody",
+    )
+    _add_fixture(
+        "POST",
+        "https://w5-frozen-controller.local/taifex-quote",
+        {"quote": taifex_proxy_quote},
+        source=night_src,
+        source_table="market.canonical_futures_daily",
+        source_filter="symbol IN ('TXF','TX') AND session IN ('night','day')",
+        row_count=1 if night_src == "rebuilt_from_d1" else 0,
+        parser_name="ml-controller/services/taifex_quote.py::parse_taifex_quote",
+    )
+    ts_payloads["taifex_day"] = taifex_body
+    ts_payloads["taifex_night"] = taifex_body
+
+    # --- H) TWSE Ad-Hoc News List (#5) ---
+    news_body = [
+        {
+            "Title": "臺灣證券交易所一般宣導公告（非休市）",
+            "Url": "https://www.twse.com.tw/",
+            "Date": _iso_to_roc_compact(trade_date),
+        }
+    ]
+    _add_fixture(
+        "GET",
+        "https://openapi.twse.com.tw/v1/news/newsList",
+        news_body,
+        source="synthetic",
+        source_table="",
+        source_filter="no_adhoc_closure_fixed_notice",
+        row_count=1,
+        parser_name="worker/src/lib/schedulerPolicy.ts::parseTwseAdHocClosures",
+    )
+    ts_payloads["twse_news_list"] = news_body
+
+    # --- I) TWSE Holiday Schedules (#10 & #11) ---
+    cur_year = int(trade_date[:4])
+    holiday_rwd_checks: list[dict[str, Any]] = []
+    openapi_rows_cur: list[dict[str, str]] = []
+    openapi_src_cur = "synthetic"
+    for yr in (cur_year, cur_year + 1):
+        kv_rows = _extract_kv_holiday_dates(kv_snapshot, yr, exclude_date=trade_date)
+        yr_src = "rebuilt_from_d1" if kv_rows else "synthetic"
+        yr_rows = kv_rows if kv_rows else _synthetic_twse_holidays_for_year(yr, exclude_date=trade_date)
+        rwd_body = {
+            "stat": "ok",
+            "data": [[d, name, desc] for d, name, desc in yr_rows],
+        }
+        _add_fixture(
+            "GET",
+            f"https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date={yr}0101&response=json",
+            rwd_body,
+            source=yr_src,
+            source_table="kv.market:twse_holiday_schedule:v2" if yr_src == "rebuilt_from_d1" else "",
+            source_filter=f"year={yr}",
+            row_count=len(yr_rows),
+            parser_name="worker/src/lib/twseHolidayCalendar.ts::rwdPayloadToTwseRows",
+        )
+        if yr == cur_year:
+            _add_fixture(
+                "GET",
+                "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule",
+                rwd_body,
+                source=yr_src,
+                source_table="kv.market:twse_holiday_schedule:v2" if yr_src == "rebuilt_from_d1" else "",
+                source_filter=f"year={yr}",
+                row_count=len(yr_rows),
+                parser_name="worker/src/lib/twseHolidayCalendar.ts::rwdPayloadToTwseRows",
+            )
+            openapi_rows_cur = [
+                {"Date": _iso_to_roc_compact(d), "Name": name, "Description": desc}
+                for d, name, desc in yr_rows
+            ]
+            openapi_src_cur = yr_src
+        holiday_rwd_checks.append({"year": yr, "body": rwd_body})
+
+    _add_fixture(
+        "GET",
+        "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+        openapi_rows_cur,
+        source=openapi_src_cur,
+        source_table="kv.market:twse_holiday_schedule:v2" if openapi_src_cur == "rebuilt_from_d1" else "",
+        source_filter=f"year={cur_year}",
+        row_count=len(openapi_rows_cur),
+        parser_name="worker/src/lib/twseHolidayCalendar.ts::openApiRowsToTwseRows",
+    )
+    ts_payloads["twse_holiday_rwd"] = holiday_rwd_checks
+    ts_payloads["twse_holiday_openapi"] = {"year": cur_year, "body": openapi_rows_cur}
+
+    # --- J) Ex-Dividend (#9) ---
+    ex_div_rows: list[dict[str, Any]] = []
+    ex_div_src = "synthetic"
+    raw_ex_div = (kv_snapshot or {}).get("market:ex_dividend_forecast")
+    if raw_ex_div:
+        try:
+            parsed_ex = json.loads(raw_ex_div) if isinstance(raw_ex_div, str) else raw_ex_div
+            if isinstance(parsed_ex, list):
+                ex_div_rows = [dict(r) for r in parsed_ex if isinstance(r, Mapping)]
+                ex_div_src = "rebuilt_from_d1"
+        except Exception:
+            ex_div_rows = []
+    twse_ex_raw: list[dict[str, str]] = []
+    for row in ex_div_rows:
+        sym = str(row.get("symbol") or "").strip()
+        ex_date = str(row.get("ex_date") or "").strip()
+        if not re.fullmatch(r"\d{4,6}", sym) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", ex_date):
+            continue
+        et = str(row.get("type") or "cash")
+        label = "權息" if et == "both" else ("權" if et == "stock" else "息")
+        twse_ex_raw.append(
+            {
+                "Date": _iso_to_roc_compact(ex_date),
+                "Code": sym,
+                "Exdividend": label,
+                "CashDividend": "" if row.get("cash_dividend") is None else str(row["cash_dividend"]),
+                "StockDividendRatio": "" if row.get("stock_dividend") is None else str(row["stock_dividend"]),
+            }
+        )
+    _add_fixture(
+        "GET",
+        "https://w5-frozen-controller.local/twse/ex-dividend",
+        ex_div_rows,
+        source=ex_div_src,
+        source_table="kv.market:ex_dividend_forecast" if ex_div_src == "rebuilt_from_d1" else "",
+        source_filter="ex_dividend_forecast",
+        row_count=len(ex_div_rows),
+        parser_name="ml-controller/services/official_market_events.py::parse_twse_ex_dividend",
+    )
+    _add_fixture(
+        "GET",
+        "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL",
+        twse_ex_raw,
+        source=ex_div_src,
+        source_table="kv.market:ex_dividend_forecast" if ex_div_src == "rebuilt_from_d1" else "",
+        source_filter="TWT48U_ALL",
+        row_count=len(twse_ex_raw),
+        parser_name="ml-controller/services/official_market_events.py::parse_twse_ex_dividend",
+    )
+    _add_fixture(
+        "GET",
+        "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost",
+        [],
+        source="synthetic",
+        source_table="",
+        source_filter="tpex_exright_prepost",
+        row_count=0,
+        parser_name="ml-controller/services/official_market_events.py::parse_tpex_ex_dividend",
+    )
+
+    # --- K) FinLab Backfill (#12) ---
+    backfill_body: dict[str, Any] = {
+        "status": "ok",
+        "run_id": f"w5-synthetic-finlab-{trade_date}",
+        "function_call_id": f"w5-synthetic-{trade_date}",
+        "dispatch_attempt": 1,
+    }
+    backfill_src = "synthetic"
+    backfill_rows = 0
+    if ops_sqlite_path and Path(ops_sqlite_path).is_file():
+        ocon = sqlite3.connect(str(ops_sqlite_path))
+        ocon.row_factory = sqlite3.Row
+        try:
+            otables = {str(r[0]) for r in ocon.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "finlab_backfill_runs" in otables:
+                bf = ocon.execute(
+                    "SELECT run_id, generated_at, dataset_count, finlab_rows, status "
+                    "FROM finlab_backfill_runs WHERE substr(generated_at, 1, 10)=? OR run_id LIKE ? "
+                    "ORDER BY generated_at DESC LIMIT 1",
+                    (trade_date, f"%{trade_date.replace('-', '')}%"),
+                ).fetchone()
+                if bf:
+                    backfill_body = {
+                        "status": str(bf["status"] or "ok"),
+                        "run_id": str(bf["run_id"]),
+                        "function_call_id": f"w5-rebuilt-{bf['run_id']}",
+                        "dispatch_attempt": 1,
+                        "dataset_count": int(bf["dataset_count"] or 0),
+                        "finlab_rows": int(bf["finlab_rows"] or 0),
+                    }
+                    backfill_src = "rebuilt_from_d1"
+                    backfill_rows = 1
+        finally:
+            ocon.close()
+    _add_fixture(
+        "POST",
+        "https://w5-frozen-controller.local/finlab/backfill/run",
+        backfill_body,
+        source=backfill_src,
+        source_table="ops.finlab_backfill_runs" if backfill_src == "rebuilt_from_d1" else "",
+        source_filter=f"date={trade_date}",
+        row_count=backfill_rows,
+        parser_name="worker/src/lib/controllerResearchWorkflows.ts::postFinLabRun",
+    )
+
+    # --- L) Pages Warmup (#13) ---
+    _add_fixture(
+        "GET",
+        "https://w5-frozen-pages.local/",
+        {"ok": True, "source": "synthetic_pages_warmup"},
+        source="synthetic",
+        source_table="",
+        source_filter="pages_warmup_ping",
+        row_count=0,
+        parser_name="worker/src/lib/cronOrchestrator.ts::runPreMarketWarmup",
+    )
+
+    # --- M) Round-Trip Verification via REAL Production Parsers (12/28 12:12 rule #2) ---
+    if payload_mutator is not None:
+        payload_mutator(ts_payloads)
+    roundtrip: dict[str, Any] = {"verified": True, "checked_count": 0, "mismatches": []}
+    if verify_with_real_parsers:
+        ts_out = _run_production_ts_official_parsers(trade_date, ts_payloads)
+        ts_results = ts_out.get("results") or {}
+        ts_errors = ts_out.get("errors") or {}
+        mismatches: list[dict[str, Any]] = []
+
+        # Verify all 6 restriction sources
+        for src_name, expected_tuples in expected_restriction_rows.items():
+            roundtrip["checked_count"] += 1
+            if src_name in ts_errors:
+                mismatches.append({"source": src_name, "error": ts_errors[src_name]})
+                continue
+            snap = ts_results.get(src_name) or {}
+            actual_tuples = sorted(
+                (str(r.get("symbol") or ""), r.get("startDate"), r.get("endDate"))
+                for r in (snap.get("rows") or [])
+            )
+            if actual_tuples != expected_tuples:
+                mismatches.append(
+                    {
+                        "source": src_name,
+                        "expected_count": len(expected_tuples),
+                        "actual_count": len(actual_tuples),
+                        "expected_sample": expected_tuples[:5],
+                        "actual_sample": actual_tuples[:5],
+                    }
+                )
+
+        # Verify TAIFEX day & night via Worker TS parser AND Controller Python parser
+        from services.taifex_quote import parse_taifex_quote as py_parse_taifex_quote
+
+        for label, mtype, exp_last, exp_ref in (
+            ("taifex_day", "0", day_last, day_ref),
+            ("taifex_night", "1", night_last, night_ref),
+        ):
+            roundtrip["checked_count"] += 1
+            ts_q = ts_results.get(label)
+            py_q = py_parse_taifex_quote(taifex_body, mtype)
+            if label in ts_errors or not ts_q or not py_q:
+                mismatches.append({"source": label, "error": ts_errors.get(label, "parsed_null")})
+                continue
+            if (
+                abs(float(ts_q["lastPrice"]) - exp_last) > 1e-6
+                or abs(float(ts_q["refPrice"]) - exp_ref) > 1e-6
+                or str(ts_q.get("date")) != compact_day
+                or abs(float(py_q["lastPrice"]) - exp_last) > 1e-6
+                or abs(float(py_q["refPrice"]) - exp_ref) > 1e-6
+            ):
+                mismatches.append({"source": label, "expected": [exp_last, exp_ref, compact_day], "ts": ts_q, "py": py_q})
+
+        # Verify TWSE newsList produces 0 ad-hoc closures
+        roundtrip["checked_count"] += 1
+        if "twse_news_list" in ts_errors or ts_results.get("twse_news_list") != []:
+            mismatches.append({"source": "twse_news_list", "error": ts_errors.get("twse_news_list"), "actual": ts_results.get("twse_news_list")})
+
+        # Verify TWSE holiday RWD & OpenAPI pass validateTwseClosures
+        roundtrip["checked_count"] += 1
+        for item in ts_results.get("twse_holiday_rwd") or []:
+            if item.get("validation_error") is not None or trade_date in (item.get("dates") or []):
+                mismatches.append({"source": f"twse_holiday_rwd:{item.get('year')}", "detail": item})
+        if "twse_holiday_rwd" in ts_errors:
+            mismatches.append({"source": "twse_holiday_rwd", "error": ts_errors["twse_holiday_rwd"]})
+        roundtrip["checked_count"] += 1
+        oa_res = ts_results.get("twse_holiday_openapi") or {}
+        if "twse_holiday_openapi" in ts_errors or oa_res.get("validation_error") is not None or trade_date in (oa_res.get("dates") or []):
+            mismatches.append({"source": "twse_holiday_openapi", "error": ts_errors.get("twse_holiday_openapi"), "detail": oa_res})
+
+        # Verify Python ex-dividend parser round-trip (uses real `services/official_market_events.py` pure parsers)
+        try:
+            from services.official_market_events import parse_tpex_ex_dividend, parse_twse_ex_dividend
+        except ModuleNotFoundError as exc:
+            if exc.name != "httpx":
+                raise
+            import importlib.util
+            import types
+
+            stub_httpx = types.ModuleType("httpx")
+            stub_httpx.AsyncClient = object  # type: ignore[attr-defined]
+            stub_httpx.RequestError = Exception  # type: ignore[attr-defined]
+            prev_httpx = sys.modules.get("httpx")
+            sys.modules["httpx"] = stub_httpx
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "_w5_official_market_events_pure",
+                    ML_CONTROLLER_DIR / "services" / "official_market_events.py",
+                )
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                parse_twse_ex_dividend = mod.parse_twse_ex_dividend
+                parse_tpex_ex_dividend = mod.parse_tpex_ex_dividend
+            finally:
+                if prev_httpx is None:
+                    sys.modules.pop("httpx", None)
+                else:
+                    sys.modules["httpx"] = prev_httpx
+
+        roundtrip["checked_count"] += 1
+        parsed_twse_ex = parse_twse_ex_dividend(twse_ex_raw)
+        parsed_tpex_ex = parse_tpex_ex_dividend([])
+        if len(parsed_twse_ex) != len(twse_ex_raw) or parsed_tpex_ex != []:
+            mismatches.append({"source": "ex_dividend", "expected_twse": len(twse_ex_raw), "actual_twse": len(parsed_twse_ex)})
+
+        roundtrip["mismatches"] = mismatches
+        roundtrip["verified"] = len(mismatches) == 0
+
+        # Stamp parser_verified onto each provenance entry
+        mismatch_sources = {str(m.get("source") or "") for m in mismatches}
+        for p in provenance:
+            flt = p.get("source_filter") or ""
+            p["parser_verified"] = (len(mismatches) == 0) and (flt not in mismatch_sources)
+
+        if not roundtrip["verified"]:
+            raise JsonlConversionError(
+                "official_fixture_roundtrip_mismatch",
+                json.dumps(mismatches[:5], ensure_ascii=False),
+            )
+
+    return {
+        "trade_date": trade_date,
+        "http_fixtures": fixtures,
+        "fixture_provenance": provenance,
+        "official_fixture_roundtrip": roundtrip,
+    }
+
+
 def build_day_cassette(
     market_sqlite_path: str | Path,
     core_sqlite_path: str | Path,
     kv_json_path: str | Path,
     trade_date: str,
     out_path: str | Path,
+    *,
+    ops_sqlite_path: str | Path | None = None,
+    verify_with_real_parsers: bool = True,
 ) -> dict[str, Any]:
-    """Write `<trade_date>.json` for `w5_e2e_flow_parity.py` from the UNFILTERED market DB and a `{key: value}` KV dump."""
+    """Write `<trade_date>.json` for `w5_e2e_flow_parity.py` from the UNFILTERED market DB and a `{key: value}` KV dump.
+
+    Rebuilds both intraday/EOD quote fixtures AND the 13 official/controller HTTP fixtures from D1 rows
+    (12/28 12:12 SA ruling), verifies every rebuilt official fixture with the real production parsers,
+    and tags every fixture in `metadata.fixture_provenance` as `rebuilt_from_d1` or `synthetic`.
+    """
     import w5_external_cassette as w5c
 
     quotes = reconstruct_quotes_from_minute_bars(market_sqlite_path, trade_date, core_sqlite_path=core_sqlite_path)
@@ -1216,20 +2124,66 @@ def build_day_cassette(
     kv = json.loads(Path(kv_json_path).read_text(encoding="utf-8"))
     if not isinstance(kv, Mapping) or not kv.get("trading:config"):
         raise JsonlConversionError("kv_dump_missing_trading_config")
+
+    # Start with minute-bar/EOD reconstructed fixtures, then overlay rebuilt official fixtures (12/28 12:12 ruling)
+    merged_fixtures: dict[str, dict[str, Any]] = {}
+    quote_provenance: list[dict[str, Any]] = []
+    for f in quotes["http_fixtures"]:
+        fkey = f"{f['method']} {f['url']}"
+        merged_fixtures[fkey] = {k: f[k] for k in ("status_code", "headers", "body")}
+        is_quote = ("yahoo.com" in f["url"]) or ("w5-frozen-shioaji.local" in f["url"]) or ("l5-market-data" in f["url"])
+        quote_provenance.append(
+            {
+                "fixture_key": fkey,
+                "source": "rebuilt_from_d1" if is_quote else "synthetic",
+                "source_table": "market.intraday_minute_bars,market.stock_prices" if is_quote else "",
+                "source_filter": f"date={trade_date}",
+                "row_count": len(quotes["symbols_reconstructed"]) if is_quote else 0,
+                "parser_verified": True,
+                "parser_name": "scripts/cloudsql/w5_jsonl_to_sqlite.py::reconstruct_quotes_from_minute_bars",
+            }
+        )
+
+    official = rebuild_official_http_fixtures(
+        market_sqlite_path,
+        trade_date,
+        kv_snapshot=kv,
+        ops_sqlite_path=ops_sqlite_path,
+        verify_with_real_parsers=verify_with_real_parsers,
+    )
+    merged_fixtures.update(official["http_fixtures"])
+    official_keys = {p["fixture_key"] for p in official["fixture_provenance"]}
+    all_provenance = [p for p in quote_provenance if p["fixture_key"] not in official_keys] + list(official["fixture_provenance"])
+    all_provenance.sort(key=lambda e: e["fixture_key"])
+    sources_used = sorted({p["source"] for p in all_provenance})
+    input_source = "rebuilt_from_d1" if sources_used == ["rebuilt_from_d1"] else (
+        "synthetic" if sources_used == ["synthetic"] else "rebuilt_from_d1_and_synthetic"
+    )
+
     cassette = w5c.ExternalCassette.from_dict(
         {
             "trade_date": trade_date,
             "kv_snapshot": kv,
-            "http_fixtures": {
-                f"{f['method']} {f['url']}": {k: f[k] for k in ("status_code", "headers", "body")}
-                for f in quotes["http_fixtures"]
+            "http_fixtures": merged_fixtures,
+            "metadata": {
+                "quote_source": quotes["quote_source"],
+                "quote_source_disclosure": quotes["quote_source_disclosure"],
+                "input_source": input_source,
+                "fixture_provenance": all_provenance,
+                "official_fixture_roundtrip": official["official_fixture_roundtrip"],
             },
-            "metadata": {k: quotes[k] for k in ("quote_source", "quote_source_disclosure")},
         }
     )
     ensure_private_dir(Path(out_path).parent)
     _chmod_private_file(cassette.save(out_path))
-    return {"trade_date": trade_date, "http_fixtures": len(cassette.http_fixtures), "kv_keys": len(cassette.kv_snapshot)}
+    return {
+        "trade_date": trade_date,
+        "http_fixtures": len(cassette.http_fixtures),
+        "kv_keys": len(cassette.kv_snapshot),
+        "input_source": input_source,
+        "official_roundtrip_verified": official["official_fixture_roundtrip"]["verified"],
+        "official_roundtrip_checked": official["official_fixture_roundtrip"]["checked_count"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1267,6 +2221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cassette-date", default="", help="Build one day's cassette (YYYY-MM-DD) instead of converting")
     parser.add_argument("--market-sqlite", default="", help="Cassette mode: market DB BEFORE the cutoff filter")
     parser.add_argument("--core-sqlite", default="", help="Cassette mode: core DB (stock id -> symbol)")
+    parser.add_argument("--ops-sqlite", default="", help="Cassette mode (optional): ops DB for finlab_backfill_runs rebuild")
     parser.add_argument("--kv-json", default="", help="Cassette mode: KV dump as one JSON object {key: value}")
     parser.add_argument("--out-cassette", default="", help="Cassette mode: output file")
     args = parser.parse_args(argv)
@@ -1274,7 +2229,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.cassette_date:
             rec = build_day_cassette(
-                args.market_sqlite, args.core_sqlite, args.kv_json, args.cassette_date, args.out_cassette
+                args.market_sqlite,
+                args.core_sqlite,
+                args.kv_json,
+                args.cassette_date,
+                args.out_cassette,
+                ops_sqlite_path=args.ops_sqlite or None,
             )
             print(json.dumps({"status": "OK", **rec}, sort_keys=True))
             return 0

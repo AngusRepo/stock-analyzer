@@ -219,3 +219,42 @@ def test_external_evidence_writeback_runs_on_the_controller(monkeypatch):
     reply['status'] = 'failed'
     with pytest.raises(RuntimeError, match='external_evidence_controller_status:failed'):
         modal_app._write_external_evidence_to_d1(payload)
+
+
+def test_external_evidence_writeback_failure_turns_backfill_red_and_sends_error_callback(backfill, monkeypatch):
+    """Card #1027 SA #2: evening external-evidence failure must turn finlab-v4-backfill red and forward error for alerting."""
+    import modal_app
+
+    run, composition_main, callbacks, _, _ = backfill
+    monkeypatch.setattr(modal_app, '_write_finlab_macro_context_to_d1', lambda: {'status': 'ok', 'rows': 1})
+
+    def fail_external(_payload, _result=None):
+        raise RuntimeError('external_evidence_controller_status:failed')
+
+    monkeypatch.setattr(modal_app, '_write_external_evidence_to_d1', fail_external)
+    res = run({'write_d1': True, 'run_date': '2027-01-11'}, composition_main)
+    assert res['status'] == 'error'
+    assert res['external_evidence_writeback']['status'] == 'error'
+    assert 'external_evidence_writeback: RuntimeError: external_evidence_controller_status:failed' in res['error']
+    terminal = [c for c in callbacks if c['task'] != 'finlab-progress' and c['status'] != 'running']
+    assert len(terminal) == 1
+    assert terminal[0]['status'] == 'error'
+    assert 'external_evidence=error' in terminal[0]['summary']
+    assert 'external_evidence_writeback: RuntimeError: external_evidence_controller_status:failed' in (terminal[0]['error'] or '')
+
+
+def test_external_evidence_writeback_success_keeps_backfill_green(backfill, monkeypatch):
+    """Card #1027 SA #2 companion: healthy macro + external-evidence writebacks keep backfill status=success with error=None."""
+    import modal_app
+
+    run, composition_main, callbacks, _, _ = backfill
+    monkeypatch.setattr(modal_app, '_write_finlab_macro_context_to_d1', lambda: {'status': 'ok', 'rows': 1})
+    monkeypatch.setattr(modal_app, '_write_external_evidence_to_d1', lambda _p, _r=None: {'status': 'ok'})
+    res = run({'write_d1': True, 'run_date': '2027-01-11'}, composition_main)
+    assert res['status'] == 'success'
+    assert 'error' not in res
+    terminal = [c for c in callbacks if c['task'] != 'finlab-progress' and c['status'] != 'running']
+    assert len(terminal) == 1
+    assert terminal[0]['status'] == 'success'
+    assert terminal[0]['error'] is None
+    assert 'external_evidence=ok' in terminal[0]['summary']

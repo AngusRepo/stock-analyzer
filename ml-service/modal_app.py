@@ -5984,10 +5984,18 @@ def finlab_v4_backfill(payload: dict) -> dict:
         duration_ms = int((time.time() - started) * 1000)
         macro_error = isinstance(result.get("macro_context_writeback"), dict) and result["macro_context_writeback"].get("status") == "error"
         external_error = isinstance(result.get("external_evidence_writeback"), dict) and result["external_evidence_writeback"].get("status") == "error"
-        # External evidence is supplemental to the FinLab canonical refresh; do not
-        # block the evening-chain callback after canonical D1 apply succeeds.
+        # Card #1027 SA #2: evening external-evidence failure must turn finlab-v4-backfill red
+        # and trigger operator alerting via Worker scheduler-callback, never silently succeed.
         backfill_ready = str(result.get("backfill_status") or "").strip().lower() == "ready"
-        status = "success" if int(exit_code or 0) == 0 and backfill_ready and not macro_error else "error"
+        status = "success" if int(exit_code or 0) == 0 and backfill_ready and not macro_error and not external_error else "error"
+        writeback_errors: list[str] = []
+        if macro_error:
+            writeback_errors.append(f"macro_context_writeback: {result['macro_context_writeback'].get('error', 'error')}")
+        if external_error:
+            writeback_errors.append(f"external_evidence_writeback: {result['external_evidence_writeback'].get('error', 'error')}")
+        writeback_error = "; ".join(writeback_errors) or None
+        if writeback_error:
+            result["error"] = writeback_error
         stock_id_alerts = result.get("stock_id_validation_alerts") or []
         stock_id_alert_suffix = f" stock_id_validation_alerts={len(stock_id_alerts)}" if stock_id_alerts else ""
         summary = (
@@ -5999,7 +6007,7 @@ def finlab_v4_backfill(payload: dict) -> dict:
             f"external_evidence={result.get('external_evidence_writeback', {}).get('status', 'ok')}"
             f"{stock_id_alert_suffix}"
         )
-        callback = _post_worker_scheduler_callback(payload, result, status, summary, duration_ms)
+        callback = _post_worker_scheduler_callback(payload, result, status, summary, duration_ms, error=writeback_error)
         result["callback"] = callback
         stage_progress.finish('completed' if status == 'success' and callback.get('status') == 'ok'
                               else 'failed' if status == 'error' else 'waiting')

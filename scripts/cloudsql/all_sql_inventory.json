@@ -54,7 +54,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 569,
         "writes_requiring_lock": 15,
-        "writes_missing_lock": 10
+        "writes_missing_lock": 9
       },
       "ops": {
         "total": 736,
@@ -69,7 +69,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 736,
         "writes_requiring_lock": 48,
-        "writes_missing_lock": 48
+        "writes_missing_lock": 47
       },
       "core": {
         "total": 240,
@@ -1929,9 +1929,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "core:read:421d985c50f8fa3e",
+      "statement_key": "core:read:5ed06d96430f45ee",
       "file": "tools/materialize_external_evidence_once.py",
-      "function": "main",
+      "function": "_run_main",
       "runtime": "tools_scripts",
       "domain": "core",
       "domains": [
@@ -2698,8 +2698,8 @@
       "untranslatable_reason": "unsupported_datetime_modifier",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:alert_notifications:weekly_cleanup', 0))",
+      "lock_rationale": "Card #1027: weekly-cleanup 1-year retention DELETE on core.alert_notifications wrapped in withDomainTransaction under core:alert_notifications:weekly_cleanup advisory xact lock (5s lock_timeout)."
     },
     {
       "statement_key": "core:read:38b593d6543ab6d5",
@@ -35922,6 +35922,50 @@
       "lock_rationale": "Single-row UNIQUE(stock_id, date) adj_close repair UPDATE on market.stock_prices."
     },
     {
+      "statement_key": "market:read:0eab2f70063791c7",
+      "file": "tools/materialize_external_evidence_once.py",
+      "function": "_run_main",
+      "runtime": "tools_scripts",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "external_evidence_items"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:dde22a2702be72dc",
+      "file": "tools/materialize_external_evidence_once.py",
+      "function": "_run_main",
+      "runtime": "tools_scripts",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "source_quality_metrics"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "market:read:f80a12e1846b90d2",
       "file": "tools/materialize_external_evidence_once.py",
       "function": "build_materialization_receipt",
@@ -35988,50 +36032,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "market:read:a42e736c5ba5e1fe",
-      "file": "tools/materialize_external_evidence_once.py",
-      "function": "main",
-      "runtime": "tools_scripts",
-      "domain": "market",
-      "domains": [
-        "market"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "external_evidence_items"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "market:read:be5aba8239ea390f",
-      "file": "tools/materialize_external_evidence_once.py",
-      "function": "main",
-      "runtime": "tools_scripts",
-      "domain": "market",
-      "domains": [
-        "market"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "source_quality_metrics"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "market:read:79ac2287311bb6ac",
       "file": "tools/materialize_external_evidence_once.py",
       "function": "tags_query",
@@ -36072,8 +36072,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_rationale": "Card #1027: aligned byte-for-byte with tools/finlab_v4_remote_backfill.py. market.external_evidence_items lacks UNIQUE(source_id, source_url, published_at), so each bounded <=6-row batch acquires pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert')) under SET LOCAL lock_timeout = '5s' inside with_domain_transaction."
     },
     {
       "statement_key": "market:write:eea361939bf41671",
@@ -37997,8 +37997,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:intraday_minute_bars:weekly_cleanup', 0))",
+      "lock_rationale": "Card #1027: weekly-cleanup 90-day retention DELETE on market.intraday_minute_bars wrapped in withDomainTransaction under market:intraday_minute_bars:weekly_cleanup advisory xact lock (5s lock_timeout)."
     },
     {
       "statement_key": "market:read:0ab5cc7d9724535b",
@@ -55361,8 +55361,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_retention_noop_cleanup', 0))",
+      "lock_rationale": "Card #1027: select-then-delete noop cleanup of ops.data_retention_runs (weekly-cleanup, <=250 rows/batch) runs SELECT + batch DELETE in one PG tx under shared ops:data_retention_noop_cleanup advisory xact lock."
     },
     {
       "statement_key": "ops:write:dd020c734823eae3",
@@ -55383,8 +55383,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_retention_noop_cleanup', 0))",
+      "lock_rationale": "Card #1027: select-then-delete noop cleanup of ops.data_retention_run_items (weekly-cleanup, <=250 rows/batch) runs SELECT + batch DELETE in one PG tx under ops:data_retention_noop_cleanup advisory xact lock."
     },
     {
       "statement_key": "ops:write:b87d12df9435a0e8",
@@ -55405,8 +55405,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:scheduler_execution_tickets_cleanup', 0))",
+      "lock_rationale": "Card #1027: 400d fallback terminal DELETE on ops.scheduler_execution_tickets_v1 (weekly-cleanup) shares ops:scheduler_execution_tickets_cleanup advisory xact lock with the 45d path inside withDomainTransaction."
     },
     {
       "statement_key": "ops:read:e1affd32249efee3",
@@ -55472,8 +55472,8 @@
       "untranslatable_reason": "forbidden_identifier",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:scheduler_execution_tickets_cleanup', 0))",
+      "lock_rationale": "Card #1027: bounded 250-row subquery DELETE on ops.scheduler_execution_tickets_v1 (45d path in weekly-cleanup) serialized via ops:scheduler_execution_tickets_cleanup advisory xact lock under 5s lock_timeout inside withDomainTransaction."
     },
     {
       "statement_key": "ops:read:8903592c69329830",
@@ -69037,8 +69037,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:kelly_calibration:refresh', 0))",
+      "lock_rationale": "Card #1027: weekly-cleanup closure calls refreshPaperKellyCalibration; wraps multi-table runs/artifacts/head batch upsert + readback verification in one PG tx under paper:kelly_calibration:refresh advisory xact lock."
     },
     {
       "statement_key": "paper:write:ad9d3ea3e8988fd9",

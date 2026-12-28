@@ -141,7 +141,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 2958,
+      "line": 3002,
       "verb": "INSERT INTO",
       "table": "source_quality_metrics",
       "context": "C1/C2",
@@ -166,7 +166,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 3013,
+      "line": 3057,
       "verb": "UPDATE",
       "table": "source_quality_metrics",
       "context": "C1/C2",
@@ -191,7 +191,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 3019,
+      "line": 3063,
       "verb": "UPDATE",
       "table": "source_quality_metrics",
       "context": "C1/C2",
@@ -216,7 +216,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 3031,
+      "line": 3075,
       "verb": "DELETE FROM",
       "table": "finlab_taxonomy_tags",
       "context": "C1/C2",
@@ -241,7 +241,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 3037,
+      "line": 3081,
       "verb": "DELETE FROM",
       "table": "finlab_taxonomy_tags",
       "context": "C1/C2",
@@ -266,7 +266,7 @@
     },
     {
       "file": "ml-controller/services/finlab_canonical_materializer.py",
-      "line": 3894,
+      "line": 3938,
       "verb": "UPDATE",
       "table": "canonical_market_daily",
       "context": "C1/C2",
@@ -291,7 +291,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_pit_history.py",
-      "line": 50,
+      "line": 56,
       "verb": "INSERT OR IGNORE INTO",
       "table": "sector_flow_pit_generations_v1",
       "context": "C1/C2",
@@ -314,7 +314,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 417,
+      "line": 427,
       "verb": "INSERT INTO",
       "table": "sector_taxonomy_snapshot_runs_v1",
       "context": "C1/C2",
@@ -338,7 +338,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 480,
+      "line": 492,
       "verb": "INSERT INTO",
       "table": "sector_taxonomy_snapshot_runs_v1",
       "context": "C1/C2",
@@ -362,7 +362,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 500,
+      "line": 512,
       "verb": "INSERT OR IGNORE INTO",
       "table": "sector_taxonomy_membership_snapshots_v1",
       "context": "C1/C2",
@@ -385,7 +385,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 537,
+      "line": 551,
       "verb": "UPDATE",
       "table": "sector_taxonomy_snapshot_runs_v1",
       "context": "C1/C2",
@@ -408,7 +408,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 547,
+      "line": 562,
       "verb": "UPDATE",
       "table": "sector_taxonomy_snapshot_runs_v1",
       "context": "C1/C2",
@@ -431,7 +431,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 814,
+      "line": 829,
       "verb": "DELETE FROM",
       "table": "sector_flow_stocks",
       "context": "C1/C2",
@@ -454,7 +454,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 831,
+      "line": 846,
       "verb": "INSERT INTO",
       "table": "sector_flow_stocks",
       "context": "C1/C2",
@@ -475,7 +475,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 1009,
+      "line": 1025,
       "verb": "DELETE FROM",
       "table": "sector_flow",
       "context": "C1/C2",
@@ -496,7 +496,7 @@
     },
     {
       "file": "ml-controller/services/sector_flow_service.py",
-      "line": 1027,
+      "line": 1043,
       "verb": "INSERT INTO",
       "table": "sector_flow",
       "context": "C1/C2",
@@ -878,7 +878,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 3958,
+      "line": 3990,
       "verb": "INSERT INTO",
       "table": "source_quality_metrics",
       "context": "T1",
@@ -903,7 +903,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4359,
+      "line": 4391,
       "verb": "INSERT INTO",
       "table": "canonical_trading_restrictions",
       "context": "T1",
@@ -929,7 +929,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4389,
+      "line": 4428,
       "verb": "INSERT INTO",
       "table": "source_quality_metrics",
       "context": "T1",
@@ -954,7 +954,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4435,
+      "line": 4477,
       "verb": "DELETE FROM",
       "table": "canonical_trading_restrictions",
       "context": "T1",
@@ -977,7 +977,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4458,
+      "line": 4500,
       "verb": "INSERT INTO",
       "table": "external_evidence_items",
       "context": "T1",
@@ -1002,7 +1002,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4505,
+      "line": 4555,
       "verb": "INSERT INTO",
       "table": "external_evidence_items",
       "context": "T1",
@@ -1027,7 +1027,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4866,
+      "line": 4916,
       "verb": "UPDATE",
       "table": "stock_prices",
       "context": "T1",
@@ -1050,7 +1050,7 @@
     },
     {
       "file": "tools/materialize_external_evidence_once.py",
-      "line": 648,
+      "line": 690,
       "verb": "INSERT INTO",
       "table": "external_evidence_items",
       "context": "T1",
@@ -1059,7 +1059,7 @@
         "ml_service"
       ],
       "d1_execution_path": [
-        "controller_direct_rest",
+        "controller_client",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -1075,7 +1075,7 @@
     },
     {
       "file": "tools/materialize_external_evidence_once.py",
-      "line": 685,
+      "line": 727,
       "verb": "INSERT INTO",
       "table": "theme_signals",
       "context": "T1",
@@ -1084,7 +1084,7 @@
         "ml_service"
       ],
       "d1_execution_path": [
-        "controller_direct_rest",
+        "controller_client",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -1101,7 +1101,7 @@
     },
     {
       "file": "tools/materialize_external_evidence_once.py",
-      "line": 718,
+      "line": 760,
       "verb": "INSERT INTO",
       "table": "stock_theme_features",
       "context": "T1",
@@ -1110,7 +1110,7 @@
         "ml_service"
       ],
       "d1_execution_path": [
-        "controller_direct_rest",
+        "controller_client",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -1127,7 +1127,7 @@
     },
     {
       "file": "tools/materialize_external_evidence_once.py",
-      "line": 776,
+      "line": 818,
       "verb": "INSERT INTO",
       "table": "source_quality_metrics",
       "context": "T1",
@@ -1136,7 +1136,7 @@
         "ml_service"
       ],
       "d1_execution_path": [
-        "controller_direct_rest",
+        "controller_client",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -1572,7 +1572,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 111,
+      "line": 113,
       "verb": "INSERT OR REPLACE INTO",
       "table": "factor_scores",
       "context": "W1",
@@ -1596,7 +1596,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 325,
+      "line": 372,
       "verb": "DELETE FROM",
       "table": "intraday_minute_bars",
       "context": "W1",
@@ -1619,7 +1619,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 484,
+      "line": 539,
       "verb": "INSERT INTO",
       "table": "shareholding",
       "context": "W1",
@@ -1668,7 +1668,7 @@
     },
     {
       "file": "worker/src/lib/marketRegimeState.ts",
-      "line": 253,
+      "line": 259,
       "verb": "INSERT OR IGNORE INTO",
       "table": "market_regime_state_history_v1",
       "context": "W1+APST",
@@ -1693,7 +1693,7 @@
     },
     {
       "file": "worker/src/lib/marketRegimeState.ts",
-      "line": 257,
+      "line": 263,
       "verb": "INSERT OR IGNORE INTO",
       "table": "market_regime_state_revisions_v1",
       "context": "W1+APST",
@@ -1739,7 +1739,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3258,
+      "line": 3275,
       "verb": "INSERT INTO",
       "table": "sector_heat",
       "context": "W1+S",
@@ -1764,7 +1764,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5630,
+      "line": 5662,
       "verb": "INSERT OR IGNORE INTO",
       "table": "screener_selection_history",
       "context": "W1+S",
@@ -1961,7 +1961,7 @@
     },
     {
       "file": "worker/src/lib/sectorCorrelation.ts",
-      "line": 87,
+      "line": 94,
       "verb": "DELETE FROM",
       "table": "sector_leaders",
       "context": "W1+AS",
@@ -1984,7 +1984,7 @@
     },
     {
       "file": "worker/src/lib/sectorCorrelation.ts",
-      "line": 90,
+      "line": 97,
       "verb": "INSERT INTO",
       "table": "sector_leaders",
       "context": "W1+AS",
@@ -2032,7 +2032,7 @@
     },
     {
       "file": "worker/src/lib/timeverse.ts",
-      "line": 173,
+      "line": 174,
       "verb": "INSERT INTO",
       "table": "stock_profiles",
       "context": "W1",
@@ -2056,7 +2056,7 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 507,
+      "line": 508,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
       "context": "W1+APST",
@@ -2081,7 +2081,7 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 516,
+      "line": 517,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
       "context": "W1+APST",
@@ -2106,7 +2106,7 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 550,
+      "line": 551,
       "verb": "INSERT INTO",
       "table": "canonical_trading_restrictions",
       "context": "W1+APST",
@@ -2132,7 +2132,7 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 581,
+      "line": 582,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
       "context": "W1+APST",
@@ -2157,7 +2157,7 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 594,
+      "line": 595,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
       "context": "W1+APST",
@@ -2305,7 +2305,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 1578,
+      "line": 1626,
       "verb": "INSERT INTO",
       "table": "stock_prices",
       "context": "W1",
@@ -2328,7 +2328,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 1596,
+      "line": 1644,
       "verb": "INSERT INTO",
       "table": "chip_data",
       "context": "W1",
@@ -2351,7 +2351,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 1631,
+      "line": 1679,
       "verb": "INSERT INTO",
       "table": "margin_data",
       "context": "W1",
@@ -2374,7 +2374,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 1705,
+      "line": 1753,
       "verb": "INSERT INTO",
       "table": "market_breadth",
       "context": "W1",
@@ -2397,7 +2397,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 1751,
+      "line": 1799,
       "verb": "INSERT INTO",
       "table": "monthly_revenue",
       "context": "W1",
@@ -2420,7 +2420,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 1800,
+      "line": 1850,
       "verb": "INSERT INTO",
       "table": "financials",
       "context": "W1",
@@ -2444,7 +2444,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 4012,
+      "line": 4063,
       "verb": "INSERT INTO",
       "table": "market_breadth",
       "context": "W1",
@@ -2467,7 +2467,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 4096,
+      "line": 4149,
       "verb": "UPDATE",
       "table": "financials",
       "context": "W1",
@@ -2490,7 +2490,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 4101,
+      "line": 4154,
       "verb": "INSERT INTO",
       "table": "financials",
       "context": "W1",
@@ -2514,7 +2514,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 4145,
+      "line": 4199,
       "verb": "INSERT INTO",
       "table": "monthly_revenue",
       "context": "W1",
@@ -2537,7 +2537,7 @@
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
-      "line": 4184,
+      "line": 4240,
       "verb": "INSERT INTO",
       "table": "financials",
       "context": "W1",
@@ -2634,7 +2634,7 @@
     },
     {
       "file": "worker/src/routes/stocks.ts",
-      "line": 393,
+      "line": 406,
       "verb": "INSERT INTO",
       "table": "stock_prices",
       "context": "W1",
@@ -3923,7 +3923,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 631,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -4166,7 +4166,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 58,
+      "line": 59,
       "verb": "INSERT INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4194,7 +4194,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 80,
+      "line": 81,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -4219,7 +4219,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 83,
+      "line": 84,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4242,7 +4242,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 87,
+      "line": 88,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4265,7 +4265,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 92,
+      "line": 93,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4288,7 +4288,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 94,
+      "line": 95,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4311,7 +4311,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 101,
+      "line": 102,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4334,7 +4334,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 103,
+      "line": 104,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4359,7 +4359,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 108,
+      "line": 109,
       "verb": "DELETE FROM",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -4382,7 +4382,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 110,
+      "line": 111,
       "verb": "DELETE FROM",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -4697,8 +4697,7 @@
       "entrypoint": "ml-controller/main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C1",
       "runtime_domain_writes_possible": true,
@@ -4985,7 +4984,7 @@
     "rowid_alias_multi_row_idless_sites": [
       {
         "file": "tools/finlab_v4_remote_backfill.py",
-        "line": 4458,
+        "line": 4500,
         "verb": "INSERT INTO",
         "table": "external_evidence_items",
         "rowid_alias_pk": "id",
@@ -4993,7 +4992,7 @@
       },
       {
         "file": "tools/finlab_v4_remote_backfill.py",
-        "line": 4505,
+        "line": 4555,
         "verb": "INSERT INTO",
         "table": "external_evidence_items",
         "rowid_alias_pk": "id",
@@ -5001,7 +5000,7 @@
       },
       {
         "file": "tools/materialize_external_evidence_once.py",
-        "line": 648,
+        "line": 690,
         "verb": "INSERT INTO",
         "table": "external_evidence_items",
         "rowid_alias_pk": "id",
@@ -5009,7 +5008,7 @@
       },
       {
         "file": "tools/materialize_external_evidence_once.py",
-        "line": 685,
+        "line": 727,
         "verb": "INSERT INTO",
         "table": "theme_signals",
         "rowid_alias_pk": "id",
@@ -5017,7 +5016,7 @@
       },
       {
         "file": "tools/materialize_external_evidence_once.py",
-        "line": 718,
+        "line": 760,
         "verb": "INSERT INTO",
         "table": "stock_theme_features",
         "rowid_alias_pk": "id",
@@ -5025,7 +5024,7 @@
       },
       {
         "file": "worker/src/lib/updateOrchestrator.ts",
-        "line": 4101,
+        "line": 4154,
         "verb": "INSERT INTO",
         "table": "financials",
         "rowid_alias_pk": "id",

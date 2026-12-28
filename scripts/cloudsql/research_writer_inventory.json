@@ -105,7 +105,7 @@
     },
     {
       "file": "ml-controller/services/backtest_service.py",
-      "line": 36,
+      "line": 42,
       "verb": "INSERT OR REPLACE INTO",
       "table": "backtest_results",
       "context": "C1/C2",
@@ -113,7 +113,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -128,7 +128,7 @@
     },
     {
       "file": "ml-controller/services/monte_carlo_service.py",
-      "line": 580,
+      "line": 552,
       "verb": "INSERT OR IGNORE INTO",
       "table": "monte_carlo_results",
       "context": "C1/C2",
@@ -136,7 +136,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -174,7 +174,7 @@
     },
     {
       "file": "ml-controller/services/pbo_service.py",
-      "line": 169,
+      "line": 153,
       "verb": "INSERT OR IGNORE INTO",
       "table": "pbo_attempt_receipts",
       "context": "C1/C2",
@@ -182,7 +182,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -197,7 +197,7 @@
     },
     {
       "file": "ml-controller/services/pbo_service.py",
-      "line": 221,
+      "line": 205,
       "verb": "INSERT OR IGNORE INTO",
       "table": "pbo_results",
       "context": "C1/C2",
@@ -205,7 +205,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_direct_rest"
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1850,7 +1850,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 631,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -2071,7 +2071,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 58,
+      "line": 59,
       "verb": "INSERT INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2099,7 +2099,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 80,
+      "line": 81,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -2124,7 +2124,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 83,
+      "line": 84,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2147,7 +2147,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 87,
+      "line": 88,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2170,7 +2170,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 92,
+      "line": 93,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2193,7 +2193,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 94,
+      "line": 95,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2216,7 +2216,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 101,
+      "line": 102,
       "verb": "UPDATE",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2239,7 +2239,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 103,
+      "line": 104,
       "verb": "INSERT OR IGNORE INTO",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2264,7 +2264,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 108,
+      "line": 109,
       "verb": "DELETE FROM",
       "expr": "${STATE}",
       "context": "W1+S",
@@ -2287,7 +2287,7 @@
     },
     {
       "file": "worker/src/lib/opsChainStageState.ts",
-      "line": 110,
+      "line": 111,
       "verb": "DELETE FROM",
       "expr": "${TRANSITIONS}",
       "context": "W1+S",
@@ -2491,8 +2491,7 @@
       "entrypoint": "ml-controller/main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C1",
       "runtime_domain_writes_possible": true,
@@ -2560,8 +2559,7 @@
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -2579,8 +2577,7 @@
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,

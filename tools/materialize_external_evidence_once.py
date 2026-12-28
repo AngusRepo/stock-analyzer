@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,8 @@ for candidate in (ROOT / "ml-controller", ROOT, Path("/app"), Path("/root")):
         if candidate_text not in sys.path:
             sys.path.insert(0, candidate_text)
 
+from services import d1_client  # noqa: E402
+from services.d1_domain_client import D1DataDomain, client_for_domain, database_id_for_domain  # noqa: E402
 from services.external_evidence_runtime import (  # noqa: E402
     GDELT_GKG_BASE_URL,
     GDELT_MAX_COMPRESSED_BYTES,
@@ -37,16 +40,35 @@ from services.external_evidence_runtime import (  # noqa: E402
     normalize_gdelt_article,
     theme_signal_d1_rows,
 )
+from services.pg_d1_adapter import (  # noqa: E402
+    advisory_lock,
+    controller_db_routing_scope,
+    with_domain_transaction,
+)
+from services.pg_native_routing import (  # noqa: E402
+    FlowRoutingContext,
+    current_flow_routing,
+    flow_routing_scope,
+    is_routing_default,
+    resolve_domain_routing_from_kv,
+)
 
 
-ACCOUNT = os.environ["CF_ACCOUNT_ID"]
-DB_ID = os.environ["CF_D1_DB_ID"]
-CF_TOKEN = os.environ["CF_API_TOKEN"]
+ACCOUNT = os.environ.get("CF_ACCOUNT_ID", "")
+DB_ID = os.environ.get("CF_D1_DB_ID", "")
+CF_TOKEN = os.environ.get("CF_API_TOKEN", "")
 TARGET_DATE = os.environ.get("TARGET_DATE", "").strip()
 AS_OF_DATE = os.environ.get("AS_OF_DATE", "").strip()
 GENERATED_AT = datetime.now(timezone.utc).isoformat()
 SSL_CTX = ssl._create_unverified_context()
 UA = "Mozilla/5.0 StockVision/4.1 ExternalEvidenceMaterializer"
+
+# Shared PG advisory lock contract — aligned byte-for-byte with tools/finlab_v4_remote_backfill.py
+# (FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_KEY = "market:external_evidence_items:upsert", hashtext).
+EXTERNAL_EVIDENCE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+EXTERNAL_EVIDENCE_ADVISORY_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
+EXTERNAL_EVIDENCE_ADVISORY_LOCK_KEY = "market:external_evidence_items:upsert"
+EXTERNAL_EVIDENCE_REQUIRED_ROUTING_DOMAINS: tuple[str, ...] = ("core", "market")
 
 D1_MAX_BOUND_PARAMS = 90
 D1_MAX_ATTEMPTS = 4
@@ -58,6 +80,8 @@ D1_STATS: dict[str, int] = {
     "write_batches": 0,
     "rows_submitted": 0,
 }
+
+_MUTATING_CTE_RE = re.compile(r"\)\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
 
 
 def reset_d1_stats() -> None:
@@ -75,59 +99,70 @@ def active_d1_domains() -> set[str]:
 
 def database_id_for_owner(domain: str | None) -> str:
     normalized = str(domain or "").strip().lower()
-    if normalized and normalized in active_d1_domains():
-        database_id = os.environ.get(f"CF_D1_{normalized.upper()}_DB_ID", "").strip()
-        if not database_id:
-            raise RuntimeError(f"D1 domain database id missing: {normalized}")
-        return database_id
-    return DB_ID
+    if normalized:
+        return database_id_for_domain(D1DataDomain(normalized))
+    return os.environ.get("CF_D1_DB_ID", DB_ID).strip()
+
+
+def _is_write_sql(sql: str) -> bool:
+    if d1_client._is_mutating_sql(sql):
+        return True
+    first = d1_client._first_sql_token(sql)
+    return first == "with" and bool(_MUTATING_CTE_RE.search(sql or ""))
+
+
+@contextlib.contextmanager
+def external_evidence_routing_scope(
+    *,
+    kv_reader: Callable[[str], str | None] | None = None,
+) -> Iterator[FlowRoutingContext]:
+    """Freeze `core` and `market` routing fail-closed (never silently fall back to D1 on KV error)."""
+    existing = current_flow_routing()
+    if existing is not None:
+        missing_or_defaulted = [
+            dom
+            for dom in EXTERNAL_EVIDENCE_REQUIRED_ROUTING_DOMAINS
+            if dom not in existing.domains or is_routing_default(existing.get_decision(dom))
+        ]
+        if not missing_or_defaulted:
+            yield existing
+            return
+        resolved = {
+            dom: resolve_domain_routing_from_kv(dom, kv_reader)
+            for dom in missing_or_defaulted
+        }
+        ctx = FlowRoutingContext({**existing.domains, **resolved}, flow_id=existing.flow_id)
+        with flow_routing_scope(ctx):
+            yield ctx
+        return
+
+    with controller_db_routing_scope(
+        "tool:materialize_external_evidence_once",
+        kv_reader=kv_reader,
+        require=EXTERNAL_EVIDENCE_REQUIRED_ROUTING_DOMAINS,
+    ) as ctx:
+        yield ctx
 
 
 def d1(sql: str, params: list[Any] | None = None, *, domain: str | None = None) -> list[dict[str, Any]]:
+    """Execute one domain-routed SQL query/write via shared d1_client / DomainD1Client.
+
+    Honors `db:routing:v1:<domain>` (PG when routed to PG with 0 D1 HTTP calls; D1 when routed
+    to D1). Fails closed on routing errors or PG disconnect — never falls back from PG to D1.
+    """
     D1_STATS["logical_queries"] += 1
-    request_body = json.dumps({"sql": sql, "params": params or []}).encode("utf-8")
-    database_id = database_id_for_owner(domain)
-    endpoint = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/d1/database/{database_id}/query"
-    last_error: Exception | None = None
-    for attempt in range(D1_MAX_ATTEMPTS):
-        D1_STATS["http_attempts"] += 1
-        req = urllib.request.Request(
-            endpoint,
-            data=request_body,
-            headers={"Authorization": f"Bearer {CF_TOKEN}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            if not body.get("success"):
-                message = json.dumps(body, ensure_ascii=False)[:1200]
-                retryable_body = any(
-                    marker in message.lower()
-                    for marker in ("overloaded", "rate limit", "temporarily unavailable", '"code": 7429')
-                )
-                if retryable_body and attempt + 1 < D1_MAX_ATTEMPTS:
-                    raise urllib.error.URLError(message)
-                raise RuntimeError(message)
-            result = body.get("result") or []
-            if not result:
-                return []
-            first = result[0]
-            if not first.get("success", True):
-                raise RuntimeError(json.dumps(first, ensure_ascii=False)[:1000])
-            return first.get("results") or []
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
-            last_error = RuntimeError(f"D1 HTTP {exc.code}: {detail[:1200]}")
-            retryable = exc.code in D1_RETRYABLE_HTTP_CODES
-        except urllib.error.URLError as exc:
-            last_error = RuntimeError(f"D1 transport error: {exc.reason}")
-            retryable = True
-        if not retryable or attempt + 1 >= D1_MAX_ATTEMPTS:
-            raise last_error
-        D1_STATS["retries"] += 1
-        time.sleep(2**attempt)
-    raise last_error or RuntimeError("D1 request failed")
+    normalized = str(domain or "").strip().lower()
+    is_write = _is_write_sql(sql)
+    if normalized:
+        client = client_for_domain(D1DataDomain(normalized))
+        if is_write:
+            res = client.execute(sql, params=params, timeout=30.0)
+            return list(res.get("results") or [])
+        return list(client.query(sql, params=params, timeout=30.0))
+    if is_write:
+        res = d1_client.execute(sql, params=params, timeout=30.0)
+        return list(res.get("results") or [])
+    return list(d1_client.query(sql, params=params, timeout=30.0))
 
 
 def chunks(rows: list[dict[str, Any]], columns_per_row: int) -> list[list[dict[str, Any]]]:
@@ -637,36 +672,43 @@ def upsert_external(rows: list[dict[str, Any]]) -> None:
         "spam_filter_status", "accepted", "packet_checksum", "raw_json",
     )
     unique_rows = dedupe_rows(rows, ("source_id", "source_url", "published_at"))
+    # Bounded per-batch PG transaction (max 6 rows/tx <= 250, SET LOCAL lock_timeout = '5s')
+    # acquiring the EXACT SAME advisory lock as tools/finlab_v4_remote_backfill.py:
+    # SELECT pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert')).
     for batch in chunks(unique_rows, len(columns)):
         values = ", ".join(["(" + ", ".join(["?"] * len(columns)) + ")"] * len(batch))
         params = [row.get(column) for row in batch for column in columns]
-        d1(
-            f"""
-            WITH incoming ({", ".join(columns)}) AS (
-              VALUES {values}
+        with with_domain_transaction(
+            "market",
+            [advisory_lock("market", EXTERNAL_EVIDENCE_ADVISORY_LOCK_KEY, hash_fn="hashtext")],
+        ):
+            d1(
+                f"""
+                WITH incoming ({", ".join(columns)}) AS (
+                  VALUES {values}
+                )
+                INSERT INTO external_evidence_items (
+                  source_id, source_kind, title, published_at, source_url, symbols_json, themes_json,
+                  allowed_use, decision_effect, source_quality_score, entity_linking_confidence,
+                  spam_filter_status, accepted, packet_checksum, raw_json
+                )
+                SELECT i.source_id, i.source_kind, i.title, i.published_at, i.source_url,
+                       i.symbols_json, i.themes_json, i.allowed_use, i.decision_effect,
+                       i.source_quality_score, i.entity_linking_confidence, i.spam_filter_status,
+                       i.accepted, i.packet_checksum, i.raw_json
+                  FROM incoming i
+                 WHERE NOT EXISTS (
+                   SELECT 1
+                     FROM external_evidence_items existing
+                    WHERE existing.source_id = i.source_id
+                      AND existing.source_url = i.source_url
+                      AND existing.published_at = i.published_at
+                    LIMIT 1
+                 )
+                """,
+                params,
+                domain="market",
             )
-            INSERT INTO external_evidence_items (
-              source_id, source_kind, title, published_at, source_url, symbols_json, themes_json,
-              allowed_use, decision_effect, source_quality_score, entity_linking_confidence,
-              spam_filter_status, accepted, packet_checksum, raw_json
-            )
-            SELECT i.source_id, i.source_kind, i.title, i.published_at, i.source_url,
-                   i.symbols_json, i.themes_json, i.allowed_use, i.decision_effect,
-                   i.source_quality_score, i.entity_linking_confidence, i.spam_filter_status,
-                   i.accepted, i.packet_checksum, i.raw_json
-              FROM incoming i
-             WHERE NOT EXISTS (
-               SELECT 1
-                 FROM external_evidence_items existing
-                WHERE existing.source_id = i.source_id
-                  AND existing.source_url = i.source_url
-                  AND existing.published_at = i.published_at
-                LIMIT 1
-             )
-            """,
-            params,
-            domain="market",
-        )
         D1_STATS["write_batches"] += 1
         D1_STATS["rows_submitted"] += len(batch)
 
@@ -863,7 +905,17 @@ def build_materialization_receipt(
     }
 
 
-def main() -> dict[str, Any]:
+_DEFAULT_D1 = d1
+
+
+def main(*, kv_reader: Callable[[str], str | None] | None = None) -> dict[str, Any]:
+    if kv_reader is not None or d1 is _DEFAULT_D1:
+        with external_evidence_routing_scope(kv_reader=kv_reader):
+            return _run_main()
+    return _run_main()
+
+
+def _run_main() -> dict[str, Any]:
     started = time.perf_counter()
     reset_d1_stats()
     d1("SELECT 1 AS ok", domain="core")

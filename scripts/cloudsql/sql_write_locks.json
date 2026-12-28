@@ -263,6 +263,104 @@
       "sql_contains": "INSERT INTO canonical_regime_context_daily",
       "lock": "single_row",
       "rationale": "Single-row PK(date, dataset, field, category, source) upsert on market.canonical_regime_context_daily; inspects no other rows."
+    },
+    {
+      "file": "tools/materialize_external_evidence_once.py",
+      "sql_contains": "FROM external_evidence_items existing",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "EXTERNAL_EVIDENCE_LOCK_TIMEOUT_PG_SQL",
+        "EXTERNAL_EVIDENCE_ADVISORY_LOCK_PG_SQL",
+        "market:external_evidence_items:upsert",
+        "with_domain_transaction"
+      ],
+      "rationale": "Card #1027: aligned byte-for-byte with tools/finlab_v4_remote_backfill.py. market.external_evidence_items lacks UNIQUE(source_id, source_url, published_at), so each bounded <=6-row batch acquires pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert')) under SET LOCAL lock_timeout = '5s' inside with_domain_transaction."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM scheduler_execution_tickets_v1 WHERE rowid IN",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:scheduler_execution_tickets_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "OPS_SCHEDULER_TICKETS_CLEANUP_LOCK_KEY",
+        "ops:scheduler_execution_tickets_cleanup",
+        "withDomainTransaction"
+      ],
+      "rationale": "Card #1027: bounded 250-row subquery DELETE on ops.scheduler_execution_tickets_v1 (45d path in weekly-cleanup) serialized via ops:scheduler_execution_tickets_cleanup advisory xact lock under 5s lock_timeout inside withDomainTransaction."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM scheduler_execution_tickets_v1 WHERE expires_at < CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:scheduler_execution_tickets_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "OPS_SCHEDULER_TICKETS_CLEANUP_LOCK_KEY",
+        "ops:scheduler_execution_tickets_cleanup",
+        "withDomainTransaction"
+      ],
+      "rationale": "Card #1027: 400d fallback terminal DELETE on ops.scheduler_execution_tickets_v1 (weekly-cleanup) shares ops:scheduler_execution_tickets_cleanup advisory xact lock with the 45d path inside withDomainTransaction."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_retention_noop_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "OPS_DATA_RETENTION_NOOP_CLEANUP_LOCK_KEY",
+        "ops:data_retention_noop_cleanup",
+        "withDomainTransaction"
+      ],
+      "rationale": "Card #1027: select-then-delete noop cleanup of ops.data_retention_run_items (weekly-cleanup, <=250 rows/batch) runs SELECT + batch DELETE in one PG tx under ops:data_retention_noop_cleanup advisory xact lock."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM data_retention_runs WHERE run_id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_retention_noop_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "OPS_DATA_RETENTION_NOOP_CLEANUP_LOCK_KEY",
+        "ops:data_retention_noop_cleanup",
+        "withDomainTransaction"
+      ],
+      "rationale": "Card #1027: select-then-delete noop cleanup of ops.data_retention_runs (weekly-cleanup, <=250 rows/batch) runs SELECT + batch DELETE in one PG tx under shared ops:data_retention_noop_cleanup advisory xact lock."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM alert_notifications WHERE created_at < datetime('now', '-1 year')",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:alert_notifications:weekly_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "WEEKLY_CLEANUP_ALERT_NOTIFICATIONS_LOCK_KEY",
+        "core:alert_notifications:weekly_cleanup",
+        "withDomainTransaction"
+      ],
+      "rationale": "Card #1027: weekly-cleanup 1-year retention DELETE on core.alert_notifications wrapped in withDomainTransaction under core:alert_notifications:weekly_cleanup advisory xact lock (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM intraday_minute_bars WHERE trade_date < date('now', '-90 days')",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:intraday_minute_bars:weekly_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "WEEKLY_CLEANUP_INTRADAY_BARS_LOCK_KEY",
+        "market:intraday_minute_bars:weekly_cleanup",
+        "withDomainTransaction"
+      ],
+      "rationale": "Card #1027: weekly-cleanup 90-day retention DELETE on market.intraday_minute_bars wrapped in withDomainTransaction under market:intraday_minute_bars:weekly_cleanup advisory xact lock (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperKellyCalibration.ts",
+      "sql_contains": "INSERT INTO paper_kelly_calibration_head_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:kelly_calibration:refresh', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "PAPER_KELLY_CALIBRATION_LOCK_KEY",
+        "paper:kelly_calibration:refresh",
+        "withDomainTransaction"
+      ],
+      "rationale": "Card #1027: weekly-cleanup closure calls refreshPaperKellyCalibration; wraps multi-table runs/artifacts/head batch upsert + readback verification in one PG tx under paper:kelly_calibration:refresh advisory xact lock."
     }
   ]
 }

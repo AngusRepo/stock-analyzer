@@ -43,6 +43,12 @@ def _parse_last_json(stdout: str) -> dict[str, Any]:
 
 
 def _ensure_materializer_env() -> None:
+    from services.pg_d1_adapter import resolve_pg_domain_if_routed
+
+    market_pg = resolve_pg_domain_if_routed(domain="market", entry_hint="external_evidence.router")
+    core_pg = resolve_pg_domain_if_routed(domain="core", entry_hint="external_evidence.router")
+    if market_pg == "market" and core_pg == "core":
+        return
     missing = [name for name in ("CF_ACCOUNT_ID", "CF_D1_DB_ID", "CF_API_TOKEN") if not os.environ.get(name)]
     if missing:
         raise HTTPException(status_code=409, detail=f"missing external evidence D1 env: {', '.join(missing)}")

@@ -86,24 +86,19 @@ def evaluate_apps(apps: list[dict[str, Any]], now: datetime) -> list[dict[str, A
 
 def _write_system_log(level: str, message: str, meta: dict[str, Any]) -> None:
     """One ops system_logs row, same shape as the Worker's writeSystemLog (SystemStatusBar
-    reads it). A single attempt: the retrying D1 client could land duplicate warn rows."""
-    import httpx
-    from services import d1_client
+    reads it). Routed through shared DomainD1Client (PG or D1 via db:routing:v1:ops) with
+    max_attempts=1 so D1 retries never land duplicate warn rows."""
     from services.allocator_contract_guard import allocator_contract_guard_enabled
-    from services.d1_domain_client import D1DataDomain, database_id_for_domain
+    from services.d1_domain_client import D1DataDomain, client_for_domain
     if allocator_contract_guard_enabled():  # the same no-write guard DomainD1Client honours
         return
-    if not d1_client.CF_ACCOUNT_ID or not d1_client.CF_API_TOKEN:
-        raise RuntimeError('system_logs insert skipped: CF env unset')
-    url = (f'https://api.cloudflare.com/client/v4/accounts/{d1_client.CF_ACCOUNT_ID}'
-           f'/d1/database/{database_id_for_domain(D1DataDomain.OPS)}/query')
-    response = httpx.post(url, timeout=10.0, headers={'Authorization': f'Bearer {d1_client.CF_API_TOKEN}'}, json={
-        'sql': "INSERT INTO system_logs (level, cron_name, message, meta, created_at) "
-               "VALUES (?, ?, ?, ?, datetime('now'))",
-        'params': [level, CRON_NAME, message, json.dumps(meta)],
-    })
-    if response.status_code != 200 or not response.json().get('success'):
-        raise RuntimeError(f'system_logs insert failed: HTTP {response.status_code}')
+    client_for_domain(D1DataDomain.OPS).execute(
+        "INSERT INTO system_logs (level, cron_name, message, meta, created_at) "
+        "VALUES (?, ?, ?, ?, datetime('now'))",
+        [level, CRON_NAME, message, json.dumps(meta)],
+        timeout=10.0,
+        max_attempts=1,
+    )
 
 
 def run_inventory(

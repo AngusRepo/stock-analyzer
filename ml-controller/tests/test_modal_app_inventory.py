@@ -75,12 +75,16 @@ def test_system_log_is_one_unretried_ops_insert(monkeypatch):
 
     class Response:
         status_code = 503
+        text = '{"success": false}'
+        content = b'{"success": false}'
+        headers = {}
 
         def json(self):
             return {'success': False}
     monkeypatch.setattr(d1_client, 'CF_ACCOUNT_ID', 'TEST_ACCOUNT')
     monkeypatch.setattr(d1_client, 'CF_API_TOKEN', 'TEST_ONLY')
-    monkeypatch.setattr(d1_domain_client, 'database_id_for_domain', lambda domain: f'db-{domain.value}')
+    monkeypatch.setattr(d1_client, 'CF_D1_DB_ID', 'db-legacy')
+    monkeypatch.setattr(d1_domain_client, 'database_id_for_domain', lambda domain, **_kw: f'db-{domain.value}')
     monkeypatch.setattr(httpx, 'post', lambda url, **kw: calls.append((url, kw['json'])) or Response())
     with pytest.raises(RuntimeError, match='HTTP 503'):
         inventory._write_system_log('warn', 'msg', {'k': 1})

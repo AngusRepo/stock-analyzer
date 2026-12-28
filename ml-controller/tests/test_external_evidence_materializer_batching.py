@@ -73,34 +73,39 @@ def test_materializer_batches_d1_writes_under_parameter_limit(monkeypatch) -> No
 
 
 def test_d1_retries_transient_transport_failure(monkeypatch) -> None:
+    import httpx
+    from services import d1_client
+
     module = load_materializer(monkeypatch)
     attempts = 0
 
     class Response:
-        def __enter__(self):
-            return self
+        status_code = 200
+        text = '{"success":true,"result":[{"success":true,"results":[{"ok":1}]}]}'
+        content = b'{"success":true,"result":[{"success":true,"results":[{"ok":1}]}]}'
+        headers: dict[str, str] = {}
 
-        def __exit__(self, *_args):
-            return False
+        def json(self):
+            return {"success": True, "result": [{"success": True, "results": [{"ok": 1}]}]}
 
-        def read(self):
-            return b'{"success":true,"result":[{"success":true,"results":[{"ok":1}]}]}'
-
-    def fake_urlopen(*_args, **_kwargs):
+    def fake_post(*_args, **_kwargs):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            raise urllib.error.URLError("temporary")
+            raise httpx.ConnectError("temporary")
         return Response()
 
-    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(d1_client, "CF_ACCOUNT_ID", "test-account")
+    monkeypatch.setattr(d1_client, "CF_D1_DB_ID", "test-db")
+    monkeypatch.setattr(d1_client, "CF_API_TOKEN", "test-token")
+    monkeypatch.setattr(d1_client, "pooled_http_client", lambda *_a, **_kw: None)
+    monkeypatch.setattr(d1_client, "_sleep_before_retry", lambda _attempt: None)
+    monkeypatch.setattr(httpx, "post", fake_post)
     module.reset_d1_stats()
 
     assert module.d1("SELECT 1") == [{"ok": 1}]
     assert module.D1_STATS["logical_queries"] == 1
-    assert module.D1_STATS["http_attempts"] == 2
-    assert module.D1_STATS["retries"] == 1
+    assert attempts == 2
 
 
 def test_source_quality_freshness_is_relative_to_as_of_date(monkeypatch) -> None:

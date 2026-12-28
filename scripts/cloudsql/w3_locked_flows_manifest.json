@@ -47,10 +47,10 @@
     }
   },
   "summary": {
-    "total_locked_flows_audited": 141,
+    "total_locked_flows_audited": 144,
     "total_raw_non_single_row_rules_audited": 302,
-    "wired_flows_count": 71,
-    "wired_files_count": 52,
+    "wired_flows_count": 77,
+    "wired_files_count": 54,
     "wired_files": [
       "ml-controller/routers/finlab.py",
       "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
@@ -63,6 +63,7 @@
       "ml-controller/services/verify_service.py",
       "ml-controller/services/workers_ai_debate_budget.py",
       "tools/finlab_v4_remote_backfill.py",
+      "tools/materialize_external_evidence_once.py",
       "worker/src/lib/allocatorEvFeatureArchive.ts",
       "worker/src/lib/artifactExpiry.ts",
       "worker/src/lib/artifactLifecycle.ts",
@@ -78,6 +79,7 @@
       "worker/src/lib/opbNavRetirement.ts",
       "worker/src/lib/paperEntryTasks.ts",
       "worker/src/lib/paperExitTasks.ts",
+      "worker/src/lib/paperKellyCalibration.ts",
       "worker/src/lib/paperMarketData.ts",
       "worker/src/lib/paperSecondBreakoutState.ts",
       "worker/src/lib/paperSellTransaction.ts",
@@ -108,11 +110,11 @@
     "by_domain": {
       "ops": {
         "total": 35,
-        "wired_in_w3": 22
+        "wired_in_w3": 24
       },
       "paper": {
-        "total": 20,
-        "wired_in_w3": 9
+        "total": 21,
+        "wired_in_w3": 10
       },
       "learning": {
         "total": 62,
@@ -123,12 +125,12 @@
         "wired_in_w3": 1
       },
       "market": {
-        "total": 12,
-        "wired_in_w3": 10
+        "total": 13,
+        "wired_in_w3": 12
       },
       "core": {
-        "total": 11,
-        "wired_in_w3": 8
+        "total": 12,
+        "wired_in_w3": 9
       }
     }
   },
@@ -336,16 +338,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1027",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?",
       "rationale": "Select-then-delete noop cleanup of ops.data_retention_run_items; advisory xact lock with 5s lock_timeout + standalone FOR UPDATE row lock prevent concurrent delete/update races.",
-      "deferral_category": "deferred_post_w3_retention_archive_migration",
-      "deferral_rationale": "排程／呼叫來源：Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup，且受 isOpsMaintenanceGateActive(data_retention_run_items_noop, 30d) 閘控。1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。",
-      "caller_or_schedule": "Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup，且受 isOpsMaintenanceGateActive(data_retention_run_items_noop, 30d) 閘控",
-      "runs_on_2027_01_11": false,
-      "runs_on_2027_01_11_reason": "1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。"
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "O4_BATCH_LIMIT = 250",
+        "note": "Each bounded <=250-row SELECT + DELETE batch on data_retention_run_items / data_retention_runs runs in one PG tx under ops:data_retention_noop_cleanup."
+      }
     },
     {
       "flow_id": "ops:localMaintenance:051",
@@ -358,16 +361,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1027",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "DELETE FROM scheduler_execution_tickets_v1 WHERE expires_at < CURRENT_TIMESTAMP",
       "rationale": "400d fallback content-checked DELETE on ops.scheduler_execution_tickets_v1; shares ops:scheduler_execution_tickets_cleanup advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock with the 45d path.",
-      "deferral_category": "deferred_post_w3_retention_archive_migration",
-      "deferral_rationale": "排程／呼叫來源：Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup。1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。",
-      "caller_or_schedule": "Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup",
-      "runs_on_2027_01_11": false,
-      "runs_on_2027_01_11_reason": "1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。"
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "O4_BATCH_LIMIT = 250",
+        "note": "Both 45d bounded 250-row subquery DELETE and 400d fallback DELETE on ops.scheduler_execution_tickets_v1 run inside withDomainTransaction under ops:scheduler_execution_tickets_cleanup."
+      }
     },
     {
       "flow_id": "ops:maintenanceLease:053",
@@ -1521,16 +1525,18 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1027",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-core-batch1",
       "sample_sql_contains": "FROM external_evidence_items existing",
       "rationale": "market.external_evidence_items has no UNIQUE(source_id, source_url, published_at); transaction must acquire UPSERT_EXTERNAL_LOCK_PG_SQL with key 'market:external_evidence_items:upsert' first under lock_timeout='5s' to prevent concurrent READ COMMITTED NOT EXISTS duplicate inserts.",
-      "deferral_category": "daily_unwired_blocks_market_cutover",
-      "deferral_rationale": "排程／呼叫來源：Cloud Scheduler external-evidence（15 15 * * 1-5 UTC = 交易日 TW 23:15）-> durableSchedulerTask.ts:344 -> controllerResearchWorkflows.ts:1534 -> ml-controller/routers/external_evidence.py:88。1/11（一）TW 23:15 會跑，寫入 market 域。工具自己組 D1 REST 網址，不經 d1_client：market 切換後仍會寫到舊 D1，PG 拿不到。market 切換前必須改接。",
-      "caller_or_schedule": "Cloud Scheduler external-evidence（15 15 * * 1-5 UTC = 交易日 TW 23:15）-> durableSchedulerTask.ts:344 -> controllerResearchWorkflows.ts:1534 -> ml-controller/routers/external_evidence.py:88",
-      "runs_on_2027_01_11": true,
-      "runs_on_2027_01_11_reason": "1/11（一）TW 23:15 會跑，寫入 market 域。工具自己組 D1 REST 網址，不經 d1_client：market 切換後仍會寫到舊 D1，PG 拿不到。market 切換前必須改接。"
+      "lock_key_literal": "market:external_evidence_items:upsert",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 6,
+        "max_tx_duration_ms": 5000,
+        "constant": "chunks(unique_rows, 15) = 90 // 15 = 6 rows per PG tx",
+        "note": "Each bounded 6-row batch acquires pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert')) matching tools/finlab_v4_remote_backfill.py byte-for-byte."
+      }
     },
     {
       "flow_id": "learning:allocatorEvDailyLifecycle:033",
@@ -3034,6 +3040,57 @@
         "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
         "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
       }
+    },
+    {
+      "flow_id": "core:localMaintenance:alert_notifications_weekly_cleanup",
+      "file": "worker/src/lib/localMaintenance.ts",
+      "runtime": "worker",
+      "domain": "core",
+      "global_lock_order_rank": 5,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('core:alert_notifications:weekly_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1027",
+      "wired_in_w3": true,
+      "source_batch": "card-1027-weekly-cleanup",
+      "sample_sql_contains": "DELETE FROM alert_notifications WHERE created_at < datetime('now', '-1 year')",
+      "rationale": "Card #1027: weekly-cleanup 1-year retention DELETE on core.alert_notifications wrapped in withDomainTransaction under core:alert_notifications:weekly_cleanup."
+    },
+    {
+      "flow_id": "market:localMaintenance:intraday_minute_bars_weekly_cleanup",
+      "file": "worker/src/lib/localMaintenance.ts",
+      "runtime": "worker",
+      "domain": "market",
+      "global_lock_order_rank": 4,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('market:intraday_minute_bars:weekly_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1027",
+      "wired_in_w3": true,
+      "source_batch": "card-1027-weekly-cleanup",
+      "sample_sql_contains": "DELETE FROM intraday_minute_bars WHERE trade_date < date('now', '-90 days')",
+      "rationale": "Card #1027: weekly-cleanup 90-day retention DELETE on market.intraday_minute_bars wrapped in withDomainTransaction under market:intraday_minute_bars:weekly_cleanup."
+    },
+    {
+      "flow_id": "paper:paperKellyCalibration:refresh",
+      "file": "worker/src/lib/paperKellyCalibration.ts",
+      "runtime": "worker",
+      "domain": "paper",
+      "global_lock_order_rank": 1,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('paper:kelly_calibration:refresh', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1027",
+      "wired_in_w3": true,
+      "source_batch": "card-1027-weekly-cleanup",
+      "sample_sql_contains": "INSERT INTO paper_kelly_calibration_head_v1",
+      "rationale": "Card #1027: weekly-cleanup closure calls refreshPaperKellyCalibration; wraps multi-table runs/artifacts/head batch upsert + readback verification in one PG tx under paper:kelly_calibration:refresh."
     }
   ],
   "card_1010_pack_b": {

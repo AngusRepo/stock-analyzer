@@ -1,5 +1,8 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+
+export const PAPER_KELLY_CALIBRATION_LOCK_KEY = 'paper:kelly_calibration:refresh'
 
 export const PAPER_KELLY_CALIBRATION_VERSION = 'paper-kelly-pav-v1' as const
 export const PAPER_KELLY_MIN_OBSERVATIONS = 60
@@ -440,13 +443,20 @@ export async function refreshPaperKellyCalibration(
       WHERE paper_kelly_calibration_head_v1.knowledge_cutoff_date <= excluded.knowledge_cutoff_date
     `).bind(result.runId, result.artifact.artifactId, result.artifact.payloadChecksum, input.knowledgeCutoffDate))
   }
-  await db.batch(statements)
-  const readback = await db.prepare(`
-    SELECT r.status, r.artifact_checksum, COUNT(a.artifact_id) artifact_count
-      FROM paper_kelly_calibration_runs_v1 r
-      LEFT JOIN paper_kelly_calibration_artifacts_v1 a ON a.run_id=r.run_id
-     WHERE r.run_id=? GROUP BY r.run_id
-  `).bind(result.runId).first<{ status: string; artifact_checksum: string; artifact_count: number | string }>()
+  const readback = await withDomainTransaction(
+    db,
+    'paper',
+    [advisoryLock('paper', PAPER_KELLY_CALIBRATION_LOCK_KEY)],
+    async () => {
+      await db.batch(statements)
+      return db.prepare(`
+        SELECT r.status, r.artifact_checksum, COUNT(a.artifact_id) artifact_count
+          FROM paper_kelly_calibration_runs_v1 r
+          LEFT JOIN paper_kelly_calibration_artifacts_v1 a ON a.run_id=r.run_id
+         WHERE r.run_id=? GROUP BY r.run_id
+      `).bind(result.runId).first<{ status: string; artifact_checksum: string; artifact_count: number | string }>()
+    },
+  )
   const expectedArtifactCount = result.artifact ? 1 : 0
   if (readback?.status !== result.status || readback.artifact_checksum !== artifactChecksum
     || Number(readback.artifact_count) !== expectedArtifactCount) {

@@ -113,7 +113,9 @@ export async function runWeeklyICAudit(env: Bindings) {
       INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
     `).bind(feature, row.ic_mean ?? row.ic ?? null, row.ic_std ?? null, row.icir ?? null, row.ic_trend ?? null, row.effective ? 1 : 0)
-      .run().catch(() => {})
+      .run().catch((e: unknown) => {
+        if (e instanceof PgD1AdapterError || e instanceof PgSqlMissingError) throw e
+      })
   }
 }
 
@@ -201,6 +203,12 @@ export const O4_BATCH_LIMIT = 250
 export const O4_DEFAULT_MAX_BATCHES = 40
 export const O4_DEFAULT_BUDGET_MS = 15_000
 
+/** Canonical PG advisory lock keys for weekly-cleanup bounded deletes (Card #1027). */
+export const WEEKLY_CLEANUP_ALERT_NOTIFICATIONS_LOCK_KEY = 'core:alert_notifications:weekly_cleanup'
+export const WEEKLY_CLEANUP_INTRADAY_BARS_LOCK_KEY = 'market:intraday_minute_bars:weekly_cleanup'
+export const OPS_SCHEDULER_TICKETS_CLEANUP_LOCK_KEY = 'ops:scheduler_execution_tickets_cleanup'
+export const OPS_DATA_RETENTION_NOOP_CLEANUP_LOCK_KEY = 'ops:data_retention_noop_cleanup'
+
 /**
  * O-4 (F4): bounded batch loop for 45d terminal scheduler_execution_tickets_v1 cleanup.
  * At 250 rows/batch × up to 40 batches (10,000 rows/run within budgetMs), clears weekly
@@ -221,7 +229,12 @@ export async function runOpsTicketTerminal45dCleanup(
       budgetExhausted = true
       break
     }
-    const result = await opsDb.prepare(O4_TICKET_TERMINAL_45D_SQL).run()
+    const result = await withDomainTransaction(
+      opsDb,
+      'ops',
+      [advisoryLock('ops', OPS_SCHEDULER_TICKETS_CLEANUP_LOCK_KEY)],
+      () => opsDb.prepare(O4_TICKET_TERMINAL_45D_SQL).run(),
+    )
     const changed = Number(result.meta?.changes ?? 0)
     batches += 1
     deletedTickets += changed
@@ -252,17 +265,26 @@ export async function runOpsNoopRetentionCleanup(
       budgetExhausted = true
       break
     }
-    const itemRows = (await opsDb.prepare(O4_NOOP_ITEMS_SELECT_SQL)
-      .bind(itemCutoffUtc, limit)
-      .all<{ run_id: string; dataset_id: string }>()).results ?? []
-    if (!itemRows.length) break
-    const res = await opsDb.batch(
-      itemRows.map((r) => opsDb.prepare('DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?').bind(r.run_id, r.dataset_id)),
+    const batchResult = await withDomainTransaction(
+      opsDb,
+      'ops',
+      [advisoryLock('ops', OPS_DATA_RETENTION_NOOP_CLEANUP_LOCK_KEY)],
+      async () => {
+        const itemRows = (await opsDb.prepare(O4_NOOP_ITEMS_SELECT_SQL)
+          .bind(itemCutoffUtc, limit)
+          .all<{ run_id: string; dataset_id: string }>()).results ?? []
+        if (!itemRows.length) return { selected: 0, changed: 0 }
+        const res = await opsDb.batch(
+          itemRows.map((r) => opsDb.prepare('DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?').bind(r.run_id, r.dataset_id)),
+        )
+        const changed = res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+        return { selected: itemRows.length, changed }
+      },
     )
-    const changed = res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
-    deletedItems += changed
+    if (batchResult.selected === 0) break
+    deletedItems += batchResult.changed
     itemBatches += 1
-    if (itemRows.length < limit) break
+    if (batchResult.selected < limit) break
   }
 
   let deletedRuns = 0
@@ -273,19 +295,27 @@ export async function runOpsNoopRetentionCleanup(
       budgetExhausted = true
       break
     }
-    let batchDeleted = 0
-    for (const policyId of policies) {
-      if (batchDeleted >= limit) break
-      const remaining = limit - batchDeleted
-      const runRows = (await opsDb.prepare(O4_NOOP_RUNS_SELECT_SQL)
-        .bind(policyId, runCutoffDate, remaining)
-        .all<{ run_id: string }>()).results ?? []
-      if (!runRows.length) continue
-      const res = await opsDb.batch(
-        runRows.map((r) => opsDb.prepare('DELETE FROM data_retention_runs WHERE run_id=?').bind(r.run_id)),
-      )
-      batchDeleted += res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
-    }
+    const batchDeleted = await withDomainTransaction(
+      opsDb,
+      'ops',
+      [advisoryLock('ops', OPS_DATA_RETENTION_NOOP_CLEANUP_LOCK_KEY)],
+      async () => {
+        let deletedInBatch = 0
+        for (const policyId of policies) {
+          if (deletedInBatch >= limit) break
+          const remaining = limit - deletedInBatch
+          const runRows = (await opsDb.prepare(O4_NOOP_RUNS_SELECT_SQL)
+            .bind(policyId, runCutoffDate, remaining)
+            .all<{ run_id: string }>()).results ?? []
+          if (!runRows.length) continue
+          const res = await opsDb.batch(
+            runRows.map((r) => opsDb.prepare('DELETE FROM data_retention_runs WHERE run_id=?').bind(r.run_id)),
+          )
+          deletedInBatch += res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+        }
+        return deletedInBatch
+      },
+    )
     if (batchDeleted === 0) break
     deletedRuns += batchDeleted
     runBatches += 1
@@ -303,9 +333,20 @@ export async function runOpsNoopRetentionCleanup(
 export async function runWeeklyCleanup(env: Bindings): Promise<MaintenanceRunResult> {
   console.log('[CleanupV2] Starting ownership-safe weekly cleanup...')
   const tasks: MaintenanceTaskResult[] = []
-  const run = async (task: string, db: D1Database, sql: string): Promise<void> => {
+  const runLocked = async (
+    task: string,
+    db: D1Database,
+    sql: string,
+    domain: 'core' | 'market' | 'ops',
+    lockKey: string,
+  ): Promise<void> => {
     try {
-      const result = await db.prepare(sql).run()
+      const result = await withDomainTransaction(
+        db,
+        domain,
+        [advisoryLock(domain, lockKey)],
+        () => db.prepare(sql).run(),
+      )
       tasks.push({ task, ok: true, changed: Number(result.meta?.changes ?? 0) })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -316,15 +357,19 @@ export async function runWeeklyCleanup(env: Bindings): Promise<MaintenanceRunRes
 
   // Canonical price/chip/history, predictions, factors and technical rows are
   // excluded. Producers must archive and verify R2 before enqueueing a scrub.
-  await run(
+  await runLocked(
     'alert_notifications_ephemeral',
     databaseForDataDomain(env, 'core'),
     "DELETE FROM alert_notifications WHERE created_at < datetime('now', '-1 year')",
+    'core',
+    WEEKLY_CLEANUP_ALERT_NOTIFICATIONS_LOCK_KEY,
   )
-  await run(
+  await runLocked(
     'intraday_minute_bar_continuity_90d',
     databaseForDataDomain(env, 'market'),
     "DELETE FROM intraday_minute_bars WHERE trade_date < date('now', '-90 days')",
+    'market',
+    WEEKLY_CLEANUP_INTRADAY_BARS_LOCK_KEY,
   )
   const opsDb = databaseForDataDomain(env, 'ops')
   const ticketGate45d = await isOpsMaintenanceGateActive(opsDb, 'scheduler_execution_tickets_v1', 45, 'days')
@@ -338,12 +383,14 @@ export async function runWeeklyCleanup(env: Bindings): Promise<MaintenanceRunRes
       console.error('[CleanupV2] scheduler_execution_ticket_terminal_45d failed:', error)
     }
   } else {
-    await run(
+    await runLocked(
       'scheduler_execution_ticket_terminal_400d',
       opsDb,
       `DELETE FROM scheduler_execution_tickets_v1
         WHERE expires_at < CURRENT_TIMESTAMP
           AND status IN ('success','error','skipped','blocked')`,
+      'ops',
+      OPS_SCHEDULER_TICKETS_CLEANUP_LOCK_KEY,
     )
   }
 

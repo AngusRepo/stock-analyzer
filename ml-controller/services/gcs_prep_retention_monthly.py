@@ -26,7 +26,7 @@ Two-step review-first contract (all fail-closed -> 0 objects deleted):
        manifests, D1 + GCS cohort manifests) and GCS prep objects must match the approved
        `{(name, generation)}` set exactly (never delete an intersection).
      - Hard cap <= 60 runs AND <= 60 GB, bucket soft-delete >= 604800s, and shared monthly
-       training freeze guard (terminal allowlist + >30d stale logging + non-zero dispatches).
+       training freeze guard (terminal allowlist + >14d stale logging + non-zero dispatches).
   4. Write-once bucket-name-free receipts archived to ops/gcs_prep_retention/runs/<run_id>/
      with retry + structured stdout fallback so post-delete failures never misreport deleted=0.
 """

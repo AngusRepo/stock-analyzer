@@ -2,7 +2,7 @@
 with two-step review-first execution (Wei 12/23 AQ: dry-run list by default;
 execute requires approved dry_run_candidates.json + sibling dry_run_report.json
 with as_of_date, sha256, keep_days parity, 14d expiry), D1 4-table non-empty
-probes + per-table hit counts, shared allowlist monthly freeze + >30d stale
+probes + per-table hit counts, shared allowlist monthly freeze + >14d stale
 logging + non-zero dispatch guard, soft-delete >= 7d + 403 redaction, 60 runs /
 60 GB hard ceiling, strict KV parsing, -pit-<version> sibling protection, and
 receipt retry with post-delete error reporting.
@@ -32,11 +32,12 @@ P = gpr.PREFIX
 
 
 class Blob:
-    def __init__(self, name, size=100, hold=False, text='', created=None, generation=7):
+    def __init__(self, name, size=100, hold=False, text='', created=None, updated=None, generation=7):
         self.name = name
         self.size = size
         self.generation = generation
         self.time_created = created
+        self.updated = updated
         self.temporary_hold = hold
         self.event_based_hold = False
         self.md5_hash = 'abc=='
@@ -321,6 +322,7 @@ class FakeBucket:
         self.prep = prep
         self.texts: dict[str, str] = {}
         self.blob_created: dict[str, datetime] = {}
+        self.blob_updated: dict[str, datetime] = {}
         self.uploaded: dict[str, bytes] = {}
         self.fail_upload_attempts: dict[str, int] = {}
         self.soft_delete_policy = (
@@ -337,7 +339,7 @@ class FakeBucket:
             return [Blob(n) for n in sorted(self.texts) if n.startswith(prefix) and n.endswith('/prep/manifest.json')]
         if prefix == gpr.COHORT_PREFIX:
             return [
-                Blob(n, created=self.blob_created.get(n))
+                Blob(n, created=self.blob_created.get(n), updated=self.blob_updated.get(n))
                 for n in sorted(self.texts)
                 if n.startswith(prefix)
             ]
@@ -544,7 +546,7 @@ def test_main_rejects_cap_override_above_ceiling_and_missing_args(monkeypatch):
     [
         ('walk_forward/oof_cohorts/c_colab/dispatch.json', {'status': 'external_requested', 'requested_at': '2026-10-30T00:00:00+00:00'}),
         ('walk_forward/oof_cohorts/c_modal/dispatch.json', {'status': 'dispatching', 'created_at': '2026-10-30T00:00:00+00:00'}),
-        ('walk_forward/oof_cohorts/c_spawn/dispatch.json', {'status': 'spawned', 'dispatched_at': '2026-10-15T00:00:00+00:00'}),
+        ('walk_forward/oof_cohorts/c_spawn/dispatch.json', {'status': 'spawned', 'dispatched_at': '2026-10-20T00:00:00+00:00'}),
         ('walk_forward/oof_cohorts/c_unknown/dispatch.json', {'status': 'running'}),
         ('walk_forward/oof_cohorts/c_missing/dispatch.json', {}),
         ('walk_forward/oof_cohorts/c1/full_fit/2026-10-30.json', {'status': 'external_requested', 'requested_at': '2026-10-30T01:00:00+00:00'}),
@@ -575,10 +577,11 @@ def test_freeze_guard_allows_terminal_allowlist_statuses(monkeypatch, status):
     assert info['checked_dispatches'] == 2 and info['checked_full_fit'] == 2 and info['stale_ignored'] == []
 
 
-def test_freeze_guard_ignores_stale_spawned_over_30_days_and_records_in_receipt(monkeypatch, tmp_path):
+def test_freeze_guard_ignores_stale_spawned_over_14_days_and_records_in_receipt(monkeypatch, tmp_path):
     bucket, query = prod_like(monkeypatch)
     pin_dir = make_pin_dir(tmp_path)
-    stale_started = (NOW_UTC - timedelta(days=45)).isoformat()
+    assert gpr.STALE_FREEZE_DAYS == 14
+    stale_started = (NOW_UTC - timedelta(days=15)).isoformat()
     stale_path = 'walk_forward/oof_cohorts/c_old_spawned/dispatch.json'
     bucket.texts[stale_path] = json.dumps({'status': 'spawned', 'dispatched_at': stale_started})
     dry = seed_approved_dry_run(bucket, query, pin_dir)
@@ -599,8 +602,66 @@ def test_freeze_guard_ignores_stale_spawned_over_30_days_and_records_in_receipt(
     assert res['mode'] == 'execute' and res['deleted_objects'] == 2
     assert len(res['stale_ignored_dispatches']) == 1
     assert res['stale_ignored_dispatches'][0]['path'] == stale_path
+    assert res['stale_ignored_dispatches'][0]['updated_at'] == stale_started
     receipt = json.loads(bucket.uploaded[res['execute_receipt_gcs_path']].decode('utf-8'))
     assert receipt['stale_ignored_dispatches'][0]['path'] == stale_path
+
+
+@pytest.mark.parametrize(
+    'case_name,payload,created_delta,updated_delta',
+    [
+        ('json_14d_plus_1s', {'status': 'spawned', 'updated_at': (NOW_UTC - timedelta(days=14, seconds=1)).isoformat()}, None, None),
+        ('json_dispatched_20d', {'status': 'spawned', 'dispatched_at': (NOW_UTC - timedelta(days=20)).isoformat()}, None, None),
+        ('blob_updated_only_41d', {'status': 'spawned'}, timedelta(days=41), timedelta(days=41)),
+        ('blob_updated_only_15d_no_created', {'status': 'spawned'}, None, timedelta(days=15)),
+    ],
+)
+def test_freeze_guard_does_not_block_spawned_older_than_14_days(
+    monkeypatch, case_name, payload, created_delta, updated_delta
+):
+    bucket, _ = prod_like(monkeypatch)
+    path = f'walk_forward/oof_cohorts/c_stale_{case_name}/dispatch.json'
+    bucket.texts[path] = json.dumps(payload)
+    if created_delta is not None:
+        bucket.blob_created[path] = NOW_UTC - created_delta
+    if updated_delta is not None:
+        bucket.blob_updated[path] = NOW_UTC - updated_delta
+    info = gpr.check_monthly_training_freeze(bucket, now=NOW_UTC)
+    assert len(info['stale_ignored']) == 1
+    assert info['stale_ignored'][0]['path'] == path
+    assert info['stale_ignored'][0]['status'] == 'spawned'
+
+
+@pytest.mark.parametrize(
+    'case_name,payload,created_delta,updated_delta',
+    [
+        ('json_exact_14d_boundary', {'status': 'spawned', 'updated_at': (NOW_UTC - timedelta(days=14)).isoformat()}, None, None),
+        ('json_updated_within_14d', {'status': 'spawned', 'updated_at': (NOW_UTC - timedelta(days=13, hours=23)).isoformat()}, None, None),
+        ('old_dispatched_but_recent_json_updated_at', {
+            'status': 'spawned',
+            'dispatched_at': (NOW_UTC - timedelta(days=45)).isoformat(),
+            'updated_at': (NOW_UTC - timedelta(days=3)).isoformat(),
+        }, None, None),
+        ('old_created_but_recent_blob_updated', {'status': 'spawned'}, timedelta(days=45), timedelta(days=5)),
+        ('old_json_dispatched_but_recent_blob_updated', {
+            'status': 'spawned',
+            'dispatched_at': (NOW_UTC - timedelta(days=45)).isoformat(),
+        }, timedelta(days=45), timedelta(days=2)),
+        ('missing_all_timestamps_fails_closed', {'status': 'spawned'}, None, None),
+    ],
+)
+def test_freeze_guard_blocks_spawned_updated_within_14_days_or_undated(
+    monkeypatch, case_name, payload, created_delta, updated_delta
+):
+    bucket, _ = prod_like(monkeypatch)
+    path = f'walk_forward/oof_cohorts/c_fresh_{case_name}/dispatch.json'
+    bucket.texts[path] = json.dumps(payload)
+    if created_delta is not None:
+        bucket.blob_created[path] = NOW_UTC - created_delta
+    if updated_delta is not None:
+        bucket.blob_updated[path] = NOW_UTC - updated_delta
+    with pytest.raises(gpr.PrepRetentionError, match='monthly_training_freeze_active'):
+        gpr.check_monthly_training_freeze(bucket, now=NOW_UTC)
 
 
 # ── r4 F1: Default Dry-Run & No Self-Scan-And-Execute ───────────────────────

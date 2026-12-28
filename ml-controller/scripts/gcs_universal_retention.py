@@ -34,7 +34,7 @@ Before --execute deletes anything, it additionally enforces:
   - monthly-training freeze guard (shared with gcs_prep_retention.py): every
     walk_forward/oof_cohorts/*/dispatch.json and full_fit/<YYYY-MM-DD>.json must be in an
     allowlisted terminal status (terminal_*, failed, external_abandoned, completed), except
-    stale non-terminal records started >30 days ago which are recorded in execute_receipt.json,
+    stale non-terminal records last updated >14 days ago which are recorded in execute_receipt.json,
 and writes bucket-name-free execute_receipt.json into --out-dir.
 
 If any reference source, manifest, or precondition cannot be verified, the script fails

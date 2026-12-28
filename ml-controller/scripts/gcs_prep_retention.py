@@ -24,7 +24,7 @@ per-run blast-radius cap:
   - monthly-training freeze guard (shared with gcs_universal_retention.py): every
     walk_forward/oof_cohorts/*/dispatch.json and walk_forward/oof_cohorts/*/full_fit/<YYYY-MM-DD>.json
     must be in an allowlisted terminal status (terminal_*, failed, external_abandoned, completed),
-    except stale non-terminal records started > 30 days ago which are logged in the receipt,
+    except stale non-terminal records last updated > 14 days ago which are logged in the receipt,
 and writes bucket-name-free execute_receipt.json into --out-dir.
 
 If any reference source is unreadable or returns 0 entries, or any precondition cannot be verified,
@@ -35,6 +35,8 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+
+_REAL_DATETIME = datetime
 import hashlib
 import json
 from pathlib import Path
@@ -54,7 +56,7 @@ MAX_KEEP_DAYS = 3650
 MIN_SOFT_DELETE_RETENTION_SECONDS = 604800
 MAX_CANDIDATE_RUNS = 60
 MAX_CANDIDATE_BYTES = 60_000_000_000
-STALE_FREEZE_DAYS = 30
+STALE_FREEZE_DAYS = 14
 KV_CONFIG_KEY = 'ops:gcs_prep_retention'
 ALLOWED_KV_KEYS = frozenset({'keep_days', 'dry_run'})
 GCS_RECEIPT_PREFIX = 'ops/gcs_prep_retention/runs/'
@@ -71,12 +73,13 @@ D1_NON_EMPTY_TABLES = (
 REQUIRED_PIN_FILES = ('active8_feature_sources.json',)
 TERMINAL_FREEZE_STATUSES = frozenset({'failed', 'external_abandoned', 'completed'})
 FREEZE_TIMESTAMP_KEYS = (
+    'updated_at',
+    'last_updated_at',
     'dispatched_at',
     'spawned_at',
     'requested_at',
     'started_at',
     'created_at',
-    'updated_at',
 )
 
 RUN_RE = re.compile(r'universal/oof_forward_prep_v2/([A-Za-z0-9._-]+)')
@@ -355,15 +358,30 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _to_utc_datetime(val: Any) -> datetime | None:
+    if isinstance(val, _REAL_DATETIME):
+        return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+    return _parse_iso_utc(val)
+
+
 def _extract_freeze_started_at(payload: dict[str, Any], blob: Any) -> datetime | None:
+    """Return the latest (most recent) update/activity timestamp across payload keys and GCS blob metadata.
+
+    Fail-closed toward recent activity: taking max() across JSON timestamps (`updated_at`,
+    `dispatched_at`, ...) and GCS object metadata (`blob.updated`, `blob.time_created`)
+    guarantees that a record created >14d ago but updated within 14d still blocks deletion,
+    while genuinely abandoned `spawned` records whose last update is >14d ago do not block.
+    """
+    candidates: list[datetime] = []
     for key in FREEZE_TIMESTAMP_KEYS:
         parsed = _parse_iso_utc(payload.get(key))
         if parsed is not None:
-            return parsed
-    created = getattr(blob, 'time_created', None)
-    if isinstance(created, datetime):
-        return created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created.astimezone(timezone.utc)
-    return None
+            candidates.append(parsed)
+    for attr in ('updated', 'time_created'):
+        parsed = _to_utc_datetime(getattr(blob, attr, None))
+        if parsed is not None:
+            candidates.append(parsed)
+    return max(candidates) if candidates else None
 
 
 def check_monthly_training_freeze(
@@ -383,7 +401,8 @@ def check_monthly_training_freeze(
     `completed`) blocks deletion — including Colab `external_requested`, Modal `dispatching`,
     `spawned`, `full_fit` ending in `blocked` (routers/walk_forward.py:1705, intentionally
     pausing that month's cleanup with an alert as the safe direction), or missing/unknown
-    status — UNLESS its start timestamp is strictly older than `stale_days` (default 30d),
+    status — UNLESS its latest update timestamp (max across JSON timestamp keys and GCS
+    `blob.updated`/`time_created`) is strictly older than `stale_days` (default 14d),
     in which case it is ignored and recorded in `stale_ignored` for the deletion receipt.
     """
     clock = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -433,6 +452,7 @@ def check_monthly_training_freeze(
             stale_ignored.append({
                 'path': path,
                 'status': str(status) if status is not None else None,
+                'updated_at': started_at.isoformat(),
                 'started_at': started_at.isoformat(),
                 'age_days': age_days,
             })

@@ -128,7 +128,7 @@ jobs:
 
   controller:
     needs: [plan, pg-migrate]
-    if: "!cancelled() && needs.plan.result == 'success' && (needs.pg-migrate.result == 'success' || needs.pg-migrate.result == 'skipped') && needs.plan.outputs.controller == 'true' && needs.plan.outputs.identity == 'reuse'"
+    if: "!cancelled() && needs.plan.result == 'success' && ((needs.pg-migrate.result == 'success' && needs.pg-migrate.outputs.status != '') || (needs.pg-migrate.result == 'skipped' && (vars.CD_PG_MIGRATE_ENABLED != 'true' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'deploy')))) && needs.plan.outputs.controller == 'true' && needs.plan.outputs.identity == 'reuse'"
     runs-on: ubuntu-latest
     environment: production
     # Worst case: build 46 min, scaler-window wait up to ~105 min, production turn, idle wait up to
@@ -706,6 +706,7 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/pg-migrate.yml
+    secrets: inherit
     with:
       mode: apply
       caller_unit: controller

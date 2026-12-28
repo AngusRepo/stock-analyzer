@@ -70,13 +70,15 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/pg-migrate.yml
+    # Environment secrets reach a called workflow only when the caller inherits.
+    secrets: inherit
     with:
       mode: apply
       caller_unit: cloudflare
 
   cloudflare:
     needs: [plan, pg-migrate]
-    if: "!cancelled() && needs.plan.result == 'success' && (needs.pg-migrate.result == 'success' || needs.pg-migrate.result == 'skipped') && (needs.plan.outputs.worker == 'true' || needs.plan.outputs.pages == 'true' || needs.plan.outputs.monitoring == 'true')"
+    if: "!cancelled() && needs.plan.result == 'success' && ((needs.pg-migrate.result == 'success' && needs.pg-migrate.outputs.status != '') || (needs.pg-migrate.result == 'skipped' && (vars.CD_PG_MIGRATE_ENABLED != 'true' || (needs.plan.outputs.worker != 'true' && needs.plan.outputs.monitoring != 'true')))) && (needs.plan.outputs.worker == 'true' || needs.plan.outputs.pages == 'true' || needs.plan.outputs.monitoring == 'true')"
     runs-on: ubuntu-latest
     environment: production
     # Up to 100 min waiting for a controller rollout that started first, then the deploy itself.

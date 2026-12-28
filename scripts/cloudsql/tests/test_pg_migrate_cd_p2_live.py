@@ -21,6 +21,7 @@ Covers on real PG16 (`CLOUDSQL_TEST_PG_DSN`, fail-closed — NEVER skips):
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 import pytest
@@ -95,6 +98,47 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false"]
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            inv_path = root / "scripts" / "cloudsql" / "all_sql_inventory.json"
+            inv_path.parent.mkdir(parents=True, exist_ok=True)
+            # Commit 1 (stale live service): worker still references learning.legacy_debate_old
+            inv_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "stockvision-cloudsql-p0-all-sql-inventory-v2",
+                        "statements": [
+                            {"file": "worker/src/routes/debate.ts", "runtime": "worker", "domain": "learning", "domains": ["learning"], "tables": ["legacy_debate_old"]},
+                            {"file": "worker/src/monitoring/ops.ts", "runtime": "monitoring_worker", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                            {"file": "ml-controller/services/repo.py", "runtime": "controller", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "v1-stale"], check=True)
+            sha_stale = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+            # Commit 2 (clean live services): none of worker/monitoring/controller reference legacy_debate_old
+            inv_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "stockvision-cloudsql-p0-all-sql-inventory-v2",
+                        "statements": [
+                            {"file": "worker/src/routes/health.ts", "runtime": "worker", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                            {"file": "worker/src/monitoring/ops.ts", "runtime": "monitoring_worker", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                            {"file": "ml-controller/services/repo.py", "runtime": "controller", "domain": "learning", "domains": ["learning"], "tables": ["active_tbl"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "v2-clean"], check=True)
+            sha_clean = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            clean_live_versions = {"worker": sha_clean, "monitoring": sha_clean, "controller": sha_clean}
+
             mroot = root / "scripts" / "cloudsql" / "pg_migrations"
             mig_path = _write_mig(
                 mroot,
@@ -105,6 +149,11 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
             )
             ret_path = root / "retired_domains.json"
             ret_path.write_text('["learning"]\n', encoding="utf-8")
+
+            archive_file = root / "legacy_debate_old.parquet"
+            archive_file.write_bytes(b"parquet-3-rows-exported-bytes")
+            archive_size = archive_file.stat().st_size
+            archive_sha = hashlib.sha256(archive_file.read_bytes()).hexdigest()
 
             fresh_end = (WEEKEND_UTC - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
             good_probe_script = root / "probe_ok.py"
@@ -124,12 +173,27 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1a. Live inspect-destructive reports exact row_count=3 and verified backup!
+            # 1a-0. Live inspect-destructive BLOCKS if any live service still uses the dropped table!
+            with self.assertRaises(pm.PgMigrateError) as ctx_live_in_use:
+                pm.cmd_inspect_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="learning/0091_drop_legacy_debate.sql",
+                    backup_probe_cmd=[sys.executable, str(good_probe_script)],
+                    live_service_versions={"worker": sha_stale, "monitoring": sha_clean, "controller": sha_clean},
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_live_in_use.exception.error_code, "destructive_table_still_in_use_live")
+
+            # 1a. Live inspect-destructive reports exact row_count=3, clean live services, and verified backup!
             insp = pm.cmd_inspect_destructive(
                 self.pg_spec,
                 repo_root=root,
                 target_file="learning/0091_drop_legacy_debate.sql",
                 backup_probe_cmd=[sys.executable, str(good_probe_script)],
+                live_service_versions=clean_live_versions,
                 migrations_dir=mroot,
                 retired_path=ret_path,
                 now_utc=WEEKEND_UTC,
@@ -140,6 +204,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
             self.assertEqual(insp["tables"][0]["row_count"], 3)
             self.assertGreater(insp["tables"][0]["total_bytes"], 0)
             self.assertTrue(insp["backup_pitr"]["pitr_enabled"])
+            self.assertTrue(insp["live_services"]["verified"])
 
             # 1b. apply-destructive REFUSED when PITR disabled in live probe!
             with self.assertRaises(pm.PgMigrateError) as ctx_pitr:
@@ -150,6 +215,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                     execute=True,
                     confirm_destructive=True,
                     backup_probe_cmd=[sys.executable, str(bad_pitr_script)],
+                    live_service_versions=clean_live_versions,
                     migrations_dir=mroot,
                     retired_path=ret_path,
                     now_utc=WEEKEND_UTC,
@@ -165,6 +231,7 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                     execute=True,
                     confirm_destructive=True,
                     backup_probe_cmd=[sys.executable, str(good_probe_script)],
+                    live_service_versions=clean_live_versions,
                     migrations_dir=mroot,
                     retired_path=ret_path,
                     now_utc=WEEKEND_UTC,
@@ -184,8 +251,9 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                             {
                                 "table": "learning.legacy_debate_old",
                                 "row_count": 1,
-                                "sha256": "c" * 64,
-                                "archive_path": "gs://stockvision-archives/pre-drop/legacy_debate_old.parquet",
+                                "size_bytes": archive_size,
+                                "sha256": archive_sha,
+                                "archive_path": f"file://{archive_file}",
                             }
                         ],
                     }
@@ -201,13 +269,52 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                     confirm_destructive=True,
                     backup_probe_cmd=[sys.executable, str(good_probe_script)],
                     export_receipt_path=bad_receipt,
+                    live_service_versions=clean_live_versions,
                     migrations_dir=mroot,
                     retired_path=ret_path,
                     now_utc=WEEKEND_UTC,
                 )
             self.assertEqual(ctx_cnt.exception.error_code, "destructive_export_receipt_row_count_mismatch")
 
-            # 1e. Exact live row_count=3 receipt + valid live backup/PITR probe -> SUCCEEDS & persists receipt in ledger!
+            # 1d-2. Tampered archive sha256 -> REFUSED before dropping!
+            bad_sha_receipt = root / "bad_sha_receipt.json"
+            bad_sha_receipt.write_text(
+                json.dumps(
+                    {
+                        "schema_version": pm.EXPORT_RECEIPT_SCHEMA_VERSION,
+                        "migration_file": "pg_migrations/learning/0091_drop_legacy_debate.sql",
+                        "migration_sha256": afs.sha256_file(mig_path),
+                        "exported_at": fresh_end,
+                        "tables": [
+                            {
+                                "table": "learning.legacy_debate_old",
+                                "row_count": 3,
+                                "size_bytes": archive_size,
+                                "sha256": "e" * 64,
+                                "archive_path": f"file://{archive_file}",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(pm.PgMigrateError) as ctx_sha:
+                pm.cmd_apply_destructive(
+                    self.pg_spec,
+                    repo_root=root,
+                    target_file="learning/0091_drop_legacy_debate.sql",
+                    execute=True,
+                    confirm_destructive=True,
+                    backup_probe_cmd=[sys.executable, str(good_probe_script)],
+                    export_receipt_path=bad_sha_receipt,
+                    live_service_versions=clean_live_versions,
+                    migrations_dir=mroot,
+                    retired_path=ret_path,
+                    now_utc=WEEKEND_UTC,
+                )
+            self.assertEqual(ctx_sha.exception.error_code, "destructive_export_archive_sha256_mismatch")
+
+            # 1e. Exact live row_count=3 + real archive size/sha256 + clean live services + backup/PITR -> SUCCEEDS!
             good_receipt = root / "good_receipt.json"
             good_receipt.write_text(
                 json.dumps(
@@ -220,8 +327,9 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                             {
                                 "table": "learning.legacy_debate_old",
                                 "row_count": 3,
-                                "sha256": "d" * 64,
-                                "archive_path": "gs://stockvision-archives/pre-drop/legacy_debate_old.parquet",
+                                "size_bytes": archive_size,
+                                "sha256": archive_sha,
+                                "archive_path": f"file://{archive_file}",
                             }
                         ],
                     }
@@ -236,14 +344,19 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 confirm_destructive=True,
                 backup_probe_cmd=[sys.executable, str(good_probe_script)],
                 export_receipt_path=good_receipt,
+                live_service_versions=clean_live_versions,
                 migrations_dir=mroot,
                 retired_path=ret_path,
-                git_sha="abcdef1234567890",
+                git_sha=sha_clean,
                 run_id="gh-74p2-1:wei-go-20261227-drop-test",
                 now_utc=WEEKEND_UTC,
             )
             self.assertEqual(res["status"], "APPLY_DESTRUCTIVE_OK")
             self.assertTrue(res["result"]["export_receipt_recorded"])
+            self.assertTrue(res["live_services"]["verified"])
+            self.assertTrue(res["export_receipt"]["tables"][0]["archive_verified"])
+            self.assertNotIn("file://", json.dumps(res), "the public log must not leak archive paths")
+            self.assertNotIn("gs://", json.dumps(res), "the public log must not name the archive bucket")
 
             with self.psycopg.connect(self.dsn) as conn:
                 still_exists = conn.execute(
@@ -257,7 +370,9 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
                 self.assertEqual(row[0], "applied")
                 stored = json.loads(row[1])
                 self.assertEqual(stored["tables"][0]["row_count"], 3)
-                self.assertEqual(stored["tables"][0]["sha256"], "d" * 64)
+                self.assertEqual(stored["tables"][0]["size_bytes"], archive_size)
+                self.assertEqual(stored["tables"][0]["sha256"], archive_sha)
+                self.assertTrue(stored["tables"][0]["archive_verified"])
 
     def test_2_live_deploy_worker_pg_preflight_real_pg16_and_mutations(self) -> None:
         self._reset_schemas()
@@ -387,6 +502,78 @@ class TestPgMigrateCdP2LivePG16(unittest.TestCase):
         p_inv = run_node_pg_preflight("ops")
         self.assertNotEqual(p_inv.returncode, 0)
         self.assertIn("idx_ops_broken_invalid", p_inv.stderr)
+
+    def test_3_concurrent_push_and_deploy_call_share_advisory_lock_wait_cleanly(self) -> None:
+        """SA 12/28 #6: direct push run and deploy workflow_call run share the same PG advisory lock;
+        the second runner waits cleanly (even across a tx=off running state) and exits 0 with 0 errors."""
+        self._reset_schemas()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            _write_mig(
+                mroot,
+                "learning",
+                "0001_add_tbl.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
+                "CREATE TABLE learning.sa6_concurrent (id BIGINT PRIMARY KEY, val TEXT);\n",
+            )
+            _write_mig(
+                mroot,
+                "learning",
+                "0002_add_idx.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\n"
+                "-- pg-migrate: after=learning/0001_add_tbl.sql\n"
+                "CREATE INDEX CONCURRENTLY idx_sa6_val ON learning.sa6_concurrent (val);\n",
+            )
+
+            # Hold the exact same PG advisory lock on a separate connection to simulate Runner 1 (push)
+            # already running while Runner 2 (deploy workflow_call) arrives and waits.
+            holder = self.psycopg.connect(self.dsn, autocommit=True)
+            try:
+                got = holder.execute("SELECT pg_try_advisory_lock(%s)", (pm.PG_MIGRATE_ADVISORY_LOCK_KEY,)).fetchone()[0]
+                self.assertTrue(got)
+
+                # Start Runner 2 in background — it must wait on the advisory lock (not fail!)
+                results: dict[str, object] = {}
+
+                def _runner2() -> None:
+                    try:
+                        results["r2"] = pm.cmd_apply(
+                            self.pg_spec,
+                            repo_root=root,
+                            migrations_dir=mroot,
+                            now_utc=WEEKEND_UTC,
+                            advisory_wait_sec=15.0,
+                            advisory_poll_sec=0.05,
+                        )
+                    except Exception as exc:
+                        results["err"] = exc
+
+                t2 = threading.Thread(target=_runner2, daemon=True)
+                t2.start()
+                time.sleep(0.25)
+                self.assertTrue(t2.is_alive(), "Runner 2 MUST still be waiting while Runner 1 holds the lock")
+
+                # Runner 1 releases lock and applies via normal cmd_apply, then Runner 2 finishes cleanly!
+                holder.execute("SELECT pg_advisory_unlock(%s)", (pm.PG_MIGRATE_ADVISORY_LOCK_KEY,))
+                r1 = pm.cmd_apply(
+                    self.pg_spec,
+                    repo_root=root,
+                    migrations_dir=mroot,
+                    now_utc=WEEKEND_UTC,
+                    advisory_wait_sec=15.0,
+                    advisory_poll_sec=0.05,
+                )
+                t2.join(timeout=15.0)
+                self.assertFalse(t2.is_alive())
+                self.assertNotIn("err", results, f"Runner 2 must NOT error: {results.get('err')}")
+                r2 = results["r2"]
+                self.assertEqual(r1["status"], "APPLY_OK")
+                self.assertEqual(r2["status"], "APPLY_OK")
+                # Exactly one runner applied the 2 migrations; the other waited and applied 0!
+                self.assertEqual(sorted([r1["applied_count"], r2["applied_count"]]), [0, 2])
+            finally:
+                holder.close()
 
 
 if __name__ == "__main__":

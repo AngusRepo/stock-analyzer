@@ -174,3 +174,20 @@ test('deploy_worker_with_provenance.mjs preserves workerDeployPreflight.test.ts 
   assert.equal((wrapper.match(/createD1RetryBudget\(\)/g) ?? []).length, 1)
   assert.equal((wrapper.match(/\{\s*budget:\s*d1RetryBudget\s*\}/g) ?? []).length, 3)
 })
+
+test('an unreachable PG stops the deploy for every probed domain, and a test DSN is never a target', () => {
+  const down = () => { throw new Error('connection refused') }
+  for (const domain of ['ops', 'core', 'market', 'paper', 'learning']) {
+    assert.throws(
+      () => verifyPgDomainPreflight(domain, {
+        runPgQuery: sql => runPgPreflightQuery(down, sql, {}, { env: { PG_PREFLIGHT_DSN: 'postgresql://h/d' } }),
+      }),
+      /PG preflight query failed/,
+      domain,
+    )
+  }
+  assert.throws(
+    () => runPgPreflightQuery(() => '', 'SELECT 1', {}, { env: { CLOUDSQL_TEST_PG_DSN: 'postgresql://h/d' } }),
+    /connection target missing/,
+  )
+})

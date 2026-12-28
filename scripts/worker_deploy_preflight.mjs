@@ -339,7 +339,7 @@ export function runPgPreflightQuery(
   } = {},
 ) {
   const cleanSql = validateReadOnlyPgSql(sql)
-  const dsn = String(env?.PG_PREFLIGHT_DSN || env?.PG_DSN || env?.CLOUDSQL_TEST_PG_DSN || '').trim()
+  const dsn = String(env?.PG_PREFLIGHT_DSN || env?.PG_DSN || '').trim()
   const hasLibpqTarget = Boolean(String(env?.PGHOST || '').trim() && String(env?.PGDATABASE || '').trim())
   if (!dsn && !hasLibpqTarget) {
     throw new Error('PG preflight connection target missing: set PG_PREFLIGHT_DSN (or PG_DSN / PGHOST+PGDATABASE) for PG-native domains')

@@ -84,7 +84,6 @@ LEDGER_SELECT_ONLY_ROLES: tuple[str, ...] = (
     "sv_worker_bg",
     "sv_controller",
     "sv_readonly",
-    "sv_cd_check",
 )
 
 # SPEC §2 line 28: hardcoded canonical apply order
@@ -361,7 +360,7 @@ def verify_git_invariants(
 
 
 # ---------------------------------------------------------------------------
-# Ledger Helpers (sv_mirror.applied_sql_v1, SELECT-only for runtime & sv_cd_check)
+# Ledger Helpers (sv_mirror.applied_sql_v1, SELECT-only for runtime roles)
 # ---------------------------------------------------------------------------
 def _fetch_existing_ledger(cur: Any) -> dict[str, dict[str, Any]]:
     cur.execute(

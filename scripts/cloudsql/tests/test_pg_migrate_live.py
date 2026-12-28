@@ -624,7 +624,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             for rrole in pm.RUNTIME_ROLES:
                 conn.execute(f'GRANT USAGE ON SCHEMA learning TO "{rrole}"')
 
-            # Create test IAM-equivalent login roles bound to sv_cd_migrate and sv_cd_check
+            # Create test IAM-equivalent login role bound to single CD role sv_cd_migrate (SA 12/28: no sv_cd_check)
             conn.execute(
                 f"CREATE ROLE {cd_mig_login} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '{test_pw}'"
             )
@@ -632,13 +632,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             conn.execute(f"GRANT sv_owner TO {cd_mig_login} WITH INHERIT FALSE, SET TRUE")
             conn.execute(f'GRANT CONNECT ON DATABASE "{dbname}" TO {cd_mig_login}')
 
-            conn.execute(
-                f"CREATE ROLE {cd_chk_login} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT PASSWORD '{test_pw}'"
-            )
-            conn.execute(f"GRANT sv_cd_check TO {cd_chk_login} WITH INHERIT TRUE")
-            conn.execute(f'GRANT CONNECT ON DATABASE "{dbname}" TO {cd_chk_login}')
-
-            # Verify role attributes & connection limits (SPEC §4: sv_cd_migrate=2, sv_cd_check=2)
+            # Verify role attributes & connection limits (sv_cd_migrate=2; sv_cd_check MUST NOT exist!)
             role_attrs = {
                 r[0]: r[1:]
                 for r in conn.execute(
@@ -648,10 +642,9 @@ class TestPgMigrateLivePG16(unittest.TestCase):
             }
             self.assertEqual(role_attrs["sv_owner"], (False, False, False, False, -1))
             self.assertEqual(role_attrs["sv_cd_migrate"], (False, False, False, False, 2))
-            self.assertEqual(role_attrs["sv_cd_check"], (False, False, False, False, 2))
+            self.assertNotIn("sv_cd_check", role_attrs)
 
         mig_dsn = f"host={host} port={port} user={cd_mig_login} password={test_pw} dbname={dbname}"
-        chk_dsn = f"host={host} port={port} user={cd_chk_login} password={test_pw} dbname={dbname}"
         mig_spec = fpc.PgConnSpec(mode="dsn", dsn=mig_dsn, secrets=(test_pw, cd_mig_login))
 
         try:
@@ -713,23 +706,22 @@ class TestPgMigrateLivePG16(unittest.TestCase):
                         conn.execute("ROLLBACK TO SAVEPOINT sp_rt")
                     conn.rollback()
 
-            # 4. sv_cd_check CAN SELECT sv_mirror.applied_sql_v1, CANNOT mutate ledger or read learning tables!
-            with self.psycopg.connect(chk_dsn, autocommit=False) as cconn:
-                n_rows = cconn.execute("SELECT COUNT(*) FROM sv_mirror.applied_sql_v1").fetchone()[0]
-                self.assertEqual(n_rows, 1)
-                cconn.execute("SAVEPOINT sp_chk1")
-                with self.assertRaises(
-                    (self.psycopg.errors.InsufficientPrivilege, self.psycopg.errors.ReadOnlySqlTransaction)
-                ):
-                    cconn.execute(
-                        "INSERT INTO sv_mirror.applied_sql_v1 (filename, sha256, applied_at) VALUES ('x', 'y', 'z')"
-                    )
-                cconn.execute("ROLLBACK TO SAVEPOINT sp_chk1")
-                cconn.execute("SAVEPOINT sp_chk2")
-                with self.assertRaises(self.psycopg.errors.InsufficientPrivilege):
-                    cconn.execute("SELECT COUNT(*) FROM learning.pg74_cd_new_tbl")
-                cconn.execute("ROLLBACK TO SAVEPOINT sp_chk2")
-                cconn.rollback()
+            # 4. sv_cd_migrate read-only plan WITH `--set-role sv_owner` reads ledger cleanly inside READ ONLY tx
+            #    and CANNOT mutate ledger in that mode!
+            with tempfile.TemporaryDirectory() as td_plan:
+                root_p = Path(td_plan)
+                mroot_p = root_p / "scripts" / "cloudsql" / "pg_migrations"
+                _write_mig(
+                    mroot_p,
+                    "learning",
+                    "0001_cd_new_table.sql",
+                    "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n"
+                    "CREATE TABLE learning.pg74_cd_new_tbl (id BIGINT PRIMARY KEY, payload TEXT);\n"
+                    "INSERT INTO learning.pg74_cd_new_tbl VALUES (1, 'ok');\n",
+                )
+                r_plan = pm.cmd_plan(mig_spec, repo_root=root_p, migrations_dir=mroot_p, set_role="sv_owner")
+                self.assertEqual(r_plan["status"], "PLAN_OK")
+                self.assertEqual(r_plan["pending_additive"], [])
 
             # 5. Mutation proof (SPEC §4): revoking ALTER DEFAULT PRIVILEGES FOR ROLE sv_owner causes
             #    newly created tables to become UNREADABLE by sv_readonly!
@@ -922,7 +914,7 @@ class TestPgMigrateLivePG16(unittest.TestCase):
     def test_cr_r1_roles_cd_74_runs_as_non_superuser_cloudsql_admin_and_hands_over_ownership(self) -> None:
         """Cloud SQL's admin has CREATEROLE + CREATEDB only; the file must work without SUPERUSER / BYPASSRLS."""
         self._reset_schemas()
-        roles = ("sv_cd_migrate", "sv_cd_check", "sv_owner", *pm.RUNTIME_ROLES)
+        roles = ("sv_cd_migrate", "sv_owner", *pm.RUNTIME_ROLES)
         with self.psycopg.connect(self.dsn, autocommit=True) as conn:
             db, su = conn.execute("SELECT current_database(), current_user").fetchone()
 

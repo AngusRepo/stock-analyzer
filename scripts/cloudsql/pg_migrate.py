@@ -32,9 +32,13 @@ Reuse & Security Invariants (SPEC §10):
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import dataclass, field
 import datetime as dt
+import hashlib
 import heapq
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -91,10 +95,25 @@ _HEADER_LOOKALIKE_RE = re.compile(r"^--\s*pg-migrate", re.IGNORECASE)
 EXEMPT_SCHEMA_VERSION = "stockvision-pg-migrations-exempt-v1"
 EXPORT_RECEIPT_SCHEMA_VERSION = "stockvision-pg-drop-export-receipt-v1"
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _GCS_URI_RE = re.compile(r"^gs://[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]/.+$")
-_ARCHIVE_URI_RE = re.compile(r"^(?:gs://|s3://|r2://)[A-Za-z0-9._-]+/.+$")
+_ARCHIVE_URI_RE = re.compile(r"^(?:(?:gs://|s3://|r2://)[A-Za-z0-9._-]+/.+|file:///.+)$")
 _SAFE_INSTANCE_RE = re.compile(r"^[a-z][a-z0-9-]{1,96}$")
+
+# SA 12/28 #2: live services whose deployed commit SQL manifests MUST NOT reference any dropped table.
+LIVE_SQL_SERVICES: tuple[str, ...] = ("worker", "monitoring", "controller")
+_SERVICE_SQL_RUNTIMES: dict[str, frozenset[str]] = {
+    "worker": frozenset({"worker"}),
+    "monitoring": frozenset({"monitoring_worker"}),
+    "controller": frozenset({"controller", "controller_script", "node_runner", "ml_service"}),
+    "gateway": frozenset({"controller"}),
+}
+_SERVICE_REGISTRY_PREFIXES: dict[str, tuple[str, ...]] = {
+    "worker": ("worker/src/",),
+    "monitoring": ("worker/src/monitoring/",),
+    "controller": ("ml-controller/", "ml-service/", "worker/src/node-runner/"),
+}
 
 # SPEC §6: session advisory lock key & timeout defaults
 PG_MIGRATE_ADVISORY_LOCK_KEY = afs.PG_MIGRATE_ADVISORY_LOCK_KEY  # shared with apply_formal_sql.py
@@ -2369,6 +2388,7 @@ def cmd_plan(
     *,
     repo_root: Path,
     migrations_dir: Path | None = None,
+    set_role: str | None = None,
 ) -> dict[str, Any]:
     ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
     if static_errors:
@@ -2382,6 +2402,7 @@ def cmd_plan(
     try:
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
+            _apply_session_role(conn, set_role)
             ledger = afs.fetch_ledger(cur)
         conn.rollback()
     finally:
@@ -3191,9 +3212,22 @@ def extract_dropped_tables(sql_text: str) -> list[str]:
 
     dropped: list[str] = []
 
+    def _refuse_hidden_drop(what: str) -> None:
+        raise PgMigrateError(
+            "unlisted_drop_table_target",
+            f"REFUSED: {what} can drop tables this check cannot list; write one DROP TABLE per table instead",
+            exit_code=EXIT_REFUSED,
+        )
+
     def _scan_stmt_list(stmt_list: Sequence[_LexedStatement]) -> None:
         for st in stmt_list:
             c = st.cleaned.strip()
+            if re.match(r"^DROP\s+OWNED\b", c, re.IGNORECASE):
+                _refuse_hidden_drop("DROP OWNED")
+            if re.match(r"^DROP\s+(?:SCHEMA|EXTENSION)\b.*\bCASCADE\s*$", c, re.IGNORECASE | re.DOTALL):
+                _refuse_hidden_drop("DROP SCHEMA/EXTENSION ... CASCADE")
+            if re.match(r"^DROP\s+FOREIGN\s+TABLE\b", c, re.IGNORECASE):
+                _refuse_hidden_drop("DROP FOREIGN TABLE")
             if re.match(r"^\s*DROP\s+TABLE\b", c, re.IGNORECASE):
                 m = _DROP_TABLE_STMT_RE.match(c)
                 if not m:
@@ -3223,8 +3257,10 @@ def extract_dropped_tables(sql_text: str) -> list[str]:
                             exit_code=EXIT_REFUSED,
                         )
                     for ist in inner_stmts:
+                        if re.search(r"\bEXECUTE\b(?!\s+(?:FUNCTION|PROCEDURE|ON)\b)", ist.cleaned, re.IGNORECASE):
+                            _refuse_hidden_drop("dynamic EXECUTE in a DO block")
                         inner, _ = _peel_do_control_wrappers(ist.cleaned)
-                        if inner and re.match(r"^\s*DROP\s+TABLE\b", inner, re.IGNORECASE):
+                        if inner and re.match(r"^\s*DROP\b", inner, re.IGNORECASE):
                             _scan_stmt_list([_LexedStatement(cleaned=inner, raw_no_comments=inner)])
 
     _scan_stmt_list(stmts)
@@ -3244,6 +3280,584 @@ def _extract_affected_tables(sql_text: str) -> list[str]:
     return tables
 
 
+def _load_repo_tool_module(repo_root: Path, rel_path: str, module_name: str) -> Any:
+    """Lazily import a repo deploy tool (`tools/...`) without mutating `tools/` (SPEC §10)."""
+    candidate = repo_root / rel_path
+    if not candidate.is_file():
+        candidate = DEFAULT_REPO_ROOT / rel_path
+    if not candidate.is_file():
+        raise FileNotFoundError(f"tool module not found: {rel_path}")
+    tools_dir = str(candidate.parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    spec = importlib.util.spec_from_file_location(module_name, str(candidate))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"unable to load tool module: {rel_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def fetch_live_service_versions(
+    services: Sequence[str],
+    *,
+    repo_root: Path,
+) -> dict[str, str]:
+    """Read live deployed 40-char commit SHAs for required services (strictly fail-closed)."""
+    resolved: dict[str, str] = {}
+    deploy_units_mod: Any = None
+    release_mod: Any = None
+    gateway_mod: Any = None
+
+    for svc in services:
+        try:
+            if svc == "worker":
+                if deploy_units_mod is None:
+                    deploy_units_mod = _load_repo_tool_module(repo_root, "tools/deploy_units.py", "_sv_deploy_units")
+                sha = str(deploy_units_mod.live_sha("worker") or "").strip().lower()
+            elif svc == "monitoring":
+                if deploy_units_mod is None:
+                    deploy_units_mod = _load_repo_tool_module(repo_root, "tools/deploy_units.py", "_sv_deploy_units")
+                sha = str(deploy_units_mod.monitoring_synced_sha() or "").strip().lower()
+            elif svc == "controller":
+                if release_mod is None:
+                    release_mod = _load_repo_tool_module(repo_root, "tools/release/release.py", "_sv_release")
+                sha = str(release_mod.live_controller_sha() or "").strip().lower()
+            elif svc == "gateway":
+                if gateway_mod is None:
+                    gateway_mod = _load_repo_tool_module(repo_root, "tools/deploy_gateway.py", "_sv_deploy_gateway")
+                sha = str(gateway_mod.confirmed_sha() or "").strip().lower()
+            else:
+                raise ValueError(f"unsupported live service {svc!r}")
+        except (Exception, SystemExit) as exc:
+            raise PgMigrateError(
+                "destructive_live_version_unknown",
+                f"REFUSED: failed to read live version for service {svc!r} ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+
+        if not _SHA40_RE.fullmatch(sha):
+            raise PgMigrateError(
+                "destructive_live_version_unknown",
+                f"REFUSED: live service {svc!r} did not report a valid 40-char git SHA",
+                exit_code=EXIT_REFUSED,
+            )
+        resolved[svc] = sha
+    return resolved
+
+
+def _git_show_text(repo_root: Path, rev: str, rel_path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{rev}:{rel_path}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _extract_gateway_files_at_commit(repo_root: Path, commit_sha: str) -> set[str]:
+    raw = _git_show_text(repo_root, commit_sha, "Dockerfile.execution-gateway")
+    if not raw:
+        return {
+            "ml-controller/execution_gateway_app.py",
+            "ml-controller/services/broker_execution_repository.py",
+        }
+    files: set[str] = set()
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or not s.upper().startswith("COPY "):
+            continue
+        tokens = [t for t in s.split()[1:] if not t.startswith("--")]
+        if len(tokens) >= 2:
+            for src in tokens[:-1]:
+                files.add(src.strip().lstrip("./"))
+    return files or {
+        "ml-controller/execution_gateway_app.py",
+        "ml-controller/services/broker_execution_repository.py",
+    }
+
+
+def _file_belongs_to_service(file_path: str, service: str, gateway_files: set[str] | None = None) -> bool:
+    norm = file_path.strip().replace("\\", "/").lstrip("./")
+    if service == "gateway":
+        return bool(gateway_files and norm in gateway_files)
+    if service == "monitoring":
+        return norm.startswith("worker/src/monitoring/")
+    if service == "worker":
+        return (
+            norm.startswith("worker/src/")
+            and not norm.startswith("worker/src/monitoring/")
+            and not norm.startswith("worker/src/node-runner/")
+        )
+    if service == "controller":
+        return norm.startswith(_SERVICE_REGISTRY_PREFIXES["controller"])
+    return False
+
+
+def check_commit_sql_manifest_for_tables(
+    repo_root: Path,
+    commit_sha: str,
+    *,
+    service: str,
+    dropped_tables: Sequence[str],
+) -> dict[str, Any]:
+    """Inspect a live commit's SQL manifest for any reference to `dropped_tables` by `service` (fail-closed)."""
+    rc_commit, full_sha, _ = afs._run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{commit_sha}^{{commit}}"])
+    if rc_commit != 0 or not _SHA40_RE.fullmatch(full_sha.strip().lower()):
+        raise PgMigrateError(
+            "destructive_live_version_unknown",
+            f"REFUSED: live service {service!r} commit {commit_sha[:12]!r} is not present in git history",
+            exit_code=EXIT_REFUSED,
+        )
+    full_sha = full_sha.strip().lower()
+
+    targets: list[tuple[str, str]] = []
+    for qt in dropped_tables:
+        if "." in qt:
+            sch, tbl = qt.split(".", 1)
+            targets.append((sch.strip().lower(), tbl.strip().lower()))
+        else:
+            targets.append(("", qt.strip().lower()))
+
+    allowed_runtimes = _SERVICE_SQL_RUNTIMES.get(service, frozenset())
+    gateway_files = _extract_gateway_files_at_commit(repo_root, full_sha) if service == "gateway" else None
+    hits: list[dict[str, Any]] = []
+
+    raw_all_inv = _git_show_text(repo_root, full_sha, "scripts/cloudsql/all_sql_inventory.json")
+    if raw_all_inv is not None:
+        try:
+            inv_doc = json.loads(raw_all_inv)
+        except json.JSONDecodeError:
+            raise PgMigrateError(
+                "destructive_sql_manifest_missing",
+                f"REFUSED: scripts/cloudsql/all_sql_inventory.json at {service}@{full_sha[:12]} is invalid JSON",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        stmts = inv_doc.get("statements") if isinstance(inv_doc, dict) else None
+        if not isinstance(stmts, list) or not stmts:
+            raise PgMigrateError(
+                "destructive_sql_manifest_missing",
+                f"REFUSED: scripts/cloudsql/all_sql_inventory.json at {service}@{full_sha[:12]} has no statements",
+                exit_code=EXIT_REFUSED,
+            )
+        for st in stmts:
+            if not isinstance(st, dict):
+                continue
+            rt = str(st.get("runtime") or "").strip()
+            if rt not in allowed_runtimes:
+                continue
+            fpath = str(st.get("file") or "").strip().replace("\\", "/")
+            if service == "gateway" and (not gateway_files or fpath not in gateway_files):
+                continue
+            st_tables = {str(t).strip().lower() for t in (st.get("tables") or []) if str(t).strip()}
+            st_domain = str(st.get("domain") or "").strip().lower()
+            st_domains = {str(d).strip().lower() for d in (st.get("domains") or []) if str(d).strip()}
+            for sch, tbl in targets:
+                fq = f"{sch}.{tbl}" if sch else tbl
+                domain_match = (
+                    not sch
+                    or st_domain == sch
+                    or sch in st_domains
+                    or st_domain in ("", "multi_domain", "system_meta")
+                    or fq in st_tables
+                )
+                if domain_match and (tbl in st_tables or fq in st_tables):
+                    hits.append(
+                        {
+                            "service": service,
+                            "commit_sha": full_sha[:12],
+                            "table": fq,
+                            "runtime": rt,
+                            "file": fpath,
+                            "manifest": "all_sql_inventory.json",
+                        }
+                    )
+
+        # Defense-in-depth: also inspect generated pg_sql_registry.json if present at that commit.
+        raw_reg = _git_show_text(repo_root, full_sha, "ml-controller/services/generated/pg_sql_registry.json")
+        if raw_reg is not None:
+            try:
+                reg_doc = json.loads(raw_reg)
+            except json.JSONDecodeError:
+                raise PgMigrateError(
+                    "destructive_sql_manifest_missing",
+                    f"REFUSED: pg_sql_registry.json at {service}@{full_sha[:12]} is invalid JSON",
+                    exit_code=EXIT_REFUSED,
+                ) from None
+            if isinstance(reg_doc, dict):
+                reg_entries = [
+                    *(reg_doc.get("static") or []),
+                    *(reg_doc.get("templates") or []),
+                    *(reg_doc.get("optional_where_templates") or []),
+                ]
+                for entry in reg_entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    src_files = [str(f) for f in (entry.get("source_files") or []) if isinstance(f, str)]
+                    if src_files and not any(_file_belongs_to_service(f, service, gateway_files) for f in src_files):
+                        continue
+                    ed = str(entry.get("domain") or "").strip().lower()
+                    sql_blob = " ".join(
+                        str(entry.get(k) or "") for k in ("pg_sql", "d1_sql", "pg_template", "d1_template")
+                    ).lower()
+                    for sch, tbl in targets:
+                        fq = f"{sch}.{tbl}" if sch else tbl
+                        if sch and ed and ed != sch and fq not in sql_blob:
+                            continue
+                        if re.search(rf"(?<![a-z0-9_]){re.escape(tbl)}(?![a-z0-9_])", sql_blob):
+                            hits.append(
+                                {
+                                    "service": service,
+                                    "commit_sha": full_sha[:12],
+                                    "table": fq,
+                                    "runtime": service,
+                                    "file": src_files[0] if src_files else "pg_sql_registry.json",
+                                    "manifest": "pg_sql_registry.json",
+                                }
+                            )
+        return {"commit_sha": full_sha, "manifest_source": "all_sql_inventory.json", "hits": hits}
+
+    # Fallback when `all_sql_inventory.json` does not exist yet at `commit_sha`:
+    # inspect committed `owner_matrix_<domain>.csv` (+ `<domain>_writer_inventory.json`).
+    schemas_checked: list[str] = []
+    for sch in sorted({s for s, _ in targets if s}):
+        csv_rel = f"scripts/cloudsql/owner_matrix_{sch}.csv"
+        raw_csv = _git_show_text(repo_root, full_sha, csv_rel)
+        if raw_csv is None:
+            raise PgMigrateError(
+                "destructive_sql_manifest_missing",
+                f"REFUSED: neither all_sql_inventory.json nor {csv_rel} exists at {service}@{full_sha[:12]}",
+                exit_code=EXIT_REFUSED,
+            )
+        schemas_checked.append(csv_rel)
+        reader = csv.DictReader(io.StringIO(raw_csv))
+        if not reader.fieldnames or "table" not in reader.fieldnames:
+            raise PgMigrateError(
+                "destructive_sql_manifest_missing",
+                f"REFUSED: {csv_rel} at {service}@{full_sha[:12]} has invalid header",
+                exit_code=EXIT_REFUSED,
+            )
+        sch_targets = {tbl for s, tbl in targets if s == sch}
+        for row in reader:
+            row_tbl = str(row.get("table") or "").strip().lower()
+            if row_tbl not in sch_targets:
+                continue
+            w_rts = {x.strip() for x in re.split(r"[;,]", str(row.get("writer_runtimes") or "")) if x.strip()}
+            r_rts = {x.strip() for x in re.split(r"[;,]", str(row.get("reader_runtimes") or "")) if x.strip()}
+            w_files = [x.strip() for x in re.split(r"[;,]", str(row.get("writer_files") or "")) if x.strip()]
+            if service == "gateway":
+                matched = bool(
+                    (gateway_files and any(f in gateway_files for f in w_files))
+                    or (sch == "execution" and bool((w_rts | r_rts) & allowed_runtimes))
+                )
+            else:
+                matched = bool((w_rts | r_rts) & allowed_runtimes)
+            if matched:
+                hits.append(
+                    {
+                        "service": service,
+                        "commit_sha": full_sha[:12],
+                        "table": f"{sch}.{row_tbl}",
+                        "runtime": ",".join(sorted((w_rts | r_rts) & allowed_runtimes)) or service,
+                        "file": w_files[0] if w_files else csv_rel,
+                        "manifest": csv_rel,
+                    }
+                )
+
+    if not schemas_checked:
+        raise PgMigrateError(
+            "destructive_sql_manifest_missing",
+            f"REFUSED: no SQL manifest available at {service}@{full_sha[:12]} to verify dropped table(s)",
+            exit_code=EXIT_REFUSED,
+        )
+    return {"commit_sha": full_sha, "manifest_source": "owner_matrix_csv", "hits": hits}
+
+
+def verify_live_services_not_using_dropped_tables(
+    repo_root: Path,
+    *,
+    dropped_tables: Sequence[str],
+    is_real_target: bool = False,
+    live_service_versions: dict[str, str] | None = None,
+    service_version_fetcher: Callable[[Sequence[str]], dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """SA 12/28 #2: read live versions of worker, monitoring, controller (+ gateway for execution)
+    and refuse if any live version is unreadable or its SQL manifest still uses a dropped table."""
+    if not dropped_tables:
+        return {}
+    if is_real_target and live_service_versions is not None:
+        raise PgMigrateError(
+            "test_override_forbidden",
+            "REFUSED: --live-service-versions-json is forbidden on a real target",
+            exit_code=EXIT_REFUSED,
+        )
+
+    required_services = list(LIVE_SQL_SERVICES)
+    touches_execution = any(qt.lower().startswith("execution.") for qt in dropped_tables)
+    if touches_execution or (live_service_versions is not None and "gateway" in live_service_versions):
+        required_services.append("gateway")
+
+    if live_service_versions is not None:
+        raw_versions = dict(live_service_versions)
+    elif service_version_fetcher is not None:
+        try:
+            raw_versions = dict(service_version_fetcher(required_services))
+        except PgMigrateError:
+            raise
+        except Exception as exc:
+            raise PgMigrateError(
+                "destructive_live_version_unknown",
+                f"REFUSED: failed to fetch live service versions ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+    else:
+        raw_versions = fetch_live_service_versions(required_services, repo_root=repo_root)
+
+    verified_shas: dict[str, str] = {}
+    manifest_sources: dict[str, str] = {}
+    all_hits: list[dict[str, Any]] = []
+
+    for svc in required_services:
+        sha = str(raw_versions.get(svc) or "").strip().lower()
+        if not _SHA40_RE.fullmatch(sha):
+            raise PgMigrateError(
+                "destructive_live_version_unknown",
+                f"REFUSED: missing or invalid live commit SHA for service {svc!r}",
+                exit_code=EXIT_REFUSED,
+            )
+        chk = check_commit_sql_manifest_for_tables(
+            repo_root,
+            sha,
+            service=svc,
+            dropped_tables=dropped_tables,
+        )
+        verified_shas[svc] = chk["commit_sha"]
+        manifest_sources[svc] = chk["manifest_source"]
+        all_hits.extend(chk["hits"])
+
+    if all_hits:
+        summary_refs = sorted({f"{h['service']}@{h['commit_sha']} -> {h['table']} ({h['file']})" for h in all_hits})
+        raise PgMigrateError(
+            "destructive_table_still_in_use_live",
+            f"REFUSED: live service SQL manifest still references dropped table(s): {'; '.join(summary_refs[:8])}",
+            exit_code=EXIT_REFUSED,
+        )
+
+    return {
+        "verified": True,
+        "services": verified_shas,
+        "manifest_sources": manifest_sources,
+    }
+
+
+def verify_export_archive_object(
+    *,
+    table: str,
+    archive_path: str,
+    expected_size_bytes: int,
+    expected_sha256: str,
+    is_real_target: bool = False,
+    gcloud_runner: Callable[[list[str], str], str] | None = None,
+    archive_verifier: Callable[[str, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """SA 12/28 #3: read-only verification that the export archive exists and matches size_bytes + sha256.
+
+    Never echoes `archive_path` (which contains bucket/path details) in errors or logs.
+    """
+    if archive_verifier is not None:
+        try:
+            info = archive_verifier(table, archive_path)
+        except PgMigrateError:
+            raise
+        except Exception as exc:
+            raise PgMigrateError(
+                "destructive_export_archive_probe_failed",
+                f"REFUSED: failed to inspect export archive for {table!r} ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        if not isinstance(info, dict) or not info.get("exists"):
+            raise PgMigrateError(
+                "destructive_export_archive_missing",
+                f"REFUSED: export archive for {table!r} does not exist",
+                exit_code=EXIT_REFUSED,
+            )
+        actual_size = info.get("size_bytes")
+        if isinstance(actual_size, bool) or not isinstance(actual_size, int) or actual_size != expected_size_bytes:
+            raise PgMigrateError(
+                "destructive_export_archive_size_mismatch",
+                f"REFUSED: export archive size for {table!r} is {actual_size}, expected {expected_size_bytes}",
+                exit_code=EXIT_REFUSED,
+            )
+        actual_sha = str(info.get("sha256") or "").strip().lower()
+        if actual_sha != expected_sha256.lower():
+            raise PgMigrateError(
+                "destructive_export_archive_sha256_mismatch",
+                f"REFUSED: export archive sha256 mismatch for {table!r}",
+                exit_code=EXIT_REFUSED,
+            )
+        return {"verified": True, "size_bytes": actual_size, "sha256": actual_sha}
+
+    if archive_path.startswith("file://"):
+        if is_real_target:
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_archive_path",
+                f"REFUSED: export receipt for {table!r} must use gs://<bucket>/<object> on real targets",
+                exit_code=EXIT_REFUSED,
+            )
+        local_path = Path(archive_path[len("file://") :])
+        if not local_path.is_file():
+            raise PgMigrateError(
+                "destructive_export_archive_missing",
+                f"REFUSED: export archive for {table!r} does not exist",
+                exit_code=EXIT_REFUSED,
+            )
+        actual_size = local_path.stat().st_size
+        if actual_size != expected_size_bytes:
+            raise PgMigrateError(
+                "destructive_export_archive_size_mismatch",
+                f"REFUSED: export archive size for {table!r} is {actual_size}, expected {expected_size_bytes}",
+                exit_code=EXIT_REFUSED,
+            )
+        h = hashlib.sha256()
+        streamed = 0
+        with local_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                streamed += len(chunk)
+                h.update(chunk)
+        if streamed != expected_size_bytes:
+            raise PgMigrateError(
+                "destructive_export_archive_size_mismatch",
+                f"REFUSED: export archive streamed size for {table!r} is {streamed}, expected {expected_size_bytes}",
+                exit_code=EXIT_REFUSED,
+            )
+        actual_sha = h.hexdigest().lower()
+        if actual_sha != expected_sha256.lower():
+            raise PgMigrateError(
+                "destructive_export_archive_sha256_mismatch",
+                f"REFUSED: export archive sha256 mismatch for {table!r}",
+                exit_code=EXIT_REFUSED,
+            )
+        return {"verified": True, "size_bytes": streamed, "sha256": actual_sha}
+
+    if archive_path.startswith("gs://"):
+        runner = gcloud_runner or fpc.run_gcloud_capture
+        try:
+            raw_meta = runner(
+                ["storage", "objects", "describe", archive_path, "--format=json"],
+                "storage objects describe",
+            )
+        except Exception as exc:
+            err_txt = str(exc).lower()
+            if "not found" in err_txt or "matched no objects" in err_txt or "404" in err_txt:
+                raise PgMigrateError(
+                    "destructive_export_archive_missing",
+                    f"REFUSED: export archive for {table!r} does not exist in GCS",
+                    exit_code=EXIT_REFUSED,
+                ) from None
+            raise PgMigrateError(
+                "destructive_export_archive_probe_failed",
+                f"REFUSED: GCS metadata probe failed for {table!r} ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        try:
+            meta = json.loads(raw_meta)
+        except json.JSONDecodeError:
+            raise PgMigrateError(
+                "destructive_export_archive_probe_failed",
+                f"REFUSED: GCS metadata probe returned invalid JSON for {table!r}",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        if not isinstance(meta, dict) or meta.get("size") is None:
+            raise PgMigrateError(
+                "destructive_export_archive_missing",
+                f"REFUSED: GCS metadata for {table!r} is missing object size",
+                exit_code=EXIT_REFUSED,
+            )
+        try:
+            meta_size = int(meta["size"])
+        except (TypeError, ValueError):
+            raise PgMigrateError(
+                "destructive_export_archive_probe_failed",
+                f"REFUSED: GCS metadata size for {table!r} is not an integer",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        if meta_size != expected_size_bytes:
+            raise PgMigrateError(
+                "destructive_export_archive_size_mismatch",
+                f"REFUSED: export archive size for {table!r} is {meta_size}, expected {expected_size_bytes}",
+                exit_code=EXIT_REFUSED,
+            )
+
+        # Stream object read-only into SHA-256 hasher (never written to disk, never echoes URI).
+        try:
+            proc = subprocess.Popen(
+                ["gcloud", "storage", "cat", archive_path, "--verbosity=error"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=os.environ.copy(),
+            )
+        except OSError as exc:
+            raise PgMigrateError(
+                "destructive_export_archive_read_failed",
+                f"REFUSED: unable to stream export archive for {table!r} ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        assert proc.stdout is not None and proc.stderr is not None
+        h = hashlib.sha256()
+        streamed = 0
+        try:
+            while True:
+                chunk = proc.stdout.read(1024 * 1024)
+                if not chunk:
+                    break
+                streamed += len(chunk)
+                h.update(chunk)
+            proc.stdout.close()
+            _ = proc.stderr.read()
+            proc.stderr.close()
+            rc = proc.wait(timeout=300)
+        except Exception as exc:
+            proc.kill()
+            raise PgMigrateError(
+                "destructive_export_archive_read_failed",
+                f"REFUSED: error streaming export archive for {table!r} ({type(exc).__name__})",
+                exit_code=EXIT_REFUSED,
+            ) from None
+        if rc != 0:
+            raise PgMigrateError(
+                "destructive_export_archive_read_failed",
+                f"REFUSED: gcloud storage cat failed for {table!r} (rc={rc})",
+                exit_code=EXIT_REFUSED,
+            )
+        if streamed != expected_size_bytes:
+            raise PgMigrateError(
+                "destructive_export_archive_size_mismatch",
+                f"REFUSED: export archive streamed size for {table!r} is {streamed}, expected {expected_size_bytes}",
+                exit_code=EXIT_REFUSED,
+            )
+        actual_sha = h.hexdigest().lower()
+        if actual_sha != expected_sha256.lower():
+            raise PgMigrateError(
+                "destructive_export_archive_sha256_mismatch",
+                f"REFUSED: export archive sha256 mismatch for {table!r}",
+                exit_code=EXIT_REFUSED,
+            )
+        return {"verified": True, "size_bytes": streamed, "sha256": actual_sha}
+
+    raise PgMigrateError(
+        "destructive_export_archive_probe_failed",
+        f"REFUSED: unsupported export archive URI scheme for {table!r}",
+        exit_code=EXIT_REFUSED,
+    )
+
+
 def verify_drop_table_export_receipt(
     mf: MigrationFile,
     *,
@@ -3253,8 +3867,11 @@ def verify_drop_table_export_receipt(
     is_real_target: bool = False,
     live_row_counts: dict[str, int] | None = None,
     max_receipt_age_sec: int = 86400,
+    verify_archive: bool = True,
+    gcloud_runner: Callable[[list[str], str], str] | None = None,
+    archive_verifier: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Validate pre-drop export receipt covering EVERY dropped table (SPEC §7 & 補充; fail-closed)."""
+    """Validate pre-drop export receipt covering EVERY dropped table (SPEC §7, 補充 & SA 12/28 #3; fail-closed)."""
     if not dropped_tables:
         return {}
     if receipt_path is None:
@@ -3361,6 +3978,13 @@ def verify_drop_table_export_receipt(
                 f"REFUSED: export receipt for {t_norm!r} must have non-negative integer row_count",
                 exit_code=EXIT_REFUSED,
             )
+        size_bytes = entry.get("size_bytes")
+        if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+            raise PgMigrateError(
+                "destructive_export_receipt_invalid_size_bytes",
+                f"REFUSED: export receipt for {t_norm!r} must have non-negative integer size_bytes",
+                exit_code=EXIT_REFUSED,
+            )
         exp_sha = str(entry.get("sha256") or "").strip().lower()
         if not _SHA256_HEX_RE.fullmatch(exp_sha):
             raise PgMigrateError(
@@ -3373,12 +3997,13 @@ def verify_drop_table_export_receipt(
         if not uri_re.fullmatch(archive_path):
             raise PgMigrateError(
                 "destructive_export_receipt_invalid_archive_path",
-                f"REFUSED: export receipt for {t_norm!r} has invalid archive_path (expected gs://<bucket>/<object>)",
+                f"REFUSED: export receipt for {t_norm!r} has invalid archive_path (expected a valid GCS URI)",
                 exit_code=EXIT_REFUSED,
             )
         parsed_by_table[t_norm] = {
             "table": t_norm,
             "row_count": row_count,
+            "size_bytes": size_bytes,
             "sha256": exp_sha,
             "archive_path": archive_path,
         }
@@ -3401,6 +4026,20 @@ def verify_drop_table_export_receipt(
                     f"REFUSED: live row count for {t} is {actual}, but export receipt claims {expected}",
                     exit_code=EXIT_REFUSED,
                 )
+
+    if verify_archive:
+        for t in dropped_tables:
+            ent = parsed_by_table[t]
+            verify_export_archive_object(
+                table=t,
+                archive_path=ent["archive_path"],
+                expected_size_bytes=ent["size_bytes"],
+                expected_sha256=ent["sha256"],
+                is_real_target=is_real_target,
+                gcloud_runner=gcloud_runner,
+                archive_verifier=archive_verifier,
+            )
+            ent["archive_verified"] = True
 
     return {
         "schema_version": EXPORT_RECEIPT_SCHEMA_VERSION,
@@ -3453,15 +4092,27 @@ def cmd_inspect_destructive(
     cloudsql_instance: str | None = None,
     backup_probe_cmd: Sequence[str] | None = None,
     gcloud_runner: Callable[[list[str], str], str] | None = None,
+    export_receipt_path: Path | None = None,
+    archive_verifier: Callable[[str, str], dict[str, Any]] | None = None,
+    live_service_versions: dict[str, str] | None = None,
+    service_version_fetcher: Callable[[Sequence[str]], dict[str, str]] | None = None,
     migrations_dir: Path | None = None,
     retired_path: Path | None = None,
     now_utc: dt.datetime | None = None,
+    set_role: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only inspection for `pg-destructive` approval screen (filename, targets, row counts, size, latest backup)."""
-    if pg_spec.mode != "dsn" and backup_probe_cmd is not None:
+    """Read-only inspection for `pg-destructive` approval screen (filename, targets, row counts, size, live usage, backup)."""
+    is_real_target = pg_spec.mode != "dsn"
+    if is_real_target and backup_probe_cmd is not None:
         raise PgMigrateError(
             "test_override_forbidden",
             "REFUSED: --backup-probe-cmd is forbidden on a real target",
+            exit_code=EXIT_REFUSED,
+        )
+    if is_real_target and live_service_versions is not None:
+        raise PgMigrateError(
+            "test_override_forbidden",
+            "REFUSED: --live-service-versions-json is forbidden on a real target",
             exit_code=EXIT_REFUSED,
         )
     ordered, static_errors = discover_migrations(repo_root, migrations_dir=migrations_dir)
@@ -3502,6 +4153,17 @@ def cmd_inspect_destructive(
     touched |= {d for d in D1_PAIRED_DOMAINS if re.search(rf'(?<![a-z0-9_])"?{d}"?\s*\.', lowered)}
     still_live = sorted(touched - set(retired))
 
+    # SA 12/28 #2: check live deployed service versions & SQL manifests BEFORE approval.
+    live_usage_info: dict[str, Any] | None = None
+    if dropped_tables:
+        live_usage_info = verify_live_services_not_using_dropped_tables(
+            repo_root,
+            dropped_tables=dropped_tables,
+            is_real_target=is_real_target,
+            live_service_versions=live_service_versions,
+            service_version_fetcher=service_version_fetcher,
+        )
+
     backup_info: dict[str, Any] | None = None
     if cloudsql_instance or backup_probe_cmd is not None or gcloud_runner is not None:
         backup_info = verify_cloudsql_backup_and_pitr(
@@ -3515,6 +4177,7 @@ def cmd_inspect_destructive(
     try:
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
+            _apply_session_role(conn, set_role)
             table_stats = _query_table_stats(cur, affected_tables)
         conn.rollback()
     finally:
@@ -3522,6 +4185,21 @@ def cmd_inspect_destructive(
             conn.close()
         except Exception:
             pass
+
+    validated_receipt: dict[str, Any] = {}
+    if dropped_tables and export_receipt_path is not None:
+        live_counts = {s["table"]: s["row_count"] for s in table_stats if s["exists"] and s["row_count"] is not None}
+        validated_receipt = verify_drop_table_export_receipt(
+            mf,
+            dropped_tables=dropped_tables,
+            receipt_path=export_receipt_path,
+            now_utc=now_utc,
+            is_real_target=is_real_target,
+            live_row_counts=live_counts,
+            verify_archive=True,
+            gcloud_runner=gcloud_runner,
+            archive_verifier=archive_verifier,
+        )
 
     return {
         "command": "inspect-destructive",
@@ -3533,7 +4211,18 @@ def cmd_inspect_destructive(
         "dropped_tables": dropped_tables,
         "requires_export_receipt": bool(dropped_tables),
         "tables": table_stats,
+        "live_services": live_usage_info,
         "backup_pitr": backup_info,
+        **(
+            {
+                "export_receipt": {
+                    **validated_receipt,
+                    "tables": [{k: v for k, v in t.items() if k != "archive_path"} for t in validated_receipt["tables"]],
+                }
+            }
+            if validated_receipt
+            else {}
+        ),
     }
 
 
@@ -3553,6 +4242,9 @@ def cmd_apply_destructive(
     backup_probe_cmd: Sequence[str] | None = None,
     gcloud_runner: Callable[[list[str], str], str] | None = None,
     export_receipt_path: Path | None = None,
+    archive_verifier: Callable[[str, str], dict[str, Any]] | None = None,
+    live_service_versions: dict[str, str] | None = None,
+    service_version_fetcher: Callable[[Sequence[str]], dict[str, str]] | None = None,
     migrations_dir: Path | None = None,
     retired_path: Path | None = None,
     git_sha: str | None = None,
@@ -3569,7 +4261,7 @@ def cmd_apply_destructive(
     lock_retry_backoff_sec: float = DEFAULT_LOCK_RETRY_BACKOFF_SEC,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute strictly ONE destructive migration after coexistence + live backup/PITR + export receipt checks."""
+    """Execute strictly ONE destructive migration after coexistence + live service + backup/PITR + export archive checks."""
     if not execute or not confirm_destructive:
         raise PgMigrateError(
             "destructive_confirmation_required",
@@ -3586,6 +4278,7 @@ def cmd_apply_destructive(
             "migrations_dir": migrations_dir,
             "retired_path": retired_path,
             "backup_probe_cmd": Path("override") if backup_probe_cmd is not None else None,
+            "live_service_versions": Path("override") if live_service_versions is not None else None,
         },
     )
 
@@ -3736,7 +4429,19 @@ def cmd_apply_destructive(
                 "filename": mf.ledger_key,
             }
 
-        # SPEC §7 & 補充: DROP TABLE requires valid pre-drop export receipt matching live row counts (under advisory lock!)
+        # SA 12/28 #2: live 3-service version + SQL manifest verification before dropping tables.
+        live_usage_info: dict[str, Any] = {}
+        if dropped_tables:
+            live_usage_info = verify_live_services_not_using_dropped_tables(
+                repo_root,
+                dropped_tables=dropped_tables,
+                is_real_target=is_real_target,
+                live_service_versions=live_service_versions,
+                service_version_fetcher=service_version_fetcher,
+            )
+
+        # SPEC §7, 補充 & SA 12/28 #3: DROP TABLE requires valid pre-drop export receipt matching
+        # live row counts + read-only archive existence, size_bytes, and sha256 (under advisory lock!).
         validated_receipt: dict[str, Any] = {}
         export_receipt_json_str: str | None = None
         if dropped_tables:
@@ -3747,9 +4452,17 @@ def cmd_apply_destructive(
                 receipt_path=export_receipt_path,
                 now_utc=now,
                 is_real_target=is_real_target,
+                verify_archive=False,
             )
             with conn.cursor() as cur:
                 live_stats = _query_table_stats(cur, dropped_tables)
+            uncounted = [s["table"] for s in live_stats if not s["exists"]]
+            if uncounted:
+                raise PgMigrateError(
+                    "destructive_drop_target_not_found",
+                    f"REFUSED: cannot count {uncounted} (name it schema.table; it must exist before this file runs)",
+                    exit_code=EXIT_REFUSED,
+                )
             live_counts = {s["table"]: s["row_count"] for s in live_stats if s["row_count"] is not None}
             validated_receipt = verify_drop_table_export_receipt(
                 mf,
@@ -3758,6 +4471,9 @@ def cmd_apply_destructive(
                 now_utc=now,
                 is_real_target=is_real_target,
                 live_row_counts=live_counts,
+                verify_archive=True,
+                gcloud_runner=gcloud_runner,
+                archive_verifier=archive_verifier,
             )
             export_receipt_json_str = json.dumps(validated_receipt, sort_keys=True, ensure_ascii=False)
 
@@ -3779,7 +4495,18 @@ def cmd_apply_destructive(
             "command": "apply-destructive",
             "status": "APPLY_DESTRUCTIVE_OK",
             "backup_pitr": backup_info,
-            **({"export_receipt": validated_receipt} if validated_receipt else {}),
+            **({"live_services": live_usage_info} if live_usage_info else {}),
+            # Printed to a public log: the ledger row keeps the archive locations, this output does not.
+            **(
+                {
+                    "export_receipt": {
+                        **validated_receipt,
+                        "tables": [{k: v for k, v in t.items() if k != "archive_path"} for t in validated_receipt["tables"]],
+                    }
+                }
+                if validated_receipt
+                else {}
+            ),
             "result": res,
         }
     finally:
@@ -4065,6 +4792,13 @@ def render_safe_summary(result: dict[str, Any]) -> str:
             lines.append(
                 f"| `{t.get('table', '')}` | `{t.get('exists')}` | {t.get('row_count')} | {t.get('total_bytes')} |"
             )
+    if result.get("live_services") and isinstance(result["live_services"], dict):
+        ls = result["live_services"]
+        svcs = ls.get("services") or {}
+        if isinstance(svcs, dict) and svcs:
+            parts = ", ".join(f"`{k}={str(v)[:12]}`" for k, v in sorted(svcs.items()))
+            lines.append("")
+            lines.append(f"Live services verified (0 table refs): {parts}")
     if result.get("backup_pitr") and isinstance(result["backup_pitr"], dict):
         bp = result["backup_pitr"]
         lines.append("")
@@ -4072,6 +4806,12 @@ def render_safe_summary(result: dict[str, Any]) -> str:
             f"Backup/PITR verified: `pitr_enabled={bp.get('pitr_enabled')}`, "
             f"`latest_backup_at={bp.get('latest_backup_at')}`"
         )
+    if result.get("export_receipt") and isinstance(result["export_receipt"], dict):
+        er = result["export_receipt"]
+        etables = er.get("tables") or []
+        if isinstance(etables, list) and etables:
+            lines.append("")
+            lines.append(f"Export archive verified: {len(etables)} table(s) (existence + size_bytes + sha256 matched)")
     if result.get("destructive_pending"):
         lines.append("")
         lines.append(f"Pending destructive migrations (not applied): {len(result['destructive_pending'])}")
@@ -4141,12 +4881,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_insp = sub.add_parser(
         "inspect-destructive",
-        help="Read-only pre-approval summary for a destructive migration (targets, row counts, size, latest backup).",
+        help="Read-only pre-approval summary for a destructive migration (targets, row counts, size, live usage, latest backup).",
     )
     _add_common(p_insp)
     p_insp.add_argument("--file", required=True, help="Single destructive migration file path.")
     p_insp.add_argument("--cloudsql-instance", default=None, help="Cloud SQL instance name for live backup & PITR probe.")
     p_insp.add_argument("--backup-probe-cmd", nargs="+", default=None, help=argparse.SUPPRESS)
+    p_insp.add_argument("--export-receipt", type=Path, default=None, help="Optional pre-drop JSON export receipt to verify before approval.")
+    p_insp.add_argument("--live-service-versions-json", type=Path, default=None, help=argparse.SUPPRESS)
     p_insp.add_argument("--retired-path", type=Path, default=None, help=argparse.SUPPRESS)
 
     p_dest = sub.add_parser("apply-destructive", help="Apply a single destructive migration with manual approval guards.")
@@ -4157,6 +4899,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dest.add_argument("--cloudsql-instance", default=None, help="Cloud SQL instance name for live backup & PITR probe.")
     p_dest.add_argument("--backup-probe-cmd", nargs="+", default=None, help=argparse.SUPPRESS)
     p_dest.add_argument("--export-receipt", type=Path, default=None, help="Pre-drop JSON export receipt (required for DROP TABLE).")
+    p_dest.add_argument("--live-service-versions-json", type=Path, default=None, help=argparse.SUPPRESS)
     p_dest.add_argument("--backup-verified-at", default=None, help="Test-DSN-only ISO-8601 UTC timestamp of latest backup (<24h).")
     p_dest.add_argument("--pitr-enabled", action="store_true", help="Test-DSN-only assertion that PITR is enabled.")
     p_dest.add_argument("--retired-path", type=Path, default=None, help=argparse.SUPPRESS)
@@ -4242,6 +4985,7 @@ def main(argv: list[str] | None = None) -> int:
                     pg_spec,
                     repo_root=args.repo_root,
                     migrations_dir=args.migrations_dir,
+                    set_role=args.set_role,
                 )
             elif args.command == "apply":
                 result = cmd_apply(
@@ -4265,16 +5009,29 @@ def main(argv: list[str] | None = None) -> int:
                     recover_failed=args.recover,
                 )
             elif args.command == "inspect-destructive":
+                live_versions = (
+                    json.loads(args.live_service_versions_json.read_text(encoding="utf-8"))
+                    if args.live_service_versions_json is not None
+                    else None
+                )
                 result = cmd_inspect_destructive(
                     pg_spec,
                     repo_root=args.repo_root,
                     target_file=args.file,
                     cloudsql_instance=args.cloudsql_instance,
                     backup_probe_cmd=args.backup_probe_cmd,
+                    export_receipt_path=args.export_receipt,
+                    live_service_versions=live_versions,
                     migrations_dir=args.migrations_dir,
                     retired_path=args.retired_path,
+                    set_role=args.set_role,
                 )
             elif args.command == "apply-destructive":
+                live_versions = (
+                    json.loads(args.live_service_versions_json.read_text(encoding="utf-8"))
+                    if args.live_service_versions_json is not None
+                    else None
+                )
                 result = cmd_apply_destructive(
                     pg_spec,
                     repo_root=args.repo_root,
@@ -4286,6 +5043,7 @@ def main(argv: list[str] | None = None) -> int:
                     cloudsql_instance=args.cloudsql_instance,
                     backup_probe_cmd=args.backup_probe_cmd,
                     export_receipt_path=args.export_receipt,
+                    live_service_versions=live_versions,
                     migrations_dir=args.migrations_dir,
                     retired_path=args.retired_path,
                     git_sha=args.git_sha,

@@ -14,12 +14,17 @@ name: pg-migrate
 # Security:
 #   - Inert until repository/environment variable `CD_PG_MIGRATE_ENABLED` is `'true'`.
 #   - Runs ONLY on `refs/heads/main`.
-#   - Dedicated least-privilege WIF / Cloud SQL IAM identity read strictly from `${{ vars.* }}`
+#   - Dedicated least-privilege WIF / Cloud SQL IAM identity read strictly from environment secrets
+#     (a step log prints its env before `::add-mask::` runs, so `vars` would leak them)
 #     (zero hardcoded project IDs, SA emails, passwords, or DSNs).
 #   - Connects strictly via SHA-256-pinned `cloud-sql-proxy` on 127.0.0.1 with `--auto-iam-authn`.
 #   - Installs ONLY hash-pinned binary wheels (`scripts/cloudsql/requirements-pg-migrate.txt`).
 #   - Uploads ONLY single-file redacted receipt JSON from `${{ runner.temp }}` (never workspace).
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/cloudsql/pg_migrations/**'
   workflow_call:
     inputs:
       mode:
@@ -37,9 +42,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: plan (read-only) | apply (additive) | apply-destructive (single destructive file, Wei approval) | baseline (post-import)
+        description: plan (read-only) | apply (additive) | apply-destructive (single destructive file, Wei approval)
         type: choice
-        options: [plan, apply, apply-destructive, baseline]
+        options: [plan, apply, apply-destructive]
         default: plan
       domain:
         description: Domain scope label (all for additive/plan; target domain for audit)
@@ -56,10 +61,6 @@ on:
         default: ''
       export_receipt_json:
         description: apply-destructive DROP TABLE only — pre-drop export receipt JSON (schema_version stockvision-pg-drop-export-receipt-v1)
-        type: string
-        default: ''
-      commit_sha:
-        description: baseline only — git commit SHA captured in formal PG import (default current main tip)
         type: string
         default: ''
       allow_outside_window:
@@ -83,7 +84,9 @@ env:
 
 jobs:
   migrate:
-    if: github.event_name == 'workflow_call' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'apply-destructive')
+    # In a called workflow github.event_name is the CALLER's event (push), never 'workflow_call'.
+    # caller_unit exists only as a workflow_call input, so it is what tells the two entry points apart.
+    if: inputs.caller_unit != '' || inputs.mode != 'apply-destructive'
     runs-on: ubuntu-latest
     environment: pg-migrate
     timeout-minutes: 75
@@ -93,11 +96,10 @@ jobs:
     outputs:
       status: ${{ steps.gate.outputs.enabled != 'true' && 'pg_migrate_disabled' || steps.tip.outputs.current != 'true' && 'main_moved' || steps.run.outputs.status }}
     env:
-      MODE: ${{ github.event_name == 'workflow_call' && inputs.mode || inputs.mode || 'plan' }}
-      CALLER_UNIT: ${{ github.event_name == 'workflow_call' && inputs.caller_unit || 'dispatch' }}
-      DOMAIN_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.domain || 'all' }}
-      BASELINE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_sha || '' }}
-      ALLOW_OUTSIDE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_outside_window == true && 'true' || 'false' }}
+      MODE: ${{ inputs.mode || (github.event_name == 'push' && 'apply' || 'plan') }}
+      CALLER_UNIT: ${{ inputs.caller_unit || (github.event_name == 'push' && 'push' || 'dispatch') }}
+      DOMAIN_SCOPE: ${{ inputs.domain || 'all' }}
+      ALLOW_OUTSIDE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && inputs.caller_unit == '' && inputs.allow_outside_window == true && 'true' || 'false' }}
     steps:
       - name: Check CD_PG_MIGRATE_ENABLED switch and main ref
         id: gate
@@ -120,7 +122,7 @@ jobs:
             echo "::error::pg_migrate_non_main_ref_forbidden: expected refs/heads/main, got ${GITHUB_REF}"
             exit 1
           fi
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_call" ] && [ "${MODE}" != "apply" ] && [ "${MODE}" != "plan" ]; then
+          if [ "${CALLER_UNIT}" != "dispatch" ] && [ "${MODE}" != "apply" ] && [ "${MODE}" != "plan" ]; then
             echo "::error::pg_migrate_invalid_workflow_call_mode: ${MODE}"
             exit 1
           fi
@@ -152,26 +154,22 @@ jobs:
       - name: Validate PG migrate WIF variables and mask identities
         if: steps.gate.outputs.enabled == 'true' && steps.tip.outputs.current == 'true'
         env:
-          WIF_PROVIDER: ${{ vars.PG_MIGRATE_WIF_PROVIDER }}
-          WIF_SA: ${{ vars.PG_MIGRATE_SA }}
-          INSTANCE_CONN: ${{ vars.PG_MIGRATE_INSTANCE_CONN }}
-          DB_USER: ${{ vars.PG_MIGRATE_DB_USER }}
-          CHECK_USER: ${{ vars.PG_MIGRATE_CHECK_USER }}
+          WIF_PROVIDER: ${{ secrets.PG_MIGRATE_WIF_PROVIDER }}
+          WIF_SA: ${{ secrets.PG_MIGRATE_SA }}
+          INSTANCE_CONN: ${{ secrets.PG_MIGRATE_INSTANCE_CONN }}
+          DB_USER: ${{ secrets.PG_MIGRATE_DB_USER }}
         run: |
           set -e
-          # Fail closed if any required WIF/Cloud SQL variable is unset; mask identities in logs.
+          # Fail closed if any required WIF/Cloud SQL secret is unset; mask identities in logs.
           for pair in "PG_MIGRATE_WIF_PROVIDER:${WIF_PROVIDER:-}" "PG_MIGRATE_SA:${WIF_SA:-}" "PG_MIGRATE_INSTANCE_CONN:${INSTANCE_CONN:-}" "PG_MIGRATE_DB_USER:${DB_USER:-}"; do
             k="${pair%%:*}"
             v="${pair#*:}"
             if [ -z "$v" ]; then
-              echo "::error::missing required repository/environment variable: ${k}"
+              echo "::error::missing required environment secret: ${k}"
               exit 1
             fi
             echo "::add-mask::${v}"
           done
-          if [ -n "${CHECK_USER:-}" ]; then
-            echo "::add-mask::${CHECK_USER}"
-          fi
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         if: steps.gate.outputs.enabled == 'true' && steps.tip.outputs.current == 'true'
@@ -188,8 +186,8 @@ jobs:
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         if: steps.gate.outputs.enabled == 'true' && steps.tip.outputs.current == 'true'
         with:
-          workload_identity_provider: ${{ vars.PG_MIGRATE_WIF_PROVIDER }}
-          service_account: ${{ vars.PG_MIGRATE_SA }}
+          workload_identity_provider: ${{ secrets.PG_MIGRATE_WIF_PROVIDER }}
+          service_account: ${{ secrets.PG_MIGRATE_SA }}
 
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
         if: steps.gate.outputs.enabled == 'true' && steps.tip.outputs.current == 'true'
@@ -210,9 +208,8 @@ jobs:
         id: run
         if: steps.gate.outputs.enabled == 'true' && steps.tip.outputs.current == 'true'
         env:
-          INSTANCE_CONN: ${{ vars.PG_MIGRATE_INSTANCE_CONN }}
-          DB_USER: ${{ vars.PG_MIGRATE_DB_USER }}
-          CHECK_USER: ${{ vars.PG_MIGRATE_CHECK_USER }}
+          INSTANCE_CONN: ${{ secrets.PG_MIGRATE_INSTANCE_CONN }}
+          DB_USER: ${{ secrets.PG_MIGRATE_DB_USER }}
         run: |
           set -e
           # Start cloud-sql-proxy on loopback with IAM authn (no password, no authorizedNetworks).
@@ -241,29 +238,35 @@ jobs:
             exit 1
           fi
 
-          PLAN_USER="${CHECK_USER:-$DB_USER}"
           RUN_ID="gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           RECEIPT="$RUNNER_TEMP/pg-migrate-receipt.json"
           SUMMARY="$RUNNER_TEMP/pg-migrate-summary.md"
 
           if [ "$MODE" = "plan" ]; then
             python3 scripts/cloudsql/pg_migrate.py plan \
-              --cd-iam-user "$PLAN_USER" \
+              --cd-iam-user "$DB_USER" \
+              --set-role sv_owner \
               --cd-db stockvision \
               --cd-proxy-port "${PG_MIGRATE_PROXY_PORT}" \
               --out "$RECEIPT" \
               --summary-out "$SUMMARY"
           elif [ "$MODE" = "apply" ]; then
             # SPEC §5 #4-6: always run read-only plan first; skip write connection if 0 pending additive.
+            plan_rc=0
             python3 scripts/cloudsql/pg_migrate.py plan \
-              --cd-iam-user "$PLAN_USER" \
+              --cd-iam-user "$DB_USER" \
+              --set-role sv_owner \
               --cd-db stockvision \
               --cd-proxy-port "${PG_MIGRATE_PROXY_PORT}" \
               --out "$RUNNER_TEMP/pg-migrate-plan.json" \
-              --summary-out "$SUMMARY"
+              --summary-out "$SUMMARY" || plan_rc=$?
+            # A plan blocked only by an earlier failed/running file is for `apply` to judge under the advisory
+            # lock (it rebuilds an invalid index, waits for a live runner, refuses the rest). No plan file: stop.
+            if [ "$plan_rc" != "0" ] && [ ! -s "$RUNNER_TEMP/pg-migrate-plan.json" ]; then exit "$plan_rc"; fi
+            plan_status="$(python3 -c "import json, sys; print(json.load(open(sys.argv[1])).get('status', ''))" "$RUNNER_TEMP/pg-migrate-plan.json")"
             pending_add="$(python3 -c "import json, sys; d=json.load(open(sys.argv[1])); print(len(d.get('pending_additive') or []))" "$RUNNER_TEMP/pg-migrate-plan.json")"
             pending_dest="$(python3 -c "import json, sys; d=json.load(open(sys.argv[1])); print(len(d.get('pending_destructive') or []))" "$RUNNER_TEMP/pg-migrate-plan.json")"
-            if [ "$pending_add" = "0" ]; then
+            if [ "$pending_add" = "0" ] && [ "$plan_status" = "PLAN_OK" ]; then
               cp "$RUNNER_TEMP/pg-migrate-plan.json" "$RECEIPT"
               if [ "$pending_dest" != "0" ]; then
                 echo "destructive_pending"
@@ -289,21 +292,6 @@ jobs:
               "${extra_args[@]}" \
               --out "$RECEIPT" \
               --summary-out "$SUMMARY"
-          elif [ "$MODE" = "baseline" ]; then
-            if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
-              echo "::error::baseline mode is only allowed via workflow_dispatch"
-              exit 1
-            fi
-            TARGET_COMMIT="${BASELINE_COMMIT:-$GITHUB_SHA}"
-            python3 scripts/cloudsql/pg_migrate.py baseline \
-              --cd-iam-user "$DB_USER" \
-              --cd-db stockvision \
-              --cd-proxy-port "${PG_MIGRATE_PROXY_PORT}" \
-              --set-role sv_owner \
-              --commit "$TARGET_COMMIT" \
-              --run-id "$RUN_ID" \
-              --out "$RECEIPT" \
-              --summary-out "$SUMMARY"
           else
             echo "::error::unsupported migrate mode: ${MODE}"
             exit 1
@@ -316,7 +304,8 @@ jobs:
           fi
 
       - name: Upload redacted migration receipt
-        if: always() && hashFiles(format('{0}/pg-migrate-receipt.json', runner.temp)) != ''
+        # hashFiles() ignores files outside GITHUB_WORKSPACE, so it cannot test a runner.temp path.
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pg-migrate-receipt-${{ github.run_id }}-${{ github.run_attempt }}
@@ -325,12 +314,13 @@ jobs:
           if-no-files-found: ignore
 
   destructive-preflight:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'apply-destructive'
+    if: github.event_name == 'workflow_dispatch' && inputs.caller_unit == '' && inputs.mode == 'apply-destructive'
     runs-on: ubuntu-latest
     environment: pg-migrate
     timeout-minutes: 20
     permissions:
       contents: read
+      actions: read
       id-token: write
     env:
       TARGET_FILE: ${{ inputs.target_file }}
@@ -366,26 +356,22 @@ jobs:
 
       - name: Validate PG migrate WIF variables and mask identities
         env:
-          WIF_PROVIDER: ${{ vars.PG_MIGRATE_WIF_PROVIDER }}
-          WIF_SA: ${{ vars.PG_MIGRATE_SA }}
-          INSTANCE_CONN: ${{ vars.PG_MIGRATE_INSTANCE_CONN }}
-          DB_USER: ${{ vars.PG_MIGRATE_DB_USER }}
-          CHECK_USER: ${{ vars.PG_MIGRATE_CHECK_USER }}
+          WIF_PROVIDER: ${{ secrets.PG_MIGRATE_WIF_PROVIDER }}
+          WIF_SA: ${{ secrets.PG_MIGRATE_SA }}
+          INSTANCE_CONN: ${{ secrets.PG_MIGRATE_INSTANCE_CONN }}
+          DB_USER: ${{ secrets.PG_MIGRATE_DB_USER }}
         run: |
           set -e
-          # Mask Cloud SQL identities and fail closed on missing variables.
+          # Mask Cloud SQL identities and fail closed on missing secrets.
           for pair in "PG_MIGRATE_WIF_PROVIDER:${WIF_PROVIDER:-}" "PG_MIGRATE_SA:${WIF_SA:-}" "PG_MIGRATE_INSTANCE_CONN:${INSTANCE_CONN:-}" "PG_MIGRATE_DB_USER:${DB_USER:-}"; do
             k="${pair%%:*}"
             v="${pair#*:}"
             if [ -z "$v" ]; then
-              echo "::error::missing required repository/environment variable: ${k}"
+              echo "::error::missing required environment secret: ${k}"
               exit 1
             fi
             echo "::add-mask::${v}"
           done
-          if [ -n "${CHECK_USER:-}" ]; then
-            echo "::add-mask::${CHECK_USER}"
-          fi
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -399,8 +385,8 @@ jobs:
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: ${{ vars.PG_MIGRATE_WIF_PROVIDER }}
-          service_account: ${{ vars.PG_MIGRATE_SA }}
+          workload_identity_provider: ${{ secrets.PG_MIGRATE_WIF_PROVIDER }}
+          service_account: ${{ secrets.PG_MIGRATE_SA }}
 
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
@@ -417,13 +403,13 @@ jobs:
 
       - name: Inspect destructive target and live backup/PITR before Wei approval
         env:
-          INSTANCE_CONN: ${{ vars.PG_MIGRATE_INSTANCE_CONN }}
-          DB_USER: ${{ vars.PG_MIGRATE_DB_USER }}
-          CHECK_USER: ${{ vars.PG_MIGRATE_CHECK_USER }}
+          INSTANCE_CONN: ${{ secrets.PG_MIGRATE_INSTANCE_CONN }}
+          DB_USER: ${{ secrets.PG_MIGRATE_DB_USER }}
           CLOUDSQL_INSTANCE: ${{ vars.PG_MIGRATE_CLOUDSQL_INSTANCE || 'stockvision-pg-formal' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          # SPEC §7: show filename, target tables, row count, size, and latest verified backup time before approval.
+          # SPEC §7 + SA 12/28: show filename, target tables, row count, size, live service usage, backup/PITR, and export receipt before approval.
           "$RUNNER_TEMP/cloud-sql-proxy" \
             --auto-iam-authn \
             --address=127.0.0.1 \
@@ -439,29 +425,37 @@ jobs:
             sleep 1
           done
 
+          extra_args=()
+          jq -j '.inputs.export_receipt_json // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/export-receipt.json"
+          if [ -s "$RUNNER_TEMP/export-receipt.json" ]; then
+            extra_args+=(--export-receipt "$RUNNER_TEMP/export-receipt.json")
+          fi
+
           python3 scripts/cloudsql/pg_migrate.py inspect-destructive \
-            --cd-iam-user "${CHECK_USER:-$DB_USER}" \
+            --cd-iam-user "$DB_USER" \
+            --set-role sv_owner \
             --cd-db stockvision \
             --cd-proxy-port "${PG_MIGRATE_PROXY_PORT}" \
             --file "${TARGET_FILE}" \
             --cloudsql-instance "${CLOUDSQL_INSTANCE}" \
+            "${extra_args[@]}" \
             --out "$RUNNER_TEMP/pg-destructive-preflight.json" \
             --summary-out "$RUNNER_TEMP/pg-destructive-preflight.md"
           cat "$RUNNER_TEMP/pg-destructive-preflight.md" >> "$GITHUB_STEP_SUMMARY"
 
   apply-destructive:
     needs: destructive-preflight
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'apply-destructive' && vars.CD_PG_MIGRATE_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.caller_unit == '' && inputs.mode == 'apply-destructive' && vars.CD_PG_MIGRATE_ENABLED == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: pg-destructive
     timeout-minutes: 45
     permissions:
       contents: read
+      actions: read
       id-token: write
     env:
       TARGET_FILE: ${{ inputs.target_file }}
       APPROVAL_RECEIPT: ${{ inputs.approval_receipt }}
-      EXPORT_RECEIPT_JSON: ${{ inputs.export_receipt_json }}
       ALLOW_OUTSIDE_WINDOW: ${{ inputs.allow_outside_window == true && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -483,10 +477,10 @@ jobs:
 
       - name: Validate PG migrate WIF variables and mask identities
         env:
-          WIF_PROVIDER: ${{ vars.PG_MIGRATE_WIF_PROVIDER }}
-          WIF_SA: ${{ vars.PG_MIGRATE_SA }}
-          INSTANCE_CONN: ${{ vars.PG_MIGRATE_INSTANCE_CONN }}
-          DB_USER: ${{ vars.PG_MIGRATE_DB_USER }}
+          WIF_PROVIDER: ${{ secrets.PG_MIGRATE_WIF_PROVIDER }}
+          WIF_SA: ${{ secrets.PG_MIGRATE_SA }}
+          INSTANCE_CONN: ${{ secrets.PG_MIGRATE_INSTANCE_CONN }}
+          DB_USER: ${{ secrets.PG_MIGRATE_DB_USER }}
         run: |
           set -e
           # Mask Cloud SQL identities and fail closed on missing variables.
@@ -512,8 +506,8 @@ jobs:
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: ${{ vars.PG_MIGRATE_WIF_PROVIDER }}
-          service_account: ${{ vars.PG_MIGRATE_SA }}
+          workload_identity_provider: ${{ secrets.PG_MIGRATE_WIF_PROVIDER }}
+          service_account: ${{ secrets.PG_MIGRATE_SA }}
 
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
@@ -530,9 +524,10 @@ jobs:
 
       - name: Apply single destructive migration
         env:
-          INSTANCE_CONN: ${{ vars.PG_MIGRATE_INSTANCE_CONN }}
-          DB_USER: ${{ vars.PG_MIGRATE_DB_USER }}
+          INSTANCE_CONN: ${{ secrets.PG_MIGRATE_INSTANCE_CONN }}
+          DB_USER: ${{ secrets.PG_MIGRATE_DB_USER }}
           CLOUDSQL_INSTANCE: ${{ vars.PG_MIGRATE_CLOUDSQL_INSTANCE || 'stockvision-pg-formal' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           # Execute strictly ONE approved destructive migration with live backup/PITR probe & DROP TABLE export receipt.
@@ -552,8 +547,9 @@ jobs:
           done
 
           extra_args=()
-          if [ -n "${EXPORT_RECEIPT_JSON:-}" ]; then
-            printf '%s' "$EXPORT_RECEIPT_JSON" > "$RUNNER_TEMP/export-receipt.json"
+          # Read from the event file: a step log prints every env value, and the archive paths name the bucket.
+          jq -j '.inputs.export_receipt_json // ""' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/export-receipt.json"
+          if [ -s "$RUNNER_TEMP/export-receipt.json" ]; then
             extra_args+=(--export-receipt "$RUNNER_TEMP/export-receipt.json")
           fi
           if [ "${ALLOW_OUTSIDE_WINDOW}" = "true" ]; then
@@ -577,7 +573,7 @@ jobs:
           cat "$RUNNER_TEMP/pg-destructive-summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload redacted destructive receipt
-        if: always() && hashFiles(format('{0}/pg-destructive-receipt.json', runner.temp)) != ''
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pg-destructive-receipt-${{ github.run_id }}-${{ github.run_attempt }}

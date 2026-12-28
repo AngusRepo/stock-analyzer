@@ -74,12 +74,20 @@ class PgTransportUnavailableError(RuntimeError):
 class PgExecutionError(RuntimeError):
     """Sanitized PostgreSQL execution error (never leaks SQL, params, or DSN)."""
 
-    def __init__(self, code: str, domain: str, statement_id: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        domain: str,
+        statement_id: str = "",
+        *,
+        sqlstate: str | None = None,
+    ) -> None:
         suffix = f":{statement_id}" if statement_id else ""
         super().__init__(f"pg_execution_error:{code}:{domain}{suffix}")
         self.code = code
         self.domain = domain
         self.statement_id = statement_id
+        self.sqlstate = sqlstate if (isinstance(sqlstate, str) and _SQLSTATE_RE.match(sqlstate)) else None
 
 
 @dataclass(frozen=True)
@@ -98,6 +106,26 @@ class DualSql:
     d1_sql: str
     pg_sql: str
     statement_id: str = ""
+
+
+class PgTransaction(Protocol):
+    """Single-transaction PostgreSQL cursor handle for atomic lock + check + write."""
+
+    def query(
+        self,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        statement_id: str = "",
+    ) -> list[dict[str, Any]]: ...
+
+    def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        statement_id: str = "",
+    ) -> dict[str, Any]: ...
 
 
 class PgTransport(Protocol):
@@ -141,6 +169,13 @@ class PgTransport(Protocol):
         *,
         timeout: float = 30.0,
     ) -> dict[str, Any]: ...
+
+    def transaction(
+        self,
+        *,
+        timeout: float = 60.0,
+        lock_timeout: float | None = 5.0,
+    ) -> contextlib.AbstractContextManager[PgTransaction]: ...
 
 
 def _assert_valid_domain(domain: str) -> str:
@@ -447,9 +482,16 @@ def flow_routing_dependency(domains: Sequence[str]):
     return _freeze_request_routing
 
 
-def _classify_pg_error_code(exc: BaseException) -> str:
+def _extract_pg_sqlstate(exc: BaseException) -> str | None:
     sqlstate = getattr(exc, "sqlstate", None)
     if isinstance(sqlstate, str) and _SQLSTATE_RE.match(sqlstate):
+        return sqlstate
+    return None
+
+
+def _classify_pg_error_code(exc: BaseException) -> str:
+    sqlstate = _extract_pg_sqlstate(exc)
+    if sqlstate is not None:
         return f"pg_{sqlstate}"
     if isinstance(exc, TimeoutError):
         return "timeout"
@@ -470,10 +512,44 @@ def _resolve_active_engine_and_transport(
     return "pg", ctx.get_pg_transport(norm)
 
 
+def active_routing_engine(
+    domain: str,
+    *,
+    routing: FlowRoutingContext | None = None,
+) -> DbEngine:
+    """Return the frozen engine ('d1' or 'pg') for `domain`; fails closed if unfrozen."""
+    engine, _ = _resolve_active_engine_and_transport(domain, routing)
+    return engine
+
+
+@contextlib.contextmanager
+def routed_pg_transaction(
+    domain: str,
+    *,
+    routing: FlowRoutingContext | None = None,
+    timeout: float = 60.0,
+    lock_timeout: float | None = 5.0,
+) -> Iterator[PgTransaction]:
+    """Open a single PostgreSQL transaction (READ COMMITTED) with bounded statement & lock timeouts.
+
+    Fails closed if `domain` is unfrozen, not routed to PG, or has no PG transport configured.
+    """
+    norm = _assert_valid_domain(domain)
+    engine, transport = _resolve_active_engine_and_transport(norm, routing)
+    if engine != "pg":
+        raise DomainRoutingConfigError("routing_not_in_pg_mode", norm)
+    assert transport is not None
+    tx_fn = getattr(transport, "transaction", None)
+    if not callable(tx_fn):
+        raise PgTransportUnavailableError("pg_transaction_not_supported", norm)
+    with tx_fn(timeout=timeout, lock_timeout=lock_timeout) as tx:
+        yield tx
+
+
 def _ensure_statement_id_error(exc: PgExecutionError, domain: str, statement_id: str) -> PgExecutionError:
     if exc.statement_id or not statement_id:
         return exc
-    return PgExecutionError(exc.code, domain, statement_id)
+    return PgExecutionError(exc.code, domain, statement_id, sqlstate=exc.sqlstate)
 
 
 def try_routed_pg_query(
@@ -713,6 +789,52 @@ def routed_batch_execute(
         raise PgExecutionError(_classify_pg_error_code(exc), norm, "batch") from None
 
 
+class _PsycopgPgTransaction:
+    """Single-transaction wrapper over a psycopg 3 RawCursor (`$1..$n`)."""
+
+    def __init__(self, cur: Any, domain: str) -> None:
+        self._cur = cur
+        self._domain = domain
+
+    def query(
+        self,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        statement_id: str = "",
+    ) -> list[dict[str, Any]]:
+        try:
+            self._cur.execute(sql, tuple(params) if params else None)
+            return PsycopgPgTransport._cursor_rows(self._cur)
+        except Exception as exc:
+            raise PgExecutionError(
+                _classify_pg_error_code(exc),
+                self._domain,
+                statement_id,
+                sqlstate=_extract_pg_sqlstate(exc),
+            ) from None
+
+    def execute(
+        self,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        statement_id: str = "",
+    ) -> dict[str, Any]:
+        try:
+            self._cur.execute(sql, tuple(params) if params else None)
+            rows = PsycopgPgTransport._cursor_rows(self._cur)
+            changes = max(0, int(self._cur.rowcount or 0))
+            return {"success": True, "meta": {"changes": changes}, "results": rows}
+        except Exception as exc:
+            raise PgExecutionError(
+                _classify_pg_error_code(exc),
+                self._domain,
+                statement_id,
+                sqlstate=_extract_pg_sqlstate(exc),
+            ) from None
+
+
 class PsycopgPgTransport:
     """Concrete pluggable PgTransport backed by psycopg 3 `RawCursor` (`$1..$n`).
 
@@ -740,7 +862,17 @@ class PsycopgPgTransport:
             yield self._conn
             return
         assert self._connect_fn is not None
-        conn = self._connect_fn()
+        try:
+            conn = self._connect_fn()
+        except PgExecutionError:
+            raise
+        except Exception as exc:
+            raise PgExecutionError(
+                _classify_pg_error_code(exc) if _extract_pg_sqlstate(exc) else "connect_failed",
+                self._domain,
+                "connect",
+                sqlstate=_extract_pg_sqlstate(exc),
+            ) from None
         try:
             yield conn
         finally:
@@ -776,6 +908,7 @@ class PsycopgPgTransport:
             try:
                 with self._open_raw_cursor(conn) as cur:
                     cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = {max(1000, timeout_ms)}")
                     cur.execute(sql, tuple(params) if params else None)
                     rows = self._cursor_rows(cur)
                 conn.commit()
@@ -785,7 +918,12 @@ class PsycopgPgTransport:
                     conn.rollback()
                 except Exception:
                     pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
+                raise PgExecutionError(
+                    _classify_pg_error_code(exc),
+                    self._domain,
+                    statement_id,
+                    sqlstate=_extract_pg_sqlstate(exc),
+                ) from None
 
     def execute(
         self,
@@ -800,6 +938,7 @@ class PsycopgPgTransport:
             try:
                 with self._open_raw_cursor(conn) as cur:
                     cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = {max(1000, timeout_ms)}")
                     cur.execute(sql, tuple(params) if params else None)
                     rows = self._cursor_rows(cur)
                     changes = max(0, int(cur.rowcount or 0))
@@ -810,7 +949,12 @@ class PsycopgPgTransport:
                     conn.rollback()
                 except Exception:
                     pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
+                raise PgExecutionError(
+                    _classify_pg_error_code(exc),
+                    self._domain,
+                    statement_id,
+                    sqlstate=_extract_pg_sqlstate(exc),
+                ) from None
 
     def batch_execute(
         self,
@@ -861,4 +1005,36 @@ class PsycopgPgTransport:
                     conn.rollback()
                 except Exception:
                     pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
+                raise PgExecutionError(
+                    _classify_pg_error_code(exc),
+                    self._domain,
+                    statement_id,
+                    sqlstate=_extract_pg_sqlstate(exc),
+                ) from None
+
+    @contextlib.contextmanager
+    def transaction(
+        self,
+        *,
+        timeout: float = 60.0,
+        lock_timeout: float | None = 5.0,
+    ) -> Iterator[PgTransaction]:
+        """Run multiple statements (e.g. advisory lock + check + write) in ONE PG transaction."""
+        timeout_ms = max(1, int(timeout * 1000))
+        lock_timeout_ms = max(1, int(lock_timeout * 1000)) if lock_timeout is not None else None
+        with self._acquire_conn() as conn:
+            try:
+                with self._open_raw_cursor(conn) as cur:
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    # 連線端斷網或當機時，伺服器要自己放掉鎖；不然一個掛住的讀取者會讓停止鍵一直寫不進去。
+                    cur.execute(f"SET LOCAL idle_in_transaction_session_timeout = {max(1000, timeout_ms)}")
+                    if lock_timeout_ms is not None:
+                        cur.execute(f"SET LOCAL lock_timeout = {lock_timeout_ms}")
+                    yield _PsycopgPgTransaction(cur, self._domain)
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise

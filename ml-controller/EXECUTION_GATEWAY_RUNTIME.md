@@ -30,32 +30,53 @@ is enabled. With both features disabled, the service remains `min=0`.
 - `LIVE_EXECUTION_RECONCILE_SECONDS=30` (callback-first; reconcile ambiguous legs, degraded trade cache, and unverified fill lot types)
 - `LIVE_EXECUTION_HUB_TIMEOUT_SECONDS=0.75`
 
-### Quote freshness contract (board#236)
+### Quote freshness contract (board#236 + board#816)
 
 Quote freshness ceilings have a single owner: KV
-`trading:config.position.executionQuoteMaxAgeMs` (Wei 2026-12-22 AQ: unified at
-`book=1500` ms, `l5Board=3000` ms, `l5OddLot=10000` ms). Worker resolves the
-configured limits and signs them into the execution/shadow packet under
-`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot" }`).
+`trading:config.position.executionQuoteMaxAgeMs` (defaults: `book=1500` ms,
+`l5Board=3000` ms, `l5OddLot=600000` ms, `signal=90000` ms,
+`oddLotConnectionAlive=60000` ms, `oddLotStaleBoardPriceMaxTicks=5` ticks).
+Both Worker and Live intake (`GatewayLiveMarket`) read these ceilings from
+`trading:config` and sign them into the execution/shadow packet under
+`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot",
+"odd_lot_connection_alive", "odd_lot_stale_board_price_max_ticks" }`; 4-key
+packets omitting the optional odd-lot fields default `odd_lot_connection_alive`
+to `60000` ms and `odd_lot_stale_board_price_max_ticks` to `5` ticks), failing
+closed if unreadable. `trading:live_config.freshness` does NOT carry
+`max_snapshot_age_ms`, and a legacy `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var
+(e.g. `500`) never overrides a packet's signed `execution_quote_max_age_ms` or
+per-snapshot `max_age_ms`.
 
 - The Gateway enforces hard safety bounds only (`book` in `[500, 10000]` ms,
-  `l5_board` in `[500, 30000]` ms, `l5_odd_lot` in `[500, 60000]` ms, with
+  `l5_board` in `[500, 30000]` ms, `l5_odd_lot` in `[500, 1800000]` ms,
+  `odd_lot_connection_alive` in `[5000, 300000]` ms,
+  `odd_lot_stale_board_price_max_ticks` in `[1, 20]` ticks, with
   `book <= l5_board` and `book <= l5_odd_lot`) and fails closed when limits are
-  missing or out of bounds — there is no hardcoded Gateway default.
+  missing or out of bounds — there is no hardcoded Gateway default for `book`,
+  `l5_board`, or `l5_odd_lot`.
 - Rollout compatibility (PR-A before PR-B): packets without top-level
   `execution_quote_max_age_ms` are accepted via the signed per-snapshot
   `execution_snapshots.<lot>.max_age_ms` (and bounded proxy
-  `static_source_max_age_ms` for `symbol_event`), or an explicit bounded
-  `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var for legacy callers without
-  per-snapshot `max_age_ms`.
+  `static_source_max_age_ms` for confirmed odd-lot and board-lot `symbol_event`
+  books), or an explicit bounded `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var
+  for legacy callers without per-snapshot `max_age_ms`.
 - Last-moment Market Data Hub revalidation matches Worker semantics:
-  `confirmation_mode=quote_session_static_book` verifies
-  `stream_heartbeat_age_ms <= 10000` ms (fail-closed when missing, invalid, or
-  stale), fresh `confirmed_at <= book`, same Taiwan trading day, non-future
-  `source_time <= confirmed_at`, and unchanged `session_epoch`;
-  `confirmation_mode=symbol_event` verifies `source_time` against `l5_board` /
-  `l5_odd_lot`; unconfirmed books verify `quote_age_ms`, `source_time`, and
-  `received_at` against `book`.
+  - **Board-lot (unchanged)**: `confirmation_mode=quote_session_static_book`
+    verifies `stream_heartbeat_age_ms <= 10000` ms (fail-closed when missing,
+    invalid, or stale), fresh `confirmed_at <= book`, same Taiwan trading day,
+    non-future `source_time <= confirmed_at`, and unchanged `session_epoch`;
+    `confirmation_mode=symbol_event` verifies `source_time` against `l5_board`.
+  - **Odd-lot (board#816)**: BOTH `quote_session_static_book` and
+    `symbol_event` enforce single-symbol `source_time` age `<= l5_odd_lot`
+    (default `600000` ms) and reject `odd_lot_connection_alive=false`. Static
+    odd-lot books and aged `symbol_event` books (`> 10000` ms) require
+    `stream_heartbeat_age_ms <= odd_lot_connection_alive` (default `60000` ms;
+    fail-closed when missing, invalid, or stale). When an odd-lot book is older
+    than `10000` ms and a fresh 10s board-lot `board_trade_price` lies outside
+    `[bid1, ask1]` by strictly more than `odd_lot_stale_board_price_max_ticks`
+    Taiwan stock ticks, revalidation fails closed.
+  - Unconfirmed books verify `quote_age_ms`, `source_time`, and `received_at`
+    against `book`.
 
 Worker live-submit also remains fail-closed unless all three values are enabled
 for the same bounded approval window:
@@ -134,8 +155,17 @@ all of the following at the same time:
 - `EXECUTION_GATEWAY_LIVE_RELAY_ENABLED=1` on the general ml-controller
 - `LIVE_TRADING_APPROVAL_SCOPE=<Wei-approved bounded scope>`
 - `LIVE_TRADING_APPROVAL_EXPIRES_AT=<short-lived UTC timestamp>`
+- `LIVE_GATE_RECEIPT_SHA256=<R4-gate receipt sha>` on both ml-controller and Gateway
+- the R17 chain in execution D1 (`live_submission_control_v1`) reads open: its
+  latest row is a Wei resume whose scope, expiry and receipt equal the values
+  above. Migration 0005 seeds it paused; both ml-controller and Gateway need
+  execution D1 credentials to read it, and an unreadable chain reads paused.
+  `LIVE_EXECUTION_CONTROL_READ_TIMEOUT_SECONDS` (default 1.0, clamped 0.25-2)
+  bounds that per-leg read inside the relay POST budget.
 
-Removing any one value fails closed. Do not store secret values in source,
+Removing any one value fails closed. Pausing (R17 return-to-paper) needs no
+approval and stops new buys and sells while submitted orders keep reconciling.
+Deployment steps: `docs/live/R19_GATEWAY_DEPLOY_CHECKLIST.md`. Do not store secret values in source,
 Wrangler vars, build logs or this document.
 
 ## Mandatory rollout evidence

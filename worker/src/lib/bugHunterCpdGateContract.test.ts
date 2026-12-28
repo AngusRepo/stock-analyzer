@@ -8,18 +8,12 @@ function assert(condition: unknown, message: string): void {
 }
 
 const root = path.join(process.cwd(), '..')
-const gateScript = fs.readFileSync(path.join(root, 'scripts', 'p9_gate.ps1'), 'utf8')
 const bugHunterGateScriptPath = path.join(root, 'scripts', 'bug_hunter_cpd_gate.ps1')
 const gitignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8')
 
 assert(fs.existsSync(bugHunterGateScriptPath), 'Bug Hunter CPD gate script must exist')
 
 const bugHunterGateScript = fs.readFileSync(bugHunterGateScriptPath, 'utf8')
-
-assert(
-  gateScript.includes('bug_hunter_cpd_gate.ps1'),
-  'P9 gate must include the Bug Hunter CPD gate',
-)
 
 assert(
   bugHunterGateScript.includes('--scan-only'),

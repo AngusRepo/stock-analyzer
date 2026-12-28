@@ -673,11 +673,14 @@ def run_ephemeral_modal_load(
 
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
-        "Serving fixture requirements (CR r4 F6):\n"
+        "Serving fixture requirements (CR r4 F6 / Card #649 F1+F3):\n"
         "  For any RG-checked model type (ModernNCA*, LightGBM_NOTECH*, LightGBM_CHIPFUND*, LightGBM_H20*),\n"
         "  `serving_fixture` (or `by_alias.<alias>`) MUST include `expected_universe_symbols` exported\n"
         "  independently by M1-c from the serving day's symbol universe; `min_universe_size` (if given)\n"
-        "  MUST be >= len(set(expected_universe_symbols)). Missing list fails closed."
+        "  MUST be >= len(set(expected_universe_symbols)). Missing list fails closed.\n"
+        "  For ALSTM payload fixtures, `serving_fixture` (or `by_alias.ALSTM`) MUST include\n"
+        "  `expected_sessions` from the sealed capture's full-market `price_session_dates(close.parquet)`\n"
+        "  (with verified `official_calendar_sha256`); missing list fails closed."
     )
     parser = argparse.ArgumentParser(
         prog="modal_ephemeral_loader",

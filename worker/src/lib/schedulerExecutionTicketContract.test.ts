@@ -27,6 +27,7 @@ assert.deepEqual(
     'market-close-refresh',
     'mops-openapi-archive',
     'postclose-research-dispatch',
+    'regime-shadow-v4-daily',
     'retention-archive-only',
     'tw-news-ingest-evening',
     'tw-news-ingest-premarket',
@@ -47,9 +48,11 @@ const longAttempt = [
 for (const job of retryEnabled) {
   const expectedDeadline = job.id === 'mops-openapi-archive'
     ? '120s'
-    : longAttempt.includes(job.id)
-      ? '300s'
-      : '60s'
+    : job.id === 'regime-shadow-v4-daily'
+      ? '180s'
+      : longAttempt.includes(job.id)
+        ? '300s'
+        : '60s'
   assert.equal(job.attemptDeadline, expectedDeadline)
   assert.equal(job.retryConfig?.retryCount, 2)
   assert.equal(job.retryConfig?.maxRetryDuration, '900s')

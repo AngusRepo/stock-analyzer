@@ -189,88 +189,6 @@ function parseBoundedPositiveInt(raw: string | null | undefined, fallback: numbe
   return Math.min(parsed, max)
 }
 
-async function runNeuralShadowTask(
-  c: any,
-  policyId: 'NeuralUCB' | 'NeuralTS' | 'NeuCB',
-  endDate?: string,
-): Promise<string> {
-  const persist = c.req.query('persist') === '1' || c.req.query('dry_run') === 'false'
-  if (persist && c.req.header('X-Confirm-Meta-Learning') !== 'true') {
-    throw new Error(`${policyId} shadow persistence requires X-Confirm-Meta-Learning:true`)
-  }
-
-  const { runNeuralMetaShadow } = await import('./metaLearningShadowRunner')
-  const result = await runNeuralMetaShadow(c.env, {
-    policyId,
-    startDate: c.req.query('start_date') || undefined,
-    endDate,
-    limit: parseBoundedPositiveInt(c.req.query('limit'), 5000, 20000),
-    dryRun: !persist,
-  })
-
-  const summary = [
-    `policy=${policyId}`,
-    `mode=${result.mode}`,
-    `success=${result.success}`,
-    `source_rows=${(result as any).source_rows ?? 0}`,
-    `training_samples=${(result as any).training_samples ?? 0}`,
-    `persisted_rows=${(result as any).persisted_rows ?? 0}`,
-  ]
-  if ((result as any).reason) summary.push(`reason=${(result as any).reason}`)
-  return summary.join(' ')
-}
-
-async function runAdaptiveMetaPolicyReplayTask(c: any, endDate?: string): Promise<string> {
-  const persist = c.req.query('persist') === '1' || c.req.query('dry_run') === 'false'
-  if (persist && c.req.header('X-Confirm-Meta-Learning') !== 'true') {
-    throw new Error('adaptive meta-policy replay evidence persistence requires X-Confirm-Meta-Learning:true')
-  }
-
-  const { runAdaptiveMetaPolicyReplay } = await import('./adaptiveMetaPolicyReplayRunner')
-  const result = await runAdaptiveMetaPolicyReplay(c.env, {
-    startDate: c.req.query('start_date') || undefined,
-    endDate,
-    limit: parseBoundedPositiveInt(c.req.query('limit'), 20000, 50000),
-    minIcSamples: parseBoundedPositiveInt(c.req.query('min_ic_samples'), 5, 200),
-    minWindows: parseBoundedPositiveInt(c.req.query('min_windows'), 8, 260),
-    neuralEpochs: parseBoundedPositiveInt(c.req.query('neural_epochs'), 80, 1000),
-    persist,
-  })
-  const summary = String(result.summary ?? `adaptive_meta_replay status=${result.status ?? 'unknown'}`)
-  if (!persist) return summary
-  const { reconcileAdaptiveMetaPolicy } = await import('./adaptiveMetaPolicyController')
-  const runDate = String(result.source_query?.end_date ?? endDate ?? '').slice(0, 10)
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
-    throw new Error('adaptive meta-policy controller missing replay end date')
-  }
-  const transition = await reconcileAdaptiveMetaPolicy(c.env, result, runDate)
-  return `${summary} meta_controller=${transition.decision} phase=${transition.next_state.phase} `
-    + `streak=${transition.next_state.consecutive_passes} mutation=${transition.mutation} reason=${transition.reason}`
-}
-
-async function runLinUcbMultiplierReplayTask(c: any, endDate?: string): Promise<string> {
-  const persist = c.req.query('persist') === '1' || c.req.query('dry_run') === 'false'
-  if (persist && c.req.header('X-Confirm-Meta-Learning') !== 'true') {
-    throw new Error('LinUCB multiplier replay evidence persistence requires X-Confirm-Meta-Learning:true')
-  }
-
-  const {
-    LINUCB_MULTIPLIER_REPLAY_DEFAULT_LIMIT,
-    LINUCB_MULTIPLIER_REPLAY_DEFAULT_MAX_GRID_EVALS,
-    runLinUcbMultiplierReplay,
-  } = await import('./linucbMultiplierReplayRunner')
-  const result = await runLinUcbMultiplierReplay(c.env, {
-    startDate: c.req.query('start_date') || undefined,
-    endDate,
-    limit: parseBoundedPositiveInt(c.req.query('limit'), LINUCB_MULTIPLIER_REPLAY_DEFAULT_LIMIT, 50000),
-    minDecisions: parseBoundedPositiveInt(c.req.query('min_decisions'), 30, 10000),
-    maxGridEvals: parseBoundedPositiveInt(c.req.query('max_grid_evals'), LINUCB_MULTIPLIER_REPLAY_DEFAULT_MAX_GRID_EVALS, 500),
-    recentLossWindow: parseBoundedPositiveInt(c.req.query('recent_loss_window'), 5, 60),
-    persist,
-  })
-  return String(result.summary ?? `linucb_multiplier_replay status=${result.status ?? 'unknown'}`)
-}
-
 function assertRunDate(value?: string): string {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     throw new Error('post-screener-pipeline requires date=YYYY-MM-DD')
@@ -929,12 +847,19 @@ export function buildAdminWorkerDomainTaskMap(
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       return ensurePremarketEventChain(c.env,twToday())
     },
-    'intraday-check': () => {
+    'intraday-check': async () => {
       const h = (new Date().getUTCHours() + 8) % 24
       const m = new Date().getUTCMinutes()
       const open = h >= 9 && (h < 13 || (h === 13 && m <= 30))
-      if (!open && !c.req.query('force')) return Promise.resolve('SKIPPED: 非台股盤中時段，請加 force=1')
-      return deps.runIntradayCheck()
+      if (!open && !c.req.query('force')) return 'SKIPPED: 非台股盤中時段，請加 force=1'
+      try {
+        return await deps.runIntradayCheck()
+      } finally {
+        // Card #964 W3: independent intraday heartbeat monitor for live-intake (runs even if intraday-check fails; non-fatal).
+        await import('./liveIntakeHeartbeat')
+          .then((mod) => mod.checkLiveIntakeIntradayHeartbeat(c.env))
+          .catch((error) => console.warn('[live-intake-heartbeat] check failed:', error))
+      }
     },
     'eod-exit': () => {
       // AUD-4: the window starts at the manifest's scheduled minute (single owner) and spans 10 minutes.
@@ -1951,8 +1876,6 @@ export function buildAdminWorkerDomainTaskMap(
       const { runLinUcbRewardLedgerRefresh } = await import('./adaptiveEngine')
       return runLinUcbRewardLedgerRefresh(c.env, requestedRunDate())
     },
-    'adaptive-meta-policy-replay': () => runAdaptiveMetaPolicyReplayTask(c, requestedRunDate()),
-    'linucb-multiplier-replay': () => runLinUcbMultiplierReplayTask(c, requestedRunDate()),
     verify: async () => {
       return runVerifyV2(c.env)
     },
@@ -1980,9 +1903,6 @@ export function buildAdminWorkerDomainTaskMap(
       const r = await computeSectorLeaders(c.env)
       return `sectors=${r.sectorCount} leaders=${r.leaderCount}`
     },
-    'neural-ucb-shadow': () => runNeuralShadowTask(c, 'NeuralUCB', requestedRunDate()),
-    'neural-ts-shadow': () => runNeuralShadowTask(c, 'NeuralTS', requestedRunDate()),
-    'neucb-shadow': () => runNeuralShadowTask(c, 'NeuCB', requestedRunDate()),
   }
   for (const taskName of D1_HEAVY_MAINTENANCE_TASKS) {
     const handler = tasks[taskName]

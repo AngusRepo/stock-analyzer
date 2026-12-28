@@ -5,13 +5,65 @@ import { executionBookTimingAges, twDateAt, type ExecutionBookTimingReceipt } fr
 export interface AuthoritativeSourceMaxAgeMs {
   boardLot: number
   oddLot: number
+  /** board#816 Rule ②: odd-lot stream connection-alive window (ms), from trading:config.position.executionQuoteMaxAgeMs.oddLotConnectionAlive. */
+  oddLotConnectionAlive?: number
+  /** board#816 SPEC Supplement #2: max Taiwan stock ticks a fresh 10s board-lot trade may lie outside a stale (>10s) odd-lot [bid1, ask1]. */
+  oddLotStaleBoardPriceMaxTicks?: number
 }
 
 /**
- * Shioaji stream heartbeat age ceiling (ms) for `quote_session_static_book` liveness checks.
- * Distinct from `l5OddLot` exchange source age (`trading:config.position.executionQuoteMaxAgeMs.l5OddLot`).
+ * Board-lot Shioaji stream heartbeat age ceiling (ms) for `quote_session_static_book` liveness checks.
+ * Unchanged by board#816.
  */
 export const STREAM_HEARTBEAT_MAX_AGE_MS = 10_000
+
+/**
+ * board#816 Rule ②: default odd-lot stream connection-alive window (ms) when not explicitly passed in `sourceMaxAgeMs`.
+ * Callers wire `trading:config.position.executionQuoteMaxAgeMs.oddLotConnectionAlive` (default 60_000 ms).
+ */
+export const ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT = 60_000
+
+/**
+ * board#816 Rule ④: odd-lot `symbol_event` source age beyond this short threshold requires explicit Rule ②
+ * connection-alive evidence (streamHeartbeatAgeMs within oddLotConnectionAlive); missing/dead connection fails closed.
+ */
+export const ODD_LOT_SHORT_SOURCE_AGE_MS = 10_000
+
+/**
+ * board#816 SPEC Supplement #2: default max Taiwan stock ticks a fresh 10s board-lot trade may lie
+ * outside a stale (>10s) odd-lot [bid1, ask1] before execution is blocked. Calibrated via 12/23-12/24 replay.
+ */
+export const ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT = 5
+
+const TW_TICK_BANDS: ReadonlyArray<readonly [number, number, number]> = [
+  [0, 10, 0.01],
+  [10, 50, 0.05],
+  [50, 100, 0.1],
+  [100, 500, 0.5],
+  [500, 1000, 1.0],
+  [1000, Number.POSITIVE_INFINITY, 5.0],
+]
+
+/** Exact Taiwan tick-ladder distance between two positive stock prices across band boundaries. */
+export function twPriceTickDistance(priceA: number, priceB: number): number {
+  if (!Number.isFinite(priceA) || !Number.isFinite(priceB) || priceA <= 0 || priceB <= 0) return 0
+  if (priceA === priceB) return 0
+  const lo = Math.min(priceA, priceB)
+  const hi = Math.max(priceA, priceB)
+  let ticks = 0
+  for (const [bandLo, bandHi, step] of TW_TICK_BANDS) {
+    const segLo = Math.max(lo, bandLo)
+    const segHi = Math.min(hi, bandHi)
+    if (segHi > segLo) ticks += (segHi - segLo) / step
+  }
+  return ticks
+}
+
+/** Tick distance from boardPrice to the nearest side of [bid1, ask1] (0 when inside). */
+export function oddLotBookBoardDeviationTicks(boardPrice: number, bid1: number, ask1: number): number {
+  if (boardPrice >= bid1 && boardPrice <= ask1) return 0
+  return boardPrice < bid1 ? twPriceTickDistance(boardPrice, bid1) : twPriceTickDistance(ask1, boardPrice)
+}
 
 export interface ExecutionBookObservation {
   source: 'shioaji_hub' | 'finlab_l5'
@@ -30,6 +82,9 @@ export interface ExecutionBookObservation {
   ageMs?: number | null
   sessionEpoch?: number | null
   streamHeartbeatAgeMs?: number | null
+  oddLotConnectionAlive?: boolean | null
+  boardTradePrice?: number | null
+  boardTradeSourceTime?: string | null
   confirmationMode?: string | null
   timingReceipt?: ExecutionBookTimingReceipt
 }
@@ -175,30 +230,89 @@ function normalizedAge(
     const sourceTime = Date.parse(observation.sourceTime)
     const confirmedAt = Date.parse(observation.receivedAt)
     const sourceAge = nowMs - sourceTime
-    const maxSourceAge = observation.lotType === 'odd_lot' ? sourceMaxAgeMs.oddLot : sourceMaxAgeMs.boardLot
+    const isOddLot = observation.lotType === 'odd_lot'
+    const maxSourceAge = isOddLot ? sourceMaxAgeMs.oddLot : sourceMaxAgeMs.boardLot
     if (!Number.isFinite(maxSourceAge) || maxSourceAge <= 0) return null
+    const maxHeartbeatAge = isOddLot
+      ? (sourceMaxAgeMs.oddLotConnectionAlive ?? ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT)
+      : STREAM_HEARTBEAT_MAX_AGE_MS
+    if (!Number.isFinite(maxHeartbeatAge) || maxHeartbeatAge <= 0) return null
+    const maxBoardDeviationTicks = sourceMaxAgeMs.oddLotStaleBoardPriceMaxTicks ?? ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT
+    if (isOddLot && (!Number.isFinite(maxBoardDeviationTicks) || maxBoardDeviationTicks < 1)) return null
+    if (isOddLot && observation.oddLotConnectionAlive === false) return null
+    const obsBid1 = positive(observation.bid) ?? positive(observation.bidPrices?.[0])
+    const obsAsk1 = positive(observation.ask) ?? positive(observation.askPrices?.[0])
+    const obsBoardTradePrice = positive(observation.boardTradePrice)
+    const obsBoardTradeTimeRaw = observation.boardTradeSourceTime
+    const obsBoardTradeTimeMs = obsBoardTradeTimeRaw != null ? Date.parse(obsBoardTradeTimeRaw) : null
+    const boardTradeEligibleForDeviation = (evalNowMs: number): boolean => {
+      if (obsBoardTradePrice == null) return false
+      if (obsBoardTradeTimeRaw == null) return true
+      if (obsBoardTradeTimeMs == null || !Number.isFinite(obsBoardTradeTimeMs)) return false
+      const boardAgeMs = evalNowMs - obsBoardTradeTimeMs
+      if (boardAgeMs < -5_000) return false
+      if (twDateAt(obsBoardTradeTimeMs) !== twDateAt(sourceTime)) return false
+      // board#816 SPEC Supplement #4: apply deviation check when board-lot trade is within 10s
+      // OR strictly newer than the odd-lot book (same TW trading day).
+      return boardAgeMs <= ODD_LOT_SHORT_SOURCE_AGE_MS || obsBoardTradeTimeMs > sourceTime
+    }
+    const staleOddLotDeviatesFromBoard = (ageMs: number, evalNowMs: number): boolean => (
+      isOddLot
+      && ageMs > ODD_LOT_SHORT_SOURCE_AGE_MS
+      && boardTradeEligibleForDeviation(evalNowMs)
+      && obsBoardTradePrice != null
+      && obsBid1 != null
+      && obsAsk1 != null
+      && oddLotBookBoardDeviationTicks(obsBoardTradePrice, obsBid1, obsAsk1) > maxBoardDeviationTicks + 1e-9
+    )
     if (observation.timingReceipt) {
       const timing = executionBookTimingAges(observation.timingReceipt, nowMs)
       if (!timing || !Number.isFinite(sourceTime) || !Number.isFinite(confirmedAt)
         || confirmedAt < sourceTime
         || twDateAt(sourceTime) !== twDateAt(confirmedAt)
-        || twDateAt(confirmedAt) !== twDateAt(observation.timingReceipt.responseReceivedAtMs)
-        || (observation.confirmationMode === 'symbol_event' && timing.sourceAgeMs > maxSourceAge)
-        || (observation.confirmationMode === 'quote_session_static_book'
+        || twDateAt(confirmedAt) !== twDateAt(observation.timingReceipt.responseReceivedAtMs)) return null
+      if (isOddLot) {
+        // board#816 Rules ③ & ④: single-symbol odd-lot book age is bounded by KV l5OddLot in BOTH modes.
+        if (timing.sourceAgeMs > maxSourceAge) return null
+        // board#816 SPEC Supplements #2 & #4: block stale (>10s) odd-lot book when eligible board-lot trade deviates > X ticks.
+        if (staleOddLotDeviatesFromBoard(timing.sourceAgeMs, nowMs)) return null
+        // board#816 Rule ②: aged odd-lot books (> short threshold) and all static books require live stream connection.
+        const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
+          || timing.sourceAgeMs > ODD_LOT_SHORT_SOURCE_AGE_MS
+        if (requireConnectionAlive
           && (typeof observation.streamHeartbeatAgeMs !== 'number'
             || !Number.isFinite(observation.streamHeartbeatAgeMs) || observation.streamHeartbeatAgeMs < 0
-            || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > STREAM_HEARTBEAT_MAX_AGE_MS))) return null
+            || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > maxHeartbeatAge)) return null
+      } else {
+        // Board-lot rules: 100% unchanged.
+        if ((observation.confirmationMode === 'symbol_event' && timing.sourceAgeMs > maxSourceAge)
+          || (observation.confirmationMode === 'quote_session_static_book'
+            && (typeof observation.streamHeartbeatAgeMs !== 'number'
+              || !Number.isFinite(observation.streamHeartbeatAgeMs) || observation.streamHeartbeatAgeMs < 0
+              || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > STREAM_HEARTBEAT_MAX_AGE_MS))) return null
+      }
       return timing.quoteAgeMs
     }
     if (!Number.isFinite(sourceTime) || !Number.isFinite(confirmedAt)
         || sourceAge < 0
-        || (observation.confirmationMode === 'symbol_event' && sourceAge > maxSourceAge)
+        || confirmedAt > nowMs
+        || confirmedAt < sourceTime) return null
+    if (isOddLot) {
+      if (sourceAge > maxSourceAge) return null
+      if (staleOddLotDeviatesFromBoard(sourceAge, nowMs)) return null
+      const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
+        || sourceAge > ODD_LOT_SHORT_SOURCE_AGE_MS
+      if (requireConnectionAlive
+        && (typeof observation.streamHeartbeatAgeMs !== 'number'
+          || !Number.isFinite(observation.streamHeartbeatAgeMs)
+          || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > maxHeartbeatAge)) return null
+    } else {
+      if ((observation.confirmationMode === 'symbol_event' && sourceAge > maxSourceAge)
         || (observation.confirmationMode === 'quote_session_static_book'
           && (typeof observation.streamHeartbeatAgeMs !== 'number'
             || !Number.isFinite(observation.streamHeartbeatAgeMs)
-            || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > STREAM_HEARTBEAT_MAX_AGE_MS))
-        || confirmedAt > nowMs
-        || confirmedAt < sourceTime) return null
+            || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > STREAM_HEARTBEAT_MAX_AGE_MS))) return null
+    }
     return Math.max(...ages, nowMs - confirmedAt)
   }
   for (const text of [observation.sourceTime, observation.receivedAt]) {

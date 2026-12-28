@@ -68,17 +68,38 @@ def test_full_fill_is_terminal_against_late_order_callback() -> None:
 
 def test_resolve_quote_max_age_accepts_signed_packet_and_camel_aliases() -> None:
     limits, errors = resolve_execution_quote_max_age_ms(
-        {"execution_quote_max_age_ms": {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}},
+        {"execution_quote_max_age_ms": {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000}},
         env={"LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500"},
     )
     assert errors == []
-    assert limits == {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
+    assert limits == {
+        "book": 1500,
+        "l5_board": 3000,
+        "l5_odd_lot": 600_000,
+        "odd_lot_connection_alive": 60_000,
+        "odd_lot_stale_board_price_max_ticks": 5,
+    }
 
     alias_limits, alias_errors = resolve_execution_quote_max_age_ms(
-        {"execution_quote_max_age_ms": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}},
+        {
+            "execution_quote_max_age_ms": {
+                "book": 1500,
+                "l5Board": 3000,
+                "l5OddLot": 600_000,
+                "signal": 90_000,
+                "oddLotConnectionAlive": 45_000,
+                "oddLotStaleBoardPriceMaxTicks": 3,
+            }
+        },
     )
     assert alias_errors == []
-    assert alias_limits == {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
+    assert alias_limits == {
+        "book": 1500,
+        "l5_board": 3000,
+        "l5_odd_lot": 600_000,
+        "odd_lot_connection_alive": 45_000,
+        "odd_lot_stale_board_price_max_ticks": 3,
+    }
 
 
 def test_resolve_quote_max_age_fails_closed_on_hard_cap_and_missing_sources() -> None:
@@ -90,15 +111,20 @@ def test_resolve_quote_max_age_fails_closed_on_hard_cap_and_missing_sources() ->
     invalid_payloads = [
         None,
         "1500",
-        {"book": 499, "l5_board": 3000, "l5_odd_lot": 10_000},      # below min 500
+        {"book": 499, "l5_board": 3000, "l5_odd_lot": 600_000},      # below min 500
         {"book": 10_001, "l5_board": 12_000, "l5_odd_lot": 15_000}, # above hard cap 10_000
-        {"book": 1500, "l5_board": 30_001, "l5_odd_lot": 10_000},   # l5_board above 30_000
-        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 60_001},     # l5_odd_lot above 60_000
-        {"book": 4000, "l5_board": 3000, "l5_odd_lot": 10_000},     # cross-field: book > l5_board
-        {"book": 4000, "l5_board": 5000, "l5_odd_lot": 3000},       # cross-field: book > l5_odd_lot
-        {"book": True, "l5_board": 3000, "l5_odd_lot": 10_000},     # bool rejected
-        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000, "extra": 1},
-        {"book": 1500, "l5_board": 3000, "l5Board": 4000, "l5_odd_lot": 10_000},
+        {"book": 1500, "l5_board": 30_001, "l5_odd_lot": 600_000},   # l5_board above 30_000
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 1_800_001},   # l5_odd_lot above 1_800_000 (board#816)
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "oddLotConnectionAlive": 4_999},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "odd_lot_connection_alive": 300_001},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "oddLotConnectionAlive": 30_000, "odd_lot_connection_alive": 60_000},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "oddLotStaleBoardPriceMaxTicks": 0},
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "odd_lot_stale_board_price_max_ticks": 21},
+        {"book": 4000, "l5_board": 3000, "l5_odd_lot": 600_000},     # cross-field: book > l5_board
+        {"book": 4000, "l5_board": 5000, "l5_odd_lot": 3000},        # cross-field: book > l5_odd_lot
+        {"book": True, "l5_board": 3000, "l5_odd_lot": 600_000},     # bool rejected
+        {"book": 1500, "l5_board": 3000, "l5_odd_lot": 600_000, "extra": 1},
+        {"book": 1500, "l5_board": 3000, "l5Board": 4000, "l5_odd_lot": 600_000},
     ]
     for bad in invalid_payloads:
         bad_limits, bad_errors = resolve_execution_quote_max_age_ms(
@@ -166,36 +192,70 @@ def test_shadow_packet_accepts_both_with_and_without_signed_quote_max_age_at_150
             pkt["execution_quote_max_age_ms"] = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
         return pkt
 
-    # 1. With signed header (PR-B): 900ms passes (<= 1500), 1501ms blocks.
+    live_cfg = {
+        "schema_version": "live-config-v1",
+        "mode": "paper",
+        "capital_source": "broker_nav_authoritative_marks",
+        "session": {"timezone": "Asia/Taipei", "continuous_open": "09:00", "continuous_close": "13:30",
+                    "deferred_sell_release": "09:00"},
+        "freshness": {"max_packet_age_seconds": 5, "max_broker_truth_age_seconds": 5},
+        "pause": {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None},
+    }
+    prod_env_with_500 = {
+        **env,
+        "LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS": "5",
+        "LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS": "5",
+        "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500",
+    }
+
+    # 1. With signed header (PR-B): 900ms passes (<= 1500) even when prod env still has 500ms; 1501ms blocks.
     pkt_prb = build_packet(with_header=True, age_ms=900)
     assert validate_execution_shadow_packet(
         pkt_prb, signature=sign_packet(pkt_prb, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=prod_env_with_500, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     ) == []
     pkt_stale = build_packet(with_header=True, age_ms=1501)
     assert "execution_snapshot_stale:odd_lot" in validate_execution_shadow_packet(
         pkt_stale, signature=sign_packet(pkt_stale, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=prod_env_with_500, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     )
 
     # 2. Without signed header (pre-PR-B): uses signed snapshot max_age_ms=1500 even if env has 500.
     pkt_pre = build_packet(with_header=False, age_ms=900, snap_max_age=1500)
     assert validate_execution_shadow_packet(
         pkt_pre, signature=sign_packet(pkt_pre, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env={**env, "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500"},
-        risk_config=risk, daily_side_order_count=0, now=now,
+        env=prod_env_with_500, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     ) == []
 
     # 3. Without signed header, without snapshot max_age_ms, without env -> fail closed!
     pkt_none = build_packet(with_header=False, age_ms=100, snap_max_age=None)
     assert "execution_quote_max_age_unavailable" in validate_execution_shadow_packet(
         pkt_none, signature=sign_packet(pkt_none, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=env, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     )
 
     # 4. Header vs snapshot max_age_ms mismatch fails closed.
     pkt_mismatch = build_packet(with_header=True, age_ms=100, snap_max_age=2000)
     assert "execution_snapshot_max_age_mismatch:odd_lot" in validate_execution_shadow_packet(
         pkt_mismatch, signature=sign_packet(pkt_mismatch, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=env, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     )
+
+
+def test_extract_execution_quote_max_age_ms_enforces_single_owner_schema_and_bounds() -> None:
+    from services.broker_execution_contract import extract_execution_quote_max_age_ms
+
+    valid = {"position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}}}
+    assert extract_execution_quote_max_age_ms(valid) == {
+        "book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000, "signal": 90_000
+    }
+    for bad in (
+        None,
+        {},
+        {"position": {}},
+        {"position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000}}},  # missing signal
+        {"position": {"executionQuoteMaxAgeMs": {"book": 499, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}}},
+        {"position": {"executionQuoteMaxAgeMs": {"book": 3500, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}}},
+        {"position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000, "extra": 1}}},
+    ):
+        assert extract_execution_quote_max_age_ms(bad) is None

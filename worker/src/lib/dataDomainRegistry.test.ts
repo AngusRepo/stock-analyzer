@@ -83,6 +83,10 @@ const domainMigrationTransientTables = new Set([
   // Card #755 PR-B: retired debate tables unregistered before PR-C (#756) drops them.
   'debate_ab_log',
   'debate_memory',
+  // Card #964 (W1, execution/0010): execution-DB distributed lease read/written by controller
+  // DomainD1Client(EXECUTION) and Worker liveIntakeHeartbeat via databaseForDataDomain(env,'execution')
+  // so dataDomainRegistry.ts (a native bundle input) stays reuse; register at the next re-pin.
+  'live_intake_lease_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',
@@ -111,6 +115,23 @@ assert.equal(productionTableNames.length, 243, 'production schema table count ch
 assert.equal(dataDomainForTable('pit_factor_shadow_daily_v1'), 'learning', 'PIT factor shadow has one Learning owner')
 assert.equal(dataDomainForTable('pit_residual_funnel_enrichment_runs_v1'), 'ops', 'PIT residual funnel receipts have one Ops owner')
 assert.equal(dataDomainForTable('canonical_revenue_observations_v2'), 'market', 'append-only revenue revisions require one Market owner')
+assert.equal(dataDomainForTable('paper_order_sizing_v1'), 'paper', 'paper_order_sizing_v1 has one Paper owner')
+for (const liveTable of [
+  'live_submission_control_v1',
+  'live_account_observations_v1',
+  'live_daily_snapshots_v1',
+  'live_cash_flows_v1',
+  'live_intake_orders_v1',
+  'live_intake_alert_state_v1',
+]) {
+  assert.deepEqual(tableOwnershipMetadata(liveTable), {
+    table: liveTable,
+    domain: 'execution',
+    disposition: 'full_scalar',
+    route_ready: false,
+    shadow_ready: false,
+  }, `${liveTable} must stay execution-owned with route_ready=false before execution 0005-0009`)
+}
 const tableNames = [...new Set([
   ...productionTableNames,
   ...domainSqlFiles.flatMap(tableNamesFromSql)

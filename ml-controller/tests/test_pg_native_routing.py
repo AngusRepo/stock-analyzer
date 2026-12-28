@@ -511,6 +511,7 @@ class TestPgNativeRouting(unittest.TestCase):
                 "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED": "1",
             },
             account_factory=lambda: fake_account,
+            submission_control=type("_OpenControl", (), {"closed_reason": lambda self, **kw: None})(),
         )
         gateway._place_direct = lambda **kw: placed_orders.append(kw) or "ORD-SELL-001"  # type: ignore[method-assign]
 
@@ -555,6 +556,7 @@ class TestPgNativeRouting(unittest.TestCase):
                         odd_lot=False,
                         exchange="TSE",
                         client_tag="SELL01",
+                        expires_at="2099-12-31T23:59:59+00:00",
                     )
                 self.assertEqual(oid, "ORD-SELL-001")
                 self.assertEqual(len(placed_orders), 1)
@@ -654,6 +656,7 @@ class TestPgNativeRouting(unittest.TestCase):
                 "EXECUTION_ROUTING_RETRY_BACKOFF_SECONDS": "0.05",
             },
             account_factory=lambda: fake_account,
+            submission_control=type("_OpenControl", (), {"closed_reason": lambda self, **kw: None})(),
         )
         gateway._place_direct = lambda **kw: placed_orders.append(kw) or "ORD-SELL-F5"  # type: ignore[method-assign]
 
@@ -722,6 +725,7 @@ class TestPgNativeRouting(unittest.TestCase):
                         odd_lot=False,
                         exchange="TSE",
                         client_tag="SELLF5",
+                        expires_at="2099-12-31T23:59:59+00:00",
                     )
                 self.assertEqual(oid, "ORD-SELL-F5")
                 self.assertEqual(len(placed_orders), 1)

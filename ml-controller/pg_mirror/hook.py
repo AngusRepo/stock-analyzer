@@ -889,24 +889,29 @@ def _extract_single_write_entry(
     *,
     row_image_spec: RowImageSpec | None = None,
     original_had_returning: bool = False,
-) -> tuple[list[dict[str, Any]], bool, list[str]]:
+) -> tuple[list[dict[str, Any]], bool, list[str], list[tuple[str, str, int, int]]]:
     if not isinstance(body, dict) or not isinstance(data, dict):
-        return [], False, []
+        return [], False, [], []
     sql = body.get("sql")
     if not isinstance(sql, str) or not sql.strip():
-        return [], False, []
+        return [], False, [], []
     is_write, is_ddl = pg_apply.classify_sql_verb(sql)
     if is_ddl:
-        return [{"sql": str(sql), "params": list(body.get("params") or []), "d1_meta": {}}], True, []
+        return [{"sql": str(sql), "params": list(body.get("params") or []), "d1_meta": {}}], True, [], []
     if not is_write:
-        return [], False, []
+        return [], False, [], []
 
     results = data.get("result") or []
     first_item = results[0] if isinstance(results, list) and results and isinstance(results[0], dict) else {}
     if first_item.get("success") is False:
-        return [], False, []
+        return [], False, [], []
     if row_image_spec is not None:
         captured_rows = _extract_returning_rows_from_item(first_item)
+        raw_meta = first_item.get("meta") if isinstance(first_item.get("meta"), Mapping) else {}
+        raw_changes = raw_meta.get("changes")
+        changes_mismatches: list[tuple[str, str, int, int]] = []
+        if isinstance(raw_changes, int) and not isinstance(raw_changes, bool) and raw_changes != len(captured_rows):
+            changes_mismatches.append((row_image_spec.table, row_image_spec.op, raw_changes, len(captured_rows)))
         _sanitize_returning_result_item(first_item, len(captured_rows), original_had_returning=original_had_returning)
         ri_entries, oversized = _split_row_image_entries(
             spec=row_image_spec,
@@ -914,7 +919,7 @@ def _extract_single_write_entry(
             seq_start=1,
             group="g0",
         )
-        return ri_entries, False, oversized
+        return ri_entries, False, oversized, changes_mismatches
 
     meta = first_item.get("meta") if isinstance(first_item.get("meta"), dict) else {}
     return (
@@ -932,6 +937,7 @@ def _extract_single_write_entry(
         ],
         False,
         [],
+        [],
     )
 
 
@@ -940,16 +946,17 @@ def _extract_batch_write_entries(
     data: Any,
     *,
     rewritten_specs: Mapping[int, tuple[RowImageSpec, bool]] | None = None,
-) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[tuple[str, str, int, int]]]:
     if not isinstance(body, dict) or not isinstance(data, dict):
-        return [], [], []
+        return [], [], [], []
     batch = body.get("batch")
     if not isinstance(batch, list) or not batch:
-        return [], [], []
+        return [], [], [], []
     results = data.get("result") or []
     entries: list[dict[str, Any]] = []
     ddl_tables: list[str] = []
     oversized_tables: list[str] = []
+    changes_mismatches: list[tuple[str, str, int, int]] = []
     seq = 0
     for idx, stmt in enumerate(batch):
         if not isinstance(stmt, dict):
@@ -971,6 +978,10 @@ def _extract_batch_write_entries(
         if rewritten_specs and idx in rewritten_specs:
             spec, orig_had_ret = rewritten_specs[idx]
             captured_rows = _extract_returning_rows_from_item(item)
+            raw_meta = item.get("meta") if isinstance(item.get("meta"), Mapping) else {}
+            raw_changes = raw_meta.get("changes")
+            if isinstance(raw_changes, int) and not isinstance(raw_changes, bool) and raw_changes != len(captured_rows):
+                changes_mismatches.append((spec.table, spec.op, raw_changes, len(captured_rows)))
             _sanitize_returning_result_item(item, len(captured_rows), original_had_returning=orig_had_ret)
             ri_entries, oversized = _split_row_image_entries(
                 spec=spec,
@@ -998,7 +1009,7 @@ def _extract_batch_write_entries(
                 },
             }
         )
-    return entries, ddl_tables, oversized_tables
+    return entries, ddl_tables, oversized_tables, changes_mismatches
 
 
 def _write_unmirrored_marker(
@@ -1079,9 +1090,41 @@ def _dispatch_mirror(
     ddl_tables: list[str],
     *,
     oversized_tables: Sequence[str] = (),
+    changes_mismatches: Sequence[tuple[str, str, int, int]] = (),
 ) -> None:
     token = _IN_HOOK.set(True)
     try:
+        if changes_mismatches:
+            writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+            mismatch_tables = list(dict.fromkeys(tbl for tbl, _, _, _ in changes_mismatches))
+            real_mismatch = pg_apply.resolve_real_learning_tables(
+                preferred=mismatch_tables,
+                fallback_all=False,
+            )
+            if not real_mismatch:
+                real_mismatch = pg_apply.resolve_real_learning_tables(
+                    preferred=runtime.process_tables,
+                    fallback_all=True,
+                )
+            if real_mismatch:
+                writer(
+                    flush_id=f"rowimg-mismatch-{uuid.uuid4().hex}",
+                    source=runtime.source,
+                    kind="table_dirty",
+                    tables=real_mismatch,
+                    entry_count=len(changes_mismatches),
+                    error_class="unmirrored_context",
+                    payload=None,
+                )
+            for tbl, op, d1_chg, ret_cnt in changes_mismatches:
+                logger.warning(
+                    "[pg_mirror] row_image_changes_mismatch source=%s table=%s op=%s d1_changes=%d returned_rows=%d",
+                    runtime.source,
+                    tbl,
+                    op,
+                    d1_chg,
+                    ret_cnt,
+                )
         if oversized_tables:
             writer = runtime.outbox_writer or pg_apply.write_outbox_entry
             real_oversized = pg_apply.resolve_real_learning_tables(
@@ -1337,13 +1380,13 @@ def install(
                 if resolved_db != runtime.learning_db_id:
                     return data
                 # Suggestion 1: classify write BEFORE touching KV routing (reads incur 0 KV calls).
-                entries, is_ddl, oversized = _extract_single_write_entry(
+                entries, is_ddl, oversized, changes_mismatches = _extract_single_write_entry(
                     body,
                     data,
                     row_image_spec=row_image_spec,
                     original_had_returning=orig_had_ret,
                 )
-                if not entries and not oversized and not (had_prior_unknown and row_image_spec is not None):
+                if not entries and not oversized and not changes_mismatches and not (had_prior_unknown and row_image_spec is not None):
                     return data
                 mode, read_failed = pre_routing if pre_routing is not None else runtime.routing.current_mode()
                 if read_failed:
@@ -1360,8 +1403,14 @@ def install(
                     ddl_tables = list(pg_apply.extract_table_hints(entries[0]["sql"]) or ("__ddl_learning__",))
                     _dispatch_mirror(runtime, [], ddl_tables)
                 else:
-                    if entries or oversized:
-                        _dispatch_mirror(runtime, entries, [], oversized_tables=oversized)
+                    if entries or oversized or changes_mismatches:
+                        _dispatch_mirror(
+                            runtime,
+                            entries,
+                            [],
+                            oversized_tables=oversized,
+                            changes_mismatches=changes_mismatches,
+                        )
                     if had_prior_unknown and row_image_spec is not None:
                         # CR r1 F4: D1 internal retry succeeded after an earlier unknown-outcome
                         # attempt (e.g. DELETE committed on attempt 1, retry returned 0 rows) ->
@@ -1436,12 +1485,12 @@ def install(
                 if resolved_db != runtime.learning_db_id:
                     return data
                 # Suggestion 1: extract write entries BEFORE touching KV routing.
-                entries, ddl_tables, oversized = _extract_batch_write_entries(
+                entries, ddl_tables, oversized, changes_mismatches = _extract_batch_write_entries(
                     body,
                     data,
                     rewritten_specs=rewritten_specs,
                 )
-                if not entries and not ddl_tables and not oversized and not (had_prior_unknown_raw and rewritten_specs):
+                if not entries and not ddl_tables and not oversized and not changes_mismatches and not (had_prior_unknown_raw and rewritten_specs):
                     return data
                 mode, read_failed = pre_routing if pre_routing is not None else runtime.routing.current_mode()
                 if read_failed:
@@ -1449,8 +1498,14 @@ def install(
                     return data
                 if mode != DUAL_WRITE_MODE:
                     return data
-                if entries or ddl_tables or oversized:
-                    _dispatch_mirror(runtime, entries, ddl_tables, oversized_tables=oversized)
+                if entries or ddl_tables or oversized or changes_mismatches:
+                    _dispatch_mirror(
+                        runtime,
+                        entries,
+                        ddl_tables,
+                        oversized_tables=oversized,
+                        changes_mismatches=changes_mismatches,
+                    )
                 if had_prior_unknown_raw and rewritten_specs:
                     ri_tables = list(dict.fromkeys(spec.table for spec, _ in rewritten_specs.values()))
                     _record_d1_commit_unknown_marker(

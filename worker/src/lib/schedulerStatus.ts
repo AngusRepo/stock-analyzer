@@ -119,6 +119,7 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'mops-openapi-archive', name: 'MOPS OpenAPI Daily Archive', schedule: 'Daily 00:40', cron: '40 16 * * *', group: 'daily' },
   { id: 'pg-mirror-catchup', name: 'PG Mirror Outbox Catch-up', schedule: 'Every 15m', cron: '*/15 * * * *', group: 'daily' },
   { id: 'pg-mirror-parity', name: 'PG Mirror Parity Check', schedule: 'Daily 05:00 + Sat 08:30 weekly', cron: '0 21 * * * + 30 0 * * 6', group: 'daily' },
+  { id: 'regime-shadow-v4-daily', name: 'HMM v4 Shadow Daily', schedule: 'Weekdays 23:20', cron: '20 15 * * 1-5', group: 'daily' },
   { id: 'audit-json-retention', name: 'Audit JSON Retention', schedule: 'Daily 01:00-06:45 / 15m', cron: '*/15 17-22 * * *', group: 'daily' },
   { id: 'orphan-reachability-gc', name: 'Orphan Reachability GC', schedule: 'Daily 03:20', cron: '20 19 * * *', group: 'daily' },
   { id: 'storage-health-check', name: 'Storage Health Check', schedule: 'Daily 06:45', cron: '45 22 * * *', group: 'daily' },
@@ -126,6 +127,8 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'storage-integrity-audit', name: 'Storage Integrity Audit', schedule: 'Sunday 03:30', cron: '30 19 * * 6', group: 'weekly' },
 
   { id: 'intraday-check', name: 'Intraday Check', schedule: 'Mon-Fri 09:00-13:30 per-min', cron: '* 1-4 * * 1-5 + 0-30 5 * * 1-5', group: 'intraday' },
+  { id: 'live-intake', name: 'Live Intake (09:00-13:30)', schedule: 'Mon-Fri 09:00-13:30 per-min (PAUSED)', cron: '* 9-13 * * 1-5', timeZone: 'Asia/Taipei', group: 'intraday' },
+  { id: 'live-intake-close', name: 'Live Intake Close (13:35/13:37/13:40)', schedule: 'Weekdays 13:35/13:37/13:40 reconcile-only (PAUSED)', cron: '35,37,40 13 * * 1-5', timeZone: 'Asia/Taipei', group: 'intraday' },
   { id: 'paired-native-execution', name: 'Paired Native Shadow Execution（已停用）', schedule: 'PAUSED · single B; history retained', cron: '15-59 23 * * SUN-THU + * 0-6 * * 1-5', group: 'intraday' },
   { id: 'strategy-nav-execution', name: '策略 NAV 獨立比較（已停用）', schedule: 'RETIRED · R33 Phase 1; history retained', cron: '15-59 23 * * SUN-THU + * 0-6 * * 1-5', group: 'intraday' },
   { id: 'rescore-10', name: '出場規則檢查 10:00', schedule: 'Weekdays 10:00', cron: '0 2 * * 1-5', group: 'intraday' },

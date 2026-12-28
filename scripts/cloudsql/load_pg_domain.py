@@ -64,6 +64,12 @@ import sys
 from typing import Any, Iterable
 import urllib.parse
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import formal_pg_conn as fpc  # noqa: E402
+
 SOURCE_REFERENCE_SHA256 = "31812a568e8cd230056d0a3f1f26fd532ebbfe9034fa1d5f40317542c2f233ca"
 REQUIRED_LOGICAL_SCHEMA_VERSION = "stockvision-cloudsql-logical-v2"
 
@@ -101,33 +107,18 @@ class RetentionReexportRequiredError(RetentionReplayError):
 
 _ALLOWED_LOCAL_HOSTS = frozenset({"", "localhost", "127.0.0.1", "::1"})
 
-# Formal-target allowlist (local cloud-sql-proxy only; NO public IP / NO env override here).
-FORMAL_INSTANCE_ALLOWLIST = "stockvision-pg-formal"
-FORMAL_DB_ALLOWLIST = "stockvision"
-FORMAL_ADMIN_USER = "postgres"
-FORMAL_ADMIN_PASS_SECRET = "stockvision-pg-formal-admin-pass"
-FORMAL_PROXY_HOST = "127.0.0.1"
-FORMAL_PROXY_PORT_MIN = 1
-FORMAL_PROXY_PORT_MAX = 65535
-FORMAL_CONNECT_TIMEOUT_SEC = 15
-FORMAL_GCLOUD_TIMEOUT_SEC = 120
-_FORMAL_ALLOWED_CONNECT_KEYS = frozenset({"host", "port", "user", "password", "dbname", "connect_timeout"})
-# Env vars that could redirect / mix the formal connection with a test DSN or another target.
-FORMAL_FORBIDDEN_ENV = (
-    "PG_DSN",
-    "CLOUDSQL_TEST_PG_DSN",
-    "PG_ADMIN_DSN",
-    "PGHOST",
-    "PGHOSTADDR",
-    "PGPORT",
-    "PGDATABASE",
-    "PGUSER",
-    "PGPASSWORD",
-    "PGSERVICE",
-    "PGSERVICEFILE",
-    "PGOPTIONS",
-    "PGSSLMODE",
-)
+# Formal-target allowlist & shared login module re-exports (Card #972 single owner: formal_pg_conn.py).
+FORMAL_INSTANCE_ALLOWLIST = fpc.FORMAL_INSTANCE_ALLOWLIST
+FORMAL_DB_ALLOWLIST = fpc.FORMAL_DB_ALLOWLIST
+FORMAL_ADMIN_USER = fpc.FORMAL_ADMIN_USER
+FORMAL_ADMIN_PASS_SECRET = fpc.FORMAL_ADMIN_PASS_SECRET
+FORMAL_PROXY_HOST = fpc.FORMAL_PROXY_HOST
+FORMAL_PROXY_PORT_MIN = fpc.FORMAL_PROXY_PORT_MIN
+FORMAL_PROXY_PORT_MAX = fpc.FORMAL_PROXY_PORT_MAX
+FORMAL_CONNECT_TIMEOUT_SEC = fpc.FORMAL_CONNECT_TIMEOUT_SEC
+FORMAL_GCLOUD_TIMEOUT_SEC = fpc.FORMAL_GCLOUD_TIMEOUT_SEC
+_FORMAL_ALLOWED_CONNECT_KEYS = fpc.FORMAL_ALLOWED_CONNECT_KEYS
+FORMAL_FORBIDDEN_ENV = fpc.FORMAL_FORBIDDEN_ENV
 KNOWN_STOCKVISION_DOMAINS = frozenset({"learning", "market", "ops", "core", "paper", "research", "execution"})
 # Worker aliased datasetIds from worker/src/lib/retentionArchiveOnly.ts (legacy_hot_r2_v1)
 WORKER_RETENTION_DATASET_ALIASES: dict[str, str] = {
@@ -218,144 +209,13 @@ def assert_safe_test_dsn(dsn: str) -> tuple[str, str]:
     return hosts[0], dbname
 
 
-def sanitize_error_text(text: str, dsn: str = "", secrets: Iterable[str] = ()) -> str:
-    out = text or ""
-    # Formal mode: replace literal host / password (and URL-encoded variants) BEFORE regex passes.
-    secret_variants: set[str] = set()
-    for sec in secrets or ():
-        if sec:
-            secret_variants.update({sec, urllib.parse.quote(sec, safe=""), urllib.parse.quote_plus(sec)})
-    for sec in sorted(secret_variants, key=len, reverse=True):
-        out = out.replace(sec, "<redacted>")
-    out = re.sub(r"postgres(?:ql)?://[^\s'\"]+", "<redacted-dsn>", out, flags=re.IGNORECASE)
-    out = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b", "<redacted-ip>", out)
-    if dsn:
-        out = out.replace(dsn, "<redacted-dsn>")
-        try:
-            u = urllib.parse.urlparse(dsn)
-            if u.password:
-                out = out.replace(u.password, "<redacted>")
-            if u.hostname:
-                out = out.replace(u.hostname, "<redacted-host>")
-        except Exception:
-            pass
-    return out
-
-
-def format_safe_pg_error(
-    exc: Exception,
-    *,
-    table_name: str | None = None,
-    jsonl_line: int | None = None,
-    pk_repr: Any = None,
-    dsn: str = "",
-    secrets: Iterable[str] = (),
-) -> str:
-    """F6: Format psycopg.Error using ONLY structural metadata (ZERO DETAIL / CONTEXT / raw row text!)."""
-    sqlstate = getattr(exc, "sqlstate", None)
-    diag = getattr(exc, "diag", None)
-    if sqlstate or diag is not None:
-        constraint = getattr(diag, "constraint_name", None) if diag is not None else None
-        diag_table = getattr(diag, "table_name", None) if diag is not None else None
-        diag_col = getattr(diag, "column_name", None) if diag is not None else None
-        parts = [f"pg_error_class={type(exc).__name__}"]
-        if sqlstate:
-            parts.append(f"sqlstate={sqlstate}")
-        if diag_table or table_name:
-            parts.append(f"table={diag_table or table_name}")
-        if diag_col:
-            parts.append(f"column={diag_col}")
-        if constraint:
-            parts.append(f"constraint={constraint}")
-        if jsonl_line is not None:
-            parts.append(f"jsonl_line={jsonl_line}")
-        if pk_repr is not None:
-            parts.append(f"pk={pk_repr}")
-        structured = " ".join(parts)
-        return sanitize_error_text(structured, "", secrets) if secrets else structured
-    # Non-psycopg exception (e.g. LoadValidationError): strip any accidental DETAIL/CONTEXT lines
-    raw = str(exc)
-    cleaned_lines = [
-        ln
-        for ln in raw.splitlines()
-        if not re.match(r"^\s*(?:DETAIL|CONTEXT)\s*:", ln, flags=re.IGNORECASE)
-    ]
-    return sanitize_error_text(" | ".join(cleaned_lines), dsn, secrets)
-
-
-def validate_formal_proxy_port(proxy_port: Any) -> int:
-    """Formal mode requires an explicit integer TCP port in 1..65535 for local cloud-sql-proxy."""
-    if proxy_port is None or isinstance(proxy_port, bool) or not isinstance(proxy_port, int):
-        raise RuntimeError(
-            f"REFUSED: --formal-proxy-port is required and must be an integer between "
-            f"{FORMAL_PROXY_PORT_MIN} and {FORMAL_PROXY_PORT_MAX}"
-        )
-    if not (FORMAL_PROXY_PORT_MIN <= proxy_port <= FORMAL_PROXY_PORT_MAX):
-        raise RuntimeError(
-            f"REFUSED: --formal-proxy-port={proxy_port} out of range "
-            f"({FORMAL_PROXY_PORT_MIN}..{FORMAL_PROXY_PORT_MAX})"
-        )
-    return proxy_port
-
-
-def assert_formal_target_args(
-    instance: str | None,
-    db: str | None,
-    proxy_port: int | None = None,
-) -> int:
-    """Formal mode: instance & DB must exactly equal the hard-coded allowlist constants and proxy_port must be valid."""
-    if instance != FORMAL_INSTANCE_ALLOWLIST:
-        raise RuntimeError(f"REFUSED: --formal-instance must be exactly {FORMAL_INSTANCE_ALLOWLIST!r}")
-    if db != FORMAL_DB_ALLOWLIST:
-        raise RuntimeError(f"REFUSED: --formal-db must be exactly {FORMAL_DB_ALLOWLIST!r}")
-    return validate_formal_proxy_port(proxy_port)
-
-
-def assert_formal_env_clean(env: dict[str, str] | None = None) -> None:
-    """Formal mode never mixes with test DSN / libpq target env vars (presence alone -> REFUSED)."""
-    e = os.environ if env is None else env
-    present = [k for k in FORMAL_FORBIDDEN_ENV if k in e]
-    if present:
-        raise RuntimeError(
-            f"REFUSED: formal target forbids env vars {present} (unset them; formal mode never reads a DSN)"
-        )
-
-
-def _run_gcloud_capture(args: list[str], label: str) -> str:
-    """Run gcloud inheriting env (incl. CLOUDSDK_PYTHON). stderr is NEVER echoed (may carry project id)."""
-    try:
-        proc = subprocess.run(
-            ["gcloud", *args, "--verbosity=error"],
-            capture_output=True,
-            text=True,
-            env=os.environ.copy(),
-            timeout=FORMAL_GCLOUD_TIMEOUT_SEC,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"gcloud {label} failed to run ({type(exc).__name__})") from None
-    if proc.returncode != 0:
-        raise RuntimeError(f"gcloud {label} failed rc={proc.returncode} (stderr suppressed)")
-    return proc.stdout or ""
-
-
-def resolve_formal_connection(instance: str, db: str, proxy_port: int | None) -> dict[str, Any]:
-    """Formal mode via local cloud-sql-proxy on 127.0.0.1:<proxy_port>; password via Secret Manager only."""
-    valid_port = assert_formal_target_args(instance, db, proxy_port)
-    password = _run_gcloud_capture(
-        ["secrets", "versions", "access", "latest", f"--secret={FORMAL_ADMIN_PASS_SECRET}"],
-        "secrets versions access",
-    ).rstrip("\r\n")
-    if not password:
-        raise RuntimeError(f"Failed to fetch admin password from Secret Manager {FORMAL_ADMIN_PASS_SECRET!r}")
-    return {
-        "host": FORMAL_PROXY_HOST,
-        "port": valid_port,
-        "user": FORMAL_ADMIN_USER,
-        "password": password,
-        "dbname": FORMAL_DB_ALLOWLIST,
-        "connect_timeout": FORMAL_CONNECT_TIMEOUT_SEC,
-    }
+sanitize_error_text = fpc.sanitize_error_text
+format_safe_pg_error = fpc.format_safe_pg_error
+validate_formal_proxy_port = fpc.validate_formal_proxy_port
+assert_formal_target_args = fpc.assert_formal_target_args
+assert_formal_env_clean = fpc.assert_formal_env_clean
+_run_gcloud_capture = fpc.run_gcloud_capture
+resolve_formal_connection = fpc.resolve_formal_connection
 
 
 def _assert_formal_schema_tables_empty(cur: Any, target_schema: str) -> None:

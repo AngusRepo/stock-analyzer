@@ -1,18 +1,28 @@
 from __future__ import annotations
 
+import json
 import os
 import asyncio
 import re
-from typing import Any
+import time
+from typing import Any, Mapping
 
-from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Header, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
+from services.pause_pending_store import attach_to_controller
 from services.finlab_execution_smoke import run_finlab_execution_smoke
 from services.finlab_execution_preview_service import run_finlab_execution_preview
 from services.finlab_live_submit_service import run_finlab_live_submit
 from services.execution_gateway_shadow_relay import relay_execution_shadow
 from services.execution_gateway_live_relay import relay_execution_live_submit, relay_execution_live_status
+from services.execution_submission_control import (
+    D1SubmissionControl,
+    SubmissionControlConflict,
+    UI_STATUS_MAX_ATTEMPTS,
+    UI_STATUS_READ_TIMEOUT_SECONDS,
+)
 from services.finlab_production_simulated_loop import (
     build_execution_loop_plan as build_production_simulated_loop_plan,
     run_production_simulated_execution_loop,
@@ -208,6 +218,23 @@ class FinLabExecutionPreviewRequest(BaseModel):
     allow_broker_login: bool = False
 
 
+class FinLabPaperReturnRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    actor: str = Field(min_length=1, max_length=160)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class FinLabLiveResumeRequest(FinLabPaperReturnRequest):
+    approval_scope: str = Field(min_length=1, max_length=200)
+    approval_expires_at: str = Field(min_length=1, max_length=64)
+    gate_receipt_sha256: str = Field(min_length=64, max_length=64)
+
+
+class FinLabLiveTrialResumeRequest(FinLabPaperReturnRequest):
+    """R1 / SA Ruling #1: HTTP resume-trial accepts ONLY confirmation_code + Worker HMAC (never raw SHA)."""
+    model_config = ConfigDict(extra="forbid")
+    use_deployed_authorization: bool = True
+    confirmation_code: str = Field(min_length=1, max_length=128)
 class FinLabLiveSubmitRequest(BaseModel):
     packet: dict[str, Any] = Field(default_factory=dict)
     # Retained only so legacy callers receive an explicit fail-closed response.
@@ -1147,6 +1174,295 @@ def relay_finlab_execution_live_route(
         signature=x_execution_signature,
         allow_live_submit=req.allow_live_submit,
     )
+
+
+attach_to_controller()  # 停止沒停成的標記存 GCS，換 instance 也找得到
+
+PAUSE_ROUTING_ATTEMPTS = 3
+PAUSE_ROUTING_BUDGET_SECONDS = 6.0
+
+
+def _with_execution_routing(fn, *, attempts: int = 1):
+    """Freeze `db:routing:v1:execution` ONCE per request if caller has not already frozen it."""
+    from services.pg_native_routing import (
+        current_flow_routing,
+        flow_routing_scope,
+        freeze_flow_routing,
+    )
+
+    ctx = current_flow_routing()
+    if ctx is not None and "execution" in ctx.domains:
+        return fn()
+    started = time.monotonic()
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            frozen = freeze_flow_routing(["execution"])
+            break
+        except Exception:
+            if attempt >= attempts or time.monotonic() - started >= PAUSE_ROUTING_BUDGET_SECONDS:
+                raise
+            time.sleep(0.3)
+    with flow_routing_scope(frozen):
+        return fn()
+
+
+@router.post("/execution/return-to-paper")
+def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
+    """R17 one-click pause: no approval, stops new Live buys and sells, keeps reconciliation."""
+    from services.execution_submission_control import (
+        clear_pending_pause_retry,
+        record_unconfirmed_pause_failure,
+    )
+
+    def _run() -> dict:
+        control = D1SubmissionControl()
+        try:
+            result = control.pause(request_id=req.request_id, actor=req.actor, reason=req.reason)
+            clear_pending_pause_retry()
+            return result
+        except SubmissionControlConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except Exception:
+            # A lost write must never read as confirmed; alert & flag retry until durable pause succeeds.
+            record_unconfirmed_pause_failure(reason="pause_write_failed")
+            return {
+                **control.state(
+                    timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                    max_attempts=UI_STATUS_MAX_ATTEMPTS,
+                ),
+                "pause_confirmed": False,
+                "pending_pause_retry": True,
+                "reason_detail": "paper_return_unconfirmed_read_submission_state",
+            }
+    try:
+        # 停止鍵不可以因為 KV 抖一下就沒寫進去。
+        return _with_execution_routing(_run, attempts=PAUSE_ROUTING_ATTEMPTS)
+    except HTTPException:
+        raise
+    except Exception:
+        # SA #1 (12/28): KV 全斷時不雙寫；明確回報沒有停成、立刻發 Discord、並標記待 KV 恢復後提醒再按一次停止。
+        record_unconfirmed_pause_failure(reason="pause_routing_unavailable")
+        control = D1SubmissionControl()
+        return {
+            **control.state(
+                timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                max_attempts=UI_STATUS_MAX_ATTEMPTS,
+            ),
+            "pause_confirmed": False,
+            "pending_pause_retry": True,
+            "reason_detail": "pause_routing_unavailable",
+        }
+
+
+@router.post("/execution/resume")
+async def resume_live_route(request: Request) -> dict:
+    """R17 resume (Wei D-8). The raw body is parsed in resume_live, not by FastAPI, whose
+    422 body echoes what was submitted (the approval values)."""
+    return await run_in_threadpool(resume_live, await request.body(), headers=request.headers)
+
+
+def resume_live(
+    body: Any,
+    *,
+    headers: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    now: Any = None,
+) -> dict:
+    """Wei scope, expiry and R4-gate receipt must match deployed values AND carry a valid
+    one-time Worker HMAC signature binding Wei's actor identity (CR r3 F3 + SA 12/26 ruling).
+    """
+    from services.live_trial import verify_formal_resume_worker_signature
+
+    try:
+        req = FinLabLiveResumeRequest.model_validate(json.loads(body) if isinstance(body, (bytes, str)) else body)
+    except ValueError:  # malformed JSON or a ValidationError
+        raise HTTPException(422, "live_resume_request_invalid") from None
+
+    verified_actor, sig_err = verify_formal_resume_worker_signature(
+        env=env,
+        headers=headers,
+        request_id=req.request_id,
+        approval_scope=req.approval_scope,
+        approval_expires_at=req.approval_expires_at,
+        gate_receipt_sha256=req.gate_receipt_sha256,
+        actor=req.actor,
+        now=now,
+    )
+    if sig_err is not None or not verified_actor:
+        raise HTTPException(422, sig_err or "live_trial_worker_signature_invalid")
+
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        claim_fn = getattr(control, "claim_resume_request_id", None)
+        if callable(claim_fn):
+            try:
+                claim_fn(req.request_id, kind="formal")
+            except SubmissionControlConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+        try:
+            return control.resume(
+                request_id=req.request_id,
+                actor=verified_actor,
+                reason=req.reason,
+                approval_scope=req.approval_scope,
+                approval_expires_at=req.approval_expires_at,
+                gate_receipt_sha256=req.gate_receipt_sha256,
+            )
+        except SubmissionControlConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except Exception:
+            return {**control.state(), "resume_confirmed": False}
+
+    try:
+        return _with_execution_routing(_run)
+    except HTTPException:
+        raise
+    except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return {**control.state(), "resume_confirmed": False}
+
+
+@router.post("/execution/resume-trial")
+async def resume_trial_live_route(request: Request) -> dict:
+    """Card #926 (832-TR) + Card #964 F5/F3 trial resume. Parsed outside FastAPI so 422 never echoes authorization values."""
+    return await run_in_threadpool(resume_trial_live, await request.body(), headers=request.headers)
+
+
+def resume_trial_live(
+    body: Any,
+    *,
+    headers: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    now: Any = None,
+) -> dict:
+    """Open trial submission using the separate Trial Authorization (never formal R4 receipt).
+
+    CR r3 F3 + SA Ruling #1: Accepts ONLY confirmation_code + Worker HMAC signature binding
+    Wei's actor + one-time request_id (signed with LIVE_TRIAL_RESUME_WORKER_SECRET).
+    Passing trial_authorization_sha256 or bad/missing/tampered-actor HMAC returns 422;
+    replaying any previously seen request_id (including rejected attempts) returns 409.
+    """
+    from services.live_trial import verify_trial_resume_worker_signature
+
+    try:
+        parsed = json.loads(body) if isinstance(body, (bytes, str)) else body
+        if not isinstance(parsed, Mapping) or "trial_authorization_sha256" in parsed:
+            raise ValueError("raw_trial_authorization_sha256_forbidden")
+        req = FinLabLiveTrialResumeRequest.model_validate(parsed)
+    except ValueError:
+        raise HTTPException(422, "live_trial_resume_request_invalid") from None
+    if req.use_deployed_authorization is not True:
+        raise HTTPException(422, "live_trial_resume_request_invalid")
+    if not req.confirmation_code.strip():
+        raise HTTPException(422, "live_trial_confirmation_code_required")
+
+    verified_actor, sig_err = verify_trial_resume_worker_signature(
+        env=env,
+        headers=headers,
+        request_id=req.request_id,
+        confirmation_code=req.confirmation_code,
+        actor=req.actor,
+        now=now,
+    )
+    if sig_err is not None or not verified_actor:
+        raise HTTPException(422, sig_err or "live_trial_worker_signature_invalid")
+
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        claim_fn = getattr(control, "claim_resume_request_id", None)
+        if callable(claim_fn):
+            try:
+                claim_fn(req.request_id, kind="trial")
+            except SubmissionControlConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+        try:
+            return control.resume_trial_deployed(
+                request_id=req.request_id,
+                actor=verified_actor,
+                reason=req.reason,
+                confirmation_code=req.confirmation_code,
+            )
+        except SubmissionControlConflict as exc:
+            if getattr(exc, "details", None):
+                raise HTTPException(409, {"reason": str(exc), **exc.details}) from exc
+            raise HTTPException(409, str(exc)) from exc
+        except Exception:
+            return {**control.state(), "resume_confirmed": False}
+
+    try:
+        return _with_execution_routing(_run)
+    except HTTPException:
+        raise
+    except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return {**control.state(), "resume_confirmed": False}
+
+
+@router.get("/execution/trial-broker-check")
+async def trial_broker_check_route() -> dict:
+    """CR r3 F2: On-demand read-only, ZERO-DB-WRITE broker holdings/open-orders readiness check."""
+    return await run_in_threadpool(trial_broker_check_live)
+
+
+def trial_broker_check_live(*, env: Mapping[str, str] | None = None) -> dict:
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_broker_check()
+    try:
+        return _with_execution_routing(_run)
+    except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_broker_check()
+
+
+@router.get("/execution/trial-preflight-status")
+async def trial_preflight_status_route() -> dict:
+    """CR r3 F4: Read-only preflight status (gateway trial status + broker readiness, zero secrets/DB writes)."""
+    return await run_in_threadpool(trial_preflight_status_live)
+
+
+def trial_preflight_status_live(*, env: Mapping[str, str] | None = None) -> dict:
+    def _run() -> dict:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_preflight_status()
+    try:
+        return _with_execution_routing(_run)
+    except Exception:
+        control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+        return control.trial_preflight_status()
+
+
+@router.get("/execution/submission-state")
+def submission_state_route() -> dict:
+    from services.execution_submission_control import check_pending_pause_retry_on_recovery
+
+    def _read_state() -> dict:
+        control = D1SubmissionControl()
+        combined_fn = getattr(control, "state_with_trial_ui_status", None)
+        if callable(combined_fn):
+            return combined_fn(
+                timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                max_attempts=UI_STATUS_MAX_ATTEMPTS,
+            )
+        base = control.state(
+            timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+            max_attempts=UI_STATUS_MAX_ATTEMPTS,
+        )
+        ui_status_fn = getattr(control, "trial_authorization_ui_status", None)
+        if callable(ui_status_fn):
+            return {**base, "trial_authorization": ui_status_fn()}
+        return base
+
+    def _run_with_recovery_check() -> dict:
+        state_payload = _read_state()
+        if check_pending_pause_retry_on_recovery(state_payload=state_payload):
+            return {**state_payload, "pending_pause_retry": True}
+        return state_payload
+
+    try:
+        return _with_execution_routing(_run_with_recovery_check)
+    except Exception:
+        return _read_state()
 
 
 @router.get("/execution/live-intents/{idempotency_key}")

@@ -240,8 +240,100 @@ def check_pit_certification(bucket, plan: dict | None) -> dict[str, Any]:
                   prep_binding="checked_by_lifecycle_before_dispatch", **verified)
 
 
+def check_incumbent_training_coverage(learning_query: Callable, roster: dict[str, Any]) -> dict[str, Any]:
+    """Pre-training check (Card #968 Part A #5/#6):
+    1. Every member of the currently serving roster must be in this month's planned training set
+       (otherwise monthly non-regression comparison fails with `serving_member_untrained`).
+    2. R33_SELECTION_EXCLUDED must satisfy all 4 invariants (in the 30 candidates, serving-only,
+       actually trained / not simultaneously disabled, and non-empty remaining candidates).
+    """
+    from services.r33_roster_selection import (
+        SELECTION_EXCLUDED_ENV,
+        planned_r33_training_models,
+        serving_snapshot,
+        validate_selection_excluded,
+    )
+
+    if roster.get("status") != "pass":
+        return _check(
+            "incumbent_training_coverage",
+            "blocked",
+            reason="profile_roster_failed",
+            missing_serving_models=[],
+        )
+
+    planned = list(planned_r33_training_models(active_families=roster["active_training_models"]))
+    planned_set = set(planned)
+    try:
+        serving = serving_snapshot(learning_query)
+    except Exception as exc:  # noqa: BLE001 - fail-closed read-only preflight
+        return _check(
+            "incumbent_training_coverage",
+            "fail",
+            reason=f"serving_snapshot_unreadable:{exc}"[:500],
+            planned_training_models=planned,
+            missing_serving_models=[],
+        )
+
+    serving_models: list[str] | None
+    if serving is None:
+        serving_models = None
+    else:
+        raw_order = serving.get("model_order")
+        if not isinstance(raw_order, list) or not raw_order or not all(isinstance(m, str) and m.strip() for m in raw_order):
+            return _check(
+                "incumbent_training_coverage",
+                "fail",
+                reason="serving_model_order_invalid",
+                serving_at_readiness=serving,
+                planned_training_models=planned,
+                missing_serving_models=[],
+            )
+        serving_models = list(raw_order)
+
+    missing_serving = [m for m in (serving_models or []) if m not in planned_set]
+
+    excluded: list[str] = []
+    excluded_error: str | None = None
+    try:
+        excluded = list(
+            validate_selection_excluded(
+                serving_models=serving_models,
+                trained_models=planned,
+                candidates=planned,
+            )
+        )
+    except ValueError as exc:
+        excluded_error = str(exc)
+
+    reasons: list[str] = []
+    if missing_serving:
+        reasons.append("serving_member_not_in_training_plan:" + ",".join(missing_serving))
+    if excluded_error is not None:
+        reasons.append(excluded_error)
+
+    extra: dict[str, Any] = {
+        "serving_models": serving_models or [],
+        "planned_training_models": planned,
+        "planned_training_model_count": len(planned),
+        "missing_serving_models": missing_serving,
+        "selection_excluded": excluded,
+        "selection_excluded_env": SELECTION_EXCLUDED_ENV,
+    }
+    if serving is None:
+        extra["note"] = "no_published_serving_roster"
+    if excluded_error is not None:
+        extra["selection_excluded_error"] = excluded_error
+        extra["selection_excluded_raw"] = os.environ.get(SELECTION_EXCLUDED_ENV, "")
+    if reasons:
+        extra["reason"] = ";".join(reasons)
+        return _check("incumbent_training_coverage", "fail", **extra)
+    return _check("incumbent_training_coverage", "pass", **extra)
+
+
 async def run_r33_readiness(*, end_date: str | None, bucket, market_query: Callable | None = None,
                             ops_query: Callable | None = None,
+                            learning_query: Callable | None = None,
                             trading_config: dict[str, Any] | None = None) -> dict[str, Any]:
     from datetime import datetime, timedelta, timezone
 
@@ -253,6 +345,7 @@ async def run_r33_readiness(*, end_date: str | None, bucket, market_query: Calla
     cutoff = end_date or (datetime.now(timezone.utc) + timedelta(hours=8)).date().isoformat()
     market_query = market_query or client_proxy_for_domain(D1DataDomain.MARKET).query
     ops_query = ops_query or client_proxy_for_domain(D1DataDomain.OPS).query
+    learning_query = learning_query or client_proxy_for_domain(D1DataDomain.LEARNING).query
     # Read trading:config once per readiness run so sequence selection, prep dry-run, and receipt check agree.
     cfg = load_trading_config_for_lookback() if trading_config is None else trading_config
     roster = check_profile_roster()
@@ -274,6 +367,7 @@ async def run_r33_readiness(*, end_date: str | None, bucket, market_query: Calla
         check_tabpack_closure_skipped(),
         check_challenger_slots(roster),
         check_pit_certification(bucket, plan),
+        check_incumbent_training_coverage(learning_query, roster),
     ]
     blocking = [c["name"] for c in checks if c["status"] in {"fail", "blocked"}]
     return {"schema_version": SCHEMA_VERSION, "profile": R33_PROFILE, "cutoff": cutoff,

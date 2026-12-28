@@ -408,6 +408,24 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       )
     },
 
+    async onRowImageChangesMismatch({ table, op, d1Changes, returnedRows }): Promise<void> {
+      const effective = intersectWithJobTables([table])
+      await writeDirtyMarker(`rowimg_mismatch:${source}`, effective, 'unmirrored_context', 1)
+      logger.warn(
+        `[pg_mirror] row_image_changes_mismatch source=${source} table=${table} op=${op} ` +
+        `d1_changes=${d1Changes} returned_rows=${returnedRows}`,
+      )
+    },
+
+    async onOversizedGroupSplit({ group, entryCount, groupBytes, maxEntries, maxBytes, tables }): Promise<void> {
+      const effective = intersectWithJobTables(tables)
+      logger.warn(
+        `[pg_mirror] batch_group_split_exceeded_cap source=${source} group=${group} ` +
+        `entry_count=${entryCount} group_bytes=${groupBytes} max_entries=${maxEntries} ` +
+        `max_bytes=${maxBytes} table_count=${effective.length}`,
+      )
+    },
+
     async flushCoalescedTimeoutMarker(): Promise<void> {
       await flushCoalescedOutboxBudget(invocationOutboxBudget, {
         source,

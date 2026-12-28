@@ -16,6 +16,144 @@
       "rationale": "F4/F6/F8/S2 idempotent backfill checks (timestamp, _backfill_id) using idx_risk_audit_ts before insert; serialized per backfillId advisory lock with 5s lock_timeout inside the same PG transaction via routedLockedExecute."
     },
     {
+      "file": "ml-controller/services/execution_submission_control.py",
+      "sql_contains": "INSERT INTO live_submission_control_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_submission_control:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_submission_control:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: Append-only hash-chained live_submission_control_v1 writes inspect prior chain sequence/row_sha256; serialized with exclusive advisory lock + 5s lock_timeout inside one PG transaction (paired with shared advisory lock on fast-fail order-path reads)."
+    },
+    {
+      "file": "ml-controller/services/execution_submission_control.py",
+      "sql_contains": "INSERT INTO live_intake_alert_state_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: claim_resume_request_id checks live_submission_control_v1 then inserts one-time request_id into live_intake_alert_state_v1; shares execution:live_intake_alert_state:v1 lock symmetrically with live_intake.py."
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "sql_contains": "INTO live_intake_alert_state_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: raise_alert inserts dedup row and prunes older alert_day rows inside one PG transaction; shares execution:live_intake_alert_state:v1 lock symmetrically with execution_submission_control.py."
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "sql_contains": "DELETE FROM live_intake_alert_state_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_intake_alert_state:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: alert state cleanup/pruning serialized symmetrically under execution:live_intake_alert_state:v1 lock with 5s lock_timeout."
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "sql_contains": "INSERT INTO live_intake_orders_v1",
+      "lock": "single_row",
+      "rationale": "Card #980: ON CONFLICT (paper_order_ref) DO NOTHING inserts only its own PRIMARY KEY row; immutability trigger protects conversion."
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "sql_contains": "UPDATE live_intake_orders_v1 SET status=?",
+      "lock": "single_row",
+      "rationale": "Card #980: Single-row CAS UPDATE WHERE paper_order_ref = $6 AND status = $7 RETURNING status, status_reason; does not inspect other rows."
+    },
+    {
+      "file": "ml-controller/services/live_account_snapshot.py",
+      "sql_contains": "INSERT INTO live_account_observations_v1",
+      "lock": "single_row",
+      "rationale": "Card #980: ON CONFLICT (account_scope, request_id) DO NOTHING inspects only its own PRIMARY KEY row, enforced by PK + live_account_observations_no_replace BEFORE INSERT trigger."
+    },
+    {
+      "file": "ml-controller/services/live_ledger.py",
+      "sql_contains": "INSERT INTO live_cash_flows_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: External cash flows and dividend/rebate entries share execution:live_ledger_and_nav:v1 advisory lock with EOD NAV snapshot close and broker alignment inside one PG transaction."
+    },
+    {
+      "file": "ml-controller/services/live_ledger.py",
+      "sql_contains": "INSERT INTO live_daily_snapshots_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: EOD NAV snapshot close checks live_cash_flows_v1 SUM + prior live_daily_snapshots_v1 hash chain; serialized with shared execution:live_ledger_and_nav:v1 advisory lock + 5s lock_timeout inside one PG transaction."
+    },
+    {
+      "file": "ml-controller/services/live_intake_lease.py",
+      "sql_contains": "live_intake_lease_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_intake_lease:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_intake_lease:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: Distributed singleton submission lock acquire (seed / idle->active / expired takeover) and release serialized inside one PG transaction under execution:live_intake_lease:v1 advisory lock with 5s lock_timeout."
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "sql_contains": "broker_execution_events",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: Broker-ledger alignment / corporate-action adjustment checks all legs & prior alignments then writes alignment event + resolves prior-day legs inside one PG transaction sharing execution:live_ledger_and_nav:v1 with live_ledger.py."
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "sql_contains": "UPDATE broker_execution_legs",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: Prior-day leg resolution during broker alignment runs inside the same execution:live_ledger_and_nav:v1 transaction as the alignment event insert."
+    },
+    {
+      "file": "ml-controller/services/live_position_alignment.py",
+      "sql_contains": "UPDATE broker_execution_intents",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: Intent status refresh during broker alignment runs inside the same execution:live_ledger_and_nav:v1 transaction."
+    },
+    {
       "file": "ml-controller/services/research_trial_ledger.py",
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
@@ -23,9 +161,15 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "sql_contains": "filled_shares=MAX(filled_shares,?)",
-      "lock": "single_row",
-      "rationale": "Scalar 2-arg MAX(filled_shares, ?) on single row WHERE leg_id = ?; does not inspect other rows."
+      "sql_contains": "broker_execution_",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:live_ledger_and_nav:v1', 0))",
+        "routed_pg_transaction"
+      ],
+      "rationale": "Card #980: All broker_execution_intents/legs/events writes share execution:live_ledger_and_nav:v1 lock symmetrically with live_position_alignment.py and live_ledger.py inside one PG transaction with 5s lock_timeout."
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",

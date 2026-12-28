@@ -46,8 +46,8 @@ def official_model(settings: dict, exogenous: bool, *, exogenous_count: int | No
         factor=5, embed="timeF", freq="d", activation="gelu"))
 
 
-def causal_input(history, features, calendar, day: str, *, settings: dict, exogenous: bool):
-    """No outcomes, future filling, latest-price substitution or truncated pool."""
+def _causal_input_with_reason(history, features, calendar, day: str, *, settings: dict, exogenous: bool):
+    """Return (causal_tuple, None) or (None, unavailable_reason)."""
     validate_settings(settings, exogenous)
     dates, prices = np.asarray(history[0], dtype=str), np.asarray(history[1], dtype=np.float32)
     feature_dates, matrix = np.asarray(features[0], dtype=str), np.asarray(features[1], dtype=np.float32)
@@ -59,17 +59,17 @@ def causal_input(history, features, calendar, day: str, *, settings: dict, exoge
     end = int(np.searchsorted(dates, day, side="right"))
     length = settings["seq_len"]
     if end < length or dates[end - 1] != day:
-        return None
+        return None, "timexer_causal_context_unavailable"
     dates, prices = dates[end-length:end], prices[end-length:end]
     if not np.isin(dates, calendar).all():
-        raise ValueError("timexer_calendar_missing_price_session")
+        return None, "timexer_window_session_not_canonical"
     indices = np.searchsorted(feature_dates, dates, side="right") - 1
     if np.any(indices < 0):
-        return None
+        return None, "timexer_causal_context_unavailable"
     observed = feature_dates[indices]
     ages = np.searchsorted(calendar, dates, side="right") - np.searchsorted(calendar, observed, side="right")
     if observed[-1] != day or np.any(observed > dates) or np.any(ages > 1):
-        return None
+        return None, "timexer_causal_context_unavailable"
     if not np.isfinite(prices).all() or np.any(prices <= 0):
         raise ValueError("timexer_invalid_observed_prices")
     mean, scale = float(prices.mean()), float(prices.std()) + 1e-4
@@ -77,7 +77,13 @@ def causal_input(history, features, calendar, day: str, *, settings: dict, exoge
     values = np.concatenate([matrix[indices], price], axis=1) if exogenous else price
     if not np.isfinite(values).all():
         raise ValueError("timexer_nonfinite_causal_input")
-    return values.astype(np.float32), mean, scale, float(prices[-1])
+    return (values.astype(np.float32), mean, scale, float(prices[-1])), None
+
+
+def causal_input(history, features, calendar, day: str, *, settings: dict, exogenous: bool):
+    """No outcomes, future filling, latest-price substitution or truncated pool."""
+    item, _ = _causal_input_with_reason(history, features, calendar, day, settings=settings, exogenous=exogenous)
+    return item
 
 
 def load_checkpoint(raw: bytes, *, expected_checksum: str, expected_variant: str, device="cpu"):
@@ -130,11 +136,15 @@ def predict_asof(model, *, settings: dict, exogenous: bool, histories: dict,
         raise ValueError("timexer_duplicate_requested_symbol")
     output, pending = [], []
     for symbol in symbols:
-        item = (causal_input(histories[symbol], feature_histories[symbol], calendar,
-            signal_date, settings=settings, exogenous=exogenous)
-            if symbol in histories and symbol in feature_histories else None)
+        if symbol in histories and symbol in feature_histories:
+            item, reason = _causal_input_with_reason(
+                histories[symbol], feature_histories[symbol], calendar,
+                signal_date, settings=settings, exogenous=exogenous,
+            )
+        else:
+            item, reason = None, "timexer_causal_context_unavailable"
         row = {"symbol": symbol, "raw_score": None, "available": item is not None,
-            "reason": None if item is not None else "timexer_causal_context_unavailable"}
+            "reason": None if item is not None else reason}
         output.append(row)
         if item is not None:
             pending.append((row, item))

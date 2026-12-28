@@ -48,6 +48,7 @@ for _p in (str(SCRIPT_DIR), str(ML_CONTROLLER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import card_980_live_7tables_sql_catalog as card980_cat  # noqa: E402
 import p0_pilot_sql_catalog as pilot_cat  # noqa: E402
 import pg_read_draft_generator as rdg  # noqa: E402
 import scan_domain_writers as sdw  # noqa: E402
@@ -1309,7 +1310,10 @@ def _build_verified_catalog_matcher(repo_root: Path) -> tuple[set[tuple[str, str
     """Build exact `(file, normalized_d1_sql)` lookup from `p0_pilot_sql_catalog.load_all_pilot_dual_sql`
     so `pg_native_status = 'migrated_verified'` is strictly catalog-driven (CR r2 F3!).
     """
-    catalog = pilot_cat.load_all_pilot_dual_sql(repo_root)
+    catalog = {
+        **pilot_cat.load_all_pilot_dual_sql(repo_root),
+        **card980_cat.load_all_card_980_dual_sql(repo_root),
+    }
     exact_pairs: set[tuple[str, str]] = set()
     by_file: dict[str, list[str]] = defaultdict(list)
     for spec in catalog.values():
@@ -1445,7 +1449,15 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                 translatable, reason = _test_translatability(norm_sql, domain, direction, is_dynamic)
 
                 # CR r2 F3: Catalog-driven `pg_native_status` (NEVER blanket-mark by domain name!)
+                _OFFLINE_EXEMPT_EXECUTION_READ_TOOLS = frozenset({
+                    "tools/live/live_position_align.py",
+                    "tools/live/r4_gate_collect.py",
+                    "tools/live/t8_sim_harness.py",
+                    "tools/live/trial_preflight_check.py",
+                })
                 if rel == "ml-controller/scripts/backfill_research_trial_ledger.py" and domain == "research":
+                    pg_native_status = "offline_tool_exempt"
+                elif rel in _OFFLINE_EXEMPT_EXECUTION_READ_TOOLS and domain == "execution" and direction == "read":
                     pg_native_status = "offline_tool_exempt"
                 elif _is_in_verified_catalog(rel, norm_sql, exact_catalog_pairs, catalog_by_file):
                     pg_native_status = "migrated_verified"

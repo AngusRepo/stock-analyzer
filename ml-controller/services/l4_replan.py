@@ -4,7 +4,7 @@ import json
 from datetime import datetime,timezone,timedelta
 
 from services.l4_distribution import digest
-from services.l4_distribution_runtime import run
+from services.l4_distribution_runtime import forbidden_buy_reason_rank, run
 
 
 def replan(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, leases, weight_caps=None,
@@ -81,7 +81,31 @@ def _replan_owned(*, plan_id, veto_symbols, reason, paper, learning, account_rea
     # recomputes from current account constraints only so an old risk-check-unavailable full-market
     # halt does not lock out every eligible symbol.
     inherited_forbidden=set(source.get('forbidden_buys',[])) if inherit_source_forbidden_buys else set()
-    account['forbidden_buys']=sorted(set(account.get('forbidden_buys',[]))|inherited_forbidden|set(veto_symbols))
+    account_forbidden=set(account.get('forbidden_buys',[]))
+    account['forbidden_buys']=sorted(account_forbidden|inherited_forbidden|set(veto_symbols))
+    merged_reasons={}
+    def _record_reason(sym, rsn):
+        cleaned=rsn.strip() if isinstance(rsn,str) else ''
+        if not cleaned:
+            return
+        existing=merged_reasons.get(sym)
+        if existing is None or forbidden_buy_reason_rank(cleaned)<forbidden_buy_reason_rank(existing):
+            merged_reasons[sym]=cleaned
+    raw_account_reasons=account.get('forbidden_buy_reasons')
+    if isinstance(raw_account_reasons,dict):
+        for sym in sorted(account_forbidden):
+            if sym in raw_account_reasons:
+                _record_reason(sym, raw_account_reasons[sym])
+    veto_reason=reason.strip() if isinstance(reason,str) and reason.strip() else 'veto'
+    for sym in sorted(set(veto_symbols)):
+        _record_reason(sym, veto_reason)
+    if inherit_source_forbidden_buys:
+        raw_source_reasons=source.get('forbidden_buy_reasons')
+        if isinstance(raw_source_reasons,dict):
+            for sym in sorted(inherited_forbidden):
+                if sym in raw_source_reasons:
+                    _record_reason(sym, raw_source_reasons[sym])
+    account['forbidden_buy_reasons']={s: merged_reasons[s] for s in sorted(merged_reasons)}
     if not account.get('risk_limits') or not account.get('fees'):
         raise ValueError('l4_replan_canonical_risk_context_missing')
     if account.get('active_plan_id')!=source['plan_id']:

@@ -481,6 +481,25 @@ PY_PILOT_FILES: tuple[tuple[str, str], ...] = (
     ("ml-controller/routers/backtest.py", "research"),
 )
 
+# Statements added in Card #980 to broker_execution_repository.py belong to
+# `card_980_live_7tables_sql_catalog.py`, keeping Card #953's P0 pilot catalog at 89 statements.
+_EXCLUDED_NON_PILOT_EXEC_STATEMENT_IDS: frozenset[str] = frozenset(
+    {
+        "exec.events.for_leg",
+        "exec.events.for_leg_no_order",
+        "exec.intents.open_buy_symbols",
+        "exec.intents.pre_submit_stats",
+        "exec.intents.scope_buy_notional",
+        "exec.intents.scope_buy_notional_since",
+        "exec.legs.match_client_tag",
+        "exec.legs.match_order_id",
+        "exec.legs.unclosed_lt_active",
+        "exec.legs.unclosed_lt_all",
+        "exec.legs.unclosed_lte_active",
+        "exec.legs.unclosed_lte_all",
+    }
+)
+
 
 def load_all_pilot_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, PilotDualSql]:
     """Load 100% of migrated `execution` + `research` DualSql / DualSqlSpec definitions (stdlib-only)."""
@@ -489,7 +508,11 @@ def load_all_pilot_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, PilotDualS
         items.extend(extract_ts_dual_sql_specs(rel, dom, repo_root=repo_root))
     for rel, dom in PY_PILOT_FILES:
         mod_items, _ = _extract_py_module_ast(rel, dom, repo_root=repo_root)
-        items.extend(mod_items)
+        items.extend(
+            item
+            for item in mod_items
+            if item.statement_id not in _EXCLUDED_NON_PILOT_EXEC_STATEMENT_IDS
+        )
     items.extend(_load_research_trial_ledger_dualsql(repo_root=repo_root))
     items.extend(_load_strategy_mining_dualsql(repo_root=repo_root))
 

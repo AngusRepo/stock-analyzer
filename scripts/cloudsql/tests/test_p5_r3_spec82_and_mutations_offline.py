@@ -458,8 +458,11 @@ def test_spec82_7_verify_cutover_strictly_rejects_bad_envelope_on_all_6_receipts
         "w5_parity_receipt.json": {
             **env,
             "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
+            "target": "local_replay",
             "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
             "unexplained_diffs": 0,
+            "cutover_verdict": "GO",
+            "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
             "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         },
         "rollback_drill_receipt.json": {
@@ -471,6 +474,9 @@ def test_spec82_7_verify_cutover_strictly_rejects_bad_envelope_on_all_6_receipts
             "completed_at_utc": now_iso,
             "rollback_wall_clock_sec": 35.0,
             "extrapolated_full_day_sec": 420.0,
+            "extrapolated_from_rows": 50000,
+            "mutated_rows": 1200,
+            "d1_batch_latency_source": "measured",
             "reconciliation_diff_count": 0,
         },
         "prior_day_receipt.json": {**env, "schema_version": verify_cutover.PRIOR_DAY_SCHEMA_VERSION, "trading_date": "2027-01-08", "failures": 0},

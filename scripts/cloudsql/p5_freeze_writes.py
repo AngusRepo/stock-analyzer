@@ -350,6 +350,10 @@ def probe_http_inflight_endpoint(
         is_frozen = body.get("write_freeze_active") is True or body.get("frozen") is True
         if not is_frozen:
             raise WriteFreezeProbeUnknownError(f"{probe_name}_write_freeze_not_active")
+        # PR #988 keeps reporting "frozen" while its KV reads fail; that is a guess, not a readback.
+        state = body.get("write_freeze")
+        if isinstance(state, dict) and state.get("kv_error"):
+            raise WriteFreezeProbeUnknownError(f"{probe_name}_write_freeze_kv_error")
         if expected_freeze_version:
             # Top-level `version` is the service's own release. The flag this service saw is `write_freeze.raw_value`.
             flag = body.get("write_freeze")
@@ -402,6 +406,54 @@ def probe_services_write_freeze_status(
             expected_freeze_version=expected_freeze_version,
         )
     return total
+
+
+def probe_worker_pg_ready(*, probe_name: str, url: str | None, headers: Mapping[str, str], opener: Callable[..., Any] | None = None) -> None:
+    """SPEC 8.3 #2: a Worker without strict or Hyperdrive would keep writing the old D1 after the flip.
+
+    The Worker must answer `"pg_routing": {"strict": true, "hyperdrive_bound": true}` (its own `DB_ROUTING_STRICT`
+    and its own binding). A missing field, any other value or a failed request stops the switch.
+    """
+    if not str(url or "").strip():
+        raise WriteFreezeProbeUnknownError(f"{probe_name}_pg_ready_unconfigured: status URL missing")
+    req = urllib.request.Request(str(url).strip(), method="GET", headers={"Accept": "application/json", **headers})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        raise WriteFreezeProbeUnknownError(
+            f"{probe_name}_pg_ready_failed:{common.sanitize_text(str(exc), headers.values())[:160]}"
+        ) from exc
+    state = body.get("pg_routing") if isinstance(body, dict) else None
+    for field in ("strict", "hyperdrive_bound"):
+        if not isinstance(state, dict) or state.get(field) is not True:
+            raise WriteFreezeProbeUnknownError(f"{probe_name}_pg_ready_not_true:{field}")
+
+
+def build_prod_worker_pg_ready_check(
+    *, worker_status_url: str | None, monitoring_status_url: str | None, opener: Callable[..., Any] | None = None
+) -> Callable[[], None]:
+    """Both Workers: the main one by service token, the monitoring one behind Cloudflare Access."""
+    env = os.environ.get
+
+    def check() -> None:
+        probe_worker_pg_ready(
+            probe_name="main_worker",
+            url=worker_status_url or env("STOCKVISION_WORKER_FREEZE_STATUS_URL"),
+            headers={"Authorization": f"Bearer {env('STOCKVISION_ADMIN_API_TOKEN', '')}"},
+            opener=opener,
+        )
+        probe_worker_pg_ready(
+            probe_name="monitoring_worker",
+            url=monitoring_status_url or env("STOCKVISION_MONITORING_STATUS_URL"),
+            headers={
+                "CF-Access-Client-Id": env("STOCKVISION_MONITORING_ACCESS_CLIENT_ID", ""),
+                "CF-Access-Client-Secret": env("STOCKVISION_MONITORING_ACCESS_CLIENT_SECRET", ""),
+            },
+            opener=opener,
+        )
+
+    return check
 
 
 def probe_worker_running_tickets_d1(
@@ -1152,6 +1204,18 @@ def run_freeze_writes(
     return receipt
 
 
+def _any_domain_on_pg(kv_get: Callable[[str], str | None]) -> bool:
+    """True unless every cutover domain is known to be on D1 (unset means D1, as the services read it)."""
+    for domain in common.CUTOVER_DOMAIN_ORDER:
+        raw = kv_get(common.ROUTING_KEY_PREFIX + domain)
+        try:
+            if raw and json.loads(raw)["mode"] not in ("d1_only", "dual_write_read_d1"):
+                return True
+        except (KeyError, TypeError, ValueError):
+            return True
+    return False
+
+
 def run_unfreeze_writes(
     *,
     freeze_receipt: Mapping[str, Any],
@@ -1176,6 +1240,8 @@ def run_unfreeze_writes(
       - `HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS` (`r2-retention-sweep`, `orphan-reachability-gc`)
       - `DORMANT_RETENTION_JOBS_8`
       - Any job whose saved `original_job_states[jid]` != `"ENABLED"` (e.g. `pg-mirror-catchup`)
+      - `DO_NOT_RESTORE_AFTER_CUTOVER_JOBS` while any domain is routed to PG. After an aborted freeze or a
+        rollback every domain is on D1, and they come back like any other job.
     """
     common.require_explicit_go(target, apply, go, "p5_freeze_writes:unfreeze")
 
@@ -1199,7 +1265,12 @@ def run_unfreeze_writes(
         paused_all = set(orig_states)
     paused_targets = paused_all if include_resumable_retention_8 else paused_all - ret8_set
 
+    if kv_get is not None:
+        after_cutover = _any_domain_on_pg(kv_get)
+    else:  # Routing unknown: only an unfinished freeze proves the cutover never happened.
+        after_cutover = target == "prod" and freeze_receipt.get("status") != "FREEZE_INCOMPLETE"
     jobs_to_restore: list[str] = []
+    originally_enabled_not_restored: list[str] = []
     kept_paused_originally_paused: list[str] = []
     kept_paused_hold_and_dormant: list[str] = []
 
@@ -1211,9 +1282,13 @@ def run_unfreeze_writes(
         if st != "ENABLED":
             kept_paused_originally_paused.append(jid)
             continue
+        if after_cutover and jid in common.DO_NOT_RESTORE_AFTER_CUTOVER_JOBS:
+            originally_enabled_not_restored.append(jid)
+            continue
         if jid in paused_targets:
             jobs_to_restore.append(jid)
 
+    must_stay_paused = kept_paused_hold_and_dormant + kept_paused_originally_paused + originally_enabled_not_restored
     restored_verified: list[str] = []
     resumed_so_far: list[str] = []
 
@@ -1236,6 +1311,7 @@ def run_unfreeze_writes(
                 "restored_verified_jobs": restored_verified,
                 "kept_paused_originally_paused": kept_paused_originally_paused,
                 "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
+                "originally_enabled_not_restored": originally_enabled_not_restored,
                 "error": common.sanitize_text(error)[:200],
                 "elapsed_sec": round(time.monotonic() - t_start, 4),
                 "status": "UNFREEZE_INCOMPLETE",
@@ -1268,7 +1344,7 @@ def run_unfreeze_writes(
                     state["updated_at"] = common.utc_now_iso()
                     common.atomic_write_json(scheduler_state_file, state)
                     raise
-                for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                for jid in must_stay_paused:
                     jobs_map[jid] = "PAUSED"
                 state["admin_write_freeze"] = False
                 state["updated_at"] = common.utc_now_iso()
@@ -1279,7 +1355,7 @@ def run_unfreeze_writes(
                     if rb.get(jid) != "ENABLED":
                         raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
                     restored_verified.append(jid)
-                for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                for jid in must_stay_paused:
                     if rb.get(jid) != "PAUSED":
                         raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
             elif target == "prod":
@@ -1293,7 +1369,7 @@ def run_unfreeze_writes(
                     if str(rb.get(jid) or "").upper() != "ENABLED":
                         raise UnfreezeError(f"unfreeze_readback_failed:not_enabled:{jid}")
                     restored_verified.append(jid)
-                for jid in kept_paused_hold_and_dormant + kept_paused_originally_paused:
+                for jid in must_stay_paused:
                     if str(rb.get(jid) or "").upper() == "ENABLED":
                         raise UnfreezeError(f"unfreeze_readback_failed:must_stay_paused:{jid}")
             else:
@@ -1329,6 +1405,7 @@ def run_unfreeze_writes(
         "restored_verified_jobs": restored_verified,
         "kept_paused_originally_paused": kept_paused_originally_paused,
         "kept_paused_hold_and_dormant": kept_paused_hold_and_dormant,
+        "originally_enabled_not_restored": originally_enabled_not_restored,
         "elapsed_sec": round(time.monotonic() - t_start, 4),
         "status": status,
     }

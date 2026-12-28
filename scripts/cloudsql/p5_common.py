@@ -82,7 +82,8 @@ D1_RESPONSE_LIMIT_BYTES = 50 * 1024 * 1024  # 50 MB D1 payload limit
 D1_MAX_BATCH_STATEMENTS = 100
 
 # SA Decision #11 / CR #15: KV cache propagation & readback retry defaults (prod).
-PROD_KV_CACHE_TTL_WAIT_SEC = 65.0
+# SPEC 8.3 #1: KV takes up to 60s to spread and each instance caches 30s more; wait 120s both ways.
+PROD_KV_CACHE_TTL_WAIT_SEC = 120.0
 PROD_KV_READBACK_RETRY_TIMEOUT_SEC = 75.0
 PROD_KV_READBACK_RETRY_INTERVAL_SEC = 2.0
 
@@ -108,6 +109,16 @@ ACTIVE_RETENTION_JOBS_10: tuple[str, ...] = (
 HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS: tuple[str, ...] = (
     "r2-retention-sweep",
     "orphan-reachability-gc",
+)
+
+# SA 12/28: these delete by D1 rules. Once a domain runs on PG they stay paused even if they were on before.
+DO_NOT_RESTORE_AFTER_CUTOVER_JOBS: frozenset[str] = frozenset(
+    {
+        "weekly-cleanup",
+        "audit-json-retention",
+        "retention-hot-window-drain-market-broker-rank",
+        "retention-hot-window-drain-market-theme",
+    }
 )
 
 # #798 SPEC §6 #7 & §9: The 8 active retention jobs eligible to resume after reconciliation passes.
@@ -234,6 +245,12 @@ REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pgpassword_env", re.compile(r"(?i)\bPGPASSWORD\s*=\s*\S+")),
     # PG puts row values in DETAIL/CONTEXT.
     ("pg_error_detail", re.compile(r"(?im)^\s*(?:DETAIL|CONTEXT):.*$")),
+    # The server echoes the statement ("LINE 1: ..." + caret) and the rejected value back in the message itself.
+    ("pg_error_statement", re.compile(r"(?m)^\s*LINE \d+:.*(?:\n\s*\^\s*$)?")),
+    (
+        "pg_error_value",
+        re.compile(r"(?i)(?:invalid input (?:syntax|value) for [^:\n]+|value out of range|out of range for type [^:\n]+): \"[^\n]*\"|\bvalue \"[^\n]*\" is out of range"),
+    ),
     ("bucket_uri", re.compile(r"(?i)\b(?:gs|r2|s3)://[^\s'\"<>]+")),
     ("gcp_project_name", re.compile(r"(?i)\bproject\s*[=:\[ ]\s*\[?[a-z][a-z0-9]*-[a-z0-9-]+")),
     ("gcp_project_number", re.compile(r"\b\d{12}\b")),

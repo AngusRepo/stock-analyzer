@@ -56,17 +56,21 @@ def wrap_external_receipt(
 
     # Start from JSON object fields inside raw_file if raw_file is a JSON dict, then overlay extra_fields.
     payload: dict[str, Any] = {}
+    parsed_raw: Any = None
     try:
         parsed_raw = json.loads(raw_bytes.decode("utf-8"))
-        if isinstance(parsed_raw, dict):
-            payload.update(parsed_raw)
-    except Exception:
+    except ValueError:  # plain-text tool output
         pass
+    if isinstance(parsed_raw, dict):
+        payload.update(parsed_raw)
     if extra_fields:
         payload.update(dict(extra_fields))
 
     # Build canonical envelope (SA #1, SA #2, SA #8, SPEC §8.2 #7).
-    effective_sha = (git_sha or common.git_head_sha()).strip()
+    # The version that produced the raw output, not the one doing the wrapping.
+    effective_sha = str(git_sha or payload.get("git_sha") or "").strip()
+    if not effective_sha:
+        raise ValueError("--git-sha is required: the raw output does not say which commit produced it")
     target_norm = str(target or "").strip().lower()
     receipt: dict[str, Any] = {
         **payload,
@@ -95,6 +99,7 @@ def wrap_external_receipt(
         receipt_name=kind,
         expected_schema_version=str(rec_schema["schema_version"]),
         raw_file_sha256=raw_hex,
+        raw_payload=parsed_raw,
         check_raw_file=True,
     )
     if problems:
@@ -144,14 +149,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--kind", required=True, choices=kinds, help="Receipt kind from p5_receipt_schemas.json")
     p.add_argument("--raw-file", type=Path, required=True, help="Path to raw output file from upstream tool")
-    p.add_argument("--git-sha", default=None, help="40-hex git commit SHA (default: current checkout HEAD)")
+    p.add_argument("--git-sha", default=None, help="40-hex commit that produced the raw output (default: the raw output's own git_sha)")
     p.add_argument("--started-at", required=True, help="UTC ISO-8601 start timestamp")
     p.add_argument("--finished-at", required=True, help="UTC ISO-8601 finish timestamp")
-    p.add_argument("--target", required=True, choices=("formal", "trial"), help="Target environment")
+    p.add_argument("--target", required=True, choices=("formal", "trial", "local_replay"), help="Target environment")
     p.add_argument(
         "--database-name",
         default=None,
-        help="Target DB name (mandatory when --target trial for w5_parity_receipt / premarket_latency_receipt)",
+        help="Target DB name (sv_trial_*; mandatory when --target trial)",
     )
     p.add_argument(
         "--fields-json",

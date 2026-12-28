@@ -33,7 +33,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -65,6 +65,7 @@ PREREQ_CHECKS_SCHEMA_VERSION = "stockvision-p5-infra-prereqs-v1"
 
 RECEIPT_SCHEMAS_PATH: Path = SCRIPT_DIR / "p5_receipt_schemas.json"
 _SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
+_TRIAL_DB_RE = re.compile(r"sv_trial_[a-z0-9_]+")
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 # SPEC §8.2 #7: Default max-age windows (hours) for each of the 6 external receipts.
@@ -81,35 +82,17 @@ EXTERNAL_RECEIPT_MAX_AGE_HOURS: dict[str, int] = {
 # prior external receipts (PG SQL registry, DB adapters/routing, SQL inventories, sv_compat/,
 # and all write-path code across Worker / Controller / Gateway / Cloud SQL tools).
 RECEIPT_SENSITIVE_PATH_PREFIXES: tuple[str, ...] = (
-    "worker/src/lib/",
-    "worker/src/routes/",
-    "worker/src/monitoring/",
-    "worker/src/node-runner/",
-    "worker/src/index.ts",
+    # Whole trees on purpose: a hand-kept file list missed `worker/src/generated/pgSqlRegistry.ts`, the SQL
+    # the Worker actually runs on PG. A file that is wrongly counted costs one re-run; a missed one costs data.
+    "worker/src/",
+    "worker/package",
     "worker/domain-schemas/",
     "worker/domain-migrations/",
     "worker/wrangler",
     "ml-controller/",
     "shioaji-proxy/",
-    "scripts/cloudsql/pg_migrations/",
-    "scripts/cloudsql/p5_",
-    "scripts/cloudsql/pg_native_routing_switch.py",
-    "scripts/cloudsql/build_pg_ddl.py",
-    "scripts/cloudsql/load_pg_domain.py",
-    "scripts/cloudsql/export_d1_domain.py",
-    "scripts/cloudsql/capture_prod_schema.py",
-    "scripts/cloudsql/roles_w4.sql",
-    "scripts/cloudsql/grants_w4.sql",
-    "scripts/cloudsql/kv_routing_runtime_registry.json",
-    "scripts/cloudsql/all_sql_inventory.json",
-    "scripts/cloudsql/inventory_all_sql.py",
-    "scripts/cloudsql/scan_domain_writers.py",
-    "scripts/cloudsql/scan_learning_writers.py",
-    "scripts/cloudsql/learning_dynamic_sql_dispositions.json",
-)
-RECEIPT_SENSITIVE_SUFFIXES: tuple[str, ...] = (
-    "_writer_inventory.json",
-    "_registry.json",
+    "scripts/cloudsql/",
+    "Dockerfile",
 )
 
 
@@ -121,15 +104,9 @@ def is_receipt_sensitive_path(rel_path: str) -> bool:
     # Ignore pure test files under worker/src/ so adding tests does not needlessly invalidate receipts.
     if norm.startswith("worker/src/") and (norm.endswith(".test.ts") or norm.endswith(".spec.ts")):
         return False
-    if norm.startswith("ml-controller/tests/") or norm.startswith("scripts/cloudsql/tests/"):
+    if norm.startswith("ml-controller/tests/") or norm.startswith("scripts/cloudsql/tests/") or norm.endswith(".md"):
         return False
-    for prefix in RECEIPT_SENSITIVE_PATH_PREFIXES:
-        if norm == prefix or norm.startswith(prefix):
-            return True
-    for suffix in RECEIPT_SENSITIVE_SUFFIXES:
-        if norm.startswith("scripts/cloudsql/") and norm.endswith(suffix):
-            return True
-    return False
+    return norm.startswith(RECEIPT_SENSITIVE_PATH_PREFIXES)
 
 
 def _git_diff_changed_files(base_sha: str, head_sha: str) -> list[str]:
@@ -145,7 +122,8 @@ def _git_diff_changed_files(base_sha: str, head_sha: str) -> list[str]:
     if verify.returncode != 0:
         raise RuntimeError(f"git_commit_unknown:{base_sha}")
     res = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_sha}..{head_sha}"],
+        # --no-renames: a sensitive file moved elsewhere must still be listed under its old path.
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base_sha}..{head_sha}"],
         cwd=str(common.REPO_ROOT),
         capture_output=True,
         text=True,
@@ -154,7 +132,7 @@ def _git_diff_changed_files(base_sha: str, head_sha: str) -> list[str]:
     )
     if res.returncode != 0:
         raise RuntimeError(f"git_diff_failed:{res.returncode}")
-    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    return [name for name in res.stdout.split("\0") if name]
 
 
 def check_receipt_git_sha_freshness(
@@ -207,6 +185,7 @@ def validate_external_receipt_envelope(
     require_formal_target: bool | None = None,
     now_utc: dt.datetime | None = None,
     raw_file_sha256: str | None = None,
+    raw_payload: Any = None,
     check_raw_file: bool = False,
     diff_files_fn: Callable[[str, str], Sequence[str]] | None = None,
     changed_files_out: list[str] | None = None,
@@ -285,7 +264,7 @@ def validate_external_receipt_envelope(
         require_db_when_trial = bool(rec_schema.get("require_database_name_when_trial", False))
 
     target_val = str(receipt.get("target") or "").strip().lower()
-    if target_val not in ("formal", "trial"):
+    if target_val not in ("formal", "trial", "local_replay"):
         problems.append("missing_or_invalid_target")
     elif target_val not in allowed_targets:
         problems.append("non_formal_target")
@@ -293,6 +272,8 @@ def validate_external_receipt_envelope(
         db_name = str(receipt.get("database_name") or "").strip()
         if not db_name:
             problems.append("missing_database_name")
+        elif not _TRIAL_DB_RE.fullmatch(db_name):
+            problems.append("database_name_not_trial")
 
     raw_sha = str(receipt.get("raw_output_sha256") or "").strip().lower()
     if not raw_sha or not _SHA256_RE.fullmatch(raw_sha):
@@ -300,7 +281,19 @@ def validate_external_receipt_envelope(
     elif check_raw_file and raw_sha.removeprefix("sha256:") != raw_file_sha256:
         problems.append("raw_output_file_missing" if raw_file_sha256 is None else "raw_output_file_sha256")
 
+    problems.extend(raw_conflict_problems(raw_payload, receipt, rec_schema.get("required_fields") or {}))
     return problems
+
+
+def raw_conflict_problems(raw_payload: Any, receipt: Mapping[str, Any], fields: Iterable[str]) -> list[str]:
+    """The receipt may add what the raw output does not state, never contradict what it does state."""
+    if not isinstance(raw_payload, Mapping):
+        return []
+    return [
+        f"raw_conflict:{k}"
+        for k in ("git_sha", *fields)
+        if k in raw_payload and json.dumps(raw_payload[k], sort_keys=True) != json.dumps(receipt.get(k), sort_keys=True)
+    ]
 
 
 def _parse_hhmm_minutes(hhmm: str) -> int:
@@ -378,6 +371,7 @@ def load_evidence_from_raw_receipts(
 
     # SPEC §8.2 #7: `<x>_receipt.json` ships with the tool output it was made from, `<x>_raw.json`.
     raw_shas: dict[str, str | None] = {}
+    raw_payloads: dict[str, Any] = {}
     for name, path in (
         ("scope_audit_receipt", scope_audit_receipt_path),
         ("registry_receipt", registry_receipt_path),
@@ -388,11 +382,17 @@ def load_evidence_from_raw_receipts(
     ):
         raw = path.with_name(path.name.replace("_receipt.json", "_raw.json")) if path is not None else None
         usable = raw is not None and raw != path and raw.is_file()
-        raw_shas[name] = hashlib.sha256(raw.read_bytes()).hexdigest() if usable else None
+        raw_bytes = raw.read_bytes() if usable else None
+        raw_shas[name] = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes is not None else None
+        try:
+            raw_payloads[name] = json.loads(raw_bytes) if raw_bytes is not None else None
+        except ValueError:  # plain-text tool output
+            raw_payloads[name] = None
 
     return {
         "raw_receipts_mode": True,
         "raw_file_sha256": raw_shas,
+        "raw_payloads": raw_payloads,
         "export_import_receipt": _read_json(export_import_receipt_path),
         "scope_audit_receipt": _read_json(scope_audit_receipt_path),
         "registry_receipt": _read_json(registry_receipt_path),
@@ -488,6 +488,7 @@ def evaluate_cutover_gates(
     failing_gates: list[str] = []
     raw_mode = bool(require_raw_receipts or evidence.get("raw_receipts_mode") is True)
     raw_shas: Mapping[str, Any] = evidence.get("raw_file_sha256") or {}
+    raw_payloads: Mapping[str, Any] = evidence.get("raw_payloads") or {}
 
     def _record(gate_id: str, ok: bool, detail: dict[str, Any]) -> None:
         gates[gate_id] = {"ok": bool(ok), **detail}
@@ -597,6 +598,7 @@ def evaluate_cutover_gates(
                 scope_rec,
                 receipt_name="scope_audit_receipt",
                 raw_file_sha256=raw_shas.get("scope_audit_receipt"),
+                raw_payload=raw_payloads.get("scope_audit_receipt"),
                 check_raw_file=True,
                 expected_schema_version=SCOPE_AUDIT_SCHEMA_VERSION,
                 diff_files_fn=diff_files_fn,
@@ -651,6 +653,7 @@ def evaluate_cutover_gates(
                 reg_rec,
                 receipt_name="registry_receipt",
                 raw_file_sha256=raw_shas.get("registry_receipt"),
+                raw_payload=raw_payloads.get("registry_receipt"),
                 check_raw_file=True,
                 expected_schema_version=REGISTRY_AUDIT_SCHEMA_VERSION,
                 diff_files_fn=diff_files_fn,
@@ -700,6 +703,7 @@ def evaluate_cutover_gates(
                 w5,
                 receipt_name="w5_parity_receipt",
                 raw_file_sha256=raw_shas.get("w5_parity_receipt"),
+                raw_payload=raw_payloads.get("w5_parity_receipt"),
                 check_raw_file=True,
                 expected_schema_version=W5_PARITY_SCHEMA_VERSION,
                 diff_files_fn=diff_files_fn,
@@ -719,8 +723,15 @@ def evaluate_cutover_gates(
             for d in target_domains
             if not _is_int_zero(dom_diffs.get(d))
         }
+        # Zero diffs is also what "nothing was compared" looks like, so the tool's own verdict must be GO as well.
+        dom_verdicts = w5.get("domain_verdicts")
+        if not isinstance(dom_verdicts, Mapping):
+            dom_verdicts = {}
+        not_go = {d: dom_verdicts.get(d) for d in target_domains if dom_verdicts.get(d) != "GO"}
         w5_ok = (
             not w5_problems
+            and w5.get("cutover_verdict") == "GO"
+            and not not_go
             and len(distinct_days) >= 3
             and _is_int_zero(unexplained)
             and len(bad_w5_doms) == 0
@@ -733,6 +744,8 @@ def evaluate_cutover_gates(
                 "trading_days": distinct_days,
                 "unexplained_diffs": unexplained,
                 "failing_domains": bad_w5_doms,
+                "cutover_verdict": w5.get("cutover_verdict"),
+                "domains_without_go_verdict": not_go,
                 "provenance_problems": w5_problems,
                 "changed_relevant_files": w5_changed_files,
                 "target": w5.get("target"),
@@ -764,6 +777,13 @@ def evaluate_cutover_gates(
             if raw_mode
             else []
         )
+        if raw_mode:
+            if rb.get("d1_batch_latency_source") != "measured":
+                drill_problems.append("d1_batch_latency_not_measured")
+            day_rows = rb.get("extrapolated_from_rows")
+            drill_rows = rb.get("mutated_rows")
+            if not (type(day_rows) is int and type(drill_rows) is int and day_rows >= max(drill_rows, 1)):
+                drill_problems.append("extrapolated_from_rows")
         extrap_ok = not raw_mode
         if extrapolated is not None:
             extrap_ok = (
@@ -809,6 +829,7 @@ def evaluate_cutover_gates(
                 prior,
                 receipt_name="prior_day_receipt",
                 raw_file_sha256=raw_shas.get("prior_day_receipt"),
+                raw_payload=raw_payloads.get("prior_day_receipt"),
                 check_raw_file=True,
                 expected_schema_version=PRIOR_DAY_SCHEMA_VERSION,
                 diff_files_fn=diff_files_fn,
@@ -846,6 +867,7 @@ def evaluate_cutover_gates(
                 pm,
                 receipt_name="premarket_latency_receipt",
                 raw_file_sha256=raw_shas.get("premarket_latency_receipt"),
+                raw_payload=raw_payloads.get("premarket_latency_receipt"),
                 check_raw_file=True,
                 expected_schema_version=PREMARKET_LATENCY_SCHEMA_VERSION,
                 diff_files_fn=diff_files_fn,
@@ -921,6 +943,7 @@ def evaluate_cutover_gates(
                     infra_pre,
                     receipt_name="infra_prereqs_receipt",
                     raw_file_sha256=raw_shas.get("infra_prereqs_receipt"),
+                    raw_payload=raw_payloads.get("infra_prereqs_receipt"),
                     check_raw_file=True,
                     expected_schema_version=PREREQ_CHECKS_SCHEMA_VERSION,
                     diff_files_fn=diff_files_fn,

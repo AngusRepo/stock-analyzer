@@ -197,7 +197,7 @@ def test_failed_drain_keeps_original_states_and_rerun_restores_them(tmp_path: Pa
 
     second = _freeze(states, out)
     assert second["status"] == "FROZEN_OK" and second["original_job_states"] == before
-    _unfreeze(states, second, include_resumable_retention_8=True)
+    _unfreeze(states, second, include_resumable_retention_8=True, kv_get={}.get)
     held = {j for j, s in before.items() if s == "ENABLED" and states[j] == "PAUSED"}
     assert held <= set(common.HOLD_PAUSED_UNTIL_NO_ROLLBACK_JOBS)
     assert {j for j, s in before.items() if s == "PAUSED"} == {j for j in before if before[j] == "PAUSED" and states[j] == "PAUSED"}

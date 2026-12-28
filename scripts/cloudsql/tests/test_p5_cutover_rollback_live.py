@@ -255,6 +255,8 @@ def test_p5_full_6_tool_cutover_and_30min_rollback_rehearsal_live(tmp_path: Path
         "w5_e2e_parity_3day": {
             "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
             "unexplained_diffs": 0,
+            "cutover_verdict": "GO",
+            "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
             "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         },
         "rollback_drill_receipt": {
@@ -455,6 +457,7 @@ def test_p5_full_6_tool_cutover_and_30min_rollback_rehearsal_live(tmp_path: Path
     )
 
     assert rb_receipt["status"] == "PASS"
+    assert rb_receipt["d1_batch_latency_source"] == "assumed"
     assert rb_receipt["domains"] == list(common.ROLLBACK_DOMAIN_ORDER)
     assert rb_receipt["reconciliation_diff_count"] == 0
     assert rb_receipt["sla_met"] is True
@@ -815,6 +818,7 @@ def test_sa4_sa2_realistic_1_trading_day_rollback_drill_and_d1_triggers_live(tmp
     assert rb_rec["rollback_wall_clock_sec"] < 1800.0
     assert rb_rec["extrapolated_full_day_sec"] is not None
     assert rb_rec["extrapolated_full_day_sec"] < 1800.0
+    assert rb_rec["d1_batch_latency_source"] == "measured"
     print(
         f"\n[SA #4 REALISTIC DRILL] mutated_rows={rb_rec['mutated_rows']}, "
         f"batches={rb_rec['backfill_totals']['batches_executed']}, "

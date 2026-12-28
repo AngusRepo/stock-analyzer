@@ -87,7 +87,7 @@ def run_rollback_to_d1(
     location: str = "asia-east1",
     allow_custom_order: bool = False,
     extrapolate_full_day_rows: int | None = None,
-    assumed_d1_batch_latency_sec: float = 0.25,
+    assumed_d1_batch_latency_sec: float | None = None,
     rev: str = "HEAD",
     out_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -203,6 +203,11 @@ def run_rollback_to_d1(
             else (paper_rollback_readback_payload is not None or paper_rollback_trade_date is not None)
         )
     )
+    freeze_check_fn = (writer_probes or {}).get("admin_apis") if apply else None
+    if apply and target == "prod" and freeze_check_fn is None:
+        freeze_check_fn = freeze_mod.build_prod_writer_probes(
+            expected_freeze_version=(rollback_freeze_receipt or {}).get("write_freeze_version")
+        )["admin_apis"]
     switch_receipt = switch_mod.run_switch_routing(
         domains=ordered_domains,
         mode="d1_only",
@@ -211,6 +216,7 @@ def run_rollback_to_d1(
         go=go,
         kv_get=kv_get,
         kv_put=kv_put,
+        freeze_check_fn=freeze_check_fn,
         require_verify_go=False,
         paper_rollback_readback_payload=paper_rollback_readback_payload,
         paper_rollback_pg_dsn=(pg_dsn if (paper_rollback_trade_date and paper_rollback_readback_payload is None) else None),
@@ -287,7 +293,7 @@ def run_rollback_to_d1(
     rows_per_sec = round(mutated_rows / max(s2_elapsed, 0.001), 2) if mutated_rows > 0 else 0.0
     extrapolated_full_day_sec: float | None = None
     effective_d1_batch_latency_sec = max(
-        float(assumed_d1_batch_latency_sec), backfill_mod.D1_REST_MIN_REQUEST_INTERVAL_SEC
+        float(assumed_d1_batch_latency_sec or 0.0), backfill_mod.D1_REST_MIN_REQUEST_INTERVAL_SEC
     )
     if extrapolate_full_day_rows is not None and extrapolate_full_day_rows > 0:
         est_batches = (extrapolate_full_day_rows + common.D1_MAX_BATCH_STATEMENTS - 1) // common.D1_MAX_BATCH_STATEMENTS
@@ -296,7 +302,7 @@ def run_rollback_to_d1(
         est_batches *= 3
         pg_plan_sec = (extrapolate_full_day_rows / max(rows_per_sec, 100.0)) if rows_per_sec > 0 else 60.0
         d1_rest_sec = est_batches * effective_d1_batch_latency_sec
-        extrapolated_full_day_sec = round(180.0 + 130.0 + pg_plan_sec + d1_rest_sec, 2)
+        extrapolated_full_day_sec = round(180.0 + 65.0 + common.PROD_KV_CACHE_TTL_WAIT_SEC + pg_plan_sec + d1_rest_sec, 2)
     extrapolated_sla_met = (
         extrapolated_full_day_sec < max_rollback_sec if extrapolated_full_day_sec is not None else None
     )
@@ -449,7 +455,9 @@ def run_rollback_to_d1(
         "resumed_write_schedulers": resumed_write_schedulers,
         "backfill_totals": backfill_receipt["totals"],
         "extrapolated_from_rows": extrapolate_full_day_rows,
-        "measured_d1_batch_latency_sec": effective_d1_batch_latency_sec,
+        "mutated_rows": mutated_rows,
+        "d1_batch_latency_sec": effective_d1_batch_latency_sec,
+        "d1_batch_latency_source": "assumed" if assumed_d1_batch_latency_sec is None else "measured",
         "extrapolated_sla_met": extrapolated_sla_met,
         "checkpoint_role": backfill_receipt.get("checkpoint_role", "log_only"),
         "unrecorded_diff_check": backfill_receipt["unrecorded_diff_check"],
@@ -503,7 +511,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--measured-d1-batch-latency-sec",
         type=float,
-        default=backfill_mod.D1_REST_MIN_REQUEST_INTERVAL_SEC,
+        default=None,
         help="Measured non-prod D1 REST batch latency in seconds (SPEC §8.2 #6; clamped >= 0.25s)",
     )
     p.add_argument("--max-rollback-sec", type=float, default=common.ROLLBACK_SLA_MAX_SECONDS)

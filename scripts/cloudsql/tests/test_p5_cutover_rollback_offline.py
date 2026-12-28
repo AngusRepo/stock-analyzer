@@ -65,8 +65,11 @@ def _make_valid_verify_evidence() -> dict[str, Any]:
         "registry_missing_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         "w5_e2e_parity_3day": {
             "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
+            "target": "local_replay",
             "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
             "unexplained_diffs": 0,
+            "cutover_verdict": "GO",
+            "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
             "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         },
         "rollback_drill_receipt": {
@@ -600,8 +603,11 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
             {
                 **ext_env,
                 "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
+                "target": "local_replay",
                 "trading_days": ["2026-12-28", "2026-12-29", "2026-12-30"],
                 "unexplained_diffs": 0,
+                "cutover_verdict": "GO",
+                "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
                 "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
             }
         ),
@@ -618,6 +624,9 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
                 "completed_at_utc": now_iso,
                 "rollback_wall_clock_sec": 35.0,
                 "extrapolated_full_day_sec": 420.0,
+                "extrapolated_from_rows": 50000,
+                "mutated_rows": 1200,
+                "d1_batch_latency_source": "measured",
                 "reconciliation_diff_count": 0,
             }
         ),
@@ -869,6 +878,8 @@ def test_sa10_partial_switch_never_auto_rolls_back_and_writes_incomplete_receipt
             go=True,
             kv_get=kv.get,
             kv_put=put,
+            freeze_check_fn=lambda: 0,
+            worker_pg_ready_fn=lambda: None,
             verify_receipt=_go_receipt(),
             readback_retry_timeout_sec=0.02,
             post_switch_ttl_wait_sec=0.0,
@@ -991,6 +1002,8 @@ def test_switch_rejects_split_mode_partial_go_receipt_and_stale_readback(tmp_pat
             go=True,
             kv_get=kv.get,
             kv_put=lambda _k, _v: None,
+            freeze_check_fn=lambda: 0,
+            worker_pg_ready_fn=lambda: None,
             verify_receipt=_go_receipt(),
             readback_retry_timeout_sec=0.02,
         )

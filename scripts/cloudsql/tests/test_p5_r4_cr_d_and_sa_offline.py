@@ -95,8 +95,11 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
         "w5_parity_receipt.json": {
             **env,
             "schema_version": verify_cutover.W5_PARITY_SCHEMA_VERSION,
+            "target": "local_replay",
             "trading_days": ["2026-12-23", "2026-12-24", "2026-12-25"],
             "unexplained_diffs": 0,
+            "cutover_verdict": "GO",
+            "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
             "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
         },
         "rollback_drill_receipt.json": {
@@ -108,6 +111,9 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
             "completed_at_utc": now_iso,
             "rollback_wall_clock_sec": 12.5,
             "extrapolated_full_day_sec": 420.0,
+            "extrapolated_from_rows": 50000,
+            "mutated_rows": 1200,
+            "d1_batch_latency_source": "measured",
             "reconciliation_diff_count": 0,
         },
         "prior_day_receipt.json": {
@@ -215,13 +221,19 @@ _DB_WRITE_SQL_RE = re.compile(
     r"ALTER\s+TABLE|TRUNCATE\s+TABLE)\b",
     re.IGNORECASE,
 )
+_DB_REFERENCE_RE = re.compile(r"\b(?:psycopg2?|asyncpg|pg8000|sqlite3|aiosqlite|d1_client)\b|/d1/database/")
 _FORBIDDEN_DB_DRIVER_IMPORTS = {"psycopg", "psycopg2", "asyncpg", "pg8000", "sqlite3", "aiosqlite"}
 
 
 def _scan_python_source_for_direct_db_writes(path: Path, source: str) -> list[str]:
     """Return violations if a production ml-service Python file performs any direct DB write."""
     violations: list[str] = []
-    tree = ast.parse(source, filename=str(path))
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        # ml-service runs 3.12 and vendors 3.12-only syntax; CI runs this suite on 3.11. A file that names no DB
+        # driver, D1 client or D1 URL cannot write either.
+        return [f"{path.name}:unparsed_db_reference:{m}" for m in _DB_REFERENCE_RE.findall(source)]
     uses_d1 = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -282,6 +294,8 @@ def test_sa4_ml_service_production_code_has_zero_direct_db_writes() -> None:
         Path("bad.py"), 'from app import d1_client\nd1_client.query_domain("market", "INSERT INTO stock_prices VALUES (1)")\n'
     )
     assert any("sql_write_literal" in v for v in bad_d1_write)
+    unparsed = _scan_python_source_for_direct_db_writes(Path("new_syntax.py"), "import psycopg\n)\n")
+    assert unparsed == ["new_syntax.py:unparsed_db_reference:psycopg"]
     bad_pg_import = _scan_python_source_for_direct_db_writes(Path("bad_pg.py"), "import psycopg\n")
     assert any("forbidden_db_import" in v for v in bad_pg_import)
 
@@ -391,9 +405,9 @@ def test_d4_sa7_changelog_migration_header_is_destructive() -> None:
 # ── SA #1: Per-receipt allowed_targets + mandatory database_name for trial ──
 
 
-def test_sa1_trial_target_with_database_name_allowed_only_for_w5_and_premarket(tmp_path: Path) -> None:
+def test_sa1_trial_target_with_database_name_allowed_only_for_premarket(tmp_path: Path) -> None:
     schemas = verify_cutover.load_external_receipt_schemas()["receipts"]
-    assert schemas["w5_parity_receipt"]["allowed_targets"] == ["trial", "formal"]
+    assert schemas["w5_parity_receipt"]["allowed_targets"] == ["local_replay"]
     assert schemas["premarket_latency_receipt"]["allowed_targets"] == ["trial", "formal"]
     for formal_only in ("scope_audit_receipt", "registry_receipt", "prior_day_receipt", "infra_prereqs_receipt"):
         assert schemas[formal_only]["allowed_targets"] == ["formal"]
@@ -401,13 +415,12 @@ def test_sa1_trial_target_with_database_name_allowed_only_for_w5_and_premarket(t
     rdir = tmp_path / "r"
     rdir.mkdir()
     _build_all_valid_receipts(rdir)
-    # Switch w5_parity and premarket_latency to target=trial WITH database_name -> GO!
-    for fname in ("w5_parity_receipt.json", "premarket_latency_receipt.json"):
-        p = rdir / fname
-        d = json.loads(p.read_text(encoding="utf-8"))
-        d["target"] = "trial"
-        d["database_name"] = "sv_trial_20270102"
-        p.write_text(json.dumps(d), encoding="utf-8")
+    # Switch premarket_latency to target=trial WITH database_name -> GO!
+    p = rdir / "premarket_latency_receipt.json"
+    d = json.loads(p.read_text(encoding="utf-8"))
+    d["target"] = "trial"
+    d["database_name"] = "sv_trial_20270102"
+    p.write_text(json.dumps(d), encoding="utf-8")
     ev = verify_cutover.load_evidence_from_raw_receipts(
         export_import_receipt_path=rdir / "export_import_receipt.json",
         scope_audit_receipt_path=rdir / "scope_audit_receipt.json",
@@ -422,15 +435,13 @@ def test_sa1_trial_target_with_database_name_allowed_only_for_w5_and_premarket(t
     rep = verify_cutover.evaluate_cutover_gates(evidence=ev, require_raw_receipts=True)
     assert rep["verdict"] == "GO", rep
 
-    # Missing database_name on trial w5_parity -> NO_GO!
-    p_w5 = rdir / "w5_parity_receipt.json"
-    d_w5 = json.loads(p_w5.read_text(encoding="utf-8"))
-    del d_w5["database_name"]
-    p_w5.write_text(json.dumps(d_w5), encoding="utf-8")
-    ev2 = verify_cutover.load_evidence_from_raw_receipts(w5_parity_receipt_path=p_w5)
-    rep2 = verify_cutover.evaluate_cutover_gates(evidence=ev2, require_raw_receipts=True)
-    assert rep2["gates"]["w5_e2e_parity_3day"]["ok"] is False
-    assert "missing_database_name" in rep2["gates"]["w5_e2e_parity_3day"]["provenance_problems"]
+    # No name, or a name that is not a trial DB -> NO_GO!
+    for db_name, code in ((None, "missing_database_name"), ("stockvision", "database_name_not_trial"), ("sv_test_x", "database_name_not_trial")):
+        p.write_text(json.dumps({**d, "database_name": db_name}), encoding="utf-8")
+        ev2 = verify_cutover.load_evidence_from_raw_receipts(premarket_latency_receipt_path=p)
+        gate2 = verify_cutover.evaluate_cutover_gates(evidence=ev2, require_raw_receipts=True)["gates"]["premarket_latency_budget"]
+        assert gate2["ok"] is False
+        assert code in gate2["provenance_problems"]
 
     # Formal-only receipt with target=trial + database_name -> STILL NO_GO!
     p_scope = rdir / "scope_audit_receipt.json"
@@ -513,6 +524,8 @@ def test_sa8_wrap_receipt_computes_sha_pairs_raw_and_passes_verifier(tmp_path: P
             {
                 "trading_days": ["2026-12-23", "2026-12-24", "2026-12-25"],
                 "unexplained_diffs": 0,
+                "cutover_verdict": "GO",
+                "domain_verdicts": {d: "GO" for d in common.CUTOVER_DOMAIN_ORDER},
                 "unexplained_diffs_by_domain": {d: 0 for d in common.CUTOVER_DOMAIN_ORDER},
             }
         ),
@@ -529,9 +542,9 @@ def test_sa8_wrap_receipt_computes_sha_pairs_raw_and_passes_verifier(tmp_path: P
             "--finished-at",
             now,
             "--target",
-            "trial",
-            "--database-name",
-            "sv_trial_20270102",
+            "local_replay",
+            "--git-sha",
+            common.git_head_sha(),
             "--out-dir",
             str(out_dir),
         ]
@@ -560,6 +573,8 @@ def test_sa8_wrap_receipt_computes_sha_pairs_raw_and_passes_verifier(tmp_path: P
                 now,
                 "--target",
                 "trial",
+                "--git-sha",
+                common.git_head_sha(),
                 "--out-dir",
                 str(out_dir),
             ]

@@ -14,7 +14,7 @@ Claude SA Decisions enforced:
     `SWITCH_INCOMPLETE` receipt with exact `switched_domains` and `unknown_or_not_switched_domains`
     for M1-c decision.
   - SA #11 / CR #15: Pre-create all 6 domain keys as `d1_only`, verify readback with retry
-    (> 60s in prod), and wait KV cache TTL (>= 65s in prod) BEFORE enabling `db:routing:strict=true`.
+    (> 60s in prod), and wait KV cache TTL (>= 120s in prod) BEFORE enabling `db:routing:strict=true`.
   - CR #24 / PR #919: Switching `paper` from PG back to D1 unconditionally enforces the
     `p5_paper_rollback_guard` (snapshot invalidation + Worker write privilege revocation readback)
     BEFORE any KV mutation!
@@ -538,6 +538,8 @@ def run_switch_routing(
     go: bool = False,
     kv_get: Callable[[str], str | None],
     kv_put: Callable[[str, str], None],
+    freeze_check_fn: Callable[[], Any] | None = None,
+    worker_pg_ready_fn: Callable[[], Any] | None = None,
     release_ref: str | None = None,
     set_strict: bool | None = None,
     require_strict_true: bool = False,
@@ -577,6 +579,10 @@ def run_switch_routing(
             assert_verify_receipt_is_go(verify_receipt, target_domains, target=target)
         elif target == "prod":
             raise CutoverGateNotGoError("REFUSED: the GO receipt check cannot be skipped for --target prod")
+        if target == "prod" and apply and freeze_check_fn is None:
+            raise CutoverGateNotGoError("REFUSED: prod cutover needs the three write-freeze status endpoints")
+        if target == "prod" and apply and worker_pg_ready_fn is None:
+            raise CutoverGateNotGoError("REFUSED: prod cutover needs both Workers' strict/Hyperdrive status")
 
     retry_timeout = (
         readback_retry_timeout_sec
@@ -696,10 +702,18 @@ def run_switch_routing(
                 )
             return remaining
 
+        def _assert_safe_to_write() -> None:
+            """Before every KV write: all three services still frozen (PR #988), both Workers strict + Hyperdrive (SPEC 8.3 #2)."""
+            if freeze_check_fn is not None and (active := freeze_check_fn()) != 0:
+                raise RuntimeError(f"write_freeze_recheck_active:{active!r}")
+            if norm_mode == "pg_only" and worker_pg_ready_fn is not None:
+                worker_pg_ready_fn()
+
         # Optionally flip db:routing:strict and verify readback with retry (CR #15).
         if set_strict is not None:
             want_strict = "true" if set_strict else "false"
             try:
+                _assert_safe_to_write()
                 kv_put(common.ROUTING_STRICT_KEY, want_strict)
                 after_strict, strict_attempts = _readback_with_retry(
                     kv_get,
@@ -733,6 +747,7 @@ def run_switch_routing(
         # On partial failure: NEVER auto-rollback! Keep writers paused and write SWITCH_INCOMPLETE receipt.
         try:
             for domain in target_domains:
+                _assert_safe_to_write()
                 key = routing_key(domain)
                 prev_obj = _parse_routing_json(kv_get(key))
                 prev_rev = int(prev_obj.get("routing_revision") or 0)
@@ -981,6 +996,11 @@ def main(argv: list[str] | None = None) -> int:
     p_cut.add_argument("--mode", required=True, choices=sorted(ALLOWED_ATOMIC_MODES))
     p_cut.add_argument("--kv-store-file", type=Path, default=None)
     p_cut.add_argument("--verify-receipt", type=Path, default=None)
+    p_cut.add_argument("--freeze-receipt", type=Path, default=None, help="FROZEN_OK receipt (prod: mandatory)")
+    p_cut.add_argument("--worker-freeze-status-url", default=None)
+    p_cut.add_argument("--controller-freeze-status-url", default=None)
+    p_cut.add_argument("--gateway-freeze-status-url", default=None)
+    p_cut.add_argument("--monitoring-status-url", default=None, help="Monitoring Worker status URL reporting `pg_routing`")
     p_cut.add_argument("--skip-verify-receipt-check", action="store_true")
     p_cut.add_argument("--set-strict", choices=("true", "false"), default=None)
     p_cut.add_argument("--require-strict-true", action="store_true")
@@ -1046,6 +1066,22 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             )
             set_strict = None if args.set_strict is None else (args.set_strict == "true")
+            freeze_check_fn = worker_pg_ready_fn = None
+            if args.target == "prod" and args.apply:
+                import p5_freeze_writes as freeze_mod
+
+                frz = json.loads(args.freeze_receipt.read_text(encoding="utf-8")) if args.freeze_receipt else {}
+                if frz.get("status") != "FROZEN_OK" or not frz.get("write_freeze_version"):
+                    raise CutoverGateNotGoError("REFUSED: --freeze-receipt must be a FROZEN_OK receipt with its flag version")
+                freeze_check_fn = freeze_mod.build_prod_writer_probes(
+                    admin_status_url=args.worker_freeze_status_url,
+                    controller_status_url=args.controller_freeze_status_url,
+                    gateway_status_url=args.gateway_freeze_status_url,
+                    expected_freeze_version=frz["write_freeze_version"],
+                )["admin_apis"]
+                worker_pg_ready_fn = freeze_mod.build_prod_worker_pg_ready_check(
+                    worker_status_url=args.worker_freeze_status_url, monitoring_status_url=args.monitoring_status_url
+                )
             res = run_switch_routing(
                 domains=domains,
                 mode=args.mode,
@@ -1054,6 +1090,8 @@ def main(argv: list[str] | None = None) -> int:
                 go=bool(args.go),
                 kv_get=kv_get,
                 kv_put=kv_put,
+                freeze_check_fn=freeze_check_fn,
+                worker_pg_ready_fn=worker_pg_ready_fn,
                 release_ref=args.release_ref,
                 set_strict=set_strict,
                 require_strict_true=bool(args.require_strict_true),

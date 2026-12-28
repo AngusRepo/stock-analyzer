@@ -186,3 +186,140 @@ export async function assertWorkerDeployGuardUnchanged(baseline, options) {
 export async function assertPagesDeployGuardUnchanged(baseline, options) {
   return requireUnchanged(baseline, await capturePagesDeployGuard(options))
 }
+
+// ─── Card #1030: Pre-deploy validation for DB_ROUTING_KV_FALLBACK & wrangler [vars] ───
+
+const DB_ROUTING_REQUIRED_DOMAINS = Object.freeze([
+  'core', 'market', 'learning', 'ops', 'execution', 'paper', 'research',
+])
+const DB_ROUTING_REQUIRED_DOMAIN_SET = new Set(DB_ROUTING_REQUIRED_DOMAINS)
+const DB_ROUTING_VALID_MODES = new Set([
+  'd1', 'd1_only', 'dual_write_read_d1', 'pg', 'pg_native', 'pg_only',
+])
+
+/**
+ * Validate `DB_ROUTING_KV_FALLBACK` JSON string before deploy (Card #1030 #4).
+ * Unset (`undefined` / `null` / `''`) is valid and returns `null`.
+ */
+export function validateDbRoutingKvFallbackJson(raw, sourceLabel = 'DB_ROUTING_KV_FALLBACK') {
+  if (raw === undefined || raw === null || raw === '') return null
+  if (typeof raw !== 'string') {
+    throw new Error(`${sourceLabel}: must be a JSON string`)
+  }
+  if (!raw.trim()) {
+    throw new Error(`${sourceLabel}: invalid JSON (whitespace-only)`)
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error(`${sourceLabel}: malformed JSON`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${sourceLabel}: must be a JSON object mapping all 7 domains to modes`)
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!DB_ROUTING_REQUIRED_DOMAIN_SET.has(key)) {
+      throw new Error(`${sourceLabel}: unknown domain "${String(key).slice(0, 32)}"`)
+    }
+  }
+  for (const domain of DB_ROUTING_REQUIRED_DOMAINS) {
+    if (!Object.prototype.hasOwnProperty.call(parsed, domain)) {
+      throw new Error(`${sourceLabel}: missing required domain "${domain}"`)
+    }
+    const mode = parsed[domain]
+    if (typeof mode !== 'string' || mode !== mode.trim() || !DB_ROUTING_VALID_MODES.has(mode)) {
+      throw new Error(`${sourceLabel}: invalid mode for domain "${domain}"`)
+    }
+  }
+  return parsed
+}
+
+function parseTomlStringValue(rawExpr, keyName, sourceLabel) {
+  const trimmed = rawExpr.trim()
+  if (trimmed.startsWith("'")) {
+    const end = trimmed.indexOf("'", 1)
+    if (end === -1) throw new Error(`${sourceLabel}: unterminated single-quoted string for ${keyName}`)
+    const trailing = trimmed.slice(end + 1).trim()
+    if (trailing && !trailing.startsWith('#')) {
+      throw new Error(`${sourceLabel}: unexpected trailing token after ${keyName}`)
+    }
+    return trimmed.slice(1, end)
+  }
+  if (trimmed.startsWith('"')) {
+    let escaped = false
+    let end = -1
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i]
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (ch === '"') {
+        end = i
+        break
+      }
+    }
+    if (end === -1) throw new Error(`${sourceLabel}: unterminated double-quoted string for ${keyName}`)
+    const trailing = trimmed.slice(end + 1).trim()
+    if (trailing && !trailing.startsWith('#')) {
+      throw new Error(`${sourceLabel}: unexpected trailing token after ${keyName}`)
+    }
+    try {
+      return JSON.parse(trimmed.slice(0, end + 1))
+    } catch {
+      throw new Error(`${sourceLabel}: invalid escaped string for ${keyName}`)
+    }
+  }
+  throw new Error(`${sourceLabel}: ${keyName} must be a quoted TOML string`)
+}
+
+/**
+ * Validate `[vars]` routing entries (`DB_ROUTING_STRICT`, `DB_ROUTING_KV_FALLBACK`) in a wrangler TOML text.
+ */
+export function validateWranglerDbRoutingTomlText(tomlText, sourceLabel = 'wrangler.toml') {
+  let inVars = false
+  let strictRaw = null
+  let fallbackRaw = null
+  for (const rawLine of String(tomlText ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    if (line.startsWith('[')) {
+      const section = line.replace(/#.*$/, '').trim()
+      inVars = section === '[vars]'
+      continue
+    }
+    if (!inVars) continue
+    const eq = line.indexOf('=')
+    if (eq === -1) continue
+    const key = line.slice(0, eq).trim()
+    const rhs = line.slice(eq + 1)
+    if (key === 'DB_ROUTING_STRICT') {
+      strictRaw = parseTomlStringValue(rhs, 'DB_ROUTING_STRICT', sourceLabel)
+    } else if (key === 'DB_ROUTING_KV_FALLBACK') {
+      fallbackRaw = parseTomlStringValue(rhs, 'DB_ROUTING_KV_FALLBACK', sourceLabel)
+    }
+  }
+  const fallback = fallbackRaw !== null
+    ? validateDbRoutingKvFallbackJson(fallbackRaw, `${sourceLabel} [vars].DB_ROUTING_KV_FALLBACK`)
+    : null
+  return { strict: strictRaw, fallback }
+}
+
+/**
+ * Fail-closed rollback precondition (Card #1030 #5/#8): refuse D1 rollback if any service still reports kv_fallback !== false.
+ */
+export function assertKvFallbackRemovedForRollback(statuses) {
+  if (!statuses || typeof statuses !== 'object' || Object.keys(statuses).length === 0) {
+    throw new Error('rollback_blocked:routing_kv_fallback_still_active:none_checked')
+  }
+  for (const [serviceName, payload] of Object.entries(statuses)) {
+    if (payload?.pg_routing?.kv_fallback !== false) {
+      throw new Error(`rollback_blocked:routing_kv_fallback_still_active:${String(serviceName).slice(0, 32)}`)
+    }
+  }
+}

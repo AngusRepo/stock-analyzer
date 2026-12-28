@@ -131,6 +131,11 @@ export type DomainRoutingErrorCode =
   | 'routing_config_invalid_json'
   | 'routing_config_invalid_shape'
   | 'routing_config_invalid_mode'
+  | 'routing_kv_fallback_invalid_json'
+  | 'routing_kv_fallback_invalid_shape'
+  | 'routing_kv_fallback_missing_domain'
+  | 'routing_kv_fallback_unknown_domain'
+  | 'routing_kv_fallback_invalid_mode'
   | 'routing_not_frozen'
   | 'routing_domain_not_frozen'
   | 'routing_not_in_pg_mode'
@@ -182,7 +187,7 @@ export class PgExecutionError extends Error {
 
 const VALID_DOMAIN_SET = new Set<string>(['core', 'market', 'learning', 'ops', 'execution', 'paper', 'research'])
 
-const MODE_TO_ENGINE: Readonly<Record<RawDomainRoutingMode, DbEngine>> = Object.freeze({
+export const DOMAIN_ROUTING_MODE_TO_ENGINE: Readonly<Record<RawDomainRoutingMode, DbEngine>> = Object.freeze({
   d1: 'd1',
   d1_only: 'd1',
   dual_write_read_d1: 'd1',
@@ -190,6 +195,7 @@ const MODE_TO_ENGINE: Readonly<Record<RawDomainRoutingMode, DbEngine>> = Object.
   pg_native: 'pg',
   pg_only: 'pg',
 })
+const MODE_TO_ENGINE = DOMAIN_ROUTING_MODE_TO_ENGINE
 
 function assertValidDomain(domain: string): asserts domain is DataDomain {
   if (!VALID_DOMAIN_SET.has(domain)) {

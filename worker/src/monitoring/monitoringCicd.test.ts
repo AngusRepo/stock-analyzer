@@ -556,7 +556,7 @@ test('/v1/cicd/status: behind Access and the Bearer, 300 s cache, token not in t
   assert.equal(body.cache_ttl_s, TIMELINE_TTL_S)
   assert.equal(body.status, 'ok')
   assert.equal(body.units.length, 8)
-  assert.deepEqual(body.pg_routing, { strict: false, hyperdrive_bound: false })
+  assert.deepEqual(body.pg_routing, { strict: false, hyperdrive_bound: false, kv_fallback: false })
   assert.deepEqual(Object.keys(CICD_ROUTES), ['/v1/cicd/status'])
 })
 
@@ -578,19 +578,24 @@ test('Card #988 SA #2 / SPEC §8.3 #5: monitoring /v1/cicd/status reports live p
     MONITORING_READ_TOKEN: TEST_TOKEN,
   } as unknown as MonitoringEnv
 
-  // Cold MISS before strict/Hyperdrive deploy -> { strict: false, hyperdrive_bound: false }
+  // Cold MISS before strict/Hyperdrive deploy -> { strict: false, hyperdrive_bound: false, kv_fallback: false }
   const beforeDeploy = await handler(
     new Request('https://monitoring.test/v1/cicd/status', { headers: await accessHeaders(keys, NOW) }),
     baseEnv,
   )
   assert.equal(beforeDeploy.status, 200)
   assert.equal(beforeDeploy.headers.get('x-monitoring-cache'), 'MISS')
-  assert.deepEqual((await beforeDeploy.json() as any).pg_routing, { strict: false, hyperdrive_bound: false })
+  assert.deepEqual((await beforeDeploy.json() as any).pg_routing, { strict: false, hyperdrive_bound: false, kv_fallback: false })
 
-  // Warm cache HIT after deploy enables DB_ROUTING_STRICT + HYPERDRIVE_MONITORING -> live { strict: true, hyperdrive_bound: true }
+  // Warm cache HIT after deploy enables DB_ROUTING_STRICT + HYPERDRIVE_MONITORING + DB_ROUTING_KV_FALLBACK -> live booleans only
+  const fallbackJson = JSON.stringify({
+    core: 'pg_only', market: 'pg_only', learning: 'd1_only',
+    ops: 'pg_only', execution: 'pg_only', paper: 'pg_only', research: 'pg_only',
+  })
   const afterDeployEnv = {
     ...baseEnv,
     DB_ROUTING_STRICT: 'true',
+    DB_ROUTING_KV_FALLBACK: fallbackJson,
     HYPERDRIVE_MONITORING: { connectionString: secretDsn },
   } as unknown as MonitoringEnv
   const afterDeploy = await handler(
@@ -602,9 +607,10 @@ test('Card #988 SA #2 / SPEC §8.3 #5: monitoring /v1/cicd/status reports live p
   const afterText = await afterDeploy.text()
   assert.ok(!afterText.includes(secretToken))
   assert.ok(!afterText.includes('postgres://'))
-  assert.deepEqual(JSON.parse(afterText).pg_routing, { strict: true, hyperdrive_bound: true })
+  assert.ok(!afterText.includes('pg_only'), 'monitoring pg_routing.kv_fallback must be boolean only, never leak JSON contents')
+  assert.deepEqual(JSON.parse(afterText).pg_routing, { strict: true, hyperdrive_bound: true, kv_fallback: true })
 
-  // Direct cicdReport with strict only (no Hyperdrive) -> { strict: true, hyperdrive_bound: false }
+  // Direct cicdReport with strict only (no Hyperdrive, no fallback) -> { strict: true, hyperdrive_bound: false, kv_fallback: false }
   const direct = await cicdReport({ ...baseEnv, DB_ROUTING_STRICT: 'true' }, NOW, { fetch: stubFetch(routes) }) as any
-  assert.deepEqual(direct.pg_routing, { strict: true, hyperdrive_bound: false })
+  assert.deepEqual(direct.pg_routing, { strict: true, hyperdrive_bound: false, kv_fallback: false })
 })

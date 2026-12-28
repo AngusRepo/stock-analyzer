@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { captureWorkerDeployGuard, assertWorkerDeployGuardUnchanged, runD1Read, createD1RetryBudget } from './worker_deploy_preflight.mjs'
+import { captureWorkerDeployGuard, assertWorkerDeployGuardUnchanged, runD1Read, createD1RetryBudget, validateWranglerDbRoutingTomlText } from './worker_deploy_preflight.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const workerDir = join(root, 'worker')
@@ -62,6 +62,7 @@ const dirty = run('git', ['status', '--porcelain', '--untracked-files=all', '--'
 if (dirty) throw new Error(`Worker deployment inputs are dirty:\n${dirty}`)
 if (!existsSync(manifestPath)) throw new Error(`missing scheduler manifest: ${manifestPath}`)
 if (!existsSync(wranglerCli)) throw new Error('locked Worker Wrangler is missing; run npm ci in worker')
+validateWranglerDbRoutingTomlText(readFileSync(join(workerDir, 'wrangler.toml'), 'utf8'), 'worker/wrangler.toml')
 
 const schedulerSha256 = createHash('sha256').update(readFileSync(manifestPath)).digest('hex')
 const guardOptions = { run, sourceSha, canonicalProductionBranch, productionBranch }

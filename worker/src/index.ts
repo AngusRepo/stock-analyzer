@@ -180,25 +180,42 @@ app.get('/api/health', async (c) => c.json(await buildWorkerHealthResponse(c.env
 // invocation and closes any lazily opened Hyperdrive PG connection in finally) and the
 // observability request scope (env + scheduler ticket).
 export default {
-  fetch: (...args: Parameters<typeof app.fetch>) =>
-    runWithDbRouting(args[1] as Bindings, 'fetch', () =>
-      withWorkerLearningMirror(
-        args[1] as Bindings,
-        args[2] as Pick<ExecutionContext, 'waitUntil'> | undefined,
-        (effectiveEnv) =>
-          withOpsRuntimeScope(effectiveEnv, () => app.fetch(args[0], effectiveEnv, args[2])),
-      ),
-    ),
+  fetch: (...args: Parameters<typeof app.fetch>) => {
+    try {
+      if (args[0] instanceof Request && new URL(args[0].url).pathname === '/api/health') {
+        return app.fetch(...args)
+      }
+    } catch {
+      // fall through to normal routing scope
+    }
+    const ctx = args[2] as Pick<ExecutionContext, 'waitUntil'> | undefined
+    return runWithDbRouting(
+      args[1] as Bindings,
+      'fetch',
+      () =>
+        withWorkerLearningMirror(
+          args[1] as Bindings,
+          ctx,
+          (effectiveEnv) =>
+            withOpsRuntimeScope(effectiveEnv, () => app.fetch(args[0], effectiveEnv, args[2])),
+        ),
+      { waitUntil: ctx?.waitUntil ? (p) => ctx.waitUntil(p) : undefined },
+    )
+  },
 
   async scheduled(event: ScheduledEvent, env: Bindings, ctx: ExecutionContext) {
     if ((env as any).ENABLE_CLOUDFLARE_CRON !== '1') {
       console.warn(`[Cron] Cloudflare scheduled trigger ignored (${event.cron}); GCP Scheduler is the production owner.`)
       return
     }
-    await runWithDbRouting(env, 'scheduled', () =>
-      withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
-        withOpsRuntimeScope(effectiveEnv, () => handleScheduledCron(event, effectiveEnv, ctx)),
-      ),
+    await runWithDbRouting(
+      env,
+      'scheduled',
+      () =>
+        withWorkerLearningMirror(env, ctx, (effectiveEnv) =>
+          withOpsRuntimeScope(effectiveEnv, () => handleScheduledCron(event, effectiveEnv, ctx)),
+        ),
+      { waitUntil: ctx?.waitUntil ? (p) => ctx.waitUntil(p) : undefined },
     )
   },
 
@@ -207,8 +224,11 @@ export default {
     env: Bindings,
     ctx: ExecutionContext,
   ): Promise<void> {
-    await runWithDbRouting(env, 'queue', () =>
-      withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
+    await runWithDbRouting(
+      env,
+      'queue',
+      () =>
+        withWorkerLearningMirror(env, ctx, async (effectiveEnv) => {
         // One scope per message: a ticket bound while handling one message never leaks into the next.
         for (const msg of batch.messages) {
           await withOpsRuntimeScope(effectiveEnv, async () => {
@@ -257,6 +277,7 @@ export default {
           })
         }
       }),
+      { waitUntil: ctx?.waitUntil ? (p) => ctx.waitUntil(p) : undefined },
     )
   },
 }

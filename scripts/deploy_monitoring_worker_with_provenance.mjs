@@ -4,11 +4,11 @@
 //   node scripts/deploy_monitoring_worker_with_provenance.mjs --live   print the live version's source SHA ('' if none)
 // The live SHA is read through the Cloudflare API (deployment → version annotations), because every HTTP
 // route of the Worker sits behind Cloudflare Access; CLOUDFLARE_API_TOKEN is required for both modes.
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { runD1Read, createD1RetryBudget } from './worker_deploy_preflight.mjs'
+import { runD1Read, createD1RetryBudget, validateWranglerDbRoutingTomlText } from './worker_deploy_preflight.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const workerDir = join(root, 'worker')
@@ -50,6 +50,7 @@ function liveSourceSha() {
 }
 
 if (!existsSync(wranglerCli)) throw new Error('locked Worker Wrangler is missing; run npm ci in worker')
+validateWranglerDbRoutingTomlText(readFileSync(join(workerDir, config), 'utf8'), `worker/${config}`)
 if (!process.env.CLOUDFLARE_API_TOKEN) throw new Error('CLOUDFLARE_API_TOKEN is required')
 
 if (process.argv.includes('--live')) {

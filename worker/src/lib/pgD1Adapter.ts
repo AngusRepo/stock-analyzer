@@ -36,6 +36,7 @@ import { d1SqlSha8, lookupPgSql, PgSqlRegistryError } from '../generated/pgSqlRe
 import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { scopedPaperAccountId } from './paperExecutionScope'
 import {
+  DOMAIN_ROUTING_MODE_TO_ENGINE,
   DomainRoutingConfigError,
   parseDomainRoutingRaw,
   pgNativeRoutingKvKey,
@@ -44,11 +45,15 @@ import {
   type PgQueryResult,
   type DbEngine,
   type DomainRoutingDecision,
+  type RawDomainRoutingMode,
 } from './pgNativeRouting'
 
 export { isMissingColumnError, isMissingTableError }
 
 export const DB_ROUTING_STRICT_KV_KEY = 'db:routing:strict'
+export const DB_ROUTING_KV_FALLBACK_REF = 'kv_fallback'
+export const DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_MS = 30 * 60_000
+const KV_FALLBACK_DISCORD_TIMEOUT_MS = 3_000
 
 const PG_ADAPTER_DOMAINS: readonly DataDomain[] = [
   'core', 'market', 'learning', 'ops', 'execution', 'paper', 'research',
@@ -1049,6 +1054,8 @@ export interface DbRoutingScopeOptions {
   readonly readOnly?: boolean
   /** Pre-frozen 7-domain routing from outer Python (`NODE_DB_ROUTING_JSON`) for Node jobs (0 KV re-reads). */
   readonly frozenNodeProxyRouting?: FrozenNodeProxyRoutingScope
+  /** Optional Worker `ExecutionContext.waitUntil` for non-blocking KV-fallback Discord alerts. */
+  readonly waitUntil?: (promise: Promise<unknown>) => void
 }
 
 interface DomainRoutingSlot {
@@ -1056,6 +1063,8 @@ interface DomainRoutingSlot {
   readonly error: DomainRoutingConfigError | null
   /** True only when the decision was parsed from a value read from KV in this invocation. */
   readonly fromKv?: boolean
+  /** True when the decision came from validated `DB_ROUTING_KV_FALLBACK` on a KV read failure. */
+  readonly fromFallback?: boolean
 }
 
 interface DbRoutingScopeState {
@@ -1091,7 +1100,128 @@ const LAST_GOOD_PG_MAX_AGE_MS = 10 * 60_000
 const _lastGoodPg = new Map<DataDomain, { decision: DomainRoutingDecision; at: number }>()
 const _scopeMissingCounts = new Map<string, number>()
 const _scopeMissingWarned = new Set<string>()
+let _lastKvFallbackAlertAt = -Infinity
 let _telemetrySink: ((metric: string, detail: { entry: string; domain: DataDomain }) => void) | null = null
+
+const PG_ADAPTER_DOMAIN_SET = new Set<string>(PG_ADAPTER_DOMAINS)
+
+/**
+ * Parse and strictly validate `DB_ROUTING_KV_FALLBACK` JSON (Card #1030).
+ * - Unset (`undefined` / `null` / `''`) returns `null` (100% unchanged behavior).
+ * - Any non-empty value MUST be a plain JSON object containing ALL 7 domains,
+ *   ZERO unknown domains, and valid routing mode strings for every domain.
+ */
+export function parseDbRoutingKvFallback(
+  raw: unknown,
+): Readonly<Record<DataDomain, DomainRoutingDecision>> | null {
+  if (raw === undefined || raw === null || raw === '') return null
+  if (typeof raw !== 'string') {
+    throw new DomainRoutingConfigError('routing_kv_fallback_invalid_shape', 'all')
+  }
+  if (raw.trim() === '') {
+    throw new DomainRoutingConfigError('routing_kv_fallback_invalid_json', 'all')
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new DomainRoutingConfigError('routing_kv_fallback_invalid_json', 'all')
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new DomainRoutingConfigError('routing_kv_fallback_invalid_shape', 'all')
+  }
+
+  const record = parsed as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!PG_ADAPTER_DOMAIN_SET.has(key)) {
+      throw new DomainRoutingConfigError('routing_kv_fallback_unknown_domain', String(key).slice(0, 32))
+    }
+  }
+
+  const decisions = {} as Record<DataDomain, DomainRoutingDecision>
+  for (const domain of PG_ADAPTER_DOMAINS) {
+    if (!Object.prototype.hasOwnProperty.call(record, domain)) {
+      throw new DomainRoutingConfigError('routing_kv_fallback_missing_domain', domain)
+    }
+    const modeVal = record[domain]
+    if (
+      typeof modeVal !== 'string'
+      || modeVal !== modeVal.trim()
+      || !Object.prototype.hasOwnProperty.call(DOMAIN_ROUTING_MODE_TO_ENGINE, modeVal)
+    ) {
+      throw new DomainRoutingConfigError('routing_kv_fallback_invalid_mode', domain)
+    }
+    const rawMode = modeVal as RawDomainRoutingMode
+    decisions[domain] = Object.freeze({
+      domain,
+      engine: DOMAIN_ROUTING_MODE_TO_ENGINE[rawMode],
+      rawMode,
+      updatedAt: null,
+      releaseRef: DB_ROUTING_KV_FALLBACK_REF,
+    })
+  }
+  return Object.freeze(decisions)
+}
+
+async function postKvFallbackDiscordAlert(webhookUrl: string, message: string): Promise<boolean> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), KV_FALLBACK_DISCORD_TIMEOUT_MS)
+  try {
+    const res = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: message }),
+      signal: controller.signal,
+    })
+    if (!res.ok) {
+      console.warn(`[pgD1Adapter] kv_fallback_discord_alert_failed status=${res.status}`)
+      return false
+    }
+    return true
+  } catch {
+    console.warn('[pgD1Adapter] kv_fallback_discord_alert_failed status=network_error')
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function emitKvFallbackAlertAndLog(
+  env: Partial<Bindings> | Record<string, unknown> | null | undefined,
+  entryName: string,
+  decisions: readonly DomainRoutingDecision[],
+  now: number,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> {
+  const summary = decisions.map((d) => `${d.domain}=${d.rawMode}`).join(', ')
+  const webhookRaw = (env as Record<string, unknown> | null | undefined)?.DISCORD_WEBHOOK_URL
+  const webhookUrl = typeof webhookRaw === 'string' && webhookRaw.trim() ? webhookRaw.trim() : null
+  const withinCooldown = now - _lastKvFallbackAlertAt < DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_MS
+  const shouldAlert = !withinCooldown
+
+  console.warn(JSON.stringify({
+    event: 'db_routing_kv_fallback_active',
+    entry: entryName,
+    domains: decisions.map((d) => d.domain),
+    modes: Object.fromEntries(decisions.map((d) => [d.domain, d.rawMode])),
+    alert_dispatched: shouldAlert && Boolean(webhookUrl),
+    alert_rate_limited: withinCooldown,
+  }))
+
+  if (!shouldAlert) return
+  _lastKvFallbackAlertAt = now
+  if (!webhookUrl) return
+
+  const message = `[DB Routing KV Fallback] entry=${entryName} KV 讀取失敗，啟用 DB_ROUTING_KV_FALLBACK（${summary}）。賣出照跑；新買單照現有規則停。`
+  const sendPromise = postKvFallbackDiscordAlert(webhookUrl, message)
+  if (waitUntil) {
+    waitUntil(sendPromise)
+  } else {
+    await sendPromise
+  }
+}
 
 export function parseDbRoutingStrictRaw(raw: string | null | undefined): boolean {
   if (raw == null) return false
@@ -1141,6 +1271,7 @@ export function resetDbRoutingScopeMissingCounts(): void {
   _cachedStrictMode = null
   _strictModeExplicitOverride = null
   _strictRefreshedAt = -Infinity
+  _lastKvFallbackAlertAt = -Infinity
   _lastGoodPg.clear()
   _routingConfigCache = new WeakMap<KVNamespace, CachedRoutingSnapshot>()
   _routingClock = () => performance.now()
@@ -1168,15 +1299,17 @@ async function readKvTextSettled(kv: KVNamespace, key: string): Promise<KvReadOu
 export interface PgRoutingStatusReport {
   readonly strict: boolean
   readonly hyperdrive_bound: boolean
+  readonly kv_fallback: boolean
 }
 
 /**
- * Deploy-time PG routing readiness snapshot for Worker status endpoints (SPEC §8.3 #2/#5).
- * Reports two booleans only — never returns connection strings, env values, or secrets.
+ * Deploy-time PG routing readiness snapshot for Worker status endpoints (SPEC §8.3 #2/#5, Card #1030).
+ * Reports booleans only — never returns connection strings, fallback JSON contents, env values, or secrets.
  */
 export function buildPgRoutingStatus(
   env: {
     DB_ROUTING_STRICT?: unknown
+    DB_ROUTING_KV_FALLBACK?: unknown
     HYPERDRIVE?: HyperdriveBinding
     HYPERDRIVE_MONITORING?: HyperdriveBinding
   } | null | undefined,
@@ -1184,6 +1317,7 @@ export function buildPgRoutingStatus(
 ): PgRoutingStatusReport {
   let strict = false
   let hyperdriveBound = false
+  let kvFallback = false
   try {
     const rawStrict = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
     strict = typeof rawStrict === 'string' && parseDbRoutingStrictRaw(rawStrict)
@@ -1196,18 +1330,26 @@ export function buildPgRoutingStatus(
   } catch {
     hyperdriveBound = false
   }
-  return { strict, hyperdrive_bound: hyperdriveBound }
+  try {
+    const rawFallback = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_KV_FALLBACK
+    kvFallback = typeof rawFallback === 'string' && rawFallback.length > 0
+  } catch {
+    kvFallback = false
+  }
+  return { strict, hyperdrive_bound: hyperdriveBound, kv_fallback: kvFallback }
 }
 
 /**
- * Deploy-time marker that PG may be in use: a Hyperdrive binding or `DB_ROUTING_STRICT`.
- * Until one of them is deployed no domain can be on PG, so an unreadable KV keeps the D1 path
- * (production is unchanged). Once present, an unreadable KV never falls back to D1.
+ * Deploy-time marker that PG may be in use: a Hyperdrive binding, `DB_ROUTING_STRICT`, or `DB_ROUTING_KV_FALLBACK`.
+ * Checks binding presence (`!= null`, NOT `connectionString?.trim()`) so a bound Hyperdrive with a blank
+ * connection string fails closed rather than silently falling back to D1 (Card #1030 #7).
  */
 function pgMayBeInUse(env: Partial<Bindings> | null | undefined, options: DbRoutingScopeOptions): boolean {
-  if (options.hyperdriveBinding?.connectionString?.trim() || env?.HYPERDRIVE?.connectionString?.trim()) return true
+  if (options.hyperdriveBinding != null || env?.HYPERDRIVE != null) return true
   const marker = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
-  return typeof marker === 'string' && parseDbRoutingStrictRaw(marker)
+  if (typeof marker === 'string' && parseDbRoutingStrictRaw(marker)) return true
+  const fallback = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_KV_FALLBACK
+  return typeof fallback === 'string' && fallback.length > 0
 }
 
 function d1Decision(domain: DataDomain, releaseRef: string | null = null): DomainRoutingDecision {
@@ -1314,6 +1456,12 @@ async function readRoutingStateOnce(
     }
   }
 
+  // Card #1030 #4: Validate DB_ROUTING_KV_FALLBACK eagerly at runtime so malformed JSON,
+  // missing/unknown domains, or invalid modes always raise immediately (even while KV is up).
+  const fallbackMap = parseDbRoutingKvFallback(
+    (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_KV_FALLBACK,
+  )
+
   const kv = env?.KV
   const failClosed = pgMayBeInUse(env, options)
   const hyperdrive = options.hyperdriveBinding ?? (env as Partial<Bindings> | undefined)?.HYPERDRIVE
@@ -1402,12 +1550,19 @@ async function readRoutingStateOnce(
 
   const readCompletedAt = _routingClock()
   let allClean = strictOutcome.ok
+  const fallbackUsedDecisions: DomainRoutingDecision[] = []
 
   for (let i = 0; i < PG_ADAPTER_DOMAINS.length; i += 1) {
     const domain = PG_ADAPTER_DOMAINS[i]
     const outcome = domainOutcomes[i]
     if (!outcome.ok) {
       allClean = false
+      if (fallbackMap !== null) {
+        const decision = fallbackMap[domain]
+        fallbackUsedDecisions.push(decision)
+        slots[domain] = { decision, error: null, fromFallback: true }
+        continue
+      }
       const lastGood = _lastGoodPg.get(domain)
       if (lastGood && readCompletedAt - lastGood.at <= LAST_GOOD_PG_MAX_AGE_MS) {
         slots[domain] = { decision: lastGood.decision, error: null }
@@ -1468,6 +1623,10 @@ async function readRoutingStateOnce(
     }
   } else {
     _routingConfigCache.delete(kv)
+  }
+
+  if (fallbackUsedDecisions.length > 0) {
+    await emitKvFallbackAlertAndLog(env, entryName, fallbackUsedDecisions, readCompletedAt, options.waitUntil)
   }
 
   return {
@@ -1634,7 +1793,7 @@ function sqlstateCarrier(err: PgD1AdapterError): unknown {
 setScopedRoutingBridge({
   decision(domain) {
     const slot = routingStorage.getStore()?.domains[domain]
-    return slot?.fromKv ? slot.decision : null
+    return (slot?.fromKv || slot?.fromFallback) ? slot.decision : null
   },
   executor(domain) {
     const store = routingStorage.getStore()

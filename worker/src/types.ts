@@ -22,6 +22,8 @@ export type Bindings = {
   HYPERDRIVE?: HyperdriveBinding
   /** Deploy-time cutover marker (SPEC §2.7 / §8.3 #2): when "true", PG routing is read from KV and fails closed if HYPERDRIVE is missing. */
   DB_ROUTING_STRICT?: string
+  /** Deploy-time KV-outage fallback routing JSON (Card #1030): all 7 domains mapped to valid modes; used ONLY on KV read failure. */
+  DB_ROUTING_KV_FALLBACK?: string
   MULTI_D1_STRICT?: string
   MULTI_D1_ACTIVE_DOMAINS?: string
   /** Where the multi-D1 cutover control plane lives: 'legacy' (DB, default) or 'ops' (OPS_DB). */

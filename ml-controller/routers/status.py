@@ -7,6 +7,7 @@ import os
 import logging
 import httpx
 from fastapi import APIRouter
+from services.pg_d1_adapter import build_pg_routing_status
 _VERSION = "12.3.0"  # avoid circular import from main
 
 logger = logging.getLogger(__name__)
@@ -34,4 +35,5 @@ async def get_model_status():
         "backend":    backend,
         "ml_service": ml_health,
         "overall":    "ok" if ml_health.get("status") == "ok" else "degraded",
+        "pg_routing": build_pg_routing_status(),
     }

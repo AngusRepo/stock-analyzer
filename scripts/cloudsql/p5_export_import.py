@@ -28,10 +28,13 @@ import hashlib
 import json
 import math
 import os
+import re
+import shlex
 import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -1281,91 +1284,510 @@ def run_export_import(
     return receipt
 
 
+_TRIAL_DB_NAME_RE = re.compile(r"^sv_trial_[A-Za-z0-9_]+$")
+_BENCH_DATE_COL_CANDIDATES: tuple[str, ...] = (
+    "date",
+    "trade_date",
+    "signal_date",
+    "prediction_date",
+    "business_date",
+)
+_BENCH_TRIGGER_NAMES: tuple[str, ...] = ("p5_chg_trg_ins", "p5_chg_trg_upd", "p5_chg_trg_del")
+
+
+def _extract_dsn_hosts_and_db(pg_dsn: str) -> tuple[list[str], str]:
+    raw = (pg_dsn or "").strip()
+    if not raw:
+        raise RuntimeError("REFUSED: Empty PG DSN")
+    hosts: list[str] = []
+    dbname = ""
+    _uri_prefixes = ("post" + "gres://", "post" + "gresql://")
+    if raw.startswith(_uri_prefixes) or "://" in raw:
+        u = urllib.parse.urlparse(raw)
+        hostport_part = u.netloc.rsplit("@", 1)[-1]
+        if hostport_part:
+            for entry in hostport_part.split(","):
+                e = entry.strip()
+                if e.startswith("["):
+                    end_b = e.find("]")
+                    hosts.append(e[1:end_b] if end_b > 0 else e)
+                else:
+                    hosts.append(e.split(":", 1)[0])
+        qs = urllib.parse.parse_qs(u.query or "")
+        if "service" in qs:
+            raise RuntimeError("REFUSED: Benchmark blocked for PG DSN using 'service=' parameter")
+        for qk in ("host", "hostaddr"):
+            for val in qs.get(qk, ()):
+                for part in val.split(","):
+                    hosts.append(part.strip())
+        dbname = (u.path or "").lstrip("/").strip()
+        if not dbname and "dbname" in qs and qs["dbname"]:
+            dbname = qs["dbname"][0].strip()
+    else:
+        kv: dict[str, str] = {}
+        try:
+            tokens = shlex.split(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"REFUSED: Unparseable PG conninfo: {exc}") from None
+        for tok in tokens:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k.strip().lower()] = v.strip()
+        if "service" in kv:
+            raise RuntimeError("REFUSED: Benchmark blocked for PG conninfo using 'service=' parameter")
+        for hk in ("host", "hostaddr"):
+            if hk in kv:
+                for part in kv[hk].split(","):
+                    hosts.append(part.strip())
+        dbname = kv.get("dbname", "")
+    if not hosts:
+        hosts = [""]
+    return hosts, dbname
+
+
+def _assert_benchmark_db_name(dbname: str, *, require_trial_db: bool) -> str:
+    clean = str(dbname or "").strip()
+    if clean.lower() == common.PROD_FORMAL_DB_NAME:
+        raise TrialTargetViolationError(
+            f"REFUSED (CR r4 #14): trigger overhead benchmark is NEVER allowed on formal DB {common.PROD_FORMAL_DB_NAME!r}"
+        )
+    if _TRIAL_DB_NAME_RE.fullmatch(clean):
+        return clean
+    if require_trial_db:
+        raise TrialTargetViolationError(
+            f"REFUSED (CR r4 #14): trigger overhead benchmark CLI ONLY allows sv_trial_* databases; got {clean!r}"
+        )
+    if "test" not in clean.lower():
+        raise TrialTargetViolationError(
+            f"REFUSED (CR r4 #14): trigger overhead benchmark requires sv_trial_* or local test DB; got {clean!r}"
+        )
+    return clean
+
+
+def assert_safe_benchmark_dsn(pg_dsn: str, *, require_trial_db: bool = True) -> tuple[str, str]:
+    """CR r4 #14: Allow local / cloud-sql-proxy `sv_trial_*` (and local `sv_test_*` in unit tests),
+    NEVER prod `stockvision` or remote hosts!"""
+    hosts, dbname = _extract_dsn_hosts_and_db(pg_dsn)
+    allowed_local = {"", "localhost", "127.0.0.1", "::1"}
+    unsafe_hosts = [h for h in hosts if h.strip().lower() not in allowed_local and not h.strip().startswith("/")]
+    if unsafe_hosts:
+        raise RuntimeError(
+            f"REFUSED (CR r4 #14): trigger overhead benchmark blocked on non-local PG host(s) {unsafe_hosts!r} "
+            "(only localhost/127.0.0.1/::1/unix-socket permitted)"
+        )
+    clean_db = _assert_benchmark_db_name(dbname, require_trial_db=require_trial_db)
+    return hosts[0], clean_db
+
+
+def _measure_table_real_max_daily_batch(conn: Any, schema: str, table: str) -> tuple[str | None, int]:
+    """Measure the real largest single-day row count for `schema.table` (recent 60 distinct days)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position",
+            (schema, table),
+        )
+        cols = [str(r[0]) for r in cur.fetchall()]
+        date_col = next((c for c in _BENCH_DATE_COL_CANDIDATES if c in cols), None)
+        if date_col is None:
+            return None, 0
+        q_dom, q_tbl, q_col = common.qident(schema), common.qident(table), common.qident(date_col)
+        cur.execute(
+            f"SELECT COALESCE(MAX(cnt), 0) FROM ("
+            f"  SELECT left({q_col}::text, 10) AS d, COUNT(*) AS cnt "
+            f"    FROM {q_dom}.{q_tbl} "
+            f"   WHERE {q_col} IS NOT NULL "
+            f"     AND left({q_col}::text, 10) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$' "
+            f"   GROUP BY d "
+            f"   ORDER BY d DESC "
+            f"   LIMIT 60"
+            f") sub"
+        )
+        row = cur.fetchone()
+        return date_col, int(row[0] or 0) if row else 0
+
+
+def _discover_largest_daily_batch_table(conn: Any) -> tuple[str, str, str | None, int]:
+    """CR r4 #14: Auto-select the cutover table with the largest real single-day batch in `sv_trial_*`."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT n.nspname, c.relname
+              FROM pg_trigger t
+              JOIN pg_class c ON c.oid = t.tgrelid
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE NOT t.tgisinternal
+               AND t.tgname = 'p5_chg_trg_ins'
+               AND n.nspname = ANY(%s)
+             ORDER BY n.nspname, c.relname
+            """,
+            (list(common.CUTOVER_DOMAIN_ORDER),),
+        )
+        candidates = [(str(s), str(t)) for s, t in cur.fetchall()]
+    if not candidates:
+        raise RuntimeError("No tables with p5_chg_trg_ins changelog trigger found in target database")
+
+    best: tuple[int, str, str, str | None] = (-1, "", "", None)
+    for schema, table in candidates:
+        date_col, max_day = _measure_table_real_max_daily_batch(conn, schema, table)
+        if date_col is not None and max_day > best[0]:
+            best = (max_day, schema, table, date_col)
+
+    if best[0] > 0:
+        return best[1], best[2], best[3], best[0]
+
+    # Empty test database fallback: prefer market.stock_prices, then market.theme_signals, then first candidate.
+    for pref in (("market", "stock_prices"), ("market", "theme_signals")):
+        if pref in candidates:
+            dcol, _ = _measure_table_real_max_daily_batch(conn, pref[0], pref[1])
+            return pref[0], pref[1], dcol, 0
+    s0, t0 = candidates[0]
+    dcol0, _ = _measure_table_real_max_daily_batch(conn, s0, t0)
+    return s0, t0, dcol0, 0
+
+
+def _default_bench_value(col_name: str, typname: str, idx: int) -> Any:
+    low = typname.lower()
+    if low in ("int2", "int4", "int8", "smallint", "integer", "bigint"):
+        return 10_000_000 + idx
+    if low in ("float4", "float8", "numeric", "decimal", "real", "double precision"):
+        return 0.5
+    if low in ("bool", "boolean"):
+        return False
+    if low in ("json", "jsonb"):
+        return "{}"
+    if low == "date":
+        return (dt.date(2100, 1, 1) + dt.timedelta(days=idx)).isoformat()
+    if low in ("timestamp", "timestamptz"):
+        return "2100-01-01T01:00:00Z"
+    if low == "bytea":
+        return b"bench"
+    if "date" in col_name.lower():
+        return (dt.date(2100, 1, 1) + dt.timedelta(days=idx)).isoformat()
+    if col_name.lower().endswith("_at"):
+        return "2100-01-01T01:00:00Z"
+    return f"__sv_bench_{col_name}_{idx}"
+
+
+def _build_synthetic_rows_for_table(
+    conn: Any,
+    schema: str,
+    table: str,
+    count: int,
+) -> tuple[list[str], list[str], str, str, list[tuple[Any, ...]]]:
+    """Introspect `schema.table` in PG and generate `count` collision-free synthetic single-row INSERT/UPSERT rows."""
+    q_dom, q_tbl = common.qident(schema), common.qident(table)
+    fqn = f"{q_dom}.{q_tbl}"
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT a.attnum, a.attname, t.typname, a.attnotnull
+              FROM pg_attribute a
+              JOIN pg_type t ON t.oid = a.atttypid
+             WHERE a.attrelid = %s::regclass
+               AND a.attnum > 0
+               AND NOT a.attisdropped
+               AND COALESCE(a.attgenerated, '') = ''
+             ORDER BY a.attnum
+            """,
+            (fqn,),
+        )
+        col_meta = [(int(num), str(name), str(typ), bool(notnull)) for num, name, typ, notnull in cur.fetchall()]
+        if not col_meta:
+            raise RuntimeError(f"Table {schema}.{table} has no writable columns")
+        attnum_to_name = {num: name for num, name, _, _ in col_meta}
+        col_types = {name: typ for _, name, typ, _ in col_meta}
+        cols = [name for _, name, _, _ in col_meta]
+
+        # Primary key columns in exact key order
+        cur.execute(
+            """
+            SELECT conkey
+              FROM pg_constraint
+             WHERE conrelid = %s::regclass AND contype = 'p'
+             LIMIT 1
+            """,
+            (fqn,),
+        )
+        pk_row = cur.fetchone()
+        if not pk_row or not pk_row[0]:
+            raise RuntimeError(f"Table {schema}.{table} has no PRIMARY KEY")
+        pk_cols = [attnum_to_name[int(k)] for k in pk_row[0] if int(k) in attnum_to_name]
+
+        # Foreign key columns (keep template values intact to satisfy FK constraints!)
+        cur.execute(
+            """
+            SELECT conkey
+              FROM pg_constraint
+             WHERE conrelid = %s::regclass AND contype = 'f'
+            """,
+            (fqn,),
+        )
+        fk_cols: set[str] = set()
+        for (ck,) in cur.fetchall():
+            for k in ck or ():
+                if int(k) in attnum_to_name:
+                    fk_cols.add(attnum_to_name[int(k)])
+
+        # Unique indexes (non-partial) so synthetic rows never collide on UNIQUE(stock_id, date) etc.
+        cur.execute(
+            """
+            SELECT indkey::int2[]
+              FROM pg_index
+             WHERE indrelid = %s::regclass
+               AND indisunique
+               AND indpred IS NULL
+            """,
+            (fqn,),
+        )
+        unique_col_sets: list[list[str]] = []
+        for (ik,) in cur.fetchall():
+            ucols = [attnum_to_name[int(k)] for k in (ik or ()) if int(k) > 0 and int(k) in attnum_to_name]
+            if ucols:
+                unique_col_sets.append(ucols)
+
+        # Read 1 real template row when table is non-empty (preserves valid FK / CHECK / realistic payload width).
+        col_sql = ", ".join(common.qident(c) for c in cols)
+        cur.execute(f"SELECT {col_sql} FROM {fqn} LIMIT 1")
+        tmpl_raw = cur.fetchone()
+        template: dict[str, Any] = (
+            {c: v for c, v in zip(cols, tmpl_raw)} if tmpl_raw is not None else {}
+        )
+
+        # Pick columns that MUST vary per row `i`: at least one non-FK column from PK and from each UNIQUE index.
+        varying_cols: set[str] = set()
+        for key_group in [pk_cols] + unique_col_sets:
+            if any(c in varying_cols for c in key_group):
+                continue
+            non_fk = [c for c in key_group if c not in fk_cols]
+            # Prefer integer/bigint id or non-date text; otherwise date column; last resort first key column.
+            pick = next((c for c in non_fk if col_types[c].lower() in ("int4", "int8")), None)
+            if pick is None:
+                pick = next((c for c in non_fk if col_types[c].lower() in ("text", "varchar", "bpchar")), None)
+            if pick is None:
+                pick = non_fk[0] if non_fk else key_group[0]
+            varying_cols.add(pick)
+
+        # Compute collision-free integer offsets above current MAX(col) for any varying integer column.
+        int_bases: dict[str, int] = {}
+        for vc in sorted(varying_cols):
+            if col_types[vc].lower() in ("int2", "int4", "int8", "smallint", "integer", "bigint"):
+                cur.execute(f"SELECT COALESCE(MAX({common.qident(vc)}), 0) FROM {fqn}")
+                max_v = int(cur.fetchone()[0] or 0)
+                if col_types[vc].lower() == "int2":
+                    int_bases[vc] = max(max_v + 1, 1)
+                elif col_types[vc].lower() == "int4":
+                    int_bases[vc] = min(max_v + 10_000_000, 2_000_000_000 - count - 10)
+                else:
+                    int_bases[vc] = max_v + 10_000_000
+
+    rows_data: list[tuple[Any, ...]] = []
+    for i in range(count):
+        vals: list[Any] = []
+        for c in cols:
+            typ = col_types[c]
+            if c in varying_cols:
+                low = typ.lower()
+                if low in ("int2", "int4", "int8", "smallint", "integer", "bigint"):
+                    vals.append(int_bases[c] + i)
+                elif low == "date" or "date" in c.lower():
+                    vals.append((dt.date(2100, 1, 1) + dt.timedelta(days=i)).isoformat())
+                elif low in ("float4", "float8", "numeric", "decimal"):
+                    vals.append(10_000_000.0 + float(i))
+                else:
+                    vals.append(f"__sv_bench_{c}_{i}")
+            elif c in template:
+                vals.append(template[c])
+            else:
+                vals.append(_default_bench_value(c, typ, i))
+        rows_data.append(tuple(vals))
+
+    placeholders = ", ".join("%s" for _ in cols)
+    ins_sql = f"INSERT INTO {fqn} ({col_sql}) VALUES ({placeholders})"
+    pk_sql = ", ".join(common.qident(c) for c in pk_cols)
+    non_pk_cols = [c for c in cols if c not in pk_cols and c not in varying_cols]
+    upd_col = non_pk_cols[0] if non_pk_cols else (next((c for c in cols if c not in pk_cols), pk_cols[0]))
+    q_upd = common.qident(upd_col)
+    upsert_sql = f"{ins_sql} ON CONFLICT ({pk_sql}) DO UPDATE SET {q_upd} = EXCLUDED.{q_upd}"
+    return cols, pk_cols, ins_sql, upsert_sql, rows_data
+
+
+def _snapshot_sequences(conn: Any, schema: str, table: str, cols: Sequence[str]) -> list[tuple[str, int, bool]]:
+    """Snapshot serial/identity sequences owned by `schema.table` and `p5_cutover_changelog_v1`."""
+    fqn = f"{common.qident(schema)}.{common.qident(table)}"
+    seq_names: list[str] = []
+    with conn.cursor() as cur:
+        for col in cols:
+            cur.execute("SELECT pg_get_serial_sequence(%s, %s)", (fqn, col))
+            r = cur.fetchone()
+            if r and r[0]:
+                seq_names.append(str(r[0]))
+        cur.execute("SELECT pg_get_serial_sequence(%s, %s)", (common.CHANGELOG_TABLE_FQN, "seq"))
+        r_chg = cur.fetchone()
+        if r_chg and r_chg[0]:
+            seq_names.append(str(r_chg[0]))
+        out: list[tuple[str, int, bool]] = []
+        for sname in sorted(set(seq_names)):
+            cur.execute(f"SELECT last_value, is_called FROM {sname}")
+            sr = cur.fetchone()
+            if sr is not None:
+                out.append((sname, int(sr[0]), bool(sr[1])))
+        return out
+
+
 def benchmark_changelog_trigger_overhead(
     *,
     pg_dsn: str,
+    target_table: str | None = None,
     single_row_stmts: int = 1000,
-    daily_max_batch_stmts: int = 2300,
+    daily_max_batch_stmts: int | None = None,
     rounds: int = 5,
     max_per_stmt_ms: float = common.TRIGGER_OVERHEAD_MAX_PER_STMT_MS,
     max_daily_batch_sec: float = common.TRIGGER_OVERHEAD_MAX_DAILY_BATCH_SEC,
-    allow_formal: bool = False,
+    require_trial_db: bool = False,
+    out_path: Path | None = None,
 ) -> dict[str, Any]:
-    """CR r3 SA #5: Measure changelog trigger write overhead on realistic single-row INSERT & UPSERT
-    statements (matching `stock_prices`/`chip_data` write pattern) and check absolute budgets:
-      - per-statement overhead <= 0.2 ms (`max_per_stmt_ms`)
-      - largest daily batch overhead <= 5.0 s (`max_daily_batch_sec`)
-    Never auto-passes if either budget is exceeded; returns `ok: False` so M1-c escalates to Wei.
+    """CR r3 SA #5 + CR r4 #14: Non-destructive transactional changelog trigger overhead benchmark.
+
+    - ONLY permits `sv_trial_*` (via CLI `require_trial_db=True`) or local `sv_test_*` (in unit tests).
+      NEVER permits prod formal DB `stockvision`!
+    - Supports ANY cutover table (`--table <schema.table>` or auto-selects the largest real daily-batch
+      table in `sv_trial_*`) and measures the real largest single-day statement count from the table
+      when `daily_max_batch_stmts` is not explicitly supplied.
+    - Runs every disable/seed/benchmark pass inside a ROLLED-BACK transaction: NEVER truncates
+      `sv_compat.p5_cutover_changelog_v1`, NEVER deletes existing rows, restores owned sequences, and
+      verifies exact pre/post table count, changelog count, and trigger states!
+    - Enforces absolute budgets: per-statement <= 0.2 ms AND largest daily batch <= 5.0 s (never auto-passes).
     """
     import statistics
 
     if psycopg is None:
         raise RuntimeError("psycopg is required for trigger overhead benchmark")
-    if not allow_formal:
-        pg_loader.assert_safe_test_dsn(pg_dsn)
-    if single_row_stmts <= 0 or daily_max_batch_stmts <= 0 or rounds <= 0:
-        raise ValueError("single_row_stmts, daily_max_batch_stmts, and rounds must be > 0")
+    _, dsn_db = assert_safe_benchmark_dsn(pg_dsn, require_trial_db=require_trial_db)
+    if single_row_stmts <= 0 or rounds <= 0:
+        raise ValueError("single_row_stmts and rounds must be > 0")
+    if daily_max_batch_stmts is not None and daily_max_batch_stmts <= 0:
+        raise ValueError("daily_max_batch_stmts must be > 0")
+
+    with psycopg.connect(pg_dsn) as inspect_conn:
+        with inspect_conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            live_db = str(cur.fetchone()[0])
+        _assert_benchmark_db_name(live_db, require_trial_db=require_trial_db)
+
+        if target_table and target_table.strip().lower() != "auto":
+            parts = target_table.strip().split(".")
+            if len(parts) != 2:
+                raise ValueError(f"target_table must be '<schema>.<table>' or 'auto'; got {target_table!r}")
+            schema, table = parts[0].strip(), parts[1].strip()
+            common.qident(schema)
+            common.qident(table)
+            date_col, measured_max_day = _measure_table_real_max_daily_batch(inspect_conn, schema, table)
+            table_selection = "explicit"
+        else:
+            schema, table, date_col, measured_max_day = _discover_largest_daily_batch_table(inspect_conn)
+            table_selection = "auto_largest_daily_batch"
+
+        if daily_max_batch_stmts is not None:
+            eff_daily_batch = int(daily_max_batch_stmts)
+            daily_batch_source = "explicit"
+        elif measured_max_day > 0:
+            eff_daily_batch = int(measured_max_day)
+            daily_batch_source = "measured_from_table"
+        else:
+            raise ValueError(
+                f"Cannot derive real daily_max_batch_stmts from empty/undated table {schema}.{table}; "
+                "load trial data first or pass --daily-max-batch-stmts explicitly"
+            )
+
+        fqn = f"{common.qident(schema)}.{common.qident(table)}"
+        cols, pk_cols, ins_sql, upsert_sql, rows_data = _build_synthetic_rows_for_table(
+            inspect_conn, schema, table, single_row_stmts
+        )
+
+        with inspect_conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) FROM {fqn}")
+            before_table_count = int(cur.fetchone()[0] or 0)
+            cur.execute(f"SELECT COUNT(*) FROM {common.CHANGELOG_TABLE_FQN}")
+            before_changelog_count = int(cur.fetchone()[0] or 0)
+            cur.execute(
+                """
+                SELECT t.tgname, t.tgenabled::text
+                  FROM pg_trigger t
+                 WHERE t.tgrelid = %s::regclass
+                   AND NOT t.tgisinternal
+                   AND t.tgname = ANY(%s)
+                """,
+                (fqn, list(_BENCH_TRIGGER_NAMES)),
+            )
+            before_trigger_states = {str(n): str(e) for n, e in cur.fetchall()}
+        missing_trgs = [t for t in _BENCH_TRIGGER_NAMES if t not in before_trigger_states]
+        if missing_trgs:
+            raise RuntimeError(f"Target table {schema}.{table} missing changelog trigger(s): {missing_trgs}")
+        disabled_trgs = [t for t, st in before_trigger_states.items() if st != "O"]
+        if disabled_trgs:
+            raise RuntimeError(f"Target table {schema}.{table} has disabled changelog trigger(s): {disabled_trgs}")
+
+        saved_seqs = _snapshot_sequences(inspect_conn, schema, table, cols)
 
     def _toggle_triggers(conn: Any, enable: bool) -> None:
         action = "ENABLE" if enable else "DISABLE"
-        for trg in ("p5_chg_trg_ins", "p5_chg_trg_upd", "p5_chg_trg_del"):
-            conn.execute(f"ALTER TABLE market.theme_signals {action} TRIGGER {trg}")
+        for trg in _BENCH_TRIGGER_NAMES:
+            conn.execute(f"ALTER TABLE {fqn} {action} TRIGGER {common.qident(trg)}")
 
-    base_id = 500_000
-    rows_data = [
-        (base_id + i, "2027-01-09", f"Bench{i}", "news", 0.5, "2027-01-09T01:00:00Z", "2027-01-09T01:00:00Z")
-        for i in range(single_row_stmts)
-    ]
-    ins_sql = (
-        "INSERT INTO market.theme_signals (id, date, concept, source, score, generated_at, created_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s)"
-    )
-    upsert_sql = ins_sql + " ON CONFLICT (id) DO UPDATE SET score = EXCLUDED.score + 0.01"
+    def _run_single_insert(enable: bool, *, verify_trigger_fired: bool = False) -> float:
+        with psycopg.connect(pg_dsn, autocommit=False) as conn:
+            try:
+                if not enable:
+                    _toggle_triggers(conn, False)
+                t0 = time.perf_counter()
+                with conn.cursor() as cur:
+                    for row in rows_data:
+                        cur.execute(ins_sql, row, prepare=True)
+                elapsed = time.perf_counter() - t0
+                if verify_trigger_fired and enable:
+                    with conn.cursor() as cur:
+                        cur.execute(f"SELECT COUNT(*) FROM {common.CHANGELOG_TABLE_FQN}")
+                        in_tx_chg = int(cur.fetchone()[0] or 0)
+                    if in_tx_chg - before_changelog_count < single_row_stmts:
+                        raise RuntimeError(
+                            f"insert_trigger_did_not_fire:expected>={single_row_stmts}:got={in_tx_chg - before_changelog_count}"
+                        )
+                return elapsed
+            finally:
+                conn.rollback()
 
-    def _prep_empty(enable_after: bool) -> None:
-        with psycopg.connect(pg_dsn) as c:
-            _toggle_triggers(c, False)
-            c.execute("DELETE FROM market.theme_signals WHERE id >= %s", (base_id,))
-            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
-            _toggle_triggers(c, enable_after)
-            c.commit()
-
-    def _prep_seeded(enable_after: bool) -> None:
-        with psycopg.connect(pg_dsn) as c:
-            _toggle_triggers(c, False)
-            c.execute("DELETE FROM market.theme_signals WHERE id >= %s", (base_id,))
-            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
-            with c.cursor() as cur:
-                cur.executemany(ins_sql, rows_data)
-            _toggle_triggers(c, enable_after)
-            c.commit()
-
-    def _run_single_insert(enable: bool) -> float:
-        _prep_empty(enable)
-        with psycopg.connect(pg_dsn) as conn:
-            t0 = time.perf_counter()
-            with conn.cursor() as cur:
-                for row in rows_data:
-                    cur.execute(ins_sql, row, prepare=True)
-            conn.commit()
-            return time.perf_counter() - t0
-
-    def _run_single_upsert(enable: bool) -> float:
-        _prep_seeded(enable)
-        with psycopg.connect(pg_dsn) as conn:
-            t0 = time.perf_counter()
-            with conn.cursor() as cur:
-                for row in rows_data:
-                    cur.execute(upsert_sql, row, prepare=True)
-            conn.commit()
-            return time.perf_counter() - t0
+    def _run_single_upsert(enable: bool, *, verify_trigger_fired: bool = False) -> float:
+        with psycopg.connect(pg_dsn, autocommit=False) as conn:
+            try:
+                _toggle_triggers(conn, False)
+                with conn.cursor() as cur:
+                    cur.executemany(ins_sql, rows_data)
+                if enable:
+                    _toggle_triggers(conn, True)
+                t0 = time.perf_counter()
+                with conn.cursor() as cur:
+                    for row in rows_data:
+                        cur.execute(upsert_sql, row, prepare=True)
+                elapsed = time.perf_counter() - t0
+                if verify_trigger_fired and enable:
+                    with conn.cursor() as cur:
+                        cur.execute(f"SELECT COUNT(*) FROM {common.CHANGELOG_TABLE_FQN}")
+                        in_tx_chg = int(cur.fetchone()[0] or 0)
+                    if in_tx_chg - before_changelog_count < single_row_stmts:
+                        raise RuntimeError(
+                            f"upsert_trigger_did_not_fire:expected>={single_row_stmts}:got={in_tx_chg - before_changelog_count}"
+                        )
+                return elapsed
+            finally:
+                conn.rollback()
 
     results: dict[str, dict[str, Any]] = {}
     all_ok = True
     try:
         for op_name, fn in (("single_row_insert", _run_single_insert), ("single_row_upsert", _run_single_upsert)):
             fn(False)
-            fn(True)
+            fn(True, verify_trigger_fired=True)
             wo: list[float] = []
             wi: list[float] = []
             for r in range(rounds):
@@ -1379,7 +1801,7 @@ def benchmark_changelog_trigger_overhead(
             med_wi = statistics.median(wi)
             delta_sec = max(0.0, med_wi - med_wo)
             per_stmt_ms = round((delta_sec * 1000.0) / float(single_row_stmts), 6)
-            daily_batch_sec = round((delta_sec / float(single_row_stmts)) * float(daily_max_batch_stmts), 4)
+            daily_batch_sec = round((delta_sec / float(single_row_stmts)) * float(eff_daily_batch), 4)
             per_stmt_ok = per_stmt_ms <= max_per_stmt_ms
             daily_batch_ok = daily_batch_sec <= max_daily_batch_sec
             op_ok = per_stmt_ok and daily_batch_ok
@@ -1387,7 +1809,7 @@ def benchmark_changelog_trigger_overhead(
                 all_ok = False
             results[op_name] = {
                 "stmts_measured": single_row_stmts,
-                "daily_max_batch_stmts": daily_max_batch_stmts,
+                "daily_max_batch_stmts": eff_daily_batch,
                 "median_without_trigger_ms": round(med_wo * 1000.0, 3),
                 "median_with_trigger_ms": round(med_wi * 1000.0, 3),
                 "overhead_per_stmt_ms": per_stmt_ms,
@@ -1399,40 +1821,90 @@ def benchmark_changelog_trigger_overhead(
                 "ok": op_ok,
             }
     finally:
-        with psycopg.connect(pg_dsn, autocommit=True) as c:
-            _toggle_triggers(c, False)
-            c.execute("DELETE FROM market.theme_signals WHERE id >= %s", (base_id,))
-            c.execute("TRUNCATE TABLE sv_compat.p5_cutover_changelog_v1")
-            _toggle_triggers(c, True)
+        with psycopg.connect(pg_dsn, autocommit=True) as rc:
+            with rc.cursor() as cur:
+                for sname, last_val, is_called in saved_seqs:
+                    cur.execute("SELECT setval(%s, %s, %s)", (sname, last_val, is_called))
+                cur.execute(f"SELECT COUNT(*) FROM {fqn}")
+                after_table_count = int(cur.fetchone()[0] or 0)
+                cur.execute(f"SELECT COUNT(*) FROM {common.CHANGELOG_TABLE_FQN}")
+                after_changelog_count = int(cur.fetchone()[0] or 0)
+                cur.execute(
+                    """
+                    SELECT t.tgname, t.tgenabled::text
+                      FROM pg_trigger t
+                     WHERE t.tgrelid = %s::regclass
+                       AND NOT t.tgisinternal
+                       AND t.tgname = ANY(%s)
+                    """,
+                    (fqn, list(_BENCH_TRIGGER_NAMES)),
+                )
+                after_trigger_states = {str(n): str(e) for n, e in cur.fetchall()}
 
-    return {
+    restored_cleanly = (
+        after_table_count == before_table_count
+        and after_changelog_count == before_changelog_count
+        and after_trigger_states == before_trigger_states
+    )
+    if not restored_cleanly:
+        raise RuntimeError(
+            f"benchmark_restore_verification_failed:table={before_table_count}->{after_table_count}:"
+            f"changelog={before_changelog_count}->{after_changelog_count}:triggers={after_trigger_states}"
+        )
+
+    receipt: dict[str, Any] = {
         "schema_version": "stockvision-p5-trigger-overhead-benchmark-v1",
+        "git_sha": common.git_head_sha(),
         "measured_at_utc": common.utc_now_iso(),
+        "database_name": live_db or dsn_db,
+        "target_table": f"{schema}.{table}",
+        "table_selection": table_selection,
+        "date_column": date_col,
+        "pk_columns": pk_cols,
+        "daily_max_batch_stmts": eff_daily_batch,
+        "daily_max_batch_source": daily_batch_source,
+        "measured_table_max_daily_rows": measured_max_day,
+        "non_destructive_rollback": True,
+        "restored_cleanly": restored_cleanly,
+        "before_table_count": before_table_count,
+        "after_table_count": after_table_count,
+        "before_changelog_count": before_changelog_count,
+        "after_changelog_count": after_changelog_count,
         "max_per_stmt_ms": max_per_stmt_ms,
         "max_daily_batch_sec": max_daily_batch_sec,
         "operations": results,
         "ok": all_ok,
+        "status": "PASS" if all_ok else "BUDGET_EXCEEDED",
     }
+    common.assert_receipt_clean(receipt)
+    if out_path is not None:
+        common.atomic_write_json(out_path, receipt)
+    return receipt
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="P5 Tool 2: Recapture schemas, rebuild PG DDL+triggers, run 6-domain ordered adaptive export/import/verify, measure working set, install changelog triggers."
+        description="P5 Tool 2: Recapture schemas, rebuild PG DDL+triggers, run 6-domain ordered adaptive export/import/verify, measure working set, install changelog triggers, or benchmark trigger overhead on sv_trial_*."
     )
     mode_grp = p.add_mutually_exclusive_group()
     mode_grp.add_argument("--plan", action="store_true", help="Plan + fresh DDL rebuild only (default)")
     mode_grp.add_argument("--apply", action="store_true", help="Run export -> import -> verify -> changelog triggers")
+    mode_grp.add_argument(
+        "--benchmark-triggers",
+        action="store_true",
+        help="CR r4 #14: Run non-destructive changelog trigger overhead benchmark on sv_trial_* ONLY (restores via ROLLBACK)",
+    )
     p.add_argument("--mode", choices=("local-rehearsal", "prod"), default="local-rehearsal")
     p.add_argument("--go", action="store_true", help="Explicit Wei-go confirmation for --mode prod --apply")
     p.add_argument("--trial", action="store_true", help="1/2 Trial import mode: enforces target DB sv_trial_20270102 (SA #7)")
-    p.add_argument("--formal-db", default=None, help="Target Cloud SQL DB (stockvision for cutover; sv_trial_20270102 for --trial)")
-    p.add_argument("--formal-proxy-port", type=int, default=None, help="Local cloud-sql-proxy TCP port for --mode prod --apply")
+    p.add_argument("--formal-db", default=None, help="Target Cloud SQL DB (stockvision for cutover; sv_trial_* for --trial / --benchmark-triggers)")
+    p.add_argument("--formal-proxy-port", type=int, default=None, help="Local cloud-sql-proxy TCP port for --mode prod --apply or --benchmark-triggers")
     p.add_argument("--prod-schema-dir", type=Path, default=None, help="Directory of prod D1 logical schemas captured via capture_prod_schema.py")
     p.add_argument("--domains", default=",".join(common.CUTOVER_DOMAIN_ORDER))
     p.add_argument("--allow-custom-order", action="store_true")
-    p.add_argument("--work-dir", type=Path, required=True)
+    p.add_argument("--work-dir", type=Path, default=None)
     p.add_argument("--sqlite-dir", type=Path, default=None)
-    p.add_argument("--pg-dsn", default=None, help="Local test PG16 DSN (or set CLOUDSQL_TEST_PG_DSN)")
+    p.add_argument("--pg-dsn", default=None, help="Local test/trial PG16 DSN (or set CLOUDSQL_TEST_PG_DSN)")
     p.add_argument("--rev", default="HEAD")
     p.add_argument("--deny-periods-json", type=Path, default=None)
     p.add_argument("--no-require-deny-period-valid", action="store_true")
@@ -1441,23 +1913,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--freeze-receipt", type=Path, default=None, help="Phase 1 FROZEN_OK receipt; mandatory for stockvision")
     p.add_argument("--allow-sunday", action="store_true", help="Allow Sun 09:30-13:30 TW export with fresh PAUSED drain proof (CR #21/#22)")
     p.add_argument("--sunday-drain-proof", type=Path, default=None, help="Fresh (<=30m) Cloud Scheduler PAUSED JSON proof for --allow-sunday")
+    p.add_argument(
+        "--benchmark-table",
+        "--table",
+        dest="benchmark_table",
+        default="auto",
+        help="Target '<schema>.<table>' or 'auto' (largest daily-batch table) for --benchmark-triggers",
+    )
+    p.add_argument("--single-row-stmts", type=int, default=1000, help="Prepared single-row statements per round for --benchmark-triggers")
+    p.add_argument("--daily-max-batch-stmts", type=int, default=None, help="Override real daily max batch count for --benchmark-triggers (default: measured from table)")
+    p.add_argument("--benchmark-rounds", type=int, default=5, help="Interleaved measurement rounds for --benchmark-triggers")
     p.add_argument("--out", type=Path, default=None)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    domains = [d.strip() for d in args.domains.split(",") if d.strip()]
-    pg_dsn = args.pg_dsn or os.environ.get("CLOUDSQL_TEST_PG_DSN")
-    deny_periods: list[dict[str, Any]] = []
-    if args.deny_periods_json is not None:
-        raw = json.loads(args.deny_periods_json.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            deny_periods = raw
-        elif isinstance(raw, dict):
-            deny_periods = raw.get("denyMaintenancePeriods") or (raw.get("settings") or {}).get("denyMaintenancePeriods") or []
-
     try:
+        if args.benchmark_triggers:
+            if args.formal_proxy_port is not None:
+                target_db = str(args.formal_db or common.TRIAL_FORMAL_DB_NAME).strip()
+                _assert_benchmark_db_name(target_db, require_trial_db=True)
+                bench_dsn = _build_formal_proxy_dsn(args.formal_proxy_port, target_db)
+            else:
+                bench_dsn = args.pg_dsn or os.environ.get("CLOUDSQL_TEST_PG_DSN") or ""
+                if not bench_dsn:
+                    raise ValueError("--benchmark-triggers requires --formal-proxy-port (with --formal-db sv_trial_*) or --pg-dsn pointing to sv_trial_*")
+            receipt = benchmark_changelog_trigger_overhead(
+                pg_dsn=bench_dsn,
+                target_table=args.benchmark_table,
+                single_row_stmts=args.single_row_stmts,
+                daily_max_batch_stmts=args.daily_max_batch_stmts,
+                rounds=args.benchmark_rounds,
+                require_trial_db=True,
+                out_path=args.out,
+            )
+            print(json.dumps(receipt, indent=2, ensure_ascii=False))
+            return 0 if receipt["ok"] else 2
+
+        if args.work_dir is None:
+            raise ValueError("--work-dir is required unless --benchmark-triggers is specified")
+        domains = [d.strip() for d in args.domains.split(",") if d.strip()]
+        pg_dsn = args.pg_dsn or os.environ.get("CLOUDSQL_TEST_PG_DSN")
+        deny_periods: list[dict[str, Any]] = []
+        if args.deny_periods_json is not None:
+            raw = json.loads(args.deny_periods_json.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                deny_periods = raw
+            elif isinstance(raw, dict):
+                deny_periods = raw.get("denyMaintenancePeriods") or (raw.get("settings") or {}).get("denyMaintenancePeriods") or []
+
         receipt = run_export_import(
             domains=domains,
             mode=args.mode,

@@ -273,13 +273,15 @@ def test_sa3_pre_unfreeze_full_table_compare_blocks_unfreeze_and_24h_audit_ignor
                 ),
             ),
         ):
-            assert audit["status"] == "PASS", f"{label} false alert: {audit}"
+            assert audit["status"] == "ADVISORY_OK", f"{label} false alert: {audit}"
+            assert audit["advisory_only"] is True
             assert audit["alert_required"] is False
             assert audit["diff_count"] == 0
             assert audit["pre_rollback_rows_only"] is True
             assert audit["post_rollback_new_d1_rows_ignored"] >= 2
 
-        # Deleting a PRE-ROLLBACK row from D1 MUST still trigger ALERT_DIFF_FOUND!
+        # SA G.1: A pre-rollback row deleted from D1 after unfreeze cannot be distinguished from
+        # normal post-rollback cleanup -> listed separately in `unclassifiable_rows`, NOT a failure!
         conn_m2 = sqlite3.connect(d1 / "market.sqlite")
         conn_m2.execute("DELETE FROM theme_signals WHERE id = 400001")
         conn_m2.commit()
@@ -292,9 +294,14 @@ def test_sa3_pre_unfreeze_full_table_compare_blocks_unfreeze_and_24h_audit_ignor
             rollback_completed_at_utc="2027-01-11T01:00:00Z",
             now_utc="2027-01-11T12:00:00Z",
         )
-        assert missing_audit["status"] == "ALERT_DIFF_FOUND"
-        assert missing_audit["alert_required"] is True
-        assert any(d["reason"] == "pre_rollback_row_missing_in_d1" for d in missing_audit["diffs"])
+        assert missing_audit["status"] == "ADVISORY_OK"
+        assert missing_audit["advisory_only"] is True
+        assert missing_audit["diff_count"] == 0
+        assert missing_audit["unclassifiable_count"] >= 1
+        assert any(
+            u["reason"] == "unclassifiable_pre_rollback_row_missing_in_d1"
+            for u in missing_audit["unclassifiable_rows"]
+        )
     finally:
         # Clean up scratch rows so module-scoped fixture stays pristine for subsequent tests.
         q("DELETE FROM market.theme_signals WHERE id BETWEEN 400001 AND 400006")

@@ -69,7 +69,7 @@ def run_rollback_to_d1(
     checkpoint_file: Path | None = None,
     resume_d1_retention: bool = False,
     max_rollback_sec: float = common.ROLLBACK_SLA_MAX_SECONDS,
-    drain_timeout_sec: float = 120.0,
+    drain_timeout_sec: float = freeze_mod.EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC,
     inflight_probe_fn: Callable[[], int] | None = None,
     writer_probes: Mapping[str, Callable[[], Any]] | None = None,
     list_scheduler_states_fn: Callable[[], Mapping[str, str]] | None = None,
@@ -84,10 +84,13 @@ def run_rollback_to_d1(
     readback_retry_timeout_sec: float | None = None,
     readback_retry_interval_sec: float | None = None,
     sleeper: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    alert_fn: Callable[[Mapping[str, Any]], None] | None = None,
     location: str = "asia-east1",
     allow_custom_order: bool = False,
     extrapolate_full_day_rows: int | None = None,
     assumed_d1_batch_latency_sec: float | None = None,
+    pre_flip_compare_requests: int | None = None,
     rev: str = "HEAD",
     out_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -125,6 +128,8 @@ def run_rollback_to_d1(
             sqlite_dir=None,  # Do NOT overwrite T0 baseline counts; freeze only.
             location=location,
             drain_timeout_sec=drain_timeout_sec,
+            allow_nonempty_queue_before_flag=True,
+            queue_drain_timeout_sec=drain_timeout_sec,
             inflight_probe_fn=inflight_probe_fn,
             writer_probes=writer_probes,
             list_scheduler_states_fn=list_scheduler_states_fn,
@@ -134,6 +139,8 @@ def run_rollback_to_d1(
             ops_tickets_pg_dsn=(pg_dsn if target == "prod" else None),
             active_freeze_receipt=freeze_receipt,
             sleeper=sleeper,
+            clock=clock,
+            alert_fn=alert_fn,
             out_path=out_path.with_suffix(".freeze.json") if out_path is not None else None,
         )
         if target == "local" and scheduler_state_file is not None:
@@ -282,7 +289,7 @@ def run_rollback_to_d1(
 
     rollback_wall_clock_sec = round(time.monotonic() - t_rollback_start, 4)
 
-    # SA #4: Throughput & extrapolated full-day timing proof!
+    # SA #4 + CR r4 #15: Throughput & extrapolated full-day timing proof (including pre-flip comparison)!
     tot = backfill_receipt["totals"]
     mutated_rows = (
         int(tot.get("inserted_rows", 0))
@@ -295,6 +302,9 @@ def run_rollback_to_d1(
     effective_d1_batch_latency_sec = max(
         float(assumed_d1_batch_latency_sec or 0.0), backfill_mod.D1_REST_MIN_REQUEST_INTERVAL_SEC
     )
+    measured_pre_flip_requests = int(backfill_receipt.get("pre_flip_compare_d1_requests", 0) or 0)
+    effective_pre_flip_requests = max(measured_pre_flip_requests, int(pre_flip_compare_requests or 0))
+    pre_flip_compare_sec = round(effective_pre_flip_requests * effective_d1_batch_latency_sec, 2)
     if extrapolate_full_day_rows is not None and extrapolate_full_day_rows > 0:
         est_batches = (extrapolate_full_day_rows + common.D1_MAX_BATCH_STATEMENTS - 1) // common.D1_MAX_BATCH_STATEMENTS
         # Each batch of keys costs three requests: read before, write, read after.
@@ -302,7 +312,12 @@ def run_rollback_to_d1(
         est_batches *= 3
         pg_plan_sec = (extrapolate_full_day_rows / max(rows_per_sec, 100.0)) if rows_per_sec > 0 else 60.0
         d1_rest_sec = est_batches * effective_d1_batch_latency_sec
-        extrapolated_full_day_sec = round(180.0 + 65.0 + common.PROD_KV_CACHE_TTL_WAIT_SEC + pg_plan_sec + d1_rest_sec, 2)
+        # CR r4 #15: Include pre-flip comparison (execution & paper full-table + other 4 domains recent 5 days)
+        # = actual/equivalent D1 REST requests * measured latency!
+        extrapolated_full_day_sec = round(
+            180.0 + 65.0 + common.PROD_KV_CACHE_TTL_WAIT_SEC + pg_plan_sec + d1_rest_sec + pre_flip_compare_sec,
+            2,
+        )
     extrapolated_sla_met = (
         extrapolated_full_day_sec < max_rollback_sec if extrapolated_full_day_sec is not None else None
     )
@@ -317,6 +332,8 @@ def run_rollback_to_d1(
         "rollback_wall_clock_sec": rollback_wall_clock_sec,
         "mutated_rows": mutated_rows,
         "rows_per_sec": rows_per_sec,
+        "pre_flip_compare_requests": effective_pre_flip_requests,
+        "pre_flip_compare_sec": pre_flip_compare_sec,
         "extrapolated_full_day_sec": extrapolated_full_day_sec,
         "sla_max_sec": max_rollback_sec,
         "sla_met": rollback_wall_clock_sec < max_rollback_sec,
@@ -455,7 +472,10 @@ def run_rollback_to_d1(
         "resumed_write_schedulers": resumed_write_schedulers,
         "backfill_totals": backfill_receipt["totals"],
         "extrapolated_from_rows": extrapolate_full_day_rows,
-        "mutated_rows": mutated_rows,
+        "pre_flip_compare_requests": effective_pre_flip_requests,
+        "measured_pre_flip_compare_requests": measured_pre_flip_requests,
+        "pre_flip_compare_requests_by_domain": backfill_receipt.get("pre_flip_compare_requests_by_domain", {}),
+        "pre_flip_compare_sec": pre_flip_compare_sec,
         "d1_batch_latency_sec": effective_d1_batch_latency_sec,
         "d1_batch_latency_source": "assumed" if assumed_d1_batch_latency_sec is None else "measured",
         "extrapolated_sla_met": extrapolated_sla_met,
@@ -472,7 +492,8 @@ def run_rollback_to_d1(
             if pre_unfreeze_compare is not None
             else None
         ),
-        "post_flip_full_audit_required_within_24h": bool(
+        "post_flip_full_audit_required_within_24h": False,
+        "post_flip_full_audit_advisory_within_24h": bool(
             any(d not in backfill_mod.FULL_PRE_FLIP_DOMAINS for d in ordered_domains)
         ),
         "step_timings": step_timings,
@@ -513,6 +534,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Measured non-prod D1 REST batch latency in seconds (SPEC §8.2 #6; clamped >= 0.25s)",
+    )
+    p.add_argument(
+        "--pre-flip-compare-requests",
+        type=int,
+        default=None,
+        help="Optional floor for pre-flip comparison D1 REST request count in 30-min extrapolation (CR r4 #15)",
     )
     p.add_argument("--max-rollback-sec", type=float, default=common.ROLLBACK_SLA_MAX_SECONDS)
     p.add_argument("--rev", default="HEAD")
@@ -571,6 +598,7 @@ def main(argv: list[str] | None = None) -> int:
             max_rollback_sec=args.max_rollback_sec,
             extrapolate_full_day_rows=args.extrapolate_full_day_rows,
             assumed_d1_batch_latency_sec=args.measured_d1_batch_latency_sec,
+            pre_flip_compare_requests=args.pre_flip_compare_requests,
             pg_retention_readback_fn=(freeze_mod.all_retention_jobs_paused if args.target == "prod" else None),
             rev=args.rev,
             out_path=args.out,

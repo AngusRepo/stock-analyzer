@@ -46,6 +46,9 @@ except ImportError:  # pragma: no cover - offline CI without psycopg
 SCHEMA_VERSION = "stockvision-p5-freeze-receipt-v1"
 UNFREEZE_SCHEMA_VERSION = "stockvision-p5-unfreeze-receipt-v1"
 PROD_WRITE_FREEZE_PROPAGATION_WAIT_SEC = 120.0
+# CR r4 SA G.2: Emergency rollback with non-empty queue writes freeze flag first, waits >=120s,
+# then waits at most 15 minutes (900s) for queues to drain before stopping frozen & notifying Wei.
+EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC = 900.0
 REQUIRED_WRITER_PROBES: tuple[str, ...] = (
     "cloud_run_jobs",
     "cloudflare_queues",
@@ -757,9 +760,11 @@ def wait_for_inflight_drain(
     *,
     timeout_sec: float = 120.0,
     poll_interval_sec: float = 0.05,
+    sleeper: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[int, float]:
     """Poll in-flight batch count until 0; fail closed on timeout or unknown value."""
-    t0 = time.monotonic()
+    t0 = clock()
     polls = 0
     while True:
         polls += 1
@@ -769,12 +774,13 @@ def wait_for_inflight_drain(
                 f"REFUSED (SA #3): in-flight probe returned unknown status {raw!r}; assuming still writing"
             )
         if raw == 0:
-            return polls, round(time.monotonic() - t0, 4)
-        if (time.monotonic() - t0) >= timeout_sec:
+            return polls, round(clock() - t0, 4)
+        elapsed = clock() - t0
+        if elapsed >= timeout_sec:
             raise FreezeDrainTimeoutError(
-                f"in_flight_drain_timeout:remaining={raw}:elapsed={round(time.monotonic() - t0, 2)}s"
+                f"in_flight_drain_timeout:remaining={raw}:elapsed={round(elapsed, 2)}s"
             )
-        time.sleep(poll_interval_sec)
+        sleeper(poll_interval_sec)
 
 
 def run_freeze_writes(
@@ -789,8 +795,12 @@ def run_freeze_writes(
     baseline_counts_file: Path | None = None,
     location: str = "asia-east1",
     drain_timeout_sec: float = 120.0,
+    allow_nonempty_queue_before_flag: bool = False,
+    queue_drain_timeout_sec: float | None = None,
     write_freeze_propagation_wait_sec: float | None = None,
     sleeper: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    alert_fn: Callable[[Mapping[str, Any]], None] | None = None,
     worker_status_url: str | None = None,
     controller_status_url: str | None = None,
     gateway_status_url: str | None = None,
@@ -837,6 +847,18 @@ def run_freeze_writes(
     write_freeze_flag_written_before_probe = False
     pre_flag_queue_verified_empty = False
     pre_flag_queue_backlog: int | None = None
+    queue_drain_mode = (
+        "freeze_first_then_drain_up_to_15m" if allow_nonempty_queue_before_flag else "require_empty_before_flag"
+    )
+    eff_drain_timeout = (
+        float(queue_drain_timeout_sec if queue_drain_timeout_sec is not None else EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC)
+        if allow_nonempty_queue_before_flag
+        else float(drain_timeout_sec)
+    )
+    if allow_nonempty_queue_before_flag and not (0.0 < eff_drain_timeout <= EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC):
+        raise ValueError(
+            f"REFUSED (SA G.2): emergency rollback queue drain timeout must be in (0, {EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC}]s; got {eff_drain_timeout}"
+        )
     writer_probe_counts: dict[str, int] = {}
     baseline_counts: dict[str, dict[str, int]] = {}
     baseline_digests: dict[str, dict[str, dict[str, Any]]] = {}
@@ -952,9 +974,39 @@ def run_freeze_writes(
                     total += int(st_now.get("in_flight_batches", 0))
                 return total
 
-            drain_polls, drain_elapsed_sec = wait_for_inflight_drain(
-                _local_combined_probe, timeout_sec=drain_timeout_sec
-            )
+            try:
+                drain_polls, drain_elapsed_sec = wait_for_inflight_drain(
+                    _local_combined_probe,
+                    timeout_sec=eff_drain_timeout,
+                    sleeper=sleeper,
+                    clock=clock,
+                )
+            except FreezeDrainTimeoutError as exc:
+                timeout_rec = {
+                    "schema_version": SCHEMA_VERSION,
+                    "mode": "apply",
+                    "target": target,
+                    "git_sha": common.git_head_sha(),
+                    "original_job_states": original_job_states,
+                    "paused_before_failure": paused_so_far,
+                    "already_paused_skipped": already_paused_skipped,
+                    "queue_drain_mode": queue_drain_mode,
+                    "queue_drain_timeout_sec": eff_drain_timeout,
+                    "queue_drain_timed_out": True,
+                    "write_freeze_kept_active": True,
+                    "escalation_required": True,
+                    "escalate_to": "Wei",
+                    "remaining_writer_probe_counts": writer_probe_counts,
+                    "error": common.sanitize_text(str(exc))[:200],
+                    "status": "FREEZE_INCOMPLETE",
+                }
+                if out_path is not None:
+                    common.atomic_write_json(out_path, timeout_rec)
+                if alert_fn is not None:
+                    alert_fn(timeout_rec)
+                raise FreezeDrainTimeoutError(
+                    f"FREEZE_QUEUE_DRAIN_TIMEOUT: kept_frozen=True; notify Wei; {common.sanitize_text(str(exc))[:160]}"
+                ) from exc
             # Record T0 AFTER pause + ALL writer drains complete (clean quiescent boundary).
             t0_utc = common.utc_now_iso()
             if sqlite_dir is not None:
@@ -1000,9 +1052,11 @@ def run_freeze_writes(
                     expected_freeze_version=freeze_version if kv_put is not None else None,
                 )
 
-            # SA #6: BEFORE writing `db:maintenance:write_freeze` or pausing schedulers, confirm Cloudflare Queues
-            # backlog is strictly 0 (fail closed if non-empty or unreadable, leaving KV & schedulers untouched!).
-            if effective_probes is not None and "cloudflare_queues" in effective_probes:
+            # SA #6 (weekend cutover) vs CR r4 SA G.2 (emergency rollback):
+            # - Weekend cutover (default): confirm Cloudflare Queues backlog is strictly 0 BEFORE writing freeze flag.
+            # - Emergency rollback (`allow_nonempty_queue_before_flag=True`): write freeze flag FIRST, wait >=120s,
+            #   then wait up to 15 minutes (900s) for queues to drain; on timeout stay frozen & notify Wei!
+            if not allow_nonempty_queue_before_flag and effective_probes is not None and "cloudflare_queues" in effective_probes:
                 try:
                     q_before = effective_probes["cloudflare_queues"]()
                 except WriteFreezeProbeUnknownError:
@@ -1147,9 +1201,40 @@ def run_freeze_writes(
                     total += v
                 return total
 
-            drain_polls, drain_elapsed_sec = wait_for_inflight_drain(
-                _prod_combined_probe, timeout_sec=drain_timeout_sec
-            )
+            try:
+                drain_polls, drain_elapsed_sec = wait_for_inflight_drain(
+                    _prod_combined_probe,
+                    timeout_sec=eff_drain_timeout,
+                    sleeper=sleeper,
+                    clock=clock,
+                )
+            except FreezeDrainTimeoutError as exc:
+                timeout_rec = {
+                    "schema_version": SCHEMA_VERSION,
+                    "mode": "apply",
+                    "target": target,
+                    "git_sha": common.git_head_sha(),
+                    "original_job_states": original_job_states,
+                    "paused_before_failure": paused_so_far,
+                    "already_paused_skipped": already_paused_skipped,
+                    "queue_drain_mode": queue_drain_mode,
+                    "queue_drain_timeout_sec": eff_drain_timeout,
+                    "queue_drain_timed_out": True,
+                    "write_freeze_kept_active": True,
+                    "write_freeze_version": freeze_version if write_freeze_flag_written_before_probe else None,
+                    "write_freeze_propagation_wait_sec": write_freeze_waited_sec,
+                    "escalation_required": True,
+                    "escalate_to": "Wei",
+                    "remaining_writer_probe_counts": writer_probe_counts,
+                    "error": common.sanitize_text(str(exc))[:200],
+                    "status": "FREEZE_INCOMPLETE",
+                }
+                common.atomic_write_json(out_path, timeout_rec)
+                if alert_fn is not None:
+                    alert_fn(timeout_rec)
+                raise FreezeDrainTimeoutError(
+                    f"FREEZE_QUEUE_DRAIN_TIMEOUT: kept_frozen=True; notify Wei; {common.sanitize_text(str(exc))[:160]}"
+                ) from exc
             t0_utc = common.utc_now_iso()
             if baseline_counts_file is not None:
                 baseline_counts = json.loads(baseline_counts_file.read_text(encoding="utf-8"))
@@ -1180,6 +1265,8 @@ def run_freeze_writes(
         "admin_write_freeze_verified": admin_write_freeze_verified,
         "pre_flag_queue_verified_empty": pre_flag_queue_verified_empty,
         "pre_flag_queue_backlog": pre_flag_queue_backlog,
+        "queue_drain_mode": queue_drain_mode,
+        "queue_drain_timeout_sec": eff_drain_timeout,
         "write_freeze_flag_written_before_probe": write_freeze_flag_written_before_probe,
         "write_freeze_version": freeze_version if write_freeze_flag_written_before_probe else None,
         "write_freeze_propagation_wait_sec": write_freeze_waited_sec,
@@ -1442,6 +1529,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--location", default="asia-east1")
     p.add_argument("--drain-timeout-sec", type=float, default=120.0)
     p.add_argument(
+        "--allow-nonempty-queue-before-flag",
+        action="store_true",
+        help="CR r4 SA G.2 emergency rollback mode: write freeze flag first, wait >=120s, then wait up to 15 min (900s) for queues to drain",
+    )
+    p.add_argument(
+        "--queue-drain-timeout-sec",
+        type=float,
+        default=None,
+        help="Max seconds to wait for queue drain in emergency rollback mode (default & max: 900s = 15 min)",
+    )
+    p.add_argument(
         "--write-freeze-wait-sec",
         type=float,
         default=None,
@@ -1496,6 +1594,8 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_counts_file=args.baseline_counts_file,
                 location=args.location,
                 drain_timeout_sec=args.drain_timeout_sec,
+                allow_nonempty_queue_before_flag=bool(args.allow_nonempty_queue_before_flag),
+                queue_drain_timeout_sec=args.queue_drain_timeout_sec,
                 write_freeze_propagation_wait_sec=args.write_freeze_wait_sec,
                 worker_status_url=args.worker_freeze_status_url,
                 controller_status_url=args.controller_freeze_status_url,

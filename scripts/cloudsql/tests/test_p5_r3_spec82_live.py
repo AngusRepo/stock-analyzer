@@ -176,15 +176,19 @@ def test_spec82_4_older_than_5_days_diff_passes_pre_flip_and_post_flip_24h_audit
         alert_fn=lambda rep: alerts.append(dict(rep)),
         out_path=tmp_path / "post_flip_audit.json",
     )
-    assert audit["status"] == "ALERT_DIFF_FOUND"
-    assert audit["alert_required"] is True
+    # SA G.1: 24h audit is advisory-only; `market.theme_signals` has no updated_at column, so a
+    # differing pre-rollback row is listed in `unclassifiable_rows` without failing!
+    assert audit["advisory_only"] is True
+    assert audit["is_pass_gate"] is False
     assert audit["blocks_rollback"] is False
     assert audit["within_24h"] is True
-    assert audit["diff_count"] >= 1
-    assert audit["verification_modes"]["market"]["theme_signals"] == "full_table_post_flip"
-    assert len(alerts) == 1
+    assert audit["status"] == "ADVISORY_OK"
+    assert audit["diff_count"] == 0
+    assert audit["unclassifiable_count"] >= 1
+    assert any(u["table"] == "theme_signals" for u in audit["unclassifiable_rows"])
+    assert audit["verification_modes"]["market"]["theme_signals"] == "full_table_post_flip_advisory"
 
-    # Fix the diff -> clean audit returns PASS; past 24h -> DEADLINE_MISSED + alert!
+    # Fix the diff -> clean advisory audit has 0 diffs and 0 unclassifiable; past 24h -> ADVISORY_DEADLINE_MISSED!
     q("UPDATE market.theme_signals SET score = 0.5 WHERE id = 50")
     clean = backfill.run_post_flip_full_table_audit(
         domains=("core", "research", "market", "ops"),
@@ -194,7 +198,7 @@ def test_spec82_4_older_than_5_days_diff_passes_pre_flip_and_post_flip_24h_audit
         rollback_completed_at_utc="2027-01-11T01:00:00Z",
         now_utc="2027-01-11T05:00:00Z",
     )
-    assert clean["status"] == "PASS" and clean["alert_required"] is False and clean["diff_count"] == 0
+    assert clean["status"] == "ADVISORY_OK" and clean["alert_required"] is False and clean["diff_count"] == 0 and clean["unclassifiable_count"] == 0
 
     late = backfill.run_post_flip_full_table_audit(
         domains=("core", "research", "market", "ops"),
@@ -204,7 +208,7 @@ def test_spec82_4_older_than_5_days_diff_passes_pre_flip_and_post_flip_24h_audit
         rollback_completed_at_utc="2027-01-11T01:00:00Z",
         now_utc="2027-01-12T05:00:00Z",  # 28h > 24h
     )
-    assert late["status"] == "DEADLINE_MISSED" and late["within_24h"] is False and late["alert_required"] is True
+    assert late["status"] == "ADVISORY_DEADLINE_MISSED" and late["within_24h"] is False and late["advisory_only"] is True
 
 
 @pytest.mark.live_pg

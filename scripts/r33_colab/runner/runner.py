@@ -53,6 +53,9 @@ from scripts.r33_colab.shim.run_job import (
 )
 from . import boot_ledger as _boot_ledger_mod
 from .boot_ledger import (
+    BootClockRollbackError,
+    BootCooldownActiveError,
+    BootDailyCapExceededError,
     BootAbuseBlockedError,
     BootLedgerCorruptError,
     BootLedgerError,
@@ -64,6 +67,7 @@ from .boot_ledger import (
     boot_ledger_lock_path,
     check_boot_allowed,
     clear_global_block,
+    read_boot_ledger_snapshot,
     detect_boot_abuse_signal as _boot_ledger_detect_abuse_signal,
     record_boot_abuse_block,
     record_boot_attempt_outcome,
@@ -72,8 +76,12 @@ from .boot_ledger import (
     resolve_boot_attempts_ledger_path,
 )
 from .ledger import (
+    A100_CU_PER_HOUR,
     CuCheckResult,
     DualCuMeter,
+    GPU_WAIT_MAX_ATTEMPTS,
+    GPU_WAIT_MAX_SECONDS,
+    GPU_WAIT_POLL_INTERVAL_S,
     IDLE_ALERT_SECONDS,
     ImmutableRunRecord,
     L4_CU_PER_HOUR,
@@ -83,6 +91,8 @@ from .ledger import (
     MonthlyCuBudgetExceededError,
     POLL_INTERVAL_SECONDS,
     RUNNER_LOCK_FILENAME,
+    STAGE_WAITING_GPU_CAPACITY,
+    STATUS_GPU_UNAVAILABLE,
     SiblingRunsRootError,
     append_ledger_event,
     check_monthly_cu_budget,
@@ -90,6 +100,7 @@ from .ledger import (
     merge_sibling_prior_cu,
     read_sibling_same_stage_cu_best_effort,
     read_sibling_same_stage_cu_by_root_best_effort,
+    resolve_gpu_cu_per_hour,
     resolve_stage_cu_cap,
     to_taipei_year_month,
     validate_and_scan_sibling_runs_roots,
@@ -108,8 +119,10 @@ from .transport import (
     ColabSessionEntry,
     ColabTransport,
     ColabUsageSnapshot,
+    DEFAULT_GPU_TYPE,
     extract_abuse_signal,
     FOLD_HEARTBEAT_INTERVAL_S,
+    GpuUnavailableError,
     L4UnavailableError,
     SessionCleanupError,
     SessionCreationInterruptedError,
@@ -119,9 +132,11 @@ from .transport import (
     _redact_secrets,
     assert_zero_vm_credentials,
     convert_termination_signals_to_keyboard_interrupt,
+    normalize_gpu_name_to_type,
     redact_structure,
     sha256_file,
     shield_termination_signals,
+    validate_gpu_type,
 )
 
 # Card #702 / Card #992 §5 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
@@ -129,7 +144,11 @@ DEFAULT_PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
 DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
 HARD_PUBLIC_API_MAX_RUNTIME_S = MAX_VM_WALL_S  # 30h = 108,000s (Card #992 §5: configurable for ~24h 30-model monthly runs)
 DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
-HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
+HARD_PUBLIC_API_SESSION_CU_CAP = 150.0  # Card #996 §2: monthly total cap; stage/monthly caps still apply.
+DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU: dict[str, float] = {
+    "L4": DEFAULT_PUBLIC_API_SESSION_CU_CAP,
+    "A100": HARD_PUBLIC_API_SESSION_CU_CAP,
+}
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
 COLAB_CLI_TOKEN_REFRESH_MARGIN_S = 5 * 60.0  # Mirrors `google-colab-cli 0.8.1` `common.py:118`
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MAX_ATTEMPTS = 3
@@ -654,6 +673,42 @@ def _is_public_api_runtime_gone_exc(exc: BaseException) -> bool:
     return type(exc).__name__ == "PublicApiRuntimeGoneError"
 
 
+def _is_public_api_capacity_error(exc: BaseException) -> bool:
+    """True for an explicit HTTP 429 refusal of the boot request (no VM was created).
+
+    HTTP 503 is handled separately via the 5-min settle + `list_runtimes()` verification
+    path (Card #996 SA Rule 1); other HTTP 5xx keep the CR r1 F2 settle + `UnconfirmedVmError` path.
+    """
+    return type(exc).__name__ == "PublicApiHttpError" and getattr(exc, "status_code", None) == 429
+
+
+def _is_public_api_503_error(exc: BaseException) -> bool:
+    """True when `POST /v1beta/runtimes` returned HTTP 503 (Card #996 SA Rule 1)."""
+    return type(exc).__name__ == "PublicApiHttpError" and getattr(exc, "status_code", None) == 503
+
+
+_PUBLIC_API_503_BLOCK_OR_ABUSE_RE = re.compile(
+    r"(?:\babuse\b|\babusive\b|\bblocked\b|\bsuspended\b|\bbanned\b|\bforbidden\b|\bprohibited\b|\b403\b)",
+    re.IGNORECASE,
+)
+
+
+def _detect_503_block_or_abuse_signal(exc: BaseException) -> str | None:
+    """Detect abuse/block wording in an HTTP 503 error (supplements `detect_boot_abuse_signal`)."""
+    sig = detect_boot_abuse_signal(exc)
+    if sig is not None:
+        return sig
+    parts: list[str] = [str(exc)]
+    for attr in ("error_code", "error_reason", "response_excerpt", "reason"):
+        val = getattr(exc, attr, None)
+        if val:
+            parts.append(str(val))
+    m = _PUBLIC_API_503_BLOCK_OR_ABUSE_RE.search("\n".join(parts))
+    if m is not None:
+        return f"http_503_block_or_abuse:{m.group(0).lower()}"
+    return None
+
+
 def _is_explicit_public_api_4xx_rejection(exc: BaseException) -> bool:
     """Return True ONLY when `POST /v1beta/runtimes` itself directly returned HTTP 4xx (excl. 408/409).
 
@@ -849,6 +904,41 @@ VENV_SETUP_LOG_REL = "work/setup_venv.log"
 VENV_SETUP_LAUNCH_SCRIPT_FILENAME = "setup_venv_launch.py"
 
 
+PUBLIC_API_VARIANT_GPU = "VARIANT_GPU"
+PUBLIC_API_ACCELERATOR_A100 = "A100"
+PUBLIC_API_ACCELERATOR_L4 = "L4"
+PUBLIC_API_SHAPE_STANDARD = "SHAPE_STANDARD"
+
+# Card #996 §1.4: Public API allowlist for monthly runs:
+# - A100 -> ONLY standard A100 `(VARIANT_GPU, A100, SHAPE_STANDARD)` (high-mem disabled).
+# - L4   -> ONLY standard L4   `(VARIANT_GPU, L4, SHAPE_STANDARD)`.
+# Kept in runner.py so shared boot module `public_api.py` stays byte-identical to Card #942 r2.1.
+DEFAULT_A100_ONLY_PUBLIC_API_SPECS: frozenset[tuple[str, str, str]] = frozenset({
+    (PUBLIC_API_VARIANT_GPU, PUBLIC_API_ACCELERATOR_A100, PUBLIC_API_SHAPE_STANDARD),
+})
+DEFAULT_L4_ONLY_PUBLIC_API_SPECS_RUNNER: frozenset[tuple[str, str, str]] = frozenset({
+    (PUBLIC_API_VARIANT_GPU, PUBLIC_API_ACCELERATOR_L4, PUBLIC_API_SHAPE_STANDARD),
+})
+ALLOWED_MONTHLY_PUBLIC_API_GPU_SPECS: dict[str, frozenset[tuple[str, str, str]]] = {
+    PUBLIC_API_ACCELERATOR_A100: DEFAULT_A100_ONLY_PUBLIC_API_SPECS,
+    PUBLIC_API_ACCELERATOR_L4: DEFAULT_L4_ONLY_PUBLIC_API_SPECS_RUNNER,
+}
+
+
+def public_api_allowed_specs_for_gpu(gpu_type: str) -> frozenset[tuple[str, str, str]]:
+    """Return the fail-closed Public API `(variant, accelerator, shape)` allowlist for `gpu_type`.
+
+    - `"A100"` -> ONLY `(VARIANT_GPU, A100, SHAPE_STANDARD)` (no high-memory shape).
+    - `"L4"`   -> ONLY `(VARIANT_GPU, L4, SHAPE_STANDARD)`.
+    - Anything else (including lowercase / None / T4 / G4) raises `ValueError`.
+    """
+    if not isinstance(gpu_type, str) or gpu_type not in ALLOWED_MONTHLY_PUBLIC_API_GPU_SPECS:
+        raise ValueError(
+            f"disallowed_gpu_type:{gpu_type!r}:must_be_exact_A100_or_L4"
+        )
+    return ALLOWED_MONTHLY_PUBLIC_API_GPU_SPECS[gpu_type]
+
+
 class RunnerError(RuntimeError):
     """Base redacted runner error."""
 
@@ -875,6 +965,23 @@ class AuthGrantMismatchError(AuthGrantError):
 
 class D9RetryReadbackViolationError(RunnerError):
     """Raised when D9×D5 readback detects an active session or CU charge after `colab new` failure."""
+
+
+class GpuTypeMismatchError(RunnerError):
+    """Raised fail-closed when assigned Colab VM GPU differs from requested `gpu_type` (Card #996 §1.2)."""
+
+    code: str = "gpu_type_mismatch"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        requested_gpu_type: str,
+        actual_gpu_type: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.requested_gpu_type = requested_gpu_type
+        self.actual_gpu_type = actual_gpu_type
 
 
 class UnconfirmedVmError(RunnerError):
@@ -1153,6 +1260,7 @@ class RunnerConfig:
     lock_receipt_path: Path
     repo_root: Path
     runs_root: Path
+    gpu_type: str = DEFAULT_GPU_TYPE
     required_families: tuple[str, ...] = DEFAULT_REQUIRED_FAMILIES
     required_challengers: tuple[str, ...] = DEFAULT_REQUIRED_CHALLENGERS
     require_recovery_evidence: bool = True
@@ -1162,8 +1270,11 @@ class RunnerConfig:
     max_vm_wall_s: int = MAX_VM_WALL_S
     idle_alert_seconds: float = float(IDLE_ALERT_SECONDS)
     poll_interval_seconds: float = float(POLL_INTERVAL_SECONDS)
-    l4_wait_poll_interval_s: float = float(L4_WAIT_POLL_INTERVAL_S)
-    l4_wait_max_seconds: float = float(L4_WAIT_MAX_SECONDS)
+    l4_wait_poll_interval_s: float = float(GPU_WAIT_POLL_INTERVAL_S)
+    l4_wait_max_seconds: float = float(GPU_WAIT_MAX_SECONDS)
+    gpu_wait_poll_interval_s: float | None = None
+    gpu_wait_max_seconds: float | None = None
+    gpu_wait_max_attempts: int = GPU_WAIT_MAX_ATTEMPTS
     status_error_session_check_threshold: int = 2
     remote_root: str = "/content/r33_colab"
     venv_python_path: str | None = None
@@ -1173,7 +1284,7 @@ class RunnerConfig:
     env_sha256: str | None = None
     stage_list_path: Path | None = None
     gcs_bucket_name: str | None = None
-    producer_runtime: str = DEFAULT_PRODUCER_RUNTIME
+    producer_runtime: str | None = None
     allowed_outbox_prefixes: tuple[str, ...] | None = None
     release_models: tuple[str, ...] | None = None
     extra_secrets_to_redact: tuple[str, ...] = ()
@@ -1198,7 +1309,7 @@ class RunnerConfig:
     boot_backend: Literal["cli", "public_api"] = "cli"
     public_api_base: str = DEFAULT_PUBLIC_API_BASE
     public_api_max_runtime_s: int = DEFAULT_PUBLIC_API_MAX_RUNTIME_S
-    public_api_session_cu_cap: float = DEFAULT_PUBLIC_API_SESSION_CU_CAP
+    public_api_session_cu_cap: float | None = None  # None -> per-GPU default
     public_api_token_refresh_margin_s: float = float(DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S)
     public_api_token_refresh_max_attempts: int = DEFAULT_PUBLIC_API_TOKEN_REFRESH_MAX_ATTEMPTS
     public_api_token_refresh_retry_delay_s: float = DEFAULT_PUBLIC_API_TOKEN_REFRESH_RETRY_DELAY_S
@@ -1227,9 +1338,16 @@ class RunnerConfig:
     boot_cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S
     assign_retries: int = 0
     boot_card_id: str = ""
-    gpu_type: str | None = None
-
     def __post_init__(self) -> None:
+        validate_gpu_type(self.gpu_type, field_name="gpu_type")
+        if self.producer_runtime is None or not str(self.producer_runtime).strip():
+            object.__setattr__(self, "producer_runtime", f"colab-{self.gpu_type.lower()}")
+        if self.public_api_session_cu_cap is None:
+            object.__setattr__(
+                self, "public_api_session_cu_cap", DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[self.gpu_type]
+            )
+        if isinstance(self.gpu_wait_max_attempts, bool) or int(self.gpu_wait_max_attempts) < 1:
+            raise ValueError(f"invalid_gpu_wait_max_attempts:{self.gpu_wait_max_attempts!r}")
         raw_siblings = self.sibling_runs_roots
         if isinstance(raw_siblings, (str, bytes, os.PathLike)):
             raise ValueError("sibling_runs_roots_must_be_sequence")
@@ -1283,6 +1401,26 @@ class RunnerConfig:
                 )
 
     @property
+    def effective_gpu_wait_poll_interval_s(self) -> float:
+        return float(
+            self.gpu_wait_poll_interval_s
+            if self.gpu_wait_poll_interval_s is not None
+            else self.l4_wait_poll_interval_s
+        )
+
+    @property
+    def effective_gpu_wait_max_seconds(self) -> float:
+        return float(
+            self.gpu_wait_max_seconds
+            if self.gpu_wait_max_seconds is not None
+            else self.l4_wait_max_seconds
+        )
+
+    @property
+    def effective_gpu_wait_max_attempts(self) -> int:
+        return max(1, int(self.gpu_wait_max_attempts))
+
+    @property
     def run_dir(self) -> Path:
         return Path(self.runs_root) / self.run_key
 
@@ -1331,7 +1469,7 @@ class RunnerConfig:
                 raise PinnedVenvError("env_probe_command_empty")
             validate_pinned_venv_python(self.env_probe_command[0])
             return tuple(self.env_probe_command)
-        cmd = [self.resolved_venv_python, "-m", "scripts.r33_colab.env.probe"]
+        cmd = [self.resolved_venv_python, "-m", "scripts.r33_colab.env.probe", "--gpu-type", self.gpu_type]
         if self.venv_lock_path is not None:
             cmd.extend(["--lock", f"{remote_root}/work/modal_lock.txt"])
         return tuple(cmd)
@@ -1356,7 +1494,7 @@ class RunnerConfig:
 class RunResult:
     """Terminal summary returned by `R33ColabRunner.run` / `reconnect`."""
 
-    status: str  # "completed" | "failed" | "stopped_cu_cap" | "l4_unavailable_6h" | "killed_max_wall" | "session_lost"
+    status: str  # "completed" | "failed" | "stopped_cu_cap" | "gpu_unavailable" | "killed_max_wall" | "session_lost"
     run_key: str
     cohort_id: str
     run_mode: str
@@ -1372,6 +1510,8 @@ class RunResult:
     resume_plan: OofResumePlan | None = None
     execution_receipt_path: Path | None = None
     detail: str = ""
+    gpu_type: str | None = None
+    actual_gpu_type: str | None = None
 
 
 def _is_image_from_id_call(node: ast.Call) -> bool:
@@ -2135,6 +2275,7 @@ def _render_detached_launcher_script(
     max_vm_wall_s: int,
     entrypoint: Sequence[str],
     heartbeat_interval_s: float = FOLD_HEARTBEAT_INTERVAL_S,
+    gpu_type: str = DEFAULT_GPU_TYPE,
 ) -> str:
     """Render VM script that launches a SIGHUP/setsid detached supervisor with 30h hard self-kill.
 
@@ -2146,9 +2287,10 @@ def _render_detached_launcher_script(
     - Scrubs all credential env vars from child environment (D3).
     - Sets deterministic env vars from `modal_app.py:139-143`.
     - Caches outbox SHA-256 by `(st_size, st_mtime_ns)` to avoid redundant GB-scale disk I/O (S4).
-    - Writes atomic `status.json` for Mac 5-min polling.
+    - Writes atomic `status.json` (including actual `gpu_type`) for Mac 5-min polling.
     - Emits `{"heartbeat": true, "phase": "start", "run_id": ...}` for launch watchdog.
     """
+    validated_gpu = validate_gpu_type(gpu_type, field_name="gpu_type")
     return (
         "import hashlib, json, os, signal, subprocess, sys, time\n"
         f"ROOT = {json.dumps(remote_root)}\n"
@@ -2159,6 +2301,7 @@ def _render_detached_launcher_script(
         f"MAX_VM_WALL_S = {int(max_vm_wall_s)}\n"
         f"ENTRYPOINT = {json.dumps(list(entrypoint))}\n"
         f"HEARTBEAT_S = {float(heartbeat_interval_s)}\n"
+        f"GPU_TYPE = {json.dumps(validated_gpu)}\n"
         "if not ENTRYPOINT or not os.path.isabs(ENTRYPOINT[0]) or not os.path.isfile(ENTRYPOINT[0]):\n"
         "    raise RuntimeError(f'pinned_venv_interpreter_missing:{ENTRYPOINT[:1]}')\n"
         "work_dir = os.path.join(ROOT, 'work')\n"
@@ -2177,6 +2320,7 @@ def _render_detached_launcher_script(
         "PRODUCER_SHA = sys.argv[5]\n"
         "MAX_VM_WALL_S = int(sys.argv[6])\n"
         "ENTRYPOINT = json.loads(sys.argv[7])\n"
+        "GPU_TYPE = sys.argv[8]\n"
         "work_dir = os.path.join(ROOT, 'work')\n"
         "outbox_dir = os.path.join(ROOT, 'outbox')\n"
         "status_path = os.path.join(work_dir, 'status.json')\n"
@@ -2198,6 +2342,7 @@ def _render_detached_launcher_script(
         "    'R33_RUN_KEY': RUN_KEY,\n"
         "    'R33_COHORT_ID': COHORT_ID,\n"
         "    'R33_RUN_MODE': RUN_MODE,\n"
+        "    'R33_GPU_TYPE': GPU_TYPE,\n"
         "})\n"
         "_sha_cache = {}\n"
         "def _scan_outbox():\n"
@@ -2258,7 +2403,7 @@ def _render_detached_launcher_script(
         "            state = 'killed_max_wall'\n"
         "            rc = 124\n"
         "            _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
-        "                           'state': state, 'pid': proc.pid, 'started_at': started_iso,\n"
+        "                           'gpu_type': GPU_TYPE, 'state': state, 'pid': proc.pid, 'started_at': started_iso,\n"
         "                           'updated_at': now_iso, 'last_progress_at': last_progress_iso,\n"
         "                           'elapsed_s': round(elapsed, 3), 'max_vm_wall_s': MAX_VM_WALL_S,\n"
         "                           'completed_tasks': [f['path'] for f in cur_files],\n"
@@ -2269,14 +2414,14 @@ def _render_detached_launcher_script(
         "            state = 'completed' if rc == 0 else 'failed'\n"
         "            cur_files = _scan_outbox()\n"
         "            _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
-        "                           'state': state, 'pid': proc.pid, 'started_at': started_iso,\n"
+        "                           'gpu_type': GPU_TYPE, 'state': state, 'pid': proc.pid, 'started_at': started_iso,\n"
         "                           'updated_at': now_iso, 'last_progress_at': last_progress_iso,\n"
         "                           'elapsed_s': round(elapsed, 3), 'max_vm_wall_s': MAX_VM_WALL_S,\n"
         "                           'completed_tasks': [f['path'] for f in cur_files],\n"
         "                           'outbox_files': cur_files, 'exit_code': rc})\n"
         "            break\n"
         "        _write_status({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE,\n"
-        "                       'state': 'running', 'pid': proc.pid, 'started_at': started_iso,\n"
+        "                       'gpu_type': GPU_TYPE, 'state': 'running', 'pid': proc.pid, 'started_at': started_iso,\n"
         "                       'updated_at': now_iso, 'last_progress_at': last_progress_iso,\n"
         "                       'elapsed_s': round(elapsed, 3), 'max_vm_wall_s': MAX_VM_WALL_S,\n"
         "                       'completed_tasks': [f['path'] for f in cur_files],\n"
@@ -2292,24 +2437,24 @@ def _render_detached_launcher_script(
         "try:\n"
         "    _lfd = os.open(launch_lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)\n"
         "except FileExistsError:\n"
-        "    print(json.dumps({'ok': True, 'already_launched': True, 'run_key': RUN_KEY, 'status_path': os.path.join(work_dir, 'status.json')}), flush=True)\n"
+        "    print(json.dumps({'ok': True, 'already_launched': True, 'run_key': RUN_KEY, 'gpu_type': GPU_TYPE, 'status_path': os.path.join(work_dir, 'status.json')}), flush=True)\n"
         "    sys.exit(0)\n"
         "try:\n"
         "    with os.fdopen(_lfd, 'w', encoding='utf-8') as lfh:\n"
-        "        json.dump({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE, 'launched_at_epoch': time.time()}, lfh, sort_keys=True)\n"
+        "        json.dump({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE, 'gpu_type': GPU_TYPE, 'launched_at_epoch': time.time()}, lfh, sort_keys=True)\n"
         "        lfh.flush()\n"
         "        os.fsync(lfh.fileno())\n"
         "except Exception:\n"
         "    try: os.remove(launch_lock_path)\n"
         "    except OSError: pass\n"
         "    raise\n"
-        "print(json.dumps({'heartbeat': True, 'run_id': RUN_KEY, 'phase': 'start', 'elapsed_s': 0.0}), flush=True)\n"
+        "print(json.dumps({'heartbeat': True, 'run_id': RUN_KEY, 'phase': 'start', 'elapsed_s': 0.0, 'gpu_type': GPU_TYPE}), flush=True)\n"
         "with open(os.path.join(work_dir, 'supervisor.log'), 'w', encoding='utf-8') as s_out:\n"
         "    sup = subprocess.Popen(\n"
-        "        [sys.executable, supervisor_path, ROOT, RUN_KEY, COHORT_ID, RUN_MODE, PRODUCER_SHA, str(MAX_VM_WALL_S), json.dumps(ENTRYPOINT)],\n"
+        "        [sys.executable, supervisor_path, ROOT, RUN_KEY, COHORT_ID, RUN_MODE, PRODUCER_SHA, str(MAX_VM_WALL_S), json.dumps(ENTRYPOINT), GPU_TYPE],\n"
         "        stdin=subprocess.DEVNULL, stdout=s_out, stderr=subprocess.STDOUT, start_new_session=True\n"
         "    )\n"
-        "print(json.dumps({'ok': True, 'run_key': RUN_KEY, 'supervisor_pid': sup.pid, 'status_path': os.path.join(work_dir, 'status.json')}), flush=True)\n"
+        "print(json.dumps({'ok': True, 'run_key': RUN_KEY, 'gpu_type': GPU_TYPE, 'supervisor_pid': sup.pid, 'status_path': os.path.join(work_dir, 'status.json')}), flush=True)\n"
         "sys.exit(0)\n"
     )
 
@@ -2633,6 +2778,7 @@ class R33ColabRunner:
         self._public_api_boot_requested_mono: float | None = None
         self._public_api_boot_requested_iso: str | None = None
         self._public_api_in_hook: bool = False
+        self._actual_gpu_type: str | None = None
 
         if self.config.boot_backend == "public_api":
             self.transport.use_public_api = True
@@ -4218,7 +4364,7 @@ class R33ColabRunner:
                 now_utc=self.now_fn().astimezone(timezone.utc),
                 card_id=boot_card_label,
                 run_key=self.config.run_key,
-                accelerator=ALLOWED_GPU_TYPE,
+                accelerator=self.config.gpu_type,
                 transport=eff_transport,
                 abuse_signal=abuse_signal,
                 reason=safe_reason,
@@ -4596,7 +4742,7 @@ class R33ColabRunner:
                                 runtime_id=rt_short_id,
                                 reason="stopped",
                                 card_id=str(self.config.boot_card_id or self.config.run_key or "702"),
-                                accelerator=ALLOWED_GPU_TYPE,
+                                accelerator=self.config.gpu_type,
                                 transport="public_api",
                                 now_utc=self.now_fn().astimezone(timezone.utc),
                             )
@@ -5566,11 +5712,14 @@ class R33ColabRunner:
                 wall_s = min(float(self.config.max_vm_wall_s), elapsed_s)
 
         sibling_prior_cu = float(session_doc.get("sibling_prior_cu") or 0.0)
+        raw_sess_gpu = session_doc.get("gpu_type") or self.config.gpu_type
+        sess_gpu_type = raw_sess_gpu if isinstance(raw_sess_gpu, str) and raw_sess_gpu in ("A100", "L4") else self.config.gpu_type
         meter = DualCuMeter(
             stage_cu_cap=stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=prior_run_cu,
             sibling_prior_cu=sibling_prior_cu,
+            gpu_type=sess_gpu_type,
             foreign_sessions_present=bool(session_doc.get("foreign_sessions_present")),
         )
         chk = meter.evaluate(wall_s=wall_s, current_usage=current_usage)
@@ -5888,6 +6037,110 @@ class R33ColabRunner:
                     self._log(f"orphan_cleanup_verify_failed:{verify_exc}")
         return own_targets, foreign_sessions, unconfirmed_unnamed
 
+    def _acquire_session_via_public_api_with_wait(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        session_name: str,
+        state: dict[str, Any],
+        **kwargs: Any,
+    ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
+        """Card #996 §1.5: retry `GpuUnavailableError` every 45 min, at most 8 boots, then give up.
+
+        Only a verified "no VM was created" capacity refusal is retried. 403/abuse, unconfirmed VMs,
+        GPU mismatch and every other error propagate on the first occurrence.
+        """
+        max_attempts = self.config.effective_gpu_wait_max_attempts
+        interval_s = self.config.effective_gpu_wait_poll_interval_s
+        attempt = 0
+        cooldown_waits = 0
+        grant_id: str | None = None
+
+        def wait(total_s: float, wait_detail: str) -> None:
+            slept = 0.0
+            while slept < total_s:
+                # Controller marks the runner stale after 30 min without a heartbeat.
+                try:
+                    self.heartbeat_writer.write(
+                        cohort_id=self.config.cohort_id,
+                        stage=STAGE_WAITING_GPU_CAPACITY,
+                        run_key=self.config.run_key,
+                        authorized_at=auth_grant.authorized_at,
+                        cu_used=float(state.get("cumulative_cu") or 0.0),
+                        detail=wait_detail,
+                    )
+                except Exception as hb_exc:
+                    self._log(f"gpu_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+                step_s = min(900.0, total_s - slept)
+                self.sleep_fn(step_s)
+                slept += step_s
+
+        while True:
+            attempt += 1
+            detail = ""
+            quota_used_up = False
+            try:
+                return self._acquire_session_via_public_api(
+                    auth_grant=auth_grant,
+                    session_name=session_name,
+                    state=state,
+                    consumed_grant_id=grant_id,
+                    **kwargs,
+                )
+            except GpuUnavailableError as exc:
+                detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+            except BootDailyCapExceededError as exc:
+                # Card #996 CR r2: Even when today's 8/8 boot quota was already exhausted before
+                # attempt 1, return `gpu_unavailable` (0 POSTs, grant unconsumed) so the batch
+                # falls back to Modal cleanly instead of marking `failed`.
+                attempt -= 1
+                quota_used_up = True
+                detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+            except BootCooldownActiveError as exc:
+                # Another card booted < 30 min ago. No request was sent, so this is not one of our attempts.
+                # Every wait needs a new boot by someone else, so the daily cap bounds the loop.
+                if isinstance(exc, BootClockRollbackError) or cooldown_waits >= int(self.config.boot_daily_cap):
+                    raise
+                cooldown_waits += 1
+                attempt -= 1
+                snap = read_boot_ledger_snapshot(
+                    resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger),
+                    now_utc=self.now_fn().astimezone(timezone.utc),
+                )
+                elapsed_s = (
+                    (self.now_fn().astimezone(timezone.utc) - snap.last_attempt_utc).total_seconds()
+                    if snap.last_attempt_utc is not None
+                    else 0.0
+                )
+                wait(
+                    max(1.0, float(self.config.boot_cooldown_s) - elapsed_s + 1.0),
+                    f"boot_cooldown_wait_{cooldown_waits}:{self.config.gpu_type}",
+                )
+                continue
+            grant_id = auth_grant.grant_id
+            event = {
+                "backend": "public_api",
+                "gpu_type": self.config.gpu_type,
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "detail": detail,
+            }
+            if quota_used_up or attempt >= max_attempts:
+                append_ledger_event(
+                    self.config.run_dir, STATUS_GPU_UNAVAILABLE, event, extra_secrets=self._extra_secrets
+                )
+                self._emit_alert(
+                    code=STATUS_GPU_UNAVAILABLE,
+                    message=f"gpu_unavailable:{self.config.gpu_type}:after_{attempt}_attempts:{detail}",
+                    session_name=session_name,
+                    details=event,
+                )
+                return False, None, None, 0.0
+            append_ledger_event(
+                self.config.run_dir, "gpu_unavailable_retry_wait", event, extra_secrets=self._extra_secrets
+            )
+            wait(interval_s, f"gpu_unavailable_attempt_{attempt}:{self.config.gpu_type}")
+
     def _acquire_session_via_public_api(
         self,
         *,
@@ -5898,6 +6151,7 @@ class R33ColabRunner:
         remote_outbox_dir: str,
         remote_receipt_path: str,
         stage_cu_cap: float | None = None,
+        consumed_grant_id: str | None = None,
     ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
         """Acquire a single L4 standard VM via official Colab Public API (Card #702 SPEC §3.1, §3.2, §3.8, §3.9).
 
@@ -5924,7 +6178,7 @@ class R33ColabRunner:
                 boot_ledger_path,
                 now_utc=self.now_fn().astimezone(timezone.utc),
                 transport="public_api",
-                accelerator=ALLOWED_GPU_TYPE,
+                accelerator=self.config.gpu_type,
                 daily_cap=int(self.config.boot_daily_cap),
                 cooldown_s=float(self.config.boot_cooldown_s),
             )
@@ -6092,7 +6346,7 @@ class R33ColabRunner:
             sessions_store_path=self._public_api_sessions_store_path(),
             boot_attempts_ledger=boot_ledger_path,
             card_id=boot_card_label,
-            accelerator=ALLOWED_GPU_TYPE,
+            accelerator=self.config.gpu_type,
             notification_card_issue_number=self.config.public_api_watchdog_card_issue_number,
             notification_board_repo=self.config.public_api_watchdog_board_repo,
             notification_gh_bin=self.config.public_api_watchdog_gh_bin,
@@ -6191,7 +6445,7 @@ class R33ColabRunner:
                     now_utc=self.now_fn().astimezone(timezone.utc),
                     card=boot_card_label,
                     run_key=self.config.run_key,
-                    machine_type=ALLOWED_GPU_TYPE,
+                    machine_type=self.config.gpu_type,
                     backend="public_api",
                     runtime_id=runtime_id,
                     attempt_id=boot_attempt_id,
@@ -6218,6 +6472,8 @@ class R33ColabRunner:
             state["pending_session"] = {
                 "session_name": session_name,
                 "boot_backend": "public_api",
+                "gpu_type": self.config.gpu_type,
+                "requested_gpu_type": self.config.gpu_type,
                 "runtime_id": runtime_id,
                 "runtime_name": runtime_name,
                 "endpoint": runtime_id,
@@ -6241,7 +6497,8 @@ class R33ColabRunner:
             self._save_state(state)
 
             # Single-use grant (D5 + SPEC §5.4: at most 1 VM, no auto-retry).
-            grant_id = self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+            # Capacity retries (Card #996 §1.5) stay under the grant consumed by the first boot.
+            grant_id = consumed_grant_id or self._consume_grant_persisted(auth_grant=auth_grant, state=state)
 
             runtime: Any = None
             recovered_via_get = False
@@ -6249,10 +6506,109 @@ class R33ColabRunner:
                 runtime, recovered_via_get = client.create_runtime(
                     request_id=request_id,
                     runtime_id=runtime_id,
-                    accelerator=pub.PUBLIC_API_ACCELERATOR_L4,
-                    variant=pub.PUBLIC_API_VARIANT_L4,
-                    shape=pub.PUBLIC_API_SHAPE_STANDARD,
+                    accelerator=self.config.gpu_type,
+                    variant=PUBLIC_API_VARIANT_GPU,
+                    shape=PUBLIC_API_SHAPE_STANDARD,
+                    allowed_specs=public_api_allowed_specs_for_gpu(self.config.gpu_type),
                 )
+            except pub.PublicApiSpecMismatchError as mismatch_exc:
+                # Card #996 §1.2: Requested GPU (e.g. A100) but received a different GPU ->
+                # immediately shut down (already attempted by Public API client, verify if needed),
+                # keep the 1 boot attempt recorded in boot_attempts.jsonl, emit `gpu_type_mismatch`,
+                # and NEVER fall back to L4!
+                with shield_termination_signals():
+                    mismatch_detail = _redact_secrets(
+                        f"gpu_type_mismatch:requested={self.config.gpu_type}:{mismatch_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    del_verified = bool(getattr(mismatch_exc, "deleted_verified", False))
+                    mismatched_rt_id = str(getattr(mismatch_exc, "runtime_id", "") or runtime_id)
+                    if not del_verified:
+                        try:
+                            vstop_mm = self._stop_and_verify_public_api_gone(
+                                session_name,
+                                runtime_id=mismatched_rt_id,
+                                watchdog_state_path=watchdog_state_path,
+                            )
+                            del_verified = bool(vstop_mm.verified)
+                        except Exception:
+                            del_verified = False
+                    else:
+                        wd.disarm_watchdog_state(
+                            watchdog_state_path,
+                            reason="gpu_type_mismatch_deleted_verified",
+                            unload_with_launchctl=(
+                                sys.platform == "darwin" and bool(self.config.public_api_watchdog_launchd)
+                            ),
+                        )
+                        try:
+                            if boot_ledger_path.is_file():
+                                record_machine_stopped(
+                                    boot_ledger_path,
+                                    attempt_id=reserved_boot.attempt_id,
+                                    runtime_id=mismatched_rt_id,
+                                    reason="stopped",
+                                    card_id=boot_card_label,
+                                    accelerator=self.config.gpu_type,
+                                    transport="public_api",
+                                    now_utc=self.now_fn().astimezone(timezone.utc),
+                                )
+                        except Exception:
+                            pass
+                    try:
+                        record_boot_attempt_outcome(
+                            reserved_boot,
+                            now_utc=self.now_fn().astimezone(timezone.utc),
+                            status="gpu_type_mismatch",
+                            result=mismatch_detail,
+                            outcome=("stopped" if del_verified else None),
+                            blocked=False,
+                        )
+                    except Exception:
+                        pass
+                    if del_verified:
+                        state["pending_session"] = None
+                        self._save_state(state)
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "gpu_type_mismatch",
+                        {
+                            "backend": "public_api",
+                            "runtime_id": mismatched_rt_id,
+                            "session_name": session_name,
+                            "requested_gpu_type": self.config.gpu_type,
+                            "deleted_verified": del_verified,
+                            "detail": mismatch_detail,
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    self._emit_alert(
+                        code="gpu_type_mismatch",
+                        message=mismatch_detail,
+                        session_name=session_name,
+                        details={
+                            "backend": "public_api",
+                            "runtime_id": mismatched_rt_id,
+                            "requested_gpu_type": self.config.gpu_type,
+                            "deleted_verified": del_verified,
+                        },
+                        write_ledger=False,
+                    )
+                    if not del_verified:
+                        self._record_unconfirmed_vm_and_raise(
+                            state=state,
+                            session_name=session_name,
+                            endpoints=[mismatched_rt_id],
+                            path="create_error",
+                            reason=f"{mismatch_detail}:delete_unverified",
+                            authorized_at=auth_grant.authorized_at,
+                            cause=mismatch_exc,
+                        )
+                    raise GpuTypeMismatchError(
+                        mismatch_detail,
+                        requested_gpu_type=self.config.gpu_type,
+                        actual_gpu_type=None,
+                    ) from mismatch_exc
             except BaseException as boot_exc:
                 # CR r2 F1 + CR r1 F2 + Suggestion 2 + Wei 12/26 AQ Rule 5:
                 # 1. ONLY direct `POST /v1beta/runtimes` 4xx rejection (`post_rejected=True`,
@@ -6356,6 +6712,8 @@ class R33ColabRunner:
                                 },
                             )
                             raise BootAbuseBlockedError(msg, abuse_signal=abuse_signal) from boot_exc
+                        if _is_public_api_capacity_error(boot_exc):
+                            raise GpuUnavailableError(f"public_api_{boot_err_summary}") from boot_exc
                         raise boot_exc
 
                     settle_window_s = max(0.0, float(self.config.public_api_boot_settle_window_s))
@@ -6468,6 +6826,117 @@ class R33ColabRunner:
                         except Exception:
                             pass
                     else:
+                        # Card #996 SA Rule 1 (2026-12-27): HTTP 503 after 5-min settle window:
+                        # 1. Readable `list_runtimes()`, 0 own machines, no abuse/block wording ->
+                        #    treat like 429 capacity refusal (disarm watchdog, record
+                        #    `machine_stopped(confirmed_absent)` in shared boot_attempts.jsonl while
+                        #    keeping the boot_attempt counted toward 8/day & 30m cooldown, clear
+                        #    pending_session, raise `GpuUnavailableError` for shared 45m x max-8 retry).
+                        # 2. Own machine present in `list_runtimes()` -> NEVER open a 2nd VM;
+                        #    fall through to existing defensive-DELETE + armed-watchdog + `UnconfirmedVmError`.
+                        # 3. `list_runtimes()` unreadable or any 403/abuse wording -> full stop for human
+                        #    verification (403/abuse persists `global_block`); fall through unchanged.
+                        listed_runtimes_after_503: list[dict[str, Any]] | None = None
+                        list_after_503_err: str | None = None
+                        own_in_list_after_503: list[str] = []
+                        if _is_public_api_503_error(boot_exc) and not isinstance(boot_exc, KeyboardInterrupt):
+                            extra_503_abuse = (
+                                abuse_signal
+                                if abuse_signal is not None
+                                else _detect_503_block_or_abuse_signal(boot_exc)
+                            )
+                            if extra_503_abuse is not None and abuse_signal is None:
+                                abuse_signal = extra_503_abuse
+                                ok_p, p_err = self._record_global_block_or_alert(
+                                    abuse_signal=extra_503_abuse,
+                                    reason=f"boot_503_abuse:{boot_err_summary}",
+                                    session_name=session_name,
+                                    backend="public_api",
+                                    attempt_id=reserved_boot.attempt_id,
+                                    phase="boot_503_abuse",
+                                )
+                                if not ok_p:
+                                    block_persisted_ok = False
+                                    block_persist_err = p_err
+
+                            if abuse_signal is None:
+                                try:
+                                    listed_runtimes_after_503 = client.list_runtimes()
+                                except Exception as list_exc:
+                                    list_after_503_err = _redact_secrets(
+                                        f"{type(list_exc).__name__}:{list_exc}",
+                                        extra_secrets=self._extra_secrets,
+                                    )
+                                    list_abuse = detect_boot_abuse_signal(list_exc)
+                                    if list_abuse is not None and abuse_signal is None:
+                                        abuse_signal = list_abuse
+                                        ok_p, p_err = self._record_global_block_or_alert(
+                                            abuse_signal=list_abuse,
+                                            reason=f"settle_503_list_runtimes:{list_after_503_err}",
+                                            session_name=session_name,
+                                            backend="public_api",
+                                            attempt_id=reserved_boot.attempt_id,
+                                            phase="settle_503_list_runtimes",
+                                        )
+                                        if not ok_p:
+                                            block_persisted_ok = False
+                                            block_persist_err = p_err
+                                else:
+                                    for item in listed_runtimes_after_503:
+                                        ep = (
+                                            str(item.get("endpoint") or item.get("name") or "")
+                                            .removeprefix("runtimes/")
+                                            .strip()
+                                        )
+                                        own_in_list_after_503.append(ep or "<unnamed_runtime>")
+
+                                    if not own_in_list_after_503:
+                                        absent_recorded = False
+                                        try:
+                                            record_machine_stopped(
+                                                boot_ledger_path,
+                                                attempt_id=reserved_boot.attempt_id,
+                                                runtime_id=runtime_id,
+                                                reason="confirmed_absent",
+                                                card_id=boot_card_label,
+                                                accelerator=self.config.gpu_type,
+                                                transport="public_api",
+                                                now_utc=self.now_fn().astimezone(timezone.utc),
+                                            )
+                                            absent_recorded = True
+                                        except Exception as absent_exc:
+                                            list_after_503_err = _redact_secrets(
+                                                f"record_confirmed_absent_failed:{type(absent_exc).__name__}:{absent_exc}",
+                                                extra_secrets=self._extra_secrets,
+                                            )
+                                        if absent_recorded:
+                                            wd.disarm_watchdog_state(
+                                                watchdog_state_path,
+                                                reason="boot_503_confirmed_absent_capacity",
+                                                unload_with_launchctl=(
+                                                    sys.platform == "darwin"
+                                                    and bool(self.config.public_api_watchdog_launchd)
+                                                ),
+                                            )
+                                            state["pending_session"] = None
+                                            self._save_state(state)
+                                            append_ledger_event(
+                                                self.config.run_dir,
+                                                "public_api_boot_503_confirmed_absent_capacity",
+                                                {
+                                                    "runtime_id": runtime_id,
+                                                    "session_name": session_name,
+                                                    "settle_window_s": settle_window_s,
+                                                    "settle_polls": settle_polls,
+                                                    "list_runtimes_count": 0,
+                                                    "error": boot_err_summary,
+                                                },
+                                                extra_secrets=self._extra_secrets,
+                                            )
+                                            raise GpuUnavailableError(
+                                                f"public_api_503_confirmed_absent:{boot_err_summary}"
+                                            ) from boot_exc
+
                         # Full 5-min settle finished without attaching -> send ONE defensive DELETE,
                         # KEEP pending_session & KEEP watchdog armed until 3h deadline, mark unconfirmed!
                         defensive_del_err: str | None = None
@@ -6503,6 +6972,8 @@ class R33ColabRunner:
                                 "settle_polls": settle_polls,
                                 "saw_get_error": saw_get_error,
                                 "last_get_error": last_get_err,
+                                "list_runtimes_error": list_after_503_err,
+                                "list_runtimes_present": list(own_in_list_after_503),
                                 "defensive_delete_error": defensive_del_err,
                                 "watchdog_kept_armed": True,
                                 "abuse_signal": abuse_signal,
@@ -6514,6 +6985,8 @@ class R33ColabRunner:
                             f"public_api_boot_uncertain_after_{int(settle_window_s)}s_settle"
                             f":original={type(boot_exc).__name__}:{boot_exc}"
                             + (f":get_error={last_get_err}" if last_get_err else ":get_status=404")
+                            + (f":list_error={list_after_503_err}" if list_after_503_err else "")
+                            + (f":own_runtimes_present={own_in_list_after_503}" if own_in_list_after_503 else "")
                             + (f":BLOCKED:abuse_signal={abuse_signal}" if abuse_signal else "")
                         )
                         self._record_unconfirmed_vm_and_raise(
@@ -6567,11 +7040,15 @@ class R33ColabRunner:
                     )
 
                 with shield_termination_signals():
+                    actual_rt_gpu = normalize_gpu_name_to_type(runtime.accelerator) or self.config.gpu_type
+                    self._actual_gpu_type = actual_rt_gpu
                     state["pending_session"] = None
                     state["last_session_started_at"] = boot_requested_iso
                     state["active_session"] = {
                         "session_name": session_name,
                         "boot_backend": "public_api",
+                        "gpu_type": actual_rt_gpu,
+                        "requested_gpu_type": self.config.gpu_type,
                         "runtime_id": runtime.endpoint,
                         "runtime_name": runtime.name,
                         "endpoint": runtime.endpoint,
@@ -6633,11 +7110,13 @@ class R33ColabRunner:
         return True, grant_id, usage_baseline, boot_requested_mono
 
     def _run_public_api_l4_warmup(self, session_name: str) -> str:
-        """SPEC §3.6: Run `nvidia-smi` warmup up to 3 attempts (90s each, 20s gap) verifying L4 GPU.
+        """SPEC §3.6 & Card #996 §1.2: Run `nvidia-smi` warmup up to 3 attempts verifying requested GPU.
 
-        If all attempts fail or GPU is not L4, raises `RunnerError` so `finally:` shuts down via
-        API `DELETE`, stops, and reports (NEVER boots a second VM).
+        If GPU differs from `self.config.gpu_type` (e.g. requested A100 got L4), emits
+        `gpu_type_mismatch` and raises `GpuTypeMismatchError` so `finally:` immediately shuts down
+        the VM (NEVER falls back to L4 and NEVER boots a second VM).
         """
+        expected_gpu = self.config.gpu_type
         max_attempts = max(1, int(self.config.public_api_warmup_max_attempts))
         timeout_s = max(1.0, float(self.config.public_api_warmup_timeout_s))
         retry_delay_s = max(0.0, float(self.config.public_api_warmup_retry_delay_s))
@@ -6676,14 +7155,45 @@ class R33ColabRunner:
             else:
                 parsed = _parse_last_json_obj(out) or {}
                 gpu_name = str(parsed.get("gpu_name") or out or "").strip()
-                if rc == 0 and parsed.get("ok") is True:
-                    if "L4" not in gpu_name.upper():
-                        raise RunnerError(
-                            _redact_secrets(
-                                f"public_api_warmup_wrong_gpu:expected=L4:actual={gpu_name}",
-                                extra_secrets=self._extra_secrets,
-                            )
+                actual_gpu = normalize_gpu_name_to_type(gpu_name)
+                if rc == 0 and (parsed.get("ok") is True or actual_gpu is not None):
+                    if actual_gpu != expected_gpu:
+                        mismatch_msg = _redact_secrets(
+                            f"gpu_type_mismatch:public_api_warmup_wrong_gpu"
+                            f":expected={expected_gpu}:actual={actual_gpu or gpu_name}:gpu_name={gpu_name}",
+                            extra_secrets=self._extra_secrets,
                         )
+                        append_ledger_event(
+                            self.config.run_dir,
+                            "gpu_type_mismatch",
+                            {
+                                "phase": "public_api_warmup",
+                                "runtime_id": self._public_api_runtime_id,
+                                "session_name": session_name,
+                                "requested_gpu_type": expected_gpu,
+                                "actual_gpu_type": actual_gpu,
+                                "gpu_name": gpu_name,
+                            },
+                            extra_secrets=self._extra_secrets,
+                        )
+                        self._emit_alert(
+                            code="gpu_type_mismatch",
+                            message=mismatch_msg,
+                            session_name=session_name,
+                            details={
+                                "phase": "public_api_warmup",
+                                "requested_gpu_type": expected_gpu,
+                                "actual_gpu_type": actual_gpu,
+                                "gpu_name": gpu_name,
+                            },
+                            write_ledger=False,
+                        )
+                        raise GpuTypeMismatchError(
+                            mismatch_msg,
+                            requested_gpu_type=expected_gpu,
+                            actual_gpu_type=actual_gpu or gpu_name,
+                        )
+                    self._actual_gpu_type = actual_gpu
                     append_ledger_event(
                         self.config.run_dir,
                         "public_api_warmup_ok",
@@ -6691,20 +7201,7 @@ class R33ColabRunner:
                             "runtime_id": self._public_api_runtime_id,
                             "session_name": session_name,
                             "attempt": attempt,
-                            "gpu_name": gpu_name,
-                            "elapsed_s": round(elapsed, 3),
-                        },
-                        extra_secrets=self._extra_secrets,
-                    )
-                    return gpu_name
-                if rc == 0 and "L4" in gpu_name.upper():
-                    append_ledger_event(
-                        self.config.run_dir,
-                        "public_api_warmup_ok",
-                        {
-                            "runtime_id": self._public_api_runtime_id,
-                            "session_name": session_name,
-                            "attempt": attempt,
+                            "gpu_type": actual_gpu,
                             "gpu_name": gpu_name,
                             "elapsed_s": round(elapsed, 3),
                         },
@@ -6724,6 +7221,8 @@ class R33ColabRunner:
                 extra_secrets=self._extra_secrets,
             )
         )
+
+    _run_public_api_gpu_warmup = _run_public_api_l4_warmup
 
     def _check_remote_unpack_done(
         self,
@@ -6835,7 +7334,7 @@ class R33ColabRunner:
           `UnconfirmedVmError`.
         """
         if self.config.boot_backend == "public_api":
-            return self._acquire_session_via_public_api(
+            return self._acquire_session_via_public_api_with_wait(
                 auth_grant=auth_grant,
                 session_name=session_name,
                 state=state,
@@ -6969,11 +7468,16 @@ class R33ColabRunner:
             baseline_active_assignments = 0
 
         wait_start = self.monotonic_fn()
-        max_retries = (
-            max(0, int(self.config.l4_wait_max_seconds // self.config.l4_wait_poll_interval_s))
-            if self.config.l4_wait_poll_interval_s > 0
+        wait_poll_interval_s = self.config.effective_gpu_wait_poll_interval_s
+        wait_max_seconds = self.config.effective_gpu_wait_max_seconds
+        wait_max_attempts = self.config.effective_gpu_wait_max_attempts
+        retries_by_time = (
+            max(0, int(wait_max_seconds // wait_poll_interval_s))
+            if wait_poll_interval_s > 0
             else 0
         )
+        max_total_attempts = min(wait_max_attempts, retries_by_time + 1)
+        max_retries = max(0, max_total_attempts - 1)
         attempt = 0
         effective_stage_cu_cap = (
             float(stage_cu_cap) if stage_cu_cap is not None else float(self.config.stage_cu_cap)
@@ -7236,7 +7740,7 @@ class R33ColabRunner:
                         now_utc=attempt_now,
                         card=boot_card_label_cli,
                         run_key=self.config.run_key,
-                        machine_type=ALLOWED_GPU_TYPE,
+                        machine_type=self.config.gpu_type,
                         backend="cli",
                         daily_cap=int(self.config.boot_daily_cap),
                         cooldown_s=float(self.config.boot_cooldown_s),
@@ -7258,6 +7762,8 @@ class R33ColabRunner:
 
                 state["pending_session"] = {
                     "session_name": session_name,
+                    "gpu_type": self.config.gpu_type,
+                    "requested_gpu_type": self.config.gpu_type,
                     "grant_id": auth_grant.grant_id,
                     "attempt": attempt,
                     "started_at_iso": attempt_started_iso,
@@ -7273,7 +7779,7 @@ class R33ColabRunner:
                 self._save_state(state)
 
                 try:
-                    create_res = self.transport.create_session(session_name, gpu_type=ALLOWED_GPU_TYPE)
+                    create_res = self.transport.create_session(session_name, gpu_type=self.config.gpu_type)
                 except (SessionCreationInterruptedError, KeyboardInterrupt) as intr_exc:
                     try:
                         record_boot_attempt_outcome(
@@ -7488,13 +7994,13 @@ class R33ColabRunner:
                             stop_error=None,
                         ) from intr_exc
 
-                except L4UnavailableError as exc:
+                except GpuUnavailableError as exc:
                     cli_abuse_sig = detect_boot_abuse_signal(exc)
                     try:
                         record_boot_attempt_outcome(
                             reserved_cli_boot,
                             now_utc=self.now_fn().astimezone(timezone.utc),
-                            status=("blocked" if cli_abuse_sig else "l4_unavailable"),
+                            status=("blocked" if cli_abuse_sig else STATUS_GPU_UNAVAILABLE),
                             result=_redact_secrets(
                                 f"{type(exc).__name__}:{exc}",
                                 extra_secrets=self._extra_secrets,
@@ -7746,7 +8252,10 @@ class R33ColabRunner:
                             float(usage_after.usage_rate_hourly or 0.0),
                             float(usage_baseline.usage_rate_hourly or 0.0) if usage_baseline is not None else 0.0,
                         )
-                        foreign_rate_cu_per_hr = max(L4_CU_PER_HOUR * foreign_count, reported_rate)
+                        foreign_rate_cu_per_hr = max(
+                            resolve_gpu_cu_per_hour(self.config.gpu_type) * foreign_count,
+                            reported_rate,
+                        )
                         foreign_burn_allowance_cu: float | None = round(
                             compute_wall_cu(elapsed_since_baseline_s, rate_cu_per_hour=foreign_rate_cu_per_hr)
                             + (0.5 * foreign_count),
@@ -7823,53 +8332,72 @@ class R33ColabRunner:
                         )
                         raise D9RetryReadbackViolationError(clean_msg) from exc
 
-                    # Verified 0 unexpected active sessions and no unexpected CU charged -> grant NOT consumed; eligible for D9 wait retry.
+                    # Verified 0 unexpected active sessions and no unexpected CU charged -> grant NOT consumed; eligible for wait retry.
                     self._log(
-                        f"l4_unavailable_readback_clean:attempt={attempt}"
+                        f"gpu_unavailable_readback_clean:gpu_type={self.config.gpu_type}:attempt={attempt}"
                         f":unexpected_sessions=0:cu_delta={delta}"
                         f":foreign_sessions_present={foreign_sessions_present}"
                     )
                     append_ledger_event(
                         self.config.run_dir,
-                        "l4_unavailable_retry_wait",
-                        {"attempt": attempt, "max_retries": max_retries, "detail": str(exc)},
+                        "gpu_unavailable_retry_wait",
+                        {
+                            "gpu_type": self.config.gpu_type,
+                            "attempt": attempt,
+                            "max_retries": max_retries,
+                            "detail": str(exc),
+                        },
                         extra_secrets=self._extra_secrets,
                     )
-                    # S3: Waiting heartbeat is best-effort so transient GCS outage never aborts 6h wait or leaks pending_session.
+                    # S3: Waiting heartbeat is best-effort so transient GCS outage never aborts wait or leaks pending_session.
                     try:
                         self.heartbeat_writer.write(
                             cohort_id=self.config.cohort_id,
-                            stage="waiting_l4_capacity",
+                            stage=STAGE_WAITING_GPU_CAPACITY,
                             run_key=self.config.run_key,
                             authorized_at=auth_grant.authorized_at,
                             cu_used=float(state.get("cumulative_cu") or 0.0),
-                            detail=f"l4_unavailable_attempt_{attempt}",
+                            detail=f"gpu_unavailable_attempt_{attempt}:{self.config.gpu_type}",
                         )
                     except Exception as hb_exc:
-                        self._log(f"l4_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+                        self._log(f"gpu_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
 
                     elapsed = self.monotonic_fn() - wait_start
                     retries_done = attempt - 1
-                    if elapsed >= self.config.l4_wait_max_seconds or retries_done >= max_retries:
+                    if elapsed >= wait_max_seconds or retries_done >= max_retries:
                         state["pending_session"] = None
                         self._save_state(state)
-                        self._log(f"l4_unavailable_6h:elapsed_s={round(elapsed, 1)}:attempts={attempt}")
+                        self._log(
+                            f"{STATUS_GPU_UNAVAILABLE}:gpu_type={self.config.gpu_type}"
+                            f":elapsed_s={round(elapsed, 1)}:attempts={attempt}"
+                        )
                         self._emit_alert(
-                            code="l4_unavailable_6h",
-                            message=f"l4_unavailable_after_{attempt}_attempts_{round(elapsed, 1)}s",
+                            code=STATUS_GPU_UNAVAILABLE,
+                            message=(
+                                f"gpu_unavailable:{self.config.gpu_type}"
+                                f":after_{attempt}_attempts_{round(elapsed, 1)}s"
+                            ),
                             session_name=session_name,
-                            details={"elapsed_s": round(elapsed, 3), "attempts": attempt},
+                            details={
+                                "gpu_type": self.config.gpu_type,
+                                "elapsed_s": round(elapsed, 3),
+                                "attempts": attempt,
+                            },
                         )
                         append_ledger_event(
                             self.config.run_dir,
-                            "l4_unavailable_6h",
-                            {"elapsed_s": round(elapsed, 3), "attempts": attempt},
+                            STATUS_GPU_UNAVAILABLE,
+                            {
+                                "gpu_type": self.config.gpu_type,
+                                "elapsed_s": round(elapsed, 3),
+                                "attempts": attempt,
+                            },
                             extra_secrets=self._extra_secrets,
                         )
                         return False, None, usage_baseline, 0.0
 
-                    remaining = max(0.0, self.config.l4_wait_max_seconds - elapsed)
-                    sleep_s = min(self.config.l4_wait_poll_interval_s, remaining)
+                    remaining = max(0.0, wait_max_seconds - elapsed)
+                    sleep_s = min(wait_poll_interval_s, remaining)
                     if sleep_s > 0.0:
                         try:
                             self.sleep_fn(sleep_s)
@@ -8053,23 +8581,117 @@ class R33ColabRunner:
                         ) from exc
                     raise
 
-                # `colab new` succeeded: record outcome, consume grant, persist `active_session`.
-                try:
-                    record_boot_attempt_outcome(
-                        reserved_cli_boot,
-                        now_utc=self.now_fn().astimezone(timezone.utc),
-                        status="succeeded",
-                        result="ok",
-                        blocked=False,
+                # Card #996 §1.2: Verify actual assigned GPU matches requested `gpu_type`.
+                # If mismatched (e.g. requested A100 but received L4): immediately stop VM,
+                # keep 1 boot attempt recorded, emit `gpu_type_mismatch`, NEVER fall back to L4!
+                raw_assigned_gpu = (
+                    (
+                        create_res.get("actual_gpu_type")
+                        or create_res.get("gpu_type")
+                        or create_res.get("accelerator")
+                        or create_res.get("gpu_name")
+                        or create_res.get("gpu")
                     )
-                except Exception:
-                    pass
+                    if isinstance(create_res, Mapping)
+                    else None
+                )
+                actual_assigned_gpu = (
+                    normalize_gpu_name_to_type(str(raw_assigned_gpu))
+                    if raw_assigned_gpu is not None and str(raw_assigned_gpu).strip()
+                    else self.config.gpu_type
+                )
                 recorded_endpoint = (
                     str(create_res.get("endpoint") or "").strip() or None
                     if isinstance(create_res, Mapping)
                     else None
                 )
                 own_endpoints_list = [recorded_endpoint] if recorded_endpoint else []
+                if actual_assigned_gpu != self.config.gpu_type:
+                    mismatch_msg = _redact_secrets(
+                        f"gpu_type_mismatch:requested={self.config.gpu_type}:actual={actual_assigned_gpu}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    with shield_termination_signals():
+                        self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                        vstop_mm = self._stop_and_verify_own_gone(
+                            session_name,
+                            own_endpoints=tuple(own_endpoints_list),
+                            pre_create_snapshot=pre_create_snapshot,
+                            own_vm_identified=True,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=True,
+                            require_usage_verification=True,
+                        )
+                        try:
+                            record_boot_attempt_outcome(
+                                reserved_cli_boot,
+                                now_utc=self.now_fn().astimezone(timezone.utc),
+                                status="gpu_type_mismatch",
+                                result=mismatch_msg,
+                                outcome=("stopped" if vstop_mm.verified else None),
+                                blocked=False,
+                            )
+                        except Exception:
+                            pass
+                        append_ledger_event(
+                            self.config.run_dir,
+                            "gpu_type_mismatch",
+                            {
+                                "backend": "cli",
+                                "session_name": session_name,
+                                "requested_gpu_type": self.config.gpu_type,
+                                "actual_gpu_type": actual_assigned_gpu,
+                                "stop_verified": bool(vstop_mm.verified),
+                                "own_targets_stopped": list(vstop_mm.own_targets_stopped),
+                            },
+                            extra_secrets=self._extra_secrets,
+                        )
+                        self._emit_alert(
+                            code="gpu_type_mismatch",
+                            message=mismatch_msg,
+                            session_name=session_name,
+                            details={
+                                "backend": "cli",
+                                "requested_gpu_type": self.config.gpu_type,
+                                "actual_gpu_type": actual_assigned_gpu,
+                                "stop_verified": bool(vstop_mm.verified),
+                            },
+                            write_ledger=False,
+                        )
+                        if not vstop_mm.verified or vstop_mm.unconfirmed_unnamed:
+                            unconf_eps = list(
+                                dict.fromkeys([*vstop_mm.unconfirmed_unnamed, *vstop_mm.own_still_alive])
+                            )
+                            self._record_unconfirmed_vm_and_raise(
+                                state=state,
+                                session_name=session_name,
+                                endpoints=unconf_eps,
+                                path="create_error",
+                                reason=f"{mismatch_msg}:{vstop_mm.failure_reason or 'stop_unverified'}",
+                                own_targets_stopped=vstop_mm.own_targets_stopped,
+                                foreign_sessions_untouched=vstop_mm.foreign_sessions,
+                                authorized_at=auth_grant.authorized_at,
+                            )
+                        state["pending_session"] = None
+                        self._save_state(state)
+                    raise GpuTypeMismatchError(
+                        mismatch_msg,
+                        requested_gpu_type=self.config.gpu_type,
+                        actual_gpu_type=actual_assigned_gpu,
+                    )
+
+                # `colab new` succeeded with matching GPU: record outcome, consume grant, persist `active_session`.
+                self._actual_gpu_type = actual_assigned_gpu
+                try:
+                    record_boot_attempt_outcome(
+                        reserved_cli_boot,
+                        now_utc=self.now_fn().astimezone(timezone.utc),
+                        status="succeeded",
+                        result=f"ok:{actual_assigned_gpu}",
+                        blocked=False,
+                    )
+                except Exception:
+                    pass
                 session_started_mono = self.monotonic_fn()
                 session_started_dt = self.now_fn().astimezone(timezone.utc)
                 session_started_iso = session_started_dt.isoformat()
@@ -8083,6 +8705,8 @@ class R33ColabRunner:
                     state["last_session_started_at"] = session_started_iso
                     state["active_session"] = {
                         "session_name": session_name,
+                        "gpu_type": actual_assigned_gpu,
+                        "requested_gpu_type": self.config.gpu_type,
                         "endpoint": recorded_endpoint,
                         "own_endpoints": own_endpoints_list,
                         "remote_status_path": remote_status_path,
@@ -9791,6 +10415,8 @@ class R33ColabRunner:
             resume_plan=resume_plan,
             execution_receipt_path=execution_receipt_path,
             detail=final_detail,
+            gpu_type=self.config.gpu_type,
+            actual_gpu_type=self._actual_gpu_type or self.config.gpu_type,
         )
 
     def run(
@@ -9962,6 +10588,7 @@ class R33ColabRunner:
             cohort_id=self.config.cohort_id,
             run_mode=self.config.run_mode,
             stage=self.config.stage,
+            gpu_type=self.config.gpu_type,
             producer_source_sha=self.config.producer_source_sha,
             request_sha256=self.config.request_sha256,
             lock_sha256=self.config.lock_sha256,
@@ -10105,7 +10732,7 @@ class R33ColabRunner:
         )
         if not acquired:
             return RunResult(
-                status="l4_unavailable_6h",
+                status=STATUS_GPU_UNAVAILABLE,
                 run_key=self.config.run_key,
                 cohort_id=self.config.cohort_id,
                 run_mode=self.config.run_mode,
@@ -10123,7 +10750,9 @@ class R33ColabRunner:
                 session_stopped=False,
                 sessions_verified_empty=True,
                 resume_plan=resume_plan,
-                detail="l4_unavailable_6h",
+                detail=STATUS_GPU_UNAVAILABLE,
+                gpu_type=self.config.gpu_type,
+                actual_gpu_type=None,
             )
 
         state["allowed_outbox_prefixes"] = list(frozen_allowed_outbox_prefixes)
@@ -10132,6 +10761,9 @@ class R33ColabRunner:
         self._save_state(state)
 
         active_session_meta = state.get("active_session") if isinstance(state.get("active_session"), Mapping) else {}
+        actual_gpu_for_run = str(
+            active_session_meta.get("gpu_type") or self._actual_gpu_type or self.config.gpu_type
+        )
         sibling_prior_cu = (
             float(active_session_meta["sibling_prior_cu"])
             if active_session_meta.get("sibling_prior_cu") is not None
@@ -10142,6 +10774,7 @@ class R33ColabRunner:
             usage_start=usage_start,
             cumulative_prior_cu=float(state.get("cumulative_cu") or 0.0),
             sibling_prior_cu=sibling_prior_cu,
+            gpu_type=actual_gpu_for_run,
             foreign_sessions_present=bool(active_session_meta.get("foreign_sessions_present")),
             session_cu_cap=(
                 float(self.config.public_api_session_cu_cap)
@@ -10155,7 +10788,8 @@ class R33ColabRunner:
             {
                 "session_name": session_name,
                 "grant_id": grant_id,
-                "gpu_type": ALLOWED_GPU_TYPE,
+                "gpu_type": actual_gpu_for_run,
+                "requested_gpu_type": self.config.gpu_type,
                 "shim_tree_sha256": shim_tar.shim_tree_sha256,
                 "venv_python": resolved_venv_python,
                 "complete_windows_staged": list(resume_plan.complete_windows),
@@ -10334,6 +10968,17 @@ class R33ColabRunner:
                         )
                 if p_to or p_rc != 0:
                     detail = _redact_secrets(p_err or p_out, extra_secrets=self._extra_secrets)[-800:]
+                    # `colab new` does not print the assigned GPU, so in cli mode the probe is the first
+                    # place a silently downgraded VM shows up. `finally:` shuts the VM down.
+                    if "gpu_name_mismatch:" in f"{p_out or ''}{p_err or ''}":
+                        mismatch_msg = f"gpu_type_mismatch:requested={self.config.gpu_type}:env_probe:{detail}"
+                        self._emit_alert(
+                            code="gpu_type_mismatch",
+                            message=mismatch_msg,
+                            session_name=session_name,
+                            details={"phase": "env_probe", "requested_gpu_type": self.config.gpu_type},
+                        )
+                        raise GpuTypeMismatchError(mismatch_msg, requested_gpu_type=self.config.gpu_type)
                     raise RunnerError(f"vm_env_probe_failed:rc={p_rc}:timed_out={p_to}:{detail}")
 
                 # 10. Launch detached VM job inside pinned venv (setsid/SIGHUP-immune + hard self-kill).
@@ -10347,6 +10992,7 @@ class R33ColabRunner:
                         producer_source_sha=self.config.producer_source_sha,
                         max_vm_wall_s=effective_max_vm_wall_s,
                         entrypoint=resolved_entrypoint,
+                        gpu_type=self._actual_gpu_type or self.config.gpu_type,
                     ),
                     encoding="utf-8",
                 )
@@ -10599,6 +11245,7 @@ class R33ColabRunner:
             cohort_id=self.config.cohort_id,
             run_mode=self.config.run_mode,
             stage=self.config.stage,
+            gpu_type=self.config.gpu_type,
             producer_source_sha=self.config.producer_source_sha,
             request_sha256=self.config.request_sha256,
             lock_sha256=self.config.lock_sha256,
@@ -10905,11 +11552,19 @@ class R33ColabRunner:
                 },
                 write_ledger=False,
             )
+        raw_active_gpu = active.get("gpu_type") or persisted_record.gpu_type
+        reconnect_gpu_type = (
+            raw_active_gpu
+            if isinstance(raw_active_gpu, str) and raw_active_gpu in ("A100", "L4")
+            else persisted_record.gpu_type
+        )
+        self._actual_gpu_type = reconnect_gpu_type
         cu_meter = DualCuMeter(
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=base_prior_cu,
             sibling_prior_cu=reconnect_sibling_prior_cu,
+            gpu_type=reconnect_gpu_type,
             foreign_sessions_present=reconnect_foreign_present,
             session_cu_cap=(
                 float(active.get("session_cu_cap") or self.config.public_api_session_cu_cap)
@@ -11205,6 +11860,21 @@ def settle_closed_session(
                     f"settle_blocked_active_public_api_machine_in_shared_ledger:{summary}"
                 )
 
+        # Resolve GPU type from open session or run.json (legacy runs without gpu_type default to L4).
+        settle_gpu_type = str(open_sess.get("gpu_type") or "").strip()
+        if settle_gpu_type not in ("A100", "L4"):
+            run_json_p = run_dir / "run.json"
+            if run_json_p.is_file():
+                try:
+                    rj_doc = json.loads(run_json_p.read_text(encoding="utf-8"))
+                    if isinstance(rj_doc, Mapping) and str(rj_doc.get("gpu_type") or "") in ("A100", "L4"):
+                        settle_gpu_type = str(rj_doc["gpu_type"])
+                except Exception:
+                    pass
+        if settle_gpu_type not in ("A100", "L4"):
+            settle_gpu_type = ALLOWED_GPU_TYPE
+        settle_cu_per_hour = resolve_gpu_cu_per_hour(settle_gpu_type)
+
         # Point 2: Live remote verification — MUST confirm 0 running VMs via BOTH `sessions`/`list_runtimes` & `usage`!
         def _record_settle_abuse_if_any(exc_obj: BaseException, step: str) -> None:
             sig = detect_boot_abuse_signal(exc_obj)
@@ -11226,7 +11896,7 @@ def settle_closed_session(
                     now_utc=now_dt,
                     card_id=str(boot_card_id or run_key),
                     run_key=str(run_key),
-                    accelerator=ALLOWED_GPU_TYPE,
+                    accelerator=settle_gpu_type,
                     transport=("public_api" if getattr(transport, "use_public_api", False) else "cli"),
                     abuse_signal=sig,
                     reason=compact_reason,
@@ -11292,13 +11962,13 @@ def settle_closed_session(
                 f"settle_remote_vm_still_active:active_assignments={live_usage.active_assignments}"
             )
 
-        # Point 4: CU = max((stopped_at - started_at) * L4_CU_PER_HOUR / 3600, evidence_usage_delta_cu)
+        # Point 4: CU = max((stopped_at - started_at) * gpu_cu_per_hour / 3600, evidence_usage_delta_cu)
         wall_s = (stopped_dt - started_dt).total_seconds()
-        wall_cu = compute_wall_cu(wall_s)
+        wall_cu = compute_wall_cu(wall_s, gpu_type=settle_gpu_type)
         session_effective_cu = max(wall_cu, evidence_usage_delta_cu)
         limiting_source = "wall_clock" if wall_cu >= evidence_usage_delta_cu else "evidence_usage_delta"
         formula = (
-            f"max(({stopped_dt.isoformat()} - {started_dt.isoformat()}) * {L4_CU_PER_HOUR}/3600, "
+            f"max(({stopped_dt.isoformat()} - {started_dt.isoformat()}) * {settle_cu_per_hour}/3600, "
             f"evidence_usage_delta_cu) = max({wall_cu:.6f}, {evidence_usage_delta_cu:.6f}) = {session_effective_cu:.6f}"
         )
 
@@ -11316,6 +11986,8 @@ def settle_closed_session(
         settled_at_iso = now_dt.isoformat()
         settlement_record = {
             "session_name": target_session_name,
+            "gpu_type": settle_gpu_type,
+            "gpu_cu_per_hour": settle_cu_per_hour,
             "started_at": started_dt.isoformat(),
             "stopped_at": stopped_dt.isoformat(),
             "settled_at": settled_at_iso,

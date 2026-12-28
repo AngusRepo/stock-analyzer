@@ -89,6 +89,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="oof",
         help="Execution mode (oof or full_fit).",
     )
+    parser.add_argument(
+        "--gpu-type",
+        default="A100",
+        help="Target monthly Colab GPU type ('A100' or 'L4', exact uppercase; default: 'A100').",
+    )
     parser.add_argument("--producer-source-sha", default=None, help="40-hex producer git SHA.")
     parser.add_argument("--request-sha256", default=None, help="64-hex canonical request SHA-256.")
     parser.add_argument("--lock-sha256", default=None, help="64-hex pinned dependency lock SHA-256.")
@@ -140,15 +145,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Configurable max runtime in seconds for public_api mode, synced to watchdog force-delete deadline (default: 10800 = 3h; hard cap: 108000 = 30h).",
     )
     parser.add_argument(
-        "--gpu-type",
-        default=None,
-        help="Optional target GPU type forwarded by poller (e.g. A100 or L4; passthrough metadata).",
-    )
-    parser.add_argument(
         "--public-api-session-cu-cap",
         type=float,
         default=None,
-        help="Single-session CU cap for public_api mode (default & hard cap: 15.0 CU).",
+        help="Single-session CU cap for public_api mode (default: A100 150 / L4 15; hard cap: 150 CU).",
     )
     parser.add_argument(
         "--public-api-sessions-store-path",
@@ -239,8 +239,8 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         extra_cfg["boot_attempts_ledger"] = Path(args.boot_attempts_ledger)
     if getattr(args, "boot_card_id", None) is not None:
         extra_cfg["boot_card_id"] = str(args.boot_card_id)
-    if getattr(args, "gpu_type", None) is not None:
-        extra_cfg["gpu_type"] = str(args.gpu_type)
+    if hasattr(args, "gpu_type"):
+        extra_cfg["gpu_type"] = args.gpu_type
 
     return RunnerConfig(
         run_key=str(args.run_key),

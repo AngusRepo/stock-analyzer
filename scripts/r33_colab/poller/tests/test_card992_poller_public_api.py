@@ -742,6 +742,7 @@ def test_configurable_24h_and_26h_max_runtime_synced_to_runner_and_watchdog(tmp_
 
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.assigned_accelerator = "A100"
     ledger_path = _write_shared_ledger(tmp_path)
     cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(
         tmp_path / "run_26h",
@@ -819,6 +820,7 @@ def test_configurable_24h_and_26h_max_runtime_synced_to_runner_and_watchdog(tmp_
         state_path.write_text(json.dumps(doc), encoding="utf-8")
         return 99991
 
+    transport.warmup_outcomes = [(0, False, "NVIDIA A100-SXM4-40GB\n", "")]
     transport.status_poll_sequence = [
         {"state": "completed", "completed_tasks": ["m0"], "outbox_files": []}
     ]

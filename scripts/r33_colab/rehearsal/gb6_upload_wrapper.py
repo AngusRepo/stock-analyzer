@@ -130,6 +130,7 @@ def _exec_meta_from_meta_or_args(
         cu_before=float(_pick(cu_before, "cu_before")) if _pick(cu_before, "cu_before") is not None else None,
         cu_after=float(_pick(cu_after, "cu_after")) if _pick(cu_after, "cu_after") is not None else None,
         producer_runtime=eff_runtime,
+        gpu_type=run_meta.get("gpu_type"),
     )
     return meta, eff_runtime
 

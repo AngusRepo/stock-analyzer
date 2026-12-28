@@ -320,7 +320,7 @@ sudo chmod 0700 "$POLLER_REPO"
 > - **`boot_backend`**：預設為 `"cli"`（舊方式，送出指令逐字不變）。當 Wei 決定 1 月月訓改用官方 API 時，只需將此欄改為 `"public_api"` 並確認 `r33_colab_poller_secrets.json` 已填入 `colab_public_api_quota_project`，無須重裝 LaunchDaemon！
 > - **`gpu_type`**：預設為 `"A100"`（可設 `"A100"` 或 `"L4"`）。會寫入確認卡與收據並傳給 runner；等不到目標機型時依規則每 45 分鐘重試、最多 8 次後回報 `gpu_unavailable`（不自動改換其他機型）。
 > - **`public_api_max_runtime_s`**：單次執行時間上限（秒），看守程序（watchdog）強制關機時間會同步跟著改。30 模型一次估約 24 小時，可設 `86400`（24h）或 `93600`（26h），硬上限為 `108000`（30h，對齊 `MAX_VM_WALL_S`）；若不設則預設 `10800`（3h）。
-> - **`public_api_session_cu_cap`**：官方 API 單次 CU 上限，預設 `15`，程式硬上限也是 `15`。到上限 runner 就關機，所以 `86400`（24h）配 `15` 會在收 TOTP 前被擋（`public_api_session_cu_cap_below_runtime`）。切 `public_api` 前要先把程式硬上限調到核准的數字，再填這一欄。
+> - **`public_api_session_cu_cap`**：官方 API 單次 CU 上限。不填就依機型：`A100` 是 `150`、`L4` 是 `15`；程式硬上限 `150`。到上限 runner 就關機：`A100` 約每小時 11.77 CU，`150` 約可跑 12.7 小時，不是 24 小時。
 > - **12 月 Shadow-B 期間**：可將 `"stage_oof"` 設為 `"shadow_b"`（對應 §5.4 100 CU 上限），無需改程式碼。
 
 ```bash

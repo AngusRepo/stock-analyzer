@@ -141,9 +141,9 @@ def test_abandoned_run_with_unverified_stop_alerts_discord_and_card(tmp_path: Pa
 
 def test_public_api_preflight_rejects_split_ledger_and_unpayable_runtime_before_totp(tmp_path: Path) -> None:
     cfg, *_ = _setup(tmp_path)
-    assert cfg.validate_preflight() == []  # default 3h under 15 CU
+    assert cfg.validate_preflight() == []
     assert "public_api_boot_attempts_ledger_required" in replace(cfg, boot_attempts_ledger=None).validate_preflight()
-    errs = replace(cfg, public_api_max_runtime_s=24 * 3600).validate_preflight()
+    errs = replace(cfg, public_api_max_runtime_s=24 * 3600, public_api_session_cu_cap=15.0).validate_preflight()
     assert any(e.startswith("public_api_session_cu_cap_below_runtime:") for e in errs)
     errs = replace(cfg, public_api_session_cu_cap=1e6).validate_preflight()
     assert any(e.startswith("invalid_public_api_session_cu_cap:") for e in errs)

@@ -61,17 +61,20 @@ if TYPE_CHECKING:
         RunnerStatus,
     )
 
+from scripts.r33_colab.runner import (
+    DEFAULT_GPU_TYPE,
+    GPU_WAIT_MAX_ATTEMPTS as DEFAULT_GPU_WAIT_MAX_ATTEMPTS,
+    GPU_WAIT_POLL_INTERVAL_S as DEFAULT_GPU_WAIT_POLL_INTERVAL_S,
+    HARD_PUBLIC_API_MAX_RUNTIME_S,
+    VALID_GPU_TYPES,
+)
+
 ADAPTER_STATUS_SCHEMA_VERSION = "r33-colab-c3-adapter-status-v1"
 ADAPTER_JOB_SPEC_SCHEMA_VERSION = "r33-colab-c3-adapter-job-v1"
 ADAPTER_RECEIPT_SCHEMA_VERSION = "r33-colab-c3-adapter-receipt-v1"
 STAGE_MANIFEST_SCHEMA_VERSION = "r33-colab-stage-manifest-v1"
 VALID_BOOT_BACKENDS: tuple[str, ...] = ("cli", "public_api")
 DEFAULT_BOOT_BACKEND = "cli"
-VALID_GPU_TYPES: tuple[str, ...] = ("A100", "L4")
-DEFAULT_GPU_TYPE = "A100"
-DEFAULT_GPU_WAIT_POLL_INTERVAL_S = 45 * 60.0  # 45 minutes per retry (Card #992 15:27 TW)
-DEFAULT_GPU_WAIT_MAX_ATTEMPTS = 8  # 8 attempts x 45 min = 6 hours, then gpu_unavailable
-HARD_PUBLIC_API_MAX_RUNTIME_S = 30 * 3600  # 108,000s (30h ceiling matching MAX_VM_WALL_S)
 DEFAULT_WORKER_STALE_TIMEOUT_SECONDS = 900.0  # 15 minutes
 DEFAULT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 60.0
 DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
@@ -886,7 +889,7 @@ class C3AdapterConfig:
         cap = (
             float(self.public_api_session_cu_cap)
             if self.public_api_session_cu_cap is not None
-            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP)
+            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[normalize_gpu_type(self.gpu_type)])
         )
         if not 0.0 < cap <= hard_cap:
             errors.append(f"invalid_public_api_session_cu_cap:{cap}:hard_cap={hard_cap}")

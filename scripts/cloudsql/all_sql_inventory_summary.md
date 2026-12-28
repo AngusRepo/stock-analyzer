@@ -2,10 +2,10 @@
 
 - Schema version: `stockvision-cloudsql-p0-all-sql-inventory-v2`
 - Spec: `output/cloudsql-pg-native-cutover-20261225/SPEC.md`
-- Total statements (deduplicated per statement, line-number-independent): **3377** (Reads: **2405**, Writes: **972**, Files: **563**)
-- Machine-translatable (`yes`): **2383** (70.6%)
-- Manual PG rewrite (`no`): **994**
-- PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **1**, pending: **3296**)
+- Total statements (deduplicated per statement, line-number-independent): **3407** (Reads: **2435**, Writes: **972**, Files: **566**)
+- Machine-translatable (`yes`): **2393** (70.2%)
+- Manual PG rewrite (`no`): **1014**
+- PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **11**, pending: **3316**)
 - Allowlisted non-domain SQL (explicit rationale): **33**
 - Unclassified: **0**
 
@@ -15,20 +15,20 @@
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `learning` | 821 | 302 | 1123 | 255 | 807 | 316 | 71.9% | 0 | 1123 | 54 |
 | `market` | 462 | 107 | 569 | 148 | 388 | 181 | 68.2% | 0 | 569 | 15 |
-| `ops` | 410 | 326 | 736 | 182 | 571 | 165 | 77.6% | 0 | 736 | 48 |
+| `ops` | 415 | 326 | 741 | 184 | 573 | 168 | 77.3% | 0 | 741 | 48 |
 | `core` | 189 | 51 | 240 | 104 | 160 | 80 | 66.7% | 0 | 240 | 2 |
-| `paper` | 319 | 131 | 450 | 114 | 388 | 62 | 86.2% | 0 | 450 | 25 |
+| `paper` | 328 | 131 | 459 | 116 | 396 | 63 | 86.3% | 0 | 459 | 25 |
 | `research` | 32 | 19 | 51 | 15 | 41 | 10 | 80.4% | 50 | 0 | 2 |
-| `execution` | 14 | 15 | 29 | 5 | 28 | 1 | 96.6% | 29 | 0 | 2 |
+| `execution` | 24 | 15 | 39 | 8 | 28 | 11 | 71.8% | 29 | 0 | 2 |
 | `multi_domain` | 73 | 19 | 92 | 37 | 0 | 92 | 0.0% | 0 | 92 | 4 |
-| `system_meta` | 85 | 2 | 87 | 52 | 0 | 87 | 0.0% | 1 | 86 | 0 |
+| `system_meta` | 91 | 2 | 93 | 54 | 0 | 93 | 0.0% | 1 | 92 | 0 |
 
 ## Top Manual-Rewrite Reasons
 
 | Reason | Count |
 |---|---:|
-| `dynamic_sql_template` | 733 |
-| `sqlite_system_meta` | 65 |
+| `dynamic_sql_template` | 736 |
+| `sqlite_system_meta` | 71 |
 | `table_valued_function_manual_rewrite:json_each` | 31 |
 | `function_not_whitelisted` | 23 |
 | `multi_domain_shared_sql` | 17 |
@@ -37,21 +37,21 @@
 | `indexed_by_manual_rewrite` | 12 |
 | `rowid_reference_manual_rewrite` | 10 |
 | `json_extract_table_column_unsupported` | 9 |
+| `table_not_in_domain_schema:live_account_observations_v1` | 8 |
 | `forbidden_identifier` | 8 |
 | `insert_select_missing_identity` | 7 |
 | `json_type_manual_rewrite` | 5 |
+| `unexpected_expression_token` | 5 |
 | `sum_non_bigint_unsupported` | 4 |
-| `unexpected_expression_token` | 4 |
 | `column_not_whitelisted` | 3 |
 | `unsupported_function:json_group_array` | 3 |
 | `forbidden_identifier_prefix:pg_` | 3 |
 | `unsupported_insert_source` | 2 |
 | `unexpected_character` | 2 |
+| `table_not_in_domain_schema:live_submission_control_v1` | 2 |
 | `semicolon_not_allowed` | 2 |
 | `unexpected_syntax` | 2 |
 | `expected_keyword_select` | 2 |
-| `invalid_julianday_arity` | 2 |
-| `table_not_in_domain_schema:futures_price` | 2 |
 
 ## Pilot Domain Detail: `execution`
 
@@ -79,6 +79,16 @@
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `write` | `INSERT INTO` | `broker_execution_events` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `write` | `UPDATE` | `broker_execution_legs` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `write` | `UPDATE` | `broker_execution_events` | `yes` | `migrated_verified` | `single_row` | `-` |
+| `tools/live/live_db_reader.py` | `<module>` | `read` | `SELECT` | `live_submission_control_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_submission_control_v1` |
+| `tools/live/live_db_reader.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/live_db_reader.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/live_db_reader.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/live_db_reader.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/r4_gate_collect.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/r4_gate_collect.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/r4_gate_collect.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/r4_gate_collect.py` | `<module>` | `read` | `SELECT` | `live_account_observations_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_account_observations_v1` |
+| `tools/live/trial_preflight_check.py` | `<module>` | `read` | `SELECT` | `live_submission_control_v1` | `no` | `offline_tool_exempt` | `-` | `table_not_in_domain_schema:live_submission_control_v1` |
 | `worker/src/lib/dailyExecutionPaperLineage.ts` | `<module>` | `read` | `SELECT` | `broker_execution_intents` | `yes` | `migrated_verified` | `-` | `-` |
 | `worker/src/lib/dailyExecutionPaperLineage.ts` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
 | `worker/src/lib/riskAudit.ts` | `sendDailyDedupedDiscordAlert` | `write` | `INSERT INTO` | `risk_audit_log` | `yes` | `migrated_verified` | `single_row` | `-` |

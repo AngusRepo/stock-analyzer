@@ -391,6 +391,11 @@ FILE_LEVEL_DYNAMIC_GUARD_RESOLUTIONS: list[tuple[str, str, dict[str, list[str]]]
     ("worker/src/routes/other.ts", "FROM finlab_tw_stock_market_ind", {"market": ["canonical_market_summary_daily"]}),
     ("worker/src/routes/other.ts", "FROM finlab_futures_price", {"market": ["canonical_futures_daily"]}),
     ("worker/src/routes/other.ts", "FROM futures_price", {"market": ["canonical_futures_daily"]}),
+    # Card #1021: tools/live read-only queries against PR #912 execution tables (pre-merge fallback)
+    ("tools/live/live_db_reader.py", "live_account_observations_v1", {"execution": ["live_account_observations_v1"]}),
+    ("tools/live/live_db_reader.py", "live_submission_control_v1", {"execution": ["live_submission_control_v1"]}),
+    ("tools/live/r4_gate_collect.py", "live_account_observations_v1", {"execution": ["live_account_observations_v1"]}),
+    ("tools/live/trial_preflight_check.py", "live_submission_control_v1", {"execution": ["live_submission_control_v1"]}),
 ]
 
 # F3 Supplement (Card #953 16:37 TW): Explicit per-entry allowlist for genuinely non-domain
@@ -1170,7 +1175,7 @@ def _extract_tables_and_domains(
             continue
         low = ident.lower()
         if schema_child:
-            if low in _SQLITE_META_TABLES:
+            if low in _SQLITE_META_TABLES or low == "pg_catalog":
                 saw_sqlite_meta = True
             elif low in SUPPORTED_DOMAINS and schema_child.lower() in domains_by_table:
                 matched_domains.add(low)
@@ -1447,7 +1452,14 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                 translatable, reason = _test_translatability(norm_sql, domain, direction, is_dynamic)
 
                 # CR r2 F3: Catalog-driven `pg_native_status` (NEVER blanket-mark by domain name!)
+                _OFFLINE_EXEMPT_EXECUTION_READ_TOOLS = frozenset({
+                    "tools/live/live_db_reader.py",
+                    "tools/live/r4_gate_collect.py",
+                    "tools/live/trial_preflight_check.py",
+                })
                 if rel == "ml-controller/scripts/backfill_research_trial_ledger.py" and domain == "research":
+                    pg_native_status = "offline_tool_exempt"
+                elif rel in _OFFLINE_EXEMPT_EXECUTION_READ_TOOLS and domain == "execution" and direction == "read":
                     pg_native_status = "offline_tool_exempt"
                 elif _is_in_verified_catalog(rel, norm_sql, exact_catalog_pairs, catalog_by_file):
                     pg_native_status = "migrated_verified"

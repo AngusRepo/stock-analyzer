@@ -34,6 +34,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -41,23 +42,53 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
 if str(ML_CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(ML_CONTROLLER_DIR))
 
-from services.broker_execution_contract import extract_execution_quote_max_age_ms  # noqa: E402
-from services.execution_submission_control import GENESIS_SHA256, row_sha256  # noqa: E402
-from services.live_config import LiveConfigInvalid, buy_cash_required, validate_live_config  # noqa: E402
-from services.live_trial import (  # noqa: E402
-    TrialAuthorizationError,
-    check_trial_approved_at,
-    check_trial_window,
-    is_trial_scope,
-    trial_authorization_confirmation_code,
-    validate_trial_authorization,
+if "live_db_reader" in sys.modules:
+    live_db = sys.modules["live_db_reader"]
+else:
+    _db_spec = importlib.util.spec_from_file_location("live_db_reader", Path(__file__).with_name("live_db_reader.py"))
+    live_db = importlib.util.module_from_spec(_db_spec)
+    sys.modules[_db_spec.name] = live_db
+    _db_spec.loader.exec_module(live_db)
+
+try:
+    from services.broker_execution_contract import extract_execution_quote_max_age_ms  # noqa: E402
+    from services.execution_submission_control import GENESIS_SHA256, row_sha256  # noqa: E402
+    from services.live_config import LiveConfigInvalid, buy_cash_required, validate_live_config  # noqa: E402
+    from services.live_trial import (  # noqa: E402
+        TrialAuthorizationError,
+        check_trial_approved_at,
+        check_trial_window,
+        is_trial_scope,
+        trial_authorization_confirmation_code,
+        validate_trial_authorization,
+    )
+except (ModuleNotFoundError, ImportError):  # pragma: no cover - pre-PR-#913/#914 branch compatibility
+    extract_execution_quote_max_age_ms = None  # type: ignore[assignment]
+    GENESIS_SHA256 = "0" * 64
+    row_sha256 = None  # type: ignore[assignment]
+    LiveConfigInvalid = ValueError  # type: ignore[assignment,misc]
+    buy_cash_required = None  # type: ignore[assignment]
+    validate_live_config = None  # type: ignore[assignment]
+    TrialAuthorizationError = ValueError  # type: ignore[assignment,misc]
+    check_trial_approved_at = None  # type: ignore[assignment]
+    check_trial_window = None  # type: ignore[assignment]
+    is_trial_scope = None  # type: ignore[assignment]
+    trial_authorization_confirmation_code = None  # type: ignore[assignment]
+    validate_trial_authorization = None  # type: ignore[assignment]
+
+EXECUTION_TABLES_SQL = "SELECT name FROM sqlite_master WHERE type='table'"
+EXECUTION_INDEXES_SQL = "SELECT name FROM sqlite_master WHERE type='index'"
+EXECUTION_CONTROL_CHAIN_SQL = (
+    "SELECT sequence,action,request_id,actor,reason,approval_scope,approval_expires_at,"
+    "gate_receipt_sha256,created_at,previous_sha256,row_sha256 "
+    "FROM live_submission_control_v1 ORDER BY sequence"
 )
 
 REQUIRED_EXECUTION_TABLES = (
@@ -754,6 +785,59 @@ def _fetch_gateway_trial_status(gateway_url: str) -> dict[str, Any] | None:
         return None
 
 
+def collect_execution_db_readonly_snapshot(
+    *,
+    reader: Any = None,
+    kv_get: Callable[[str], Any] | None = None,
+    d1_query_factory: Callable[[str], Callable[[str, list[Any], float], list[Mapping[str, Any]]]] | None = None,
+    pg_connect_fn: Callable[[], Any] | None = None,
+) -> tuple[dict[str, Any], Any]:
+    """Read execution schema/index presence and control chain via `db:routing:v1:execution`.
+
+    Strictly read-only and fail-closed:
+      - Routed to D1 (`d1_only` / `d1` / `dual_write_read_d1`) -> Shadow D1 `sqlite_master` + table read.
+      - Routed to Cloud SQL PG (`pg_native` / `pg` / `pg_only`) -> PG `pg_catalog.pg_tables` /
+        `pg_catalog.pg_indexes` (schema `execution`) + `execution.live_submission_control_v1`, 0 D1 queries.
+      - Routing missing/unreadable/invalid OR PG unreachable -> `execution_data_source='not_received'`,
+        `execution_db_status='not_received'`, 0 D1 fallback queries (causes pre-flight checks #7 & #9 to FAIL).
+    """
+    owns_reader = reader is None
+    if reader is None:
+        if kv_get is None:
+            from services import kv_client
+
+            kv_get = lambda key: kv_client.get(key, timeout=5.0, strict=True)
+        reader = live_db.RoutedReadOnlyDbReader(
+            ("execution",),
+            kv_get=kv_get,
+            d1_query_factory=d1_query_factory,
+            pg_connect_fn=pg_connect_fn,
+            timeout=5.0,
+        )
+
+    out: dict[str, Any] = {
+        "execution_data_source": reader.domain_sources.get("execution", live_db.SOURCE_NOT_RECEIVED),
+        "execution_routing": reader.routing_decisions_dict().get("execution"),
+    }
+    try:
+        tbl_rows = reader.query("execution", EXECUTION_TABLES_SQL, [], timeout=5.0)
+        idx_rows = reader.query("execution", EXECUTION_INDEXES_SQL, [], timeout=5.0)
+        ctrl_rows = reader.query("execution", EXECUTION_CONTROL_CHAIN_SQL, [], timeout=5.0)
+        out["execution_tables"] = [str(r["name"]) for r in tbl_rows if r.get("name")]
+        out["execution_indexes"] = [str(r["name"]) for r in idx_rows if r.get("name")]
+        out["control_chain"] = [dict(r) for r in ctrl_rows]
+        out["execution_db_status"] = "ok"
+    except live_db.DomainReadUnavailableError as exc:
+        out["execution_data_source"] = live_db.SOURCE_NOT_RECEIVED
+        out["execution_db_status"] = "not_received"
+        out["execution_db_error"] = exc.reason
+    except Exception:
+        out["execution_data_source"] = live_db.SOURCE_NOT_RECEIVED
+        out["execution_db_status"] = "not_received"
+        out["execution_db_error"] = "execution_db_unreadable"
+    return out, (reader if not owns_reader else reader)
+
+
 def collect_live_readonly_snapshot(
     *,
     region: str = "asia-east1",
@@ -763,7 +847,7 @@ def collect_live_readonly_snapshot(
     gateway_status_fetcher: Any = None,
     controller_preflight_fetcher: Any = None,
 ) -> dict[str, Any]:
-    """Read-only probe against GCP Cloud Run / Cloud Scheduler / KV / Execution D1 / Controller preflight.
+    """Read-only probe against GCP Cloud Run / Cloud Scheduler / KV / Execution DB (D1 or Cloud SQL) / Controller preflight.
 
     F6 + R4 + CR r3 F4:
     - NEVER reads local ``os.environ`` as a fallback for deployed switches, release SHAs,
@@ -883,75 +967,70 @@ def collect_live_readonly_snapshot(
     except Exception:
         pass
 
-    exec_client = None
+    exec_reader = None
     try:
-        from services.d1_domain_client import D1DataDomain, DomainD1Client
-
-        exec_client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
-        tbl_rows = exec_client.query("SELECT name FROM sqlite_master WHERE type='table'", [], 5.0)
-        snapshot["execution_tables"] = [str(r["name"]) for r in tbl_rows if r.get("name")]
-        idx_rows = exec_client.query("SELECT name FROM sqlite_master WHERE type='index'", [], 5.0)
-        snapshot["execution_indexes"] = [str(r["name"]) for r in idx_rows if r.get("name")]
-        ctrl_rows = exec_client.query(
-            "SELECT sequence,action,request_id,actor,reason,approval_scope,approval_expires_at,"
-            "gate_receipt_sha256,created_at,previous_sha256,row_sha256 "
-            "FROM live_submission_control_v1 ORDER BY sequence",
-            [],
-            5.0,
-        )
-        snapshot["control_chain"] = [dict(r) for r in ctrl_rows]
+        exec_part, exec_reader = collect_execution_db_readonly_snapshot()
+        snapshot.update(exec_part)
     except Exception:
-        pass
+        snapshot["execution_data_source"] = live_db.SOURCE_NOT_RECEIVED
+        snapshot["execution_db_status"] = "not_received"
+        snapshot["execution_db_error"] = "execution_db_unreadable"
 
     # Fallback direct gateway observation ONLY if controller preflight didn't already supply broker counts
     # (uses persist=False + gcloud identity token fallback; F1 strict open_orders presence check!).
     gw_token = str(os.environ.get("EXECUTION_GATEWAY_SERVICE_TOKEN") or "").strip()
-    if ("broker_holdings_count" not in snapshot or "broker_open_orders_count" not in snapshot) and gw_url and gw_token:
-        try:
-            import uuid
-            import httpx
-            from services.execution_gateway_live_relay import _headers
+    try:
+        if ("broker_holdings_count" not in snapshot or "broker_open_orders_count" not in snapshot) and gw_url and gw_token:
+            try:
+                import uuid
+                import httpx
+                from services.execution_gateway_live_relay import _headers
 
-            id_token = _fetch_identity_token_with_gcloud_fallback(gw_url)
-            if id_token:
-                resp = httpx.post(
-                    f"{gw_url}/v1/account/observations",
-                    headers=_headers(id_token, gw_token),
-                    json={"request_id": f"trial-preflight-{uuid.uuid4().hex}", "persist": False},
-                    timeout=8.0,
-                )
-                if resp.status_code == 200:
-                    obs = resp.json()
-                    positions = obs.get("positions") if isinstance(obs, Mapping) else None
-                    raw_open_orders = obs.get("open_orders") if isinstance(obs, Mapping) else None
-                    if isinstance(positions, list):
-                        snapshot["broker_holdings_count"] = sum(
-                            1 for p in positions if isinstance(p, Mapping) and int(p.get("shares") or 0) > 0
-                        )
-                    # CR r3 F1: NEVER default missing open_orders to []! Only set if explicitly a list.
-                    if isinstance(raw_open_orders, list):
-                        snapshot["broker_open_orders_count"] = len(raw_open_orders)
-                    if isinstance(positions, list) and isinstance(raw_open_orders, list):
-                        raw_chain = snapshot.get("control_chain") or []
-                        if exec_client is not None and any(
-                            isinstance(r, Mapping) and r.get("action") == "resume" and is_trial_scope(r.get("approval_scope"))
-                            for r in raw_chain
-                        ):
-                            from services.live_position_alignment import check_broker_ledger_alignment
-
-                            alignment = check_broker_ledger_alignment(
-                                exec_client.query,
-                                obs,
-                                broker_open_orders=raw_open_orders,
+                id_token = _fetch_identity_token_with_gcloud_fallback(gw_url)
+                if id_token:
+                    resp = httpx.post(
+                        f"{gw_url}/v1/account/observations",
+                        headers=_headers(id_token, gw_token),
+                        json={"request_id": f"trial-preflight-{uuid.uuid4().hex}", "persist": False},
+                        timeout=8.0,
+                    )
+                    if resp.status_code == 200:
+                        obs = resp.json()
+                        positions = obs.get("positions") if isinstance(obs, Mapping) else None
+                        raw_open_orders = obs.get("open_orders") if isinstance(obs, Mapping) else None
+                        if isinstance(positions, list):
+                            snapshot["broker_holdings_count"] = sum(
+                                1 for p in positions if isinstance(p, Mapping) and int(p.get("shares") or 0) > 0
                             )
-                            snapshot["broker_ledger_alignment"] = {
-                                "aligned": bool(alignment.get("aligned")),
-                                "can_resume_buys": bool(alignment.get("can_resume_buys")),
-                                "mismatches": [{} for _ in (alignment.get("mismatches") or [])],
-                                "open_order_mismatches": [{} for _ in (alignment.get("open_order_mismatches") or [])],
-                            }
-        except Exception:
-            pass
+                        # CR r3 F1: NEVER default missing open_orders to []! Only set if explicitly a list.
+                        if isinstance(raw_open_orders, list):
+                            snapshot["broker_open_orders_count"] = len(raw_open_orders)
+                        if isinstance(positions, list) and isinstance(raw_open_orders, list):
+                            raw_chain = snapshot.get("control_chain") or []
+                            if exec_reader is not None and is_trial_scope is not None and any(
+                                isinstance(r, Mapping) and r.get("action") == "resume" and is_trial_scope(r.get("approval_scope"))
+                                for r in raw_chain
+                            ):
+                                from services.live_position_alignment import check_broker_ledger_alignment
+                                from services.pg_native_routing import freeze_flow_routing
+
+                                alignment = check_broker_ledger_alignment(
+                                    lambda sql, params=None, timeout=5.0: exec_reader.query("execution", sql, params, timeout=timeout),
+                                    obs,
+                                    broker_open_orders=raw_open_orders,
+                                    routing=freeze_flow_routing(["execution"]),
+                                )
+                                snapshot["broker_ledger_alignment"] = {
+                                    "aligned": bool(alignment.get("aligned")),
+                                    "can_resume_buys": bool(alignment.get("can_resume_buys")),
+                                    "mismatches": [{} for _ in (alignment.get("mismatches") or [])],
+                                    "open_order_mismatches": [{} for _ in (alignment.get("open_order_mismatches") or [])],
+                                }
+            except Exception:
+                pass
+    finally:
+        if exec_reader is not None and hasattr(exec_reader, "close"):
+            exec_reader.close()
 
     return snapshot
 

@@ -14,7 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from services.live_account_snapshot import _canonical
+try:
+    from services.live_account_snapshot import _canonical
+except ModuleNotFoundError:
+    def _canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 ROOT = Path(__file__).resolve().parents[2]
 

@@ -1,18 +1,21 @@
 """M12 evidence collector: build an r4-gate-evidence-v1 bundle from read-only sources.
 
-Reads D1 through the SELECT-only shadow clients and KV through strict GETs; writes
-only the local evidence file. Fields that no stored source defines yet come from
-the manual file (Wei/parent-filled, cited) or are left out, and every one of them
-is listed in collector.gaps, so r4_gate_check fails closed on them.
+Reads each domain (`paper`, `ops`, `execution`) through `db:routing:v1:<domain>`
+(either SELECT-only D1 shadow clients or READ ONLY Cloud SQL PG16 queries) and KV
+through strict GETs; writes only the local evidence file. If routing config is
+unreadable/missing or PG is unreachable, records the affected day(s) as
+`not_received` (「沒有收到」) — never pass and never falling back to stale D1.
+Supports preserving already-collected pre-cutover records (`--prior-evidence`).
 
 Usage:
     python tools/live/r4_gate_collect.py [--calendar-start 2026-12-08] \
-        --manual manual.json [--signal signal.json] --out evidence.json
+        --manual manual.json [--signal signal.json] [--prior-evidence prior.json] --out evidence.json
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -21,13 +24,24 @@ import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("r4_gate_check", Path(__file__).with_name("r4_gate_check.py"))
 gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)
+if "live_db_reader" in sys.modules:
+    live_db = sys.modules["live_db_reader"]
+else:
+    _db_spec = importlib.util.spec_from_file_location("live_db_reader", Path(__file__).with_name("live_db_reader.py"))
+    live_db = importlib.util.module_from_spec(_db_spec)
+    sys.modules[_db_spec.name] = live_db
+    _db_spec.loader.exec_module(live_db)
 TW = gate.TW
+
+COLLECTOR_DOMAINS: tuple[str, ...] = ("paper", "ops", "execution")
+NOT_RECEIVED_STATUS = "not_received"
+NOT_RECEIVED_LABEL = "沒有收到"
 
 Query = Callable[[str, str, list[Any]], list[Mapping[str, Any]]]  # (domain, sql, params) -> rows
 KvGet = Callable[[str], Any]  # key -> raw text or None (strict: raises on transport errors)
@@ -63,6 +77,10 @@ ACCOUNT_OBSERVATION_MAX_SCOPES = 64
 ACCOUNT_OBSERVATION_LATEST_SQL = (
     "SELECT account_scope,request_id,observed_at FROM live_account_observations_v1 "
     "WHERE account_scope=? ORDER BY observed_at DESC LIMIT 1"
+)
+ACCOUNT_OBSERVATION_GET_SQL = (
+    "SELECT payload_json,sha256 FROM live_account_observations_v1 "
+    "WHERE account_scope=? AND request_id=?"
 )
 # Card #949 (832-G2b): earliest created_at per symbol across ALL runs (including superseded)
 # on trade_date, using only idx_pending_buy_runs_trade_date and idx_pending_buy_items_run (0 SCAN).
@@ -353,6 +371,30 @@ def _non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _canonical_observation(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _verify_account_observation_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    scope: str,
+    request_id: str,
+) -> dict[str, Any] | None:
+    if not rows:
+        return None
+    payload = json.loads(rows[0]["payload_json"])
+    digest = payload.pop("sha256")
+    if (
+        digest != rows[0]["sha256"]
+        or digest != hashlib.sha256(_canonical_observation(payload).encode()).hexdigest()
+        or payload.get("account_scope") != scope
+        or payload.get("request_id") != request_id
+    ):
+        raise RuntimeError("live_account_observation_integrity_failed")
+    return {**payload, "sha256": digest}
+
+
 class Collector:
     def __init__(
         self,
@@ -366,6 +408,9 @@ class Collector:
         read_manifest: ReadManifest | None = None,
         read_merged_at: ReadMergedAt | None = None,
         verify_main_commit: VerifyMainCommit | None = None,
+        prior_evidence: Mapping[str, Any] | None = None,
+        preserve_through: str | None = None,
+        domain_sources: Mapping[str, str] | None = None,
     ) -> None:
         self.policy, self.manual, self.signal = policy, manual, signal
         self._query, self._kv, self.now = query, kv_get, now
@@ -374,14 +419,100 @@ class Collector:
         self._verify_main_commit: VerifyMainCommit = (
             verify_main_commit if verify_main_commit is not None else _default_verify_main_commit
         )
+        self._prior_evidence = prior_evidence
+        self._preserve_through = preserve_through
+        if domain_sources is not None:
+            self._domain_sources = {d: str(domain_sources[d]) for d in COLLECTOR_DOMAINS if d in domain_sources}
+            for d in COLLECTOR_DOMAINS:
+                self._domain_sources.setdefault(d, live_db.SOURCE_D1)
+        elif hasattr(query, "domain_sources") and isinstance(getattr(query, "domain_sources"), Mapping):
+            raw_sources = getattr(query, "domain_sources")
+            self._domain_sources = {d: str(raw_sources.get(d, live_db.SOURCE_NOT_RECEIVED)) for d in COLLECTOR_DOMAINS}
+        else:
+            self._domain_sources = {d: live_db.SOURCE_D1 for d in COLLECTOR_DOMAINS}
+        self._routing_decisions: dict[str, dict[str, Any]] = (
+            query.routing_decisions_dict()
+            if hasattr(query, "routing_decisions_dict") and callable(getattr(query, "routing_decisions_dict"))
+            else {
+                d: {"domain": d, "data_source": self._domain_sources[d]}
+                for d in COLLECTOR_DOMAINS
+            }
+        )
         self.gaps: list[str] = []
         self._timeline_checked = False
         self._verified_timeline: list[dict[str, Any]] | None = None
         self._timeline_error: str | None = None
         self._evening_chain_basis: dict[str, Any] | None = None
+        self._not_received_by_day: dict[str, dict[str, Any]] = {}
+        self._day_data_sources: dict[str, dict[str, Any]] = {}
+        self._runtime_domain_failures: dict[str, str] = {}
 
     def q(self, domain: str, sql: str, params: list[Any]) -> list[Mapping[str, Any]]:
         return self._query(domain, sql, params)
+
+    def _effective_domain_sources(self) -> dict[str, str]:
+        out = dict(self._domain_sources)
+        for dom in self._runtime_domain_failures:
+            out[dom] = live_db.SOURCE_NOT_RECEIVED
+        return out
+
+    def _mark_not_received(self, day: str, *, domain: str, reason: str) -> None:
+        self._runtime_domain_failures[domain] = reason
+        entry = self._not_received_by_day.get(day)
+        if entry is None:
+            entry = {
+                "date": day,
+                "status": NOT_RECEIVED_STATUS,
+                "label": NOT_RECEIVED_LABEL,
+                "failed_domains": [],
+                "reasons": [],
+            }
+            self._not_received_by_day[day] = entry
+        if domain not in entry["failed_domains"]:
+            entry["failed_domains"].append(domain)
+        tagged = reason if reason.endswith(f":{domain}") else f"{reason}:{domain}"
+        if tagged not in entry["reasons"]:
+            entry["reasons"].append(tagged)
+        gap = f"{NOT_RECEIVED_STATUS}:{day}:{tagged}"
+        if gap not in self.gaps:
+            self.gaps.append(gap)
+        self._day_data_sources[day] = {
+            "data_source": NOT_RECEIVED_STATUS,
+            "domain_sources": {
+                "paper": self._effective_domain_sources()["paper"],
+                "ops": self._effective_domain_sources()["ops"],
+            },
+            "preserved": False,
+            "status": NOT_RECEIVED_STATUS,
+        }
+
+    def _resolve_preserved(
+        self, start_day: str
+    ) -> tuple[str | None, dict[str, dict[str, Any]], dict[str, dict[str, Any]], str | None, str]:
+        """Extract already-collected pre-cutover records from prior_evidence without recalculating."""
+        if self._prior_evidence is None:
+            return None, {}, {}, None, live_db.SOURCE_D1
+        prior = self._prior_evidence
+        if not isinstance(prior, Mapping) or prior.get("schema_version") != "r4-gate-evidence-v1":
+            raise ValueError("prior_evidence_schema_invalid")
+        if prior.get("calendar_start") != start_day:
+            raise ValueError(f"prior_evidence_calendar_start_mismatch:{prior.get('calendar_start')}!={start_day}")
+        prior_as_of = gate._day(prior.get("as_of"), "prior_evidence.as_of")
+        cutoff = (
+            gate._day(self._preserve_through, "preserve_through")
+            if self._preserve_through is not None
+            else prior_as_of
+        )
+        prior_source = str(prior.get("data_source") or live_db.SOURCE_D1)
+        preserved_paper: dict[str, dict[str, Any]] = {}
+        for row in prior.get("paper_days") or []:
+            if isinstance(row, Mapping) and isinstance(row.get("date"), str) and row["date"] <= cutoff:
+                preserved_paper[row["date"]] = copy.deepcopy(dict(row))
+        preserved_net: dict[str, dict[str, Any]] = {}
+        for row in prior.get("net_excess_days") or []:
+            if isinstance(row, Mapping) and isinstance(row.get("date"), str) and row["date"] <= cutoff:
+                preserved_net[row["date"]] = copy.deepcopy(dict(row))
+        return cutoff, preserved_paper, preserved_net, gate.sha256_of(prior), prior_source
 
     # --- calendar ---------------------------------------------------------
 
@@ -575,6 +706,9 @@ class Collector:
                 SAME_EVENING_STAGES_SQL,
                 [day, *SAME_EVENING_CHAIN_IDS, *SAME_EVENING_QUERY_STAGES],
             )
+        except live_db.DomainReadUnavailableError:
+            # Routing unreadable/missing or PG unreachable must mark the day `not_received`.
+            raise
         except Exception:  # noqa: BLE001
             return (
                 1,
@@ -675,48 +809,118 @@ class Collector:
         previous: Mapping[str, str],
         *,
         as_of: str | None = None,
+        preserved: Mapping[str, dict[str, Any]] | None = None,
+        prior_default_source: str = live_db.SOURCE_D1,
     ) -> list[dict[str, Any]]:
         out = []
+        preserved_map = preserved or {}
         for day in window:
-            identity = self.identity(day, previous[day])
-            if identity is None:
-                continue  # no Paper record for this day: G1's streak ends here
-            out.append({"date": day, "identity": identity, "health": {
-                "pending_buys_after_0845": self.pending_buys_after_0845(day),
-                "nav_quote_date_mismatch": self.nav_quote_date_mismatch(day),
-                "paper_execution_scope_violation": self.scope_violations(day),
-                "evening_chain_incomplete": self.evening_chain_incomplete(day, as_of=as_of)}})
+            if day in preserved_map:
+                row_copy = copy.deepcopy(preserved_map[day])
+                out.append(row_copy)
+                row_src = str(row_copy.get("data_source") or prior_default_source)
+                row_dom_src = row_copy.get("domain_sources")
+                self._day_data_sources[day] = {
+                    "data_source": row_src,
+                    "domain_sources": (
+                        dict(row_dom_src)
+                        if isinstance(row_dom_src, Mapping)
+                        else {"paper": row_src, "ops": row_src}
+                    ),
+                    "preserved": True,
+                    "status": "received",
+                }
+                continue
+            try:
+                identity = self.identity(day, previous[day])
+                if identity is None:
+                    continue  # no Paper record for this day: G1's streak ends here
+                health = {
+                    "pending_buys_after_0845": self.pending_buys_after_0845(day),
+                    "nav_quote_date_mismatch": self.nav_quote_date_mismatch(day),
+                    "paper_execution_scope_violation": self.scope_violations(day),
+                    "evening_chain_incomplete": self.evening_chain_incomplete(day, as_of=as_of),
+                }
+            except live_db.DomainReadUnavailableError as exc:
+                self._mark_not_received(day, domain=exc.domain, reason=exc.reason)
+                continue
+            dom_sources = {
+                "paper": self._domain_sources["paper"],
+                "ops": self._domain_sources["ops"],
+            }
+            day_source = live_db.summarize_overall_data_source(dom_sources)
+            out.append({
+                "date": day,
+                "identity": identity,
+                "health": health,
+                "data_source": day_source,
+                "domain_sources": dom_sources,
+            })
+            self._day_data_sources[day] = {
+                "data_source": day_source,
+                "domain_sources": dom_sources,
+                "preserved": False,
+                "status": "received",
+            }
         if out:
             self.gaps.extend(f"health_undefined:{field}" for field in UNDEFINED_HEALTH)
         return out
 
     # --- returns and turnover -------------------------------------------------
 
-    def net_excess_days(self, window: list[str], previous: Mapping[str, str]) -> list[dict[str, Any]]:
+    def net_excess_days(
+        self,
+        window: list[str],
+        previous: Mapping[str, str],
+        *,
+        preserved: Mapping[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         benchmark = self.manual.get("net_excess_benchmark")
         if benchmark not in ("benchmark_value", "twii_value"):
             benchmark = None
             self.gaps.append("net_excess_benchmark_undecided")
-        days = sorted(set(window) | {previous[d] for d in window})
-        marks = ",".join("?" for _ in days)
-        snaps = {r["date"]: r for r in self.q(
-            "paper", f"SELECT date,total_value,benchmark_value,twii_value FROM paper_daily_snapshots "
-                     f"WHERE account_id=? AND date IN ({marks})", [PAPER_ACCOUNT_ID, *days])}
+        preserved_map = preserved or {}
+        days_to_fetch = [d for d in window if d not in preserved_map]
+        snaps: dict[str, Mapping[str, Any]] = {}
+        if days_to_fetch:
+            query_days = sorted(set(days_to_fetch) | {previous[d] for d in days_to_fetch})
+            marks = ",".join("?" for _ in query_days)
+            try:
+                snaps = {r["date"]: r for r in self.q(
+                    "paper", f"SELECT date,total_value,benchmark_value,twii_value FROM paper_daily_snapshots "
+                             f"WHERE account_id=? AND date IN ({marks})", [PAPER_ACCOUNT_ID, *query_days])}
+            except live_db.DomainReadUnavailableError as exc:
+                for day in days_to_fetch:
+                    self._mark_not_received(day, domain=exc.domain, reason=exc.reason)
+                return [copy.deepcopy(preserved_map[d]) for d in window if d in preserved_map]
         out = []
+        paper_source = self._domain_sources["paper"]
         for day in window:
+            if day in preserved_map:
+                out.append(copy.deepcopy(preserved_map[day]))
+                continue
             today, before = snaps.get(day), snaps.get(previous[day])
             nav, prev_nav = (_positive(today and today["total_value"]), _positive(before and before["total_value"]))
             if nav is None or prev_nav is None:
                 self.gaps.append(f"paper_nav_missing:{day}")
                 continue
             start, end = _utc_window(day)
-            orders = self.q("paper", "SELECT shares,price,commission,tax FROM paper_orders "
-                                     "WHERE account_id=? AND created_at>=? AND created_at<?", [PAPER_ACCOUNT_ID, start, end])
+            try:
+                orders = self.q("paper", "SELECT shares,price,commission,tax FROM paper_orders "
+                                         "WHERE account_id=? AND created_at>=? AND created_at<?",
+                                [PAPER_ACCOUNT_ID, start, end])
+            except live_db.DomainReadUnavailableError as exc:
+                self._mark_not_received(day, domain=exc.domain, reason=exc.reason)
+                continue
             traded = sum(abs(float(o["shares"]) * float(o["price"])) for o in orders)
             costs = sum(float(o["commission"] or 0) + float(o["tax"] or 0) for o in orders)
             account_return = nav / prev_nav - 1
-            row: dict[str, Any] = {"date": day, "one_way_turnover": traded / prev_nav,
-                                   "paper_account_return": account_return}
+            row: dict[str, Any] = {
+                "date": day,
+                "one_way_turnover": traded / prev_nav,
+                "paper_account_return": account_return,
+                "data_source": paper_source,
+            }
             if benchmark is not None:
                 bench, prev_bench = _positive(today[benchmark]), _positive(before[benchmark])
                 if bench is None or prev_bench is None:
@@ -741,9 +945,7 @@ class Collector:
             return None
         return {"commission": fees["commission"], "tax": fees["tax"]}
 
-    def account_observation(self) -> dict[str, Any] | None:
-        from services.live_account_snapshot import LiveAccountObservations
-
+    def account_observation(self, *, as_of: str | None = None) -> dict[str, Any] | None:
         explicit_scope = self.manual.get("account_scope")
         if explicit_scope is not None:
             if not isinstance(explicit_scope, str) or not explicit_scope.startswith(LIVE_ACCOUNT_SCOPE_PREFIX):
@@ -752,30 +954,43 @@ class Collector:
             scopes = [explicit_scope]
         else:
             scopes = []
-            row = self.q("execution", ACCOUNT_OBSERVATION_FIRST_SCOPE_SQL,
-                         [LIVE_ACCOUNT_SCOPE_PREFIX, LIVE_ACCOUNT_SCOPE_UPPER])
-            scope = str(row[0]["account_scope"]) if row and row[0].get("account_scope") else None
-            while scope is not None and len(scopes) < ACCOUNT_OBSERVATION_MAX_SCOPES:
-                scopes.append(scope)
-                nxt = self.q("execution", ACCOUNT_OBSERVATION_NEXT_SCOPE_SQL, [scope, LIVE_ACCOUNT_SCOPE_UPPER])
-                scope = str(nxt[0]["account_scope"]) if nxt and nxt[0].get("account_scope") else None
+            try:
+                row = self.q("execution", ACCOUNT_OBSERVATION_FIRST_SCOPE_SQL,
+                             [LIVE_ACCOUNT_SCOPE_PREFIX, LIVE_ACCOUNT_SCOPE_UPPER])
+                scope = str(row[0]["account_scope"]) if row and row[0].get("account_scope") else None
+                while scope is not None and len(scopes) < ACCOUNT_OBSERVATION_MAX_SCOPES:
+                    scopes.append(scope)
+                    nxt = self.q("execution", ACCOUNT_OBSERVATION_NEXT_SCOPE_SQL, [scope, LIVE_ACCOUNT_SCOPE_UPPER])
+                    scope = str(nxt[0]["account_scope"]) if nxt and nxt[0].get("account_scope") else None
+            except live_db.DomainReadUnavailableError as exc:
+                if as_of is not None:
+                    self._mark_not_received(as_of, domain=exc.domain, reason=exc.reason)
+                return None
 
         candidates: list[Mapping[str, Any]] = []
-        for scope in scopes:
-            rows = self.q("execution", ACCOUNT_OBSERVATION_LATEST_SQL, [scope])
-            if rows:
-                candidates.append(rows[0])
-        if not candidates:
-            self.gaps.append("live_account_observation_missing")
+        try:
+            for scope in scopes:
+                rows = self.q("execution", ACCOUNT_OBSERVATION_LATEST_SQL, [scope])
+                if rows:
+                    candidates.append(rows[0])
+            if not candidates:
+                self.gaps.append("live_account_observation_missing")
+                return None
+            latest = max(candidates, key=lambda r: (str(r.get("observed_at") or ""), str(r.get("request_id") or "")))
+            obs_rows = self.q(
+                "execution",
+                ACCOUNT_OBSERVATION_GET_SQL,
+                [latest["account_scope"], latest["request_id"]],
+            )
+        except live_db.DomainReadUnavailableError as exc:
+            if as_of is not None:
+                self._mark_not_received(as_of, domain=exc.domain, reason=exc.reason)
             return None
-        latest = max(candidates, key=lambda r: (str(r.get("observed_at") or ""), str(r.get("request_id") or "")))
-
-        def refuse_write(*_: Any) -> Any:
-            raise RuntimeError("collector_is_read_only")
-
-        store = LiveAccountObservations(query=lambda sql, params, timeout=None: self.q("execution", sql, params),
-                                        execute=refuse_write)
-        return store.get(latest["account_scope"], latest["request_id"])  # integrity re-checked
+        return _verify_account_observation_rows(
+            obs_rows,
+            scope=str(latest["account_scope"]),
+            request_id=str(latest["request_id"]),
+        )  # integrity re-checked
 
     # --- bundle -------------------------------------------------------------
 
@@ -831,7 +1046,11 @@ class Collector:
 
     def collect(self, calendar_start: str | None = None) -> dict[str, Any]:
         self._evening_chain_basis = None
+        self._not_received_by_day = {}
+        self._day_data_sources = {}
+        self._runtime_domain_failures = {}
         start_day = self._resolve_calendar_start(calendar_start)
+        cutoff, preserved_paper, preserved_net, prior_sha, prior_source = self._resolve_preserved(start_day)
         as_of, ad_hoc, days, _ = self.calendar(start_day)
         window = [d for d in days if start_day <= d <= as_of]
         previous = {d: days[days.index(d) - 1] for d in window if days.index(d) > 0}
@@ -847,18 +1066,43 @@ class Collector:
         evidence["d12_replay_receipts"] = self._validate_receipts()
         verified_timeline, _ = self._validate_timeline()
         evidence["release_timeline"] = verified_timeline if verified_timeline is not None else []
-        evidence["paper_days"] = self.paper_days(window, previous, as_of=as_of)
-        evidence["net_excess_days"] = self.net_excess_days(window, previous)
+        paper_days = self.paper_days(
+            window,
+            previous,
+            as_of=as_of,
+            preserved=preserved_paper,
+            prior_default_source=prior_source,
+        )
+        net_excess_days = self.net_excess_days(window, previous, preserved=preserved_net)
         if isinstance(self.signal, Mapping) and {"oos_days", "oof"} <= set(self.signal):
             evidence["signal"] = {"oos_days": self.signal["oos_days"], "oof": self.signal["oof"]}
         else:
             self.gaps.append("signal_artifact_missing")
+        obs = self.account_observation(as_of=as_of)
+        # Any unpreserved day that failed routing or DB connectivity MUST be excluded from
+        # `paper_days` / `net_excess_days` so it can NEVER be counted as passing.
+        failed_day_set = set(self._not_received_by_day)
+        if failed_day_set:
+            paper_days = [r for r in paper_days if r["date"] not in failed_day_set or r["date"] in preserved_paper]
+            net_excess_days = [
+                r for r in net_excess_days if r["date"] not in failed_day_set or r["date"] in preserved_net
+            ]
+        evidence["paper_days"] = paper_days
+        evidence["net_excess_days"] = net_excess_days
         for key, value in (("trading_config_fees", self.fees()), ("live_config", self.kv_json("trading:live_config")),
-                           ("account_observation", self.account_observation())):
+                           ("account_observation", obs)):
             if value is not None:
                 evidence[key] = value
             elif key == "live_config":
                 self.gaps.append("live_config_missing")
+        effective_sources = self._effective_domain_sources()
+        overall_source = live_db.summarize_overall_data_source(effective_sources)
+        not_received_days = [self._not_received_by_day[d] for d in sorted(self._not_received_by_day)]
+        collection_status = NOT_RECEIVED_STATUS if not_received_days else "ok"
+        evidence["data_source"] = overall_source
+        evidence["domain_sources"] = effective_sources
+        evidence["collection_status"] = collection_status
+        evidence["not_received_days"] = not_received_days
         evidence["collector"] = {
             "generated_at": self.now.astimezone(timezone.utc).isoformat(),
             "manual_sha256": gate.sha256_of(self.manual),
@@ -866,6 +1110,14 @@ class Collector:
             "manual_fields": [f for f in MANUAL_FIELDS if f in self.manual]
             + ["release_timeline (grant/owner/authorization, verified against manifest_commit)"],
             "evening_chain_basis": self._evening_chain_basis,
+            "data_source": overall_source,
+            "domain_sources": effective_sources,
+            "routing_decisions": self._routing_decisions,
+            "collection_status": collection_status,
+            "not_received_days": not_received_days,
+            "day_data_sources": dict(sorted(self._day_data_sources.items())),
+            "preserved_through": cutoff,
+            "prior_evidence_sha256": prior_sha,
             "gaps": self.gaps,
         }
         return evidence
@@ -874,15 +1126,12 @@ class Collector:
 def _live_sources() -> tuple[Query, KvGet]:
     sys.path.insert(0, str(ROOT / "ml-controller"))
     from services import kv_client
-    from services.d1_domain_client import shadow_client_for_domain
 
-    clients: dict[str, Any] = {}
+    def _kv_get(key: str) -> Any:
+        return kv_client.get(key, strict=True)
 
-    def query(domain: str, sql: str, params: list[Any]) -> list[Mapping[str, Any]]:
-        client = clients.setdefault(domain, shadow_client_for_domain(domain))  # SELECT-only guard
-        return client.query(sql, params, 30.0)
-
-    return query, lambda key: kv_client.get(key, strict=True)
+    reader = live_db.RoutedReadOnlyDbReader(COLLECTOR_DOMAINS, kv_get=_kv_get)
+    return reader, _kv_get
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -893,6 +1142,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--signal", type=Path)
     parser.add_argument("--account-scope", default=None)
     parser.add_argument("--policy", default=gate.DEFAULT_POLICY, type=Path)
+    parser.add_argument("--prior-evidence", default=None, type=Path,
+                        help="existing pre-cutover evidence JSON whose records <= --preserve-through are preserved untouched")
+    parser.add_argument("--preserve-through", default=None,
+                        help="YYYY-MM-DD cutoff (defaults to prior-evidence.as_of) for preserving prior records without recalculating")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     policy = gate.validate_policy(gate._strict_json(args.policy.read_text(encoding="utf-8")))
@@ -900,15 +1153,39 @@ def main(argv: list[str] | None = None) -> int:
     if args.account_scope is not None:
         manual = {**manual, "account_scope": args.account_scope}
     signal = gate._strict_json(args.signal.read_text(encoding="utf-8")) if args.signal else None
+    prior_evidence = (
+        gate._strict_json(args.prior_evidence.read_text(encoding="utf-8"))
+        if args.prior_evidence is not None
+        else None
+    )
     query, kv_get = _live_sources()
-    collector = Collector(policy=policy, manual=manual, signal=signal, query=query, kv_get=kv_get,
-                          now=datetime.now(timezone.utc))
-    cal_start = gate._day(args.calendar_start, "calendar_start") if args.calendar_start is not None else None
-    evidence = collector.collect(cal_start)
+    try:
+        collector = Collector(
+            policy=policy,
+            manual=manual,
+            signal=signal,
+            query=query,
+            kv_get=kv_get,
+            now=datetime.now(timezone.utc),
+            prior_evidence=prior_evidence,
+            preserve_through=args.preserve_through,
+        )
+        cal_start = gate._day(args.calendar_start, "calendar_start") if args.calendar_start is not None else None
+        evidence = collector.collect(cal_start)
+    finally:
+        if hasattr(query, "close") and callable(getattr(query, "close")):
+            query.close()
     text = json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
     args.out.write_text(text + "\n", encoding="utf-8")
-    print(json.dumps({"out": str(args.out), "sha256": hashlib.sha256(text.encode()).hexdigest(),
-                      "gaps": collector.gaps}, ensure_ascii=False, indent=2))
+    print(json.dumps({
+        "out": str(args.out),
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "data_source": evidence["data_source"],
+        "domain_sources": evidence["domain_sources"],
+        "collection_status": evidence["collection_status"],
+        "not_received_days": evidence["not_received_days"],
+        "gaps": collector.gaps,
+    }, ensure_ascii=False, indent=2))
     return 0
 
 

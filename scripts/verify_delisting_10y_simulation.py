@@ -38,6 +38,8 @@ def simulate_10y_delisting_counts(
     close_df: pd.DataFrame,
     delisting_ann_df: pd.DataFrame,
     otc_delisted_df: pd.DataFrame,
+    company_basic_info_df: pd.DataFrame | None = None,
+    tse_delisted_df: pd.DataFrame | None = None,
     start_date: str = "2016-01-01",
     end_buffer_days: int = 14,
 ) -> dict[str, Any]:
@@ -69,6 +71,8 @@ def simulate_10y_delisting_counts(
     confirmed_ended_4digit: dict[str, dict[str, Any]] = {}
     excluded_rename_ended_4digit: list[str] = []
     ambiguous_rows: list[dict[str, Any]] = []
+    confirmed_any: dict[str, str] = {}
+    feed_symbols: set[str] = set()
 
     for _, row in delisting_ann_df.iterrows():
         classified = classify_delisting_announcement(
@@ -92,6 +96,10 @@ def simulate_10y_delisting_counts(
                 "announcement_date": classified.announcement_date,
                 "reason": classified.classification_reason,
             })
+
+        feed_symbols.add(classified.symbol)
+        if classified.classification == "confirmed_delisting" and term_iso:
+            confirmed_any[classified.symbol] = max(term_iso, confirmed_any.get(classified.symbol, ""))
 
         if classified.symbol not in ended_common:
             continue
@@ -147,9 +155,86 @@ def simulate_10y_delisting_counts(
     otc_transfer_false_sell_real_feed = 0
     otc_transfer_false_sell_adversarial_subject = 0
     otc_transfer_false_sell_adversarial_registry = 0
-    ann_confirmed_syms = {
-        c["symbol"] for c in caught_list
+    # Must include symbols that never stopped trading: `caught_list` only holds ended series, so a transfer
+    # (which keeps trading) could never appear there and the check could not fail.
+    ann_confirmed_syms = set(confirmed_any)
+    still_trading_confirmed = sorted(
+        sym for sym, term in confirmed_any.items()
+        if sym in close_df.columns and close_df[sym].last_valid_index() is not None
+        and pd.Timestamp(close_df[sym].last_valid_index()) > pd.Timestamp(term)
+    )
+    accounted = set(confirmed_ended_4digit) | set(excluded_rename_ended_4digit)
+    ended_not_caught = sorted(set(ended_common) - accounted)
+
+    # Categorize still_trading_confirmed and ended_but_not_caught into aggregate reason counts
+    # (ZERO returns; supports reporting without exposing stock ticker codes).
+    info_market_by_sym: dict[str, str] = {}
+    info_otc_date_by_sym: dict[str, str | None] = {}
+    if company_basic_info_df is not None and not company_basic_info_df.empty:
+        info_sym_col = "stock_id" if "stock_id" in company_basic_info_df.columns else "symbol"
+        for _, r in company_basic_info_df.iterrows():
+            s = str(r.get(info_sym_col) or "").strip()
+            if s:
+                info_market_by_sym[s] = str(r.get("市場別") or "").strip().lower()
+                info_otc_date_by_sym[s] = normalize_iso_date(r.get("上櫃日期"))
+    tse_delisted_dates: dict[str, str | None] = {}
+    if tse_delisted_df is not None and not tse_delisted_df.empty:
+        tse_sym_col = "stock_id" if "stock_id" in tse_delisted_df.columns else "symbol"
+        for _, r in tse_delisted_df.iterrows():
+            s = str(r.get(tse_sym_col) or "").strip()
+            if s:
+                tse_delisted_dates[s] = normalize_iso_date(r.get("終止上市日期"))
+    otc_delisted_all_rows: dict[str, dict[str, Any]] = {}
+    if otc_delisted_df is not None and not otc_delisted_df.empty:
+        otc_sym_col = "stock_id" if "stock_id" in otc_delisted_df.columns else "symbol"
+        for _, r in otc_delisted_df.iterrows():
+            s = str(r.get(otc_sym_col) or "").strip()
+            if s:
+                otc_delisted_all_rows[s] = dict(r)
+
+    still_trading_breakdown = {
+        "trailing_price_row_after_confirmed_delisting": 0,
+        "reprieved_or_still_listed_same_market": 0,
+        "twse_to_otc_transfer_unlabeled_subject": 0,
+        "other": 0,
     }
+    for sym in still_trading_confirmed:
+        term = confirmed_any[sym]
+        last_valid = pd.Timestamp(close_df[sym].last_valid_index())
+        if sym not in info_market_by_sym and (sym in tse_delisted_dates or sym in otc_delisted_all_rows) and last_valid <= ended_cutoff:
+            still_trading_breakdown["trailing_price_row_after_confirmed_delisting"] += 1
+        elif info_market_by_sym.get(sym) == "otc" and info_otc_date_by_sym.get(sym) == term:
+            still_trading_breakdown["twse_to_otc_transfer_unlabeled_subject"] += 1
+        elif sym in info_market_by_sym:
+            still_trading_breakdown["reprieved_or_still_listed_same_market"] += 1
+        else:
+            still_trading_breakdown["other"] += 1
+
+    ended_not_caught_breakdown = {
+        "still_listed_suspended_or_inactive": 0,
+        "in_ann_feed_ambiguous_truncated_subject": 0,
+        "absent_from_finlab_ann_2016_early_gap": 0,
+        "absent_from_finlab_ann_otc_rule_15_merger_or_swap": 0,
+        "absent_from_finlab_ann_other_delisted": 0,
+        "other": 0,
+    }
+    ambiguous_syms = {r["symbol"] for r in ambiguous_rows}
+    for sym in ended_not_caught:
+        if sym in info_market_by_sym:
+            ended_not_caught_breakdown["still_listed_suspended_or_inactive"] += 1
+        elif sym in ambiguous_syms:
+            ended_not_caught_breakdown["in_ann_feed_ambiguous_truncated_subject"] += 1
+        elif sym in tse_delisted_dates or sym in otc_delisted_all_rows:
+            term_dt = tse_delisted_dates.get(sym) or normalize_iso_date(otc_delisted_all_rows.get(sym, {}).get("終止上櫃日期"))
+            remark = str(otc_delisted_all_rows.get(sym, {}).get("備註") or "")
+            if term_dt and term_dt.startswith("2016-"):
+                ended_not_caught_breakdown["absent_from_finlab_ann_2016_early_gap"] += 1
+            elif "15條之" in remark:
+                ended_not_caught_breakdown["absent_from_finlab_ann_otc_rule_15_merger_or_swap"] += 1
+            else:
+                ended_not_caught_breakdown["absent_from_finlab_ann_other_delisted"] += 1
+        else:
+            ended_not_caught_breakdown["other"] += 1
 
     for _, r in otc_transfers_window.iterrows():
         sym = str(r.get("stock_id") or r.get("symbol") or "").strip()
@@ -195,6 +280,15 @@ def simulate_10y_delisting_counts(
             "metrics_scope": "counts_and_trading_days_only_zero_returns",
         },
         "all_delisting_announcements_window": class_counts,
+        "still_trading_confirmed_symbols": still_trading_confirmed,
+        "still_trading_confirmed_count": len(still_trading_confirmed),
+        "still_trading_confirmed_breakdown": still_trading_breakdown,
+        "ended_but_not_caught_symbols": ended_not_caught,
+        "ended_but_not_caught_count": len(ended_not_caught),
+        "ended_but_not_caught_breakdown": ended_not_caught_breakdown,
+        "transfer_symbols_present_in_feed": sorted(
+            {str(r.get("stock_id") or r.get("symbol") or "").strip() for _, r in otc_transfers_window.iterrows()} & feed_symbols
+        ),
         "ended_4digit_common_stocks": {
             "total_ended_series": len(ended_common),
             "caught_confirmed_delistings": len(caught_list),
@@ -238,12 +332,32 @@ def main() -> None:
     close_df = data.get("price:收盤價")
     delisting_ann_df = data.get("delisting_announcements")
     otc_delisted_df = data.get("delisted_companies_otc")
+    company_basic_info_df = data.get("company_basic_info")
+    tse_delisted_df = data.get("delisted_companies_tse")
     report = simulate_10y_delisting_counts(
         close_df=close_df,
         delisting_ann_df=delisting_ann_df,
         otc_delisted_df=otc_delisted_df,
+        company_basic_info_df=company_basic_info_df,
+        tse_delisted_df=tse_delisted_df,
     )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    # Print aggregate summary (counts & trading days ONLY; zero returns, zero tickers) for safe sharing.
+    aggregate_summary = {
+        "window": report["window"],
+        "all_delisting_announcements_window": report["all_delisting_announcements_window"],
+        "still_trading_confirmed_count": report["still_trading_confirmed_count"],
+        "still_trading_confirmed_breakdown": report["still_trading_confirmed_breakdown"],
+        "ended_but_not_caught_count": report["ended_but_not_caught_count"],
+        "ended_but_not_caught_breakdown": report["ended_but_not_caught_breakdown"],
+        "transfer_symbols_present_in_feed_count": len(report["transfer_symbols_present_in_feed"]),
+        "ended_4digit_common_stocks": {
+            k: v for k, v in report["ended_4digit_common_stocks"].items()
+            if k not in ("excluded_holding_co_symbols", "ambiguous_examples")
+        },
+        "otc_to_twse_transfers_verification": report["otc_to_twse_transfers_verification"],
+    }
+    print(json.dumps(aggregate_summary, ensure_ascii=False, indent=2))
+    assert report["still_trading_confirmed_breakdown"]["other"] == 0, "unexplained still-trading stock classified as delisting"
     transfers = report["otc_to_twse_transfers_verification"]
     assert transfers["false_auto_sell_real_feed"] == 0, "OTC->TWSE transfer falsely sold in real feed"
     assert transfers["false_auto_sell_adversarial_subject"] == 0, "OTC->TWSE transfer falsely sold in adversarial subject test"

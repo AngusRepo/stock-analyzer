@@ -17,6 +17,10 @@ export const DELISTING_REFRESH_STATUS_KEY = 'market:delisting_announcements:refr
 export const DELISTING_NOTIFY_DEDUP_PREFIX = 'market:delisting:notify:v1:' as const
 export const DELISTING_SOURCE_ALERT_DEDUP_PREFIX = 'market:delisting:source_alert:v1:' as const
 export const DELISTING_NOTIFY_TTL_SECONDS = 7 * 86400
+/** Announcement notices are keyed by announcement date, so they must outlive the announcement-to-termination span. */
+export const DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS = 180 * 86400
+/** Past-termination manual-intervention alerts are sent at most once per symbol/delisting event across days. */
+export const DELISTING_TERMINATED_MANUAL_NOTIFY_TTL_SECONDS = 365 * 86400
 export const DELISTING_SOURCE_FAILURE_BACKOFF_MS = 5 * 60_000
 export const DELISTING_CONTROLLER_TIMEOUT_MS = 40_000
 
@@ -32,6 +36,7 @@ export type DelistingNotificationEventType =
   | 'announced'
   | 'sold'
   | 'unsellable'
+  | 'terminated_unsold'
   | 'ambiguous_or_excluded'
 
 export interface RawDelistingAnnouncementInput {
@@ -88,21 +93,26 @@ const SYMBOL_RE = /^\d{4,6}(?:[A-Z][A-Z0-9]?)?$/
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
 const TRANSFER_SUBJECT_RE =
-  /(?:上櫃轉上市|上市轉上櫃|興櫃轉上市|興櫃轉上櫃|(?:下櫃|上櫃|興櫃)轉上市|(?:下市|上市|興櫃)轉上櫃|轉上市買賣|轉上櫃買賣|轉上市掛牌|轉上櫃掛牌|申請轉上市|申請轉上櫃|因於臺灣證券交易所(?:創新板)?上市而申請終止|創新板轉(?:列)?一般板|一般板轉(?:列)?創新板)/
+  /(?:上櫃轉上市|上市轉上櫃|興櫃轉上市|興櫃轉上櫃|(?:下櫃|上櫃|興櫃)轉上市|(?:下市|上市|興櫃)轉上櫃|轉上市買賣|轉上櫃買賣|轉上市掛牌|轉上櫃掛牌|申請轉上市|申請轉上櫃|因於臺灣證券交易所(?:創新板|)上市而申請終止|創新板轉(?:列|)一般板|一般板轉(?:列|)創新板)/
 
 const RENAME_OR_TICKER_CHANGE_RE =
-  /(?:更名|改名|變更公司名稱|變更簡稱|名稱變更|換代號|變更(?:證券|股票)?代號|代號變更|轉換為[^。；，]*投資控股|投資控股[^。；]*開始在[^。；]*買賣|換發新股票(?:上市|上櫃)買賣)/
+  /(?:更名|改名|變更公司名稱|變更簡稱|名稱變更|換代號|變更(?:證券|股票|)代號|代號變更|轉換為[^。；，]*投資控股|投資控股[^。；]*開始在[^。；]*買賣|換發新股票(?:上市|上櫃)買賣)/
 
 const DELISTING_AFFIRMATIVE_RE =
-  /(?:終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處所買賣|終止櫃買|終止其?(?:上市|上櫃|原上市)?有價證券|下市|下櫃|停止(?:櫃檯|在證券商營業處所)買賣[，,](?:並?自|\.\.\.)|(?:起|日)終(?:止(?:櫃|在|上|市)?)?\.\.\.)/
+  /(?:終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處(?:所買賣|\.\.\.)|終止櫃買|終止(?:其|)(?:上市|上櫃|原上市|)有價證券|下市|下櫃|停止(?:櫃檯|在證券商營業處所)買賣[，,](?:並自|自|\.\.\.)|(?:起|日)終(?:止(?:櫃|在|上|市)?)?\.\.\.)/
 
 const NON_DELISTING_ONLY_ACTION_RE =
   /(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)/
 
 const SUBJECT_SYMBOL_RE =
-  /(?:(?:公司|證券|股票)?代號[：:\s]*|[（(])(\d{4,6}(?:[A-Z][A-Z0-9]?)?)(?=[）)\s，、；。]|$)/g
+  /(?:(?:公司|證券|股票|)代號[：:\s]*|[（(])(\d{4,6}(?:[A-Z][A-Z0-9]?)?)(?=[）)\s，、；。]|$)/g
+
+// An OTC notice that mentions TWSE listing in words we do not know may be an OTC->TWSE move: never auto-sell it.
+const OTC_LISTING_MENTION_RE = /證券交易所|集中交易市場|(?<!終止)上市/
 
 const OTC_TRANSFER_WINDOW_DAYS = 45
+/** Rows whose termination is older than this are not fetched or written again (they already expired in D1). */
+export const DELISTING_LOOKBACK_DAYS = 180
 
 export function cleanDelistingSymbol(value: unknown): string {
   const s = String(value ?? '').trim().toUpperCase()
@@ -286,6 +296,19 @@ export function classifyDelistingAnnouncement(
     }
   }
 
+  // The controller may have downgraded the row for a reason only it can see; never upgrade it back.
+  const upstream = String(input.classification ?? '')
+  const upstreamReason = String(input.classification_reason ?? (input as { classificationReason?: unknown }).classificationReason ?? '')
+  const downgrade = (classification: DelistingClassification, classificationReason: string): ClassifiedDelistingAnnouncement => ({
+    symbol, market, announcementDate, terminationDate, subject, classification, classificationReason, sourceDataset,
+  })
+  if (upstream === 'ambiguous_notify_only' || upstream === 'excluded_rename_or_ticker_change') {
+    return downgrade(upstream, upstreamReason || 'controller_not_confirmed')
+  }
+  if (market !== 'LISTED' && OTC_LISTING_MENTION_RE.test(subject)) {
+    return downgrade('ambiguous_notify_only', 'otc_subject_mentions_listing')
+  }
+
   return {
     symbol,
     market,
@@ -299,18 +322,52 @@ export function classifyDelistingAnnouncement(
 }
 
 /**
- * SPEC §B.4: Auto-sell on the first sellable trading day strictly AFTER announcementDate,
- * and retry every trading day thereafter until the holding is gone.
+ * SA #3: Undecided OTC announcements (e.g., transfer registry unavailable or ambiguous listing wording)
+ * temporarily buy-block without triggering auto-sell, and auto-lift once resolved as transfer/rename.
+ */
+export function isTemporaryDelistingBuyBlockCandidate(
+  row: Pick<ClassifiedDelistingAnnouncement, 'classification' | 'classificationReason' | 'market' | 'announcementDate'>,
+): boolean {
+  return (
+    row.classification === 'ambiguous_notify_only'
+    && row.market !== 'LISTED'
+    && row.announcementDate != null
+    && row.classificationReason !== 'invalid_symbol'
+    && row.classificationReason !== 'invalid_or_missing_dates'
+    && row.classificationReason !== 'omnibus_notice_symbol_clause_not_delisting'
+  )
+}
+
+/**
+ * SA #2: Returns true once `tradeDate` is strictly past the delisting termination date.
+ */
+export function isPastDelistingTerminationDate(
+  record: Pick<ActiveDelistingRecord, 'terminationDate'> | null | undefined,
+  tradeDate: string,
+): boolean {
+  if (!record?.terminationDate) return false
+  const term = normalizeIsoDate(record.terminationDate)
+  const day = normalizeIsoDate(tradeDate)
+  if (!term || !day) return false
+  return day > term
+}
+
+/**
+ * SPEC §B.4 + SA #2: Auto-sell on the first sellable trading day strictly AFTER announcementDate,
+ * retrying through terminationDate and stopping once `tradeDate > terminationDate`.
  */
 export function shouldTriggerDelistingAutoSell(
-  record: Pick<ActiveDelistingRecord, 'announcementDate'> | null | undefined,
+  record: Pick<ActiveDelistingRecord, 'announcementDate'> & Partial<Pick<ActiveDelistingRecord, 'terminationDate'>> | null | undefined,
   tradeDate: string,
 ): boolean {
   if (!record?.announcementDate) return false
   const ann = normalizeIsoDate(record.announcementDate)
   const day = normalizeIsoDate(tradeDate)
   if (!ann || !day) return false
-  return day > ann
+  if (day <= ann) return false
+  const term = normalizeIsoDate(record.terminationDate)
+  if (term && day > term) return false
+  return true
 }
 
 export function isDelistingForcedExitReason(reason: unknown): boolean {
@@ -351,6 +408,8 @@ export async function fetchFinLabDelistingAnnouncements(
   if (!body || typeof body !== 'object' || !Array.isArray(body.announcements)) {
     throw new Error('delisting_source_invalid_schema')
   }
+  // The look-back window always holds some termination (stocks, ETFs): none at all is a broken source (SPEC §B.6).
+  if (body.announcements.length === 0) throw new Error('delisting_source_empty')
   const announcements = (body.announcements as RawDelistingAnnouncementInput[])
     .map((row) => classifyDelistingAnnouncement(row))
     .filter((row) => Boolean(row.symbol))
@@ -378,7 +437,7 @@ async function deliverDelistingOperatorMessage(
     DISCORD_WEBHOOK_URL?: string
   },
   message: string,
-): Promise<'line' | 'discord' | 'not_sent:no_channel_configured'> {
+): Promise<'line' | 'discord' | 'not_sent:no_channel_configured' | 'failed'> {
   const channel = resolveReportDeliveryChannel(env)
   if (channel === 'line') {
     if (capturePaperNotification('line', message)) return 'line'
@@ -392,23 +451,23 @@ async function deliverDelistingOperatorMessage(
         },
         body: JSON.stringify({ to: env.LINE_USER_ID, messages: [{ type: 'text', text: message.slice(0, 4500) }] }),
       })
-      return res.ok ? 'line' : 'not_sent:no_channel_configured'
+      return res.ok ? 'line' : 'failed'
     } catch {
-      return 'not_sent:no_channel_configured'
+      return 'failed'
     }
   }
   if (channel === 'discord') {
     if (capturePaperNotification('discord', message)) return 'discord'
     if (!env.DISCORD_WEBHOOK_URL) return 'not_sent:no_channel_configured'
     try {
-      await paperExecutionFetch(env.DISCORD_WEBHOOK_URL, {
+      const res = await paperExecutionFetch(env.DISCORD_WEBHOOK_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: message.slice(0, 1900) }),
       })
-      return 'discord'
+      return res.ok ? 'discord' : 'failed'
     } catch {
-      return 'not_sent:no_channel_configured'
+      return 'failed'
     }
   }
   return 'not_sent:no_channel_configured'
@@ -427,6 +486,7 @@ export async function notifyDelistingEventOnce(
     tradeDate: string
     message: string
     level?: 'info' | 'warn' | 'error'
+    ttlSeconds?: number
     meta?: Record<string, unknown>
   },
 ): Promise<{ sent: boolean; deduped: boolean; channel?: string }> {
@@ -434,6 +494,9 @@ export async function notifyDelistingEventOnce(
   try {
     const existing = await env.KV.get(key)
     if (existing != null) return { sent: false, deduped: true }
+    // Deliver first: a failed delivery must stay retryable, not be marked as already sent.
+    const channel = await deliverDelistingOperatorMessage(env, input.message)
+    if (channel === 'failed') return { sent: false, deduped: false, channel }
     await env.KV.put(
       key,
       JSON.stringify({
@@ -443,9 +506,8 @@ export async function notifyDelistingEventOnce(
         sent_at: paperExecutionDate().toISOString(),
         ...(input.meta ?? {}),
       }),
-      { expirationTtl: DELISTING_NOTIFY_TTL_SECONDS },
+      { expirationTtl: input.ttlSeconds ?? DELISTING_NOTIFY_TTL_SECONDS },
     )
-    const channel = await deliverDelistingOperatorMessage(env, input.message)
     return { sent: true, deduped: false, channel }
   } catch (error) {
     console.warn(`[Delisting] notifyDelistingEventOnce(${input.symbol}, ${input.eventType}) failed:`, error)
@@ -461,18 +523,21 @@ export async function notifyDelistingSourceFailureOnce(
   env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
   tradeDate: string,
   errorMessage: string,
+  kind: 'source' | 'restriction_read' = 'source',
 ): Promise<{ sent: boolean; deduped: boolean }> {
-  const key = `${DELISTING_SOURCE_ALERT_DEDUP_PREFIX}${tradeDate}`
-  const text = `⚠️ [下市公告來源異常] ${tradeDate} 抓取 FinLab 下市公告失敗（已保留既有下市名單，不中斷正常交易）：${errorMessage.slice(0, 240)}`
+  const key = `${DELISTING_SOURCE_ALERT_DEDUP_PREFIX}${kind === 'source' ? '' : `${kind}:`}${tradeDate}`
+  const text = kind === 'source'
+    ? `⚠️ [下市公告來源異常] ${tradeDate} 抓取 FinLab 下市公告失敗（已保留既有下市名單，不中斷正常交易）：${errorMessage.slice(0, 240)}`
+    : `⚠️ [下市名單讀取異常] ${tradeDate} 讀不到已公告下市的名單，這一輪無法自動賣出下市持股，下一輪再試（其他買賣照常）：${errorMessage.slice(0, 240)}`
   try {
     const existing = await env.KV.get(key)
     if (existing != null) return { sent: false, deduped: true }
+    if (await deliverDelistingOperatorMessage(env, text) === 'failed') return { sent: false, deduped: false }
     await env.KV.put(
       key,
       JSON.stringify({ trade_date: tradeDate, error: errorMessage.slice(0, 240), alerted_at: paperExecutionDate().toISOString() }),
       { expirationTtl: DELISTING_NOTIFY_TTL_SECONDS },
     )
-    await deliverDelistingOperatorMessage(env, text)
     return { sent: true, deduped: false }
   } catch (error) {
     console.warn('[Delisting] notifyDelistingSourceFailureOnce failed:', error)

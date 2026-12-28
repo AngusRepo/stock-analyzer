@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   classifyDelistingAnnouncement,
   DELISTING_FORCED_EXIT_REASON,
   fetchFinLabDelistingAnnouncements,
+  isPastDelistingTerminationDate,
+  isTemporaryDelistingBuyBlockCandidate,
   notifyDelistingEventOnce,
   notifyDelistingSourceFailureOnce,
   shouldTriggerDelistingAutoSell,
 } from './delistingEvents'
+import {
+  buildChampionTradingConfig,
+  DEFAULT_TRADING_CONFIG,
+  DELISTING_AUTO_SELL_CONFIG_DEFAULTS,
+  isDelistingAutoSellEnabled,
+  resolveDelistingAutoSellConfig,
+} from './tradingConfig'
 import { withPaperExecutionScope } from './paperExecutionScope'
 
 function createMemoryEnv() {
@@ -172,4 +182,82 @@ test('B.5/B.6 notifications dedup per (symbol, event_type, twDate) and per sourc
     assert.deepEqual([s2.sent, s2.deduped], [false, true])
   })
   assert.equal(notifications.length, 4)
+})
+
+test('CR F2 TS: OTC notices that mention a TWSE listing in unknown words are notify-only', () => {
+  for (const subject of [
+    '公告某公司（股票代號：9999）股票將於臺灣證券交易所上市買賣，自115年12月1日起終止櫃檯買賣。',
+    '公告某公司（股票代號：9999）因申請股票上市，自115年12月1日起終止上櫃。',
+    '公告某公司（股票代號：9999）因改在集中交易市場買賣，自115年12月1日起終止櫃檯買賣。',
+  ]) {
+    const row = classifyDelistingAnnouncement({ symbol: '9999', market: 'otc', announcementDate: '2026-11-10', terminationDate: '2026-12-01', subject })
+    assert.equal(row.classification, 'ambiguous_notify_only', subject)
+  }
+})
+
+test('CR F8: a failed delivery is retried instead of being marked as sent', async () => {
+  const { env, kvStore } = createMemoryEnv()
+  let status = 500
+  const send = () => notifyDelistingEventOnce({ ...env }, { symbol: '2314', eventType: 'sold', tradeDate: '2026-11-11', message: 'sold' })
+  const original = globalThis.fetch
+  globalThis.fetch = (async () => new Response('', { status })) as typeof fetch
+  try {
+    assert.equal((await send()).sent, false)
+    assert.equal(kvStore.size, 0)
+    status = 200
+    assert.equal((await send()).sent, true)
+    assert.equal((await send()).deduped, true)
+  } finally { globalThis.fetch = original }
+})
+
+test('SA #1: delistingAutoSell.enabled is omitted from DEFAULT_TRADING_CONFIG, defaults to true, and documented in KV manifest', () => {
+  assert.equal('delistingAutoSell' in DEFAULT_TRADING_CONFIG, false, 'DEFAULT_TRADING_CONFIG must omit delistingAutoSell to preserve Paper grant identity')
+  assert.equal(DELISTING_AUTO_SELL_CONFIG_DEFAULTS.enabled, true)
+
+  const mergedAbsent = buildChampionTradingConfig({})
+  assert.equal('delistingAutoSell' in mergedAbsent, false, 'merged config must omit delistingAutoSell when absent in KV')
+  assert.equal(isDelistingAutoSellEnabled(mergedAbsent), true)
+
+  const mergedFalse = buildChampionTradingConfig({ delistingAutoSell: { enabled: false } })
+  assert.deepEqual(mergedFalse.delistingAutoSell, { enabled: false })
+  assert.equal(isDelistingAutoSellEnabled(mergedFalse), false)
+
+  const mergedTrue = buildChampionTradingConfig({ delistingAutoSell: { enabled: true } })
+  assert.deepEqual(mergedTrue.delistingAutoSell, { enabled: true })
+  assert.equal(isDelistingAutoSellEnabled(mergedTrue), true)
+
+  const degraded = resolveDelistingAutoSellConfig({ enabled: 'false' })
+  assert.equal(degraded.values.enabled, true)
+  assert.equal(degraded.source, 'default')
+  assert.ok(degraded.warnings.some((w) => w.field === 'delistingAutoSell.enabled'))
+
+  const manifest = JSON.parse(readFileSync('../config/kv/manifest.json', 'utf8'))
+  const entry = manifest.keys['trading:config'].fields['delistingAutoSell.enabled']
+  assert.ok(entry, 'delistingAutoSell.enabled must be documented in config/kv/manifest.json')
+  assert.equal(entry.optional, true)
+  assert.equal(entry.default, true)
+  assert.equal(entry.optuna, false)
+})
+
+test('SA #2/#3 helpers: termination cutoff stops auto-sell and undecided OTC notices qualify for temporary buy-block', () => {
+  const rec = { announcementDate: '2026-11-10', terminationDate: '2026-12-21' }
+  assert.equal(shouldTriggerDelistingAutoSell(rec, '2026-11-10'), false)
+  assert.equal(shouldTriggerDelistingAutoSell(rec, '2026-11-11'), true)
+  assert.equal(shouldTriggerDelistingAutoSell(rec, '2026-12-21'), true)
+  assert.equal(shouldTriggerDelistingAutoSell(rec, '2026-12-22'), false)
+  assert.equal(isPastDelistingTerminationDate(rec, '2026-12-21'), false)
+  assert.equal(isPastDelistingTerminationDate(rec, '2026-12-22'), true)
+
+  const otcPending = classifyDelistingAnnouncement({
+    symbol: '6488', market: 'otc', announcementDate: '2026-11-10', terminationDate: '2026-12-21',
+    subject: '公告環球晶圓（股票代號：6488）自115年12月21日起終止櫃檯買賣。',
+    classification: 'ambiguous_notify_only', classification_reason: 'otc_transfer_registry_unavailable',
+  })
+  assert.equal(isTemporaryDelistingBuyBlockCandidate(otcPending), true)
+
+  const listedOmnibus = classifyDelistingAnnouncement({
+    symbol: '910482', market: 'sii', announcementDate: '2026-11-10', terminationDate: '2026-12-10',
+    subject: '聖馬丁（證券代號：910482）併案繼續列為變更交易方法有價證券、恒大（證券代號：910708）並自115年12月10日終止上市。',
+  })
+  assert.equal(isTemporaryDelistingBuyBlockCandidate(listedOmnibus), false)
 })

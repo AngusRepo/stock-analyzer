@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import {
@@ -8,6 +10,7 @@ import {
 } from './delistingEvents'
 import {
   loadActiveDelistingAnnouncements,
+  loadExpiredDelistingAnnouncementsForSymbols,
   loadTradingRestrictionBuckets,
   OFFICIAL_RESTRICTION_CHECKED_AT_KEY,
   OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY,
@@ -17,6 +20,7 @@ import { pollIntradayStopLoss, runEODExit } from './paperExitTasks'
 import { exitCategory, sellReceiptExitCategory } from './paperExitAttribution'
 import { categorizeExitReason } from './paperExitPolicy'
 import { isOnCooldown } from './postExit'
+import { invalidateConfigCache } from './tradingConfig'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { fixtureProvenance } from './riskProtocol.testSupport'
@@ -482,4 +486,333 @@ test('B.6 source failure: alerts loudly once/day, preserves prior D1 delisting r
   } finally {
     h.close()
   }
+})
+
+const notice = (symbol: string, market: string, subject: string, extra: Record<string, unknown> = {}) => ({
+  symbol, market, announcement_date: '2026-11-10', termination_date: '2026-12-21', subject, ...extra,
+})
+const LISTED_SUBJECT = '台揚科技股份有限公司（公司代號：2314）上市有價證券終止上市日期。'
+const GREEN_RISK: any = {
+  halt: false, forceLiquidate: false, deRiskExistingPositions: false,
+  targetExposurePct: 1, maxPositionPct: 0.2, marketRiskLevel: 'green',
+  buyConfThreshold: 0.65, sellConfThreshold: 0.55,
+}
+
+test('CR F1: an empty announcement list is a source failure, not "no delistings"', async () => {
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    h.ports.fetchFrozen = async () => Response.json({ announcements: [] })
+    const run = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+    assert.equal(run.result.ok, false)
+    assert.equal(run.notifications.length, 1)
+  } finally { h.close() }
+})
+
+test('CR F2: a controller downgrade is never upgraded back, and a reclassified notice stops blocking and selling', async () => {
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    const subject = '公告環球晶圓（股票代號：6488）自115年12月21日起終止櫃檯買賣。'
+    let rows = [notice('6488', 'otc', subject), notice('2314', 'sii', LISTED_SUBJECT)]
+    h.ports.fetchFrozen = async () => Response.json({ announcements: rows })
+    const refresh = () => withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+    const active = async () => [...(await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-11'))).result.keys()].sort()
+    await refresh()
+    assert.deepEqual(await active(), ['2314', '6488'])
+    // The registry being down says nothing about the notice: keep the earlier decision.
+    rows = [notice('6488', 'otc', subject, { classification: 'ambiguous_notify_only', classification_reason: 'otc_transfer_registry_unavailable' }), rows[1]]
+    assert.equal((await refresh()).result.confirmedCount, 1)
+    assert.deepEqual(await active(), ['2314', '6488'])
+    rows = [notice('6488', 'otc', subject, { classification: 'excluded_transfer', classification_reason: 'otc_to_twse_transfer_registry' }), rows[1]]
+    await refresh()
+    assert.deepEqual(await active(), ['2314'])
+    const buckets = await withPaperExecutionScope(h.ports, () => loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }))
+    assert.equal(buckets.result.hardBlockedSymbols.has('6488'), false)
+    assert.equal(buckets.result.hardBlockedSymbols.has('2314'), true)
+  } finally { h.close() }
+})
+
+test('CR F3: block and auto-sell end with the listing, so a code listed again later is untouched', async () => {
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    h.ports.fetchFrozen = async () => Response.json({ announcements: [notice('2314', 'sii', LISTED_SUBJECT)] })
+    await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+    const has = async (d: string) => (await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, d))).result.has('2314')
+    assert.deepEqual([await has('2026-11-11'), await has('2026-12-21'), await has('2026-12-22')], [true, true, false])
+  } finally { h.close() }
+})
+
+test('CR F4: only classified FinLab rows sell; the read seeks (source, active)', async () => {
+  const h = createDelistingHarness('2026-11-11', '09:05:00')
+  try {
+    h.sqls.market.exec("INSERT INTO stock_trading_restrictions(symbol,restriction_type,source,start_date,active) VALUES('2330','delisting','manual','2026-11-10',1)")
+    const seen: string[] = []
+    const prepare = h.env.MARKET_DB.prepare.bind(h.env.MARKET_DB)
+    h.env.MARKET_DB.prepare = (sql: string) => { seen.push(sql); return prepare(sql) }
+    const active = await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-11'))
+    assert.equal(active.result.size, 0)
+    assert.equal(seen.length, 1)
+    const production = new DatabaseSync(':memory:')
+    production.exec(readFileSync('domain-schemas/market.sql', 'utf8'))
+    const plan = production.prepare('EXPLAIN QUERY PLAN ' + seen[0]).all('s', 'd', 'd') as any[]
+    production.close()
+    assert.ok(plan.some((r) => /source=\? AND active=\?/.test(r.detail)), JSON.stringify(plan))
+  } finally { h.close() }
+})
+
+test('CR F5: an unreadable restriction list alerts once and leaves other holdings running', async () => {
+  const h = createDelistingHarness('2026-11-11', '09:05:00')
+  try {
+    h.env.MARKET_DB.prepare = () => { throw new Error('d1_overloaded') }
+    const run = await withPaperExecutionScope(h.ports, async () => [
+      (await loadActiveDelistingAnnouncements(h.env, '2026-11-11')).size, (await loadActiveDelistingAnnouncements(h.env, '2026-11-11')).size])
+    assert.deepEqual(run.result, [0, 0])
+    assert.equal(run.notifications.filter((n) => n.message.includes('下市名單讀取異常')).length, 1)
+  } finally { h.close() }
+})
+
+test('CR F6: a slow announcement source never runs before the exits of the same minute', async (t) => {
+  const h = createDelistingHarness('2026-11-11', '09:05:00')
+  try {
+    h.seedPosition('2314', '台揚', 2000, 20)
+    h.seedDelistingRow('2314', '2026-11-10', '2026-12-21')
+    h.seedFreshOfficial('2026-11-11')
+    let sharesWhenSourceCalled: unknown = 'source_not_called'
+    h.ports.fetchFrozen = async (input) => {
+      if (String(input).includes('/finlab/delisting-announcements')) {
+        sharesWhenSourceCalled = (h.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2314'").get() as any)?.shares ?? 0
+        return new Response('down', { status: 502 })
+      }
+      const books = { '2314': h.makeBook('2314', 20, 20, h.ports.nowMs) }
+      return Response.json({ status: 'ok', data: books, orderbooks: books, quotes: books, snapshots: books })
+    }
+    // A paper execution scope (replay) skips the refresh, so this one runs unscoped, as production does.
+    t.mock.timers.enable({ apis: ['Date'], now: h.ports.nowMs })
+    t.mock.method(globalThis, 'fetch', h.ports.fetchFrozen as typeof fetch)
+    await pollIntradayStopLoss(h.env, GREEN_RISK)
+    assert.equal(sharesWhenSourceCalled, 0, 'the position must already be sold when the source is contacted')
+  } finally { h.close() }
+})
+
+test('CR: the closing exit run sells a due delisting holding on its own', async () => {
+  const h = createDelistingHarness('2026-11-11', '13:20:00')
+  try {
+    h.seedPosition('2314', '台揚', 2000, 20)
+    h.seedDelistingRow('2314', '2026-11-10', '2026-12-21')
+    h.seedFreshOfficial('2026-11-11')
+    h.ports.fetchFrozen = async () => {
+      const books = { '2314': { ...h.makeBook('2314', 20, 20, h.ports.nowMs), low: 19 } }
+      return Response.json({ status: 'ok', data: books, orderbooks: books, quotes: books, snapshots: books })
+    }
+    await withPaperExecutionScope(h.ports, () => runEODExit(h.env))
+    const orders = h.sqls.paper.prepare("SELECT shares, note FROM paper_orders WHERE symbol='2314' AND side='sell'").all() as any[]
+    assert.deepEqual(orders.map((o) => [o.shares, JSON.parse(o.note).exit_category]), [[2000, DELISTING_FORCED_EXIT_REASON]])
+  } finally { h.close() }
+})
+
+test('CR F7: a halted holding writes one unsellable event per day, not one per minute', async () => {
+  const h = createDelistingHarness('2026-11-11', '09:05:00')
+  try {
+    h.seedPosition('2314', '台揚', 2000, 20)
+    h.seedDelistingRow('2314', '2026-11-10', '2026-12-21')
+    h.seedFreshOfficial('2026-11-11')
+    h.ports.fetchFrozen = async () => Response.json({ status: 'ok', data: {}, orderbooks: {}, quotes: {}, snapshots: {} })
+    for (let i = 0; i < 4; i++) await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='delisting_forced_exit_unsellable'").get() as any).n, 1)
+  } finally { h.close() }
+})
+
+test('SA #1: delistingAutoSell.enabled=false still buy-blocks & notifies, skips auto-sell; absent/true auto-sells', async () => {
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    h.seedPosition('2314', '台揚', 2000, 20)
+    h.seedFreshOfficial('2026-11-10')
+    h.seedFreshOfficial('2026-11-11')
+
+    // Set trading:config.delistingAutoSell.enabled = false
+    const rawCfg = JSON.parse(h.kvs.get('trading:config')!)
+    h.kvs.set('trading:config', JSON.stringify({ ...rawCfg, delistingAutoSell: { enabled: false } }))
+
+    h.ports.fetchFrozen = async (input) => {
+      if (String(input).includes('/finlab/delisting-announcements')) {
+        return Response.json({ announcements: [notice('2314', 'sii', LISTED_SUBJECT)] })
+      }
+      const books = { '2314': { ...h.makeBook('2314', 20, 20, h.ports.nowMs), low: 19 } }
+      return Response.json({ status: 'ok', data: books, orderbooks: books, quotes: books, snapshots: books })
+    }
+
+    // 1. Refresh still buy-blocks AND notifies announced
+    const refreshed = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+    assert.equal(refreshed.result.ok, true)
+    assert.equal(refreshed.notifications.filter((n) => n.message.includes('2314') && n.message.includes('持股下市公告')).length, 1)
+    const buckets = await withPaperExecutionScope(h.ports, () =>
+      loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(buckets.result.hardBlockedSymbols.has('2314'), true, 'enabled=false must STILL buy-block')
+
+    // 2. Next trading day: both intraday & EOD skip auto-sell while enabled=false
+    h.ports.nowMs = Date.parse('2026-11-11T09:01:00+08:00')
+    await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    h.ports.nowMs = Date.parse('2026-11-11T13:20:00+08:00')
+    await withPaperExecutionScope(h.ports, () => runEODExit(h.env))
+    assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE symbol='2314' AND side='sell'").get() as any).n, 0, 'enabled=false must skip auto-sell')
+    assert.equal((h.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2314'").get() as any).shares, 2000)
+
+    // 3. Remove delistingAutoSell field (absent -> defaults to true): auto-sell immediately executes!
+    h.kvs.set('trading:config', JSON.stringify(rawCfg))
+    invalidateConfigCache()
+    h.ports.nowMs = Date.parse('2026-11-11T09:02:00+08:00')
+    await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE symbol='2314' AND side='sell'").get() as any).n, 1, 'absent delistingAutoSell must default to true and auto-sell')
+    assert.equal(h.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2314'").get(), undefined)
+  } finally { h.close() }
+})
+
+test('SA #2: past terminationDate stops retries, sends ONE manual-intervention alert across days, and keeps position intact', async () => {
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    h.seedPosition('2314', '台揚', 2000, 20, '2026-11-05')
+    h.seedFreshOfficial('2026-12-22')
+    h.seedFreshOfficial('2026-12-23')
+
+    // Write delisting via real refresh path (sets end_date = terminationDate = 2026-12-21)
+    h.ports.fetchFrozen = async (input) => {
+      if (String(input).includes('/finlab/delisting-announcements')) {
+        return Response.json({ announcements: [notice('2314', 'sii', LISTED_SUBJECT)] })
+      }
+      // Terminated stock has no live quotes
+      return Response.json({ status: 'ok', data: {}, orderbooks: {}, quotes: {}, snapshots: {} })
+    }
+    await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+
+    // Verify expired delisting query uses (source, active) index
+    const seen: string[] = []
+    const origPrepare = h.env.MARKET_DB.prepare.bind(h.env.MARKET_DB)
+    h.env.MARKET_DB.prepare = (sql: string) => { seen.push(sql); return origPrepare(sql) }
+    const expiredCheck = await withPaperExecutionScope(h.ports, () =>
+      loadExpiredDelistingAnnouncementsForSymbols(h.env, '2026-12-22', ['2314']),
+    )
+    h.env.MARKET_DB.prepare = origPrepare
+    assert.equal(expiredCheck.result.has('2314'), true)
+    const production = new DatabaseSync(':memory:')
+    production.exec(readFileSync('domain-schemas/market.sql', 'utf8'))
+    const plan = production.prepare('EXPLAIN QUERY PLAN ' + seen[0]).all('s', 'd', '2314') as any[]
+    production.close()
+    assert.ok(plan.some((r) => /USING INDEX.*source=\?/.test(r.detail)), JSON.stringify(plan))
+    assert.equal(plan.some((r) => /\bSCAN\b/.test(r.detail)), false, JSON.stringify(plan))
+
+    // Day 1 past termination (2026-12-22): poll twice + EOD -> 1 manual alert, 0 retries, position intact
+    h.ports.nowMs = Date.parse('2026-12-22T09:05:00+08:00')
+    const d1a = await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    const d1b = await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    h.ports.nowMs = Date.parse('2026-12-22T13:20:00+08:00')
+    const d1eod = await withPaperExecutionScope(h.ports, () => runEODExit(h.env))
+
+    const manualAlertsD1 = [...d1a.notifications, ...d1b.notifications, ...d1eod.notifications]
+      .filter((n) => n.message.includes('已終止交易、系統賣不掉，請人工處理'))
+    assert.equal(manualAlertsD1.length, 1, 'must send exactly ONE manual-intervention alert')
+
+    // Day 2 past termination (2026-12-23): even if a stale quote somehow appeared, NO retries and NO repeat alert!
+    h.ports.fetchFrozen = async () => {
+      const books = { '2314': h.makeBook('2314', 20, 20, h.ports.nowMs) }
+      return Response.json({ status: 'ok', data: books, orderbooks: books, quotes: books, snapshots: books })
+    }
+    h.ports.nowMs = Date.parse('2026-12-23T09:05:00+08:00')
+    const d2a = await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    h.ports.nowMs = Date.parse('2026-12-23T13:20:00+08:00')
+    const d2eod = await withPaperExecutionScope(h.ports, () => runEODExit(h.env))
+
+    const manualAlertsD2 = [...d2a.notifications, ...d2eod.notifications]
+      .filter((n) => n.message.includes('已終止交易、系統賣不掉，請人工處理'))
+    assert.equal(manualAlertsD2.length, 0, 'manual-intervention alert must NOT repeat on subsequent days')
+
+    // Zero sell orders, zero unsellable retry events, position row stays intact for holdings page!
+    assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE symbol='2314'").get() as any).n, 0)
+    assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='delisting_forced_exit_unsellable'").get() as any).n, 0)
+    assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='delisting_terminated_manual_intervention'").get() as any).n, 1)
+    const held = h.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2314' AND shares>0").get() as any
+    assert.equal(held?.shares, 2000, 'terminated unsold position must remain intact and visible on holdings page')
+  } finally { h.close() }
+})
+
+test('SA #3: undecided OTC notice temporarily buy-blocks without auto-sell, auto-lifts on transfer, or upgrades cleanly on confirmation', async () => {
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    h.seedPosition('6488', '環球晶', 1000, 350)
+    h.seedFreshOfficial('2026-11-10')
+    h.seedFreshOfficial('2026-11-11')
+    h.seedFreshOfficial('2026-11-12')
+
+    const subject = '公告環球晶圓（股票代號：6488）自115年12月21日起終止櫃檯買賣。'
+    let feedRows: any[] = [
+      notice('6488', 'otc', subject, {
+        classification: 'ambiguous_notify_only',
+        classification_reason: 'otc_transfer_registry_unavailable',
+      }),
+      notice('2314', 'sii', LISTED_SUBJECT),
+    ]
+    h.ports.fetchFrozen = async (input) => {
+      if (String(input).includes('/finlab/delisting-announcements')) {
+        return Response.json({ announcements: feedRows })
+      }
+      const books = { '6488': h.makeBook('6488', 350, 350, h.ports.nowMs) }
+      return Response.json({ status: 'ok', data: books, orderbooks: books, quotes: books, snapshots: books })
+    }
+
+    // Day 1: undecided OTC announcement -> temporarily buy-blocked, NOT auto-sold, held user notified
+    const r1 = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+    assert.equal(r1.result.ok, true)
+    assert.ok(r1.notifications.some((n) => n.message.includes('6488') && n.message.includes('暫時擋買') && n.message.includes('不會自動賣出')))
+
+    const bucketsDay1 = await withPaperExecutionScope(h.ports, () =>
+      loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsDay1.result.hardBlockedSymbols.has('6488'), true, 'undecided OTC notice must temporarily buy-block')
+    const activeDay1 = await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-11'))
+    assert.equal(activeDay1.result.has('6488'), false, 'undecided OTC notice must NOT enter auto-sell list')
+
+    // Next morning: intraday poll MUST NOT auto-sell 6488
+    h.ports.nowMs = Date.parse('2026-11-11T09:05:00+08:00')
+    await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    assert.equal((h.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='6488'").get() as any).shares, 1000, 'undecided OTC notice must NOT be auto-sold')
+
+    // Day 2: resolved as OTC -> TWSE transfer -> buy-block automatically lifted!
+    feedRows = [
+      notice('6488', 'otc', subject, {
+        classification: 'excluded_transfer',
+        classification_reason: 'otc_to_twse_transfer_registry',
+      }),
+      notice('2314', 'sii', LISTED_SUBJECT),
+    ]
+    await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-11'))
+    const bucketsDay2 = await withPaperExecutionScope(h.ports, () =>
+      loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsDay2.result.hardBlockedSymbols.has('6488'), false, 'OTC->TWSE transfer resolution must automatically lift temporary buy-block')
+    assert.equal(bucketsDay2.result.hardBlockedSymbols.has('2314'), true, 'unrelated confirmed delisting remains blocked')
+
+    // Separate scenario: undecided OTC -> next day confirmed_delisting -> upgrades cleanly to buy-block + auto-sell!
+    feedRows = [
+      notice('5371', 'otc', '公告某公司（股票代號：5371）因申請股票上市，自115年12月21日起終止上櫃。'),
+      notice('2314', 'sii', LISTED_SUBJECT),
+    ]
+    h.seedPosition('5371', '中光電', 1000, 80)
+    await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-11'))
+    const bucketsPending5371 = await withPaperExecutionScope(h.ports, () =>
+      loadTradingRestrictionBuckets(h.env, '2026-11-12', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsPending5371.result.hardBlockedSymbols.has('5371'), true, 'ambiguous OTC wording temporarily buy-blocks')
+    assert.equal((await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-12'))).result.has('5371'), false)
+
+    // Confirmed delisting arrives next day -> upgrades in place to confirmed_delisting (buy-blocked + auto-sell)
+    feedRows = [
+      notice('5371', 'otc', '公告某公司（股票代號：5371）自115年12月21日起終止櫃檯買賣。'),
+      notice('2314', 'sii', LISTED_SUBJECT),
+    ]
+    await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-12'))
+    const bucketsConfirmed5371 = await withPaperExecutionScope(h.ports, () =>
+      loadTradingRestrictionBuckets(h.env, '2026-11-12', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsConfirmed5371.result.hardBlockedSymbols.has('5371'), true)
+    assert.equal((await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-12'))).result.has('5371'), true)
+  } finally { h.close() }
 })

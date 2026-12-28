@@ -232,3 +232,59 @@ def test_b7_simulation_counts_and_days_only_catches_delistings_and_never_sells_t
     assert transfers["false_auto_sell_adversarial_subject"] == 0
     assert transfers["false_auto_sell_adversarial_registry"] == 0
 
+
+
+def _otc_notice(subject: str) -> pd.DataFrame:
+    return pd.DataFrame([{
+        "stock_id": "9999", "市場別": "otc", "公告日期": pd.Timestamp("2026-11-10"),
+        "終止日期": pd.Timestamp("2026-12-01"), "主旨": subject,
+    }])
+
+
+def test_empty_source_is_an_error_not_zero_delistings():
+    frame = _otc_notice("公告某公司（股票代號：9999）自115年12月1日起終止櫃檯買賣。")
+    with pytest.raises(DelistingSourceError, match="finlab_delisting_announcements_empty"):
+        normalize_delisting_frames(frame.iloc[0:0])
+    with pytest.raises(DelistingSourceError, match="finlab_delisting_announcements_empty"):
+        normalize_delisting_frames(frame.assign(公告日期=None))
+
+
+def test_otc_delisting_is_notify_only_while_the_transfer_registry_is_unavailable():
+    frame = _otc_notice("公告某公司（股票代號：9999）自115年12月1日起終止櫃檯買賣。")
+
+    def getter(name: str):
+        if name == "delisting_announcements":
+            return frame
+        raise RuntimeError("registry_down")
+
+    row = fetch_finlab_delisting_announcements(getter=getter)["announcements"][0]
+    assert (row["classification"], row["classification_reason"]) == ("ambiguous_notify_only", "otc_transfer_registry_unavailable")
+    registry = pd.DataFrame([{"stock_id": "8888", "終止上櫃日期": pd.Timestamp("2020-01-02"), "下櫃轉上市": "Y"}])
+    row = normalize_delisting_frames(frame, otc_delisted_frame=registry)["announcements"][0]
+    assert row["classification"] == "confirmed_delisting"
+
+
+@pytest.mark.parametrize("subject", [
+    "公告某公司（股票代號：9999）股票將於臺灣證券交易所上市買賣，自115年12月1日起終止櫃檯買賣。",
+    "公告某公司（股票代號：9999）因申請股票上市，自115年12月1日起終止上櫃。",
+])
+def test_otc_subject_mentioning_a_listing_in_unknown_words_is_notify_only(subject):
+    res = classify_delisting_announcement(
+        symbol="9999", market="otc", announcement_date="2026-11-10", termination_date="2026-12-01", subject=subject)
+    assert res.classification == "ambiguous_notify_only"
+
+
+def test_b7_simulation_reports_a_still_trading_stock_classified_as_delisting():
+    sys.path.insert(0, str(ML_CONTROLLER_ROOT.parent / "scripts"))
+    from verify_delisting_10y_simulation import simulate_10y_delisting_counts
+
+    dates = pd.bdate_range("2026-10-01", "2026-12-24")
+    report = simulate_10y_delisting_counts(
+        close_df=pd.DataFrame({"9999": [1.0] * len(dates)}, index=dates),
+        delisting_ann_df=_otc_notice("公告某公司（股票代號：9999）自115年11月1日起終止櫃檯買賣。"),
+        otc_delisted_df=pd.DataFrame([{"stock_id": "9999", "終止上櫃日期": pd.Timestamp("2025-01-02"), "下櫃轉上市": "Y"}]),
+        start_date="2025-01-01",
+    )
+    transfers = report["otc_to_twse_transfers_verification"]
+    assert transfers["false_auto_sell_real_feed"] == 1
+    assert report["still_trading_confirmed_symbols"] == ["9999"]

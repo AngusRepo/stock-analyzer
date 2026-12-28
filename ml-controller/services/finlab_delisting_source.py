@@ -44,7 +44,7 @@ RENAME_OR_TICKER_CHANGE_RE = re.compile(
 
 DELISTING_AFFIRMATIVE_RE = re.compile(
     r"(?:"
-    r"終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處所買賣|終止櫃買|"
+    r"終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處(?:所買賣|\.\.\.)|終止櫃買|"
     r"終止其?(?:上市|上櫃|原上市)?有價證券|下市|下櫃|"
     # FinLab truncates TPEX delisting subjects at ~80 chars with `...`:
     # e.g. `...自115年9月23日起停止櫃檯買賣，並自115年10月1日...` or `...起終止櫃...`
@@ -58,6 +58,9 @@ NON_DELISTING_ONLY_ACTION_RE = re.compile(
 )
 
 SUBJECT_SYMBOL_RE = re.compile(r"(?:(?:公司|證券|股票)?代號[：:\s]*|[（(])(\d{4,6}(?:[A-Z][A-Z0-9]?)?)(?=[）)\s，、；。]|$)")
+
+# An OTC notice that mentions TWSE listing in words we do not know may be an OTC->TWSE move: never auto-sell it.
+OTC_LISTING_MENTION_RE = re.compile(r"證券交易所|集中交易市場|(?<!終止)上市")
 
 OTC_TRANSFER_WINDOW_DAYS = 45
 REQUIRED_DELISTING_COLUMNS = frozenset({"公告日期", "終止日期", "市場別", "主旨"})
@@ -164,6 +167,7 @@ def classify_delisting_announcement(
     subject: Any,
     source_dataset: str = "finlab.delisting_announcements",
     otc_transfer_dates: Mapping[str, Sequence[str]] | None = None,
+    otc_registry_available: bool = True,
 ) -> ClassifiedDelistingAnnouncement:
     """Classify one delisting announcement deterministically per SPEC §B.2."""
     sym = clean_symbol(symbol)
@@ -276,6 +280,25 @@ def classify_delisting_announcement(
             source_dataset=source_dataset,
         )
 
+    # Rule 3c: OTC notices we cannot prove are NOT an OTC->TWSE move are notify-only (SPEC §B.2).
+    if mkt != "LISTED":
+        otc_reason = None
+        if OTC_LISTING_MENTION_RE.search(subj):
+            otc_reason = "otc_subject_mentions_listing"
+        elif not otc_registry_available:
+            otc_reason = "otc_transfer_registry_unavailable"
+        if otc_reason:
+            return ClassifiedDelistingAnnouncement(
+                symbol=sym,
+                market=mkt,
+                announcement_date=ann_date,
+                termination_date=term_date,
+                subject=subj,
+                classification="ambiguous_notify_only",
+                classification_reason=otc_reason,
+                source_dataset=source_dataset,
+            )
+
     return ClassifiedDelistingAnnouncement(
         symbol=sym,
         market=mkt,
@@ -328,6 +351,12 @@ def normalize_delisting_frames(
         missing_cols.append("stock_id|symbol")
     if missing_cols:
         raise DelistingSourceError(f"finlab_delisting_schema_missing:{','.join(missing_cols)}")
+    # The dataset holds years of history: no usable row means a broken source, not "no delistings" (SPEC §B.6).
+    if not any(
+        clean_symbol(row.get(sym_col)) and normalize_iso_date(row.get("公告日期")) and normalize_iso_date(row.get("終止日期"))
+        for _, row in delisting_frame.iterrows()
+    ):
+        raise DelistingSourceError("finlab_delisting_announcements_empty")
 
     otc_transfers = extract_otc_transfer_dates(otc_delisted_frame)
     items: list[ClassifiedDelistingAnnouncement] = []
@@ -343,6 +372,7 @@ def normalize_delisting_frames(
                 subject=row.get("主旨"),
                 source_dataset=dataset_name,
                 otc_transfer_dates=otc_transfers,
+                otc_registry_available=bool(otc_transfers),
             )
             if not classified.symbol:
                 continue

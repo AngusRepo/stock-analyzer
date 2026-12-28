@@ -32,11 +32,12 @@ function fixture() {
   }) as typeof fetch
   const sourceTime = new Date(Date.now() - 3600_000).toISOString()
   const us = { date, gspc_close: 1, sox_close: 1, vix_close: 1, source_times: { sox: sourceTime, gspc: sourceTime, vix: sourceTime } }
-  const calls: string[] = []
+  const calls: string[] = [], delistingRefreshes: string[] = []
   const forbidden = (name: string) => async () => { calls.push(name); throw new Error(`${name}_must_not_run`) }
   const work = premarketWork(f.env, date, {
     fetchAndStoreUSLeading: async () => us as any, runDailyNewsAnalysis: async () => ({}) as any,
     getPrevTradingDay: async () => signal, warmup: async () => 'warm', ensurePaperCorporateSource: async () => ({}) as any,
+    refreshDelistingAnnouncementsIfStale: async (_env, day) => { delistingRefreshes.push(day); return { ok: true } as any },
     settle: async () => 'settled' as any, marketHealth: async () => 'status=success market',
     prewarmBoardLotOrderbooks: async () => ({ status: 'ok', requested: 0 }) as any,
     dispatchSinglePlan: forbidden('dispatchSinglePlan') as any, finalizeSinglePlan: forbidden('finalizeSinglePlan') as any,
@@ -49,7 +50,7 @@ function fixture() {
   }
   const chain = () => f.sqls.ops.prepare("SELECT stage,status,cursor_key,last_error FROM pipeline_stage_runs WHERE stage LIKE 'premarket_v3:%' ORDER BY rowid").all() as any[]
   const runs = () => f.sqls.paper.prepare('SELECT trade_date,source_reco_date,status,debate_status,candidate_count,error_message FROM pending_buy_runs ORDER BY id').all() as any[]
-  return { ...f, messages, calls, controllerCalls, seedFunnel, drain, chain, runs, work }
+  return { ...f, messages, calls, delistingRefreshes, controllerCalls, seedFunnel, drain, chain, runs, work }
 }
 
 test('no-entry day: premarket completes without the L3 seal, writes no plan and no buys; Paper stays exits-only', async () => {
@@ -62,6 +63,7 @@ test('no-entry day: premarket completes without the L3 seal, writes no plan and 
     await f.drain()
     assert.deepEqual(f.calls, [], 'no plan dispatch, finalize or pending-buy setup')
     assert.deepEqual(f.controllerCalls, [], 'the L3 seal is never awaited')
+    assert.deepEqual(f.delistingRefreshes, [date], 'delisting announcements are refreshed before the open')
     const rows = f.chain()
     assert.deepEqual(rows.map(r => [r.stage, r.status]), [
       ['premarket_v3:context', 'success'], ['premarket_v3:setup', 'success'], ['premarket_v3:allocate', 'success'],

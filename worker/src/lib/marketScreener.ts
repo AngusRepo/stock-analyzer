@@ -735,7 +735,7 @@ export async function loadRestrictedScreenerSymbols(
     && restricted.evidenceStatus.completeness === 'DEGRADED_KV_FALLBACK'
   ) {
     const prevTradingDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, runDate)
-    const freshness = await evaluateKvRestrictionFallbackFreshness(env.KV, runDate, prevTradingDay)
+    const freshness = await evaluateKvRestrictionFallbackFreshness(env.KV, prevTradingDay)
     kvFallback = {
       used: freshness.valid,
       snapshotDate: freshness.snapshotDate,

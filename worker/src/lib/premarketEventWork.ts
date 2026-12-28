@@ -9,7 +9,7 @@ import { getPrevTradingDay } from './paperMarketData'
 import { recoverPaperMorningSetup } from './paperMorningRecovery'
 import { loadPendingBuySnapshot, replacePendingBuyState } from './pendingBuyStore'
 import { readPremarketNoEntryDay } from './l1NoNewEntriesDay'
-import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
+import { checkCircuitBreakersForDomains, setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { flushL4Replans } from './l4Replan'
 import { readL4PortfolioPlan, planIdFromWatchPoints } from './l4PortfolioPlan'
 import { getTradingConfig, isPastPremarketOptionalSourcesDeadline } from './tradingConfig'
@@ -37,7 +37,16 @@ async function recordNoEntryPendingRun(env: Bindings, date: string, input: Recor
     debateStatus:'skipped',pendingBuys:[],meta:{entry_decision:'no_new_entries',l1_empty_reason:input.l1_empty_reason}})
 }
 
+/** The L4 plan captures `buys_halted` once and keeps it for the day, so it must not be dispatched on unreadable risk
+ * data: same check and options as captureL4AccountContext. A genuine halt still dispatches (it is the decision). */
+async function assertPremarketRiskReadable(env: Bindings): Promise<void> {
+  const cb = await checkCircuitBreakersForDomains(env, await getTradingConfig(env.KV), env.KV, { newBuyScale: false })
+  if (cb.halt && cb.dataUnavailable) throw new Error(
+    `premarket_wait:risk_data_unavailable:${(cb.unavailableLayers ?? []).join(',') || 'risk'}:${(cb.reason ?? '').slice(0, 180)}`)
+}
+
 const defaultDependencies = {
+  assertPremarketRiskReadable,
   readPremarketNoEntryDay,recordNoEntryPendingRun,
   singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,
   contextIdentity, fetchAndStoreUSLeading, runDailyNewsAnalysis, getPrevTradingDay,
@@ -174,6 +183,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
         const runId=await deps.recordNoEntryPendingRun(env,date,input)
         return {next:'publish:0',receipt:{...input,plan_id:null,pending_run_id:runId}}
       }
+      await deps.assertPremarketRiskReadable(env)
       const planId=await deps.dispatchSinglePlan(env,input)
       await guard()
       await deps.recoverPaperMorningSetup(env,date,deps.settle)

@@ -300,12 +300,46 @@ def recommend_progress(stage):
     """'pre_seal' until the first allocation-context write may start, then 'seal'."""
     progress=_recommend_progress.get()
     if progress is not None:progress['stage']=stage
+_RETRYABLE_WORKER_ACCOUNT_HTTP = re.compile(r'^l4_distribution_worker_http_failed:(?:408|429|5\d\d)$')
+
+
+def extract_premarket_account_read_retryable_reason(error: BaseException | None) -> str | None:
+    """Return the retryable pre-seal risk/account read reason, or None.
+
+    Card #1018 SA #2: when the Worker's L4 account read reports unreadable risk data
+    or suffers a transient transport/408/429/5xx failure while node_recommend is still
+    in pre_seal, fail retryably instead of sealing buys_halted or parking ambiguous.
+    """
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, RuntimeError):
+            msg = str(error)
+            if (
+                msg.startswith('premarket_risk_data_unavailable:')
+                or msg == 'l4_distribution_worker_transport_failed'
+                or bool(_RETRYABLE_WORKER_ACCOUNT_HTTP.match(msg))
+            ):
+                return msg[:240]
+        seen.add(id(error))
+        error = error.__cause__
+    return None
+
+
+def is_premarket_account_read_retryable_error(error: BaseException | None) -> bool:
+    return extract_premarket_account_read_retryable_reason(error) is not None
+
+
 def failed_phase_status(name,progress,exc):
     # Before the seal, node_recommend only reads (plus content-addressed slate
-    # objects), so a transient D1 read failure may be redispatched before cutoff.
+    # objects), so a transient D1 read failure or unreadable risk/account read
+    # may be redispatched before cutoff without sealing buys_halted for the day.
     if name!='node_recommend':return 'failed'
     from services.d1_client import is_transient_d1_error
-    return 'failed' if progress.get('stage')=='pre_seal' and is_transient_d1_error(exc) else 'ambiguous'
+    if progress.get('stage')=='pre_seal' and (
+        is_transient_d1_error(exc) or is_premarket_account_read_retryable_error(exc)
+    ):
+        return 'failed'
+    return 'ambiguous'
 def enabled():
     return os.environ.get('PIPELINE_DAILY_PLAN_OWNER') == OWNER
 def digest(value):
@@ -582,7 +616,14 @@ def dispatch(receipt,context,*,jobs_client,client=None):
                 if reason=='premarket_phase_identity_changed':
                     raise ValueError('premarket_phase_identity_changed')
                 if reason=='redispatch_limit_exhausted':
-                    raise ValueError(f"premarket_redispatch_limit_exhausted:{decision['count']}")
+                    failure_reason=''
+                    try:
+                        rec_claim=json.loads(b.blob(p+'/phases/node_recommend.claim.json').download_as_bytes())
+                        if isinstance(rec_claim.get('failure_reason'),str) and rec_claim['failure_reason'].strip():
+                            failure_reason=':'+rec_claim['failure_reason'].strip()[:180]
+                    except NotFound:
+                        pass
+                    raise ValueError(f"premarket_redispatch_limit_exhausted:{decision['count']}{failure_reason}")
                 if reason.startswith('premarket_phase_outcome_requires_reconciliation:') or reason=='premarket_completed_phases_require_terminal_reconciliation':
                     return {**old,'status':'reconciliation_required','reason':reason}
                 raise ValueError(reason)
@@ -833,8 +874,12 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
                     record(state,client=client,paper_query=_resolve_publication_paper_query(client,paper_query))
         except Exception as exc:
             claim.reload()
-            claim.upload_from_string(json_bytes({**identity,'status':failed_phase_status(node.__name__,progress,exc)}),
-                if_generation_match=claim.generation)
+            phase_status=failed_phase_status(node.__name__,progress,exc)
+            claim_payload={**identity,'status':phase_status}
+            retryable_reason=extract_premarket_account_read_retryable_reason(exc)
+            if phase_status=='failed' and retryable_reason:
+                claim_payload['failure_reason']=retryable_reason
+            claim.upload_from_string(json_bytes(claim_payload),if_generation_match=claim.generation)
             raise
         finally:
             _recommend_progress.reset(token)

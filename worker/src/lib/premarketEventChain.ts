@@ -154,7 +154,7 @@ async function notifyPremarketRiskWaitExpired(env: Bindings, date: string, cause
   const target = premarketPublicationTarget(date)
   const sent = await sendDiscordNotification(
     env.DISCORD_WEBHOOK_URL,
-    `⚠️ [盤前停買] ${date} 盤前風控／名單資料重試至期限（${target}）仍無法讀取，今日不產生新買計畫（賣出照常）：${premarketCauseText(cause, 240)}`,
+    `⚠️ [盤前停買] ${date} 盤前風控／名單資料重試至期限（${target}）仍無法讀取，今日沒有正式計畫（停損、到期、風控減碼與賣出照常）：${premarketCauseText(cause, 240)}`,
   )
   // Dedup only a delivered alert, so a failed webhook is retried by the overdue sweep.
   if (sent && env.KV) {
@@ -172,7 +172,7 @@ async function recordPremarketNoDecision(env: Bindings, date: string, rows: Chai
     SELECT ?,NULL,'error','skipped',0,?,datetime('now'),datetime('now')
     WHERE NOT EXISTS (SELECT 1 FROM pending_buy_runs WHERE trade_date=? AND status!='superseded')`)
     .bind(date, message, date).run()
-  if (/risk_data_unavailable|trading_restrictions_unavailable/.test(cause)) {
+  if (/risk_data_unavailable|trading_restrictions_unavailable|l4_distribution_worker_/.test(cause)) {
     await notifyPremarketRiskWaitExpired(env, date, cause).catch(() => {})
   }
   return Number(result.meta?.changes ?? 0) > 0 ? 'recorded' : 'existing_decision'

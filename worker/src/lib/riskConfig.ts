@@ -657,13 +657,18 @@ export async function getRiskConfig(kv: KVNamespace | undefined): Promise<RiskCo
 
 /** Kill switch fast-path: read ONLY the kill switch boolean without full merge. */
 export async function isKillSwitchActive(kv: KVNamespace | undefined): Promise<boolean> {
-  if (!kv) return true
+  return (await readKillSwitchState(kv)) !== 'inactive'
+}
+
+/** 'unavailable' (missing or unreadable config) still halts; it is kept apart from a switch that was turned on. */
+export async function readKillSwitchState(kv: KVNamespace | undefined): Promise<'active' | 'inactive' | 'unavailable'> {
+  if (!kv) return 'unavailable'
   try {
     const raw = (await kv.get(RISK_CONFIG_KV_KEY, 'json')) as any
-    if (!raw || typeof raw !== 'object') return true
-    return typeof raw.system?.killSwitch === 'boolean' ? raw.system.killSwitch : true
+    if (typeof raw?.system?.killSwitch !== 'boolean') return 'unavailable'
+    return raw.system.killSwitch ? 'active' : 'inactive'
   } catch {
-    return true
+    return 'unavailable'
   }
 }
 

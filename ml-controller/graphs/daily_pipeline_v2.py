@@ -3085,6 +3085,14 @@ async def node_recommend(state: PipelineStateV2) -> dict:
             policy=distribution_policy, signal_date=state['run_date'],
             predictions=state['predictions'], manifest=_pipeline_frozen_serving_manifest(state),
             r33_rank_pool=state.get('r33_rank_pool'))
+        # Card #1018 SA #2: close the window between pre-dispatch risk check and controller account read.
+        # While still in pre_seal (before any plan/buys_halted write), unreadable risk data fails retryably
+        # so premarket_pipeline redispatches instead of persisting buys_halted for the entire day.
+        l4_account = alpha_policy['l4Distribution']['runtime']['account']
+        if l4_account.get('risk_data_unavailable') is True:
+            layers = ','.join(str(layer) for layer in (l4_account.get('risk_unavailable_layers') or []) if layer) or 'risk'
+            detail = str(l4_account.get('risk_unavailable_reason') or '')[:180]
+            raise RuntimeError(f'premarket_risk_data_unavailable:{layers}:{detail}')
         if state.get('premarket_information'):
             alpha_policy['l4Distribution']['runtime']['premarket_information']=state['premarket_information']
             alpha_policy['l4Distribution']['runtime']['premarket_context_hash']=state['premarket_context']['checksum']

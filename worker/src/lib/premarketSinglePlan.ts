@@ -168,6 +168,7 @@ export async function dispatchSinglePlan(env:Bindings,input:PremarketPayload) {
  // Retrying is safe: the controller's generation-matched dispatch claim never launches twice.
  const status=await controllerOrWait<{status:string;reason?:string}>(env,'/pipeline/v2/premarket-resume',{
    method:'POST',jsonBody:{receipt:input.l3_receipt,context:input.morning_context},timeoutMs:60_000})
+ if(status.status==='risk_data_unavailable')throw new Error('premarket_wait:risk_data_unavailable:'+String(status.reason ?? 'controller_account_read').slice(0,180))
  if(status.status==='reconciliation_required')throw new Error(status.reason ?? 'premarket_dispatch_outcome_unknown')
  if(!['dispatching','dispatched','completed'].includes(status.status))throw new Error('premarket_dispatch_receipt_invalid')
 

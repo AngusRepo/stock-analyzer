@@ -411,84 +411,32 @@ const KV_SNAPSHOT_ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
  */
 export async function evaluateKvRestrictionFallbackFreshness(
   kv: KVNamespace | undefined,
-  runDate: string,
   prevTradingDay: string,
 ): Promise<KvRestrictionFallbackFreshness> {
   if (!kv) return { valid: false, snapshotDate: null, reason: 'kv_binding_missing' }
-  const [
-    punishedRaw,
-    tpexPunishedRaw,
-    attentionRaw,
-    tpexAttentionRaw,
-    snapshotDateRaw,
-    refreshStatusRaw,
-    checkedAtRaw,
-    prevSummaryRaw,
-    todaySummaryRaw,
-  ] = await Promise.all([
+  const [punishedRaw, tpexPunishedRaw, listDatesRaw, refreshStatusRaw] = await Promise.all([
     kv.get('market:punished_stocks', 'json').catch(() => null),
     kv.get('market:tpex_punished_stocks', 'json').catch(() => null),
-    kv.get('market:attention_stocks', 'json').catch(() => null),
-    kv.get('market:tpex_attention_stocks', 'json').catch(() => null),
     kv.get(OFFICIAL_KV_SNAPSHOT_DATE_KEY, 'json').catch(() => null),
     kv.get(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY, 'json').catch(() => null),
-    kv.get(OFFICIAL_RESTRICTION_CHECKED_AT_KEY).catch(() => null),
-    kv.get(`market:trading_restrictions:summary:${prevTradingDay}`, 'json').catch(() => null),
-    kv.get(`market:trading_restrictions:summary:${runDate}`, 'json').catch(() => null),
   ])
-
-  const hasAnyList = [punishedRaw, tpexPunishedRaw, attentionRaw, tpexAttentionRaw].some((v) => Array.isArray(v))
-  if (!hasAnyList) return { valid: false, snapshotDate: null, reason: 'kv_snapshot_missing' }
-
-  const candidates: string[] = []
-  const addCandidate = (value: unknown) => {
-    if (typeof value === 'string' && KV_SNAPSHOT_ISO_DATE_RE.test(value) && value <= runDate) {
-      candidates.push(value)
-    }
+  // Both boards' disposition lists are the hard blocks; one missing list is not a complete fallback.
+  if (!Array.isArray(punishedRaw) || !Array.isArray(tpexPunishedRaw)) {
+    return { valid: false, snapshotDate: null, reason: 'kv_snapshot_missing' }
   }
-
-  if (typeof snapshotDateRaw === 'string') {
-    addCandidate(snapshotDateRaw)
-  } else if (snapshotDateRaw && typeof snapshotDateRaw === 'object') {
-    addCandidate((snapshotDateRaw as { date?: unknown }).date)
+  // Only the dates the lists themselves were written on count. A COMPLETE screener summary or a refresh of the halt
+  // feeds says nothing about how old these KV lists are. The older board decides.
+  const listDate = (source: OfficialRestrictionSource): string | null => {
+    const dates = [listDatesRaw, refreshStatusRaw]
+      .map((raw) => (raw as { source_dates?: Record<string, unknown> } | null)?.source_dates?.[source])
+      .filter((value): value is string => typeof value === 'string' && KV_SNAPSHOT_ISO_DATE_RE.test(value))
+      .sort()
+    return dates.length ? dates[dates.length - 1] : null
   }
-
-  if (refreshStatusRaw && typeof refreshStatusRaw === 'object') {
-    const status = refreshStatusRaw as OfficialRestrictionRefreshStatus
-    if (status.status === 'success') addCandidate(status.trade_date)
-    const sd = status.source_dates
-    if (sd && typeof sd === 'object') {
-      const twseDate = typeof sd['official.twse_punish'] === 'string' && KV_SNAPSHOT_ISO_DATE_RE.test(sd['official.twse_punish'])
-        ? sd['official.twse_punish']
-        : null
-      const tpexDate = typeof sd['official.tpex_punish'] === 'string' && KV_SNAPSHOT_ISO_DATE_RE.test(sd['official.tpex_punish'])
-        ? sd['official.tpex_punish']
-        : null
-      if (twseDate && tpexDate) {
-        addCandidate(twseDate <= tpexDate ? twseDate : tpexDate)
-      }
-    }
-  }
-
-  if (typeof checkedAtRaw === 'string' && checkedAtRaw.trim()) {
-    const ms = Date.parse(checkedAtRaw)
-    if (Number.isFinite(ms)) {
-      addCandidate(new Date(ms + 8 * 3600_000).toISOString().slice(0, 10))
-    }
-  }
-
-  if ((prevSummaryRaw as { evidence_status?: { completeness?: string } } | null)?.evidence_status?.completeness === 'COMPLETE') {
-    addCandidate(prevTradingDay)
-  }
-  if ((todaySummaryRaw as { evidence_status?: { completeness?: string } } | null)?.evidence_status?.completeness === 'COMPLETE') {
-    addCandidate(runDate)
-  }
-
-  if (candidates.length === 0) {
-    return { valid: false, snapshotDate: null, reason: 'kv_snapshot_date_missing' }
-  }
-  candidates.sort()
-  const snapshotDate = candidates[candidates.length - 1]
+  const twseDate = listDate('official.twse_punish')
+  const tpexDate = listDate('official.tpex_punish')
+  if (!twseDate || !tpexDate) return { valid: false, snapshotDate: null, reason: 'kv_snapshot_date_missing' }
+  const snapshotDate = twseDate <= tpexDate ? twseDate : tpexDate
   if (snapshotDate < prevTradingDay) {
     return {
       valid: false,
@@ -535,7 +483,7 @@ export async function notifyScreenerRestrictionKvFallback(
   if (!shouldSend) return false
   const sent = await sendDiscordNotification(
     env.DISCORD_WEBHOOK_URL,
-    `⚠️ [選股備援] ${runDate} 晚間選股讀取停牌／處置名單 D1 失敗，改用前一份 KV 備援名單（快照日 ${snapshotDate}，前一交易日 ${prevTradingDay}）繼續選股：${detailReason}`,
+    `⚠️ [選股備援] ${runDate} 晚間選股讀取停牌／處置名單 D1 失敗，改用 KV 處置名單備援（名單日 ${snapshotDate}，前一交易日 ${prevTradingDay}）繼續選股；停牌／下市不在備援內，由隔天盤前與盤中檢查擋：${detailReason}`,
   )
   if (sent && env.KV) {
     await env.KV.put(dedupKey, `${snapshotDate}:${detailReason}`, { expirationTtl: 86400 }).catch(() => {})
@@ -1007,6 +955,23 @@ export class OfficialRestrictionsIncompleteError extends Error {
   }
 }
 
+/** Date each KV list was last written, kept as long as the lists (refresh_status expires in a day, so it cannot
+ * date Friday's lists on Monday). Lists that were not refreshed keep their older date; on a read error nothing is
+ * written, so a list can only look older than it is. */
+async function recordOfficialKvListDates(kv: KVNamespace, refreshed: Record<string, string>): Promise<void> {
+  const written = Object.entries(refreshed).filter(([source]) => OFFICIAL_KV_KEYS[source as OfficialRestrictionSource])
+  if (!written.length) return
+  try {
+    const prior = await kv.get(OFFICIAL_KV_SNAPSHOT_DATE_KEY, 'json') as { source_dates?: Record<string, string> } | null
+    await kv.put(OFFICIAL_KV_SNAPSHOT_DATE_KEY, JSON.stringify({
+      source_dates: { ...(prior?.source_dates ?? {}), ...Object.fromEntries(written) },
+      updated_at: paperExecutionDate().toISOString(),
+    }), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS })
+  } catch (error) {
+    console.warn(`[TradingRestrictions] KV list dates not recorded: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
 /**
  * Single writer of the official restriction KV lists and official.* canonical rows.
  * A source that fails keeps its last good KV list and D1 rows untouched; the
@@ -1167,6 +1132,7 @@ export async function refreshOfficialTradingRestrictions(
       refreshedSourceDates[outcome.source] = tradeDate
     }
   }
+  await recordOfficialKvListDates(env.KV, refreshedSourceDates)
   const priorStatus = await env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as {
     status?: string
     trade_date?: string
@@ -1297,11 +1263,6 @@ export async function refreshOfficialTradingRestrictions(
   await env.KV.put(REFRESH_STATUS_KEY, JSON.stringify(nextStatus), { expirationTtl: 86400 })
   await env.KV.put('market:restricted_execution_checked_at', checkedAt, { expirationTtl: 3600 })
   await env.KV.put('market:trading_restrictions:checked_at', checkedAt, { expirationTtl: 86400 })
-  await env.KV.put(
-    OFFICIAL_KV_SNAPSHOT_DATE_KEY,
-    JSON.stringify({ date: tradeDate, source_dates: mergedSourceDates, updated_at: checkedAt }),
-    { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS },
-  )
   return counts
 }
 

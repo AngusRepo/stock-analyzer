@@ -469,8 +469,6 @@ test(
       f.sqls.learning
         .prepare("INSERT INTO active8_ensemble_pointer_v1 VALUES(1,'r33-roster:fixture:abc','cohort','checksum','base')")
         .run()
-      // #555 fail-closed halt: the account read skips P7 (#541), so P6 fails closed here while market/P5 E=0.10 stays known
-      f.sqls.market.exec('DROP TABLE screener_momentum_snapshots')
       f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
       f.kvs.set(
         'ml:adaptive_params',
@@ -495,6 +493,8 @@ test(
         ),
       )
       f.seedRiskQuality('2026-09-11', 70)
+      // #555 fail-closed halt: the account read skips P7 (#541), so P6 fails closed here while market/P5 E=0.10 stays known
+      f.sqls.market.exec('DROP TABLE screener_momentum_snapshots')
       const state = JSON.parse(f.kvs.get('market_regime_state')!)
       state.regime_evidence.hmm_provenance = fixtureProvenance('2026-09-11', fixtureQuality('2026-09-11', 70).checksum)
       f.kvs.set('market_regime_state', JSON.stringify(state))

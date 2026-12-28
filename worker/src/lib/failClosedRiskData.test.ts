@@ -12,14 +12,21 @@ import { expectedP6SnapshotDates, runPortfolioChecks } from './riskChain'
 import {
   OFFICIAL_KV_SNAPSHOT_DATE_KEY,
   assertTradingRestrictionPromotionAuthority,
+  evaluateKvRestrictionFallbackFreshness,
   loadTradingRestrictionBuckets,
   notifyTradingRestrictionEvidenceIncomplete,
 } from './tradingRestrictions'
 import { loadRestrictedScreenerSymbols } from './marketScreener'
+import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
+import { checkS1KillSwitch } from './riskChecks/s1KillSwitch'
+import { premarketWork } from './premarketEventWork'
+import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
 import { processPremarketEvent } from './premarketEventChain'
 import { DEFAULT_RISK_CONFIG } from './riskConfig'
 import { assessSwingExit, swingExitRules, SWING_POLICY_VERSION } from './paperSwingPolicy'
-import { finalizeSinglePlan } from './premarketSinglePlan'
+import { dispatchSinglePlan, finalizeSinglePlan } from './premarketSinglePlan'
+import { captureL4AccountContext } from './l4AccountContext'
+import { sendDiscordNotification } from './discordWebhook'
 import { checkL4RotationGate } from './l4RotationGate'
 import { onPostExit } from './postExit'
 import { materializePaperPendingDecision } from './paperMorningRecovery'
@@ -692,7 +699,7 @@ test('SA #1: premarket risk data still unreadable at deadline writes no-decision
     assert.equal(pendingRun?.status, 'error')
     assert.equal(pendingRun?.candidate_count, 0)
     assert.match(String(pendingRun?.error_message ?? ''), /premarket_no_decision:allocate:premarket_session_expired:Error: premarket_wait:risk_data_unavailable:P6/)
-    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('盤前停買') && n.message.includes('賣出照常')))
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('盤前停買') && n.message.includes('今日沒有正式計畫') && n.message.includes('P6') && n.message.includes('賣出照常')))
     assert.ok(f.kvs.has(`alert:premarket_risk_wait_expired:${date}`), 'dedup marker set after successful alert')
   } finally {
     f.close()
@@ -811,7 +818,7 @@ test('SA #3 (a): night screener uses valid recent KV fallback (>= prev trading d
     f.kvs.set('market:punished_stocks', JSON.stringify([{ symbol: '2330', end_date: '2026-09-20' }]))
     f.kvs.set('market:tpex_punished_stocks', JSON.stringify([{ symbol: '6488', end_date: '2026-09-20' }]))
     f.kvs.set('market:attention_stocks', JSON.stringify(['2317']))
-    f.kvs.set(OFFICIAL_KV_SNAPSHOT_DATE_KEY, JSON.stringify({ date: '2026-09-11', updated_at: '2026-09-11T10:15:00.000Z' }))
+    f.kvs.set(OFFICIAL_KV_SNAPSHOT_DATE_KEY, JSON.stringify({ source_dates: { 'official.twse_punish': '2026-09-11', 'official.tpex_punish': '2026-09-11' } }))
 
     const run = await withPaperExecutionScope(f.ports, () =>
       loadRestrictedScreenerSymbols(f.env, '2026-09-14', 'live_current', f.cfg))
@@ -856,7 +863,8 @@ test('SA #3 (c): night screener errors into backfill when restriction D1 is unre
     f.ports.fetchFrozen = async () => new Response('', { status: 503 })
     f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
     f.kvs.set('market:punished_stocks', JSON.stringify([{ symbol: '2330', end_date: '2026-09-20' }]))
-    f.kvs.set(OFFICIAL_KV_SNAPSHOT_DATE_KEY, JSON.stringify({ date: '2026-09-10', updated_at: '2026-09-10T10:15:00.000Z' }))
+    f.kvs.set('market:tpex_punished_stocks', JSON.stringify([]))
+    f.kvs.set(OFFICIAL_KV_SNAPSHOT_DATE_KEY, JSON.stringify({ source_dates: { 'official.twse_punish': '2026-09-10', 'official.tpex_punish': '2026-09-10' } }))
 
     await withPaperExecutionScope(f.ports, () =>
       assert.rejects(
@@ -887,4 +895,235 @@ test('§F.3: unused riskConfig fields and legacy swing exit reason strings remai
     assessSwingExit(state, { date: cal[10], nowMs: Date.parse(`${cal[10]}T13:24:00+08:00`), price: 105, calendar: cal }, rules).reason,
     'swing_20_sessions',
   )
+})
+
+test('SA #3: the KV fallback is dated by the two disposition lists themselves, not by a COMPLETE summary or one fresh board', async () => {
+  const f = l4NativeFixture()
+  const check = () => evaluateKvRestrictionFallbackFreshness(f.env.KV, '2026-09-11')
+  const dates = (twse: string, tpex: string) => f.kvs.set(OFFICIAL_KV_SNAPSHOT_DATE_KEY,
+    JSON.stringify({ source_dates: { 'official.twse_punish': twse, 'official.tpex_punish': tpex, 'official.twse_halt': '2026-09-14' } }))
+  try {
+    // Last night's D1 read was complete, but no disposition list is in KV.
+    f.kvs.set('market:trading_restrictions:summary:2026-09-11', JSON.stringify({ evidence_status: { completeness: 'COMPLETE' } }))
+    f.kvs.set('market:trading_restrictions:checked_at', '2026-09-14T00:00:00.000Z')
+    f.kvs.set('market:attention_stocks', JSON.stringify(['2317']))
+    assert.equal((await check()).reason, 'kv_snapshot_missing')
+    f.kvs.set('market:punished_stocks', JSON.stringify([{ symbol: '2330', end_date: '2026-09-20' }]))
+    assert.equal((await check()).reason, 'kv_snapshot_missing')
+    f.kvs.set('market:tpex_punished_stocks', JSON.stringify([]))
+    assert.equal((await check()).reason, 'kv_snapshot_date_missing')
+    // Only one board was refreshed this morning; the other list is from 09/02.
+    dates('2026-09-02', '2026-09-14')
+    assert.deepEqual(await check(), { valid: false, snapshotDate: '2026-09-02', reason: 'kv_snapshot_stale:got=2026-09-02:min=2026-09-11' })
+    dates('2026-09-11', '2026-09-14')
+    assert.deepEqual(await check(), { valid: true, snapshotDate: '2026-09-11', reason: null })
+  } finally {
+    f.close()
+  }
+})
+
+test('SA #1: an unreadable kill switch halts the round as missing data, a switched-on one stays a genuine halt', async () => {
+  const f = l4NativeFixture()
+  try {
+    setupReadyMarketRisk(f, '2026-09-11')
+    const check = async () => (await withPaperExecutionScope(f.ports, () =>
+      checkCircuitBreakersForDomains(f.env, f.cfg, f.env.KV, { newBuyScale: false }))).result
+    assert.equal((await check()).halt, false)
+    const get = f.env.KV.get
+    f.env.KV.get = async (key: string, type?: string) => {
+      if (key === 'trading:risk_config') throw new Error('kv blip')
+      return get(key, type)
+    }
+    const blip = await check()
+    assert.equal(blip.halt, true)
+    assert.equal(blip.dataUnavailable, true, `one failed KV read must not look like a genuine halt: ${blip.genuineHaltLayers}`)
+    assert.ok(blip.unavailableLayers?.includes('S1'))
+    f.env.KV.get = get
+    f.kvs.set('trading:risk_config', JSON.stringify({ ...RISK_CONFIG_FIXTURE, system: { ...(RISK_CONFIG_FIXTURE as any).system, killSwitch: true } }))
+    assert.equal((await checkS1KillSwitch(f.env.KV, deps))?.dataUnavailable, undefined)
+    const on = await check()
+    assert.equal(on.halt, true)
+    assert.equal(on.dataUnavailable, undefined)
+    assert.deepEqual(on.genuineHaltLayers, ['S1'])
+  } finally {
+    f.close()
+  }
+})
+
+test('SA #1: the L4 plan is not dispatched while risk data is unreadable (it would seal buys_halted for the day)', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    setupReadyMarketRisk(f, '2026-09-11')
+    let dispatched = 0
+    const work = premarketWork(f.env, '2026-09-14', {
+      dispatchSinglePlan: async () => { dispatched++; return 'plan' },
+      recoverPaperMorningSetup: async () => 'preserved_existing_decision',
+    })
+    const allocate = async () => (await withPaperExecutionScope(f.ports, () =>
+      work('allocate', { signal_date: '2026-09-11' }, async () => {}))).result
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+    await assert.rejects(allocate, /premarket_wait:risk_data_unavailable:P6/)
+    assert.equal(dispatched, 0)
+    await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-11', indicator(0.1), {
+      zone: 'GREEN', percentile_rank: 0.5, n_history: 100, reason: 'recovered',
+    })
+    assert.equal((await allocate()).next, 'publish:0')
+    assert.equal(dispatched, 1)
+    // A genuine halt is the day's decision: it still dispatches.
+    f.kvs.set('trading:risk_config', JSON.stringify({ ...RISK_CONFIG_FIXTURE, system: { ...(RISK_CONFIG_FIXTURE as any).system, killSwitch: true } }))
+    await allocate()
+    assert.equal(dispatched, 2)
+  } finally {
+    f.close()
+  }
+})
+
+test('SA #1: P1, P4 and P5 read failures are missing data; missing data next to a genuine halt stays a genuine halt', async () => {
+  const f = l4NativeFixture()
+  try {
+    setupReadyMarketRisk(f, '2026-09-11')
+    const check = async (cfg = f.cfg) => (await withPaperExecutionScope(f.ports, () =>
+      checkCircuitBreakersForDomains(f.env, cfg, f.env.KV, { newBuyScale: false }))).result
+    const badP5 = { ...f.cfg, circuit: { ...f.cfg.circuit, lossGuard: { ...f.cfg.circuit.lossGuard!, lookbackSessions: 0 } } }
+    const p5 = await check(badP5)
+    assert.equal(p5.dataUnavailable, true)
+    assert.deepEqual(p5.unavailableLayers, ['P5'])
+
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+    f.kvs.set('trading:risk_config', JSON.stringify({ ...RISK_CONFIG_FIXTURE, system: { ...(RISK_CONFIG_FIXTURE as any).system, killSwitch: true } }))
+    const mixed = await check()
+    assert.deepEqual([mixed.halt, mixed.dataUnavailable, mixed.unavailableLayers, mixed.genuineHaltLayers], [true, undefined, ['P6'], ['S1']])
+    f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+
+    f.sqls.paper.exec('DROP TABLE paper_daily_snapshots')
+    f.sqls.market.exec('DELETE FROM market_breadth')
+    const missing = await check()
+    assert.equal(missing.dataUnavailable, true)
+    for (const layer of ['P1', 'P3', 'P6']) assert.ok(missing.unavailableLayers?.includes(layer), layer)
+
+    const noScales = { ...f.cfg, circuit: { ...f.cfg.circuit, positionScales: undefined } } as any
+    const black = await checkCanonicalMarketRestriction(
+      { status: 'ready', level: 'black', breadthLevel: 'red', reasons: ['x'], blockers: [], targetExposureCap: 0 } as any, noScales, deps)
+    assert.equal(black?.halt, true)
+    assert.equal(black?.dataUnavailable, undefined, 'a black market is a genuine halt even when P4 is unavailable')
+  } finally {
+    f.close()
+  }
+})
+
+// ── SA #2 (r2): Short window between pre-dispatch risk check and controller account read ──
+
+test('SA #2 (Worker): captureL4AccountContext marks risk_data_unavailable on unreadable P6/S1, not on genuine halt or healthy read', async () => {
+  const f = l4NativeFixture()
+  try {
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.ports.nowMs = Date.parse('2026-09-14T08:00:00+08:00')
+    const capture = async () => (await withPaperExecutionScope(f.ports, () =>
+      captureL4AccountContext(f.env, '2026-09-11'))).result
+
+    const healthy = await capture()
+    assert.equal(healthy.risk_limits.buys_halted, false)
+    assert.equal((healthy as any).risk_data_unavailable, undefined)
+
+    // P6 missing during the short window after allocate's pre-check passed:
+    f.sqls.market.exec('DELETE FROM screener_momentum_snapshots')
+    const missingP6 = await capture()
+    assert.equal(missingP6.risk_limits.buys_halted, true, 'fail-closed callers still see buys_halted=true')
+    assert.equal((missingP6 as any).risk_data_unavailable, true)
+    assert.ok((missingP6 as any).risk_unavailable_layers?.includes('P6'))
+
+    // Genuine halt (killSwitch=true) alongside missing P6 MUST NOT be marked risk_data_unavailable:
+    f.kvs.set('trading:risk_config', JSON.stringify({ ...RISK_CONFIG_FIXTURE, system: { ...(RISK_CONFIG_FIXTURE as any).system, killSwitch: true } }))
+    const genuineWithMissingP6 = await capture()
+    assert.equal(genuineWithMissingP6.risk_limits.buys_halted, true)
+    assert.equal((genuineWithMissingP6 as any).risk_data_unavailable, undefined)
+
+    // Unreadable trading:risk_config (KV blip) MUST be marked risk_data_unavailable:
+    await writeMomentumSnapshot(f.env.MARKET_DB, '2026-09-11', indicator(0.1), {
+      zone: 'GREEN', percentile_rank: 0.5, n_history: 100, reason: 'recovered',
+    })
+    const origGet = f.env.KV.get
+    f.env.KV.get = async (key: string, type?: string) => {
+      if (key === 'trading:risk_config') throw new Error('kv_transient_blip')
+      return origGet(key, type)
+    }
+    const kvBlip = await capture()
+    f.env.KV.get = origGet
+    assert.equal(kvBlip.risk_limits.buys_halted, true)
+    assert.equal((kvBlip as any).risk_data_unavailable, true)
+    assert.ok((kvBlip as any).risk_unavailable_layers?.includes('S1'))
+    assert.ok((kvBlip as any).risk_unavailable_layers?.includes('risk_config'))
+  } finally {
+    f.close()
+  }
+})
+
+test('SA #2 (Worker): dispatchSinglePlan retries on controller risk_data_unavailable without sealing buys_halted', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    f.env.ML_CONTROLLER_URL = 'https://controller.test'
+    f.env.ML_CONTROLLER_SECRET = 'test-secret'
+    const receipt = { run_id: 'run-sa2', run_date: '2026-09-11', checksum: 'a'.repeat(64) }
+    const morningContext = { trade_date: '2026-09-14', checksum: 'b'.repeat(64) }
+    f.sqls.ops.prepare(`
+      INSERT OR REPLACE INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status)
+      VALUES ('2026-09-11', 'pipeline_execution', 'run-sa2', 'waiting')
+    `).run()
+
+    let resumeCalls = 0
+    f.ports.fetchFrozen = async (input) => {
+      const url = String(input)
+      if (url.includes('/pipeline/v2/premarket-state')) {
+        return new Response(JSON.stringify({ status: 'sealed', publication: null }), { status: 200 })
+      }
+      if (url.includes('/pipeline/v2/premarket-resume')) {
+        resumeCalls += 1
+        if (resumeCalls === 1) {
+          return new Response(JSON.stringify({
+            status: 'risk_data_unavailable',
+            reason: 'premarket_risk_data_unavailable:P6:momentum_zone_snapshot_missing',
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ status: 'dispatched' }), { status: 200 })
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    }
+
+    const call = () => withPaperExecutionScope(f.ports, () =>
+      dispatchSinglePlan(f.env, { l3_receipt: receipt, morning_context: morningContext }))
+    await assert.rejects(call, /premarket_wait:risk_data_unavailable:premarket_risk_data_unavailable:P6/)
+    // No halted pending_buy_runs or daily plan head persisted on retryable wait:
+    const haltedRuns = f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM pending_buy_runs').get() as { n: number }
+    assert.equal(haltedRuns.n, 0)
+    // Next poll dispatches normally once controller reports dispatched:
+    await assert.rejects(call, /premarket_wait:l4_completion/)
+    assert.equal(resumeCalls, 2)
+  } finally {
+    f.close()
+  }
+})
+
+test('CR r2 suggestion: sendDiscordNotification enforces timeout and aborts stalled webhook', async () => {
+  const origFetch = globalThis.fetch
+  let sawSignal = false
+  let aborted = false
+  globalThis.fetch = (async (_input, init) => {
+    sawSignal = Boolean(init?.signal)
+    return await new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        aborted = true
+        reject(new Error('aborted'))
+      })
+    })
+  }) as typeof fetch
+  try {
+    const result = await sendDiscordNotification('https://discord.test/slow', 'timeout test', { timeoutMs: 30 })
+    assert.equal(sawSignal, true)
+    assert.equal(aborted, true)
+    assert.equal(result, false)
+  } finally {
+    globalThis.fetch = origFetch
+  }
 })

@@ -676,3 +676,115 @@ def test_formal_account_read_failure_still_stops_node_recommend(monkeypatch):
     with pytest.raises(RuntimeError, match='l4_distribution_worker_transport_failed'):
         asyncio.run(graph.node_recommend(state))
     assert db.query('SELECT * FROM paired_nav_frozen_manifests_v1', []) == []
+
+
+def test_sa2_node_recommend_refuses_to_seal_buys_halted_when_account_reports_risk_data_unavailable(monkeypatch):
+    """Card #1018 SA #2: when Worker account context flags risk_data_unavailable, node_recommend
+    raises retryable premarket_risk_data_unavailable BEFORE recommend_progress('seal') and writes nothing."""
+    from services import premarket_pipeline
+
+    def unavailable_prepare_policy(**kw):
+        policy = dict(kw['policy'])
+        policy['runtime'] = {
+            'signal_date': kw['signal_date'],
+            'l3_identity': {'ensemble': 'test'},
+            'account': {
+                'schema_version': 'l4-account-context-v1',
+                'account_id': 1,
+                'signal_date': kw['signal_date'],
+                'complete': True,
+                'nav': 1_000_000.0,
+                'available_cash': 1_000_000.0,
+                'holdings': [],
+                'risk_data_unavailable': True,
+                'risk_unavailable_layers': ['P6'],
+                'risk_unavailable_reason': '[P6] P6 risk check unavailable: snapshot missing',
+                'risk_limits': {
+                    'exposure_cap': 0.8,
+                    'name_cap': 0.25,
+                    'max_positions': 10,
+                    'min_trade_value': 30000,
+                    'buys_halted': True,
+                    'max_per_sector': 3,
+                    'correlation_threshold': 0.7,
+                    'correlation_window': 60,
+                    'min_correlation_overlap': 30,
+                },
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+            'predictions': kw['predictions'],
+        }
+        policy['_account_rewards'] = []
+        return policy
+
+    state, db, *_ = _setup_node_recommend_env(
+        monkeypatch,
+        with_bundle=True,
+        prepare_policy_stub=unavailable_prepare_policy,
+    )
+    progress = {'stage': None}
+    token = premarket_pipeline._recommend_progress.set(progress)
+    try:
+        with pytest.raises(RuntimeError, match=r'^premarket_risk_data_unavailable:P6:'):
+            asyncio.run(graph.node_recommend(state))
+        assert progress['stage'] == 'pre_seal', f'must fail before seal, got {progress}'
+        assert premarket_pipeline.failed_phase_status(
+            'node_recommend',
+            progress,
+            RuntimeError('premarket_risk_data_unavailable:P6:snapshot missing'),
+        ) == 'failed'
+    finally:
+        premarket_pipeline._recommend_progress.reset(token)
+    assert db.query('SELECT * FROM paired_nav_frozen_manifests_v1', []) == []
+
+
+def test_sa2_node_recommend_genuine_buys_halted_without_risk_data_unavailable_reaches_seal(monkeypatch):
+    """Genuine halt (e.g. kill switch or black market) has no risk_data_unavailable flag and proceeds past pre_seal."""
+    from services import premarket_pipeline
+
+    def genuine_halt_prepare_policy(**kw):
+        policy = dict(kw['policy'])
+        policy['runtime'] = {
+            'signal_date': kw['signal_date'],
+            'l3_identity': {'ensemble': 'test'},
+            'account': {
+                'schema_version': 'l4-account-context-v1',
+                'account_id': 1,
+                'signal_date': kw['signal_date'],
+                'complete': True,
+                'nav': 1_000_000.0,
+                'available_cash': 1_000_000.0,
+                'holdings': [],
+                'risk_limits': {
+                    'exposure_cap': 0.0,
+                    'name_cap': 0.0,
+                    'max_positions': 10,
+                    'min_trade_value': 30000,
+                    'buys_halted': True,
+                    'max_per_sector': 3,
+                    'correlation_threshold': 0.7,
+                    'correlation_window': 60,
+                    'min_correlation_overlap': 30,
+                },
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+            'predictions': kw['predictions'],
+        }
+        policy['_account_rewards'] = []
+        return policy
+
+    state, _db, *_ = _setup_node_recommend_env(
+        monkeypatch,
+        with_bundle=True,
+        prepare_policy_stub=genuine_halt_prepare_policy,
+    )
+    # Stop right after our guard (at load_canonical_risk_payloads) to prove the guard did NOT block a genuine halt.
+    import services.l4_risk_history as l4_rh
+    monkeypatch.setattr(l4_rh, 'load_canonical_risk_payloads', lambda **kw: (_ for _ in ()).throw(RuntimeError('reached_after_sa2_guard')))
+    progress = {'stage': None}
+    token = premarket_pipeline._recommend_progress.set(progress)
+    try:
+        with pytest.raises(RuntimeError, match='reached_after_sa2_guard'):
+            asyncio.run(graph.node_recommend(state))
+    finally:
+        premarket_pipeline._recommend_progress.reset(token)

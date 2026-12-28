@@ -23,6 +23,7 @@ import {
   loadTradingRestrictionBuckets,
   loadTradingRestrictionSet,
   refreshOfficialTradingRestrictions,
+  evaluateKvRestrictionFallbackFreshness,
 } from './tradingRestrictions'
 import { readOfficialRestrictionReadiness } from './tradingRestrictionReadiness'
 import { alertOfficialRestrictionFailures, officialTradingRestrictionsRefreshComplete } from './updateOrchestrator'
@@ -564,6 +565,19 @@ test('Friday KV list survives weekend to Monday 09:30 when D1 fails, filtering e
   assert.ok(!buckets.hardBlockedSymbols.has('5013'), 'TPEX disposition 5013 ended 12/04 must be filtered out on 12/07')
   assert.ok(!buckets.hardBlockedSymbols.has('7827'), 'TWSE disposition 7827 ended 12/03 must not be blocked on 12/07')
   assert.equal(buckets.evidenceStatus.completeness, 'DEGRADED_KV_FALLBACK')
+})
+
+test('KV list dates are per list: a halt-only refresh does not date the disposition lists, and Friday dates survive the weekend', async () => {
+  const { env, advanceKvClock } = marketFixture()
+  await withOfficialFetch(() => null, () => refreshOfficialTradingRestrictions(env, '2026-12-04'))
+  advanceKvClock(2 * 86400 + 15 * 3600)
+  await withOfficialFetch(() => null, () => refreshOfficialTradingRestrictions(env, '2026-12-07', {
+    sources: ['official.twse_halt', 'official.tpex_halt'] }))
+  assert.equal((await evaluateKvRestrictionFallbackFreshness(env.KV, '2026-12-04')).snapshotDate, '2026-12-04')
+  assert.equal((await evaluateKvRestrictionFallbackFreshness(env.KV, '2026-12-04')).valid, true)
+  assert.equal((await evaluateKvRestrictionFallbackFreshness(env.KV, '2026-12-07')).valid, false)
+  await withOfficialFetch(() => null, () => refreshOfficialTradingRestrictions(env, '2026-12-07', { sources: ['official.tpex_punish'] }))
+  assert.equal((await evaluateKvRestrictionFallbackFreshness(env.KV, '2026-12-07')).valid, false, 'the older board decides')
 })
 
 test('official KV list survives a 10-day Lunar New Year closure when D1 fails', async () => {

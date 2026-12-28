@@ -8,6 +8,7 @@ test('morning publication completes without debate and absorbs any in-flight deb
  const calls:string[]=[];const id='a'.repeat(64)
  const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,'2026-10-02',{
    warmup:async()=>{calls.push('warmup')},ensurePaperCorporateSource:async()=>{},settle:async()=>{calls.push('settle')},
+   assertPremarketRiskReadable:async()=>{},
    dispatchSinglePlan:async()=>{calls.push('allocate');return id},
    recoverPaperMorningSetup:async()=>{calls.push('pending');return 'ready'},
    loadPendingBuySnapshot:async()=>({pendingBuys:[],meta:{status:'empty'}} as any),

@@ -947,3 +947,100 @@ def test_resume_all_optional_sources_present_matches_baseline_without_degraded_k
     assert info['missing'] == []
     assert sorted(info['source_age_seconds'].keys()) == ['news', 'taifex-night', 'us-leading']
 
+
+@pytest.mark.parametrize('exc_msg', [
+    'premarket_risk_data_unavailable:P6:P6 risk check unavailable',
+    'l4_distribution_worker_transport_failed',
+    'l4_distribution_worker_http_failed:503',
+    'l4_distribution_worker_http_failed:429',
+    'l4_distribution_worker_http_failed:408',
+])
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_sa2_pre_seal_account_risk_unreadable_is_redispatched_without_sealing_halt(f, exc_msg, wrapped):
+    """Card #1018 SA #2: unreadable risk/account read in pre_seal marks failed (retryable), never ambiguous or halted."""
+    calls = []
+    fail = [True]
+
+    async def node_recommend(value):
+        m.recommend_progress('pre_seal')
+        calls.append(1)
+        if fail[0]:
+            fail[0] = False
+            if not wrapped:
+                raise RuntimeError(exc_msg)
+            try:
+                raise RuntimeError(exc_msg)
+            except RuntimeError as exc:
+                raise RuntimeError('account_read_wrapper') from exc
+        m.recommend_progress('seal')
+        return {'final_recommendations': [{'symbol': '2330'}]}
+
+    s, r, c, j, run, claim = _recommend_after_personas(f, node_recommend)
+    with pytest.raises(RuntimeError):
+        run()
+    claim_doc = json.loads(claim.raw)
+    assert claim_doc['status'] == 'failed'
+    assert claim_doc['failure_reason'] == exc_msg
+    assert not s.blob(m.prefix(r['run_date'], r['run_id']) + '/phases/node_recommend.json.gz').exists()
+    assert m.resume_redispatch_decision(r, c, client=s) == {
+        'redispatchable': True,
+        'reason': 'phase_failed:node_recommend',
+        'count': 0,
+    }
+    j.state = 'failed'
+    dispatched = m.dispatch(r, c, jobs_client=j, client=s)
+    assert dispatched['status'] == 'dispatched' and len(j.calls) == 2
+    res = run()
+    assert res['final_recommendations'] == [{'symbol': '2330'}]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('stage', ['unreported', 'seal'])
+def test_sa2_account_risk_unreadable_after_seal_or_unreported_stays_ambiguous(f, stage):
+    async def node_recommend(value):
+        if stage != 'unreported':
+            m.recommend_progress('pre_seal')
+        if stage == 'seal':
+            m.recommend_progress('seal')
+        raise RuntimeError('premarket_risk_data_unavailable:P6:late')
+
+    s, r, c, j, run, claim = _recommend_after_personas(f, node_recommend)
+    with pytest.raises(RuntimeError):
+        run()
+    assert json.loads(claim.raw)['status'] == 'ambiguous'
+    j.state = 'failed'
+    assert m.dispatch(r, c, jobs_client=j, client=s)['status'] == 'reconciliation_required'
+
+
+def test_sa2_non_retryable_worker_account_http_400_stays_ambiguous(f):
+    async def node_recommend(value):
+        m.recommend_progress('pre_seal')
+        raise RuntimeError('l4_distribution_worker_http_failed:400')
+
+    s, r, c, j, run, claim = _recommend_after_personas(f, node_recommend)
+    with pytest.raises(RuntimeError):
+        run()
+    assert json.loads(claim.raw)['status'] == 'ambiguous'
+
+
+def test_sa2_redispatch_limit_exhausted_preserves_risk_unavailable_reason(f):
+    s, state, c = f
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    root = m.prefix(r['run_date'], r['run_id'])
+    m.dispatch(r, c, jobs_client=j, client=s)
+    j.state = 'failed'
+    for _ in range(m.PREMARKET_RESUME_REDISPATCH_LIMIT):
+        m.dispatch(r, c, jobs_client=j, client=s)
+    s.blob(root + '/phases/node_recommend.claim.json').upload_from_string(
+        m.json_bytes({
+            'input_checksum': c['checksum'],
+            'phase': 'node_recommend',
+            'status': 'failed',
+            'failure_reason': 'premarket_risk_data_unavailable:P6:missing',
+        })
+    )
+    with pytest.raises(ValueError, match=r'^premarket_redispatch_limit_exhausted:3:premarket_risk_data_unavailable:P6:missing$'):
+        m.dispatch(r, c, jobs_client=j, client=s)
+
+

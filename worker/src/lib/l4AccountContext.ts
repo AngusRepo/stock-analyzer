@@ -223,8 +223,20 @@ export async function captureL4AccountContext(
   // so black E=0 still liquidates and orange/red still de-risks; name_cap is max(maxHeldWeight, maxSingleNamePct),
   // and buys_halted stays true.
   const unknownEHalt = cb.targetExposurePct == null && cb.halt
-  const riskConfigOutageHoldOnly = riskConfigUnavailable(risk) && cb.targetExposurePct !== 0
+  const riskConfigOutage = riskConfigUnavailable(risk)
+  const riskConfigOutageHoldOnly = riskConfigOutage && cb.targetExposurePct !== 0
   const holdOnly = unknownEHalt || riskConfigOutageHoldOnly
+  // SA #2: distinguish unreadable risk inputs from a genuine halt (e.g. black market or active killSwitch).
+  // Premarket controller refuses to seal `buys_halted` on unreadable risk data and retries under the same rule,
+  // while intraday replan and fail-closed callers keep the holdOnly `risk_limits` contract unchanged.
+  const hasGenuineHalt = Boolean(cb.halt && !cb.dataUnavailable)
+  const riskDataUnavailable = Boolean(cb.halt && cb.dataUnavailable) || (riskConfigOutage && !hasGenuineHalt)
+  const riskUnavailableLayers = riskDataUnavailable
+    ? [...new Set([
+        ...(cb.unavailableLayers ?? []),
+        ...(riskConfigOutage ? ['risk_config'] : []),
+      ])]
+    : []
   const p1Scale = typeof cb.exposureInputs?.P1 === 'number' && Number.isFinite(cb.exposureInputs.P1)
     ? Math.min(1, Math.max(0, cb.exposureInputs.P1))
     : 1
@@ -316,6 +328,13 @@ export async function captureL4AccountContext(
     holdings,
     locked_symbols: lockedSymbols, forbidden_buys: forbiddenBuys, forbidden_buy_reasons: forbiddenBuyReasons, name_caps:nameCaps,
     ...(haltedHoldings.length > 0 ? { halted_holdings: haltedHoldings } : {}),
+    ...(riskDataUnavailable
+      ? {
+          risk_data_unavailable: true as const,
+          risk_unavailable_layers: riskUnavailableLayers,
+          risk_unavailable_reason: (cb.reason ?? 'risk_config_unavailable').slice(0, 180),
+        }
+      : {}),
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',

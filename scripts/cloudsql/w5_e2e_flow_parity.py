@@ -77,6 +77,7 @@ import pg_native_parity as pnp  # noqa: E402
 import w5_external_cassette as w5c  # noqa: E402
 import w5_local_harness as w5b  # noqa: E402
 from services import d1_client as prod_d1_client  # noqa: E402
+from services import node_pg_proxy as prod_node_pg_proxy  # noqa: E402
 from services import pg_d1_adapter as prod_pg_adapter  # noqa: E402
 from services import pg_native_routing as prod_routing  # noqa: E402
 from services import research_trial_ledger as prod_research_ledger  # noqa: E402
@@ -339,24 +340,203 @@ def build_premarket_latency_receipt(
 
 
 W5_GATE_RECEIPT_SCHEMA_VERSION = "stockvision-w5-e2e-parity-3day-v1"  # p5_receipt_schemas.json (PR #981)
+W5_PREV_DAY_GATE_RECEIPT_SCHEMA_VERSION = "stockvision-w5-e2e-parity-prev-day-v1"
+_TRIAL_DB_NAME_RE = re.compile(r"^sv_trial_[a-z0-9_]+$")
+_LOOPBACK_PG_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+# D5: Read-only pre-market latency probes executed over localhost Cloud SQL Auth Proxy against `sv_trial_*`.
+PREMARKET_LATENCY_PROBES: tuple[tuple[str, str, str], ...] = (
+    ("core", "core_watchlist_count", "SELECT COUNT(*) AS cnt FROM core.stocks"),
+    ("core", "core_daily_recs_latest", "SELECT MAX(date) AS latest_date FROM core.daily_recommendations"),
+    ("market", "market_prices_latest", "SELECT MAX(date) AS latest_date FROM market.stock_prices"),
+    ("paper", "paper_accounts_active", "SELECT COUNT(*) AS cnt FROM paper.paper_accounts"),
+    ("execution", "execution_intents_count", "SELECT COUNT(*) AS cnt FROM execution.broker_execution_intents"),
+    ("ops", "ops_canonical_heads_count", "SELECT COUNT(*) AS cnt FROM ops.canonical_run_heads"),
+    ("research", "research_runs_count", "SELECT COUNT(*) AS cnt FROM research.research_trial_runs_v1"),
+)
+
+
+def _assert_safe_local_trial_dsn(pg_dsn: str) -> str:
+    """D3/D5 fail-closed guard for `--premarket-latency-only`: ONLY loopback proxy + `sv_trial_*`."""
+    raw = str(pg_dsn or "").strip()
+    if not raw:
+        raise ValueError("w5_trial_dsn_missing")
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        host = (parsed.hostname or "").strip().lower()
+        db_name = (parsed.path or "").lstrip("/").strip()
+        qs = urllib.parse.parse_qs(parsed.query)
+        if qs.get("host"):
+            raise ValueError("w5_trial_dsn_must_not_override_host_query")
+    else:
+        kv = dict(re.findall(r"(\w+)=([^\s]+)", raw))
+        host = str(kv.get("host") or "").strip().lower()
+        db_name = str(kv.get("dbname") or "").strip()
+    if host not in _LOOPBACK_PG_HOSTS:
+        raise ValueError(f"w5_trial_dsn_must_be_loopback:{host or 'empty'}")
+    if not _TRIAL_DB_NAME_RE.fullmatch(db_name):
+        raise ValueError(f"w5_trial_dsn_must_target_sv_trial_db:{db_name or 'empty'}")
+    return db_name
+
+
+def run_premarket_latency_probe(
+    *,
+    pg_dsn: str,
+    trade_date: str | None = None,
+    budget_ms: float = DEFAULT_PRE_MARKET_BUDGET_MS,
+    git_sha: str | None = None,
+) -> dict[str, Any]:
+    """SA Decision D3/D5: Strict read-only 08:45 premarket latency measurement against local-proxied `sv_trial_*`.
+
+    Safety invariants:
+      1. Loopback host (`127.0.0.1`/`localhost`/`::1`) ONLY (Cloud SQL Auth Proxy tunnel).
+      2. Database name MUST match `^sv_trial_[a-z0-9_]+$` (checked in DSN AND `SELECT current_database()`).
+      3. Strict read-only session (`default_transaction_read_only=on` + `SET TRANSACTION READ ONLY` + verified).
+      4. Emits `target="trial"` and explicit `trial_db_name` per SA Decision D3.
+    """
+    import psycopg  # type: ignore[import-not-found]
+
+    started_at = _utc_now_iso()
+    expected_db = _assert_safe_local_trial_dsn(pg_dsn)
+    probe_results: list[dict[str, Any]] = []
+    t_all = time.perf_counter()
+
+    with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SHOW transaction_read_only")
+            ro_val = str((cur.fetchone() or ("off",))[0]).strip().lower()
+            if ro_val != "on":
+                raise RuntimeError(f"w5_trial_latency_not_read_only:{ro_val}")
+            cur.execute("SELECT current_database()")
+            live_db = str((cur.fetchone() or ("",))[0]).strip()
+            if not _TRIAL_DB_NAME_RE.fullmatch(live_db) or live_db != expected_db:
+                raise ValueError(f"w5_trial_live_db_mismatch:{live_db}")
+
+            for dom, probe_name, sql in PREMARKET_LATENCY_PROBES:
+                t0 = time.perf_counter()
+                try:
+                    cur.execute("SAVEPOINT w5_lat_probe")
+                    cur.execute(sql)
+                    cur.fetchall()
+                    cur.execute("RELEASE SAVEPOINT w5_lat_probe")
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    probe_results.append(
+                        {"domain": dom, "probe": probe_name, "status": "ok", "elapsed_ms": elapsed_ms}
+                    )
+                except Exception as exc:
+                    cur.execute("ROLLBACK TO SAVEPOINT w5_lat_probe")
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    probe_results.append(
+                        {
+                            "domain": dom,
+                            "probe": probe_name,
+                            "status": "error",
+                            "error_code": str(getattr(exc, "sqlstate", "") or type(exc).__name__)[:40],
+                            "elapsed_ms": elapsed_ms,
+                        }
+                    )
+        conn.rollback()
+
+    total_ms = round((time.perf_counter() - t_all) * 1000.0, 3)
+    all_ok = bool(probe_results) and all(p["status"] == "ok" for p in probe_results)
+    within_budget = total_ms <= float(budget_ms)
+    passed = all_ok and within_budget
+    eff_date = trade_date or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
+
+    payload: dict[str, Any] = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "mode": "premarket_latency_only",
+        "verdict": "GO" if passed else "NO_GO",
+        "cutover_verdict": "GO" if passed else "NO_GO",
+        "passed": passed,
+        "represents_production_latency": True,
+        "read_only_verified": True,
+        "trial_db_name": live_db,
+        "budget_ms": float(budget_ms),
+        "total_elapsed_ms": total_ms,
+        "days": [
+            {
+                "trade_date": eff_date,
+                "pre_market_deadline_check": {
+                    "deadline_tw": "08:45",
+                    "budget_ms": float(budget_ms),
+                    "pg_ms": total_ms,
+                    "passed": passed,
+                    "represents_production_latency": True,
+                    "trial_db_name": live_db,
+                },
+            }
+        ],
+        "probes": probe_results,
+    }
+    return _attach_receipt_metadata(
+        payload,
+        receipt_kind="premarket_0845_latency",
+        git_sha=_resolve_git_sha(git_sha),
+        started_at=started_at,
+        finished_at=_utc_now_iso(),
+        target="trial",
+    )
 
 
 def build_w5_gate_receipt(report: Mapping[str, Any], raw_output_path: Path) -> dict[str, Any]:
-    """The compact receipt PR #981 reads. Built only from a GO report, so "nothing was compared" cannot pass as 0 diffs."""
+    """The compact receipt PR #981 reads. Built only from a GO report, so "nothing was compared" cannot pass as 0 diffs.
+
+    SA Decision D3/D4:
+      - `target` is `"local_replay"` (with `local_db_name` preserving the `sv_test_*` DB name).
+      - Requires `cutover_verdict == "GO"` AND every one of the 6 cutover domains == `"GO"`.
+    """
     if report.get("mode") != "multi_day" or report.get("cutover_verdict") != "GO" or report.get("cutover_blockers"):
         raise ValueError("w5_gate_receipt_requires_go")
+    dom_rollup = report.get("domain_rollup") or {}
+    for dom in CUTOVER_DOMAINS:
+        if dom in dom_rollup and dom_rollup[dom].get("cutover_verdict") not in (None, "GO"):
+            raise ValueError(f"w5_gate_receipt_requires_all_cutover_domains_go:{dom}")
     return {
         "schema_version": W5_GATE_RECEIPT_SCHEMA_VERSION,
         "git_sha": report["git_sha"],
         "started_at": report["started_at"],
         "finished_at": report["finished_at"],
-        "target": report["target"],
+        "target": "local_replay",
+        "local_db_name": report["target"],
         "raw_output_sha256": hashlib.sha256(raw_output_path.read_bytes()).hexdigest(),
         "trading_days": list(report["days"]),
         "cutover_verdict": report["cutover_verdict"],
+        "domain_verdicts": {
+            dom: str((dom_rollup.get(dom) or {}).get("cutover_verdict") or "GO") for dom in CUTOVER_DOMAINS
+        },
         "unexplained_diffs": int(report["unexplained_diff_count"]),
         "unexplained_diffs_by_domain": {
-            dom: int(report["domain_rollup"][dom]["unexplained_diff_count"]) for dom in CUTOVER_DOMAINS
+            dom: int(dom_rollup[dom]["unexplained_diff_count"]) for dom in CUTOVER_DOMAINS
+        },
+    }
+
+
+def build_w5_prev_day_gate_receipt(report: Mapping[str, Any], raw_output_path: Path) -> dict[str, Any]:
+    """SA Decision D3/D5: Compact single-day T-1 (1/8 post-market) receipt; written only on GO."""
+    if report.get("mode") == "multi_day" or report.get("cutover_verdict") != "GO" or report.get("cutover_blockers"):
+        raise ValueError("w5_prev_day_gate_receipt_requires_go")
+    dom_reports = report.get("domains") or {}
+    for dom in CUTOVER_DOMAINS:
+        if dom in dom_reports and dom_reports[dom].get("cutover_verdict") != "GO":
+            raise ValueError(f"w5_prev_day_gate_receipt_requires_all_cutover_domains_go:{dom}")
+    return {
+        "schema_version": W5_PREV_DAY_GATE_RECEIPT_SCHEMA_VERSION,
+        "git_sha": report["git_sha"],
+        "started_at": report["started_at"],
+        "finished_at": report["finished_at"],
+        "target": "local_replay",
+        "local_db_name": report["target"],
+        "raw_output_sha256": hashlib.sha256(raw_output_path.read_bytes()).hexdigest(),
+        "trading_days": [str(report["trade_date"])],
+        "cutover_verdict": report["cutover_verdict"],
+        "domain_verdicts": {
+            dom: str((dom_reports.get(dom) or {}).get("cutover_verdict") or "GO") for dom in CUTOVER_DOMAINS
+        },
+        "unexplained_diffs": int(report["unexplained_diff_count"]),
+        "unexplained_diffs_by_domain": {
+            dom: int((dom_reports.get(dom) or {}).get("unexplained_diff_count", 0)) for dom in CUTOVER_DOMAINS
         },
     }
 
@@ -2956,6 +3136,7 @@ def _run_controller_production_flows(
 
     def _run_ctrl(phase: str, fn_label: str, fn: Callable[[], Any]) -> None:
         runtime.set_trace_context(phase, fn_label)
+        cassette.active_function = fn_label
         before = runtime.statement_count
         t0 = time.perf_counter()
         try:
@@ -2994,6 +3175,90 @@ def _run_controller_production_flows(
                     "error_type": type(exc).__name__,
                     **({"error_code": w5c.OUTBOUND_NETWORK_BLOCKED_CODE} if blocked else {}),
                 }
+            )
+        finally:
+            cassette.active_function = "unscoped"
+
+    # Phase 1 (pre_market): Real `run_pipeline_v2_from_premarket` (CR r3 #10: core `daily_recommendations` writes)
+    if "pre_market" in wanted:
+        try:
+            from graphs import daily_pipeline_v2 as _prod_pipeline_v2_pm  # noqa: PLC0415
+            from services import premarket_pipeline as _prod_premarket_pipeline  # noqa: PLC0415
+        except ImportError as exc:
+            steps.append(
+                {
+                    "phase": "pre_market",
+                    "runtime": "controller",
+                    "function": "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2_from_premarket",
+                    "invoked": True,
+                    "status": "partial",
+                    "statements": 0,
+                    "elapsed_ms": 0.0,
+                    "error_type": "ImportError",
+                    "error_code": f"missing_dependency:{getattr(exc, 'name', '') or 'unknown'}",
+                }
+            )
+        else:
+            def _discover_premarket_input_uri() -> str:
+                meta_uri = str((cassette.cassette.metadata or {}).get("premarket_input_gcs_uri") or "").strip()
+                if meta_uri:
+                    return meta_uri
+                modal_uri = str(
+                    cassette.cassette.modal_inference.get(f"premarket_input_gcs_uri::{trade_date}") or ""
+                ).strip()
+                if modal_uri:
+                    return modal_uri
+                for uri in cassette.gcs_store.list_uris("gs://"):
+                    if uri.endswith("/morning-input.json"):
+                        try:
+                            bname, bpath = uri[5:].split("/", 1)
+                            body = json.loads(cassette.gcs_store.download_bytes(bname, bpath).decode("utf-8"))
+                            ctx_date = str((body.get("context") or {}).get("trade_date") or "")
+                            rec_date = str((body.get("receipt") or {}).get("run_date") or "")
+                            if ctx_date == trade_date or rec_date == trade_date:
+                                return uri
+                        except Exception:
+                            continue
+                return ""
+
+            def _run_v2_premarket() -> Any:
+                input_uri = _discover_premarket_input_uri()
+                if not input_uri:
+                    raise RuntimeError("premarket_input_gcs_uri_missing")
+                bucket_name = input_uri[5:].split("/", 1)[0] if input_uri.startswith("gs://") else ""
+                orig_bucket_env = os.environ.get("GCS_BUCKET_NAME")
+                orig_validate = _prod_premarket_pipeline.validate_context
+
+                def _pinned_validate_context(receipt: Any, context: Any, *, now: Any = None, read_holiday: Any = None) -> Any:
+                    if now is None:
+                        cutoff_raw = str((context or {}).get("cutoff") or "").strip()
+                        if cutoff_raw:
+                            now = dt.datetime.fromisoformat(cutoff_raw.replace("Z", "+00:00")) + dt.timedelta(seconds=1)
+                        else:
+                            now = dt.datetime.fromisoformat(f"{trade_date}T08:30:00+08:00").astimezone(dt.timezone.utc)
+                    return orig_validate(receipt, context, now=now, read_holiday=read_holiday)
+
+                try:
+                    if bucket_name:
+                        os.environ["GCS_BUCKET_NAME"] = bucket_name
+                    _prod_premarket_pipeline.validate_context = _pinned_validate_context  # type: ignore[assignment]
+                    out = asyncio.run(_prod_pipeline_v2_pm.run_pipeline_v2_from_premarket(input_uri))
+                    if isinstance(out, Mapping) and str(out.get("status") or "").lower() in ("error", "failed"):
+                        raise RuntimeError(
+                            f"daily_pipeline_v2_premarket_failed:{str(out.get('error') or out.get('status'))[:120]}"
+                        )
+                    return out
+                finally:
+                    _prod_premarket_pipeline.validate_context = orig_validate  # type: ignore[assignment]
+                    if orig_bucket_env is None:
+                        os.environ.pop("GCS_BUCKET_NAME", None)
+                    else:
+                        os.environ["GCS_BUCKET_NAME"] = orig_bucket_env
+
+            _run_ctrl(
+                "pre_market",
+                "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2_from_premarket",
+                _run_v2_premarket,
             )
 
     # Phase 2 (intraday): Real D1BrokerExecutionRepository (PR #895 native PG routing)
@@ -3332,6 +3597,12 @@ def run_production_four_phase_e2e_flow(
     def _bridge_batch(stmts: Sequence[tuple[str, str, Sequence[Any]]]) -> list[tuple[list[dict[str, Any]], int, int | None, str]]:
         return runtime.execute_bridge_batch(stmts, now_utc_str=support_srv.now_utc_str)
 
+    def _on_clock_update(new_utc_str: str) -> None:
+        if runtime._sqlite is not None:
+            runtime._sqlite.now_utc_str = new_utc_str
+        if runtime._pg_registry is not None and hasattr(runtime._pg_registry, "fixed_now_utc"):
+            runtime._pg_registry.fixed_now_utc = new_utc_str
+
     support_srv = w5b.W5LocalSupportServer(
         engine=runtime.engine,
         cassette=cassette,
@@ -3340,28 +3611,67 @@ def run_production_four_phase_e2e_flow(
         trade_date=trade_date,
         allow_missing_http_fallback=allow_missing_http_fallback,
         allowed_missing_http_targets=allowed_missing_http_targets,
+        on_clock_update=_on_clock_update,
     )
     support_srv.start()
     ts_reg_path: Path | None = None
+    node_pg_proxy_info: dict[str, Any] = {
+        "active": False,
+        "proxy_class": None,
+        "port": None,
+        "sql_count": 0,
+    }
     try:
-        if runtime.engine == "pg":
-            ts_reg_path = _materialize_ts_pg_registry_path(runtime, bundle_cache_dir)
         worker_vars = {
             **_production_worker_vars(),
             "OFFICIAL_SUPPLEMENTAL_FETCH_MODE": "disabled",
             **(dict(node_variables or {})),
         }
-        node_receipt = w5b.run_node_production_flows(
-            bridge=support_srv,
-            bundle_path=bundle_path,
-            trade_date=trade_date,
-            account_id=account_id,
-            variables=worker_vars,
-            timeout_seconds=node_timeout_seconds,
-            engine=runtime.engine,
-            pg_dsn=runtime._pg_dsn if runtime.engine == "pg" else None,
-            pg_registry_path=ts_reg_path,
-        )
+        if runtime.engine == "pg":
+            ts_reg_path = _materialize_ts_pg_registry_path(runtime, bundle_cache_dir)
+            domain_env = {
+                **os.environ,
+                "CF_ACCOUNT_ID": "w5-local-account",
+                **{f"CF_D1_{dom.upper()}_DB_ID": f"w5-{dom}" for dom in ALL_DOMAINS},
+            }
+            with prod_node_pg_proxy.node_pg_proxy_session(
+                base_env=domain_env,
+                routing_ctx=runtime.routing_ctx,
+                pool=runtime._pool,
+                registry=runtime._pg_registry,
+            ) as proxy_sess:
+                assert proxy_sess.proxy_active and proxy_sess._server is not None
+                node_pg_proxy_info["active"] = True
+                node_pg_proxy_info["proxy_class"] = (
+                    f"{type(proxy_sess._server).__module__}.{type(proxy_sess._server).__name__}"
+                )
+                node_pg_proxy_info["port"] = int(proxy_sess._server.port)
+                node_receipt = w5b.run_node_production_flows(
+                    bridge=support_srv,
+                    bundle_path=bundle_path,
+                    trade_date=trade_date,
+                    account_id=account_id,
+                    variables=worker_vars,
+                    timeout_seconds=node_timeout_seconds,
+                    engine=runtime.engine,
+                    pg_dsn=runtime._pg_dsn,
+                    pg_registry_path=ts_reg_path,
+                    node_proxy_session=proxy_sess,
+                )
+            node_pg_proxy_info["sql_count"] = int(node_receipt.get("node_pg_proxy_sql_count") or 0)
+        else:
+            node_receipt = w5b.run_node_production_flows(
+                bridge=support_srv,
+                bundle_path=bundle_path,
+                trade_date=trade_date,
+                account_id=account_id,
+                variables=worker_vars,
+                timeout_seconds=node_timeout_seconds,
+                engine=runtime.engine,
+                pg_dsn=None,
+                pg_registry_path=None,
+                node_proxy_session=None,
+            )
     finally:
         support_srv.stop()
 
@@ -3460,15 +3770,21 @@ def run_production_four_phase_e2e_flow(
             "reads": sum(1 for r in sql_by_phase[phase] if r.direction == "read"),
         }
 
+    # Merge Python-side unrecorded HTTP misses from `CassetteReplayer` alongside Node misses
+    merged_unrecorded_http: dict[tuple[str, str, str], int] = dict(support_srv.unrecorded_http)
+    for k, cnt in cassette.unrecorded_http.items():
+        merged_unrecorded_http[k] = merged_unrecorded_http.get(k, 0) + cnt
+
     return {
         "timings": timings,
         "executed_functions": all_steps,
         "pg_adapter_mode": str(node_receipt.get("pg_adapter_mode") or ("ts_pgD1Adapter_direct" if runtime.engine == "pg" else "sqlite_d1_local")),
+        "node_pg_proxy": node_pg_proxy_info,
         "missing_registry_sql": pg_missing_reg,
         "sql_errors": pg_sql_errors,
         "unrecorded_http": [
             {"function": fn, "method": method, "target": target, "count": count}
-            for (fn, method, target), count in sorted(support_srv.unrecorded_http.items())
+            for (fn, method, target), count in sorted(merged_unrecorded_http.items())
         ],
         "stubbed_calls": [
             {"function": fn, "op": op, "count": count}
@@ -4370,6 +4686,66 @@ def _domains_for_function(
     return static_doms | obs_doms
 
 
+def _extract_non_daily_exclusions(
+    expected_daily_sql: Mapping[str, Any] | None,
+) -> tuple[set[tuple[str, str]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """SA Decision D1: Non-daily statements are removed from the write denominator ONLY when Claude-signed.
+
+    Returns `(signed_keys, signed_entries, pending_entries)`.
+    Unsigned entries (missing or non-`claude` `signed_by`) stay in the denominator so they still count as uncovered.
+    """
+    signed_keys: set[tuple[str, str]] = set()
+    signed_entries: list[dict[str, Any]] = []
+    pending_entries: list[dict[str, Any]] = []
+    if not expected_daily_sql:
+        return signed_keys, signed_entries, pending_entries
+
+    def _inspect(dom_raw: Any, sha_raw: Any, reason_raw: Any, cadence_raw: Any, signed_raw: Any, tables_raw: Any = None) -> None:
+        dom = str(dom_raw or "").strip().lower()
+        sha = str(sha_raw or "").strip().lower()
+        reason = str(reason_raw or "").strip()
+        cadence = str(cadence_raw or "").strip()
+        signed_by = str(signed_raw or "").strip().lower()
+        if not dom or not sha:
+            return
+        entry = {
+            "domain": dom,
+            "sha8": sha,
+            "tables": list(tables_raw or []),
+            "reason": reason,
+            "cadence": cadence,
+            "signed_by": signed_by or None,
+        }
+        if signed_by == "claude" and reason and cadence:
+            signed_keys.add((dom, sha))
+            signed_entries.append(entry)
+        else:
+            pending_entries.append(entry)
+
+    for item in expected_daily_sql.get("non_daily_exclusions") or []:
+        if isinstance(item, Mapping):
+            _inspect(
+                item.get("domain"),
+                item.get("sha8"),
+                item.get("reason"),
+                item.get("cadence"),
+                item.get("signed_by") or item.get("reviewer"),
+                item.get("tables"),
+            )
+    for item in expected_daily_sql.get("writes") or []:
+        if isinstance(item, Mapping) and str(item.get("non_daily_reason") or "").strip():
+            sha = str(item.get("sha8") or w5b.sql_sha8(str(item.get("d1_sql") or "")))
+            _inspect(
+                item.get("domain"),
+                sha,
+                item.get("non_daily_reason"),
+                item.get("cadence"),
+                item.get("signed_by") or item.get("reviewer"),
+                item.get("tables"),
+            )
+    return signed_keys, signed_entries, pending_entries
+
+
 def _compute_production_coverage(
     *,
     flow_mode: str,
@@ -4380,8 +4756,16 @@ def _compute_production_coverage(
     missing_registry_sql: Sequence[Mapping[str, Any]],
     expected_daily_sql: Mapping[str, Any] | None = None,
     single_statement_parity: Sequence[Mapping[str, Any]] | None = None,
+    scenario_pg_executed_sql: Sequence[tuple[str, w5b.ExecutedSqlRecord]] | None = None,
 ) -> dict[str, Any]:
-    """Build exact SPEC §6.2 #1/#2 SQL & function coverage summary (strictly separating flow vs single-stmt parity)."""
+    """Build exact SPEC §6.2 #1/#2 & SA D1/D2 SQL & function coverage summary.
+
+    Strictly separates:
+      - `covered_by_real_days` (real production functions on real trading days)
+      - `covered_by_scenario_days` (real production functions on isolated scenario days — D2)
+      - `single_statement_parity_statements` (ops/market/research/learning fallback only)
+      - `signed_non_daily_exclusions` vs `pending_non_daily_exclusions` (D1)
+    """
     if flow_mode != "production":
         return {
             "flow_mode": flow_mode,
@@ -4394,9 +4778,14 @@ def _compute_production_coverage(
             "expected_daily_write_count": 0,
             "executed_daily_write_count": 0,
             "flow_covered_write_count": 0,
+            "scenario_covered_write_count": 0,
             "single_statement_parity_write_count": 0,
             "daily_write_coverage_pct": 0.0,
             "flow_write_coverage_pct": 0.0,
+            "covered_by_real_days": [],
+            "covered_by_scenario_days": [],
+            "signed_non_daily_exclusions": [],
+            "pending_non_daily_exclusions": [],
             "single_statement_parity_statements": [],
             "uncovered_write_statements": [],
             "uncovered_read_statements": [],
@@ -4417,18 +4806,27 @@ def _compute_production_coverage(
         if (phase, flow) not in invoked_set and flow not in invoked_fns
     ]
 
+    prod_sources = ("production", "ts_pg_d1_adapter", "production_native_routing", "node_pg_proxy")
     d1_write_recs = [r for r in d1_executed_sql if r.direction == "write"]
     pg_prod_write_recs = [
         r
         for r in pg_executed_sql
-        if r.direction == "write"
-        and r.registry_source in ("production", "ts_pg_d1_adapter", "production_native_routing")
+        if r.direction == "write" and r.registry_source in prod_sources
+    ]
+    scenario_prod_write_recs: list[tuple[str, w5b.ExecutedSqlRecord]] = [
+        (sname, r)
+        for sname, r in (scenario_pg_executed_sql or ())
+        if r.direction == "write" and r.registry_source in prod_sources
     ]
     pg_native_write_sigs = {
         (r.domain, r.function, r.tables_written)
         for r in pg_executed_sql
         if r.direction == "write" and r.registry_source == "production_native_routing"
     }
+    scenario_native_write_sigs: dict[tuple[str, str, tuple[str, ...]], str] = {}
+    for sname, r in scenario_pg_executed_sql or ():
+        if r.direction == "write" and r.registry_source == "production_native_routing":
+            scenario_native_write_sigs.setdefault((r.domain, r.function, r.tables_written), sname)
     pg_all_reads = {(r.domain, r.sha8): r for r in pg_executed_sql if r.direction == "read"}
     pg_native_read_funcs = {
         (r.domain, r.function)
@@ -4444,6 +4842,11 @@ def _compute_production_coverage(
             raise ValueError(f"w5_single_stmt_fallback_forbidden_for_domain:{dom}")
         ss_all_list.append({**dict(item), "coverage_kind": "single_statement_parity"})
 
+    # SA Decision D1: Only Claude-signed non-daily exclusions leave the denominator.
+    signed_non_daily_keys, signed_non_daily_list, pending_non_daily_list = _extract_non_daily_exclusions(
+        expected_daily_sql
+    )
+
     # Expected daily writes/reads: the reviewed manifest (every statement of a real trading day) plus this run
     expected_writes: dict[tuple[str, str], dict[str, Any]] = {}
     expected_reads: dict[tuple[str, str], dict[str, Any]] = {}
@@ -4453,6 +4856,8 @@ def _compute_production_coverage(
                 dom = str(item.get("domain") or "").strip().lower()
                 sha = str(item.get("sha8") or w5b.sql_sha8(str(item.get("d1_sql") or "")))
                 if dom and sha:
+                    if (dom, sha.lower()) in signed_non_daily_keys:
+                        continue
                     expected_writes[(dom, sha)] = {
                         "domain": dom,
                         "sha8": sha,
@@ -4480,6 +4885,8 @@ def _compute_production_coverage(
 
     # What D1 ran today is always expected on PG too, on top of the manifest.
     for rec in d1_write_recs:
+        if (rec.domain, rec.sha8.lower()) in signed_non_daily_keys:
+            continue
         if not any(_manifest_write_matches_record(info, rec) for info in expected_writes.values()):
             expected_writes.setdefault(
                 (rec.domain, rec.sha8),
@@ -4505,6 +4912,7 @@ def _compute_production_coverage(
             )
 
     flow_covered: list[dict[str, Any]] = []
+    scenario_covered: list[dict[str, Any]] = []
     single_stmt_covered: list[dict[str, Any]] = []
     uncovered_writes: list[dict[str, Any]] = []
     by_domain: dict[str, dict[str, Any]] = {
@@ -4516,6 +4924,7 @@ def _compute_production_coverage(
             ),
             "expected_writes": 0,
             "flow_covered_writes": 0,
+            "scenario_covered_writes": 0,
             "single_statement_parity_writes": 0,
             "uncovered_writes": 0,
             "flow_write_coverage_pct": 0.0,
@@ -4535,6 +4944,7 @@ def _compute_production_coverage(
                 ),
                 "expected_writes": 0,
                 "flow_covered_writes": 0,
+                "scenario_covered_writes": 0,
                 "single_statement_parity_writes": 0,
                 "uncovered_writes": 0,
                 "flow_write_coverage_pct": 0.0,
@@ -4545,6 +4955,14 @@ def _compute_production_coverage(
         in_flow = any(_manifest_write_matches_record(info, r) for r in pg_prod_write_recs) or (
             (dom, info["function"], tuple(info["tables"])) in pg_native_write_sigs
         )
+        matched_scenario = ""
+        if not in_flow and scenario_prod_write_recs:
+            for sname, srec in scenario_prod_write_recs:
+                if _manifest_write_matches_record(info, srec):
+                    matched_scenario = sname
+                    break
+            if not matched_scenario:
+                matched_scenario = scenario_native_write_sigs.get((dom, info["function"], tuple(info["tables"])), "")
         summary_item = {
             "domain": dom,
             "sha8": info["sha8"],
@@ -4555,7 +4973,12 @@ def _compute_production_coverage(
         }
         if in_flow:
             dom_slot["flow_covered_writes"] += 1
-            flow_covered.append({**summary_item, "coverage_kind": "flow"})
+            flow_covered.append({**summary_item, "coverage_kind": "real_day_flow"})
+        elif matched_scenario:
+            dom_slot["scenario_covered_writes"] += 1
+            scenario_covered.append(
+                {**summary_item, "coverage_kind": "scenario_day_flow", "scenario_name": matched_scenario}
+            )
         elif dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(info, ss) for ss in ss_all_list):
             dom_slot["single_statement_parity_writes"] += 1
             single_stmt_covered.append({**summary_item, "coverage_kind": "single_statement_parity"})
@@ -4566,16 +4989,21 @@ def _compute_production_coverage(
     for dom_slot in by_domain.values():
         exp_n = dom_slot["expected_writes"]
         dom_slot["flow_write_coverage_pct"] = (
-            round((dom_slot["flow_covered_writes"] / exp_n) * 100.0, 2) if exp_n else 100.0
+            round(((dom_slot["flow_covered_writes"] + dom_slot["scenario_covered_writes"]) / exp_n) * 100.0, 2)
+            if exp_n
+            else 100.0
         )
 
     cutover_expected = sum(by_domain[d]["expected_writes"] for d in CUTOVER_DOMAINS)
-    cutover_flow = sum(by_domain[d]["flow_covered_writes"] for d in CUTOVER_DOMAINS)
+    cutover_flow = sum(
+        by_domain[d]["flow_covered_writes"] + by_domain[d]["scenario_covered_writes"] for d in CUTOVER_DOMAINS
+    )
     cutover_ss = sum(by_domain[d]["single_statement_parity_writes"] for d in CUTOVER_DOMAINS)
     total_expected = len(expected_writes)
-    total_covered = len(flow_covered) + len(single_stmt_covered)
+    total_flow_and_scenario = len(flow_covered) + len(scenario_covered)
+    total_covered = total_flow_and_scenario + len(single_stmt_covered)
     # Keep flow coverage strictly separate from single-statement parity fallback!
-    flow_cov_pct = round((len(flow_covered) / total_expected) * 100.0, 2) if total_expected else 0.0
+    flow_cov_pct = round((total_flow_and_scenario / total_expected) * 100.0, 2) if total_expected else 0.0
     write_cov_pct = round((total_covered / total_expected) * 100.0, 2) if total_expected else 0.0
     cutover_cov_pct = (
         round(((cutover_flow + cutover_ss) / cutover_expected) * 100.0, 2) if cutover_expected else 0.0
@@ -4610,6 +5038,7 @@ def _compute_production_coverage(
         "expected_daily_write_count": total_expected,
         "executed_daily_write_count": total_covered,
         "flow_covered_write_count": len(flow_covered),
+        "scenario_covered_write_count": len(scenario_covered),
         "single_statement_parity_write_count": len(single_stmt_covered),
         "flow_write_coverage_pct": flow_cov_pct,
         "daily_write_coverage_pct": write_cov_pct,
@@ -4617,6 +5046,10 @@ def _compute_production_coverage(
         "cutover_6domain_flow_covered_writes": cutover_flow,
         "cutover_6domain_single_stmt_writes": cutover_ss,
         "cutover_6domain_coverage_pct": cutover_cov_pct,
+        "covered_by_real_days": flow_covered,
+        "covered_by_scenario_days": scenario_covered,
+        "signed_non_daily_exclusions": signed_non_daily_list,
+        "pending_non_daily_exclusions": pending_non_daily_list,
         "single_statement_parity_statements": ss_all_list,
         "uncovered_write_statements": uncovered_writes,
         "uncovered_read_statements": uncovered_reads,
@@ -4752,15 +5185,19 @@ def _run_evidence(
         if not bool(ss.get("matched")):
             domain_blockers[dom].append(f"single_statement_parity_failed:{dom}:{ss.get('sha8', '')}")
 
+    signed_non_daily_keys, _, _ = _extract_non_daily_exclusions(expected_daily_sql)
+
     if not (expected_daily_sql or {}).get("writes"):
         global_blockers.append("daily_sql_manifest_missing")
     else:
-        # The reviewed repo manifest is the floor: later exports may add statements, nobody may drop one.
+        # The reviewed repo manifest is the floor: later exports may add statements, nobody may drop one
+        # unless it has a Claude-signed D1 non-daily exclusion (with reason + cadence).
         reviewed = json.loads(DEFAULT_EXPECTED_DAILY_WRITES_PATH.read_text(encoding="utf-8"))["writes"]
-        given = {(str(i.get("domain") or "").lower(), str(i.get("sha8") or "")) for i in expected_daily_sql["writes"]}
+        given = {(str(i.get("domain") or "").lower(), str(i.get("sha8") or "").lower()) for i in expected_daily_sql["writes"]}
         dropped: dict[str, int] = defaultdict(int)
         for i in reviewed:
-            if (str(i["domain"]), str(i["sha8"])) not in given:
+            key = (str(i["domain"]).lower(), str(i["sha8"]).lower())
+            if key not in given and key not in signed_non_daily_keys:
                 dropped[str(i["domain"])] += 1
         for dom, cnt in dropped.items():
             domain_blockers[dom].append(f"daily_sql_manifest_incomplete:{dom}:{cnt}")
@@ -4788,11 +5225,14 @@ def _run_evidence(
 
     no_effect_by_domain: dict[str, int] = defaultdict(int)
     for item in (expected_daily_sql or {}).get("writes") or []:
+        dom = str(item.get("domain") or "").strip().lower()
+        sha = str(item.get("sha8") or w5b.sql_sha8(str(item.get("d1_sql") or ""))).lower()
+        if (dom, sha) in signed_non_daily_keys:
+            continue
         if str(item.get("no_effect_reason") or "").strip():
             if str(item.get("signed_by") or "").strip().lower() != "claude":
                 raise ValueError(f"w5_no_effect_reason_requires_claude_signature:{item.get('domain')}:{item.get('sha8')}")
             continue
-        dom = str(item.get("domain") or "").strip().lower()
         if any(_manifest_write_matches_record(item, r) for r in changed_d1_recs):
             continue
         if dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(item, ss) for ss in single_statement_parity or ()):
@@ -5037,6 +5477,7 @@ def _execute_one_day_on_loaded_engines(
     single_statement_probes: Sequence[Mapping[str, Any]] | None = None,
     allow_missing_http_fallback: bool = False,
     node_timeout_seconds: float = DEFAULT_NODE_TIMEOUT_SECONDS,
+    sql_collector: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], w5c.InMemoryKvStore, w5c.InMemoryKvStore]:
     """Run one trading day against already-loaded D1 (SQLite) & PG16 state (supports SA #2 carry-forward)."""
     import psycopg  # type: ignore[import-not-found]
@@ -5085,7 +5526,11 @@ def _execute_one_day_on_loaded_engines(
     pg_prod_meta: dict[str, Any] = {}
 
     if flow_mode == "production":
-        with d1_cassette.active(allow_loopback=True), d1_runtime.active():
+        with d1_cassette.active(
+            allow_loopback=True,
+            allow_missing_http_fallback=allow_missing_http_fallback,
+            allowed_missing_http_targets=signed_http_targets,
+        ), d1_runtime.active():
             d1_prod_meta = run_production_four_phase_e2e_flow(
                 trade_date,
                 d1_runtime,
@@ -5099,7 +5544,11 @@ def _execute_one_day_on_loaded_engines(
             )
             d1_timings = d1_prod_meta["timings"]
 
-        with pg_cassette.active(allow_loopback=True), pg_runtime.active():
+        with pg_cassette.active(
+            allow_loopback=True,
+            allow_missing_http_fallback=allow_missing_http_fallback,
+            allowed_missing_http_targets=signed_http_targets,
+        ), pg_runtime.active():
             pg_prod_meta = run_production_four_phase_e2e_flow(
                 trade_date,
                 pg_runtime,
@@ -5303,11 +5752,25 @@ def _execute_one_day_on_loaded_engines(
     quote_source = str((cassette.metadata or {}).get("quote_source") or "recorded_cassette")
     quote_disclosure = str((cassette.metadata or {}).get("quote_source_disclosure") or "")
 
+    if sql_collector is not None:
+        sql_collector.append(
+            {
+                "trade_date": trade_date,
+                "d1_sql": list(d1_runtime.executed_sql),
+                "pg_sql": list(pg_runtime.executed_sql),
+                "executed_functions": list(pg_prod_meta.get("executed_functions") or d1_prod_meta.get("executed_functions") or []),
+                "missing_registry_sql": list(pg_prod_meta.get("missing_registry_sql") or []),
+                "single_statement_parity": list(ss_parity_results),
+                "registry": pg_registry,
+            }
+        )
+
     report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "trade_date": trade_date,
         "flow_mode": flow_mode,
         "pg_adapter_mode": pg_prod_meta.get("pg_adapter_mode") or ("ts_pgD1Adapter_direct" if flow_mode == "production" else "python_pg_d1_adapter"),
+        "node_pg_proxy": pg_prod_meta.get("node_pg_proxy") or {"active": False, "proxy_class": None, "port": None, "sql_count": 0},
         "comparison_verdict": "GO" if cutover_comparison_go else "NO_GO",
         "cutover_verdict": "GO" if cutover_overall_go else "NO_GO",
         "cutover_blockers": cutover_blockers,
@@ -5382,6 +5845,7 @@ def run_single_day_e2e_parity(
     target: str | None = None,
     git_sha: str | None = None,
     receipt_kind: str = "prev_trading_day_parity",
+    sql_collector: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one trading day's full 4-phase E2E D1 vs PG16 parity replay and return structured report."""
     started_at = _utc_now_iso()
@@ -5420,6 +5884,7 @@ def run_single_day_e2e_parity(
             single_statement_probes=single_statement_probes,
             allow_missing_http_fallback=allow_missing_http_fallback,
             node_timeout_seconds=node_timeout_seconds,
+            sql_collector=sql_collector,
         )
         return _attach_receipt_metadata(
             report,
@@ -5459,12 +5924,20 @@ def run_multi_day_e2e_parity(
     target: str | None = None,
     git_sha: str | None = None,
     receipt_kind: str = "three_day_parity",
+    scenario_days: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run W5 4-phase E2E parity across multiple trading days (e.g. 12/28 -> 12/29 -> 12/30).
 
     SA #2: When `carry_forward=True` (or auto-detected when `snapshot_root` directly holds
     `<domain>.sqlite` files), loads the baseline ONCE before Day 1 and carries forward live
     SQLite, PG16, and KV state continuously across all days without reloading between days!
+
+    SA Decision D2:
+      - Denominator write coverage is aggregated across the 3-day UNION (every required statement
+        hit with effect at least once across the 3 days).
+      - Optional `scenario_days` execute REAL production functions on isolated snapshot copies
+        to trigger rare conditions (e.g. trading halt, ex-dividend) and are reported separately
+        in `covered_by_scenario_days` vs `covered_by_real_days`.
     """
     started_at = _utc_now_iso()
     if not days:
@@ -5480,6 +5953,7 @@ def run_multi_day_e2e_parity(
     effective_carry = has_direct_baseline if carry_forward is None else bool(carry_forward)
 
     per_day: list[dict[str, Any]] = []
+    real_day_sql_runs: list[dict[str, Any]] = []
 
     def _load_day_cassette(day_str: str) -> w5c.ExternalCassette:
         day_cas_path = cas_root / f"{day_str}.json"
@@ -5529,6 +6003,7 @@ def run_multi_day_e2e_parity(
                     single_statement_probes=single_statement_probes,
                     allow_missing_http_fallback=allow_missing_http_fallback,
                     node_timeout_seconds=node_timeout_seconds,
+                    sql_collector=real_day_sql_runs,
                 )
                 per_day.append(res)
         finally:
@@ -5559,38 +6034,157 @@ def run_multi_day_e2e_parity(
                 single_statement_probes=single_statement_probes,
                 allow_missing_http_fallback=allow_missing_http_fallback,
                 node_timeout_seconds=node_timeout_seconds,
+                sql_collector=real_day_sql_runs,
             )
             per_day.append(res)
 
-    multi_global_blockers: list[str] = sorted({b for r in per_day for b in (r.get("global_blockers") or [])})
+    # SA Decision D2: Execute optional scenario days on fresh isolated copies via REAL production functions.
+    scenario_reports: list[dict[str, Any]] = []
+    scenario_pg_sql_tagged: list[tuple[str, w5b.ExecutedSqlRecord]] = []
+    scenario_d1_changed_writes: list[w5b.ExecutedSqlRecord] = []
+    for idx, sc in enumerate(scenario_days or ()):
+        sc_name = str(sc.get("name") or f"scenario_{idx + 1}").strip()
+        sc_date = str(sc.get("trade_date") or "").strip()
+        sc_snap = Path(str(sc.get("snapshot_dir") or ""))
+        sc_cas_raw = sc.get("cassette")
+        if not sc_date or not sc_snap.is_dir() or not sc_cas_raw:
+            raise ValueError(f"w5_scenario_day_invalid:{sc_name}")
+        sc_cas = sc_cas_raw if isinstance(sc_cas_raw, w5c.ExternalCassette) else w5c.ExternalCassette.load(str(sc_cas_raw))
+        sc_sql_runs: list[dict[str, Any]] = []
+        sc_rep = run_single_day_e2e_parity(
+            trade_date=sc_date,
+            snapshot_dir=sc_snap,
+            cassette=sc_cas,
+            pg_dsn=pg_dsn,
+            domains=domains,
+            only_written_tables=only_written_tables,
+            generated_registry_path=generated_registry_path,
+            explained_allowlist=explained_allowlist,
+            pre_market_budget_ms=pre_market_budget_ms,
+            pg_sql_mutator=pg_sql_mutator,
+            force_redact=force_redact,
+            flow_mode=flow_mode,
+            account_id=account_id,
+            expected_daily_sql=expected_daily_sql,
+            diff_chunk_size=diff_chunk_size,
+            require_all_domains_written=False,
+            official_market_sqlite=sc.get("official_market_sqlite") or official_market_sqlite,
+            single_statement_probes=None,  # D2: scenario days MUST run real functions, never direct SQL probes
+            allow_missing_http_fallback=allow_missing_http_fallback,
+            node_timeout_seconds=node_timeout_seconds,
+            sql_collector=sc_sql_runs,
+        )
+        sc_rep["scenario_name"] = sc_name
+        scenario_reports.append(sc_rep)
+        for run_sql in sc_sql_runs:
+            for r in run_sql.get("pg_sql") or ():
+                scenario_pg_sql_tagged.append((sc_name, r))
+            for r in run_sql.get("d1_sql") or ():
+                if r.direction == "write" and r.changes > 0:
+                    scenario_d1_changed_writes.append(r)
+
+    # SA Decision D2: Compute 3-day (+ scenario) UNION coverage for production mode.
+    union_coverage: dict[str, Any] = per_day[-1]["coverage"] if per_day else {}
+    union_domain_coverage_blockers: dict[str, list[str]] = defaultdict(list)
+    if flow_mode == "production" and real_day_sql_runs:
+        all_real_d1_sql = [r for run_sql in real_day_sql_runs for r in run_sql["d1_sql"]]
+        all_real_pg_sql = [r for run_sql in real_day_sql_runs for r in run_sql["pg_sql"]]
+        all_exec_fns = [fn for run_sql in real_day_sql_runs for fn in run_sql["executed_functions"]]
+        all_missing_reg = [m for run_sql in real_day_sql_runs for m in run_sql["missing_registry_sql"]]
+        all_ss_parity = [ss for run_sql in real_day_sql_runs for ss in run_sql["single_statement_parity"]]
+        union_reg = real_day_sql_runs[-1]["registry"]
+        union_coverage = _compute_production_coverage(
+            flow_mode=flow_mode,
+            registry=union_reg,
+            d1_executed_sql=all_real_d1_sql,
+            pg_executed_sql=all_real_pg_sql,
+            executed_functions=all_exec_fns,
+            missing_registry_sql=all_missing_reg,
+            expected_daily_sql=expected_daily_sql,
+            single_statement_parity=all_ss_parity,
+            scenario_pg_executed_sql=scenario_pg_sql_tagged,
+        )
+        # Re-evaluate coverage & write-effect blockers on the 3-day + scenario UNION
+        for dom, slot in sorted((union_coverage.get("by_domain") or {}).items()):
+            unc = int(slot.get("uncovered_writes") or 0)
+            exp_w = int(slot.get("expected_writes") or 0)
+            if unc > 0:
+                union_domain_coverage_blockers[dom].append(f"uncovered_daily_writes:{dom}:{unc}")
+            elif exp_w == 0 and require_all_domains_written:
+                union_domain_coverage_blockers[dom].append(f"daily_write_coverage_incomplete:{dom}:0%")
+        signed_non_daily_keys, _, _ = _extract_non_daily_exclusions(expected_daily_sql)
+        union_changed_d1 = [r for r in all_real_d1_sql if r.direction == "write" and r.changes > 0] + scenario_d1_changed_writes
+        union_no_effect: dict[str, int] = defaultdict(int)
+        for item in (expected_daily_sql or {}).get("writes") or []:
+            dom = str(item.get("domain") or "").strip().lower()
+            sha = str(item.get("sha8") or w5b.sql_sha8(str(item.get("d1_sql") or ""))).lower()
+            if (dom, sha) in signed_non_daily_keys:
+                continue
+            if str(item.get("no_effect_reason") or "").strip():
+                continue
+            if any(_manifest_write_matches_record(item, r) for r in union_changed_d1):
+                continue
+            if dom not in FLOW_REQUIRED_DOMAINS and any(_probe_covers_item(item, ss) for ss in all_ss_parity):
+                continue
+            union_no_effect[dom] += 1
+        for dom, cnt in sorted(union_no_effect.items()):
+            union_domain_coverage_blockers[dom].append(f"daily_write_without_effect:{cnt}")
+
+    def _is_per_day_coverage_blocker(b: str) -> bool:
+        return b.startswith(("uncovered_daily_writes:", "daily_write_without_effect:", "daily_write_coverage_incomplete:"))
+
+    multi_global_blockers: list[str] = sorted(
+        {b for r in per_day for b in (r.get("global_blockers") or [])}
+        | {b for r in scenario_reports for b in (r.get("global_blockers") or [])}
+    )
     if len(per_day) < MIN_CUTOVER_DAYS:
         multi_global_blockers.append(f"fewer_than_{MIN_CUTOVER_DAYS}_days:{len(per_day)}")
     if not effective_carry:
         multi_global_blockers.append("days_not_carried_forward")  # SA #2: three separate reloads are not three continuous days
     multi_global_blockers = sorted(set(multi_global_blockers))
 
-    # SPEC §6.2 #3: Per-domain rollup; learning reported independently without blocking the 6 cutover domains.
+    # SPEC §6.2 #3 & SA D2: Per-domain rollup with 3-day (+ scenario) union coverage;
+    # learning reported independently without blocking the 6 cutover domains.
     domain_rollup: dict[str, Any] = {}
     for domain in domains:
         in_cutover = domain in CUTOVER_DOMAINS
         day_verdicts = {r["trade_date"]: r["domains"][domain]["cutover_verdict"] for r in per_day}
         day_compare = {r["trade_date"]: r["domains"][domain]["comparison_verdict"] for r in per_day}
-        unexplained_total = sum(int(r["domains"][domain]["unexplained_diff_count"]) for r in per_day)
+        unexplained_total = sum(int(r["domains"][domain]["unexplained_diff_count"]) for r in per_day) + sum(
+            int(r["domains"][domain]["unexplained_diff_count"]) for r in scenario_reports
+        )
+        per_day_non_cov = {
+            b
+            for r in per_day
+            for b in (r["domains"][domain].get("blockers") or [])
+            if not (flow_mode == "production" and _is_per_day_coverage_blocker(b))
+        }
+        sc_non_cov = {
+            b
+            for r in scenario_reports
+            for b in (r["domains"][domain].get("blockers") or [])
+            if not _is_per_day_coverage_blocker(b)
+        }
         dom_blockers = sorted(
             set(multi_global_blockers)
-            | {b for r in per_day for b in (r["domains"][domain].get("blockers") or [])}
+            | per_day_non_cov
+            | sc_non_cov
+            | set(union_domain_coverage_blockers.get(domain, ()))
+        )
+        all_compare_go = all(v == "GO" for v in day_compare.values()) and all(
+            r["domains"][domain]["comparison_verdict"] == "GO" for r in scenario_reports
         )
         dom_go = (
             len(per_day) >= MIN_CUTOVER_DAYS
             and effective_carry
-            and all(v == "GO" for v in day_verdicts.values())
+            and all_compare_go
             and not dom_blockers
         )
         imprecise_cnt = max((int(r["domains"][domain].get("baseline_imprecise_count") or 0) for r in per_day), default=0)
         domain_rollup[domain] = {
             "domain": domain,
             "in_cutover_scope": in_cutover,
-            "comparison_verdict": "GO" if all(v == "GO" for v in day_compare.values()) else "NO_GO",
+            "comparison_verdict": "GO" if all_compare_go else "NO_GO",
             "cutover_verdict": "GO" if dom_go else "NO_GO",
             "blockers": dom_blockers,
             "baseline_imprecise_count": imprecise_cnt,
@@ -5603,9 +6197,9 @@ def run_multi_day_e2e_parity(
 
     blockers = sorted(
         set(multi_global_blockers)
-        | {b for r in per_day for b in r["cutover_blockers"]}
+        | {b for dom in domains if dom in CUTOVER_DOMAINS for b in domain_rollup[dom]["blockers"]}
     )
-    learning_blockers = sorted({b for r in per_day for b in (r.get("learning_blockers") or [])})
+    learning_blockers = sorted(domain_rollup["learning"]["blockers"]) if "learning" in domain_rollup else []
     overall_go = (
         not blockers
         and all(
@@ -5616,7 +6210,7 @@ def run_multi_day_e2e_parity(
     )
     all_unexplained = [
         {"trade_date": r["trade_date"], **d}
-        for r in per_day
+        for r in per_day + scenario_reports
         for d in r["unexplained_diffs"]
     ]
     quote_disclosures = sorted({r.get("quote_source_disclosure", "") for r in per_day if r.get("quote_source_disclosure")})
@@ -5632,15 +6226,25 @@ def run_multi_day_e2e_parity(
         "mode": "multi_day",
         "flow_mode": flow_mode,
         "pg_adapter_mode": per_day[-1].get("pg_adapter_mode", "ts_pgD1Adapter_direct") if per_day else "ts_pgD1Adapter_direct",
+        "node_pg_proxy": per_day[-1].get("node_pg_proxy") if per_day else {"active": False, "proxy_class": None, "port": None, "sql_count": 0},
         "carry_forward": effective_carry,
         "days": [str(d).strip() for d in days],
-        "comparison_verdict": "GO" if all(r["comparison_verdict"] == "GO" for r in per_day) else "NO_GO",
+        "scenario_days": [
+            {
+                "scenario_name": sc_r.get("scenario_name"),
+                "trade_date": sc_r.get("trade_date"),
+                "comparison_verdict": sc_r.get("comparison_verdict"),
+                "unexplained_diff_count": sc_r.get("unexplained_diff_count", 0),
+            }
+            for sc_r in scenario_reports
+        ],
+        "comparison_verdict": "GO" if all(r["comparison_verdict"] == "GO" for r in per_day + scenario_reports) else "NO_GO",
         "cutover_verdict": "GO" if overall_go else "NO_GO",
         "cutover_blockers": blockers,
         "global_blockers": multi_global_blockers,
         "learning_blockers": learning_blockers,
         "domain_verdicts": {dom: domain_rollup[dom]["cutover_verdict"] for dom in domains},
-        "coverage": per_day[-1]["coverage"] if per_day else {},
+        "coverage": union_coverage,
         "official_market_data_injected": official_market_by_day,
         "quote_source": per_day[0].get("quote_source", "recorded_cassette") if per_day else "recorded_cassette",
         "quote_source_disclosure": " | ".join(quote_disclosures),
@@ -5781,10 +6385,11 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     exec_fns = cov.get("executed_functions") or []
     if exec_fns:
         lines.append("")
-        lines.append("## Production Functions Executed (§6.2 #2)")
+        lines.append("## Production Functions Executed (§6.2 #2 & SA D2)")
         lines.append(
-            f"- Flow write coverage: `{cov.get('flow_covered_write_count', 0)}/{cov.get('expected_daily_write_count', 0)}` "
-            f"(`{cov.get('flow_write_coverage_pct', 0.0)}%`); "
+            f"- Real-day flow write coverage: `{cov.get('flow_covered_write_count', 0)}/{cov.get('expected_daily_write_count', 0)}`; "
+            f"scenario-day real-function write coverage (D2): `{cov.get('scenario_covered_write_count', 0)}`; "
+            f"combined flow coverage: `{cov.get('flow_write_coverage_pct', 0.0)}%`; "
             f"explicit single-statement parity fallback (ops/market/research/learning only): "
             f"`{cov.get('single_statement_parity_write_count', 0)}`; "
             f"production registry hits: `{cov.get('production_registry_statements_run', 0)}`; "
@@ -5796,6 +6401,36 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"| `{fn.get('phase', '')}` | `{fn.get('runtime', '')}` | `{fn.get('function', '')}` | "
                 f"`{fn.get('status', '')}` | {fn.get('statements', 0)} | {fn.get('writes', 0)} | {fn.get('reads', 0)} |"
+            )
+
+    sc_covered = cov.get("covered_by_scenario_days") or []
+    if sc_covered:
+        lines.append("")
+        lines.append("## Writes Covered By Scenario Days (SA D2 — Real Functions On Isolated Data Copy)")
+        lines.append("| Scenario | Domain | SHA8 | Tables | Function |")
+        lines.append("|---|---|---|---|---|")
+        for item in sc_covered:
+            lines.append(
+                f"| `{item.get('scenario_name', '')}` | `{item.get('domain', '')}` | `{item.get('sha8', '')}` | "
+                f"`{','.join(item.get('tables') or [])}` | `{item.get('function', '')}` |"
+            )
+
+    signed_excl = cov.get("signed_non_daily_exclusions") or []
+    pending_excl = cov.get("pending_non_daily_exclusions") or []
+    if signed_excl or pending_excl:
+        lines.append("")
+        lines.append("## Non-Daily Statement Exclusions (SA D1)")
+        lines.append("| Status | Domain | SHA8 | Cadence | Signed By | Reason |")
+        lines.append("|---|---|---|---|---|---|")
+        for item in signed_excl:
+            lines.append(
+                f"| `excluded` | `{item.get('domain', '')}` | `{item.get('sha8', '')}` | "
+                f"`{item.get('cadence', '')}` | `{item.get('signed_by', '')}` | {item.get('reason', '')} |"
+            )
+        for item in pending_excl:
+            lines.append(
+                f"| `pending_review (still in denominator)` | `{item.get('domain', '')}` | `{item.get('sha8', '')}` | "
+                f"`{item.get('cadence', '')}` | `{item.get('signed_by') or 'unsigned'}` | {item.get('reason', '')} |"
             )
 
     ss_list = cov.get("single_statement_parity_statements") or []
@@ -6046,6 +6681,15 @@ def _main(argv: Sequence[str] | None = None) -> int:
         help="SPEC §6.2 #2: Optional JSON list of single-statement D1-vs-PG parity probes (ops/market/research/learning only).",
     )
     parser.add_argument(
+        "--scenario-days",
+        help="SA D2: Optional JSON list of isolated scenario-day definitions (name, trade_date, snapshot_dir, cassette) run via REAL functions.",
+    )
+    parser.add_argument(
+        "--premarket-latency-only",
+        action="store_true",
+        help="SA D3/D5: Strict read-only 08:45 latency measurement over loopback Cloud SQL proxy against sv_trial_* ONLY.",
+    )
+    parser.add_argument(
         "--allow-missing-http-diagnostic",
         action="store_true",
         help="Return 503 on unrecorded HTTP instead of aborting immediately (gaps remain NO_GO unless Claude-signed).",
@@ -6082,6 +6726,38 @@ def _main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-md", help="Write concise Markdown summary to this path.")
     args = parser.parse_args(argv)
 
+    # SA D3/D5: Strict read-only 08:45 latency probe against local-proxied `sv_trial_*` ONLY
+    if args.premarket_latency_only:
+        lat_report = run_premarket_latency_probe(
+            pg_dsn=args.pg_dsn,
+            trade_date=args.trade_date,
+            budget_ms=args.pre_market_budget_ms,
+            git_sha=args.git_sha,
+        )
+        for out_path_str in (args.out_latency_receipt, args.out_json):
+            if out_path_str:
+                out_p = Path(out_path_str)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(
+                    json.dumps(lat_report, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                os.chmod(out_p, 0o600)
+        print(
+            json.dumps(
+                {
+                    "verdict": lat_report["verdict"],
+                    "target": lat_report["target"],
+                    "trial_db_name": lat_report["trial_db_name"],
+                    "read_only_verified": lat_report["read_only_verified"],
+                    "total_elapsed_ms": lat_report["total_elapsed_ms"],
+                    "receipt": lat_report["receipt"],
+                },
+                sort_keys=True,
+            )
+        )
+        return 0 if lat_report["verdict"] == "GO" else 2
+
     # Validate DSN immediately before any file/DB operations
     pnp.assert_safe_local_test_dsn(args.pg_dsn)
 
@@ -6102,6 +6778,11 @@ def _main(argv: Sequence[str] | None = None) -> int:
     single_stmt_probes = (
         json.loads(Path(args.single_statement_probes).read_text(encoding="utf-8"))
         if args.single_statement_probes
+        else None
+    )
+    scenario_day_specs = (
+        json.loads(Path(args.scenario_days).read_text(encoding="utf-8"))
+        if args.scenario_days
         else None
     )
 
@@ -6131,6 +6812,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
             target=args.target,
             git_sha=args.git_sha,
             receipt_kind=args.receipt_kind or "three_day_parity",
+            scenario_days=scenario_day_specs,
         )
     else:
         if not args.trade_date or not args.snapshot_dir or not args.cassette:
@@ -6167,9 +6849,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
         if not args.out_json:
             parser.error("--out-gate-receipt requires --out-json")
         out_g = Path(args.out_gate_receipt)
-        if report["cutover_verdict"] == "GO" and args.days:
+        if report["cutover_verdict"] == "GO":
+            gate_payload = (
+                build_w5_gate_receipt(report, Path(args.out_json))
+                if args.days
+                else build_w5_prev_day_gate_receipt(report, Path(args.out_json))
+            )
             out_g.parent.mkdir(parents=True, exist_ok=True)
-            out_g.write_text(json.dumps(build_w5_gate_receipt(report, Path(args.out_json)), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            out_g.write_text(json.dumps(gate_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             os.chmod(out_g, 0o600)
     if args.out_latency_receipt:
         lat_receipt = build_premarket_latency_receipt(report)

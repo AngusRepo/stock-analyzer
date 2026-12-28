@@ -8,7 +8,8 @@
  * non-loopback DNS (`dns.lookup`), and `globalThis.fetch` calls.
  *
  * Permitted loopback (`127.0.0.1`, `::1`, `localhost`) ports:
- *   - HTTP / fetch / TCP: `W5_ALLOWED_LOOPBACK_PORT` (local KV/frozen-fetch/D1-REST support server).
+ *   - HTTP / fetch / TCP: `W5_ALLOWED_LOOPBACK_PORT` (local KV/frozen-fetch/D1-SQLite support server).
+ *   - HTTP / fetch / TCP (in PG mode): `W5_ALLOWED_NODE_PROXY_PORT` (real PR #980 `LocalPgD1ProxyServer`).
  *   - TCP only (in PG mode): `W5_ALLOWED_PG_PORT` (local ephemeral `sv_test_*` PG16 for real `pgD1Adapter.ts`).
  */
 
@@ -22,6 +23,8 @@ const dns = require('node:dns');
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost', '::ffff:127.0.0.1']);
 const allowedHttpPortRaw = (process.env.W5_ALLOWED_LOOPBACK_PORT || '').trim();
 const ALLOWED_HTTP_PORT = allowedHttpPortRaw ? Number(allowedHttpPortRaw) : null;
+const allowedNodeProxyPortRaw = (process.env.W5_ALLOWED_NODE_PROXY_PORT || '').trim();
+const ALLOWED_NODE_PROXY_PORT = allowedNodeProxyPortRaw ? Number(allowedNodeProxyPortRaw) : null;
 const allowedPgPortRaw = (process.env.W5_ALLOWED_PG_PORT || '').trim();
 const ALLOWED_PG_PORT = allowedPgPortRaw ? Number(allowedPgPortRaw) : null;
 
@@ -32,6 +35,9 @@ function isAllowedLoopback(host, port, allowPgPort) {
     const p = Number(port);
     if (!Number.isFinite(p)) return false;
     if (p === ALLOWED_HTTP_PORT) return true;
+    if (ALLOWED_NODE_PROXY_PORT !== null && Number.isFinite(ALLOWED_NODE_PROXY_PORT) && p === ALLOWED_NODE_PROXY_PORT) {
+      return true;
+    }
     if (allowPgPort && ALLOWED_PG_PORT !== null && Number.isFinite(ALLOWED_PG_PORT) && p === ALLOWED_PG_PORT) {
       return true;
     }

@@ -1393,3 +1393,318 @@ def test_w5_cli_failure_never_prints_amounts_live(tmp_path: Path, capfd: pytest.
     assert receipt["cutover_verdict"] == "NO_GO" and receipt["sqlstate"] == "22P02"
     for text in (out.out, out.err, json.dumps(receipt)):
         assert "987654" not in text
+
+
+# ---------------------------------------------------------------------------
+# CR r3 #11 (Real PR #980 LocalPgD1ProxyServer), #10 (Premarket GCS Replay),
+# and SA D5 (08:45 Read-Only sv_trial_* Latency Probe) Live PG16 Tests
+# ---------------------------------------------------------------------------
+
+def test_w5_cr_r3_11_real_node_pg_proxy_handles_screener_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r3 #11 proof + Mutation RED:
+    1. Running W5 PG production mode MUST instantiate REAL `services.node_pg_proxy.LocalPgD1ProxyServer`
+       and route `runBottomUpScreener` SQL through its HTTP D1-REST handler against live PG16.
+    2. Bypassing `LocalPgD1ProxyServer` (missing proxy session or hitting W5LocalSupportServer)
+       MUST fail RED.
+    """
+    from services import node_pg_proxy as prod_node_pg_proxy
+
+    pg_dsn = _get_live_pg_dsn()
+    snap_dir = tmp_path / "snap_proxy"
+    cache_dir = tmp_path / "bundle_cache"
+    cas = _seed_production_ready_day(snap_dir, "2026-12-28", bundle_cache=cache_dir)
+    # Seed valid HMM regime state + adaptive params provenance so real `runBottomUpScreener`
+    # passes its KV gates and executes SQL directly through real PR #980 `LocalPgD1ProxyServer`
+    hmm_contract = "8b6542b50ea5c57c768e76bd517712e42579141cc1533169f2046cffce1a5e5f"
+    cas.kv_snapshot["market_regime_state"] = json.dumps(
+        {
+            "schema_version": "market-regime-state-v1",
+            "label": "bull",
+            "run_date": "2026-12-28",
+            "computed_at": "2026-12-28T07:00:00Z",
+            "source": "hmm",
+            "regime_evidence": {
+                "hmm_provenance": {
+                    "input_contract": hmm_contract,
+                    "feature_date": "2026-12-28",
+                    "input_checksum": "a" * 64,
+                    "risk_quality_checksum": "b" * 64,
+                    "model": {
+                        "input_contract": hmm_contract,
+                        "sha256": "c" * 64,
+                        "generation": "1",
+                    },
+                }
+            },
+        }
+    )
+    cas.kv_snapshot["ml:adaptive_params"] = json.dumps(
+        {
+            "computed_at": "2026-12-28T07:00:00Z",
+            "conf_delta": 0.0,
+            "provenance": {"source": "controller_t1", "fallback": False},
+        }
+    )
+    reg_path = _build_test_v1_registry_for_production_day(
+        snap_dir, cas, "2026-12-28", pg_dsn, tmp_path / "proxy_reg.json", cache_dir
+    )
+
+    instantiated_servers: list[Any] = []
+    handled_paths: list[str] = []
+    orig_init = prod_node_pg_proxy.LocalPgD1ProxyServer.__init__
+    orig_handle_post = prod_node_pg_proxy.LocalPgD1ProxyServer._handle_post
+
+    def _spy_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        instantiated_servers.append(self)
+
+    def _spy_handle_post(self: Any, handler: Any) -> None:
+        handled_paths.append(str(handler.path))
+        return orig_handle_post(self, handler)
+
+    monkeypatch.setattr(prod_node_pg_proxy.LocalPgD1ProxyServer, "__init__", _spy_init)
+    monkeypatch.setattr(prod_node_pg_proxy.LocalPgD1ProxyServer, "_handle_post", _spy_handle_post)
+
+    report = w5.run_single_day_e2e_parity(
+        trade_date="2026-12-28",
+        snapshot_dir=snap_dir,
+        cassette=cas,
+        pg_dsn=pg_dsn,
+        generated_registry_path=reg_path,
+        flow_mode="production",
+        allow_missing_http_fallback=True,
+    )
+
+    # Real PR #980 LocalPgD1ProxyServer was instantiated and served real screener SQL over 127.0.0.1
+    assert len(instantiated_servers) == 1
+    assert len(handled_paths) > 0, "Expected real LocalPgD1ProxyServer._handle_post to serve Node screener SQL"
+    assert all("/client/v4/accounts/" in p and "/d1/database/" in p for p in handled_paths)
+    proxy_meta = report["node_pg_proxy"]
+    assert proxy_meta["active"] is True
+    assert proxy_meta["proxy_class"] == "services.node_pg_proxy.LocalPgD1ProxyServer"
+    assert isinstance(proxy_meta["port"], int) and proxy_meta["port"] > 0
+    assert proxy_meta["sql_count"] > 0
+
+    # Mutation RED: if NODE_D1_PROXY_URL is stripped (bypassing real LocalPgD1ProxyServer), Node runner FAILS RED
+    orig_prepare = prod_node_pg_proxy.NodePgProxySession.prepare_child_env
+
+    def _stripped_env(self: Any, base: Any) -> dict[str, str]:
+        env = orig_prepare(self, base)
+        env.pop(prod_node_pg_proxy.PROXY_URL_ENV, None)
+        env.pop(prod_node_pg_proxy.ROUTING_JSON_ENV, None)
+        return env
+
+    monkeypatch.setattr(prod_node_pg_proxy.NodePgProxySession, "prepare_child_env", _stripped_env)
+    with pytest.raises(RuntimeError, match="w5_node_pg_proxy_routing_missing"):
+        w5.run_single_day_e2e_parity(
+            trade_date="2026-12-28",
+            snapshot_dir=snap_dir,
+            cassette=cas,
+            pg_dsn=pg_dsn,
+            generated_registry_path=reg_path,
+            flow_mode="production",
+            allow_missing_http_fallback=True,
+        )
+
+
+def test_w5_cr_r3_10_premarket_pipeline_v2_gcs_replay_writes_daily_recommendations_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r3 #10 proof: `run_pipeline_v2_from_premarket` reads sealed GCS artifacts from
+    `ExternalCassette.gcs_objects` (isolated per engine) and writes `core.daily_recommendations`
+    identically on D1 (SQLite) and PG16 with 0 unexplained diffs.
+    """
+    import types
+    from services import d1_client as prod_d1_client
+
+    pg_dsn = _get_live_pg_dsn()
+    snap_dir = tmp_path / "snap_pm"
+    cache_dir = tmp_path / "bundle_cache"
+    cas = _seed_production_ready_day(snap_dir, "2026-12-28", bundle_cache=cache_dir)
+
+    input_uri = "gs://sv-w5-replay-bucket/pipeline-v2/premarket/2026-12-27/runhash/morning-input.json"
+    morning_input = {
+        "receipt": {"run_date": "2026-12-27", "run_id": "w5-pm-run-1", "checksum": "abc"},
+        "context": {"trade_date": "2026-12-28", "cutoff": "2026-12-28T00:25:00Z", "checksum": "def"},
+    }
+    cas.gcs_objects[input_uri] = json.dumps(morning_input)
+    cas.metadata["premarket_input_gcs_uri"] = input_uri
+
+    # Ensure google.cloud.storage shim is patchable even in minimal PG test venvs without google-cloud-storage
+    gcs_mod = sys.modules.get("google.cloud.storage")
+    if gcs_mod is None:
+        try:
+            from google.cloud import storage as gcs_mod  # type: ignore[import-not-found]
+        except Exception:
+            google_pkg = sys.modules.get("google") or types.ModuleType("google")
+            cloud_pkg = sys.modules.get("google.cloud") or types.ModuleType("google.cloud")
+            gcs_mod = types.ModuleType("google.cloud.storage")
+            gcs_mod.Client = object  # type: ignore[attr-defined]
+            cloud_pkg.storage = gcs_mod  # type: ignore[attr-defined]
+            google_pkg.cloud = cloud_pkg  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "google", google_pkg)
+            monkeypatch.setitem(sys.modules, "google.cloud", cloud_pkg)
+            monkeypatch.setitem(sys.modules, "google.cloud.storage", gcs_mod)
+
+    observed_calls: list[dict[str, Any]] = []
+    validate_calls: list[Any] = []
+    rec_write_sql = (
+        "INSERT INTO daily_recommendations "
+        "(date, stock_id, symbol, name, rank, score, signal, confidence, reason, current_price) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(date, stock_id) DO UPDATE SET score=excluded.score, reason=excluded.reason"
+    )
+
+    pm_mod = types.ModuleType("services.premarket_pipeline")
+
+    def _stub_validate(receipt: Any, context: Any, *, now: Any = None, read_holiday: Any = None) -> None:
+        validate_calls.append(now)
+        assert now is not None, "Expected W5 harness to pin historical premarket clock"
+
+    pm_mod.validate_context = _stub_validate  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "services.premarket_pipeline", pm_mod)
+
+    async def _verified_premarket_run(uri: str) -> dict[str, Any]:
+        # Prove GCS_BUCKET_NAME was wired and InMemoryGcsClient serves the recorded morning-input.json
+        assert os.environ.get("GCS_BUCKET_NAME") == "sv-w5-replay-bucket"
+        b = sys.modules["google.cloud.storage"].Client().bucket(os.environ["GCS_BUCKET_NAME"])
+        loaded = json.loads(b.blob(uri.split("sv-w5-replay-bucket/", 1)[1]).download_as_bytes())
+        assert loaded["context"]["trade_date"] == "2026-12-28"
+        pm_mod.validate_context(loaded["receipt"], loaded["context"])
+        # Prove real daily_recommendations write executes through production d1_client (routed to SQLite then PG16)
+        prod_d1_client.execute(
+            rec_write_sql,
+            ["2026-12-28", 1, "2330", "TSMC", 1, 88.5, "BUY", 0.84, "w5_premarket_test", 1062.0],
+            domain="core",
+        )
+        # Prove GCS write isolation between D1 and PG runs (each engine starts with a clean InMemoryGcsStore)
+        pub_blob = b.blob("pipeline-v2/premarket/2026-12-27/runhash/serving-publication.json")
+        pub_blob.upload_from_string('{"status":"published"}', if_generation_match=0)
+        observed_calls.append({"uri": uri, "pub_exists": pub_blob.exists()})
+        return {"status": "completed", "run_date": "2026-12-28"}
+
+    async def _stub_run_v2(run_date: str = "", producer_run_id: str = "") -> dict[str, Any]:
+        return {"status": "completed", "run_date": run_date}
+
+    graphs_pkg = sys.modules.get("graphs") or types.ModuleType("graphs")
+    dpv2_mod = types.ModuleType("graphs.daily_pipeline_v2")
+    dpv2_mod.run_pipeline_v2_from_premarket = _verified_premarket_run  # type: ignore[attr-defined]
+    dpv2_mod.run_pipeline_v2 = _stub_run_v2  # type: ignore[attr-defined]
+    graphs_pkg.daily_pipeline_v2 = dpv2_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "graphs", graphs_pkg)
+    monkeypatch.setitem(sys.modules, "graphs.daily_pipeline_v2", dpv2_mod)
+
+    reg_path = _build_test_v1_registry_for_production_day(
+        snap_dir, cas, "2026-12-28", pg_dsn, tmp_path / "pm_reg.json", cache_dir
+    )
+    # Ensure the daily_recommendations UPSERT is present in the test v1 registry
+    reg_payload = json.loads(reg_path.read_text(encoding="utf-8"))
+    rec_sha8 = w5b.sql_sha8(rec_write_sql)
+    if not any(e.get("domain") == "core" and e.get("d1_sha8") == rec_sha8 for e in reg_payload["static"]):
+        reg_payload["static"].append(
+            {
+                "domain": "core",
+                "d1_sha8": rec_sha8,
+                "expected_params": 10,
+                "direction": "write",
+                "d1_sql": rec_write_sql,
+                "pg_sql": (
+                    'INSERT INTO "core"."daily_recommendations" '
+                    "(date, stock_id, symbol, name, rank, score, signal, confidence, reason, current_price) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
+                    "ON CONFLICT(date, stock_id) DO UPDATE SET score=EXCLUDED.score, reason=EXCLUDED.reason"
+                ),
+                "returns_id": False,
+            }
+        )
+        reg_path.write_text(json.dumps(reg_payload, indent=2), encoding="utf-8")
+    # Reset spy counters from registry-discovery pass before the actual parity run
+    observed_calls.clear()
+    validate_calls.clear()
+
+    report = w5.run_single_day_e2e_parity(
+        trade_date="2026-12-28",
+        snapshot_dir=snap_dir,
+        cassette=cas,
+        pg_dsn=pg_dsn,
+        generated_registry_path=reg_path,
+        flow_mode="production",
+        allow_missing_http_fallback=True,
+    )
+    assert len(observed_calls) == 2  # Ran once on D1 and once on PG16 with isolated GCS stores
+    assert len(validate_calls) == 2  # Premarket clock pinned on both D1 and PG16
+    pm_steps = [
+        s for s in report["coverage"]["executed_functions"]
+        if s["function"] == "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2_from_premarket"
+    ]
+    assert len(pm_steps) == 1 and pm_steps[0]["status"] == "ok" and pm_steps[0]["writes"] >= 1
+    assert report["domains"]["core"]["comparison_verdict"] == "GO"
+    assert report["domains"]["core"]["unexplained_diff_count"] == 0
+
+
+def test_w5_sa_d5_premarket_latency_only_sv_trial_readonly_live(tmp_path: Path) -> None:
+    """SA Decision D3/D5: `--premarket-latency-only` connects strictly read-only to loopback `sv_trial_*`,
+    emits `target="trial"` + `trial_db_name` + `represents_production_latency=True`, and rejects `sv_test_*`."""
+    import urllib.parse
+    import psycopg
+
+    base_dsn = _get_live_pg_dsn()
+    parsed = urllib.parse.urlsplit(base_dsn)
+    trial_db = "sv_trial_w5_982r4"
+    admin_dsn = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/postgres", "", ""))
+    trial_dsn = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"/{trial_db}", "", ""))
+
+    with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+        admin_conn.execute(f'DROP DATABASE IF EXISTS "{trial_db}"')
+        admin_conn.execute(f'CREATE DATABASE "{trial_db}" TEMPLATE template0 LC_COLLATE \'C\' LC_CTYPE \'C\'')
+
+    try:
+        # Bootstrap minimal 6-domain tables in sv_trial_w5_982r4 so all 7 read-only probes succeed
+        with psycopg.connect(trial_dsn) as tconn:
+            with tconn.cursor() as cur:
+                for dom in w5.CUTOVER_DOMAINS:
+                    cur.execute(f'CREATE SCHEMA IF NOT EXISTS "{dom}"')
+                cur.execute("CREATE TABLE core.stocks (id INTEGER PRIMARY KEY)")
+                cur.execute("CREATE TABLE core.daily_recommendations (id INTEGER PRIMARY KEY, date TEXT)")
+                cur.execute("CREATE TABLE market.stock_prices (id INTEGER PRIMARY KEY, date TEXT)")
+                cur.execute("CREATE TABLE paper.paper_accounts (id INTEGER PRIMARY KEY)")
+                cur.execute("CREATE TABLE execution.broker_execution_intents (id TEXT PRIMARY KEY)")
+                cur.execute("CREATE TABLE ops.canonical_run_heads (logical_run_key TEXT PRIMARY KEY)")
+                cur.execute("CREATE TABLE research.research_trial_runs_v1 (id INTEGER PRIMARY KEY)")
+            tconn.commit()
+
+        out_lat = tmp_path / "premarket_0845_latency.json"
+        rc = w5.main(
+            [
+                "--premarket-latency-only",
+                "--pg-dsn",
+                trial_dsn,
+                "--trade-date",
+                "2027-01-02",
+                "--out-latency-receipt",
+                str(out_lat),
+            ]
+        )
+        assert rc == 0
+        receipt = json.loads(out_lat.read_text(encoding="utf-8"))
+        assert receipt["verdict"] == "GO"
+        assert receipt["target"] == "trial"
+        assert receipt["receipt"]["target"] == "trial"
+        assert receipt["trial_db_name"] == trial_db
+        assert receipt["read_only_verified"] is True
+        assert receipt["represents_production_latency"] is True
+        assert len(receipt["probes"]) == len(w5.PREMARKET_LATENCY_PROBES)
+        assert all(p["status"] == "ok" for p in receipt["probes"])
+
+        # Rejects sv_test_* DB (must be sv_trial_* only!)
+        rc_bad = w5.main(["--premarket-latency-only", "--pg-dsn", base_dsn])
+        assert rc_bad == 3
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (trial_db,),
+            )
+            admin_conn.execute(f'DROP DATABASE IF EXISTS "{trial_db}"')

@@ -902,3 +902,253 @@ def test_s82_7_receipt_metadata_fields_complete() -> None:
     assert lat["passed"] is True and lat["verdict"] == "NO_GO"  # local time is not 08:45 evidence
     for field in ("git_sha", "started_at", "finished_at", "target", "raw_output_sha256"):
         assert lat["receipt"][field]
+
+
+# ---------------------------------------------------------------------------
+# CR r3 #10, #11, #12 & SA Decisions D1–D5 Offline Tests
+# ---------------------------------------------------------------------------
+
+def test_cr_r3_10_python_http_gcs_modal_cassette_replay_and_fail_closed() -> None:
+    import gzip
+    import urllib.request
+
+    # 1) run_pipeline_v2_from_premarket is wired as a required controller flow touching core
+    assert ("pre_market", "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2_from_premarket") in w5b.REQUIRED_CONTROLLER_PRODUCTION_FLOWS
+    assert "core" in w5b.PRODUCTION_FLOW_DOMAINS["ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2_from_premarket"]
+
+    # 2) CassetteRecorder records HTTP, GCS (text + gzip bytes), and Modal fixtures
+    rec = w5c.CassetteRecorder("2026-12-28")
+    rec.record_http_fixture("GET", "https://example.invalid/modal/health", status_code=200, body={"ok": True, "v": 2})
+    gz_payload = gzip.compress(b'{"state":{"run_date":"2026-12-28"}}')
+    rec.record_gcs_object("gs://sv-test-bucket/pipeline-v2/premarket/2026-12-28/abc/morning-input.json", '{"receipt":{}}')
+    rec.record_gcs_object("gs://sv-test-bucket/pipeline-v2/premarket/2026-12-28/abc/l3.json.gz", gz_payload)
+    rec.record_modal_inference("batch_predict", "2026-12-28", {"predictions": [{"symbol": "2330"}]})
+    cas = w5c.ExternalCassette.from_dict(rec.build().to_dict())
+
+    replayer = w5c.CassetteReplayer(cas, engine_label="d1")
+    with replayer.active(allow_loopback=True):
+        # Recorded HTTP replays deterministically via urllib (and httpx if installed)
+        with urllib.request.urlopen("https://example.invalid/modal/health") as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "v": 2}
+        try:
+            import httpx  # type: ignore[import-not-found]
+        except Exception:
+            httpx = None
+        if httpx is not None:
+            r = httpx.Client().get("https://example.invalid/modal/health")
+            assert r.status_code == 200 and r.json() == {"ok": True, "v": 2}
+
+        # Unrecorded HTTP fails closed
+        with pytest.raises(w5c.OutboundNetworkBlockedError):
+            urllib.request.urlopen("https://example.invalid/unrecorded")
+
+        # Isolated InMemoryGcsStore replays both UTF-8 JSON and gzip binary bytes
+        gcs_client = w5c.InMemoryGcsClient(replayer.gcs_store)
+        b = gcs_client.bucket("sv-test-bucket")
+        assert b.blob("pipeline-v2/premarket/2026-12-28/abc/morning-input.json").download_as_text() == '{"receipt":{}}'
+        assert b.blob("pipeline-v2/premarket/2026-12-28/abc/l3.json.gz").download_as_bytes() == gz_payload
+        # Immutable write succeeds once, then raises PreconditionFailed on duplicate generation=0
+        new_blob = b.blob("pipeline-v2/premarket/2026-12-28/abc/serving-publication.json")
+        new_blob.upload_from_string('{"ok":true}', if_generation_match=0)
+        assert new_blob.exists()
+        _, precond_cls = w5c._gcs_exception_classes()
+        with pytest.raises(precond_cls):
+            new_blob.upload_from_string('{"ok":false}', if_generation_match=0)
+
+    # Diagnostic mode records unrecorded Python HTTP and returns 503 instead of aborting
+    diag_replayer = w5c.CassetteReplayer(cas, engine_label="pg")
+    diag_replayer.active_function = "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2"
+    with diag_replayer.active(allow_loopback=True, allow_missing_http_fallback=True):
+        with urllib.request.urlopen("https://example.invalid/missing/1234") as resp:
+            assert resp.status == 503
+    assert ("ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2", "GET", "example.invalid/missing/<id>") in diag_replayer.unrecorded_http
+
+
+def test_cr_r3_11_custom_pg_d1_rest_proxy_refused_and_session_required(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.request
+
+    cas = w5c.CassetteReplayer(w5c.ExternalCassette(trade_date="2026-12-28", kv_snapshot={"trading:config": "{}"}))
+    srv = w5b.W5LocalSupportServer(
+        engine="pg",
+        cassette=cas,
+        sql_executor=lambda *_a: ([], 0, None, "pg"),
+        trade_date="2026-12-28",
+    )
+    srv.start()
+    try:
+        req = urllib.request.Request(
+            f"{srv.url}/client/v4/accounts/w5-local-account/d1/database/w5-core/query",
+            data=json.dumps({"sql": "SELECT 1", "params": []}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {srv.token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req)
+        assert exc_info.value.code == 500
+        body = json.loads(exc_info.value.read().decode("utf-8"))
+        assert "w5_custom_pg_proxy_removed" in body["errors"][0]["message"]
+    finally:
+        srv.stop()
+
+    # PG mode MUST fail closed if real PR #980 node_proxy_session is omitted
+    dummy_reg = tmp_path / "reg.json"
+    dummy_reg.write_text('{"static":[]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="w5_pg_mode_requires_node_pg_proxy_session"):
+        w5b.run_node_production_flows(
+            bridge=srv,
+            bundle_path=tmp_path / "bundle.cjs",
+            trade_date="2026-12-28",
+            engine="pg",
+            pg_dsn="postgresql://postgres@127.0.0.1:55609/sv_test_dummy",
+            pg_registry_path=dummy_reg,
+            node_proxy_session=None,
+        )
+
+
+def test_cr_r3_12_m1c_runbook_present_and_complete() -> None:
+    runbook = w5.SCRIPT_DIR / "W5_M1C_RUNBOOK.md"
+    assert runbook.is_file(), "M1-c runbook scripts/cloudsql/W5_M1C_RUNBOOK.md must exist"
+    text = runbook.read_text(encoding="utf-8")
+    for required_token in (
+        "--official-market-sqlite",
+        "--allow-missing-http-diagnostic",
+        "--carry-forward",
+        "--out-gate-receipt",
+        "--scenario-days",
+        "--premarket-latency-only",
+        "sv_trial_",
+        "NO_GO",
+        "LC_COLLATE=C",
+    ):
+        assert required_token in text, f"Runbook missing required guidance token: {required_token}"
+
+
+@pytest.mark.usefixtures("_empty_reviewed_manifest")
+def test_sa_d1_non_daily_exclusions_require_claude_signature() -> None:
+    # Committed manifest candidates MUST all be unsigned (signed_by=None) pending Claude review
+    committed = json.loads((w5.SCRIPT_DIR / "w5_expected_daily_writes.json").read_text(encoding="utf-8"))
+    assert len(committed.get("non_daily_exclusions") or []) >= 4
+    assert all(e.get("signed_by") is None for e in committed["non_daily_exclusions"])
+
+    reg = w5.build_w5_pg_sql_registry(generated_registry_path=None, allow_handwritten_fallback=False)
+    manifest_unsigned = {
+        "writes": [{"domain": "paper", "sha8": "01618cfc", "d1_sql": "INSERT OR IGNORE INTO d1_migrations (name) VALUES ('0016')"}],
+        "non_daily_exclusions": [
+            {"domain": "paper", "sha8": "01618cfc", "reason": "deploy migration", "cadence": "on_deploy", "signed_by": None}
+        ],
+    }
+    cov_unsigned = w5._compute_production_coverage(
+        flow_mode="production", registry=reg, d1_executed_sql=[], pg_executed_sql=[],
+        executed_functions=[], missing_registry_sql=[], expected_daily_sql=manifest_unsigned,
+    )
+    assert cov_unsigned["by_domain"]["paper"]["uncovered_writes"] == 1
+    assert len(cov_unsigned["pending_non_daily_exclusions"]) == 1
+    assert cov_unsigned["signed_non_daily_exclusions"] == []
+
+    # AGY self-signing MUST NOT exclude the statement
+    manifest_agy = {
+        **manifest_unsigned,
+        "non_daily_exclusions": [{**manifest_unsigned["non_daily_exclusions"][0], "signed_by": "agy"}],
+    }
+    cov_agy = w5._compute_production_coverage(
+        flow_mode="production", registry=reg, d1_executed_sql=[], pg_executed_sql=[],
+        executed_functions=[], missing_registry_sql=[], expected_daily_sql=manifest_agy,
+    )
+    assert cov_agy["by_domain"]["paper"]["uncovered_writes"] == 1
+
+    # Claude signature removes it cleanly from both coverage denominator and no-effect check
+    manifest_claude = {
+        **manifest_unsigned,
+        "non_daily_exclusions": [{**manifest_unsigned["non_daily_exclusions"][0], "signed_by": "claude"}],
+    }
+    cov_claude = w5._compute_production_coverage(
+        flow_mode="production", registry=reg, d1_executed_sql=[], pg_executed_sql=[],
+        executed_functions=[], missing_registry_sql=[], expected_daily_sql=manifest_claude,
+    )
+    assert cov_claude["by_domain"]["paper"]["expected_writes"] == 0
+    assert cov_claude["by_domain"]["paper"]["uncovered_writes"] == 0
+    assert len(cov_claude["signed_non_daily_exclusions"]) == 1
+    ev_claude = _evidence([_step("a::f")], manifest=manifest_claude)
+    assert not any("daily_write_without_effect" in b for b in ev_claude["blockers"])
+
+
+def test_sa_d2_three_day_union_and_scenario_day_separation() -> None:
+    reg = w5.build_w5_pg_sql_registry(generated_registry_path=None, allow_handwritten_fallback=False)
+    manifest = {
+        "writes": [
+            {"domain": "core", "sha8": "aaaaaaaa", "d1_sql": "INSERT INTO daily_recommendations (date) VALUES (?)"},
+            {"domain": "paper", "sha8": "bbbbbbbb", "d1_sql": "UPDATE paper_orders SET status='HALTED' WHERE id=?"},
+        ]
+    }
+    real_rec = w5b.ExecutedSqlRecord(
+        phase="post_market", function="worker/src/lib/marketScreener.ts::runBottomUpScreener",
+        domain="core", direction="write", sha8="aaaaaaaa",
+        canonical_sql="INSERT INTO daily_recommendations (date) VALUES (?)",
+        registry_source="node_pg_proxy", tables_written=("daily_recommendations",), changes=1,
+    )
+    scenario_rec = w5b.ExecutedSqlRecord(
+        phase="intraday", function="worker/src/lib/paperEntryTasks.ts::runIntradayCheck",
+        domain="paper", direction="write", sha8="bbbbbbbb",
+        canonical_sql="UPDATE paper_orders SET status='HALTED' WHERE id=?",
+        registry_source="ts_pg_d1_adapter", tables_written=("paper_orders",), changes=1,
+    )
+    cov = w5._compute_production_coverage(
+        flow_mode="production",
+        registry=reg,
+        d1_executed_sql=[real_rec],
+        pg_executed_sql=[real_rec],
+        executed_functions=[],
+        missing_registry_sql=[],
+        expected_daily_sql=manifest,
+        scenario_pg_executed_sql=[("trading_halt", scenario_rec)],
+    )
+    assert cov["flow_covered_write_count"] == 1
+    assert cov["scenario_covered_write_count"] == 1
+    assert cov["uncovered_write_statements"] == []
+    assert [x["sha8"] for x in cov["covered_by_real_days"]] == ["aaaaaaaa"]
+    assert [(x["sha8"], x["scenario_name"]) for x in cov["covered_by_scenario_days"]] == [("bbbbbbbb", "trading_halt")]
+
+
+def test_sa_d3_d4_gate_receipt_target_local_replay_and_prev_day(tmp_path: Path) -> None:
+    raw = tmp_path / "raw.json"
+    raw.write_text("{}", encoding="utf-8")
+    report = {
+        "mode": "multi_day", "cutover_verdict": "GO", "cutover_blockers": [], "git_sha": "a" * 40, "target": "sv_test_x",
+        "started_at": "2027-01-02T01:00:00Z", "finished_at": "2027-01-02T02:00:00Z", "unexplained_diff_count": 0,
+        "days": ["2026-12-28", "2026-12-29", "2026-12-30"],
+        "domain_rollup": {d: {"unexplained_diff_count": 0, "cutover_verdict": "GO"} for d in w5.CUTOVER_DOMAINS},
+    }
+    rec = w5.build_w5_gate_receipt(report, raw)
+    assert rec["target"] == "local_replay" and rec["local_db_name"] == "sv_test_x"
+    assert all(rec["domain_verdicts"][d] == "GO" for d in w5.CUTOVER_DOMAINS)
+
+    # D4: Any single cutover domain NO_GO MUST reject gate receipt even if top-level says GO
+    bad_dom_report = {**report, "domain_rollup": {**report["domain_rollup"], "paper": {"unexplained_diff_count": 0, "cutover_verdict": "NO_GO"}}}
+    with pytest.raises(ValueError, match="w5_gate_receipt_requires_all_cutover_domains_go:paper"):
+        w5.build_w5_gate_receipt(bad_dom_report, raw)
+
+    # D5: Prev-day T-1 receipt
+    prev_report = {
+        "trade_date": "2027-01-08", "cutover_verdict": "GO", "cutover_blockers": [], "git_sha": "b" * 40, "target": "sv_test_t1",
+        "started_at": "2027-01-08T08:00:00Z", "finished_at": "2027-01-08T08:15:00Z", "unexplained_diff_count": 0,
+        "domains": {d: {"unexplained_diff_count": 0, "cutover_verdict": "GO"} for d in w5.CUTOVER_DOMAINS},
+    }
+    prev_rec = w5.build_w5_prev_day_gate_receipt(prev_report, raw)
+    assert prev_rec["schema_version"] == "stockvision-w5-e2e-parity-prev-day-v1"
+    assert prev_rec["target"] == "local_replay" and prev_rec["trading_days"] == ["2027-01-08"]
+
+
+def test_sa_d5_trial_latency_dsn_guard_fail_closed() -> None:
+    assert w5._assert_safe_local_trial_dsn("postgresql://ro@127.0.0.1:5432/sv_trial_20270102") == "sv_trial_20270102"
+    assert w5._assert_safe_local_trial_dsn("postgresql://ro@localhost:5432/sv_trial_w5") == "sv_trial_w5"
+    for bad_dsn in (
+        "postgresql://ro@127.0.0.1:5432/sv_prod",
+        "postgresql://ro@127.0.0.1:5432/sv_formal",
+        "postgresql://ro@127.0.0.1:5432/sv_test_982r4",
+        "postgresql://ro@10.0.0.5:5432/sv_trial_20270102",
+        "postgresql://ro@127.0.0.1:5432/sv_trial_20270102?host=10.0.0.5",
+    ):
+        with pytest.raises(ValueError, match="w5_trial_dsn_"):
+            w5._assert_safe_local_trial_dsn(bad_dsn)

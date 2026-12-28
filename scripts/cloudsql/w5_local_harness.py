@@ -43,12 +43,8 @@ for _p in (str(SCRIPT_DIR), str(ML_CONTROLLER_DIR)):
         sys.path.insert(0, _p)
 
 import w5_external_cassette as w5c  # noqa: E402
+from services import node_pg_proxy as prod_node_pg_proxy  # noqa: E402
 from services import pg_d1_adapter as prod_pg_adapter  # noqa: E402
-
-try:
-    from services import node_pg_proxy as prod_node_pg_proxy  # type: ignore[attr-defined]  # noqa: E402
-except ImportError:
-    prod_node_pg_proxy = None
 
 _D1_REST_PATH_RE = re.compile(
     r"^/client/v4/accounts/([^/]+)/d1/database/w5-([a-z_]+)/(query|raw)$"
@@ -83,6 +79,7 @@ REQUIRED_WORKER_PRODUCTION_FLOWS: tuple[tuple[str, str], ...] = (
 )
 
 REQUIRED_CONTROLLER_PRODUCTION_FLOWS: tuple[tuple[str, str], ...] = (
+    ("pre_market", "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2_from_premarket"),
     ("intraday", "ml-controller/services/broker_execution_repository.py::D1BrokerExecutionRepository"),
     ("post_market", "ml-controller/services/verify_service.py::run_verify_pipeline"),
     ("post_market", "ml-controller/services/recommendation_service.py::re_rank_recommendations"),
@@ -108,6 +105,7 @@ PRODUCTION_FLOW_DOMAINS: Mapping[str, tuple[str, ...]] = {
     "ml-controller/services/broker_execution_repository.py::D1BrokerExecutionRepository": ("execution",),
     "ml-controller/services/verify_service.py::run_verify_pipeline": ("learning", "core", "market"),
     "ml-controller/services/recommendation_service.py::re_rank_recommendations": ("core",),
+    "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2_from_premarket": ("core", "market", "paper", "ops", "learning"),
     "ml-controller/graphs/daily_pipeline_v2.py::run_pipeline_v2": ("core", "market", "paper", "ops", "learning"),
     "ml-controller/services/research_trial_ledger.py::append": ("research",),
 }
@@ -390,6 +388,7 @@ class W5LocalSupportServer:
         bind_host: str = "127.0.0.1",
         allow_missing_http_fallback: bool = False,
         allowed_missing_http_targets: set[str] | None = None,
+        on_clock_update: Callable[[str], None] | None = None,
     ) -> None:
         if bind_host != "127.0.0.1":
             raise ValueError("w5_bridge_bind_host_must_be_127_0_0_1")
@@ -400,6 +399,7 @@ class W5LocalSupportServer:
         self.trade_date = trade_date
         self.allow_missing_http_fallback = allow_missing_http_fallback
         self._allowed_missing_http_targets = set(allowed_missing_http_targets or ())
+        self._on_clock_update = on_clock_update
 
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.Lock()
@@ -600,10 +600,14 @@ class W5LocalSupportServer:
             self._current_function = str(payload.get("function_name") or "unscoped")
             if payload.get("clock_ms") is not None:
                 self._now_ms = int(payload["clock_ms"])
+                if self._on_clock_update is not None:
+                    self._on_clock_update(self.now_utc_str)
             return {"ok": True}
         if op == "frame_input":
             if payload.get("now_ms") is not None:
                 self._now_ms = int(payload["now_ms"])
+                if self._on_clock_update is not None:
+                    self._on_clock_update(self.now_utc_str)
             return None
         if op in ("frame_begin", "frame_commit", "frame_rollback"):
             return None
@@ -737,9 +741,20 @@ class W5LocalSupportServer:
                     )
                 return
 
-            # Route 2: Cloudflare D1 REST protocol (PR #980 compatible proxy for Node jobs like runBottomUpScreener)
+            # Route 2: Cloudflare D1 REST protocol (D1 SQLite mode ONLY; PG mode MUST use real PR #980 LocalPgD1ProxyServer)
             m = _D1_REST_PATH_RE.match(path)
             if m:
+                if self.engine == "pg":
+                    self._send_json(
+                        handler,
+                        500,
+                        {
+                            "success": False,
+                            "result": [],
+                            "errors": [{"code": 7500, "message": "w5_custom_pg_proxy_removed:use_node_pg_proxy"}],
+                        },
+                    )
+                    return
                 domain = m.group(2)
                 endpoint = m.group(3)
                 try:
@@ -821,12 +836,17 @@ def run_node_production_flows(
     engine: str = "d1",
     pg_dsn: str | None = None,
     pg_registry_path: Path | None = None,
+    node_proxy_session: prod_node_pg_proxy.NodePgProxySession | None = None,
 ) -> dict[str, Any]:
     """Execute bundled `w5_node_flow_runner.ts` in a network-guarded Node child process.
 
-    In PG mode, Worker TS executes SQL directly through `worker/src/lib/pgD1Adapter.ts`
-    against local `sv_test_*` PG16 (port allowlisted on 127.0.0.1 only; DSN passed solely
-    via stdin pipe, never env var or disk).
+    In PG mode:
+      - Worker TS executes SQL directly through `worker/src/lib/pgD1Adapter.ts` against local
+        `sv_test_*` PG16 (DSN passed solely via stdin pipe, never env var or disk).
+      - Node Cloud Run jobs (`runBottomUpScreener`) execute SQL strictly through the REAL PR #980
+        `ml-controller/services/node_pg_proxy.py` (`LocalPgD1ProxyServer`), receiving
+        `NODE_D1_PROXY_URL`, `NODE_D1_PROXY_TOKEN`, and `NODE_DB_ROUTING_JSON` via
+        `node_proxy_session.prepare_child_env(...)`.
     """
     node_bin = shutil.which("node")
     if not node_bin:
@@ -855,10 +875,17 @@ def run_node_production_flows(
             raise ValueError("w5_pg_mode_requires_local_pg_dsn")
         if not pg_registry_path or not Path(pg_registry_path).is_file():
             raise ValueError("w5_pg_mode_requires_pg_registry_path")
+        if node_proxy_session is None or not node_proxy_session.proxy_active or node_proxy_session._server is None:
+            raise ValueError("w5_pg_mode_requires_node_pg_proxy_session")
         pg_port = _extract_local_pg_port(pg_dsn)
         node_modules = find_worker_node_modules(REPO_ROOT, require_pg=True)
+        child_env = node_proxy_session.prepare_child_env(child_env)
         child_env["NODE_PATH"] = str(node_modules)
         child_env["W5_ALLOWED_PG_PORT"] = str(pg_port)
+        child_env["W5_ALLOWED_NODE_PROXY_PORT"] = str(node_proxy_session._server.port)
+        child_env["CF_ACCOUNT_ID"] = "w5-local-account"
+        for dom in ("core", "market", "learning", "ops", "execution", "paper", "research"):
+            child_env[f"CF_D1_{dom.upper()}_DB_ID"] = f"w5-{dom}"
         payload["pg_dsn"] = pg_dsn
         payload["pg_registry_path"] = str(Path(pg_registry_path).resolve())
 

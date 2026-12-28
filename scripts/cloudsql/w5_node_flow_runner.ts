@@ -28,6 +28,7 @@ import {
   PgD1AdapterError,
   PgSqlMissingError,
   normalizeDynamicSqlPattern,
+  runWithDbRouting,
   type PgClientLike,
   type PgCustomTypes,
   type PgQueryConfigLike,
@@ -39,7 +40,12 @@ import {
 import { runNativePaperExecutionFrame, type NativePaperStage } from '../../worker/src/lib/nativePaperExecutionFrame'
 import { withPaperExecutionScope } from '../../worker/src/lib/paperExecutionScope'
 import { sealedPaperBindings, type PaperBridge } from '../../worker/src/node-runner/sealedPaperBindings'
-import { RestD1Database } from '../../worker/src/node-runner/cloudflareRestBindings'
+import {
+  RestD1Database,
+  createNodeProxyPgExecutor,
+  readFrozenNodeProxyRouting,
+  type FrozenNodeProxyRouting,
+} from '../../worker/src/node-runner/cloudflareRestBindings'
 import { runPreMarketWarmup } from '../../worker/src/lib/cronOrchestrator'
 import { runIntradayRescore } from '../../worker/src/lib/paperRescoreTasks'
 import { runMarketCloseRefresh, runDailyUpdate } from '../../worker/src/lib/updateOrchestrator'
@@ -140,6 +146,7 @@ interface MissingRegistryTelemetry {
 
 const BRIDGE_URL = (process.env.W5_BRIDGE_URL || '').replace(/\/+$/, '')
 const BRIDGE_TOKEN = process.env.W5_BRIDGE_TOKEN || ''
+const NODE_PROXY_URL = (process.env.NODE_D1_PROXY_URL || '').replace(/\/+$/, '')
 const rawLoopbackFetch = globalThis.fetch.bind(globalThis)
 
 async function readStdinJson(): Promise<RunnerInput> {
@@ -183,10 +190,11 @@ async function callBridge(op: string, payload: Record<string, unknown>): Promise
 
 function installFrozenGlobalFetch(): void {
   const bridgeOrigin = BRIDGE_URL ? new URL(BRIDGE_URL).origin : ''
+  const nodeProxyOrigin = NODE_PROXY_URL ? new URL(NODE_PROXY_URL).origin : ''
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const req = new Request(input, init)
     const urlObj = new URL(req.url)
-    if (bridgeOrigin && urlObj.origin === bridgeOrigin) {
+    if ((bridgeOrigin && urlObj.origin === bridgeOrigin) || (nodeProxyOrigin && urlObj.origin === nodeProxyOrigin)) {
       return rawLoopbackFetch(input, init)
     }
     const method = (req.method || 'GET').toUpperCase()
@@ -679,15 +687,202 @@ function wrapRealPgD1AdapterForTelemetry(
   }
 }
 
-function makeRestProxyEnv(baseEnv: Bindings): Bindings {
-  // Build RestD1Database instances targeting W5's PR #980 D1-REST proxy (matching screenerJobMain.ts)
-  const makeDb = (domain: string) =>
-    new RestD1Database(
-      'w5-local-account',
-      `w5-${domain}`,
-      BRIDGE_TOKEN,
-      `${BRIDGE_URL}/client/v4`,
-    )
+function wrapRestProxyDb(
+  domain: DataDomain,
+  realRestDb: RestD1Database,
+  collector: PgTelemetryCollector,
+  proxyCounter: { sql_count: number },
+): D1Database {
+  const realStmtMap = new WeakMap<D1PreparedStatement, { realStmt: D1PreparedStatement; d1Sql: string }>()
+
+  function recordSql(d1Sql: string, changes: number, rows: Record<string, unknown>[]): void {
+    proxyCounter.sql_count += 1
+    const canon = canonicalizeSql(d1Sql)
+    const direction: 'read' | 'write' = isWriteSql(canon) ? 'write' : 'read'
+    const tables = direction === 'write' ? extractWrittenTables(canon) : []
+    const [rowsDigest, orderDigest] = direction === 'read' ? resultDigests(rows) : ['', '']
+    collector.executed_sql.push({
+      phase: activePhaseName,
+      function: activeFunctionName,
+      domain,
+      direction,
+      sha8: canonicalSha8(canon),
+      canonical_sql: canon,
+      registry_source: 'node_pg_proxy',
+      tables_written: tables,
+      changes,
+      rows_returned: rows.length,
+      rows_digest: rowsDigest,
+      rows_order_digest: orderDigest,
+    })
+    for (const tbl of tables) {
+      collector.written_tables.add(`${domain}\0${tbl}`)
+    }
+  }
+
+  function recordError(d1Sqls: string[], err: unknown): void {
+    const msg = String((err as any)?.message ?? err ?? '')
+    if (msg.includes('pg_sql_missing') || (err as any)?.code === 'pg_sql_missing') {
+      for (const s of d1Sqls) {
+        collector.missing_registry_sql.push({
+          phase: activePhaseName,
+          function: activeFunctionName,
+          domain,
+          sha8: canonicalSha8(s),
+          direction: isWriteSql(s) ? 'write' : 'read',
+        })
+      }
+      return
+    }
+    const shas = [...new Set(d1Sqls.map((s) => canonicalSha8(s)))].sort()
+    collector.sql_errors.push({
+      phase: activePhaseName,
+      function: activeFunctionName,
+      domain,
+      sha8: shas.slice(0, 20).join(','),
+      error_code: String((err as any)?.code || (err instanceof Error ? err.name : 'Error')).slice(0, 60),
+    })
+  }
+
+  function wrapStmt(realStmt: D1PreparedStatement, d1Sql: string): D1PreparedStatement {
+    const wrapped: D1PreparedStatement = {
+      bind(...values: unknown[]): D1PreparedStatement {
+        return wrapStmt(realStmt.bind(...values), d1Sql)
+      },
+      async all<T = unknown>(): Promise<D1Result<T>> {
+        try {
+          const res = await realStmt.all<T>()
+          const rows = (res.results ?? []) as unknown as Record<string, unknown>[]
+          const changes = Number((res.meta as any)?.changes ?? 0)
+          recordSql(d1Sql, changes, rows)
+          return res
+        } catch (err) {
+          recordError([d1Sql], err)
+          throw err
+        }
+      },
+      async run<T = unknown>(): Promise<D1Result<T>> {
+        try {
+          const res = await realStmt.run<T>()
+          const rows = (res.results ?? []) as unknown as Record<string, unknown>[]
+          const changes = Number((res.meta as any)?.changes ?? 0)
+          recordSql(d1Sql, changes, rows)
+          return res
+        } catch (err) {
+          recordError([d1Sql], err)
+          throw err
+        }
+      },
+      async first<T = unknown>(colName?: string): Promise<T | null> {
+        try {
+          const res = await realStmt.all<Record<string, unknown>>()
+          const rows = (res.results ?? []) as Record<string, unknown>[]
+          const changes = Number((res.meta as any)?.changes ?? 0)
+          recordSql(d1Sql, changes, rows)
+          const row = rows[0] ?? null
+          if (!row) return null
+          if (colName) return ((row as Record<string, unknown>)[colName] as T) ?? null
+          return row as unknown as T
+        } catch (err) {
+          recordError([d1Sql], err)
+          throw err
+        }
+      },
+      async raw<T = unknown[]>(options?: { columnNames?: boolean }): Promise<T[]> {
+        try {
+          const res = await realStmt.raw<T>(options as any)
+          recordSql(d1Sql, 0, [])
+          return res
+        } catch (err) {
+          recordError([d1Sql], err)
+          throw err
+        }
+      },
+    }
+    realStmtMap.set(wrapped, { realStmt, d1Sql })
+    return wrapped
+  }
+
+  return {
+    prepare(query: string): D1PreparedStatement {
+      return wrapStmt(realRestDb.prepare(query), query)
+    },
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      const unwrapped: D1PreparedStatement[] = []
+      const sqls: string[] = []
+      for (const s of statements) {
+        const entry = realStmtMap.get(s)
+        if (!entry) {
+          unwrapped.push(s)
+          sqls.push('')
+        } else {
+          unwrapped.push(entry.realStmt)
+          sqls.push(entry.d1Sql)
+        }
+      }
+      try {
+        const results = await realRestDb.batch<T>(unwrapped)
+        for (let i = 0; i < results.length; i += 1) {
+          const res = results[i]
+          const rows = (res.results ?? []) as unknown as Record<string, unknown>[]
+          const changes = Number((res.meta as any)?.changes ?? 0)
+          recordSql(sqls[i] ?? '', changes, rows)
+        }
+        return results
+      } catch (err) {
+        recordError(sqls.filter(Boolean), err)
+        throw err
+      }
+    },
+    exec: (q: string) => realRestDb.exec(q),
+    dump: () => realRestDb.dump(),
+  }
+}
+
+const DOMAIN_DB_ID_ENV: Record<DataDomain, string> = {
+  core: 'CF_D1_CORE_DB_ID',
+  market: 'CF_D1_MARKET_DB_ID',
+  learning: 'CF_D1_LEARNING_DB_ID',
+  ops: 'CF_D1_OPS_DB_ID',
+  execution: 'CF_D1_EXECUTION_DB_ID',
+  paper: 'CF_D1_PAPER_DB_ID',
+  research: 'CF_D1_RESEARCH_DB_ID',
+}
+
+function makeRestProxyEnv(
+  baseEnv: Bindings,
+  engine: 'd1' | 'pg',
+  pgTelemetry: PgTelemetryCollector,
+  proxyCounter: { sql_count: number },
+): { env: Bindings; frozenRouting: FrozenNodeProxyRouting | null } {
+  // SPEC §6.2 #5 + CR r3 #11:
+  // - PG mode: route strictly through PR #980's REAL `LocalPgD1ProxyServer` using
+  //   `readFrozenNodeProxyRouting()` + `RestD1Database.fromEnvForDomain(...)` (matching screenerJobMain.ts).
+  // - D1 mode: route through W5LocalSupportServer's local SQLite D1-REST endpoint.
+  let frozenRouting: FrozenNodeProxyRouting | null = null
+  if (engine === 'pg') {
+    frozenRouting = readFrozenNodeProxyRouting()
+    if (!frozenRouting) {
+      throw new Error('w5_node_pg_proxy_routing_missing')
+    }
+  }
+  const makeDb = (domain: DataDomain): D1Database => {
+    if (engine === 'pg') {
+      const restDb = RestD1Database.fromEnvForDomain(DOMAIN_DB_ID_ENV[domain], domain, frozenRouting)
+      if (!restDb.isLocalProxy) {
+        throw new Error(`w5_node_pg_proxy_not_active_for_domain:${domain}`)
+      }
+      return wrapRestProxyDb(domain, restDb, pgTelemetry, proxyCounter)
+    }
+    return new RestD1Database({
+      accountId: 'w5-local-account',
+      databaseId: `w5-${domain}`,
+      apiToken: BRIDGE_TOKEN,
+      maxRetries: 0,
+      proxyUrl: BRIDGE_URL,
+      domain,
+    })
+  }
   const core = makeDb('core')
   const market = makeDb('market')
   const learning = makeDb('learning')
@@ -695,7 +890,7 @@ function makeRestProxyEnv(baseEnv: Bindings): Bindings {
   const execution = makeDb('execution')
   const paper = makeDb('paper')
   const research = makeDb('research')
-  return Object.freeze({
+  const env = Object.freeze({
     ...baseEnv,
     DB: core,
     CORE_DB: core,
@@ -708,6 +903,7 @@ function makeRestProxyEnv(baseEnv: Bindings): Bindings {
     MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops,execution,paper,research',
     MULTI_D1_STRICT: 'true',
   }) as unknown as Bindings
+  return { env, frozenRouting }
 }
 
 async function runTracked(
@@ -746,7 +942,9 @@ async function runTracked(
       msg.includes('pg_sql_missing') ||
       code === 'pg_sql_missing' ||
       msg.includes('w5_pg_execution_error') ||
-      msg.includes('w5_custom_pg_bridge_removed')
+      msg.includes('w5_custom_pg_bridge_removed') ||
+      msg.includes('w5_custom_pg_proxy_removed') ||
+      msg.includes('w5_node_pg_proxy_')
     ) {
       throw err
     }
@@ -1038,22 +1236,43 @@ async function main(): Promise<void> {
           ),
         receipts,
       )
+      const nodePgProxyCounter = { sql_count: 0 }
       await runTracked(
         'post_market',
         'worker/src/lib/marketScreener.ts::runBottomUpScreener',
         phaseClockMs(tradeDate, '15:30:00'),
         () => {
-          const restEnv = makeRestProxyEnv(ports.environment)
-          return withPaperExecutionScope(
-            { ...ports, environment: restEnv, accountId, nowMs: phaseClockMs(tradeDate, '15:30:00') },
+          const { env: restEnv, frozenRouting } = makeRestProxyEnv(
+            ports.environment,
+            engine,
+            pgTelemetry,
+            nodePgProxyCounter,
+          )
+          const routingOptions = frozenRouting
+            ? {
+                frozenNodeProxyRouting: {
+                  strict: frozenRouting.strict,
+                  domains: frozenRouting.domains,
+                  pgExecutorResolver: (domain: Parameters<typeof createNodeProxyPgExecutor>[0]) =>
+                    frozenRouting.domains[domain].engine === 'pg'
+                      ? createNodeProxyPgExecutor(domain, frozenRouting)
+                      : null,
+                },
+              }
+            : {}
+          return runWithDbRouting(
+            restEnv,
+            'job:node-screener',
             () =>
               runBottomUpScreener(restEnv, tradeDate, {
                 producerRunId: `w5-screener-${tradeDate}`,
               }),
+            routingOptions,
           )
         },
         receipts,
       )
+      ;(pgTelemetry as any).node_pg_proxy_sql_count = nodePgProxyCounter.sql_count
     }
 
     // Phase 4: strategy_learning (SA #7: resolve canonicalProducerRunId from OPS_DB & pass split domain DBs matching updateOrchestrator.ts)
@@ -1123,6 +1342,8 @@ async function main(): Promise<void> {
       ok: true,
       engine,
       pg_adapter_mode: engine === 'pg' ? 'ts_pgD1Adapter_direct' : 'sqlite_d1_local',
+      node_pg_proxy_mode: engine === 'pg' ? 'real_node_pg_proxy' : 'sqlite_d1_rest',
+      node_pg_proxy_sql_count: Number((pgTelemetry as any).node_pg_proxy_sql_count ?? 0),
       trade_date: tradeDate,
       account_id: accountId,
       steps: receipts,

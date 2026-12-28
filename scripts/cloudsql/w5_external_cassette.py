@@ -23,9 +23,11 @@ Invariants:
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import http.client
+import io
 import ipaddress
 import json
 import re
@@ -35,7 +37,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 CASSETTE_SCHEMA_VERSION = "w5-external-cassette-v1"
 OUTBOUND_NETWORK_BLOCKED_CODE = "w5_outbound_network_blocked"
@@ -226,12 +228,20 @@ def _scrub_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[None]:
+def outbound_network_kill_switch(
+    *,
+    allow_loopback: bool = True,
+    http_interceptor: Callable[[str, str], HttpFixtureResponse | None] | None = None,
+) -> Iterator[None]:
     """Fail-closed context manager blocking ANY non-loopback socket/HTTP/HTTPS call.
 
     Raises `OutboundNetworkBlockedError` (`code="w5_outbound_network_blocked"`).
     Loopback connections (`127.0.0.1`, `localhost`, `::1`, AF_UNIX) remain permitted
     when `allow_loopback=True` so local ephemeral PG16 works without interference.
+
+    When `http_interceptor` is supplied (by `CassetteReplayer.active`), non-loopback
+    `httpx` / `urllib.request.urlopen` calls are first served deterministically from
+    recorded cassette HTTP fixtures before failing closed; raw sockets remain blocked.
     """
     orig_connect = socket.socket.connect
     orig_connect_ex = socket.socket.connect_ex
@@ -281,10 +291,53 @@ def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[Non
             raise OutboundNetworkBlockedError("https_connect_blocked", host=host[:64])
         return orig_https_connect(self)
 
+    class _CassetteUrllibResponse:
+        """Minimal urllib response wrapper for deterministic Python cassette playback."""
+
+        def __init__(self, fixture: HttpFixtureResponse, url: str) -> None:
+            raw_body = fixture.body
+            if isinstance(raw_body, bytes):
+                payload = raw_body
+            elif isinstance(raw_body, str):
+                payload = raw_body.encode("utf-8")
+            else:
+                payload = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
+            self._buf = io.BytesIO(payload)
+            self.status = int(fixture.status_code)
+            self.code = int(fixture.status_code)
+            self.url = url
+            self.headers = dict(fixture.headers)
+
+        def read(self, amt: int = -1) -> bytes:
+            return self._buf.read(amt)
+
+        def getcode(self) -> int:
+            return self.status
+
+        def geturl(self) -> str:
+            return self.url
+
+        def info(self) -> dict[str, str]:
+            return dict(self.headers)
+
+        def close(self) -> None:
+            self._buf.close()
+
+        def __enter__(self) -> "_CassetteUrllibResponse":
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            self.close()
+
     def _guarded_urlopen(url: Any, *args: Any, **kwargs: Any) -> Any:
         raw_url = url.full_url if hasattr(url, "full_url") else str(url)
+        method = str(getattr(url, "get_method", lambda: "POST" if (args or kwargs.get("data")) else "GET")()).upper()
         host = _sanitize_url_host(raw_url)
         if not (allow_loopback and _is_loopback_host_str(host)):
+            if http_interceptor is not None:
+                hit = http_interceptor(method, raw_url)
+                if hit is not None:
+                    return _CassetteUrllibResponse(hit, raw_url)
             raise OutboundNetworkBlockedError("urlopen_blocked", host=host[:64])
         return orig_urlopen(url, *args, **kwargs)
 
@@ -298,20 +351,51 @@ def outbound_network_kill_switch(*, allow_loopback: bool = True) -> Iterator[Non
         except Exception:
             httpx_mod = None
 
+    def _build_httpx_response(fixture: HttpFixtureResponse, request: Any) -> Any:
+        assert httpx_mod is not None
+        raw_body = fixture.body
+        if isinstance(raw_body, bytes):
+            content = raw_body
+        elif isinstance(raw_body, str):
+            content = raw_body.encode("utf-8")
+        else:
+            content = json.dumps(raw_body, ensure_ascii=False).encode("utf-8")
+        headers = dict(fixture.headers)
+        if not any(k.lower() == "content-type" for k in headers) and not isinstance(raw_body, bytes):
+            headers["Content-Type"] = "application/json"
+        return httpx_mod.Response(
+            status_code=int(fixture.status_code),
+            content=content,
+            headers=headers,
+            request=request,
+        )
+
     if httpx_mod is not None:
         orig_httpx_send = getattr(httpx_mod.Client, "send", None)
         orig_httpx_async_send = getattr(httpx_mod.AsyncClient, "send", None)
 
         def _guarded_httpx_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-            host = _sanitize_url_host(str(getattr(request, "url", "")))
+            raw_url = str(getattr(request, "url", ""))
+            method = str(getattr(request, "method", "GET") or "GET").upper()
+            host = _sanitize_url_host(raw_url)
             if not (allow_loopback and _is_loopback_host_str(host)):
+                if http_interceptor is not None:
+                    hit = http_interceptor(method, raw_url)
+                    if hit is not None:
+                        return _build_httpx_response(hit, request)
                 raise OutboundNetworkBlockedError("httpx_send_blocked", host=host[:64])
             assert orig_httpx_send is not None
             return orig_httpx_send(self, request, *args, **kwargs)
 
         async def _guarded_httpx_async_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-            host = _sanitize_url_host(str(getattr(request, "url", "")))
+            raw_url = str(getattr(request, "url", ""))
+            method = str(getattr(request, "method", "GET") or "GET").upper()
+            host = _sanitize_url_host(raw_url)
             if not (allow_loopback and _is_loopback_host_str(host)):
+                if http_interceptor is not None:
+                    hit = http_interceptor(method, raw_url)
+                    if hit is not None:
+                        return _build_httpx_response(hit, request)
                 raise OutboundNetworkBlockedError("httpx_async_send_blocked", host=host[:64])
             assert orig_httpx_async_send is not None
             return await orig_httpx_async_send(self, request, *args, **kwargs)
@@ -489,6 +573,158 @@ class HttpFixtureResponse:
         )
 
 
+class _FallbackGcsNotFound(Exception):
+    pass
+
+
+class _FallbackGcsPreconditionFailed(Exception):
+    pass
+
+
+def _gcs_exception_classes() -> tuple[type[Exception], type[Exception]]:
+    try:
+        from google.api_core.exceptions import NotFound, PreconditionFailed  # type: ignore[import-not-found]
+        return NotFound, PreconditionFailed
+    except Exception:
+        return _FallbackGcsNotFound, _FallbackGcsPreconditionFailed
+
+
+def _encode_gcs_object_value(data: bytes | str) -> str:
+    if isinstance(data, bytes):
+        return "b64:" + base64.b64encode(data).decode("ascii")
+    return str(data)
+
+
+def _decode_gcs_object_value(value: str | bytes) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if value.startswith("b64:"):
+        return base64.b64decode(value[4:].encode("ascii"))
+    return value.encode("utf-8")
+
+
+class InMemoryGcsStore:
+    """Isolated per-engine in-memory GCS store seeded from `ExternalCassette.gcs_objects` (CR r3 #10)."""
+
+    def __init__(self, initial: Mapping[str, str | bytes] | None = None) -> None:
+        self._blobs: dict[str, bytes] = {}
+        self._generations: dict[str, int] = {}
+        for uri, val in (initial or {}).items():
+            key = str(uri).strip()
+            if not key:
+                continue
+            self._blobs[key] = _decode_gcs_object_value(val)
+            self._generations[key] = 1
+        self.read_hits = 0
+        self.read_misses = 0
+        self.write_count = 0
+
+    @staticmethod
+    def _uri(bucket_name: str, blob_name: str) -> str:
+        return f"gs://{bucket_name.strip().strip('/')}/{blob_name.lstrip('/')}"
+
+    def exists(self, bucket_name: str, blob_name: str) -> bool:
+        return self._uri(bucket_name, blob_name) in self._blobs
+
+    def generation(self, bucket_name: str, blob_name: str) -> int | None:
+        return self._generations.get(self._uri(bucket_name, blob_name))
+
+    def download_bytes(self, bucket_name: str, blob_name: str) -> bytes:
+        uri = self._uri(bucket_name, blob_name)
+        if uri not in self._blobs:
+            self.read_misses += 1
+            not_found_cls, _ = _gcs_exception_classes()
+            raise not_found_cls(f"gcs_cassette_not_found:{uri}")
+        self.read_hits += 1
+        return bytes(self._blobs[uri])
+
+    def upload_bytes(
+        self,
+        bucket_name: str,
+        blob_name: str,
+        raw: bytes | str,
+        *,
+        if_generation_match: int | None = None,
+    ) -> int:
+        uri = self._uri(bucket_name, blob_name)
+        cur_gen = self._generations.get(uri, 0)
+        if if_generation_match is not None and int(if_generation_match) != cur_gen:
+            _, precond_cls = _gcs_exception_classes()
+            raise precond_cls(f"gcs_cassette_generation_mismatch:{uri}:expected={if_generation_match}:actual={cur_gen}")
+        payload = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        new_gen = cur_gen + 1
+        self._blobs[uri] = payload
+        self._generations[uri] = new_gen
+        self.write_count += 1
+        return new_gen
+
+    def list_uris(self, prefix: str = "") -> list[str]:
+        return sorted(u for u in self._blobs if not prefix or u.startswith(prefix))
+
+
+class _InMemoryGcsBlob:
+    def __init__(self, store: InMemoryGcsStore, bucket_name: str, blob_name: str) -> None:
+        self._store = store
+        self._bucket_name = bucket_name
+        self.name = blob_name
+        self.generation: int | None = store.generation(bucket_name, blob_name)
+
+    def exists(self) -> bool:
+        return self._store.exists(self._bucket_name, self.name)
+
+    def reload(self) -> None:
+        self.generation = self._store.generation(self._bucket_name, self.name)
+        if self.generation is None:
+            not_found_cls, _ = _gcs_exception_classes()
+            raise not_found_cls(f"gcs_cassette_not_found:gs://{self._bucket_name}/{self.name}")
+
+    def download_as_bytes(self) -> bytes:
+        return self._store.download_bytes(self._bucket_name, self.name)
+
+    def download_as_text(self, encoding: str = "utf-8") -> str:
+        return self.download_as_bytes().decode(encoding)
+
+    def upload_from_string(
+        self,
+        data: bytes | str,
+        content_type: str | None = None,
+        if_generation_match: int | None = None,
+        **_kwargs: Any,
+    ) -> None:
+        del content_type
+        self.generation = self._store.upload_bytes(
+            self._bucket_name,
+            self.name,
+            data,
+            if_generation_match=if_generation_match,
+        )
+
+    def open(self, mode: str = "rb", encoding: str | None = None) -> Any:
+        raw = self.download_as_bytes()
+        if "b" in mode:
+            return io.BytesIO(raw)
+        return io.StringIO(raw.decode(encoding or "utf-8"))
+
+
+class _InMemoryGcsBucket:
+    def __init__(self, store: InMemoryGcsStore, name: str) -> None:
+        self._store = store
+        self.name = name
+
+    def blob(self, blob_name: str) -> _InMemoryGcsBlob:
+        return _InMemoryGcsBlob(self._store, self.name, blob_name)
+
+
+class InMemoryGcsClient:
+    """Drop-in replacement for `google.cloud.storage.Client()` during deterministic W5 replay."""
+
+    def __init__(self, store: InMemoryGcsStore) -> None:
+        self._store = store
+
+    def bucket(self, bucket_name: str) -> _InMemoryGcsBucket:
+        return _InMemoryGcsBucket(self._store, bucket_name)
+
+
 @dataclass
 class ExternalCassette:
     """Recorded external dependencies for one trading day's deterministic E2E replay."""
@@ -498,12 +734,16 @@ class ExternalCassette:
     modal_inference: dict[str, Any] = field(default_factory=dict)
     kv_snapshot: dict[str, str] = field(default_factory=dict)
     http_fixtures: dict[str, dict[str, Any]] = field(default_factory=dict)
+    gcs_objects: dict[str, str] = field(default_factory=dict)
     extra_unreplayable_steps: list[dict[str, str]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
     schema_version: str = CASSETTE_SCHEMA_VERSION
 
     def clone_kv_store(self) -> InMemoryKvStore:
         return InMemoryKvStore(copy.deepcopy(self.kv_snapshot))
+
+    def clone_gcs_store(self) -> InMemoryGcsStore:
+        return InMemoryGcsStore(copy.deepcopy(self.gcs_objects))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -513,6 +753,7 @@ class ExternalCassette:
             "modal_inference": copy.deepcopy(self.modal_inference),
             "kv_snapshot": dict(self.kv_snapshot),
             "http_fixtures": copy.deepcopy(self.http_fixtures),
+            "gcs_objects": dict(self.gcs_objects),
             "extra_unreplayable_steps": copy.deepcopy(self.extra_unreplayable_steps),
             "metadata": copy.deepcopy(self.metadata),
         }
@@ -531,12 +772,19 @@ class ExternalCassette:
             for k, v in kv_raw.items()
             if v is not None
         }
+        gcs_raw = raw.get("gcs_objects") or {}
+        gcs_clean = {
+            str(k): (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, sort_keys=True))
+            for k, v in gcs_raw.items()
+            if v is not None
+        }
         return cls(
             trade_date=trade_date,
             broker_quotes=dict(raw.get("broker_quotes") or {}),
             modal_inference=dict(raw.get("modal_inference") or {}),
             kv_snapshot=kv_clean,
             http_fixtures=dict(raw.get("http_fixtures") or {}),
+            gcs_objects=gcs_clean,
             extra_unreplayable_steps=list(raw.get("extra_unreplayable_steps") or []),
             metadata=dict(raw.get("metadata") or {}),
             schema_version=CASSETTE_SCHEMA_VERSION,
@@ -598,6 +846,12 @@ class CassetteRecorder:
             headers=_scrub_headers(headers),
         ).to_dict()
 
+    def record_gcs_object(self, gs_uri: str, data: bytes | str) -> None:
+        uri = str(gs_uri).strip()
+        if not uri.startswith("gs://"):
+            raise ValueError(f"invalid_gcs_uri:{uri}")
+        self._cassette.gcs_objects[uri] = _encode_gcs_object_value(data)
+
     def build(self) -> ExternalCassette:
         return copy.deepcopy(self._cassette)
 
@@ -611,13 +865,17 @@ class CassetteReplayer:
         *,
         engine_label: str = "replay",
         kv_store: InMemoryKvStore | None = None,
+        gcs_store: InMemoryGcsStore | None = None,
     ) -> None:
         self.cassette = cassette
         self.engine_label = engine_label
         self.kv_store = kv_store if kv_store is not None else cassette.clone_kv_store()
+        self.gcs_store = gcs_store if gcs_store is not None else cassette.clone_gcs_store()
         self.broker_hits = 0
         self.modal_hits = 0
         self.http_hits = 0
+        self.unrecorded_http: dict[tuple[str, str, str], int] = {}
+        self.active_function: str = "unscoped"
         self.unreplayable_encounters: list[dict[str, str]] = []
 
     @staticmethod
@@ -693,14 +951,28 @@ class CassetteReplayer:
             "broker_hits": self.broker_hits,
             "modal_hits": self.modal_hits,
             "http_hits": self.http_hits,
+            "gcs_read_hits": self.gcs_store.read_hits,
+            "gcs_read_misses": self.gcs_store.read_misses,
+            "gcs_writes": self.gcs_store.write_count,
             "kv_reads": self.kv_store.read_count,
             "kv_writes": self.kv_store.write_count,
             "unreplayable_encounters": len(self.unreplayable_encounters),
         }
 
     @contextlib.contextmanager
-    def active(self, *, allow_loopback: bool = True) -> Iterator["CassetteReplayer"]:
-        """Activate outbound-network kill-switch AND patch `services.kv_client` to InMemoryKvStore."""
+    def active(
+        self,
+        *,
+        allow_loopback: bool = True,
+        allow_missing_http_fallback: bool = False,
+        allowed_missing_http_targets: set[str] | None = None,
+    ) -> Iterator["CassetteReplayer"]:
+        """Activate outbound-network kill-switch AND deterministic Python replay for:
+        - `services.kv_client` -> isolated `InMemoryKvStore`
+        - `httpx` / `urllib.request.urlopen` -> recorded `http_fixtures` (fail-closed on miss)
+        - `google.cloud.storage.Client` -> isolated `InMemoryGcsStore` seeded from `gcs_objects`
+        - `services.modal_client` -> recorded `modal_inference` fixtures (fail-closed on miss)
+        """
         kv_mod = sys.modules.get("services.kv_client")
         orig_kv_get = getattr(kv_mod, "get", None) if kv_mod is not None else None
         orig_kv_get_json = getattr(kv_mod, "get_json", None) if kv_mod is not None else None
@@ -709,8 +981,70 @@ class CassetteReplayer:
             kv_mod.get = self.kv_store.get  # type: ignore[assignment]
             kv_mod.get_json = self.kv_store.get_json  # type: ignore[assignment]
 
+        # Patch `google.cloud.storage.Client` (CR r3 #10: GCS cassette replay for premarket/pipeline_v2)
+        gcs_mod = sys.modules.get("google.cloud.storage")
+        if gcs_mod is None:
+            try:
+                from google.cloud import storage as _gcs_storage  # type: ignore[import-not-found]
+                gcs_mod = _gcs_storage
+            except Exception:
+                gcs_mod = None
+        orig_gcs_client_cls = getattr(gcs_mod, "Client", None) if gcs_mod is not None else None
+        if gcs_mod is not None and orig_gcs_client_cls is not None:
+            store_ref = self.gcs_store
+
+            def _cassette_gcs_client(*_args: Any, **_kwargs: Any) -> InMemoryGcsClient:
+                return InMemoryGcsClient(store_ref)
+
+            gcs_mod.Client = _cassette_gcs_client  # type: ignore[assignment]
+
+        # Patch `services.modal_client` if loaded (CR r3 #10: Modal cassette replay for pipeline_v2)
+        modal_mod = sys.modules.get("services.modal_client")
+        orig_modal_attrs: dict[str, Any] = {}
+        if modal_mod is not None:
+            replayer_ref = self
+            for attr_name in ("batch_predict", "batch_predict_contract", "spawn_pipeline_prediction_bundle"):
+                if hasattr(modal_mod, attr_name):
+                    orig_modal_attrs[attr_name] = getattr(modal_mod, attr_name)
+
+            async def _replay_batch_predict(*_a: Any, **_kw: Any) -> Any:
+                return replayer_ref.fetch_modal_inference("batch_predict", replayer_ref.cassette.trade_date)
+
+            async def _replay_batch_predict_contract(*_a: Any, **_kw: Any) -> Any:
+                return replayer_ref.fetch_modal_inference("batch_predict_contract", replayer_ref.cassette.trade_date)
+
+            def _replay_spawn_bundle(*_a: Any, **_kw: Any) -> Any:
+                return replayer_ref.fetch_modal_inference("spawn_pipeline_prediction_bundle", replayer_ref.cassette.trade_date)
+
+            if "batch_predict" in orig_modal_attrs:
+                modal_mod.batch_predict = _replay_batch_predict  # type: ignore[assignment]
+            if "batch_predict_contract" in orig_modal_attrs:
+                modal_mod.batch_predict_contract = _replay_batch_predict_contract  # type: ignore[assignment]
+            if "spawn_pipeline_prediction_bundle" in orig_modal_attrs:
+                modal_mod.spawn_pipeline_prediction_bundle = _replay_spawn_bundle  # type: ignore[assignment]
+
+        allowed_targets = set(allowed_missing_http_targets or ())
+        url_id_re = re.compile(r"/[^/]*\d[^/]*(?=/|$)")
+
+        def _http_intercept(method: str, url: str) -> HttpFixtureResponse | None:
+            try:
+                return self.request_http(method, url)
+            except OutboundNetworkBlockedError:
+                parts = urllib.parse.urlsplit(url)
+                target = f"{parts.hostname or ''}{url_id_re.sub('/<id>', parts.path)}"
+                miss = (self.active_function, method, target)
+                self.unrecorded_http[miss] = self.unrecorded_http.get(miss, 0) + 1
+                gap_key = f"unrecorded_http:{method} {target}"
+                if allow_missing_http_fallback or gap_key in allowed_targets:
+                    return HttpFixtureResponse(
+                        status_code=503,
+                        headers={"Content-Type": "application/json"},
+                        body='{"error":"unrecorded_fixture"}',
+                    )
+                raise
+
         try:
-            with outbound_network_kill_switch(allow_loopback=allow_loopback):
+            with outbound_network_kill_switch(allow_loopback=allow_loopback, http_interceptor=_http_intercept):
                 yield self
         finally:
             if kv_mod is not None:
@@ -718,3 +1052,8 @@ class CassetteReplayer:
                     kv_mod.get = orig_kv_get  # type: ignore[assignment]
                 if orig_kv_get_json is not None:
                     kv_mod.get_json = orig_kv_get_json  # type: ignore[assignment]
+            if gcs_mod is not None and orig_gcs_client_cls is not None:
+                gcs_mod.Client = orig_gcs_client_cls  # type: ignore[assignment]
+            if modal_mod is not None:
+                for attr_name, orig_val in orig_modal_attrs.items():
+                    setattr(modal_mod, attr_name, orig_val)

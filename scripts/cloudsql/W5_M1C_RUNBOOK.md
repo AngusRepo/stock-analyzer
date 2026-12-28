@@ -1,0 +1,217 @@
+# W5 3-Day E2E D1 vs PG16 Flow Parity — M1-c 操作手冊 (Runbook)
+
+> 適用範圍：Card #991 (W5) / PR #982、`output/cloudsql-wiring-20261227/SPEC.md §6` 與 12/28 SA 決定 (D1–D5)。
+> 原則：本地完全離線重播（Python + Node 對外網路強制 kill-switch），僅連線本機 `127.0.0.1` 的 `sv_test_*`（比對重播）或本機 Cloud SQL Auth Proxy 轉接的 `sv_trial_*`（08:45 唯讀延遲量測）；絕不連線或修改正式庫。
+
+---
+
+## 1. 執行時程與收據對應 (1/1 – 1/9)
+
+| 日期 | 任務 | 模式 / 指令 | 產出收據 (`target`) |
+|---|---|---|---|
+| **1/1（五）** | 單日試跑（抓缺漏外部回應、量測單日耗時） | `--trade-date 2026-12-28 --allow-missing-http-diagnostic` | 診斷 JSON / MD（不產 GO gate receipt） |
+| **1/2 – 1/5** | 正式三天連續重播 (`12/28 → 12/29 → 12/30`) + 選配情境日補測 | `--days 2026-12-28,2026-12-29,2026-12-30 --carry-forward --out-gate-receipt ...` | `w5_parity_receipt.json` (`target="local_replay"`) |
+| **1/2 – 1/5** | 08:45 盤前延遲專用量測（Cloud SQL Auth Proxy 唯讀探測） | `--premarket-latency-only --pg-dsn postgresql://...@127.0.0.1:<proxy_port>/sv_trial_<name>` | `premarket_0845_latency.json` (`target="trial"`, 寫明 `trial_db_name`) |
+| **1/8（四）盤後** | 前一交易日 (T-1) 單日比對 | `--trade-date 2027-01-08 --receipt-kind prev_trading_day_parity --out-gate-receipt ...` | `w5_prev_day_receipt.json` (`target="local_replay"`) |
+| **1/9（五）切換** | PR #981 切換閘門驗收 | 驗證 `cutover_verdict == "GO"` 且 6 組全 GO | — |
+
+---
+
+## 2. 環境前置檢查
+
+1. **Python 環境**（必須同時具備以下套件；`venv-deps1130-ctl-star` 補裝 `psycopg[binary]` 可直接運作）：
+   ```bash
+   $PYTHON -c "import psycopg, numpy, httpx, langgraph; from google.cloud import storage; print('PYTHON_ENV_OK')"
+   ```
+2. **Node + `worker/node_modules`**（必須含 `esbuild` 與 `pg`）：
+   ```bash
+   npm ci --prefix worker
+   node -e "require('./worker/node_modules/pg'); require('./worker/node_modules/esbuild'); console.log('NODE_ENV_OK')"
+   ```
+   > 完成後若在乾淨 worktree 內，請記得移除暫存 `worker/node_modules` 以免影響 repo hygiene。
+3. **本機 PG16 實例**（必須 `LC_COLLATE=C`、`UTF8`，DB 名以 `sv_test_` 開頭）：
+   ```bash
+   initdb -D "$PG_DIR" --locale=C --encoding=UTF8 -U postgres --auth=trust
+   pg_ctl -D "$PG_DIR" -l "$PG_DIR/pg.log" -o "-k $PG_DIR -h 127.0.0.1 -p 55620" start
+   createdb -h 127.0.0.1 -p 55620 -U postgres --locale=C --template=template0 sv_test_w5_replay
+   ```
+   - 連線字串**必須**寫成 `postgresql://postgres@127.0.0.1:55620/sv_test_w5_replay`（**禁止**加 `?host=...`，安全檢查只認 URL hostname）。
+4. **完整 SQL 對照表 (`pg_sql_registry.json`)**：
+   - 確認 `ml-controller/services/generated/pg_sql_registry.json`（或 `--registry <path>`）已包含全部 6 個 cutover domains（`core` / `market` / `ops` / `execution` / `paper` / `research`）翻譯；若缺少 domain，工具會 fail-closed 報 `pg_sql_missing`。
+
+---
+
+## 3. 輸入清單 (Input Checklist)
+
+在啟動重播前，請確認以下 9 項輸入全部齊備（資料目錄放於 repo 外的私有目錄，例如 `$WORK_DIR`）：
+
+- [ ] **1. 基準日 7-Domain JSONL 匯出**（`core`, `market`, `learning`, `ops`, `execution`, `paper`, `research`）+ `1/1` 的 `market` 與 `learning` 匯出。
+- [ ] **2. 未過濾日期的 `1/1 market.sqlite`**（傳給 `--official-market-sqlite`，供 §6.2 #4 每日開跑前注入當天官方 `stock_prices` 等行情列）。
+- [ ] **3. 正式 KV 匯出 JSON**（含 `trading:config`、`ml:adaptive_params`、`us:leading:<day>`、`market:news_analyst:<day>` 等）。
+- [ ] **4. 每日外部 Cassette JSON**（`2026-12-28.json`、`2026-12-29.json`、`2026-12-30.json`），內含：
+  - `http_fixtures`（由 `w5_jsonl_to_sqlite.py --cassette-date` 重建盤中行情 + 補齊外部 HTTP 回應）；
+  - `gcs_objects`（供 `run_pipeline_v2_from_premarket` 寫入 `core.daily_recommendations` 所需的 `morning-input.json`、`l3-receipt.json`、`l3-<checksum>.json.gz`，以 `gs://<bucket>/<blob>` 為 key）；
+  - `modal_inference`（供 `run_pipeline_v2` 所需的 Modal 推論錄影，若走非 premarket 路徑）。
+- [ ] **5. 12/28 – 12/30 盤後 D1 Query Insights 新寫入清單**（用來合併進 `w5_expected_daily_writes.json`，只會增加、不允許減少）。
+- [ ] **6. D1 非每日句子清單審查**（`w5_expected_daily_writes.json` 的 `non_daily_exclusions`）：預設 `signed_by: null` 仍算在分母內；僅在 **Claude** 於 CR 逐句填上 `"signed_by": "claude"` 後才會移出分母。
+- [ ] **7. 情境日定義 JSON（選配，SA D2）**：針對三天真資料不會自然觸發的低頻條件（如停牌、除權息），在獨立資料副本上構造條件並跑真實函式（不可用單句 SQL 取代）。
+- [ ] **8. 單句比對清單 JSON（選配，僅限 `ops`/`market`/`research`/`learning`）**：`paper`、`core`、`execution` 嚴禁使用單句 fallback（會直接報錯拒絕）。
+- [ ] **9. 本機 Cloud SQL Auth Proxy 轉接至 `sv_trial_*`**（僅 Step 6 的 08:45 延遲量測使用，嚴禁連正式庫）。
+
+---
+
+## 4. 指令執行順序
+
+```bash
+export REPO="/Volumes/FireCuda/CloudCode/stockvision-cloudflare-v12"
+export PYTHON="/Volumes/FireCuda/CloudCode/venv-deps1130-ctl-star/bin/python"
+export WORK_DIR="/path/to/private-w5-work"
+export PG_TEST_DSN="postgresql://postgres@127.0.0.1:55620/sv_test_w5_replay"
+```
+
+### Step 1 — JSONL 轉檔為 SQLite 並建立 12/28 基準快照
+```bash
+# 1a) 轉出 7-domain 基準快照（將基準日之後的資料切齊到 < 2026-12-28）
+$PYTHON "$REPO/scripts/cloudsql/w5_jsonl_to_sqlite.py" \
+  --export-root "$WORK_DIR/exports_baseline" \
+  --out-dir "$WORK_DIR/baseline_sqlite" \
+  --cutoff-date 2026-12-28
+
+# 1b) 轉出一份「未過濾日期」的 1/1 market.sqlite（給 --official-market-sqlite）
+$PYTHON "$REPO/scripts/cloudsql/w5_jsonl_to_sqlite.py" \
+  --export-root "$WORK_DIR/exports_20270101" \
+  --domains market \
+  --out-dir "$WORK_DIR/official_20270101"
+```
+
+### Step 2 — 產生每日外部 Cassette
+```bash
+for D in 2026-12-28 2026-12-29 2026-12-30; do
+  $PYTHON "$REPO/scripts/cloudsql/w5_jsonl_to_sqlite.py" \
+    --cassette-date "$D" \
+    --market-sqlite "$WORK_DIR/official_20270101/market.sqlite" \
+    --core-sqlite "$WORK_DIR/baseline_sqlite/core.sqlite" \
+    --kv-json "$WORK_DIR/prod_kv_snapshot.json" \
+    --out-cassette "$WORK_DIR/cassettes/${D}.json"
+done
+```
+> 若當天需執行 `run_pipeline_v2_from_premarket`（寫入 `core.daily_recommendations`），請將該日 GCS 的 `morning-input.json`、`l3-receipt.json`、`l3-<checksum>.json.gz` 寫入對應 cassette 的 `gcs_objects`（可用 `CassetteRecorder.record_gcs_object(gs_uri, raw_bytes)`）並在 `metadata.premarket_input_gcs_uri` 指定 `morning-input.json` URI。
+
+### Step 3 — 合併 12/28–12/30 新寫入清單（只增不減）
+```bash
+$PYTHON "$REPO/scripts/cloudsql/w5_build_daily_writes_manifest.py" \
+  --input "$WORK_DIR/d1_insights_20261228_20261230.json" \
+  --out "$WORK_DIR/w5_expected_daily_writes_merged.json"
+```
+
+### Step 4 — 第一次單日診斷試跑（1/1 執行，列出全部缺漏外部回應）
+```bash
+$PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
+  --pg-dsn "$PG_TEST_DSN" \
+  --trade-date 2026-12-28 \
+  --snapshot-dir "$WORK_DIR/baseline_sqlite" \
+  --cassette "$WORK_DIR/cassettes/2026-12-28.json" \
+  --official-market-sqlite "$WORK_DIR/official_20270101/market.sqlite" \
+  --expected-daily-sql "$WORK_DIR/w5_expected_daily_writes_merged.json" \
+  --allow-missing-http-diagnostic \
+  --out-json "$WORK_DIR/out/day1_diag.json" \
+  --out-md "$WORK_DIR/out/day1_diag.md"
+```
+檢查 `day1_diag.json` 的 `run_evidence.unrecorded_http` 與 `coverage.missing_registry_details`，補齊 cassette 後再進 Step 5（正式跑**禁止**開 `--allow-missing-http-diagnostic`）。
+
+### Step 5 — 正式三天連續重播 (1/2 – 1/5)
+```bash
+$PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
+  --pg-dsn "$PG_TEST_DSN" \
+  --days 2026-12-28,2026-12-29,2026-12-30 \
+  --snapshot-root "$WORK_DIR/baseline_sqlite" \
+  --cassette-root "$WORK_DIR/cassettes" \
+  --carry-forward \
+  --official-market-sqlite "$WORK_DIR/official_20270101/market.sqlite" \
+  --expected-daily-sql "$WORK_DIR/w5_expected_daily_writes_merged.json" \
+  --out-json "$WORK_DIR/out/w5_3day_full.json" \
+  --out-gate-receipt "$WORK_DIR/out/w5_parity_receipt.json" \
+  --out-md "$WORK_DIR/out/w5_3day_report.md"
+```
+- 若有低頻情境日需補測（SA D2），加上 `--scenario-days "$WORK_DIR/scenario_days.json"`：
+  ```json
+  [
+    {
+      "name": "trading_halt_reentry",
+      "trade_date": "2026-12-30",
+      "snapshot_dir": "/path/to/private-w5-work/scenario_halt_sqlite",
+      "cassette": "/path/to/private-w5-work/scenario_halt_cassette.json"
+    }
+  ]
+  ```
+- Exit code `0` 代表 `cutover_verdict == "GO"` 且已寫出 `w5_parity_receipt.json`（`target="local_replay"`）；Exit code `2` 代表 `NO_GO`（自動刪除舊的 gate receipt）；Exit code `3` 代表執行期例外。
+
+### Step 6 — 08:45 延遲專用量測（Cloud SQL Auth Proxy → `sv_trial_*`，嚴格唯讀）
+```bash
+$PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
+  --premarket-latency-only \
+  --pg-dsn "postgresql://readonly_user@127.0.0.1:<cloud_sql_proxy_port>/sv_trial_20270102" \
+  --trade-date 2027-01-02 \
+  --pre-market-budget-ms 300000 \
+  --out-latency-receipt "$WORK_DIR/out/premarket_0845_latency.json"
+```
+- 強制驗證：host 必須為 `127.0.0.1`/`localhost`/`::1`、DB 名必須符合 `^sv_trial_[a-z0-9_]+$`、連線強制 `default_transaction_read_only=on` + `SET TRANSACTION READ ONLY` + `SHOW transaction_read_only == 'on'`。
+- 產出收據：`target="trial"`、`trial_db_name="sv_trial_..."`、`represents_production_latency=true`。
+
+### Step 7 — 1/8 盤後前一交易日 (T-1) 單日收據
+```bash
+$PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
+  --pg-dsn "$PG_TEST_DSN" \
+  --trade-date 2027-01-08 \
+  --snapshot-dir "$WORK_DIR/baseline_20270108_sqlite" \
+  --cassette "$WORK_DIR/cassettes/2027-01-08.json" \
+  --official-market-sqlite "$WORK_DIR/official_20270108/market.sqlite" \
+  --expected-daily-sql "$WORK_DIR/w5_expected_daily_writes_merged.json" \
+  --receipt-kind prev_trading_day_parity \
+  --out-json "$WORK_DIR/out/w5_t1_20270108.json" \
+  --out-gate-receipt "$WORK_DIR/out/w5_prev_day_receipt.json" \
+  --out-md "$WORK_DIR/out/w5_t1_20270108.md"
+```
+
+---
+
+## 5. 預估時間參考
+
+| 階段 | 預估耗時 | 備註 |
+|---|---:|---|
+| Step 1 JSONL → SQLite 轉檔 + 截斷 | 約 2 – 5 分鐘 | 依 `market` / `learning` 資料量 |
+| Step 2 每日 Cassette 生成 | < 1 分鐘 / 天 | 重建盤中 1m bar Yahoo/broker fixtures |
+| PG16 基準快照載入（carry-forward 僅載一次） | 約 1 – 3 分鐘 | 僅 Day 1 載入一次 |
+| 單日 18 支真實函式重播（D1 + PG16） | **1/1 單日試跑實測為準** | Worker 12 + Controller 6；預設 `--node-timeout-seconds 600`，真資料量大時可調高（例如 `1800`） |
+| 單日全表 chunked 比對 | 約 1 – 3 分鐘 / 天 | 未變動表走 chunk hash fastpath |
+| Step 6 08:45 `sv_trial_*` 唯讀延遲探測 | < 10 秒 | 7 條唯讀查詢透過本機 Cloud SQL Auth Proxy |
+
+---
+
+## 6. NO_GO 排錯速查表
+
+> 所有報告均強制紅字遮罩（`paper` / `execution` / 金流表絕不輸出金額、股數、價格或餘額）。檢視 `w5_3day_report.md` 與 `w5_3day_full.json` 的 `cutover_blockers`、`domain_rollup.<domain>.blockers` 與 `run_evidence`：
+
+| Blocker 代碼 | 含義 | 處理方式 |
+|---|---|---|
+| `missing_from_production_registry:<n>` | `pg_sql_registry.json` 缺少某句 SQL 的 PG 翻譯 | 查 `coverage.missing_registry_details` 的 `(domain, sha8)`，補齊翻譯與測試後重跑 |
+| `uncovered_daily_writes:<dom>:<n>` | 該組在三天合計（＋情境日）仍有分母內寫入未執行 | 查 `coverage.uncovered_write_statements`：<br>• 若屬非每日句（`d1_migrations` / 登入 / 週清）→ 交 Claude 審查並在 `non_daily_exclusions` 簽 `signed_by: "claude"`<br>• 若屬低頻交易事件（停牌/除權息）→ 用 `--scenario-days` 跑真實函式補齊<br>• 若為 `ops`/`market`/`research` 可用單句 probe 補測；`paper`/`core`/`execution` **不可**用單句 |
+| `daily_write_without_effect:<n>` | 句子有跑但三天合計 `changes == 0` | 確認基準資料/當日行情是否觸發寫入條件；切勿自填 `no_effect_reason`（必須 Claude 簽名） |
+| `unrecorded_http:<METHOD> <target>` | 缺少外部 HTTP 錄影 | 查 `run_evidence.unrecorded_http`，將該回應補入當天 cassette 的 `http_fixtures` |
+| `premarket_input_gcs_uri_missing` | `run_pipeline_v2_from_premarket` 缺少當日 GCS `morning-input.json` | 補齊 cassette 的 `gcs_objects` 與 `metadata.premarket_input_gcs_uri` |
+| `official_market_data_missing` | 未傳 `--official-market-sqlite` 或當日無 `stock_prices` 列 | 確認傳入未過濾日期的 1/1 `market.sqlite` 且含該交易日行情 |
+| `flow_not_completed:<eng>:<fn>:<why>` | 真實函式中途報錯或回傳未完成狀態 | 查該函式的 `error_code` / `error_type`，先補齊缺失的 KV/HTTP/GCS 輸入再排查程式 bug |
+| `statement_result_mismatch:<n>` | 同一句 SQL 在 D1 與 PG 回傳列或異動列數不同 | **真正 parity 缺陷**：查 `run_evidence.statement_result_mismatches` 的 `(function, domain, sha8)` 修正 SQL 翻譯或 adapter |
+| `unexplained_diffs:<dom>:<n>` | D1 與 PG 表內容不一致 | **真正 parity 缺陷**：查 `unexplained_diffs` 的 `(domain, table, column, diff_code)` 定位根因，不得直接把 bug 加進 allowlist |
+| `sql_failed_only_on_pg` / `sql_failed_on_both` | 函式內被吞掉的 SQL 錯誤 | 查 `run_evidence.sql_errors` 的 `(function, domain, sha8)` 修復 |
+| `daily_sql_manifest_incomplete:<dom>:<n>` | 自訂清單比 repo 內 325 句基準少了句子 | 用 `w5_build_daily_writes_manifest.py` 合併，不可刪減基準句（除非 Claude 簽名 D1 exclusion） |
+| `pre_market_deadline_exceeded` | 盤前階段超過 `--pre-market-budget-ms` | 檢查耗時瓶頸（注意：本機重播永遠不會給 08:45 GO，08:45 收據必須用 Step 6 跑 `sv_trial_*`） |
+| `w5_outbound_network_blocked` | 流程嘗試打外網（已由 kill-switch 攔截） | 補齊對應的 `http_fixtures` / `gcs_objects` / `modal_inference` cassette |
+
+---
+
+## 7. 安全性保證（不觸碰正式環境）
+
+- **Python 端**：`outbound_network_kill_switch()` 攔截所有非 loopback 的 `socket` / `http.client` / `urllib` / `httpx`，並將 `services.kv_client`、`google.cloud.storage.Client`、`services.modal_client` 導向每引擎獨立記憶體替身。
+- **Node 端**：`--require scripts/cloudsql/w5_node_network_guard.cjs` 攔截所有非 loopback TCP/TLS/UDP/HTTP/HTTPS/DNS/`fetch`，僅放行本機支援埠、真實 `LocalPgD1ProxyServer`（PR #980）埠、以及 PG 模式的本機 `sv_test_*` PG16 埠；環境變數採最小白名單，絕不洩漏 `PG_*` 給 Node 子程序。
+- **PG 資料庫守門**：比對模式強制 `^sv_test_[a-z0-9_]+$` ＋ `_sv_parity_test_db_marker`；08:45 延遲模式強制 `^sv_trial_[a-z0-9_]+$` ＋ `default_transaction_read_only=on`。

@@ -1210,55 +1210,59 @@ class TestCard980Live7TablesPgLive(unittest.TestCase):
     # ------------------------------------------------------------------
     # 7. 7-Table Migration / Backfill & Verification Script (Positive + 4 Negative Cases!)
     # ------------------------------------------------------------------
-    def test_07_backfill_7_tables_positive_and_fail_closed_negatives(self) -> None:
-        def _seed_d1_7tables(*, end_paused: bool = True, lease_state: str = "idle") -> sqlite3.Connection:
-            sconn = _make_sqlite_execution_db()
-            def q(sql: str, params: list[Any] | None = None, timeout: float = 5.0) -> list[dict[str, Any]]:
-                _ = timeout
-                return [dict(r) for r in sconn.execute(sql, list(params or [])).fetchall()]
-            def e(sql: str, params: list[Any] | None = None, timeout: float = 5.0) -> dict[str, Any]:
-                _ = timeout
-                cur = sconn.execute(sql, list(params or []))
-                rows = [dict(r) for r in cur.fetchall()] if cur.description else []
-                sconn.commit()
-                return {"success": True, "meta": {"changes": cur.rowcount}, "results": rows}
+    def _seed_d1_7tables(self, *, end_paused: bool = True, lease_state: str = "idle") -> sqlite3.Connection:
+        sconn = _make_sqlite_execution_db()
 
-            with flow_routing_scope(create_frozen_flow_routing({"execution": "d1"})):
-                ctrl = D1SubmissionControl(query=q, execute=e, env=TEST_APPROVAL_ENV, now=lambda: TEST_NOW)
-                ctrl.resume(
-                    request_id="mig-resume-1", actor="wei", reason="before_cutover",
-                    approval_scope=TEST_APPROVAL_ENV["LIVE_TRADING_APPROVAL_SCOPE"],
-                    approval_expires_at=TEST_APPROVAL_ENV["LIVE_TRADING_APPROVAL_EXPIRES_AT"],
-                    gate_receipt_sha256=TEST_APPROVAL_ENV["LIVE_GATE_RECEIPT_SHA256"],
-                )
-                if end_paused:
-                    ctrl.pause(request_id="mig-pause-1", actor="wei", reason="cutover_pause")
-                obs = _make_observation("2026-12-28", cash=100_000.0)
-                LiveAccountObservations(query=q, execute=e).append(obs)
-                ledger = LiveLedger(query=q, execute=e, now=lambda: TEST_NOW)
-                ledger.record_cash_flow(
-                    flow_id="mig-dep-1", account_scope=TEST_SCOPE, flow_date="2026-12-28",
-                    kind="deposit", amount=100_000.0, source="wei_manual", evidence_sha256=TEST_EVIDENCE_SHA,
-                )
-                snap = build_daily_snapshot(
-                    observation=obs, business_date="2026-12-28", marks={},
-                    net_external_flow=100_000.0, previous=None, session_close="13:30",
-                )
-                ledger.append_snapshot(snap)
-                intake = D1IntakeRepository(query=q, execute=e, now=lambda: TEST_NOW)
-                intake.insert({
-                    "paper_order_ref": "paper_orders:77", "trade_date": "2026-12-28",
-                    "symbol": "2330", "side": "buy", "paper_shares": 1000, "live_shares": 100,
-                    "idempotency_key": "mig-key-77", "conversion_json": "{}",
-                    "conversion_sha256": TEST_EVIDENCE_SHA, "status": "RECEIVED",
-                    "status_reason": None, "sent_on": None,
-                })
-                intake.raise_alert("mig_alert", "2026-12-28", "mig_reason")
-                lease = D1IntakeLease(query=q, execute=e, now=lambda: TEST_NOW)
-                lease.acquire("mig-holder")
-                if lease_state == "idle":
-                    lease.release("mig-holder", status="ok", succeeded=True)
-            return sconn
+        def q(sql: str, params: list[Any] | None = None, timeout: float = 5.0) -> list[dict[str, Any]]:
+            _ = timeout
+            return [dict(r) for r in sconn.execute(sql, list(params or [])).fetchall()]
+
+        def e(sql: str, params: list[Any] | None = None, timeout: float = 5.0) -> dict[str, Any]:
+            _ = timeout
+            cur = sconn.execute(sql, list(params or []))
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+            sconn.commit()
+            return {"success": True, "meta": {"changes": cur.rowcount}, "results": rows}
+
+        with flow_routing_scope(create_frozen_flow_routing({"execution": "d1"})):
+            ctrl = D1SubmissionControl(query=q, execute=e, env=TEST_APPROVAL_ENV, now=lambda: TEST_NOW)
+            ctrl.resume(
+                request_id="mig-resume-1", actor="wei", reason="before_cutover",
+                approval_scope=TEST_APPROVAL_ENV["LIVE_TRADING_APPROVAL_SCOPE"],
+                approval_expires_at=TEST_APPROVAL_ENV["LIVE_TRADING_APPROVAL_EXPIRES_AT"],
+                gate_receipt_sha256=TEST_APPROVAL_ENV["LIVE_GATE_RECEIPT_SHA256"],
+            )
+            if end_paused:
+                ctrl.pause(request_id="mig-pause-1", actor="wei", reason="cutover_pause")
+            obs = _make_observation("2026-12-28", cash=100_000.0)
+            LiveAccountObservations(query=q, execute=e).append(obs)
+            ledger = LiveLedger(query=q, execute=e, now=lambda: TEST_NOW)
+            ledger.record_cash_flow(
+                flow_id="mig-dep-1", account_scope=TEST_SCOPE, flow_date="2026-12-28",
+                kind="deposit", amount=100_000.0, source="wei_manual", evidence_sha256=TEST_EVIDENCE_SHA,
+            )
+            snap = build_daily_snapshot(
+                observation=obs, business_date="2026-12-28", marks={},
+                net_external_flow=100_000.0, previous=None, session_close="13:30",
+            )
+            ledger.append_snapshot(snap)
+            intake = D1IntakeRepository(query=q, execute=e, now=lambda: TEST_NOW)
+            intake.insert({
+                "paper_order_ref": "paper_orders:77", "trade_date": "2026-12-28",
+                "symbol": "2330", "side": "buy", "paper_shares": 1000, "live_shares": 100,
+                "idempotency_key": "mig-key-77", "conversion_json": "{}",
+                "conversion_sha256": TEST_EVIDENCE_SHA, "status": "RECEIVED",
+                "status_reason": None, "sent_on": None,
+            })
+            intake.raise_alert("mig_alert", "2026-12-28", "mig_reason")
+            lease = D1IntakeLease(query=q, execute=e, now=lambda: TEST_NOW)
+            lease.acquire("mig-holder")
+            if lease_state == "idle":
+                lease.release("mig-holder", status="ok", succeeded=True)
+        return sconn
+
+    def test_07_backfill_7_tables_positive_and_fail_closed_negatives(self) -> None:
+        _seed_d1_7tables = self._seed_d1_7tables
 
         # Positive: all 7 tables copy + verify row count & SHA-256 -> ready_to_resume=True
         sconn = _seed_d1_7tables(end_paused=True, lease_state="idle")
@@ -1410,6 +1414,115 @@ class TestCard980Live7TablesPgLive(unittest.TestCase):
         ):
             with psycopg.connect(self.dsn) as conn, self.assertRaises(psycopg.errors.RaiseException):
                 conn.execute(f"TRUNCATE execution.{table}")
+
+    def test_11_live_position_align_target_pg_apply_and_idempotent_replay(self) -> None:
+        """CR r1 gap closure: tools/live/live_position_align.py --target pg --apply writes & replays on PG16."""
+        import importlib.util
+        import psycopg
+
+        tool_path = REPO_ROOT / "tools" / "live" / "live_position_align.py"
+        spec = importlib.util.spec_from_file_location("live_position_align_pg_test", tool_path)
+        assert spec and spec.loader
+        align_cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(align_cli)
+
+        argv = [
+            "--target", "pg",
+            "--pg-dsn", self.dsn,
+            "--kind", "stock_dividend",
+            "--symbol", "2330",
+            "--expected-delta-shares", "100",
+            "--broker-shares", "100",
+            "--allow-adopt-unbought",
+            "--wei-approval-text", "Wei approves 2330 stock dividend +100 shares on PG16",
+            "--evidence-sha256", "d" * 64,
+            "--business-date", "2026-12-28",
+            "--request-id", "align-pg16-2330-div",
+            "--actor", "m1-c",
+            "--reason", "stock dividend PG16 live test",
+        ]
+
+        # 1. Dry-run succeeds and writes 0 rows.
+        rc_dry, out_dry = align_cli.run_cli(argv, now=TEST_NOW)
+        self.assertEqual(rc_dry, 0, f"dry-run failed: {out_dry}")
+        self.assertFalse(out_dry["applied"])
+
+        # 2. --apply writes alignment event to PG16.
+        rc_apply, out_apply = align_cli.run_cli([*argv, "--apply"], now=TEST_NOW)
+        self.assertEqual(rc_apply, 0, f"--target pg --apply failed: {out_apply}")
+        self.assertTrue(out_apply["applied"])
+        self.assertFalse(out_apply["idempotent_replay"])
+        self.assertTrue(out_apply["can_resume_buys"])
+
+        # 3. Replay with same request_id is idempotent on PG16.
+        rc_replay, out_replay = align_cli.run_cli([*argv, "--apply"], now=TEST_NOW)
+        self.assertEqual(rc_replay, 0, f"replay failed: {out_replay}")
+        self.assertFalse(out_replay["applied"])
+        self.assertTrue(out_replay["idempotent_replay"])
+
+        with psycopg.connect(self.dsn) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM execution.broker_execution_events WHERE event_id = %s",
+                (out_apply["event_id"],),
+            ).fetchone()
+            self.assertEqual(row[0], 1)
+
+    def test_12_migrate_script_dry_run_idempotent_and_fractional_shares_fail_closed(self) -> None:
+        """CR r1 #7 + SA #4 live PG16 proof: preview rolls back, identical re-run succeeds, 10.7 shares fail closed."""
+        import psycopg
+
+        # 1. Preview (apply=False) copies, verifies, and rolls back leaving PG tables untouched.
+        sconn = self._seed_d1_7tables(end_paused=True, lease_state="idle")
+        try:
+            with psycopg.connect(self.dsn, autocommit=False) as pg_conn:
+                dry = migrate_and_verify_live_7tables(
+                    d1_query_fn=make_sqlite_query_fn(sconn),
+                    pg_conn=pg_conn,
+                    apply=False,
+                )
+            self.assertEqual(dry["status"], "DRY_RUN_VERIFIED_NOTHING_WRITTEN")
+            self.assertFalse(dry["applied"])
+            self.assertFalse(dry["ready_to_resume"])
+            with psycopg.connect(self.dsn) as pg_check:
+                obs_cnt = pg_check.execute("SELECT COUNT(*) FROM execution.live_account_observations_v1").fetchone()[0]
+                self.assertEqual(obs_cnt, 0)
+
+            # 2. First --apply writes; identical second --apply is idempotent.
+            with psycopg.connect(self.dsn, autocommit=False) as pg_conn:
+                first = migrate_and_verify_live_7tables(
+                    d1_query_fn=make_sqlite_query_fn(sconn),
+                    pg_conn=pg_conn,
+                    apply=True,
+                )
+            self.assertTrue(first["applied"])
+            with psycopg.connect(self.dsn, autocommit=False) as pg_conn:
+                rerun = migrate_and_verify_live_7tables(
+                    d1_query_fn=make_sqlite_query_fn(sconn),
+                    pg_conn=pg_conn,
+                    apply=True,
+                )
+            self.assertTrue(rerun["applied"])
+            self.assertEqual(rerun["status"], "VERIFIED_READY_FOR_CUTOVER")
+        finally:
+            sconn.close()
+
+        # 3. Fractional integer column (e.g. 10.7 shares in live_intake_orders_v1) fails closed.
+        sconn_frac = self._seed_d1_7tables(end_paused=True, lease_state="idle")
+        try:
+            # SQLite allows dynamic float storage in INTEGER columns; bypass conversion_immutable trigger via new row.
+            sconn_frac.execute("DROP TRIGGER IF EXISTS live_intake_orders_v1_conversion_immutable")
+            sconn_frac.execute("UPDATE live_intake_orders_v1 SET live_shares = 10.7")
+            sconn_frac.commit()
+            with psycopg.connect(self.dsn, autocommit=False) as pg_conn:
+                with self.assertRaises(CutoverVerificationError) as ctx_frac:
+                    migrate_and_verify_live_7tables(
+                        d1_query_fn=make_sqlite_query_fn(sconn_frac),
+                        pg_conn=pg_conn,
+                        apply=False,
+                    )
+                self.assertIn("non_integer_value:live_intake_orders_v1:live_shares", str(ctx_frac.exception))
+        finally:
+            sconn_frac.close()
 
 
 if __name__ == "__main__":

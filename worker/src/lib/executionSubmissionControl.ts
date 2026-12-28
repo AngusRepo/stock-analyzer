@@ -227,7 +227,16 @@ export async function executionSubmissionControl(
       const receipt = (isResume ? payload.resume_receipt : payload.receipt) as Record<string, unknown> | undefined
       if (kind === 'pause' && (payload.status !== 'live_submission_paused' || !receipt?.sha256
         || receipt.action !== 'pause' || payload.pause_confirmed === false)) {
-        return { status: 'unknown', reason: 'paper_return_unconfirmed_read_submission_state', controller: payload }
+        const reason = payload.reason_detail === 'pause_routing_unavailable'
+          ? 'pause_routing_unavailable'
+          : 'paper_return_unconfirmed_read_submission_state'
+        return {
+          status: 'unknown',
+          reason,
+          pause_confirmed: false,
+          ...(payload.pending_pause_retry === true ? { pending_pause_retry: true } : {}),
+          controller: payload,
+        }
       }
       if (isResume && (!receipt?.sha256 || receipt.action !== 'resume')) {
         return { status: 'unknown', reason: `${kind}_unconfirmed_read_submission_state`, controller: payload }

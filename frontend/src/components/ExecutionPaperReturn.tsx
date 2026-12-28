@@ -44,6 +44,8 @@ export type ExecutionSubmissionState = {
   status: string
   reason?: string | null
   durable_pause?: boolean
+  pause_confirmed?: boolean
+  pending_pause_retry?: boolean
   authorization_kind?: string | null
   trial_phase?: string | null
   receipt?: { sha256?: string; action?: string } | null
@@ -53,7 +55,8 @@ export type ExecutionSubmissionState = {
 
 export const EXECUTION_SUBMISSION_STATE_QUERY_KEY = ['execution', 'submission-state'] as const
 export const STOP_CONFIRMED_NOTICE = '已停止新 Live 買單與賣單；已送出的委託持續對帳。'
-export const STOP_UNCONFIRMED_NOTICE = '停止尚未確認，請重新讀取狀態。'
+export const STOP_UNCONFIRMED_NOTICE = '沒有停成（停止尚未確認）：設定暫時讀不到或寫入失敗，恢復連線後請再按一次停止。'
+export const STOP_RETRY_REMINDER_NOTICE = '提醒：先前按下停止沒有停成，KV 設定現已恢復，請立即再按一次停止。'
 export const TRIAL_AUTH_CHANGED_NOTICE = '試單授權內容已變更，已自動關閉確認視窗；請重新檢視最新授權上限後再決定是否開始試單。'
 export const TRIAL_BROKER_UNREADABLE_NOTICE = '券商讀不到：無法連線至券商或查詢逾時，請稍後重試。'
 
@@ -235,6 +238,7 @@ export function ExecutionPaperReturnBody({
   const effectiveConfirming = (confirmingTrial || confirmSnapshot != null) && !snapshotDrifted && !isAlreadyOpen
   const displayedConfirmSummary = confirmSnapshot ? confirmSnapshot.summary : trialSummary
   const effectiveNotice = snapshotDrifted ? TRIAL_AUTH_CHANGED_NOTICE : visibleNotice
+  const showPauseRetryReminder = !isError && !confirmed && data?.pending_pause_retry === true
   const brokerCheckBlocked = brokerCheckState != null && brokerCheckState.ok === false
   const confirmButtonDisabled = isStartingTrial || isCheckingBroker || brokerCheckBlocked || (onRetryBrokerCheck != null && brokerCheckState == null)
 
@@ -340,6 +344,15 @@ export function ExecutionPaperReturnBody({
           </div>
         </div>
       )}
+      {showPauseRetryReminder && (
+        <p
+          role="alert"
+          data-testid="execution-pause-retry-reminder"
+          className="mt-2 rounded border border-red-400/50 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200"
+        >
+          {STOP_RETRY_REMINDER_NOTICE}
+        </p>
+      )}
       {effectiveNotice && <p role="status" data-testid="execution-notice" className="mt-2 text-xs">{effectiveNotice}</p>}
     </div>
   )
@@ -418,6 +431,7 @@ export function ExecutionPaperReturn() {
           ...prev,
           ...result,
           durable_pause: true,
+          pending_pause_retry: false,
         }))
         setNotice(STOP_CONFIRMED_NOTICE)
       } else setNotice(STOP_UNCONFIRMED_NOTICE)

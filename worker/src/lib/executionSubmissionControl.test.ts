@@ -322,6 +322,38 @@ async function main() {
     assert.equal(mismatchReply.status, 'rejected')
     assert.equal(mismatchReply.reason, 'broker_ledger_alignment_required_before_resume')
     assert.deepEqual(mismatchReply.mismatches, [{ symbol: '2330', broker_shares: 600, ledger_shares: 1000 }])
+
+    // SA #1 (12/28): KV outage on pause preserves pause_routing_unavailable & pending_pause_retry.
+    const kvOutagePause = await executionSubmissionControl(
+      env,
+      pause,
+      reply({
+        status: 'live_submission_paused',
+        durable_pause: false,
+        receipt: null,
+        pause_confirmed: false,
+        pending_pause_retry: true,
+        reason_detail: 'pause_routing_unavailable',
+      }),
+    )
+    assert.equal(kvOutagePause.status, 'unknown')
+    assert.equal(kvOutagePause.reason, 'pause_routing_unavailable')
+    assert.equal(kvOutagePause.pause_confirmed, false)
+    assert.equal(kvOutagePause.pending_pause_retry, true)
+
+    // State read forwards pending_pause_retry after KV recovery so UI reminds Wei to stop again.
+    const recoveredState = await executionSubmissionControl(
+      env,
+      { kind: 'state' },
+      reply({
+        status: 'live_submission_open',
+        durable_pause: false,
+        pending_pause_retry: true,
+        receipt: { sha256: 'b'.repeat(64), action: 'resume' },
+      }),
+    )
+    assert.equal(recoveredState.status, 'live_submission_open')
+    assert.equal(recoveredState.pending_pause_retry, true)
   }
 }
 

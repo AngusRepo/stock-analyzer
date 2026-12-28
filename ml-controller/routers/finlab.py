@@ -1206,20 +1206,29 @@ def _with_execution_routing(fn, *, attempts: int = 1):
 @router.post("/execution/return-to-paper")
 def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
     """R17 one-click pause: no approval, stops new Live buys and sells, keeps reconciliation."""
+    from services.execution_submission_control import (
+        clear_pending_pause_retry,
+        record_unconfirmed_pause_failure,
+    )
+
     def _run() -> dict:
         control = D1SubmissionControl()
         try:
-            return control.pause(request_id=req.request_id, actor=req.actor, reason=req.reason)
+            result = control.pause(request_id=req.request_id, actor=req.actor, reason=req.reason)
+            clear_pending_pause_retry()
+            return result
         except SubmissionControlConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         except Exception:
-            # A lost write must never read as confirmed; the chain itself still reads paused.
+            # A lost write must never read as confirmed; alert & flag retry until durable pause succeeds.
+            record_unconfirmed_pause_failure(reason="pause_write_failed")
             return {
                 **control.state(
                     timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
                     max_attempts=UI_STATUS_MAX_ATTEMPTS,
                 ),
                 "pause_confirmed": False,
+                "pending_pause_retry": True,
                 "reason_detail": "paper_return_unconfirmed_read_submission_state",
             }
     try:
@@ -1228,6 +1237,8 @@ def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
     except HTTPException:
         raise
     except Exception:
+        # SA #1 (12/28): KV 全斷時不雙寫；明確回報沒有停成、立刻發 Discord、並標記待 KV 恢復後提醒再按一次停止。
+        record_unconfirmed_pause_failure(reason="pause_routing_unavailable")
         control = D1SubmissionControl()
         return {
             **control.state(
@@ -1235,7 +1246,8 @@ def return_to_paper_route(req: FinLabPaperReturnRequest) -> dict:
                 max_attempts=UI_STATUS_MAX_ATTEMPTS,
             ),
             "pause_confirmed": False,
-            "reason_detail": "paper_return_unconfirmed_read_submission_state",
+            "pending_pause_retry": True,
+            "reason_detail": "pause_routing_unavailable",
         }
 
 
@@ -1419,7 +1431,9 @@ def trial_preflight_status_live(*, env: Mapping[str, str] | None = None) -> dict
 
 @router.get("/execution/submission-state")
 def submission_state_route() -> dict:
-    def _run() -> dict:
+    from services.execution_submission_control import check_pending_pause_retry_on_recovery
+
+    def _read_state() -> dict:
         control = D1SubmissionControl()
         combined_fn = getattr(control, "state_with_trial_ui_status", None)
         if callable(combined_fn):
@@ -1435,10 +1449,17 @@ def submission_state_route() -> dict:
         if callable(ui_status_fn):
             return {**base, "trial_authorization": ui_status_fn()}
         return base
+
+    def _run_with_recovery_check() -> dict:
+        state_payload = _read_state()
+        if check_pending_pause_retry_on_recovery(state_payload=state_payload):
+            return {**state_payload, "pending_pause_retry": True}
+        return state_payload
+
     try:
-        return _with_execution_routing(_run)
+        return _with_execution_routing(_run_with_recovery_check)
     except Exception:
-        return _run()
+        return _read_state()
 
 
 @router.get("/execution/live-intents/{idempotency_key}")

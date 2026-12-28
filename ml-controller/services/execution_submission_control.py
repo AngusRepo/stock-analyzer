@@ -436,6 +436,60 @@ def build_trial_opened_alert_payload(
     }
 
 
+def build_pause_unconfirmed_alert_payload(
+    *,
+    reason: str,
+    at: datetime,
+) -> dict[str, Any]:
+    """SA #1 (12/28): Discord alert when one-click stop could not be persisted (e.g. KV outage)."""
+    tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "pause_routing_unavailable"))[:120]
+    description = "\n".join([
+        f"**原因：** `{safe_reason}`",
+        f"**時間：** {tw_stamp}",
+        "剛剛按下的一鍵停止**沒有停成**（尚未寫入正式停止紀錄）。",
+        "KV 設定讀不到期間系統自動 0 單（不送任何買賣委託），但 **KV 恢復後務必再按一次停止**。",
+    ])
+    return {
+        "embeds": [
+            {
+                "title": "⚠️ 實盤一鍵停止沒有停成 — KV 恢復後請再按一次停止",
+                "description": description,
+                "color": 0xED4245,
+                "footer": {"text": "StockVision · Live Submission Control (R17 / SA #1)"},
+            }
+        ]
+    }
+
+
+def build_pause_retry_reminder_alert_payload(
+    *,
+    failed_at: datetime,
+    reason: str,
+    at: datetime,
+) -> dict[str, Any]:
+    """SA #1 (12/28): Discord reminder after KV recovers when a prior stop failed and state is not durably paused."""
+    failed_tw = failed_at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
+    recovered_tw = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "pause_routing_unavailable"))[:120]
+    description = "\n".join([
+        f"**先前失敗時間：** {failed_tw}",
+        f"**先前失敗原因：** `{safe_reason}`",
+        f"**KV 恢復檢查時間：** {recovered_tw}",
+        "KV 設定現已恢復可讀，且目前資料庫尚未寫入永久停止紀錄；**請立即至頁面再按一次停止**。",
+    ])
+    return {
+        "embeds": [
+            {
+                "title": "🔔 KV 已恢復 — 請立即再按一次停止（先前停止沒有停成）",
+                "description": description,
+                "color": 0xF0B232,
+                "footer": {"text": "StockVision · Live Submission Control (R17 / SA #1)"},
+            }
+        ]
+    }
+
+
 def _send_discord_webhook(
     payload: dict[str, Any],
     *,
@@ -912,6 +966,165 @@ class SubmissionControlAlerter:
 
 
 _DEFAULT_ALERTER = SubmissionControlAlerter()
+
+
+class PendingPauseRetryTracker:
+    """SA #1 (12/28): Tracks an unconfirmed stop (e.g. during KV outage), sends immediate Discord
+    notification, and reminds Wei once KV recovers until a durable pause is confirmed."""
+
+    def __init__(
+        self,
+        *,
+        now: Callable[[], datetime] | None = None,
+        env: Mapping[str, str] | None = None,
+        sender: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._env = env
+        self._sender = sender
+        self._lock = threading.Lock()
+        self._pending: dict[str, Any] | None = None
+
+    def _dispatch(
+        self,
+        payload: dict[str, Any],
+        *,
+        reason: str,
+        day: str,
+        env: Mapping[str, str] | None = None,
+        sender: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> bool:
+        target_sender = sender if sender is not None else self._sender
+        try:
+            if target_sender is not None:
+                outcome = target_sender(payload)
+                return True if outcome is None else bool(outcome)
+            return _send_discord_webhook(
+                payload,
+                env=env if env is not None else self._env,
+                reason=reason,
+                trading_date=day,
+            )
+        except Exception as exc:
+            logger.error(
+                "[LiveSubmissionControl] pause retry Discord alert failed (reason=%s, trading_date=%s, error=%s)",
+                reason,
+                day,
+                exc.__class__.__name__,
+            )
+            return False
+
+    def record_failure(
+        self,
+        *,
+        reason: str,
+        now: datetime | None = None,
+        env: Mapping[str, str] | None = None,
+        sender: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> bool:
+        current = now if now is not None else self._now()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        safe_reason = str(reason or "pause_routing_unavailable").strip() or "pause_routing_unavailable"
+        with self._lock:
+            self._pending = {
+                "failed_at": current,
+                "reason": safe_reason,
+                "reminded": False,
+            }
+        payload = build_pause_unconfirmed_alert_payload(reason=safe_reason, at=current)
+        day = current.astimezone(TW).date().isoformat()
+        return self._dispatch(payload, reason=safe_reason, day=day, env=env, sender=sender)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._pending = None
+
+    def is_pending(self) -> bool:
+        with self._lock:
+            return self._pending is not None
+
+    def on_routing_recovered(
+        self,
+        *,
+        state_payload: Mapping[str, Any],
+        now: datetime | None = None,
+        env: Mapping[str, str] | None = None,
+        sender: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> bool:
+        """Called ONLY when KV routing read succeeded. Returns True while UI should remind Wei to stop again."""
+        receipt = state_payload.get("receipt") if isinstance(state_payload.get("receipt"), Mapping) else None
+        durably_paused = (
+            state_payload.get("status") == PAUSED
+            and state_payload.get("durable_pause") is True
+            and receipt is not None
+            and receipt.get("action") == "pause"
+            and bool(receipt.get("sha256"))
+        )
+        with self._lock:
+            if self._pending is None:
+                return False
+            if durably_paused:
+                self._pending = None
+                return False
+            should_remind = not bool(self._pending.get("reminded"))
+            failed_at = self._pending["failed_at"]
+            reason = str(self._pending["reason"])
+            if should_remind:
+                self._pending["reminded"] = True
+
+        if should_remind:
+            current = now if now is not None else self._now()
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=timezone.utc)
+            payload = build_pause_retry_reminder_alert_payload(
+                failed_at=failed_at,
+                reason=reason,
+                at=current,
+            )
+            day = current.astimezone(TW).date().isoformat()
+            sent = self._dispatch(payload, reason="pause_retry_reminder_after_kv_recovery", day=day, env=env, sender=sender)
+            if not sent:
+                with self._lock:
+                    if self._pending is not None and self._pending.get("failed_at") == failed_at:
+                        self._pending["reminded"] = False
+        return True
+
+
+_DEFAULT_PAUSE_RETRY_TRACKER = PendingPauseRetryTracker()
+
+
+def record_unconfirmed_pause_failure(
+    *,
+    reason: str = "pause_routing_unavailable",
+    now: datetime | None = None,
+    env: Mapping[str, str] | None = None,
+    sender: Callable[[dict[str, Any]], Any] | None = None,
+    tracker: PendingPauseRetryTracker | None = None,
+) -> bool:
+    target = tracker if tracker is not None else _DEFAULT_PAUSE_RETRY_TRACKER
+    return target.record_failure(reason=reason, now=now, env=env, sender=sender)
+
+
+def clear_pending_pause_retry(*, tracker: PendingPauseRetryTracker | None = None) -> None:
+    target = tracker if tracker is not None else _DEFAULT_PAUSE_RETRY_TRACKER
+    target.clear()
+
+
+def check_pending_pause_retry_on_recovery(
+    *,
+    state_payload: Mapping[str, Any],
+    now: datetime | None = None,
+    env: Mapping[str, str] | None = None,
+    sender: Callable[[dict[str, Any]], Any] | None = None,
+    tracker: PendingPauseRetryTracker | None = None,
+) -> bool:
+    target = tracker if tracker is not None else _DEFAULT_PAUSE_RETRY_TRACKER
+    return target.on_routing_recovered(state_payload=state_payload, now=now, env=env, sender=sender)
+
+
+def reset_pending_pause_retry_for_tests() -> None:
+    _DEFAULT_PAUSE_RETRY_TRACKER.clear()
 
 
 def notify_trial_degraded_sell(

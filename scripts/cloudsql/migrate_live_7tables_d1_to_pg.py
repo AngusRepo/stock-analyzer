@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Card #980: Atomic 7-table Live execution cutover backfill & verification (D1 -> PG16).
+"""LOCAL VERIFICATION TOOL ONLY — NOT FOR FORMAL PRODUCTION CUTOVER (Card #980 / SA #4).
 
-Transfers all 7 live control/ledger/intake/lease tables in one batch with:
+⚠️ DO NOT USE THIS SCRIPT FOR FORMAL PRODUCTION DATA MIGRATION.
+Formal 1/9 production cutover for these 7 tables runs together with all other `execution`
+tables through Card #958's unified export/import/parity pipeline. This script exists solely
+as an offline/local PG16 parity verification tool and UNCONDITIONALLY REFUSES connecting to
+any formal/production PostgreSQL database (requires local host + database name containing
+'test' + sentinel table `public._sv_parity_test_db_marker`, with no override).
+
+Local verification flow across all 7 live control/ledger/intake/lease tables:
   1. Fail-closed submission-paused precondition (verifies D1 live_submission_control_v1
      full hash chain AND confirms latest action == 'pause', plus live_intake_lease_v1 idle).
-  2. Atomic single-transaction insert into PostgreSQL `execution.*` while preserving ALL
-     PG triggers (never drops/disables triggers, never TRUNCATEs; verifies genesis seed row
+  2. Atomic single-transaction insert into local test PostgreSQL `execution.*` while preserving
+     ALL PG triggers (never drops/disables triggers, never TRUNCATEs; verifies genesis seed row
      and replays chained rows in strict sequence order).
   3. Readback verification BEFORE commit across all 7 tables comparing BOTH
      exact row count AND canonical content SHA-256 (fails closed on ANY mismatch before
-     reporting ready_to_resume=True).
+     reporting ready_to_resume=True). Defaults to preview (rolls back unless --apply is passed).
   4. Zero leakage of amounts, account numbers, SQL, bound params, or DSNs in reports/logs.
 """
 from __future__ import annotations
@@ -280,6 +287,42 @@ def _fetch_pg_table(cur: Any, spec: TableSpec) -> list[dict[str, Any]]:
     return normalize_table_rows(spec, raw)
 
 
+_ALLOWED_LOCAL_PG_HOSTS: frozenset[str] = frozenset({"", "localhost", "127.0.0.1", "::1"})
+
+
+def assert_local_test_pg_connection(pg_conn: Any) -> None:
+    """SA #4 hard guard (NO override): unconditionally refuse formal/production PG connections.
+
+    Blocks both direct remote hosts AND local Cloud SQL Auth Proxy tunnels pointed at a
+    formal database by requiring ALL THREE:
+      1. Localhost / Unix-socket host (when connection info exposes host).
+      2. `current_database()` contains 'test' (case-insensitive).
+      3. Sentinel table `public._sv_parity_test_db_marker` exists on the target DB.
+    """
+    info = getattr(pg_conn, "info", None)
+    if info is not None:
+        raw_host = str(getattr(info, "host", "") or "").strip()
+        if raw_host and raw_host.lower() not in _ALLOWED_LOCAL_PG_HOSTS and not raw_host.startswith("/"):
+            raise CutoverPreconditionError("formal_pg_connection_refused:non_local_host")
+        raw_db = str(getattr(info, "dbname", "") or "").strip()
+        if raw_db and "test" not in raw_db.lower():
+            raise CutoverPreconditionError("formal_pg_connection_refused:non_test_database")
+
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT current_database(), to_regclass('public._sv_parity_test_db_marker')")
+        row = cur.fetchone()
+    try:
+        pg_conn.rollback()
+    except Exception:
+        pass
+    db_name = str(row[0] or "").strip() if row else ""
+    marker = row[1] if row and len(row) > 1 else None
+    if "test" not in db_name.lower():
+        raise CutoverPreconditionError("formal_pg_connection_refused:non_test_database")
+    if not marker:
+        raise CutoverPreconditionError("formal_pg_connection_refused:missing_local_test_db_marker")
+
+
 def migrate_and_verify_live_7tables(
     *,
     d1_query_fn: D1QueryFn,
@@ -288,15 +331,21 @@ def migrate_and_verify_live_7tables(
     post_copy_hook: Callable[[Any], None] | None = None,
     apply: bool = True,
 ) -> dict[str, Any]:
-    """Copy all 7 live tables from D1 to PG `execution.*` and fail-closed verify parity.
+    """Copy all 7 live tables from local D1/SQLite export to a local test PG `execution.*` DB and verify parity.
+
+    LOCAL VERIFICATION ONLY (SA #4): refuses any formal/production PostgreSQL connection before
+    touching any table. Formal cutover runs via Card #958.
 
     Args:
-        d1_query_fn: Read-only query function `(sql, params) -> list[dict]` on execution D1.
-        pg_conn: Live psycopg 3 connection to target PG16 database.
+        d1_query_fn: Read-only query function `(sql, params) -> list[dict]` on execution D1/SQLite.
+        pg_conn: Live psycopg 3 connection to a local test PG16 database (with `_sv_parity_test_db_marker`).
         require_lease_idle: If True (default), refuse cutover while `live_intake_lease_v1` is `active`.
         post_copy_hook: Optional test hook executed after the copy and before readback verification
             (used in negative tests to inject row-count or content tampering and prove fail-closed).
     """
+    # 0. SA #4: Unconditionally refuse formal/production PG connections BEFORE any read/write.
+    assert_local_test_pg_connection(pg_conn)
+
     # 1. Read all 7 tables from D1 source and enforce pause/idle preconditions BEFORE any PG write.
     d1_rows_by_table: dict[str, list[dict[str, Any]]] = {}
     d1_sha_by_table: dict[str, str] = {}
@@ -443,7 +492,10 @@ def make_sqlite_query_fn(sqlite_conn: sqlite3.Connection) -> D1QueryFn:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Card #980: Copy & verify 7 live execution tables from local SQLite/D1 into PG16."
+        description=(
+            "LOCAL VERIFICATION ONLY (Card #980 / SA #4): Copy & verify 7 live execution tables "
+            "into a local test PG16 DB. Refuses formal/prod DBs; formal 1/9 cutover uses Card #958."
+        )
     )
     parser.add_argument("--sqlite-path", required=True, help="Source SQLite export of execution D1")
     parser.add_argument(

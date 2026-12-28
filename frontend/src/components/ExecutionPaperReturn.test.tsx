@@ -9,6 +9,7 @@ import {
   ExecutionPaperReturn,
   ExecutionPaperReturnBody,
   STOP_CONFIRMED_NOTICE,
+  STOP_RETRY_REMINDER_NOTICE,
   STOP_UNCONFIRMED_NOTICE,
   TRIAL_AUTH_CHANGED_NOTICE,
   TRIAL_BROKER_UNREADABLE_NOTICE,
@@ -585,4 +586,44 @@ test('PR #914 r5 F1/F2 sync: status label reflects conflict, not_started_sell_on
     )
     assert.ok(html.includes(expectedText), `expected status label to contain "${expectedText}", got: ${html}`)
   }
+})
+
+test('SA #1 (12/28): stop-unconfirmed notice says 沒有停成 and KV-recovery reminder prompts pressing stop again', () => {
+  assert.ok(STOP_UNCONFIRMED_NOTICE.includes('沒有停成'), 'unconfirmed stop notice must explicitly say 沒有停成')
+  assert.ok(STOP_RETRY_REMINDER_NOTICE.includes('再按一次停止'), 'retry reminder must tell Wei to press stop again')
+
+  const openNeedsRetry: ExecutionSubmissionState = {
+    status: 'live_submission_open',
+    reason: null,
+    durable_pause: false,
+    pending_pause_retry: true,
+    receipt: { action: 'resume', sha256: 'b'.repeat(64) },
+  }
+  const htmlRemind = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={openNeedsRetry}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-28T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(htmlRemind.includes('execution-pause-retry-reminder'), 'must render pause retry reminder after KV recovery')
+  assert.ok(htmlRemind.includes('再按一次停止'), 'must remind user to press stop again')
+
+  // Once durably paused, the retry reminder must not show.
+  const htmlConfirmed = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={{ ...STALE_PAUSED, pending_pause_retry: true }}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-28T01:06:12.000Z')}
+      isSubmitting={false}
+      notice={STOP_CONFIRMED_NOTICE}
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(!htmlConfirmed.includes('execution-pause-retry-reminder'), 'must hide retry reminder once durably paused')
 })

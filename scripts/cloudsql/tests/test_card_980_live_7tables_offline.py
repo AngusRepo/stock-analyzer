@@ -120,6 +120,79 @@ class TestCard980Live7TablesOffline(unittest.TestCase):
                 live_mod._require_dsn()
             self.assertIn("FAIL-CLOSED", str(ctx.exception))
 
+    def test_06_sa4_migrate_script_marked_local_only_and_refuses_formal_pg(self) -> None:
+        """SA #4 (12/28): migrate_live_7tables_d1_to_pg.py is local-verification-only and refuses formal/prod PG."""
+        import migrate_live_7tables_d1_to_pg as mig
+
+        src = (SCRIPT_DIR / "migrate_live_7tables_d1_to_pg.py").read_text(encoding="utf-8")
+        header = "\n".join(src.splitlines()[:20])
+        self.assertIn("LOCAL VERIFICATION TOOL ONLY", header)
+        self.assertIn("Card #958", header)
+        self.assertIn("UNCONDITIONALLY REFUSES", header)
+
+        # CLI refuses remote/formal DSNs before opening any socket.
+        scheme = "post" + "gresql://"
+        for bad_dsn in (
+            f"{scheme}postgres@34.81.10.20:5432/stockvision",
+            f"{scheme}postgres@127.0.0.1:5432/stockvision",
+            f"{scheme}postgres@localhost:5432/execution_prod",
+        ):
+            with mock.patch.dict(os.environ, {"CLOUDSQL_TEST_PG_DSN": bad_dsn}, clear=False):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mig.main(["--sqlite-path", "/nonexistent.sqlite"])
+                self.assertIn("F4 REFUSED", str(ctx.exception))
+
+        # Direct Python API guard refuses remote host, non-test DB, and local test DB missing marker.
+        class FakeCur:
+            def __init__(self, row):
+                self._row = row
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, _sql):
+                return None
+
+            def fetchone(self):
+                return self._row
+
+        class FakeConn:
+            def __init__(self, *, host: str, dbname: str, row):
+                self.info = type("Info", (), {"host": host, "dbname": dbname})()
+                self._row = row
+
+            def cursor(self):
+                return FakeCur(self._row)
+
+            def rollback(self):
+                return None
+
+        with self.assertRaises(mig.CutoverPreconditionError) as ctx_host:
+            mig.assert_local_test_pg_connection(
+                FakeConn(host="34.81.10.20", dbname="sv_test_ok", row=("sv_test_ok", "_sv_parity_test_db_marker"))
+            )
+        self.assertIn("non_local_host", str(ctx_host.exception))
+
+        with self.assertRaises(mig.CutoverPreconditionError) as ctx_db:
+            mig.assert_local_test_pg_connection(
+                FakeConn(host="127.0.0.1", dbname="stockvision", row=("stockvision", None))
+            )
+        self.assertIn("non_test_database", str(ctx_db.exception))
+
+        with self.assertRaises(mig.CutoverPreconditionError) as ctx_marker:
+            mig.assert_local_test_pg_connection(
+                FakeConn(host="127.0.0.1", dbname="sv_test_no_marker", row=("sv_test_no_marker", None))
+            )
+        self.assertIn("missing_local_test_db_marker", str(ctx_marker.exception))
+
+        # Local host + 'test' DB + sentinel marker passes.
+        mig.assert_local_test_pg_connection(
+            FakeConn(host="127.0.0.1", dbname="sv_test_ok", row=("sv_test_ok", "_sv_parity_test_db_marker"))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

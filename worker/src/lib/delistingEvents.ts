@@ -1,7 +1,6 @@
 import type { Bindings } from '../types'
-import { databaseForDataDomain } from './dataDomainRegistry'
-import { sendOperatorNotification, writeSystemLog } from './notify'
-import { paperExecutionDate, paperExecutionFetch } from './paperExecutionScope'
+import { resolveReportDeliveryChannel } from './reportDeliveryChannel'
+import { capturePaperNotification, paperExecutionDate, paperExecutionFetch } from './paperExecutionScope'
 
 /**
  * Delisting announcement classifier, FinLab controller fetcher, trigger gate,
@@ -372,6 +371,49 @@ export function delistingNotifyDedupKey(
   return `${DELISTING_NOTIFY_DEDUP_PREFIX}${symbol}:${eventType}:${twDate}`
 }
 
+async function deliverDelistingOperatorMessage(
+  env: {
+    LINE_CHANNEL_ACCESS_TOKEN?: string
+    LINE_USER_ID?: string
+    DISCORD_WEBHOOK_URL?: string
+  },
+  message: string,
+): Promise<'line' | 'discord' | 'not_sent:no_channel_configured'> {
+  const channel = resolveReportDeliveryChannel(env)
+  if (channel === 'line') {
+    if (capturePaperNotification('line', message)) return 'line'
+    if (!env.LINE_CHANNEL_ACCESS_TOKEN || !env.LINE_USER_ID) return 'not_sent:no_channel_configured'
+    try {
+      const res = await paperExecutionFetch('https://api.line.me/v2/bot/message/push', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
+        },
+        body: JSON.stringify({ to: env.LINE_USER_ID, messages: [{ type: 'text', text: message.slice(0, 4500) }] }),
+      })
+      return res.ok ? 'line' : 'not_sent:no_channel_configured'
+    } catch {
+      return 'not_sent:no_channel_configured'
+    }
+  }
+  if (channel === 'discord') {
+    if (capturePaperNotification('discord', message)) return 'discord'
+    if (!env.DISCORD_WEBHOOK_URL) return 'not_sent:no_channel_configured'
+    try {
+      await paperExecutionFetch(env.DISCORD_WEBHOOK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: message.slice(0, 1900) }),
+      })
+      return 'discord'
+    } catch {
+      return 'not_sent:no_channel_configured'
+    }
+  }
+  return 'not_sent:no_channel_configured'
+}
+
 /**
  * SPEC §B.5: Notify once per (symbol, event_type, twDate). Never throws so notification
  * outages cannot interrupt forced selling.
@@ -403,21 +445,7 @@ export async function notifyDelistingEventOnce(
       }),
       { expirationTtl: DELISTING_NOTIFY_TTL_SECONDS },
     )
-    const channel = await sendOperatorNotification(env, input.message)
-    await writeSystemLog(
-      databaseForDataDomain(env as Bindings, 'ops'),
-      input.level ?? (input.eventType === 'unsellable' ? 'warn' : 'info'),
-      'delisting-auto-sell',
-      input.message,
-      {
-        symbol: input.symbol,
-        name: input.name ?? input.symbol,
-        event_type: input.eventType,
-        trade_date: input.tradeDate,
-        channel,
-        ...(input.meta ?? {}),
-      },
-    ).catch(() => undefined)
+    const channel = await deliverDelistingOperatorMessage(env, input.message)
     return { sent: true, deduped: false, channel }
   } catch (error) {
     console.warn(`[Delisting] notifyDelistingEventOnce(${input.symbol}, ${input.eventType}) failed:`, error)
@@ -444,14 +472,7 @@ export async function notifyDelistingSourceFailureOnce(
       JSON.stringify({ trade_date: tradeDate, error: errorMessage.slice(0, 240), alerted_at: paperExecutionDate().toISOString() }),
       { expirationTtl: DELISTING_NOTIFY_TTL_SECONDS },
     )
-    await sendOperatorNotification(env, text)
-    await writeSystemLog(
-      databaseForDataDomain(env as Bindings, 'ops'),
-      'error',
-      'delisting-source',
-      text,
-      { trade_date: tradeDate, error: errorMessage.slice(0, 240) },
-    ).catch(() => undefined)
+    await deliverDelistingOperatorMessage(env, text)
     return { sent: true, deduped: false }
   } catch (error) {
     console.warn('[Delisting] notifyDelistingSourceFailureOnce failed:', error)

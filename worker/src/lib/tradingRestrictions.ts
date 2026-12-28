@@ -507,6 +507,50 @@ export function mergeAttentionAnnouncements(
  * `active` is NOT NULL, so `active = 1` (not COALESCE) keeps both closes on
  * idx_canonical_trading_restrictions_active instead of a table SCAN.
  */
+function prepareUpsertCanonicalRestriction(
+  marketDb: D1Database,
+  params: {
+    symbol: string
+    restrictionType: string
+    marketSegment: 'LISTED' | 'OTC'
+    startDate: string
+    endDate: string | null
+    source: string
+    sourceDate: string
+    title: string
+    sourceUrl: string
+    lineageJson: string
+  },
+): D1PreparedStatement {
+  return marketDb.prepare(`
+      INSERT INTO canonical_trading_restrictions (
+        symbol, restriction_type, market_segment, start_date, end_date, source,
+        source_date, title, source_url, lineage_json, active, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+      ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET
+        market_segment=excluded.market_segment,
+        start_date=excluded.start_date,
+        end_date=excluded.end_date,
+        title=excluded.title,
+        source_url=excluded.source_url,
+        lineage_json=excluded.lineage_json,
+        active=excluded.active,
+        updated_at=CURRENT_TIMESTAMP
+    `).bind(
+    params.symbol,
+    params.restrictionType,
+    params.marketSegment,
+    params.startDate,
+    params.endDate,
+    params.source,
+    params.sourceDate,
+    params.title,
+    params.sourceUrl,
+    params.lineageJson,
+  )
+}
+
 function reconcileStatements(
   marketDb: D1Database,
   tradeDate: string,
@@ -562,33 +606,18 @@ function reconcileStatements(
       period: snapshotModel ? null : { start: row.startDate, end: row.endDate },
       name: row.name,
     }
-    return marketDb.prepare(`
-      INSERT INTO canonical_trading_restrictions (
-        symbol, restriction_type, market_segment, start_date, end_date, source,
-        source_date, title, source_url, lineage_json, active, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-      ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET
-        market_segment=excluded.market_segment,
-        start_date=excluded.start_date,
-        end_date=excluded.end_date,
-        title=excluded.title,
-        source_url=excluded.source_url,
-        lineage_json=excluded.lineage_json,
-        active=excluded.active,
-        updated_at=CURRENT_TIMESTAMP
-    `).bind(
-      row.symbol,
-      type,
-      market,
-      row.startDate ?? tradeDate,
-      snapshotModel ? null : row.endDate,
+    return prepareUpsertCanonicalRestriction(marketDb, {
+      symbol: row.symbol,
+      restrictionType: type,
+      marketSegment: market,
+      startDate: row.startDate ?? tradeDate,
+      endDate: snapshotModel ? null : row.endDate,
       source,
-      snapshotModel ? tradeDate : (row.announcedDate ?? row.startDate ?? tradeDate),
-      `${type}:${row.symbol}${row.detail ? `:${row.detail}` : ''}`.slice(0, 240),
+      sourceDate: snapshotModel ? tradeDate : (row.announcedDate ?? row.startDate ?? tradeDate),
+      title: `${type}:${row.symbol}${row.detail ? `:${row.detail}` : ''}`.slice(0, 240),
       sourceUrl,
-      JSON.stringify(lineagePayload),
-    )
+      lineageJson: JSON.stringify(lineagePayload),
+    })
   })
   // Resumptions close the matching open halt with the exchange's own end date, whatever
   // year it started in; only symbols we hold open get a statement. They run before the
@@ -1902,33 +1931,18 @@ export async function refreshDelistingAnnouncements(
         market: row.market,
         subject: row.subject.slice(0, 400),
       })
-      statements.push(marketDb.prepare(`
-        INSERT INTO canonical_trading_restrictions (
-          symbol, restriction_type, market_segment, start_date, end_date, source,
-          source_date, title, source_url, lineage_json, active, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-        ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET
-          market_segment=excluded.market_segment,
-          start_date=excluded.start_date,
-          end_date=excluded.end_date,
-          title=excluded.title,
-          source_url=excluded.source_url,
-          lineage_json=excluded.lineage_json,
-          active=excluded.active,
-          updated_at=CURRENT_TIMESTAMP
-      `).bind(
-        row.symbol,
-        'delisting',
+      statements.push(prepareUpsertCanonicalRestriction(marketDb, {
+        symbol: row.symbol,
+        restrictionType: 'delisting',
         marketSegment,
-        row.announcementDate,
-        null,
-        DELISTING_RESTRICTION_SOURCE,
-        row.announcementDate,
+        startDate: row.announcementDate!,
+        endDate: null,
+        source: DELISTING_RESTRICTION_SOURCE,
+        sourceDate: row.announcementDate!,
         title,
-        DELISTING_SOURCE_URL,
-        lineage,
-      ))
+        sourceUrl: DELISTING_SOURCE_URL,
+        lineageJson: lineage,
+      }))
     }
 
     for (let i = 0; i < statements.length; i += 50) {

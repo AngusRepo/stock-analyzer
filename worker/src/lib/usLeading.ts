@@ -36,7 +36,8 @@ export interface FredApiFetchDeps {
 
 export interface USLeadingRunOptions {
   fredDeps?: FredApiFetchDeps
-  onFredResult?: (result: FredHySpreadFetchResult) => void
+  /** Called once per real fetch, before the quote-readiness check, so a missing US quote cannot hide the FRED outcome. */
+  onFredResult?: (result: FredHySpreadFetchResult, twDate: string, nowMs: number) => void
 }
 
 interface USSignal {
@@ -313,6 +314,51 @@ export function isReadyUSSignal(signal: any, date: string, now = paperExecutionN
     }))
 }
 
+function twDateFromIso(iso: unknown): string | null {
+  if (typeof iso !== 'string' || !iso.trim()) return null
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return null
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
+}
+
+/**
+ * SA #3 (12/28): when 06:30 already succeeded on official FRED API (persisted into KV for today)
+ * but a later same-day retry encounters a FRED failure, reuse morning's official value so the
+ * failed retry never overwrites today's morning data. Strictly requires fetched_at TW date === today
+ * (never carries forward yesterday's observation).
+ */
+async function readSameDayOfficialFredFromKv(
+  kv: Bindings['KV'] | undefined,
+  today: string,
+): Promise<FredHySpreadObservation | null> {
+  if (!kv) return null
+  try {
+    const raw = await kv.get('market:credit:hy_oas:latest', 'json') as Record<string, unknown> | null
+    if (!raw || typeof raw !== 'object') return null
+    if (raw.source !== 'fred:api') return null
+    if (twDateFromIso(raw.fetched_at) !== today) return null
+    const value = typeof raw.value === 'number' ? raw.value : NaN
+    const prevValue = typeof raw.prev_value === 'number' ? raw.prev_value : NaN
+    const observedAt = typeof raw.observation_date === 'string' ? raw.observation_date : ''
+    const obsMs = parseIsoUtcMs(observedAt)
+    const todayMs = parseIsoUtcMs(today)
+    if (
+      !Number.isFinite(value) || !Number.isFinite(prevValue)
+      || value < HY_OAS_MIN_VALUE || value > HY_OAS_MAX_VALUE
+      || prevValue < HY_OAS_MIN_VALUE || prevValue > HY_OAS_MAX_VALUE
+      || Math.abs(Math.round((value - prevValue) * 10_000) / 10_000) > HY_OAS_MAX_ABS_CHANGE
+      || obsMs == null || todayMs == null
+    ) {
+      return null
+    }
+    const ageDays = (todayMs - obsMs) / 86_400_000
+    if (ageDays < -1 || ageDays > HY_OAS_MAX_AGE_DAYS) return null
+    return { value, prevValue, observedAt }
+  } catch {
+    return null
+  }
+}
+
 export async function fetchAndStoreUSLeading(env: Bindings, options?: USLeadingRunOptions): Promise<USSignal | null> {
   const date = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   return runPremarketEvidenceStage(env, date, 'us-leading', async () => {
@@ -339,7 +385,10 @@ async function produceUSLeading(
     fetchYahooMA5('%5ESOX'),       // SOX 5日均線
     fetchHYSpreadFromFredApi(env.FRED_API_KEY, options?.fredDeps),
   ])
-  const hy = hyResult.data
+  options?.onFredResult?.(hyResult, today, paperExecutionNow())
+  const sameDayMorningHy = hyResult.data ? null : await readSameDayOfficialFredFromKv(env.KV, today)
+  const hy = hyResult.data ?? sameDayMorningHy
+  const effectiveHySource: HySpreadSource = hy ? 'fred_api' : hyResult.source
 
   const soxReturn = sox ? (sox.close - sox.prevClose) / sox.prevClose : null
   const tsmReturn = tsm ? (tsm.close - tsm.prevClose) / tsm.prevClose : null
@@ -374,7 +423,7 @@ async function produceUSLeading(
     gspc_close: gspc?.close ?? null, gspc_return: gspcReturn,
     dxy_close: dxy?.close ?? null, dxy_return: dxyReturn,
     hy_spread: hy?.value ?? null, hy_spread_chg: hySpreadChg,
-    hy_source: hyResult.source,
+    hy_source: effectiveHySource,
     vix_close: vix?.close ?? null,
     sentiment,
   }
@@ -394,7 +443,7 @@ async function produceUSLeading(
         tsm_close=excluded.tsm_close, tsm_return=excluded.tsm_return, tsm_premium=excluded.tsm_premium,
         gspc_close=excluded.gspc_close, gspc_return=excluded.gspc_return,
         dxy_close=excluded.dxy_close, dxy_return=excluded.dxy_return,
-        hy_spread=excluded.hy_spread, hy_spread_chg=excluded.hy_spread_chg,
+        hy_spread=COALESCE(excluded.hy_spread, us_market_signals.hy_spread), hy_spread_chg=COALESCE(excluded.hy_spread_chg, us_market_signals.hy_spread_chg),
         vix_close=excluded.vix_close, sentiment=excluded.sentiment, created_at=CURRENT_TIMESTAMP,
         us_session_date=excluded.us_session_date, available_at=excluded.available_at, source_times=excluded.source_times
     `).bind(today, signal.sox_close, signal.sox_return, signal.sox_ma5,
@@ -410,13 +459,11 @@ async function produceUSLeading(
   // 存 KV（供 Screener/Debate 快速讀取）
   await env.KV.put(`us:leading:${today}`, JSON.stringify(signal), { expirationTtl: 86400 })
 
-  options?.onFredResult?.(hyResult)
-
   const summary = [
     sox ? `SOX ${soxReturn! >= 0 ? '+' : ''}${((soxReturn ?? 0) * 100).toFixed(1)}%` : null,
     gspc ? `S&P ${gspcReturn! >= 0 ? '+' : ''}${((gspcReturn ?? 0) * 100).toFixed(1)}%` : null,
     vix ? `VIX ${vix.close.toFixed(1)}` : null,
-    hy ? `HY ${(hy.value * 100).toFixed(0)}bps (${hyResult.source})` : 'HY none',
+    hy ? `HY ${(hy.value * 100).toFixed(0)}bps (${effectiveHySource})` : 'HY none',
     `→ ${sentiment}`,
   ].filter(Boolean).join(' | ')
   console.log(`[USLeading] ${summary}`)

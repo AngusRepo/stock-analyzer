@@ -130,6 +130,19 @@ export interface ResolvedCreditStress {
   proxy5dPct: number | null
   source: string | null
   sourceDate: string | null
+  /**
+   * SA #1 (12/28): true when displaying a prior official FRED value because today's FRED fetch failed
+   * or did not update for the latest session. Homepage must show 「今天沒更新，資料日 YYYY-MM-DD」,
+   * and Fear & Greed / Hedge Sentiment must treat credit stress as missing (never score stale OAS).
+   */
+  isStalePriorOfficial: boolean
+}
+
+export interface ResolveCreditStressOptions {
+  /** Latest session TW date (e.g. latest market risk / US signal date). */
+  latestSessionDate?: string | null
+  /** True when today's FRED fetch is known to have failed (e.g. null hy_spread on latest signal or today's alert marker). */
+  fredFailedToday?: boolean
 }
 
 export interface CreditKvStore {
@@ -223,6 +236,14 @@ export function shiftIsoDate(isoDate: string, deltaDays: number): string {
   const ms = parseIsoUtcMs(isoDate)
   if (ms == null) return isoDate
   return new Date(ms + deltaDays * 86_400_000).toISOString().slice(0, 10)
+}
+
+/** Convert an ISO timestamp string to its Taipei (UTC+8) calendar date YYYY-MM-DD. */
+export function twDateFromIsoTimestamp(iso: string | null | undefined): string | null {
+  if (typeof iso !== 'string' || !iso.trim()) return null
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return null
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
 }
 
 function isWithinFreshnessWindow(observationDate: string, today: string, maxDays = CREDIT_FRESHNESS_DAYS): boolean {
@@ -568,7 +589,8 @@ export async function maybeSendFredApiFailureAlert(
       const existing = await kv.get(dedupKey)
       if (existing) return 'deduped'
     } catch {
-      // Proceed cautiously if read fails? Actually avoid spamming on KV outage, or fail closed.
+      // Unknown dedup state: do not send, so a KV outage cannot page on every run.
+      console.warn('[credit-alert] dedup marker read failed; FRED alert not sent')
       return 'send_failed'
     }
   }
@@ -721,27 +743,43 @@ export async function finalizeCreditSpreadHomepage(
   let fredAlert: CreditAlertStatus = 'none'
 
   if (params.fred.source === 'fred_api' && params.fred.data) {
-    const written = await writeCreditHyOasFromFredApi(env, params.fred.data, params.todayTw, nowMs)
-    if (written.status === 'ok') {
+    // Cached replay (attempts === 0): preserve today's existing morning KV record without rewriting fetched_at.
+    const existingSameDay = params.fred.attempts === 0 ? await readCreditHyOas(env.KV) : null
+    if (existingSameDay && twDateFromIsoTimestamp(existingSameDay.fetched_at) === params.todayTw) {
       oasStatus = 'ok'
-      oasRecord = written.record
+      oasRecord = existingSameDay
     } else {
-      reasons.push(written.reason)
+      const written = await writeCreditHyOasFromFredApi(env, params.fred.data, params.todayTw, nowMs)
+      if (written.status === 'ok') {
+        oasStatus = 'ok'
+        oasRecord = written.record
+      } else {
+        reasons.push(written.reason)
+      }
     }
   } else {
-    const fredReason = sanitizeCreditFreeReasonCode(params.fred.reason ?? 'fred_fetch_error')
-    reasons.push(fredReason)
-    fredAlert = await maybeSendFredApiFailureAlert(
-      env,
-      {
-        todayTw: params.todayTw,
-        fredReason,
-        attempts: params.fred.attempts,
-        proxySucceeded: params.proxy.status === 'ok',
-        proxyReason: params.proxy.status === 'failed' ? params.proxy.reason : null,
-      },
-      deps,
-    )
+    // SA #3 (12/28): if 06:30 already succeeded today, a later retry failure must neither
+    // overwrite morning's KV record nor emit a false FRED failure alert.
+    const existingSameDay = await readCreditHyOas(env.KV)
+    if (existingSameDay && twDateFromIsoTimestamp(existingSameDay.fetched_at) === params.todayTw) {
+      oasStatus = 'ok'
+      oasRecord = existingSameDay
+      fredAlert = 'none'
+    } else {
+      const fredReason = sanitizeCreditFreeReasonCode(params.fred.reason ?? 'fred_fetch_error')
+      reasons.push(fredReason)
+      fredAlert = await maybeSendFredApiFailureAlert(
+        env,
+        {
+          todayTw: params.todayTw,
+          fredReason,
+          attempts: params.fred.attempts,
+          proxySucceeded: params.proxy.status === 'ok',
+          proxyReason: params.proxy.status === 'failed' ? params.proxy.reason : null,
+        },
+        deps,
+      )
+    }
   }
 
   if (params.proxy.status === 'failed') {
@@ -808,9 +846,21 @@ export function resolveCreditStress(
   d1Signal: CreditD1HySignal | null | undefined,
   proxyRecord: CreditProxyRecord | null | undefined,
   today: string,
+  options?: ResolveCreditStressOptions,
 ): ResolvedCreditStress {
+  const latestSessionDate = typeof options?.latestSessionDate === 'string' && parseIsoUtcMs(options.latestSessionDate) != null
+    ? options.latestSessionDate
+    : null
+  const fredFailedToday = Boolean(options?.fredFailedToday)
+
   const apiFresh = isValidCreditHyOasRecord(oasRecord)
     && isWithinFreshnessWindow(oasRecord.observation_date, today, CREDIT_FRESHNESS_DAYS)
+  const oasFetchedTwDate = apiFresh ? twDateFromIsoTimestamp(oasRecord.fetched_at) : null
+  const oasUpdatedToday = oasFetchedTwDate === today
+  const oasStale = apiFresh && !oasUpdatedToday && (
+    fredFailedToday
+    || (latestSessionDate != null && (oasFetchedTwDate == null || oasFetchedTwDate < latestSessionDate))
+  )
 
   const d1Spread = d1Signal?.hySpread
   const d1Valid = typeof d1Spread === 'number' && Number.isFinite(d1Spread)
@@ -821,7 +871,41 @@ export function resolveCreditStress(
   const d1Source = typeof d1Signal?.source === 'string' && d1Signal.source.trim().length > 0
     ? d1Signal.source
     : 'd1_hy_spread'
+  const d1UpdatedToday = d1Date === today
+  const d1Stale = d1Valid && !d1UpdatedToday && (
+    fredFailedToday
+    || (latestSessionDate != null && (d1Date == null || d1Date < latestSessionDate))
+  )
 
+  // 1. Fresh official FRED API KV (updated for current session)
+  if (apiFresh && !oasStale) {
+    return {
+      mode: 'oas',
+      hySpread: oasRecord.value,
+      hySpreadChange: oasRecord.change,
+      proxy20dPct: null,
+      proxy5dPct: null,
+      source: oasRecord.source,
+      sourceDate: oasRecord.observation_date,
+      isStalePriorOfficial: false,
+    }
+  }
+
+  // 2. Fresh D1 official HY OAS (updated for current session)
+  if (d1Valid && !d1Stale) {
+    return {
+      mode: 'oas',
+      hySpread: d1Spread,
+      hySpreadChange: d1Change,
+      proxy20dPct: null,
+      proxy5dPct: null,
+      source: d1Source,
+      sourceDate: d1Date,
+      isStalePriorOfficial: false,
+    }
+  }
+
+  // 3. Prior official FRED API KV within 7d (display-only with explicit stale notice, never scored)
   if (apiFresh) {
     return {
       mode: 'oas',
@@ -831,9 +915,11 @@ export function resolveCreditStress(
       proxy5dPct: null,
       source: oasRecord.source,
       sourceDate: oasRecord.observation_date,
+      isStalePriorOfficial: true,
     }
   }
 
+  // 4. Prior official D1 HY OAS within lookback (display-only with explicit stale notice, never scored)
   if (d1Valid) {
     return {
       mode: 'oas',
@@ -843,9 +929,11 @@ export function resolveCreditStress(
       proxy5dPct: null,
       source: d1Source,
       sourceDate: d1Date,
+      isStalePriorOfficial: true,
     }
   }
 
+  // 5. Yahoo HYG/IEI proxy fallback (display-only, never enters hySpread or scores)
   const proxyFresh = isValidCreditProxyRecord(proxyRecord)
     && isWithinFreshnessWindow(proxyRecord.observation_date, today, CREDIT_FRESHNESS_DAYS)
   if (proxyFresh) {
@@ -857,6 +945,7 @@ export function resolveCreditStress(
       proxy5dPct: proxyRecord.proxy_5d_pct,
       source: proxyRecord.source,
       sourceDate: proxyRecord.observation_date,
+      isStalePriorOfficial: false,
     }
   }
 
@@ -868,5 +957,6 @@ export function resolveCreditStress(
     proxy5dPct: null,
     source: null,
     sourceDate: null,
+    isStalePriorOfficial: false,
   }
 }

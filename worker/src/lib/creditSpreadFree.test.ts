@@ -301,6 +301,7 @@ test('12/28 #4 + #6: resolveCreditStress uses fred:api, rejects fred:fredgraph_c
     proxy5dPct: null,
     source: 'fred:api',
     sourceDate: '2026-12-07',
+    isStalePriorOfficial: false,
   })
 
   // 2. Legacy fred:fredgraph_csv is rejected -> falls back to D1 / proxy
@@ -327,6 +328,7 @@ test('12/28 #4 + #6: resolveCreditStress uses fred:api, rejects fred:fredgraph_c
     proxy5dPct: 0.25,
     source: 'yahoo:HYG/IEI',
     sourceDate: '2026-12-08',
+    isStalePriorOfficial: false,
   })
 
   // 6. All expired / missing -> all null
@@ -453,6 +455,73 @@ test('12/28 #4 + #6 + W2: Homepage builders render fred:api label and keep proxy
 
   assert.equal(formatCreditProxyText(null, -0.18), '信用代理（HYG/IEI 5 日）-0.18%')
   assert.equal(formatCreditProxyText(null, null), null)
+
+  // Scenario 3 (SA #1): FRED failed today -> prior official OAS within 7d is displayed with explicit
+  // 「今天沒更新，資料日 YYYY-MM-DD」 AND MUST NOT enter Fear & Greed (marked missing, scored on remaining 5,
+  // missingCount=1 / missingSummary='少 1 項') or Hedge Sentiment numerical score!
+  const staleCredit = resolveCreditStress(VALID_OAS_RECORD, null, VALID_PROXY_RECORD, '2026-12-11', {
+    latestSessionDate: '2026-12-11',
+    fredFailedToday: true,
+  })
+  assert.equal(staleCredit.mode, 'oas')
+  assert.equal(staleCredit.hySpread, 3.63)
+  assert.equal(staleCredit.sourceDate, '2026-12-07')
+  assert.equal(staleCredit.isStalePriorOfficial, true)
+
+  const staleEffectiveUs = buildEffectiveUsSignal(rawUsMarketSignal, staleCredit)
+  const staleFg = buildFearGreedIndex({ row, canonicalOverview: null, regimeContext, usSignal: staleEffectiveUs })
+  const staleHf = buildHedgeSentimentFactors({ row, regimeContext, usSignal: staleEffectiveUs })
+  const staleHs = buildHedgeSentiment({ row, regimeContext, usSignal: staleEffectiveUs, factors: staleHf })
+
+  const staleFgCredit = staleFg.factors.find((f) => f.id === 'credit_stress')!
+  assert.equal(staleFgCredit.status, 'missing', 'SA #1: stale credit_stress must be marked missing')
+  assert.equal(staleFgCredit.score, null, 'SA #1: stale HY OAS must NEVER be scored in Fear & Greed')
+  assert.equal(staleFgCredit.value, '高收益債利差 3.63%（今天沒更新，資料日 2026-12-07）')
+  assert.equal((staleFgCredit as any).staleNotice, '今天沒更新，資料日 2026-12-07')
+  assert.ok(staleFgCredit.detail.includes('今天沒更新，資料日 2026-12-07'))
+  assert.deepEqual(staleFg.missingFactors, ['credit_stress'])
+  assert.equal(staleFg.missingCount, 1)
+  assert.equal(staleFg.activeFactorCount, 5)
+  assert.equal(staleFg.totalFactorCount, 6)
+  assert.equal(staleFg.missingSummary, '少 1 項')
+  assert.equal(staleFg.score, withNothing.fg.score, 'SA #1: Fear & Greed score must equal exact average of remaining 5 components')
+  assert.equal(staleHs.score, withNothing.hs.score, 'SA #1: Hedge Sentiment score must exclude stale HY OAS')
+  const staleHfHy = staleHf.find((f) => f.id === 'hy_spread')!
+  assert.equal(staleHfHy.value, '3.63%（今天沒更新，資料日 2026-12-07）')
+  assert.equal(staleHfHy.raw_value, null)
+
+  // Scenario 4 (SA #1): Weekend/holiday when Friday FRED SUCCEEDED (fetched Friday, observation_date Friday) -> NOT stale!
+  const fridayOas: CreditHyOasRecord = {
+    ...VALID_OAS_RECORD,
+    observation_date: '2026-12-11',
+    fetched_at: '2026-12-10T22:30:00.000Z', // TW date 2026-12-11
+  }
+  const saturdayView = resolveCreditStress(fridayOas, null, VALID_PROXY_RECORD, '2026-12-12', {
+    latestSessionDate: '2026-12-11',
+    fredFailedToday: false,
+  })
+  assert.equal(saturdayView.isStalePriorOfficial, false, 'Weekend view of Friday successful FRED fetch must stay fresh')
+
+  // Scenario 5 (SA #1): US holiday on Monday (FRED succeeded Monday morning, latest observation_date is Friday) -> NOT stale!
+  const mondayHolidayOas: CreditHyOasRecord = {
+    ...VALID_OAS_RECORD,
+    observation_date: '2026-12-11',
+    fetched_at: '2026-12-13T22:30:00.000Z', // TW date 2026-12-14
+  }
+  const mondayView = resolveCreditStress(mondayHolidayOas, null, VALID_PROXY_RECORD, '2026-12-14', {
+    latestSessionDate: '2026-12-14',
+    fredFailedToday: false,
+  })
+  assert.equal(mondayView.isStalePriorOfficial, false, 'Monday successful FRED fetch returning Friday US obs must stay fresh')
+
+  // Scenario 6 (SA #1): D1 lookback fallback on FRED failure day -> also marked stale prior official
+  const d1PriorFallback = resolveCreditStress(null, { date: '2026-12-10', hySpread: 3.55, hySpreadChange: 0.04, source: 'us_market_signals.hy_spread' }, VALID_PROXY_RECORD, '2026-12-11', {
+    latestSessionDate: '2026-12-11',
+    fredFailedToday: true,
+  })
+  assert.equal(d1PriorFallback.mode, 'oas')
+  assert.equal(d1PriorFallback.isStalePriorOfficial, true)
+  assert.equal(d1PriorFallback.sourceDate, '2026-12-10')
 })
 
 // ─── 12/28 #7: Alerts (FRED daily dedup after send + Yahoo 3 consecutive trading days) ──
@@ -630,7 +699,7 @@ test('12/28 #8: sanitizeCreditFreeReasonCode & scrubCreditLogText strip URLs and
   )
   assert.ok(!scrubbed.includes('MY_SECRET_99'))
   assert.ok(!scrubbed.includes('https://'))
-  assert.ok(!scrubbed.includes('api.stlouisfed.org'))
+  assert.ok(!/stlouisfed/i.test(scrubbed))
 })
 
 // ─── End-to-end us-leading handler integration tests ────────────────────────
@@ -665,6 +734,8 @@ async function runUsLeadingHandlerScenario(opts: {
   throwOnCreditKvPut?: boolean
   onPremarketChainAccess?: () => void
   seedCreditKv?: boolean
+  quotesDown?: boolean
+  runs?: number
 }) {
   const f = l4NativeFixture()
   const originalFetch = globalThis.fetch
@@ -717,6 +788,7 @@ async function runUsLeadingHandlerScenario(opts: {
           ? opts.usLeadingFredApiRespond(url, init)
           : Response.json(FRED_API_FIXTURE)
       }
+      if (opts.quotesDown) return new Response('rate limited', { status: 429 })
       if (url.includes('%5EVIX')) return Response.json(usLeadingChart(makeUsLeadingBars('08:00'), [18, 19, 21]))
       return Response.json(usLeadingChart(makeUsLeadingBars('14:30'), [100, 101, 102]))
     }
@@ -725,7 +797,7 @@ async function runUsLeadingHandlerScenario(opts: {
     const discordBodies: string[] = []
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
-      if (url.includes('api.stlouisfed.org') || url.includes('fredgraph.csv')) {
+      if (/stlouisfed|fredgraph/i.test(url)) {
         throw new Error(`creditSpreadFree must NEVER fetch FRED directly: ${url}`)
       }
       if (opts.discordWebhookUrl && url === opts.discordWebhookUrl) {
@@ -733,7 +805,7 @@ async function runUsLeadingHandlerScenario(opts: {
         discordBodies.push(String(parsed.content ?? ''))
         return opts.discordRespond
           ? opts.discordRespond(url, init)
-          : new Response('', { status: 204 })
+          : new Response(null, { status: 204 })
       }
       if (url.includes('/HYG?') || url.includes('/IEI?')) {
         creditYahooRequests.push({ url, init })
@@ -752,10 +824,20 @@ async function runUsLeadingHandlerScenario(opts: {
       },
     }
     const taskMap = buildAdminWorkerDomainTaskMap(c, {} as TriggerDeps)
-    const result = (await withPaperExecutionScope(f.ports, () => taskMap['us-leading']())).result
+    let result: any
+    let error: unknown = null
+    for (let run = 0; run < (opts.runs ?? 1); run++) {
+      try {
+        result = (await withPaperExecutionScope(f.ports, () => taskMap['us-leading']())).result
+      } catch (e) {
+        if (!opts.quotesDown) throw e
+        error = e
+      }
+    }
     await Promise.all(waitUntilPromises)
     return {
       result,
+      error,
       fredApiFetchCount,
       creditYahooRequests,
       discordBodies,
@@ -891,7 +973,7 @@ test('12/28 E2E: single FRED API fetch writes both us:leading + D1 + homepage KV
   ].join('\n')
   assert.ok(!allOutputs.includes(secretKey), `FRED API key leaked: ${allOutputs}`)
   assert.ok(!allOutputs.includes('api_key='), `api_key param leaked: ${allOutputs}`)
-  assert.ok(!allOutputs.includes('api.stlouisfed.org'), `FRED URL leaked: ${allOutputs}`)
+  assert.ok(!/stlouisfed/i.test(allOutputs), `FRED URL leaked: ${allOutputs}`)
   assert.ok(!allOutputs.includes('https://'), `URL leaked: ${allOutputs}`)
 
   // 4. Slow Yahoo proxy must NOT block ensurePremarketEventChain
@@ -925,4 +1007,133 @@ test('12/28 E2E: single FRED API fetch writes both us:leading + D1 + homepage KV
   const storedUsLeading = JSON.parse(sNonBlocking.usLeadingKvRaw!)
   assert.equal(storedUsLeading.hy_source, 'fred_api')
   assert.equal(storedUsLeading.credit_free, undefined)
+})
+
+test('12/28 #4 + #7: missing US quotes still fail the task, but never hide the FRED alert or the homepage OAS record', async () => {
+  const dates25 = makeTradingDates(25)
+  const creditYahooRespond = (url: string) => Response.json(buildYahooEtfFixture({
+    symbol: url.includes('/HYG?') ? 'HYG' : 'IEI', dates: dates25, adjCloses: dates25.map((_, i) => 80 + i * 0.05),
+  }))
+  const base = { fredApiKey: 'key-quotes-down', discordWebhookUrl: 'https://discord.invalid/hook-quotes', creditYahooRespond, quotesDown: true }
+
+  const fredDown = await runUsLeadingHandlerScenario({
+    ...base, usLeadingFredApiRespond: () => new Response('down', { status: 503 }),
+  })
+  assert.match(String(fredDown.error), /premarket_wait:us-leading_missing_or_stale/)
+  assert.equal(fredDown.fredApiFetchCount, 3)
+  assert.equal(fredDown.discordBodies.length, 1)
+  assert.match(fredDown.discordBodies[0], /fred_http_503，嘗試 3 次.*今天盤前的利差是空的/)
+  assert.equal(fredDown.usLeadingKvRaw, null)
+
+  const fredOk = await runUsLeadingHandlerScenario(base)
+  assert.match(String(fredOk.error), /premarket_wait:us-leading_missing_or_stale/)
+  assert.equal(fredOk.discordBodies.length, 0)
+  assert.equal(JSON.parse(fredOk.oasKvRaw!).value, 3.63)
+  assert.equal(fredOk.usLeadingKvRaw, null)
+})
+
+test('12/28 #7: rerunning us-leading the same day after a FRED failure sends one alert and does not refetch FRED', async () => {
+  const s = await runUsLeadingHandlerScenario({
+    fredApiKey: 'key-rerun', discordWebhookUrl: 'https://discord.invalid/hook-rerun', runs: 3,
+    creditYahooRespond: () => new Response('limited', { status: 503 }),
+    usLeadingFredApiRespond: () => new Response('limited', { status: 429 }),
+  })
+  assert.equal(s.fredApiFetchCount, 3)
+  assert.equal(s.discordBodies.length, 1)
+})
+
+test('SA #3: 06:30 FRED succeeded (even if quotes failed), later retry FRED fails -> 0 alert and morning data is NEVER overwritten', async () => {
+  const dates25 = makeTradingDates(25)
+  const yahooOk = (url: string) => Response.json(buildYahooEtfFixture({
+    symbol: url.includes('/HYG?') ? 'HYG' : 'IEI',
+    dates: dates25,
+    adjCloses: dates25.map((_, i) => (url.includes('/HYG?') ? 76 + i * 0.05 : 114 + i * 0.02)),
+  }))
+
+  const f = l4NativeFixture()
+  const originalFetch = globalThis.fetch
+  const waitUntilPromises: Promise<unknown>[] = []
+  setFredApiSleepForTest(async () => {})
+  setYahooCreditSleepForTest(async () => {})
+  try {
+    f.sqls.market.exec(MARKET_MIGRATION_0014)
+    f.ports.nowMs = Date.parse('2026-12-07T22:30:00Z') // 06:30 TW on 2026-12-08
+    ;(f.env as any).FRED_API_KEY = 'key-sa3-morning-ok'
+    ;(f.env as any).DISCORD_WEBHOOK_URL = 'https://discord.invalid/hook-sa3'
+
+    let phase: 'morning_quotes_down_fred_ok' | 'retry_quotes_up_fred_fail' = 'morning_quotes_down_fred_ok'
+    const discordBodies: string[] = []
+
+    f.ports.fetchFrozen = async (input: any) => {
+      const url = String(input)
+      let host = ''
+      try { host = new URL(url).hostname } catch { /* ignore */ }
+      if (host === 'api.stlouisfed.org') {
+        if (phase === 'morning_quotes_down_fred_ok') return Response.json(FRED_API_FIXTURE)
+        return new Response('fred down on retry', { status: 503 })
+      }
+      if (phase === 'morning_quotes_down_fred_ok') return new Response('rate limited', { status: 429 })
+      if (url.includes('%5EVIX')) return Response.json(usLeadingChart(makeUsLeadingBars('08:00'), [18, 19, 21]))
+      return Response.json(usLeadingChart(makeUsLeadingBars('14:30'), [100, 101, 102]))
+    }
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === 'https://discord.invalid/hook-sa3') {
+        discordBodies.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
+        return new Response(null, { status: 204 })
+      }
+      if (url.includes('/HYG?') || url.includes('/IEI?')) return yahooOk(url)
+      return new Response('ignored', { status: 503 })
+    }) as typeof fetch
+
+    const c = {
+      env: f.env,
+      req: { query: () => undefined, header: () => undefined },
+      executionCtx: {
+        waitUntil(p: Promise<unknown>) { waitUntilPromises.push(Promise.resolve(p).catch(() => {})) },
+      },
+    }
+    const taskMap = buildAdminWorkerDomainTaskMap(c, {} as TriggerDeps)
+
+    // 1. 06:30 TW: quotes down (task throws), FRED succeeds -> morning OAS KV persisted, 0 Discord alert
+    await assert.rejects(
+      () => withPaperExecutionScope(f.ports, () => taskMap['us-leading']()),
+      /premarket_wait:us-leading_missing_or_stale/,
+    )
+    const morningOasRaw = f.kvs.get(CREDIT_HY_OAS_KV_KEY)
+    assert.ok(morningOasRaw, '06:30 FRED success must persist homepage OAS KV')
+    assert.equal(JSON.parse(morningOasRaw).value, 3.63)
+    assert.equal(discordBodies.length, 0)
+
+    // Expire stage lease so retry can execute (simulates 06:45 retry after 10-min cooldown)
+    f.sqls.ops.prepare(`UPDATE pipeline_stage_runs SET lease_expires_at = '2026-12-07 22:00:00'`).run()
+    f.ports.nowMs = Date.parse('2026-12-07T22:45:00Z') // 06:45 TW on 2026-12-08
+    phase = 'retry_quotes_up_fred_fail'
+
+    // 2. 06:45 TW retry: quotes recover, FRED fails 3x ->
+    //    morning OAS KV is NOT overwritten, 0 Discord alerts, AND us:leading + D1 preserve morning's 3.63!
+    const retryResult: any = (await withPaperExecutionScope(f.ports, () => taskMap['us-leading']())).result
+    await Promise.all(waitUntilPromises)
+
+    assert.equal(f.kvs.get(CREDIT_HY_OAS_KV_KEY), morningOasRaw, 'SA #3: morning OAS KV must NOT be overwritten by retry failure')
+    assert.equal(discordBodies.length, 0, 'SA #3: 0 Discord alerts when 06:30 already fetched today')
+    assert.equal(retryResult.hy_spread, 3.63, 'SA #3: us:leading must preserve morning FRED value instead of null')
+    assert.equal(retryResult.hy_source, 'fred_api')
+    assert.equal(retryResult.credit_free.oas, 'ok')
+    const d1Row: any = f.sqls.market.prepare('SELECT hy_spread, hy_spread_chg FROM us_market_signals WHERE date = ?').get('2026-12-08')
+    assert.equal(d1Row.hy_spread, 3.63)
+    assert.equal(Math.round(d1Row.hy_spread_chg * 100) / 100, 0.08)
+
+    // 3. Subsequent rerun after full success also does NOT overwrite or alert when FRED is down
+    const rerunResult: any = (await withPaperExecutionScope(f.ports, () => taskMap['us-leading']())).result
+    assert.equal(rerunResult.hy_spread, 3.63)
+    assert.equal(f.kvs.get(CREDIT_HY_OAS_KV_KEY), morningOasRaw)
+    assert.equal(discordBodies.length, 0)
+  } finally {
+    setFredApiSleepForTest(null)
+    setYahooCreditSleepForTest(null)
+    globalThis.fetch = originalFetch
+    f.close()
+  }
 })

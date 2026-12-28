@@ -201,6 +201,33 @@ test('12/28 #1: FRED API respects per-attempt timeout (8s) and <=30s total budge
   }
 })
 
+test('12/28 #1: every attempt hanging uses 8s/8s/7s timeouts and stops at the 30s budget', async () => {
+  const originalFetch = globalThis.fetch
+  const originalTimeout = AbortSignal.timeout
+  const timeouts: number[] = []
+  const sleeps: number[] = []
+  const startedAt = Date.parse('2026-12-07T22:30:00Z')
+  let clock = startedAt
+  try {
+    AbortSignal.timeout = ((ms: number) => { timeouts.push(ms); return new AbortController().signal }) as typeof AbortSignal.timeout
+    globalThis.fetch = (async () => {
+      clock += timeouts[timeouts.length - 1]
+      throw new DOMException('timed out', 'TimeoutError')
+    }) as typeof fetch
+    const res = await fetchHYSpreadFromFredApi('key-hang', {
+      now: () => clock,
+      sleep: async (ms) => { sleeps.push(ms); clock += ms },
+    })
+    assert.deepEqual(timeouts, [8_000, 8_000, 7_000])
+    assert.deepEqual(sleeps, [2_000, 5_000])
+    assert.equal(clock - startedAt, 30_000)
+    assert.equal(res.reason, 'fred_timeout')
+  } finally {
+    globalThis.fetch = originalFetch
+    AbortSignal.timeout = originalTimeout
+  }
+})
+
 test('12/28 #1: FRED API failing all 3 attempts sets hy_spread=null, hy_source=none and completes premarket normally', async () => {
   const f = l4NativeFixture()
   try {
@@ -372,12 +399,107 @@ test('12/28 #2 + #8: FRED CSV completely removed from usLeading.ts and logs neve
     const combined = logs.join('\n') + '\n' + JSON.stringify(res)
     assert.ok(!combined.includes(secretKey), `API key leaked in logs: ${combined}`)
     assert.ok(!combined.includes('api_key='), `api_key param leaked in logs: ${combined}`)
-    assert.ok(!combined.includes('api.stlouisfed.org'), `FRED URL leaked in logs: ${combined}`)
+    assert.ok(!/stlouisfed/i.test(combined), `FRED URL leaked in logs: ${combined}`)
     assert.ok(!combined.includes('https://'), `URL leaked in logs: ${combined}`)
   } finally {
     globalThis.fetch = originalFetch
     console.log = origLog
     console.warn = origWarn
     console.error = origError
+  }
+})
+
+test('SA #3: watchdog retry failing FRED preserves same-day morning KV (never yesterday KV) and D1 COALESCE guards morning hy_spread', async () => {
+  // 1. Yesterday's KV record must NEVER be carried forward when today's FRED fails
+  {
+    const f = l4NativeFixture()
+    try {
+      f.sqls.market.exec(migration)
+      f.ports.nowMs = Date.parse('2026-12-07T22:30:00Z') // TW 2026-12-08
+      ;(f.env as any).FRED_API_KEY = 'key-yesterday-guard'
+      f.kvs.set('market:credit:hy_oas:latest', JSON.stringify({
+        schema_version: 'credit-hy-oas-v1',
+        series: 'BAMLH0A0HYM2',
+        value: 3.55,
+        prev_value: 3.50,
+        change: 0.05,
+        observation_date: '2026-12-04',
+        source: 'fred:api',
+        fetched_at: '2026-12-06T22:30:00.000Z', // TW 2026-12-07 (YESTERDAY!)
+      }))
+      f.ports.fetchFrozen = async (input: any) => {
+        const url = String(input)
+        if (isFredApiUrl(url)) return new Response('down', { status: 503 })
+        if (isYahooVixUrl(url)) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
+        return Response.json(chart(makeBars('14:30'), [100, 101, 102]))
+      }
+      const sig: any = (await withPaperExecutionScope(f.ports, () => fetchAndStoreUSLeading(f.env, {
+        fredDeps: { sleep: async () => {} },
+      }))).result
+      assert.equal(sig.hy_spread, null, 'Yesterday KV must NEVER be carried forward into today hy_spread')
+      assert.equal(sig.hy_source, 'none')
+    } finally {
+      f.close()
+    }
+  }
+
+  // 2. Same-day 06:30 KV record IS preserved on watchdog retry when FRED fails
+  {
+    const f = l4NativeFixture()
+    try {
+      f.sqls.market.exec(migration)
+      f.ports.nowMs = Date.parse('2026-12-07T22:45:00Z') // TW 2026-12-08
+      ;(f.env as any).FRED_API_KEY = 'key-sameday-guard'
+      f.kvs.set('market:credit:hy_oas:latest', JSON.stringify({
+        schema_version: 'credit-hy-oas-v1',
+        series: 'BAMLH0A0HYM2',
+        value: 3.63,
+        prev_value: 3.55,
+        change: 0.08,
+        observation_date: '2026-12-07',
+        source: 'fred:api',
+        fetched_at: '2026-12-07T22:30:00.000Z', // TW 2026-12-08 (TODAY 06:30!)
+      }))
+      f.ports.fetchFrozen = async (input: any) => {
+        const url = String(input)
+        if (isFredApiUrl(url)) return new Response('down', { status: 503 })
+        if (isYahooVixUrl(url)) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
+        return Response.json(chart(makeBars('14:30'), [100, 101, 102]))
+      }
+      const sig: any = (await withPaperExecutionScope(f.ports, () => fetchAndStoreUSLeading(f.env, {
+        fredDeps: { sleep: async () => {} },
+      }))).result
+      assert.equal(sig.hy_spread, 3.63)
+      assert.equal(sig.hy_source, 'fred_api')
+      const d1Row: any = f.sqls.market.prepare('SELECT hy_spread FROM us_market_signals WHERE date = ?').get('2026-12-08')
+      assert.equal(d1Row.hy_spread, 3.63)
+    } finally {
+      f.close()
+    }
+  }
+
+  // 3. Even if KV is empty, D1 ON CONFLICT COALESCE prevents NULL from overwriting same-date morning row
+  {
+    const f = l4NativeFixture()
+    try {
+      f.sqls.market.exec(migration)
+      f.sqls.market.prepare('INSERT INTO us_market_signals (date, hy_spread, hy_spread_chg) VALUES (?, ?, ?)').run('2026-12-08', 3.71, 0.09)
+      f.ports.nowMs = Date.parse('2026-12-07T22:45:00Z') // TW 2026-12-08
+      ;(f.env as any).FRED_API_KEY = 'key-d1-coalesce'
+      f.ports.fetchFrozen = async (input: any) => {
+        const url = String(input)
+        if (isFredApiUrl(url)) return new Response('down', { status: 503 })
+        if (isYahooVixUrl(url)) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
+        return Response.json(chart(makeBars('14:30'), [100, 101, 102]))
+      }
+      await withPaperExecutionScope(f.ports, () => fetchAndStoreUSLeading(f.env, {
+        fredDeps: { sleep: async () => {} },
+      }))
+      const d1Row: any = f.sqls.market.prepare('SELECT hy_spread, hy_spread_chg FROM us_market_signals WHERE date = ?').get('2026-12-08')
+      assert.equal(d1Row.hy_spread, 3.71)
+      assert.equal(d1Row.hy_spread_chg, 0.09)
+    } finally {
+      f.close()
+    }
   }
 })

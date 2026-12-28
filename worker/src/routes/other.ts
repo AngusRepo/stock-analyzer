@@ -266,6 +266,7 @@ import { finLabRegimeContextD1CategoryScope, finLabRegimeContextScopePredicate }
 import { readUsdTwdRate, resolveUsdTwd } from '../lib/usdTwdRate'
 import {
   CREDIT_D1_LOOKBACK_DAYS,
+  CREDIT_FRED_ALERT_DEDUP_PREFIX,
   CREDIT_HY_OAS_SOURCE_FRED_API,
   CREDIT_PROXY_SOURCE_YAHOO,
   formatCreditProxyText,
@@ -1198,6 +1199,7 @@ function fearGreedFactor(
   source: string,
   detail: string,
   statusOverride?: 'ok' | 'info' | 'missing',
+  staleNotice?: string | null,
 ) {
   return {
     id,
@@ -1207,6 +1209,7 @@ function fearGreedFactor(
     status: statusOverride ?? (score == null ? 'missing' : 'ok'),
     source,
     detail,
+    ...(staleNotice ? { staleNotice } : {}),
   }
 }
 
@@ -1234,6 +1237,7 @@ export function buildEffectiveUsSignal(
     sourceDate: string | null
     proxy20dPct: number | null
     proxy5dPct: number | null
+    isStalePriorOfficial?: boolean
   },
 ) {
   if (!usMarketSignal && !credit.mode) return null
@@ -1246,6 +1250,7 @@ export function buildEffectiveUsSignal(
     creditSourceDate: credit.sourceDate,
     creditProxy20dPct: credit.proxy20dPct,
     creditProxy5dPct: credit.proxy5dPct,
+    creditIsStalePriorOfficial: Boolean(credit.isStalePriorOfficial),
   }
 }
 
@@ -1265,6 +1270,10 @@ export function buildFearGreedIndex(args: {
   const creditMode = usSignal?.creditMode === 'oas' || usSignal?.creditMode === 'proxy' ? usSignal.creditMode : null
   const creditSource = typeof usSignal?.creditSource === 'string' ? usSignal.creditSource : null
   const creditSourceDate = typeof usSignal?.creditSourceDate === 'string' ? usSignal.creditSourceDate : null
+  const creditStalePriorOfficial = Boolean(usSignal?.creditIsStalePriorOfficial) && hySpread != null
+  const creditStaleNotice = creditStalePriorOfficial
+    ? (creditSourceDate ? `今天沒更新，資料日 ${creditSourceDate}` : '今天沒更新')
+    : null
   const creditProxyText = creditMode === 'proxy'
     ? formatCreditProxyText(numberOrNull(usSignal?.creditProxy20dPct), numberOrNull(usSignal?.creditProxy5dPct))
     : null
@@ -1277,8 +1286,9 @@ export function buildFearGreedIndex(args: {
     scoreFromFearGreedRange(usVix, 35, 12),
     scoreFromFearGreedRange(twVol20, 55, 12),
   ])
-  // Wei W2: HYG/IEI proxy is display-only and MUST NOT enter Fear & Greed numerical score.
-  const creditScore = hySpread == null
+  // Wei W2 + SA #1 (12/28): HYG/IEI proxy is display-only, and stale prior official HY OAS
+  // (when FRED did not update today) MUST NOT enter Fear & Greed numerical score.
+  const creditScore = hySpread == null || creditStalePriorOfficial
     ? null
     : averageNumbers([
       scoreFromFearGreedRange(hySpread, 5.5, 2.5),
@@ -1292,9 +1302,11 @@ export function buildFearGreedIndex(args: {
     scoreFromFearGreedRange(gspcReturnPct, -2, 2),
     scoreFromFearGreedRange(soxReturnPct, -4, 4),
   ])
-  const creditFactorValue = hySpread != null
-    ? `高收益債利差 ${hySpread.toFixed(2)}%`
-    : (creditProxyText ?? '待匯入')
+  const creditFactorValue = creditStalePriorOfficial
+    ? `高收益債利差 ${hySpread!.toFixed(2)}%（${creditStaleNotice}）`
+    : hySpread != null
+      ? `高收益債利差 ${hySpread.toFixed(2)}%`
+      : (creditProxyText ?? '待匯入')
   const creditFactorSource = hySpread != null
     ? (creditSource ?? 'us_market_signals.hy_spread')
     : creditProxyText != null
@@ -1303,6 +1315,10 @@ export function buildFearGreedIndex(args: {
   const creditFactorDetail = (() => {
     const label = creditSourceLabel(creditFactorSource)
     const dateLabel = creditSourceDateDisplay(creditFactorSource, creditSourceDate)
+    if (creditStalePriorOfficial) {
+      const sourceSuffix = label ? `（${label}）` : ''
+      return `${creditStaleNotice}；此為上一筆官方值，不計入今日貪婪指數${sourceSuffix}。`
+    }
     if (hySpread != null) {
       const base = '信用利差擴大通常代表市場風險承受度下降。'
       return label && dateLabel ? `${base}（${label}，${dateLabel}）` : base
@@ -1313,11 +1329,13 @@ export function buildFearGreedIndex(args: {
     }
     return '信用利差擴大通常代表市場風險承受度下降。'
   })()
-  const creditFactorStatus = hySpread != null
-    ? 'ok'
-    : creditProxyText != null
-      ? 'info'
-      : 'missing'
+  const creditFactorStatus = creditStalePriorOfficial
+    ? 'missing'
+    : hySpread != null
+      ? 'ok'
+      : creditProxyText != null
+        ? 'info'
+        : 'missing'
 
   const factors = [
     fearGreedFactor(
@@ -1352,6 +1370,7 @@ export function buildFearGreedIndex(args: {
       creditFactorSource,
       creditFactorDetail,
       creditFactorStatus,
+      creditStaleNotice,
     ),
     fearGreedFactor(
       'safe_haven_fx',
@@ -1372,6 +1391,10 @@ export function buildFearGreedIndex(args: {
   ]
   const score = averageNumbers(factors.map((factor) => factor.score))
   const rounded = score == null ? null : clamp100(score)
+  const missingFactors = factors.filter((factor) => factor.score == null).map((factor) => factor.id)
+  const totalFactorCount = factors.length
+  const missingCount = missingFactors.length
+  const activeFactorCount = totalFactorCount - missingCount
 
   return {
     schemaVersion: 'stockvision_fear_greed_v4',
@@ -1381,7 +1404,11 @@ export function buildFearGreedIndex(args: {
     source: 'StockVision composite: price momentum, options positioning, volatility, credit, safe-haven FX, global equity appetite',
     methodology: '0=恐懼、100=貪婪；有效因子等權平均，缺資料因子不硬補；不納入景氣燈號、法人買賣超、期貨大戶部位，避免混入非核心或避險情緒因子。',
     factors,
-    missingFactors: factors.filter((factor) => factor.score == null).map((factor) => factor.id),
+    missingFactors,
+    activeFactorCount,
+    totalFactorCount,
+    missingCount,
+    missingSummary: missingCount > 0 ? `少 ${missingCount} 項` : null,
   }
 }
 
@@ -1400,6 +1427,10 @@ export function buildHedgeSentimentFactors(args: {
   const creditMode = usSignal?.creditMode === 'oas' || usSignal?.creditMode === 'proxy' ? usSignal.creditMode : null
   const creditSource = typeof usSignal?.creditSource === 'string' ? usSignal.creditSource : null
   const creditSourceDate = typeof usSignal?.creditSourceDate === 'string' ? usSignal.creditSourceDate : null
+  const creditStalePriorOfficial = Boolean(usSignal?.creditIsStalePriorOfficial) && hySpread != null
+  const creditStaleNotice = creditStalePriorOfficial
+    ? (creditSourceDate ? `今天沒更新，資料日 ${creditSourceDate}` : '今天沒更新')
+    : null
   const creditProxyText = creditMode === 'proxy'
     ? formatCreditProxyText(numberOrNull(usSignal?.creditProxy20dPct), numberOrNull(usSignal?.creditProxy5dPct))
     : null
@@ -1411,6 +1442,10 @@ export function buildHedgeSentimentFactors(args: {
   const hySpreadDetail = (() => {
     const label = creditSourceLabel(hySpreadSource)
     const dateLabel = creditSourceDateDisplay(hySpreadSource, creditSourceDate)
+    if (creditStalePriorOfficial) {
+      const sourceSuffix = label ? `（${label}）` : ''
+      return `${creditStaleNotice}；此為上一筆官方值，不計入今日避險分數${sourceSuffix}。`
+    }
     if (hySpread != null) {
       const base = '信用利差擴大通常代表市場要求更高風險補償。'
       return label && dateLabel ? `${base}（${label}，${dateLabel}）` : base
@@ -1469,10 +1504,15 @@ export function buildHedgeSentimentFactors(args: {
     {
       id: 'hy_spread',
       label: '高收益債利差',
-      value: hySpread != null ? `${hySpread.toFixed(2)}%` : (creditProxyText ?? '待匯入'),
-      raw_value: hySpread,
+      value: creditStalePriorOfficial
+        ? `${hySpread!.toFixed(2)}%（${creditStaleNotice}）`
+        : hySpread != null
+          ? `${hySpread.toFixed(2)}%`
+          : (creditProxyText ?? '待匯入'),
+      raw_value: creditStalePriorOfficial ? null : hySpread,
       source: hySpreadSource,
       detail: hySpreadDetail,
+      ...(creditStaleNotice ? { staleNotice: creditStaleNotice } : {}),
     },
     {
       id: 'dxy_return',
@@ -1521,9 +1561,10 @@ export function buildHedgeSentiment(args: {
   const pcr = numberOrNull(regimeContext?.putCallRatio)
   const twVol20 = numberOrNull(row?.twii_vol20)
   const usVix = numberOrNull(row?.vix) ?? numberOrNull(usSignal?.vixClose)
-  // Wei W2: in proxy mode hySpread and hySpreadChange are null, so proxy never enters hedgeSentiment score.
-  const hySpread = numberOrNull(usSignal?.hySpread)
-  const hySpreadChange = numberOrNull(usSignal?.hySpreadChange)
+  // Wei W2 + SA #1 (12/28): in proxy mode or stale prior official OAS mode, HY OAS never enters hedgeSentiment score.
+  const creditStalePriorOfficial = Boolean(usSignal?.creditIsStalePriorOfficial)
+  const hySpread = creditStalePriorOfficial ? null : numberOrNull(usSignal?.hySpread)
+  const hySpreadChange = creditStalePriorOfficial ? null : numberOrNull(usSignal?.hySpreadChange)
   const dxyReturnPct = usSignal?.dxyReturn == null ? null : numberOrNull(usSignal.dxyReturn)! * 100
   const usdTwdChangePct = numberOrNull(regimeContext?.usdTwdChangePct)
   const score = averageNumbers([
@@ -2761,7 +2802,8 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     databaseForDataDomain(c.env, 'market'),
     row.date,
   ).catch(() => null)
-  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord, creditHyOasRecord, creditProxyRecord] = await Promise.all([
+  const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord, creditHyOasRecord, creditProxyRecord, todayFredAlertMarker] = await Promise.all([
     loadCanonicalMarketOverview(databaseForDataDomain(c.env, 'market')),
     loadCanonicalCreditTrading(databaseForDataDomain(c.env, 'market')),
     loadCanonicalInstitutionalFlows(databaseForDataDomain(c.env, 'market')),
@@ -2773,8 +2815,8 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     readUsdTwdRate(c.env.KV).catch(() => null),
     readCreditHyOas(c.env.KV).catch(() => null),
     readCreditProxy(c.env.KV).catch(() => null),
+    c.env.KV.get(`${CREDIT_FRED_ALERT_DEDUP_PREFIX}${todayTw}`).catch(() => null),
   ])
-  const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
   // Claude C2: if latest us_market_signals row has null hy_spread, look back up to 10 days for recent non-null hy_spread.
   const d1HySignal = usMarketSignal?.hySpread != null
     ? {
@@ -2787,7 +2829,16 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
       databaseForDataDomain(c.env, 'market'),
       shiftIsoDate(todayTw, -CREDIT_D1_LOOKBACK_DAYS),
     )
-  const credit = resolveCreditStress(creditHyOasRecord, d1HySignal, creditProxyRecord, todayTw)
+  const latestSessionDate = [row?.date, usMarketSignal?.date]
+    .filter((d): d is string => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .sort()
+    .at(-1) ?? null
+  const fredFailedToday = (usMarketSignal != null && usMarketSignal.hySpread == null)
+    || Boolean(todayFredAlertMarker)
+  const credit = resolveCreditStress(creditHyOasRecord, d1HySignal, creditProxyRecord, todayTw, {
+    latestSessionDate,
+    fredFailedToday,
+  })
   const effectiveUsSignal = buildEffectiveUsSignal(usMarketSignal, credit)
   const fx = resolveUsdTwd(usdTwdRecord, regimeContext)
   const effectiveRegimeContext = {

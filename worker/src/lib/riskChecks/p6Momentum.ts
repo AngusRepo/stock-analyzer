@@ -27,7 +27,7 @@ export async function notifyP6RiskDataUnavailable(
   tradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10),
 ): Promise<boolean> {
   const detailReason = String(reason || 'unknown').slice(0, 240)
-  const dedupKey = `alert:p6_risk_data_unavailable:${tradeDate}`
+  const dedupKey = `paper:alert:p6_risk_data_unavailable:${tradeDate}`
   let shouldSend = true
   if (opts.kv) {
     try {

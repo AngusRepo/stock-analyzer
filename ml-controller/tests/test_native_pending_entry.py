@@ -57,6 +57,8 @@ def entry_state():
           INSERT INTO market_risk(date,twii_close,risk_score,risk_level)
             VALUES('2026-09-04',22000,10,'green'),('2026-09-03',21900,10,'green');
           INSERT INTO market_breadth(date,advance_ratio,bull_alignment_pct) VALUES('2026-09-04',.8,80);
+          INSERT INTO screener_momentum_snapshots(date,candidate_count,percentile_rank,zone,pool_definition)
+            VALUES('2026-09-04',100,.5,'GREEN','screener-v2.final-candidates.v1');
           INSERT INTO market_regime_factor_packets(date,schema_version,score,level,factor_json,
             contribution_json,source_json,freshness_json,missing_reason_json,lineage_json,generated_at)
             VALUES('2026-09-04','market-regime-factor-packet-v1',10,'green','[]','{}','{}','{}','{}','{}','2026-09-04T14:00:00Z');

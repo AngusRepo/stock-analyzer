@@ -342,6 +342,8 @@ test('§F.2: finalizeSinglePlan throws premarket_wait and alerts when restrictio
       VALUES (1, '2026-09-14', '2026-09-11', 'ready', 'skipped', 0)
     `).run()
 
+    // The official refresh before this read may reach the exchange feeds; they are down too.
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
     // Break restriction DB table -> DEGRADED_KV_FALLBACK
     f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
     const run = await withPaperExecutionScope(f.ports, async () => {
@@ -706,13 +708,38 @@ test('SA #1: premarket risk data still unreadable at deadline writes no-decision
   }
 })
 
+test('SA #2: L4 account reads that kept failing until the deadline also raise the no-plan alert', async () => {
+  const f = l4NativeFixture()
+  try {
+    const date = '2026-09-14'
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.sqls.ops.prepare(`
+      INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status, cursor_key, attempt_count, last_error)
+      VALUES (?, 'premarket_v3:allocate', ?, 'error', '{}', 1, 'Error: premarket_redispatch_limit_exhausted:3:l4_distribution_worker_http_failed:503')
+    `).run(date, `${date}:premarket-v3`)
+    const pastDeadlineMs = Date.parse(`${date}T08:46:00+08:00`)
+    f.ports.nowMs = pastDeadlineMs
+    const run = await withPaperExecutionScope(f.ports, () => processPremarketEvent(
+      f.env,
+      { type: 'premarket_stage', cursor: 0, triggerTime: date, runId: `${date}:premarket-v3`, premarketStage: 'allocate' },
+      async () => { throw new Error('should not execute past deadline') },
+      pastDeadlineMs,
+    ))
+    assert.ok(run.notifications.some((n) => n.channel === 'discord' && n.message.includes('今日沒有正式計畫')
+      && n.message.includes('l4_distribution_worker_http_failed:503')))
+  } finally {
+    f.close()
+  }
+})
+
 // ── SA #2 & CR必修 6: Webhook failure must NOT burn dedup marker ──────────────
 
 test('SA #2: P6 unreadable Discord alert writes dedup marker ONLY after webhook delivery succeeds (failed webhook retries next round)', async () => {
   const f = l4NativeFixture()
   const origFetch = globalThis.fetch
   const tradeDate = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-  const dedupKey = `alert:p6_risk_data_unavailable:${tradeDate}`
+  const dedupKey = `paper:alert:p6_risk_data_unavailable:${tradeDate}`
   let webhookCalls = 0
   let mode: 'http500' | 'throw' | 'ok' = 'http500'
   globalThis.fetch = (async () => {
@@ -766,7 +793,7 @@ test('SA #2: P6 unreadable Discord alert writes dedup marker ONLY after webhook 
     // Also verify missing webhook URL returns false and does not write dedup key
     const sentMissing = await notifyP6RiskDataUnavailable({ kv: f.env.KV, discordWebhookUrl: undefined }, 'test', '2026-09-15')
     assert.equal(sentMissing, false)
-    assert.equal(f.kvs.get('alert:p6_risk_data_unavailable:2026-09-15'), undefined)
+    assert.equal(f.kvs.get('paper:alert:p6_risk_data_unavailable:2026-09-15'), undefined)
   } finally {
     globalThis.fetch = origFetch
     f.close()
@@ -776,7 +803,7 @@ test('SA #2: P6 unreadable Discord alert writes dedup marker ONLY after webhook 
 test('CR必修 6: restriction-unavailable Discord alert does NOT burn dedup marker on webhook failure', async () => {
   const f = l4NativeFixture()
   const origFetch = globalThis.fetch
-  const dedupKey = 'alert:trading_restrictions_unavailable:2026-09-14:paper_entry_tasks'
+  const dedupKey = 'paper:alert:trading_restrictions_unavailable:2026-09-14:paper_entry_tasks'
   let webhookCalls = 0
   let ok = false
   globalThis.fetch = (async () => {

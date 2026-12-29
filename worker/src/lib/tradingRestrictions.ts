@@ -377,7 +377,7 @@ export async function notifyTradingRestrictionEvidenceIncomplete(
     source: caller,
     detail: { trade_date: tradeDate, caller, completeness, reason: detailReason },
   }).catch(() => {})
-  const dedupKey = `alert:trading_restrictions_unavailable:${tradeDate}:${caller}`
+  const dedupKey = `paper:alert:trading_restrictions_unavailable:${tradeDate}:${caller}`
   let shouldSend = true
   if (env.KV) {
     try {

@@ -188,7 +188,7 @@
   "static_writers": [
     {
       "file": "ml-controller/routers/config_pool.py",
-      "line": 377,
+      "line": 382,
       "verb": "DELETE FROM",
       "table": "parameter_candidate_evidence",
       "context": "C1/C2",
@@ -207,7 +207,7 @@
     },
     {
       "file": "ml-controller/routers/config_pool.py",
-      "line": 393,
+      "line": 398,
       "verb": "INSERT INTO",
       "table": "parameter_candidate_registry",
       "context": "C1/C2",
@@ -225,7 +225,7 @@
     },
     {
       "file": "ml-controller/routers/config_pool.py",
-      "line": 408,
+      "line": 413,
       "verb": "INSERT INTO",
       "table": "parameter_candidate_evidence",
       "context": "C1/C2",
@@ -242,7 +242,7 @@
     },
     {
       "file": "ml-controller/routers/config_pool.py",
-      "line": 435,
+      "line": 440,
       "verb": "INSERT INTO",
       "table": "parameter_candidate_events",
       "context": "C1/C2",
@@ -257,7 +257,7 @@
     },
     {
       "file": "ml-controller/routers/config_pool.py",
-      "line": 467,
+      "line": 472,
       "verb": "INSERT INTO",
       "table": "parameter_candidate_events",
       "context": "C1/C2",
@@ -1707,7 +1707,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_sequential_state.py",
-      "line": 142,
+      "line": 179,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paired_nav_nominations_v1",
       "context": "C1/C2",
@@ -1725,7 +1725,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_sequential_state.py",
-      "line": 259,
+      "line": 296,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paired_nav_assessment_reservations_v1",
       "context": "C1/C2",
@@ -1760,7 +1760,7 @@
     },
     {
       "file": "ml-controller/services/pit_residual_shadow_service.py",
-      "line": 461,
+      "line": 518,
       "verb": "INSERT INTO",
       "table": "pit_factor_shadow_daily_v1",
       "context": "C1/C2",
@@ -2743,7 +2743,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 212,
+      "line": 220,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2760,7 +2760,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 214,
+      "line": 222,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2777,7 +2777,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 217,
+      "line": 225,
       "verb": "INSERT INTO",
       "table": "model_champion_pointers",
       "context": "W1",
@@ -2795,7 +2795,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 225,
+      "line": 233,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "W1",
@@ -2812,7 +2812,7 @@
     },
     {
       "file": "worker/src/lib/opbNavPublication.ts",
-      "line": 226,
+      "line": 234,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "W1",
@@ -2829,7 +2829,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 247,
+      "line": 253,
       "verb": "UPDATE",
       "table": "model_champion_history",
       "context": "W1",
@@ -2844,7 +2844,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 249,
+      "line": 255,
       "verb": "INSERT INTO",
       "table": "model_champion_history",
       "context": "W1",
@@ -2859,7 +2859,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 253,
+      "line": 259,
       "verb": "UPDATE",
       "table": "model_artifact_registry",
       "context": "W1",
@@ -2876,7 +2876,7 @@
     },
     {
       "file": "worker/src/lib/opbNavRetirement.ts",
-      "line": 256,
+      "line": 262,
       "verb": "DELETE FROM",
       "table": "model_champion_pointers",
       "context": "W1",
@@ -4075,7 +4075,7 @@
     },
     {
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "line": 114,
+      "line": 123,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1",
@@ -4092,7 +4092,7 @@
     },
     {
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "line": 117,
+      "line": 126,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1",
@@ -4109,7 +4109,7 @@
     },
     {
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "line": 130,
+      "line": 139,
       "verb": "INSERT INTO",
       "table": "strategy_atomic_nav_adoptions_v1",
       "context": "W1",
@@ -5001,7 +5001,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteNavAdoption.ts",
-      "line": 199,
+      "line": 208,
       "verb": "INSERT INTO",
       "table": "strategy_route_calibration_runs_v1",
       "context": "W1",
@@ -5016,7 +5016,7 @@
     },
     {
       "file": "worker/src/lib/strategyRouteNavAdoption.ts",
-      "line": 203,
+      "line": 212,
       "verb": "INSERT INTO",
       "table": "strategy_route_calibration_head_v1",
       "context": "W1",
@@ -5692,7 +5692,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 115,
+      "line": 117,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -5884,7 +5884,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 633,
+      "line": 638,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -5902,7 +5902,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 51,
+      "line": 137,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",
@@ -5916,7 +5916,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 88,
+      "line": 109,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -5932,7 +5932,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 256,
+      "line": 297,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -6020,7 +6020,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 599,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -6287,7 +6287,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",
@@ -6548,7 +6548,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "tables": [
@@ -7809,7 +7809,7 @@
       },
       {
         "file": "ml-controller/services/r33_monthly_lifecycle.py",
-        "line": 633,
+        "line": 638,
         "verb": "INSERT INTO",
         "expr": "{SELECTION_TABLE}",
         "resolved_learning_tables": [

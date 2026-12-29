@@ -1593,7 +1593,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 88,
+      "line": 109,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -1616,7 +1616,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 256,
+      "line": 297,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -2152,7 +2152,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",
@@ -2208,7 +2208,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "tables": [
@@ -2412,6 +2412,16 @@
       "runtime": "controller",
       "d1_execution_path": [
         "worker_gateway"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "controller:r33-auto-promotion": {
+      "entrypoint": "ml-controller/r33_auto_promotion_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": false,

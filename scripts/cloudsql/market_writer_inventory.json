@@ -1523,7 +1523,7 @@
     },
     {
       "file": "worker/src/lib/indicatorSessionPrerequisite.ts",
-      "line": 16,
+      "line": 31,
       "verb": "INSERT INTO",
       "table": "market_trading_sessions",
       "context": "W1",
@@ -1572,7 +1572,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 111,
+      "line": 282,
       "verb": "INSERT OR REPLACE INTO",
       "table": "factor_scores",
       "context": "W1",
@@ -1596,7 +1596,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 325,
+      "line": 496,
       "verb": "DELETE FROM",
       "table": "intraday_minute_bars",
       "context": "W1",
@@ -1619,7 +1619,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 484,
+      "line": 655,
       "verb": "INSERT INTO",
       "table": "shareholding",
       "context": "W1",
@@ -1739,7 +1739,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3258,
+      "line": 3712,
       "verb": "INSERT INTO",
       "table": "sector_heat",
       "context": "W1+S",
@@ -1764,7 +1764,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5630,
+      "line": 6084,
       "verb": "INSERT OR IGNORE INTO",
       "table": "screener_selection_history",
       "context": "W1+S",
@@ -1961,7 +1961,7 @@
     },
     {
       "file": "worker/src/lib/sectorCorrelation.ts",
-      "line": 87,
+      "line": 107,
       "verb": "DELETE FROM",
       "table": "sector_leaders",
       "context": "W1+AS",
@@ -1984,7 +1984,7 @@
     },
     {
       "file": "worker/src/lib/sectorCorrelation.ts",
-      "line": 90,
+      "line": 110,
       "verb": "INSERT INTO",
       "table": "sector_leaders",
       "context": "W1+AS",
@@ -2007,7 +2007,7 @@
     },
     {
       "file": "worker/src/lib/technicalIndicators.ts",
-      "line": 487,
+      "line": 525,
       "verb": "INSERT INTO",
       "table": "technical_indicators",
       "context": "W1+AS",
@@ -3763,7 +3763,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 88,
+      "line": 109,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -3786,7 +3786,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 256,
+      "line": 297,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -4405,7 +4405,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",
@@ -4504,7 +4504,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "tables": [
@@ -4898,6 +4898,22 @@
       "context": "C2",
       "runtime_domain_writes_possible": false,
       "tables": []
+    },
+    "controller:r33-auto-promotion": {
+      "entrypoint": "ml-controller/r33_auto_promotion_job_main.py",
+      "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "sector_flow",
+        "sector_flow_pit_generations_v1",
+        "sector_flow_stocks",
+        "sector_taxonomy_membership_snapshots_v1",
+        "sector_taxonomy_snapshot_runs_v1"
+      ]
     },
     "modal:finlab_backfill": {
       "entrypoint": "ml-service/modal_app.py",

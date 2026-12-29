@@ -1,5 +1,9 @@
 """R33-NEW-15: switch Paper to the R33 roster strategy, one go-gated step at a time.
 
+  prebuild-table  read-only (runs BEFORE controller deploy on a clean checkout of the new release):
+            rebuilds the v4 adj_close serving table from the cohort's sealed GCS bundle + OPS pool +
+            live trading:config, verifies B-1 sanity, byte-identical round-trip, and fail-closed
+            extreme_vol_admission preflight, and writes only the local table JSON (0 cloud writes)
   prepare   read-only: KV, Worker-merged config, D1 pointers, GCS bundle; writes a local packet
   activate  dry-run unless --execute: run the next step (kv-config -> admission -> grant ->
             r33-row -> promotion); --step must name it, so a step never runs out of order
@@ -357,8 +361,6 @@ def prepare(args):
     from services.d1_domain_client import client_for_domain
     from services.r33_crossfit_serving import estimator_of, rebuild_and_check, table_bytes, table_name
     from services.r33_probability_table import prepare_probability_table, probability_table_summary
-    from services.alpha_framework import raw_alpha_framework
-    from services.l4_extreme_vol_admission import cutover_preflight
     from services.r33_ensemble import round_trip_cost
     from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
     from services.r33_monthly_lifecycle import BUNDLE_PREFIX, full_fit_label_known_max
@@ -513,6 +515,8 @@ def prepare(args):
     packet['controller_source_sha'] = release['source_sha']
     packet['serving_table_stored'] = stored.exists()
     r33_switch.seal(packet)
+    extreme_vol_preflight = _check_extreme_vol_admission(
+        serving_table, merged_config=packet['approval']['configuration']['trading_config'])
     _save(out / 'packet.json', packet, exclusive=True)
     print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'packet_checksum': packet['packet_checksum'],
                       'ensemble_artifact_id': packet['ensemble']['artifact_id'],
@@ -521,9 +525,7 @@ def prepare(args):
                       'recalibration': packet['recalibration'] and {k: packet['recalibration'][k] for k in ('from', 'to')},
                       'config_changes': packet['config_changes'],
                       'probability_table': probability_table_summary(packet.get('probability_table')),
-                      # Plan A: whether serving will admit extreme-vol names under today's config.
-                      'extreme_vol_admission': cutover_preflight(serving_table, policy=raw_alpha_framework(merged),
-                                                                 round_trip_cost=round_trip_cost(merged['fees'])),
+                      'extreme_vol_admission': extreme_vol_preflight,
                       'steps': list(r33_switch.STEPS)}))
 
 
@@ -657,6 +659,8 @@ def activate(args, *, undo):
             raise SystemExit('deployed controller source changed since prepare; prepare a new packet')
         if packet['writes']['grant']['key'] != _behavior()['runtime_admission']:
             raise SystemExit('grant key is not the deployed runtime_admission key')
+        _check_extreme_vol_admission(
+            packet['serving_table'], merged_config=packet['approval']['configuration']['trading_config'])
     observed = _observe(packet)
     step, states = (r33_switch.rollback_step if undo else r33_switch.next_step)(packet, observed)
     if step != args.step:
@@ -754,6 +758,135 @@ def activate(args, *, undo):
     print(json.dumps(summary))
 
 
+def _check_extreme_vol_admission(serving_table: dict, *, merged_config: dict) -> dict:
+    """Fail closed when serving_table's extreme-vol gate has wrong schema/vol_definition,
+    status != 'valid', or config mismatch (Card #1015 SA #2)."""
+    from services.alpha_framework import raw_alpha_framework
+    from services.l4_extreme_vol_admission import SCHEMA, VOL_DEFINITION, cutover_preflight
+    from services.r33_ensemble import round_trip_cost
+
+    preflight = cutover_preflight(
+        serving_table,
+        policy=raw_alpha_framework(merged_config),
+        round_trip_cost=round_trip_cost(merged_config['fees']),
+    )
+    gate = serving_table.get('extreme_vol_admission')
+    gate_schema = gate.get('schema_version') if isinstance(gate, dict) else None
+    gate_vol_def = gate.get('vol_definition') if isinstance(gate, dict) else None
+    preflight = {
+        **preflight,
+        'schema_version': gate_schema,
+        'expected_schema_version': SCHEMA,
+        'vol_definition': gate_vol_def,
+        'expected_vol_definition': VOL_DEFINITION,
+        'price_basis': (gate.get('price_receipt') or {}).get('price_basis') if isinstance(gate, dict) else None,
+        'checksum': gate.get('checksum') if isinstance(gate, dict) else None,
+    }
+    errors: list[str] = []
+    if gate_schema != SCHEMA:
+        errors.append(f'schema_mismatch:{gate_schema}!={SCHEMA}')
+    if gate_vol_def != VOL_DEFINITION:
+        errors.append('vol_definition_mismatch')
+    if preflight.get('status') != 'valid':
+        errors.append(f"status={preflight.get('status')}:reason={preflight.get('reason')}")
+    if not preflight.get('params_valid'):
+        errors.append('params_invalid')
+    elif not preflight.get('params_match'):
+        errors.append('params_mismatch')
+    if not preflight.get('round_trip_cost_match'):
+        errors.append('round_trip_cost_mismatch')
+    if errors:
+        print(json.dumps({
+            'status': 'blocked_extreme_vol_admission',
+            'cloud_writes': 0,
+            'extreme_vol_admission': preflight,
+            'errors': errors,
+        }, ensure_ascii=False))
+        raise SystemExit('r33_switch:extreme_vol_admission_invalid:' + ','.join(errors))
+    return preflight
+
+
+def prebuild_table(args):
+    """Build and verify a cohort's v4 serving table locally BEFORE deploying the new controller
+    (Card #1015 SA #1). Clean checkout required; deployed SHA intentionally NOT required; 0 cloud writes."""
+    _require_clean_checkout()
+    local_head = _local_head()
+    from runtime_context import load_environment
+    release = load_environment()
+    from services.alpha_framework import raw_alpha_framework
+    from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+    from services.l4_extreme_vol_admission import params_from_policy
+    from services.r33_calibration_job import pool_score_table
+    from services.r33_crossfit_serving import (
+        HINGE_ESTIMATOR, build_serving_table, load_admission_prices, load_bundle_inputs,
+        rebuild_and_check, serving_curve_sanity, table_bytes, table_name,
+    )
+    from services.r33_ensemble import round_trip_cost
+    from services.r33_monthly_lifecycle import validated_round_trip_cost
+    from services.trading_config_loader import load_merged_trading_config_with_contract
+
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / table_name(HINGE_ESTIMATOR)
+    if target.exists():
+        raise SystemExit(f'serving_table_exists:{target}; start a new --out')
+
+    bucket = _bucket()
+    bundle = json.loads(bucket.blob(args.bundle_path).download_as_bytes())
+    ops_query = client_proxy_for_domain(D1DataDomain.OPS).query
+    source, oof, pool = load_bundle_inputs(bundle, bucket=bucket, ops_query=ops_query)
+
+    loaded = load_merged_trading_config_with_contract()
+    if loaded.contract.degraded:
+        raise RuntimeError('r33_gate_cost_contract_degraded:' + str(loaded.contract.source))
+    validated_round_trip_cost(loaded.config.get('fees'))
+    cost = round_trip_cost(loaded.config['fees'])
+    prices, receipt = load_admission_prices(bundle, bucket=bucket, oof=oof)
+    admission = dict(
+        prices=prices,
+        price_receipt=receipt,
+        round_trip_cost=cost,
+        params=params_from_policy(raw_alpha_framework(loaded.config)),
+    )
+    serving_table = build_serving_table(
+        source=source, oof=oof, pool_by_date=pool, estimator=HINGE_ESTIMATOR, admission=admission)
+    sanity = serving_curve_sanity(
+        serving_table,
+        table=pool_score_table(oof, pool, models=source['model_order'], variant=source['variant']),
+        round_trip_cost=cost,
+    )
+    if not sanity['passed']:
+        print(json.dumps({
+            'status': 'serving_curve_sanity_failed',
+            'cloud_writes': 0,
+            'sanity': sanity,
+        }, ensure_ascii=False, default=str))
+        raise SystemExit('r33_switch:serving_curve_sanity_failed:' + ','.join(sanity['reasons']))
+
+    rebuilt, _ = rebuild_and_check(
+        bundle, bucket=bucket, ops_query=ops_query, round_trip_cost=cost,
+        estimator=HINGE_ESTIMATOR, admission_of=serving_table)
+    raw_bytes = table_bytes(serving_table)
+    if table_bytes(rebuilt) != raw_bytes:
+        raise RuntimeError('serving_table_not_rebuilt_from_archived_oof')
+
+    extreme_vol_preflight = _check_extreme_vol_admission(serving_table, merged_config=loaded.config)
+    with target.open('xb') as handle:
+        handle.write(raw_bytes)
+    print(json.dumps({
+        'status': 'prebuilt_locally',
+        'cloud_writes': 0,
+        'local_head_sha': local_head,
+        'deployed_controller_sha': release.get('source_sha'),
+        'bundle_path': args.bundle_path,
+        'serving_table_path': str(target),
+        'payload_checksum': serving_table['payload_checksum'],
+        'byte_identical': True,
+        'sanity': {k: sanity[k] for k in ('passed', 'reasons', 'top_block_mean_excess')},
+        'extreme_vol_admission': extreme_vol_preflight,
+    }, ensure_ascii=False))
+
+
 def _rollback_exit_rules(args):
     stop, age = getattr(args, 'swing_hard_stop_pct', None), getattr(args, 'swing_max_hold_sessions', None)
     if stop is None and age is None:
@@ -765,7 +898,7 @@ def _rollback_exit_rules(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'activate', 'rollback'))
+    parser.add_argument('command', choices=('prebuild-table', 'prepare', 'activate', 'rollback'))
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--step', help='activate/rollback: the step to run (must be the next / last done one)')
     parser.add_argument('--execute', action='store_true')
@@ -792,7 +925,11 @@ def main():
     parser.add_argument('--swing-hard-stop-pct', type=float)
     parser.add_argument('--swing-max-hold-sessions', type=int)
     args = parser.parse_args()
-    if args.command == 'prepare':
+    if args.command == 'prebuild-table':
+        if not args.bundle_path:
+            raise SystemExit('prebuild-table needs --bundle-path')
+        prebuild_table(args)
+    elif args.command == 'prepare':
         needed = ('bundle_path', 'serving_table', 'source_evidence', 'wei_approval', 'source_reference',
                   'business_date', 'effective_signal_date', 'swing_hard_stop_pct', 'swing_max_hold_sessions')
         missing = [n for n in needed if getattr(args, n) is None]

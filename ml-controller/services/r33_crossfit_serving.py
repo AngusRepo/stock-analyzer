@@ -559,6 +559,16 @@ def main(argv=None) -> int:
                              params=params_from_policy(raw_alpha_framework(loaded.config)))
     serving = build_serving_table(source=source, oof=oof, pool_by_date=pool, estimator=estimator, admission=admission)
     rebuilt = table_bytes(serving)
+    gate = serving.get("extreme_vol_admission") or {}
+    gate_summary = {
+        "schema_version": gate.get("schema_version"),
+        "vol_definition": gate.get("vol_definition"),
+        "price_basis": (gate.get("price_receipt") or {}).get("price_basis"),
+        "checksum": gate.get("checksum"),
+        "status": gate.get("status"),
+        "ehat_floor": gate.get("ehat_floor"),
+        "subset": gate.get("subset"),
+    }
     if args.out:
         with open(args.out, "wb") as handle:
             handle.write(rebuilt)
@@ -566,12 +576,17 @@ def main(argv=None) -> int:
         # way, exit 2 when it fails. The switch re-runs it and fails closed.
         sanity = serving_curve_sanity(serving, table=pool_score_table(oof, pool, models=source["model_order"], variant=source["variant"]),
                                       round_trip_cost=cost)
-        gate = serving.get("extreme_vol_admission") or {}
+        if estimator == HINGE_ESTIMATOR:
+            from services.l4_extreme_vol_admission import cutover_preflight
+            gate_summary["preflight"] = cutover_preflight(
+                serving, policy=raw_alpha_framework(loaded.config), round_trip_cost=cost
+            )
         print(json.dumps({"written": args.out, "payload_checksum": serving["payload_checksum"], "sanity": sanity,
-                          "extreme_vol_admission": {k: gate.get(k) for k in ("status", "ehat_floor", "subset")}}))
+                          "extreme_vol_admission": gate_summary}))
         return 0 if sanity["passed"] else 2
     identical = stored == rebuilt
-    print(json.dumps({"verify": args.verify, "estimator": estimator, "byte_identical": identical}))
+    print(json.dumps({"verify": args.verify, "estimator": estimator, "payload_checksum": serving["payload_checksum"],
+                      "byte_identical": identical, "extreme_vol_admission": gate_summary}))
     return 0 if identical else 1
 
 

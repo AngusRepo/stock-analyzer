@@ -37,9 +37,44 @@ class Learning:
             del self.rows[params[0]]
 
 
+def _valid_v4_gate(*, round_trip_cost=0.005, policy=None, status='admitted'):
+    """Build a real v4 adj_close extreme_vol_admission gate via fit_admission (zero hand-rolled mocks)."""
+    from services import l4_extreme_vol_admission as gate
+    from test_l4_extreme_vol_admission import COHORT, RECEIPT, _table
+    if status == 'admitted':
+        table, ehat, vol = _table(days=40, high_excess=0.03, high_ehat=0.02)
+    elif status == 'insufficient_evidence':
+        table, ehat, vol = _table(days=10, high_excess=0.03, high_ehat=0.02)
+    elif status == 'no_floor_lower_bound_positive':
+        table, ehat, vol = _table(days=40, high_excess=-0.01, high_ehat=0.02)
+    else:
+        raise ValueError(status)
+    return gate.fit_admission(
+        table=table, ehat=ehat, vol=vol,
+        params=gate.params_from_policy(policy or {}),
+        round_trip_cost=round_trip_cost, cohort=COHORT,
+        price_receipt=RECEIPT, serving_estimator='r33-purged-cv-hinge-v1',
+    )
+
+
+def _attach_gate(serving_table, gate_payload):
+    from services.r33_isotonic_calibration import checksum as cal_checksum
+    out = deepcopy(serving_table)
+    if gate_payload is None:
+        out.pop('extreme_vol_admission', None)
+    else:
+        out['extreme_vol_admission'] = deepcopy(gate_payload)
+    body = {k: v for k, v in out.items() if k != 'payload_checksum'}
+    out['payload_checksum'] = cal_checksum(body)
+    return out
+
+
 @pytest.fixture
 def world(monkeypatch, tmp_path):
     inputs = _inputs()
+    inputs['serving_table'] = _attach_gate(inputs['serving_table'], _valid_v4_gate(round_trip_cost=0.005))
+    inputs['serving_sanity'] = {**inputs['serving_sanity'],
+                                'serving_table_checksum': inputs['serving_table']['payload_checksum']}
     packet = r33_switch.prepare(**inputs)
     packet.update(controller_source_sha='s', serving_table_stored=False)
     r33_switch.seal(packet)
@@ -1026,8 +1061,7 @@ def _setup_full_prepare_world(world, monkeypatch, tmp_path, *, signal=0.01, fit_
 
     serving_table = deepcopy(inp['serving_table'])
     serving_table['inputs'] = {**serving_table['inputs'], 'min_block_weight': 1.0}
-    serving_body = {k: v for k, v in serving_table.items() if k != 'payload_checksum'}
-    serving_table['payload_checksum'] = cal_checksum(serving_body)
+    serving_table = _attach_gate(serving_table, _valid_v4_gate(round_trip_cost=0.005))
     sanity = {**deepcopy(inp['serving_sanity']),
               'serving_table_checksum': serving_table['payload_checksum'],
               'top_block_mean_excess': 0.01}
@@ -1442,3 +1476,217 @@ def test_t17_prepare_verifies_nonregression_provenance_fail_closed(prepare_world
     with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_missing:' + prov_path):
         tool.prepare(prepare_world.args)
     assert not (prepare_world.args.out / 'packet.json').exists()
+
+
+# --- Card #1015 SA #1 (offline prebuild-table) & SA #2 (fail-closed extreme_vol_admission gate) ---
+
+@pytest.mark.parametrize('case,expected_err', [
+    ('gate_missing', 'schema_mismatch:None!=l4-extreme-vol-admission-v4'),
+    ('old_v3', 'schema_mismatch:l4-extreme-vol-admission-v3!=l4-extreme-vol-admission-v4'),
+    ('old_v2', 'schema_mismatch:l4-extreme-vol-admission-v2!=l4-extreme-vol-admission-v4'),
+    ('old_v1', 'schema_mismatch:l4-extreme-vol-admission-v1!=l4-extreme-vol-admission-v4'),
+    ('raw_close_vol_def', 'vol_definition_mismatch'),
+    ('checksum_tampered', 'extreme_vol_admission_checksum_invalid'),
+    ('insufficient_evidence', 'status=invalid:reason=insufficient_evidence'),
+    ('no_floor', 'status=invalid:reason=no_floor_lower_bound_positive'),
+    ('cost_mismatch', 'round_trip_cost_changed'),
+    ('params_mismatch', 'params_mismatch'),
+    ('params_invalid', 'params_invalid'),
+])
+def test_prepare_blocks_and_exits_nonzero_on_invalid_extreme_vol_admission(
+        world, monkeypatch, tmp_path, capsys, case, expected_err):
+    from services import r33_crossfit_serving as serving
+    from services.r33_isotonic_calibration import checksum as cal_checksum
+
+    env = _setup_full_prepare_world(world, monkeypatch, tmp_path)
+    gate = _valid_v4_gate(round_trip_cost=0.005)
+    if case == 'gate_missing':
+        mutated_gate = None
+    elif case in ('old_v3', 'old_v2', 'old_v1'):
+        body = {k: v for k, v in gate.items() if k != 'checksum'}
+        body['schema_version'] = f"l4-extreme-vol-admission-{case.split('_')[1]}"
+        mutated_gate = {**body, 'checksum': cal_checksum(body)}
+    elif case == 'raw_close_vol_def':
+        body = {k: v for k, v in gate.items() if k != 'checksum'}
+        body['vol_definition'] = 'alpha_framework.overlay_volatility(raw closes through the signal date)'
+        mutated_gate = {**body, 'checksum': cal_checksum(body)}
+    elif case == 'checksum_tampered':
+        mutated_gate = {**gate, 'ehat_floor': 0.999}
+    elif case == 'insufficient_evidence':
+        mutated_gate = _valid_v4_gate(round_trip_cost=0.005, status='insufficient_evidence')
+    elif case == 'no_floor':
+        mutated_gate = _valid_v4_gate(round_trip_cost=0.005, status='no_floor_lower_bound_positive')
+    elif case == 'cost_mismatch':
+        mutated_gate = _valid_v4_gate(round_trip_cost=0.006)
+    elif case == 'params_mismatch':
+        mutated_gate = _valid_v4_gate(round_trip_cost=0.005, policy={'riskOverlay': {'extremeVolThreshold': 0.08}})
+    elif case == 'params_invalid':
+        from services.paired_nav_journal import digest
+        mutated_gate = gate
+        bad_cfg = {**world.live['config'], 'alphaFramework': {'riskOverlay': {'extremeVolAdmissionConfidence': 1.0}}}
+        world.live['config'] = bad_cfg
+        grant_key = world.packet['writes']['grant']['key']
+        world.kv[grant_key]['configuration']['trading_config'] = deepcopy(bad_cfg)
+        world.kv[grant_key]['admission']['configuration']['trading_config'] = deepcopy(bad_cfg)
+        world.kv[grant_key]['approval_checksum'] = digest(
+            {k: v for k, v in world.kv[grant_key].items() if k != 'approval_checksum'})
+        world.kv['ml:active8:paper_admission:v1']['configuration']['trading_config'] = deepcopy(bad_cfg)
+    else:
+        raise AssertionError(case)
+
+    bad_table = _attach_gate(env.serving_table, mutated_gate)
+    env.args.serving_table.write_bytes(serving.table_bytes(bad_table))
+    sanity = {'schema_version': serving.SANITY_SCHEMA, 'passed': True, 'reasons': [],
+              'round_trip_cost': 0.005, 'serving_table_checksum': bad_table['payload_checksum'],
+              'top_block_mean_excess': 0.01, 'in_sample': True}
+    monkeypatch.setattr(serving, 'rebuild_and_check', lambda *a, **kw: (bad_table, deepcopy(sanity)))
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as excinfo:
+        tool.prepare(env.args)
+    assert 'r33_switch:extreme_vol_admission_invalid:' in str(excinfo.value)
+    assert expected_err in str(excinfo.value)
+    assert not (env.out / 'packet.json').exists()
+    assert world.writes == []
+    out_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert out_lines[-1]['status'] == 'blocked_extreme_vol_admission'
+    assert out_lines[-1]['cloud_writes'] == 0
+    assert any(expected_err in err for err in out_lines[-1]['errors'])
+
+
+def test_activate_blocks_invalid_extreme_vol_admission_while_rollback_allows_legacy_packet(world, capsys):
+    # Forward activate refuses a packet carrying a pre-v4 / gate-less serving table (dry-run & execute).
+    legacy_pkt = r33_switch.prepare(**_inputs())
+    legacy_pkt.update(controller_source_sha='s', serving_table_stored=False)
+    r33_switch.seal(legacy_pkt)
+    (world.out / 'packet.json').write_text(json.dumps(legacy_pkt))
+    # Simulate a legacy cutover that already ran kv-config before upgrading to v4 code.
+    world.kv['trading:config'] = deepcopy(legacy_pkt['writes']['kv-config']['after'])
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match='r33_switch:extreme_vol_admission_invalid:.*schema_mismatch:None!='):
+        world.run('activate', 'admission')
+    with pytest.raises(SystemExit, match='r33_switch:extreme_vol_admission_invalid:'):
+        world.run('activate', 'admission', execute=True)
+    assert world.writes == []  # zero writes on blocked forward activate
+
+    # Rollback of a legacy packet stays available (never blocked by the v4 forward gate).
+    world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
+    assert world.kv['trading:config'] == world.restored
+
+
+def test_prebuild_table_runs_before_deploy_with_zero_cloud_writes_and_verifies_v4(world, monkeypatch, tmp_path, capsys):
+    from services import d1_domain_client, l4_extreme_vol_admission as gate
+    from services import r33_crossfit_serving as serving, trading_config_loader
+    from test_l4_extreme_vol_admission import RECEIPT, _crossfit_fixtures
+
+    fixtures, oof, source, prices = _crossfit_fixtures()
+    # Local HEAD is the new PR commit, strictly different from deployed controller SHA (pre-deploy!).
+    world.head['sha'] = 'new_pr997_sha'
+    world.deployed['source_sha'] = 'old_deployed_sha'
+
+    bundle = {'cohort_id': 'c_jan', 'manifest_path': 'm.json', 'manifest_checksum': 'm' * 64, 'calibration': source}
+    blobs = {'r33/monthly_candidates/c_jan/bundle.json': json.dumps(bundle).encode('utf-8')}
+
+    class ReadOnlyBlob:
+        def __init__(self, name):
+            self.name = name
+
+        def download_as_bytes(self):
+            return blobs[self.name]
+
+        def upload_from_string(self, *a, **kw):
+            raise AssertionError('prebuild-table must never write GCS')
+
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=ReadOnlyBlob, name='b'))
+    monkeypatch.setattr(d1_domain_client, 'client_proxy_for_domain',
+                        lambda domain: types.SimpleNamespace(query=lambda sql, params: []))
+    monkeypatch.setattr(serving, 'load_bundle_inputs', lambda b, *, bucket, ops_query: (source, oof, fixtures.POOL))
+    monkeypatch.setattr(serving, 'load_admission_prices',
+                        lambda b, *, bucket, oof, start=None: (prices, dict(RECEIPT)))
+    # Fit a table whose E* gate admits on the synthetic fixture (min_days=2, min_rows=1, low cost).
+    loaded = types.SimpleNamespace(
+        config={
+            'fees': {'commission': 0.0005, 'tax': 0.0008},
+            'alphaFramework': {'riskOverlay': {'extremeVolAdmissionMinDays': 2, 'extremeVolAdmissionMinRows': 1}},
+        },
+        contract=types.SimpleNamespace(degraded=False, source='worker_admin_config'),
+    )
+    monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract', lambda: loaded)
+
+    # Dirty checkout is still refused before touching credentials.
+    world.dirty.append('ml-controller/services/r33_crossfit_serving.py')
+    with pytest.raises(SystemExit, match='r33_cutover_checkout_dirty'):
+        tool.prebuild_table(Namespace(out=tmp_path / 'prebuild', bundle_path='r33/monthly_candidates/c_jan/bundle.json'))
+    world.dirty.clear()
+
+    capsys.readouterr()
+    out_dir = tmp_path / 'prebuild'
+    tool.prebuild_table(Namespace(out=out_dir, bundle_path='r33/monthly_candidates/c_jan/bundle.json'))
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    target = out_dir / serving.table_name(serving.HINGE_ESTIMATOR)
+    assert target.is_file()
+    written = json.loads(target.read_bytes())
+    assert summary['status'] == 'prebuilt_locally'
+    assert summary['cloud_writes'] == 0
+    assert summary['local_head_sha'] == 'new_pr997_sha'
+    assert summary['deployed_controller_sha'] == 'old_deployed_sha'
+    assert summary['byte_identical'] is True
+    assert summary['payload_checksum'] == written['payload_checksum']
+    assert summary['extreme_vol_admission']['schema_version'] == gate.SCHEMA
+    assert summary['extreme_vol_admission']['vol_definition'] == gate.VOL_DEFINITION
+    assert summary['extreme_vol_admission']['price_basis'] == 'adj_close'
+    assert summary['extreme_vol_admission']['status'] == 'valid'
+    assert world.writes == []
+
+    # Never overwrites an existing prebuilt table in the same --out directory.
+    with pytest.raises(SystemExit, match='serving_table_exists'):
+        tool.prebuild_table(Namespace(out=out_dir, bundle_path='r33/monthly_candidates/c_jan/bundle.json'))
+
+
+def test_prebuild_table_blocks_and_writes_no_file_when_gate_invalid_or_sanity_fails(world, monkeypatch, tmp_path):
+    from services import d1_domain_client, r33_crossfit_serving as serving, trading_config_loader
+    from test_l4_extreme_vol_admission import RECEIPT, _crossfit_fixtures
+
+    fixtures, oof, source, prices = _crossfit_fixtures()
+    world.head['sha'] = 'new_pr997_sha'
+    world.deployed['source_sha'] = 'old_deployed_sha'
+    bundle = {'cohort_id': 'c_jan', 'manifest_path': 'm.json', 'manifest_checksum': 'm' * 64, 'calibration': source}
+    blobs = {'r33/monthly_candidates/c_jan/bundle.json': json.dumps(bundle).encode('utf-8')}
+
+    class ReadOnlyBlob:
+        def __init__(self, name):
+            self.name = name
+
+        def download_as_bytes(self):
+            return blobs[self.name]
+
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=ReadOnlyBlob, name='b'))
+    monkeypatch.setattr(d1_domain_client, 'client_proxy_for_domain',
+                        lambda domain: types.SimpleNamespace(query=lambda sql, params: []))
+    monkeypatch.setattr(serving, 'load_bundle_inputs', lambda b, *, bucket, ops_query: (source, oof, fixtures.POOL))
+    monkeypatch.setattr(serving, 'load_admission_prices',
+                        lambda b, *, bucket, oof, start=None: (prices, dict(RECEIPT)))
+    # Require min_days=999 so gate status becomes insufficient_evidence -> status='invalid'.
+    loaded = types.SimpleNamespace(
+        config={
+            'fees': {'commission': 0.0005, 'tax': 0.0008},
+            'alphaFramework': {'riskOverlay': {'extremeVolAdmissionMinDays': 999}},
+        },
+        contract=types.SimpleNamespace(degraded=False, source='worker_admin_config'),
+    )
+    monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract', lambda: loaded)
+
+    out_gate = tmp_path / 'prebuild_bad_gate'
+    with pytest.raises(SystemExit, match='r33_switch:extreme_vol_admission_invalid:.*insufficient_evidence'):
+        tool.prebuild_table(Namespace(out=out_gate, bundle_path='r33/monthly_candidates/c_jan/bundle.json'))
+    assert not (out_gate / serving.table_name(serving.HINGE_ESTIMATOR)).exists()
+
+    # Failed B-1 serving curve sanity also exits non-zero and writes no table file.
+    monkeypatch.setattr(serving, 'serving_curve_sanity',
+                        lambda *a, **kw: {'passed': False, 'reasons': ['top_block_not_above_cost']})
+    out_sanity = tmp_path / 'prebuild_bad_sanity'
+    with pytest.raises(SystemExit, match='r33_switch:serving_curve_sanity_failed:top_block_not_above_cost'):
+        tool.prebuild_table(Namespace(out=out_sanity, bundle_path='r33/monthly_candidates/c_jan/bundle.json'))
+    assert not (out_sanity / serving.table_name(serving.HINGE_ESTIMATOR)).exists()

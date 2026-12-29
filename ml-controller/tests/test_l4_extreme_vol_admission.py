@@ -694,3 +694,49 @@ def test_load_admission_prices_reads_sealed_adj_close_and_verifies_checksum(monk
     blobs["captures/p1/adj_close.parquet"] = adj_bytes + b"tamper"
     with pytest.raises(ValueError, match="r33_price_capture_checksum_mismatch:adj_close"):
         serving.load_admission_prices({"manifest_path": "m.json"}, bucket=bucket, oof=oof, start="2026-05-01")
+
+
+def test_r33_crossfit_serving_cli_out_and_verify_report_v4_metadata(monkeypatch, tmp_path, capsys):
+    import sys
+    import types
+    from services import d1_domain_client, r33_crossfit_serving as serving, trading_config_loader
+
+    fixtures, oof, source, prices = _crossfit_fixtures()
+    blob = types.SimpleNamespace(download_as_bytes=lambda: b"{}")
+    client = types.SimpleNamespace(bucket=lambda name: types.SimpleNamespace(blob=lambda path: blob))
+    google = types.ModuleType("google")
+    cloud = types.ModuleType("google.cloud")
+    cloud.storage = types.SimpleNamespace(Client=lambda: client)
+    google.cloud = cloud
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.cloud", cloud)
+    monkeypatch.setattr(d1_domain_client, "client_proxy_for_domain", lambda domain: types.SimpleNamespace(query=None))
+    monkeypatch.setattr(serving, "load_bundle_inputs", lambda bundle, **_: (source, oof, fixtures.POOL))
+    monkeypatch.setattr(serving, "load_admission_prices", lambda bundle, **_: (prices, dict(RECEIPT)))
+    loaded = types.SimpleNamespace(
+        config={
+            "fees": {"commission": 0.0005, "tax": 0.0008},
+            "alphaFramework": {"riskOverlay": {"extremeVolAdmissionMinDays": 2, "extremeVolAdmissionMinRows": 1}},
+        },
+        contract=types.SimpleNamespace(degraded=False, source="worker_admin_config"),
+    )
+    monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: loaded)
+
+    out_path = tmp_path / "v4_table.json"
+    rc = serving.main(["--bundle", "b.json", "--out", str(out_path)])
+    assert rc == 0 and out_path.is_file()
+    out_summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    eva = out_summary["extreme_vol_admission"]
+    assert eva["schema_version"] == gate.SCHEMA
+    assert eva["vol_definition"] == gate.VOL_DEFINITION
+    assert eva["price_basis"] == "adj_close"
+    assert eva["status"] == gate.ADMITTED
+    assert eva["preflight"]["status"] == "valid"
+
+    rc_verify = serving.main(["--bundle", "b.json", "--verify", str(out_path)])
+    assert rc_verify == 0
+    verify_summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert verify_summary["byte_identical"] is True
+    assert verify_summary["payload_checksum"] == out_summary["payload_checksum"]
+    assert verify_summary["extreme_vol_admission"]["schema_version"] == gate.SCHEMA
+    assert verify_summary["extreme_vol_admission"]["price_basis"] == "adj_close"

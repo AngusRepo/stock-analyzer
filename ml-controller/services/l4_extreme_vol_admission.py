@@ -328,8 +328,8 @@ def decide(view, *, ehat, policy_params: dict | None) -> dict:
 
 
 def cutover_preflight(calibration: dict, *, policy: dict | None, round_trip_cost: float) -> dict:
-    """What serving will make of this table's gate under today's trading:config (printed by the
-    cutover switch; it never blocks the switch, the gate fails closed on its own)."""
+    """What serving will make of this table's gate under today's trading:config (checked fail-closed
+    by tools/r33_cutover_switch.py prebuild-table / prepare / activate)."""
     view = serving_view(calibration, round_trip_cost=round_trip_cost, signal_date=None)
     gate = calibration.get("extreme_vol_admission") or {}
     params = policy_params_or_none(policy)

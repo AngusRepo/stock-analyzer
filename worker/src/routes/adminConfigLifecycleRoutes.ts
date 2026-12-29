@@ -419,3 +419,50 @@ adminConfigLifecycleRoutes.get('/api/admin/config/challenger/events', async (c) 
   }))
   return c.json({ success: true, count: events.length, events })
 })
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+export const ADMIN_CONFIG_LIFECYCLE_EVENT_INSERT_BASIC_PG_SQL = `
+INSERT INTO learning.config_lifecycle_events
+  (event_date, event_type, challenger_source, challenger_hash, detail)
+VALUES ($1, $2, $3, $4, $5)
+`.trim()
+
+export const ADMIN_CONFIG_LIFECYCLE_STATE_READ_PG_SQL = `
+SELECT state_json, last_eval_json, updated_at
+  FROM learning.config_lifecycle_state
+ WHERE id = 1
+`.trim()
+
+// SQLite EXPLAIN QUERY PLAN scans `parameter_candidate_registry` (rowid ASC) + TEMP B-TREE.
+export const ADMIN_CONFIG_LIFECYCLE_PARAMETER_CANDIDATES_PG_SQL = `
+SELECT candidate_id, source, config_hash, sandbox_id, cadence, run_id, status,
+       metadata_json, latest_evidence_json, promotion_packet_id, created_at, updated_at
+  FROM learning.parameter_candidate_registry
+ ORDER BY updated_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT $1
+`.trim()
+
+export const ADMIN_CONFIG_LIFECYCLE_STATE_UPSERT_PG_SQL = `
+INSERT INTO learning.config_lifecycle_state (id, state_json, last_eval_json, updated_at)
+VALUES (1, $1, $2, $3)
+ON CONFLICT (id) DO UPDATE SET
+  state_json = EXCLUDED.state_json,
+  last_eval_json = EXCLUDED.last_eval_json,
+  updated_at = EXCLUDED.updated_at
+`.trim()
+
+export const ADMIN_CONFIG_LIFECYCLE_EVENT_INSERT_EVAL_PG_SQL = `
+INSERT INTO learning.config_lifecycle_events
+  (event_date, event_type, challenger_source, champion_hash, challenger_hash,
+   sharpe_delta, win_rate_delta, max_dd_delta, detail)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+`.trim()
+
+export const ADMIN_CONFIG_LIFECYCLE_EVENTS_LIST_PG_SQL = `
+SELECT id, event_date, event_type, challenger_source, champion_hash, challenger_hash,
+       sharpe_delta, win_rate_delta, max_dd_delta, detail, created_at
+  FROM learning.config_lifecycle_events
+ ORDER BY id DESC
+ LIMIT $1
+`.trim()

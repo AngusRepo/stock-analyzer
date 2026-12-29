@@ -157,3 +157,149 @@ export function strategyPolicyPublicationCutoff(date: string, now = new Date()):
   // Delayed recovery cannot import evidence first published on a later day.
   return new Date(Math.min(now.getTime(), start + 86400000)).toISOString()
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.strategy_evidence_metric_snapshot_runs_v2` and
+// `learning.strategy_evidence_metric_snapshot_rows_v2`:
+//   - worker/src/lib/strategyMetricSnapshots.ts (954-b5; sole writer)
+//
+// Transaction lock sequence (READ COMMITTED):
+//   1. STRATEGY_METRIC_SNAPSHOT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. STRATEGY_METRIC_SNAPSHOT_ADVISORY_LOCK_PG_SQL
+//      (`learning:strategy_metric_snapshot_v2:<date>:<definition>:<mode>:<scope>`)
+//   3. PUBLISH_METRIC_SNAPSHOT_RUN_PG_SQL
+//   4. STRATEGY_METRIC_SNAPSHOT_GUARD_LOCK_RUN_SHARE_PG_SQL (`FOR SHARE` on receipt row)
+//   5. PUBLISH_METRIC_SNAPSHOT_ROW_PG_SQL (for each row)
+
+export const STRATEGY_METRIC_SNAPSHOT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const STRATEGY_METRIC_SNAPSHOT_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_metric_snapshot_v2:' || $1::text || ':' || $2::text || ':' || $3::text || ':' || $4::text, 0))"
+
+export const STRATEGY_METRIC_SNAPSHOT_GUARD_LOCK_RUN_SHARE_PG_SQL = `
+SELECT snapshot_run_id
+  FROM learning.strategy_evidence_metric_snapshot_runs_v2
+ WHERE snapshot_run_id = $1
+ ORDER BY snapshot_run_id ASC
+   FOR SHARE
+`.trim()
+
+export const READ_METRIC_SNAPSHOT_RECEIPT_PG_SQL = `
+SELECT snapshot_run_id, status, profile_count, observation_count, metric_row_count,
+       ready_row_count, payload_checksum, materialization_source
+  FROM learning.strategy_evidence_metric_snapshot_runs_v2
+ WHERE outcome_as_of_date = $1
+   AND definition_version = $2
+   AND source_mode = $3
+   AND publication_scope = $4
+`.trim()
+
+export const READ_METRIC_SNAPSHOT_ROWS_PG_SQL = `
+SELECT row_json
+  FROM learning.strategy_evidence_metric_snapshot_rows_v2
+ WHERE snapshot_run_id = $1
+ ORDER BY row_index ASC
+`.trim()
+
+export const PUBLISH_METRIC_SNAPSHOT_RUN_PG_SQL = `
+INSERT INTO learning.strategy_evidence_metric_snapshot_runs_v2 (
+  snapshot_run_id, outcome_as_of_date, definition_version, source_mode, publication_scope,
+  materialization_source, status, profile_count, observation_count, metric_row_count,
+  ready_row_count, payload_checksum
+) VALUES ($1, $2, $3, $4, $5, $6, 'ready', $7, $8, $9, $10, $11)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const PUBLISH_METRIC_SNAPSHOT_ROW_PG_SQL = `
+INSERT INTO learning.strategy_evidence_metric_snapshot_rows_v2 (snapshot_run_id, row_index, row_json)
+SELECT $1, $2, $3
+ WHERE EXISTS (
+   SELECT 1
+     FROM learning.strategy_evidence_metric_snapshot_runs_v2
+    WHERE snapshot_run_id = $4
+      AND payload_checksum = $5
+ )
+ON CONFLICT DO NOTHING
+`.trim()
+
+// Single-parse MATERIALIZED CTE for `m.row_json::jsonb` (Card #979).
+export const METRIC_ROWS_CTE_PG_SQL = `
+WITH v2_parsed AS MATERIALIZED (
+  SELECT s.snapshot_run_id,
+         s.created_at AS snapshot_created_at,
+         s.source_mode,
+         CASE WHEN sv_compat.json_valid(m.row_json) THEN m.row_json::jsonb END AS rj
+    FROM learning.strategy_evidence_metric_snapshot_rows_v2 m
+    JOIN learning.strategy_evidence_metric_snapshot_runs_v2 s
+      ON s.snapshot_run_id = m.snapshot_run_id
+     AND s.status = 'ready'
+),
+metric_snapshot_rows AS (
+  SELECT snapshot_run_id,
+         snapshot_created_at,
+         source_mode,
+         (rj ->> 'strategy_id')::text AS strategy_id,
+         (rj ->> 'strategy_version')::text AS strategy_version,
+         (rj ->> 'strategy_status')::text AS strategy_status,
+         (rj ->> 'alpha_bucket')::text AS alpha_bucket,
+         (rj ->> 'primary_horizon_days')::bigint AS primary_horizon_days,
+         (rj ->> 'metric_name')::text AS metric_name,
+         (rj ->> 'metric_value')::double precision AS metric_value,
+         (rj ->> 'metric_status')::text AS metric_status,
+         (rj ->> 'sample_count')::bigint AS sample_count,
+         (rj ->> 'mature_dates')::bigint AS mature_dates,
+         (rj ->> 'date_start')::text AS date_start,
+         (rj ->> 'date_end')::text AS date_end,
+         (rj ->> 'outcome_as_of_date')::text AS outcome_as_of_date,
+         (rj ->> 'definition_version')::text AS definition_version,
+         (rj ->> 'evidence_json')::text AS evidence_json
+    FROM v2_parsed
+  UNION ALL
+  SELECT s.snapshot_run_id,
+         s.created_at AS snapshot_created_at,
+         s.source_mode,
+         m.strategy_id,
+         m.strategy_version,
+         m.strategy_status,
+         m.alpha_bucket,
+         m.primary_horizon_days,
+         m.metric_name,
+         m.metric_value,
+         m.metric_status,
+         m.sample_count,
+         m.mature_dates,
+         m.date_start,
+         m.date_end,
+         m.outcome_as_of_date,
+         m.definition_version,
+         m.evidence_json
+    FROM learning.strategy_evidence_metrics_v1 m
+    JOIN learning.strategy_evidence_metric_snapshot_runs_v1 s
+      ON s.outcome_as_of_date = m.outcome_as_of_date
+     AND s.definition_version = m.definition_version
+     AND s.status = 'ready'
+)
+`.trim()
+
+const metricRowsBeforeCutoffsPg = (publicationExpressionPg: string) => `${METRIC_ROWS_CTE_PG_SQL},
+metric_revisions AS (
+  SELECT *,
+         DENSE_RANK() OVER (
+           PARTITION BY outcome_as_of_date, definition_version, source_mode
+           ORDER BY sv_compat.sqlite_datetime(snapshot_created_at) DESC NULLS LAST,
+                    snapshot_run_id DESC
+         ) AS snapshot_rank
+    FROM metric_snapshot_rows
+   WHERE outcome_as_of_date < $1
+     AND sv_compat.sqlite_datetime(snapshot_created_at) < ${publicationExpressionPg}
+     AND source_mode = 'authority_bridge'
+)`
+
+export const METRIC_ROWS_BEFORE_CUTOFF_PG_SQL = metricRowsBeforeCutoffsPg(
+  "sv_compat.sqlite_datetime($2, '-8 hours')",
+)
+
+export const METRIC_ROWS_BEFORE_PUBLICATION_PG_SQL = metricRowsBeforeCutoffsPg(
+  'sv_compat.sqlite_datetime($2)',
+)

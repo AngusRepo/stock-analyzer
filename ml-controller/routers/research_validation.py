@@ -153,3 +153,12 @@ def production_bundle():
                        error['error_type'],error['error_code'])
         return {'status':'FAIL','reason':'canonical_serving_authority_unverified',
                 'promotion_authority':False,'drift_fields':[],**error}
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+RESEARCH_VALIDATION_CANDIDATE_CONFIG_PG_SQL = """
+SELECT candidate_id, sandbox_id, source
+  FROM learning.parameter_candidate_registry
+ WHERE candidate_id = $1
+""".strip()

@@ -169,3 +169,20 @@ export async function verifyPostVerifyMetricEvidence(env: Bindings, evidence: Po
     throw error
   }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+export const POST_VERIFY_CALIBRATION_RUN_PG_SQL = `
+SELECT run_id, artifact_version, knowledge_cutoff_date, status,
+       source_snapshot_checksum, gate_json, artifact_checksum
+  FROM learning.strategy_evidence_owner_calibration_runs_v1
+ WHERE run_id = $1
+`.trim()
+
+export const POST_VERIFY_CALIBRATION_ARTIFACTS_PG_SQL = `
+SELECT strategy_id, strategy_version, metric_outcome_as_of_date,
+       multi_horizon_score, weight_multiplier, source_metric_checksum, payload_checksum
+  FROM learning.strategy_evidence_owner_calibration_artifacts_v1
+ WHERE run_id = $1
+ ORDER BY strategy_id ASC NULLS FIRST, strategy_version ASC NULLS FIRST
+`.trim()

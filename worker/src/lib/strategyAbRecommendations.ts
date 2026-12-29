@@ -156,3 +156,56 @@ export async function readStrategyAbRecommendations(env: Bindings, date: string)
   }
   return result
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+//
+// Explicit column projections (exclude PG-only `legacy_rowid`).
+// `rowid DESC` -> `legacy_rowid DESC` on `paper.l4_portfolio_plans_v1`.
+
+export const STRATEGY_AB_RETIRED_COMPARISON_PAIRS_PG_SQL = `
+SELECT s.old_snapshot_id, s.new_snapshot_id, s.old_pair_id, s.new_pair_id,
+       s.payload_json, s.payload_checksum, s.recorded_at,
+       o.payload_checksum AS old_checksum,
+       n.payload_checksum AS new_checksum,
+       o.source_run_id AS old_source,
+       n.source_run_id AS new_source,
+       o.snapshot_kind AS old_kind,
+       n.snapshot_kind AS new_kind,
+       n.signal_date AS new_signal_date,
+       n.frozen_at AS new_frozen_at
+  FROM learning.paired_native_prestart_successions_v1 s
+  JOIN learning.paired_nav_frozen_manifests_v1 o ON o.snapshot_id = s.old_snapshot_id
+  LEFT JOIN learning.paired_nav_frozen_manifests_v1 n ON n.snapshot_id = s.new_snapshot_id
+ WHERE o.signal_date = $1
+ ORDER BY o.snapshot_kind ASC NULLS FIRST, o.legacy_rowid ASC
+ LIMIT 65
+`.trim()
+
+export const STRATEGY_AB_PRIMARY_PLAN_PG_SQL = `
+SELECT plan_id, payload_json
+  FROM paper.l4_portfolio_plans_v1
+ WHERE account_id = 1
+   AND signal_date = $1
+ ORDER BY legacy_rowid DESC
+ LIMIT 1
+`.trim()
+
+export const STRATEGY_AB_ALLOCATION_PAIR_MANIFESTS_PG_SQL = `
+SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+       part_count, prospective, snapshot_kind, parent_snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE signal_date = $1
+   AND snapshot_kind = 'allocation_pair'
+ ORDER BY frozen_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 65
+`.trim()
+
+export const STRATEGY_AB_REGISTERED_EXECUTION_PAIR_PG_SQL = `
+SELECT prospective
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE signal_date = $1
+   AND snapshot_kind = 'execution_pair'
+   AND source_run_id = $2
+ ORDER BY snapshot_id ASC
+ LIMIT 1
+`.trim()

@@ -1835,3 +1835,385 @@ export async function loadPromotedStrategyMarginalEdgeWeightsV4(
   const weights = Object.fromEntries(strategyIds.map((id) => [id, total > 0 ? (raw.get(id) ?? 0) / total : 0]))
   return { runId: head.run_id, weights }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.strategy_spec_registry` (ALL share `learning:nav_adoption`):
+//   - worker/src/lib/strategyAtomicNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/strategyRouteNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/strategyRouteCalibration.ts (954 Batch 1)
+//   - worker/src/lib/strategyProductionPolicyStore.ts (954-b2, PR #930)
+//   - worker/src/lib/strategyLearning.ts (954-b2, PR #930)
+//   - worker/src/lib/strategyMarginalEdgeV4.ts (954-b5):
+//     STRATEGY_MARGINAL_EDGE_SPEC_PROMOTE_PG_SQL, STRATEGY_MARGINAL_EDGE_SPEC_DEMOTE_PG_SQL,
+//     STRATEGY_MARGINAL_EDGE_GUARD_PRE_INSERT_PG_SQL, STRATEGY_MARGINAL_EDGE_GUARD_POST_INSERT_PG_SQL,
+//     STRATEGY_MARGINAL_EDGE_GUARD_PORTFOLIO_POST_INSERT_PG_SQL
+//
+// Shared writers on `ops.observability_events`:
+//   - worker/src/lib/strategyMarginalEdgeV4.ts (954-b5): STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL
+//   - worker/src/lib/observabilityEvents.ts (954-b5): OBSERVABILITY_EVENT_INSERT_PG_SQL
+//   - worker/src/lib/chipInstitutionalReconcile.ts (ops)
+//
+// Transaction lock sequence for the promotion cutover (READ COMMITTED). D1 runs all of it in ONE
+// atomic `db.batch`, so PG runs all of it in ONE transaction. Lock order is ops -> learning (SPEC #4):
+//   1. STRATEGY_MARGINAL_EDGE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. STRATEGY_MARGINAL_EDGE_LOCK_OBS_EVENT_PG_SQL (`ops:observability_event:<event_id>:<date>`)
+//   3. STRATEGY_MARGINAL_EDGE_LOCK_NAV_ADOPTION_PG_SQL (`learning:nav_adoption`, same bytes as PR #930 and Batch 1)
+//   4. STRATEGY_MARGINAL_EDGE_GUARD_LOCK_OBS_SHARE_PG_SQL (`FOR SHARE` on existing event rows)
+//   5. STRATEGY_MARGINAL_EDGE_ROW_LOCK_SPEC_PAIR_PG_SQL (`FOR UPDATE` on candidate + incumbent rows)
+//   6. STRATEGY_MARGINAL_EDGE_GUARD_LOCK_SPECS_SHARE_PG_SQL (`FOR SHARE` on strategy_spec_registry)
+//   7. STRATEGY_ATOMIC_NAV_LEGACY_PROMOTION_GUARD_PG_SQL (strategyAtomicNavReceipt.ts, Batch 1 / PR #905), then
+//      STRATEGY_MARGINAL_EDGE_DECISION_UPSERT_PG_SQL (one per replacement decision),
+//      STRATEGY_MARGINAL_EDGE_GUARD_PRE_INSERT_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_SPEC_PROMOTE_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_SPEC_DEMOTE_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_GUARD_POST_INSERT_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_GUARD_PORTFOLIO_POST_INSERT_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_HEAD_UPSERT_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL,
+//      STRATEGY_MARGINAL_EDGE_RUN_MARK_PROMOTED_PG_SQL
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const STRATEGY_MARGINAL_EDGE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const STRATEGY_MARGINAL_EDGE_LOCK_NAV_ADOPTION_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
+
+export const STRATEGY_MARGINAL_EDGE_ROW_LOCK_SPEC_PAIR_PG_SQL = `
+SELECT strategy_id, version
+  FROM learning.strategy_spec_registry
+ WHERE (strategy_id = $1 AND version = $2)
+    OR (strategy_id = $3 AND version = $4)
+ ORDER BY strategy_id ASC, version ASC
+   FOR UPDATE
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_GUARD_LOCK_SPECS_SHARE_PG_SQL = `
+SELECT strategy_id, version
+  FROM learning.strategy_spec_registry
+ WHERE owner_type = 'strategy'
+ ORDER BY strategy_id ASC, version ASC
+   FOR SHARE
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_LOCK_OBS_EVENT_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))"
+
+export const STRATEGY_MARGINAL_EDGE_GUARD_LOCK_OBS_SHARE_PG_SQL = `
+SELECT id
+  FROM ops.observability_events
+ WHERE event_id = $1
+   AND date = $2
+ ORDER BY id ASC
+   FOR SHARE
+`.trim()
+
+export function buildStrategyMarginalEdgeReadyRunsPgSql(
+  labelerVersionCount = STRATEGY_FORMAL_LABELER_VERSIONS.length,
+): string {
+  const n = Math.floor(labelerVersionCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_labeler_version_count:${labelerVersionCount}`)
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 3}`).join(', ')
+  return `
+SELECT mr.producer_run_id, mr.signal_date, mr.labeler_version
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE mr.signal_date >= $1
+   AND mr.signal_date <= $2
+   AND mr.status = 'ready'
+   AND mr.labeler_version IN (${placeholders})
+`.trim()
+}
+
+export const STRATEGY_MARGINAL_EDGE_ELIGIBLE_OWNERS_PG_SQL = `
+SELECT eligible_owner.strategy_id, eligible_owner.version
+  FROM learning.strategy_spec_registry eligible_owner
+ WHERE eligible_owner.owner_type = 'strategy'
+   AND eligible_owner.status IN ('active', 'candidate')
+   AND eligible_owner.promotion_status <> 'retired'
+   AND eligible_owner.variant_id NOT ILIKE 's12_%'
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_SOURCE_PAGE_PG_SQL = `
+SELECT m.signal_date, m.symbol, m.strategy_id, m.strategy_version,
+       m.family_id, m.production_owner, m.strategy_hit,
+       l.absolute_return_net, l.residual_return_net
+  FROM learning.strategy_label_matrix_v4 m
+  JOIN learning.canonical_selection_labels_v4 l
+    ON l.signal_date = m.signal_date
+   AND l.symbol = m.symbol
+   AND l.producer_run_id = m.producer_run_id
+   AND l.label_schema_version = 'canonical-strategy-selection-label-v4'
+ WHERE m.signal_date = $1
+   AND m.producer_run_id = $2
+   AND l.outcome_known_date <= $3
+   AND m.labeler_version = $4
+   AND m.strategy_status IN ('active', 'candidate')
+   AND (m.symbol, m.producer_run_id, m.strategy_id, m.strategy_version) > ($5, $6, $7, $8)
+ ORDER BY m.symbol ASC, m.producer_run_id ASC, m.strategy_id ASC, m.strategy_version ASC
+ LIMIT $9
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_PREVIOUS_HEAD_PG_SQL = `
+SELECT run_id
+  FROM learning.strategy_marginal_edge_head_v4
+ WHERE owner_key = 'production'
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_ACTIVE_REGISTRY_PG_SQL = `
+SELECT strategy_id, version
+  FROM learning.strategy_spec_registry
+ WHERE owner_type = 'strategy'
+   AND status = 'active'
+   AND promotion_status = 'production'
+   AND variant_id NOT ILIKE 's12_%'
+ ORDER BY strategy_id ASC, version ASC
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_PREVIOUS_WEIGHTS_PG_SQL = `
+SELECT strategy_id, strategy_version, production_weight_raw
+  FROM learning.strategy_marginal_edge_v4
+ WHERE run_id = $1
+   AND production_eligible = 1
+   AND edge_schema_version IN ($2, $3)
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_FAMILY_ROWS_PG_SQL = `
+SELECT strategy_id, version
+  FROM learning.strategy_spec_registry
+ WHERE owner_type = 'strategy'
+   AND status IN ('active', 'candidate')
+   AND promotion_status <> 'retired'
+   AND variant_id NOT ILIKE 's12_%'
+ ORDER BY strategy_id ASC, version ASC
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_EXISTING_RUN_STATUS_PG_SQL = `
+SELECT status
+  FROM learning.strategy_marginal_edge_runs_v4
+ WHERE run_id = $1
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_EXISTING_SHADOW_RUN_PG_SQL = `
+SELECT status, error_code, strategy_count, eligible_strategy_count, sample_dates, evidence_json
+  FROM learning.strategy_marginal_edge_runs_v4
+ WHERE run_id = $1
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_COUNT_EDGES_PG_SQL = `
+SELECT COUNT(*)::bigint AS cnt
+  FROM learning.strategy_marginal_edge_v4
+ WHERE run_id = $1
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_COUNT_DATES_PG_SQL = `
+SELECT COUNT(*)::bigint AS cnt
+  FROM learning.strategy_marginal_edge_dates_v4
+ WHERE run_id = $1
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_COUNT_DECISIONS_PG_SQL = `
+SELECT COUNT(*)::bigint AS cnt
+  FROM learning.strategy_replacement_decisions_v5
+ WHERE run_id = $1
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_RUN_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_marginal_edge_runs_v4 (
+  run_id, as_of_date, status, strategy_count, eligible_strategy_count, sample_dates, evidence_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (run_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  strategy_count = EXCLUDED.strategy_count,
+  eligible_strategy_count = EXCLUDED.eligible_strategy_count,
+  sample_dates = EXCLUDED.sample_dates,
+  evidence_json = EXCLUDED.evidence_json,
+  error_code = NULL
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_ROW_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_marginal_edge_v4 (
+  run_id, as_of_date, strategy_id, strategy_version, edge_schema_version,
+  observation_dates, candidate_observations, marginal_edge_mean, marginal_edge_lcb90,
+  positive_date_rate, absolute_hit_return_mean, production_eligible,
+  production_weight_raw, evidence_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+ON CONFLICT (run_id, strategy_id, strategy_version) DO UPDATE SET
+  observation_dates = EXCLUDED.observation_dates,
+  candidate_observations = EXCLUDED.candidate_observations,
+  marginal_edge_mean = EXCLUDED.marginal_edge_mean,
+  marginal_edge_lcb90 = EXCLUDED.marginal_edge_lcb90,
+  positive_date_rate = EXCLUDED.positive_date_rate,
+  absolute_hit_return_mean = EXCLUDED.absolute_hit_return_mean,
+  production_eligible = EXCLUDED.production_eligible,
+  production_weight_raw = EXCLUDED.production_weight_raw,
+  evidence_json = EXCLUDED.evidence_json
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_DATE_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_marginal_edge_dates_v4 (
+  run_id, signal_date, candidate_residual_return, candidate_absolute_return,
+  champion_residual_return, champion_absolute_return, paired_residual_delta
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (run_id, signal_date) DO UPDATE SET
+  candidate_residual_return = EXCLUDED.candidate_residual_return,
+  candidate_absolute_return = EXCLUDED.candidate_absolute_return,
+  champion_residual_return = EXCLUDED.champion_residual_return,
+  champion_absolute_return = EXCLUDED.champion_absolute_return,
+  paired_residual_delta = EXCLUDED.paired_residual_delta
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_DECISION_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_replacement_decisions_v5 (
+  decision_id, run_id, as_of_date, family_id,
+  candidate_strategy_id, candidate_strategy_version,
+  replaced_strategy_id, replaced_strategy_version, status,
+  paired_dates, paired_delta_mean, paired_delta_lcb90, candidate_absolute_mean,
+  candidate_max_drawdown, replaced_max_drawdown,
+  candidate_turnover, replaced_turnover, return_correlation, evidence_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+ON CONFLICT (run_id, candidate_strategy_id, candidate_strategy_version, replaced_strategy_id, replaced_strategy_version)
+DO UPDATE SET
+  status = EXCLUDED.status,
+  paired_dates = EXCLUDED.paired_dates,
+  paired_delta_mean = EXCLUDED.paired_delta_mean,
+  paired_delta_lcb90 = EXCLUDED.paired_delta_lcb90,
+  candidate_absolute_mean = EXCLUDED.candidate_absolute_mean,
+  candidate_max_drawdown = EXCLUDED.candidate_max_drawdown,
+  replaced_max_drawdown = EXCLUDED.replaced_max_drawdown,
+  candidate_turnover = EXCLUDED.candidate_turnover,
+  replaced_turnover = EXCLUDED.replaced_turnover,
+  return_correlation = EXCLUDED.return_correlation,
+  evidence_json = EXCLUDED.evidence_json
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_GUARD_PRE_INSERT_PG_SQL = `
+INSERT INTO learning.strategy_replacement_cutover_guards_v5 (
+  guard_id, run_id, phase, precondition_ok, evidence_json
+)
+SELECT $1, $2, 'pre',
+       CASE WHEN EXISTS (
+         SELECT 1
+           FROM learning.strategy_spec_registry
+          WHERE strategy_id = $3 AND version = $4 AND owner_type = 'strategy'
+            AND status = 'candidate' AND promotion_status = 'candidate'
+       ) AND EXISTS (
+         SELECT 1
+           FROM learning.strategy_spec_registry
+          WHERE strategy_id = $5 AND version = $6 AND owner_type = 'strategy'
+            AND status = 'active' AND promotion_status = 'production'
+       ) THEN 1 ELSE 0 END,
+       $7
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_SPEC_PROMOTE_PG_SQL = `
+UPDATE learning.strategy_spec_registry
+   SET status = 'active',
+       promotion_status = 'production',
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE strategy_id = $1
+   AND version = $2
+   AND owner_type = 'strategy'
+   AND status = 'candidate'
+   AND promotion_status = 'candidate'
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_SPEC_DEMOTE_PG_SQL = `
+UPDATE learning.strategy_spec_registry
+   SET status = 'candidate',
+       promotion_status = 'candidate',
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE strategy_id = $1
+   AND version = $2
+   AND owner_type = 'strategy'
+   AND status = 'active'
+   AND promotion_status = 'production'
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_GUARD_POST_INSERT_PG_SQL = `
+INSERT INTO learning.strategy_replacement_cutover_guards_v5 (
+  guard_id, run_id, phase, precondition_ok, evidence_json
+)
+SELECT $1, $2, 'post',
+       CASE WHEN EXISTS (
+         SELECT 1
+           FROM learning.strategy_spec_registry
+          WHERE strategy_id = $3 AND version = $4 AND owner_type = 'strategy'
+            AND status = 'active' AND promotion_status = 'production'
+       ) AND EXISTS (
+         SELECT 1
+           FROM learning.strategy_spec_registry
+          WHERE strategy_id = $5 AND version = $6 AND owner_type = 'strategy'
+            AND status = 'candidate' AND promotion_status = 'candidate'
+       ) THEN 1 ELSE 0 END,
+       $7
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_GUARD_PORTFOLIO_POST_INSERT_PG_SQL = `
+INSERT INTO learning.strategy_replacement_cutover_guards_v5 (
+  guard_id, run_id, phase, precondition_ok, evidence_json
+)
+SELECT $1, $2, 'portfolio_post',
+       CASE WHEN (
+         SELECT COUNT(*)
+           FROM learning.strategy_spec_registry
+          WHERE owner_type = 'strategy'
+            AND status = 'active'
+            AND promotion_status = 'production'
+       ) = $3 THEN 1 ELSE 0 END,
+       $4
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_HEAD_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_marginal_edge_head_v4 (owner_key, run_id, previous_run_id, promoted_at)
+VALUES ('production', $1, $2, ${PG_NOW_UTC_EXPR})
+ON CONFLICT (owner_key) DO UPDATE SET
+  run_id = EXCLUDED.run_id,
+  previous_run_id = learning.strategy_marginal_edge_head_v4.run_id,
+  promoted_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL = `
+INSERT INTO ops.observability_events (
+  event_id, date, severity, domain, source, status, title, summary,
+  owner, impact, next_action, evidence, created_at
+)
+SELECT $1, $2, 'info', 'strategy', 'strategy_marginal_edge_v7', 'promoted',
+       'Atomic strategy replacement promoted', $3, 'strategy-learning',
+       'Production active count remains stable through edge-gated one-in-one-out replacement.',
+       'Monitor date-clustered cost-net edge, risk and turnover parity.', $4, ${PG_NOW_UTC_EXPR}
+ WHERE NOT EXISTS (
+   SELECT 1
+     FROM ops.observability_events
+    WHERE event_id = $5
+      AND date = $6
+ )
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_RUN_MARK_PROMOTED_PG_SQL = `
+UPDATE learning.strategy_marginal_edge_runs_v4
+   SET status = 'promoted'
+ WHERE run_id = $1
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_RUN_MARK_FAILED_PG_SQL = `
+UPDATE learning.strategy_marginal_edge_runs_v4
+   SET status = 'failed',
+       error_code = $1
+ WHERE run_id = $2
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_PROMOTED_HEAD_PG_SQL = `
+SELECT h.run_id
+  FROM learning.strategy_marginal_edge_head_v4 h
+  JOIN learning.strategy_marginal_edge_runs_v4 r
+    ON r.run_id = h.run_id
+   AND r.status = 'promoted'
+ WHERE h.owner_key = 'production'
+`.trim()
+
+export const STRATEGY_MARGINAL_EDGE_PROMOTED_WEIGHTS_PG_SQL = `
+SELECT strategy_id, production_weight_raw
+  FROM learning.strategy_marginal_edge_v4
+ WHERE run_id = $1
+`.trim()

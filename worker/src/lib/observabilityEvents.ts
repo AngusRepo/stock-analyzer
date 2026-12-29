@@ -1555,3 +1555,132 @@ export async function persistObservabilitySnapshot(env: Bindings, report: Observ
 
   return { inserted, skipped }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `ops.observability_events`:
+//   - worker/src/lib/observabilityEvents.ts (954-b5): OBSERVABILITY_EVENT_INSERT_PG_SQL
+//   - worker/src/lib/strategyMarginalEdgeV4.ts (954-b5): STRATEGY_MARGINAL_EDGE_OBS_EVENT_INSERT_PG_SQL
+//   - worker/src/lib/chipInstitutionalReconcile.ts (ops)
+//
+// Dedupe lock sequence for `persistObservabilitySnapshot` (READ COMMITTED):
+//   1. OBSERVABILITY_EVENT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. OBSERVABILITY_EVENT_ADVISORY_LOCK_PG_SQL (`ops:observability_event:<event_id>:<date>`)
+//   3. OBSERVABILITY_EVENT_EXISTS_PG_SQL / OBSERVABILITY_EVENT_INSERT_PG_SQL
+
+export const OBSERVABILITY_EVENT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const OBSERVABILITY_EVENT_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))"
+
+export const OBSERVABILITY_LINUCB_LEDGER_SUMMARY_PG_SQL = `
+SELECT COUNT(*)::bigint AS ledger_rows,
+       COUNT(DISTINCT arm_id)::bigint AS arm_count,
+       COALESCE(SUM(samples), 0)::bigint AS total_samples,
+       MAX(updated_at) AS updated_at
+  FROM learning.meta_reward_ledger
+ WHERE policy_id = 'LinUCB'
+`.trim()
+
+// Same early stop as ML_THRESHOLD_POLICY_WATERMARK_SQL: walk idx_pred_date_model_stock from the newest
+// prediction_date and stop at the first row that qualifies. Only `prediction_date` is returned, so no id
+// tie-break is needed, and `<= $1` already drops NULL dates. Adding `NULLS LAST` or `, id` would sort every
+// ensemble row; a MATERIALIZED CTE would also parse every forecast_data (2026-11-06 incident).
+// The LATERAL subquery (OFFSET 0) parses each visited row once (Card #979).
+export const ML_THRESHOLD_POLICY_WATERMARK_PG_SQL = {
+  latestPredictionDate: `
+SELECT prediction_date
+  FROM learning.predictions
+ WHERE prediction_date <= $1
+   AND model_name IN ('ensemble', 'ensemble_v2')
+   AND forecast_data IS NOT NULL
+ ORDER BY prediction_date DESC
+ LIMIT 1
+`.trim(),
+  evidenceDate: `
+SELECT p.prediction_date
+  FROM learning.predictions p
+ CROSS JOIN LATERAL (
+   SELECT CASE WHEN sv_compat.json_valid(p.forecast_data) THEN p.forecast_data::jsonb END AS fdata_j
+   OFFSET 0
+ ) parsed
+ WHERE p.prediction_date <= $1
+   AND p.model_name IN ('ensemble', 'ensemble_v2')
+   AND p.forecast_data IS NOT NULL
+   AND (
+     jsonb_typeof(parsed.fdata_j #> '{ensemble_v2,signal_policy}') = 'object'
+     OR jsonb_typeof(parsed.fdata_j #> '{ensemble_v2,ml_threshold_policy}') = 'object'
+   )
+ ORDER BY p.prediction_date DESC
+ LIMIT 1
+`.trim(),
+} as const
+
+export const OBSERVABILITY_LATEST_ML_POLICY_ROWS_PG_SQL = `
+SELECT forecast_data, COUNT(*) OVER ()::bigint AS evidence_row_count
+  FROM learning.predictions
+ WHERE prediction_date = $1
+   AND model_name IN ('ensemble', 'ensemble_v2')
+   AND forecast_data IS NOT NULL
+ ORDER BY generated_at DESC NULLS LAST, id DESC
+ LIMIT 80
+`.trim()
+
+export function buildObservabilityAuditEventsPgSql(options: {
+  hasDate?: boolean
+  hasSeverity?: boolean
+  hasDomain?: boolean
+} = {}): string {
+  const conditions: string[] = []
+  let idx = 0
+  if (options.hasDate) conditions.push(`date = $${++idx}`)
+  if (options.hasSeverity) conditions.push(`severity = $${++idx}`)
+  if (options.hasDomain) conditions.push(`domain = $${++idx}`)
+  const where = conditions.length ? ` WHERE ${conditions.join(' AND ')}\n` : ''
+  const limitParam = `$${++idx}`
+  // Matches SQLite EXPLAIN QUERY PLAN: `idx_observability_events_domain` is `(domain, created_at DESC)`
+  // so SQLite scans it FORWARD (hidden rowid tie-breaker `id ASC`), and table-scan + TEMP B-TREE also
+  // feeds rows in `id ASC` order. With only a date filter SQLite reads `idx_observability_events_date`
+  // `(date, severity, created_at DESC)` and then sorts, so tied timestamps come out severity first, then id.
+  const tie = options.hasDate && !options.hasSeverity && !options.hasDomain ? 'severity ASC, id ASC' : 'id ASC'
+  return `
+SELECT event_id, date, severity, domain, source, status, title, summary,
+       owner, impact, next_action, evidence, created_at
+  FROM ops.observability_events
+${where} ORDER BY created_at DESC NULLS LAST, ${tie}
+ LIMIT ${limitParam}
+`.trim()
+}
+
+export function buildObservabilityAuditEventsByIdsPgSql(idCount: number): string {
+  const n = Math.floor(idCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_observability_event_id_count:${idCount}`)
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT event_id, date, severity, domain, source, status, title, summary,
+       owner, impact, next_action, evidence, created_at
+  FROM ops.observability_events
+ WHERE event_id IN (${placeholders})
+ ORDER BY created_at ASC NULLS FIRST, id ASC
+ LIMIT $${n + 1}
+`.trim()
+}
+
+export const OBSERVABILITY_EVENT_EXISTS_PG_SQL = `
+SELECT id
+  FROM ops.observability_events
+ WHERE event_id = $1
+   AND date = $2
+   AND severity = $3
+   AND status = $4
+   AND summary = $5
+ ORDER BY created_at ASC NULLS FIRST, id ASC
+ LIMIT 1
+`.trim()
+
+export const OBSERVABILITY_EVENT_INSERT_PG_SQL = `
+INSERT INTO ops.observability_events (
+  event_id, date, severity, domain, source, status, title, summary,
+  owner, impact, next_action, evidence, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+`.trim()

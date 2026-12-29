@@ -191,3 +191,64 @@ def observe_published_execution(*, query, grant, business_date):
     if _timestamp(receipt['context_captured_at']) < _timestamp(grant.published_at):
         raise ValueError('active8_nav_execution_precedes_publication')
     return verify_execution_rows(group, receipt)
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+ACTIVE8_NAV_EXECUTION_READ_SERVING_PG_SQL = f"""
+SELECT stock_id, model_name, prediction_date, generated_at, forecast_data,
+       {_PG_NOW_UTC_EXPR} AS observed_at
+  FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date = $1
+   AND execution_checksum = $2
+   AND model_name = 'ensemble'
+   AND stock_id > $3
+ ORDER BY stock_id ASC
+ LIMIT 80
+""".strip()
+
+
+def build_active8_nav_execution_read_rows_pg_sql(mode: str = "execution_checksum") -> str:
+    """Pure PG-native builder for `_read_rows` callers (`read_execution` / `observe_published_execution`).
+
+    Parses `forecast_data::jsonb` once inside a MATERIALIZED CTE guarded by `sv_compat.json_valid`.
+    """
+    if mode == "execution_checksum":
+        return f"""
+WITH parsed AS MATERIALIZED (
+  SELECT id, stock_id, model_name, prediction_date, generated_at, forecast_data,
+         CASE WHEN sv_compat.json_valid(forecast_data) THEN forecast_data::jsonb END AS fdata_j
+    FROM learning.predictions
+   WHERE model_name = 'ensemble'
+     AND id > $1
+     AND prediction_date = $2
+)
+SELECT id, stock_id, model_name, prediction_date, generated_at, forecast_data,
+       {_PG_NOW_UTC_EXPR} AS observed_at
+  FROM parsed
+ WHERE (fdata_j #>> '{{nav_inference_execution,receipt,execution_checksum}}') = $3
+ ORDER BY id ASC
+ LIMIT 80
+""".strip()
+    if mode == "published_execution":
+        return f"""
+WITH parsed AS MATERIALIZED (
+  SELECT id, stock_id, model_name, prediction_date, generated_at, forecast_data,
+         CASE WHEN sv_compat.json_valid(forecast_data) THEN forecast_data::jsonb END AS fdata_j
+    FROM learning.predictions
+   WHERE model_name = 'ensemble'
+     AND id > $1
+     AND prediction_date >= $2
+     AND prediction_date <= $3
+)
+SELECT id, stock_id, model_name, prediction_date, generated_at, forecast_data,
+       {_PG_NOW_UTC_EXPR} AS observed_at
+  FROM parsed
+ WHERE (fdata_j #>> '{{nav_inference_execution,receipt,publication_receipt_checksum}}') = $4
+   AND (fdata_j #>> '{{nav_inference_execution,receipt,artifact_checksum}}') = $5
+ ORDER BY id ASC
+ LIMIT 80
+""".strip()
+    raise ValueError(f"unsupported_active8_nav_execution_pg_mode:{mode!r}")

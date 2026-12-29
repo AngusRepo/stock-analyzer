@@ -4473,8 +4473,17 @@ def build_model_champion_pointers_by_models_pg_sql(count: int) -> str:
     slots = ", ".join(f"${i}" for i in range(1, count + 1))
     return (
         f"SELECT {_MODEL_CHAMPION_POINTER_COLS} "
-        f"FROM learning.model_champion_pointers WHERE model_name IN ({slots}) "
-        "ORDER BY model_name ASC"
+        f"FROM learning.model_champion_pointers WHERE model_name IN ({slots})"
+    )
+
+
+def build_active8_bundle_artifacts_by_ids_pg_sql(count: int) -> str:
+    if count < 1:
+        raise ValueError("active8_bundle_artifacts_by_ids_empty")
+    slots = ", ".join(f"${i}" for i in range(1, count + 1))
+    return (
+        f"SELECT {_MODEL_ARTIFACT_REGISTRY_COLS} "
+        f"FROM learning.model_artifact_registry WHERE artifact_id IN ({slots})"
     )
 
 

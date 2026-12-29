@@ -965,7 +965,7 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
         add(f, sk, sym, pc[sym])
     for sk, builder in (
         ("learning:read:c052cdcf806e84ca", "build_model_champion_pointers_by_models_pg_sql"),
-        ("learning:read:dca8bdd0b00f7db4", "build_list_artifacts_by_ids_pg_sql"),
+        ("learning:read:dca8bdd0b00f7db4", "build_active8_bundle_artifacts_by_ids_pg_sql"),
     ):
         add(f, sk, builder, pb[builder](2), d1_sql_override=d1_by_file[f][sk]["raw_sql"].replace("{placeholders}", "?,?"))
 

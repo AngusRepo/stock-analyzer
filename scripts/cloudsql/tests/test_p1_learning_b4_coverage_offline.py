@@ -405,7 +405,7 @@ class TestP1LearningB4CoverageOffline(unittest.TestCase):
         lock_cfg = json.loads((CLOUDSQL_DIR / "sql_write_locks.json").read_text(encoding="utf-8"))
         b4_set = set(B4_ALL_FILES)
         b4_rules = [r for r in lock_cfg["rules"] if r["file"] in b4_set]
-        self.assertEqual(len(b4_rules), 12)
+        self.assertEqual(len(b4_rules), 14)  # 12 from 954-b4 + 2 for _predictions_schema.py from PR #955
         for rule in b4_rules:
             src = (REPO_ROOT / rule["file"]).read_text(encoding="utf-8-sig")
             for lock_stmt in rule["lock"].split(";"):

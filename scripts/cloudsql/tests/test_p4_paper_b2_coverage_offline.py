@@ -301,15 +301,15 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
         self.assertIn("ORDER BY \"legacy_rowid\" ASC FOR UPDATE", self.locks["retention_row_lock_legacy_rowid"])
 
     def test_04_f2_f3_f5_guards_offline(self) -> None:
-        # F2: retention_archive.py has ZERO PG_* constants/builders and inventory marks 6 local_sqlite_exempt + 1 design_change_required
+        # F2: retention_archive.py has ZERO PG_* constants/builders and inventory marks 7 local_sqlite_exempt + 1 design_change_required
         ret_arch_src = (REPO_ROOT / "ml-controller/services/retention_archive.py").read_text(encoding="utf-8-sig")
         self.assertNotIn("PG_RETENTION_ARCHIVE", ret_arch_src)
         self.assertNotIn("build_pg_", ret_arch_src)
 
         inv_doc = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8-sig"))
         ra_rows = [s for s in inv_doc["statements"] if s["file"] == "ml-controller/services/retention_archive.py"]
-        self.assertEqual(len(ra_rows), 7)
-        self.assertEqual(sum(1 for r in ra_rows if r["pg_native_status"] == "local_sqlite_exempt"), 6)
+        self.assertEqual(len(ra_rows), 8)
+        self.assertEqual(sum(1 for r in ra_rows if r["pg_native_status"] == "local_sqlite_exempt"), 7)
         self.assertEqual(sum(1 for r in ra_rows if r["pg_native_status"] == "design_change_required"), 1)
 
         # F3: All 48 real retention sources build cleanly + all 9 protected tables present + fail-closed works

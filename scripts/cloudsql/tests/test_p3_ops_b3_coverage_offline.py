@@ -7,7 +7,7 @@ Catches offline:
      `956-b3` files are accounted for (expanded to 122 branch/arity/fragment cases loaded
      directly from live production source and invoked in `test_p3_ops_b3_parity_live.py`).
   2. `worker/src/node-runner/screenerJobMain.ts` (deferred to `956-ng` for `identity=reuse`)
-     is strictly untouched vs base.
+     carries only the PG constant that `956-ng` registers.
   3. Strict additive-only guard: ZERO live `ops` PG routing wiring in any of the 26 files.
   4. SPEC concurrency rules #2–#5:
      - All 6 standalone advisory lock pairs (`SET LOCAL lock_timeout = '5s'` +
@@ -57,6 +57,8 @@ from p3_ops_b3_sql_catalog import (  # noqa: E402
     load_ops_b3_non_pg_sql,
     load_ops_b3_restore_schema_map,
 )
+from p3_ops_ng_sql_catalog import load_all_ops_ng_dual_sql  # noqa: E402
+from p4_paper_b2_sql_catalog import PENDING_BUY_ITEMS_FRAGMENT_KEY  # noqa: E402
 from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
 import test_p3_ops_b3_parity_live as live_mod  # noqa: E402
 
@@ -177,6 +179,11 @@ class TestP3OpsB3CoverageOffline(unittest.TestCase):
             for s in self.inventory["statements"]
             if s["file"] in b3_file_set
         }
+        # retentionSourceAtCutoff's pending_buy_items fragment belongs to 957-b2.
+        p4_b2_lock = json.loads((CLOUDSQL_DIR / "p4_paper_b2_parity_sha_lock.json").read_text(encoding="utf-8"))
+        self.assertIn(PENDING_BUY_ITEMS_FRAGMENT_KEY, json.dumps(p4_b2_lock))
+        self.assertIn(PENDING_BUY_ITEMS_FRAGMENT_KEY, inv_keys)
+        inv_keys.remove(PENDING_BUY_ITEMS_FRAGMENT_KEY)
         cat_keys = {spec.statement_key for spec in self.catalog.values()}
         non_pg_keys = set(self.non_pg.keys())
         self.assertEqual(cat_keys & non_pg_keys, set(), f"Overlap between PG and non-PG keys: {cat_keys & non_pg_keys}")
@@ -198,10 +205,17 @@ class TestP3OpsB3CoverageOffline(unittest.TestCase):
             f"extra={live_mod.COVERED_CASE_KEYS - set(self.catalog.keys())}",
         )
 
-    def test_02_new_grant_excluded_file_untouched(self) -> None:
+    def test_02_new_grant_excluded_file_belongs_to_956_ng(self) -> None:
+        """956-b3 owns no SQL here; the only PG constant is the one 956-ng registers."""
+        ng = load_all_ops_ng_dual_sql(REPO_ROOT)
         for rel in OPS_B3_EXCLUDED_NEW_GRANT_FILES:
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
-            self.assertNotIn("_PG_SQL", txt, f"Excluded new-grant file {rel} must not contain additive PG SQL")
+            self.assertEqual([s for s in self.catalog.values() if s.file == rel], [])
+            self.assertEqual(re.findall(r"\b\w+_PG_SQL\b", txt), ["SCREENER_JOB_MAIN_PG_SQL"])
+            self.assertEqual(
+                set(re.findall(r"statementKey: '([^']+)'", txt)),
+                {s.statement_key for s in ng.values() if s.file == rel},
+            )
 
     def test_03_additive_only_zero_ops_live_pg_routing_wiring(self) -> None:
         forbidden = ("routedOpsQuery", "routedOpsExecute", "pgOpsPool", "CLOUD_SQL_OPS_PG_URL")

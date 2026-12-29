@@ -338,8 +338,8 @@ class TestP1LearningBatch1CoverageAndGuardsOffline(unittest.TestCase):
         promo_locks = {st["lock"] for st in b1_writes if st["function"] == "run_promotion_controller"}
         self.assertEqual(
             promo_locks,
-            {"pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"},
-            "every run_promotion_controller write must share the unified model_champion_pointer lock",
+            {"pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"},
+            "every run_promotion_controller write must share PR #954's active8_bundle_promotion lock (taken before the owner lock)",
         )
 
     def test_registry_reads_on_second_precision_timestamps_have_unique_tie_break(self) -> None:

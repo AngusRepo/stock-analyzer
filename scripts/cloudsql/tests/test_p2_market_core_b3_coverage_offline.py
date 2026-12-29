@@ -254,7 +254,8 @@ class TestP2MarketCoreBatch3CoverageAndGuardsOffline(unittest.TestCase):
 
     def test_spec_concurrency_rule_5_zero_blank_locks_on_batch3_writes(self) -> None:
         write_rows = [r for r in self.inventory_batch3_rows if r["direction"] == "write"]
-        self.assertEqual(len(write_rows), 31)
+        # marketScreener.ts mergePatch starts with a SQL comment; it is a read, no longer counted as a write.
+        self.assertEqual(len(write_rows), 30)
         for r in write_rows:
             self.assertTrue(
                 bool(r.get("lock")),

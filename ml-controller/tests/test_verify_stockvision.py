@@ -1740,11 +1740,14 @@ def test_card_206_waiting_normal_trading_day_evening_and_next_morning():
     [
         ("schedule_404_missing", {"schedule_raw_by_year": {2026: (1, "404: key not found")}}, date(2026, 12, 24)),
         ("schedule_503_unavailable", {"schedule_raw_by_year": {2026: (1, "503 Service Unavailable")}}, date(2026, 12, 24)),
-        ("schedule_wrangler_missing", {"schedule_raw_by_year": {2026: FileNotFoundError(2, "No such file", "wrangler")}}, date(2026, 12, 24)),
+        ("schedule_wrangler_timeout", {"schedule_raw_by_year": {2026: subprocess.TimeoutExpired(["wrangler"], 30)}}, date(2026, 12, 24)),
         ("schedule_invalid_json", {"schedule_raw_by_year": {2026: "{not-json"}}, date(2026, 12, 24)),
         ("schedule_empty_dates", {"schedule_raw_by_year": {2026: json.dumps({"schemaVersion": "twse-holiday-schedule-v2", "source": "twse.rwd.holidaySchedule", "dates": []})}}, date(2026, 12, 24)),
         ("schedule_wrong_source", {"schedule_raw_by_year": {2026: json.dumps({"schemaVersion": "twse-holiday-schedule-v2", "source": "untrusted", "dates": ["2026-01-01"]})}}, date(2026, 12, 24)),
         ("holiday_kv_503_on_next_trading_day", {"holidays": {"2026-12-25"}, "holiday_error": (1, "503 Service Unavailable"), "holiday_error_keys": {"holiday:2026-12-28"}}, date(2026, 12, 24)),
+        ("holiday_kv_timeout_on_next_trading_day", {"holidays": {"2026-12-25"}, "holiday_error": subprocess.TimeoutExpired(["wrangler"], 30), "holiday_error_keys": {"holiday:2026-12-28"}}, date(2026, 12, 24)),
+        ("schedule_404_during_prev_day_resolution", {"schedule_raw_by_year": {2026: (1, "404: key not found")}}, None),
+        ("schedule_invalid_json_during_prev_day_resolution", {"schedule_raw_by_year": {2026: "{bad-json"}}, None),
         ("schedule_unreadable_during_prev_day_resolution", {"schedule_raw_by_year": {2026: (1, "503 Service Unavailable")}}, None),
         ("holiday_kv_503_during_prev_day_resolution", {"holiday_error": (1, "503 Service Unavailable")}, None),
     ],
@@ -1949,3 +1952,156 @@ def test_card_206_either_calendar_source_alone_moves_the_deadline(holidays, sche
     )
     assert res.status == "等待中", res.observed
     assert "2026-12-29 08:45 TW" in res.observed
+
+
+# ── Card #206 SA ruling (12/29): missing Cloudflare credentials -> unavailable ──
+_REAL_WRANGLER_NO_AUTH_STDERR = (
+    "\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m "
+    "\x1b[1mIn a non-interactive environment, it's necessary to set a "
+    "CLOUDFLARE_API_TOKEN environment variable for wrangler to work.\x1b[0m\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "runner_kwargs", "explicit_target"),
+    [
+        (
+            "non_interactive_no_api_token_prev_day",
+            {"schedule_raw_by_year": {2026: (1, _REAL_WRANGLER_NO_AUTH_STDERR)}},
+            None,
+        ),
+        (
+            "wrangler_not_logged_in_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "You are not logged in. Please run `wrangler login`.")}},
+            None,
+        ),
+        (
+            "wrangler_expired_oauth_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "Your auth token has expired and we cannot interactively log you in.")}},
+            None,
+        ),
+        (
+            "cloudflare_api_10000_auth_error_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "Authentication error [code: 10000]")}},
+            None,
+        ),
+        (
+            "http_401_unauthorized_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "401 Unauthorized")}},
+            None,
+        ),
+        (
+            "wrangler_binary_missing_prev_day",
+            {"schedule_raw_by_year": {2026: FileNotFoundError(2, "No such file", "wrangler")}},
+            None,
+        ),
+        (
+            "holiday_kv_no_credentials_prev_day",
+            {"holiday_error": (1, _REAL_WRANGLER_NO_AUTH_STDERR)},
+            None,
+        ),
+        (
+            "non_interactive_no_api_token_next_day",
+            {"schedule_raw_by_year": {2026: (1, _REAL_WRANGLER_NO_AUTH_STDERR)}},
+            date(2026, 12, 24),
+        ),
+        (
+            "holiday_kv_no_credentials_next_day",
+            {
+                "holidays": {"2026-12-25"},
+                "holiday_error": (1, "You are not logged in. Please run `wrangler login`."),
+                "holiday_error_keys": {"holiday:2026-12-28"},
+            },
+            date(2026, 12, 24),
+        ),
+        (
+            "wrangler_binary_missing_next_day",
+            {"schedule_raw_by_year": {2026: FileNotFoundError(2, "No such file", "wrangler")}},
+            date(2026, 12, 24),
+        ),
+    ],
+)
+def test_card_206_missing_cloudflare_credentials_returns_unavailable_not_fail(
+    label, runner_kwargs, explicit_target, capsys
+):
+    # SA ruling (12/29): without Cloudflare credentials we cannot query KV/D1 -> unavailable (evidence '—'), never FAIL.
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        **runner_kwargs,
+    )
+    now_tw = datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ)
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=now_tw,
+        target_date=explicit_target,
+        runner=runner,
+    )
+    assert res.status == "unavailable", (label, res.status, res.observed)
+    assert res.evidence == "—"
+    assert res.meta and res.meta["reason"] == "cloudflare_auth_unavailable"
+
+    if label == "non_interactive_no_api_token_prev_day":
+        rc = readback.main(
+            ["--expect-sha", SHA_A, "--checks", "ensemble_coverage"],
+            repo_root=REPO_ROOT,
+            runner=runner,
+            now_tw=now_tw,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "| 9 | ensemble coverage | unavailable |" in out
+        assert "結論：PARTIAL（9 unavailable）" in out
+
+
+def test_card_206_authenticated_calendar_error_still_fails_even_when_pipeline_succeeded():
+    # SA ruling (12/29): with Cloudflare credentials, bad/missing/unreadable calendar is FAIL even if D1 would say success.
+    pred_ok = [{"model_name": "m0", "row_count": 391}, {"model_name": "ensemble", "row_count": 391}]
+    for bad_sched in (
+        (1, "404: key not found"),
+        (1, "503 Service Unavailable"),
+        "{corrupt-json",
+    ):
+        res = checks.check_ensemble_coverage(
+            repo_root=REPO_ROOT,
+            now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+            runner=_make_ensemble_runner(
+                ops_rows=[{"status": "success", "last_error": None}],
+                pred_rows=pred_ok,
+                schedule_raw_by_year={2026: bad_sched},
+            ),
+        )
+        assert res.status == "FAIL", (bad_sched, res.status, res.observed)
+        assert res.evidence == "已證實"
+        assert "calendar_unreadable" in res.observed
+
+
+def test_card_206_shared_cache_from_check_kv_preserves_auth_unavailable_for_ensemble_coverage():
+    # When check_kv (#6) runs before check_ensemble_coverage (#9) on a shared cache without CF credentials,
+    # both checks must report unavailable (check_kv must not break, and #9 must not turn into FAIL).
+    shared_cache: dict = {}
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "success", "last_error": None}],
+        pred_rows=[],
+        holiday_error=(1, _REAL_WRANGLER_NO_AUTH_STDERR),
+    )
+    kv_res = checks.check_kv(
+        check_date=date(2026, 12, 23),
+        repo_root=REPO_ROOT,
+        runner=runner,
+        http_get=None,
+        env={},
+        cached=shared_cache,
+    )
+    assert kv_res.status == "unavailable"
+    assert "holiday:2026-12-23=unavailable" in kv_res.observed
+
+    ens_res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=runner,
+        cached=shared_cache,
+    )
+    assert ens_res.status == "unavailable", (ens_res.status, ens_res.observed)
+    assert ens_res.evidence == "—"
+    assert ens_res.meta and ens_res.meta["reason"] == "cloudflare_auth_unavailable"

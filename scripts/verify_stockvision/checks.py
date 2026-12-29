@@ -61,6 +61,47 @@ OFFICIAL_HOLIDAY_SCHEDULE_SOURCES = frozenset({
     "twse.rwd.holidaySchedule",
 })
 PREMARKET_EXPECTED_COMPLETION_HM = (8, 45)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_WRANGLER_AUTH_ERROR_PATTERNS = (
+    "cloudflare_api_token",
+    "in a non-interactive environment",
+    "wrangler login",
+    "not logged in",
+    "must be logged in",
+    "unauthenticated",
+    "not authenticated",
+    "unable to authenticate",
+    "re-authenticate",
+    "authentication error",
+    "code: 10000",
+    "auth token has expired",
+    "invalid token",
+    "invalid_token",
+    "invalid api token",
+    "missing credentials",
+    "no credentials",
+    "credential",
+    "unauthorized",
+    "status: 401",
+    "status 401",
+    "http 401",
+)
+
+
+def _is_wrangler_auth_error(out: str, err: str) -> bool:
+    """Return True when wrangler failed because Cloudflare credentials are missing or unauthenticated."""
+    combined = _ANSI_ESCAPE_RE.sub("", f"{err} {out}").lower()
+    return any(pat in combined for pat in _WRANGLER_AUTH_ERROR_PATTERNS)
+
+
+def _is_calendar_auth_unavailable(note: str) -> bool:
+    """Return True when calendar lookup could not run due to missing Cloudflare credentials or wrangler CLI."""
+    return note.startswith((
+        "twse_schedule_auth_unavailable:",
+        "twse_schedule_cli_unavailable:",
+        "holiday_kv_auth_unavailable:",
+        "holiday_kv_cli_unavailable:",
+    ))
 
 
 class ModalUnavailableError(ReadUnavailableError):
@@ -898,20 +939,26 @@ def _explain_has_scan(rows: Sequence[Mapping[str, Any]]) -> bool:
     return False
 
 
-def _read_holiday_kv(
+def _read_holiday_kv_with_reason(
     day: date,
     *,
     repo_root: Path,
     runner=subprocess.run,
     env: Mapping[str, str] | None = None,
     cached: dict[str, Any] | None = None,
-) -> str:
-    """Return 'set' | 'none' | 'unavailable' for holiday:<YYYY-MM-DD> KV key (cached per date, N2)."""
+) -> tuple[str, str]:
+    """Return (state, reason) for holiday:<YYYY-MM-DD> KV key (cached per date, N2).
+
+    state: 'set' | 'none' | 'unavailable'
+    reason: 'ok' | 'auth_unavailable' | 'cli_unavailable' | 'timeout' | 'kv_error'
+    """
     iso = day.isoformat()
     cache = cached if cached is not None else {}
     holidays: dict[str, str] = cache.setdefault("holidays", {})
+    reasons: dict[str, str] = cache.setdefault("holiday_reasons", {})
     if iso in holidays:
-        return holidays[iso]
+        cached_state = holidays[iso]
+        return cached_state, reasons.get(iso, "ok" if cached_state != "unavailable" else "kv_error")
     wrangler_cmd = resolve_wrangler_cmd(repo_root)
     try:
         rc, out, err = run_readonly(
@@ -922,15 +969,42 @@ def _read_holiday_kv(
             env=env,
             runner=runner,
         )
-    except ReadUnavailableError:
+    except ReadUnavailableError as exc:
+        reason = "cli_unavailable" if isinstance(exc.__cause__, FileNotFoundError) else "timeout"
         holidays[iso] = "unavailable"
-        return "unavailable"
+        reasons[iso] = reason
+        return "unavailable", reason
     if rc == 0:
         state = "set" if out.strip() else "none"
+        reason = "ok"
     else:
         combined = f"{err} {out}".lower()
-        state = "none" if ("404" in combined or "not found" in combined or "could not find" in combined) else "unavailable"
+        if "404" in combined or "not found" in combined or "could not find" in combined:
+            state = "none"
+            reason = "ok"
+        elif _is_wrangler_auth_error(out, err):
+            state = "unavailable"
+            reason = "auth_unavailable"
+        else:
+            state = "unavailable"
+            reason = "kv_error"
     holidays[iso] = state
+    reasons[iso] = reason
+    return state, reason
+
+
+def _read_holiday_kv(
+    day: date,
+    *,
+    repo_root: Path,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> str:
+    """Return 'set' | 'none' | 'unavailable' for holiday:<YYYY-MM-DD> KV key (cached per date, N2)."""
+    state, _ = _read_holiday_kv_with_reason(
+        day, repo_root=repo_root, runner=runner, env=env, cached=cached,
+    )
     return state
 
 
@@ -1819,13 +1893,19 @@ def _read_twse_holiday_schedule(
             env=env,
             runner=runner,
         )
-    except ReadUnavailableError:
-        result: tuple[frozenset[str] | None, str] = (None, "unavailable")
+    except ReadUnavailableError as exc:
+        reason = "cli_unavailable" if isinstance(exc.__cause__, FileNotFoundError) else "timeout"
+        result: tuple[frozenset[str] | None, str] = (None, reason)
         schedules[year] = result
         return result
     if rc != 0:
         combined = f"{err} {out}".lower()
-        reason = "missing" if ("404" in combined or "not found" in combined or "could not find" in combined) else "unavailable"
+        if "404" in combined or "not found" in combined or "could not find" in combined:
+            reason = "missing"
+        elif _is_wrangler_auth_error(out, err):
+            reason = "auth_unavailable"
+        else:
+            reason = "unavailable"
         result = (None, reason)
         schedules[year] = result
         return result
@@ -1887,36 +1967,16 @@ def _is_official_trading_day_strict(
         return None, f"twse_schedule_{sched_status}:{day.year}"
     if day.isoformat() in sched_dates:
         return False, "twse_schedule_holiday"
-    hol_state = _read_holiday_kv(day, repo_root=repo_root, runner=runner, env=env, cached=cached)
+    hol_state, hol_reason = _read_holiday_kv_with_reason(
+        day, repo_root=repo_root, runner=runner, env=env, cached=cached,
+    )
     if hol_state == "unavailable":
+        if hol_reason in ("auth_unavailable", "cli_unavailable"):
+            return None, f"holiday_kv_{hol_reason}:{day.isoformat()}"
         return None, f"holiday_kv_unavailable:{day.isoformat()}"
     if hol_state == "set":
         return False, "holiday_kv"
     return True, "trading_day"
-
-
-def _resolve_previous_trading_day(
-    reference_date: date,
-    *,
-    repo_root: Path = REPO_ROOT,
-    runner=subprocess.run,
-    env: Mapping[str, str] | None = None,
-    cached: dict[str, Any] | None = None,
-    max_lookback: int = 21,
-) -> tuple[date, str]:
-    """Return the most recent trading day strictly before reference_date using resolve_is_trading_day."""
-    cand = reference_date - timedelta(days=1)
-    for _ in range(max_lookback):
-        is_td, note = resolve_is_trading_day(
-            cand, repo_root=repo_root, runner=runner, env=env, cached=cached,
-        )
-        if is_td:
-            return cand, note
-        cand -= timedelta(days=1)
-    fallback = reference_date - timedelta(days=1)
-    while fallback.weekday() >= 5:
-        fallback -= timedelta(days=1)
-    return fallback, "lookback_exhausted"
 
 
 def _resolve_previous_trading_day_strict(
@@ -2096,6 +2156,17 @@ def check_ensemble_coverage(
             today, repo_root=repo_root, runner=runner, env=env, cached=cache,
         )
         if resolved_date is None:
+            if _is_calendar_auth_unavailable(resolved_note):
+                return CheckResult(
+                    index=9,
+                    key="ensemble_coverage",
+                    label="ensemble coverage",
+                    status="unavailable",
+                    observed=redact(f"date=unknown unavailable=cloudflare_credentials({resolved_note})", env=env),
+                    expected=expected_str,
+                    evidence="—",
+                    meta={"reason": "cloudflare_auth_unavailable", "calendar_error": resolved_note},
+                )
             return CheckResult(
                 index=9,
                 key="ensemble_coverage",
@@ -2322,6 +2393,27 @@ def check_ensemble_coverage(
             resolved_date, repo_root=repo_root, runner=runner, env=env, cached=cache,
         )
         if expected_at is None:
+            if _is_calendar_auth_unavailable(cal_note):
+                return CheckResult(
+                    index=9,
+                    key="ensemble_coverage",
+                    label="ensemble coverage",
+                    status="unavailable",
+                    observed=redact(
+                        f"date={iso} pipeline=waiting {counts_str} unavailable=cloudflare_credentials({cal_note})",
+                        env=env,
+                    ),
+                    expected=expected_str,
+                    evidence="—",
+                    meta={
+                        "target_date": iso,
+                        "pipeline_status": "waiting",
+                        "reason": "cloudflare_auth_unavailable",
+                        "calendar_error": cal_note,
+                        "ensemble_count": ensemble_count,
+                        "base_model_count": len(base_counts),
+                    },
+                )
             return CheckResult(
                 index=9,
                 key="ensemble_coverage",

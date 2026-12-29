@@ -2560,7 +2560,7 @@
     },
     {
       "file": "worker/src/lib/usLeading.ts",
-      "line": 252,
+      "line": 437,
       "verb": "INSERT INTO",
       "table": "us_market_signals",
       "context": "W1+P",

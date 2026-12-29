@@ -53,10 +53,11 @@ DELISTING_AFFIRMATIVE_RE = re.compile(
     r")"
 )
 
-# Only filler words may stand between the two verbs, so "撤銷公開發行並終止上市" stays a real delisting.
+# Real subjects put the company name and code between the two verbs. Withdrawing something else (public issuance,
+# a registration, a licence) or a second clause ends the match, so "撤銷公開發行並終止上市" stays a real delisting.
 DELISTING_REVOKED_RE = re.compile(
-    r"(?:撤銷|取消|暫緩|停止執行)(?:原|前|其|之|該|所|公告|決定|處分|股票|普通股|有價證券|上市|上櫃|\s)*"
-    r"(?:終止(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)"
+    r"(?:撤銷|取消|暫緩|停止執行)(?:(?!公開發行|登記|許可|執照|並|且|而|[，,；;。]).){0,80}?(?:終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)"
+    r"|終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)(?:(?!公開發行|登記|許可|執照|[；;。]).){0,60}?(?:撤銷|取消|暫緩|停止執行)(?=$|[\s；;。，,、）)])"
 )
 
 NON_DELISTING_ONLY_ACTION_RE = re.compile(

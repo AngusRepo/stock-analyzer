@@ -7,6 +7,7 @@ import {
   DELISTING_FORCED_EXIT_REASON,
   DELISTING_REFRESH_STATUS_KEY,
   DELISTING_RESTRICTION_SOURCE,
+  notifyDelistingSourceFailureOnce,
 } from './delistingEvents'
 import {
   loadActiveDelistingAnnouncements,
@@ -1044,6 +1045,24 @@ test('CR r2 F2: a notice reissued today does not restart the wait, and a later b
     assert.equal(sharesOf(h, '2314'), 0)
     assert.equal(run.notifications.some((n) => n.message.includes('請人工處理')), false)
   } finally { h.close() }
+})
+
+test('CR r3: the end-of-day exit alone reports a malformed switch, even after a source-failure alert that day', async () => {
+  const h = createDelistingHarness('2026-11-11', '13:20:00')
+  try {
+    h.seedPosition('2314', '台揚', 2000, 20)
+    h.seedDelistingRow('2314', '2026-11-10', '2026-12-21')
+    h.seedFreshOfficial('2026-11-11')
+    h.kvs.set('trading:config', JSON.stringify({ ...JSON.parse(h.kvs.get('trading:config')!), delistingAutoSell: { enabled: 'false' } }))
+    invalidateConfigCache()
+    h.ports.fetchFrozen = booksPort(h, { '2314': 20 })
+    const run = await withPaperExecutionScope(h.ports, async () => {
+      await notifyDelistingSourceFailureOnce(h.env, '2026-11-11', 'http_502')
+      await runEODExit(h.env)
+    })
+    assert.equal(run.notifications.filter((n) => n.message.includes('下市自動賣開關格式異常')).length, 1)
+    assert.equal(sharesOf(h, '2314'), 2000)
+  } finally { invalidateConfigCache(); h.close() }
 })
 
 test('SA #2 (r2): malformed delistingAutoSell pauses auto-sell, sends same-day alert once, keeps buy-block; unreadable config defaults to auto-sell', async () => {

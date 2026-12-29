@@ -324,9 +324,22 @@ test('SA #3 (r2): planned sell date skips weekends/holidays and announced messag
     }),
     '2026-11-11',
   )
+  // CR r3: a chain that finishes after midnight still carries the prior trade date -> next trading day, not a past day
+  assert.equal(
+    await resolvePlannedDelistingSellDate(kv, {
+      announcementDate: '2026-11-09',
+      terminationDate: '2026-12-21',
+      currentTradeDate: '2026-11-10',
+      nowMs: Date.parse('2026-11-11T00:30:00+08:00'),
+    }),
+    '2026-11-11',
+  )
   // Already past termination -> null
   assert.equal(
-    await resolvePlannedDelistingSellDate(kv, { announcementDate: '2026-10-01', terminationDate: '2026-11-10', currentTradeDate: '2026-11-10' }),
+    await resolvePlannedDelistingSellDate(kv, {
+      announcementDate: '2026-10-01', terminationDate: '2026-11-10', currentTradeDate: '2026-11-10',
+      nowMs: Date.parse('2026-11-10T18:15:00+08:00'),
+    }),
     null,
   )
 
@@ -343,6 +356,7 @@ test('SA #3 (r2): planned sell date skips weekends/holidays and announced messag
     subject: '公告台揚（公司代號：2314）終止上市日期。', plannedSellDate: '2026-11-11', autoSellEnabled: false, configMalformed: true,
   })
   assert.match(msgMalformed, /自動賣開關格式異常/)
+  assert.match(msgMalformed, /預計賣出日 暫停/)
   assert.doesNotMatch(msgMalformed, /全數自動賣出/)
 })
 
@@ -367,4 +381,19 @@ test('SA #2/#3 helpers: termination cutoff stops auto-sell and undecided OTC not
     subject: '聖馬丁（證券代號：910482）併案繼續列為變更交易方法有價證券、恒大（證券代號：910708）並自115年12月10日終止上市。',
   })
   assert.equal(isTemporaryDelistingBuyBlockCandidate(listedOmnibus), false)
+})
+
+test('CR r3: a withdrawal that names the company between the verbs is never a confirmed delisting', () => {
+  for (const [subject, revoked] of [
+    ['公告撤銷某某股份有限公司（公司代號：9999）普通股終止上市。', true],
+    ['撤銷本公司115年11月1日公告之某某（公司代號：9999）終止上市案。', true],
+    ['某某（公司代號：9999）終止上市乙案，業經撤銷。', true],
+    ['某某（公司代號：9999）撤銷公開發行並終止上市。', false],
+    ['某某（公司代號：9999）經主管機關撤銷公司登記，終止上市。', false],
+    ['某某（公司代號：9999）終止上市暨公開發行一併撤銷。', false],
+  ] as const) {
+    const row = classifyDelistingAnnouncement({ symbol: '9999', market: 'sii', announcementDate: '2026-11-10', terminationDate: '2026-12-21', subject })
+    assert.equal(row.classification, revoked ? 'ambiguous_notify_only' : 'confirmed_delisting', subject)
+    assert.equal(row.classificationReason === 'subject_delisting_revoked', revoked, subject)
+  }
 })

@@ -101,9 +101,10 @@ const RENAME_OR_TICKER_CHANGE_RE =
 const DELISTING_AFFIRMATIVE_RE =
   /(?:終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處(?:所買賣|\.\.\.)|終止櫃買|終止(?:其|)(?:上市|上櫃|原上市|)有價證券|下市|下櫃|停止(?:櫃檯|在證券商營業處所)買賣[，,](?:並自|自|\.\.\.)|(?:起|日)終(?:止(?:櫃|在|上|市)?)?\.\.\.)/
 
-// Only filler words may stand between the two verbs, so "撤銷公開發行並終止上市" stays a real delisting.
+// Real subjects put the company name and code between the two verbs. Withdrawing something else (public issuance,
+// a registration, a licence) or a second clause ends the match, so "撤銷公開發行並終止上市" stays a real delisting.
 const DELISTING_REVOKED_RE =
-  /(?:撤銷|取消|暫緩|停止執行)(?:原|前|其|之|該|所|公告|決定|處分|股票|普通股|有價證券|上市|上櫃|\s)*(?:終止(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)/
+  /(?:撤銷|取消|暫緩|停止執行)(?:(?!公開發行|登記|許可|執照|並|且|而|[，,；;。]).){0,80}?(?:終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)|終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)(?:(?!公開發行|登記|許可|執照|[；;。]).){0,60}?(?:撤銷|取消|暫緩|停止執行)(?=$|[\s；;。，,、）)])/
 
 const NON_DELISTING_ONLY_ACTION_RE =
   /(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)/
@@ -463,9 +464,9 @@ export async function resolvePlannedDelistingSellDate(
   if (!cur || cur <= ann) {
     planned = await nextTwTradingDay(kv, ann)
   } else {
-    const twNowDate = new Date((input.nowMs ?? paperExecutionNow()) + 8 * 3600_000)
-    const twMinutes = twNowDate.getUTCHours() * 60 + twNowDate.getUTCMinutes()
-    const isAfterClose = twMinutes >= 13 * 60 + 30
+    // Compare date and time together: a chain that finishes after midnight still runs with the prior trade date.
+    const twNow = new Date((input.nowMs ?? paperExecutionNow()) + 8 * 3600_000).toISOString().slice(0, 16)
+    const isAfterClose = twNow >= `${cur}T13:30`
     if (isAfterClose) {
       planned = await nextTwTradingDay(kv, cur)
     } else {
@@ -494,7 +495,11 @@ export function formatDelistingAnnouncedMessage(input: {
   configMalformed?: boolean
 }): string {
   const subjectText = input.subject.trim() ? input.subject.trim().slice(0, 140) : '（無主旨）'
-  const plannedText = input.plannedSellDate ?? '無（已逾終止日）'
+  const plannedText = !input.plannedSellDate
+    ? '無（已逾終止日）'
+    : input.autoSellEnabled && !input.configMalformed
+      ? input.plannedSellDate
+      : `暫停（開關打開時為 ${input.plannedSellDate}）`
   let plan: string
   if (input.configMalformed) {
     plan = '已擋買（自動賣開關格式異常，暫不自動賣出，請人工確認並修正設定）'

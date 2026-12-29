@@ -1572,6 +1572,7 @@ def test_sa3_180_threshold_alert_fires_once_per_day_dedup_after_send(
     current_day = [datetime(2026, 12, 28, 10, 0, 0, tzinfo=proxy.TW_TZ)]
     _install_fake_sdk(proxy, monkeypatch, tw_now=current_day[0])
     monkeypatch.setattr(proxy, "get_tw_now", lambda: current_day[0])
+    monkeypatch.setattr(proxy, "ALERT_RETRY_SECONDS", 0.0)  # the wait after a failure has its own test
 
     # First delivery attempt fails (HTTP 503); subsequent attempts succeed (HTTP 204).
     outcomes = iter(["fail_503", "ok", "ok"])
@@ -1630,11 +1631,11 @@ def test_sa3_180_threshold_alert_fires_once_per_day_dedup_after_send(
     assert len(deliveries) == 3
 
 
-def test_sa3_180_threshold_alert_without_discord_webhook_dedups_stdout_once_per_day(
+def test_sa3_180_threshold_alert_without_discord_webhook_is_never_counted_as_sent(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """When DISCORD_WEBHOOK_URL is unset, structured [Shioaji][ALERT] stdout log still fires once/day (no spam)."""
+    """SA 12/29: without DISCORD_WEBHOOK_URL nobody was told: ERROR log and /health say so, without log spam."""
     proxy = _load_proxy("shioaji_unsub_sa3_180_nodiscord", monkeypatch)
     monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
     tw_now = datetime(2026, 12, 29, 10, 0, 0, tzinfo=proxy.TW_TZ)
@@ -1648,7 +1649,18 @@ def test_sa3_180_threshold_alert_without_discord_webhook_dedups_stdout_once_per_
     assert proxy.subscribe_symbol("8090", lot_type="board_lot") is True
     out1 = capsys.readouterr().out
     assert out1.count("[Shioaji][ALERT] type=subscription_high_water") == 1
-    assert proxy._subscription_warn_alert_date == "2026-12-29"
+    errors = [json.loads(line) for line in out1.splitlines() if line.startswith("{")]
+    assert [e["severity"] for e in errors] == ["ERROR"]
+    assert "discord_webhook_unconfigured" in errors[0]["message"]
+    assert proxy._subscription_warn_alert_date is None and proxy._subscription_warn_alert_count == 0
+
+    monkeypatch.setattr(proxy, "SERVICE_TOKEN", "svc")
+    authed = proxy.health(authorization="Bearer svc")
+    assert authed["total_subscription_count"] == 180 and authed["discord_alert_configured"] is False
+    (pending,) = authed["undelivered_alerts"]
+    assert pending["type"] == "subscription_high_water" and pending["error"] == "discord_webhook_unconfigured"
+    assert "8090" not in json.dumps(authed["undelivered_alerts"])
+    assert set(proxy.health(authorization=None)) == {"status", "service", "ok"}
 
     # Subsequent subscribes on the same day do NOT emit duplicate ALERT lines
     assert proxy.subscribe_symbol("8091", lot_type="board_lot") is True
@@ -1678,8 +1690,7 @@ def test_r2_intraday_160_never_evicts_recently_read_active_watches_even_above_18
         proxy.minute_bars[sym].append({"ts": "2026-12-29T09:05:00+08:00"})
 
     assert sum(proxy.subscription_counts().values()) == 190
-    assert proxy._subscription_warn_alert_date == "2026-12-29"
-    assert proxy._subscription_warn_alert_count == 1
+    assert proxy._undelivered_alerts["subscription_high_water"]["attempts"] == 1
 
     # Advance past watch expiry (60m + 45m), but all 95 symbols were read within the last 10m
     clock[0] = base + 3600.0 + 45 * 60.0
@@ -1881,3 +1892,121 @@ def test_r3_auto_unsubscribe_rechecks_a_symbol_read_after_it_was_picked(monkeypa
     monkeypatch.setattr(proxy, "_auto_unsubscribe_candidates", _pick_then_read)
     assert proxy._auto_unsubscribe_once() == []
     assert unsub_calls == [] and all(proxy.minute_bars[sym] for sym in board)
+
+
+# ── CR r3b: failed or unconfigured delivery ─
+
+
+@pytest.mark.parametrize("watching", [True, False])
+def test_r3b_failed_cap_alert_waits_then_the_watchdog_delivers_it(
+    monkeypatch: pytest.MonkeyPatch, watching: bool
+) -> None:
+    proxy, _, clock, _, _ = _full_cap_proxy(
+        f"shioaji_r3b_retry_{watching}", monkeypatch, DISCORD_WEBHOOK_URL="https://discord.invalid/api/webhooks/1/x"
+    )
+    monkeypatch.setattr(proxy, "_protected_reason", lambda *_a, **_k: "test")
+    proxy._subscription_warn_alert_date = proxy.get_tw_now().date().isoformat()  # only the cap alert here
+    proxy._undelivered_alerts.clear()
+    status, bodies = [429], []
+
+    def _urlopen(req, timeout=None):
+        bodies.append(json.loads(req.data.decode("utf-8"))["content"])
+        return _FakeWebhookResponse(status[0])
+
+    monkeypatch.setattr(proxy.urllib.request, "urlopen", _urlopen)
+    symbols = [f"{30000 + i}" for i in range(10)]
+    for _ in range(5):
+        proxy.batch_quotes(proxy.BatchRequest(symbols=symbols))
+    assert len(bodies) == 1  # 50 rejections do not hammer a webhook that just refused
+    assert proxy.undelivered_alerts_summary()[0]["error"] == "discord_webhook_non_2xx"
+
+    # Nobody asks again; the watchdog still gets the alert out, covering every rejection.
+    status[0] = 204
+    proxy._schedule_subscription_cap_alert()
+    assert len(bodies) == 1
+    clock[0] += proxy.ALERT_RETRY_SECONDS + 1
+    monkeypatch.setattr(proxy, "active_orderbook_watch_symbols", lambda *_a: ["10000"] if watching else [])
+    monkeypatch.setattr(proxy, "quote_stream_heartbeat_age_ms", lambda: None)
+    monkeypatch.setattr(proxy, "recover_orderbook_symbol", lambda *_a, **_k: None)
+    proxy._watchdog_once()
+    assert len(bodies) == 2 and "rejections_since_last=50" in bodies[1]
+    assert proxy.undelivered_alerts_summary() == [] and proxy._cap_alert_pending == 0
+    clock[0] += proxy.CAP_ALERT_INTERVAL_SECONDS + 1
+    proxy._watchdog_once()
+    assert len(bodies) == 2  # nothing new to tell
+
+
+def test_r3b_no_thread_left_for_the_alert_does_not_fail_the_subscribe(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, _, _, _, _ = _full_cap_proxy("shioaji_r3b_no_thread", monkeypatch, boards=79)
+
+    def _no_thread(_target):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(proxy, "_start_alert_thread", _no_thread)
+    proxy._undelivered_alerts.clear()
+    assert proxy.subscribe_symbol("30001") is True
+    monkeypatch.setattr(proxy, "_protected_reason", lambda *_a, **_k: "test")
+    with pytest.raises(proxy.SubscriptionCapacityError):
+        proxy.subscribe_symbol("30002")
+    assert proxy._cap_alert_inflight is False and proxy._cap_alert_pending == 1
+
+
+def test_r3b_concurrent_reads_at_full_cap_keep_the_limit_and_one_alert_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy, _, clock, board, odd = _full_cap_proxy(
+        "shioaji_r3b_stress",
+        monkeypatch,
+        DISCORD_WEBHOOK_URL="https://discord.invalid/api/webhooks/1/x",
+        SHIOAJI_MAX_ORDERBOOK_WATCH_SYMBOLS="200",
+    )
+    proxy._undelivered_alerts.clear()
+    proxy._cap_evicted_at[("board_lot", "39999")] = clock[0]  # pushed out earlier: refused on every read
+    proxy._subscription_warn_alert_date = proxy.get_tw_now().date().isoformat()
+    guard, release, entered = threading.Lock(), threading.Event(), threading.Event()
+    active, peak, posts, totals, failures = [0], [0], [0], [], []
+
+    def _slow(_req, timeout=None):
+        with guard:
+            active[0] += 1
+            posts[0] += 1
+            peak[0] = max(peak[0], active[0])
+        entered.set()
+        release.wait(20)
+        with guard:
+            active[0] -= 1
+        return _FakeWebhookResponse(204)
+
+    monkeypatch.setattr(proxy.urllib.request, "urlopen", _slow)
+    monkeypatch.setattr(
+        proxy, "_start_alert_thread", lambda target: threading.Thread(target=target, daemon=True).start()
+    )
+    extra = [f"{30000 + i}" for i in range(8)]
+
+    def _reader(seed: int) -> None:
+        try:
+            for turn in range(40):
+                proxy.batch_quotes(proxy.BatchRequest(symbols=["39999", extra[(seed + turn) % 8], board[turn]]))
+                proxy._orderbook_payload(odd[(seed + turn) % 20], lot_type="odd_lot")
+                proxy._auto_unsubscribe_once()
+                proxy._schedule_subscription_cap_alert()
+                totals.append(sum(proxy.subscription_counts().values()))
+        except Exception as exc:  # pragma: no cover - reported below
+            failures.append(repr(exc))
+
+    refused = proxy.batch_quotes(proxy.BatchRequest(symbols=["39999"]))["errors"]["39999"]
+    assert refused["status"] == "subscription_limit_exceeded" and entered.wait(5)
+    threads = [threading.Thread(target=_reader, args=(i,), daemon=True) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    alive = [thread for thread in threads if thread.is_alive()]
+    release.set()
+    assert not alive and failures == []
+    assert max(totals) <= 200
+    assert "39999" not in proxy.subscribed
+    assert (peak[0], posts[0]) == (1, 1)
+    # Each new symbol pushes out at most one other; an evicted one pushes out nobody.
+    assert 1 <= proxy._subscription_cap_eviction_count <= len(extra)
+    assert not proxy.streaming_control_busy()

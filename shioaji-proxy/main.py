@@ -146,9 +146,14 @@ _last_subscription_alert_at: str | None = None
 _last_subscription_alert_type: str | None = None
 _last_subscription_alert_delivered: bool | None = None
 _last_subscription_alert_error: str | None = None
+# alert_type -> what nobody has been told yet; removed only after a 2xx. Exposed (no symbols) on authenticated /health.
+_undelivered_alerts: dict[str, dict] = {}
+ALERT_RETRY_SECONDS = 60.0
+ALERT_UNCONFIGURED_RETRY_SECONDS = 600.0  # no webhook in this process: only a redeploy fixes it
 _cap_alert_sent_at = 0.0
 _cap_alert_inflight = False
-_cap_alert_suppressed = 0
+_cap_alert_pending = 0  # rejections not yet covered by a delivered alert
+_cap_alert_last: tuple[str, dict] | None = None
 CAP_ALERT_INTERVAL_SECONDS = 600.0
 # (lot_type, symbol) -> when the 200 cap last pushed it out. Such a symbol may not push out one that is still in
 # use, otherwise 101 polled symbols over 100 slots evict each other on every read and every 1m bar is lost.
@@ -1719,18 +1724,43 @@ def _start_alert_thread(target) -> None:
     threading.Thread(target=target, name="shioaji-operational-alert", daemon=True).start()
 
 
+def _try_start_alert_thread(target) -> bool:
+    """A process out of threads must not turn a finished subscribe or a rejection into another error."""
+    try:
+        _start_alert_thread(target)
+        return True
+    except Exception as exc:
+        print(f"[Shioaji][ALERT] alert thread failed: {type(exc).__name__}", flush=True)
+        return False
+
+
+def _alert_retry_wait_locked(alert_type: str) -> bool:
+    """Caller holds _state_lock. True while the last failed delivery of this type is too recent to try again."""
+    entry = _undelivered_alerts.get(alert_type)
+    return bool(entry and time.time() < entry["retry_at"])
+
+
+def undelivered_alerts_summary() -> list[dict]:
+    with _state_lock:
+        return [
+            {"type": alert_type, **{k: v for k, v in entry.items() if k != "retry_at"}}
+            for alert_type, entry in sorted(_undelivered_alerts.items())
+        ]
+
+
 def _emit_operational_alert(alert_type: str, message: str, *, severity: str = "warning") -> bool:
     """Emit structured operational alert (stdout Cloud Logging + Discord webhook if configured).
-    Returns True iff delivery succeeded (when DISCORD_WEBHOOK_URL is set, requires 2xx response;
-    when unset, structured stdout log + /health state is the active alert channel).
+    Returns True iff Discord answered 2xx. Without DISCORD_WEBHOOK_URL nobody is told, so that is a failure too:
+    ERROR log plus undelivered_alerts on authenticated /health, for the Worker to forward.
     Never logs the webhook URL or secrets."""
     global _last_subscription_alert_at, _last_subscription_alert_type
     global _last_subscription_alert_delivered, _last_subscription_alert_error
     print(f"[Shioaji][ALERT] type={alert_type} severity={severity} {message}", flush=True)
     url = _discord_webhook_url()
-    delivered = True
-    error: str | None = None
+    delivered = False
+    error: str | None = "discord_webhook_unconfigured"
     if url:
+        error = None
         if not url.startswith("https://"):
             delivered = False
             error = "discord_webhook_url_must_be_https"
@@ -1766,6 +1796,26 @@ def _emit_operational_alert(alert_type: str, message: str, *, severity: str = "w
         _last_subscription_alert_type = alert_type
         _last_subscription_alert_delivered = delivered
         _last_subscription_alert_error = error
+        if delivered:
+            _undelivered_alerts.pop(alert_type, None)
+        else:
+            entry = _undelivered_alerts.setdefault(
+                alert_type, {"first_failed_at": _last_subscription_alert_at, "attempts": 0}
+            )
+            entry.update(
+                severity=severity,
+                message=message,
+                error=error,
+                last_failed_at=_last_subscription_alert_at,
+                attempts=entry["attempts"] + 1,
+                retry_at=time.time() + (ALERT_RETRY_SECONDS if url else ALERT_UNCONFIGURED_RETRY_SECONDS),
+            )
+    if not delivered:
+        # One JSON line: Cloud Logging takes its severity from the "severity" field.
+        print(json.dumps({
+            "severity": "ERROR",
+            "message": f"[Shioaji][ALERT] undelivered type={alert_type} error={error} {message}",
+        }), flush=True)
     return delivered
 
 
@@ -1781,6 +1831,8 @@ def _maybe_emit_subscription_warn_alert() -> bool:
             return False
         today = get_tw_now().date().isoformat()
         if _subscription_warn_alert_date == today or _subscription_warn_alert_inflight:
+            return False
+        if _alert_retry_wait_locked("subscription_high_water"):
             return False
         counts = {
             "subscribed_count": len(subscribed),
@@ -1817,9 +1869,10 @@ def _schedule_subscription_warn_alert() -> None:
             _subscription_warn_alert_inflight
             or _total_subscription_count_locked() < subscription_warn_threshold()
             or _subscription_warn_alert_date == get_tw_now().date().isoformat()
+            or _alert_retry_wait_locked("subscription_high_water")
         ):
             return
-    _start_alert_thread(_maybe_emit_subscription_warn_alert)
+    _try_start_alert_thread(_maybe_emit_subscription_warn_alert)
 
 
 def _streams_needed_for_symbol_locked(symbol: str, lot_type: str = "board_lot") -> int:
@@ -1925,24 +1978,57 @@ def _check_subscription_cap_admission(
         }
 
 
+def _schedule_subscription_cap_alert() -> None:
+    """Send one alert for every rejection since the last delivered one: at most one per CAP_ALERT_INTERVAL_SECONDS.
+    Also called by the watchdog, so a failed or held-back alert still leaves when no further rejection comes."""
+    global _cap_alert_inflight
+    now = time.time()
+    with _state_lock:
+        if (
+            _cap_alert_inflight
+            or _cap_alert_pending <= 0
+            or _cap_alert_last is None
+            or now - _cap_alert_sent_at < CAP_ALERT_INTERVAL_SECONDS
+            or _alert_retry_wait_locked("subscription_cap_exhausted")
+        ):
+            return
+        _cap_alert_inflight = True
+        covered = _cap_alert_pending
+        lot_type, cap_err = _cap_alert_last
+    message = (
+        f"lot_type={lot_type} total={cap_err['total']}/{cap_err['limit']} "
+        f"needed={cap_err['needed']} reason={cap_err['reason']} rejections_since_last={covered}"
+    )
+
+    def deliver() -> None:
+        global _cap_alert_sent_at, _cap_alert_inflight, _cap_alert_pending
+        delivered = False
+        try:
+            delivered = _emit_operational_alert("subscription_cap_exhausted", message, severity="critical")
+        finally:
+            with _state_lock:
+                _cap_alert_inflight = False
+                if delivered:
+                    _cap_alert_sent_at = now
+                    _cap_alert_pending -= covered
+
+    if not _try_start_alert_thread(deliver):
+        with _state_lock:
+            _cap_alert_inflight = False
+
+
 def _record_and_alert_subscription_cap_error(
     symbol: str,
     lot_type: str,
     cap_err: dict,
 ) -> SubscriptionCapacityError:
-    """Record 200-cap failure, alert in the background, and return explicit error.
-    At most one alert per CAP_ALERT_INTERVAL_SECONDS, stamped after delivery; every rejection is still counted."""
-    global _subscription_capacity_error_count, _cap_alert_inflight, _cap_alert_suppressed
+    """Record 200-cap failure, alert in the background, and return explicit error. Every rejection is counted."""
+    global _subscription_capacity_error_count, _cap_alert_pending, _cap_alert_last
     normalized = str(symbol or "").strip().upper()
     normalized_lot = normalize_lot_type(lot_type)
-    now = time.time()
     with _state_lock:
-        send_alert = not _cap_alert_inflight and now - _cap_alert_sent_at >= CAP_ALERT_INTERVAL_SECONDS
-        if send_alert:
-            _cap_alert_inflight = True
-        else:
-            _cap_alert_suppressed += 1
-        suppressed = _cap_alert_suppressed
+        _cap_alert_pending += 1
+        _cap_alert_last = (normalized_lot, dict(cap_err))
         _subscription_capacity_error_count += 1
         orderbook_watch_rejections[f"{normalized_lot}:{normalized}"] = {
             "symbol": normalized,
@@ -1954,30 +2040,7 @@ def _record_and_alert_subscription_cap_error(
             "needed_streams": cap_err["needed"],
             "rejected_at": get_tw_now().isoformat(),
         }
-    message = (
-        f"lot_type={normalized_lot} total={cap_err['total']}/{cap_err['limit']} "
-        f"needed={cap_err['needed']} reason={cap_err['reason']} suppressed_since_last={suppressed}"
-    )
-
-    def deliver() -> None:
-        global _cap_alert_sent_at, _cap_alert_inflight, _cap_alert_suppressed
-        delivered = False
-        try:
-            delivered = _emit_operational_alert("subscription_cap_exhausted", message, severity="critical")
-        finally:
-            with _state_lock:
-                _cap_alert_inflight = False
-                if delivered:
-                    _cap_alert_sent_at = now
-                    _cap_alert_suppressed = max(0, _cap_alert_suppressed - suppressed)
-
-    if send_alert:
-        try:
-            _start_alert_thread(deliver)
-        except Exception as exc:
-            with _state_lock:
-                _cap_alert_inflight = False
-            print(f"[Shioaji][ALERT] alert thread failed: {type(exc).__name__}", flush=True)
+    _schedule_subscription_cap_alert()
     return SubscriptionCapacityError(
         symbol=normalized,
         lot_type=normalized_lot,
@@ -3676,6 +3739,7 @@ def _watchdog_once() -> None:
     if not symbols:
         _auto_unsubscribe_once()
         _schedule_subscription_warn_alert()
+        _schedule_subscription_cap_alert()
         return
     if not connected:
         reset_shioaji_connection("watchdog_disconnected")
@@ -3710,6 +3774,7 @@ def _watchdog_once() -> None:
 
     _auto_unsubscribe_once()
     _schedule_subscription_warn_alert()
+    _schedule_subscription_cap_alert()
 
 
 def _watchdog_loop() -> None:
@@ -3960,6 +4025,8 @@ def health(authorization: str | None = Header(default=None)):
         "last_subscription_alert_at": _last_subscription_alert_at,
         "last_subscription_alert_type": _last_subscription_alert_type,
         "discord_alert_configured": bool(_discord_webhook_url()),
+        "total_subscription_count": sum(subscription_counts().values()),
+        "undelivered_alerts": undelivered_alerts_summary(),
         "cached_ticks": len(last_ticks),
         "cached_odd_ticks": len(last_odd_ticks),
         "cached_bidasks": len(last_bidasks),

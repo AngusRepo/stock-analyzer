@@ -266,7 +266,7 @@ import { finLabRegimeContextD1CategoryScope, finLabRegimeContextScopePredicate }
 import { readUsdTwdRate, resolveUsdTwd } from '../lib/usdTwdRate'
 import {
   CREDIT_D1_LOOKBACK_DAYS,
-  CREDIT_FRED_ALERT_DEDUP_PREFIX,
+  CREDIT_FRED_FAILED_PREFIX,
   CREDIT_HY_OAS_SOURCE_FRED_API,
   CREDIT_PROXY_SOURCE_YAHOO,
   formatCreditProxyText,
@@ -2803,7 +2803,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     row.date,
   ).catch(() => null)
   const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord, creditHyOasRecord, creditProxyRecord, todayFredAlertMarker] = await Promise.all([
+  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord, creditHyOasRecord, creditProxyRecord, todayFredFailedMarker] = await Promise.all([
     loadCanonicalMarketOverview(databaseForDataDomain(c.env, 'market')),
     loadCanonicalCreditTrading(databaseForDataDomain(c.env, 'market')),
     loadCanonicalInstitutionalFlows(databaseForDataDomain(c.env, 'market')),
@@ -2815,7 +2815,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     readUsdTwdRate(c.env.KV).catch(() => null),
     readCreditHyOas(c.env.KV).catch(() => null),
     readCreditProxy(c.env.KV).catch(() => null),
-    c.env.KV.get(`${CREDIT_FRED_ALERT_DEDUP_PREFIX}${todayTw}`).catch(() => null),
+    c.env.KV.get(`${CREDIT_FRED_FAILED_PREFIX}${todayTw}`).catch(() => null),
   ])
   // Claude C2: if latest us_market_signals row has null hy_spread, look back up to 10 days for recent non-null hy_spread.
   const d1HySignal = usMarketSignal?.hySpread != null
@@ -2834,7 +2834,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     .sort()
     .at(-1) ?? null
   const fredFailedToday = (usMarketSignal != null && usMarketSignal.hySpread == null)
-    || Boolean(todayFredAlertMarker)
+    || Boolean(todayFredFailedMarker)
   const credit = resolveCreditStress(creditHyOasRecord, d1HySignal, creditProxyRecord, todayTw, {
     latestSessionDate,
     fredFailedToday,

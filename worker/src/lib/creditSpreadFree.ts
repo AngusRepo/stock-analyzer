@@ -26,6 +26,8 @@ export const CREDIT_PROXY_SCHEMA_VERSION = 'credit-hyg-iei-proxy-v1'
 export const CREDIT_PROXY_SOURCE_YAHOO = 'yahoo:HYG/IEI'
 
 export const CREDIT_FRED_ALERT_DEDUP_PREFIX = 'credit:alert:fred_api:'
+/** Set whenever today's FRED fetch failed, even if the Discord alert could not be sent; the homepage reads it. */
+export const CREDIT_FRED_FAILED_PREFIX = 'credit:fred_failed:'
 export const CREDIT_YAHOO_STREAK_KV_KEY = 'market:credit:hyg_iei:failure_streak'
 export const CREDIT_YAHOO_ALERT_CONSECUTIVE_DAYS = 3
 
@@ -768,6 +770,13 @@ export async function finalizeCreditSpreadHomepage(
     } else {
       const fredReason = sanitizeCreditFreeReasonCode(params.fred.reason ?? 'fred_fetch_error')
       reasons.push(fredReason)
+      if (env.KV) {
+        try {
+          await env.KV.put(`${CREDIT_FRED_FAILED_PREFIX}${params.todayTw}`, fredReason, { expirationTtl: CREDIT_ALERT_DEDUP_TTL_SECONDS })
+        } catch {
+          console.warn('[credit-free] fred failed marker write failed')
+        }
+      }
       fredAlert = await maybeSendFredApiFailureAlert(
         env,
         {

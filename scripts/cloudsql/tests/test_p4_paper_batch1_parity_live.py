@@ -1210,6 +1210,32 @@ class TestP4PaperBatch1ParityLive(unittest.TestCase):
             conn_b.close()
             setup_conn.close()
 
+    def test_orders_sharing_created_at_keep_sqlite_rowid_order(self) -> None:
+        """PG returns same-second orders in arbitrary order unless the SQL ends with `id ASC`."""
+        pg_conn = _connect_pg()
+        scon = None
+        try:
+            scon = bootstrap_domain_schemas_for_parity("paper", pg_conn, repo_root=REPO_ROOT)
+            runner = DualDbParityRunner(scon, pg_conn)
+            _seed_both(
+                runner, "paper",
+                "INSERT INTO paper_accounts (id, name, cash, initial_cash, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                (1, "formal", 500000.0, 1000000.0, "2026-01-01 00:00:00", "2026-12-24 00:00:00"),
+            )
+            for oid in (3, 1, 2):  # physical order differs from id order
+                _seed_both(
+                    runner, "paper",
+                    "INSERT INTO paper_orders (id, account_id, symbol, name, side, shares, price, commission, tax, "
+                    "total_cost, source, signal, confidence, note, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (oid, 1, "2330", "TSMC", "buy", 100 * oid, 900.0, 10.0, 0.0, 90010.0, "auto_ml", "BUY", 0.8, None,
+                     "2026-12-24 01:00:00"),
+                )
+            _run_catalog_case(self, runner, set(), "paper:read:8be2e606824532f3", case_suffix=":same_second")
+        finally:
+            if scon is not None:
+                scon.close()
+            pg_conn.close()
+
     def test_f2_midflight_6_statement_plan_swap_rollback(self) -> None:
         """CR r1 F2: Inject failure at statement #4 of the 6-statement dual-head swap
         and assert BOTH heads, activated flags, reviews, and outbox roll back 100%."""

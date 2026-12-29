@@ -125,6 +125,9 @@ def validate_batch1_dual_sql_pair(spec: PaperBatch1DualSql, schemas: dict[str, A
     # 4. ORDER BY parity + explicit NULLS LAST / NULLS FIRST on nullable/aggregate columns
     d1_order = _parse_order_items(d1_sql)
     pg_order = _parse_order_items(pg_sql)
+    # PG may add one trailing unique tie-breaker (`id ASC` = SQLite rowid order); every other key must match D1.
+    if len(pg_order) == len(d1_order) + 1 and d1_order and pg_order[-1] == ("id", "ASC", None):
+        pg_order = pg_order[:-1]
     if len(d1_order) != len(pg_order):
         errors.append(f"order_by_arity_mismatch: d1={d1_order} vs pg={pg_order}")
     else:
@@ -328,6 +331,7 @@ class TestP4PaperBatch1CoverageAndGuardsOffline(unittest.TestCase):
                 "pg_sql": sltp_spec.pg_sql.replace("ORDER BY created_at ASC NULLS FIRST", "ORDER BY note DESC"),
             }
         )
+        self.assertIn("ORDER BY created_at ASC NULLS FIRST, id ASC", sltp_spec.pg_sql)
         errs1 = validate_batch1_dual_sql_pair(mut_nulls, self.schemas)
         self.assertTrue(any("nullable_order_by_missing_nulls_clause" in e for e in errs1), errs1)
 

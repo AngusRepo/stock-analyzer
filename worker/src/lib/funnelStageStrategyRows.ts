@@ -74,3 +74,43 @@ export async function loadFunnelStageStrategyRows(
   }
   return { rows: [...out.values()], archived_unresolved: archivedUnresolved }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const FUNNEL_STAGE_STRATEGY_ROWS_PG_SQL = {
+  loadFunnelStageStrategyRows: {
+    statementKey: 'ops:read:692399ac42123568',
+    pgSql: `SELECT DISTINCT i.id, i.run_id, i.stage, i.symbol,
+       CASE WHEN strategy.elem IS NOT NULL AND jsonb_typeof(strategy.elem) <> 'null'
+            THEN (strategy.elem #>> '{}')
+            ELSE NULL END AS strategy_id,
+       CASE WHEN strategy.elem IS NULL THEN i.evidence ELSE NULL END AS archived_evidence
+  FROM ops.screener_funnel_items i
+  LEFT JOIN LATERAL jsonb_array_elements(
+    CASE
+      WHEN i.evidence IS NOT NULL AND i.evidence IS JSON THEN
+        CASE
+          WHEN jsonb_typeof(COALESCE(
+            NULLIF(i.evidence::jsonb -> 'strategy_pool_ids', 'null'::jsonb),
+            NULLIF(i.evidence::jsonb -> 'strategy_ids', 'null'::jsonb),
+            '[]'::jsonb
+          )) = 'array'
+          THEN COALESCE(
+            NULLIF(i.evidence::jsonb -> 'strategy_pool_ids', 'null'::jsonb),
+            NULLIF(i.evidence::jsonb -> 'strategy_ids', 'null'::jsonb),
+            '[]'::jsonb
+          )
+          ELSE '[]'::jsonb
+        END
+      ELSE '[]'::jsonb
+    END
+  ) AS strategy(elem) ON TRUE
+ WHERE i.run_id = $1
+   AND i.stage = $2
+   AND i.decision IN ('selected', 'pass', 'observe')
+   AND (
+     (strategy.elem IS NOT NULL AND jsonb_typeof(strategy.elem) <> 'null')
+     OR (strategy.elem IS NULL AND i.evidence IS NOT NULL AND i.evidence IS JSON
+         AND (i.evidence::jsonb ->> 'schema_version') = $3)
+   )`,
+  },
+} as const

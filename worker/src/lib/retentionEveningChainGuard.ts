@@ -321,3 +321,49 @@ export async function enforceEveningChainGuardForTask(
   })
   return { deferred: true, runId, guard }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & dynamic builder (D1 runtime untouched).
+export function buildEveningChainStageGuardPgSql(
+  stageCount = EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES.length,
+): string {
+  const count = Math.max(1, Math.floor(stageCount))
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 2}`).join(', ')
+  return `SELECT stage, status, last_error, canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage IN (${placeholders})`
+}
+
+export const RETENTION_EVENING_CHAIN_GUARD_PG_SQL = {
+  insertDeferredRetentionRun: {
+    statementKey: 'ops:write:494a2018db7f8286',
+    pgSql: `INSERT INTO ops.data_retention_runs
+  (run_id, policy_id, business_date, status, scanned_rows, archived_rows, scrubbed_rows, deleted_rows,
+   archived_bytes, last_error, created_at, completed_at)
+VALUES ($1, $2, $3, 'skipped', 0, 0, 0, 0, 0, $4,
+        to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+        to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (run_id) DO NOTHING`,
+  },
+  upsertDeferredRetentionRunItem: {
+    statementKey: 'ops:write:358fe38e602c7af3',
+    pgSql: `INSERT INTO ops.data_retention_run_items
+  (run_id, dataset_id, status, scanned_rows, archived_rows, scrubbed_rows, deleted_rows,
+   archived_bytes, evidence_json, completed_at)
+VALUES ($1, $2, 'skipped', 0, 0, 0, 0, 0, $3,
+        to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (run_id, dataset_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  scanned_rows = EXCLUDED.scanned_rows,
+  archived_rows = EXCLUDED.archived_rows,
+  scrubbed_rows = EXCLUDED.scrubbed_rows,
+  deleted_rows = EXCLUDED.deleted_rows,
+  archived_bytes = EXCLUDED.archived_bytes,
+  cursor_date = NULL,
+  cursor_key = NULL,
+  backlog_remaining = 0,
+  evidence_json = EXCLUDED.evidence_json,
+  last_error = NULL,
+  completed_at = EXCLUDED.completed_at`,
+  },
+} as const

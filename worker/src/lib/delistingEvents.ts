@@ -101,10 +101,29 @@ const RENAME_OR_TICKER_CHANGE_RE =
 const DELISTING_AFFIRMATIVE_RE =
   /(?:終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處(?:所買賣|\.\.\.)|終止櫃買|終止(?:其|)(?:上市|上櫃|原上市|)有價證券|下市|下櫃|停止(?:櫃檯|在證券商營業處所)買賣[，,](?:並自|自|\.\.\.)|(?:起|日)終(?:止(?:櫃|在|上|市)?)?\.\.\.)/
 
-// Real subjects put the company name and code between the two verbs. Withdrawing something else (public issuance,
-// a registration, a licence) or a second clause ends the match, so "撤銷公開發行並終止上市" stays a real delisting.
+// CR r4 (SA 3-stage rule) for subjects containing both delisting wording and a revoke verb:
+// 1. No revoke verb (or exact literal Rule-4 phrase below) -> normal delisting check.
+// 2. Clear revocation of the delisting itself -> `subject_delisting_revoked` (unblock, no auto-sell).
+// 3. Revoke verb present alongside delisting wording, not matching (2) -> `subject_delisting_revoke_ambiguous`
+//    (keep buy-block, no auto-sell, daily Discord alert to Wei, never cancel earlier confirmed delisting).
+const DELISTING_REVOKE_VERB_RE = /(?:撤銷|撤回|廢止|取消|暫緩|停止執行)/
+
+// Rule 4 explicit literal allowlist (no loose negative lookaheads): phrases where the revoke verb
+// clearly targets public issuance / company registration rather than revoking the delisting itself.
+const CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES: readonly string[] = [
+  '撤銷公開發行並終止上市',
+  '撤銷公開發行並終止上櫃',
+  '撤銷公開發行並終止櫃檯買賣',
+  '撤銷公司登記，終止上市',
+  '撤銷公司登記，終止上櫃',
+  '終止上市暨公開發行一併撤銷',
+  '終止上櫃暨公開發行一併撤銷',
+]
+
+// Stage 2: verb directly next to delisting wording (at most prior-notice prefix + company name & code
+// + optional share modifier in between), or "終止上市...案/處分/公告" directly followed by the verb.
 const DELISTING_REVOKED_RE =
-  /(?:撤銷|取消|暫緩|停止執行)(?:(?!公開發行|登記|許可|執照|並|且|而|[，,；;。]).){0,80}?(?:終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)|終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)(?:(?!公開發行|登記|許可|執照|[；;。]).){0,60}?(?:撤銷|取消|暫緩|停止執行)(?=$|[\s；;。，,、）)])/
+  /(?:撤銷|撤回|廢止|取消|暫緩|停止執行)(?:(?:原|本公司(?:\d{2,4}年\d{1,2}月\d{1,2}日)?)公告之?)?(?:[^，,、；;。暨並且而（(]{1,30}[（(](?:(?:公司|證券|股票)?代號[：:\s]*)?\d{4,6}(?:[A-Z][A-Z0-9]?)?(?:[，,][^）)]{0,20})?[）)])?之?(?:其|該)?(?:普通股|上[市櫃]之?|原上市)?(?:有價證券)?(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)|(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)之?(?:申請)?(?:乙案|一案|案|處分|公告|作業|程序)[，,]?(?:業經|已經|已|經|予|予以|應予)?(?:撤銷|撤回|廢止|取消|暫緩|停止執行)(?:確定|公告|案)?(?=$|[\s；;。，,、）)])/
 
 const NON_DELISTING_ONLY_ACTION_RE =
   /(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)/
@@ -117,6 +136,7 @@ const OTC_LISTING_MENTION_RE = /證券交易所|集中交易市場|(?<!終止)�
 
 const OTC_TRANSFER_WINDOW_DAYS = 45
 export const DELISTING_REVOKED_REASON = 'subject_delisting_revoked' as const
+export const DELISTING_REVOKE_AMBIGUOUS_REASON = 'subject_delisting_revoke_ambiguous' as const
 /** Rows whose termination is older than this are not fetched or written again (they already expired in D1). */
 export const DELISTING_LOOKBACK_DAYS = 180
 
@@ -276,6 +296,7 @@ export function classifyDelistingAnnouncement(
     }
   }
 
+  // Stage 2: explicit revocation of the delisting itself -> unblock & no auto-sell.
   if (DELISTING_REVOKED_RE.test(subject)) {
     return {
       symbol,
@@ -315,6 +336,27 @@ export function classifyDelistingAnnouncement(
     }
   }
 
+  // Stage 3 (+ Rule 4 literal exception): revoke verb co-occurs with delisting wording without
+  // matching Stage 2 or an explicit literal Rule-4 phrase -> keep buy-block, no auto-sell, notify daily.
+  let subjectForRevokeCheck = subject
+  for (const phrase of CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES) {
+    if (subjectForRevokeCheck.includes(phrase)) {
+      subjectForRevokeCheck = subjectForRevokeCheck.split(phrase).join('')
+    }
+  }
+  if (DELISTING_REVOKE_VERB_RE.test(subjectForRevokeCheck)) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: DELISTING_REVOKE_AMBIGUOUS_REASON,
+      sourceDataset,
+    }
+  }
+
   // The controller may have downgraded the row for a reason only it can see; never upgrade it back.
   const upstream = String(input.classification ?? '')
   const upstreamReason = String(input.classification_reason ?? (input as { classificationReason?: unknown }).classificationReason ?? '')
@@ -341,16 +383,17 @@ export function classifyDelistingAnnouncement(
 }
 
 /**
- * SA #3: Undecided OTC announcements (e.g., transfer registry unavailable or ambiguous listing wording)
- * temporarily buy-block without triggering auto-sell, and auto-lift once resolved as transfer/rename.
+ * SA #3 + CR r4: Undecided OTC announcements (e.g., transfer registry unavailable or ambiguous listing wording)
+ * and Stage-3 ambiguous delisting+revoke notices (both LISTED and OTC) temporarily buy-block without
+ * triggering auto-sell, and auto-lift once resolved as transfer/rename/revocation.
  */
 export function isTemporaryDelistingBuyBlockCandidate(
   row: Pick<ClassifiedDelistingAnnouncement, 'classification' | 'classificationReason' | 'market' | 'announcementDate'>,
 ): boolean {
+  if (row.classification !== 'ambiguous_notify_only' || row.announcementDate == null) return false
+  if (row.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON) return true
   return (
-    row.classification === 'ambiguous_notify_only'
-    && row.market !== 'LISTED'
-    && row.announcementDate != null
+    row.market !== 'LISTED'
     && row.classificationReason !== 'invalid_symbol'
     && row.classificationReason !== 'invalid_or_missing_dates'
     && row.classificationReason !== 'omnibus_notice_symbol_clause_not_delisting'

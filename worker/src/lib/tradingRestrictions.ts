@@ -3,8 +3,10 @@ import {
   classifyDelistingAnnouncement,
   DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
   DELISTING_LOOKBACK_DAYS,
+  DELISTING_NOTIFY_TTL_SECONDS,
   DELISTING_REFRESH_STATUS_KEY,
   DELISTING_RESTRICTION_SOURCE,
+  DELISTING_REVOKE_AMBIGUOUS_REASON,
   DELISTING_REVOKED_REASON,
   DELISTING_SOURCE_FAILURE_BACKOFF_MS,
   DELISTING_SOURCE_URL,
@@ -1967,8 +1969,13 @@ export async function refreshDelistingAnnouncements(
       response.announcements.map((rawRow) => classifyDelistingAnnouncement(rawRow)).filter((row) => Boolean(row.symbol)),
     )
     // A withdrawal cancels every earlier notice of that symbol; a new notice after it counts again.
+    // Stage-3 ambiguous revoke notices (DELISTING_REVOKE_AMBIGUOUS_REASON) MUST NOT cancel earlier delistings.
     const revoked = new Map<string, ClassifiedDelistingAnnouncement>()
+    const latestNoticeDateBySymbol = new Map<string, string>()
     for (const row of notices) {
+      if (row.announcementDate && row.announcementDate > (latestNoticeDateBySymbol.get(row.symbol) ?? '')) {
+        latestNoticeDateBySymbol.set(row.symbol, row.announcementDate)
+      }
       if (row.classificationReason !== DELISTING_REVOKED_REASON || !row.announcementDate) continue
       if (row.announcementDate > (revoked.get(row.symbol)?.announcementDate ?? '')) revoked.set(row.symbol, row)
     }
@@ -2126,11 +2133,20 @@ export async function refreshDelistingAnnouncements(
       }
       for (const row of [...excludedRenames, ...ambiguous]) {
         if (!heldMap.has(row.symbol)) continue
+        const isAmbiguousRevoke = row.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON
+        if (isAmbiguousRevoke) {
+          // CR r4 Stage 3: remind once per trading day until a newer announcement arrives or termination passes.
+          if (row.terminationDate && row.terminationDate < tradeDate) continue
+          const latestDate = latestNoticeDateBySymbol.get(row.symbol)
+          if (latestDate && row.announcementDate && latestDate > row.announcementDate) continue
+        }
         const name = heldMap.get(row.symbol)!
         const label = row.classification === 'excluded_rename_or_ticker_change'
           ? '更名／換代號（不自動賣出）'
           : row.classificationReason === DELISTING_REVOKED_REASON
             ? '公告撤銷下市（已解除擋買、不自動賣出）'
+          : isAmbiguousRevoke
+            ? '下市與撤銷字樣並存、無法判定（維持擋買、不自動賣出，請人工確認）'
           : isTemporaryDelistingBuyBlockCandidate(row)
             ? '無法確認是否真下市（已暫時擋買、不自動賣出）'
             : '無法確認是否真下市（僅通知、不自動賣出）'
@@ -2138,9 +2154,9 @@ export async function refreshDelistingAnnouncements(
           symbol: row.symbol,
           name,
           eventType: 'ambiguous_or_excluded',
-          tradeDate: row.announcementDate ?? tradeDate,
-          ttlSeconds: DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
-          level: 'info',
+          tradeDate: isAmbiguousRevoke ? tradeDate : (row.announcementDate ?? tradeDate),
+          ttlSeconds: isAmbiguousRevoke ? DELISTING_NOTIFY_TTL_SECONDS : DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
+          level: isAmbiguousRevoke ? 'warn' : 'info',
           message: `ℹ️ [下市相關公告提醒] ${name}(${row.symbol}) 歸類為「${label}」，系統不會自動賣出，請人工確認。公告日 ${row.announcementDate ?? '未知'}，主旨：${row.subject.slice(0, 140)}`,
           meta: {
             announcement_date: row.announcementDate,

@@ -1157,3 +1157,85 @@ test('SA #3 (r2): prior-evening and intraday fallback alerts include announcemen
     assert.ok(announced!.message.includes('預計賣出日 2026-11-11'), 'intraday fallback announced alert must include planned sell date')
   } finally { hIntraday.close() }
 })
+
+test('CR r4 Stage 3 (ambiguous delisting+revoke): keeps buy-block, skips auto-sell, reminds daily until resolved, and never cancels an earlier confirmed delisting', async () => {
+  // Part A: Standalone Stage 3 notice on a held LISTED stock
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    h.seedPosition('2314', '台揚', 2000, 20)
+    h.seedFreshOfficial('2026-11-10')
+    h.seedFreshOfficial('2026-11-11')
+    h.seedFreshOfficial('2026-11-12')
+
+    const stage3Subject = '公告台揚（公司代號：2314）終止上市案，經股東臨時會決議取消。'
+    let feedRows: any[] = [notice('2314', 'sii', stage3Subject, { announcement_date: '2026-11-10', termination_date: '2026-12-21' })]
+    h.ports.fetchFrozen = async (input) => String(input).includes('/finlab/')
+      ? Response.json({ announcements: feedRows })
+      : booksPort(h, { '2314': 20 })()
+
+    // Day 1 (2026-11-10): repeated refreshes notify ONCE, keep buy-block, NOT auto-sell eligible
+    const d1a = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+    const d1b = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+    assert.equal(d1a.result.ok, true)
+    assert.equal(d1a.result.confirmedCount, 0)
+    assert.equal(d1a.result.ambiguousCount, 1)
+    const d1Alerts = [...d1a.notifications, ...d1b.notifications].filter((n) => n.message.includes('2314') && n.message.includes('維持擋買'))
+    assert.equal(d1Alerts.length, 1, 'Day 1 Stage 3 alert must fire once and dedup within the same day')
+
+    const bucketsD1 = await withPaperExecutionScope(h.ports, () =>
+      loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsD1.result.hardBlockedSymbols.has('2314'), true, 'Stage 3 must keep buy-block active')
+    const activeD1 = await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-11'))
+    assert.equal(activeD1.result.has('2314'), false, 'Stage 3 must NOT enter confirmed auto-sell list')
+
+    // Day 2 (2026-11-11): intraday + EOD MUST NOT auto-sell; daily refresh sends Day 2 reminder once
+    h.ports.nowMs = Date.parse('2026-11-11T09:05:00+08:00')
+    await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+    h.ports.nowMs = Date.parse('2026-11-11T13:20:00+08:00')
+    await withPaperExecutionScope(h.ports, () => runEODExit(h.env))
+    assert.equal(sharesOf(h, '2314'), 2000, 'Stage 3 held position must NOT be auto-sold')
+    assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE symbol='2314' AND side='sell'").get() as any).n, 0)
+
+    const d2a = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-11'))
+    const d2b = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-11'))
+    const d2Alerts = [...d2a.notifications, ...d2b.notifications].filter((n) => n.message.includes('2314') && n.message.includes('維持擋買'))
+    assert.equal(d2Alerts.length, 1, 'Stage 3 must remind once per trading day until resolved')
+
+    // Day 3 (2026-11-12): a newer clear revocation (Stage 2) arrives -> lifts buy-block and stops Stage 3 daily reminder
+    feedRows = [
+      ...feedRows,
+      notice('2314', 'sii', '公告撤銷台揚（公司代號：2314）普通股終止上市。', { announcement_date: '2026-11-12', termination_date: '2026-12-21' }),
+    ]
+    const d3 = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-12'))
+    assert.equal(d3.notifications.filter((n) => n.message.includes('維持擋買')).length, 0, 'Stage 3 daily reminder must stop once resolved by a newer notice')
+    const bucketsD3 = await withPaperExecutionScope(h.ports, () =>
+      loadTradingRestrictionBuckets(h.env, '2026-11-12', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsD3.result.hardBlockedSymbols.has('2314'), false, 'Stage 2 clear revocation must lift the temporary buy-block')
+  } finally { h.close() }
+
+  // Part B: Earlier confirmed delisting + later Stage 3 notice -> MUST NOT cancel the earlier confirmed delisting
+  const hPrior = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    hPrior.seedPosition('2314', '台揚', 2000, 20)
+    let rows: any[] = [notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-05', termination_date: '2026-12-21' })]
+    hPrior.ports.fetchFrozen = async () => Response.json({ announcements: rows })
+    await withPaperExecutionScope(hPrior.ports, () => refreshDelistingAnnouncements(hPrior.env, '2026-11-05'))
+
+    rows = [
+      notice('2314', 'sii', '公告台揚（公司代號：2314）取消融資融券交易暨終止上市。', { announcement_date: '2026-11-10', termination_date: '2026-12-21' }),
+      ...rows,
+    ]
+    const r = await withPaperExecutionScope(hPrior.ports, () => refreshDelistingAnnouncements(hPrior.env, '2026-11-10'))
+    assert.equal(r.result.ok, true)
+    const active = await withPaperExecutionScope(hPrior.ports, () => loadActiveDelistingAnnouncements(hPrior.env, '2026-11-11'))
+    assert.equal(active.result.has('2314'), true, 'Stage 3 ambiguous notice must NEVER cancel an earlier confirmed delisting')
+    assert.equal(active.result.get('2314')?.announcementDate, '2026-11-05')
+    const buckets = await withPaperExecutionScope(hPrior.ports, () =>
+      loadTradingRestrictionBuckets(hPrior.env, '2026-11-11', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(buckets.result.hardBlockedSymbols.has('2314'), true, 'buy-block must remain active')
+    assert.equal(r.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length, 1, 'Stage 3 alert still sent to Wei')
+  } finally { hPrior.close() }
+})

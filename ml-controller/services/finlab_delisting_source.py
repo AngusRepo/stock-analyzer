@@ -53,12 +53,41 @@ DELISTING_AFFIRMATIVE_RE = re.compile(
     r")"
 )
 
-# Real subjects put the company name and code between the two verbs. Withdrawing something else (public issuance,
-# a registration, a licence) or a second clause ends the match, so "撤銷公開發行並終止上市" stays a real delisting.
-DELISTING_REVOKED_RE = re.compile(
-    r"(?:撤銷|取消|暫緩|停止執行)(?:(?!公開發行|登記|許可|執照|並|且|而|[，,；;。]).){0,80}?(?:終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)|下市|下櫃)"
-    r"|終止(?:其|)(?:上市|上櫃|櫃檯買賣|櫃買|在證券商|買賣|有價證券)(?:(?!公開發行|登記|許可|執照|[；;。]).){0,60}?(?:撤銷|取消|暫緩|停止執行)(?=$|[\s；;。，,、）)])"
+# CR r4 (SA 3-stage rule) for subjects containing both delisting wording and a revoke verb:
+# 1. No revoke verb (or exact literal Rule-4 phrase below) -> normal delisting check.
+# 2. Clear revocation of the delisting itself -> `subject_delisting_revoked` (unblock, no auto-sell).
+# 3. Revoke verb present alongside delisting wording, not matching (2) -> `subject_delisting_revoke_ambiguous`
+#    (keep buy-block, no auto-sell, daily Discord alert to Wei, never cancel earlier confirmed delisting).
+DELISTING_REVOKE_VERB_RE = re.compile(r"(?:撤銷|撤回|廢止|取消|暫緩|停止執行)")
+
+# Rule 4 explicit literal allowlist (no loose negative lookaheads): phrases where the revoke verb
+# clearly targets public issuance / company registration rather than revoking the delisting itself.
+CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES: tuple[str, ...] = (
+    "撤銷公開發行並終止上市",
+    "撤銷公開發行並終止上櫃",
+    "撤銷公開發行並終止櫃檯買賣",
+    "撤銷公司登記，終止上市",
+    "撤銷公司登記，終止上櫃",
+    "終止上市暨公開發行一併撤銷",
+    "終止上櫃暨公開發行一併撤銷",
 )
+
+# Stage 2: verb directly next to delisting wording (at most prior-notice prefix + company name & code
+# + optional share modifier in between), or "終止上市...案/處分/公告" directly followed by the verb.
+DELISTING_REVOKED_RE = re.compile(
+    r"(?:撤銷|撤回|廢止|取消|暫緩|停止執行)"
+    r"(?:(?:原|本公司(?:\d{2,4}年\d{1,2}月\d{1,2}日)?)公告之?)?"
+    r"(?:[^，,、；;。暨並且而（(]{1,30}[（(](?:(?:公司|證券|股票)?代號[：:\s]*)?\d{4,6}(?:[A-Z][A-Z0-9]?)?(?:[，,][^）)]{0,20})?[）)])?"
+    r"之?(?:其|該)?(?:普通股|上[市櫃]之?|原上市)?(?:有價證券)?"
+    r"(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)"
+    r"|(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)"
+    r"之?(?:申請)?(?:乙案|一案|案|處分|公告|作業|程序)[，,]?"
+    r"(?:業經|已經|已|經|予|予以|應予)?"
+    r"(?:撤銷|撤回|廢止|取消|暫緩|停止執行)(?:確定|公告|案)?(?=$|[\s；;。，,、）)])"
+)
+
+DELISTING_REVOKED_REASON = "subject_delisting_revoked"
+DELISTING_REVOKE_AMBIGUOUS_REASON = "subject_delisting_revoke_ambiguous"
 
 NON_DELISTING_ONLY_ACTION_RE = re.compile(
     r"(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)"
@@ -261,7 +290,7 @@ def classify_delisting_announcement(
             source_dataset=source_dataset,
         )
 
-    # Rule 2b: The notice withdraws an earlier delisting.
+    # Rule 2b (Stage 2): explicit revocation of the delisting itself -> unblock & no auto-sell.
     if DELISTING_REVOKED_RE.search(subj):
         return ClassifiedDelistingAnnouncement(
             symbol=sym,
@@ -270,7 +299,7 @@ def classify_delisting_announcement(
             termination_date=term_date,
             subject=subj,
             classification="ambiguous_notify_only",
-            classification_reason="subject_delisting_revoked",
+            classification_reason=DELISTING_REVOKED_REASON,
             source_dataset=source_dataset,
         )
 
@@ -297,6 +326,24 @@ def classify_delisting_announcement(
             subject=subj,
             classification="ambiguous_notify_only",
             classification_reason="omnibus_notice_symbol_clause_not_delisting",
+            source_dataset=source_dataset,
+        )
+
+    # Rule 3b2 (Stage 3 + Rule 4 literal exception): revoke verb co-occurs with delisting wording
+    # without matching Stage 2 or an explicit literal Rule-4 phrase -> keep buy-block, no auto-sell, notify daily.
+    subj_for_revoke_check = subj
+    for phrase in CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES:
+        if phrase in subj_for_revoke_check:
+            subj_for_revoke_check = subj_for_revoke_check.replace(phrase, "")
+    if DELISTING_REVOKE_VERB_RE.search(subj_for_revoke_check):
+        return ClassifiedDelistingAnnouncement(
+            symbol=sym,
+            market=mkt,
+            announcement_date=ann_date,
+            termination_date=term_date,
+            subject=subj,
+            classification="ambiguous_notify_only",
+            classification_reason=DELISTING_REVOKE_AMBIGUOUS_REASON,
             source_dataset=source_dataset,
         )
 

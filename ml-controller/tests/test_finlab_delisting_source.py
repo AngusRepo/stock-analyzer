@@ -13,6 +13,8 @@ if str(ML_CONTROLLER_ROOT) not in sys.path:
     sys.path.insert(0, str(ML_CONTROLLER_ROOT))
 
 from services.finlab_delisting_source import (  # noqa: E402
+    DELISTING_REVOKE_AMBIGUOUS_REASON,
+    DELISTING_REVOKED_REASON,
     DelistingSourceError,
     classify_delisting_announcement,
     fetch_finlab_delisting_announcements,
@@ -290,20 +292,40 @@ def test_b7_simulation_reports_a_still_trading_stock_classified_as_delisting():
     assert report["still_trading_confirmed_symbols"] == ["9999"]
 
 
-@pytest.mark.parametrize("subject, revoked", [
-    ("某公司（公司代號：9999）撤銷原公告終止上市。", True),
-    ("某公司（公司代號：9999）暫緩終止上市。", True),
-    ("某公司（公司代號：9999）撤銷公開發行並終止上市。", False),
-    ("公告撤銷某某股份有限公司（公司代號：9999）普通股終止上市。", True),
-    ("撤銷本公司115年11月1日公告之某某（公司代號：9999）終止上市案。", True),
-    ("某某（公司代號：9999）終止上市乙案，業經撤銷。", True),
-    ("某某（公司代號：9999）撤銷公開發行並終止上市。", False),
-    ("某某（公司代號：9999）經主管機關撤銷公司登記，終止上市。", False),
-    ("某某（公司代號：9999）終止上市暨公開發行一併撤銷。", False),
-    ("某公司（公司代號：9999）經停止買賣，終止上市有價證券。", False),
+@pytest.mark.parametrize("subject, expected_classification, expected_reason", [
+    # Stage 1: no revoke verb
+    ("某公司（公司代號：9999）經停止買賣，終止上市有價證券。", "confirmed_delisting", "confirmed_delisting_subject"),
+    # Rule 4 explicit literal allowlist -> Stage 1 (confirmed)
+    ("某公司（公司代號：9999）撤銷公開發行並終止上市。", "confirmed_delisting", "confirmed_delisting_subject"),
+    ("某某（公司代號：9999）撤銷公開發行並終止上市。", "confirmed_delisting", "confirmed_delisting_subject"),
+    ("某某（公司代號：9999）經主管機關撤銷公司登記，終止上市。", "confirmed_delisting", "confirmed_delisting_subject"),
+    ("某某（公司代號：9999）終止上市暨公開發行一併撤銷。", "confirmed_delisting", "confirmed_delisting_subject"),
+    # Stage 2: explicit revocation of the delisting itself -> unblock, no auto-sell
+    ("某公司（公司代號：9999）撤銷原公告終止上市。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    ("某公司（公司代號：9999）暫緩終止上市。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    ("公告撤銷某某股份有限公司（公司代號：9999）普通股終止上市。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    ("撤銷本公司115年11月1日公告之某某（公司代號：9999）終止上市案。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    ("某某（公司代號：9999）終止上市乙案，業經撤銷。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    # self-996-fix.patch #6-#9 -> Stage 2
+    ("公告某某（公司代號：9999）撤回終止上市申請。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    ("公告某某（公司代號：9999）申請終止上市案，業經撤回。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    ("公告某某（公司代號：9999）終止上市處分撤銷確定。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    ("公告某某（公司代號：9999）廢止終止上市公告。", "ambiguous_notify_only", DELISTING_REVOKED_REASON),
+    # CR r4 5 sentences -> Stage 3 (ambiguous: keep buy-block, no auto-sell, notify Wei daily)
+    ("取消融資融券交易暨終止上市", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("經法院撤銷重整裁定終止上市", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("公告某某（公司代號：9999）終止上市案，經股東臨時會決議取消。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("公告某某（公司代號：9999）撤銷股東會決議之終止上市案。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("公告某某（公司代號：9999）終止上市案，因重整裁定確定而撤銷。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    # self-996-fix.patch #1-#5 (re-labeled strictly per CR r4 Stage 3, NOT copied from patch's true/false)
+    ("公告某某（公司代號：9999）取消融資融券交易暨終止上市。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("公告某甲（公司代號：8888）撤銷變更交易方法、某某（公司代號：9999）終止上市。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("公告某某（公司代號：9999）終止上市、某甲（公司代號：8888）處置措施取消。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("公告某某（公司代號：9999）經法院撤銷重整裁定終止上市。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
+    ("公告某某（公司代號：9999）終止上市，原訂股東臨時會取消。", "ambiguous_notify_only", DELISTING_REVOKE_AMBIGUOUS_REASON),
 ])
-def test_a_withdrawn_delisting_is_not_a_delisting(subject, revoked):
+def test_a_withdrawn_delisting_is_not_a_delisting(subject, expected_classification, expected_reason):
     res = classify_delisting_announcement(
         symbol="9999", market="sii", announcement_date="2026-11-10", termination_date="2026-12-01", subject=subject)
-    assert (res.classification_reason == "subject_delisting_revoked") is revoked
-    assert (res.classification == "confirmed_delisting") is not revoked
+    assert res.classification == expected_classification
+    assert res.classification_reason == expected_reason

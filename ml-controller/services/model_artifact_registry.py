@@ -4300,3 +4300,83 @@ ACTIVE8_BUNDLE_ENSEMBLE_READBACK_PG_SQL = """
       JOIN learning.active8_ensemble_artifacts_v1 AS a ON a.artifact_id = p.artifact_id
      WHERE p.singleton_id = 1
 """
+
+
+# ── Card #954 (P1 learning Batch 954-ng-2): Unified Champion Promotion Lock Order (additive; D1 unchanged) ──
+#
+# Card #954 closure Item 2: unifies single-model promotion (`promote_artifact_to_champion`) and atomic
+# Active-8 bundle promotion (`run_active8_ensemble_bundle_promotion_controller`) with ALL Worker TS callers
+# (`expectedReturnServingRegistry.ts`, `opbNavPublication.ts`, `opbNavRetirement.ts`,
+# `strategyAtomicNavAdoption.ts`, `strategyRouteNavAdoption.ts`) under the exact same ascending `learning:*`
+# advisory lock hierarchy (`pairedNavPromotionContext.ts` SSOT):
+#   1. MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL (`learning:active8_bundle_promotion`)
+#      — acquired by BOTH bundle promotion AND single-model champion promotion so writes firing
+#        `learning.data_domain_control_revisions` triggers can never deadlock against any caller holding
+#        `FOR SHARE` on `active8_ensemble_pointer_v1` / `model_champion_pointers`.
+#   3. MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>`) in ascending
+#      order across all promoted `release_models` (or `[model_name]` for single-model promotion)
+#   4. MODEL_REGISTRY_UNIFIED_LOCK_JOURNAL_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>`) in ascending
+#      order when `nav_adoption` attaches journal frontier guards
+#   5. Standalone FOR SHARE / FOR UPDATE row locks -> CAS guards -> writes
+#
+# Merge note with PR #905 (`954-b1`): PR #905 defines `MODEL_PROMOTION_*` / `ACTIVE8_BUNDLE_*`; the
+# `MODEL_REGISTRY_UNIFIED_*` symbols below use distinct names for zero merge conflict.
+
+MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+)
+
+MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+)
+
+MODEL_REGISTRY_UNIFIED_LOCK_JOURNAL_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+)
+
+MODEL_REGISTRY_UNIFIED_ROW_LOCK_ACTIVE8_POINTER_PG_SQL = """
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR UPDATE
+""".strip()
+
+MODEL_REGISTRY_UNIFIED_ROW_LOCK_REGISTRY_PG_SQL = """
+SELECT artifact_id
+  FROM learning.model_artifact_registry
+ WHERE model_name = $1
+   AND (state = 'production' OR artifact_id = $2)
+ ORDER BY artifact_id ASC
+   FOR UPDATE
+""".strip()
+
+MODEL_REGISTRY_UNIFIED_ROW_LOCK_HISTORY_PG_SQL = """
+SELECT event_id
+  FROM learning.model_champion_history
+ WHERE model_name = $1
+   AND retired_at IS NULL
+ ORDER BY event_id ASC
+   FOR UPDATE
+""".strip()
+
+
+def build_model_registry_unified_lock_plan(
+    *,
+    model_names: list[str] | tuple[str, ...],
+    journal_pair_ids: list[str] | tuple[str, ...] = (),
+) -> list[tuple[str, str, list[str]]]:
+    """Return ordered `(step, sql, params)` lock steps matching `pairedNavPromotionContext.ts`."""
+    owners = sorted({str(m) for m in model_names if m})
+    pairs = sorted({str(p) for p in journal_pair_ids if p})
+    plan: list[tuple[str, str, list[str]]] = [
+        ("lock_timeout", MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL, []),
+        ("advisory_active8_bundle", MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL, []),
+    ]
+    for name in owners:
+        plan.append((f"advisory_model_champion_pointer:{name}", MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL, [name]))
+    for pair_id in pairs:
+        plan.append((f"advisory_paired_nav_journal:{pair_id}", MODEL_REGISTRY_UNIFIED_LOCK_JOURNAL_PG_SQL, [pair_id]))
+    return plan

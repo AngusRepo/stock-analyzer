@@ -1109,3 +1109,45 @@ SELECT session_date
   ) AS sub
  ORDER BY session_date ASC
 `.trim()
+
+// ── Card #954 (P1 learning Batch 954-ng-2): Unified Champion Promotion Lock Order (additive; D1 unchanged) ──
+//
+// Aligned byte-for-byte with PR #951 r2 (`EXPECTED_RETURN_SERVING_LOCK_*`) and the global ascending
+// `learning:*` order in `worker/src/lib/pairedNavPromotionContext.ts` (Item 2):
+//   1. EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL (`learning:active8_bundle_promotion`)
+//   3. EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<name>` ascending:
+//      `expectedReturnUnifiedOwnerLockKeys(owner)` -> `['l4_alpha_ev']` or `['allocator_ev_fusion', 'l4_alpha_ev']`)
+//   4. EXPECTED_RETURN_UNIFIED_LOCK_JOURNAL_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>` ascending)
+//   5. FOR SHARE on `active8_ensemble_pointer_v1`, `model_champion_pointers` (ascending), `paired_nav_daily_journal_v1`
+//   6. FOR UPDATE on `model_artifact_registry` & `model_champion_history` -> re-read previous pointer -> guards -> 7 writes
+
+export const EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+
+export const EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+
+export const EXPECTED_RETURN_UNIFIED_LOCK_JOURNAL_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+
+export const EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = `
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+`.trim()
+
+export const EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL = `
+SELECT model_name
+  FROM learning.model_champion_pointers
+ WHERE model_name IN ($1, 'l4_alpha_ev')
+ ORDER BY model_name ASC
+   FOR SHARE
+`.trim()
+
+export function expectedReturnUnifiedOwnerLockKeys(owner: ExpectedReturnOwner): string[] {
+  return [...new Set<string>([owner, 'l4_alpha_ev'])].sort()
+}

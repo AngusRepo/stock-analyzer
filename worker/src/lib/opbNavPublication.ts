@@ -599,3 +599,74 @@ export const OPB_NAV_PUB_CONTROL_MANIFEST_PAGE_PG_SQL = `
    ORDER BY sv_compat.julianday(frozen_at) DESC NULLS LAST, snapshot_id DESC
    LIMIT 32
 `
+
+// ── Card #954 (P1 learning Batch 954-ng-2): Unified Champion Promotion Lock Order (additive; D1 unchanged) ──
+//
+// Card #954 closure Item 2: supersedes PR #905's single-owner advisory lock + PR #930's `FOR SHARE`-only
+// guard header, which deadlocked under live PG16 against concurrent `l4_alpha_ev` / `allocator_ev_fusion` /
+// `active8_bundle_promotion` writes via shared `learning.data_domain_control_revisions` triggers.
+//
+// Unified READ COMMITTED transaction lock order (aligned byte-for-byte with `pairedNavPromotionContext.ts`
+// and PR #951 r2 `expectedReturnServingRegistry.ts`):
+//   1. OPB_NAV_PUB_UNIFIED_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL (`learning:active8_bundle_promotion`)
+//   3. OPB_NAV_PUB_UNIFIED_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>`) for each key in
+//      `OPB_NAV_PUB_UNIFIED_OWNER_LOCK_KEYS` = `['allocator_ev_fusion', 'l4_alpha_ev', 'opb_arm_prior']`
+//      (covers own owner + `l4_alpha_ev` for `navPointerCompareAndSwapGuard` + `allocator_ev_fusion` for `EV_FENCE`)
+//   4. OPB_NAV_PUB_UNIFIED_LOCK_JOURNAL_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>` ascending)
+//   5. Standalone FOR SHARE row locks:
+//      - OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL
+//      - OPB_NAV_PUB_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL (`allocator_ev_fusion`, `l4_alpha_ev`, `opb_arm_prior`)
+//      - PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL
+//   6. Target-table FOR UPDATE row locks (`model_artifact_registry` candidate + prior production, `model_champion_history`)
+//   7. Re-read previous `opb_arm_prior` pointer -> CAS guards -> 5 commit writes
+
+export const OPB_NAV_PUB_UNIFIED_OWNER_LOCK_KEYS = [
+  'allocator_ev_fusion',
+  'l4_alpha_ev',
+  'opb_arm_prior',
+] as const
+
+export const OPB_NAV_PUB_UNIFIED_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+
+export const OPB_NAV_PUB_UNIFIED_LOCK_OWNER_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+
+export const OPB_NAV_PUB_UNIFIED_LOCK_JOURNAL_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+
+export const OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = `
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+`.trim()
+
+export const OPB_NAV_PUB_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL = `
+SELECT model_name
+  FROM learning.model_champion_pointers
+ WHERE model_name IN ('allocator_ev_fusion', 'l4_alpha_ev', 'opb_arm_prior')
+ ORDER BY model_name ASC
+   FOR SHARE
+`.trim()
+
+export const OPB_NAV_PUB_UNIFIED_ROW_LOCK_REGISTRY_PG_SQL = `
+SELECT artifact_id
+  FROM learning.model_artifact_registry
+ WHERE model_name = $1
+   AND (state = 'production' OR artifact_id = $2)
+ ORDER BY artifact_id ASC
+   FOR UPDATE
+`.trim()
+
+export const OPB_NAV_PUB_UNIFIED_ROW_LOCK_HISTORY_PG_SQL = `
+SELECT event_id
+  FROM learning.model_champion_history
+ WHERE model_name = $1
+   AND retired_at IS NULL
+ ORDER BY event_id ASC
+   FOR UPDATE
+`.trim()

@@ -867,138 +867,6 @@
       "rationale": "F6 shared lock: promotes singleton route head from strategy_route_calibration_runs_v1 after checking NOT EXISTS(NAV owner); serialized with strategyRouteNavAdoption.ts and strategyAtomicNavAdoption.ts via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
-      "file": "worker/src/lib/strategyRouteNavAdoption.ts",
-      "sql_contains": "INSERT INTO strategy_route_calibration_runs_v1",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-        "STRATEGY_ROUTE_NAV_LOCK_HEAD_PG_SQL"
-      ],
-      "rationale": "F6 shared lock: guard+write NAV route adoption batch inspects strategy_spec_registry & route head before inserting promoted run; serialized with strategyAtomicNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
-    },
-    {
-      "file": "worker/src/lib/strategyRouteNavAdoption.ts",
-      "sql_contains": "INSERT INTO strategy_route_calibration_head_v1",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-        "STRATEGY_ROUTE_NAV_LOCK_HEAD_PG_SQL"
-      ],
-      "rationale": "F6 shared lock: guard+write NAV route adoption batch updates singleton route head after registry/head guards; serialized with strategyAtomicNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
-    },
-    {
-      "file": "worker/src/lib/opbNavPublication.ts",
-      "sql_contains": "model_artifact_registry",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "OPB_NAV_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch checks EV fence + candidate row before archiving prior production & promoting candidate; serialized with opbNavRetirement.ts and model_artifact_registry.py via unified 64-bit model_champion_pointer advisory lock plus FOR UPDATE on candidate."
-    },
-    {
-      "file": "worker/src/lib/opbNavPublication.ts",
-      "sql_contains": "model_champion_pointers",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "OPB_NAV_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch upserts model_champion_pointers (which may not exist on first adoption) under unified 64-bit model_champion_pointer advisory lock shared with opbNavRetirement.ts and model_artifact_registry.py."
-    },
-    {
-      "file": "worker/src/lib/opbNavPublication.ts",
-      "sql_contains": "model_champion_history",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "OPB_NAV_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch retires prior open history and appends exact receipt under unified 64-bit model_champion_pointer advisory lock."
-    },
-    {
-      "file": "worker/src/lib/opbNavRetirement.ts",
-      "sql_contains": "model_champion_history",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: OPB NAV retirement guard+write batch checks ancestor history + EV context before closing & inserting history under unified 64-bit model_champion_pointer advisory lock."
-    },
-    {
-      "file": "worker/src/lib/opbNavRetirement.ts",
-      "sql_contains": "model_artifact_registry",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: OPB NAV retirement guard+write batch demotes production artifact under unified 64-bit model_champion_pointer advisory lock."
-    },
-    {
-      "file": "worker/src/lib/opbNavRetirement.ts",
-      "sql_contains": "model_champion_pointers",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: OPB NAV retirement guard+write batch deletes active pointer under unified 64-bit model_champion_pointer advisory lock shared with opbNavPublication.ts and model_artifact_registry.py."
-    },
-    {
-      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "sql_contains": "strategy_spec_registry",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-        "STRATEGY_ATOMIC_NAV_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 shared lock: atomic strategy NAV adoption guard+write batch checks route head dependency, registry count, row snapshots, and latest policy before swapping candidate/incumbent roles; serialized with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
-    },
-    {
-      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "sql_contains": "strategy_atomic_nav_adoptions_v1",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
-        "STRATEGY_ATOMIC_NAV_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 shared lock: atomic strategy NAV adoption guard+write batch inserts adoption receipt after verifying committed roles and new latest policy; serialized with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "sql_contains": "replaced_by_active8_bundle",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
-        "ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"
-      ],
-      "rationale": "Active8 atomic bundle promotion batch archives prior base artifacts, promotes bundle, and updates pointers/history under 64-bit bundle advisory lock."
-    },
-    {
       "file": "ml-controller/services/model_artifact_registry.py",
       "sql_contains": "active8_bundle_promoted",
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
@@ -1009,18 +877,6 @@
         "ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"
       ],
       "rationale": "Active8 atomic bundle promotion batch promotes base artifact under 64-bit bundle advisory lock."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "sql_contains": "active8_ensemble_pointer_v1",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
-        "ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"
-      ],
-      "rationale": "Active8 atomic bundle promotion batch upserts singleton ensemble pointer referencing base pointer evidence under 64-bit bundle advisory lock."
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
@@ -1069,66 +925,6 @@
         "ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"
       ],
       "rationale": "Active8 atomic bundle promotion batch retires open champion history under 64-bit bundle advisory lock."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "sql_contains": "replaced_by_new_champion",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: single-model promotion/hotfix controller serializes archive/promote/pointer/history transition per model_name via unified 64-bit model_champion_pointer advisory lock shared with opbNavPublication.ts and opbNavRetirement.ts."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "sql_contains": "final_compared_to = ?, promotion_decision = ?",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: single-model promotion/hotfix promotes the selected artifact; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "sql_contains": "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, CURRENT_TIMESTAMP)",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: single-model promotion/hotfix upserts the champion pointer; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "sql_contains": "UPDATE model_champion_history SET retired_at = ? WHERE model_name = ? AND retired_at IS NULL",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: single-model promotion/hotfix retires the open history row; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "sql_contains": "VALUES (?, ?, ?, ?, ?, NULL, 'model_champion_history', 'exact', ?)",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
-      ],
-      "rationale": "F6 unified pointer lock: single-model promotion/hotfix appends the new open history row; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
     },
     {
       "file": "ml-controller/services/paired_nav_sequential_state.py",
@@ -1699,21 +1495,6 @@
       "rationale": "F6/F4b shared lock: production policy history insert + content-match commit guard modifies strategy_production_policy_history_v1; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyLearning.ts (954-b2), and strategyMarginalEdgeV4.ts (954-b5, 2 stmts updating strategy_spec_registry) via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
-      "file": "worker/src/lib/pairedNavPromotionContext.ts",
-      "sql_contains": "nav_promotion_serving_context_changed",
-      "lock": "FOR SHARE",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "PAIRED_NAV_PROMOTION_GUARD_LOCK_TIMEOUT_PG_SQL",
-        "PAIRED_NAV_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "PAIRED_NAV_PROMOTION_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL",
-        "FROM learning.active8_ensemble_pointer_v1",
-        "FROM learning.model_champion_pointers"
-      ],
-      "rationale": "F4a guard row locks: buildNavPointerCompareAndSwapGuardPgSql (called by opbNavPublication.ts, strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts — all 954 Batch 1) reads active8_ensemble_pointer_v1 (singleton_id=1) and model_champion_pointers (owner + l4_alpha_ev); acquires standalone SELECT ... FOR SHARE on both before guard evaluation so concurrent learning:active8_bundle_promotion swaps cannot commit mid-transaction."
-    },
-    {
       "file": "worker/src/lib/strategyLearning.ts",
       "sql_contains": "INSERT INTO strategy_spec_registry",
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
@@ -1855,12 +1636,6 @@
         "STRATEGY_LEARNING_LOCK_GRID_REPAIR_PG_SQL"
       ],
       "rationale": "F4b shared per-date writer on strategy_decision_log (V5 rebuild decision log update ffd47caf6331857a); serialized with grid repair, direct decision upsert, strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) via shared 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock."
-    },
-    {
-      "file": "worker/src/lib/strategyLearning.ts",
-      "sql_contains": "UPDATE strategy_label_matrix_v4 SET production_owner=?",
-      "lock": "single_row",
-      "rationale": "Scalar 2-arg MIN(100.0, MAX(0.0, ...)) on single row keyed by (signal_date, symbol, strategy_id, strategy_version); does not inspect other rows or tables."
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
@@ -3248,115 +3023,6 @@
       "rationale": "Paired with strategy_decision_log pointer compaction under the same per-date learning:strategy_decision_grid_repair:<date> advisory lock (shared with strategyLearning.ts)."
     },
     {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "INSERT INTO expected_return_artifact_payloads",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #905 model_artifact_registry.py/opbNavPublication.ts/opbNavRetirement.ts and PR #930 expected_return_candidate_forward_evaluator.py): atomic expected-return champion commit upserts expected_return_artifact_payloads under learning:model_champion_pointer:<model_name>."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "UPDATE model_artifact_registry SET state = 'archived'",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock on model_artifact_registry demotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock in ascending artifact_id order."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "UPDATE model_artifact_registry SET state = 'production'",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock on model_artifact_registry promotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "INSERT INTO model_champion_pointers",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock on model_champion_pointers upsert: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name>."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "INSERT INTO expected_return_owner_state_v2",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Atomic expected_return_owner_state_v2 upsert paired with model_champion_pointers under learning:model_champion_pointer:<model_name>."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "UPDATE model_champion_history SET retired_at = CURRENT_TIMESTAMP",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock retiring open model_champion_history rows: serialized with PR #905 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
-    },
-    {
-      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
-      "sql_contains": "INSERT OR IGNORE INTO model_champion_history",
-      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "code_lock_markers": [
-        "SET LOCAL lock_timeout = '5s'",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
-        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
-        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
-      ],
-      "rationale": "Cross-batch shared lock appending exact model_champion_history event: serialized with PR #905 via learning:model_champion_pointer:<model_name>."
-    },
-    {
       "file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
       "sql_contains": "INSERT INTO allocator_ev_daily_lifecycle",
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_daily_lifecycle:' || $1::text, 0))",
@@ -4166,6 +3832,493 @@
         "PAPER_SECOND_BREAKOUT_INSERT_SIGNAL_PG_SQL"
       ],
       "rationale": "Same transaction and order as the D1 batch: 5s lock_timeout, state UPSERT (creates and row-locks the parent row, also on the first signal of the day), standalone FOR SHARE on that row (0 rows = roll back), then signal inserts. FOR SHARE before the UPSERT would block every first latch and can deadlock two latchers."
+    },
+    {
+      "file": "ml-controller/services/persona_service.py",
+      "sql_contains": "INSERT INTO persona_opinions",
+      "lock": "single_row",
+      "rationale": "954-ng-2: pure single-row PK (date, symbol) upsert into learning.persona_opinions; does not inspect other rows or tables and never mutates legacy_rowid."
+    },
+    {
+      "file": "ml-controller/services/active8_nav_adoption.py",
+      "sql_contains": "active8_nav_population_changed",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+        "ACTIVE8_NAV_ADOPTION_LOCK_TIMEOUT_PG_SQL",
+        "ACTIVE8_NAV_ADOPTION_LOCK_BUNDLE_PG_SQL",
+        "ACTIVE8_NAV_ADOPTION_LOCK_MANIFESTS_FOR_SHARE_PG_SQL",
+        "ACTIVE8_NAV_ADOPTION_LOCK_CLOSURES_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "954-ng-2: prepare_nav_adoption population CAS guards run inside the atomic active8 bundle promotion transaction under the unified ascending learning:* lock order (active8_bundle_promotion -> model_champion_pointer:<name> -> paired_nav_daily_journal:<pair_id> -> FOR SHARE)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "UPDATE selection_reference_snapshots_v1 SET strategy_challenger_affinity_version=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "STRATEGY_LEARNING_V5_PROJECTION_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_V5_PROJECTION_LOCK_RUN_PG_SQL",
+        "STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_HEADER_PG_SQL",
+        "STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_REFERENCES_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 1 (954-ng-2): loadDecisionGrid / rebuildHistoricalStrategyEvidenceV5 updates learning.selection_reference_snapshots_v1.strategy_challenger_affinity_version; serialized per producer_run_id via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE row locks (aligned byte-for-byte with PR #937 selectionReferenceEvidence.ts, PR #946 selectionReferenceRepair.ts, PR #947 strategyLabelMatrixRunSummary.ts, and PR #951 strategyLearningCutoverContinuity.ts)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "sql_contains": "UPDATE strategy_label_matrix_v4 SET production_owner=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "STRATEGY_LEARNING_V5_PROJECTION_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_V5_PROJECTION_LOCK_RUN_PG_SQL",
+        "STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_HEADER_PG_SQL",
+        "STRATEGY_LEARNING_V5_PROJECTION_ROW_LOCK_MATRIX_CELLS_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 1 (954-ng-2): loadDecisionGrid / rebuildHistoricalStrategyEvidenceV5 updates learning.strategy_label_matrix_v4 challenger affinities across all symbols of (signal_date, producer_run_id) in the same projection flow as MATRIX_RUN_SUMMARY_CLEAR_SQL and selection_reference_snapshots_v1; upgraded from single_row to shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + ascending PK FOR UPDATE row lock for full symmetry with selectionReferenceEvidence.ts and strategyLabelMatrixRunSummary.ts."
+    },
+    {
+      "file": "worker/src/lib/pairedNavPromotionContext.ts",
+      "sql_contains": "nav_promotion_serving_context_changed",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+        "CHAMPION_PROMOTION_LOCK_TIMEOUT_PG_SQL",
+        "CHAMPION_PROMOTION_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "CHAMPION_PROMOTION_LOCK_OWNER_PG_SQL",
+        "CHAMPION_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "buildChampionPromotionLockPointersForSharePgSql"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* champion promotion lock SSOT preventing FOR SHARE + data_domain_control_revisions trigger deadlocks across all 7 callers (expectedReturnServingRegistry, opbNavPublication, opbNavRetirement, strategyAtomicNavAdoption, strategyRouteNavAdoption, model_artifact_registry, active8_nav_adoption)."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT INTO expected_return_artifact_payloads",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified champion promotion lock order (aligned with PR #951 r2 and pairedNavPromotionContext.ts SSOT) for expectedReturnServingRegistry.ts."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "UPDATE model_artifact_registry SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT INTO model_champion_pointers",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT INTO expected_return_owner_state_v2",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "UPDATE model_champion_history SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT OR IGNORE INTO model_champion_history",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO expected_return_artifact_payloads`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/opbNavPublication.ts",
+      "sql_contains": "model_champion_pointers",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_PUB_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified champion promotion lock order (active8_bundle_promotion -> model_champion_pointer:[allocator_ev_fusion,l4_alpha_ev,opb_arm_prior] -> paired_nav_daily_journal -> FOR SHARE -> FOR UPDATE) preventing deadlocks with expectedReturnServingRegistry.ts and active8_bundle_promotion via data_domain_control_revisions triggers."
+    },
+    {
+      "file": "worker/src/lib/opbNavPublication.ts",
+      "sql_contains": "UPDATE model_artifact_registry SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_PUB_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `model_champion_pointers`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/opbNavPublication.ts",
+      "sql_contains": "UPDATE model_champion_history SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_PUB_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `model_champion_pointers`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/opbNavPublication.ts",
+      "sql_contains": "INSERT INTO model_champion_history(",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_PUB_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_PUB_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `model_champion_pointers`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/opbNavRetirement.ts",
+      "sql_contains": "DELETE FROM model_champion_pointers",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified champion promotion lock order preventing reverse-trigger deadlocks (model_champion_history -> model_artifact_registry -> model_champion_pointers) against concurrent champion promotions."
+    },
+    {
+      "file": "worker/src/lib/opbNavRetirement.ts",
+      "sql_contains": "UPDATE model_champion_history SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `DELETE FROM model_champion_pointers`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/opbNavRetirement.ts",
+      "sql_contains": "INSERT INTO model_champion_history(",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `DELETE FROM model_champion_pointers`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/opbNavRetirement.ts",
+      "sql_contains": "UPDATE model_artifact_registry SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_OWNER_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "OPB_NAV_RETIREMENT_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `DELETE FROM model_champion_pointers`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "sql_contains": "INSERT INTO strategy_atomic_nav_adoptions_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_NAV_ADOPTION_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* lock order (active8_bundle_promotion -> model_champion_pointer:[atomic_strategy,l4_alpha_ev] -> nav_adoption -> paired_nav_daily_journal -> FOR SHARE -> FOR UPDATE) for strategyAtomicNavAdoption.ts."
+    },
+    {
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "sql_contains": "UPDATE strategy_spec_registry SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_NAV_ADOPTION_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "STRATEGY_ATOMIC_NAV_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO strategy_atomic_nav_adoptions_v1`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteNavAdoption.ts",
+      "sql_contains": "INSERT INTO strategy_route_calibration_head_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_NAV_ADOPTION_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* lock order (active8_bundle_promotion -> model_champion_pointer:[l15_route,l4_alpha_ev] -> nav_adoption -> paired_nav_daily_journal -> FOR SHARE -> FOR UPDATE) for strategyRouteNavAdoption.ts."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteNavAdoption.ts",
+      "sql_contains": "INSERT INTO strategy_route_calibration_runs_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_NAV_ADOPTION_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "STRATEGY_ROUTE_NAV_UNIFIED_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO strategy_route_calibration_head_v1`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "replaced_by_active8_bundle",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* lock order for both single-model and active8 atomic bundle promotion in model_artifact_registry.py."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "UPDATE model_artifact_registry SET state",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `replaced_by_active8_bundle`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "INSERT INTO model_champion_pointers",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `replaced_by_active8_bundle`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "UPDATE model_champion_history SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `replaced_by_active8_bundle`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "INSERT INTO model_champion_history",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `replaced_by_active8_bundle`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "active8_ensemble_pointer_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `replaced_by_active8_bundle`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "UPDATE active8_ensemble_artifacts_v1 SET",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_REGISTRY_UNIFIED_LOCK_TIMEOUT_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "MODEL_REGISTRY_UNIFIED_LOCK_OWNER_PG_SQL"
+      ],
+      "rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `replaced_by_active8_bundle`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
     }
   ]
 }

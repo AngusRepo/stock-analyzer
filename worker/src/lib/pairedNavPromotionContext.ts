@@ -183,3 +183,184 @@ export function buildNavPointerCompareAndSwapGuardPgSql(
         AND x.source_artifact_checksum = r.checksum AND x.serving_mode = 'alpha'))
     THEN 1 ELSE CAST(('nav_promotion_serving_context_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END AS nav_context_stable`
 }
+
+// ── Card #954 (P1 learning Batch 954-ng-2): Unified Champion Promotion Lock Order SSOT (additive; D1 unchanged) ──
+//
+// Card #954 closure Item 2 (supersedes PR #930's `FOR SHARE`-only header, which deadlocked under live PG16
+// in PR #951 CR F2 because control-table writes fire `data_domain_control_revisions` triggers).
+//
+// Why `FOR SHARE` alone deadlocks:
+//   Tx1 holds `FOR SHARE` on `learning.active8_ensemble_pointer_v1` / `learning.model_champion_pointers` and
+//   updates `learning.model_artifact_registry` (or `model_champion_history`), whose AFTER trigger locks the
+//   shared row in `learning.data_domain_control_revisions`. Concurrently, Tx2 updates `model_artifact_registry`
+//   (locking `data_domain_control_revisions`) and then tries to upsert `model_champion_pointers` or
+//   `active8_ensemble_pointer_v1`, waiting on Tx1's `FOR SHARE` lock -> `DeadlockDetected` (40P01).
+//
+// Single global ascending `learning:*` lock order across ALL 7 champion / NAV promotion callers:
+//   Callers:
+//     1. worker/src/lib/expectedReturnServingRegistry.ts (`expected_return_serving`: l4_alpha_ev / allocator_ev_fusion)
+//     2. worker/src/lib/opbNavPublication.ts (`opb_nav_publication`: opb_arm_prior)
+//     3. worker/src/lib/opbNavRetirement.ts (`opb_nav_retirement`: opb_arm_prior)
+//     4. worker/src/lib/strategyAtomicNavAdoption.ts (`strategy_atomic_nav_adoption`: atomic_strategy)
+//     5. worker/src/lib/strategyRouteNavAdoption.ts (`strategy_route_nav_adoption`: l15_route)
+//     6. ml-controller/services/model_artifact_registry.py (`active8_bundle_promotion` & `model_single_promotion`)
+//     7. ml-controller/services/active8_nav_adoption.py (guards inside `active8_bundle_promotion`)
+//
+// Exact single-transaction lock acquisition order (READ COMMITTED, SPEC §4 ascending `learning:*` keys):
+//   1. CHAMPION_PROMOTION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. CHAMPION_PROMOTION_LOCK_ACTIVE8_BUNDLE_PG_SQL (`learning:active8_bundle_promotion`)
+//   3. CHAMPION_PROMOTION_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>`) in ascending order
+//      from `unifiedChampionPromotionOwnerLockKeys(caller, owner, extraOwners)`
+//   4. CHAMPION_PROMOTION_LOCK_NAV_ADOPTION_PG_SQL (`learning:nav_adoption`) — ONLY for strategy/route NAV
+//      callers (`strategy_atomic_nav_adoption`, `strategy_route_nav_adoption`)
+//   5. CHAMPION_PROMOTION_LOCK_JOURNAL_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>`) in ascending order
+//      for every guarded `pair_id`
+//   6. Standalone `FOR SHARE` row locks in fixed table & ascending PK order:
+//      a. CHAMPION_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL (`active8_ensemble_pointer_v1`)
+//      b. buildChampionPromotionLockPointersForSharePgSql(owners.length) (`model_champion_pointers` ORDER BY model_name ASC)
+//      c. CHAMPION_PROMOTION_LOCK_JOURNAL_FOR_SHARE_PG_SQL (`paired_nav_daily_journal_v1` ORDER BY pair_id ASC, session_date ASC)
+//   7. Caller-specific target-table `FOR UPDATE` row locks (ascending PK)
+//   8. Re-read previous pointer / baseline state after locks
+//   9. CAS guards (`navJournalFrontierGuard`, `buildNavPointerCompareAndSwapGuardPgSql`, caller guards)
+//  10. Commit writes
+//
+// Merge note with PR #930 (`954-b2`): PR #930 defines `PAIRED_NAV_PROMOTION_*` and
+// `buildNavPointerCompareAndSwapGuardPgSql`; the `CHAMPION_PROMOTION_*` symbols below are distinct for
+// zero merge conflict and supersede the `FOR SHARE`-only header sequence.
+
+export type ChampionPromotionCaller =
+  | 'expected_return_serving'
+  | 'opb_nav_publication'
+  | 'opb_nav_retirement'
+  | 'strategy_atomic_nav_adoption'
+  | 'strategy_route_nav_adoption'
+  | 'active8_bundle_promotion'
+  | 'model_single_promotion'
+
+export interface UnifiedChampionLockStep {
+  step: string
+  sql: string
+  params: string[]
+}
+
+export const CHAMPION_PROMOTION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const CHAMPION_PROMOTION_LOCK_ACTIVE8_BUNDLE_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+
+export const CHAMPION_PROMOTION_LOCK_OWNER_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+
+export const CHAMPION_PROMOTION_LOCK_NAV_ADOPTION_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
+
+export const CHAMPION_PROMOTION_LOCK_JOURNAL_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+
+export const CHAMPION_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = `
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+`.trim()
+
+export function buildChampionPromotionLockPointersForSharePgSql(ownerCount: number): string {
+  if (!Number.isInteger(ownerCount) || ownerCount < 1) {
+    throw new Error('champion_promotion_pointer_lock_count_invalid')
+  }
+  const placeholders = Array.from({ length: ownerCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `
+SELECT model_name
+  FROM learning.model_champion_pointers
+ WHERE model_name IN (${placeholders})
+ ORDER BY model_name ASC
+   FOR SHARE
+`.trim()
+}
+
+export const CHAMPION_PROMOTION_LOCK_JOURNAL_FOR_SHARE_PG_SQL = `
+SELECT pair_id, session_date
+  FROM learning.paired_nav_daily_journal_v1
+ WHERE pair_id = $1
+ ORDER BY pair_id ASC, session_date ASC
+   FOR SHARE
+`.trim()
+
+export function unifiedChampionPromotionOwnerLockKeys(
+  caller: ChampionPromotionCaller,
+  owner: string,
+  extraOwners: readonly string[] = [],
+): string[] {
+  const keys = new Set<string>()
+  if (owner) keys.add(owner)
+  for (const extra of extraOwners) {
+    if (extra) keys.add(extra)
+  }
+  if (
+    caller === 'expected_return_serving'
+    || caller === 'strategy_atomic_nav_adoption'
+    || caller === 'strategy_route_nav_adoption'
+  ) {
+    keys.add('l4_alpha_ev')
+  } else if (caller === 'opb_nav_publication' || caller === 'opb_nav_retirement') {
+    keys.add('allocator_ev_fusion')
+    keys.add('l4_alpha_ev')
+    keys.add('opb_arm_prior')
+  }
+  return [...keys].sort()
+}
+
+export function buildUnifiedChampionPromotionLockPlan(input: {
+  caller: ChampionPromotionCaller
+  owner: string
+  extraOwners?: readonly string[]
+  journalPairIds?: readonly string[]
+}): UnifiedChampionLockStep[] {
+  const owners = unifiedChampionPromotionOwnerLockKeys(input.caller, input.owner, input.extraOwners ?? [])
+  const pairIds = [...new Set((input.journalPairIds ?? []).filter(Boolean))].sort()
+  const steps: UnifiedChampionLockStep[] = [
+    { step: 'lock_timeout', sql: CHAMPION_PROMOTION_LOCK_TIMEOUT_PG_SQL, params: [] },
+    { step: 'advisory_active8_bundle', sql: CHAMPION_PROMOTION_LOCK_ACTIVE8_BUNDLE_PG_SQL, params: [] },
+  ]
+  for (const modelName of owners) {
+    steps.push({
+      step: `advisory_model_champion_pointer:${modelName}`,
+      sql: CHAMPION_PROMOTION_LOCK_OWNER_PG_SQL,
+      params: [modelName],
+    })
+  }
+  if (input.caller === 'strategy_atomic_nav_adoption' || input.caller === 'strategy_route_nav_adoption') {
+    steps.push({
+      step: 'advisory_nav_adoption',
+      sql: CHAMPION_PROMOTION_LOCK_NAV_ADOPTION_PG_SQL,
+      params: [],
+    })
+  }
+  for (const pairId of pairIds) {
+    steps.push({
+      step: `advisory_paired_nav_journal:${pairId}`,
+      sql: CHAMPION_PROMOTION_LOCK_JOURNAL_PG_SQL,
+      params: [pairId],
+    })
+  }
+  steps.push({
+    step: 'for_share_active8_pointer',
+    sql: CHAMPION_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL,
+    params: [],
+  })
+  if (owners.length > 0) {
+    steps.push({
+      step: 'for_share_champion_pointers',
+      sql: buildChampionPromotionLockPointersForSharePgSql(owners.length),
+      params: owners,
+    })
+  }
+  for (const pairId of pairIds) {
+    steps.push({
+      step: `for_share_paired_nav_journal:${pairId}`,
+      sql: CHAMPION_PROMOTION_LOCK_JOURNAL_FOR_SHARE_PG_SQL,
+      params: [pairId],
+    })
+  }
+  return steps
+}

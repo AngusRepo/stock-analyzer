@@ -532,6 +532,92 @@ export async function loadScreenerPriceRowsPaged(
 }
 export const ADJUSTED_GAP_BAR_SOURCE = 'market.canonical_market_daily:finlab.price'
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared tables: market.canonical_chip_daily, market.canonical_broker_flow_daily,
+// market.stock_prices, market.canonical_market_daily, market.chip_data (all read-only).
+export const SCREENER_CANONICAL_CHIP_DATES_PG_SQL =
+  `SELECT DISTINCT date FROM market.canonical_chip_daily WHERE date >= $1 AND date <= $2 ORDER BY date DESC LIMIT $3`
+
+export const SCREENER_CANONICAL_CHIP_FULL_PG_SQL = `SELECT stock_id, date, market_segment, foreign_net, trust_net, dealer_net,
+       margin_balance, short_balance,
+       margin_prev_balance, margin_limit, margin_usage_ratio,
+       short_buy, short_sell, short_stock_repayment, short_prev_balance, short_limit, short_usage_ratio,
+       security_lending_borrow, security_lending_return, security_lending_delta, security_lending_balance,
+       security_lending_sell, security_lending_sell_return, security_lending_sell_balance, security_lending_sell_limit,
+       source, as_of_date
+  FROM market.canonical_chip_daily
+ WHERE date >= $1 AND date <= $2
+ ORDER BY date DESC, market_segment ASC NULLS FIRST, stock_id ASC, legacy_rowid ASC`
+
+export const SCREENER_CANONICAL_CHIP_COMPAT_PG_SQL = `SELECT stock_id, date, market_segment, foreign_net, trust_net, dealer_net,
+       margin_balance, short_balance, source, as_of_date
+  FROM market.canonical_chip_daily
+ WHERE date >= $1 AND date <= $2
+ ORDER BY date DESC, market_segment ASC NULLS FIRST, stock_id ASC, legacy_rowid ASC`
+
+export const SCREENER_CANONICAL_BROKER_DATES_PG_SQL =
+  `SELECT DISTINCT date FROM market.canonical_broker_flow_daily WHERE date >= $1 AND date <= $2 ORDER BY date DESC LIMIT $3`
+
+export const SCREENER_CANONICAL_BROKER_ROWS_PG_SQL = `SELECT stock_id, date, market_segment, net_shares, estimated_amount,
+       broker_count, concentration, source, as_of_date
+  FROM market.canonical_broker_flow_daily
+ WHERE date >= $1 AND date <= $2
+ ORDER BY date DESC, market_segment ASC, legacy_rowid ASC`
+
+export const SCREENER_PRICE_DATE_PAGE_PG_SQL = `SELECT stock_id, date, open, high, low, close, volume, avg_price
+  FROM market.stock_prices
+ WHERE date >= $1 AND date <= $2
+ ORDER BY stock_id ASC, date ASC`
+
+export const SCREENER_ADJUSTED_GAP_BARS_PG_SQL = `SELECT stock_id, date, adj_high, adj_low
+  FROM market.canonical_market_daily
+ WHERE source = 'finlab.price' AND date >= $1 AND date <= $2`
+
+export function buildScreenerTradingDatesPgSql(lookbackDays: number): string {
+  if (!Number.isInteger(lookbackDays) || lookbackDays < 1) {
+    throw new Error(`screener_trading_dates_invalid_lookback:${lookbackDays}`)
+  }
+  return `WITH RECURSIVE d(date, n) AS (
+       SELECT (SELECT MAX(date) FROM market.stock_prices WHERE date <= $1 AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($1, '-${lookbackDays} days'))), 1
+       UNION ALL
+       SELECT (SELECT MAX(date) FROM market.stock_prices WHERE date < d.date AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($1, '-${lookbackDays} days'))), n + 1
+         FROM d WHERE d.date IS NOT NULL AND n < $2
+     )
+     SELECT date FROM d WHERE date IS NOT NULL ORDER BY date DESC`
+}
+
+export const SCREENER_LEGACY_CHIP_DATES_PG_SQL =
+  `SELECT DISTINCT date FROM market.chip_data WHERE date >= $1 AND date <= $2 ORDER BY date DESC LIMIT $3`
+
+export const SCREENER_LEGACY_CHIP_ROWS_PG_SQL = `SELECT symbol, date, foreign_buy, foreign_sell, trust_buy, trust_sell, dealer_buy, dealer_sell
+  FROM market.chip_data
+ WHERE date >= $1 AND date <= $2`
+
+export function buildScreenerExtraCanonicalChipsPgSql(dateCount: number, symbolCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount < 1 || !Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`screener_extra_canonical_chips_invalid_counts:${dateCount}:${symbolCount}`)
+  }
+  const datePlaceholders = Array.from({ length: dateCount }, (_, i) => `$${i + 1}`).join(', ')
+  const symPlaceholders = Array.from({ length: symbolCount }, (_, i) => `$${dateCount + 1 + i}`).join(', ')
+  return `SELECT stock_id, date, market_segment, foreign_net, trust_net, dealer_net,
+                 margin_balance, short_balance, source, as_of_date
+            FROM market.canonical_chip_daily
+           WHERE date IN (${datePlaceholders}) AND stock_id IN (${symPlaceholders})
+           ORDER BY stock_id ASC, date ASC, source ASC`
+}
+
+export function buildScreenerExtraLegacyChipsPgSql(dateCount: number, symbolCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount < 1 || !Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`screener_extra_legacy_chips_invalid_counts:${dateCount}:${symbolCount}`)
+  }
+  const datePlaceholders = Array.from({ length: dateCount }, (_, i) => `$${i + 1}`).join(', ')
+  const symPlaceholders = Array.from({ length: symbolCount }, (_, i) => `$${dateCount + 1 + i}`).join(', ')
+  return `SELECT symbol, date, foreign_buy, foreign_sell,
+                 trust_buy, trust_sell, dealer_buy, dealer_sell
+            FROM market.chip_data
+           WHERE date IN (${datePlaceholders}) AND symbol IN (${symPlaceholders})`
+}
+
 export interface AdjustedGapBarLoad {
   /** symbol -> date -> adjusted bar */
   bars: Map<string, Map<string, AdjustedGapBar>>

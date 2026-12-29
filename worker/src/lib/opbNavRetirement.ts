@@ -1,7 +1,13 @@
 /** Original OPB owner lifecycle: retire incompatible control, never grant it.
  * Reuses registry/pointer/history and the existing guarded KV projection.
  */
-import { readOpbNavCommitReceipt, readOpbComparisonSource, verifyOpbPriorSource, type OpbNavIdentity } from './opbNavPublication'
+import {
+  readOpbNavCommitReceipt,
+  readOpbComparisonSource,
+  verifyOpbPriorSource,
+  OPB_NAV_SERVING_EV_FENCE_PG_SQL,
+  type OpbNavIdentity,
+} from './opbNavPublication'
 import { verifyNavFormalBaseline, type NavCurrentConfigReader } from './pairedNavPromotionContext'
 import { invalidateConfigCache, setTradingConfig, validateTradingConfig } from './tradingConfig'
 import { preserveStrategyGovernanceFromRaw } from './strategyGovernanceConfig'
@@ -262,3 +268,172 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
   if (!same(recorded, record) || !same(await kv.get('trading:config', 'json'), rawTarget)) fail('readback_mismatch')
   return response(recorded!)
 }
+
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Concurrency (SPEC 12/25 + CR r2 F6): execute OPB_NAV_RETIREMENT_LOCK_TIMEOUT_PG_SQL followed by
+//   OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>`, 64-bit
+//   hashtextextended) as the standalone first lock of the READ COMMITTED transaction before any
+//   guard/write. Shared with opbNavPublication.ts and ml-controller/services/model_artifact_registry.py
+//   (verified equal in offline CI).
+// - Future batches: ANY future writer modifying `model_champion_pointers` (e.g.
+//   `worker/src/lib/expectedReturnServingRegistry.ts:512`) MUST acquire this exact same
+//   `learning:model_champion_pointer:<model_name>` lock (preceded by `SET LOCAL lock_timeout = '5s'`)
+//   as the first statement of its transaction.
+// - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"`; match via
+//   `.includes('<reason>')`.
+export const OPB_NAV_RETIREMENT_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+
+export const OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL = `
+  SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))
+`
+
+// F4: Real Cloudflare D1 / Miniflare emits nested JSON arrays `[[[...]],[[...]]]` for
+// `SELECT json_array((SELECT json_group_array(json_array(...))), ...)` (no double-encoded string).
+export const OPB_NAV_RETIREMENT_LIVE_EV_STATE_PG_SQL = `
+  SELECT '['
+    || '[' || COALESCE((
+         SELECT string_agg(
+           '[' || COALESCE(to_json(owner)::TEXT, 'null')
+           || ',' || COALESCE(to_json(owner_state)::TEXT, 'null')
+           || ',' || COALESCE(to_json(champion_artifact_id)::TEXT, 'null') || ']',
+           ',' ORDER BY owner ASC
+         )
+           FROM learning.expected_return_owner_state_v2
+          WHERE owner IN ('l4_alpha_ev', 'allocator_ev_fusion')
+       ), '') || ']'
+    || ','
+    || '[' || COALESCE((
+         SELECT string_agg(
+           '[' || COALESCE(to_json(p.model_name)::TEXT, 'null')
+           || ',' || COALESCE(to_json(p.champion_artifact_id)::TEXT, 'null')
+           || ',' || COALESCE(to_json(x.serving_mode)::TEXT, 'null') || ']',
+           ',' ORDER BY p.model_name ASC
+         )
+           FROM learning.model_champion_pointers p
+           LEFT JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
+          WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
+       ), '') || ']'
+    || ']' AS token
+`
+
+export const OPB_NAV_RETIREMENT_SERVING_EV_FENCE_PG_SQL = OPB_NAV_SERVING_EV_FENCE_PG_SQL
+
+export const OPB_NAV_RETIREMENT_FALLBACK_HISTORY_PG_SQL = `
+  SELECT event_id, model_name, version, artifact_id, effective_at, retired_at,
+         source, evidence_grade, evidence_json, created_at
+    FROM learning.model_champion_history
+   WHERE model_name = $1
+     AND artifact_id = $2
+     AND event_id LIKE 'opb-nav:%'
+`
+
+export const OPB_NAV_RETIREMENT_LATEST_RECORD_PG_SQL = `
+  SELECT event_id, model_name, version, artifact_id, effective_at, retired_at,
+         source, evidence_grade, evidence_json, created_at
+    FROM learning.model_champion_history
+   WHERE model_name = $1
+     AND artifact_id = $2
+     AND event_id LIKE 'opb-nav-retirement:%'
+   ORDER BY effective_at DESC NULLS LAST
+   LIMIT 1
+`
+
+export const OPB_NAV_RETIREMENT_ORIGINAL_HISTORY_PG_SQL = `
+  SELECT event_id, model_name, version, artifact_id, effective_at, retired_at,
+         source, evidence_grade, evidence_json, created_at
+    FROM learning.model_champion_history
+   WHERE model_name = $1
+     AND artifact_id = $2
+     AND event_id = $3
+`
+
+export const OPB_NAV_RETIREMENT_REGISTRY_BY_ID_PG_SQL = `
+  SELECT artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path,
+         training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version,
+         final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly,
+         offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json,
+         live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at
+    FROM learning.model_artifact_registry
+   WHERE artifact_id = $1
+`
+
+export const OPB_NAV_RETIREMENT_HISTORY_BY_EVENT_ID_PG_SQL = `
+  SELECT event_id, model_name, version, artifact_id, effective_at, retired_at,
+         source, evidence_grade, evidence_json, created_at
+    FROM learning.model_champion_history
+   WHERE event_id = $1
+`
+
+export const OPB_NAV_RETIREMENT_POINTER_ARTIFACT_ID_PG_SQL = `
+  SELECT champion_artifact_id
+    FROM learning.model_champion_pointers
+   WHERE model_name = $1
+`
+
+export const OPB_NAV_RETIREMENT_GUARD_ANCESTOR_PG_SQL = `
+  SELECT CASE WHEN EXISTS(
+    SELECT 1 FROM learning.model_champion_history
+     WHERE event_id = $1::TEXT
+       AND evidence_json = $2::TEXT
+       AND effective_at = $3::TEXT
+       AND retired_at IS NOT DISTINCT FROM $4::TEXT
+  ) THEN 1 ELSE CAST(('opb_nav_retirement_ancestor_raced' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const OPB_NAV_RETIREMENT_GUARD_CONTEXT_PG_SQL = `
+  SELECT CASE WHEN EXISTS(
+    SELECT 1 FROM learning.model_champion_pointers p
+    JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+    WHERE p.model_name = $1::TEXT
+      AND p.champion_artifact_id = $2::TEXT
+      AND p.promotion_evidence_json = $3::TEXT
+      AND r.state = 'production'
+      AND r.checksum = $4::TEXT
+  )
+  AND (${OPB_NAV_RETIREMENT_SERVING_EV_FENCE_PG_SQL}) = $5::TEXT
+  AND (${OPB_NAV_RETIREMENT_LIVE_EV_STATE_PG_SQL}) = $6::TEXT
+  AND EXISTS(
+    SELECT 1 FROM learning.active8_ensemble_pointer_v1 m
+    JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = m.artifact_id
+    WHERE m.singleton_id = 1
+      AND m.artifact_id = $7::TEXT
+      AND m.cohort_id = $8::TEXT
+      AND m.payload_checksum = $9::TEXT
+      AND m.base_artifact_set_checksum = $10::TEXT
+      AND a.cohort_id = m.cohort_id
+      AND a.payload_checksum = m.payload_checksum
+      AND a.base_artifact_set_checksum = m.base_artifact_set_checksum
+      AND a.state = 'production'
+      AND a.production_effect = 1
+  )
+  THEN 1 ELSE CAST(('opb_nav_retirement_context_raced' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const OPB_NAV_RETIREMENT_CLOSE_HISTORY_PG_SQL = `
+  UPDATE learning.model_champion_history
+     SET retired_at = $1
+   WHERE model_name = $2
+     AND retired_at IS NULL
+`
+
+export const OPB_NAV_RETIREMENT_INSERT_HISTORY_PG_SQL = `
+  INSERT INTO learning.model_champion_history
+    (event_id, model_name, version, artifact_id, effective_at, retired_at, source, evidence_grade, evidence_json)
+  VALUES ($1, $2, $3, $4, $5, $6, 'model_champion_history', 'exact', $7)
+`
+
+export const OPB_NAV_RETIREMENT_DEMOTE_REGISTRY_PG_SQL = `
+  UPDATE learning.model_artifact_registry
+     SET state = 'shadowing',
+         live_gate_status = 'not_started',
+         promotion_decision = $1,
+         updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   WHERE artifact_id = $2
+`
+
+export const OPB_NAV_RETIREMENT_DELETE_POINTER_PG_SQL = `
+  DELETE FROM learning.model_champion_pointers
+   WHERE model_name = $1
+     AND champion_artifact_id = $2
+`

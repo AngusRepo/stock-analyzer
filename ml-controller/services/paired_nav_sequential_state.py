@@ -28,8 +28,44 @@ POLICY = {
 POLICY_CHECKSUM = digest(POLICY)
 
 
-def validate_assessment_schema(query: Query) -> None:
+def validate_assessment_schema(query: Query, *, engine: str = 'd1') -> None:
     tables = ('paired_nav_nominations_v1', 'paired_nav_assessment_reservations_v1')
+    if engine == 'pg':
+        present = query(PAIRED_NAV_SEQ_SCHEMA_TABLES_PG_SQL, list(tables))
+        if {r['name'] for r in present} != set(tables):
+            raise RuntimeError('paired_nav_migration_0042_missing')
+        for table, required, keys in (
+            (tables[0], set(NOMINATION_COLUMNS) | {'payload_json', 'payload_checksum'},
+             {('pair_id',), ('hypothesis_checksum',), ('family_id', 'family_ordinal')}),
+            (tables[1], set(ASSESSMENT_COLUMNS) | {'payload_json', 'payload_checksum'},
+             {('pair_id', 'session_date'), ('pair_id', 'look_ordinal')}),
+        ):
+            if not required <= {r['name'] for r in query(PAIRED_NAV_SEQ_SCHEMA_COLUMNS_PG_SQL, [table])}:
+                raise RuntimeError('paired_nav_assessment_columns_incompatible:' + table)
+            unique = set()
+            for index in query(PAIRED_NAV_SEQ_SCHEMA_UNIQUE_INDEXES_PG_SQL, [table]):
+                if index['unique']:
+                    name = index['name']
+                    if re.fullmatch(r'[A-Za-z0-9_]+', name) is None:
+                        raise RuntimeError('paired_nav_assessment_index_invalid')
+                    unique.add(tuple(r['name'] for r in query(PAIRED_NAV_SEQ_SCHEMA_INDEX_COLUMNS_PG_SQL, [name])))
+            if not keys <= unique:
+                raise RuntimeError('paired_nav_assessment_uniqueness_missing:' + table)
+        for table, stem, reason in ((tables[0], 'nav_nomination', 'nav_nomination_immutable'),
+                                   (tables[1], 'nav_assessment', 'nav_assessment_immutable')):
+            triggers = {r['name']: r for r in query(PAIRED_NAV_SEQ_SCHEMA_TRIGGERS_PG_SQL, [table])}
+            for suffix, operation in (('update', 'UPDATE'), ('delete', 'DELETE'), ('replace', 'INSERT')):
+                tr = triggers.get(f'{stem}_no_{suffix}_v1')
+                if (tr is None
+                        or tr.get('table_name') != table
+                        or str(tr.get('timing') or '').upper() != 'BEFORE'
+                        or str(tr.get('event') or '').upper() != operation
+                        or tr.get('raise_reason') != reason
+                        or (suffix == 'replace' and int(tr.get('has_ignore_guard') or 0) != 1)):
+                    raise RuntimeError('paired_nav_assessment_immutability_missing:' + stem + '_' + suffix)
+        return
+    if engine != 'd1':
+        raise ValueError(f'unsupported_assessment_schema_engine:{engine}')
     present = query("SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?)", list(tables))
     if {r['name'] for r in present} != set(tables):
         raise RuntimeError('paired_nav_migration_0042_missing')
@@ -273,3 +309,129 @@ class DailyAssessmentReservations:
             'new_reservations': len(self.pending), 'registered_pairs': len(self.nominations),
             'unregistered_pairs': sorted(self.unregistered), 'policy_checksum': POLICY_CHECKSUM,
             'promotion_allowed': False, 'statistical_validity_attested': False}
+
+
+# Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+# Phase 2 wiring notes:
+# - Concurrency (SPEC 12/25 + CR r2 F6): execute PAIRED_NAV_SEQ_LOCK_TIMEOUT_PG_SQL followed by
+#   PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL / PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL (64-bit
+#   hashtextextended) as the standalone first lock of the READ COMMITTED transaction before
+#   INSERT...SELECT...WHERE writes.
+# - F3: Call `validate_assessment_schema(pg_query, engine='pg')` on PG; D1 default path unchanged.
+PAIRED_NAV_SEQ_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_nominations', 0))"
+)
+
+PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_assessment_pair:' || $1::text, 0))"
+)
+
+PAIRED_NAV_SEQ_SCHEMA_TABLES_PG_SQL = (
+    "SELECT tablename AS name "
+    "FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename IN ($1, $2)"
+)
+
+PAIRED_NAV_SEQ_SCHEMA_COLUMNS_PG_SQL = (
+    "SELECT column_name AS name "
+    "FROM information_schema.columns "
+    "WHERE table_schema = 'learning' AND table_name = $1 AND column_name <> 'legacy_rowid' "
+    "ORDER BY ordinal_position ASC"
+)
+
+PAIRED_NAV_SEQ_SCHEMA_UNIQUE_INDEXES_PG_SQL = (
+    'SELECT i.relname AS name, CASE WHEN ix.indisunique THEN 1 ELSE 0 END AS "unique" '
+    'FROM pg_catalog.pg_class t '
+    'JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace '
+    'JOIN pg_catalog.pg_index ix ON ix.indrelid = t.oid '
+    'JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid '
+    "WHERE n.nspname = 'learning' AND t.relname = $1 AND i.relname NOT LIKE '%_legacy_rowid%' "
+    'ORDER BY i.relname ASC'
+)
+
+PAIRED_NAV_SEQ_SCHEMA_INDEX_COLUMNS_PG_SQL = (
+    'SELECT a.attname AS name '
+    'FROM pg_catalog.pg_class i '
+    'JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace '
+    'JOIN pg_catalog.pg_index ix ON ix.indexrelid = i.oid '
+    'JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE '
+    'JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum '
+    "WHERE n.nspname = 'learning' AND i.relname = $1 "
+    'ORDER BY k.ord ASC'
+)
+
+PAIRED_NAV_SEQ_SCHEMA_TRIGGERS_PG_SQL = (
+    "SELECT tg.tgname AS name, "
+    "c.relname AS table_name, "
+    "CASE WHEN (tg.tgtype & 2) <> 0 THEN 'BEFORE' ELSE 'AFTER' END AS timing, "
+    "CASE "
+    "WHEN (tg.tgtype & 4) <> 0 THEN 'INSERT' "
+    "WHEN (tg.tgtype & 8) <> 0 THEN 'DELETE' "
+    "WHEN (tg.tgtype & 16) <> 0 THEN 'UPDATE' "
+    "ELSE 'OTHER' END AS event, "
+    "COALESCE((regexp_match(pg_catalog.pg_get_functiondef(tg.tgfoid), $$MESSAGE\\s*=\\s*'([^']+)'$$))[1], '') AS raise_reason, "
+    "CASE WHEN pg_catalog.pg_get_functiondef(tg.tgfoid) ~* '\\mRETURN\\s+NULL\\s*;' THEN 1 ELSE 0 END AS has_ignore_guard "
+    'FROM pg_catalog.pg_trigger tg '
+    'JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid '
+    'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '
+    "WHERE NOT tg.tgisinternal AND n.nspname = 'learning' AND c.relname = $1 "
+    'ORDER BY tg.tgname ASC'
+)
+
+PAIRED_NAV_SEQ_NOMINATION_BY_KEY_PG_SQL = (
+    'SELECT pair_id, hypothesis_checksum, family_id, family_ordinal, '
+    'signal_date, allocation_snapshot_id, payload_json, payload_checksum '
+    'FROM learning.paired_nav_nominations_v1 '
+    'WHERE pair_id = $1 OR hypothesis_checksum = $2'
+)
+
+PAIRED_NAV_SEQ_JOURNAL_EXISTS_PG_SQL = (
+    'SELECT session_date FROM learning.paired_nav_daily_journal_v1 '
+    'WHERE pair_id = $1 LIMIT 1'
+)
+
+PAIRED_NAV_SEQ_MAX_FAMILY_ORDINAL_PG_SQL = (
+    'SELECT COALESCE(MAX(family_ordinal), 0) AS n '
+    'FROM learning.paired_nav_nominations_v1 WHERE family_id = $1'
+)
+
+PAIRED_NAV_SEQ_INSERT_NOMINATION_PG_SQL = (
+    'INSERT INTO learning.paired_nav_nominations_v1 '
+    '(pair_id, hypothesis_checksum, family_id, family_ordinal, '
+    'signal_date, allocation_snapshot_id, payload_json, payload_checksum) '
+    'SELECT $1, $2, $3, $4, $5, $6, $7, $8 '
+    'WHERE COALESCE((SELECT MAX(family_ordinal) FROM learning.paired_nav_nominations_v1 WHERE family_id = $9), 0) = $10 '
+    'AND NOT EXISTS (SELECT 1 FROM learning.paired_nav_nominations_v1 WHERE pair_id = $11 OR hypothesis_checksum = $12) '
+    'ON CONFLICT DO NOTHING'
+)
+
+PAIRED_NAV_SEQ_LIST_NOMINATIONS_PAGE_PG_SQL = (
+    'SELECT pair_id, hypothesis_checksum, family_id, family_ordinal, '
+    'signal_date, allocation_snapshot_id, payload_json, payload_checksum '
+    'FROM learning.paired_nav_nominations_v1 '
+    'WHERE pair_id > $1 ORDER BY pair_id ASC LIMIT 100'
+)
+
+PAIRED_NAV_SEQ_LIST_RESERVATIONS_PAGE_PG_SQL = (
+    'SELECT pair_id, session_date, look_ordinal, journal_checksum, payload_json, payload_checksum '
+    'FROM learning.paired_nav_assessment_reservations_v1 '
+    'WHERE pair_id > $1 OR (pair_id = $2 AND session_date > $3) '
+    'ORDER BY pair_id ASC, session_date ASC LIMIT 100'
+)
+
+PAIRED_NAV_SEQ_INSERT_RESERVATION_PG_SQL = (
+    'INSERT INTO learning.paired_nav_assessment_reservations_v1 '
+    '(pair_id, session_date, look_ordinal, journal_checksum, payload_json, payload_checksum) '
+    'SELECT $1, $2, $3, $4, $5, $6 '
+    "WHERE COALESCE((SELECT payload_checksum FROM learning.paired_nav_assessment_reservations_v1 "
+    "WHERE pair_id = $7 ORDER BY look_ordinal DESC LIMIT 1), '') = $8 "
+    'ON CONFLICT DO NOTHING'
+)
+
+PAIRED_NAV_SEQ_RESERVATION_BY_KEY_PG_SQL = (
+    'SELECT pair_id, session_date, look_ordinal, journal_checksum, payload_json, payload_checksum '
+    'FROM learning.paired_nav_assessment_reservations_v1 '
+    'WHERE pair_id = $1 AND session_date = $2'
+)

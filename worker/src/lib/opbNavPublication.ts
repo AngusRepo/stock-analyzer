@@ -395,3 +395,199 @@ export async function readOpbNavControlExecution(db: D1Database, receipt: OpbNav
   return { ...base, status: 'awaiting_next_allocation', control_executed: false,
     reason: 'publication_precedes_next_allocation', snapshot_id: null, payload_checksum: null }
 }
+
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Concurrency (SPEC 12/25 + CR r2 F6): execute OPB_NAV_LOCK_TIMEOUT_PG_SQL followed by
+//   OPB_NAV_OWNER_LOCK_PG_SQL (`learning:model_champion_pointer:<model_name>`, 64-bit
+//   hashtextextended) as the standalone first lock of the READ COMMITTED transaction before any
+//   guard/write. Shared across opbNavPublication.ts, opbNavRetirement.ts, and
+//   ml-controller/services/model_artifact_registry.py so OPB NAV publish/retire and manual
+//   promotion/hotfix on the same `model_name` mutually serialize.
+// - Future batches: ANY future writer modifying `model_champion_pointers` (e.g.
+//   `worker/src/lib/expectedReturnServingRegistry.ts:512`) MUST acquire this exact same
+//   `learning:model_champion_pointer:<model_name>` lock (preceded by `SET LOCAL lock_timeout = '5s'`)
+//   as the first statement of its transaction.
+// - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"` instead of
+//   D1's `malformed JSON`; match guard aborts via `.includes('<reason>')`.
+export const OPB_NAV_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+
+export const OPB_NAV_OWNER_LOCK_PG_SQL = `
+  SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))
+`
+
+export const OPB_NAV_PUB_LOCK_CANDIDATE_PG_SQL = `
+  SELECT artifact_id
+    FROM learning.model_artifact_registry
+   WHERE artifact_id = $1::TEXT
+     FOR UPDATE
+`
+
+export const OPB_NAV_SERVING_EV_FENCE_PG_SQL = `
+  SELECT '['
+    || '[' || COALESCE((
+         SELECT string_agg(
+           '[' || COALESCE(to_json(p.model_name)::TEXT, 'null')
+           || ',' || COALESCE(to_json(p.champion_version)::TEXT, 'null')
+           || ',' || COALESCE(to_json(p.champion_artifact_id)::TEXT, 'null')
+           || ',' || COALESCE(to_json(r.state)::TEXT, 'null')
+           || ',' || COALESCE(to_json(r.checksum)::TEXT, 'null')
+           || ',' || COALESCE(to_json(r.version)::TEXT, 'null')
+           || ',' || COALESCE(to_json(x.artifact_json)::TEXT, 'null')
+           || ',' || COALESCE(to_json(x.payload_checksum)::TEXT, 'null')
+           || ',' || COALESCE(to_json(x.source_artifact_checksum)::TEXT, 'null')
+           || ',' || COALESCE(to_json(s.owner_state)::TEXT, 'null')
+           || ',' || COALESCE(to_json(s.champion_artifact_id)::TEXT, 'null') || ']',
+           ',' ORDER BY p.model_name ASC
+         )
+           FROM learning.model_champion_pointers p
+           LEFT JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+           LEFT JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
+           LEFT JOIN learning.expected_return_owner_state_v2 s ON s.owner = p.model_name
+          WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
+       ), '') || ']'
+    || ','
+    || '[' || COALESCE((
+         SELECT string_agg(
+           '[' || COALESCE(to_json(model_name)::TEXT, 'null')
+           || ',' || COALESCE(to_json(artifact_id)::TEXT, 'null')
+           || ',' || COALESCE(to_json(model_fingerprint)::TEXT, 'null')
+           || ',' || COALESCE(to_json(model_version)::TEXT, 'null')
+           || ',' || COALESCE(to_json(state)::TEXT, 'null') || ']',
+           ','
+         )
+           FROM learning.expected_return_forward_guard_state
+          WHERE model_name = 'allocator_ev_fusion'
+       ), '') || ']'
+    || ']' AS token
+`
+
+export const OPB_NAV_PUB_GUARD_EV_CONTEXT_PG_SQL = `
+  SELECT CASE WHEN (${OPB_NAV_SERVING_EV_FENCE_PG_SQL}) = $1::TEXT
+    THEN 1 ELSE CAST(('opb_nav_ev_context_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const OPB_NAV_PUB_FORMAL_BASELINE_PG_SQL = `
+  SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum
+    FROM learning.active8_ensemble_pointer_v1
+   WHERE singleton_id = 1
+`
+
+export const OPB_NAV_PUB_PRIOR_BY_ID_CHECKSUM_PG_SQL = `
+  SELECT artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path,
+         training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version,
+         final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly,
+         offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json,
+         live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at
+    FROM learning.model_artifact_registry
+   WHERE artifact_id = $1
+     AND checksum = $2
+`
+
+export const OPB_NAV_PUB_POINTER_BY_MODEL_PG_SQL = `
+  SELECT model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id,
+         promoted_at, promotion_reason, promotion_evidence_json, updated_at
+    FROM learning.model_champion_pointers
+   WHERE model_name = $1
+`
+
+export const OPB_NAV_PUB_OPEN_HISTORY_PG_SQL = `
+  SELECT event_id, model_name, version, artifact_id, effective_at, retired_at,
+         source, evidence_grade, evidence_json, created_at
+    FROM learning.model_champion_history
+   WHERE model_name = $1
+     AND retired_at IS NULL
+`
+
+export const OPB_NAV_PUB_GUARD_CANDIDATE_PG_SQL = `
+  SELECT CASE WHEN EXISTS(
+    SELECT 1 FROM learning.model_artifact_registry
+     WHERE artifact_id = $1::TEXT
+       AND checksum = $2::TEXT
+       AND state = $3::TEXT
+       AND version = $4::TEXT
+       AND model_name = $5::TEXT
+       AND candidate_type = $6::TEXT
+       AND source_run_date = $7::TEXT
+       AND training_run_id = $8::TEXT
+       AND offline_evidence_json = $9::TEXT
+       AND live_evidence_json = $10::TEXT
+  ) THEN 1 ELSE CAST(('opb_nav_candidate_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const OPB_NAV_PUB_ARCHIVE_PRIOR_PRODUCTION_PG_SQL = `
+  UPDATE learning.model_artifact_registry
+     SET state = 'archived',
+         promotion_decision = 'replaced_by_opb_nav_champion',
+         updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   WHERE model_name = $1
+     AND state = 'production'
+     AND artifact_id <> $2
+`
+
+export const OPB_NAV_PUB_PROMOTE_ARTIFACT_PG_SQL = `
+  UPDATE learning.model_artifact_registry
+     SET state = 'production',
+         live_gate_status = 'promoted',
+         promotion_decision = $1,
+         approval_state = 'not_required',
+         updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   WHERE artifact_id = $2
+`
+
+export const OPB_NAV_PUB_UPSERT_POINTER_PG_SQL = `
+  INSERT INTO learning.model_champion_pointers
+    (model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id,
+     promotion_reason, promotion_evidence_json)
+  VALUES ($1, $2, $3, $4, $5, $6, $7)
+  ON CONFLICT (model_name) DO UPDATE SET
+    champion_version = EXCLUDED.champion_version,
+    champion_artifact_id = EXCLUDED.champion_artifact_id,
+    rollback_version = EXCLUDED.rollback_version,
+    rollback_artifact_id = EXCLUDED.rollback_artifact_id,
+    promotion_reason = EXCLUDED.promotion_reason,
+    promotion_evidence_json = EXCLUDED.promotion_evidence_json,
+    promoted_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+`
+
+export const OPB_NAV_PUB_RETIRE_OPEN_HISTORY_PG_SQL = `
+  UPDATE learning.model_champion_history
+     SET retired_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   WHERE model_name = $1
+     AND retired_at IS NULL
+`
+
+export const OPB_NAV_PUB_INSERT_HISTORY_PG_SQL = `
+  INSERT INTO learning.model_champion_history
+    (event_id, model_name, version, artifact_id, effective_at, source, evidence_grade, evidence_json)
+  VALUES (
+    $1, $2, $3, $4,
+    to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+    'model_champion_history', 'exact', $5
+  )
+`
+
+export const OPB_NAV_PUB_OPEN_HISTORY_EFFECTIVE_AT_PG_SQL = `
+  SELECT effective_at
+    FROM learning.model_champion_history
+   WHERE model_name = $1
+     AND retired_at IS NULL
+`
+
+export const OPB_NAV_PUB_CONTROL_MANIFEST_PAGE_PG_SQL = `
+  SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+         part_count, prospective, snapshot_kind, parent_snapshot_id
+    FROM learning.paired_nav_frozen_manifests_v1
+   WHERE snapshot_kind = 'allocation_context'
+     AND prospective = 1
+     AND sv_compat.julianday(frozen_at) >= sv_compat.julianday($1::TEXT)
+     AND sv_compat.julianday(frozen_at) <= sv_compat.julianday($2::TEXT)
+     AND (
+       $3::TEXT IS NULL
+       OR sv_compat.julianday(frozen_at) < sv_compat.julianday($4::TEXT)
+       OR (sv_compat.julianday(frozen_at) = sv_compat.julianday($5::TEXT) AND snapshot_id < $6::TEXT)
+     )
+   ORDER BY sv_compat.julianday(frozen_at) DESC NULLS LAST, snapshot_id DESC
+   LIMIT 32
+`

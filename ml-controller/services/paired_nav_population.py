@@ -417,3 +417,32 @@ def evidence_with_explicit_empty_session_status(evidence):
     if alt is None:
         return None
     return replace(evidence, population_json=encode(alt))
+
+
+# Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+PAIRED_NAV_POP_MANIFEST_IDS_PAGE_PG_SQL = (
+    'SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 '
+    'WHERE snapshot_kind = $1 AND prospective = 1 AND signal_date <= $2 AND snapshot_id > $3 '
+    'ORDER BY snapshot_id ASC LIMIT $4'
+)
+
+PAIRED_NAV_POP_MANIFEST_COUNT_PG_SQL = (
+    'SELECT COUNT(*) AS n FROM learning.paired_nav_frozen_manifests_v1 '
+    'WHERE snapshot_kind = $1 AND prospective = 1 AND signal_date <= $2'
+)
+
+PAIRED_NAV_POP_MANIFEST_BY_ID_PG_SQL = (
+    'SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, '
+    'part_count, prospective, snapshot_kind, parent_snapshot_id '
+    'FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1'
+)
+
+PAIRED_NAV_POP_HAS_LIFECYCLE_TABLE_PG_SQL = (
+    "SELECT tablename AS name FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename = 'paired_nav_lifecycle_closures_v1'"
+)
+
+PAIRED_NAV_POP_JOURNAL_COUNT_PG_SQL = (
+    'SELECT COUNT(*) AS n FROM learning.paired_nav_daily_journal_v1 '
+    'WHERE session_date <= $1'
+)

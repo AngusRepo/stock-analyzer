@@ -89,3 +89,38 @@ def certify_unobserved_first_session(*, execution_snapshot_id: str, query, write
     if confirmed != body:
         raise RuntimeError('paired_nav_unobserved_readback_failed')
     return confirmed
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# Shared writers across batches on `learning.paired_nav_unobserved_pairs_v1`:
+#   - ml-controller/services/paired_nav_unobserved.py::certify_unobserved_first_session (sole writer, single_row PK/UNIQUE + immutability triggers)
+# D1 SQL above remains 100% untouched.
+_UNOBSERVED_PAIR_PG_COLUMNS = (
+    "execution_snapshot_id, pair_id, session_date, payload_json, payload_checksum, recorded_at"
+)
+UNOBSERVED_PAIR_TABLE_AVAILABLE_PG_SQL = (
+    "SELECT tablename AS name FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename = $1"
+)
+UNOBSERVED_PAIR_BY_EXECUTION_PG_SQL = (
+    f"SELECT {_UNOBSERVED_PAIR_PG_COLUMNS} FROM learning.paired_nav_unobserved_pairs_v1 "
+    "WHERE execution_snapshot_id = $1"
+)
+CERTIFY_UNOBSERVED_TABLE_AVAILABLE_PG_SQL = (
+    "SELECT tablename AS name FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename = $1"
+)
+CERTIFY_UNOBSERVED_EXISTING_RECEIPT_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'execution_receipt' AND parent_snapshot_id = $1 "
+    "ORDER BY legacy_rowid ASC LIMIT 1"
+)
+CERTIFY_UNOBSERVED_EXISTING_JOURNAL_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_daily_journal_v1 "
+    "WHERE snapshot_id = $1 ORDER BY legacy_rowid ASC LIMIT 1"
+)
+CERTIFY_UNOBSERVED_INSERT_PG_SQL = (
+    "INSERT INTO learning.paired_nav_unobserved_pairs_v1 "
+    "(execution_snapshot_id, pair_id, session_date, payload_json, payload_checksum, recorded_at) "
+    "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING"
+)

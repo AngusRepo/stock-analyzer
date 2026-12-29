@@ -1241,7 +1241,7 @@ class TestP3OpsBatch1Pg16ConcurrencyLive(unittest.TestCase):
             cur.execute(
                 "INSERT INTO ops.scheduler_execution_tickets_v1 (ticket_id, dedupe_key, root_ticket_id, scheduler_job_id, task, "
                 "business_date, run_id, attempt_id, ticket_kind, status, status_authority, attempt_count, payload_checksum, updated_at) "
-                "VALUES ($1, $2, $1, 'evening-chain', 'evening-chain', $3, $4, $5, 'physical_root', 'running', 'scheduler_http', 1, $6, '2026-12-27 10:00:00') "
+                "VALUES ($1, $2, $1, 'evening-chain', 'evening-chain', $3, $4, $5, 'physical_root', 'running', 'scheduler_http', 1, $6, '2099-01-01 00:00:00') "
                 "ON CONFLICT DO NOTHING",
                 (root_id, f"dk-{root_id}", business_date, run_id, f"{root_id}:attempt:1", f"chk-{root_id}"),
             )

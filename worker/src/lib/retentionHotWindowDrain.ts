@@ -17,6 +17,7 @@ import {
 import { resolveSessionCutoffDate } from './retentionSessionCutoff'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { DECISION_LOG_FLOOR_DATASET, loadReleasedDateFloorState } from './learningReleasedDateFloor'
 import { sha256Text } from './datasetSnapshots'
 import { buildBoundedRetentionSelect, RETENTION_CHUNK_MAX_BYTES, buildRetentionBacklogProbe, retentionCandidateScan } from './retentionExactRows'
 import {
@@ -175,6 +176,8 @@ type DrainDatasetResult = {
   dataset_id: string
   source_domain: string
   cutoff_date: string | null
+  requested_cutoff_date?: string | null
+  held_for_pending_rebuild_dates?: string[]
   candidates: number
   archived_rows: number
   deleted_rows: number
@@ -184,6 +187,53 @@ type DrainDatasetResult = {
   backlog_remaining: boolean
   status: 'dry_run' | 'success' | 'skipped' | 'blocked' | 'error'
   error?: string
+}
+
+export type PendingStrategyEvidenceRebuildHold = {
+  currentFloor: string | null
+  pendingDates: string[]
+  holdDate: string | null
+}
+
+/**
+ * Board #1036: Read pending strategy_evidence_rebuild_runs_v5 dates that have NOT yet crossed
+ * the strategy_decision_log released floor and fall below `requestedCutoffDate`.
+ * Uses covering index `idx_strategy_evidence_rebuild_v5_status (status, signal_date)`.
+ * Fails closed on DB/receipts-table errors so retention never advances the floor blindly.
+ */
+export async function loadPendingStrategyEvidenceRebuildHold(
+  learningDb: D1Database,
+  requestedCutoffDate: string,
+): Promise<PendingStrategyEvidenceRebuildHold> {
+  const floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
+  if (!floorState.receiptsTable) {
+    throw new Error('retention_hot_drain_pending_rebuild_check_failed:receipts_table_missing')
+  }
+  const query = floorState.floor != null
+    ? learningDb.prepare(`
+        SELECT signal_date
+          FROM strategy_evidence_rebuild_runs_v5
+         WHERE status = 'pending'
+           AND signal_date >= ?
+           AND signal_date < ?
+         ORDER BY signal_date ASC
+      `).bind(floorState.floor, requestedCutoffDate)
+    : learningDb.prepare(`
+        SELECT signal_date
+          FROM strategy_evidence_rebuild_runs_v5
+         WHERE status = 'pending'
+           AND signal_date < ?
+         ORDER BY signal_date ASC
+      `).bind(requestedCutoffDate)
+  const { results } = await query.all<{ signal_date: string }>()
+  const pendingDates = (results ?? [])
+    .map((row) => String(row.signal_date ?? '').slice(0, 10))
+    .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date))
+  return {
+    currentFloor: floorState.floor,
+    pendingDates,
+    holdDate: pendingDates[0] ?? null,
+  }
 }
 
 type DrainPolicyResult = {
@@ -521,6 +571,26 @@ async function runPolicy(
           continue
         }
         sourceDb = retentionSourceDatabase(env, configured.sourceDomain)
+        const requestedFloorCutoff = floorCutoff
+        let heldPendingDates: string[] = []
+        if (configured.sourceDomain === 'learning' && configured.datasetId === DECISION_LOG_FLOOR_DATASET) {
+          const hold = await loadPendingStrategyEvidenceRebuildHold(sourceDb, floorCutoff)
+          if (hold.holdDate && hold.holdDate < floorCutoff) {
+            floorCutoff = hold.holdDate
+            heldPendingDates = hold.pendingDates
+            datasetCutoffs[configured.datasetId] = floorCutoff
+            console.warn(JSON.stringify({
+              event: 'retention_hot_drain_held_for_pending_rebuild',
+              policy_id: policyId,
+              dataset_id: configured.datasetId,
+              business_date: businessDate,
+              requested_cutoff_date: requestedFloorCutoff,
+              effective_cutoff_date: floorCutoff,
+              current_released_floor: hold.currentFloor,
+              held_pending_dates: heldPendingDates,
+            }))
+          }
+        }
         const sourceCutoff = pilot
           ? await pilotCutoff(sourceDb, retentionSourceAtCutoff(configured, floorCutoff), floorCutoff, pilot) : floorCutoff
         const source = retentionSourceAtCutoff(configured, sourceCutoff)
@@ -529,6 +599,7 @@ async function runPolicy(
         const candidates = await loadCandidates(sourceDb, source, sourceCutoff, limit)
         const rows = candidates.rows
         const hasMore = candidates.hasMore || Boolean(reconciliation?.backlog_remaining)
+          || heldPendingDates.length > 0
           || (pilot != null && await rowsRemainBefore(sourceDb, source, sourceCutoff, floorCutoff))
         scannedRows += rows.length
         if (dryRun) {
@@ -536,6 +607,9 @@ async function runPolicy(
             dataset_id: source.datasetId,
             source_domain: source.sourceDomain,
             cutoff_date: sourceCutoff,
+            ...(heldPendingDates.length > 0
+              ? { requested_cutoff_date: requestedFloorCutoff, held_for_pending_rebuild_dates: heldPendingDates }
+              : {}),
             candidates: rows.length,
             archived_rows: 0,
             deleted_rows: 0,
@@ -548,10 +622,16 @@ async function runPolicy(
           continue
         }
         if (!rows.length) {
+          const heldReason = heldPendingDates.length > 0
+            ? `held_for_pending_rebuild:${heldPendingDates.join(',')}`
+            : undefined
           datasets.push({
             dataset_id: source.datasetId,
             source_domain: source.sourceDomain,
             cutoff_date: sourceCutoff,
+            ...(heldPendingDates.length > 0
+              ? { requested_cutoff_date: requestedFloorCutoff, held_for_pending_rebuild_dates: heldPendingDates }
+              : {}),
             candidates: 0,
             archived_rows: 0,
             deleted_rows: 0,
@@ -560,6 +640,7 @@ async function runPolicy(
             checksum: null,
             backlog_remaining: hasMore,
             status: 'skipped',
+            ...(heldReason ? { error: heldReason } : {}),
           })
           deferred.push({ blocked: false, cursorStatus: hasMore ? 'running' : 'cycle_complete', input: {
             runId,
@@ -569,12 +650,19 @@ async function runPolicy(
             deletedRows: 0,
             backlogRemaining: hasMore,
             cycleComplete: !hasMore,
+            ...(heldReason ? { error: heldReason } : {}),
             evidence: {
               schema_version: 'd1-retention-hot-window-drain-v1',
               delete_executor: true,
               dry_run: false,
               cutoff_date: sourceCutoff,
-              reason: 'no_eligible_rows',
+              ...(heldPendingDates.length > 0
+                ? {
+                    requested_cutoff_date: requestedFloorCutoff,
+                    held_for_pending_rebuild_dates: heldPendingDates,
+                    reason: 'held_for_pending_rebuild',
+                  }
+                : { reason: 'no_eligible_rows' }),
             },
           } })
           continue
@@ -630,6 +718,16 @@ async function runPolicy(
         const compact = source.sourceDomain === 'learning' && source.datasetId === 's12_replay_trade_outcomes'
           ? await prepareReplayReleaseProjection(env, rows, artifact) : undefined
         unreleased = { artifact_id: artifact.artifact_id, checksum: artifact.checksum }
+        // Board #1036: Re-check pending rebuild runs right before deleting/raising floor so a
+        // concurrent relabel that entered `pending` mid-pass cannot be pushed past the floor.
+        if (source.sourceDomain === 'learning' && source.datasetId === DECISION_LOG_FLOOR_DATASET) {
+          const preDeleteHold = await loadPendingStrategyEvidenceRebuildHold(sourceDb, sourceCutoff)
+          if (preDeleteHold.holdDate && preDeleteHold.holdDate < sourceCutoff) {
+            throw new Error(
+              `retention_hot_drain_pending_rebuild_hold_appeared:${preDeleteHold.holdDate}:${sourceCutoff}`,
+            )
+          }
+        }
         const deleted = await deleteVerifiedRows(sourceDb, source, sourceCutoff, rows, artifact, compact)
         unreleased = null
         const backlogRemaining = hasMore
@@ -642,6 +740,9 @@ async function runPolicy(
           dataset_id: source.datasetId,
           source_domain: source.sourceDomain,
           cutoff_date: sourceCutoff,
+          ...(heldPendingDates.length > 0
+            ? { requested_cutoff_date: requestedFloorCutoff, held_for_pending_rebuild_dates: heldPendingDates }
+            : {}),
           candidates: rows.length,
           archived_rows: rows.length,
           deleted_rows: deleted,
@@ -671,6 +772,9 @@ async function runPolicy(
             checksum: artifact.checksum,
             checksum_verified_at: artifact.checksum_verified_at,
             ...(pilot ? { pilot_one_day: true, floor_cutoff_date: floorCutoff } : {}),
+            ...(heldPendingDates.length > 0
+              ? { requested_cutoff_date: requestedFloorCutoff, held_for_pending_rebuild_dates: heldPendingDates }
+              : {}),
             ...(compact ? {projection_artifact_id:compact.projection.artifact_id,projection_checksum:compact.projection.checksum,
               projection_bytes:compact.projection.byte_size} : {}),
             cutoff_date: sourceCutoff,

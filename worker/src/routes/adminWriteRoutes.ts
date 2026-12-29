@@ -1292,6 +1292,7 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
   }
 
   const {
+    checkNeutralRelabelReleasedFloorGuard,
     isLearningWriteFreezeWindowTw,
     isNeutralRelabelBelowFloorReport,
     runStrategyNeutralRelabelForDate,
@@ -1400,6 +1401,22 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
       days,
       note: 'Preview only; no strategy evidence or evening-chain status was mutated.',
     })
+  }
+
+  const learningDb = databaseForDataDomain(c.env, 'learning')
+  const marketDb = databaseForDataDomain(c.env, 'market')
+  for (const signalDate of signalDates) {
+    const floorGuard = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, signalDate)
+    if (!floorGuard.ok) {
+      return c.json({
+        success: false,
+        error: floorGuard.reason,
+        signal_date: signalDate,
+        released_floor: floorGuard.floor,
+        trading_days_above_floor: floorGuard.tradingDaysAboveFloor,
+        hint: 'Relabel requires the live strategy_decision_log released floor to be readable and at least 5 trading sessions before signal_date.',
+      }, 400)
+    }
   }
 
   const runId = `strategy-neutral-relabel-${signalDates[0]}-${Date.now().toString(36)}`

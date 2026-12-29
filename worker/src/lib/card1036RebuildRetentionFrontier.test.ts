@@ -1,0 +1,1284 @@
+/**
+ * Board #1036: Relabel retention-frontier safety guard, pending-rebuild drain hold,
+ * explicit released-pending closure error, and 2026-11-11 proposal-only recovery tests.
+ */
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import type { Bindings } from '../types'
+import { adminWriteRoutes } from '../routes/adminWriteRoutes'
+import { createReadOnlyAuditStats, createReadOnlyD1Database } from '../../scripts/dryrun-strategy-neutral-relabel'
+import { buildLayer1WithAtomicSource } from './atomicStrategyShadow'
+import { sha256Text } from './datasetSnapshots'
+import { auditFormalStrategyEvidenceFrontier } from './eveningChainEvidenceClosure'
+import {
+  DECISION_LOG_FLOOR_DATASET,
+  loadReleasedDateFloor,
+  raiseReleasedDateFloorStatement,
+} from './learningReleasedDateFloor'
+import {
+  loadPendingStrategyEvidenceRebuildHold,
+  RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  runRetentionHotWindowDrain,
+} from './retentionHotWindowDrain'
+import {
+  buildSelectionEvidenceV4,
+  persistSelectionEvidenceV4,
+  SELECTION_REFERENCE_CONTRACT_VERSION,
+  strategyRegistryFingerprintPayload,
+} from './selectionReferenceEvidence'
+import { auditReleasedPendingEvidenceClosure } from './strategyEvidenceReleasedPendingRecovery'
+import {
+  materializeStrategyDecisionDailyStats,
+  rebuildHistoricalStrategyEvidenceV5,
+} from './strategyLearning'
+import {
+  checkNeutralRelabelReleasedFloorGuard,
+  isDeterministicNeutralRelabelAbort,
+  NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+  NEUTRAL_RELABEL_MIN_TRADING_DAYS_ABOVE_FLOOR,
+  runStrategyNeutralRelabelForDate,
+  STRATEGY_0193_ID,
+} from './strategyNeutralRelabel'
+import {
+  PREVIOUS_STRATEGY_ALLOCATION_ELIGIBILITY_CONTRACT_VERSION,
+  PREVIOUS_STRATEGY_PRODUCTION_FIREWALL_POLICY_ID,
+  PREVIOUS_STRATEGY_PRODUCTION_FIREWALL_VERSION,
+  sha256StrategyProductionPolicyPayload,
+} from './strategyProductionPolicyStore'
+import {
+  buildLayer1StrategyBreadthPlan,
+} from './strategyCandidatePool'
+import {
+  DEFAULT_STRATEGY_SPECS,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+  STRATEGY_FORMAL_LABELER_VERSION,
+  STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
+  type StrategySpec,
+} from './strategySpec'
+
+const LEARNING_MIGRATIONS = new URL('../../domain-migrations/learning/', import.meta.url)
+const OPS_MIGRATIONS = new URL('../../domain-migrations/ops/', import.meta.url)
+const CORE_SCHEMA = readFileSync(new URL('../../domain-schemas/core.sql', import.meta.url), 'utf8')
+const MARKET_SCHEMA = readFileSync(new URL('../../domain-schemas/market.sql', import.meta.url), 'utf8')
+
+function loadMigratedSqlite(dir: URL): DatabaseSync {
+  const sql = new DatabaseSync(':memory:')
+  for (const file of readdirSync(dir).filter((name) => name.endsWith('.sql')).sort()) {
+    sql.exec(readFileSync(new URL(file, dir), 'utf8'))
+  }
+  return sql
+}
+
+function createD1FromSqlite(sql: DatabaseSync): D1Database {
+  function prepare(query: string, params: unknown[] = []): any {
+    return {
+      query,
+      get params() { return params },
+      bind(...values: unknown[]) {
+        return prepare(query, values)
+      },
+      async first<T = unknown>() {
+        const row = sql.prepare(query).get(...(params as any[]))
+        return (row ?? null) as T | null
+      },
+      async all<T = unknown>() {
+        return { results: sql.prepare(query).all(...(params as any[])) as T[] }
+      },
+      async run() {
+        const res = sql.prepare(query).run(...(params as any[]))
+        return { success: true, meta: { changes: Number(res.changes) } }
+      },
+    }
+  }
+  return {
+    prepare,
+    async batch(statements: any[]) {
+      sql.exec('BEGIN')
+      try {
+        const out = statements.map((stmt) => {
+          const q = sql.prepare(stmt.query)
+          if (q.columns().length) {
+            const results = q.all(...(stmt.params as any[]))
+            return { success: true, results, meta: { changes: results.length } }
+          }
+          const res = q.run(...(stmt.params as any[]))
+          return { success: true, results: [], meta: { changes: Number(res.changes) } }
+        })
+        sql.exec('COMMIT')
+        return out
+      } catch (error) {
+        if (sql.isTransaction) sql.exec('ROLLBACK')
+        throw error
+      }
+    },
+  } as unknown as D1Database
+}
+
+function createMemoryR2(onPut?: (key: string) => void | Promise<void>, onGet?: (key: string) => void | Promise<void>) {
+  const objects = new Map<string, string>()
+  const bucket = {
+    async put(key: string, value: string | Uint8Array | ArrayBuffer) {
+      const text = typeof value === 'string'
+        ? value
+        : new TextDecoder().decode(value instanceof Uint8Array ? value : new Uint8Array(value))
+      await onPut?.(key)
+      objects.set(key, text)
+      return { key, size: new TextEncoder().encode(text).byteLength }
+    },
+    async get(key: string) {
+      await onGet?.(key)
+      const text = objects.get(key)
+      if (text === undefined) return null
+      const bytes = new TextEncoder().encode(text)
+      return {
+        key,
+        size: bytes.byteLength,
+        async text() { return text },
+        async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) },
+      }
+    },
+    async head(key: string) {
+      const text = objects.get(key)
+      if (text === undefined) return null
+      return { key, size: new TextEncoder().encode(text).byteLength }
+    },
+    async delete(key: string | string[]) {
+      const keys = Array.isArray(key) ? key : [key]
+      for (const k of keys) objects.delete(k)
+    },
+  } as unknown as Bindings['ARTIFACTS']
+  return { bucket, objects }
+}
+
+function createMemoryKv(initial: Record<string, string> = {}): KVNamespace {
+  const store = new Map(Object.entries(initial))
+  return {
+    async get(key: string) { return store.get(key) ?? null },
+    async put(key: string, value: string) { store.set(key, value) },
+    async delete(key: string) { store.delete(key) },
+  } as unknown as KVNamespace
+}
+
+function seedTradingSessions(marketSql: DatabaseSync, dates: string[]): void {
+  const ins = marketSql.prepare(`INSERT OR IGNORE INTO market_trading_sessions (session_date, source, sample_size) VALUES (?, 'test', 100)`)
+  for (const date of dates) ins.run(date)
+}
+
+function testSpecs(): StrategySpec[] {
+  const base = DEFAULT_STRATEGY_SPECS[0]
+  return [
+    {
+      ...base,
+      id: STRATEGY_0193_ID,
+      name: 'Strategy 0193 Neutral Sentiment Test',
+      status: 'active',
+      ownerType: 'strategy',
+      variantId: 'nsga3_novelty_0193',
+      promotionStatus: 'production',
+      supportedRegimes: ['bull', 'sideways', 'volatile', 'bear'],
+      thresholds: {
+        minPrice: 10,
+        minVolumeExpansion20: 0.5,
+        featureRefs: {
+          weightedScore: {
+            min: 0.58,
+            terms: [
+              { featureRef: 'us_sentiment_score', signal: 'factorSignals.us_sentiment_score', weight: 0.479025 },
+              { featureRef: 'margin_balance', signal: 'factorSignals.margin_balance', weight: 0.520975 },
+            ],
+          },
+        },
+      },
+    },
+    {
+      ...base,
+      id: 'strat_trend_alpha',
+      name: 'Trend Alpha Test',
+      status: 'active',
+      ownerType: 'strategy',
+      variantId: 'trend_alpha',
+      promotionStatus: 'production',
+      supportedRegimes: ['bull', 'sideways', 'volatile', 'bear'],
+      thresholds: {
+        minPrice: 10,
+        minVolumeExpansion20: 0.8,
+        minReturn20d: 0.05,
+      },
+    },
+  ]
+}
+
+function testUniverse() {
+  return [
+    {
+      symbol: '2330',
+      name: 'TSMC',
+      sector: 'Semiconductors',
+      industry: 'Semiconductors',
+      market_segment: 'listed_otc',
+      score: 82,
+      current_price: 1000,
+      score_components: JSON.stringify({ version: 'score_v2', chip: 25 }),
+      raw_signals: {
+        currentPrice: 1000,
+        volumeExpansion20: 1.5,
+        return20d: 0.12,
+        marginBalance: 50000,
+        factorSignals: { us_sentiment_score: 0.5, margin_balance: 50000, finlabCsMarginBalanceRank: 0.72 },
+      },
+    },
+    {
+      symbol: '2317',
+      name: 'HonHai',
+      sector: 'Electronics',
+      industry: 'Electronics',
+      market_segment: 'listed_otc',
+      score: 76,
+      current_price: 200,
+      score_components: JSON.stringify({ version: 'score_v2', chip: 20 }),
+      raw_signals: {
+        currentPrice: 200,
+        volumeExpansion20: 1.2,
+        return20d: 0.02,
+        marginBalance: 45000,
+        factorSignals: { us_sentiment_score: 0.5, margin_balance: 45000, finlabCsMarginBalanceRank: 0.70 },
+      },
+    },
+    {
+      symbol: '2454',
+      name: 'MediaTek',
+      sector: 'Semiconductors',
+      industry: 'Semiconductors',
+      market_segment: 'listed_otc',
+      score: 68,
+      current_price: 1200,
+      score_components: JSON.stringify({ version: 'score_v2', chip: 18 }),
+      raw_signals: {
+        currentPrice: 1200,
+        volumeExpansion20: 1.1,
+        return20d: 0.04,
+        marginBalance: 2000,
+        factorSignals: { us_sentiment_score: 0.5, margin_balance: 2000, finlabCsMarginBalanceRank: 0.25 },
+      },
+    },
+  ]
+}
+
+async function seedPolicyAndRegistry(
+  learningSql: DatabaseSync,
+  specs: StrategySpec[],
+  knowledgeCutoffDate = '2026-11-01',
+) {
+  for (const spec of specs) {
+    learningSql.prepare(`
+      INSERT OR REPLACE INTO strategy_spec_registry (
+        strategy_id, version, name, status, owner, alpha_bucket, family_id, variant_id,
+        owner_type, promotion_status, supported_regimes_json, thesis,
+        thresholds_json, candidate_policy_json, risk_notes_json, source_refs_json, updated_at
+      ) VALUES (?, ?, ?, ?, 'strategy', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '2026-10-01T00:00:00Z')
+    `).run(
+      spec.id, spec.version, spec.name, spec.status, spec.alphaBucket,
+      spec.familyId ?? 'TREND', spec.variantId ?? spec.id,
+      spec.ownerType ?? 'strategy', spec.promotionStatus ?? 'production',
+      JSON.stringify(spec.supportedRegimes ?? ['bull']), spec.thesis ?? 'test',
+      JSON.stringify(spec.thresholds ?? {}), JSON.stringify(spec.candidatePolicy ?? {}),
+    )
+  }
+  const strategyWeights = Object.fromEntries(specs.map((s) => [s.id, 1]))
+  const policyEvidence = {
+    production_effect: true,
+    safety_reducing_only: true,
+    raw_labels_preserved: true,
+    experimental_threshold_deltas_applied: false,
+    complete_non_retired_weight_map: true,
+    allocation_eligibility_contract_version: PREVIOUS_STRATEGY_ALLOCATION_ELIGIBILITY_CONTRACT_VERSION,
+  }
+  const policyState = {
+    policy_id: PREVIOUS_STRATEGY_PRODUCTION_FIREWALL_POLICY_ID,
+    version: PREVIOUS_STRATEGY_PRODUCTION_FIREWALL_VERSION,
+    knowledge_cutoff_date: knowledgeCutoffDate,
+    status: 'active' as const,
+    strategy_weights: strategyWeights,
+    quarantined_strategy_ids: [],
+    candidate_ready_strategy_ids: [],
+    base_weight_source: 'adaptive_strategy_policy_v2',
+    base_weight_run_id: null,
+    evidence: policyEvidence,
+  }
+  const canonicalPolicyPayload = JSON.stringify(policyState)
+  const policyChecksum = await sha256StrategyProductionPolicyPayload(canonicalPolicyPayload)
+  learningSql.prepare(`
+    INSERT OR REPLACE INTO strategy_production_policy_history_v1 (
+      policy_id, knowledge_cutoff_date, version, status,
+      strategy_weights_json, quarantined_strategy_ids_json, candidate_ready_strategy_ids_json,
+      base_weight_source, base_weight_run_id, evidence_json, canonical_payload, checksum
+    ) VALUES (?, ?, ?, 'active', ?, '[]', '[]', 'adaptive_strategy_policy_v2', NULL, ?, ?, ?)
+  `).run(
+    policyState.policy_id,
+    policyState.knowledge_cutoff_date,
+    policyState.version,
+    JSON.stringify(strategyWeights),
+    JSON.stringify(policyEvidence),
+    canonicalPolicyPayload,
+    policyChecksum,
+  )
+  return { strategyWeights, policyState, policyChecksum }
+}
+
+async function seedFullDay(input: {
+  signalDate: string
+  learningSql: DatabaseSync
+  opsSql: DatabaseSync
+  coreSql: DatabaseSync
+  r2Bucket: Bindings['ARTIFACTS']
+  specs: StrategySpec[]
+  strategyWeights: Record<string, number>
+  policyState: { policy_id: string; knowledge_cutoff_date: string }
+  policyChecksum: string
+  labelerMode: 'v3_neutral' | 'v4_relabeled'
+  rebuildStatus: 'success' | 'pending'
+}) {
+  const { signalDate, learningSql, opsSql, coreSql, r2Bucket, specs, strategyWeights } = input
+  const learningDb = createD1FromSqlite(learningSql)
+  const coreDb = createD1FromSqlite(coreSql)
+  const producerRunId = `screener-${signalDate}-run`
+  const artifactId = `artifact-screener-${signalDate}`
+  const universe = testUniverse()
+  const registryChecksum = await sha256Text(JSON.stringify(strategyRegistryFingerprintPayload(specs)))
+
+  universe.forEach((u, idx) => {
+    coreSql.prepare(`
+      INSERT OR IGNORE INTO stocks (id, symbol, name, market, sector, in_current_watchlist)
+      VALUES (?, ?, ?, 'TWSE', ?, 1)
+    `).run(idx + 1, u.symbol, u.name, u.sector)
+  })
+
+  const routingOptions = {
+    targetSize: universe.length,
+    coarseMlQueueSize: universe.length,
+    regime: 'bull' as const,
+    evidenceMode: 'historical_replay' as const,
+    strategyWeights,
+    productionStrategyWeights: strategyWeights,
+  }
+
+  // Persist chunked atomic_strategy_source + screener-funnel-evidence-index-v1 in R2
+  const atomicCapture = await buildLayer1WithAtomicSource({
+    universe: universe as any,
+    specs,
+    signalDate,
+    producerRunId,
+    observedAt: `${signalDate}T08:00:00Z`,
+    options: routingOptions,
+  })
+  const atomicJson = JSON.stringify(atomicCapture.source)
+  const fragKey = `evidence/class=canonical_model_evidence/domain=screener_funnel_chunk/business_date=${signalDate}/atomic_0.json`
+  const fragBody = JSON.stringify({
+    domain: 'screener_funnel_chunk',
+    business_date: signalDate,
+    schema_version: 'screener-funnel-evidence-chunk-v1',
+    payload: {
+      collection: 'atomic_strategy_source_json_v1',
+      storage_mode: 'chunked_r2_child_v1',
+      logical_domain: 'screener_funnel',
+      logical_schema_version: 'screener-funnel-evidence-v3',
+      chunk_index: 0,
+      chunk_count: 1,
+      row_start: 0,
+      row_end_exclusive: 1,
+      items: [atomicJson],
+    },
+  })
+  const fragChecksum = await sha256Text(fragBody)
+  await (r2Bucket as any).put(fragKey, fragBody)
+  const r2Key = `evidence/class=canonical_model_evidence/domain=screener_funnel/business_date=${signalDate}/index.json`
+  const rawPayload = JSON.stringify({
+    domain: 'screener_funnel',
+    business_date: signalDate,
+    schema_version: 'screener-funnel-evidence-index-v1',
+    payload: {
+      storage_mode: 'chunked_r2_manifest_v1',
+      logical_schema_version: 'screener-funnel-evidence-v3',
+      item_count: universe.length,
+      chunks: [],
+      payload_header: {
+        metadata: {
+          strategyCandidatePool: {
+            strategy_portfolio_metrics: { regime: 'bull' },
+          },
+        },
+        atomic_strategy_source: {
+          schema_version: 'atomic-strategy-source-chunks-v1',
+          byte_size: new TextEncoder().encode(atomicJson).length,
+          json_checksum: await sha256Text(atomicJson),
+          fragments: [
+            {
+              artifact_id: `artifact:screener_funnel_chunk:${signalDate}:atomic:0`,
+              domain: 'screener_funnel_chunk',
+              status: 'ready',
+              schema_version: 'screener-funnel-evidence-chunk-v1',
+              business_date: signalDate,
+              producer_run_id: producerRunId,
+              row_count: 1,
+              created_at: `${signalDate}T08:02:00Z`,
+              r2_key: fragKey,
+              checksum: fragChecksum,
+            },
+          ],
+        },
+      },
+    },
+  })
+  const payloadChecksum = await sha256Text(rawPayload)
+  await (r2Bucket as any).put(r2Key, rawPayload)
+
+  const logicalKey = `screener:${signalDate}:TW:production:market_screener`
+  opsSql.prepare(`
+    INSERT OR REPLACE INTO canonical_run_heads (logical_run_key, run_id, promoted_at)
+    VALUES (?, ?, ?)
+  `).run(logicalKey, producerRunId, `${signalDate}T08:05:00Z`)
+  opsSql.prepare(`
+    INSERT OR REPLACE INTO pipeline_runs (
+      run_id, logical_run_key, domain, business_date, stage, status,
+      input_fingerprint, code_version, config_version, artifact_id, canonical_at
+    ) VALUES (?, ?, 'screener', ?, 'market_screener', 'canonical', 'fp', 'v1', 'v1', ?, ?)
+  `).run(producerRunId, logicalKey, signalDate, artifactId, `${signalDate}T08:05:00Z`)
+  opsSql.prepare(`
+    INSERT OR REPLACE INTO run_artifacts (
+      artifact_id, retention_class, status, domain, business_date, producer_run_id,
+      r2_key, checksum, schema_version, row_count, byte_size, created_at, checksum_verified_at
+    ) VALUES (?, 'canonical_model_evidence', 'ready', 'screener_funnel', ?, ?, ?, ?, 'screener-funnel-evidence-index-v1', ?, ?, ?, ?)
+  `).run(
+    artifactId, signalDate, producerRunId, r2Key, payloadChecksum, universe.length,
+    new TextEncoder().encode(rawPayload).byteLength, `${signalDate}T08:03:00Z`, `${signalDate}T08:04:00Z`,
+  )
+
+  const labelUniverse = input.labelerMode === 'v3_neutral'
+    ? universe.map((item) => ({
+        ...item,
+        raw_signals: {
+          ...item.raw_signals,
+          factorSignals: Object.fromEntries(
+            Object.entries(item.raw_signals.factorSignals).filter(([k]) => k !== 'us_sentiment_score'),
+          ),
+        },
+      }))
+    : universe
+  const plan = buildLayer1StrategyBreadthPlan(labelUniverse as any, specs, routingOptions)
+  const built = buildSelectionEvidenceV4({
+    signalDate,
+    producerRunId,
+    candidates: plan.l0Annotated as any[],
+    specs,
+    strategyRegistryChecksum: registryChecksum,
+  })
+  const labelerVersion = input.labelerMode === 'v3_neutral'
+    ? STRATEGY_FORMAL_LABELER_PRIOR_VERSION
+    : STRATEGY_FORMAL_LABELER_VERSION
+  const matrix = built.matrix.map((row) => ({
+    ...row,
+    labeler_version: labelerVersion,
+    ...(input.labelerMode === 'v3_neutral' && row.strategy_id === STRATEGY_0193_ID
+      ? { unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON }
+      : {}),
+  }))
+  const references = built.references.map((row) => ({
+    ...row,
+    strategy_labeler_version: labelerVersion,
+  }))
+
+  await persistSelectionEvidenceV4(learningDb, {
+    signalDate,
+    producerRunId,
+    strategyCount: specs.length,
+    strategyRegistryChecksum: registryChecksum,
+    labelerVersion,
+    evidenceArtifactId: artifactId,
+    references,
+    matrix,
+  }, coreDb)
+
+  const insDec = learningSql.prepare(`
+    INSERT INTO strategy_decision_log (
+      decision_id, date, symbol, strategy_id, strategy_version, strategy_status, alpha_bucket,
+      evaluable, evaluability_status, unavailable_reason, evaluation_contract_version,
+      matched, match_score, reason_code, evidence_json
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `)
+  let evalRows = 0
+  let unavailRows = 0
+  for (const row of matrix) {
+    const matched = row.evaluable === 1 && row.strategy_hit === 1 ? 1 : 0
+    if (row.evaluability_status === 'EVALUABLE' && row.evaluable === 1) evalRows += 1
+    else if (row.evaluable === 0) unavailRows += 1
+    const evidenceObj: Record<string, unknown> = { seeded: true }
+    if (input.labelerMode === 'v4_relabeled' && row.strategy_id === STRATEGY_0193_ID) {
+      evidenceObj.neutral_relabel = {
+        from_labeler: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+        to_labeler: STRATEGY_FORMAL_LABELER_VERSION,
+        run_id: `relabel-${signalDate}`,
+      }
+    }
+    insDec.run(
+      `dec:${signalDate}:${row.symbol}:${row.strategy_id}:${row.strategy_version}`,
+      signalDate,
+      row.symbol,
+      row.strategy_id,
+      row.strategy_version,
+      row.strategy_status,
+      row.alpha_bucket,
+      row.evaluable,
+      row.evaluability_status,
+      row.unavailable_reason,
+      'strategy-evaluation-v2',
+      matched,
+      matched ? row.match_strength : null,
+      row.evaluable !== 1 ? `strategy_spec_unavailable:${row.unavailable_reason ?? row.evaluability_status}` : matched ? 'strategy_spec_matched' : 'strategy_spec_no_match',
+      JSON.stringify(evidenceObj),
+    )
+  }
+
+  await materializeStrategyDecisionDailyStats(learningDb, signalDate, { canonicalProducerRunId: producerRunId })
+
+  learningSql.prepare(`
+    INSERT OR REPLACE INTO strategy_evidence_rebuild_runs_v5 (
+      signal_date, status, candidate_count, strategy_count, decision_rows,
+      evaluable_rows, unavailable_rows, matrix_rows, labeler_version,
+      evaluation_contract_version, source_checksum, producer_run_id,
+      source_reference_contract_version, production_policy_id,
+      production_policy_knowledge_cutoff_date, production_policy_checksum,
+      production_policy_source_contract, blocker_reason, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'strategy-evaluation-v2', ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+  `).run(
+    signalDate,
+    input.rebuildStatus,
+    references.length,
+    specs.length,
+    matrix.length,
+    evalRows,
+    unavailRows,
+    matrix.length,
+    STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
+    registryChecksum,
+    producerRunId,
+    SELECTION_REFERENCE_CONTRACT_VERSION,
+    input.policyState.policy_id,
+    input.policyState.knowledge_cutoff_date,
+    input.policyChecksum,
+    'persisted_strategy_production_policy_v1',
+    `${signalDate}T14:00:00Z`,
+  )
+
+  return { producerRunId, registryChecksum, expectedCells: matrix.length }
+}
+
+function enableDecisionLogRetentionGate(opsSql: DatabaseSync) {
+  opsSql.prepare(`
+    INSERT OR REPLACE INTO data_retention_policies (
+      policy_id, domain, dataset_pattern, hot_retention_days, cold_retention_days, archive_store,
+      action, hard_reference_protected, version, status, approved_reason
+    ) VALUES ('learning_lineage_v1', 'learning', 'strategy_decision_log', 120, 3650, 'r2', 'archive_delete', 1, 2, 'active', 'test')
+  `).run()
+  opsSql.prepare(`
+    UPDATE data_retention_dataset_gates
+       SET hot_retention_days = 45, hot_window_unit = 'days', action = 'archive_delete', status = 'active'
+     WHERE policy_id = 'learning_lineage_v1' AND dataset_id = 'strategy_decision_log'
+  `).run()
+}
+
+test('1. Relabel 5-trading-day floor guard: rejects <5 sessions (accounting for holidays), allows >=5, and fails closed when floor unreadable', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  const learningDb = createD1FromSqlite(learningSql)
+  const marketDb = createD1FromSqlite(marketSql)
+
+  // Fail closed when floor marker is missing (table exists, 0 rows)
+  const missingMarker = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, '2026-11-18')
+  assert.equal(missingMarker.ok, false)
+  assert.equal(missingMarker.kind, 'floor_unavailable')
+  assert.match(missingMarker.reason, /^neutral_relabel_released_floor_unavailable:2026-11-18:floor_marker_missing/)
+  assert.equal(isDeterministicNeutralRelabelAbort(missingMarker.reason), true)
+
+  // Fail closed when learning_retention_releases_v1 table does not exist
+  const emptySql = new DatabaseSync(':memory:')
+  const missingTable = await checkNeutralRelabelReleasedFloorGuard(createD1FromSqlite(emptySql), marketDb, '2026-11-18')
+  assert.equal(missingTable.ok, false)
+  assert.equal(missingTable.kind, 'floor_unavailable')
+  assert.match(missingTable.reason, /^neutral_relabel_released_floor_unavailable:2026-11-18:receipts_table_missing/)
+  emptySql.close()
+
+  // Fail closed when DB query throws
+  const brokenDb = {
+    prepare() {
+      return {
+        bind() { return this },
+        async first() { throw new Error('simulated_d1_error') },
+        async all() { throw new Error('simulated_d1_error') },
+      }
+    },
+  } as unknown as D1Database
+  const readFailed = await checkNeutralRelabelReleasedFloorGuard(brokenDb, marketDb, '2026-11-18')
+  assert.equal(readFailed.ok, false)
+  assert.equal(readFailed.kind, 'floor_unavailable')
+  assert.match(readFailed.reason, /^neutral_relabel_released_floor_unavailable:2026-11-18:simulated_d1_error/)
+
+  // Seed floor at 2026-11-10 and trading sessions (with 2026-11-12 omitted to simulate a holiday)
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-10', { checksum: 'sha256:' + 'a'.repeat(64), rowCount: 10 }),
+  ])
+  seedTradingSessions(marketSql, [
+    '2026-11-09',
+    '2026-11-10', // 1
+    '2026-11-11', // 2
+    // 2026-11-12 holiday!
+    '2026-11-13', // 3
+    '2026-11-16', // 4
+    '2026-11-17', // 5
+    '2026-11-18', // 6
+  ])
+
+  // Below floor (< 2026-11-10)
+  const below = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, '2026-11-09')
+  assert.equal(below.ok, false)
+  assert.equal(below.kind, 'below_floor')
+  assert.match(below.reason, /^neutral_relabel_date_below_released_floor:2026-11-09:floor=2026-11-10/)
+
+  // 1 trading day above floor (11/11 incident scenario) -> rejected!
+  const tooClose1 = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, '2026-11-11')
+  assert.equal(tooClose1.ok, false)
+  assert.equal(tooClose1.kind, 'too_close_to_floor')
+  assert.equal(tooClose1.tradingDaysAboveFloor, 1)
+  assert.match(
+    tooClose1.reason,
+    new RegExp(`^neutral_relabel_too_close_to_released_floor:2026-11-11:floor=2026-11-10:trading_days=1:min_required=${NEUTRAL_RELABEL_MIN_TRADING_DAYS_ABOVE_FLOOR}$`),
+  )
+  assert.equal(isDeterministicNeutralRelabelAbort(tooClose1.reason), true)
+
+  // 4 trading days above floor (holiday on 11/12 means 11/17 only has 4 sessions in [11/10, 11/17)) -> rejected!
+  const tooClose4 = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, '2026-11-17')
+  assert.equal(tooClose4.ok, false)
+  assert.equal(tooClose4.kind, 'too_close_to_floor')
+  assert.equal(tooClose4.tradingDaysAboveFloor, 4)
+
+  // 5 trading days above floor ([11/10, 11/11, 11/13, 11/16, 11/17] before 11/18) -> allowed!
+  const ok5 = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, '2026-11-18')
+  assert.equal(ok5.ok, true)
+  assert.equal(ok5.floor, '2026-11-10')
+  assert.equal(ok5.tradingDaysAboveFloor, 5)
+
+  // Market sessions query failure -> fail closed!
+  const marketFailed = await checkNeutralRelabelReleasedFloorGuard(learningDb, brokenDb, '2026-11-18')
+  assert.equal(marketFailed.ok, false)
+  assert.equal(marketFailed.kind, 'floor_unavailable')
+  assert.match(marketFailed.reason, /^neutral_relabel_released_floor_buffer_unavailable:2026-11-18:floor=2026-11-10:/)
+
+  learningSql.close()
+  marketSql.close()
+})
+
+test('2. Relabel re-reads live released floor right before write and aborts cleanly with 0 D1 mutations if floor moved mid-flight', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+
+  seedTradingSessions(marketSql, [
+    '2026-11-06', '2026-11-09', '2026-11-10', '2026-11-11',
+    '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17', '2026-11-18',
+  ])
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-06', { checksum: 'sha256:' + '1'.repeat(64), rowCount: 1 }),
+  ])
+
+  let raceTriggered = false
+  const { bucket } = createMemoryR2(undefined, async (key) => {
+    if (!raceTriggered && key.includes('2026-11-18')) {
+      raceTriggered = true
+      // Concurrent retention drain advances floor from 2026-11-06 to 2026-11-16 mid-flight!
+      await learningDb.batch([
+        raiseReleasedDateFloorStatement(learningDb, '2026-11-16', { checksum: 'sha256:' + '2'.repeat(64), rowCount: 5 }),
+      ])
+    }
+  })
+
+  await seedFullDay({
+    signalDate: '2026-11-18',
+    learningSql,
+    opsSql,
+    coreSql,
+    r2Bucket: bucket,
+    specs,
+    strategyWeights,
+    policyState,
+    policyChecksum,
+    labelerMode: 'v3_neutral',
+    rebuildStatus: 'success',
+  })
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    KV: createMemoryKv({ 'market:regime:latest': JSON.stringify({ regime: 'bull', date: '2026-11-18' }) }),
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const report = await runStrategyNeutralRelabelForDate(env, { signalDate: '2026-11-18', dryRun: false })
+  assert.equal(raceTriggered, true)
+  assert.equal(report.ok, false)
+  assert.equal(report.aborted, true)
+  assert.match(String(report.abort_reason), /^neutral_relabel_too_close_to_released_floor:2026-11-18:floor=2026-11-16:trading_days=2:min_required=5$/)
+
+  // Verify ZERO mutations occurred in learning DB (matrix still v3, rebuild ledger still success)
+  const runHeader = learningSql.prepare(`SELECT labeler_version FROM strategy_label_matrix_runs_v4 WHERE signal_date='2026-11-18'`).get() as any
+  assert.equal(runHeader.labeler_version, STRATEGY_FORMAL_LABELER_PRIOR_VERSION)
+  const rebuildRow = learningSql.prepare(`SELECT status FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date='2026-11-18'`).get() as any
+  assert.equal(rebuildRow.status, 'success')
+
+  // Admin write route also blocks HTTP 400 and sends 0 queue messages for too-close date
+  const queued: unknown[] = []
+  const routeRes = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer test-service-token',
+      'X-Confirm-Strategy-Learning': 'true',
+    },
+    body: JSON.stringify({ signal_dates: ['2026-11-18'], dry_run: false }),
+  }, {
+    ...env,
+    STOCKVISION_AUTH_TOKEN: 'test-service-token',
+    __TEST_NOW_MS: Date.parse('2026-12-29T04:00:00Z'), // TW 12:00 (outside freeze window)
+    UPDATE_QUEUE: { async sendBatch(items: unknown[]) { queued.push(...items) } },
+  } as any)
+  assert.equal(routeRes.status, 400)
+  const routeBody = await routeRes.json() as any
+  assert.equal(routeBody.success, false)
+  assert.match(String(routeBody.error), /^neutral_relabel_too_close_to_released_floor:2026-11-18/)
+  assert.equal(queued.length, 0)
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('3. End-to-end 11/11 recurrence prevention (relabel -> drain tries to advance past pending -> held & logged -> V5 rebuild succeeds -> drain releases)', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+
+  seedTradingSessions(marketSql, [
+    '2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06',
+    '2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13',
+  ])
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-02', { checksum: 'sha256:' + 'a'.repeat(64), rowCount: 1 }),
+  ])
+
+  const day10 = await seedFullDay({
+    signalDate: '2026-11-10',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+  const day11 = await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v3_neutral', rebuildStatus: 'success',
+  })
+  const day12 = await seedFullDay({
+    signalDate: '2026-11-12',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    KV: createMemoryKv({ 'market:regime:latest': JSON.stringify({ regime: 'bull', date: '2026-11-11' }) }),
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  // Step A: Relabel 2026-11-11 while floor=2026-11-02 (7 trading days >= 5) -> succeeds and sets rebuild_runs_v5='pending'
+  const relabelReport = await runStrategyNeutralRelabelForDate(env, { signalDate: '2026-11-11', dryRun: false })
+  assert.equal(relabelReport.ok, true)
+  assert.equal(relabelReport.persisted?.rebuild_v5_marked_pending, true)
+  assert.equal(
+    (learningSql.prepare(`SELECT status FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date='2026-11-11'`).get() as any).status,
+    'pending',
+  )
+
+  // Verify EXPLAIN QUERY PLAN for pending rebuild hold uses covering index
+  const plan = learningSql.prepare(`
+    EXPLAIN QUERY PLAN
+    SELECT signal_date
+      FROM strategy_evidence_rebuild_runs_v5
+     WHERE status = 'pending' AND signal_date >= ? AND signal_date < ?
+     ORDER BY signal_date ASC
+  `).all('2026-11-02', '2026-11-13') as Array<{ detail: string }>
+  assert.ok(
+    plan.some((p) => /COVERING INDEX idx_strategy_evidence_rebuild_v5_status/i.test(p.detail)),
+    `expected covering index plan, got: ${JSON.stringify(plan)}`,
+  )
+
+  // Step B: Retention drain runs on 2026-12-28 (45d cutoff = 2026-11-13 > 2026-11-11)!
+  // Must drain 2026-11-10 at most up to floor 2026-11-11, NEVER delete 2026-11-11 or push floor past 2026-11-11!
+  const drainPass1 = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drainPass1.status, 'success')
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-11')
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-10'`).get() as any).n,
+    0,
+    '2026-11-10 (< 2026-11-11) should drain cleanly',
+  )
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    day11.expectedCells,
+    '2026-11-11 (pending rebuild) MUST remain hot in strategy_decision_log',
+  )
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-12'`).get() as any).n,
+    day12.expectedCells,
+    '2026-11-12 (>= pending hold) MUST remain hot in strategy_decision_log',
+  )
+  const dsResult = drainPass1.policies[0].datasets[0]
+  assert.equal(dsResult.status, 'skipped')
+  assert.equal(dsResult.cutoff_date, '2026-11-11')
+  assert.equal(dsResult.requested_cutoff_date, '2026-11-13')
+  assert.deepEqual(dsResult.held_for_pending_rebuild_dates, ['2026-11-11'])
+  assert.equal(dsResult.backlog_remaining, true)
+
+  // Verify durable OPS ledger recorded the skip & reason
+  const opsItems = opsSql.prepare(`
+    SELECT status, backlog_remaining, last_error, evidence_json
+      FROM data_retention_run_items
+     WHERE dataset_id='hot-drain:strategy_decision_log'
+     ORDER BY completed_at DESC
+  `).all() as Array<{ status: string; backlog_remaining: number; last_error: string | null; evidence_json: string }>
+  assert.ok(opsItems.some((item) => {
+    const ev = JSON.parse(item.evidence_json)
+    return item.status === 'skipped'
+      && item.backlog_remaining === 1
+      && ev.reason === 'held_for_pending_rebuild'
+      && ev.requested_cutoff_date === '2026-11-13'
+      && ev.cutoff_date === '2026-11-11'
+      && Array.isArray(ev.held_for_pending_rebuild_dates)
+      && ev.held_for_pending_rebuild_dates[0] === '2026-11-11'
+  }), `expected held_for_pending_rebuild item in OPS ledger: ${JSON.stringify(opsItems)}`)
+
+  // Step C: V5 rebuild runs -> 2026-11-11 is still hot (>= floor 2026-11-11), so rebuild succeeds!
+  const canonicalRunIds = {
+    '2026-11-10': day10.producerRunId,
+    '2026-11-11': day11.producerRunId,
+    '2026-11-12': day12.producerRunId,
+  }
+  const rebuilt = await rebuildHistoricalStrategyEvidenceV5(learningDb, {
+    asOfDate: '2026-12-28',
+    maxDates: 5,
+    skipEnsure: true,
+    identityDb: createD1FromSqlite(coreSql),
+    resolveCanonicalScreenerRunIds: async () => canonicalRunIds,
+    resolveHistoricalRegime: async () => 'bull',
+  })
+  assert.equal(rebuilt.attemptedDates, 1)
+  assert.equal(rebuilt.successfulDates, 1)
+  assert.equal(
+    (learningSql.prepare(`SELECT status FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date='2026-11-11'`).get() as any).status,
+    'success',
+  )
+
+  // Step D: Retention drain runs again -> 2026-11-11 is now 'success', so drain releases 11/11 and 11/12 and raises floor to 2026-11-13!
+  const drainPass2 = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drainPass2.status, 'success')
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-13')
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date IN ('2026-11-11','2026-11-12')`).get() as any).n,
+    0,
+  )
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('4. Pre-delete race guard: if a date becomes pending mid-drain, drain aborts before delete/floor-raise and keeps rows hot', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+
+  let raceFired = false
+  const { bucket } = createMemoryR2(async (key) => {
+    if (!raceFired && key.includes('retention_learning_lineage_v1_strategy_decision_log')) {
+      raceFired = true
+      learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='pending' WHERE signal_date='2026-11-11'`).run()
+    }
+  })
+
+  const day11 = await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: createD1FromSqlite(marketSql),
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drain = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 1,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(raceFired, true)
+  assert.equal(drain.status, 'error')
+  assert.match(String(drain.policies[0].error), /retention_hot_drain_pending_rebuild_hold_appeared:2026-11-11:2026-11-13/)
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), null)
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    day11.expectedCells,
+  )
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('5. Closure check does NOT relax: pending date past released floor reports explicit Chinese + floor diagnostic; already-released pending does not wedge later drains', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+
+  // Restrict frontier test dates to just 11/11 and 11/16
+  seedTradingSessions(marketSql, ['2026-11-11', '2026-11-16'])
+  await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
+  })
+  await seedFullDay({
+    signalDate: '2026-11-16',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
+  })
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-13', { checksum: 'sha256:' + 'b'.repeat(64), rowCount: 6 }),
+  ])
+
+  const audit = await auditFormalStrategyEvidenceFrontier(learningDb, opsDb, marketDb, '2026-11-16')
+  assert.deepEqual(audit.readyDates, [])
+  assert.equal(audit.backlog.length, 2)
+  assert.deepEqual(audit.backlog[0], {
+    date: '2026-11-11',
+    blockers: ['formal_ledger_pending_past_released_floor(已過放行界線，無法自動補建;floor=2026-11-13)'],
+  })
+  assert.deepEqual(audit.backlog[1], {
+    date: '2026-11-16',
+    blockers: ['formal_ledger_not_closed'],
+  })
+
+  // Already-released 2026-11-11 (< floor 2026-11-13) does NOT wedge draining of 2026-11-13..2026-11-15,
+  // while still-hot 2026-11-16 (>= floor 2026-11-13) DOES hold cutoffs > 2026-11-16!
+  const holdAt15 = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-15')
+  assert.equal(holdAt15.currentFloor, '2026-11-13')
+  assert.deepEqual(holdAt15.pendingDates, [])
+  assert.equal(holdAt15.holdDate, null)
+
+  const holdAt20 = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-20')
+  assert.deepEqual(holdAt20.pendingDates, ['2026-11-16'])
+  assert.equal(holdAt20.holdDate, '2026-11-16')
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifies R2 cold archive + hot matrix/stats parity, closes & rolls back cleanly, fails closed on mismatch, and is unwired in prod', async () => {
+  // Static check: proposal helper MUST NOT be imported by any live Worker route, orchestrator, or entrypoint!
+  const liveFiles = [
+    '../index.ts',
+    './updateOrchestrator.ts',
+    './strategyLearning.ts',
+    './eveningChainEvidenceClosure.ts',
+    './strategyNeutralRelabel.ts',
+    './retentionHotWindowDrain.ts',
+    '../routes/adminWriteRoutes.ts',
+    '../routes/adminTriggerRoutes.ts',
+  ]
+  for (const rel of liveFiles) {
+    const src = readFileSync(new URL(rel, import.meta.url), 'utf8')
+    assert.doesNotMatch(
+      src,
+      /strategyEvidenceReleasedPendingRecovery/,
+      `${rel} must NEVER import proposal-only 2026-11-11 recovery helper`,
+    )
+  }
+
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket, objects } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-11'])
+
+  // Seed 2026-11-11 as relabeled v4, archive it via real retention drain so R2 archive + SHA-256 + receipt are 100% genuine,
+  // then set rebuild ledger to 'pending' to reproduce the exact prod 2026-11-11 state.
+  await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drained = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drained.status, 'success')
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-13')
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    0,
+  )
+
+  // Reproduce 2026-11-11 stuck in 'pending' after released floor moved to 2026-11-13
+  learningSql.prepare(`
+    UPDATE strategy_evidence_rebuild_runs_v5
+       SET status = 'pending', blocker_reason = NULL, updated_at = '2026-12-27T06:00:00Z'
+     WHERE signal_date = '2026-11-11'
+  `).run()
+
+  // Before recovery: formal closure audit is RED with explicit released-floor diagnostic
+  const beforeAudit = await auditFormalStrategyEvidenceFrontier(learningDb, opsDb, marketDb, '2026-11-11')
+  assert.deepEqual(beforeAudit.readyDates, [])
+  assert.equal(beforeAudit.backlog.length, 1)
+  assert.match(beforeAudit.backlog[0].blockers[0], /已過放行界線，無法自動補建/)
+
+  // Run proposal verifier under STRICT read-only D1 wrappers -> proves 0 writes!
+  const roStats = createReadOnlyAuditStats()
+  const roEnv = {
+    ...env,
+    LEARNING_DB: createReadOnlyD1Database(learningDb, roStats),
+    OPS_DB: createReadOnlyD1Database(opsDb, roStats),
+  } as unknown as Bindings
+  const auditRes = await auditReleasedPendingEvidenceClosure(roEnv, { signalDate: '2026-11-11' })
+  assert.equal(roStats.d1BlockedWrites, 0)
+  assert.ok(roStats.d1SelectQueries > 0)
+  assert.equal(auditRes.ok, true, `expected ok audit, got: ${auditRes.abort_reason}`)
+  assert.equal(auditRes.read_only, true)
+  assert.equal(auditRes.checks.date_past_released_floor, true)
+  assert.equal(auditRes.checks.ledger_row_pending, true)
+  assert.equal(auditRes.checks.matrix_and_references_complete, true)
+  assert.equal(auditRes.checks.archived_decision_log_parity_ok, true)
+  assert.equal(auditRes.checks.archived_s0193_relabel_stamp_ok, true)
+  assert.equal(auditRes.checks.daily_stats_parity_ok, true)
+  assert.equal(auditRes.checks.production_policy_lineage_ok, true)
+  assert.equal(auditRes.checks.archived_artifact_ids.length, 1)
+  assert.ok(auditRes.closure_plan)
+  assert.ok(auditRes.rollback_plan)
+  assert.equal(auditRes.closure_plan.affected_rows, 1)
+  assert.equal(auditRes.closure_plan.target_table, 'strategy_evidence_rebuild_runs_v5')
+  assert.equal(auditRes.closure_plan.set.status, 'success')
+
+  // Still untouched in D1!
+  assert.equal(
+    (learningSql.prepare(`SELECT status FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date='2026-11-11'`).get() as any).status,
+    'pending',
+  )
+
+  // Simulate M1-c applying the 1-row closure plan after Wei's explicit approval
+  const c = auditRes.closure_plan.set
+  const upd = learningSql.prepare(`
+    UPDATE strategy_evidence_rebuild_runs_v5
+       SET status = ?, candidate_count = ?, strategy_count = ?, decision_rows = ?,
+           evaluable_rows = ?, unavailable_rows = ?, matrix_rows = ?, source_checksum = ?,
+           labeler_version = ?, evaluation_contract_version = ?, producer_run_id = ?,
+           source_reference_contract_version = ?, production_policy_id = ?,
+           production_policy_knowledge_cutoff_date = ?, production_policy_checksum = ?,
+           production_policy_source_contract = ?, blocker_reason = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE signal_date = ? AND status = ?
+  `).run(
+    c.status, c.candidate_count, c.strategy_count, c.decision_rows,
+    c.evaluable_rows, c.unavailable_rows, c.matrix_rows, c.source_checksum,
+    c.labeler_version, c.evaluation_contract_version, c.producer_run_id,
+    c.source_reference_contract_version, c.production_policy_id,
+    c.production_policy_knowledge_cutoff_date, c.production_policy_checksum,
+    c.production_policy_source_contract, c.blocker_reason,
+    auditRes.closure_plan.where.signal_date, auditRes.closure_plan.where.expected_status,
+  )
+  assert.equal(Number(upd.changes), 1)
+
+  // After applying 1-row closure plan: formal frontier audit is GREEN!
+  const afterAudit = await auditFormalStrategyEvidenceFrontier(learningDb, opsDb, marketDb, '2026-11-11')
+  assert.deepEqual(afterAudit.backlog, [])
+  assert.deepEqual(afterAudit.readyDates, ['2026-11-11'])
+
+  // Simulate rollback plan: restores the EXACT pre-change row byte-for-byte
+  const rb = auditRes.rollback_plan.restore_fields
+  learningSql.prepare(`
+    UPDATE strategy_evidence_rebuild_runs_v5
+       SET status = ?, candidate_count = ?, strategy_count = ?, decision_rows = ?,
+           evaluable_rows = ?, unavailable_rows = ?, matrix_rows = ?, labeler_version = ?,
+           evaluation_contract_version = ?, source_checksum = ?, producer_run_id = ?,
+           source_reference_contract_version = ?, production_policy_id = ?,
+           production_policy_knowledge_cutoff_date = ?, production_policy_checksum = ?,
+           production_policy_source_contract = ?, blocker_reason = ?, updated_at = ?
+     WHERE signal_date = ?
+  `).run(
+    rb.status, rb.candidate_count, rb.strategy_count, rb.decision_rows,
+    rb.evaluable_rows, rb.unavailable_rows, rb.matrix_rows, rb.labeler_version,
+    rb.evaluation_contract_version, rb.source_checksum, rb.producer_run_id,
+    rb.source_reference_contract_version, rb.production_policy_id,
+    rb.production_policy_knowledge_cutoff_date, rb.production_policy_checksum,
+    rb.production_policy_source_contract, rb.blocker_reason, rb.updated_at,
+    auditRes.rollback_plan.where.signal_date,
+  )
+  const restoredRow = learningSql.prepare(`
+    SELECT signal_date, status, candidate_count, strategy_count, decision_rows,
+           evaluable_rows, unavailable_rows, matrix_rows, labeler_version,
+           evaluation_contract_version, source_checksum, producer_run_id,
+           source_reference_contract_version, production_policy_id,
+           production_policy_knowledge_cutoff_date, production_policy_checksum,
+           production_policy_source_contract, blocker_reason, updated_at
+      FROM strategy_evidence_rebuild_runs_v5
+     WHERE signal_date = '2026-11-11'
+  `).get()
+  assert.equal(await sha256Text(JSON.stringify(restoredRow)), auditRes.rollback_plan.pre_change_row_sha256)
+
+  // Negative fail-closed tests:
+  // (a) Daily stats drift -> fails closed
+  learningSql.prepare(`UPDATE strategy_learning_daily_stats SET matched = matched + 1 WHERE date='2026-11-11' AND strategy_id=?`)
+    .run(STRATEGY_0193_ID)
+  const driftRes = await auditReleasedPendingEvidenceClosure(roEnv, { signalDate: '2026-11-11' })
+  assert.equal(driftRes.ok, false)
+  assert.equal(driftRes.closure_plan, null)
+  assert.match(String(driftRes.abort_reason), /^released_pending_recovery_daily_stats_mismatch:/)
+  learningSql.prepare(`UPDATE strategy_learning_daily_stats SET matched = matched - 1 WHERE date='2026-11-11' AND strategy_id=?`)
+    .run(STRATEGY_0193_ID)
+
+  // (b) Matrix cell disagrees with archived decision log (e.g., archive was pre-relabel v3) -> fails closed
+  learningSql.prepare(`
+    UPDATE strategy_label_matrix_v4 SET strategy_hit = CASE WHEN strategy_hit = 1 THEN 0 ELSE 1 END
+     WHERE signal_date='2026-11-11' AND symbol='2330' AND strategy_id=?
+  `).run(STRATEGY_0193_ID)
+  const mismatchRes = await auditReleasedPendingEvidenceClosure(roEnv, { signalDate: '2026-11-11' })
+  assert.equal(mismatchRes.ok, false)
+  assert.equal(mismatchRes.closure_plan, null)
+  assert.match(String(mismatchRes.abort_reason), /^released_pending_recovery_archive_parity_failed:/)
+  learningSql.prepare(`
+    UPDATE strategy_label_matrix_v4 SET strategy_hit = CASE WHEN strategy_hit = 1 THEN 0 ELSE 1 END
+     WHERE signal_date='2026-11-11' AND symbol='2330' AND strategy_id=?
+  `).run(STRATEGY_0193_ID)
+
+  // (c) Tampered R2 archive object (checksum mismatch) -> fails closed
+  const archiveKey = [...objects.keys()].find((k) => k.includes('retention_learning_lineage_v1_strategy_decision_log'))!
+  const originalArchive = objects.get(archiveKey)!
+  objects.set(archiveKey, originalArchive.replace('2330', '9999'))
+  const tamperedRes = await auditReleasedPendingEvidenceClosure(roEnv, { signalDate: '2026-11-11' })
+  assert.equal(tamperedRes.ok, false)
+  assert.equal(tamperedRes.closure_plan, null)
+  assert.match(String(tamperedRes.abort_reason), /^released_pending_recovery_cold_archive_read_failed:retention_learning_checksum_mismatch/)
+  objects.set(archiveKey, originalArchive)
+
+  // (d) Date still hot (>= released floor) -> fails closed
+  const hotRes = await auditReleasedPendingEvidenceClosure(roEnv, { signalDate: '2026-11-16' })
+  assert.equal(hotRes.ok, false)
+  assert.equal(hotRes.closure_plan, null)
+  assert.match(String(hotRes.abort_reason), /^released_pending_recovery_date_still_hot:2026-11-16:floor=2026-11-13/)
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})

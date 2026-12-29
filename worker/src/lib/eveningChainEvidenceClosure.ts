@@ -25,6 +25,11 @@ import {
 } from './matureSelectionEvidenceRecovery'
 import { STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE } from './strategyEvidenceV5Contract'
 import {
+  DECISION_LOG_FLOOR_DATASET,
+  decisionLogDateReleased,
+  loadReleasedDateFloor,
+} from './learningReleasedDateFloor'
+import {
   createLearningReadPacer,
   createPacedLearningD1,
   type LearningReadPacer,
@@ -153,6 +158,15 @@ export async function auditFormalStrategyEvidenceFrontier(
       backlog.push({date:disposition.signal_date,blockers:['historical_exclusion_invalid_or_source_reappeared']})
     }
   }
+  let decisionLogReleasedFloor: string | null = null
+  let decisionLogReleasedFloorUnreadable = false
+  if (rows.some((row) => row.ledger_status === 'pending')) {
+    try {
+      decisionLogReleasedFloor = await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET)
+    } catch {
+      decisionLogReleasedFloorUnreadable = true
+    }
+  }
   for (const row of rows) {
     const blockers: string[] = []
     const referenceRows = Number(row.reference_candidate_count ?? 0)
@@ -166,11 +180,20 @@ export async function auditFormalStrategyEvidenceFrontier(
       STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
       STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
     ].includes(String(row.matrix_labeler_version ?? '') as any)
-    if (
+    if (row.ledger_status === 'pending' && decisionLogDateReleased(row.signal_date, decisionLogReleasedFloor)) {
+      blockers.push(
+        `formal_ledger_pending_past_released_floor(已過放行界線，無法自動補建;floor=${decisionLogReleasedFloor})`,
+      )
+    } else if (
       row.ledger_status !== 'success'
       || row.ledger_labeler_version !== STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION
       || row.evaluation_contract_version !== 'strategy-evaluation-v2'
-    ) blockers.push('formal_ledger_not_closed')
+    ) {
+      blockers.push('formal_ledger_not_closed')
+      if (row.ledger_status === 'pending' && decisionLogReleasedFloorUnreadable) {
+        blockers.push('formal_ledger_released_floor_unreadable')
+      }
+    }
     if (
       row.ledger_producer_run_id !== row.producer_run_id
       || row.source_reference_contract_version !== row.reference_contract_version

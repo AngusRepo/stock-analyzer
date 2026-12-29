@@ -32,6 +32,158 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/pipelineBatchProgress.ts",
+      "sql_contains": "INSERT INTO pipeline_stage_runs (business_date,stage,canonical_run_id,status,cursor_key,updated_at) SELECT business_date,?,canonical_run_id,'running',?,? FROM pipeline_stage_runs",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+        "PIPELINE_BATCH_PROGRESS_LOCK_TIMEOUT_PG_SQL",
+        "PIPELINE_BATCH_PROGRESS_LOCK_PG_SQL",
+        "PIPELINE_BATCH_PROGRESS_GUARD_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): recordPipelineBatchProgress inspects parent (business_date, 'pipeline_execution') row before upserting batch progress; shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) + FOR SHARE guard with pipelineL3SealAcceptance.ts (956-b3) and future pipelineProgress.ts (956-b4). Concurrent pipelineStageLease.ts (PR #904) does not take this advisory lock and serializes via row-level locks on the same (business_date, 'pipeline_execution') row."
+    },
+    {
+      "file": "worker/src/lib/pipelineL3SealAcceptance.ts",
+      "sql_contains": "UPDATE pipeline_stage_runs SET status='waiting',last_error='awaiting_premarket',updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage='pipeline_execution'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+        "PIPELINE_L3_SEAL_LOCK_TIMEOUT_PG_SQL",
+        "PIPELINE_L3_SEAL_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): acceptPipelineL3Seal mutates (business_date, 'pipeline_execution'); shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) with acceptEveningRootL3Wait and recordPipelineBatchProgress."
+    },
+    {
+      "file": "worker/src/lib/pipelineL3SealAcceptance.ts",
+      "sql_contains": "UPDATE scheduler_execution_tickets_v1 SET status='triggered',status_authority='durable_pipeline_stage'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+        "PIPELINE_L3_SEAL_LOCK_TIMEOUT_PG_SQL",
+        "PIPELINE_L3_SEAL_LOCK_PG_SQL",
+        "PIPELINE_L3_SEAL_STAGE_GUARD_FOR_SHARE_PG_SQL",
+        "PIPELINE_L3_SEAL_ROOT_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): acceptEveningRootL3Wait inspects pipeline_stage_runs (pipeline_execution + 4 upstream stages + 3 downstream stages) and latest evening-chain physical_root ticket before updating; serialized via shared per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) + FOR SHARE on inspected stages + FOR UPDATE on target physical_root ticket."
+    },
+    {
+      "file": "worker/src/lib/premarketEventChain.ts",
+      "sql_contains": "INSERT INTO pending_buy_runs (trade_date,source_reco_date,status,debate_status,candidate_count,error_message,created_at,updated_at) SELECT ?,NULL,'error','skipped',0,?,datetime('now'),datetime('now') WHERE NOT EXISTS",
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:pending_buy_runs_trade_date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('paper:pending_buy_runs_trade_date:' || $1::text, 0))",
+        "PREMARKET_LOCK_TIMEOUT_PG_SQL",
+        "PREMARKET_PENDING_BUY_RUNS_LOCK_PG_SQL",
+        "PREMARKET_PENDING_BUY_RUNS_GUARD_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): recordPremarketNoDecision guards INSERT with cross-row WHERE NOT EXISTS on paper.pending_buy_runs for trade_date; without per-trade_date advisory lock, two concurrent overdue sweeps insert duplicate non-superseded error runs under PG READ COMMITTED."
+    },
+    {
+      "file": "worker/src/lib/premarketEventChain.ts",
+      "sql_contains": "INSERT INTO pipeline_stage_runs (business_date,stage,canonical_run_id,status,cursor_key,queued_at) SELECT ?,?,?,'queued',?,CURRENT_TIMESTAMP FROM pipeline_stage_runs",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+        "PREMARKET_LOCK_TIMEOUT_PG_SQL",
+        "PREMARKET_EVENT_CHAIN_LOCK_PG_SQL",
+        "PREMARKET_STAGE_SUCCESSOR_GUARD_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): enqueuePremarketSuccessorStage inspects parent premarket_v3:* stage status='success' and lease_owner before enqueuing successor; serialized per business_date with completePremarketStage and reclaimExpiredPremarketLeases via ops:premarket_event_chain:<business_date> + FOR SHARE on parent stage."
+    },
+    {
+      "file": "worker/src/lib/premarketEventChain.ts",
+      "sql_contains": "UPDATE pipeline_stage_runs SET status='success',cursor_key=?,completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP,last_error=NULL WHERE business_date=? AND stage=? AND canonical_run_id=? AND lease_owner=? AND status='running'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+        "PREMARKET_LOCK_TIMEOUT_PG_SQL",
+        "PREMARKET_EVENT_CHAIN_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): paired with enqueuePremarketSuccessorStage in same PG transaction under ops:premarket_event_chain:<business_date>."
+    },
+    {
+      "file": "worker/src/lib/premarketEventChain.ts",
+      "sql_contains": "UPDATE pipeline_stage_runs SET status=CASE WHEN attempt_count>=? THEN 'error' ELSE 'queued' END",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:premarket_event_chain:' || $1::text, 0))",
+        "PREMARKET_LOCK_TIMEOUT_PG_SQL",
+        "PREMARKET_EVENT_CHAIN_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): reclaimExpiredPremarketLeases resets expired premarket_v3:* leases; shares ops:premarket_event_chain:<business_date> with completePremarketStage + enqueuePremarketSuccessorStage to prevent lease split-brain."
+    },
+    {
+      "file": "worker/src/lib/retentionColdRestamp.ts",
+      "sql_contains": "INSERT INTO learning_retention_releases_v1(artifact_id,checksum,dataset_id,row_count) VALUES(?,?,'predictions'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "RETENTION_COLD_RESTAMP_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_COLD_RESTAMP_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL",
+        "RETENTION_COLD_RESTAMP_COLD_STATS_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (CRITICAL cross-batch lock alignment with PR #930 / 954-b2): inserts into learning_retention_releases_v1 after checking prediction_cold_stats_v1 invariants; shares exact 64-bit advisory lock ('learning:decision_log_released_floor', 5s timeout) with strategyLearning.ts (954-b2 PR #930), learningReleasedDateFloor.ts (954-b6), retentionPredictionColdStats.ts (954-b3), and retentionSourceRelease.ts (954-wait), plus deterministic FOR UPDATE on prediction_cold_stats_v1."
+    },
+    {
+      "file": "worker/src/lib/retentionColdRestamp.ts",
+      "sql_contains": "UPDATE prediction_cold_stats_v1 SET d_low_total=d_low_total+?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "RETENTION_COLD_RESTAMP_LEARNING_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_COLD_RESTAMP_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL",
+        "RETENTION_COLD_RESTAMP_COLD_STATS_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): paired in same PG transaction with insertLearningRetentionRelease under shared learning:decision_log_released_floor advisory lock + deterministic FOR UPDATE on prediction_cold_stats_v1."
+    },
+    {
+      "file": "worker/src/lib/retentionColdRestamp.ts",
+      "sql_contains": "UPDATE run_artifacts SET retention_class='superseded_run'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:retention_cold_restamp:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:retention_cold_restamp:' || $1::text, 0))",
+        "RETENTION_COLD_RESTAMP_OPS_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_COLD_RESTAMP_OPS_LOCK_PG_SQL",
+        "RETENTION_COLD_RESTAMP_OPS_MANIFEST_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): retires old cold archive manifest before insertRestampedColdArchiveManifest verifies retirement in same PG transaction; serialized via per-artifact_id advisory lock ops:retention_cold_restamp:<old_artifact_id> + FOR UPDATE on ops.run_artifacts."
+    },
+    {
+      "file": "worker/src/lib/retentionColdRestamp.ts",
+      "sql_contains": "CASE WHEN changes()=1 THEN 'ready' ELSE 'superseded_chunk_not_retired' END",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:retention_cold_restamp:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:retention_cold_restamp:' || $1::text, 0))",
+        "RETENTION_COLD_RESTAMP_OPS_LOCK_TIMEOUT_PG_SQL",
+        "RETENTION_COLD_RESTAMP_OPS_LOCK_PG_SQL",
+        "RETENTION_COLD_RESTAMP_OPS_MANIFEST_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): PG replaces SQLite changes()=1 with single-parse JSONB containment check on retired ops.run_artifacts row; runs in same locked PG transaction under ops:retention_cold_restamp:<old_artifact_id> + FOR UPDATE."
     }
   ]
 }

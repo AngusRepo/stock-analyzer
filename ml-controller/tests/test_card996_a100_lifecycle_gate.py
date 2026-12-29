@@ -87,7 +87,8 @@ def test_default_equivalence_table_keeps_l4_row_and_has_empty_a100_entry(monkeyp
     assert SHADOW_A_LOCK in raw
     assert raw[SHADOW_A_LOCK]["LightGBM"] == "E"
     assert raw[SHADOW_A_LOCK]["TabM"] == "E"
-    assert raw[SHADOW_A_LOCK]["GNN"] == "D"
+    # Card #1050: legacy single-seed GNN grade ("D") removed until re-measured with 3-seed ensemble.
+    assert "GNN" not in raw[SHADOW_A_LOCK]
 
     # A100 entry exists in `<lock_sha256>|A100` format with NO grades filled (Card #726 fills them)
     a100_key = f"{SHADOW_A_LOCK}|A100"

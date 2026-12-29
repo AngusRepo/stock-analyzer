@@ -3648,6 +3648,24 @@ def _load_verified_oof_resume_windows(
     ):
         raise ValueError("active8_oof_resume_parent_input_lineage_missing")
 
+    from services.active8_release_model_profiles import (
+        MODEL_PROFILE_SCHEMA_VERSION,
+        model_profile as active8_model_profile,
+    )
+    resume_profile_schema = str(
+        payload.get("model_profile_schema_version")
+        or parent.get("model_profile_schema_version")
+        or MODEL_PROFILE_SCHEMA_VERSION
+    )
+    expected_gnn_n_seeds: int | None = None
+    if "GNN" in models:
+        try:
+            gnn_req = active8_model_profile("GNN", schema_version=resume_profile_schema).get("required_effective_config") or {}
+            if gnn_req.get("n_seeds") is not None:
+                expected_gnn_n_seeds = int(gnn_req["n_seeds"])
+        except ValueError:
+            expected_gnn_n_seeds = None
+
     requested_by_split = {
         (
             str(window["train_start"]), str(window["train_end"]),
@@ -3731,6 +3749,21 @@ def _load_verified_oof_resume_windows(
                     raise ValueError(
                         f"active8_oof_resume_artifact_metadata_mismatch:{fold_id}:{model_name}:{key}"
                     )
+            if model_name == "GNN" and expected_gnn_n_seeds is not None:
+                split_meta_in_oof = metadata.get("split_metadata") if isinstance(metadata.get("split_metadata"), dict) else {}
+                actual_n_seeds = split_meta_in_oof.get("n_seeds")
+                if isinstance(actual_n_seeds, bool) or actual_n_seeds != expected_gnn_n_seeds:
+                    raise ValueError(
+                        f"active8_oof_resume_n_seeds_mismatch:{fold_id}:{model_name}:"
+                        f"expected={expected_gnn_n_seeds}:actual={actual_n_seeds}"
+                    )
+                if "n_seeds" in model:
+                    metric_n_seeds = model.get("n_seeds")
+                    if isinstance(metric_n_seeds, bool) or metric_n_seeds != expected_gnn_n_seeds:
+                        raise ValueError(
+                            f"active8_oof_resume_n_seeds_mismatch:{fold_id}:{model_name}:"
+                            f"expected={expected_gnn_n_seeds}:actual={metric_n_seeds}"
+                        )
         reused_window = json.loads(json.dumps(parent_window, default=str))
         reused_window["window_id"] = window_id
         reused_window["source_fold_id"] = source_fold_id
@@ -4545,6 +4578,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                     ),
                 }
                 continue
+            partial_meta = partial.get("metadata") if isinstance(partial.get("metadata"), dict) else {}
             result["model_metrics"][model_name] = {
                 "status": "ready",
                 "oos_ic": tracking.get("oos_ic"),
@@ -4553,6 +4587,8 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 "artifact_checksum": oof_artifact.get("payload_checksum"),
                 **({"metadata_path": str(partial["metadata_path"])}
                    if str(partial.get("metadata_path") or "").strip() else {}),
+                **({"n_seeds": int(partial_meta["n_seeds"])}
+                   if isinstance(partial_meta.get("n_seeds"), int) and not isinstance(partial_meta.get("n_seeds"), bool) else {}),
                 **coverage,
             }
         from app.oof_forward_source_contract import assess_fold_forward_sources

@@ -1232,20 +1232,56 @@ def _run_torch_serving_forward(
             )
         raise ValueError(f"timexer_fixture_inputs_missing:{alias}")
 
-    # Load standard single-state_dict torch checkpoint strictly via weights_only=True.
+    # Load torch checkpoint strictly via weights_only=True.
     payload = load_torch_checkpoint_safe(io.BytesIO(artifact_bytes), map_location="cpu")
     if not isinstance(payload, dict):
         raise RuntimeError(f"torch_checkpoint_not_dict:{alias}")
-
-    state_dict = payload.get("state_dict")
-    if not isinstance(state_dict, Mapping) or not state_dict:
-        raise RuntimeError(f"torch_checkpoint_missing_state_dict:{alias}")
 
     architecture = payload.get("architecture")
     if not isinstance(architecture, Mapping):
         architecture = metadata.get("architecture") if isinstance(metadata.get("architecture"), Mapping) else {}
     embedded_meta = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
     effective_meta = {**dict(embedded_meta), **dict(metadata)}
+
+    # 5. GNN via live SHA formal loader `app.gnn_batch_runtime.load_graphsage_artifact_from_payload`
+    # + `predict_graphsage_scores` (supports 3-seed `seeds` format with no top-level `state_dict`
+    # as well as legacy single-seed artifacts without duplicating validation logic).
+    if base_family == "GNN":
+        from app.gnn_batch_runtime import (  # noqa: PLC0415
+            load_graphsage_artifact_from_payload,
+            predict_graphsage_scores,
+        )
+
+        x_arr, _ = _resolve_tabular_matrix(
+            scoped,
+            fixture_payload,
+            alias=alias,
+            metadata=effective_meta,
+            expected_rows=len(symbols),
+        )
+        art = load_graphsage_artifact_from_payload(
+            payload,
+            metadata=dict(metadata),
+            source_path=str(effective_meta.get("artifact_path") or alias),
+            version=str(effective_meta.get("version") or "rehearsal"),
+        )
+        price_series = scoped.get("price_series") or fixture_payload.get("price_series") or []
+        context_records = scoped.get("context_records")
+        if context_records is None:
+            context_records = fixture_payload.get("context_records")
+        scores_arr, _graph_report = predict_graphsage_scores(
+            art,
+            node_features=x_arr,
+            price_series=list(price_series),
+            context_records=list(context_records) if context_records is not None else None,
+        )
+        scores = np.asarray(scores_arr, dtype=np.float64).reshape(-1)
+        feat_count = int(architecture.get("n_features") or architecture.get("input_dim") or x_arr.shape[1])
+        return scores, feat_count, "app.gnn_batch_runtime.predict_graphsage_scores", payload, None, None
+
+    state_dict = payload.get("state_dict")
+    if not isinstance(state_dict, Mapping) or not state_dict:
+        raise RuntimeError(f"torch_checkpoint_missing_state_dict:{alias}")
 
     # 4. TabM / TabM_MKT* via live SHA `app.tabm_batch_runtime.predict_tabm_scores`
     if base_family == "TabM":
@@ -1270,44 +1306,6 @@ def _run_torch_serving_forward(
         scores = np.asarray(predict_tabm_scores(art, features=x_arr), dtype=np.float64).reshape(-1)
         feat_count = int(architecture.get("n_features") or architecture.get("input_dim") or x_arr.shape[1])
         return scores, feat_count, "app.tabm_batch_runtime.predict_tabm_scores", payload, None, None
-
-    # 5. GNN via live SHA `app.gnn_batch_runtime.predict_graphsage_scores` (applies feature_standardization & real graph!)
-    if base_family == "GNN":
-        from app.gnn_batch_runtime import (  # noqa: PLC0415
-            GraphSAGEArtifact,
-            _build_graphsage_ranker,
-            predict_graphsage_scores,
-        )
-
-        x_arr, _ = _resolve_tabular_matrix(
-            scoped,
-            fixture_payload,
-            alias=alias,
-            metadata=effective_meta,
-            expected_rows=len(symbols),
-        )
-        model = _build_graphsage_ranker(dict(architecture))
-        model.load_state_dict(state_dict)
-        model.eval()
-        art = GraphSAGEArtifact(
-            model=model,
-            metadata=effective_meta,
-            source_path=str(effective_meta.get("artifact_path") or alias),
-            version=str(effective_meta.get("version") or "rehearsal"),
-        )
-        price_series = scoped.get("price_series") or fixture_payload.get("price_series") or []
-        context_records = scoped.get("context_records")
-        if context_records is None:
-            context_records = fixture_payload.get("context_records")
-        scores_arr, _graph_report = predict_graphsage_scores(
-            art,
-            node_features=x_arr,
-            price_series=list(price_series),
-            context_records=list(context_records) if context_records is not None else None,
-        )
-        scores = np.asarray(scores_arr, dtype=np.float64).reshape(-1)
-        feat_count = int(architecture.get("n_features") or architecture.get("input_dim") or x_arr.shape[1])
-        return scores, feat_count, "app.gnn_batch_runtime.predict_graphsage_scores", payload, None, None
 
     # 6. ALSTM via live SHA `app.alstm_family.predict_payloads` (applies checkpoint `input_normalization`!)
     if base_family == "ALSTM":

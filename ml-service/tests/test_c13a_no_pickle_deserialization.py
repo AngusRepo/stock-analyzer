@@ -197,15 +197,23 @@ def test_tier2_tabm_gnn_alstm_weights_only_roundtrip_and_poison_rejection() -> N
     assert type(loaded_tabm["metadata"]["epochs"]) is int
     assert type(loaded_tabm["architecture"]["input_dim"]) is int
 
-    # GNN save with np.float64 / np.int64 -> pure weights_only=True load
+    # GNN 3-seed save with np.float64 / np.int64 -> pure weights_only=True load
+    gnn_seed_models = []
+    for k, sd in enumerate((42, 1042, 2042)):
+        torch.manual_seed(sd)
+        gnn_seed_models.append((k, sd, torch.nn.Linear(4, 1)))
     gnn_meta = {
         "architecture": {"type": "graphsage", "hidden_dim": np.int64(16), "dropout": np.float64(0.2)},
         "best_ic": np.float64(0.05),
+        "n_seeds": np.int64(3),
+        "seeds": [np.int64(42), np.int64(1042), np.int64(2042)],
     }
-    res_gnn = gnn_training._save_artifact(bucket=bucket, model=tiny_model, version="vtest", metadata=gnn_meta)
+    res_gnn = gnn_training._save_artifact(bucket=bucket, models_by_seed=gnn_seed_models, version="vtest", metadata=gnn_meta)
     loaded_gnn = torch.load(io.BytesIO(bucket.store[res_gnn["artifact_path"]]), map_location="cpu", weights_only=True)
     assert type(loaded_gnn["metadata"]["best_ic"]) is float
     assert type(loaded_gnn["architecture"]["hidden_dim"]) is int
+    assert len(loaded_gnn["seeds"]) == 3
+    assert "state_dict" not in loaded_gnn
 
     # ALSTM real model round-trip through _save_artifact -> load_serving_model (weights_only=True)
     alstm_model = fam.build_model({"hidden_size": 8, "num_layers": 1, "dropout": 0.0})

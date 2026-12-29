@@ -77,9 +77,16 @@ def test_native_tabular_refit_preserves_oos_and_uses_all_dates(monkeypatch,name)
     captured=[]
     monkeypatch.setattr(module,"_get_bucket",lambda: object())
     monkeypatch.setattr(module,"collect_prep_lineage",lambda *a,**k: {})
-    def save(*,model,metadata,**kwargs):
-        captured.append({k:v.detach().cpu().clone() for k,v in model.state_dict().items()})
-        return {"artifact_path":"local.pt","metadata_path":"local.json","checksum":"local", "metadata":metadata}
+    def save(*, metadata, model=None, models_by_seed=None, **kwargs):
+        if name == "GNN":
+            assert models_by_seed is not None and len(models_by_seed) == 3
+            captured.append([
+                (seed_k, seed_val, {k: v.detach().cpu().clone() for k, v in m.state_dict().items()})
+                for seed_k, seed_val, m in models_by_seed
+            ])
+        else:
+            captured.append({k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+        return {"artifact_path": "local.pt", "metadata_path": "local.json", "checksum": "local", "metadata": metadata}
     monkeypatch.setattr(module,"_save_artifact",save)
     if name=="TabM":
         pytest.importorskip("tabm")
@@ -101,7 +108,19 @@ def test_native_tabular_refit_preserves_oos_and_uses_all_dates(monkeypatch,name)
     assert after["metadata"]["train_range"]==["2026-01-01","2026-03-01"]
     assert after["metadata"]["validation_train_range"]==before["metadata"]["train_range"]
     assert after["metadata"]["deployment_fit"]["performed"] is True
-    assert any(not torch.equal(v,captured[0][k]) for k,v in captured[1].items())
+    if name == "GNN":
+        before_seeds, after_seeds = captured[0], captured[1]
+        assert len(before_seeds) == len(after_seeds) == 3
+        for idx, ((bk, bseed, bsd), (ak, aseed, asd)) in enumerate(zip(before_seeds, after_seeds)):
+            assert bk == ak == idx
+            assert bseed == aseed
+            assert any(not torch.equal(v, bsd[k]) for k, v in asd.items()), f"seed_{idx}_not_refitted"
+        # All 3 refitted seeds must remain pairwise distinct.
+        for i in range(3):
+            for j in range(i + 1, 3):
+                assert any(not torch.equal(after_seeds[i][2][k], after_seeds[j][2][k]) for k in after_seeds[i][2])
+    else:
+        assert any(not torch.equal(v, captured[0][k]) for k, v in captured[1].items())
     if name=="TabM":
         with pytest.raises(ValueError,match="row_truncation"):
             train({**args,"generation_mode":"local_full_fit","max_rows":1000})

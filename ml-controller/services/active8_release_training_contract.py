@@ -17,6 +17,7 @@ from .active8_release_model_profiles import (
     ACTIVE8_RELEASE_MODEL_PROFILES,
     MODEL_PROFILE_SCHEMA_VERSION,
     SUPPORTED_MODEL_PROFILE_SCHEMAS,
+    accepted_model_profiles_for_attestation,
     challenger_profiles,
     checksum as profile_checksum,
     model_profile,
@@ -504,11 +505,14 @@ def validate_model_training_config_attestation(
     if attestation.get("model_profile_schema_version") not in SUPPORTED_MODEL_PROFILE_SCHEMAS:
         raise ValueError("model_training_config_attestation_profile_schema_mismatch")
     try:
-        expected_profile = model_profile(str(expected_model_name), execution_profile=attestation.get("execution_profile"),
-                                         schema_version=attestation["model_profile_schema_version"])
+        accepted_profiles = accepted_model_profiles_for_attestation(
+            str(expected_model_name),
+            execution_profile=attestation.get("execution_profile"),
+            schema_version=attestation["model_profile_schema_version"],
+        )
     except ValueError as exc:
         raise ValueError("model_training_config_attestation_profile_mismatch") from exc
-    if profile != expected_profile:
+    if profile not in accepted_profiles:
         raise ValueError("model_training_config_attestation_profile_mismatch")
     if str(attestation.get("model_profile_checksum") or "") != profile_checksum(profile):
         raise ValueError("model_training_config_attestation_profile_checksum_mismatch")
@@ -589,6 +593,8 @@ def validate_release_artifact_receipts(
             raise ValueError(f"release_artifact_receipt_execution_profile_mismatch:{model}")
         if attestation["release_contract_checksum"] != verified["contract_checksum"]:
             raise ValueError(f"release_artifact_receipt_contract_mismatch:{model}")
+        if attestation.get("model_profile") != contract_model_profile(verified, model):
+            raise ValueError(f"release_artifact_receipt_profile_mismatch:{model}")
         if attestation["dataset_snapshot_id"] != verified["dataset_snapshot_id"]:
             raise ValueError(f"release_artifact_receipt_snapshot_mismatch:{model}")
         if attestation["run_date"] != verified["run_date"]:

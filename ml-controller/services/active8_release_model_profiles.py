@@ -88,6 +88,7 @@ ACTIVE8_RELEASE_MODEL_PROFILES: dict[str, dict[str, Any]] = {
             "lr": 0.002,
             "weight_decay": 0.0003,
             "standardization_clip": 8.0,
+            # Base seed; R33 3-seed schedule is base_seed + window_id + 1000 * k (k=0,1,2; full-fit window_id=0).
             "seed": 42,
         },
         "required_effective_config": {
@@ -114,6 +115,7 @@ ACTIVE8_RELEASE_MODEL_PROFILES: dict[str, dict[str, Any]] = {
             "edge_top_k": 8,
             "edge_threshold": 0.25,
             "standardization_clip": 8.0,
+            # Base seed; R33 3-seed schedule is base_seed + window_id + 1000 * k (k=0,1,2; full-fit window_id=0).
             "seed": 42,
         },
         "required_effective_config": {
@@ -344,6 +346,12 @@ def _r33_profiles() -> dict:
             profiles[name]["required_effective_config"]["training_options"]["nf_require_complete_horizon"] = True
     # The training roster owns the additions too (a test that pins an older roster drops them).
     profiles.update({k: v for k, v in _r33_family_addition_profiles().items() if k in R33_MODELS})
+    # Card #1050: R33 GNN uses a 3-seed ensemble (seed_k = 42 + window_id + 1000 * k; payload seed=42 is base seed).
+    # R33_PROFILE string stays unchanged; historical 1-seed attestations are handled explicitly in
+    # accepted_model_profiles_for_attestation() while new contracts always emit n_seeds=3.
+    if "GNN" in profiles:
+        profiles["GNN"]["payload_config"]["n_seeds"] = GNN_N_SEEDS
+        profiles["GNN"]["required_effective_config"]["n_seeds"] = GNN_N_SEEDS
     return profiles
 
 
@@ -517,6 +525,55 @@ MODERNNCA_ARTIFACT_SCHEMA = "torch_modernnca_v1"
 MODERNNCA_INPUT_CONTRACT = "modernnca-tabular-bank-v1"
 MASTER_ARTIFACT_SCHEMA = "torch_master_v1"
 MASTER_INPUT_CONTRACT = "master-panel28-t20-v1"
+GNN_N_SEEDS = 3
+GNN_ARTIFACT_SCHEMA_V1 = "torch_graphsage_ranker_v1"
+GNN_ARTIFACT_SCHEMA_V2 = "torch_graphsage_ranker_v2"
+GNN_SEED_AGGREGATION = "mean_raw"
+
+
+def gnn_metadata_blocker(metadata: dict[str, Any], *, expected_model_name: str = "GNN") -> str | None:
+    """Structural check of a 3-seed GNN artifact's metadata (ml-service gnn_training / Card #1050).
+
+    Mirrors master_metadata_blocker for model_artifact_registry.py; never wired into
+    model_serving_resolver.py (which would trigger an L3 re-pin).
+    """
+    import math
+
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if metadata.get("artifact_schema") != GNN_ARTIFACT_SCHEMA_V2 or str(metadata.get("model_name") or "") != expected_model_name:
+        return "artifact_schema"
+    n_seeds = metadata.get("n_seeds")
+    if isinstance(n_seeds, bool) or n_seeds != GNN_N_SEEDS:
+        return "n_seeds"
+    seeds = metadata.get("seeds")
+    if (
+        not isinstance(seeds, list)
+        or len(seeds) != GNN_N_SEEDS
+        or any(isinstance(s, bool) or not isinstance(s, int) for s in seeds)
+        or len(set(seeds)) != GNN_N_SEEDS
+    ):
+        return "seeds"
+    tparams = metadata.get("training_params") if isinstance(metadata.get("training_params"), dict) else {}
+    if (
+        isinstance(tparams.get("n_seeds"), bool)
+        or tparams.get("n_seeds") != GNN_N_SEEDS
+        or tparams.get("seeds") != seeds
+        or tparams.get("seed") != seeds[0]
+    ):
+        return "training_params"
+    ensemble = metadata.get("seed_ensemble") if isinstance(metadata.get("seed_ensemble"), dict) else {}
+    cs_stds = ensemble.get("per_seed_cross_sectional_std")
+    if (
+        isinstance(ensemble.get("n_seeds"), bool)
+        or ensemble.get("n_seeds") != GNN_N_SEEDS
+        or ensemble.get("seeds") != seeds
+        or ensemble.get("aggregation") != GNN_SEED_AGGREGATION
+        or not isinstance(cs_stds, list)
+        or len(cs_stds) != GNN_N_SEEDS
+        or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in cs_stds)
+    ):
+        return "seed_ensemble"
+    return None
 
 
 def modernnca_metadata_blocker(metadata: dict[str, Any], *, expected_model_name: str = "ModernNCA") -> str | None:
@@ -640,6 +697,47 @@ def model_profile(model_name: str, *, execution_profile: str | None = None,
     if model not in profiles:
         raise ValueError(f"release_model_profile_missing:{model}")
     return profiles[model]
+
+
+def _legacy_r33_gnn_profile(*, execution_profile: str | None = None) -> dict[str, Any]:
+    """Explicit pre-#1050 single-seed R33 GNN profile, used ONLY to verify legacy attestations."""
+    legacy = copy.deepcopy(model_profile("GNN", execution_profile=execution_profile, schema_version=R33_PROFILE))
+    legacy["payload_config"].pop("n_seeds", None)
+    legacy["required_effective_config"].pop("n_seeds", None)
+    return legacy
+
+
+def accepted_model_profiles_for_attestation(
+    model_name: str,
+    *,
+    execution_profile: str | None = None,
+    schema_version: str = MODEL_PROFILE_SCHEMA_VERSION,
+) -> list[dict[str, Any]]:
+    """Explicit allowlist of accepted profiles when validating an artifact attestation.
+
+    New contracts always emit ONLY `model_profile(...)`. For R33 GNN attestations,
+    verification explicitly accepts either the new 3-seed profile or the pre-#1050
+    single-seed profile so historical/rollback artifacts remain verifiable.
+    """
+    current = model_profile(model_name, execution_profile=execution_profile, schema_version=schema_version)
+    if str(model_name or "").strip() == "GNN" and schema_version == R33_PROFILE:
+        return [current, _legacy_r33_gnn_profile(execution_profile=execution_profile)]
+    return [current]
+
+
+def is_legacy_r33_gnn_attestation(attestation: dict[str, Any]) -> bool:
+    """Return True iff `attestation` matches the explicit pre-#1050 single-seed R33 GNN profile."""
+    if not isinstance(attestation, dict):
+        return False
+    if str(attestation.get("model_name") or "") != "GNN":
+        return False
+    if attestation.get("model_profile_schema_version") != R33_PROFILE:
+        return False
+    try:
+        legacy = _legacy_r33_gnn_profile(execution_profile=attestation.get("execution_profile"))
+    except ValueError:
+        return False
+    return dict(attestation.get("model_profile") or {}) == legacy
 
 
 def model_profiles(*, execution_profile: str | None = None,

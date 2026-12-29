@@ -37,6 +37,7 @@ SOURCE_ENV = ('STOCKVISION_SOURCE_SHA', 'STOCKVISION_SOURCE_TREE_SHA',
               'STOCKVISION_SOURCE_BRANCH', 'STOCKVISION_SCHEDULER_MANIFEST_SHA256')
 MANIFESTS = ('native_execution_behavior_release.json', 'strategy_nav_source_release.json')
 MANIFEST_PATHS = tuple('ml-controller/services/' + name for name in MANIFESTS)
+EQUIVALENCE_CERT_PATH = 'ml-controller/services/allocator_source_equivalence.json'
 GRANT_PREFIX = 'ml:active8:paper_runtime_approval:v1:'
 # native_execution_identity() inputs besides its pipeline members (see new_grant's old_parts).
 NATIVE_HOST = 'ml-controller/services/native_paper_sandbox.py'
@@ -300,6 +301,15 @@ def native_identity_changes(source: Path, live_sha: str, head: str) -> list[str]
     return sorted(path for path in changed if path in inputs or path.startswith(NATIVE_RUNNER_DIR))
 
 
+def _optional_git_blob(source: Path, rev: str, path: str) -> bytes | None:
+    proc = subprocess.run(
+        ['git', '-C', str(source), 'show', f'{rev}:{path}'],
+        capture_output=True,
+        check=False,
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
 def classify(source: Path, live_sha: str, head: str, identities: dict | None = None) -> dict:
     """reuse when the release keeps the live grant valid; otherwise new-grant with the reasons.
     identities=None computes the allocator / L3 identities (needs the ml-controller requirements);
@@ -309,6 +319,8 @@ def classify(source: Path, live_sha: str, head: str, identities: dict | None = N
     for path in MANIFEST_PATHS:
         if git(source, 'show', f'{live_sha}:{path}', raw=True) != git(source, 'show', f'{head}:{path}', raw=True):
             reasons.append('release_manifest_repinned:' + path.rsplit('/', 1)[1])
+    if _optional_git_blob(source, live_sha, EQUIVALENCE_CERT_PATH) != _optional_git_blob(source, head, EQUIVALENCE_CERT_PATH):
+        reasons.append('allocator_equivalence_certificate_changed:' + EQUIVALENCE_CERT_PATH.rsplit('/', 1)[1])
     native = native_identity_changes(source, live_sha, head)
     if native:
         reasons.append('native_identity_inputs_changed:' + ','.join(native[:8]) + (',...' if len(native) > 8 else ''))

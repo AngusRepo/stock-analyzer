@@ -509,6 +509,28 @@ def test_classify_reuses_the_live_grant_only_without_identity_change(manifest_re
     assert decision['reasons'] == ['release_manifest_repinned:native_execution_behavior_release.json']
 
 
+def test_classify_treats_allocator_equivalence_certificate_change_as_new_grant(manifest_repo):
+    repo, live, identities = manifest_repo
+    cert_path = 'ml-controller/services/allocator_source_equivalence.json'
+    # Adding an equivalence certificate forces new-grant even when identities == approved.
+    head_added = commit(repo, cert_path, json.dumps({'schema_version': 'allocator-source-equivalence-v1', 'v': 1}))
+    d_added = admission.classify(repo, live, head_added, identities=identities)
+    assert d_added['mode'] == 'new-grant'
+    assert d_added['reasons'] == ['allocator_equivalence_certificate_changed:allocator_source_equivalence.json']
+    assert admission.classify(repo, live, head_added, identities='checked')['mode'] == 'new-grant'
+
+    # Unchanged certificate relative to live stays reuse.
+    head_same = commit(repo, 'ml-controller/services/other.py', 'x = 99\n')
+    d_same = admission.classify(repo, head_added, head_same, identities=identities)
+    assert d_same['mode'] == 'reuse'
+
+    # Modifying an existing certificate also forces new-grant.
+    head_mod = commit(repo, cert_path, json.dumps({'schema_version': 'allocator-source-equivalence-v1', 'v': 2}))
+    d_mod = admission.classify(repo, head_added, head_mod, identities=identities)
+    assert d_mod['mode'] == 'new-grant'
+    assert d_mod['reasons'] == ['allocator_equivalence_certificate_changed:allocator_source_equivalence.json']
+
+
 @pytest.mark.parametrize('path,native', [
     ('ml-controller/services/m3.py', True),               # pipeline member
     (admission.NATIVE_HOST, True),                        # private host

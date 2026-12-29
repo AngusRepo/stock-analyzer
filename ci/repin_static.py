@@ -21,6 +21,8 @@ from typing import Any
 
 SAFE_SERVICE_FILENAME_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+HEX40_RE = re.compile(r'^[0-9a-f]{40}$')
+TW_SYMBOL_KEY_RE = re.compile(r'^\d{4,6}[A-Z]?$')
 REGULAR_FILE_MODES = frozenset({'100644', '100755'})
 SAFE_GIT_ENV_KEYS = frozenset({'PATH', 'HOME', 'LANG', 'TZ', 'LC_ALL', 'LC_CTYPE', 'TMPDIR'})
 
@@ -28,8 +30,17 @@ SERVICES_PREFIX = 'ml-controller/services/'
 ALLOCATOR_MODULE_PATH = SERVICES_PREFIX + 'paired_nav_collection.py'
 RECOMMENDATION_MODULE_PATH = SERVICES_PREFIX + 'paired_nav_recommendation_path.py'
 EQUIVALENCE_CERT_PATH = SERVICES_PREFIX + 'allocator_source_equivalence.json'
+EQUIVALENCE_PROOF_PATH = SERVICES_PREFIX + 'allocator_source_equivalence_proof.json'
 NATIVE_SANDBOX_PATH = SERVICES_PREFIX + 'native_paper_sandbox.py'
 RETIRED_APPROVAL_PATH = SERVICES_PREFIX + 'strategy_nav_runtime_approval.py'
+
+PROOF_FORBIDDEN_KEYS = frozenset({
+    'weights', 'holdings', 'targets', 'trades', 'symbols', 'symbol',
+    'return_history', 'returns', 'pnl', 'nav', 'nav_at_decision',
+    'expected_return', 'expected_return_gross', 'sharpe', 'cagr',
+    'drawdown', 'allocation_weight', 'current_weight', 'delta_weight',
+    'market_value', 'cash_weight', 'row_signals',
+})
 
 
 class StaticIdentityError(RuntimeError):
@@ -196,11 +207,121 @@ def _extract_single_string_tuple_from_function(source_bytes: bytes, func_name: s
     return tuple(names)
 
 
+def _canonical_json_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _find_forbidden_proof_content(obj: Any, path: str = '$') -> str | None:
+    """Reject any stock codes, holdings, weights, or performance fields in a committed proof report."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k)
+            if ks.lower() in PROOF_FORBIDDEN_KEYS:
+                return f'forbidden_key:{path}.{ks}'
+            if TW_SYMBOL_KEY_RE.fullmatch(ks):
+                return f'forbidden_symbol_key:{path}.{ks}'
+            hit = _find_forbidden_proof_content(v, f'{path}.{ks}')
+            if hit is not None:
+                return hit
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hit = _find_forbidden_proof_content(item, f'{path}[{idx}]')
+            if hit is not None:
+                return hit
+    return None
+
+
+def verify_allocator_equivalence_proof(
+    certificate: dict[str, Any],
+    proof_bytes: bytes | None,
+) -> tuple[bool, str]:
+    """Verify co-committed proof report matches certificate SHA, commits, and old/new identities.
+
+    Data-only (stdlib JSON/hashlib). Returns `(True, 'ok')` or `(False, reason)`.
+    """
+    if proof_bytes is None:
+        return False, 'proof_report_missing'
+    try:
+        report = json.loads(proof_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False, 'proof_report_invalid_json'
+    if not isinstance(report, dict):
+        return False, 'proof_report_not_object'
+    if report.get('schema_version') != 'allocator-source-equivalence-proof-v1':
+        return False, 'proof_report_schema_invalid'
+    if report.get('verdict') != 'EQUIVALENT':
+        return False, f"proof_report_verdict_not_equivalent:{report.get('verdict')}"
+    if report.get('diffs') != []:
+        return False, 'proof_report_has_diffs'
+
+    gates = report.get('gates')
+    if not isinstance(gates, dict) or not gates or any(v is not True for v in gates.values()):
+        return False, 'proof_report_gates_not_all_true'
+
+    cert_receipt = certificate.get('proof_receipt_sha256')
+    rep_receipt = report.get('proof_receipt_sha256')
+    if not isinstance(cert_receipt, str) or not HEX64_RE.fullmatch(cert_receipt):
+        return False, 'cert_proof_receipt_sha256_invalid'
+    if rep_receipt != cert_receipt:
+        return False, 'proof_receipt_sha256_mismatch'
+    recomputed = _canonical_json_sha256(
+        {k: v for k, v in report.items() if k not in ('generated_at', 'certificate_written', 'proof_receipt_sha256')}
+    )
+    if recomputed != cert_receipt:
+        return False, 'proof_receipt_sha256_tampered'
+
+    for commit_key in ('old_commit', 'new_commit'):
+        c_val = certificate.get(commit_key)
+        r_val = report.get(commit_key)
+        if not isinstance(c_val, str) or not HEX40_RE.fullmatch(c_val):
+            return False, f'cert_{commit_key}_invalid'
+        if r_val != c_val:
+            return False, f'{commit_key}_mismatch'
+
+    cert_fixture = certificate.get('evidence_fixture_sha256')
+    if not isinstance(cert_fixture, str) or not HEX64_RE.fullmatch(cert_fixture):
+        return False, 'cert_evidence_fixture_sha256_invalid'
+    if report.get('evidence_fixture_sha256') != cert_fixture:
+        return False, 'evidence_fixture_sha256_mismatch'
+
+    policy_id = certificate.get('policy_source_identity')
+    runtime_id = certificate.get('runtime_source_identity')
+    if not isinstance(policy_id, dict) or not isinstance(runtime_id, dict):
+        return False, 'cert_identities_missing'
+    if report.get('old_effective_policy_source_identity_digest') != _canonical_json_sha256(policy_id):
+        return False, 'policy_source_identity_digest_mismatch'
+    if report.get('new_runtime_source_identity_digest') != _canonical_json_sha256(runtime_id):
+        return False, 'runtime_source_identity_digest_mismatch'
+
+    leak = _find_forbidden_proof_content(report)
+    if leak is not None:
+        return False, f'proof_report_privacy_violation:{leak}'
+
+    return True, 'ok'
+
+
+def _read_optional_regular_git_blob(repo: Path, rev: str, rel_path: str) -> bytes | None:
+    try:
+        return read_regular_git_blob(repo, rev, rel_path)
+    except StaticIdentityError as exc:
+        if 'blob_missing:' in exc.detail:
+            return None
+        raise
+
+
 def _apply_allocator_equivalence(
     actual: dict[str, str],
     cert_bytes: bytes,
+    *,
+    proof_bytes: bytes | None = None,
 ) -> dict[str, str]:
-    """Apply `allocator_source_equivalence.json` data-only, matching `allocator_source_identity()`."""
+    """Apply `allocator_source_equivalence.json` data-only, matching `allocator_source_identity()`.
+
+    When a certificate references a proof report (`proof_receipt_sha256`) or a co-committed
+    proof report is present, verify both files' SHA, commits, and old/new identity digests;
+    any mismatch treats the certificate as absent (returns `actual`).
+    """
     try:
         certificate = json.loads(cert_bytes.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -227,7 +348,15 @@ def _apply_allocator_equivalence(
             if not isinstance(v, str) or not HEX64_RE.fullmatch(v):
                 raise StaticIdentityError(f'equivalence_certificate_digest_invalid:{mapping_name}')
 
-    return dict(policy_id) if actual == runtime_id else actual
+    if actual != runtime_id:
+        return actual
+
+    if 'proof_receipt_sha256' in certificate or proof_bytes is not None:
+        ok, _reason = verify_allocator_equivalence_proof(certificate, proof_bytes)
+        if not ok:
+            return actual
+
+    return dict(policy_id)
 
 
 def static_source_identities(repo: Path, rev: str) -> dict[str, dict[str, str]]:
@@ -242,7 +371,8 @@ def static_source_identities(repo: Path, rev: str) -> dict[str, dict[str, str]]:
         for name in alloc_names
     }
     cert_bytes = read_regular_git_blob(repo, rev, EQUIVALENCE_CERT_PATH)
-    allocator_identity = _apply_allocator_equivalence(alloc_actual, cert_bytes)
+    proof_bytes = _read_optional_regular_git_blob(repo, rev, EQUIVALENCE_PROOF_PATH)
+    allocator_identity = _apply_allocator_equivalence(alloc_actual, cert_bytes, proof_bytes=proof_bytes)
 
     rec_src = read_regular_git_blob(repo, rev, RECOMMENDATION_MODULE_PATH)
     rec_names = _extract_single_string_tuple_from_function(rec_src, 'recommendation_source_identity')

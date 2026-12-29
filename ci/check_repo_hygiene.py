@@ -852,6 +852,47 @@ def check_no_github_approval_automation(root: Path, scoped_files: list[str]) -> 
     return findings
 
 
+def check_allocator_equivalence_proof_contract(
+    root: Path,
+    scoped_files: list[str],
+    *,
+    diff_mode: bool = False,
+) -> list[str]:
+    """Verify co-committed allocator equivalence certificate + proof report parity (board#1038)."""
+    cert_rel = "ml-controller/services/allocator_source_equivalence.json"
+    proof_rel = "ml-controller/services/allocator_source_equivalence_proof.json"
+    cert_path = root / cert_rel
+    proof_path = root / proof_rel
+
+    touched = cert_rel in scoped_files or proof_rel in scoped_files
+    if diff_mode and not touched:
+        return []
+    if not diff_mode and not proof_path.is_file():
+        return []
+
+    if not cert_path.is_file():
+        return [f"allocator-equivalence-proof-invalid: {cert_rel} missing"]
+    if not proof_path.is_file():
+        return [f"allocator-equivalence-proof-invalid: {proof_rel} missing alongside modified certificate"]
+
+    try:
+        cert = json.loads(cert_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return [f"allocator-equivalence-proof-invalid: {cert_rel} invalid json"]
+    if not isinstance(cert, dict):
+        return [f"allocator-equivalence-proof-invalid: {cert_rel} not object"]
+
+    ci_dir = str((Path(__file__).resolve().parent))
+    if ci_dir not in sys.path:
+        sys.path.insert(0, ci_dir)
+    import repin_static
+
+    ok, reason = repin_static.verify_allocator_equivalence_proof(cert, proof_path.read_bytes())
+    if not ok:
+        return [f"allocator-equivalence-proof-invalid: {reason}"]
+    return []
+
+
 def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list[str], int]:
     all_files = list_repo_files(root)
     diff_mode = base_ref is not None
@@ -866,6 +907,7 @@ def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list
     findings.extend(check_modal_adhoc_scripts(root, scoped_files, diff_mode=diff_mode))
     findings.extend(check_miniflare_sync_proxy(root, scoped_files))
     findings.extend(check_no_github_approval_automation(root, scoped_files))
+    findings.extend(check_allocator_equivalence_proof_contract(root, scoped_files, diff_mode=diff_mode))
     return sorted(set(findings)), len(scoped_files)
 
 

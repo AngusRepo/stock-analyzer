@@ -40,6 +40,7 @@ ACTIVE_RUN_STATUSES = frozenset({'queued', 'in_progress', 'waiting', 'pending', 
 POSTREPIN_ALLOWED_PREFIXES = (
     'release_manifest_repinned:',
     'native_identity_inputs_changed:',
+    'allocator_equivalence_certificate_changed:',
 )
 ESBUILD_ENTRY = 'src/node-runner/nativePaperJobMain.ts'
 ESBUILD_LOCKFILE_KEY = 'node_modules/esbuild'

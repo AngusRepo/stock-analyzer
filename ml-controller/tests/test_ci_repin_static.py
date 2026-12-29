@@ -392,6 +392,73 @@ def test_g1_allocator_equivalence_certificate_match_mismatch_and_invalid(tmp_pat
     assert exc.value.code == 'static_identity_unparseable'
 
 
+def test_g1_allocator_equivalence_proof_report_required_and_verified(tmp_path: Path) -> None:
+    repo = _init_static_repo(tmp_path / 'proof-check')
+    a_sha = _sha(b'# alloc member\n')
+    policy_id = {'a.py': '9' * 64}
+    runtime_id = {'a.py': a_sha}
+    old_c = '1' * 40
+    new_c = '2' * 40
+    fixture_sha = '3' * 64
+
+    report_body = {
+        'schema_version': 'allocator-source-equivalence-proof-v1',
+        'generated_at': '2026-12-29T00:00:00+00:00',
+        'verdict': 'EQUIVALENT',
+        'gates': {'bit_exact': True, 'coverage_gate': True},
+        'old_commit': old_c,
+        'new_commit': new_c,
+        'evidence_fixture_sha256': fixture_sha,
+        'old_effective_policy_source_identity_digest': repin_static._canonical_json_sha256(policy_id),
+        'new_runtime_source_identity_digest': repin_static._canonical_json_sha256(runtime_id),
+        'diffs': [],
+        'certificate_written': 'ml-controller/services/allocator_source_equivalence.json',
+    }
+    receipt_sha = repin_static._canonical_json_sha256(
+        {k: v for k, v in report_body.items() if k not in ('generated_at', 'certificate_written')}
+    )
+    report_body['proof_receipt_sha256'] = receipt_sha
+
+    cert = {
+        'schema_version': 'allocator-source-equivalence-v1',
+        'scope': 'frozen_allocation_economics_unchanged',
+        'evidence_fixture_sha256': fixture_sha,
+        'proof_receipt_sha256': receipt_sha,
+        'old_commit': old_c,
+        'new_commit': new_c,
+        'policy_source_identity': policy_id,
+        'runtime_source_identity': runtime_id,
+    }
+    svc = repo / 'ml-controller' / 'services'
+    (svc / 'allocator_source_equivalence.json').write_text(json.dumps(cert, indent=2) + '\n', encoding='utf-8')
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-qm', 'cert without proof report')
+    # Missing proof report -> treated as NO cert (returns actual runtime hash)
+    h_missing = _git(repo, 'rev-parse', 'HEAD')
+    assert repin_static.static_source_identities(repo, h_missing)['allocator_source_identity'] == runtime_id
+
+    # Co-committed valid proof report -> resolves to policy_id
+    (svc / 'allocator_source_equivalence_proof.json').write_text(
+        json.dumps(report_body, indent=2) + '\n', encoding='utf-8',
+    )
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-qm', 'add valid proof report')
+    h_valid = _git(repo, 'rev-parse', 'HEAD')
+    assert repin_static.static_source_identities(repo, h_valid)['allocator_source_identity'] == policy_id
+
+    # Tampered commit or privacy leak (stock symbol key) -> treated as NO cert
+    leaked = {**report_body, 'extra': {'2330': 0.1}}
+    leaked['proof_receipt_sha256'] = repin_static._canonical_json_sha256(
+        {k: v for k, v in leaked.items() if k not in ('generated_at', 'certificate_written', 'proof_receipt_sha256')}
+    )
+    cert_leaked = {**cert, 'proof_receipt_sha256': leaked['proof_receipt_sha256']}
+    (svc / 'allocator_source_equivalence.json').write_text(json.dumps(cert_leaked, indent=2) + '\n', encoding='utf-8')
+    (svc / 'allocator_source_equivalence_proof.json').write_text(json.dumps(leaked, indent=2) + '\n', encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'leaked stock code in report')
+    h_leaked = _git(repo, 'rev-parse', 'HEAD')
+    assert repin_static.static_source_identities(repo, h_leaked)['allocator_source_identity'] == runtime_id
+
+
 def test_g2_static_native_rescore_and_retired_constants_strictness(tmp_path: Path) -> None:
     repo = _init_static_repo(tmp_path)
     head = _git(repo, 'rev-parse', 'HEAD')

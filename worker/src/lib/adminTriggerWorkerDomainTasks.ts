@@ -1846,24 +1846,68 @@ export function buildAdminWorkerDomainTaskMap(
         const { refreshUsdTwdRate } = await import('./usdTwdRate')
         const r = await refreshUsdTwdRate(c.env)
         if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
-      })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
-      const creditFreePromise = (async () => {
-        const { refreshCreditSpreadFree, summarizeCreditFreeResult } = await import('./creditSpreadFree')
-        const r = await refreshCreditSpreadFree(c.env)
+      })().catch((e) => console.warn('[usd-twd] refresh failed:', e instanceof Error ? e.name : typeof e)))
+      const proxyPromise = (async () => {
+        const { refreshHygIeiProxy } = await import('./creditSpreadFree')
+        return refreshHygIeiProxy(c.env)
+      })().catch(() => ({ status: 'failed' as const, reason: 'proxy_unexpected_error' }))
+      const { fetchAndStoreUSLeading } = await import('./usLeading')
+      let fredResult: import('./usLeading').FredHySpreadFetchResult | undefined
+      let fredDate: string | undefined
+      let fredNowMs: number | undefined
+      let signal: Awaited<ReturnType<typeof fetchAndStoreUSLeading>> = null
+      let premarketFailure: { error: unknown } | null = null
+      try {
+        signal = await fetchAndStoreUSLeading(c.env, {
+          onFredResult: (r, twDate, nowMs) => { fredResult = r; fredDate = twDate; fredNowMs = nowMs },
+        })
+        const { ensurePremarketEventChain } = await import('./premarketEventChain')
+        await ensurePremarketEventChain(c.env, twToday())
+      } catch (error) {
+        // Missing US quotes still fail this task, but only after this round's FRED outcome reached the homepage/alert.
+        if (!fredResult) throw error
+        premarketFailure = { error }
+      }
+      const creditFree = await (async () => {
+        const { finalizeCreditSpreadHomepage, summarizeCreditFreeResult } = await import('./creditSpreadFree')
+        const proxyResult = await proxyPromise
+        const todayTw = signal?.date ?? fredDate ?? twToday()
+        const nowMs = signal?.fetched_at && Number.isFinite(Date.parse(signal.fetched_at))
+          ? Date.parse(signal.fetched_at)
+          : (fredNowMs ?? Date.now())
+        const effectiveFred: import('./creditSpreadFree').CreditFredApiInput = fredResult
+          ?? (signal?.hy_source === 'fred_api' && signal.hy_spread != null && signal.hy_spread_chg != null && signal.source_times?.hy
+            ? {
+              data: {
+                value: signal.hy_spread,
+                prevValue: Math.round((signal.hy_spread - signal.hy_spread_chg) * 10_000) / 10_000,
+                observedAt: signal.source_times.hy,
+              },
+              source: 'fred_api',
+              reason: null,
+              attempts: 0,
+            }
+            : {
+              data: null,
+              source: 'none',
+              reason: 'fred_api_unavailable',
+              attempts: 0,
+            })
+        const r = await finalizeCreditSpreadHomepage(
+          c.env,
+          { todayTw, fred: effectiveFred, proxy: proxyResult },
+          { now: () => nowMs },
+        )
         const summary = summarizeCreditFreeResult(r)
         if (summary.oas !== 'ok' || summary.proxy !== 'ok') {
           console.warn('[credit-free] refresh:', summary.reasons.join(','))
         }
         return summary
       })().catch((e) => {
-        console.warn('[credit-free] refresh failed:', e)
+        console.warn('[credit-free] refresh failed:', e instanceof Error ? e.name : typeof e)
         return { oas: 'failed' as const, proxy: 'failed' as const, reasons: ['credit_free_unexpected_error'] }
       })
-      const { fetchAndStoreUSLeading } = await import('./usLeading')
-      const signal = await fetchAndStoreUSLeading(c.env)
-      const { ensurePremarketEventChain } = await import('./premarketEventChain')
-      await ensurePremarketEventChain(c.env, twToday())
-      const creditFree = await creditFreePromise
+      if (premarketFailure) throw premarketFailure.error
       return signal ? { ...signal, credit_free: creditFree } : { credit_free: creditFree }
     },
     adapt: async () => {

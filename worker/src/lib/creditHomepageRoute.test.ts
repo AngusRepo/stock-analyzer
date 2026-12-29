@@ -122,6 +122,7 @@ test('GET /risk: prior official HY OAS is labelled and unscored on a FRED failur
       { now: () => NOW_MS, sendDiscord: async () => delivered },
     )
     assert.equal(result.fredAlert, delivered ? 'sent' : 'send_failed')
+    assert.equal(await KV.get('credit:fred_failed:2026-12-09'), 'fred_http_503', 'the failure marker must not depend on the alert')
     assertStale(await readHomepage(env), noCredit)
   }
 })

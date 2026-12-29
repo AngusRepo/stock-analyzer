@@ -553,6 +553,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
         ("core.market_risk_mat.quality_readback", "core:read:9fa3b895988d99db", "MARKET_RISK_QUALITY_READBACK_PG_SQL"),
         ("core.market_risk_mat.stress_v2_by_date", "core:read:6d9ae12fd3c1da19", "MARKET_RISK_STRESS_V2_BY_DATE_PG_SQL"),
         ("core.market_risk_mat.drift_check_rows", "core:read:55fd707b1e039bf0", "MARKET_RISK_DRIFT_CHECK_ROWS_PG_SQL"),
+        ("core.market_risk_mat.qualified_rows", "core:read:b56b27f30797766e", "MARKET_RISK_QUALIFIED_ROWS_PG_SQL"),
         ("core.market_risk_mat.stress_v2_latest_date", "core:read:baf42e07f2aa0397", "MARKET_RISK_STRESS_V2_LATEST_DATE_PG_SQL"),
     ]
     for stmt_id, inv_key, pg_sym in mrm_map:

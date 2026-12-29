@@ -5315,7 +5315,8 @@ export const OTHER_CANONICAL_TWOII_SERIES_PG_SQL = `
     FROM market.canonical_market_index_daily
    WHERE symbol IN ($1, $2, $3) AND close > 10 AND close < 10000
    ORDER BY date DESC,
-            CASE WHEN source LIKE 'finlab.%' THEN 1 ELSE 0 END ASC,
+            CASE WHEN source IN ('tpex.openapi.tpex_index', 'TPEX OpenAPI tpex_index') THEN 2
+                 WHEN source LIKE 'finlab.%' THEN 1 ELSE 0 END ASC,
             CASE WHEN symbol = 'TWOII' THEN 1 ELSE 0 END ASC,
             symbol ASC,
             source ASC
@@ -5719,7 +5720,7 @@ export const OTHER_STRATEGY_SPEC_ACTIVE_PG_SQL = `
 export const OTHER_DAILY_REC_SECTOR_AGG_PG_SQL = `
   WITH eligible AS (
     SELECT COALESCE(NULLIF(TRIM(r.industry), ''), NULLIF(TRIM(r.sector), ''), NULLIF(TRIM(r.market_segment), ''), '未分類') AS sector,
-           r.symbol, r.score, r.chip_score, r.tech_score, r.signal, r.has_buy_signal, r.created_at
+           r.symbol, r.score, r.chip_score, r.tech_score, r.signal, r.has_buy_signal, r.created_at, r.id
       FROM core.daily_recommendations r
       LEFT JOIN core.stocks s ON s.id = r.stock_id
      WHERE r.date = $1
@@ -5732,7 +5733,7 @@ export const OTHER_DAILY_REC_SECTOR_AGG_PG_SQL = `
          ROUND(AVG(COALESCE(score, 0))::numeric, 3)::double precision AS avg_score,
          ROUND(AVG(COALESCE(chip_score, 0))::numeric, 3)::double precision AS avg_chip,
          ROUND(AVG(COALESCE(tech_score, 0))::numeric, 3)::double precision AS avg_tech,
-         string_agg(symbol, ',') AS symbols,
+         string_agg(symbol, ',' ORDER BY has_buy_signal ASC NULLS FIRST, score DESC NULLS LAST, id ASC) AS symbols,
          SUM(CASE WHEN signal IN ('BUY', 'STRONG_BUY') OR has_buy_signal = 1 THEN 1 ELSE 0 END)::bigint AS buy_signal_count,
          SUM(CASE WHEN signal = 'HOLD' THEN 1 ELSE 0 END)::bigint AS hold_count,
          MAX(created_at) AS generated_at
@@ -5889,7 +5890,7 @@ export function buildOtherFunnelItemsBySymbolsPgSql(symbolCount: number): string
          'l1_candidate_seed_after_overlay', 'strategy_pool_ml_queue',
          'strategy_pool_research_only', 'final_selection'
        )
-     ORDER BY symbol ASC, created_at ASC
+     ORDER BY symbol ASC, created_at ASC, stage ASC, id ASC
   `
 }
 

@@ -11,6 +11,7 @@
     "core.hmm_inputs.latest_date": "775168c33d191111c8ee17d4d0504fd44b051ea8789f2cb302ce9b8a991f6785",
     "core.hmm_inputs.risk_history": "2ea2a7e27255832fcb340b1f5c0faa3b9caae86f9844046e880344270cbe2d6b",
     "core.market_risk_mat.drift_check_rows": "a4fbb0c7d75ad4fbc74a242db7b717974edf52f6693e4a634e1182aa0c9f45e7",
+    "core.market_risk_mat.qualified_rows": "b10dfbb5fcd9ab4908178c10298c73c9e7e2f46de2b293dfb352b9879a1f02c7",
     "core.market_risk_mat.quality_by_date": "d4a8b8e4fc999495e59410478b20e5d48eeafce0cc1f6ab6c46e53517af8f8c1",
     "core.market_risk_mat.quality_readback": "3a98c992a6ec18afac36aef0dfdf804e1550f99596fd573f97b80341e7dee32b",
     "core.market_risk_mat.quality_upsert": "e470aee58ecf41c81802391d3e55267dc966e123c1ab02066fd1b83640dcd0f4",

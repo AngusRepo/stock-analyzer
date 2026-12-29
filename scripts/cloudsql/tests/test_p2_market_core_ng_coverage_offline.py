@@ -7,21 +7,21 @@ mutation guard tests (runs in CI WITHOUT PostgreSQL and WITHOUT `worker/node_mod
 Catches offline (without needing live PG16):
   1. 100% inventory accounting: EVERY `statement_key` in `scripts/cloudsql/all_sql_inventory.json`
      belonging to the 29 `955-ng` files (25 manifest + 4 deferred from 955-b3/955-b4) is EITHER
-     in the verified parity catalog (167/167 verifiable across 28 D1-connected files, expanded to
-     186 live parity pairs) OR explicitly tracked in `EXEMPT_NON_D1_LOCAL_SQLITE_STATEMENTS`
-     (10 in `native_paper_state.py` + 1 in `native_paper_bootstrap.py` = 11/11; total 178/178,
+     in the verified parity catalog (170/170 verifiable across 29 D1-connected files, expanded to
+     189 live parity pairs) OR explicitly tracked in `EXEMPT_NON_D1_LOCAL_SQLITE_STATEMENTS`
+     (10 in `native_paper_state.py` + 1 in `native_paper_bootstrap.py` = 11/11; total 181/181,
      missing = 0, extra = 0, overlap = 0).
-  2. 100% live parity suite coverage: EVERY verified catalog `statement_id` (186/186) MUST
+  2. 100% live parity suite coverage: EVERY verified catalog `statement_id` (189/189) MUST
      appear in `test_p2_market_core_ng_parity_live.COVERED_STATEMENT_IDS` and be invoked in
      the live test source.
   3. SPEC concurrency rule #7 (SHA-256 lockfile): `p2_market_core_ng_parity_sha_lock.json`
      MUST match every `(d1_sql, pg_sql)` pair in the catalog; mutating ANY PG SQL or D1 SQL
      without re-running live PG16 parity FAILS RED!
   4. SPEC concurrency rule #5 (`lock` column): EVERY D1 write statement in `all_sql_inventory.json`
-     belonging to the 28 D1-connected `955-ng` files MUST have a non-empty `lock` and
+     belonging to the 29 D1-connected `955-ng` files MUST have a non-empty `lock` and
      `lock_rationale` (0 blank), and all non-`single_row` locks MUST exist verbatim in
      production code with `SET LOCAL lock_timeout = '5s'`.
-  5. Structural & semantic SQL parity across all 186 verified `955-ng` pairs (zero bare `rowid`,
+  5. Structural & semantic SQL parity across all 189 verified `955-ng` pairs (zero bare `rowid`,
      zero multi-arg `julianday(x, '-N days')`, zero duplicate JSON parsing on the same column,
      zero `sv_compat.sqlite_datetime('now'`, zero `SELECT *` on tables with PG `legacy_rowid`,
      `tg.tgenabled IN ('O', 'A')` + `tg.tgqual IS NULL` + empty `tgattr` on PG trigger verifier,
@@ -237,10 +237,10 @@ class TestP2MarketCoreBatchNgCoverageAndGuardsOffline(unittest.TestCase):
         extra = sorted(accounted - self.inventory_ng_keys)
         self.assertEqual(missing, [], f"Unaccounted Batch 955-ng inventory keys: {missing}")
         self.assertEqual(extra, [], f"Extra/stale Batch 955-ng keys: {extra}")
-        self.assertEqual(len(self.inventory_ng_keys), 178)
-        self.assertEqual(len(cat_keys), 167)
+        self.assertEqual(len(self.inventory_ng_keys), 181)
+        self.assertEqual(len(cat_keys), 170)
         self.assertEqual(len(exempt_keys), 11)
-        self.assertEqual(len(self.catalog), 186)
+        self.assertEqual(len(self.catalog), 189)
 
     def test_02_100_percent_live_parity_coverage_declared_and_invoked(self) -> None:
         cat_ids = set(self.catalog.keys())

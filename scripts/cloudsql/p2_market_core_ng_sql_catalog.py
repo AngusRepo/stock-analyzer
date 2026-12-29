@@ -70,6 +70,7 @@ BATCH_NG_FILES: tuple[str, ...] = (
     "ml-controller/services/r33_serving_inputs.py",
     "ml-controller/services/pit_sector_alpha.py",
     "ml-controller/services/recommendation_service.py",
+    "ml-controller/services/hmm_v4_inputs.py",
 )
 
 EXEMPT_LOCAL_SQLITE_ONLY_FILES: tuple[str, ...] = (
@@ -687,7 +688,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
 
     # 3. worker/src/lib/usLeading.ts (1)
     add_static_ts("worker/src/lib/usLeading.ts", [
-        ("market.us_leading.upsert", "market:write:7f5d130915880250", "market", ("market",), "UPSERT_US_MARKET_SIGNALS_PG_SQL", "write"),
+        ("market.us_leading.upsert", "market:write:94626c0e4c2ea9d4", "market", ("market",), "UPSERT_US_MARKET_SIGNALS_PG_SQL", "write"),
     ])
 
     # 4. worker/src/lib/paperTwiiMark.ts (2)
@@ -1561,6 +1562,13 @@ _run_ts_builder(rel, "buildConsecutiveAttentionBySymbolsSql", {"symbolCount": 2,
         d1["core:write:d1a1c3e5f411f388"].replace("{placeholders}", "?,?"),
         fns["build_delete_stale_recommendation_rows_pg_sql"](2),
     )
+
+    # 29. ml-controller/services/hmm_v4_inputs.py (3)
+    add_static_py("ml-controller/services/hmm_v4_inputs.py", [
+        ("market.hmm_v4_inputs.prices", "market:read:0450a4a4fe254690", "market", ("market",), "HMM_V4_PRICES_PG_SQL", "read"),
+        ("market.hmm_v4_inputs.sessions", "market:read:7dba9dd2bda75443", "market", ("market",), "HMM_V4_SESSIONS_PG_SQL", "read"),
+        ("market.hmm_v4_inputs.trading_day", "market:read:c0c6a72206547ba5", "market", ("market",), "HMM_V4_TRADING_DAY_PG_SQL", "read"),
+    ])
 
     return pairs
 

@@ -30,8 +30,8 @@
       },
       {
         "file": "ml-controller/services/model_artifact_registry.py",
-        "statements": 25,
-        "writes": 14,
+        "statements": 31,
+        "writes": 16,
         "needs_lock": 0,
         "manual": 9
       },
@@ -104,6 +104,13 @@
         "writes": 2,
         "needs_lock": 0,
         "manual": 3
+      },
+      {
+        "file": "ml-controller/services/r33_switch.py",
+        "statements": 6,
+        "writes": 1,
+        "needs_lock": 0,
+        "manual": 0
       }
     ],
     "954-b2": [
@@ -1664,7 +1671,7 @@
       },
       {
         "file": "worker/src/lib/marketRiskMaterialization.ts",
-        "statements": 10,
+        "statements": 11,
         "writes": 4,
         "needs_lock": 0,
         "manual": 0
@@ -2393,6 +2400,13 @@
         "file": "ml-controller/services/sector_flow_pit_history.py",
         "statements": 6,
         "writes": 1,
+        "needs_lock": 0,
+        "manual": 0
+      },
+      {
+        "file": "ml-controller/services/hmm_v4_inputs.py",
+        "statements": 3,
+        "writes": 0,
         "needs_lock": 0,
         "manual": 0
       }

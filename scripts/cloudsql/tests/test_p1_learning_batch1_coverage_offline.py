@@ -306,7 +306,7 @@ class TestP1LearningBatch1CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(sorted(catalog_keys - inv_keys), [], "Extra statements in Batch 1 catalog")
         self.assertEqual(sorted(catalog_keys - covered_keys), [], "Batch 1 catalog statements missing from live parity suite")
         self.assertEqual(sorted(covered_keys - catalog_keys), [], "Stale statement_keys in live parity suite")
-        self.assertEqual(len(catalog_keys), 137)
+        self.assertEqual(len(catalog_keys), 149)
         self.assertEqual(len(self.variants), 7)
         self.assertEqual(len(self.locks), 17)
 
@@ -354,7 +354,7 @@ class TestP1LearningBatch1CoverageAndGuardsOffline(unittest.TestCase):
             for spec in specs:
                 self.assertIn(_parse_order_items(spec.pg_sql)[-1], _UNIQUE_TIE_BREAKS, spec.symbol)
 
-    def test_all_137_plus_variants_pass_offline_structural_and_semantic_guards(self) -> None:
+    def test_all_149_plus_variants_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for sk, spec in sorted({**self.catalog, **self.variants}.items()):
             errs = validate_batch1_dual_sql_pair(spec, self.learning_schema)

@@ -4,7 +4,7 @@ parity, PG catalog/trigger verifier proofs, Seq Scan + heap-perturbation tie-bre
 live SQL mutation RED proofs, 2-connection PG16 concurrency race proofs (BOTH orderings +
 lock-drop RED across ALL 8 non-`single_row` lock families), and SHA-256 lockfile verification.
 
-Covers 100% (186/186) of cataloged pairs across all 28 D1-connected `955-ng` files
+Covers 100% (189/189) of cataloged pairs across all 29 D1-connected `955-ng` files
 (zero copy-pasted SQL; every SQL & lock statement is extracted directly from production files).
 
 Run against an isolated ephemeral PG16 instance with `LC_COLLATE='C'` and DB name matching
@@ -52,6 +52,10 @@ SHA_LOCK_PATH = CLOUDSQL_DIR / "p2_market_core_ng_parity_sha_lock.json"
 
 COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
     {
+        # 29. hmm_v4_inputs.py (3)
+        "market.hmm_v4_inputs.prices",
+        "market.hmm_v4_inputs.sessions",
+        "market.hmm_v4_inputs.trading_day",
         # 1. news.ts (1)
         "market.news.insert_crawled",
         # 2. newsEvidence.ts (1)
@@ -1002,10 +1006,24 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
             verify_params=["2026-06-01"],
             clock_columns=("created_at",),
             json_columns=("source_times",),
+            rollback_after=False,
+        )
+        # PR #1002: a rerun without HY data keeps the stored hy_spread / hy_spread_chg.
+        self._run_catalog_case(
+            "market.us_leading.upsert",
+            ["2026-06-01", 5001.0, 0.01, 4950.0, 160.0, 0.02, 0.05, 5300.0, 0.005, 104.0, -0.002,
+             None, None, 14.5, "bullish", "2026-05-31", "2026-06-01 05:00:00", '{"src":"yf"}'],
+            verify_d1_sql="SELECT date, sox_close, hy_spread, hy_spread_chg FROM us_market_signals WHERE date = ? AND hy_spread IS NOT NULL",
+            verify_pg_sql="SELECT date, sox_close, hy_spread, hy_spread_chg FROM market.us_market_signals WHERE date = $1 AND hy_spread IS NOT NULL",
+            verify_params=["2026-06-01"],
         )
         # 4. paperTwiiMark.ts
         self._run_catalog_case("core.paper_twii_mark.market_risk", ["2026-06-01"])
         self._run_catalog_case("market.paper_twii_mark.canonical_index", ["2026-06-01"])
+        # 29. hmm_v4_inputs.py
+        self._run_catalog_case("market.hmm_v4_inputs.prices", ["twse.mi_5mins_hist.official", "2026-05-28", "2026-06-01"])
+        self._run_catalog_case("market.hmm_v4_inputs.sessions", ["2026-05-29", "2026-06-01"])
+        self._run_catalog_case("market.hmm_v4_inputs.trading_day", ["2026-05-29"])
         # 5. ohlcvTradePlanLevels.ts
         self._run_catalog_case("market.ohlcv_trade_plan.prices_2", [1, 2, "2026-06-01"])
         self._run_catalog_case("core.ohlcv_trade_plan.stocks_2", ["2330", "2317"])

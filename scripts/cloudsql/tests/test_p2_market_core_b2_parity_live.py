@@ -662,6 +662,21 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
         self._run_case("core.other.system_active_stocks_count")
         self._run_case("core.other.daily_rec_signal_counts", (d0, json.dumps(["2330", "2317"])))
         self._run_case("core.other.daily_rec_sector_agg", (d0,), aggregate_float_columns=("avg_score", "avg_chip", "avg_tech"))
+        # Three symbols in one sector: the page shows the first four, so the list order must match D1.
+        _seed_both(
+            self.scons["core"], self.pg_conn, "core", "daily_recommendations",
+            ["id", "date", "stock_id", "symbol", "name", "industry", "rank", "score", "signal", "confidence",
+             "reason", "has_buy_signal", "market_segment", "score_components"],
+            [
+                (901, "2026-11-02", 10, "2330", "TSMC", "IC Foundry", 1, 90.0, "BUY", 0.8, "r", 1, "TWSE", '{"version":"score_v2"}'),
+                (902, "2026-11-02", 20, "2317", "HonHai", "IC Foundry", 2, 70.0, "HOLD", 0.6, "r", 0, "TWSE", '{"version":"score_v2"}'),
+                (903, "2026-11-02", 30, "2454", "MTK", "IC Foundry", 3, 80.0, "HOLD", 0.7, "r", 0, "TWSE", '{"version":"score_v2"}'),
+            ],
+        )
+        self._run_case(
+            "core.other.daily_rec_sector_agg", ("2026-11-02",),
+            aggregate_float_columns=("avg_score", "avg_chip", "avg_tech"), clock_columns=("generated_at",),
+        )
         self._run_case("core.other.daily_rec_count_for_date", (d0,))
         self._run_case("core.other.daily_rec_prev_date", (d0,))
         self._run_case("core.other.daily_rec_rows_card", (d0,))
@@ -1184,6 +1199,8 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
             [
                 (1, "fr_1", d0, "2330", "TSMC", "l1_candidate_seed_after_overlay", "selected", "pass", 80.0, 88.5, 1, "{}", f"{d0} 11:01:00"),
                 (2, "fr_1", d0, "2317", "HonHai", "layer3_formal_ml_gate", "drop", "low_ev", 72.0, 68.0, 2, "{}", f"{d0} 11:02:00"),
+                # Same symbol and second as id 1: D1 lists the earlier stage name first.
+                (3, "fr_1", d0, "2330", "TSMC", "buzz_evidence", "pass", "ok", 80.0, 80.0, 1, "{}", f"{d0} 11:01:00"),
             ],
         )
 
@@ -1709,24 +1726,24 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
             mut_rc = [r for r in _pg_seqscan_query(rc_mut_sql, rc_params) if r[0] == test_date]
             self.assertEqual(mut_rc[0][6], "ndc.fallback", f"Expected mutated regime_context heap flip, got {mut_rc}")
 
-            # 2. canonical_twoii_series: UPDATE fallback tpex row so its heap ctid moves AFTER finlab
+            # 2. canonical_twoii_series: UPDATE the finlab row so its heap ctid moves AFTER the official tpex row
             twoii_spec = CATALOG["market.other.canonical_twoii_series"]
             twoii_params = ("TWOII", "OTC", "TPEX")
             before_twoii = [r for r in _pg_seqscan_query(twoii_spec.pg_sql, twoii_params) if r[0] == test_date]
             with pg.cursor() as cur:
                 cur.execute(
                     "UPDATE market.canonical_market_index_daily SET lineage_json = '{\"touched\":1}' "
-                    "WHERE date = %s AND symbol = 'TWOII' AND source = 'tpex.openapi.tpex_index'",
+                    "WHERE date = %s AND symbol = 'TWOII' AND source = 'finlab.etl.finlab_tw_stock_market_ind'",
                     (test_date,),
                 )
             pg.commit()
             after_twoii = [r for r in _pg_seqscan_query(twoii_spec.pg_sql, twoii_params) if r[0] == test_date]
             self.assertEqual(before_twoii, after_twoii)
             # Caller buildIndexSnapshot() uses byDate.set(date, point) -> LAST row per date wins!
-            self.assertEqual(after_twoii[-1][1], 251.25)
+            self.assertEqual(after_twoii[-1][1], 250.10)  # official TPEX, as D1 shows
             twoii_mut_sql = twoii_spec.pg_sql.split("ORDER BY")[0] + "ORDER BY date DESC LIMIT 30"
             mut_twoii = [r for r in _pg_seqscan_query(twoii_mut_sql, twoii_params) if r[0] == test_date]
-            self.assertEqual(mut_twoii[-1][1], 250.10, f"Expected mutated TWOII heap flip to fallback, got {mut_twoii}")
+            self.assertEqual(mut_twoii[-1][1], 251.25, f"Expected mutated TWOII heap flip to finlab, got {mut_twoii}")
 
             # 3 & 4. canonical_txf_day_series & canonical_txf_night_series: UPDATE fallback taifex row
             for sid, session, expected_primary, expected_fallback in (

@@ -213,14 +213,14 @@ class TestP2CoreBatch1CoverageAndGuardsOffline(unittest.TestCase):
         # F2: design_change_required statements MUST NOT be counted as parity-verified
         self.assertEqual(sorted(verified_inv_keys & design_change_keys), [])
         self.assertEqual(len(design_change_keys), 2)
-        self.assertEqual(len(verified_inv_keys), 79)
+        self.assertEqual(len(verified_inv_keys), 80)
 
         accounted = verified_inv_keys | design_change_keys
         missing = sorted(self.inventory_batch1_keys - accounted)
         extra = sorted(accounted - self.inventory_batch1_keys)
         self.assertEqual(missing, [], f"Inventory statement_keys missing from Batch 1 accounting: {missing}")
         self.assertEqual(extra, [], f"Stale inventory statement_keys in Batch 1 accounting: {extra}")
-        self.assertEqual(len(self.inventory_batch1_keys), 81)
+        self.assertEqual(len(self.inventory_batch1_keys), 82)
 
     def test_100_percent_catalog_coverage_in_live_parity_suite(self) -> None:
         catalog_ids = set(self.catalog.keys())
@@ -229,7 +229,7 @@ class TestP2CoreBatch1CoverageAndGuardsOffline(unittest.TestCase):
         extra = sorted(covered_ids - catalog_ids)
         self.assertEqual(missing, [], f"Batch 1 statements missing from live parity suite: {missing}")
         self.assertEqual(extra, [], f"Stale statement_ids in live parity suite: {extra}")
-        self.assertEqual(len(catalog_ids), 84)
+        self.assertEqual(len(catalog_ids), 85)
 
         live_src = (TESTS_DIR / "test_p2_core_batch1_parity_live.py").read_text(encoding="utf-8")
         for stmt_id in sorted(catalog_ids):

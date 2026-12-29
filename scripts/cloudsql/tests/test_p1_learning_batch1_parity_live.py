@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Card #954 (P1 learning Phase 1 Batch 1): Live SQLite vs PostgreSQL 16
-row-by-row & column-by-column parity test suite covering 100% of ALL 137
+row-by-row & column-by-column parity test suite covering 100% of ALL 149
 Batch 1 inventory statements + 7 secondary dynamic variants + guard-abort
 negative tests + F2 full-row all-column write verification & 3-scenario
 ON CONFLICT tests + F3 live validate_assessment_schema(engine='pg') trigger
@@ -56,7 +56,7 @@ LOCKS = load_batch1_lock_sql(REPO_ROOT)
 LEARNING_SCHEMA = load_domain_schema("learning", REPO_ROOT / "worker/domain-schemas/learning.sql")
 LOCKFILE_PATH = CLOUDSQL_DIR / "p1_learning_batch1_parity_sha_lock.json"
 
-# Declarative manifest of all 137 Batch 1 inventory statement_keys exercised live.
+# Declarative manifest of all 149 Batch 1 inventory statement_keys exercised live.
 COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
     {
         # 1. worker/src/lib/strategyEvidenceProfilesRead.ts (10)
@@ -160,7 +160,7 @@ COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
         "learning:read:a9acfb9ca7842258",
         "learning:read:9e995ce29ac2e009",
         "learning:read:3215a09e172a3efa",
-        # 11. ml-controller/services/model_artifact_registry.py (25)
+        # 11. ml-controller/services/model_artifact_registry.py (31)
         "learning:write:156c81c2d5ea1841",
         "learning:read:6c035e1ab8540918",
         "learning:read:b5e00bd52e13cd7f",
@@ -186,6 +186,19 @@ COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
         "learning:write:8b730ded3149c9ab",
         "learning:read:4ab02a23c11bd174",
         "learning:read:0f692a491040ed10",
+        "learning:read:24f0bad211332ba7",
+        "learning:read:5d0a8cbd6829f661",
+        "learning:read:c052cdcf806e84ca",
+        "learning:read:dca8bdd0b00f7db4",
+        "learning:write:0612d80e6e927126",
+        "learning:write:26dbdee01bf7f992",
+        # 14. ml-controller/services/r33_switch.py (6)
+        "learning:read:445a9c8013323407",
+        "learning:read:c304b44a97926648",
+        "learning:read:fb4615e87d9ab5f6",
+        "learning:read:3fa62a1a6d995454",
+        "learning:read:f517af6ba2b9e143",
+        "learning:write:18e8f942a038ecd0",
         # 12. ml-controller/services/paired_nav_sequential_state.py (14)
         "system_meta:read:5c4df9e429216c54",
         "system_meta:read:8efcdc0f6a727a35",
@@ -1362,6 +1375,70 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
         self._run_key("learning:read:4ab02a23c11bd174", (promoted_at, "LightGBM", "XGBoost"), ordered=False)
         self._run_key("learning:read:0f692a491040ed10")
 
+        # [26]..[29] precheck_active8_ensemble_bundle_promotion reads
+        self._run_key("learning:read:24f0bad211332ba7")
+        self._run_key("learning:read:5d0a8cbd6829f661", ("ens-2",))
+        self._run_key("learning:read:c052cdcf806e84ca", ("LightGBM", "XGBoost"), ordered=False)
+        self._run_key(
+            "learning:read:dca8bdd0b00f7db4",
+            ("LightGBM:v2:oof_full_fit_release", "XGBoost:v2:oof_full_fit_release"),
+            ordered=False,
+        )
+        # [30]..[31] reinstate=True: the state guard decides, so run a matching and a non-matching row
+        for record, params in (
+            (True, ("LightGBM:v2:oof_full_fit_release", "tr-a8-2")),
+            (False, ("TabM:v2:immutable_test", "tr-a8-2")),
+        ):
+            self._run_key(
+                "learning:write:0612d80e6e927126",
+                params,
+                verify_table="model_artifact_registry",
+                clock_columns=("updated_at",),
+                record_key=record,
+            )
+        for record, params in ((True, ("ens-1", "tr-a8-1")), (False, ("ens-2", "tr-a8-2"))):
+            self._run_key(
+                "learning:write:26dbdee01bf7f992",
+                params,
+                verify_table="active8_ensemble_artifacts_v1",
+                clock_columns=("updated_at",),
+                record_key=record,
+            )
+        # Leave one production ensemble, as before the reinstate cases.
+        self._run_key(
+            "learning:write:7e4dfdda25cd6a55",
+            ("ens-2",),
+            verify_table="active8_ensemble_artifacts_v1",
+            clock_columns=("updated_at",),
+            record_key=False,
+        )
+
+        # r33_switch.py
+        self._run_key("learning:read:445a9c8013323407")
+        self._run_key("learning:read:c304b44a97926648", ("ens-1",))
+        self._run_key("learning:read:3fa62a1a6d995454")
+        self._run_key("learning:read:f517af6ba2b9e143", ("tr-a8-2",))
+        _seed_both(
+            self.scon, self.pg_conn, "active8_ensemble_artifacts_v1",
+            (
+                "artifact_id", "cohort_id", "training_run_id", "knowledge_cutoff_date",
+                "schema_version", "payload_json", "payload_checksum", "base_artifact_set_checksum",
+                "validation_decision", "validation_json", "archive_uri", "state", "production_effect",
+                "created_at", "updated_at",
+            ),
+            (("ens-unwind", "coh-3", "tr-a8-3", "2026-12-23", "active8-oof-ensemble-serving-artifact-v1", "{}", _h64("6"), _h64("7"), "PASS", "{}", "gs://b/ens3.json", "candidate", 0, "2026-12-23 00:00:00", "2026-12-23 00:00:00"),),
+        )
+        self._run_key("learning:read:fb4615e87d9ab5f6", ("ens-unwind",))
+        # The candidate row goes; an archived row with the same call stays.
+        for record, artifact_id in ((True, "ens-unwind"), (False, "ens-1")):
+            self._run_key(
+                "learning:write:18e8f942a038ecd0",
+                (artifact_id,),
+                verify_table="active8_ensemble_artifacts_v1",
+                clock_columns=("updated_at",),
+                record_key=record,
+            )
+
     def test_09_paired_nav_sequential_state_f3_and_population(self) -> None:
         import psycopg  # type: ignore[import-not-found]
 
@@ -2132,10 +2209,10 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
         self.scon.execute("ROLLBACK TO ties")
         self.scon.execute("RELEASE ties")
 
-    def test_11_all_137_catalog_and_7_variants_executed_and_sha_lock_verified(self) -> None:
+    def test_11_all_149_catalog_and_7_variants_executed_and_sha_lock_verified(self) -> None:
         self.assertEqual(sorted(set(CATALOG.keys()) - self.executed_keys), [])
         self.assertEqual(self.executed_keys, COVERED_STATEMENT_KEYS)
-        self.assertEqual(len(self.executed_keys), 137)
+        self.assertEqual(len(self.executed_keys), 149)
         self.assertEqual(self.executed_variants, set(VARIANTS.keys()))
         self.assertEqual(len(self.executed_variants), 7)
 

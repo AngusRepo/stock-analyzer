@@ -4432,6 +4432,52 @@ ACTIVE8_BUNDLE_PROMOTE_BASE_ARTIFACT_PG_SQL = f"""
        AND training_run_id = $2
 """
 
+# Reinstating an archived bundle (`reinstate=True`) keeps D1's extra state guard on both UPDATEs.
+ACTIVE8_BUNDLE_REINSTATE_BASE_ARTIFACT_PG_SQL = f"""
+    UPDATE learning.model_artifact_registry
+       SET state = 'production',
+           promotion_decision = 'active8_bundle_promoted',
+           approval_state = 'not_required',
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE artifact_id = $1
+       AND training_run_id = $2
+       AND state IN ('archived', 'production')
+"""
+
+ACTIVE8_BUNDLE_REINSTATE_ENSEMBLE_PG_SQL = f"""
+    UPDATE learning.active8_ensemble_artifacts_v1
+       SET state = 'production',
+           production_effect = 1,
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE artifact_id = $1
+       AND training_run_id = $2
+       AND state = 'archived'
+"""
+
+ACTIVE8_ENSEMBLE_POINTER_SINGLETON_PG_SQL = """
+    SELECT singleton_id, artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum,
+           promoted_at, promotion_reason, promotion_evidence_json
+      FROM learning.active8_ensemble_pointer_v1
+     WHERE singleton_id = 1
+"""
+
+ACTIVE8_ENSEMBLE_ARTIFACT_STATE_BY_ID_PG_SQL = (
+    "SELECT artifact_id, state, production_effect "
+    "FROM learning.active8_ensemble_artifacts_v1 WHERE artifact_id = $1"
+)
+
+
+def build_model_champion_pointers_by_models_pg_sql(count: int) -> str:
+    if count < 1:
+        raise ValueError("model_champion_pointers_by_models_empty")
+    slots = ", ".join(f"${i}" for i in range(1, count + 1))
+    return (
+        f"SELECT {_MODEL_CHAMPION_POINTER_COLS} "
+        f"FROM learning.model_champion_pointers WHERE model_name IN ({slots}) "
+        "ORDER BY model_name ASC"
+    )
+
+
 ACTIVE8_BUNDLE_RETIRE_HISTORY_PG_SQL = """
     UPDATE learning.model_champion_history
        SET retired_at = $1

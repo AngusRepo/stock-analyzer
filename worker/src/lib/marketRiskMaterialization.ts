@@ -381,5 +381,11 @@ export const MARKET_RISK_DRIFT_CHECK_ROWS_PG_SQL =
   'FROM core.market_risk_quality_v1 q LEFT JOIN core.market_risk_stress_v2 s ON s.date = q.date ' +
   'WHERE q.date >= $1 ORDER BY q.date ASC'
 
+export const MARKET_RISK_QUALIFIED_ROWS_PG_SQL =
+  'SELECT date, schema_version, status, known_score, upper_score, json, checksum ' +
+  'FROM core.market_risk_quality_v1 ' +
+  "WHERE schema_version = 'market-risk-quality-v1' AND status IN ('complete', 'bounded') " +
+  'AND known_score = upper_score AND known_score BETWEEN 0 AND 100 ORDER BY date ASC'
+
 export const MARKET_RISK_STRESS_V2_LATEST_DATE_PG_SQL =
   'SELECT MAX(date) AS date FROM core.market_risk_stress_v2'

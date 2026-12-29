@@ -90,6 +90,7 @@ CORE_STATEMENT_IDS: frozenset[str] = frozenset(
         "core.hmm_inputs.latest_date",
         "core.hmm_inputs.risk_history",
         "core.market_risk_mat.drift_check_rows",
+        "core.market_risk_mat.qualified_rows",
         "core.market_risk_mat.quality_by_date",
         "core.market_risk_mat.quality_readback",
         "core.market_risk_mat.quality_upsert",
@@ -493,6 +494,7 @@ class TestP2CoreBatch1LiveParity(unittest.TestCase):
         _run_catalog_case(self, self.core_runner, executed, "core.market_risk_mat.stress_v2_by_date", params=("2026-12-23",))
         _run_catalog_case(self, self.core_runner, executed, "core.market_risk_mat.drift_check_rows", params=("2026-12-20",))
         _run_catalog_case(self, self.core_runner, executed, "core.market_risk_mat.stress_v2_latest_date")
+        _run_catalog_case(self, self.core_runner, executed, "core.market_risk_mat.qualified_rows")
 
         # HMM core reads
         _run_catalog_case(self, self.core_runner, executed, "core.hmm_inputs.latest_date", params=("2026-12-24",))

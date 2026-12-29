@@ -23,9 +23,9 @@ Release-identity (`identity=reuse`) discipline:
   so this PR remains 100% `identity=reuse` (matching approved Batch 1 precedent).
 
 Known display-only numeric rounding difference (CR r1 S1):
-  PostgreSQL `ROUND(x::numeric, n)` uses banker's rounding (round half to even), whereas
-  SQLite `ROUND(x, n)` rounds half away from zero (e.g. `61/80 = 0.7625` -> 3 dp: PG `0.762`,
-  SQLite `0.763`; at 6 dp, max half-ULP boundary delta is `1e-6`). All `ROUND(...)` outputs
+  SQLite `ROUND(x, n)` works on the binary double, where `61/80 = 0.7625` sits just below the half and
+  rounds to `0.762` at 3 dp; PostgreSQL `ROUND(x::numeric, n)` rounds the exact decimal half away from
+  zero to `0.763`. At 6 dp the boundary delta is at most `1e-6`. All `ROUND(...)` outputs
   in `955-b2` (`other.ts` market breadth / summary / display aggregates) are UI display-only
   and never feed trading decisions or gate thresholds.
 """

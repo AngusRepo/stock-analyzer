@@ -2453,4 +2453,105 @@ def test_committed_source_deletion_release_manifest_passes_source_deletion_check
     }
 
 
+def test_prepare_bakes_r33_worker_unit_provenance_into_context_and_probe(tmp_path, monkeypatch):
+    """CR r3 S4 (mutation gap 2) + SPEC §14-15: release_build.prepare() bakes deploy_units
+    Worker-compatible SHAs into context/ml-controller/services/r33_worker_unit_provenance.json
+    and records the baked bytes' digest in probe-plan.json (NOT the empty committed placeholder)."""
+    remote = tmp_path / 'origin.git'
+    git(tmp_path, 'init', '-q', '--bare', str(remote))
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 't@t')
+    git(repo, 'config', 'user.name', 't')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    git(repo, 'remote', 'add', 'origin', str(remote))
+
+    native_manifest = {'execution_owner_version': 'native-paper-v1:' + 'f' * 64,
+                       'runtime_admission': admission.GRANT_PREFIX + 'r-g-20261224'}
+    nav_manifest = {'approved_sources': {'allocator_source_identity': {}, 'l3_inference_source_identity': {}}}
+    tsconfig = {'include': ['src/**/*.ts', 'src/**/*.d.ts'], 'exclude': ['src/**/*.test.ts', 'src/**/*.testSupport.ts']}
+    placeholder = {
+        'schema_version': 'r33-worker-unit-provenance-v1',
+        'controller_source_sha': None,
+        'worker_unit_compatible_shas': [],
+    }
+    placeholder_bytes = (json.dumps(placeholder, indent=2) + '\n').encode('utf-8')
+
+    write(repo, 'Dockerfile', 'FROM python:3.11-slim\nCOPY ml-controller/ /app/\nCOPY worker/ /worker/\n')
+    write(repo, '.dockerignore', '.git\n')
+    write(repo, 'ml-controller/requirements.txt', 'fastapi==0.121.0\n')
+    write(repo, 'ml-controller/constraints.txt', 'fastapi==0.121.0\n')
+    write(repo, 'ml-controller/services/native_paper_sandbox.py', NATIVE_HOST_SOURCE)
+    write(repo, 'ml-controller/services/native_execution_behavior_release.json', json.dumps(native_manifest))
+    write(repo, 'ml-controller/services/strategy_nav_source_release.json', json.dumps(nav_manifest))
+    write(repo, 'ml-controller/services/r33_worker_unit_provenance.json', placeholder_bytes.decode('utf-8'))
+    write(repo, 'ml-controller/services/worker_peer.py', 'VALUE = 1\n')
+    write(repo, 'worker/tsconfig.json', json.dumps(tsconfig))
+    write(repo, 'worker/src/index.ts', 'export const ok = 1\n')
+    write(repo, 'infra/gcp-scheduler-jobs.json', '{"jobs": []}\n')
+    write(repo, build.DEPENDENCY_MANIFEST_PATH, json.dumps({
+        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
+        'authorization': None,
+        'base': {'requirements_sha256': None, 'constraints_sha256': None},
+        'target': {'requirements_sha256': None, 'constraints_sha256': None},
+        'changes': {},
+        'advisories': [],
+    }))
+    write(repo, build.DELETION_MANIFEST_PATH, json.dumps({
+        'schema_version': build.DELETION_MANIFEST_SCHEMA,
+        'authorization': None,
+        'deletions': [],
+    }))
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'live worker+controller')
+    live_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+
+    # Controller-only follow-up commit (Worker unit untouched -> live_sha remains compatible!).
+    write(repo, 'ml-controller/services/worker_peer.py', 'VALUE = 2\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'controller only update')
+    head_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+
+    image_ref = controller_image_prefix(runtime_context.PROJECT) + '1' * 64
+    baseline = {'source_sha': live_sha, 'image': image_ref, 'service_spec_sha256': 's' * 64, 'jobs': {'j': 'v'}}
+    adm_dir = tmp_path / 'adm'
+    adm_dir.mkdir(parents=True, exist_ok=True)
+    (adm_dir / 'baseline.json').write_text(json.dumps(baseline), encoding='utf-8')
+    manifest_shas = {
+        name: admission.sha(git(repo, 'show', f'{head_sha}:ml-controller/services/{name}').encode('utf-8'))
+        for name in admission.MANIFESTS
+    }
+    (adm_dir / 'admission-receipt.json').write_text(json.dumps({
+        'mode': 'reuse',
+        'preparation_source_sha': head_sha,
+        'manifest_sha256': manifest_shas,
+        'native_owner': native_manifest['execution_owner_version'],
+        'native_bundle_sha256': None,
+        'new_key': native_manifest['runtime_admission'],
+    }), encoding='utf-8')
+
+    monkeypatch.setattr(build, 'runtime_baseline', lambda src, exp, live_authority_override=None: baseline)
+    monkeypatch.setattr(build, 'upload_coverage', lambda out, req: {'status': 'PASS', 'files': len(req), 'missing': []})
+
+    out_dir = tmp_path / 'out'
+    build.prepare(repo, adm_dir, out_dir, live_sha)
+
+    baked_path = out_dir / 'context/ml-controller/services/r33_worker_unit_provenance.json'
+    assert baked_path.exists()
+    baked_bytes = baked_path.read_bytes()
+    assert baked_bytes != placeholder_bytes
+    baked = json.loads(baked_bytes.decode('utf-8'))
+    assert baked['schema_version'] == 'r33-worker-unit-provenance-v1'
+    assert baked['controller_source_sha'] == head_sha
+    assert head_sha in baked['worker_unit_compatible_shas']
+    assert live_sha in baked['worker_unit_compatible_shas']
+
+    probe_plan = json.loads((out_dir / 'probe-plan.json').read_text(encoding='utf-8'))
+    assert probe_plan['runtime_files']['services/r33_worker_unit_provenance.json'] == admission.sha(baked_bytes)
+    assert probe_plan['runtime_files']['services/r33_worker_unit_provenance.json'] != admission.sha(placeholder_bytes)
+
+
 

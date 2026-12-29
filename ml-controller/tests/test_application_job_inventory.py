@@ -12,7 +12,7 @@ def _reviewed(name):
 def test_acceptance_discovers_omitted_live_consumers_independently():
     image='asia-east1-docker.pkg.dev/project/repo/ml-controller@sha256:abc'
     rows={name:dict(image=image,source_sha='a'*40,**_reviewed(name)) for name in inventory.application_jobs()}
-    assert len(inventory.verify_inventory(controller_env={},live_jobs=rows,expected_image=image,expected_sha='a'*40))==10
+    assert len(inventory.verify_inventory(controller_env={},live_jobs=rows,expected_image=image,expected_sha='a'*40))==11
     rows['forgotten-job']=dict(image=image,source_sha='a'*40)
     with pytest.raises(ValueError,match='unreviewed_application_job:forgotten-job'):
         inventory.verify_inventory(controller_env={},live_jobs=rows,expected_image=image,expected_sha='a'*40)

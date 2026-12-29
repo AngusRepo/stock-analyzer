@@ -116,7 +116,7 @@ def _reset_cache_and_env(monkeypatch):
 
 def test_single_source_inventory_and_dockerfile_copy() -> None:
     names = _load_inventory_names()
-    assert len(names) == 10
+    assert len(names) == 11
     assert dc._load_application_jobs() == names
     dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY tools/application_job_inventory.py /app/tools/application_job_inventory.py" in dockerfile
@@ -141,7 +141,7 @@ def test_snapshot_all_aligned_and_sanitized() -> None:
     assert snap["read_at"] == "2026-12-15T07:00:00Z"
     assert snap["controller"] == {"source_sha": CTRL_SHA}
     assert snap["aligned"] is True
-    assert len(snap["jobs"]) == 10
+    assert len(snap["jobs"]) == 11
     assert [j["name"] for j in snap["jobs"]] == list(names)
     assert [m["app"] for m in snap["modal"]] == ["stockvision-ml", "stockvision-strategy-mining"]
     assert sorted(modal_calls) == ["stockvision-ml", "stockvision-strategy-mining"]
@@ -317,38 +317,38 @@ def test_snapshot_300s_cache_reads_once_within_ttl_and_refreshes_jobs_while_cach
 
     t0 = dt.datetime(2026, 12, 15, 7, 0, 0, tzinfo=dt.timezone.utc)
     s1 = dc.snapshot(now=t0, jobs_client=fake_jobs, modal_reader=counting_modal)
-    assert len(fake_jobs.calls) == 10
+    assert len(fake_jobs.calls) == 11
     assert modal_count == 2
     assert s1["aligned"] is True
 
     # Within 300 s -> overall snapshot cached, zero additional upstream reads.
     s2 = dc.snapshot(now=t0 + dt.timedelta(seconds=299), jobs_client=fake_jobs, modal_reader=counting_modal)
-    assert len(fake_jobs.calls) == 10
+    assert len(fake_jobs.calls) == 11
     assert modal_count == 2
     assert s2["read_at"] == s1["read_at"]
 
     # At 5 m, 15 m, and 29m59s -> jobs refresh every 5 m, but Modal stays cached for 30 m (0 extra calls).
     s3 = dc.snapshot(now=t0 + dt.timedelta(seconds=300), jobs_client=fake_jobs, modal_reader=counting_modal)
-    assert len(fake_jobs.calls) == 20
+    assert len(fake_jobs.calls) == 22
     assert modal_count == 2
     assert s3["read_at"] == "2026-12-15T07:05:00Z"
     assert s3["aligned"] is True
 
     s4 = dc.snapshot(now=t0 + dt.timedelta(seconds=1500), jobs_client=fake_jobs, modal_reader=counting_modal)
-    assert len(fake_jobs.calls) == 30
+    assert len(fake_jobs.calls) == 33
     assert modal_count == 2
     assert s4["read_at"] == "2026-12-15T07:25:00Z"
     assert s4["aligned"] is True
 
     # At 29m59s -> still inside both the 5m snapshot TTL (since 25m) and 30m Modal TTL.
     s4b = dc.snapshot(now=t0 + dt.timedelta(seconds=1799), jobs_client=fake_jobs, modal_reader=counting_modal)
-    assert len(fake_jobs.calls) == 30
+    assert len(fake_jobs.calls) == 33
     assert modal_count == 2
     assert s4b["read_at"] == "2026-12-15T07:25:00Z"
 
     # At >= 1800 s (30 m, 5 m after s4) -> Modal cache expires and reads once more.
     s5 = dc.snapshot(now=t0 + dt.timedelta(seconds=1800), jobs_client=fake_jobs, modal_reader=counting_modal)
-    assert len(fake_jobs.calls) == 40
+    assert len(fake_jobs.calls) == 44
     assert modal_count == 4
     assert s5["read_at"] == "2026-12-15T07:30:00Z"
     assert s5["aligned"] is True

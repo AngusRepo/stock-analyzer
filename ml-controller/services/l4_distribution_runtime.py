@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import math
+import time
 import numpy as np
 
 from services.l4_distribution import MODELS, OWNER, SCHEMA, digest, finite, features, predict, validate_bundle
@@ -294,6 +295,9 @@ def prepare_replay_day_context(recommendations, policy, *, return_history):
     and no `evidence_sink`). Every computation is identical to `run()` and numpy arrays
     are marked read-only so no arm can mutate shared state.
     """
+    from services.l4_opb_replay_timing import current_day_timing
+    _timing = current_day_timing()
+    _t_prep = time.perf_counter() if _timing is not None else 0.0
     runtime = policy.get('runtime') or {}
     if not is_v2(policy):
         raise ValueError('l4_distribution_shared_context_not_admitted')
@@ -404,11 +408,18 @@ def prepare_replay_day_context(recommendations, policy, *, return_history):
     for arr in (covariance, trade_uncertainty, buy_extra, sell_extra):
         arr.setflags(write=False)
     from services.l4_allocation_contract import full_l3_attribution
+    if _timing is not None:
+        _t_attr = time.perf_counter()
+        _timing.build_model_s += _t_attr - _t_prep
+    else:
+        _t_attr = 0.0
     attribution = full_l3_attribution(
         by_symbol, predictions, outputs, feature_rows,
         model_feature_names=bundle['model']['feature_names'] if r33_bundle else bundle['model']['recipe']['names'],
         unavailable=unavailable,
         utility_semantic=R33_UTILITY if r33_bundle else 'five_session_gross_decimal')
+    if _timing is not None:
+        _timing.post_calc_s += time.perf_counter() - _t_attr
     return {
         'signal_date': signal_date,
         'l3_identity': identity,
@@ -475,6 +486,10 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     from services.l3_equal_weight_bundle import UTILITY_SEMANTIC as R33_UTILITY
     from services.l4_allocation_contract import risk_groups, full_l3_attribution
     from services.l4_sealed_execution import execution_inputs, seal_execution_evidence, aligned_covariance
+    from services.l4_opb_replay_timing import current_day_timing
+    _timing = current_day_timing()
+    _t_run_start = time.perf_counter() if _timing is not None else 0.0
+    _milp_before = _timing.highs_milp_s if _timing is not None else 0.0
     if shared_day_context is not None:
         if (shared_day_context['signal_date'] != signal_date
                 or shared_day_context['l3_identity'] != identity
@@ -574,6 +589,11 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         for i, symbol in enumerate(symbols):
             if symbol in forbidden and result['weights'][symbol] > current[i] + WEIGHT_SUPPORT:
                 raise ValueError('l4_plan_selected_non_executable:' + symbol)
+        if _timing is not None:
+            _t_post_start = time.perf_counter()
+            _timing.build_model_s += max(0.0, (_t_post_start - _t_run_start) - (_timing.highs_milp_s - _milp_before))
+        else:
+            _t_post_start = 0.0
         attribution = shared_day_context['attribution']
         rows = None if plan_only else deepcopy(recommendations)
     else:
@@ -767,6 +787,11 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         for i,symbol in enumerate(symbols):
             if symbol in forbidden and result['weights'][symbol]>current[i]+WEIGHT_SUPPORT:
                 raise ValueError('l4_plan_selected_non_executable:'+symbol)
+        if _timing is not None:
+            _t_post_start = time.perf_counter()
+            _timing.build_model_s += max(0.0, (_t_post_start - _t_run_start) - (_timing.highs_milp_s - _milp_before))
+        else:
+            _t_post_start = 0.0
         attribution=full_l3_attribution(by_symbol,predictions,outputs,feature_rows,
             model_feature_names=bundle['model']['feature_names'] if r33_bundle else bundle['model']['recipe']['names'],unavailable=unavailable,
             utility_semantic=R33_UTILITY if r33_bundle else 'five_session_gross_decimal')
@@ -821,6 +846,8 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         plan.update(strategy_role='B',strategy_mode=policy['operating_mode'])
         plan['plan_id']=digest({k:v for k,v in plan.items() if k!='plan_id'})
     if plan_only:
+        if _timing is not None:
+            _timing.post_calc_s += time.perf_counter() - _t_post_start
         return [{'_l4_portfolio_plan': plan}] if recommendations else []
     rank = {s:i+1 for i,s in enumerate(sorted(symbols,key=lambda s:(-result['weights'][s],s)))}
     for row in rows:
@@ -855,6 +882,8 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                        'effective_weights':result['weights'],'portfolio_plan':plan,
                        'candidate_symbols':symbols,'expected_return_owner':OWNER,
                        'inherited_state':{},'status':'allocated'})
+    if _timing is not None:
+        _timing.post_calc_s += time.perf_counter() - _t_post_start
     return rows
 
 

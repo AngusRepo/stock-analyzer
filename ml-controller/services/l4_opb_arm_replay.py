@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 import math
+import time
 
 from services.l4_distribution import digest
 from services.l4_opb_selection import (HORIZON_SESSIONS, LEDGER_SCHEMA, LEDGER_SCHEMA_V2, canonical_policy, market_proxy,
@@ -281,7 +282,12 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
         logger.error('[L4 OPB replay] %s rejected: %s %s', signal_date, reason, detail)
         return verdict('rejected', reason, row, detail)
 
+    from services.l4_opb_replay_timing import current_day_timing
+    timing = current_day_timing()
+    t_plan = time.perf_counter() if timing is not None else 0.0
     row, stored = first_formal_plan(paper, signal_date, entry)
+    if timing is not None:
+        timing.read_plan_s += time.perf_counter() - t_plan
     if row is None:
         # The entry session has closed (sessions is non-empty), so no plan can still
         # be created before its 09:00 deadline.
@@ -305,12 +311,17 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
     if not inputs['recommendations']:
         return verdict('not_applicable', 'empty_pool', row)
     recommendations = inputs['recommendations']
+    if timing is not None:
+        timing.n_recs = len(recommendations)
     # Integrity of the frozen day, independent of code or policy deployed since the plan:
     # the snapshot must hold exactly the inputs the plan decided on.
     recorded = (stored.get('opb') or {}).get('decision_inputs_digest')
     inputs_verified = recorded is not None
     if inputs_verified:
+        t_dig = time.perf_counter() if timing is not None else 0.0
         recomputed = decision_inputs_digest(recommendations, frozen, history, inputs.get('opb_reward_ledger'))
+        if timing is not None:
+            timing.input_digest_s += time.perf_counter() - t_dig
         if recorded != recomputed:
             return reject('input_digest_mismatch', row, {'recorded': recorded, 'recomputed': recomputed})
     if frozen_override is not None:
@@ -337,6 +348,8 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
             policy['artifact'] = deepcopy(artifact)
         shared_ctx = None
     chosen = (stored.get('opb') or {}).get('arm_id')
+    if timing is not None:
+        timing.solved = True
     # Every arm is solved: the chosen arm's solve is what verifies tonight's verdict.
     solved, failed = {}, {}
     for arm_id, arm_digest in arms:
@@ -405,6 +418,28 @@ def replay_day_v3(*, live, signal_date, business_date, paper, learning, market, 
     targets. `solve=False` (premarket) never reads them and returns `needs_solve`.
     frozen_override/artifact (cutover warm start only) rewrite the frozen day's
     L3 inputs and the bundle's declared label horizon; see l4_opb_cutover_warm_start."""
+    from services.l4_opb_replay_timing import day_timing_scope
+    n_arms = len((live.get('opb') or {}).get('arms') or ()) if isinstance(live, dict) else 0
+    with day_timing_scope(signal_date=signal_date, n_arms=n_arms) as timing:
+        try:
+            receipt = _replay_day_v3_inner(
+                live=live, signal_date=signal_date, business_date=business_date, paper=paper,
+                learning=learning, market=market, run=run, now=now, row_kind=row_kind,
+                frozen_override=frozen_override, score_source=score_source, artifact=artifact,
+                solve=solve, timing=timing,
+            )
+        except Exception:
+            timing.status = 'failed'
+            raise
+        if isinstance(receipt, dict):
+            timing.status = str(receipt.get('status') or 'unknown')
+            timing.rows_written = int(receipt.get('rows') or 0)
+            timing.sessions = int(receipt.get('sessions') or 0)
+        return receipt
+
+
+def _replay_day_v3_inner(*, live, signal_date, business_date, paper, learning, market, run, now,
+                         row_kind, frozen_override, score_source, artifact, solve, timing):
     from services.l4_numeric_contract import WEIGHT_SUPPORT
     proxy = market_proxy(live)
     sessions_all = market.query("SELECT date FROM canonical_market_daily WHERE stock_id=? AND source='finlab.price' "
@@ -471,8 +506,11 @@ def replay_day_v3(*, live, signal_date, business_date, paper, learning, market, 
                 kind_by_arm[arm_digest] = solved['row_kind']
     base_digest = dict(arms)['base']
     held = {s for t in targets.values() for s in t['weights']} | {proxy}
+    t_prices = time.perf_counter()
     prices = load_session_prices(held, sessions, query=market.query)
+    timing.read_prices_s += time.perf_counter() - t_prices
 
+    t_post = time.perf_counter()
     def priced(through):
         window = sessions[:through]
         out = {d: session_pieces(t['weights'], t['current'], sessions=window, prices=prices,
@@ -541,7 +579,10 @@ def replay_day_v3(*, live, signal_date, business_date, paper, learning, market, 
                     'plan_id': plan_id, 'replay_plan_id': target['replay_plan_id'],
                     'consistency': consistency_by_arm[arm_digest]}
             records.append({**body, 'payload_checksum': digest(body), 'materialized_at': materialized_at})
+    timing.post_calc_s += time.perf_counter() - t_post
+    t_write = time.perf_counter()
     _insert_v2(learning, records)
+    timing.write_insert_v2_s += time.perf_counter() - t_write
     kinds = {kind_by_arm[d] for _, d in arms}
     verdicts = {consistency_by_arm[d] for _, d in arms}
     receipt = {'status': 'materialized', 'rows': len(records), 'sessions': len(sessions),
@@ -668,23 +709,26 @@ def attach_daily_replay(config, business_date, *, clients=None, budget=None, dat
             dates = [d for d in dates if d not in queue] + sorted((d for d in dates if d in queue),
                                                                   key=lambda d: (queue[d], d))
         results, computed = {}, 0
-        for day in dates:
-            if computed >= budget:
-                results[day] = {'status': 'deferred_budget'}
-                continue
-            if deadline_seconds is not None and time.monotonic() - started >= deadline_seconds:
-                results[day] = {'status': 'deferred_deadline'}
-                continue
-            try:
-                results[day] = replay(live=live, signal_date=day, business_date=business_date,
-                                          paper=paper, learning=learning, market=market)
-            except Exception as exc:
-                logger.exception('[L4 OPB replay] %s failed', day)
-                results[day] = {'status': 'failed', 'error_type': type(exc).__name__, 'reason': str(exc)[:200],
-                                'transient': _transient_error(exc)}
-            # A cached v3 verdict is one primary-key read (v1 never has one).
-            if results[day]['status'] not in CHEAP_STATUSES and results[day].get('verdict') != 'cached':
-                computed += 1
+        from contextlib import nullcontext
+        from services.l4_opb_replay_timing import run_timing_scope
+        with (run_timing_scope() if is_v3(live) else nullcontext()):
+            for day in dates:
+                if computed >= budget:
+                    results[day] = {'status': 'deferred_budget'}
+                    continue
+                if deadline_seconds is not None and time.monotonic() - started >= deadline_seconds:
+                    results[day] = {'status': 'deferred_deadline'}
+                    continue
+                try:
+                    results[day] = replay(live=live, signal_date=day, business_date=business_date,
+                                              paper=paper, learning=learning, market=market)
+                except Exception as exc:
+                    logger.exception('[L4 OPB replay] %s failed', day)
+                    results[day] = {'status': 'failed', 'error_type': type(exc).__name__, 'reason': str(exc)[:200],
+                                    'transient': _transient_error(exc)}
+                # A cached v3 verdict is one primary-key read (v1 never has one).
+                if results[day]['status'] not in CHEAP_STATUSES and results[day].get('verdict') != 'cached':
+                    computed += 1
         failed = sorted(day for day, r in results.items() if r['status'] == 'failed')
         deferred = sorted(day for day, r in results.items() if r['status'].startswith('deferred_'))
         # Terminal, never retried, but reported on every run that scans the day.

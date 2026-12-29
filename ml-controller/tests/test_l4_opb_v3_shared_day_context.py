@@ -497,3 +497,128 @@ def test_shared_day_context_preserves_challenger_solve_failed_handling(monkeypat
     assert learning_new.query('SELECT * FROM l4_opb_arm_replay_v2 ORDER BY arm_digest, session_offset', []) == \
         learning_old.query('SELECT * FROM l4_opb_arm_replay_v2 ORDER BY arm_digest, session_offset', [])
 
+
+def test_b2_six_stage_timing_logs_emit_all_fields_without_symbols_weights_or_amounts(monkeypatch, caplog):
+    import logging
+
+    live = _live_policy(with_beta_arm=False)
+    snapshots = {dt: _day_snapshot(live, dt, seed=600 + i)[0] for i, dt in enumerate(SIGNAL_DAYS[:2])}
+    market, paper, make_learning = _make_dbs(live, snapshots)
+    monkeypatch.setattr(paired_nav_journal, 'read_snapshot', lambda _q, sid: snapshots[sid])
+
+    learning = make_learning()
+    config = {'l4Distribution': live}
+    with caplog.at_level(logging.INFO, logger='services.l4_opb_replay_timing'):
+        out = replay.attach_daily_replay(
+            config, '2026-10-20', clients={'paper': paper, 'learning': learning, 'market': market}
+        )
+    assert out['status'] == 'ok'
+    day_logs = [
+        json.loads(rec.getMessage().split('[L4 OPB replay timing] ', 1)[1])
+        for rec in caplog.records
+        if rec.getMessage().startswith('[L4 OPB replay timing] ')
+    ]
+    summary_logs = [
+        json.loads(rec.getMessage().split('[L4 OPB replay summary] ', 1)[1])
+        for rec in caplog.records
+        if rec.getMessage().startswith('[L4 OPB replay summary] ')
+    ]
+    assert len(day_logs) == 2
+    assert len(summary_logs) == 1
+
+    expected_day_keys = {
+        'signal_date', 'status', 'rows_written', 'sessions', 'n_arms', 'n_recs',
+        'snapshot_gz_bytes', 'openblas_num_threads',
+        'read_plan_ms', 'read_snapshot_d1_ms', 'read_snapshot_gcs_ms', 'read_snapshot_parse_ms',
+        'input_digest_ms', 'read_prices_ms', 'build_model_ms', 'highs_milp_ms', 'milp_calls',
+        'post_calc_ms', 'write_insert_v2_ms',
+        'day_wall_ms', 'day_cpu_ms', 'peak_rss_mb',
+    }
+    for payload in day_logs:
+        assert set(payload) == expected_day_keys
+        assert payload['status'] == 'materialized'
+        assert payload['rows_written'] == 20
+        assert payload['sessions'] == 5
+        assert payload['n_arms'] == 4
+        assert payload['n_recs'] == len(SYN_SYMBOLS)
+        assert payload['milp_calls'] >= 4
+        assert payload['build_model_ms'] >= 0.0
+        assert payload['highs_milp_ms'] >= 0.0
+        assert payload['post_calc_ms'] >= 0.0
+        assert payload['day_wall_ms'] > 0.0
+        assert payload['peak_rss_mb'] > 0.0
+        raw_text = json.dumps(payload)
+        for forbidden_token in (*SYN_SYMBOLS, 'weights', 'nav', 'available_cash', 'market_value'):
+            assert forbidden_token not in raw_text
+
+    summary = summary_logs[0]
+    assert set(summary) == {'run_wall_ms', 'days_solved', 'days_cached', 'days_total', 'openblas_num_threads', 'peak_rss_mb'}
+    assert summary['days_solved'] == 2 and summary['days_cached'] == 0 and summary['days_total'] == 2
+
+    # Second run hits cached rows: days_cached == 2, days_solved == 0
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger='services.l4_opb_replay_timing'):
+        out2 = replay.attach_daily_replay(
+            config, '2026-10-20', clients={'paper': paper, 'learning': learning, 'market': market}
+        )
+    assert out2['status'] == 'ok'
+    summary2 = [
+        json.loads(rec.getMessage().split('[L4 OPB replay summary] ', 1)[1])
+        for rec in caplog.records
+        if rec.getMessage().startswith('[L4 OPB replay summary] ')
+    ][0]
+    assert summary2['days_solved'] == 0 and summary2['days_cached'] == 2 and summary2['days_total'] == 2
+
+
+def test_parity_cli_emits_only_verdict_and_counts_without_symbols_or_weights(tmp_path):
+    import gzip
+    import importlib.util
+    from pathlib import Path
+
+    live = _live_policy(with_beta_arm=False)
+    cache_dir = tmp_path / 'cache'
+    (cache_dir / 'tabpack').mkdir(parents=True)
+    for i, dt in enumerate(SIGNAL_DAYS):
+        saved, frozen_policy, recs = _day_snapshot(live, dt, seed=700 + i)
+        doc = {
+            'inputs': {
+                'recommendations': recs,
+                'return_history': saved['payload']['content']['inputs']['return_history'],
+                'l4Distribution': frozen_policy,
+                'opb_reward_ledger': [],
+            }
+        }
+        (cache_dir / f'{dt}.json.gz').write_bytes(gzip.compress(json.dumps(doc).encode('utf-8')))
+
+    price_rows = []
+    for i, day in enumerate(CALENDAR):
+        price_rows.append({'stock_id': PROXY, 'date': day, 'source': 'finlab.price', 'adj_open': 100.0 + i, 'adj_close': 100.5 + i})
+        for j, sym in enumerate(SYN_SYMBOLS):
+            base = 50.0 + 10.0 * j + 0.4 * i * (1 if j % 2 == 0 else -0.5)
+            price_rows.append({'stock_id': sym, 'date': day, 'source': 'finlab.price', 'adj_open': base, 'adj_close': base + 0.3})
+    (cache_dir / 'prices.json.gz').write_bytes(gzip.compress(json.dumps({'rows': price_rows}).encode('utf-8')))
+    release_json = tmp_path / 'opb-v3-release.json'
+    release_json.write_text(json.dumps(live['opb']), encoding='utf-8')
+
+    tool_path = Path(__file__).resolve().parents[2] / 'tools' / 'verify_opb_v3_shared_day_parity.py'
+    spec = importlib.util.spec_from_file_location('verify_opb_v3_shared_day_parity', tool_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    report = mod.verify_parity(
+        cache_dir=cache_dir,
+        release_json=release_json,
+        dates=list(SIGNAL_DAYS),
+        business_date='2026-10-20',
+    )
+    assert report['verdict'] == 'IDENTICAL'
+    assert report['bit_identical'] is True
+    assert report['days_checked'] == 3
+    assert report['arms_per_day'] == 4
+    assert report['rows_checked'] == 60
+    assert report['mismatches'] == 0
+    assert report['receipt_mismatches'] == 0
+    raw = json.dumps(report)
+    for forbidden_token in (*SYN_SYMBOLS, 'weights', 'nav', 'market_value'):
+        assert forbidden_token not in raw
+
+

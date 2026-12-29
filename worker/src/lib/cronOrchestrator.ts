@@ -24,6 +24,10 @@ function twDateString() {
   return twNow().toISOString().slice(0, 10)
 }
 
+// ml-controller sits at min instances 0 at 07:15, so this probe is what cold-starts it. Cold starts were
+// measured at 22-43 s (62 s worst); same 120 s budget as the hmm-maintenance call (FG-11b).
+export const CONTROLLER_HEALTH_TIMEOUT_MS = 120_000
+
 async function probeMlController(env: Bindings): Promise<string> {
   if (!env.ML_CONTROLLER_URL) return 'ML-Controller:skip(no ML_CONTROLLER_URL)'
 
@@ -32,7 +36,7 @@ async function probeMlController(env: Bindings): Promise<string> {
     const res = await fetch(`${env.ML_CONTROLLER_URL}/health`, {
       method: 'GET',
       headers,
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(CONTROLLER_HEALTH_TIMEOUT_MS),
     })
     if (!res.ok) return `ML-Controller:fail(${res.status})`
     const health = await res.json().catch(() => null) as Record<string, unknown> | null

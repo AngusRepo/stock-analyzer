@@ -49,6 +49,24 @@ void (async () => {
     })
   }
 
+  // 1b. The probe itself cold-starts the controller (min instances 0): its budget must cover the measured 62 s worst case.
+  {
+    const originalTimeout = AbortSignal.timeout
+    const budgets: number[] = []
+    AbortSignal.timeout = (ms: number) => { budgets.push(ms); return originalTimeout.call(AbortSignal, ms) }
+    try {
+      await withMockedFetch(async () => new Response(JSON.stringify({
+        status: 'ok', pipelineJobConfigured: true, verifyJobConfigured: true, callbackConfigured: true,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }), async () => {
+        await runPreMarketWarmup({ ML_CONTROLLER_URL: 'https://controller.example' } as any, 'setup')
+      })
+    } finally {
+      AbortSignal.timeout = originalTimeout
+    }
+    assert.equal(budgets.length, 1)
+    assert(budgets[0] >= 90_000 && budgets[0] <= 300_000, `controller /health budget must cover a cold start: ${budgets[0]}`)
+  }
+
   // 2. HTTP 503 on GET /health must visibly report failure (never ML-Controller:ok / success).
   await withMockedFetch(async (input) => {
     const url = String(input)

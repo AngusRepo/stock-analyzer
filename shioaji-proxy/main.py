@@ -2888,16 +2888,14 @@ def _auto_unsubscribe_eligible_locked(
     symbol: str,
     lot_type: str,
     now: float | None = None,
-    *,
-    intraday: bool = False,
 ) -> bool:
-    """Caller holds _state_lock. True iff (symbol, lot_type) may be auto-unsubscribed right now."""
+    """Caller holds _state_lock. True iff (symbol, lot_type) may be auto-unsubscribed right now.
+    Same bar intraday and post-close: the 160 threshold decides when to cancel, never lowers who may be cancelled,
+    so a watched or recently read holding/candidate is kept even when the total stays at or above the threshold."""
     current = time.time() if now is None else now
     normalized_lot = normalize_lot_type(lot_type)
     if _protected_reason(symbol, normalized_lot, now=current) is not None:
         return False
-    if intraday:
-        return True
     watch_store = watched_odd_orderbook_symbols if normalized_lot == "odd_lot" else watched_orderbook_symbols
     if symbol in watch_store and watch_store[symbol] >= current:
         return False
@@ -2942,10 +2940,10 @@ def _auto_unsubscribe_candidates(
             lot_priority = 0 if lot_type == "odd_lot" else 1
             for sym in sorted(active_subscribed):
                 pair = (lot_type, sym)
-                if not is_intraday and sym not in watch_store and pair not in _watch_expired_at:
+                if sym not in watch_store and pair not in _watch_expired_at:
                     _watch_expired_at[pair] = current
                     continue
-                if not _auto_unsubscribe_eligible_locked(sym, lot_type, now=current, intraday=is_intraday):
+                if not _auto_unsubscribe_eligible_locked(sym, lot_type, now=current):
                     continue
                 # A symbol the broker keeps rejecting must not hold one of the two slots every round.
                 if current - _unsubscribe_failed_at.get(pair, 0.0) < UNSUBSCRIBE_RETRY_COOLDOWN_SECONDS:
@@ -2968,7 +2966,7 @@ def _auto_unsubscribe_candidates(
 def _auto_unsubscribe_once() -> list[tuple[str, str]]:
     """Watchdog hook:
     - Intraday (09:00-13:30): only when total subscriptions >= 80% of cap (160), evict
-      least-recently-read symbols until total < 160 (max UNSUBSCRIBE_MAX_PER_ROUND per tick).
+      least-recently-read expired + idle symbols (same 60+30 min rule) until total < 160 (max UNSUBSCRIBE_MAX_PER_ROUND per tick).
       Emits a single log record with counts only (no stock ticker symbols).
     - Post-close: unsubscribe expired + idle symbols (60+30 min rule, max UNSUBSCRIBE_MAX_PER_ROUND per tick).
     """
@@ -3002,9 +3000,7 @@ def _auto_unsubscribe_once() -> list[tuple[str, str]]:
         ok = _unsubscribe_symbol_impl(
             sym,
             lot_type,
-            check_still_eligible=lambda s=sym, lt=lot_type, intra=intraday: _auto_unsubscribe_eligible_locked(
-                s, lt, intraday=intra
-            ),
+            check_still_eligible=lambda s=sym, lt=lot_type: _auto_unsubscribe_eligible_locked(s, lt),
             evict_watch=intraday,
             log_symbol=not intraday,
         )

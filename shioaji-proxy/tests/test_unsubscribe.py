@@ -1079,8 +1079,8 @@ def test_sa2_intraday_160_threshold_evicts_lru_until_below_160_and_logs_count_on
     for i in range(1, 78):
         sym = f"{4000 + i}"
         assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
-        proxy.watched_orderbook_symbols[sym] = base + 3600.0
-        proxy._symbol_last_read_at[("board_lot", sym)] = base - 5000.0 + i * 10.0
+        proxy.watched_orderbook_symbols[sym] = base - 2000.0  # expired > 30 min ago
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 5600.0 + i * 10.0
 
     assert sum(proxy.subscription_counts().values()) == 164
     capsys.readouterr()  # clear setup output
@@ -1164,8 +1164,8 @@ def test_sa2_unsubscribed_symbol_resubscribes_successfully_on_next_read(monkeypa
     for i in range(1, 81):
         sym = f"{5000 + i}"
         assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
-        proxy.watched_orderbook_symbols[sym] = base + 3600.0
-        proxy._symbol_last_read_at[("board_lot", sym)] = base - 5000.0 + i * 10.0
+        proxy.watched_orderbook_symbols[sym] = base - 2000.0  # expired > 30 min ago
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 5600.0 + i * 10.0
 
     assert proxy._auto_unsubscribe_once() == [("5001", "board_lot")]
     assert "5001" not in proxy.subscribed and "5001" not in proxy.bidask_subscribed
@@ -1285,6 +1285,52 @@ def test_sa3_manual_unwatch_exempt_from_intraday_160_gate_but_protected_list_blo
     assert res_prot["rejected"]["TAIEX"]["reason"] == "protected:market_ticker"
     for prot in ("0050", "2317", "2330", "2454"):
         assert prot in proxy.subscribed and prot in proxy.bidask_subscribed
+
+
+def test_intraday_at_threshold_keeps_watched_and_recently_read_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
+    """At or above 160, holdings/candidates still watched or still being read are never cancelled."""
+    proxy = _load_proxy("shioaji_unsub_intraday_keep_active", monkeypatch)
+    intraday_now = datetime(2026, 12, 28, 10, 30, 0, tzinfo=proxy.TW_TZ)
+    _, unsub_calls = _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    base = 1_800_000_000.0
+    clock = [base]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    symbols = [f"{7000 + i}" for i in range(80)]  # 160 streams
+    for sym in symbols:
+        proxy.watch_orderbook_symbols([sym], ttl_seconds=3600.0)
+        assert proxy.subscribe_symbol(sym) is True
+        proxy.minute_bars[sym].append({"ts": "2026-12-28T09:00:00+08:00"})
+
+    # Watch still valid (e.g. prewarmed before the open, not read since).
+    clock[0] = base + 3500.0
+    assert proxy._auto_unsubscribe_once() == []
+    # Watch expired, but /quotes keeps reading them (cache hits do not renew the watch).
+    clock[0] = base + 3600.0 + 45 * 60.0
+    for sym in symbols[1:]:
+        proxy._record_symbol_read(sym)
+    # Only the one nobody reads goes; the total is below 160 afterwards.
+    assert proxy._auto_unsubscribe_once() == [(symbols[0], "board_lot")]
+    assert {code for code, _, _ in unsub_calls} == {symbols[0]}
+    assert all(proxy.minute_bars[sym] for sym in symbols[1:])
+
+
+def test_watchdog_loop_cleans_up_after_market_hours(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After 13:35 the loop skips _watchdog_once; it must still run the 60+30 min cleanup."""
+    proxy = _load_proxy("shioaji_unsub_postclose_loop", monkeypatch)
+    _install_fake_sdk(proxy, monkeypatch, tw_now=datetime(2026, 12, 28, 15, 10, 0, tzinfo=proxy.TW_TZ))
+    base = 1_800_000_000.0
+    clock = [base]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+    proxy.watch_orderbook_symbols(["2454"], ttl_seconds=3600.0)
+    assert proxy.subscribe_symbol("2454") is True
+    monkeypatch.setattr(proxy, "is_market_hours", lambda: False)
+    rounds = iter([False, True])  # one round, then stop
+    monkeypatch.setattr(proxy, "_watchdog_stop", SimpleNamespace(wait=lambda _seconds: next(rounds)))
+    clock[0] = base + 3600.0 + 31 * 60.0
+
+    proxy._watchdog_loop()
+    assert sum(proxy.subscription_counts().values()) == 0
 
 
 def test_mutation_kill_removing_intraday_160_gate(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -13,11 +13,30 @@ from pathlib import Path
 
 SCHEMA = "d1-retention-hot-window-drain-v1"
 IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Legacy fallback for archive files written before `source_table` was added to the archive payload.
+# Only maps the known split dataset whose physical table differs from `dataset_id`.
+LEGACY_DATASET_SOURCE_TABLES = {
+    ("market", "canonical_regime_context_tw_business_indicators"): "canonical_regime_context_daily",
+}
 
 def _ident(value: str) -> str:
     if not IDENTIFIER.fullmatch(value):
         raise ValueError("retention_archive_identifier_invalid")
     return '"' + value + '"'
+
+
+def resolve_archive_source_table(payload: dict) -> str:
+    dataset_id = str(payload.get("dataset_id") or "")
+    _ident(dataset_id)
+    domain = payload.get("source_domain")
+    if "source_table" in payload:
+        raw_table = payload.get("source_table")
+        if not isinstance(raw_table, str):
+            raise ValueError("retention_archive_identifier_invalid")
+        _ident(raw_table)
+        return raw_table
+    return LEGACY_DATASET_SOURCE_TABLES.get((domain, dataset_id), dataset_id)
+
 
 def verify_archive(raw: bytes, manifest: dict, *, require_restore_schema: bool = True) -> dict:
     expected = str(manifest.get("checksum") or "").removeprefix("sha256:")
@@ -27,15 +46,16 @@ def verify_archive(raw: bytes, manifest: dict, *, require_restore_schema: bool =
     payload = body.get("payload") or {}
     if body.get("schema_version") != SCHEMA or payload.get("schema_version") != SCHEMA:
         raise ValueError("retention_archive_schema_invalid")
-    table = str(payload.get("dataset_id") or "")
-    _ident(table)
+    dataset_id = str(payload.get("dataset_id") or "")
+    _ident(dataset_id)
     domain = payload.get("source_domain")
     if domain not in {"core", "market", "learning", "ops", "execution", "paper", "research", "legacy"}:
         raise ValueError("retention_archive_domain_invalid")
-    if body.get("domain") != f"retention_{payload.get('policy_id')}_{table}":
+    if body.get("domain") != f"retention_{payload.get('policy_id')}_{dataset_id}":
         raise ValueError("retention_archive_identity_mismatch")
     if manifest.get("domain") != body["domain"] or manifest.get("schema_version") != SCHEMA:
         raise ValueError("retention_archive_manifest_mismatch")
+    table = resolve_archive_source_table(payload)
     rows = payload.get("rows")
     if not isinstance(rows, list) or not rows or len(rows) != manifest.get("row_count"):
         raise ValueError("retention_archive_row_count_mismatch")
@@ -76,7 +96,8 @@ def restore_archives(archives, output: Path) -> dict:
         db.execute("BEGIN")
         for raw, manifest in archives:
             payload = verify_archive(raw, manifest)
-            table, ddl = payload["dataset_id"], payload["source_schema_sql"]
+            table = resolve_archive_source_table(payload)
+            ddl = payload["source_schema_sql"]
             identity = (payload["source_domain"], table)
             if table in schemas and schemas[table] != (identity, ddl):
                 raise ValueError("retention_archive_restore_schema_conflict")
@@ -86,13 +107,33 @@ def restore_archives(archives, output: Path) -> dict:
             rows = payload["rows"]
             columns = [k for k in rows[0] if k not in {"__cursor_key", "__archive_date"}]
             sql = f"INSERT INTO {_ident(table)} (rowid," + ','.join(_ident(k) for k in columns) + ') VALUES (' + ','.join('?' for _ in range(len(columns)+1)) + ')'
-            db.executemany(sql, [[row["__cursor_key"], *[row[k] for k in columns]] for row in rows])
+            rowid_conflict = f"UNIQUE constraint failed: {table}.rowid"
+            pk_columns = [c[1] for c in db.execute(f"PRAGMA table_info({_ident(table)})") if c[5]]
+            rowids_reassigned = 0
             for row in rows:
+                values = [row[k] for k in columns]
+                try:
+                    db.execute(sql, [row["__cursor_key"], *values])
+                except sqlite3.IntegrityError as exc:
+                    # Composite / non-INTEGER PK tables (e.g. canonical_regime_context_daily shared by
+                    # two datasets) enforce uniqueness via their own PRIMARY KEY, while SQLite's internal
+                    # rowid can collide across datasets, VACUUMs, or D1/PG eras. Re-insert without an
+                    # explicit rowid so SQLite allocates a fresh rowid while still failing closed on any
+                    # real PRIMARY KEY / UNIQUE / NOT NULL / CHECK conflict.
+                    # SQLite allows NULL in a non-INTEGER PRIMARY KEY, so a row whose key is not complete
+                    # has no uniqueness of its own: a repeated chunk would be stored twice without an error.
+                    if (str(exc) != rowid_conflict or not pk_columns
+                            or any(row.get(c) is None for c in pk_columns)):
+                        raise
+                    insert_history_projection_row(db, table, {k: row[k] for k in columns})
+                    rowids_reassigned += 1
+                    continue
                 restored = db.execute(f"SELECT " + ','.join(_ident(k) for k in columns) + f" FROM {_ident(table)} WHERE rowid=?", [row["__cursor_key"]]).fetchone()
-                if restored != tuple(row[k] for k in columns):
+                if restored != tuple(values):
                     raise ValueError("retention_archive_restore_readback_mismatch")
             counts[table] = counts.get(table, 0) + len(rows)
-            receipts.append({"artifact_id": manifest.get("artifact_id"), "checksum": manifest["checksum"], "rows": len(rows)})
+            receipts.append({"artifact_id": manifest.get("artifact_id"), "checksum": manifest["checksum"], "rows": len(rows),
+                             "rowids_reassigned": rowids_reassigned})
         if not receipts:
             raise ValueError("retention_archive_restore_empty")
         if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
@@ -224,7 +265,7 @@ def create_history_projection_table(db, payload, query_source):
     matches it. Callers must verify release proof before using any missing row.
     Value round trips are checked separately before running the caller's SQL.
     """
-    table = payload['dataset_id']
+    table = resolve_archive_source_table(payload)
     ddl = payload.get('source_schema_sql')
     legacy = not ddl
     if legacy:

@@ -61,20 +61,40 @@ export async function notifyCronSuccess(
 
 // ─── Discord Webhook 推送（Paper Trading 事件通知）───────────────────────────
 
+export const DEFAULT_DISCORD_WEBHOOK_TIMEOUT_MS = 3000
+let _discordWebhookTimeoutOverrideMs: number | null = null
+
+export function setDiscordWebhookTimeoutMsForTests(timeoutMs: number | null): void {
+  _discordWebhookTimeoutOverrideMs = timeoutMs
+}
+
 export async function sendDiscordNotification(
   webhookUrl: string | undefined,
   message: string,
-): Promise<void> {
-  if (capturePaperNotification('discord', message)) return
-  if (!webhookUrl) return
+  options?: { timeoutMs?: number },
+): Promise<boolean> {
+  if (capturePaperNotification('discord', message)) return true
+  if (!webhookUrl) return false
+  const timeoutMs = options?.timeoutMs ?? _discordWebhookTimeoutOverrideMs ?? DEFAULT_DISCORD_WEBHOOK_TIMEOUT_MS
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    await paperExecutionFetch(webhookUrl, {
+    const res = await paperExecutionFetch(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: message }),
+      signal: controller.signal,
     })
+    if (!res.ok) {
+      console.warn(`[Discord] webhook failed: HTTP ${res.status}`)
+      return false
+    }
+    return true
   } catch (e) {
     console.warn(`[Discord] webhook failed: ${e}`)
+    return false
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -460,3 +480,17 @@ export function buildTripartiteDailyEmbed(args: {
     timestamp: paperExecutionDate().toISOString(),
   }
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native SQL constants (D1 runtime untouched).
+// Shared writers across batches on `ops.system_logs` (append-only INSERT, single_row):
+//   - worker/src/lib/notify.ts (956-ng): `writeSystemLog`
+//   - ml-controller/services/pipeline_prediction_recovery.py (956-b4 / PR #944)
+//   - ml-controller/services/finlab_canonical_materializer.py, modal_app_inventory.py, r33_serving_inputs.py
+//   - tools/finlab_v4_remote_backfill.py, worker/src/lib/l4PortfolioPlan.ts, premarketInfraHaltRebuild.ts
+export const NOTIFY_PG_SQL = {
+  writeSystemLog: {
+    statementKey: 'ops:write:436645e429ef7c79',
+    pgSql: `INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at)
+VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`,
+  },
+} as const

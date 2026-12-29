@@ -350,7 +350,9 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
   })
   const { reconcilePaperNavCashFlow } = await import('./paperSnapshotAudit')
   await reconcilePaperNavCashFlow(env, { date: today, valuation, notify: !priorSnapshot })
-  await writeDailyExecutionPaperClosureArtifacts(env, today)
+  const { freezeFlowRouting } = await import('./pgNativeRouting')
+  const executionRouting = await freezeFlowRouting(env, ['execution'])
+  await writeDailyExecutionPaperClosureArtifacts(env, today, executionRouting)
   const { recordL4AccountReward } = await import('./l4AccountReward')
   const l4Reward = await recordL4AccountReward(env, today, totalValue)
   if (l4Reward.status === 'unavailable') console.warn('[Snapshot] L4 reward unavailable:', l4Reward.reason)
@@ -547,3 +549,75 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   console.log(`[Rescore-Sell] ${symbol} ${shares} 股 @ ${sellPrice} | entry=${entryPrice} | held=${daysHeld}d | ${reason}`)
   return { filled: true, price: sellPrice, reason: fill.reason }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG daily-snapshot or rescore-sell transaction MUST execute `PAPER_WORKER_LOCK_TIMEOUT_PG_SQL`
+// and `PAPER_WORKER_HEAD_FOR_UPDATE_PG_SQL` as standalone first statements (fail closed if 0 rows)
+// and re-read account cash / holdings INSIDE the locked transaction before mutating positions/orders/snapshots.
+export const PAPER_WORKER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_WORKER_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const PAPER_WORKER_SNAPSHOT_ACCOUNT_PG_SQL =
+  'SELECT cash, initial_cash FROM paper.paper_accounts WHERE id = $1'
+
+export const PAPER_WORKER_SNAPSHOT_POSITIONS_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_WORKER_SNAPSHOT_HISTORY_ASC_PG_SQL =
+  'SELECT total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date < $2 ORDER BY date ASC'
+
+export const PAPER_WORKER_SNAPSHOT_RECENT_30_PG_SQL =
+  'SELECT total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date < $2 ORDER BY date DESC LIMIT 30'
+
+export const PAPER_WORKER_SNAPSHOT_FIRST_DATE_PG_SQL =
+  'SELECT date FROM paper.paper_daily_snapshots WHERE account_id = $1 ORDER BY date ASC LIMIT 1'
+
+export const PAPER_WORKER_UPSERT_DAILY_SNAPSHOT_PG_SQL = `INSERT INTO paper.paper_daily_snapshots
+  (account_id, date, cash, positions_value, total_value, pnl, pnl_pct, benchmark_value, twii_value,
+   max_drawdown_to_date, sharpe_30d, sortino_30d, calmar, cagr)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+  ON CONFLICT (account_id, date) DO UPDATE SET
+    cash = EXCLUDED.cash,
+    positions_value = EXCLUDED.positions_value,
+    total_value = EXCLUDED.total_value,
+    pnl = EXCLUDED.pnl,
+    pnl_pct = EXCLUDED.pnl_pct,
+    benchmark_value = EXCLUDED.benchmark_value,
+    twii_value = COALESCE(EXCLUDED.twii_value, paper_daily_snapshots.twii_value),
+    max_drawdown_to_date = EXCLUDED.max_drawdown_to_date,
+    sharpe_30d = EXCLUDED.sharpe_30d,
+    sortino_30d = EXCLUDED.sortino_30d,
+    calmar = EXCLUDED.calmar,
+    cagr = EXCLUDED.cagr`
+
+export const PAPER_WORKER_SNAPSHOT_PRESENT_PG_SQL =
+  'SELECT 1 AS present FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date = $2'
+
+export const PAPER_WORKER_SNAPSHOT_AUDIT_EVENT_INSERT_PG_SQL =
+  'INSERT INTO paper.paper_execution_events (account_id, trade_date, event_type, status, reason, detail_json, source) ' +
+  "VALUES ($1, $2, 'snapshot_audit', 'verified', 'dated_marks_complete', $3, 'daily-snapshot')"
+
+export const PAPER_WORKER_ORDERS_COUNT_SINCE_PG_SQL =
+  'SELECT COUNT(*) AS cnt FROM paper.paper_orders WHERE account_id = $1 AND created_at >= $2'
+
+export const PAPER_WORKER_RESCORE_POSITION_PG_SQL =
+  'SELECT name, shares, entry_price, entry_date, avg_cost FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_WORKER_RESCORE_DELETE_POSITION_PG_SQL =
+  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_WORKER_RESCORE_DECREMENT_POSITION_PG_SQL =
+  'UPDATE paper.paper_positions SET shares = shares - $1 WHERE account_id = $2 AND symbol = $3'
+
+export const PAPER_WORKER_RESCORE_INSERT_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+  VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, $9, 'EXIT', NULL, $10)`

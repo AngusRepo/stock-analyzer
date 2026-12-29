@@ -49,6 +49,80 @@ MIN_CROSS_SECTION_SAMPLES_PER_DATE = 20
 MIN_SECTOR_ALPHA_SAMPLES = 300
 MIN_SECTOR_ALPHA_DATES = 8
 
+# Card #955 Batch 955-b2: Additive PG-native SQL constants/builders (Phase 1 — not wired at runtime).
+LOAD_L4_ALPHA_EV_OOF_TRAINING_ROWS_PG_SQL = f"""
+WITH immutable_targets AS (
+  SELECT cohort_id, fold_id, prediction_date, stock_id, symbol,
+         market_segment, MIN(target_return) AS target_return,
+         MAX(label_known_date) AS label_known_date,
+         MAX(target_return) - MIN(target_return) AS target_spread,
+         COUNT(DISTINCT target_semantic_version)::bigint AS target_semantic_count,
+         MIN(target_semantic_version) AS target_semantic_version
+    FROM learning.active8_oof_predictions
+   WHERE cohort_id = $1
+   GROUP BY cohort_id, fold_id, prediction_date, stock_id, symbol, market_segment
+)
+SELECT
+  fs.cohort_id,
+  fs.fold_id,
+  fs.generation_mode,
+  fs.stock_id,
+  fs.symbol,
+  fs.snapshot_date AS prediction_date,
+  fs.generated_at AS prediction_generated_at,
+  fs.forecast_data,
+  fs.score,
+  fs.score_components,
+  fs.alpha_context,
+  fs.market_segment,
+  fs.recommendation_lane,
+  fs.label_known_date,
+  fs.model_set_signature,
+  '{OOF_PRICE_HORIZON_SOURCE}' AS label_adjustment_source,
+  target.target_return AS l4_executable_return_pct,
+  NULL::text AS l4_entry_date,
+  target.label_known_date AS l4_exit_date
+FROM learning.allocator_ev_oof_snapshots fs
+JOIN learning.active8_oof_cohorts cohort
+  ON cohort.cohort_id = fs.cohort_id
+ AND cohort.status = 'ready'
+JOIN immutable_targets target
+  ON target.cohort_id = fs.cohort_id
+ AND target.fold_id = fs.fold_id
+ AND target.stock_id = fs.stock_id
+ AND target.symbol = fs.symbol
+ AND target.market_segment = fs.market_segment
+ AND target.prediction_date = fs.snapshot_date
+WHERE fs.cohort_id = $2
+  AND fs.generation_mode = 'purged_oof'
+  AND target.target_spread <= 0.000000000001
+  AND target.target_semantic_count = 1
+  AND target.target_semantic_version = '{LABEL_SCHEMA_VERSION}'
+  AND sv_compat.sqlite_date(target.label_known_date) <= sv_compat.sqlite_date($3)
+  AND sv_compat.sqlite_date(fs.label_known_date) <= sv_compat.sqlite_date($4)
+ORDER BY fs.snapshot_date ASC, fs.symbol ASC
+LIMIT $5
+""".strip()
+
+
+def build_load_l4_alpha_ev_stock_symbols_pg_sql(stock_id_count: int) -> str:
+    if stock_id_count < 1:
+        raise ValueError("stock_id_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, stock_id_count + 1))
+    return f"SELECT id, symbol FROM core.stocks WHERE id IN ({placeholders})"
+
+
+def build_load_l4_alpha_ev_daily_recommendations_pg_sql(date_count: int) -> str:
+    if date_count < 1:
+        raise ValueError("date_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, date_count + 1))
+    return (
+        "SELECT stock_id, date, score, score_components, alpha_context, "
+        "market_segment, recommendation_lane "
+        "FROM core.daily_recommendations "
+        f"WHERE date IN ({placeholders}) AND score_components IS NOT NULL"
+    )
+
 
 def _float_or_none(value: Any) -> float | None:
     try:

@@ -452,3 +452,166 @@ export async function auditStrategyRouteBackfillEligibility(
     if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// `auditStrategyRouteBackfillEligibility` marks superseded non-canonical rows unavailable across
+// a date range (`NOT EXISTS jsonb_each_text`) and upserts canonical rows on
+// `learning.strategy_route_backfill_eligibility_v1`. Under PG READ COMMITTED, callers execute
+// inside the transaction BEFORE mutating eligibility rows:
+//   1. STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_LOCK_PG_SQL (`learning:strategy_route_backfill_eligibility`)
+//   3. STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_ROW_LOCK_PG_SQL (`FOR UPDATE` in ascending PK order)
+//   4. STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_MARK_SUPERSEDED_PG_SQL + UPSERT
+
+const STRATEGY_ROUTE_ELIGIBILITY_PG_NOW_UTC_EXPR =
+  "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:strategy_route_backfill_eligibility', 0))"
+
+export const STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_ROW_LOCK_PG_SQL = `
+SELECT signal_date, producer_run_id
+  FROM learning.strategy_route_backfill_eligibility_v1
+ WHERE signal_date BETWEEN $1 AND $2
+ ORDER BY signal_date ASC, producer_run_id ASC
+ FOR UPDATE
+`.trim()
+
+export function buildStrategyRouteBackfillEligibilityAuditPgSql(): string {
+  const compat = buildStrategyFormalMatureCompatibilitySql('mr')
+  let idx = 4
+  const compatPgSql = compat.sql.replace(/\?/g, () => `$${idx++}`)
+  const labelSchemaParam = `$${idx++}`
+  const asOfParam = `$${idx++}`
+  const affinityParam = `$${idx++}`
+  const routeVersionParam1 = `$${idx++}`
+  const routeVersionParam2 = `$${idx++}`
+  return `
+WITH canonical_heads AS (
+  SELECT h.key AS signal_date, h.value AS producer_run_id
+    FROM jsonb_each_text($1::text::jsonb) AS h(key, value)
+   WHERE h.key BETWEEN $2 AND $3
+),
+formal_runs AS (
+  SELECT producer_run_id, signal_date, expected_cell_count, labeler_version,
+         reference_contract_version,
+         CASE WHEN ${ELIGIBILITY_SUMMARY_USABLE} THEN 1 ELSE 0 END AS summary_usable,
+         summary_matrix_rows, summary_evaluable_rows,
+         summary_matched_rows, summary_threshold_evidence_rows
+    FROM learning.strategy_label_matrix_runs_v4 mr
+   WHERE status = 'ready' AND ${compatPgSql}
+),
+matrix_counts AS (
+  SELECT mr.signal_date, mr.producer_run_id,
+         mr.summary_matrix_rows AS matrix_rows,
+         mr.summary_evaluable_rows AS evaluable_matrix_rows,
+         mr.summary_matched_rows AS matched_matrix_rows,
+         mr.summary_threshold_evidence_rows AS threshold_margin_rows
+    FROM formal_runs mr
+   WHERE mr.summary_usable = 1
+     AND (mr.signal_date, mr.producer_run_id) IN (SELECT signal_date, producer_run_id FROM canonical_heads)
+  UNION ALL
+  SELECT mr.signal_date, mr.producer_run_id,
+         COUNT(*) AS matrix_rows,
+         SUM(CASE WHEN m.evaluable = 1 THEN 1 ELSE 0 END) AS evaluable_matrix_rows,
+         SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 THEN 1 ELSE 0 END) AS matched_matrix_rows,
+         SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0
+                  THEN 1 ELSE 0 END) AS threshold_margin_rows
+    FROM formal_runs mr
+    JOIN learning.strategy_label_matrix_v4 m
+      ON m.signal_date = mr.signal_date AND m.producer_run_id = mr.producer_run_id
+     AND m.labeler_version = mr.labeler_version
+     AND m.reference_contract_version = mr.reference_contract_version
+   WHERE mr.summary_usable IS DISTINCT FROM 1
+     AND (mr.signal_date, mr.producer_run_id) IN (SELECT signal_date, producer_run_id FROM canonical_heads)
+   GROUP BY mr.signal_date, mr.producer_run_id
+)
+SELECT h.signal_date, h.producer_run_id,
+       COUNT(r.symbol) AS reference_rows,
+       SUM(CASE WHEN r.symbol IS NOT NULL AND EXISTS (
+         SELECT 1 FROM learning.canonical_selection_labels_v4 l
+          WHERE l.signal_date = h.signal_date AND l.symbol = r.symbol
+            AND l.producer_run_id = h.producer_run_id
+            AND l.label_schema_version = ${labelSchemaParam}
+            AND l.reference_contract_version = mr.reference_contract_version
+            AND l.outcome_known_date <= ${asOfParam}
+       ) THEN 1 ELSE 0 END) AS mature_label_rows,
+       SUM(CASE WHEN r.symbol IS NOT NULL AND EXISTS (
+         SELECT 1 FROM learning.canonical_selection_label_rejections_v4 q
+          WHERE q.signal_date = h.signal_date
+            AND q.symbol = r.symbol
+            AND q.producer_run_id = h.producer_run_id
+       ) THEN 1 ELSE 0 END) AS rejected_label_rows,
+       COALESCE(MAX(c.matrix_rows), 0) AS matrix_rows,
+       COALESCE(MAX(mr.expected_cell_count), 0) AS expected_matrix_rows,
+       COALESCE(MAX(c.evaluable_matrix_rows), 0) AS evaluable_matrix_rows,
+       COALESCE(MAX(c.matched_matrix_rows), 0) AS matched_matrix_rows,
+       SUM(CASE WHEN r.strategy_challenger_affinity_version = ${affinityParam}
+                THEN 1 ELSE 0 END) AS challenger_affinity_rows,
+       COALESCE(MAX(c.threshold_margin_rows), 0) AS threshold_margin_rows,
+       SUM(CASE WHEN COALESCE(
+                 e.route_score,
+                 CASE WHEN r.strategy_challenger_route_version = ${routeVersionParam1}
+                      THEN r.strategy_challenger_route_score END
+               ) IS NOT NULL THEN 1 ELSE 0 END) AS challenger_route_rows
+  FROM canonical_heads h
+  LEFT JOIN formal_runs mr
+    ON mr.signal_date = h.signal_date AND mr.producer_run_id = h.producer_run_id
+  LEFT JOIN matrix_counts c
+    ON c.signal_date = h.signal_date AND c.producer_run_id = h.producer_run_id
+  LEFT JOIN learning.selection_reference_snapshots_v1 r
+    ON r.signal_date = h.signal_date
+   AND r.producer_run_id = h.producer_run_id
+   AND r.hard_gate_passed = 1
+   AND r.feature_contract_version = mr.reference_contract_version
+   AND mr.labeler_version = r.strategy_labeler_version
+  LEFT JOIN learning.strategy_route_versioned_evidence_v1 e
+    ON e.signal_date = r.signal_date AND e.symbol = r.symbol
+   AND e.producer_run_id = r.producer_run_id AND e.route_version = ${routeVersionParam2}
+ GROUP BY h.signal_date, h.producer_run_id
+ ORDER BY h.signal_date ASC, h.producer_run_id ASC
+`.trim()
+}
+
+export const STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_MARK_SUPERSEDED_PG_SQL = `
+UPDATE learning.strategy_route_backfill_eligibility_v1
+   SET status = 'unavailable',
+       blocker_json = '["superseded_noncanonical_run"]',
+       audited_as_of_date = $1,
+       updated_at = ${STRATEGY_ROUTE_ELIGIBILITY_PG_NOW_UTC_EXPR}
+ WHERE signal_date BETWEEN $2 AND $3
+   AND NOT EXISTS (
+     SELECT 1 FROM jsonb_each_text($4::text::jsonb) AS h(key, value)
+      WHERE h.key = learning.strategy_route_backfill_eligibility_v1.signal_date
+        AND h.value = learning.strategy_route_backfill_eligibility_v1.producer_run_id
+   )
+`.trim()
+
+export const STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_UPSERT_PG_SQL = `
+INSERT INTO learning.strategy_route_backfill_eligibility_v1 (
+  signal_date, producer_run_id, route_version, affinity_version,
+  status, reference_rows, mature_label_rows,
+  rejected_label_rows,
+  matrix_rows, evaluable_matrix_rows, matched_matrix_rows, challenger_affinity_rows,
+  threshold_margin_rows, challenger_route_rows, blocker_json, audited_as_of_date
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+ON CONFLICT (signal_date, producer_run_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  route_version = EXCLUDED.route_version,
+  affinity_version = EXCLUDED.affinity_version,
+  reference_rows = EXCLUDED.reference_rows,
+  mature_label_rows = EXCLUDED.mature_label_rows,
+  rejected_label_rows = EXCLUDED.rejected_label_rows,
+  matrix_rows = EXCLUDED.matrix_rows,
+  evaluable_matrix_rows = EXCLUDED.evaluable_matrix_rows,
+  matched_matrix_rows = EXCLUDED.matched_matrix_rows,
+  challenger_affinity_rows = EXCLUDED.challenger_affinity_rows,
+  threshold_margin_rows = EXCLUDED.threshold_margin_rows,
+  challenger_route_rows = EXCLUDED.challenger_route_rows,
+  blocker_json = EXCLUDED.blocker_json,
+  audited_as_of_date = EXCLUDED.audited_as_of_date,
+  updated_at = ${STRATEGY_ROUTE_ELIGIBILITY_PG_NOW_UTC_EXPR}
+`.trim()

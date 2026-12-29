@@ -761,3 +761,11 @@ export async function handleFinLabFundamentalQuarterlyCallback(
   }, env as any)
   return { success: true, task: FINLAB_FUNDAMENTAL_QUARTERLY_TASK, status, cycle_id: cycle.cycleId, run_id: runId }
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+export const FUNDAMENTAL_QUARTERLY_COVERAGE_PG_SQL =
+  `SELECT MAX(available_date) AS max_available_date, COUNT(DISTINCT available_date) AS session_count, COUNT(*) AS row_count, COUNT(DISTINCT stock_id) AS stock_count, COUNT(DISTINCT CASE WHEN eps IS NOT NULL AND roe IS NOT NULL THEN stock_id END) AS eps_roe_stock_count FROM market.canonical_fundamental_features WHERE available_date >= $1 AND available_date <= $2 AND source = 'finlab.fundamental_factor_diversity'`

@@ -1088,3 +1088,356 @@ def run_verify_pipeline(lookback_days: int = 5, limit: int = 200) -> dict:
         "verification_pages": workset["pages"],
         "verification_workset_truncated": workset["truncated"],
     }
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+_VERIFY_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+_VERIFY_PREDICTIONS_PG_COLUMNS = (
+    "p.id, p.stock_id, p.model_name, p.generated_at, p.prediction_date, p.horizon, "
+    "p.rmse, p.mape, p.direction_accuracy, p.best_model, p.forecast_data, "
+    "p.entry_price, p.stop_loss, p.target1, p.target2, p.trade_signal, "
+    "p.predicted_direction, p.predicted_price, p.actual_direction, p.actual_price, "
+    "p.direction_correct, p.price_error_pct, p.verified_at, p.market_risk_level, "
+    "p.market_risk_score, p.feature_version, p.actual_return_pct, p.trade_outcome, "
+    "p.trade_pnl_pct, p.trade_pnl_r, p.max_favorable_pct, p.max_adverse_pct, "
+    "p.verification_label_schema_version, p.verification_label_entry_price, "
+    "p.verification_label_end_date, p.verification_label_known_date, "
+    "p.created_at, p.signal_raw"
+)
+
+
+def build_verify_stock_metadata_pg_sql(stock_count: int) -> str:
+    if not isinstance(stock_count, int) or stock_count < 1:
+        raise ValueError(f"verify_invalid_stock_count:{stock_count}")
+    placeholders = ",".join(f"${i}" for i in range(1, stock_count + 1))
+    return f"SELECT id, symbol, market FROM core.stocks WHERE id IN ({placeholders})"
+
+
+VERIFY_LATEST_PRICE_DATE_PG_SQL = """
+SELECT MAX(date) AS latest_date
+  FROM market.canonical_market_daily
+ WHERE stock_id = '0050' AND source = 'finlab.price' AND date <= $1
+""".strip()
+
+VERIFY_MATURE_PREDICTION_DATE_PG_SQL = """
+SELECT date AS mature_prediction_date
+  FROM (
+    SELECT DISTINCT date
+      FROM market.canonical_market_daily
+     WHERE stock_id = '0050' AND source = 'finlab.price' AND date <= $1
+  ) AS sub
+ ORDER BY date DESC
+ LIMIT 1 OFFSET $2
+""".strip()
+
+
+def build_verify_load_pending_predictions_pg_sql(*, has_cursor: bool = False) -> str:
+    if has_cursor:
+        cursor_sql = (
+            "AND (\n"
+            "     p.prediction_date > $4\n"
+            "  OR (p.prediction_date = $5 AND COALESCE(p.generated_at, '') > $6)\n"
+            "  OR (p.prediction_date = $7 AND COALESCE(p.generated_at, '') = $8 AND p.id > $9)\n"
+            ")"
+        )
+        limit_param = "$10"
+    else:
+        cursor_sql = ""
+        limit_param = "$4"
+    return f"""
+SELECT {_VERIFY_PREDICTIONS_PG_COLUMNS}
+  FROM learning.predictions p
+ WHERE (
+        p.verified_at IS NULL
+     OR p.actual_return_pct IS NULL
+     OR COALESCE(p.verification_label_schema_version, '') <> $1
+     OR p.verification_label_entry_price IS NULL
+     OR p.verification_label_end_date IS NULL
+     OR p.verification_label_known_date IS NULL
+ )
+   AND p.prediction_date BETWEEN $2 AND $3
+   AND p.forecast_data IS NOT NULL
+   {cursor_sql}
+ ORDER BY p.prediction_date ASC, COALESCE(p.generated_at, '') ASC, p.id ASC
+ LIMIT {limit_param}
+""".strip()
+
+
+VERIFY_LOAD_PREDICTIONS_REPAIR_PG_SQL = f"""
+SELECT {_VERIFY_PREDICTIONS_PG_COLUMNS}
+  FROM learning.predictions p
+ WHERE p.prediction_date BETWEEN $1 AND $2
+   AND p.forecast_data IS NOT NULL
+ ORDER BY p.prediction_date ASC NULLS FIRST,
+          p.generated_at ASC NULLS FIRST,
+          p.model_name ASC,
+          p.stock_id ASC,
+          p.id ASC
+ LIMIT $3
+""".strip()
+
+MARKET_RISK_ASOF_PG_SQL = """
+SELECT date, risk_level, risk_score
+  FROM core.market_risk
+ WHERE date <= $1
+   AND date >= COALESCE((SELECT MAX(date) FROM core.market_risk WHERE date <= $2), $3)
+ ORDER BY date ASC
+""".strip()
+
+VERIFY_LOAD_BARS_FOR_PREDICTION_PG_SQL = """
+SELECT date, open, high, low, close,
+       adj_open, adj_high, adj_low, adj_close
+  FROM market.canonical_market_daily
+ WHERE stock_id = $1 AND source = 'finlab.price' AND date > $2
+   AND open > 0 AND high > 0 AND low > 0 AND close > 0
+   AND adj_open > 0 AND adj_high > 0 AND adj_low > 0 AND adj_close > 0
+ ORDER BY date ASC
+ LIMIT 7
+""".strip()
+
+
+def build_verify_load_bars_for_predictions_pg_sql(symbol_count: int) -> str:
+    if not isinstance(symbol_count, int) or symbol_count < 1:
+        raise ValueError(f"verify_invalid_symbol_count:{symbol_count}")
+    placeholders = ",".join(f"${i}" for i in range(1, symbol_count + 1))
+    date_param = f"${symbol_count + 1}"
+    return f"""
+SELECT stock_id AS symbol, date, open, high, low, close,
+       adj_open, adj_high, adj_low, adj_close
+  FROM market.canonical_market_daily
+ WHERE stock_id IN ({placeholders})
+   AND source = 'finlab.price'
+   AND date > {date_param}
+   AND open > 0 AND high > 0 AND low > 0 AND close > 0
+   AND adj_open > 0 AND adj_high > 0 AND adj_low > 0 AND adj_close > 0
+ ORDER BY stock_id ASC, date ASC
+""".strip()
+
+
+VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL = """
+UPDATE learning.predictions
+   SET actual_direction = NULL,
+       actual_price = NULL,
+       direction_correct = NULL,
+       price_error_pct = NULL,
+       actual_return_pct = NULL,
+       trade_outcome = NULL,
+       trade_pnl_pct = NULL,
+       trade_pnl_r = NULL,
+       max_favorable_pct = NULL,
+       max_adverse_pct = NULL,
+       verification_label_schema_version = NULL,
+       verification_label_entry_price = NULL,
+       verification_label_end_date = NULL,
+       verification_label_known_date = NULL,
+       verified_at = NULL
+ WHERE id = $1
+""".strip()
+
+VERIFY_MODEL_ACCURACY_GROUPS_PG_SQL = """
+SELECT DISTINCT stock_id, model_name
+  FROM learning.predictions
+ WHERE direction_correct IN (0, 1)
+""".strip()
+
+
+def _verify_accuracy_where_pg(*, has_since: bool) -> str:
+    base = "stock_id = $1 AND model_name = $2 AND direction_correct IN (0, 1)"
+    return f"{base} AND generated_at >= $3" if has_since else base
+
+
+def build_verify_accuracy_overall_pg_sql(*, has_since: bool = False) -> str:
+    return (
+        "SELECT COUNT(*) AS total, SUM(direction_correct)::BIGINT AS correct, "
+        "AVG(price_error_pct) AS avg_err "
+        f"FROM learning.predictions WHERE {_verify_accuracy_where_pg(has_since=has_since)}"
+    )
+
+
+def build_verify_accuracy_low_risk_pg_sql(*, has_since: bool = False) -> str:
+    return (
+        "SELECT COUNT(*) AS total, SUM(direction_correct)::BIGINT AS correct "
+        f"FROM learning.predictions WHERE {_verify_accuracy_where_pg(has_since=has_since)} "
+        "AND market_risk_level IN ('green', 'yellow')"
+    )
+
+
+def build_verify_accuracy_high_risk_pg_sql(*, has_since: bool = False) -> str:
+    return (
+        "SELECT COUNT(*) AS total, SUM(direction_correct)::BIGINT AS correct "
+        f"FROM learning.predictions WHERE {_verify_accuracy_where_pg(has_since=has_since)} "
+        "AND market_risk_level IN ('red', 'black')"
+    )
+
+
+def build_verify_accuracy_avg_win_pg_sql(*, has_since: bool = False) -> str:
+    return (
+        "SELECT AVG(actual_return_pct) AS avg_win "
+        f"FROM learning.predictions WHERE {_verify_accuracy_where_pg(has_since=has_since)} "
+        "AND direction_correct = 1 AND actual_return_pct IS NOT NULL"
+    )
+
+
+def build_verify_accuracy_avg_loss_pg_sql(*, has_since: bool = False) -> str:
+    return (
+        "SELECT AVG(actual_return_pct) AS avg_loss "
+        f"FROM learning.predictions WHERE {_verify_accuracy_where_pg(has_since=has_since)} "
+        "AND direction_correct = 0 AND actual_return_pct IS NOT NULL"
+    )
+
+
+def build_verify_accuracy_trade_stats_pg_sql(*, has_since: bool = False) -> str:
+    return (
+        "SELECT AVG(trade_pnl_pct) AS avg_pnl, "
+        "AVG(trade_pnl_r) AS avg_r, "
+        "SUM(CASE WHEN trade_pnl_pct > 0 THEN trade_pnl_pct ELSE 0 END) AS gross_profit, "
+        "SUM(CASE WHEN trade_pnl_pct < 0 THEN ABS(trade_pnl_pct) ELSE 0 END) AS gross_loss, "
+        "SUM(CASE WHEN trade_outcome = 'hit_target1' OR trade_outcome = 'hit_target2' THEN 1 ELSE 0 END) AS hit_target, "
+        "SUM(CASE WHEN trade_outcome = 'hit_stop' THEN 1 ELSE 0 END) AS hit_stop, "
+        "COUNT(CASE WHEN trade_pnl_pct IS NOT NULL THEN 1 END) AS trade_count "
+        f"FROM learning.predictions WHERE {_verify_accuracy_where_pg(has_since=has_since)}"
+    )
+
+
+VERIFY_WRITE_MODEL_ACCURACY_PG_SQL = f"""
+INSERT INTO learning.model_accuracy (
+  stock_id, model_name, period,
+  total_count, correct_count, accuracy, avg_price_error,
+  accuracy_in_low_risk, accuracy_in_high_risk, count_low_risk, count_high_risk,
+  avg_win_pct, avg_loss_pct, profit_factor, avg_trade_pnl, avg_trade_pnl_r,
+  hit_target_rate, hit_stop_rate, expectancy,
+  last_updated
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+  $17, $18, $19, {_VERIFY_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (stock_id, model_name, period) DO UPDATE SET
+  total_count           = EXCLUDED.total_count,
+  correct_count         = EXCLUDED.correct_count,
+  accuracy              = EXCLUDED.accuracy,
+  avg_price_error       = EXCLUDED.avg_price_error,
+  accuracy_in_low_risk  = EXCLUDED.accuracy_in_low_risk,
+  accuracy_in_high_risk = EXCLUDED.accuracy_in_high_risk,
+  count_low_risk        = EXCLUDED.count_low_risk,
+  count_high_risk       = EXCLUDED.count_high_risk,
+  avg_win_pct           = EXCLUDED.avg_win_pct,
+  avg_loss_pct          = EXCLUDED.avg_loss_pct,
+  profit_factor         = EXCLUDED.profit_factor,
+  avg_trade_pnl         = EXCLUDED.avg_trade_pnl,
+  avg_trade_pnl_r       = EXCLUDED.avg_trade_pnl_r,
+  hit_target_rate       = EXCLUDED.hit_target_rate,
+  hit_stop_rate         = EXCLUDED.hit_stop_rate,
+  expectancy            = EXCLUDED.expectancy,
+  last_updated          = {_VERIFY_PG_NOW_UTC_EXPR}
+""".strip()
+
+VERIFY_TRADE_PERF_GROUPS_PG_SQL = """
+SELECT DISTINCT stock_id, model_name
+  FROM learning.predictions
+ WHERE trade_pnl_pct IS NOT NULL
+""".strip()
+
+
+def build_verify_trade_perf_stats_pg_sql(*, has_since: bool = False) -> str:
+    where = "stock_id = $1 AND model_name = $2 AND trade_pnl_pct IS NOT NULL"
+    if has_since:
+        where += " AND generated_at >= $3"
+    return f"""
+SELECT COUNT(*) AS total,
+       SUM(CASE WHEN trade_pnl_pct > 0 THEN 1 ELSE 0 END) AS wins,
+       SUM(CASE WHEN trade_pnl_pct < 0 THEN 1 ELSE 0 END) AS losses,
+       SUM(trade_pnl_pct) AS total_pnl,
+       AVG(CASE WHEN trade_pnl_pct > 0 THEN trade_pnl_pct END) AS avg_win,
+       AVG(CASE WHEN trade_pnl_pct < 0 THEN trade_pnl_pct END) AS avg_loss,
+       MAX(trade_pnl_pct) AS max_win,
+       MIN(trade_pnl_pct) AS max_loss,
+       SUM(CASE WHEN trade_pnl_pct > 0 THEN trade_pnl_pct ELSE 0 END) AS gross_profit,
+       SUM(CASE WHEN trade_pnl_pct < 0 THEN ABS(trade_pnl_pct) ELSE 0 END) AS gross_loss,
+       AVG(trade_pnl_r) AS avg_r,
+       SUM(CASE WHEN trade_outcome = 'hit_target1' THEN 1 ELSE 0 END) AS hit_t1,
+       SUM(CASE WHEN trade_outcome = 'hit_target2' THEN 1 ELSE 0 END) AS hit_t2,
+       SUM(CASE WHEN trade_outcome = 'hit_stop'    THEN 1 ELSE 0 END) AS hit_stop,
+       SUM(CASE WHEN trade_outcome = 'expired'     THEN 1 ELSE 0 END) AS expired,
+       AVG(max_favorable_pct) AS avg_mfe,
+       AVG(max_adverse_pct)   AS avg_mae
+  FROM learning.predictions
+ WHERE {where}
+""".strip()
+
+
+VERIFY_WRITE_TRADE_PERFORMANCE_PG_SQL = f"""
+INSERT INTO learning.trade_performance (
+  stock_id, model_name, period,
+  total_trades, win_trades, loss_trades, total_pnl_pct,
+  avg_win_pct, avg_loss_pct, max_win_pct, max_loss_pct,
+  profit_factor, expectancy, avg_pnl_r,
+  hit_target1_count, hit_target2_count, hit_stop_count, expired_count,
+  avg_mfe, avg_mae, last_updated
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+  $17, $18, $19, $20, {_VERIFY_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (stock_id, model_name, period) DO UPDATE SET
+  total_trades      = EXCLUDED.total_trades,
+  win_trades        = EXCLUDED.win_trades,
+  loss_trades       = EXCLUDED.loss_trades,
+  total_pnl_pct     = EXCLUDED.total_pnl_pct,
+  avg_win_pct       = EXCLUDED.avg_win_pct,
+  avg_loss_pct      = EXCLUDED.avg_loss_pct,
+  max_win_pct       = EXCLUDED.max_win_pct,
+  max_loss_pct      = EXCLUDED.max_loss_pct,
+  profit_factor     = EXCLUDED.profit_factor,
+  expectancy        = EXCLUDED.expectancy,
+  avg_pnl_r         = EXCLUDED.avg_pnl_r,
+  hit_target1_count = EXCLUDED.hit_target1_count,
+  hit_target2_count = EXCLUDED.hit_target2_count,
+  hit_stop_count    = EXCLUDED.hit_stop_count,
+  expired_count     = EXCLUDED.expired_count,
+  avg_mfe           = EXCLUDED.avg_mfe,
+  avg_mae           = EXCLUDED.avg_mae,
+  last_updated      = {_VERIFY_PG_NOW_UTC_EXPR}
+""".strip()
+
+
+# ── Card #955 Closure Item D: Shared `learning.predictions` PG concurrency lock contract ──
+# All writers mutating existing `learning.predictions` rows MUST serialize under the shared
+# table-level advisory lock + ascending `id` row lock in ONE transaction (5s lock_timeout):
+#   Shared writers on `learning.predictions`:
+#     - worker/src/lib/retentionExactRows.ts (PR #927): `buildExactRetentionDeletePg`
+#     - worker/src/lib/retentionPredictionColdStats.ts (PR #937): `predictionColdStatsStatement`
+#     - ml-controller/services/learning_write_outbox.py (PR #946): `_replay_predictions`
+#     - ml-controller/services/recommendation_service.py (PR #952): `prune_predictions_outside_universe`, `write_predictions_to_d1`
+#     - ml-controller/services/verify_service.py (PR #951 + Card #955 Item D): `clear_verification_labels`, `write_verified_predictions`
+#       (the latter sends `UPDATE_VERIFY_SQL` from ml-controller/services/_predictions_schema.py, which has its own lock rule)
+#   Disjoint writer (proven in 2-conn PG16 test):
+#     - worker/src/routes/other.ts (PR #929): `OTHER_ML_INSERT_MANUAL_PREDICTION_PG_SQL` is an
+#       append-only INSERT with surrogate `id`, `model_name='Ensemble'`, `prediction_date=NULL`,
+#       and cannot collide with `prediction_date`-scoped or existing-`id`-scoped writers.
+#
+# Lock sequence for `clear_verification_labels` / `write_verified_predictions` (in ONE PG transaction):
+#   1. `VERIFY_PREDICTIONS_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+#   2. `VERIFY_PREDICTIONS_ADVISORY_LOCK_PG_SQL` with params `('learning', 'predictions')`
+#   3. `build_verify_predictions_row_lock_pg_sql(len(ids))` (`SELECT id ... ORDER BY id ASC FOR UPDATE`)
+#   4. Execute `VERIFY_CLEAR_VERIFICATION_LABELS_PG_SQL` / `UPDATE_VERIFY_PG_SQL`
+
+VERIFY_PREDICTIONS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+VERIFY_PREDICTIONS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
+)
+
+
+def build_verify_predictions_row_lock_pg_sql(id_count: int) -> str:
+    """Standalone ascending `id` FOR UPDATE row lock for `learning.predictions` verification batches."""
+    if not isinstance(id_count, int) or isinstance(id_count, bool) or id_count < 1:
+        raise ValueError(f"verify_predictions_invalid_id_count:{id_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, id_count + 1))
+    return (
+        "SELECT id\n"
+        "  FROM learning.predictions\n"
+        f" WHERE id IN ({placeholders})\n"
+        " ORDER BY id ASC\n"
+        "   FOR UPDATE"
+    )

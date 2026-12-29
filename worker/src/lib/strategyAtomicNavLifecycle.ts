@@ -112,3 +112,27 @@ export async function reconcileAtomicNavCandidates(db: D1Database, env: Bindings
     route_dependency_checksum: routeDependency.checksum, route_dependency_matches_canonical: routeDependency.matches,
     entries, entries_checksum: await atomicNavDigest(entries), promotion_allowed: false, nav_maturity_credit: 0 }
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+export const ATOMIC_NAV_CURRENT_FORMAL_POINTER_PG_SQL = `
+SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+`.trim()
+
+export const ATOMIC_NAV_ACTIVE_STRATEGY_SPECS_PG_SQL = `
+SELECT strategy_id, version, name, status, owner, alpha_bucket, family_id, variant_id,
+       owner_type, promotion_status, supported_regimes_json, thesis, thresholds_json,
+       candidate_policy_json, risk_notes_json, source_refs_json, created_by, created_at, updated_at
+  FROM learning.strategy_spec_registry
+ WHERE status <> 'retired'
+ ORDER BY strategy_id ASC, version ASC
+`.trim()
+
+export const ATOMIC_NAV_ADOPTION_BY_CHECKSUM_PG_SQL = `
+SELECT artifact_checksum, artifact_id, decision_checksum, policy_checksum,
+       knowledge_cutoff_date, receipt_json, receipt_checksum, created_at
+  FROM learning.strategy_atomic_nav_adoptions_v1
+ WHERE artifact_checksum = $1
+`.trim()

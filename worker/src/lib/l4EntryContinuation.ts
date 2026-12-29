@@ -99,3 +99,19 @@ export async function readL4EntryCappedCompletion(env:Bindings,tradeDate:string,
     return parts.includes(`authorization=${authorizationId}`) && parts.includes(`filled=${filledShares}`)
   })
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const L4_ENTRY_CONTINUATION_ORDERS_PG_SQL =
+  'SELECT id, side, shares, price, note FROM paper.paper_orders ' +
+  'WHERE account_id = $1 AND symbol = $2 AND created_at >= $3 AND created_at < $4 ORDER BY id ASC'
+
+export const L4_ENTRY_CAPPED_COMPLETION_INSERT_PG_SQL =
+  'INSERT INTO paper.paper_execution_events ' +
+  '(account_id, trade_date, symbol, side, event_type, status, reason, detail_json, source, created_at) ' +
+  "VALUES ($1, $2, $3, 'buy', 'pending_buy', $4, 'l4_target_capped', $5, 'l4_entry_completion', " +
+  "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+
+export const L4_ENTRY_CAPPED_COMPLETION_READ_PG_SQL =
+  'SELECT detail_json FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'pending_buy' AND trade_date = $2 AND symbol = $3 AND status = $4 " +
+  "AND reason = 'l4_target_capped' ORDER BY id DESC LIMIT 20"

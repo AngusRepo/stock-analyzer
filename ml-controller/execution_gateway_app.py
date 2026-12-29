@@ -19,6 +19,11 @@ from services.broker_execution_repository import D1BrokerExecutionRepository
 from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
 from services.finlab_live_submit_service import run_finlab_live_submit
 from services.finlab_execution_shadow_service import run_finlab_execution_shadow
+from services.pg_native_routing import (
+    current_flow_routing,
+    flow_routing_scope,
+    freeze_flow_routing,
+)
 
 
 SERVICE_ROLE = os.environ.get("EXECUTION_GATEWAY_SERVICE_ROLE", "")
@@ -83,13 +88,23 @@ def execute(
     x_execution_signature: str | None = Header(default=None, alias="X-Execution-Signature"),
 ) -> dict[str, Any]:
     _verify_service_token(authorization)
-    return run_finlab_live_submit(
-        packet=req.packet or None,
-        signature=x_execution_signature,
-        allow_live_submit=req.allow_live_submit,
-        repository=repository,
-        gateway=gateway,
-    )
+    ctx = current_flow_routing()
+    if ctx is not None and "execution" in ctx.domains:
+        return run_finlab_live_submit(
+            packet=req.packet or None,
+            signature=x_execution_signature,
+            allow_live_submit=req.allow_live_submit,
+            repository=repository,
+            gateway=gateway,
+        )
+    with flow_routing_scope(freeze_flow_routing(["execution"])):
+        return run_finlab_live_submit(
+            packet=req.packet or None,
+            signature=x_execution_signature,
+            allow_live_submit=req.allow_live_submit,
+            repository=repository,
+            gateway=gateway,
+        )
 
 
 @app.post("/v1/shadow/validate")
@@ -99,18 +114,32 @@ def validate_shadow(
     x_execution_signature: str | None = Header(default=None, alias="X-Execution-Signature"),
 ) -> dict[str, Any]:
     _verify_service_token(authorization)
-    return run_finlab_execution_shadow(
-        packet=req.packet or None,
-        signature=x_execution_signature,
-        repository=repository,
-        gateway=gateway,
-    )
+    ctx = current_flow_routing()
+    if ctx is not None and "execution" in ctx.domains:
+        return run_finlab_execution_shadow(
+            packet=req.packet or None,
+            signature=x_execution_signature,
+            repository=repository,
+            gateway=gateway,
+        )
+    with flow_routing_scope(freeze_flow_routing(["execution"])):
+        return run_finlab_execution_shadow(
+            packet=req.packet or None,
+            signature=x_execution_signature,
+            repository=repository,
+            gateway=gateway,
+        )
 
 
 @app.get("/v1/intents/{idempotency_key}")
 def intent_status(idempotency_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _verify_service_token(authorization)
-    lifecycle = repository.intent_lifecycle(idempotency_key)
+    ctx = current_flow_routing()
+    if ctx is not None and "execution" in ctx.domains:
+        lifecycle = repository.intent_lifecycle(idempotency_key)
+    else:
+        with flow_routing_scope(freeze_flow_routing(["execution"])):
+            lifecycle = repository.intent_lifecycle(idempotency_key)
     if lifecycle is None:
         raise HTTPException(404, "execution intent not found")
     return {"status": "ok", **lifecycle}

@@ -291,3 +291,30 @@ def read_verified_cash_history(*, query, pair_id, before_date, now=None):
     cutoff = (date.fromisoformat(before_date) - timedelta(days=1)).isoformat()
     return verify_journal_chain(business_date=cutoff, query=query, pair_id=pair_id,
         include_cash_history=True, now=now)['cash_history']
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants & builders (Card #954-ng, Phase 1 unwired) ----
+# D1 SQL above remains 100% untouched.
+VERIFY_JOURNAL_CHAIN_RECEIPTS_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'execution_receipt' AND parent_snapshot_id = $1"
+)
+
+
+def build_verify_journal_chain_page_pg_sql(*, scoped_pair: bool = False) -> str:
+    pair_clause = " AND j.pair_id = $5" if scoped_pair else ""
+    limit_param = "$6" if scoped_pair else "$5"
+    return (
+        "SELECT j.pair_id, j.session_date, j.snapshot_id, j.previous_checksum, "
+        "j.payload_json, j.payload_checksum, j.recorded_at, "
+        "m.snapshot_kind, m.prospective, m.signal_date AS manifest_signal_date "
+        "FROM learning.paired_nav_daily_journal_v1 j "
+        "LEFT JOIN learning.paired_nav_frozen_manifests_v1 m ON m.snapshot_id = j.snapshot_id "
+        f"WHERE j.session_date <= $1 AND (j.pair_id > $2 OR (j.pair_id = $3 AND j.session_date > $4)){pair_clause} "
+        f"ORDER BY j.pair_id ASC, j.session_date ASC LIMIT {limit_param}"
+    )
+
+
+def build_verify_journal_chain_count_pg_sql(*, scoped_pair: bool = False) -> str:
+    pair_clause = " AND pair_id = $2" if scoped_pair else ""
+    return f"SELECT COUNT(*) AS n FROM learning.paired_nav_daily_journal_v1 WHERE session_date <= $1{pair_clause}"

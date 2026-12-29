@@ -173,3 +173,85 @@ export async function inspectLearningTenYearRetentionReadiness(
 // after the one-time final archive took every one of them to cycle_complete.
 export const LEGACY_HOT_ARCHIVE_DATASETS: readonly string[] =
   (retentionR2PolicyConfig('legacy_hot_r2_v1')?.sources ?? []).map(source => source.datasetId)
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants & dynamic dataset builder
+// (D1 runtime untouched).
+const LEARNING_DATASET_DATE_COLUMN_BY_TABLE: Readonly<Record<string, string>> = Object.freeze(
+  Object.fromEntries(LEARNING_DATASETS.map((dataset) => [dataset.table, dataset.dateColumn])),
+)
+
+export const LEARNING_TEN_YEAR_RETENTION_DATASET_TABLES: readonly string[] = Object.freeze(
+  LEARNING_DATASETS.map((dataset) => dataset.table),
+)
+
+export function buildInspectLearningDatasetPgSql(table: string, dateColumn?: string): {
+  statementKey: 'learning:read:d4e7718ec0586f47'
+  pgSql: string
+  table: string
+  dateColumn: string
+} {
+  const expectedDateColumn = LEARNING_DATASET_DATE_COLUMN_BY_TABLE[table]
+  if (!expectedDateColumn || (dateColumn != null && dateColumn !== expectedDateColumn)) {
+    throw new Error(`unsupported_learning_retention_dataset:${table}:${dateColumn ?? ''}`)
+  }
+  return {
+    statementKey: 'learning:read:d4e7718ec0586f47',
+    table,
+    dateColumn: expectedDateColumn,
+    pgSql: `SELECT COUNT(*) AS candidate_rows,
+       MIN(${expectedDateColumn}) AS oldest_date,
+       MAX(${expectedDateColumn}) AS newest_date
+  FROM learning.${table}
+ WHERE ${expectedDateColumn} < $1`,
+  }
+}
+
+export const LEARNING_TEN_YEAR_RETENTION_READINESS_PG_SQL = {
+  checkNavColdTableExists: {
+    statementKey: 'system_meta:read:0945c629fcfd744a',
+    pgSql: `SELECT table_name AS name
+  FROM information_schema.tables
+ WHERE table_schema = 'learning'
+   AND table_type = 'BASE TABLE'
+   AND table_name = $1`,
+  },
+  inspectNavColdSnapshots: {
+    statementKey: 'learning:read:9c2028e55ca04a55',
+    pgSql: `SELECT COUNT(*) AS total_snapshots,
+       SUM(CASE WHEN c.snapshot_id IS NOT NULL AND c.payload_checksum = m.payload_checksum THEN 1 ELSE 0 END) AS cold_snapshots,
+       COALESCE(SUM(c.payload_bytes), 0)::BIGINT AS cold_payload_bytes
+  FROM learning.paired_nav_frozen_manifests_v1 m
+  LEFT JOIN learning.paired_nav_cold_objects_v1 c ON c.snapshot_id = m.snapshot_id`,
+  },
+  inspectNavHotParts: {
+    statementKey: 'learning:read:edd49b7ea1116ced',
+    pgSql: `SELECT COUNT(*) AS hot_parts,
+       SUM(CASE WHEN m.snapshot_id IS NULL THEN 1 ELSE 0 END) AS orphan_parts
+  FROM learning.paired_nav_frozen_parts_v1 p
+  LEFT JOIN learning.paired_nav_frozen_manifests_v1 m ON m.snapshot_id = p.snapshot_id`,
+  },
+  loadLearningRetentionPolicy: {
+    statementKey: 'ops:read:69e2f0379033208c',
+    pgSql: `SELECT policy_id, hot_retention_days, cold_retention_days, archive_store, action,
+       hard_reference_protected, version, status
+  FROM ops.data_retention_policies
+ WHERE policy_id = 'learning_lineage_v1'`,
+  },
+  loadLearningRetentionRunTotals: {
+    statementKey: 'ops:read:bfbf58145b48bb13',
+    pgSql: `SELECT COUNT(*) AS run_count,
+       COALESCE(SUM(scanned_rows), 0)::BIGINT AS scanned_rows,
+       COALESCE(SUM(archived_rows), 0)::BIGINT AS archived_rows,
+       COALESCE(SUM(deleted_rows), 0)::BIGINT AS deleted_rows,
+       MAX(completed_at) AS last_completed_at
+  FROM ops.data_retention_runs
+ WHERE policy_id = 'learning_lineage_v1'`,
+  },
+  loadLearningRetentionExecutorReceipts: {
+    statementKey: 'ops:read:96f15dbe1cc3ba72',
+    pgSql: `SELECT dataset_id, status, backlog_remaining, updated_at
+  FROM ops.data_retention_cursors
+ WHERE policy_id = 'learning_lineage_v1'
+   AND dataset_id ILIKE 'hot-drain:%'`,
+  },
+} as const

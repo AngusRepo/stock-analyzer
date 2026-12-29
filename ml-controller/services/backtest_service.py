@@ -28,6 +28,31 @@ import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+from services.pg_native_routing import DualSql, routed_async_execute_bool
+
+_BACKTEST_SERVICE_UPSERT_SQL = DualSql(
+    statement_id="research.backtest_service.upsert_result",
+    d1_sql="""INSERT OR REPLACE INTO backtest_results
+               (run_date, strategy, timerange, total_trades, win_rate,
+                sharpe, sortino, calmar, max_drawdown, cagr,
+                profit_factor, expectancy, raw_results)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+    pg_sql=(
+        "INSERT INTO research.backtest_results "
+        "(run_date, strategy, timerange, total_trades, win_rate, "
+        "sharpe, sortino, calmar, max_drawdown, cagr, "
+        "profit_factor, expectancy, raw_results) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) "
+        "ON CONFLICT (run_date, strategy, timerange) DO UPDATE SET "
+        "total_trades = EXCLUDED.total_trades, win_rate = EXCLUDED.win_rate, "
+        "sharpe = EXCLUDED.sharpe, sortino = EXCLUDED.sortino, calmar = EXCLUDED.calmar, "
+        "max_drawdown = EXCLUDED.max_drawdown, cagr = EXCLUDED.cagr, "
+        "profit_factor = EXCLUDED.profit_factor, expectancy = EXCLUDED.expectancy, "
+        "raw_results = EXCLUDED.raw_results, "
+        "created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+    ),
+)
 from typing import Optional
 
 import httpx
@@ -47,6 +72,51 @@ logger = logging.getLogger(__name__)
 # ── D1 API Config ────────────────────────────────────────────────────────────
 CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "")
 CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "")
+
+
+# Card #955 Batch 955-b2: Additive PG-native SQL constants/builders (Phase 1 — not wired at runtime).
+def build_bulk_load_prices_by_stock_pg_sql(stock_id_count: int) -> str:
+    if stock_id_count < 1:
+        raise ValueError("stock_id_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, stock_id_count + 1))
+    return (
+        "SELECT stock_id, date, open, high, low, close, volume "
+        "FROM market.stock_prices "
+        f"WHERE stock_id IN ({placeholders}) "
+        "ORDER BY stock_id ASC, date ASC"
+    )
+
+
+BULK_LOAD_ARCHIVED_PRICES_BY_STOCK_PG_SQL = (
+    "SELECT stock_id, date, open, high, low, close, volume "
+    "FROM market.stock_prices "
+    "WHERE stock_id IN (SELECT value::bigint FROM jsonb_array_elements_text($1::jsonb) AS t(value))"
+)
+
+
+def build_bulk_load_ensemble_signals_by_stock_pg_sql(stock_id_count: int) -> str:
+    if stock_id_count < 1:
+        raise ValueError("stock_id_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, stock_id_count + 1))
+    return (
+        "SELECT id, stock_id, prediction_date, generated_at, trade_signal, signal_raw, "
+        "direction_accuracy, entry_price, stop_loss, target1, target2, forecast_data "
+        "FROM learning.predictions "
+        f"WHERE stock_id IN ({placeholders}) "
+        "AND model_name = 'ensemble' "
+        "AND prediction_date IS NOT NULL "
+        "AND prediction_date >= to_char(((statement_timestamp() AT TIME ZONE 'UTC') - interval '730 days'), 'YYYY-MM-DD') "
+        "ORDER BY stock_id ASC, prediction_date ASC NULLS FIRST, generated_at ASC"
+    )
+
+
+LOAD_TRADABLE_UNIVERSE_STOCKS_PG_SQL = (
+    "SELECT DISTINCT s.id, s.symbol, s.name "
+    "FROM core.stocks s "
+    "WHERE (s.delisted_date IS NULL OR s.delisted_date >= '2023-01-01') "
+    "AND (s.listed_date IS NULL OR s.listed_date <= to_char((statement_timestamp() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')) "
+    "ORDER BY s.id ASC"
+)
 
 def _d1_api(domain: D1DataDomain) -> str:
     database_id = database_id_for_domain(domain)
@@ -877,13 +947,10 @@ async def run_full_backtest(
             preserve_exact_keys=("trade_evidence",),
         )
 
-        success = await _d1_exec(
-            client,
-            """INSERT OR REPLACE INTO backtest_results
-               (run_date, strategy, timerange, total_trades, win_rate,
-                sharpe, sortino, calmar, max_drawdown, cagr,
-                profit_factor, expectancy, raw_results)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        success = await routed_async_execute_bool(
+            "research",
+            lambda sql, p=None: _d1_exec(client, sql, p, domain=D1DataDomain.RESEARCH),
+            _BACKTEST_SERVICE_UPSERT_SQL,
             [
                 today,
                 result.strategy,
@@ -899,7 +966,6 @@ async def run_full_backtest(
                 result.expectancy,
                 raw_json,
             ],
-            domain=D1DataDomain.RESEARCH,
         )
 
         summary = {

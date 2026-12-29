@@ -1,0 +1,24 @@
+{
+  "schema_version": "stockvision-pg-rules-exempt-v1",
+  "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
+  "policy": "Per-statement exemptions ONLY. Every entry MUST specify rule, reason (>= 20 chars), and either an exact statement_key (`<domain>:<dir>:<id>` or `<domain>.<scope>.<name>`) OR exact (`file` + `sql_contains` >= 6 chars matching EXACTLY 1 SQL statement in `file`; function names forbidden). Wildcards (*, ?, []) and whole-file exemptions are rejected fail-closed; unused or broad exemptions are flagged as errors.",
+  "exemptions": [
+    {
+      "rule": "PG009",
+      "file": "worker/src/lib/riskAudit.ts",
+      "sql_contains": "INSERT INTO risk_audit_log (trigger_event, account_id, symbol, side, decision, halt",
+      "reason": "Append-only live alert audit INSERT (RISK_AUDIT_INSERT_SQL) into risk_audit_log without _backfill_id; cannot collide with the idempotent backfill dedup lock (execution:risk_audit_backfill:) on historical backfill rows."
+    },
+    {
+      "rule": "PG009",
+      "file": "worker/src/lib/riskAudit.ts",
+      "sql_contains": "DELETE FROM risk_audit_log WHERE timestamp < datetime('now', '-90 days')",
+      "reason": "90-day retention prune DELETE (RISK_AUDIT_PRUNE_SQL) on risk_audit_log operates on aged rows outside the active backfill window and is single-statement atomic; does not collide with execution:risk_audit_backfill:."
+    },
+    {
+      "rule": "PG007",
+      "statement_key": "exec.legs.apply_event",
+      "reason": "ml-controller/services/broker_execution_repository.py::_EXEC_SQL_APPLY_EVENT_LEG binds a guaranteed non-null Python int for $2::bigint and execution.broker_execution_legs.filled_shares is INTEGER NOT NULL DEFAULT 0, so GREATEST(filled_shares, $2::bigint) matches SQLite MAX(filled_shares, ?) identically."
+    }
+  ]
+}

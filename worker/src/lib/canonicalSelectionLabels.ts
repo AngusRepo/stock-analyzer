@@ -525,3 +525,163 @@ export async function materializeCanonicalSelectionLabelsV4(
     if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+export const CANONICAL_DIRTY_COHORTS_PG_SQL = `
+SELECT DISTINCT r.signal_date, r.producer_run_id
+  FROM learning.selection_reference_snapshots_v1 r
+  LEFT JOIN learning.canonical_selection_labels_v4 l
+    ON l.signal_date = r.signal_date
+   AND l.symbol = r.symbol
+   AND l.producer_run_id = r.producer_run_id
+   AND l.label_schema_version = 'canonical-strategy-selection-label-v4'
+  LEFT JOIN learning.price_horizon_labels_v1 h
+    ON h.price_date = r.signal_date
+   AND h.stock_id = r.stock_id
+ WHERE r.signal_date <= $1
+   AND r.feature_contract_version IN ($2, $3)
+   AND ((l.signal_date IS NULL AND NOT (h.stock_id IS NULL AND EXISTS (
+           SELECT 1
+             FROM learning.price_horizon_label_rejections_v1 hr
+             JOIN learning.canonical_selection_label_rejections_v4 cr
+               ON cr.signal_date = r.signal_date
+              AND cr.symbol = r.symbol
+              AND cr.producer_run_id = r.producer_run_id
+              AND cr.reason_code = 'price_horizon_' || COALESCE(NULLIF(TRIM(hr.rejection_reason), ''), 'unavailable')
+            WHERE hr.stock_id = r.stock_id
+              AND hr.price_date = r.signal_date
+              AND hr.projection_version = $4
+              AND hr.exit_date <= $5)))
+     OR (l.signal_date IS NOT NULL AND (l.adjustment_source IS DISTINCT FROM $6
+       OR l.reference_contract_version IS DISTINCT FROM r.feature_contract_version
+       OR l.sector IS DISTINCT FROM r.sector
+       OR l.market_segment IS DISTINCT FROM r.market_segment
+       OR l.transaction_cost_bps IS DISTINCT FROM $7
+       OR l.entry_date IS DISTINCT FROM h.entry_date
+       OR l.exit_date IS DISTINCT FROM h.exit_date
+       OR l.outcome_known_date IS DISTINCT FROM h.outcome_known_date
+       OR l.entry_raw_open IS DISTINCT FROM h.entry_raw_open
+       OR l.exit_raw_close IS DISTINCT FROM h.exit_raw_close
+       OR l.entry_adjustment_factor IS DISTINCT FROM h.entry_adjustment_factor
+       OR l.exit_adjustment_factor IS DISTINCT FROM h.exit_adjustment_factor)))
+`.trim()
+
+export function buildCanonicalListReferencesPagePgSql(options: {
+  hasCursor: boolean
+  includeCanonicalHeads: boolean
+}): string {
+  const clauses = [
+    'r.feature_contract_version IN ($1, $2)',
+    'r.signal_date = $3',
+    'r.producer_run_id = $4',
+  ]
+  if (options.hasCursor) clauses.push('r.symbol > $5')
+  if (options.includeCanonicalHeads) {
+    clauses.push(
+      "EXISTS (SELECT 1 FROM ops.canonical_run_heads h WHERE h.logical_run_key = 'screener:' || r.signal_date || ':TW:production:market_screener' AND h.run_id = r.producer_run_id)",
+    )
+  }
+  return `
+SELECT r.signal_date, r.symbol, r.producer_run_id, r.stock_id,
+       r.market_segment, r.sector, r.feature_contract_version
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE ${clauses.join(' AND ')}
+ ORDER BY r.symbol ASC
+ LIMIT 500
+`.trim()
+}
+
+export function buildCanonicalLoadPriceLabelsPgSql(stockIdCount: number): string {
+  const n = Math.floor(stockIdCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_stock_id_count:${stockIdCount}`)
+  const ph = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor,
+       exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date
+  FROM learning.price_horizon_labels_v1
+ WHERE stock_id IN (${ph})
+   AND price_date >= $${n + 1}
+   AND price_date <= $${n + 2}
+   AND projection_version = $${n + 3}
+`.trim()
+}
+
+export function buildCanonicalLoadPriceRejectionsPgSql(stockIdCount: number): string {
+  const n = Math.floor(stockIdCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_stock_id_count:${stockIdCount}`)
+  const ph = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT stock_id, price_date, entry_date, exit_date, rejection_reason
+  FROM learning.price_horizon_label_rejections_v1
+ WHERE stock_id IN (${ph})
+   AND price_date >= $${n + 1}
+   AND price_date <= $${n + 2}
+   AND projection_version = $${n + 3}
+`.trim()
+}
+
+export const CANONICAL_SELECTION_LABELS_UPSERT_PG_SQL = `
+INSERT INTO learning.canonical_selection_labels_v4 (
+  signal_date, symbol, label_schema_version, producer_run_id,
+  market_segment, sector, entry_date, exit_date, outcome_known_date,
+  entry_raw_open, exit_raw_close, entry_adjustment_factor, exit_adjustment_factor,
+  gross_return, transaction_cost_bps, absolute_return_net,
+  benchmark_return_net, benchmark_scope, residual_return_net, cross_section_rank,
+  adjustment_source, reference_contract_version
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+ON CONFLICT (signal_date, symbol, producer_run_id, label_schema_version) DO UPDATE SET
+  market_segment = EXCLUDED.market_segment,
+  sector = EXCLUDED.sector,
+  entry_date = EXCLUDED.entry_date,
+  exit_date = EXCLUDED.exit_date,
+  outcome_known_date = EXCLUDED.outcome_known_date,
+  entry_raw_open = EXCLUDED.entry_raw_open,
+  exit_raw_close = EXCLUDED.exit_raw_close,
+  entry_adjustment_factor = EXCLUDED.entry_adjustment_factor,
+  exit_adjustment_factor = EXCLUDED.exit_adjustment_factor,
+  gross_return = EXCLUDED.gross_return,
+  transaction_cost_bps = EXCLUDED.transaction_cost_bps,
+  absolute_return_net = EXCLUDED.absolute_return_net,
+  benchmark_return_net = EXCLUDED.benchmark_return_net,
+  benchmark_scope = EXCLUDED.benchmark_scope,
+  residual_return_net = EXCLUDED.residual_return_net,
+  cross_section_rank = EXCLUDED.cross_section_rank,
+  adjustment_source = EXCLUDED.adjustment_source,
+  reference_contract_version = EXCLUDED.reference_contract_version
+`.trim()
+
+export const CANONICAL_SELECTION_REJECTION_DELETE_PG_SQL = `
+DELETE FROM learning.canonical_selection_label_rejections_v4
+ WHERE signal_date = $1
+   AND symbol = $2
+   AND producer_run_id = $3
+`.trim()
+
+export const CANONICAL_SELECTION_LABEL_DELETE_PG_SQL = `
+DELETE FROM learning.canonical_selection_labels_v4
+ WHERE signal_date = $1
+   AND symbol = $2
+   AND producer_run_id = $3
+`.trim()
+
+export const CANONICAL_SELECTION_REJECTION_UPSERT_PG_SQL = `
+INSERT INTO learning.canonical_selection_label_rejections_v4 (
+  signal_date, symbol, producer_run_id, reason_code, as_of_date
+) VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (signal_date, symbol, producer_run_id, reason_code) DO UPDATE SET
+  as_of_date = EXCLUDED.as_of_date
+`.trim()
+
+export const CANONICAL_SELECTION_LABEL_RUN_UPSERT_PG_SQL = `
+INSERT INTO learning.canonical_selection_label_runs_v4 (
+  run_id, as_of_date, status, reference_rows, mature_rows, pending_rows, unavailable_rows, error_code
+) VALUES ($1, $2, 'ready', $3, $4, $5, $6, NULL)
+ON CONFLICT (run_id) DO UPDATE SET
+  status = 'ready',
+  reference_rows = EXCLUDED.reference_rows,
+  mature_rows = EXCLUDED.mature_rows,
+  pending_rows = EXCLUDED.pending_rows,
+  unavailable_rows = EXCLUDED.unavailable_rows,
+  error_code = NULL
+`.trim()

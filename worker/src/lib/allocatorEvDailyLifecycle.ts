@@ -1489,3 +1489,404 @@ async function queuePostPipelineRecovery(
     ? `status=success allocator EV lifecycle recovery_dispatch=post_pipeline_queued date=${businessDate} attempt=${recoveryAttempt} run_id=${continuation.canonicalRunId}`
     : `status=success allocator EV lifecycle recovery_observation=post_pipeline_current date=${businessDate} downstream_status=${continuation.status} run_id=${continuation.canonicalRunId}`
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// `recordAllocatorEvLifecycle` is a cross-table (`ops.pipeline_stage_runs` authority) and
+// self-table (`learning.allocator_ev_daily_lifecycle`) EXISTS-guarded upsert with `RETURNING`.
+// Under PG READ COMMITTED, callers execute inside the transaction BEFORE the upsert:
+//   1. ALLOCATOR_EV_LIFECYCLE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. ALLOCATOR_EV_LIFECYCLE_GUARD_AUTHORITY_SHARE_PG_SQL (when stageAuthority is checked on PG; the `ops`
+//      row comes before every `learning` lock: SPEC lock order ops -> paper -> learning)
+//   3. ALLOCATOR_EV_LIFECYCLE_LOCK_DATE_PG_SQL (`learning:allocator_ev_daily_lifecycle:<business_date>`)
+//   4. ALLOCATOR_EV_LIFECYCLE_ROW_LOCK_PG_SQL (`FOR UPDATE` on existing lifecycle row)
+//   5. buildAllocatorEvLifecycleRecordPgSql(...)
+
+const ALLOCATOR_EV_PG_NOW_UTC_EXPR =
+  "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const ALLOCATOR_EV_LIFECYCLE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const ALLOCATOR_EV_LIFECYCLE_LOCK_DATE_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_daily_lifecycle:' || $1::text, 0))"
+
+export const ALLOCATOR_EV_LIFECYCLE_GUARD_AUTHORITY_SHARE_PG_SQL = `
+SELECT business_date, stage
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+ FOR SHARE
+`.trim()
+
+export const ALLOCATOR_EV_LIFECYCLE_ROW_LOCK_PG_SQL = `
+SELECT business_date
+  FROM learning.allocator_ev_daily_lifecycle
+ WHERE business_date = $1
+ FOR UPDATE
+`.trim()
+
+export const ALLOCATOR_EV_ACTIVE8_POINTER_AUTHORITY_PG_SQL = `
+SELECT COUNT(p.singleton_id) AS pointer_rows,
+       COALESCE(SUM(CASE
+         WHEN a.artifact_id IS NOT NULL
+          AND a.cohort_id = p.cohort_id
+          AND a.payload_checksum = p.payload_checksum
+          AND a.base_artifact_set_checksum = p.base_artifact_set_checksum
+          AND (a.validation_decision = 'PASS' OR (
+            p.artifact_id = $1 AND p.cohort_id = $2 AND p.payload_checksum = $3
+            AND p.base_artifact_set_checksum = $4
+          ))
+          AND a.state = 'production'
+          AND a.production_effect = 1
+         THEN 1 ELSE 0 END), 0) AS valid_serving_rows
+  FROM learning.active8_ensemble_pointer_v1 p
+  LEFT JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id
+ WHERE p.singleton_id = 1
+`.trim()
+
+export const ALLOCATOR_EV_DAILY_RECOMMENDATIONS_AUTHORITY_PG_SQL = `
+SELECT COUNT(*) AS recommendation_rows,
+       COALESCE(SUM(CASE
+         WHEN COALESCE(has_buy_signal, 0) <> 0
+           OR COALESCE(eligible_for_pending_buy, 0) <> 0
+           OR UPPER(COALESCE(signal, '')) IN ('BUY', 'STRONG_BUY', 'POTENTIAL_BUY')
+         THEN 1 ELSE 0 END), 0) AS actionable_rows
+  FROM core.daily_recommendations
+ WHERE date = $1
+`.trim()
+
+export const ALLOCATOR_EV_MATURITY_SNAPSHOT_COVERAGE_PG_SQL = `
+WITH parsed AS MATERIALIZED (
+  SELECT snapshot_date,
+         l4_model_version,
+         CASE
+           WHEN sv_compat.json_valid(alpha_allocation) THEN alpha_allocation::jsonb
+         END AS aj
+    FROM learning.allocator_ev_feature_snapshots
+   WHERE snapshot_source = 'allocator_ev_asof_backfill_v2'
+     AND sv_compat.sqlite_date(snapshot_date) <= sv_compat.sqlite_date($4)
+),
+classified AS (
+  SELECT snapshot_date,
+         l4_model_version,
+         CASE WHEN
+           l4_model_version IS NOT NULL
+           AND (
+             CASE
+               WHEN jsonb_typeof(aj -> 'snapshot_l4_available') = 'boolean'
+               THEN (aj ->> 'snapshot_l4_available') = 'true'
+               WHEN jsonb_typeof(aj -> 'snapshot_l4_available') = 'number'
+               THEN (aj ->> 'snapshot_l4_available')::DOUBLE PRECISION = 1
+               ELSE FALSE
+             END
+           )
+           AND sv_compat.sqlite_date(aj #>> '{l4_alpha_ev,trained_until}') < sv_compat.sqlite_date(snapshot_date)
+           AND (aj #>> '{l4_alpha_ev,artifact_contract_version}') = $1
+           AND (aj #>> '{l4_alpha_ev,feature_semantic_version}') = $2
+           AND (aj #>> '{l4_alpha_ev,label_schema_version}') = $3
+           AND (aj #>> '{l4_alpha_ev,point_in_time_prediction_lineage,schema_version}') = 'l4-point-in-time-prediction-lineage-v1'
+           AND sv_compat.sqlite_date(aj #>> '{l4_alpha_ev,point_in_time_prediction_lineage,prediction_date}') = sv_compat.sqlite_date(snapshot_date)
+           AND sv_compat.sqlite_date(aj #>> '{l4_alpha_ev,point_in_time_prediction_lineage,trained_until}') < sv_compat.sqlite_date(snapshot_date)
+         THEN 1 ELSE 0 END AS strict_l4_pit
+    FROM parsed
+)
+SELECT COUNT(*) AS snapshot_rows,
+       COUNT(DISTINCT snapshot_date) AS snapshot_dates,
+       COALESCE(SUM(strict_l4_pit), 0) AS strict_l4_pit_rows,
+       COUNT(DISTINCT CASE WHEN strict_l4_pit = 1 THEN snapshot_date END) AS strict_l4_pit_dates,
+       COALESCE(SUM(CASE WHEN l4_model_version IS NOT NULL AND strict_l4_pit = 0 THEN 1 ELSE 0 END), 0) AS incompatible_or_legacy_l4_rows,
+       MAX(snapshot_date) AS latest_snapshot_date
+  FROM classified
+`.trim()
+
+export const ALLOCATOR_EV_MATURITY_INDEXED_OOF_PG_SQL = `
+SELECT a.cohort_id,
+       a.row_count,
+       a.date_count,
+       a.max_date
+  FROM learning.active8_oof_materialized_artifacts a
+  JOIN learning.active8_oof_cohorts c ON c.cohort_id = a.cohort_id
+ WHERE a.artifact_kind = 'l4_predictions'
+   AND c.status = 'ready'
+   AND a.row_count > 0
+   AND a.date_count > 0
+   AND sv_compat.sqlite_date(a.max_date) <= sv_compat.sqlite_date($1)
+ ORDER BY a.max_date DESC NULLS LAST, a.updated_at DESC, c.updated_at DESC, a.cohort_id DESC
+ LIMIT 1
+`.trim()
+
+export const ALLOCATOR_EV_MATURITY_SHADOW_OOF_PG_SQL = `
+SELECT f.cohort_id, f.row_count, f.date_count, f.max_date
+  FROM learning.active8_oof_forward_extension_coverage f
+  JOIN learning.active8_oof_cohorts c ON c.cohort_id = f.cohort_id
+ WHERE f.artifact_kind = 'l4_predictions'
+   AND c.status = 'ready'
+   AND f.coverage_status = 'verified'
+   AND f.promotion_eligible = 0
+   AND f.training_dispatched = 0
+   AND f.policy_version = 'verified-frozen-forward-monitoring-v2'
+   AND f.row_count > 0
+   AND f.date_count > 0
+   AND sv_compat.sqlite_date(f.knowledge_cutoff_date) <= sv_compat.sqlite_date($1)
+   AND sv_compat.sqlite_date(f.max_date) <= sv_compat.sqlite_date($2)
+ ORDER BY f.max_date DESC, f.knowledge_cutoff_date DESC, f.updated_at DESC, f.cohort_id DESC, f.legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const ALLOCATOR_EV_READ_LIFECYCLE_PG_SQL = `
+SELECT business_date, state, native_lineage_rows, snapshot_run_id,
+       snapshot_rows, replay_rows, replay_maturity_as_of_date,
+       upstream_run_id, attempt_count, last_error, updated_at
+  FROM learning.allocator_ev_daily_lifecycle
+ WHERE business_date = $1
+ LIMIT 1
+`.trim()
+
+export const ALLOCATOR_EV_STAGE_AUTHORITY_CHECK_PG_SQL = `
+SELECT 1 AS authorized
+  FROM ops.pipeline_stage_runs authority
+ WHERE authority.business_date = $1
+   AND authority.stage = $2
+   AND authority.canonical_run_id = $3
+   AND ($4::TEXT IS NULL OR (
+     authority.status = 'running'
+     AND authority.lease_owner = $5
+     AND authority.lease_expires_at >= ${ALLOCATOR_EV_PG_NOW_UTC_EXPR}
+   ))
+ LIMIT 1
+`.trim()
+
+export function buildAllocatorEvLifecycleRecordPgSql(withAuthority = false): string {
+  const authPred = (start: number) =>
+    `EXISTS (
+      SELECT 1 FROM ops.pipeline_stage_runs authority
+       WHERE authority.business_date = $${start}
+         AND authority.stage = $${start + 1}
+         AND authority.canonical_run_id = $${start + 2}
+         AND ($${start + 3}::TEXT IS NULL OR (
+           authority.status = 'running'
+           AND authority.lease_owner = $${start + 4}
+           AND authority.lease_expires_at >= ${ALLOCATOR_EV_PG_NOW_UTC_EXPR}
+         ))
+    )`
+  const auth1 = withAuthority ? authPred(12) : '1 = 1'
+  const expStart = withAuthority ? 17 : 12
+  const auth2 = withAuthority ? authPred(expStart + 3) : '1 = 1'
+  const updExpStart = withAuthority ? expStart + 8 : expStart + 3
+  return `
+INSERT INTO learning.allocator_ev_daily_lifecycle (
+  business_date, state, native_lineage_rows, snapshot_run_id,
+  snapshot_rows, replay_rows, replay_maturity_as_of_date,
+  upstream_run_id, attempt_count, last_error, created_at, updated_at, closed_at
+)
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+       ${ALLOCATOR_EV_PG_NOW_UTC_EXPR}, ${ALLOCATOR_EV_PG_NOW_UTC_EXPR}, $11
+ WHERE ${auth1}
+   AND (
+     $${expStart}::TEXT IS NULL
+     OR EXISTS (
+       SELECT 1 FROM learning.allocator_ev_daily_lifecycle current_lifecycle
+        WHERE current_lifecycle.business_date = $${expStart + 1}
+          AND current_lifecycle.upstream_run_id = $${expStart + 2}
+     )
+   )
+ON CONFLICT (business_date) DO UPDATE SET
+  state = CASE
+    WHEN learning.allocator_ev_daily_lifecycle.state = 'replay_complete' THEN learning.allocator_ev_daily_lifecycle.state
+    WHEN EXCLUDED.state = 'error' THEN EXCLUDED.state
+    WHEN learning.allocator_ev_daily_lifecycle.state = 'replay_enqueued'
+     AND EXCLUDED.state = 'replay_pending_maturity' THEN EXCLUDED.state
+    WHEN (CASE EXCLUDED.state
+      WHEN 'lineage_ready' THEN 1 WHEN 'snapshot_ready' THEN 2 WHEN 'verify_triggered' THEN 3
+      WHEN 'replay_pending_maturity' THEN 4 WHEN 'replay_enqueued' THEN 5 WHEN 'replay_complete' THEN 6
+      ELSE 0 END) >=
+      (CASE learning.allocator_ev_daily_lifecycle.state
+      WHEN 'lineage_ready' THEN 1 WHEN 'snapshot_ready' THEN 2 WHEN 'verify_triggered' THEN 3
+      WHEN 'replay_pending_maturity' THEN 4 WHEN 'replay_enqueued' THEN 5 WHEN 'replay_complete' THEN 6
+      ELSE 0 END)
+    THEN EXCLUDED.state
+    ELSE learning.allocator_ev_daily_lifecycle.state
+  END,
+  native_lineage_rows = CASE
+    WHEN learning.allocator_ev_daily_lifecycle.native_lineage_rows IS NULL OR EXCLUDED.native_lineage_rows IS NULL THEN NULL
+    ELSE GREATEST(learning.allocator_ev_daily_lifecycle.native_lineage_rows, EXCLUDED.native_lineage_rows)
+  END,
+  snapshot_run_id = COALESCE(EXCLUDED.snapshot_run_id, learning.allocator_ev_daily_lifecycle.snapshot_run_id),
+  snapshot_rows = CASE
+    WHEN learning.allocator_ev_daily_lifecycle.snapshot_rows IS NULL OR EXCLUDED.snapshot_rows IS NULL THEN NULL
+    ELSE GREATEST(learning.allocator_ev_daily_lifecycle.snapshot_rows, EXCLUDED.snapshot_rows)
+  END,
+  replay_rows = CASE
+    WHEN learning.allocator_ev_daily_lifecycle.replay_rows IS NULL OR EXCLUDED.replay_rows IS NULL THEN NULL
+    ELSE GREATEST(learning.allocator_ev_daily_lifecycle.replay_rows, EXCLUDED.replay_rows)
+  END,
+  replay_maturity_as_of_date = COALESCE(EXCLUDED.replay_maturity_as_of_date, learning.allocator_ev_daily_lifecycle.replay_maturity_as_of_date),
+  upstream_run_id = COALESCE(EXCLUDED.upstream_run_id, learning.allocator_ev_daily_lifecycle.upstream_run_id),
+  attempt_count = learning.allocator_ev_daily_lifecycle.attempt_count + EXCLUDED.attempt_count,
+  last_error = EXCLUDED.last_error,
+  updated_at = ${ALLOCATOR_EV_PG_NOW_UTC_EXPR},
+  closed_at = COALESCE(EXCLUDED.closed_at, learning.allocator_ev_daily_lifecycle.closed_at)
+ WHERE ${auth2}
+   AND ($${updExpStart}::TEXT IS NULL OR learning.allocator_ev_daily_lifecycle.upstream_run_id = $${updExpStart + 1})
+RETURNING business_date
+`.trim()
+}
+
+export const ALLOCATOR_EV_CANONICAL_RUN_HEAD_PG_SQL = `
+SELECT run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key = $1
+ LIMIT 1
+`.trim()
+
+export const ALLOCATOR_EV_SCORE_V2_REFERENCES_PG_SQL = `
+SELECT symbol, producer_run_id
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND score_components IS NOT NULL
+   AND CASE
+         WHEN sv_compat.json_valid(score_components) THEN score_components::jsonb ->> 'version'
+       END = 'score_v2'
+`.trim()
+
+export const ALLOCATOR_EV_LATEST_SNAPSHOT_RUN_PG_SQL = `
+SELECT run_id, expected_rows, published_rows, status,
+       native_lineage_rows, reconstructed_lineage_rows, rejected_lineage_rows
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE snapshot_date = $1
+   AND snapshot_source = 'allocator_ev_asof_backfill_v2'
+ ORDER BY sv_compat.sqlite_datetime(created_at) DESC NULLS LAST, run_id DESC
+ LIMIT 1
+`.trim()
+
+export const ALLOCATOR_EV_SNAPSHOT_ACTUAL_COUNT_PG_SQL = `
+SELECT COUNT(*) AS row_count,
+       MAX(generated_at) AS max_generated_at
+  FROM learning.allocator_ev_feature_snapshots
+ WHERE snapshot_date = $1
+   AND snapshot_source = 'allocator_ev_asof_backfill_v2'
+`.trim()
+
+export const ALLOCATOR_EV_RECOMMENDATIONS_WITH_STOCKS_PG_SQL = `
+SELECT COALESCE(dr.stock_id, st.id) AS stock_id, dr.symbol, dr.created_at
+  FROM core.daily_recommendations dr
+  LEFT JOIN core.stocks st ON st.symbol = dr.symbol
+ WHERE dr.date = $1
+`.trim()
+
+export const ALLOCATOR_EV_CAUSAL_PREDICTION_STOCKS_PG_SQL = `
+SELECT DISTINCT stock_id
+  FROM learning.predictions
+ WHERE prediction_date >= $1
+   AND prediction_date < sv_compat.sqlite_date(sv_compat.sqlite_datetime($2, '+1 day'))
+   AND model_name = 'ensemble'
+   AND stock_id IS NOT NULL
+   AND forecast_data IS NOT NULL
+   AND (
+     sv_compat.sqlite_date(sv_compat.sqlite_datetime(generated_at, '+8 hours')) <= substr(prediction_date, 1, 10)
+     OR ($3::TEXT IS NOT NULL AND sv_compat.sqlite_datetime(generated_at) < sv_compat.sqlite_datetime($4))
+   )
+`.trim()
+
+export const ALLOCATOR_EV_POST_PIPELINE_GAP_CANDIDATES_PG_SQL = `
+SELECT p.business_date
+  FROM ops.pipeline_stage_runs p
+ WHERE p.stage = 'pipeline_execution'
+   AND p.status = 'success'
+   AND p.business_date >= $1
+   AND p.business_date < $2
+   AND NOT EXISTS (
+     SELECT 1 FROM ops.pipeline_stage_runs c
+      WHERE c.business_date = p.business_date AND c.stage = 'post_pipeline_chain'
+   )
+`.trim()
+
+export function buildAllocatorEvLifecycleLookupByDatesPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount < 1) {
+    throw new Error(`allocator_ev_invalid_date_count:${dateCount}`)
+  }
+  const placeholders = Array.from({ length: dateCount }, (_, i) => `$${i + 1}`).join(',')
+  return `SELECT business_date FROM learning.allocator_ev_daily_lifecycle WHERE business_date IN (${placeholders})`
+}
+
+export const ALLOCATOR_EV_WINDOW_PIPELINE_SUCCESS_PG_SQL = `
+SELECT business_date
+  FROM ops.pipeline_stage_runs
+ WHERE stage = 'pipeline_execution'
+   AND status = 'success'
+   AND business_date >= $1
+   AND business_date <= $2
+`.trim()
+
+export const ALLOCATOR_EV_WINDOW_POST_PIPELINE_WAITING_PG_SQL = `
+SELECT business_date
+  FROM ops.pipeline_stage_runs
+ WHERE stage = 'post_pipeline_chain'
+   AND status = 'waiting'
+   AND business_date >= $1
+   AND business_date <= $2
+`.trim()
+
+export const ALLOCATOR_EV_WINDOW_LIFECYCLE_STATES_PG_SQL = `
+SELECT business_date, state
+  FROM learning.allocator_ev_daily_lifecycle
+ WHERE business_date >= $1
+   AND business_date <= $2
+`.trim()
+
+export function buildAllocatorEvLifecycleOutsideNonTerminalPgSql(stateCount = NON_TERMINAL_LIFECYCLE_STATES.length): string {
+  if (!Number.isInteger(stateCount) || stateCount < 1) {
+    throw new Error(`allocator_ev_invalid_state_count:${stateCount}`)
+  }
+  const placeholders = Array.from({ length: stateCount }, (_, i) => `$${i + 1}`).join(',')
+  return `
+SELECT business_date, state, upstream_run_id, last_error, updated_at
+  FROM learning.allocator_ev_daily_lifecycle
+ WHERE state IN (${placeholders})
+   AND business_date < $${stateCount + 1}
+`.trim()
+}
+
+export function buildAllocatorEvPostPipelineOutsideIncompletePgSql(statusCount = POST_PIPELINE_INCOMPLETE_STATUSES.length): string {
+  if (!Number.isInteger(statusCount) || statusCount < 1) {
+    throw new Error(`allocator_ev_invalid_status_count:${statusCount}`)
+  }
+  const placeholders = Array.from({ length: statusCount }, (_, i) => `$${i + 1}`).join(',')
+  return `
+SELECT business_date, status, canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE stage = 'post_pipeline_chain'
+   AND status IN (${placeholders})
+   AND business_date < $${statusCount + 1}
+`.trim()
+}
+
+export const ALLOCATOR_EV_VERIFY_V2_STAGE_PG_SQL = `
+SELECT status, canonical_run_id, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'verify_v2'
+`.trim()
+
+export const ALLOCATOR_EV_POST_VERIFY_STAGE_STALE_PG_SQL = `
+SELECT status, canonical_run_id, last_error, attempt_count,
+       CASE WHEN lease_expires_at < ${ALLOCATOR_EV_PG_NOW_UTC_EXPR} THEN 1 ELSE 0 END AS lease_expired,
+       CASE WHEN sv_compat.sqlite_datetime(updated_at) <= sv_compat.sqlite_datetime(${ALLOCATOR_EV_PG_NOW_UTC_EXPR}, $1) THEN 1 ELSE 0 END AS waiting_stale
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $2
+   AND stage = 'post_verify_chain'
+`.trim()
+
+export const ALLOCATOR_EV_STRATEGY_LEARNING_RUN_PG_SQL = `
+SELECT status, canonical_run_id
+  FROM ops.strategy_learning_runs
+ WHERE business_date = $1
+`.trim()
+
+export const ALLOCATOR_EV_POST_PIPELINE_STAGE_PG_SQL = `
+SELECT status, canonical_run_id, updated_at, lease_expires_at, attempt_count, last_error
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'post_pipeline_chain'
+`.trim()

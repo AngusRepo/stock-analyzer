@@ -1,11 +1,14 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:04a97080328e2bdab4160146acd4cfc5e5f74c46a5eceb7d91d54a12c802a649",
+  "execution_owner_version": "native-paper-v1:f852d7afa890ed4bb1e302aaae46f8def201cf5a2b491f001d4477732c2e4a76",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/28 AQ「16 支都準備 (Recommended)」：commit、push、跑測試；merge 與部署前另行取得同意 (new-grant train-20261228)",
+  "authorization": "Wei 12/28「反正就是如果ＡＧＹ都能提早交，我們把一些項目往前拉提早上優點大於缺點吧？」、12/29「你在動態彈性的分配一下上線時程吧，進度提早推進應該是好事」：commit、push、跑測試；merge 與部署前另行取得同意 (new-grant train-20261229)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261228-ng"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261229-ng",
+  "policy_runtime_admissions": [
+    "ml:active8:paper_runtime_approval:v1:train-20261229-ng-p1"
+  ]
 }

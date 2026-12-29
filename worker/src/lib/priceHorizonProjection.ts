@@ -1137,3 +1137,398 @@ export async function materializeStrategyMultiHorizonPriceLabels(
     skippedCompleteDates, deferredSignalDates, candidateCount, materializedCount, rejectedCount, status, summary,
     processedHorizonKeys, rebaseStaleProcessed, rebaseStaleByLedger }
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const LOAD_PENDING_REBASE_REPAIR_LEDGERS_PG_SQL = `
+SELECT run_id, kbreak_dates_json, COALESCE(applied_at, created_at) AS marked_at
+  FROM ops.canonical_adjusted_rebase_repairs_v1
+ WHERE labels_done_at IS NULL
+   AND business_date <= $1
+ ORDER BY business_date ASC, run_id ASC
+`.trim()
+
+export const MARK_COMPLETED_REBASE_REPAIR_LEDGER_PG_SQL = `
+UPDATE ops.canonical_adjusted_rebase_repairs_v1
+   SET labels_done_at = ${PG_NOW_UTC_EXPR}
+ WHERE run_id = $1
+   AND labels_done_at IS NULL
+`.trim()
+
+export const LOAD_COMPLETE_MARKET_BREADTH_DATES_PG_SQL = `
+SELECT date
+  FROM market.market_breadth
+ WHERE date >= $1
+   AND date <= $2
+   AND sample_size IS NOT NULL
+   AND limit_down_count IS NOT NULL
+`.trim()
+
+export const LOAD_MARKET_BREADTH_PRICE_PAIRS_PG_SQL = `
+SELECT cur.close AS close, prev.close AS prev_close
+  FROM market.stock_prices cur
+  JOIN market.stock_prices prev
+    ON prev.stock_id = cur.stock_id
+   AND prev.date = $1
+ WHERE cur.date = $2
+   AND cur.close > 0
+   AND prev.close > 0
+`.trim()
+
+export const UPSERT_MARKET_BREADTH_PG_SQL = `
+INSERT INTO market.market_breadth (
+  date, advance_count, decline_count, unchanged_count, advance_ratio,
+  sample_size, limit_down_count
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (date) DO UPDATE SET
+  advance_count = EXCLUDED.advance_count,
+  decline_count = EXCLUDED.decline_count,
+  unchanged_count = EXCLUDED.unchanged_count,
+  advance_ratio = EXCLUDED.advance_ratio,
+  sample_size = EXCLUDED.sample_size,
+  limit_down_count = EXCLUDED.limit_down_count
+`.trim()
+
+export function buildLoadProjectionStatusesPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount < 1) {
+    throw new Error(`price_horizon_invalid_date_count:${dateCount}`)
+  }
+  const placeholders = Array.from({ length: dateCount }, (_, i) => `$${i + 1}`).join(',')
+  return `
+SELECT signal_date, entry_date, exit_date, status, projection_version, updated_at
+  FROM ops.price_horizon_projection_status
+ WHERE signal_date IN (${placeholders})
+`.trim()
+}
+
+// The projection keeps the LAST row per stock when both sources have the date.
+// D1 returns idx_canonical_market_date_stock order: stock_id, then rowid.
+export const LOAD_CANONICAL_PRICE_ROWS_PG_SQL = `
+SELECT stock_id, open, close, adj_close, source, lineage_json
+  FROM market.canonical_market_daily
+ WHERE date = $1
+   AND source IN ('finlab.price', 'finlab.rotc_price')
+   AND open IS NOT NULL
+   AND close IS NOT NULL
+   AND adj_close IS NOT NULL
+ ORDER BY stock_id ASC, legacy_rowid ASC
+`.trim()
+
+export const LOAD_CANDIDATE_SIGNAL_DATES_PRIMARY_PG_SQL = `
+SELECT DISTINCT signal_date
+  FROM (
+    SELECT signal_date
+      FROM learning.selection_reference_snapshots_v1
+     WHERE signal_date >= $1 AND signal_date <= $2 AND hard_gate_passed = 1
+    UNION ALL
+    SELECT snapshot_date AS signal_date
+      FROM learning.allocator_ev_feature_snapshots
+     WHERE snapshot_date >= $3 AND snapshot_date <= $4
+    UNION ALL
+    SELECT snapshot_date AS signal_date
+      FROM learning.allocator_ev_oof_snapshots
+     WHERE snapshot_date >= $5 AND snapshot_date <= $6
+    UNION ALL
+    SELECT prediction_date AS signal_date
+      FROM learning.predictions
+     WHERE prediction_date >= $7 AND prediction_date <= $8 AND model_name = 'ensemble'
+  ) AS combined
+`.trim()
+
+export const LOAD_CANDIDATE_SIGNAL_DATES_RETAINED_PG_SQL = `
+SELECT DISTINCT price_date AS signal_date
+  FROM learning.price_horizon_labels_v1
+ WHERE price_date >= $1 AND price_date <= $2
+UNION
+SELECT DISTINCT price_date AS signal_date
+  FROM learning.price_horizon_labels_v2
+ WHERE price_date >= $3 AND price_date <= $4
+`.trim()
+
+export const LOAD_CANDIDATE_REFERENCE_COVERAGE_PG_SQL = `
+SELECT COUNT(DISTINCT symbol) AS reference_rows,
+       COUNT(DISTINCT CASE WHEN stock_id IS NOT NULL THEN symbol END) AS identified_reference_rows
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND hard_gate_passed = 1
+   AND feature_contract_version IN ($2, $3)
+`.trim()
+
+export const LOAD_CANDIDATE_STOCK_IDS_PG_SQL = `
+SELECT DISTINCT stock_id
+  FROM (
+    SELECT stock_id
+      FROM learning.selection_reference_snapshots_v1
+     WHERE signal_date = $1 AND hard_gate_passed = 1 AND feature_contract_version IN ($2, $3)
+    UNION ALL
+    SELECT stock_id
+      FROM learning.allocator_ev_feature_snapshots
+     WHERE snapshot_date = $4
+    UNION ALL
+    SELECT stock_id
+      FROM learning.allocator_ev_oof_snapshots
+     WHERE snapshot_date = $5
+    UNION ALL
+    SELECT stock_id
+      FROM learning.predictions
+     WHERE prediction_date = $6 AND model_name = 'ensemble'
+  ) AS combined
+ WHERE stock_id IS NOT NULL
+ ORDER BY stock_id ASC NULLS FIRST
+`.trim()
+
+export const LOAD_EXISTING_PRICE_HORIZON_LABELS_V1_STOCK_IDS_PG_SQL = `
+SELECT stock_id
+  FROM learning.price_horizon_labels_v1
+ WHERE price_date = $1
+`.trim()
+
+export const LOAD_EXISTING_PRICE_HORIZON_LABELS_V2_STOCK_IDS_PG_SQL = `
+SELECT stock_id
+  FROM learning.price_horizon_labels_v2
+ WHERE price_date = $1
+   AND horizon_days = $2
+`.trim()
+
+export function buildUpsertPriceHorizonLabelsV1PgSql(rowCount: number): string {
+  if (!Number.isInteger(rowCount) || rowCount < 1) {
+    throw new Error(`price_horizon_invalid_row_count:${rowCount}`)
+  }
+  const values = Array.from({ length: rowCount }, (_, r) => {
+    const base = r * 11
+    return `(${Array.from({ length: 11 }, (_, c) => `$${base + c + 1}`).join(', ')})`
+  }).join(', ')
+  return `
+INSERT INTO learning.price_horizon_labels_v1 (
+  stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor,
+  exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date,
+  source, projection_version
+) VALUES ${values}
+ON CONFLICT (stock_id, price_date) DO UPDATE SET
+  entry_date = EXCLUDED.entry_date,
+  entry_raw_open = EXCLUDED.entry_raw_open,
+  entry_adjustment_factor = EXCLUDED.entry_adjustment_factor,
+  exit_date = EXCLUDED.exit_date,
+  exit_raw_close = EXCLUDED.exit_raw_close,
+  exit_adjustment_factor = EXCLUDED.exit_adjustment_factor,
+  outcome_known_date = EXCLUDED.outcome_known_date,
+  source = EXCLUDED.source,
+  projection_version = EXCLUDED.projection_version,
+  materialized_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+}
+
+export function buildUpsertPriceHorizonRejectionsV1PgSql(rowCount: number): string {
+  if (!Number.isInteger(rowCount) || rowCount < 1) {
+    throw new Error(`price_horizon_invalid_row_count:${rowCount}`)
+  }
+  const values = Array.from({ length: rowCount }, (_, r) => {
+    const base = r * 7
+    return `(${Array.from({ length: 7 }, (_, c) => `$${base + c + 1}`).join(', ')})`
+  }).join(', ')
+  return `
+INSERT INTO learning.price_horizon_label_rejections_v1 (
+  stock_id, price_date, entry_date, exit_date, rejection_reason, source, projection_version
+) VALUES ${values}
+ON CONFLICT (stock_id, price_date) DO UPDATE SET
+  entry_date = EXCLUDED.entry_date,
+  exit_date = EXCLUDED.exit_date,
+  rejection_reason = EXCLUDED.rejection_reason,
+  source = EXCLUDED.source,
+  projection_version = EXCLUDED.projection_version,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+}
+
+export function buildDeleteResolvedRejectionsV1PgSql(stockIdCount: number): string {
+  if (!Number.isInteger(stockIdCount) || stockIdCount < 1) {
+    throw new Error(`price_horizon_invalid_stock_id_count:${stockIdCount}`)
+  }
+  const placeholders = Array.from({ length: stockIdCount }, (_, i) => `$${i + 2}`).join(',')
+  return `DELETE FROM learning.price_horizon_label_rejections_v1 WHERE price_date = $1 AND stock_id IN (${placeholders})`
+}
+
+export function buildDeleteRejectedLabelsV1PgSql(stockIdCount: number): string {
+  if (!Number.isInteger(stockIdCount) || stockIdCount < 1) {
+    throw new Error(`price_horizon_invalid_stock_id_count:${stockIdCount}`)
+  }
+  const placeholders = Array.from({ length: stockIdCount }, (_, i) => `$${i + 2}`).join(',')
+  return `DELETE FROM learning.price_horizon_labels_v1 WHERE price_date = $1 AND stock_id IN (${placeholders})`
+}
+
+export function buildPriceHorizonSessionsPgSql(exitOffset: number): string {
+  if (!Number.isSafeInteger(exitOffset) || exitOffset < 0) {
+    throw new Error('price_horizon_exit_offset_invalid')
+  }
+  return `
+WITH horizons AS (
+  SELECT s.session_date AS signal_date,
+         (SELECT e.session_date FROM market.finlab_source_sessions_v1 e
+           WHERE e.session_date > s.session_date ORDER BY e.session_date ASC LIMIT 1) AS entry_date,
+         (SELECT x.session_date FROM market.finlab_source_sessions_v1 x
+           WHERE x.session_date > s.session_date ORDER BY x.session_date ASC LIMIT 1 OFFSET ${exitOffset}) AS exit_date
+    FROM market.finlab_source_sessions_v1 s
+   WHERE s.session_date >= $1 AND s.session_date <= $2
+)
+SELECT signal_date, entry_date, exit_date
+  FROM horizons
+ WHERE entry_date IS NOT NULL AND exit_date IS NOT NULL AND exit_date <= $3
+ ORDER BY signal_date DESC
+ LIMIT $4
+`.trim()
+}
+
+export const SUPERSEDE_STALE_PRICE_HORIZON_RUNS_PG_SQL = `
+UPDATE ops.price_horizon_projection_runs
+   SET status = 'error',
+       last_error = 'stale_projection_run_superseded',
+       completed_at = ${PG_NOW_UTC_EXPR}
+ WHERE status = 'running'
+   AND started_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '15 minutes', 'YYYY-MM-DD HH24:MI:SS')
+`.trim()
+
+export const INSERT_PRICE_HORIZON_PROJECTION_RUN_PG_SQL = `
+INSERT INTO ops.price_horizon_projection_runs (
+  run_id, start_date, end_date, outcome_as_of_date, status
+) VALUES ($1, $2, $3, $4, 'running')
+`.trim()
+
+export const UPSERT_MARKET_TRADING_SESSION_PG_SQL = `
+INSERT INTO market.market_trading_sessions (session_date, source, sample_size)
+VALUES ($1, $2, $3)
+ON CONFLICT (session_date) DO UPDATE SET
+  source = EXCLUDED.source,
+  sample_size = EXCLUDED.sample_size,
+  materialized_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export const UPSERT_PRICE_HORIZON_PROJECTION_STATUS_V1_PG_SQL = `
+INSERT INTO ops.price_horizon_projection_status (
+  signal_date, entry_date, exit_date, candidate_count, materialized_count,
+  rejected_count, status, source, projection_version
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (signal_date) DO UPDATE SET
+  entry_date = EXCLUDED.entry_date,
+  exit_date = EXCLUDED.exit_date,
+  candidate_count = EXCLUDED.candidate_count,
+  materialized_count = EXCLUDED.materialized_count,
+  rejected_count = EXCLUDED.rejected_count,
+  status = EXCLUDED.status,
+  source = EXCLUDED.source,
+  projection_version = EXCLUDED.projection_version,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export const COMPLETE_PRICE_HORIZON_PROJECTION_RUN_PG_SQL = `
+UPDATE ops.price_horizon_projection_runs
+   SET eligible_signal_dates = $1,
+       processed_signal_dates = $2,
+       skipped_complete_dates = $3,
+       candidate_count = $4,
+       materialized_count = $5,
+       rejected_count = $6,
+       status = $7,
+       completed_at = ${PG_NOW_UTC_EXPR}
+ WHERE run_id = $8
+`.trim()
+
+export const FAIL_PRICE_HORIZON_PROJECTION_RUN_PG_SQL = `
+UPDATE ops.price_horizon_projection_runs
+   SET status = 'error',
+       last_error = $1,
+       completed_at = ${PG_NOW_UTC_EXPR}
+ WHERE run_id = $2
+`.trim()
+
+export function buildUpsertMultiHorizonLabelsV2PgSql(rowCount: number): string {
+  if (!Number.isInteger(rowCount) || rowCount < 1) {
+    throw new Error(`price_horizon_invalid_row_count:${rowCount}`)
+  }
+  const values = Array.from({ length: rowCount }, (_, r) => {
+    const base = r * 12
+    return `(${Array.from({ length: 12 }, (_, c) => `$${base + c + 1}`).join(', ')})`
+  }).join(', ')
+  return `
+INSERT INTO learning.price_horizon_labels_v2 (
+  stock_id, price_date, horizon_days, entry_date, entry_raw_open,
+  entry_adjustment_factor, exit_date, exit_raw_close, exit_adjustment_factor,
+  outcome_known_date, source, projection_version
+) VALUES ${values}
+ON CONFLICT (stock_id, price_date, horizon_days) DO UPDATE SET
+  entry_date = EXCLUDED.entry_date,
+  entry_raw_open = EXCLUDED.entry_raw_open,
+  entry_adjustment_factor = EXCLUDED.entry_adjustment_factor,
+  exit_date = EXCLUDED.exit_date,
+  exit_raw_close = EXCLUDED.exit_raw_close,
+  exit_adjustment_factor = EXCLUDED.exit_adjustment_factor,
+  outcome_known_date = EXCLUDED.outcome_known_date,
+  source = EXCLUDED.source,
+  projection_version = EXCLUDED.projection_version,
+  materialized_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+}
+
+export function buildUpsertMultiHorizonRejectionsV2PgSql(rowCount: number): string {
+  if (!Number.isInteger(rowCount) || rowCount < 1) {
+    throw new Error(`price_horizon_invalid_row_count:${rowCount}`)
+  }
+  const values = Array.from({ length: rowCount }, (_, r) => {
+    const base = r * 8
+    return `(${Array.from({ length: 8 }, (_, c) => `$${base + c + 1}`).join(', ')})`
+  }).join(', ')
+  return `
+INSERT INTO learning.price_horizon_label_rejections_v2 (
+  stock_id, price_date, horizon_days, entry_date, exit_date,
+  rejection_reason, source, projection_version
+) VALUES ${values}
+ON CONFLICT (stock_id, price_date, horizon_days) DO UPDATE SET
+  entry_date = EXCLUDED.entry_date,
+  exit_date = EXCLUDED.exit_date,
+  rejection_reason = EXCLUDED.rejection_reason,
+  source = EXCLUDED.source,
+  projection_version = EXCLUDED.projection_version,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+}
+
+export function buildDeleteResolvedMultiHorizonRejectionsV2PgSql(stockIdCount: number): string {
+  if (!Number.isInteger(stockIdCount) || stockIdCount < 1) {
+    throw new Error(`price_horizon_invalid_stock_id_count:${stockIdCount}`)
+  }
+  const placeholders = Array.from({ length: stockIdCount }, (_, i) => `$${i + 3}`).join(',')
+  return `DELETE FROM learning.price_horizon_label_rejections_v2 WHERE price_date = $1 AND horizon_days = $2 AND stock_id IN (${placeholders})`
+}
+
+export const DELETE_REJECTED_MULTI_HORIZON_LABEL_V2_PG_SQL = `
+DELETE FROM learning.price_horizon_labels_v2
+ WHERE stock_id = $1
+   AND price_date = $2
+   AND horizon_days = $3
+`.trim()
+
+export const LOAD_MULTI_HORIZON_PROJECTION_STATUS_V2_PG_SQL = `
+SELECT signal_date, entry_date, exit_date, status, projection_version, updated_at
+  FROM ops.price_horizon_projection_status_v2
+ WHERE horizon_days = $1
+   AND signal_date >= $2
+   AND signal_date <= $3
+`.trim()
+
+export const UPSERT_MULTI_HORIZON_PROJECTION_STATUS_V2_PG_SQL = `
+INSERT INTO ops.price_horizon_projection_status_v2 (
+  signal_date, horizon_days, entry_date, exit_date, candidate_count,
+  materialized_count, rejected_count, status, source, projection_version
+) VALUES ($1, $2, $3, $4, $5, $6, $7, 'success', $8, $9)
+ON CONFLICT (signal_date, horizon_days) DO UPDATE SET
+  entry_date = EXCLUDED.entry_date,
+  exit_date = EXCLUDED.exit_date,
+  candidate_count = EXCLUDED.candidate_count,
+  materialized_count = EXCLUDED.materialized_count,
+  rejected_count = EXCLUDED.rejected_count,
+  status = EXCLUDED.status,
+  source = EXCLUDED.source,
+  projection_version = EXCLUDED.projection_version,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()

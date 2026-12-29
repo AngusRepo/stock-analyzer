@@ -170,3 +170,102 @@ export async function readMatrixRunSummary(
   `).bind(matrixRunSummaryVersion(challengerAffinityVersion), producerRunId, signalDate).first<SummaryRow>()
   return matrixRunSummaryCounts(row)
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.strategy_label_matrix_runs_v4` and `learning.strategy_label_matrix_v4`:
+//   - worker/src/lib/selectionReferenceEvidence.ts (954-b3)
+//   - worker/src/lib/selectionReferenceRepair.ts (954-b4)
+//   - worker/src/lib/strategyLearning.ts (954-b2, PR #930): the challenger projection calls the clear and the
+//     refresh below, so those two transactions take the lock sequence below. Its own cell UPDATE on
+//     `strategy_label_matrix_v4` does NOT take `learning:selection_evidence_run` (see PR #937
+//     `selectionReferenceEvidence.ts`); the `FOR SHARE` in step 4 waits for it.
+//   - worker/src/lib/strategyLabelMatrixRunSummary.ts (954-b5):
+//     buildMatrixRunSummaryRefreshPgSql, MATRIX_RUN_SUMMARY_CLEAR_PG_SQL
+//   - worker/src/lib/strategyLearningCutoverContinuity.ts (954-b6)
+//
+// Transaction lock sequence (READ COMMITTED; aligned byte-for-byte with PR #937 `selectionReferenceEvidence.ts`):
+//   1. MATRIX_RUN_SUMMARY_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. MATRIX_RUN_SUMMARY_ADVISORY_LOCK_PG_SQL (`learning:selection_evidence_run:<producer_run_id>`)
+//   3. MATRIX_RUN_SUMMARY_ROW_LOCK_HEADER_PG_SQL (`SELECT producer_run_id ... FOR UPDATE`)
+//   4. MATRIX_RUN_SUMMARY_GUARD_LOCK_MATRIX_SHARE_PG_SQL (`FOR SHARE` on `strategy_label_matrix_v4`
+//      when refreshing summary counts)
+//   5. buildMatrixRunSummaryRefreshPgSql() / MATRIX_RUN_SUMMARY_CLEAR_PG_SQL
+
+export const MATRIX_RUN_SUMMARY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const MATRIX_RUN_SUMMARY_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))"
+
+export const MATRIX_RUN_SUMMARY_ROW_LOCK_HEADER_PG_SQL = `
+SELECT producer_run_id
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE producer_run_id = $1
+   AND signal_date = $2
+ ORDER BY producer_run_id ASC
+   FOR UPDATE
+`.trim()
+
+export const MATRIX_RUN_SUMMARY_GUARD_LOCK_MATRIX_SHARE_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, strategy_id, strategy_version
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+ ORDER BY signal_date ASC, symbol ASC, producer_run_id ASC, strategy_id ASC, strategy_version ASC
+   FOR SHARE
+`.trim()
+
+export function matrixRunSummaryUsablePg(alias: string, paramIndex = 1): string {
+  return `CASE WHEN (${alias}.status = 'ready' AND ${alias}.summary_version = $${paramIndex}` +
+    ` AND ${alias}.summary_contract_rows = ${alias}.summary_matrix_rows) THEN 1 ELSE 0 END`
+}
+
+export function buildMatrixRunSummaryRefreshPgSql(extraWherePg = ''): string {
+  return `
+UPDATE learning.strategy_label_matrix_runs_v4 AS mr
+   SET (summary_matrix_rows, summary_contract_rows, summary_evaluable_rows,
+        summary_matched_rows, summary_threshold_evidence_rows,
+        summary_challenger_projection_rows, summary_projected_threshold_rows,
+        summary_version) = (
+     SELECT COUNT(*)::bigint,
+            COALESCE(SUM(CASE
+              WHEN m.labeler_version = mr.labeler_version
+               AND m.strategy_registry_checksum = mr.strategy_registry_checksum
+               AND m.reference_contract_version = mr.reference_contract_version
+              THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN m.evaluable = 1 THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1
+                               AND m.affinity_evidence_count > 0 THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN m.challenger_affinity_version = $1 THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1
+                               AND m.affinity_evidence_count > 0
+                               AND m.challenger_affinity_version = $2 THEN 1 ELSE 0 END), 0)::bigint,
+            $3::text
+       FROM learning.strategy_label_matrix_v4 m
+      WHERE m.signal_date = mr.signal_date
+        AND m.producer_run_id = mr.producer_run_id
+   )
+ WHERE mr.producer_run_id = $4
+   AND mr.signal_date = $5
+   AND mr.status = 'ready'${extraWherePg}
+`.trim()
+}
+
+export const MATRIX_RUN_SUMMARY_CLEAR_PG_SQL = `
+UPDATE learning.strategy_label_matrix_runs_v4
+   SET summary_version = NULL
+ WHERE producer_run_id = $1
+   AND signal_date = $2
+`.trim()
+
+export const READ_MATRIX_RUN_SUMMARY_PG_SQL = `
+SELECT ${matrixRunSummaryUsablePg('mr', 1)} AS summary_usable,
+       mr.summary_matrix_rows, mr.summary_contract_rows, mr.summary_evaluable_rows,
+       mr.summary_matched_rows, mr.summary_threshold_evidence_rows,
+       mr.summary_challenger_projection_rows, mr.summary_projected_threshold_rows
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE mr.producer_run_id = $2
+   AND mr.signal_date = $3
+   AND mr.status = 'ready'
+`.trim()

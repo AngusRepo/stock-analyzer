@@ -153,3 +153,60 @@ export async function runLegacyEvidenceMigration(
     backlog_remaining: backlogRemaining,
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// Guards `sfi.evidence::jsonb` with `sv_compat.json_valid(...)` (single parse) and matches SQLite
+// `idx_screener_funnel_runs_date (date DESC, created_at DESC)` + implicit `rowid ASC` tie-breaker.
+export const LEGACY_EVIDENCE_MIGRATION_PG_SQL = {
+  loadLegacyScreenerEvidenceBatch: {
+    statementKey: 'ops:read:0f9a054eec845a89',
+    pgSql: `SELECT sfi.id, sfi.run_id, sfi.date, sfi.symbol, sfi.stage, sfi.evidence
+  FROM ops.screener_funnel_items sfi
+  JOIN ops.screener_funnel_runs sfr ON sfr.run_id = sfi.run_id
+ WHERE sfi.id > $1
+   AND sfi.evidence IS NOT NULL
+   AND LENGTH(sfi.evidence) > 256
+   AND (
+     NOT COALESCE(sv_compat.json_valid(sfi.evidence), FALSE)
+     OR CASE
+          WHEN sv_compat.json_valid(sfi.evidence)
+          THEN (sfi.evidence::jsonb ->> 'artifact_id') IS NULL
+          ELSE TRUE
+        END
+   )
+   AND NOT EXISTS (
+     SELECT 1 FROM ops.canonical_run_heads h WHERE h.run_id = sfi.run_id
+   )
+   AND sfi.run_id <> COALESCE((
+     SELECT latest.run_id
+       FROM ops.screener_funnel_runs latest
+      WHERE latest.date = sfi.date
+        AND latest.status = 'success'
+      ORDER BY latest.created_at DESC NULLS LAST, latest.legacy_rowid ASC
+      LIMIT 1
+   ), '')
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.artifact_d1_scrub_queue q
+      WHERE q.target_table = 'screener_funnel_items'
+        AND q.target_pk_column = 'id'
+        AND q.target_pk_value = CAST(sfi.id AS TEXT)
+        AND q.target_column = 'evidence'
+        AND q.status IN ('pending', 'running', 'complete')
+   )
+ ORDER BY sfi.id ASC
+ LIMIT $2`,
+  },
+  enqueueLegacyScreenerScrub: {
+    statementKey: 'ops:write:1713110362d7f3b7',
+    pgSql: `INSERT INTO ops.artifact_d1_scrub_queue (
+  scrub_id, artifact_id, target_table, target_pk_column, target_pk_value,
+  target_column, replacement_json, status, created_at, updated_at
+) VALUES (
+  $1, $2, 'screener_funnel_items', 'id', $3, 'evidence', $4, 'pending',
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT DO NOTHING`,
+  },
+} as const

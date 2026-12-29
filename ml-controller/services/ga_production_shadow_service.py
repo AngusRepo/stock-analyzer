@@ -488,3 +488,143 @@ def run_ga_production_shadow(
             error=f"{type(exc).__name__}: {exc}",
         )
         raise
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
+#
+# Shared writers on `learning.ga_optimizer_shadow_candidates_v1`:
+#   - ml-controller/services/ga_production_shadow_service.py (954-b3):
+#     GA_SHADOW_PERSIST_EVIDENCE_INSERT_PG_SQL, GA_SHADOW_UPDATE_CANDIDATE_PG_SQL,
+#     GA_SHADOW_RECORD_RUN_PG_SQL, GA_SHADOW_PERSIST_RUN_SUCCESS_PG_SQL
+#   - worker/src/lib/gaProductionShadow.ts (954-b4): enrolls / retires ACTIVE candidate
+#
+# Transaction lock sequence (READ COMMITTED):
+#   1. GA_SHADOW_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. GA_SHADOW_ADVISORY_LOCK_PG_SQL (`learning:ga_production_shadow`)
+#   3. GA_SHADOW_ROW_LOCK_CANDIDATE_PG_SQL (`SELECT shadow_id ... FOR UPDATE`)
+#      before content-checked `UPDATE ... WHERE shadow_id = $2 AND status = 'ACTIVE'`
+#   4. GA_SHADOW_PERSIST_EVIDENCE_INSERT_PG_SQL + GA_SHADOW_UPDATE_CANDIDATE_PG_SQL
+#      + GA_SHADOW_PERSIST_RUN_SUCCESS_PG_SQL
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+GA_SHADOW_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+GA_SHADOW_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:ga_production_shadow', 0))"
+)
+
+GA_SHADOW_ROW_LOCK_CANDIDATE_PG_SQL = """
+SELECT shadow_id
+  FROM learning.ga_optimizer_shadow_candidates_v1
+ WHERE shadow_id = $1
+ ORDER BY shadow_id ASC
+   FOR UPDATE
+""".strip()
+
+GA_SHADOW_LOAD_ACTIVE_CANDIDATE_PG_SQL = """
+SELECT shadow_id, candidate_registry_id, ga_candidate_id, status,
+       candidate_config_json, candidate_config_checksum,
+       baseline_config_json, baseline_config_checksum,
+       evaluator_version, enrolled_business_date,
+       enrollment_snapshot_id, enrollment_snapshot_checksum,
+       source_run_id, source_cadence, last_evidence_business_date
+  FROM learning.ga_optimizer_shadow_candidates_v1
+ WHERE status = 'ACTIVE'
+ ORDER BY created_at ASC, shadow_id ASC
+ LIMIT 1
+""".strip()
+
+GA_SHADOW_RECORD_RUN_PG_SQL = f"""
+INSERT INTO learning.ga_optimizer_shadow_runs_v1 (
+  run_id, shadow_id, business_date, status, summary, error,
+  evidence_id, production_effect, completed_at, updated_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, 0,
+  CASE WHEN $8 = 'RUNNING' THEN NULL ELSE {_PG_NOW_UTC_EXPR} END,
+  {_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (run_id) DO UPDATE SET
+  shadow_id = EXCLUDED.shadow_id,
+  business_date = EXCLUDED.business_date,
+  status = EXCLUDED.status,
+  summary = EXCLUDED.summary,
+  error = EXCLUDED.error,
+  evidence_id = EXCLUDED.evidence_id,
+  production_effect = 0,
+  completed_at = EXCLUDED.completed_at,
+  updated_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+GA_SHADOW_SELECT_EXISTING_EVIDENCE_PG_SQL = """
+SELECT evidence_id, evidence_checksum, snapshot_checksum
+  FROM learning.ga_optimizer_shadow_daily_evidence_v1
+ WHERE shadow_id = $1
+   AND business_date = $2
+""".strip()
+
+GA_SHADOW_SELECT_PREVIOUS_SNAPSHOT_PG_SQL = """
+SELECT business_date, snapshot_checksum
+  FROM learning.ga_optimizer_shadow_daily_evidence_v1
+ WHERE shadow_id = $1
+   AND snapshot_business_date = $2
+ ORDER BY evidence_id ASC
+ LIMIT 1
+""".strip()
+
+GA_SHADOW_PERSIST_EVIDENCE_INSERT_PG_SQL = """
+INSERT INTO learning.ga_optimizer_shadow_daily_evidence_v1 (
+  evidence_id, shadow_id, business_date,
+  snapshot_id, snapshot_checksum, snapshot_business_date,
+  replay_start_date, replay_end_date,
+  candidate_total_return, baseline_total_return, paired_return_delta,
+  candidate_total_trades, baseline_total_trades,
+  candidate_sharpe, baseline_sharpe,
+  candidate_max_drawdown, baseline_max_drawdown,
+  walk_forward_pass, gate_decision, execution_parity_decision,
+  evidence_json, evidence_checksum, run_id, production_effect
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8,
+  $9, $10, $11, $12, $13, $14, $15, $16, $17,
+  $18, $19, $20, $21, $22, $23, 0
+)
+""".strip()
+
+GA_SHADOW_UPDATE_CANDIDATE_PG_SQL = f"""
+UPDATE learning.ga_optimizer_shadow_candidates_v1
+   SET last_evidence_business_date = $1,
+       updated_at = {_PG_NOW_UTC_EXPR}
+ WHERE shadow_id = $2
+   AND status = 'ACTIVE'
+""".strip()
+
+GA_SHADOW_PERSIST_RUN_SUCCESS_PG_SQL = f"""
+INSERT INTO learning.ga_optimizer_shadow_runs_v1 (
+  run_id, shadow_id, business_date, status, summary,
+  evidence_id, production_effect, completed_at, updated_at
+) VALUES (
+  $1, $2, $3, 'SUCCESS', $4, $5, 0, {_PG_NOW_UTC_EXPR}, {_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (run_id) DO UPDATE SET
+  shadow_id = EXCLUDED.shadow_id,
+  business_date = EXCLUDED.business_date,
+  status = 'SUCCESS',
+  summary = EXCLUDED.summary,
+  error = NULL,
+  evidence_id = EXCLUDED.evidence_id,
+  production_effect = 0,
+  completed_at = {_PG_NOW_UTC_EXPR},
+  updated_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+GA_SHADOW_READBACK_EVIDENCE_CHECKSUM_PG_SQL = """
+SELECT evidence_checksum
+  FROM learning.ga_optimizer_shadow_daily_evidence_v1
+ WHERE evidence_id = $1
+""".strip()
+
+GA_SHADOW_COUNT_EVIDENCE_PG_SQL = """
+SELECT COUNT(*) AS n
+  FROM learning.ga_optimizer_shadow_daily_evidence_v1
+ WHERE shadow_id = $1
+""".strip()

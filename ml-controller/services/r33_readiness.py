@@ -15,6 +15,17 @@ from typing import Any, Callable
 
 SCHEMA_VERSION = "r33-readiness-v1"
 
+# Card #955 Batch 955-b2: Additive PG-native SQL constant (Phase 1 — not wired at runtime).
+PLANNED_PREDICTION_DATES_PG_SQL = (
+    "SELECT substr(date, 1, 10) AS trading_date, SUM(n)::bigint AS price_rows FROM ("
+    "SELECT date, COUNT(*)::bigint AS n FROM market.stock_prices "
+    "WHERE date >= left(sv_compat.sqlite_datetime($1, '-400 days'), 10) "
+    "AND date < left(sv_compat.sqlite_datetime($2, '+1 day'), 10) GROUP BY date) AS sub "
+    "WHERE substr(date, 1, 10) BETWEEN left(sv_compat.sqlite_datetime($3, '-400 days'), 10) "
+    "AND sv_compat.sqlite_date($4) "
+    "GROUP BY substr(date, 1, 10) ORDER BY trading_date ASC"
+)
+
 
 def _check(name: str, status: str, **evidence: Any) -> dict[str, Any]:
     return {"name": name, "status": status, **evidence}

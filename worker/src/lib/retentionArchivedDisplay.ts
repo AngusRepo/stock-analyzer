@@ -175,3 +175,30 @@ export async function loadArchivedPendingBuyItemIds(
     return new Set()
   }
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants & builder (D1 runtime untouched).
+export function buildLoadArchivedPendingBuyItemIdsPgSql(itemCount: number): string {
+  if (!Number.isSafeInteger(itemCount) || itemCount < 1 || itemCount > 90) {
+    throw new Error(`retention_archived_pending_buy_item_count_invalid:${itemCount}`)
+  }
+  const placeholders = Array.from({ length: itemCount }, (_, index) => `$${index + 1}`).join(', ')
+  return `SELECT id
+  FROM paper.pending_buy_items
+ WHERE id IN (${placeholders})
+   AND (COALESCE(watch_points_json, '') ILIKE '%"archived_to_r2":true%'
+     OR COALESCE(debate_turns_json, '') ILIKE '%"archived_to_r2":true%')`
+}
+
+export const RETENTION_ARCHIVED_DISPLAY_PG_SQL = {
+  loadDrainedDatasetCutoffDate: {
+    statementKey: 'ops:read:b0ccb0636efe88e5',
+    pgSql: `SELECT MAX(sv_compat.json_extract(i.evidence_json, '$.cutoff_date')) AS cutoff_date
+  FROM ops.data_retention_runs AS r
+  JOIN ops.data_retention_run_items AS i
+    ON i.run_id = r.run_id
+   AND i.dataset_id = $1
+ WHERE r.policy_id = $2
+   AND r.deleted_rows > 0
+   AND i.deleted_rows > 0`,
+  },
+} as const

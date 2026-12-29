@@ -437,3 +437,106 @@ export async function persistMarketRegimeState(
     pushed_at: pushedAt,
   }), { expirationTtl: ttl })
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+// Shared writers on `market.market_regime_state_history_v1` & `market.market_regime_state_revisions_v1`:
+//   - `worker/src/lib/marketRegimeState.ts` (955-ng): `persistMarketRegimeStateHistory` (exclusive owner)
+// Lock sequence for `persistMarketRegimeStateHistory` (READ COMMITTED):
+//   1. MARKET_REGIME_STATE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. MARKET_REGIME_STATE_ADVISORY_LOCK_PG_SQL (`market:market_regime_state:<run_date>`)
+//   3. INSERT_MARKET_REGIME_STATE_HISTORY_PG_SQL + INSERT_MARKET_REGIME_STATE_REVISION_PG_SQL
+//   4. READBACK_MARKET_REGIME_STATE_REVISION_PG_SQL
+
+export const MARKET_REGIME_STATE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const MARKET_REGIME_STATE_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('market:market_regime_state:' || $1::text, 0))"
+
+export function buildReadRegimeObservationPgSql(latestBefore: boolean): string {
+  const comparison = latestBefore ? '<= $1' : '= $1'
+  const comparison2 = latestBefore ? '<= $4' : '= $4'
+  return `
+    SELECT run_date, state_json, state_checksum
+      FROM (
+        SELECT run_date, state_json, state_checksum, computed_at, recorded_at
+          FROM market.market_regime_state_revisions_v1
+         WHERE run_date ${comparison}
+           AND sv_compat.julianday(computed_at) <= sv_compat.julianday($2)
+           AND sv_compat.julianday(recorded_at) <= sv_compat.julianday($3)
+        UNION ALL
+        SELECT run_date, state_json, state_checksum, computed_at, persisted_at AS recorded_at
+          FROM market.market_regime_state_history_v1
+         WHERE run_date ${comparison2}
+           AND sv_compat.julianday(computed_at) <= sv_compat.julianday($5)
+           AND sv_compat.julianday(persisted_at) <= sv_compat.julianday($6)
+      ) AS combined
+     ORDER BY run_date DESC,
+              sv_compat.julianday(computed_at) DESC NULLS LAST,
+              sv_compat.julianday(recorded_at) DESC NULLS LAST,
+              state_checksum DESC
+     LIMIT 1
+  `.trim()
+}
+
+export const READ_HMM_TRADING_SESSIONS_BEFORE_PG_SQL = `
+SELECT session_date
+  FROM market.market_trading_sessions
+ WHERE session_date < $1
+ ORDER BY session_date DESC
+ LIMIT $2
+`.trim()
+
+export function buildReadHmmRegimeFamiliesWindowPgSql(windowSize: number): string {
+  const n = Math.floor(windowSize)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('windowSize must be positive')
+  const ph1 = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  const asOf1a = n + 1
+  const asOf1b = n + 2
+  const ph2 = Array.from({ length: n }, (_, i) => `$${n + 3 + i}`).join(',')
+  const asOf2a = 2 * n + 3
+  const asOf2b = 2 * n + 4
+  return `
+    SELECT run_date, state_json, state_checksum
+      FROM (
+        SELECT run_date, state_json, state_checksum, computed_at, recorded_at
+          FROM market.market_regime_state_revisions_v1
+         WHERE run_date IN (${ph1})
+           AND sv_compat.julianday(computed_at) <= sv_compat.julianday($${asOf1a})
+           AND sv_compat.julianday(recorded_at) <= sv_compat.julianday($${asOf1b})
+        UNION ALL
+        SELECT run_date, state_json, state_checksum, computed_at, persisted_at AS recorded_at
+          FROM market.market_regime_state_history_v1
+         WHERE run_date IN (${ph2})
+           AND sv_compat.julianday(computed_at) <= sv_compat.julianday($${asOf2a})
+           AND sv_compat.julianday(persisted_at) <= sv_compat.julianday($${asOf2b})
+      ) AS combined
+     ORDER BY run_date DESC,
+              sv_compat.julianday(computed_at) DESC NULLS LAST,
+              sv_compat.julianday(recorded_at) DESC NULLS LAST,
+              state_checksum DESC
+  `.trim()
+}
+
+export const INSERT_MARKET_REGIME_STATE_HISTORY_PG_SQL = `
+INSERT INTO market.market_regime_state_history_v1 (
+  run_date, schema_version, effective_label, raw_label, family, source,
+  hmm_state, regime_index, state_json, state_checksum, computed_at, persisted_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+ON CONFLICT (run_date) DO NOTHING
+`.trim()
+
+export const INSERT_MARKET_REGIME_STATE_REVISION_PG_SQL = `
+INSERT INTO market.market_regime_state_revisions_v1 (
+  run_date, state_checksum, state_json, computed_at, recorded_at
+)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (run_date, state_checksum) DO NOTHING
+`.trim()
+
+export const READBACK_MARKET_REGIME_STATE_REVISION_PG_SQL = `
+SELECT state_json, state_checksum
+  FROM market.market_regime_state_revisions_v1
+ WHERE run_date = $1
+   AND state_checksum = $2
+`.trim()

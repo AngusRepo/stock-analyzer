@@ -1503,3 +1503,86 @@ export async function fetchTaifexNightClose(
     return null
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const UPSERT_BULK_CHIP_DATA_PG_SQL = `
+INSERT INTO market.chip_data (
+  symbol, date, foreign_buy, foreign_sell, foreign_net,
+  trust_buy, trust_sell, trust_net, dealer_buy, dealer_sell, dealer_net,
+  margin_balance, short_balance
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ON CONFLICT (symbol, date) DO UPDATE SET
+  foreign_buy = EXCLUDED.foreign_buy,
+  foreign_sell = EXCLUDED.foreign_sell,
+  foreign_net = EXCLUDED.foreign_net,
+  trust_buy = EXCLUDED.trust_buy,
+  trust_sell = EXCLUDED.trust_sell,
+  trust_net = EXCLUDED.trust_net,
+  dealer_buy = EXCLUDED.dealer_buy,
+  dealer_sell = EXCLUDED.dealer_sell,
+  dealer_net = EXCLUDED.dealer_net,
+  margin_balance = EXCLUDED.margin_balance,
+  short_balance = EXCLUDED.short_balance
+`.trim()
+
+export const UPSERT_CANONICAL_CHIP_MARGIN_FALLBACK_PG_SQL = `
+INSERT INTO market.canonical_chip_daily (
+  stock_id, date, market_segment,
+  foreign_net, trust_net, dealer_net,
+  margin_buy, margin_sell, margin_balance,
+  short_buy, short_sell, short_balance,
+  source, lineage_json, as_of_date
+)
+VALUES ($1, $2, NULL, NULL, NULL, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT (stock_id, date, source) DO UPDATE SET
+  margin_buy = EXCLUDED.margin_buy,
+  margin_sell = EXCLUDED.margin_sell,
+  margin_balance = EXCLUDED.margin_balance,
+  short_buy = EXCLUDED.short_buy,
+  short_sell = EXCLUDED.short_sell,
+  short_balance = EXCLUDED.short_balance,
+  lineage_json = EXCLUDED.lineage_json,
+  as_of_date = EXCLUDED.as_of_date
+`.trim()
+
+export const LOAD_ALL_STOCKS_ID_SYMBOL_MARGIN_PG_SQL = `
+SELECT id, symbol
+  FROM core.stocks
+ ORDER BY id ASC
+`.trim()
+
+export const UPSERT_BULK_MARGIN_DATA_PG_SQL = `
+INSERT INTO market.margin_data (
+  stock_id, date, margin_buy, margin_sell, margin_balance,
+  short_buy, short_sell, short_balance, short_ratio
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (stock_id, date) DO UPDATE SET
+  margin_buy = EXCLUDED.margin_buy,
+  margin_sell = EXCLUDED.margin_sell,
+  margin_balance = EXCLUDED.margin_balance,
+  short_buy = EXCLUDED.short_buy,
+  short_sell = EXCLUDED.short_sell,
+  short_balance = EXCLUDED.short_balance,
+  short_ratio = EXCLUDED.short_ratio
+`.trim()
+
+export const LOAD_ALL_STOCKS_ID_SYMBOL_PRICE_PG_SQL = `
+SELECT id, symbol
+  FROM core.stocks
+ ORDER BY id ASC
+`.trim()
+
+export const UPSERT_BULK_STOCK_PRICES_PG_SQL = `
+INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, volume, avg_price)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (stock_id, date) DO UPDATE SET
+  open = EXCLUDED.open,
+  high = EXCLUDED.high,
+  low = EXCLUDED.low,
+  close = EXCLUDED.close,
+  volume = EXCLUDED.volume,
+  avg_price = EXCLUDED.avg_price
+`.trim()

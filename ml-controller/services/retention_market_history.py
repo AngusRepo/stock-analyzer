@@ -73,3 +73,64 @@ def archived_market_projection(table, sql, params, start_date, end_date, *, quer
                         insert_history_projection_row(db,table,clean)
                     for row in db.execute(sql,params):yield dict(row)
             if len(manifests)<100:return
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants & builder (Card #955 Batch `955-b4`, Phase 1 —
+# additive only; NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+RETENTION_MARKET_MANIFESTS_PG_SQL = (
+    "SELECT a.artifact_id, a.domain, a.schema_version, a.checksum, a.row_count, a.metadata_json, "
+    "("
+    "SELECT MAX(i.completed_at) "
+    "FROM ops.data_retention_run_items AS i "
+    "LEFT JOIN LATERAL ("
+    "SELECT CASE WHEN sv_compat.json_valid(i.evidence_json) THEN i.evidence_json::jsonb ELSE NULL::jsonb END AS doc"
+    ") AS ie ON TRUE "
+    "WHERE i.status = 'success' "
+    "AND i.deleted_rows = a.row_count "
+    "AND (ie.doc->>'artifact_id') = a.artifact_id "
+    "AND (ie.doc->>'checksum') = a.checksum"
+    ") AS release_verified_at "
+    "FROM ops.run_artifacts AS a "
+    "LEFT JOIN LATERAL ("
+    "SELECT CASE WHEN sv_compat.json_valid(a.metadata_json) THEN a.metadata_json::jsonb ELSE NULL::jsonb END AS doc"
+    ") AS am ON TRUE "
+    "WHERE a.domain = $1 "
+    "AND a.schema_version = 'd1-retention-hot-window-drain-v1' "
+    "AND a.retention_class = 'ten_year_cold_archive' "
+    "AND a.status = 'ready' "
+    "AND a.payload_deleted_at IS NULL "
+    "AND a.artifact_id > $2 "
+    "AND COALESCE(am.doc->>'coverage_end', '9999-12-31') >= $3 "
+    "AND COALESCE(am.doc->>'coverage_start', '0000-01-01') <= $4 "
+    "ORDER BY a.artifact_id ASC "
+    "LIMIT 100"
+)
+
+_RETENTION_PG_KEY_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
+    "stock_prices": (("stock_id", "bigint"), ("date", "text")),
+    "technical_indicators": (("stock_id", "bigint"), ("date", "text")),
+    "chip_data": (("symbol", "text"), ("date", "text")),
+    "margin_data": (("stock_id", "bigint"), ("date", "text")),
+    "canonical_fundamental_features": (("stock_id", "text"), ("period", "text"), ("source", "text")),
+}
+
+
+def build_retention_market_present_keys_pg_sql(table: str) -> str:
+    key_specs = _RETENTION_PG_KEY_SPECS.get(table)
+    if key_specs is None:
+        raise ValueError(f"retention_market_projection_table_invalid:{table}")
+    select_cols = ", ".join(f't."{col}"' for col, _ in key_specs)
+    predicates: list[str] = []
+    for col, col_type in key_specs:
+        rhs = f"(j.value->>'{col}')::bigint" if col_type == "bigint" else f"(j.value->>'{col}')"
+        predicates.append(f't."{col}" IS NOT DISTINCT FROM {rhs}')
+    order_cols = ", ".join(f't."{col}" ASC NULLS FIRST' for col, _ in key_specs)
+    return (
+        f'SELECT {select_cols} FROM market."{table}" AS t '
+        "JOIN jsonb_array_elements($1::text::jsonb) AS j(value) "
+        f"ON {' AND '.join(predicates)} "
+        f"ORDER BY {order_cols}"
+    )

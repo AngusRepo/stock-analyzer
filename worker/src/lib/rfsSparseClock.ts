@@ -61,3 +61,68 @@ export async function rfsSparseClock(env: Bindings): Promise<EvidenceClock> {
   ])
   return summarizeRfs(latest, head?.plan_id ?? null, totals ?? {samples: 0, dates: 0, blocked: 0}, outcomes.results ?? [])
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+const RFS_SPARSE_COHORT_PG_PREDICATE =
+  "c.schema_version = 'rfs-b-sparse-comparison-v1' AND c.policy_identity = $1 "
+  + "AND (CASE WHEN sv_compat.json_valid(c.payload_json) THEN c.payload_json::jsonb ->> 'model_checksum' END) IS NOT DISTINCT FROM $2::text"
+
+export const RFS_SPARSE_LATEST_COMPARISON_PG_SQL = `
+WITH latest_row AS MATERIALIZED (
+  SELECT plan_id,
+         policy_identity,
+         signal_date,
+         status,
+         packet_checksum,
+         CASE WHEN sv_compat.json_valid(payload_json) THEN payload_json::jsonb END AS payload
+    FROM learning.rfs_sparse_comparisons_v1
+   WHERE schema_version = 'rfs-b-sparse-comparison-v1'
+   ORDER BY observed_at DESC NULLS LAST, plan_id DESC
+   LIMIT 1
+)
+SELECT plan_id,
+       policy_identity,
+       signal_date,
+       status,
+       packet_checksum,
+       payload ->> 'model_checksum' AS model_checksum,
+       (payload -> 'validation_blockers')::text AS blockers,
+       CASE
+         WHEN jsonb_typeof(payload -> 'source_expected_return_candidate_count') = 'number'
+         THEN (payload ->> 'source_expected_return_candidate_count')::bigint
+       END AS candidate_count
+  FROM latest_row
+`.trim()
+
+export const RFS_SPARSE_PAPER_HEAD_PG_SQL = `
+SELECT plan_id
+  FROM paper.l4_portfolio_head_v1
+ WHERE account_id = 1
+`.trim()
+
+export const RFS_SPARSE_TOTALS_PG_SQL = `
+SELECT COALESCE(SUM(CASE WHEN c.status = 'collecting' THEN 1 ELSE 0 END), 0) AS samples,
+       COUNT(DISTINCT CASE WHEN c.status = 'collecting' THEN c.signal_date END) AS dates,
+       COALESCE(SUM(CASE WHEN c.status = 'blocked' THEN 1 ELSE 0 END), 0) AS blocked
+  FROM learning.rfs_sparse_comparisons_v1 c
+ WHERE ${RFS_SPARSE_COHORT_PG_PREDICATE}
+`.trim()
+
+export const RFS_SPARSE_OUTCOMES_PG_SQL = `
+SELECT daily.horizon,
+       COUNT(*) AS dates,
+       AVG(daily.day_delta) AS mean_delta
+  FROM (
+    SELECT o.horizon,
+           o.entry_date,
+           AVG(o.delta) AS day_delta
+      FROM learning.rfs_sparse_outcomes_v1 o
+      JOIN learning.rfs_sparse_comparisons_v1 c
+        ON c.plan_id = o.plan_id
+     WHERE ${RFS_SPARSE_COHORT_PG_PREDICATE}
+       AND c.status = 'collecting'
+     GROUP BY o.horizon, o.entry_date
+  ) AS daily
+ GROUP BY daily.horizon
+`.trim()

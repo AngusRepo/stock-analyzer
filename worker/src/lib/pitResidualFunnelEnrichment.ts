@@ -695,3 +695,204 @@ export async function settleStalePitResidualWaits(
   }
   return `stale_waiting_settled=${settled.join(',') || 'none'}`
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants, dynamic builders & concurrency
+// lock contract (SPEC concurrency rules #2-#4; D1 runtime untouched).
+// Shared advisory-lock writers on `ops:pit_residual_funnel_enrichment:<screener_run_id>`:
+//   - worker/src/lib/pitResidualFunnelEnrichment.ts (956-b4): enrichCanonicalPitResidualFunnel
+//     (`deleteResidualFunnelItems` + `buildInsertResidualFunnelItemsPgSql`)
+// Every PG transaction executing the DELETE + multi-row INSERT batch on `ops.screener_funnel_items`
+// MUST run as standalone statements BEFORE the DELETE:
+//   1. `PIT_RESIDUAL_FUNNEL_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+//   2. `PIT_RESIDUAL_FUNNEL_LOCK_PG_SQL` (bound to `$1 = screener_run_id`)
+//   3. `PIT_RESIDUAL_FUNNEL_ITEMS_ROW_LOCK_PG_SQL` (`FOR UPDATE` in `ORDER BY id ASC` on existing rows)
+export const PIT_RESIDUAL_FUNNEL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const PIT_RESIDUAL_FUNNEL_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))"
+export const PIT_RESIDUAL_FUNNEL_ITEMS_ROW_LOCK_PG_SQL = `SELECT id
+  FROM ops.screener_funnel_items
+ WHERE run_id = $1 AND stage = $2
+ ORDER BY id ASC
+ FOR UPDATE`
+
+export function buildInsertResidualFunnelItemsPgSql(rowCount: number): {
+  statementKey: 'ops:write:a5cd437600cb50b7'
+  pgSql: string
+  rowCount: number
+} {
+  if (!Number.isInteger(rowCount) || rowCount < 1 || rowCount > INSERT_ROWS_PER_STATEMENT) {
+    throw new Error(`invalid_pit_residual_insert_row_count:${rowCount}`)
+  }
+  const colsPerRow = 11
+  const tuples: string[] = []
+  for (let rowIdx = 0; rowIdx < rowCount; rowIdx += 1) {
+    const base = rowIdx * colsPerRow
+    const placeholders = Array.from({ length: colsPerRow }, (_, colIdx) => `$${base + colIdx + 1}`).join(', ')
+    tuples.push(`(${placeholders})`)
+  }
+  return {
+    statementKey: 'ops:write:a5cd437600cb50b7',
+    rowCount,
+    pgSql: `INSERT INTO ops.screener_funnel_items (
+  run_id, date, symbol, name, stage, decision, reason_code,
+  score_before, score_after, rank, evidence
+) VALUES ${tuples.join(', ')}`,
+  }
+}
+
+export function buildAvailablePitResidualDatesPgSql(dateCount: number): {
+  statementKey: 'learning:read:e59762205412d307'
+  pgSql: string
+  dateCount: number
+} {
+  if (!Number.isInteger(dateCount) || dateCount < 1 || dateCount > 20) {
+    throw new Error(`invalid_pit_residual_date_count:${dateCount}`)
+  }
+  const placeholders = Array.from({ length: dateCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  return {
+    statementKey: 'learning:read:e59762205412d307',
+    dateCount,
+    pgSql: `SELECT DISTINCT signal_date
+  FROM learning.pit_factor_shadow_daily_v1
+ WHERE signal_date IN (${placeholders})
+   AND decision_effect = 'none'
+ ORDER BY signal_date ASC`,
+  }
+}
+
+export const PIT_RESIDUAL_FUNNEL_ENRICHMENT_PG_SQL = {
+  loadCanonicalScreenerRun: {
+    statementKey: 'ops:read:d8289e44f1298f8b',
+    pgSql: `SELECT r.run_id, r.status, r.candidate_count, r.final_count
+  FROM ops.canonical_run_heads h
+  JOIN ops.screener_funnel_runs r ON r.run_id = h.run_id AND r.date = $1
+ WHERE h.logical_run_key = 'screener:' || $2 || ':TW:production:market_screener'
+   AND r.status = 'success'
+ ORDER BY r.run_id ASC
+ LIMIT 1`,
+  },
+  loadBaseCandidates: {
+    statementKey: 'ops:read:c3b7327ab9b2c16e',
+    pgSql: `SELECT symbol, name, score_after, rank
+  FROM ops.screener_funnel_items
+ WHERE run_id = $1 AND stage = $2 AND decision = 'observe'
+   AND score_after IS NOT NULL
+ ORDER BY id ASC`,
+  },
+  persistReceipt: {
+    statementKey: 'ops:write:aca0ca0f1e8d21f9',
+    pgSql: `INSERT INTO ops.pit_residual_funnel_enrichment_runs_v1 (
+  business_date, screener_run_id, pipeline_canonical_run_id,
+  source_signal_date, base_stage, base_candidate_count,
+  residual_item_count, decision_effect, status, last_error,
+  completed_at, updated_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, 'none', $8, $9,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (business_date, screener_run_id) DO UPDATE SET
+  pipeline_canonical_run_id = EXCLUDED.pipeline_canonical_run_id,
+  source_signal_date = EXCLUDED.source_signal_date,
+  base_stage = EXCLUDED.base_stage,
+  base_candidate_count = EXCLUDED.base_candidate_count,
+  residual_item_count = EXCLUDED.residual_item_count,
+  decision_effect = 'none',
+  status = EXCLUDED.status,
+  last_error = EXCLUDED.last_error,
+  completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  deleteResidualFunnelItems: {
+    statementKey: 'ops:write:f439f81d3b28886c',
+    pgSql: `DELETE FROM ops.screener_funnel_items
+ WHERE run_id = $1 AND stage = $2`,
+  },
+  countPersistedResidualItems: {
+    statementKey: 'ops:read:a6b97f81a145a3fe',
+    pgSql: `SELECT COUNT(*) AS row_count
+  FROM ops.screener_funnel_items
+ WHERE run_id = $1 AND stage = $2`,
+  },
+  loadEnrichmentReceiptStatus: {
+    statementKey: 'ops:read:cb8eb291a52a7725',
+    pgSql: `SELECT status
+  FROM ops.pit_residual_funnel_enrichment_runs_v1
+ WHERE business_date = $1 AND screener_run_id = $2
+ LIMIT 1`,
+  },
+  loadPostPipelineChainQueuedAt: {
+    statementKey: 'ops:read:5887e8bad78b9daf',
+    pgSql: `SELECT queued_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'post_pipeline_chain' AND canonical_run_id = $2
+ LIMIT 1`,
+  },
+  loadSuccessfulPipelineExecutionAuthority: {
+    statementKey: 'ops:read:c47874c07ed437bf',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution' AND status = 'success'
+ LIMIT 1`,
+  },
+  loadMissingPitResidualFunnelCandidates: {
+    statementKey: 'ops:read:bb7e22f738b7812e',
+    pgSql: `WITH ranked AS (
+  SELECT r.date AS business_date,
+         authority.canonical_run_id AS pipeline_canonical_run_id,
+         ROW_NUMBER() OVER (
+           PARTITION BY r.date
+           ORDER BY authority.updated_at DESC NULLS LAST,
+                    authority.canonical_run_id DESC NULLS LAST,
+                    authority.legacy_rowid ASC
+         ) AS ordinal
+    FROM ops.screener_funnel_runs r
+    JOIN ops.canonical_run_heads h
+      ON h.run_id = r.run_id
+     AND h.logical_run_key = 'screener:' || r.date || ':TW:production:market_screener'
+    JOIN ops.pipeline_stage_runs authority
+      ON authority.business_date = r.date
+     AND authority.stage = 'pipeline_execution'
+     AND authority.status = 'success'
+   WHERE r.date <= $1
+     AND ($2::text IS NULL OR r.date <> $3::text)
+     AND r.status = 'success'
+     AND EXISTS (
+       SELECT 1
+         FROM ops.screener_funnel_items base
+        WHERE base.run_id = r.run_id
+          AND base.stage IN ($4, $5)
+          AND base.decision = 'observe'
+          AND base.score_after IS NOT NULL
+     )
+     AND NOT EXISTS (
+       SELECT 1
+         FROM ops.pit_residual_funnel_enrichment_runs_v1 receipt
+        WHERE receipt.business_date = r.date
+          AND receipt.screener_run_id = r.run_id
+          AND receipt.status = 'success'
+     )
+)
+SELECT business_date, pipeline_canonical_run_id
+  FROM ranked
+ WHERE ordinal = 1
+ ORDER BY business_date DESC NULLS LAST
+ LIMIT 20`,
+  },
+  loadCanonicalEnrichmentReceiptStatus: {
+    statementKey: 'ops:read:38a60b024f5691f4',
+    pgSql: `SELECT receipt.status
+  FROM ops.canonical_run_heads h
+  JOIN ops.pit_residual_funnel_enrichment_runs_v1 receipt
+    ON receipt.business_date = $1 AND receipt.screener_run_id = h.run_id
+ WHERE h.logical_run_key = 'screener:' || $2 || ':TW:production:market_screener'
+ LIMIT 1`,
+  },
+  checkPitFactorShadowDatePresent: {
+    statementKey: 'learning:read:d6a59fd08b74a2e0',
+    pgSql: `SELECT 1 AS present
+  FROM learning.pit_factor_shadow_daily_v1
+ WHERE signal_date = $1
+ LIMIT 1`,
+  },
+} as const

@@ -457,3 +457,9 @@ export async function probeTwNewsSources(
   ])
   return { probed_at: new Date(nowMs).toISOString(), sources }
 }
+
+// ── Card #955 Closure Item A (P2 market+core): PG-native SQL constant (additive; D1 unchanged) ──
+
+export const TW_NEWS_INSERT_PG_SQL = `INSERT INTO market.news (stock_id, title, url, source, sentiment, published_at, summary)
+  VALUES ($1, $2, $3, $4, $5, $6, $7)
+  ON CONFLICT (stock_id, url) DO NOTHING`

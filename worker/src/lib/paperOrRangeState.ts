@@ -158,3 +158,19 @@ export async function latchOrRange(db: D1Database, account: number, date: string
   console.warn(`[OR15] ${symbol} ${date} opening range write contended; using the stored latch`)
   return { latch: stored, change: 'contended', added: [] }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_OR_RANGE_READ_PG_SQL =
+  'SELECT or_high, or_low, source, latched_ms, revisions_json, subscribed_at ' +
+  'FROM paper.paper_or_range_v1 WHERE account_id = $1 AND trade_date = $2 AND symbol = $3'
+
+export const PAPER_OR_RANGE_CAS_UPDATE_PG_SQL =
+  'UPDATE paper.paper_or_range_v1 SET or_high = $1, or_low = $2, source = $3, revisions_json = $4 ' +
+  'WHERE account_id = $5 AND trade_date = $6 AND symbol = $7 ' +
+  'AND or_high = $8 AND or_low = $9 AND revisions_json = $10'
+
+export const PAPER_OR_RANGE_INSERT_PG_SQL =
+  'INSERT INTO paper.paper_or_range_v1 ' +
+  '(account_id, trade_date, symbol, or_high, or_low, source, latched_ms, revisions_json, subscribed_at) ' +
+  "VALUES ($1, $2, $3, $4, $5, $6, $7, '[]', $8) " +
+  'ON CONFLICT (account_id, trade_date, symbol) DO NOTHING'

@@ -118,3 +118,11 @@ export async function fetchMissedCorporateSnapshotFromSource(
   })
   return receipt.snapshot
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng; 2 statements cleanly deferred from PR #903):
+// PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_CORPORATE_SOURCE_OPEN_POSITIONS_PG_SQL =
+  'SELECT symbol FROM paper.paper_positions WHERE account_id = 1 AND shares > 0'
+
+export const PAPER_CORPORATE_SOURCE_OUTSTANDING_ENTITLEMENTS_PG_SQL =
+  'SELECT symbol, action_id FROM paper.paper_corporate_entitlements_v1 WHERE account_id = 1 AND settled = 0'

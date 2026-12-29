@@ -271,6 +271,50 @@ function planIdOf(rec: Record<string, any>): string | null {
   return typeof planId === 'string' && planId.trim() ? planId.trim() : null
 }
 
+// Card #957 (P4 paper Batch 2): PG-native SQL constants (additive only; D1 runtime untouched).
+export const RECOMMENDATION_CONFIDENCE_LATEST_PLAN_PG_SQL = `
+  SELECT plan_id
+    FROM paper.l4_portfolio_plans_v1
+   WHERE account_id = 1 AND signal_date = $1 AND activated = 1
+   ORDER BY legacy_rowid DESC
+   LIMIT 1`
+
+export const RECOMMENDATION_CONFIDENCE_PLAN_HEADER_PG_SQL = `
+  SELECT plan_id,
+         sv_compat.json_extract(payload_json, '$.signal_date') AS signal_date,
+         sv_compat.json_extract(payload_json, '$.l3_identity.cohort_id') AS cohort_id,
+         sv_compat.json_extract(payload_json, '$.l3_identity.payload_checksum') AS ensemble_payload_checksum,
+         sv_compat.json_extract(payload_json, '$.r33_projection.calibration_checksum') AS calibration_checksum
+    FROM paper.l4_portfolio_plans_v1
+   WHERE plan_id = $1`
+
+export const RECOMMENDATION_CONFIDENCE_PLAN_TARGETS_PG_SQL = `
+  SELECT j.key AS symbol,
+         CASE WHEN jsonb_typeof(j.value #> '{r33,score}') = 'number'
+              THEN (j.value #>> '{r33,score}')::double precision
+              ELSE NULL END AS score,
+         CASE WHEN (j.value #> '{r33,z}') IS NOT NULL AND jsonb_typeof(j.value #> '{r33,z}') <> 'null'
+              THEN (j.value #> '{r33,z}')::text
+              ELSE NULL END AS z,
+         CASE WHEN (j.value #> '{r33,available}') IS NOT NULL AND jsonb_typeof(j.value #> '{r33,available}') <> 'null'
+              THEN (j.value #> '{r33,available}')::text
+              ELSE NULL END AS available,
+         CASE WHEN jsonb_typeof(j.value -> 'expected_return_gross') = 'number'
+              THEN (j.value ->> 'expected_return_gross')::double precision
+              ELSE NULL END AS expected_return_gross
+    FROM paper.l4_portfolio_plans_v1 p
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof((p.payload_json::jsonb) -> 'targets') = 'object'
+           THEN (p.payload_json::jsonb) -> 'targets'
+           ELSE '{}'::jsonb END
+    ) AS j(key, value)
+   WHERE p.plan_id = $1`
+
+export const RECOMMENDATION_CONFIDENCE_L3_POINTER_PG_SQL = `
+  SELECT cohort_id, payload_checksum
+    FROM learning.active8_ensemble_pointer_v1
+   WHERE singleton_id = 1`
+
 /** Reads the plan the day's cards came from (PAPER_DB, one PK row plus its targets) and the L3 pointer. */
 export async function loadConfidenceContext(env: Pick<Bindings, 'DB'> & Partial<Bindings>, date: string, recs: Array<Record<string, any>>): Promise<ConfidenceContext> {
   const counts = new Map<string, number>()

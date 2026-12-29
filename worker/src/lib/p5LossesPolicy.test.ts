@@ -125,9 +125,9 @@ for(const hardGate of ['P1','P8','P9','S1','missing_market_evidence'])test(`P5 s
     let result: CircuitBreakerState = (await chain(f)).result
     if(hardGate==='P9') {
       await withPaperExecutionScope(f.ports,()=>checkP9IntradayDrawdown(f.env.PAPER_DB,f.env.KV,1,
-        '2026-09-14',1000000,RISK_CONFIG_FIXTURE,deps))
+        '2026-09-14',1000000,RISK_CONFIG_FIXTURE,deps,{allowPeakUpdate:true}))
       const p9=await withPaperExecutionScope(f.ports,()=>checkP9IntradayDrawdown(f.env.PAPER_DB,f.env.KV,1,
-        '2026-09-14',940000,RISK_CONFIG_FIXTURE,deps))
+        '2026-09-14',940000,RISK_CONFIG_FIXTURE,deps,{allowPeakUpdate:true}))
       result=mergeIntradayPortfolioRisk(result,p9.result.state)
     }
     assert.equal(result.halt,true)

@@ -353,3 +353,96 @@ export async function repairStrategyLearningCutoverContinuity(
     promotion_allowed: false,
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL & cross-batch locks (additive; D1 unchanged) ──
+//
+// Cross-batch shared 64-bit advisory lock (aligned byte-for-byte with PR #937 `selectionReferenceEvidence.ts`):
+//   `learning:selection_evidence_run:<producer_run_id>`
+// Shared writers on `learning.selection_reference_snapshots_v1`:
+//   - worker/src/lib/selectionReferenceEvidence.ts (954-b3 / PR #937)
+//   - worker/src/lib/selectionReferenceRepair.ts (954-b4)
+//   - worker/src/lib/strategyLearning.ts (954-b2 / PR #930)
+//   - worker/src/lib/strategyLearningCutoverContinuity.ts (954-b6 — this file)
+
+export const CUTOVER_CONTINUITY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const CUTOVER_CONTINUITY_LOCK_SELECTION_RUN_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))"
+
+export const CUTOVER_CONTINUITY_ROW_LOCK_SNAPSHOT_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND symbol = $2
+   AND producer_run_id = $3
+ FOR UPDATE
+`.trim()
+
+export const CUTOVER_CONTINUITY_CANONICAL_HEADS_PG_SQL = `
+SELECT substr(logical_run_key, 10, 10) AS signal_date, run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key ILIKE 'screener:%:TW:production:market_screener'
+   AND substr(logical_run_key, 10, 10) BETWEEN $1 AND $2
+ ORDER BY signal_date ASC, legacy_rowid ASC
+`.trim()
+
+export const CUTOVER_CONTINUITY_LEGACY_ROUTE_ROWS_PG_SQL = `
+SELECT r.signal_date, r.symbol, r.producer_run_id,
+       r.strategy_router_version AS incumbent_route_version,
+       r.strategy_router_score AS incumbent_route_score,
+       r.strategy_challenger_route_version AS challenger_route_version,
+       r.strategy_challenger_route_score AS challenger_route_score
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date BETWEEN $1 AND $2
+   AND r.strategy_router_version IS NOT NULL
+   AND r.strategy_router_score IS NOT NULL
+   AND r.strategy_challenger_route_version = $3
+   AND r.strategy_challenger_route_score IS NOT NULL
+   AND EXISTS (
+     SELECT 1 FROM jsonb_each_text($4::text::jsonb) AS h(key, value)
+      WHERE h.key = r.signal_date AND h.value = r.producer_run_id
+   )
+   AND (
+     r.signal_date > $5
+     OR (r.signal_date = $6 AND r.symbol > $7)
+     OR (r.signal_date = $8 AND r.symbol = $9 AND r.producer_run_id > $10)
+   )
+ ORDER BY r.signal_date ASC, r.symbol ASC, r.producer_run_id ASC
+ LIMIT 400
+`.trim()
+
+export const CUTOVER_CONTINUITY_TARGET_ROUTE_ROWS_PG_SQL = `
+SELECT r.signal_date, r.symbol, r.producer_run_id,
+       r.strategy_router_version AS incumbent_route_version,
+       r.strategy_router_score AS incumbent_route_score,
+       r.strategy_challenger_route_version AS challenger_route_version,
+       r.strategy_challenger_route_score AS challenger_route_score
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date BETWEEN $1 AND $2
+   AND EXISTS (
+     SELECT 1 FROM jsonb_each_text($3::text::jsonb) AS h(key, value)
+      WHERE h.key = r.signal_date AND h.value = r.producer_run_id
+   )
+   AND (
+     r.signal_date > $4
+     OR (r.signal_date = $5 AND r.symbol > $6)
+     OR (r.signal_date = $7 AND r.symbol = $8 AND r.producer_run_id > $9)
+   )
+ ORDER BY r.signal_date ASC, r.symbol ASC, r.producer_run_id ASC
+ LIMIT 400
+`.trim()
+
+export const CUTOVER_CONTINUITY_REPAIR_ROUTE_ROW_PG_SQL = `
+UPDATE learning.selection_reference_snapshots_v1
+   SET strategy_router_version = COALESCE(strategy_router_version, $1),
+       strategy_router_score = COALESCE(strategy_router_score, $2),
+       strategy_challenger_route_version = COALESCE(strategy_challenger_route_version, $3),
+       strategy_challenger_route_score = COALESCE(strategy_challenger_route_score, $4)
+ WHERE signal_date = $5
+   AND symbol = $6
+   AND producer_run_id = $7
+   AND (
+     strategy_router_version IS NULL OR strategy_router_score IS NULL
+     OR strategy_challenger_route_version IS NULL OR strategy_challenger_route_score IS NULL
+   )
+`.trim()

@@ -146,3 +146,91 @@ export function l4BuySettlementStatements(env:Bindings, input:{symbol:string;tot
       .bind(status,paperAccountId(),symbol,intentKey,intentKey),
   ]
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants, builders & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG buy-intent / L4-settlement transaction MUST execute `PAPER_ORDER_INTENT_LOCK_TIMEOUT_PG_SQL`
+// and `PAPER_ORDER_INTENT_HEAD_FOR_UPDATE_PG_SQL` as standalone first statements (fail closed if 0 rows)
+// before reading/writing `paper.paper_order_intents`, `paper.paper_orders`, `paper.paper_positions`,
+// or `paper.paper_settlements`.
+export const PAPER_ORDER_INTENT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_ORDER_INTENT_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export type PaperOrderIntentRevisionMode = 'none' | 'l4_only' | 'l4_daily_new' | 'l4_daily_continuing'
+
+function buildPaperOrderIntentRevisionGuardPg(mode: PaperOrderIntentRevisionMode, startIdx: number): string {
+  if (mode === 'none') return ''
+  let i = startIdx
+  let guard =
+    ` AND EXISTS (SELECT 1 FROM paper.l4_portfolio_head_v1 WHERE account_id = $${i} AND plan_id = $${i + 1})` +
+    ` AND COALESCE((SELECT shares FROM paper.paper_positions WHERE account_id = $${i + 2} AND symbol = $${i + 3}), 0) = $${i + 4}`
+  i += 5
+  if (mode === 'l4_daily_new' || mode === 'l4_daily_continuing') {
+    const statusList = mode === 'l4_daily_continuing' ? "'running'" : "'filled', 'partial'"
+    guard +=
+      ` AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = $${i} AND trade_date = $${i + 1} AND checksum = $${i + 2} AND plan_id = $${i + 3})` +
+      ` AND NOT EXISTS (SELECT 1 FROM paper.paper_order_intents WHERE account_id = $${i + 4} AND trade_date = $${i + 5} AND symbol = $${i + 6} AND side = 'buy' AND status IN (${statusList}))`
+  }
+  return guard
+}
+
+export function buildPaperOrderIntentAcquirePgSql(mode: PaperOrderIntentRevisionMode): string {
+  const guard = buildPaperOrderIntentRevisionGuardPg(mode, 5)
+  return `INSERT INTO paper.paper_order_intents
+    (intent_key, account_id, trade_date, symbol, side, source, status, created_at, updated_at)
+    SELECT $1, $2, $3, $4, 'buy', 'auto_ml', 'running',
+      to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+      to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    WHERE 1 = 1${guard}
+    ON CONFLICT (intent_key) DO NOTHING`
+}
+
+export const PAPER_ORDER_INTENT_READ_STATUS_PG_SQL =
+  'SELECT status, updated_at FROM paper.paper_order_intents WHERE intent_key = $1 ORDER BY intent_key ASC LIMIT 1'
+
+export function buildPaperOrderIntentRecoverPgSql(mode: PaperOrderIntentRevisionMode): string {
+  const guard = buildPaperOrderIntentRevisionGuardPg(mode, 2)
+  return `UPDATE paper.paper_order_intents
+    SET status = 'running', order_id = NULL, error_message = NULL,
+        updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    WHERE intent_key = $1
+      AND (
+        status = 'failed'
+        OR (status = 'running' AND updated_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') - INTERVAL '15 minutes', 'YYYY-MM-DD HH24:MI:SS'))
+      )${guard}`
+}
+
+export const PAPER_ORDER_INTENT_COMPLETE_PG_SQL = `UPDATE paper.paper_order_intents
+  SET status = $1, order_id = $2, error_message = $3,
+      updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE intent_key = $4`
+
+export const PAPER_ORDER_INTENT_L4_BUY_SETTLEMENT_PG_SQL = `INSERT INTO paper.paper_settlements
+  (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
+  SELECT $1, id, $2, 'buy', $3, $4, $5
+  FROM paper.paper_orders
+  WHERE account_id = $6 AND symbol = $7 AND side = 'buy'
+    AND sv_compat.json_extract(note, '$.intent_key') = $8
+  ORDER BY id DESC
+  LIMIT 1`
+
+export const PAPER_ORDER_INTENT_L4_COMPLETE_PG_SQL = `UPDATE paper.paper_order_intents
+  SET status = $1,
+      order_id = (
+        SELECT id FROM paper.paper_orders
+        WHERE account_id = $2 AND symbol = $3 AND side = 'buy'
+          AND sv_compat.json_extract(note, '$.intent_key') = $4
+        ORDER BY id DESC
+        LIMIT 1
+      ),
+      error_message = NULL,
+      updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE intent_key = $5`

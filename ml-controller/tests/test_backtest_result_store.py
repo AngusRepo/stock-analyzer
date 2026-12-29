@@ -235,3 +235,15 @@ def test_backtest_persist_rejects_immutable_payload_conflict(monkeypatch):
 
     with pytest.raises(RuntimeError, match="immutable_backtest_evidence_conflict"):
         persist_replay_backtest(metrics, run_date="2026-08-23")
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

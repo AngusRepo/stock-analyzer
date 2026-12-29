@@ -374,3 +374,46 @@ export async function loadPositionPriceRows(
   `).bind(...unique, boundedWindow + 1).all<PositionPriceRow>()
   return results ?? []
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export function buildCanonicalCorrelationPricePgSql(bound: CanonicalCorrelationDateBound): string {
+  const dateClause = bound === 'before'
+    ? 'AND r.date < $2'
+    : bound === 'on_or_before'
+      ? 'AND r.date <= $2'
+      : ''
+  const limitParam = bound === 'none' ? '$2' : '$3'
+  return `
+    SELECT d.stock_id AS symbol, d.date, d.close, d.adj_close
+      FROM jsonb_array_elements_text($1::text::jsonb) AS ids(value)
+      CROSS JOIN LATERAL (
+        SELECT r.stock_id, r.date, r.close, r.adj_close
+          FROM market.canonical_market_daily AS r
+         WHERE r.stock_id = ids.value
+           AND r.source = '${CANONICAL_CORRELATION_PRICE_SOURCE}'
+           ${dateClause}
+         ORDER BY r.date DESC
+         LIMIT ${limitParam}
+      ) AS d
+     ORDER BY d.stock_id ASC, d.date ASC
+  `.trim()
+}
+
+export function buildLoadPositionPriceRowsPgSql(symbolCount: number): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT symbol, date, close
+      FROM (
+        SELECT s.symbol, sp.date, sp.close,
+               ROW_NUMBER() OVER (PARTITION BY s.symbol ORDER BY sp.date DESC) AS rn
+          FROM market.stock_prices sp
+          JOIN core.stocks s ON s.id = sp.stock_id
+         WHERE s.symbol IN (${placeholders}) AND sp.close > 0
+      ) AS ranked
+     WHERE rn <= $${n + 1}
+     ORDER BY symbol ASC, date ASC
+  `.trim()
+}

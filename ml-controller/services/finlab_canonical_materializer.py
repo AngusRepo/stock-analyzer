@@ -3905,3 +3905,378 @@ def build_adjusted_rebase_repair(
         "statements": statements,
         "repair_rows": repair_rows,
     }
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants & builders (Card #955 Batch `955-b4`, Phase 1 —
+# additive only; NOT wired into live execution).
+#
+# Shared writers across batches (Phase 2 cutover preconditions):
+#   - `market.finlab_taxonomy_tags`: `tools/repair_finlab_taxonomy_owner.py` (PR #902)
+#     — shares `FINLAB_TAXONOMY_OWNER_LOCK_KEY = "market:finlab_taxonomy_owner:repair"`
+#     via `pg_advisory_xact_lock(hashtext($1::text))` under `SET LOCAL lock_timeout = '5s'`.
+#   - `market.source_quality_metrics`: `tools/materialize_external_evidence_once.py` (PR #902),
+#     `tools/finlab_macro_context_snapshot.py`, `tools/finlab_v4_remote_backfill.py`.
+#   - `core.stocks`: `worker/src/lib/marketScreener.ts` (PR #936, `core:stocks:screener_watchlist`),
+#     `worker/src/routes/stocks.ts` (Batch `955-b4`), `worker/src/lib/finlabTaxonomy.ts`,
+#     `worker/src/lib/screenerSeedQuality.ts` (PR #902).
+# ---------------------------------------------------------------------------
+
+FINLAB_TAXONOMY_OWNER_LOCK_KEY = "market:finlab_taxonomy_owner:repair"
+FINLAB_TAXONOMY_OWNER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
+
+# Every writer of this table takes the owner lock, the bulk upserts and the
+# exact-PK stale-row cleanup included. The prune counts `retained_rows` and then
+# deletes every row of another materialization: an upsert run still uncommitted
+# at the count is invisible to the guard, but its rows match the DELETE once it
+# commits. D1 runs the two batches one after the other, so the guard sees them.
+FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES: frozenset[str] = frozenset({"finlab_taxonomy_tags"})
+
+
+def build_finlab_upsert_lock_pg_sql(table: str) -> list[tuple[str, list[Any]]]:
+    """Statements to run first in the transaction that writes `table` (empty: no shared lock)."""
+    if table not in FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES:
+        return []
+    return [
+        (FINLAB_TAXONOMY_OWNER_LOCK_TIMEOUT_PG_SQL, []),
+        (FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL, [FINLAB_TAXONOMY_OWNER_LOCK_KEY]),
+    ]
+
+# Standalone row locks (`FOR UPDATE`) and guard `FOR SHARE` executed inside the
+# same transaction after `FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL`:
+TAXONOMY_PRUNE_GUARD_RECEIPT_ROW_LOCK_PG_SQL = (
+    "SELECT id FROM market.source_quality_metrics "
+    "WHERE source = $1 AND dataset = $2 AND as_of_date = $3 "
+    "AND latest_materialization = $4 AND freshness_status = 'prune_pending' "
+    "ORDER BY id ASC FOR UPDATE"
+)
+
+TAXONOMY_PRUNE_GUARD_RECEIPT_SHARE_PG_SQL = (
+    "SELECT id FROM market.source_quality_metrics "
+    "WHERE source = $1 AND dataset = $2 AND as_of_date = $3 "
+    "AND latest_materialization = $4 AND freshness_status = 'prune_applied' "
+    "ORDER BY id ASC FOR SHARE"
+)
+
+TAXONOMY_PRUNE_STALE_TAGS_ROW_LOCK_PG_SQL = (
+    "SELECT legacy_rowid FROM market.finlab_taxonomy_tags "
+    "WHERE source = $1 AND tag_type = $2 "
+    "AND COALESCE(sv_compat.json_extract(lineage_json, '$.materialization_id'), '') <> $3 "
+    "ORDER BY legacy_rowid ASC FOR UPDATE"
+)
+
+TAXONOMY_WRONG_OWNER_ROW_LOCK_PG_SQL = (
+    "SELECT legacy_rowid FROM market.finlab_taxonomy_tags "
+    "WHERE tag_type IN ('industry', 'industry_theme', 'subindustry') "
+    "AND NOT ((tag_type = 'industry' AND source = 'finlab.security_categories') "
+    "OR (tag_type IN ('industry_theme', 'subindustry') "
+    "AND source = 'finlab.security_industry_themes')) "
+    "ORDER BY legacy_rowid ASC FOR UPDATE"
+)
+
+_FINLAB_PG_TABLE_DOMAIN: dict[str, str] = {
+    "stocks": "core",
+    "canonical_market_daily": "market",
+    "canonical_chip_daily": "market",
+    "canonical_institutional_amount_daily": "market",
+    "canonical_market_index_daily": "market",
+    "canonical_futures_daily": "market",
+    "canonical_market_summary_daily": "market",
+    "canonical_regime_context_daily": "market",
+    "canonical_revenue_monthly": "market",
+    "canonical_fundamental_features": "market",
+    "canonical_broker_flow_daily": "market",
+    "canonical_broker_rank_daily": "market",
+    "canonical_lineage_runs": "market",
+    "finlab_taxonomy_tags": "market",
+    "source_quality_metrics": "market",
+    "finlab_source_sessions_v1": "market",
+    "canonical_revenue_observations_v2": "market",
+    "data_source_inventory": "ops",
+    "finlab_materialization_manifest": "ops",
+}
+
+_FINLAB_PG_BIGINT_COLS: dict[str, frozenset[str]] = {
+    "stocks": frozenset({"id", "in_current_watchlist", "pinned"}),
+    "canonical_broker_flow_daily": frozenset({"broker_count"}),
+    "canonical_broker_rank_daily": frozenset({"rank_no"}),
+    "finlab_source_sessions_v1": frozenset({"positive_close_count"}),
+}
+
+_FINLAB_PG_TEXT_COLS: frozenset[str] = frozenset({
+    "stock_id",
+    "symbol",
+    "name",
+    "market",
+    "listing_market",
+    "listed_date",
+    "listed_date_source",
+    "listing_observed_at",
+    "listing_checksum",
+    "date",
+    "period",
+    "revenue_month",
+    "report_date",
+    "available_date",
+    "market_segment",
+    "investor",
+    "category",
+    "contract_month",
+    "session",
+    "dataset",
+    "field",
+    "text_value",
+    "rank_side",
+    "broker_code",
+    "broker_name",
+    "lineage_id",
+    "lineage_json",
+    "source",
+    "as_of_date",
+    "source_as_of_date",
+    "knowledge_time",
+    "observation_run_id",
+    "payload_checksum",
+    "tag",
+    "tag_type",
+    "coverage_status",
+    "freshness_status",
+    "schema_drift_status",
+    "latest_materialization",
+    "metrics_json",
+    "run_id",
+    "generated_at",
+    "source_run_id",
+    "artifact_root",
+    "row_counts_json",
+    "freshness_json",
+    "checksum",
+    "status",
+    "session_date",
+    "source_checksum",
+    "observed_at",
+})
+
+
+def build_finlab_upsert_pg_sql(
+    table: str,
+    columns: list[str],
+    conflict_columns: list[str],
+    update_columns: list[str],
+    *,
+    rows_per_statement: int = 1,
+    json_rows: bool = False,
+    keep_when_null: tuple[str, ...] = (),
+    conflict_where: str | None = None,
+    json_patch_columns: tuple[str, ...] = (),
+) -> str:
+    """PG-native builder matching `_upsert_statement` across all 19 canonical tables.
+
+    Uses RFC 7396 `sv_compat.json_patch(...)` for `json_patch_columns` (never `||`)
+    and typed casts on `jsonb_array_elements($1::text::jsonb)` for `json_rows=True`.
+    """
+    schema = _FINLAB_PG_TABLE_DOMAIN.get(table)
+    if schema is None:
+        raise ValueError(f"finlab_pg_upsert_table_unknown:{table}")
+    if not columns or not conflict_columns:
+        raise ValueError("finlab_pg_upsert_columns_required")
+    qualified = f"{schema}.{table}"
+    column_sql = ", ".join(columns)
+    conflict_sql = ", ".join(conflict_columns)
+    bigint_cols = _FINLAB_PG_BIGINT_COLS.get(table, frozenset())
+
+    if json_rows:
+        select_parts: list[str] = []
+        for idx, col in enumerate(columns):
+            if col in bigint_cols:
+                select_parts.append(f"(j.value->>{idx})::bigint")
+            elif col in _FINLAB_PG_TEXT_COLS:
+                select_parts.append(f"(j.value->>{idx})")
+            else:
+                select_parts.append(f"(j.value->>{idx})::double precision")
+        values_clause = (
+            f"SELECT {', '.join(select_parts)} "
+            "FROM jsonb_array_elements($1::text::jsonb) AS j(value)"
+        )
+    else:
+        n_rows = max(1, int(rows_per_statement))
+        row_groups: list[str] = []
+        p = 1
+        for _ in range(n_rows):
+            row_groups.append("(" + ", ".join(f"${p + i}" for i in range(len(columns))) + ")")
+            p += len(columns)
+        values_clause = "VALUES " + ", ".join(row_groups)
+
+    if update_columns:
+        update_parts: list[str] = []
+        for col in update_columns:
+            if col in json_patch_columns:
+                update_parts.append(
+                    f"{col} = sv_compat.json_patch({qualified}.{col}, EXCLUDED.{col})"
+                )
+            elif col in keep_when_null:
+                update_parts.append(f"{col} = COALESCE(EXCLUDED.{col}, {qualified}.{col})")
+            else:
+                update_parts.append(f"{col} = EXCLUDED.{col}")
+        conflict_action = f"DO UPDATE SET {', '.join(update_parts)}"
+        if conflict_where:
+            conflict_action += f" WHERE {conflict_where}"
+    else:
+        conflict_action = "DO NOTHING"
+
+    return " ".join([
+        "INSERT INTO",
+        qualified,
+        f"({column_sql})",
+        values_clause,
+        f"ON CONFLICT ({conflict_sql})",
+        conflict_action,
+    ])
+
+
+TAXONOMY_STALE_ROW_CLEANUP_PG_SQL = (
+    "DELETE FROM market.finlab_taxonomy_tags "
+    "WHERE symbol = $1 AND tag = $2 AND tag_type = $3 AND source = $4"
+)
+
+# Single-parse LATERAL for prior `metrics_json` (`sv_compat.json_valid` guarded).
+TAXONOMY_PRUNE_GUARD_BASELINE_PG_SQL = (
+    "INSERT INTO market.source_quality_metrics ("
+    "source, dataset, as_of_date, freshness_status, latest_materialization, metrics_json"
+    ") "
+    "SELECT $1, $2, $3, 'prune_pending', $4, "
+    "jsonb_build_object("
+    "'materialization_id', $5::text, "
+    "'min_retained_ratio', $6::double precision, "
+    "'group_rows_before', g.n, "
+    "'baseline_rows', COALESCE((pj.doc->>'next_baseline_rows')::bigint, (pj.doc->>'baseline_rows')::bigint, g.n), "
+    "'baseline_source', COALESCE(pj.doc->>'next_baseline_source', pj.doc->>'baseline_source', 'group_rows_before'), "
+    "'prior_consecutive_skips', CASE WHEN p.d = $7 "
+    "THEN COALESCE((pj.doc->>'prior_consecutive_skips')::bigint, 0) "
+    "ELSE COALESCE((pj.doc->>'consecutive_skips')::bigint, (pj.doc->>'prior_consecutive_skips')::bigint, 0) END"
+    ")::text "
+    "FROM (SELECT COUNT(*) AS n FROM market.finlab_taxonomy_tags WHERE source = $8 AND tag_type = $9) AS g "
+    "LEFT JOIN ("
+    "SELECT metrics_json AS m, as_of_date AS d FROM market.source_quality_metrics "
+    "WHERE source = $10 AND dataset = $11 ORDER BY as_of_date DESC LIMIT 1"
+    ") AS p ON TRUE "
+    "LEFT JOIN LATERAL ("
+    "SELECT CASE WHEN sv_compat.json_valid(p.m) THEN p.m::jsonb ELSE NULL::jsonb END AS doc"
+    ") AS pj ON TRUE "
+    "ON CONFLICT (source, dataset, as_of_date) DO UPDATE SET "
+    "freshness_status = EXCLUDED.freshness_status, "
+    "latest_materialization = EXCLUDED.latest_materialization, "
+    "metrics_json = EXCLUDED.metrics_json"
+)
+
+TAXONOMY_OWNER_SNAPSHOT_METRICS_UPDATE_PG_SQL = (
+    "UPDATE market.source_quality_metrics "
+    "SET metrics_json = ("
+    "CASE WHEN sv_compat.json_valid(metrics_json) THEN metrics_json::jsonb ELSE '{}'::jsonb END || "
+    "jsonb_build_object("
+    "'retained_rows', ("
+    "SELECT COUNT(*) FROM market.finlab_taxonomy_tags "
+    "WHERE source = $1 AND tag_type = $2 "
+    "AND COALESCE(sv_compat.json_extract(lineage_json, '$.materialization_id'), '') = $3"
+    "), "
+    "'group_rows_after_upsert', ("
+    "SELECT COUNT(*) FROM market.finlab_taxonomy_tags WHERE source = $4 AND tag_type = $5"
+    ")"
+    ")"
+    ")::text "
+    "WHERE source = $6 AND dataset = $7 AND as_of_date = $8 "
+    "AND latest_materialization = $9 AND freshness_status = 'prune_pending'"
+)
+
+# Single-parse MATERIALIZED CTE on `metrics_json` with explicit NULL-propagating
+# 2-arg MAX(retained_rows, baseline_rows) matching SQLite semantics.
+TAXONOMY_OWNER_SNAPSHOT_DECISION_UPDATE_PG_SQL = (
+    "WITH parsed AS MATERIALIZED ("
+    "SELECT id, doc, "
+    "(doc->>'retained_rows')::double precision AS retained_rows, "
+    "(doc->>'min_retained_ratio')::double precision AS min_retained_ratio, "
+    "(doc->>'baseline_rows')::double precision AS baseline_rows, "
+    "(doc->>'prior_consecutive_skips')::bigint AS prior_consecutive_skips "
+    "FROM ("
+    "SELECT id, CASE WHEN sv_compat.json_valid(metrics_json) THEN metrics_json::jsonb ELSE NULL::jsonb END AS doc "
+    "FROM market.source_quality_metrics "
+    "WHERE source = $1 AND dataset = $2 AND as_of_date = $3 "
+    "AND latest_materialization = $4 AND freshness_status = 'prune_pending'"
+    ") AS raw_rows"
+    ") "
+    "UPDATE market.source_quality_metrics AS m "
+    "SET freshness_status = CASE "
+    "WHEN p.retained_rows >= p.min_retained_ratio * p.baseline_rows THEN 'prune_applied' "
+    "ELSE 'prune_skipped' END, "
+    "metrics_json = ("
+    "COALESCE(p.doc, '{}'::jsonb) || jsonb_build_object("
+    "'consecutive_skips', CASE "
+    "WHEN p.retained_rows >= p.min_retained_ratio * p.baseline_rows THEN 0 "
+    "ELSE p.prior_consecutive_skips + 1 END, "
+    "'next_baseline_rows', CASE "
+    "WHEN p.min_retained_ratio = 0 THEN (p.doc->'retained_rows') "
+    "WHEN p.retained_rows >= p.min_retained_ratio * p.baseline_rows THEN "
+    "CASE WHEN p.retained_rows IS NULL OR p.baseline_rows IS NULL THEN 'null'::jsonb "
+    "WHEN p.retained_rows >= p.baseline_rows THEN (p.doc->'retained_rows') "
+    "ELSE (p.doc->'baseline_rows') END "
+    "ELSE (p.doc->'baseline_rows') END, "
+    "'next_baseline_source', CASE "
+    "WHEN p.min_retained_ratio = 0 THEN to_jsonb('accepted_snapshot'::text) "
+    "WHEN p.retained_rows >= p.min_retained_ratio * p.baseline_rows "
+    "AND p.retained_rows > p.baseline_rows THEN to_jsonb('last_applied_snapshot'::text) "
+    "ELSE COALESCE(p.doc->'baseline_source', 'null'::jsonb) END"
+    ")"
+    ")::text "
+    "FROM parsed AS p "
+    "WHERE m.id = p.id"
+)
+
+TAXONOMY_OWNER_SNAPSHOT_PRUNE_DELETE_PG_SQL = (
+    "DELETE FROM market.finlab_taxonomy_tags "
+    "WHERE source = $1 AND tag_type = $2 "
+    "AND COALESCE(sv_compat.json_extract(lineage_json, '$.materialization_id'), '') <> $3 "
+    "AND EXISTS ("
+    "SELECT 1 FROM market.source_quality_metrics "
+    "WHERE source = $4 AND dataset = $5 AND as_of_date = $6 "
+    "AND latest_materialization = $7 AND freshness_status = 'prune_applied'"
+    ")"
+)
+
+TAXONOMY_OWNER_WRONG_SOURCE_DELETE_PG_SQL = (
+    "DELETE FROM market.finlab_taxonomy_tags "
+    "WHERE tag_type IN ('industry', 'industry_theme', 'subindustry') "
+    "AND NOT ((tag_type = 'industry' AND source = 'finlab.security_categories') "
+    "OR (tag_type IN ('industry_theme', 'subindustry') "
+    "AND source = 'finlab.security_industry_themes'))"
+)
+
+TAXONOMY_PRUNE_GUARD_RECEIPT_QUERY_PG_SQL = (
+    "SELECT source, dataset, freshness_status, metrics_json "
+    "FROM market.source_quality_metrics "
+    "WHERE dataset ILIKE $1 AND as_of_date = $2 AND latest_materialization = $3 "
+    "ORDER BY id ASC LIMIT 50"
+)
+
+TAXONOMY_PRUNE_SKIP_LOG_INSERT_PG_SQL = (
+    "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) "
+    "VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+)
+
+FINLAB_MATERIALIZATION_RECEIPT_INSERT_PG_SQL = (
+    "INSERT INTO ops.finlab_materialization_receipts_v1 "
+    "(receipt_id, run_id, dataset, data_date, generated_at, row_count, "
+    "payload_checksum, filters_json, status) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'write_acknowledged') "
+    "ON CONFLICT (receipt_id) DO NOTHING"
+)
+
+ADJUSTED_REBASE_REPAIR_UPDATE_PG_SQL = (
+    "UPDATE market.canonical_market_daily "
+    "SET adj_open = $1, adj_high = $2, adj_low = $3, adj_close = $4, "
+    "lineage_json = jsonb_set("
+    "CASE WHEN sv_compat.json_valid(lineage_json) THEN lineage_json::jsonb ELSE '{}'::jsonb END, "
+    "'{adjusted_rebase_repair}', $5::text::jsonb, true"
+    ")::text "
+    "WHERE stock_id = $6 AND date = $7 AND source = $8"
+)

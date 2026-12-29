@@ -2131,6 +2131,80 @@
       "sql_contains": "INSERT INTO technical_indicators",
       "lock": "single_row",
       "rationale": "Single-row upsert keyed on UNIQUE(stock_id, date) via ON CONFLICT (stock_id, date) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/pipelineProgress.ts",
+      "sql_contains": "SELECT business_date,'pipeline_progress',canonical_run_id,'running',?,?,?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+        "PIPELINE_PROGRESS_LOCK_TIMEOUT_PG_SQL",
+        "PIPELINE_PROGRESS_LOCK_PG_SQL",
+        "PIPELINE_PROGRESS_GUARD_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b4 (SPEC #2-#4 cross-batch lock alignment with 956-b3 pipelineBatchProgress.ts & pipelineL3SealAcceptance.ts): INSERT ... SELECT inspects parent (business_date, 'pipeline_execution') row before upserting (business_date, 'pipeline_progress') with RFC 7396 sv_compat.json_patch_jsonb merge; shares ops:pipeline_execution_stage:<business_date> advisory lock + FOR SHARE row lock on parent row."
+    },
+    {
+      "file": "worker/src/lib/dataDomainCutoverCompletion.ts",
+      "sql_contains": "SET writer_state='cutover', updated_at=CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_TIMEOUT_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_EPOCH_ROW_LOCK_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_CUTOVER_ROW_LOCK_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_PROBE_GUARD_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b4 (SPEC #2-#4 cross-batch lock alignment with 956-b2 dataDomainFormalCutover.ts): multi-table cutover completion batch checks 3 tables (cutovers, writer_epochs, probe_receipts) before updating writer_epochs + cutovers; shares ops:data_domain_formal_cutover:<domain> advisory lock + FOR UPDATE/FOR SHARE row locks."
+    },
+    {
+      "file": "worker/src/lib/dataDomainCutoverCompletion.ts",
+      "sql_contains": "SET status='complete', updated_at=CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_TIMEOUT_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_EPOCH_ROW_LOCK_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_CUTOVER_ROW_LOCK_PG_SQL",
+        "DATA_DOMAIN_CUTOVER_COMPLETION_PROBE_GUARD_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b4 (SPEC #2-#4 locking symmetry): paired in same PG transaction with markLearningWriterEpochCutover under shared ops:data_domain_formal_cutover:<domain> advisory lock + FOR UPDATE/FOR SHARE row locks."
+    },
+    {
+      "file": "worker/src/lib/pitResidualFunnelEnrichment.ts",
+      "sql_contains": "DELETE FROM screener_funnel_items WHERE run_id=? AND stage=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))",
+        "PIT_RESIDUAL_FUNNEL_LOCK_TIMEOUT_PG_SQL",
+        "PIT_RESIDUAL_FUNNEL_LOCK_PG_SQL",
+        "PIT_RESIDUAL_FUNNEL_ITEMS_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b4 (SPEC #2-#4): DELETE + multi-row INSERT batch on ops.screener_funnel_items would insert duplicate residual rows under concurrent PG READ COMMITTED enrichment of the same screener run_id; serialized via ops:pit_residual_funnel_enrichment:<run_id> advisory lock + ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/pitResidualFunnelEnrichment.ts",
+      "sql_contains": "INSERT INTO screener_funnel_items (",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:pit_residual_funnel_enrichment:' || $1::text, 0))",
+        "PIT_RESIDUAL_FUNNEL_LOCK_TIMEOUT_PG_SQL",
+        "PIT_RESIDUAL_FUNNEL_LOCK_PG_SQL",
+        "PIT_RESIDUAL_FUNNEL_ITEMS_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b4 (SPEC #2-#4 locking symmetry): paired in same PG transaction with deleteResidualFunnelItems under ops:pit_residual_funnel_enrichment:<run_id> advisory lock + FOR UPDATE row lock."
     }
   ]
 }

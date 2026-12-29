@@ -199,3 +199,16 @@ export async function resolveLegacyScreenerEvidence(
 }
 
 export const LEGACY_EVIDENCE_POINTER_SCHEMA = POINTER_SCHEMA
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// PK `artifact_id` makes the lookup uniquely bounded to at most 1 row.
+export const LEGACY_EVIDENCE_RESOLVER_PG_SQL = {
+  loadRunArtifactManifestById: {
+    statementKey: 'ops:read:f77f4f66d95fc5e4',
+    pgSql: `SELECT artifact_id, status, domain, producer_run_id, r2_key, checksum,
+       schema_version, payload_deleted_at
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1
+ LIMIT 1`,
+  },
+} as const

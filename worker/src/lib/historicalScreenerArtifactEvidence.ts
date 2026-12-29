@@ -210,3 +210,32 @@ export async function loadHistoricalScreenerArtifactEvidence(
     route_recovery_scores: routeRecoveryScores,
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// `loadCanonicalScreenerRunIds` uses `ILIKE` for SQLite case-insensitive `LIKE` parity and
+// `legacy_rowid ASC` matching SQLite table-scan + stable temp B-tree order.
+// `loadHistoricalScreenerArtifactEvidence` uses `a.artifact_id ASC` matching SQLite
+// `idx_artifact_retention_history (domain, schema_version, artifact_id)` + stable temp B-tree order.
+export const HISTORICAL_SCREENER_ARTIFACT_EVIDENCE_PG_SQL = {
+  loadCanonicalScreenerRunIds: {
+    statementKey: 'ops:read:4f220ff65a50dcc5',
+    pgSql: `SELECT substr(logical_run_key, 10, 10) AS signal_date, run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key ILIKE 'screener:%:TW:production:market_screener'
+   AND substr(logical_run_key, 10, 10) <= $1
+ ORDER BY signal_date DESC NULLS LAST, legacy_rowid ASC`,
+  },
+  loadHistoricalScreenerArtifactEvidence: {
+    statementKey: 'ops:read:67a6ca0b3085e2b8',
+    pgSql: `SELECT a.artifact_id, a.r2_key, a.checksum, p.canonical_at
+  FROM ops.pipeline_runs p
+  JOIN ops.run_artifacts a ON a.producer_run_id = p.run_id
+ WHERE p.run_id = $1 AND p.business_date = $2 AND p.domain = 'screener'
+   AND p.canonical_at IS NOT NULL
+   AND a.domain = 'screener_funnel' AND a.status = 'ready'
+   AND a.schema_version = 'screener-funnel-evidence-index-v1'
+   AND a.payload_deleted_at IS NULL
+ ORDER BY a.created_at DESC NULLS LAST, a.artifact_id ASC
+ LIMIT 1`,
+  },
+} as const

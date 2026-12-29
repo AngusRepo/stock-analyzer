@@ -141,3 +141,90 @@ export async function completeLearningDataDomainCutover(
     preflight,
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants & concurrency lock contract
+// (SPEC concurrency rules #2-#4; D1 runtime untouched).
+// Shared advisory-lock writers on `ops:data_domain_formal_cutover:<domain>` (bound to `'learning'` here):
+//   - worker/src/lib/dataDomainFormalCutover.ts (956-b2): completeFormalDataDomainCutover
+//   - worker/src/lib/dataDomainCutoverCompletion.ts (956-b4): completeLearningDataDomainCutover
+//   - worker/src/lib/dataDomainWriterEpoch.ts, dataDomainShadowBackfill.ts,
+//     dataDomainShadowBackfillDrain.ts, legacyHotDataRetirement.ts (subsequent ops batches)
+// Every PG transaction executing `completeLearningDataDomainCutover` MUST run as standalone
+// statements BEFORE the guard and two CAS UPDATEs:
+//   1. `DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+//   2. `DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_PG_SQL` (bound to `$1 = 'learning'`)
+//   3. `DATA_DOMAIN_CUTOVER_COMPLETION_EPOCH_ROW_LOCK_PG_SQL` (`FOR UPDATE` on `ops.data_domain_writer_epochs`)
+//   4. `DATA_DOMAIN_CUTOVER_COMPLETION_CUTOVER_ROW_LOCK_PG_SQL` (`FOR UPDATE` on `ops.data_domain_cutovers`)
+//   5. `DATA_DOMAIN_CUTOVER_COMPLETION_PROBE_GUARD_FOR_SHARE_PG_SQL` (`FOR SHARE` on `ops.data_domain_cutover_probe_receipts`)
+export const DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const DATA_DOMAIN_CUTOVER_COMPLETION_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))"
+export const DATA_DOMAIN_CUTOVER_COMPLETION_EPOCH_ROW_LOCK_PG_SQL = `SELECT domain, epoch, writer_state
+  FROM ops.data_domain_writer_epochs
+ WHERE domain = 'learning'
+ ORDER BY domain ASC
+ FOR UPDATE`
+export const DATA_DOMAIN_CUTOVER_COMPLETION_CUTOVER_ROW_LOCK_PG_SQL = `SELECT domain, status, parity_checked_at
+  FROM ops.data_domain_cutovers
+ WHERE domain = 'learning'
+ ORDER BY domain ASC
+ FOR UPDATE`
+export const DATA_DOMAIN_CUTOVER_COMPLETION_PROBE_GUARD_FOR_SHARE_PG_SQL = `SELECT receipt_id, domain, status
+  FROM ops.data_domain_cutover_probe_receipts
+ WHERE domain = 'learning'
+   AND status = 'passed'
+   AND source_epoch = $1
+   AND parity_checked_at = $2
+   AND read_write_readback_passed = 1
+   AND rollback_restore_passed = 1
+ ORDER BY receipt_id ASC
+ FOR SHARE`
+
+export const DATA_DOMAIN_CUTOVER_COMPLETION_PG_SQL = {
+  assertLearningCutoverCompletionGuard: {
+    statementKey: 'ops:read:2e0d793e2cf36dc1',
+    pgSql: `SELECT ((CASE WHEN
+  EXISTS (
+    SELECT 1 FROM ops.data_domain_cutovers
+     WHERE domain = 'learning' AND status = $1 AND parity_checked_at = $2
+  )
+  AND EXISTS (
+    SELECT 1 FROM ops.data_domain_writer_epochs
+     WHERE domain = 'learning' AND writer_state = 'open' AND epoch = $3
+  )
+  AND EXISTS (
+    SELECT 1 FROM ops.data_domain_cutover_probe_receipts
+     WHERE domain = 'learning' AND status = 'passed' AND source_epoch = $4
+       AND parity_checked_at = $5
+       AND read_write_readback_passed = 1
+       AND rollback_restore_passed = 1
+  )
+  THEN '{}' ELSE 'learning_cutover_completion_guard_failed' END)::json)::text AS guard`,
+  },
+  markLearningWriterEpochCutover: {
+    statementKey: 'ops:write:e448fa7c89c36c55',
+    pgSql: `UPDATE ops.data_domain_writer_epochs
+   SET writer_state = 'cutover',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE domain = 'learning' AND writer_state = 'open' AND epoch = $1`,
+  },
+  markLearningCutoverComplete: {
+    statementKey: 'ops:write:4f33763b84e04533',
+    pgSql: `UPDATE ops.data_domain_cutovers
+   SET status = 'complete',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE domain = 'learning' AND status = $1 AND parity_checked_at = $2`,
+  },
+  readbackLearningCutover: {
+    statementKey: 'ops:read:95f070d113c07665',
+    pgSql: `SELECT status, parity_checked_at, updated_at
+  FROM ops.data_domain_cutovers
+ WHERE domain = 'learning'`,
+  },
+  readbackLearningWriterEpoch: {
+    statementKey: 'ops:read:959d8607d3f3dad0',
+    pgSql: `SELECT epoch, writer_state, updated_at
+  FROM ops.data_domain_writer_epochs
+ WHERE domain = 'learning'`,
+  },
+} as const

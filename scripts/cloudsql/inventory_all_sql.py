@@ -73,6 +73,7 @@ EXCLUDED_PATH_RE = re.compile(
     r"|\.testSupport\.ts$"
     r"|(?:^|/)test_[^/]+\.py$"
     r"|^scripts/cloudsql/"
+    r"|^tools/cloudsql/"
     r"|^ml-controller/pg_mirror/"
 )
 

@@ -404,7 +404,7 @@ class TestCard965RealPg16(unittest.TestCase):
 
     def test_05_p5_rollback_guard_catches_group_inherited_privilege_on_real_pg16(self) -> None:
         """CR r1 #7: Group-inherited UPDATE privilege caught by has_table_privilege + pg_auth_members on real PG 16."""
-        trade_date = "2026-12-26"
+        trade_date = guard.current_tw_date()
         self._seed_snapshot(trade_date)
         grp_role = "sv_card965_test_paper_grp"
 

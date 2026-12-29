@@ -405,12 +405,15 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
             message: `${task} ${summary}`,
           })
         }
-        // Exit-capable task with unreadable KV: global pause switch (scheduler:pause:global) and
-        // KV holiday calendar are unreadable; explicitly alert degraded gate and delegate
-        // fail-closed trading-day + config verification to today's Cloud SQL snapshot.
+        // Exit-capable task with unreadable KV: global pause switch (scheduler:pause:global) and/or
+        // KV holiday calendar are unreadable; mark entryCheckKvDegraded=true so downstream
+        // resolvePaperExitRuntime NEVER returns mode:'normal' and strictly requires today's valid
+        // Cloud SQL snapshot (sell-only, 0 buys) or fails closed (500, 0 buys, 0 sells).
         degradedKvGateReasons.push('scheduler_policy_kv_unreadable_pause_switch_unknown')
         schedulerContext.policyReason = 'kv_outage_degraded_exit_fallback'
         schedulerContext.tradingDayConfirmed = false
+        schedulerContext.entryCheckKvDegraded = true
+        schedulerContext.entryCheckKvDegradedReasons = [...degradedKvGateReasons]
       }
       if (decision) {
         schedulerContext.policyReason = decision.reason
@@ -440,11 +443,10 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       }
     }
     if (degradedKvGateReasons.length > 0) {
+      schedulerContext.entryCheckKvDegradedReasons = [...degradedKvGateReasons]
       console.warn(
-        `[admin-trigger] ${task} KV gate degraded (${degradedKvGateReasons.join(',')}); bypassing rate-limit/global-pause for exit safety and delegating to Cloud SQL snapshot.`,
+        `[admin-trigger] ${task} KV gate degraded (${degradedKvGateReasons.join(',')}); delegating fail-closed verification and deduped alerting to Cloud SQL snapshot runtime.`,
       )
-      const { emitAdminTriggerKvDegradedAlert } = await import('../lib/paperKvOutageSnapshot')
-      await emitAdminTriggerKvDegradedAlert(c.env, task, twDateForEntry, degradedKvGateReasons).catch(() => {})
     }
 
     const { inspectStorageAdmission } = await import('../lib/storageAdmissionControl')

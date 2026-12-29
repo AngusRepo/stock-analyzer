@@ -513,15 +513,17 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   if (!canExecuteNewBuys(env)) {
     throw new Error('kv_outage_snapshot_new_buys_blocked:morning_setup')
   }
-  // Card #965 (CR r1 #4): Flush any queued Cloud SQL cooldown / stop-day-freeze backfills into KV
-  // BEFORE reading cooldowns or building morning pending buys. Any entries still remaining (e.g. partial
-  // KV write failure) are merged directly into the active exclusion set below.
+  // Card #965 (CR r1 #4 + CR r2 Suggestion 5): Flush any queued Cloud SQL cooldown / stop-day-freeze
+  // backfills into KV BEFORE reading cooldowns or building morning pending buys. Merge BOTH freshly
+  // flushed entries (protects against KV negative caching right after PUT!) AND any unflushed entries
+  // directly into the active exclusion set below.
   let unflushedCooldownBackfills: import('./paperKvOutageSnapshot').PendingCooldownBackfillEntry[] = []
   try {
     const flushRes = await flushPendingCooldownBackfills(env)
-    unflushedCooldownBackfills = flushRes.unflushedEntries.length > 0
+    const remaining = flushRes.unflushedEntries.length > 0
       ? flushRes.unflushedEntries
       : await loadActivePendingCooldownBackfills()
+    unflushedCooldownBackfills = [...flushRes.flushedEntries, ...remaining]
   } catch (err) {
     console.warn('[MorningSetup] pending cooldown backfill flush failed (merging DB queue):', err instanceof Error ? err.name : 'unknown')
     unflushedCooldownBackfills = await loadActivePendingCooldownBackfills().catch(() => [])

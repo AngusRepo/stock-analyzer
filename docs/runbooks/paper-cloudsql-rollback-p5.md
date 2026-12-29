@@ -7,6 +7,10 @@
 
 During a total Cloudflare KV outage, cold-start Workers read `paper.paper_kv_outage_snapshots_v1` directly from Cloud SQL so Paper stop-loss, de-risk, and EOD exits continue running. If `db:routing:v1:paper` were switched back to D1 **without** invalidating today's Cloud SQL snapshot and revoking Worker Cloud SQL write privileges, a subsequent KV outage could cause a Worker to accept the old Cloud SQL snapshot and sell stale Cloud SQL positions.
 
+## Pre-Cutover Guard: D1 -> Cloud SQL (`paper` -> `pg`)
+
+Per Card #965 SPEC 2026-12-26 更正 #5: **DO NOT switch `db:routing:v1:paper` to `pg` / `pg_native` / `pg_only` before Card #953 migrates paper exit SQL (`paperExitTasks.ts`, `paperSellTransaction.ts`, `paperWorkerTasks.ts`, `paperEntryTasks.ts`) onto Cloud SQL PostgreSQL.** `scripts/cloudsql/pg_native_routing_switch.py` enforces this fail-closed by checking `scripts/cloudsql/all_sql_inventory.json` (`by_domain.paper.pg_native_pending == 0` and zero pending paper-exit SQL statements) before allowing any `paper` -> PG switch (even in dry-run).
+
 ## Mandatory Rollback Sequence (Fail-Closed)
 
 1. **Stop Paper writes**: enter maintenance window / pause paper writers and confirm in-flight cron ticks have drained.
@@ -27,6 +31,7 @@ During a total Cloudflare KV outage, cold-start Workers read `paper.paper_kv_out
    ```bash
    python3 scripts/cloudsql/p5_paper_rollback_guard.py check-json --input <readback.json>
    ```
+   Note: `trade_date` MUST match today's Taiwan date (future/past dates fail closed), and an empty `snapshot_rows: []` fails closed unless strict boolean `no_snapshot_row_for_today_verified: true` attests live readback confirmed 0 rows for today.
    (Or run live read-only PG 16 verification directly via `p5_paper_rollback_guard.py check-live --trade-date YYYY-MM-DD --writes-stopped-confirmed`.)
    **DO NOT proceed if exit code != 0.**
 5. **Backfill PG deltas to D1 and switch `db:routing:v1:paper` back to `d1_only` via the guarded switcher** (per Card #953 P5 procedure):

@@ -33,9 +33,12 @@
  *      0 intraday buys, 0 morning pending buys, 0 post-recompute/replan buys, 0 rerank buys.
  *   6. Concurrency lease: during KV outage, replaces `cron:intraday-lock` with a 120s TTL
  *      atomic single-row lease on `paper.paper_kv_outage_snapshots_v1`.
- *   7. Alert dedup: conditional single-row UPDATE on `outage_alerted_at`, `stale_alerted_at`,
- *      `recovered_alerted_at`; reverts column to NULL on delivery failure so next cycle retries;
- *      if snapshot table itself is unreadable or no today row exists, alerts directly without dedup.
+ *   7. Alert dedup (SPEC 2026-12-26 CR r2 correction):
+ *      - With PG & today's snapshot row: conditional single-row UPDATE on `outage_alerted_at`,
+ *        `stale_alerted_at`, `recovered_alerted_at`; reverts column to NULL on delivery failure.
+ *      - Without PG / without today's row / unreadable snapshot table: Cloudflare Cache API
+ *        dedup (max 1 alert per 30 min across cold starts); when Cache API is also unavailable,
+ *        fixed clock gate (:00 and :30 minutes only) + in-isolate dedup. Recovery emits 1 alert.
  *   8. Cooldown backfill: failed `paper:cooldown:*` / `paper:stop_day_freeze:*` writes during
  *      outage are queued into `pending_cooldowns_json` and flushed back to KV on recovery.
  */
@@ -378,6 +381,7 @@ export interface PaperKvOutageRuntime {
   readonly executionRouting: FlowRoutingContext | null
   readonly executionRoutingError: unknown
   readonly canExecuteNewBuys: boolean
+  readonly shouldCaptureSnapshot: boolean
 }
 
 export interface SnapshotCaptureResult {
@@ -397,9 +401,18 @@ export interface SnapshotCaptureResult {
 
 // ─── Process-local alert throttle state (NEVER used for snapshot SHA dedup or cold-start fallback!) ───
 
+const NO_PG_ALERT_DEDUP_TTL_SECONDS = 1800
+const NO_PG_ALERT_DEDUP_TTL_MS = NO_PG_ALERT_DEDUP_TTL_SECONDS * 1000
+const NO_PG_ALERT_CACHE_ORIGIN = 'https://paper-kv-outage-alert.internal'
+
 const _daytradeCorruptAlertedByDate = new Set<string>()
 const _p9MissingAlertedByDate = new Set<string>()
 const _adminTriggerDegradedAlertedByKey = new Set<string>()
+const _noPgAlertSentAtMsByKey = new Map<string, number>()
+const _noPgIncidentActiveByDate = new Set<string>()
+const _missingRoutingAlertedByKey = new Set<string>()
+
+let _alertDedupCacheOverrideForTests: Cache | null | undefined = undefined
 
 let _kvRetryConfig = {
   attempts: DEFAULT_KV_RETRY_ATTEMPTS,
@@ -412,7 +425,15 @@ export function resetPaperKvOutageSnapshotStateForTests(): void {
   _daytradeCorruptAlertedByDate.clear()
   _p9MissingAlertedByDate.clear()
   _adminTriggerDegradedAlertedByKey.clear()
+  _noPgAlertSentAtMsByKey.clear()
+  _noPgIncidentActiveByDate.clear()
+  _missingRoutingAlertedByKey.clear()
+  _alertDedupCacheOverrideForTests = undefined
   _snapshotPgTotalTimeoutMs = SNAPSHOT_PG_TOTAL_TIMEOUT_MS
+}
+
+export function setAlertDedupCacheForTests(cache: Cache | null | undefined): void {
+  _alertDedupCacheOverrideForTests = cache
 }
 
 export function setKvOutageRetryConfigForTests(opts: { attempts?: number; delayMs?: number }): void {
@@ -663,13 +684,137 @@ function alertSqlPair(kind: OutageAlertKind): { claimSql: string; revertSql: str
   return { claimSql: SQL_CLAIM_RECOVERED_ALERT, revertSql: SQL_REVERT_RECOVERED_ALERT }
 }
 
+function resolveAlertDedupCache(): Cache | null {
+  if (_alertDedupCacheOverrideForTests !== undefined) return _alertDedupCacheOverrideForTests
+  try {
+    const g = globalThis as unknown as { caches?: { default?: Cache } }
+    const c = g.caches?.default
+    if (c && typeof c.match === 'function' && typeof c.put === 'function') return c
+  } catch {
+    // Cache API unavailable
+  }
+  return null
+}
+
+function buildNoPgAlertCacheRequest(tradeDate: string, kind: string, reasonBucket: string): Request {
+  const safeKind = encodeURIComponent(kind)
+  const safeReason = encodeURIComponent(reasonBucket || 'default')
+  return new Request(`${NO_PG_ALERT_CACHE_ORIGIN}/v1/${encodeURIComponent(tradeDate)}/${safeKind}/${safeReason}`)
+}
+
+function buildNoPgIncidentCacheRequest(tradeDate: string): Request {
+  return new Request(`${NO_PG_ALERT_CACHE_ORIGIN}/v1/${encodeURIComponent(tradeDate)}/incident_active`)
+}
+
+/**
+ * Deduplicated alert emitter when PG is unconfigured, today's snapshot row does not exist,
+ * or the snapshot table itself is unreadable (SPEC 2026-12-26 CR r2 correction #1):
+ *   1. Same-isolate guard: max 1 alert per 30 minutes per `(tradeDate, kind, reasonBucket)`.
+ *   2. Cloudflare Cache API (`caches.default`): max 1 alert per 30 minutes across cold starts.
+ *   3. When Cache API is unavailable: fixed clock gate — only emit on `:00` and `:30` minutes
+ *      of the hour (Taiwan/UTC share the same minute), except `recovered` which emits once.
+ */
+async function emitNoPgDedupedAlert(args: {
+  env: { DISCORD_WEBHOOK_URL?: string } | null | undefined
+  tradeDate: string
+  kind: OutageAlertKind
+  reasonBucket: string
+  message: string
+  deliver: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
+}): Promise<{ sent: boolean; deduped: boolean; reverted: boolean; direct: boolean }> {
+  const nowMs = paperExecutionNow()
+  const memKey = `${args.tradeDate}:${args.kind}:${args.reasonBucket}`
+  const prevSentMs = _noPgAlertSentAtMsByKey.get(memKey)
+  if (prevSentMs != null && nowMs - prevSentMs < NO_PG_ALERT_DEDUP_TTL_MS) {
+    return { sent: false, deduped: true, reverted: false, direct: false }
+  }
+
+  const cache = resolveAlertDedupCache()
+  if (cache) {
+    try {
+      const req = buildNoPgAlertCacheRequest(args.tradeDate, args.kind, args.reasonBucket)
+      const hit = await cache.match(req)
+      if (hit) {
+        _noPgAlertSentAtMsByKey.set(memKey, nowMs)
+        return { sent: false, deduped: true, reverted: false, direct: false }
+      }
+      const delivered = await args.deliver(args.env, args.message)
+      if (delivered) {
+        _noPgAlertSentAtMsByKey.set(memKey, nowMs)
+        await cache.put(req, new Response('1', {
+          headers: { 'Cache-Control': `max-age=${NO_PG_ALERT_DEDUP_TTL_SECONDS}` },
+        })).catch(() => {})
+        if (args.kind !== 'recovered') {
+          _noPgIncidentActiveByDate.add(args.tradeDate)
+          await cache.put(
+            buildNoPgIncidentCacheRequest(args.tradeDate),
+            new Response('1', { headers: { 'Cache-Control': 'max-age=86400' } }),
+          ).catch(() => {})
+        } else {
+          _noPgIncidentActiveByDate.delete(args.tradeDate)
+          if (typeof cache.delete === 'function') {
+            await cache.delete(buildNoPgIncidentCacheRequest(args.tradeDate)).catch(() => {})
+          }
+        }
+      }
+      return { sent: delivered, deduped: false, reverted: false, direct: false }
+    } catch {
+      // Cache API threw -> fall through to clock-minute gate below
+    }
+  }
+
+  // Cache API unavailable: only emit on :00 and :30 minute slots (for outage/stale),
+  // bounding worst-case cold-start alerts to <= 2 per hour!
+  if (args.kind !== 'recovered') {
+    const twMinute = new Date(nowMs + 8 * 3600_000).getUTCMinutes()
+    if (twMinute !== 0 && twMinute !== 30) {
+      return { sent: false, deduped: true, reverted: false, direct: false }
+    }
+  }
+
+  const delivered = await args.deliver(args.env, args.message)
+  if (delivered) {
+    _noPgAlertSentAtMsByKey.set(memKey, nowMs)
+    if (args.kind !== 'recovered') {
+      _noPgIncidentActiveByDate.add(args.tradeDate)
+    } else {
+      _noPgIncidentActiveByDate.delete(args.tradeDate)
+    }
+  }
+  return { sent: delivered, deduped: false, reverted: false, direct: false }
+}
+
+export async function emitNoPgRecoveryAlertIfNeeded(
+  env: { DISCORD_WEBHOOK_URL?: string } | null | undefined,
+  tradeDate: string,
+  deliver?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>,
+): Promise<boolean> {
+  let hadIncident = _noPgIncidentActiveByDate.has(tradeDate)
+  const cache = resolveAlertDedupCache()
+  if (!hadIncident && cache) {
+    try {
+      const hit = await cache.match(buildNoPgIncidentCacheRequest(tradeDate))
+      if (hit) hadIncident = true
+    } catch {
+      // ignore cache failure
+    }
+  }
+  if (!hadIncident) return false
+  const res = await emitNoPgDedupedAlert({
+    env,
+    tradeDate,
+    kind: 'recovered',
+    reasonBucket: 'no_pg_recovered',
+    message: `[KvOutage/Recovered] Cloudflare KV recovered on ${tradeDate}: resumed live KV config and buy/sell paths.`,
+    deliver: deliver ?? deliverKvOutageDiscordAlert,
+  })
+  return res.sent
+}
+
 /**
  * Emit an outage / stale / recovered alert deduplicated by conditional UPDATE on
- * `paper.paper_kv_outage_snapshots_v1`.
- * - If conditional UPDATE claims the slot -> sends alert; reverts column to NULL on send failure.
- * - If snapshot table is unreadable or `pg` is null -> sends directly without dedup (§7(5)).
- * - If `allowDirectWhenNoRow` is true and no row exists for `tradeDate` (e.g., missing/yesterday-only
- *   snapshot when paper is still on D1), sends directly without creating a fake row!
+ * `paper.paper_kv_outage_snapshots_v1`, or by Cloudflare Cache API (30-min TTL) /
+ * `:00` & `:30` fixed clock gate when PG or today's snapshot row is unavailable.
  */
 export async function emitSnapshotDedupedAlert(args: {
   env: { DISCORD_WEBHOOK_URL?: string } | null | undefined
@@ -677,14 +822,22 @@ export async function emitSnapshotDedupedAlert(args: {
   tradeDate: string
   kind: OutageAlertKind
   message: string
+  reasonBucket?: string
   allowDirectWhenNoRow?: boolean
   hasTodayRow?: boolean
   deliver?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
 }): Promise<{ sent: boolean; deduped: boolean; reverted: boolean; direct: boolean }> {
   const send = args.deliver ?? deliverKvOutageDiscordAlert
-  if (!args.pg || (args.hasTodayRow === false && args.allowDirectWhenNoRow !== false)) {
-    const ok = await send(args.env, args.message)
-    return { sent: ok, deduped: false, reverted: false, direct: true }
+  const reasonBucket = args.reasonBucket ?? args.kind
+  if (!args.pg || args.hasTodayRow === false) {
+    return await emitNoPgDedupedAlert({
+      env: args.env,
+      tradeDate: args.tradeDate,
+      kind: args.kind,
+      reasonBucket,
+      message: args.message,
+      deliver: send,
+    })
   }
 
   const nowIso = paperExecutionDate().toISOString()
@@ -695,10 +848,16 @@ export async function emitSnapshotDedupedAlert(args: {
     claimed = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
   } catch (err) {
     console.warn(
-      `[KvOutageSnapshot] alert dedup claim failed (${args.kind}); falling back to direct alert (code=${classifyPgErrorCode(err)})`,
+      `[KvOutageSnapshot] alert dedup claim failed (${args.kind}); falling back to Cache/clock dedup (code=${classifyPgErrorCode(err)})`,
     )
-    const ok = await send(args.env, args.message)
-    return { sent: ok, deduped: false, reverted: false, direct: true }
+    return await emitNoPgDedupedAlert({
+      env: args.env,
+      tradeDate: args.tradeDate,
+      kind: args.kind,
+      reasonBucket: `${reasonBucket}_pg_claim_failed`,
+      message: args.message,
+      deliver: send,
+    })
   }
 
   if (!claimed) {
@@ -726,13 +885,15 @@ export async function emitAdminTriggerKvDegradedAlert(
   degradedReasons: readonly string[],
 ): Promise<boolean> {
   if (degradedReasons.length === 0) return false
-  const dedupKey = `${tradeDate}:${task}:${degradedReasons.join(',')}`
-  if (_adminTriggerDegradedAlertedByKey.has(dedupKey)) return false
-  _adminTriggerDegradedAlertedByKey.add(dedupKey)
-  return await deliverKvOutageDiscordAlert(
+  const res = await emitNoPgDedupedAlert({
     env,
-    `[KvOutage/EntryDegraded] /api/admin/trigger/${task} (${tradeDate}) KV gate unreadable (${degradedReasons.join(',')}): rate-limit and scheduler:pause:global bypassed for exit-capable task; trading-day & config verification strictly delegated fail-closed to Cloud SQL snapshot.`,
-  )
+    tradeDate,
+    kind: 'stale',
+    reasonBucket: `admin_trigger_degraded:${task}`,
+    message: `[KvOutage/EntryDegraded] /api/admin/trigger/${task} (${tradeDate}) KV gate unreadable (${degradedReasons.join(',')}): trading-day & config verification strictly delegated fail-closed to Cloud SQL snapshot.`,
+    deliver: deliverKvOutageDiscordAlert,
+  })
+  return res.sent
 }
 
 // ─── Daytrade Eligible Parsing (§7(4) partial degradation) ──────────────────
@@ -798,8 +959,31 @@ export async function capturePaperKvOutageSnapshotIfEligible(
     return { status: 'skipped_sandbox', tradeDate: today }
   }
 
-  // Confirm trading day BEFORE capturing snapshot (§7(4)).
-  // Uses zero-import `twRecordedClosure` + cached ad-hoc open check (avoids pulling schedulerPolicy/opsChainStageState into native_paper closure).
+  // Fast path (CR r2 必修 3): Read ONLY `db:routing:v1:paper` FIRST (1 KV read).
+  // When paper is still on D1, return immediately without reading the other 6 routing keys,
+  // 29 holiday keys, config keys, or touching PG!
+  const paperRoutingRes = await kvGetTextWithRetry(env.KV, pgNativeRoutingKvKey('paper'), { attempts: 1, delayMs: 0 })
+  if (!paperRoutingRes.ok || paperRoutingRes.value == null) {
+    return { status: 'skipped_paper_not_pg', tradeDate: today, reason: 'paper_routing_missing_or_unreadable' }
+  }
+  let paperEngine: 'd1' | 'pg' | null = null
+  try {
+    paperEngine = parseDomainRoutingRaw('paper', paperRoutingRes.value).engine
+  } catch {
+    return { status: 'skipped_paper_not_pg', tradeDate: today, reason: 'paper_routing_invalid' }
+  }
+  if (paperEngine !== 'pg') {
+    // Paper is still on D1: NEVER write snapshot, ZERO Cloud SQL / D1 snapshot writes (§7(3)).
+    return { status: 'skipped_paper_not_pg', tradeDate: today, reason: 'paper_engine_d1' }
+  }
+
+  const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
+  if (!pg) {
+    return { status: 'skipped_pg_unconfigured', tradeDate: today }
+  }
+
+  // Confirm trading day BEFORE capturing snapshot (§7(4), CR r1 #2).
+  // Default is strictly FALSE: only callers that verified an open trading day pass true.
   let confirmedOpen = options.tradingDayConfirmed === true
   if (!confirmedOpen) {
     try {
@@ -818,37 +1002,44 @@ export async function capturePaperKvOutageSnapshotIfEligible(
     return { status: 'skipped_not_trading_day', tradeDate: today, reason: 'market_closed' }
   }
 
-  // Step 1: Read all 7 domain routings from KV. Snapshot ONLY when paper === 'pg' (§7(3)).
-  const routingRaw: Partial<Record<DataDomain, string>> = {}
-  let paperEngine: 'd1' | 'pg' | null = null
+  // Step 1: Read the remaining 6 domain routings from KV (paper already read & validated above).
+  const routingRaw: Partial<Record<DataDomain, string>> = { paper: paperRoutingRes.value }
   for (const domain of DATA_DOMAINS) {
+    if (domain === 'paper') continue
     const res = await kvGetTextWithRetry(env.KV, pgNativeRoutingKvKey(domain), { attempts: 1, delayMs: 0 })
     if (!res.ok || res.value == null) {
-      if (domain === 'paper') {
-        return { status: 'skipped_paper_not_pg', tradeDate: today, reason: 'paper_routing_missing_or_unreadable' }
+      const alertKey = `${today}:routing_missing:${domain}`
+      if (!_missingRoutingAlertedByKey.has(alertKey)) {
+        _missingRoutingAlertedByKey.add(alertKey)
+        await emitNoPgDedupedAlert({
+          env,
+          tradeDate: today,
+          kind: 'stale',
+          reasonBucket: `routing_missing:${domain}`,
+          message: `[KvOutageSnapshot/Warn] Cannot capture daily KV outage snapshot on ${today}: db:routing:v1:${domain} is missing or unreadable while paper is on PG.`,
+          deliver: deliverKvOutageDiscordAlert,
+        }).catch(() => {})
       }
       return { status: 'skipped_incomplete_kv', tradeDate: today, reason: `routing_missing:${domain}` }
     }
     try {
-      const decision = parseDomainRoutingRaw(domain, res.value)
+      parseDomainRoutingRaw(domain, res.value)
       routingRaw[domain] = res.value
-      if (domain === 'paper') paperEngine = decision.engine
     } catch {
-      if (domain === 'paper') {
-        return { status: 'skipped_paper_not_pg', tradeDate: today, reason: 'paper_routing_invalid' }
+      const alertKey = `${today}:routing_invalid:${domain}`
+      if (!_missingRoutingAlertedByKey.has(alertKey)) {
+        _missingRoutingAlertedByKey.add(alertKey)
+        await emitNoPgDedupedAlert({
+          env,
+          tradeDate: today,
+          kind: 'stale',
+          reasonBucket: `routing_invalid:${domain}`,
+          message: `[KvOutageSnapshot/Warn] Cannot capture daily KV outage snapshot on ${today}: db:routing:v1:${domain} is invalid while paper is on PG.`,
+          deliver: deliverKvOutageDiscordAlert,
+        }).catch(() => {})
       }
       return { status: 'skipped_incomplete_kv', tradeDate: today, reason: `routing_invalid:${domain}` }
     }
-  }
-
-  if (paperEngine !== 'pg') {
-    // Paper is still on D1: NEVER write snapshot, ZERO Cloud SQL / D1 snapshot writes (§7(3)).
-    return { status: 'skipped_paper_not_pg', tradeDate: today, reason: 'paper_engine_d1' }
-  }
-
-  const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
-  if (!pg) {
-    return { status: 'skipped_pg_unconfigured', tradeDate: today }
   }
 
   // Step 2: Read all required KV keys raw text (fail-skip without corrupting existing snapshot if any read throws).
@@ -929,25 +1120,28 @@ export async function capturePaperKvOutageSnapshotIfEligible(
   const payloadJson = serializeCanonicalSnapshotPayload(payload)
   const payloadSha256 = await computePayloadSha256(payloadJson)
 
-  // Always check recovery backfill + recovery alert when KV is healthy!
-  await handleKvRecoveryIfNeeded(env, today, pg).catch((err) => {
-    console.warn(`[KvOutageSnapshot] recovery flush/alert check failed (non-fatal, code=${classifyPgErrorCode(err)})`)
-  })
-
   // Always compare against the Cloud SQL row's stored `payload_sha256` (WHERE payload_sha256 IS DISTINCT FROM EXCLUDED.payload_sha256)
   // rather than skipping via a per-isolate in-memory SHA cache (prevents A -> B -> A stale snapshot across isolates).
+  // Run upsert FIRST; if PG times out or fails, return immediately without stacking extra PG timeouts!
   const nowIso = paperExecutionDate().toISOString()
+  let written = false
   try {
     const res = await runSnapshotPgTransaction(pg, (tx) =>
       tx.execute(SQL_UPSERT_SNAPSHOT, [today, payloadJson, payloadSha256, nowIso]),
     )
-    const written = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
-    return { status: written ? 'captured' : 'unchanged', tradeDate: today, payloadSha256 }
+    written = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
   } catch (err) {
     const code = classifyPgErrorCode(err)
     console.warn(`[KvOutageSnapshot] Cloud SQL snapshot upsert failed (non-fatal, code=${code})`)
     return { status: 'error', tradeDate: today, reason: code }
   }
+
+  // Only run recovery backfill + recovery alert check after PG upsert succeeded (non-fatal).
+  await handleKvRecoveryIfNeeded(env, today, pg).catch((err) => {
+    console.warn(`[KvOutageSnapshot] recovery flush/alert check failed (non-fatal, code=${classifyPgErrorCode(err)})`)
+  })
+
+  return { status: written ? 'captured' : 'unchanged', tradeDate: today, payloadSha256 }
 }
 
 // ─── Snapshot Validation (Pure + Strict Fail-Closed Gates) ──────────────────
@@ -1101,9 +1295,13 @@ export async function loadValidatedPaperKvOutageSnapshot(
   options: {
     caller: string
     pgExecutor?: PgQueryExecutor | null
+    entryCheckKvDegradedReasons?: readonly string[]
     deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
   },
 ): Promise<ValidatedPaperKvOutageSnapshot> {
+  const degradedSuffix = options.entryCheckKvDegradedReasons && options.entryCheckKvDegradedReasons.length > 0
+    ? ` [entry_gates=${options.entryCheckKvDegradedReasons.join(',')}]`
+    : ''
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   if (!pg) {
     await emitSnapshotDedupedAlert({
@@ -1111,7 +1309,8 @@ export async function loadValidatedPaperKvOutageSnapshot(
       pg: null,
       tradeDate: today,
       kind: 'stale',
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today}) and Cloud SQL paper executor is not configured (paper may still be on D1): sells and buys HALTED (0 sells, 0 buys).`,
+      reasonBucket: 'pg_unavailable',
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and Cloud SQL paper executor is not configured (paper may still be on D1): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
     throw new KvOutageSnapshotUnavailableError('pg_unavailable', today)
@@ -1125,13 +1324,13 @@ export async function loadValidatedPaperKvOutageSnapshot(
     row = res.rows[0] ?? null
   } catch (err) {
     const code = classifyPgErrorCode(err)
-    // Snapshot table itself unreadable -> alert directly without dedup (§7(5))!
     await emitSnapshotDedupedAlert({
       env,
       pg: null,
       tradeDate: today,
       kind: 'stale',
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today}) and Cloud SQL snapshot table is unreadable (code=${code}): sells and buys HALTED (0 sells, 0 buys).`,
+      reasonBucket: 'snapshot_table_unreadable',
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and Cloud SQL snapshot table is unreadable (code=${code}): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
     throw new KvOutageSnapshotUnavailableError(
@@ -1159,9 +1358,9 @@ export async function loadValidatedPaperKvOutageSnapshot(
       pg,
       tradeDate: today,
       kind: 'stale',
+      reasonBucket: reason,
       hasTodayRow: false,
-      allowDirectWhenNoRow: true,
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today}) and no valid today Cloud SQL snapshot (${reason}, ${detail}): sells and buys HALTED (0 sells, 0 buys).`,
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and no valid today Cloud SQL snapshot (${reason}, ${detail}): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
     throw new KvOutageSnapshotUnavailableError(reason, today, detail)
@@ -1178,8 +1377,9 @@ export async function loadValidatedPaperKvOutageSnapshot(
       pg,
       tradeDate: today,
       kind: 'stale',
+      reasonBucket: reason,
       hasTodayRow: true,
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today}) and today's Cloud SQL snapshot failed validation (${reason}): sells and buys HALTED (0 sells, 0 buys).`,
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and today's Cloud SQL snapshot failed validation (${reason}): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
     throw err
@@ -1357,6 +1557,11 @@ export async function resolvePaperExitRuntime(
     today?: string
     caller: string
     tradingDayConfirmed?: boolean
+    /** Set true when an entry gate (holiday / scheduler:pause:global / ad-hoc closure) failed KV read after retry. */
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    /** Set true when an outer caller already owns post-exit snapshot capture for this cycle. */
+    skipSnapshotCapture?: boolean
     pgExecutor?: PgQueryExecutor | null
     deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
   },
@@ -1375,68 +1580,95 @@ export async function resolvePaperExitRuntime(
       executionRouting: existingSnapshot.flowRouting,
       executionRoutingError: null,
       canExecuteNewBuys: false,
+      shouldCaptureSnapshot: false,
     }
   }
 
-  // Step 1: Probe `trading:config` from live KV with short retry.
-  // - If KV returns `null` (key deleted / missing): NOT a KV outage! Throw exact normal error (SPEC §2 #7).
-  // - If KV returns valid JSON: normal mode (even if a single unrelated key like `regime` fails later!).
-  // - ONLY if KV throws across short retry: enter KV total outage Cloud SQL snapshot fallback!
-  const cfgProbe = await kvGetJsonWithRetry<unknown>(env.KV, 'trading:config')
-  if (cfgProbe.ok) {
-    const { parseAndValidateTradingConfigObject } = await import('./tradingConfig')
-    const { privateL4ResearchAllowed } = await import('./paperExecutionScope')
-    const tradingConfig = parseAndValidateTradingConfigObject(cfgProbe.value, {
-      privateResearch: privateL4ResearchAllowed(env.KV),
-    })
-    const riskConfig = await (await import('./riskConfig')).getRiskConfig(env.KV)
-    const { freezeFlowRouting } = await import('./pgNativeRouting')
-    let executionRouting: FlowRoutingContext | null = null
-    let executionRoutingError: unknown = null
-    try {
-      executionRouting = await freezeFlowRouting(env, ['execution'])
-    } catch (err) {
-      executionRoutingError = err
-    }
+  // CR r2 必修 1 & SPEC 2026-12-26 更正 #3:
+  // If ANY entry check (holiday / global pause / scheduler pause) failed KV read after short retry,
+  // NEVER return mode:'normal' (even if `trading:config` is readable)!
+  // Must go straight to Cloud SQL snapshot validation: valid today snapshot -> sell-only (0 buys);
+  // no valid today snapshot (e.g. holiday, paused before open, paper still on D1) -> halt & throw!
+  const entryCheckDegraded = options.entryCheckKvDegraded === true
+  let fallbackTriggerReason = entryCheckDegraded ? 'entry_check_kv_unreadable' : 'trading_config_unreadable'
 
-    // Best-effort snapshot capture & recovery flush when KV is healthy and paper is on Cloud SQL.
-    // Default tradingDayConfirmed is strictly FALSE: only callers that verified an open trading day pass true!
-    // Bounded by 5s PG lock/statement timeout; failure/timeout NEVER blocks normal-mode stop-loss exits.
-    await capturePaperKvOutageSnapshotIfEligible(env, {
-      today,
-      tradingDayConfirmed: options.tradingDayConfirmed === true,
-      pgExecutor: options.pgExecutor,
-    }).catch((err) => {
-      console.warn(`[KvOutageSnapshot] healthy-path capture failed (non-fatal, code=${classifyPgErrorCode(err)})`)
-    })
+  if (!entryCheckDegraded) {
+    // Step 1: Probe `trading:config` from live KV with short retry.
+    // - If KV returns `null` (key deleted / missing): NOT a KV outage! Throw exact normal error (SPEC §2 #7).
+    // - If KV returns valid JSON & passes validation: normal mode (snapshot capture deferred AFTER exits!).
+    // - If KV throws across short retry OR returns corrupt/invalid `trading:config` content (SPEC 更正 #2):
+    //   enter Cloud SQL snapshot fallback (sell-only, 0 buys; or halt + alert if no valid today snapshot).
+    const cfgProbe = await kvGetJsonWithRetry<unknown>(env.KV, 'trading:config')
+    if (cfgProbe.ok) {
+      const { parseAndValidateTradingConfigObject } = await import('./tradingConfig')
+      const { privateL4ResearchAllowed } = await import('./paperExecutionScope')
+      if (cfgProbe.value === null) {
+        // Key explicitly missing / deleted (null): preserve exact main fail-closed behavior, NEVER use snapshot!
+        parseAndValidateTradingConfigObject(null, {
+          privateResearch: privateL4ResearchAllowed(env.KV),
+        })
+      }
+      let tradingConfig: TradingConfig | null = null
+      try {
+        tradingConfig = parseAndValidateTradingConfigObject(cfgProbe.value, {
+          privateResearch: privateL4ResearchAllowed(env.KV),
+        })
+      } catch {
+        // SPEC 2026-12-26 更正 #2: `trading:config` present but content corrupt/invalid -> treat same as unreadable!
+        tradingConfig = null
+        fallbackTriggerReason = 'trading_config_corrupt'
+      }
 
-    return {
-      mode: 'normal',
-      snapshot: null,
-      exitEnv: env,
-      tradingConfig,
-      riskConfig,
-      executionRouting,
-      executionRoutingError,
-      canExecuteNewBuys: true,
+      if (tradingConfig !== null) {
+        const riskConfig = await (await import('./riskConfig')).getRiskConfig(env.KV)
+        const { freezeFlowRouting } = await import('./pgNativeRouting')
+        let executionRouting: FlowRoutingContext | null = null
+        let executionRoutingError: unknown = null
+        try {
+          executionRouting = await freezeFlowRouting(env, ['execution'])
+        } catch (err) {
+          executionRoutingError = err
+        }
+
+        // Recovery alert for no-PG/D1 path (zero KV/PG calls when no prior incident).
+        await emitNoPgRecoveryAlertIfNeeded(env, today, options.deliverAlert).catch(() => {})
+
+        return {
+          mode: 'normal',
+          snapshot: null,
+          exitEnv: env,
+          tradingConfig,
+          riskConfig,
+          executionRouting,
+          executionRoutingError,
+          canExecuteNewBuys: true,
+          // CR r2 必修 3: Snapshot capture is deferred until AFTER exits complete, at most once per cycle!
+          shouldCaptureSnapshot: options.skipSnapshotCapture !== true,
+        }
+      }
     }
   }
 
-  // Step 2: KV threw across short retry -> total outage fallback via Cloud SQL snapshot!
+  // Step 2: Entry gate degraded OR `trading:config` unreadable/corrupt -> Cloud SQL snapshot fallback!
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   const snapshot = await loadValidatedPaperKvOutageSnapshot(env, today, {
     caller: options.caller,
     pgExecutor: pg,
+    entryCheckKvDegradedReasons: options.entryCheckKvDegradedReasons,
     deliverAlert: options.deliverAlert,
   })
 
+  const degradedSuffix = options.entryCheckKvDegradedReasons && options.entryCheckKvDegradedReasons.length > 0
+    ? ` entry_gates=${options.entryCheckKvDegradedReasons.join(',')}`
+    : ''
   await emitSnapshotDedupedAlert({
     env,
     pg,
     tradeDate: today,
     kind: 'outage',
+    reasonBucket: fallbackTriggerReason,
     hasTodayRow: true,
-    message: `[KvOutage/Fallback] KV unreadable in ${options.caller} (${today}): switched to Cloud SQL snapshot captured_at=${snapshot.capturedAt} sha=${snapshot.payloadSha256.slice(0, 12)}. Exits remain active; ALL new buys HALTED.`,
+    message: `[KvOutage/Fallback] KV degraded (${fallbackTriggerReason}${degradedSuffix}) in ${options.caller} (${today}): switched to Cloud SQL snapshot captured_at=${snapshot.capturedAt} sha=${snapshot.payloadSha256.slice(0, 12)}. Exits remain active; ALL new buys HALTED.`,
     deliver: options.deliverAlert,
   })
 
@@ -1450,7 +1682,40 @@ export async function resolvePaperExitRuntime(
     executionRouting: snapshot.flowRouting,
     executionRoutingError: null,
     canExecuteNewBuys: false,
+    shouldCaptureSnapshot: false,
   }
+}
+
+/**
+ * CR r2 必修 3 & SPEC 更正 #4:
+ * Capture daily KV outage snapshot ONLY AFTER exit processing completes, at most once per cycle.
+ * Uses `executionCtx.waitUntil` when available so slow/hung PG adds 0ms foreground latency;
+ * without `executionCtx` (tests / standalone callers), still runs strictly after sells commit.
+ */
+export async function schedulePostExitSnapshotCapture(
+  env: Bindings,
+  runtime: PaperKvOutageRuntime,
+  options: {
+    today?: string
+    tradingDayConfirmed?: boolean
+    pgExecutor?: PgQueryExecutor | null
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
+  } = {},
+): Promise<void> {
+  if (!runtime.shouldCaptureSnapshot || runtime.mode !== 'normal') return
+  const today = options.today ?? twTodayString()
+  const task = capturePaperKvOutageSnapshotIfEligible(env, {
+    today,
+    tradingDayConfirmed: options.tradingDayConfirmed === true,
+    pgExecutor: options.pgExecutor,
+  }).catch((err) => {
+    console.warn(`[KvOutageSnapshot] post-exit snapshot capture failed (non-fatal, code=${classifyPgErrorCode(err)})`)
+  })
+  if (options.executionCtx && typeof options.executionCtx.waitUntil === 'function') {
+    options.executionCtx.waitUntil(task)
+    return
+  }
+  await task
 }
 
 // ─── Paper Cloud SQL 120s Outage Lease (§7(4): replaces cron:intraday-lock) ──
@@ -1762,10 +2027,16 @@ export async function flushPendingCooldownBackfills(
     /** Optional hook invoked after KV flush writes and before PG FOR UPDATE queue trim (for concurrency tests). */
     beforeQueueCommitHook?: () => Promise<void>
   } = {},
-): Promise<{ flushed: number; failed: number; skippedNewer: number; unflushedEntries: PendingCooldownBackfillEntry[] }> {
+): Promise<{
+  flushed: number
+  failed: number
+  skippedNewer: number
+  flushedEntries: PendingCooldownBackfillEntry[]
+  unflushedEntries: PendingCooldownBackfillEntry[]
+}> {
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   if (!pg || !env?.KV || typeof env.KV.put !== 'function') {
-    return { flushed: 0, failed: 0, skippedNewer: 0, unflushedEntries: [] }
+    return { flushed: 0, failed: 0, skippedNewer: 0, flushedEntries: [], unflushedEntries: [] }
   }
   let rows: Array<{ trade_date: string; pending_cooldowns_json: string }> = []
   try {
@@ -1775,12 +2046,13 @@ export async function flushPendingCooldownBackfills(
     rows = res.rows ?? []
   } catch (err) {
     console.warn(`[KvOutageSnapshot] pending cooldown queue select failed (code=${classifyPgErrorCode(err)})`)
-    return { flushed: 0, failed: 0, skippedNewer: 0, unflushedEntries: [] }
+    return { flushed: 0, failed: 0, skippedNewer: 0, flushedEntries: [], unflushedEntries: [] }
   }
 
   let flushed = 0
   let failed = 0
   let skippedNewer = 0
+  const flushedEntries: PendingCooldownBackfillEntry[] = []
   const unflushedEntries: PendingCooldownBackfillEntry[] = []
   const nowMs = paperExecutionNow()
   const nowIso = new Date(nowMs).toISOString()
@@ -1850,6 +2122,7 @@ export async function flushPendingCooldownBackfills(
 
         await env.KV.put(item.key, item.payload_json, { expirationTtl: Math.max(60, remainingTtl) })
         flushed += 1
+        flushedEntries.push(item)
         for (const e of group) removableSignatures.add(cooldownEntrySignature(e))
       } catch {
         failed += 1
@@ -1893,7 +2166,7 @@ export async function flushPendingCooldownBackfills(
     }
   }
 
-  return { flushed, failed, skippedNewer, unflushedEntries }
+  return { flushed, failed, skippedNewer, flushedEntries, unflushedEntries }
 }
 
 export async function handleKvRecoveryIfNeeded(

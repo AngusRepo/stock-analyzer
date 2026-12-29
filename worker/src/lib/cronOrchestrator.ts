@@ -143,7 +143,12 @@ export async function runPreMarketWarmup(env: Bindings, phase: 'all' | 'setup' |
   return hasDrift ? `ERROR: control-plane drift ${summary}` : summary
 }
 
-async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twTodayStr: string) {
+async function runIntradayHeartbeat(
+  env: Bindings,
+  ctx: ExecutionContext,
+  twTodayStr: string,
+  options?: { tradingDayConfirmed?: boolean },
+) {
   ctx.waitUntil((async () => {
     const started = Date.now()
     const {
@@ -241,7 +246,10 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
 
     let holdingPoll: Awaited<ReturnType<typeof runIntradayCheck>>
     try {
-      holdingPoll = await runIntradayCheck(checkEnv)
+      holdingPoll = await runIntradayCheck(checkEnv, {
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        executionCtx: ctx,
+      })
     } finally {
       if (usedKvLock) {
         await env.KV.delete('cron:intraday-lock').catch((err) => {
@@ -305,33 +313,29 @@ export async function handleScheduledCron(
 
   let effectiveEnv: Bindings = env
   let isHoliday = false
+  let tradingDayConfirmed = false
   if (!isWeekend && !weekendCrons.has(cron)) {
     try {
       // Same trading-day owner as the GCP gate, including TWSE ad-hoc closures.
       const session = await resolveTwTradingSession(env.KV, twTodayStr, env)
       isHoliday = !session.trading
-      if (!isHoliday && isExitEligibleCron) {
-        // §7(4): Snapshot written ONLY after confirming today is an open trading day (and only when paper is PG).
-        const { capturePaperKvOutageSnapshotIfEligible } = await import('./paperKvOutageSnapshot')
-        await capturePaperKvOutageSnapshotIfEligible(env, {
-          today: twTodayStr,
-          tradingDayConfirmed: true,
-        }).catch((err) => {
-          console.warn('[Cron] KV outage snapshot capture failed (non-fatal):', err instanceof Error ? err.message : String(err))
-        })
+      if (!isHoliday) {
+        tradingDayConfirmed = true
       }
     } catch (err) {
       if (!isExitEligibleCron) {
         console.error(`[Cron] resolveTwTradingSession failed for non-exit cron=${cron}; skipping:`, err)
         return
       }
-      // §7(3)-(4): On KV total outage for exit-eligible crons, validate today's Cloud SQL snapshot.
-      // A valid today snapshot proves today was already confirmed open.
+      // §7(3)-(4) & CR r2 必修 1: Entry session check unreadable -> NEVER return normal;
+      // require today's valid Cloud SQL snapshot (sell-only, 0 buys) or fail closed!
       const { resolvePaperExitRuntime } = await import('./paperKvOutageSnapshot')
       try {
         const runtime = await resolvePaperExitRuntime(env, {
           today: twTodayStr,
           caller: `cron:${cron}`,
+          entryCheckKvDegraded: true,
+          entryCheckKvDegradedReasons: ['cron_trading_session_kv_unreadable'],
         })
         effectiveEnv = runtime.exitEnv
       } catch (snapErr) {
@@ -372,6 +376,7 @@ export async function handleScheduledCron(
     env: effectiveEnv,
     ctx,
     twTodayStr,
+    tradingDayConfirmed,
     runWithLog,
     runPreMarketWarmup,
     settlePaperT2,

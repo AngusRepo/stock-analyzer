@@ -21,6 +21,8 @@ import {
   KvOutageSnapshotUnavailableError,
   releasePaperKvOutageLease,
   resolvePaperExitRuntime,
+  schedulePostExitSnapshotCapture,
+  type PaperKvOutageRuntime,
 } from './paperKvOutageSnapshot'
 
 export class ExitPreconditionUnreadableError extends Error {
@@ -882,6 +884,9 @@ export async function runEODExit(
   options?: {
     onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void
     tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
   },
 ): Promise<void> {
   console.log('[EODExit] Starting...')
@@ -892,6 +897,8 @@ export async function runEODExit(
       today: eodToday,
       caller: 'runEODExit',
       tradingDayConfirmed: options?.tradingDayConfirmed === true,
+      entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
+      entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
     })
   } catch (err) {
     if (!(err instanceof KvOutageSnapshotUnavailableError)) {
@@ -904,6 +911,10 @@ export async function runEODExit(
     throw err
   }
   let exitEnv = runtime.exitEnv
+  const inheritedLeaseOwner = getActiveKvOutageLeaseOwner(env)
+  if (inheritedLeaseOwner && !getActiveKvOutageLeaseOwner(exitEnv)) {
+    exitEnv = attachKvOutageLeaseOwner(exitEnv, inheritedLeaseOwner)
+  }
   const activeSnapshot = runtime.snapshot
   const snapshotAudit = activeSnapshot ? { kv_outage_snapshot: activeSnapshot.auditMarker } : {}
   const executionRouting = runtime.executionRouting
@@ -1366,6 +1377,13 @@ export async function runEODExit(
     if (acquiredEodLeaseOwner) {
       await releasePaperKvOutageLease(eodToday, acquiredEodLeaseOwner)
     }
+    if (runtime.shouldCaptureSnapshot) {
+      await schedulePostExitSnapshotCapture(env, runtime, {
+        today: eodToday,
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        executionCtx: options?.executionCtx,
+      })
+    }
   }
 }
 
@@ -1392,27 +1410,43 @@ export async function pollIntradayStopLoss(
      */
     haltOnBrokerDisconnect?: boolean
     tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    preResolvedRuntime?: PaperKvOutageRuntime
+    skipSnapshotCapture?: boolean
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
   },
 ): Promise<IntradayStopLossPollResult> {
   const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  let runtime: Awaited<ReturnType<typeof resolvePaperExitRuntime>>
-  try {
-    runtime = await resolvePaperExitRuntime(env, {
-      today: intradayToday,
-      caller: 'pollIntradayStopLoss',
-      tradingDayConfirmed: options?.tradingDayConfirmed === true,
-    })
-  } catch (err) {
-    if (!(err instanceof KvOutageSnapshotUnavailableError)) {
-      await sendDailyDedupedDiscordAlert(
-        env,
-        'trading_config_unreadable:intraday_stop_loss',
-        '[TradingConfig/Alert] trading:config unreadable in pollIntradayStopLoss: buys and sells halted until KV recovers.',
-      )
+  let runtime: PaperKvOutageRuntime
+  if (options?.preResolvedRuntime) {
+    runtime = options.preResolvedRuntime
+  } else {
+    try {
+      runtime = await resolvePaperExitRuntime(env, {
+        today: intradayToday,
+        caller: 'pollIntradayStopLoss',
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
+        entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
+        skipSnapshotCapture: options?.skipSnapshotCapture === true,
+      })
+    } catch (err) {
+      if (!(err instanceof KvOutageSnapshotUnavailableError)) {
+        await sendDailyDedupedDiscordAlert(
+          env,
+          'trading_config_unreadable:intraday_stop_loss',
+          '[TradingConfig/Alert] trading:config unreadable in pollIntradayStopLoss: buys and sells halted until KV recovers.',
+        )
+      }
+      throw err
     }
-    throw err
   }
-  let exitEnv = runtime.exitEnv
+  let exitEnv = options?.preResolvedRuntime ? env : runtime.exitEnv
+  const inheritedLeaseOwner = getActiveKvOutageLeaseOwner(env)
+  if (inheritedLeaseOwner && !getActiveKvOutageLeaseOwner(exitEnv)) {
+    exitEnv = attachKvOutageLeaseOwner(exitEnv, inheritedLeaseOwner)
+  }
   const activeSnapshot = runtime.snapshot
   const snapshotAudit = activeSnapshot ? { kv_outage_snapshot: activeSnapshot.auditMarker } : {}
   const executionRouting: import('./pgNativeRouting').FlowRoutingContext | null =
@@ -2341,6 +2375,13 @@ export async function pollIntradayStopLoss(
   } finally {
     if (acquiredPollLeaseOwner) {
       await releasePaperKvOutageLease(intradayToday, acquiredPollLeaseOwner)
+    }
+    if (!options?.preResolvedRuntime && options?.skipSnapshotCapture !== true && runtime.shouldCaptureSnapshot) {
+      await schedulePostExitSnapshotCapture(env, runtime, {
+        today: intradayToday,
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        executionCtx: options?.executionCtx,
+      })
     }
   }
 }

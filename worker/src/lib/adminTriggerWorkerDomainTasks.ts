@@ -914,8 +914,13 @@ export function buildAdminWorkerDomainTaskMap(
         }).catch((err) => console.warn('[admin-trigger] intraday-rescore start log failed (non-fatal):', err))
       }
       try {
+        let executionCtx: { waitUntil: (promise: Promise<unknown>) => void } | null = null
+        try { executionCtx = c.executionCtx } catch { executionCtx = null }
         const summary = await runIntradayRescore(c.env, cron, runDate, {
           tradingDayConfirmed: schedulerContext.tradingDayConfirmed === true,
+          entryCheckKvDegraded: schedulerContext.entryCheckKvDegraded === true,
+          entryCheckKvDegradedReasons: schedulerContext.entryCheckKvDegradedReasons,
+          executionCtx,
         })
         if (slotTask) {
           await logSchedulerResult(c.env.KV, slotTask, {

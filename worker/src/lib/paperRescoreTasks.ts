@@ -357,17 +357,31 @@ export async function runIntradayRescore(
   env: Bindings,
   cron: string,
   twTodayStr: string,
-  options?: { tradingDayConfirmed?: boolean },
+  options?: {
+    tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
+  },
 ): Promise<string> {
-  const { resolvePaperExitRuntime } = await import('./paperKvOutageSnapshot')
+  const { resolvePaperExitRuntime, schedulePostExitSnapshotCapture } = await import('./paperKvOutageSnapshot')
   const runtime = await resolvePaperExitRuntime(env, {
     today: twTodayStr,
     caller: 'runIntradayRescore',
     tradingDayConfirmed: options?.tradingDayConfirmed === true,
+    entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
+    entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
   })
   const exitEnv = runtime.exitEnv
   const cfg = runtime.tradingConfig
   const evaluation = await evaluateIntradayExitAlerts(exitEnv, twTodayStr, cfg)
+  if (runtime.shouldCaptureSnapshot) {
+    await schedulePostExitSnapshotCapture(env, runtime, {
+      today: twTodayStr,
+      tradingDayConfirmed: options?.tradingDayConfirmed === true,
+      executionCtx: options?.executionCtx,
+    })
+  }
 
   if (evaluation.skipped === 'rescore_disabled') return 'SKIP: rescoreEnabled=false'
   if (evaluation.skipped === 'market_closed') return 'SKIP: market_closed'

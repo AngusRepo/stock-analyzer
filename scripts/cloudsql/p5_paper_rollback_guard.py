@@ -29,12 +29,19 @@ Hardening invariants (CR r1 #7):
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import re
 import sys
 from pathlib import Path
 from typing import Any
+
+TW_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def current_tw_date() -> str:
+    return dt.datetime.now(TW_TZ).strftime("%Y-%m-%d")
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CANONICAL_WORKER_ROLES: tuple[str, ...] = ("sv_trade", "sv_worker_bg")
@@ -166,10 +173,16 @@ def verify_rollback_preconditions(
     role_privileges: Any,
     worker_roles: Any = CANONICAL_WORKER_ROLES,
     writes_stopped_confirmed: Any = False,
+    no_snapshot_row_for_today_verified: Any = False,
+    today_tw: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed pre-switch check before flipping `db:routing:v1:paper` back to D1.
 
-    Returns `{ok, errors, trade_date, checked_roles, invalidated_snapshot_dates}`.
+    Hardening (CR r1 #7 + CR r2 Suggestion 4):
+      - `trade_date` MUST equal today's Taiwan calendar date (`today_tw`, default current UTC+8 date)
+        so future dates or stale dates cannot bypass today's snapshot invalidation check.
+      - `snapshot_rows` being empty `[]` (or omitting today's row) fails closed UNLESS strict boolean
+        `no_snapshot_row_for_today_verified is True` explicitly attests today has 0 rows in Cloud SQL.
     """
     errors: list[str] = []
     invalidated_dates: list[str] = []
@@ -179,6 +192,18 @@ def verify_rollback_preconditions(
     except ValueError as exc:
         clean_date = ""
         errors.append(str(exc))
+
+    try:
+        effective_today = validate_trade_date(today_tw) if today_tw is not None else current_tw_date()
+    except ValueError as exc:
+        effective_today = current_tw_date()
+        errors.append(f"invalid_today_tw:{exc}")
+
+    if clean_date and clean_date != effective_today:
+        errors.append(
+            f"trade_date_not_today:expected={effective_today}:got={clean_date}: "
+            "rollback guard requires today's TW trade_date (future/past dates forbidden)"
+        )
 
     try:
         roles = set(validate_worker_roles(worker_roles))
@@ -192,6 +217,9 @@ def verify_rollback_preconditions(
             "writes_not_stopped: writes_stopped_confirmed must be strict boolean true before rollback"
         )
 
+    no_row_verified = type(no_snapshot_row_for_today_verified) is bool and no_snapshot_row_for_today_verified is True
+    today_row_seen = False
+
     if not isinstance(snapshot_rows, list):
         errors.append("invalid_snapshot_rows: snapshot_rows must be a JSON array")
     else:
@@ -201,6 +229,8 @@ def verify_rollback_preconditions(
                 continue
             row_date = str(row.get("trade_date") or "").strip()
             inv_at = row.get("invalidated_at")
+            if clean_date and row_date == clean_date:
+                today_row_seen = True
             if clean_date and row_date >= clean_date:
                 if inv_at is None or not isinstance(inv_at, str) or inv_at.strip() == "":
                     errors.append(
@@ -209,6 +239,13 @@ def verify_rollback_preconditions(
                     )
                 else:
                     invalidated_dates.append(row_date)
+
+        if clean_date and not today_row_seen and not no_row_verified:
+            errors.append(
+                f"missing_today_snapshot_proof:{clean_date}: "
+                "snapshot_rows omits today's row (or is empty []); must include today's invalidated row "
+                "or set strict boolean no_snapshot_row_for_today_verified=true after live Cloud SQL readback"
+            )
 
     # Track explicit `has_privilege is False` proofs for every canonical role x write privilege
     # on `paper.paper_kv_outage_snapshots_v1` so empty / partial / unrelated-role readbacks fail closed.
@@ -256,7 +293,11 @@ def verify_rollback_preconditions(
     }
 
 
-def verify_rollback_preconditions_from_payload(data: Any) -> dict[str, Any]:
+def verify_rollback_preconditions_from_payload(
+    data: Any,
+    *,
+    today_tw: str | None = None,
+) -> dict[str, Any]:
     """Validate a raw JSON readback object fail-closed (no defaulting of omitted fields)."""
     if not isinstance(data, dict):
         return {
@@ -284,6 +325,8 @@ def verify_rollback_preconditions_from_payload(data: Any) -> dict[str, Any]:
         role_privileges=data["role_privileges"],
         worker_roles=worker_roles,
         writes_stopped_confirmed=data["writes_stopped_confirmed"],
+        no_snapshot_row_for_today_verified=data.get("no_snapshot_row_for_today_verified", False),
+        today_tw=today_tw,
     )
 
 
@@ -292,6 +335,7 @@ def verify_rollback_preconditions_live(
     trade_date: str,
     *,
     writes_stopped_confirmed: Any = False,
+    today_tw: str | None = None,
 ) -> dict[str, Any]:
     """Run live read-only PostgreSQL 16 verification queries and evaluate rollback guard."""
     import psycopg  # local import so pure offline checks work without psycopg installed
@@ -328,12 +372,15 @@ def verify_rollback_preconditions_live(
                 for row in cur.fetchall()
             ]
 
+    today_row_present = any(r["trade_date"] == clean_date for r in snapshot_rows)
     return verify_rollback_preconditions(
         trade_date=clean_date,
         snapshot_rows=snapshot_rows,
         role_privileges=role_privileges,
         worker_roles=CANONICAL_WORKER_ROLES,
         writes_stopped_confirmed=writes_stopped_confirmed,
+        no_snapshot_row_for_today_verified=not today_row_present,
+        today_tw=today_tw,
     )
 
 

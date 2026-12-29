@@ -494,7 +494,12 @@ export const PAPER_ORDER_SIZING_INSERT =
 async function runIntradayCheckUnlocked(
   env: Bindings,
   leaseRunId: string,
-  options?: { tradingDayConfirmed?: boolean },
+  options?: {
+    tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
+  },
 ): Promise<IntradayStopLossPollResult> {
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
@@ -508,6 +513,7 @@ async function runIntradayCheckUnlocked(
     KvOutageSnapshotUnavailableError,
     releasePaperKvOutageLease,
     resolvePaperExitRuntime,
+    schedulePostExitSnapshotCapture,
   } = await import('./paperKvOutageSnapshot')
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const { hour: twHour, minute: twMin } = getTwClockParts()
@@ -522,6 +528,8 @@ async function runIntradayCheckUnlocked(
       today,
       caller: 'runIntradayCheck',
       tradingDayConfirmed: options?.tradingDayConfirmed === true,
+      entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
+      entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
     })
   } catch (err) {
     if (!(err instanceof KvOutageSnapshotUnavailableError)) {
@@ -536,7 +544,7 @@ async function runIntradayCheckUnlocked(
   let exitEnv = runtime.exitEnv
   const isSnapshotMode = runtime.mode === 'kv_outage_snapshot'
   const cfg = runtime.tradingConfig
-  const riskCfg = isSnapshotMode ? runtime.riskConfig : await getRiskConfig(env.KV)
+  const riskCfg = runtime.riskConfig ?? await getRiskConfig(env.KV)
   const configuredMaxSingleNamePct = riskCfg.position.maxSingleNamePct
   const {
     DomainRoutingConfigError,
@@ -606,6 +614,8 @@ async function runIntradayCheckUnlocked(
           routingError: executionRoutingError,
           haltOnBrokerDisconnect: true,
           tradingDayConfirmed: options?.tradingDayConfirmed === true,
+          preResolvedRuntime: runtime,
+          skipSnapshotCapture: true,
         })
       } catch (error) {
         // F3 (Card #953 CR r3) + CR r5 Polish #1: Never swallow unreadable holdings/broker-quote preconditions
@@ -656,6 +666,14 @@ async function runIntradayCheckUnlocked(
     } finally {
       if (acquiredOutageLeaseOwner) {
         await releasePaperKvOutageLease(today, acquiredOutageLeaseOwner)
+      }
+      // CR r2 必修 3 & SPEC 更正 #4: Capture snapshot ONLY AFTER exits complete, at most once per cycle!
+      if (runtime.shouldCaptureSnapshot && !isSnapshotMode) {
+        await schedulePostExitSnapshotCapture(env, runtime, {
+          today,
+          tradingDayConfirmed: options?.tradingDayConfirmed === true,
+          executionCtx: options?.executionCtx,
+        })
       }
     }
   })()
@@ -3878,7 +3896,12 @@ export function lockedEntryShares(input: { lotType: 'odd_lot' | 'board_lot'; aut
 
 export async function runIntradayCheck(
   env: Bindings,
-  options?: { tradingDayConfirmed?: boolean },
+  options?: {
+    tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
+  },
 ): Promise<IntradayStopLossPollResult> {
   if (!isTwIntradayTradingMinute()) {
     return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }

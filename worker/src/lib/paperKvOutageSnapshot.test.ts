@@ -64,6 +64,7 @@ import {
   releasePaperKvOutageLease,
   resetPaperKvOutageSnapshotStateForTests,
   resolvePaperExitRuntime,
+  setAlertDedupCacheForTests,
   setKvOutageRetryConfigForTests,
   setSnapshotPgTimeoutForTests,
   validatePaperKvOutageSnapshotRow,
@@ -470,6 +471,8 @@ function buildKvOutageFixture(opts: OutageFixtureOptions = {}) {
   let kvOnlyRegimeFails = false
   let kvTradingConfigRemainingFails = 0
   let kvTradingConfigAlwaysFails = false
+  const kvKeyRemainingFails = new Map<string, number>()
+  const kvNegativeCacheKeys = new Set<string>()
   const kvFailPutKeys = new Set<string>()
   const kvReads: string[] = []
   const kvPuts: Array<{ key: string; value: string }> = []
@@ -481,6 +484,12 @@ function buildKvOutageFixture(opts: OutageFixtureOptions = {}) {
   f.env.KV.get = async (key: string, type?: any) => {
     kvReads.push(key)
     if (kvOutage) throw new Error(`CF_KV_TOTAL_OUTAGE_503:${key}`)
+    const rem = kvKeyRemainingFails.get(key)
+    if (rem != null && rem > 0) {
+      if (Number.isFinite(rem)) kvKeyRemainingFails.set(key, rem - 1)
+      throw new Error(`CF_KV_KEY_READ_503:${key}`)
+    }
+    if (kvNegativeCacheKeys.has(key)) return null
     if (key === 'trading:config') {
       if (kvTradingConfigAlwaysFails) throw new Error('CF_KV_TRADING_CONFIG_503')
       if (kvTradingConfigRemainingFails > 0) {
@@ -685,6 +694,15 @@ function buildKvOutageFixture(opts: OutageFixtureOptions = {}) {
     setKvOnlyRegimeFails: (down: boolean) => { kvOnlyRegimeFails = down },
     setKvTradingConfigAlwaysFails: (down: boolean) => { kvTradingConfigAlwaysFails = down },
     setKvTradingConfigRemainingFails: (n: number) => { kvTradingConfigRemainingFails = n },
+    setKvKeyFailCount: (key: string, count: number) => {
+      if (count <= 0) kvKeyRemainingFails.delete(key)
+      else kvKeyRemainingFails.set(key, count)
+    },
+    setKvNegativeCacheKey: (key: string, active: boolean) => {
+      if (active) kvNegativeCacheKeys.add(key)
+      else kvNegativeCacheKeys.delete(key)
+    },
+    clearKvReads: () => { kvReads.length = 0 },
     setKvFailPutKey: (key: string, fail: boolean) => {
       if (fail) kvFailPutKeys.add(key)
       else kvFailPutKeys.delete(key)
@@ -1227,7 +1245,8 @@ test('12. Alert dedup conditional-UPDATE + delivery failure revert + unreadable 
     assert.equal(r3.sent, false)
     assert.equal(r3.deduped, true)
 
-    // 4. Snapshot table itself unreadable -> alerts directly WITHOUT dedup (§7(5))
+    // 4. Snapshot table itself unreadable -> SPEC 2026-12-26 CR r2 correction #1:
+    // MUST deduplicate (NOT spam on every cycle)! On back-to-back calls at the same :00 slot, only 1 alert fires.
     fx.pg.failAllReads = true
     fx.simulateColdStart()
     fx.setKvOutage(true)
@@ -1240,7 +1259,11 @@ test('12. Alert dedup conditional-UPDATE + delivery failure revert + unreadable 
       pollIntradayStopLoss(fx.f.env),
       (err: unknown) => err instanceof KvOutageSnapshotUnavailableError && err.reason === 'snapshot_table_unreadable',
     )
-    assert.equal(fx.discordMessages.length - beforeAlerts, 2, 'Unreadable snapshot table MUST alert directly without dedup')
+    assert.equal(
+      fx.discordMessages.length - beforeAlerts,
+      1,
+      'Unreadable snapshot table MUST deduplicate alerts (SPEC CR r2 correction #1)',
+    )
   } finally {
     fx.cleanup()
   }
@@ -1414,6 +1437,48 @@ function makeTriggerRequest(task: string, query = '', headers: Record<string, st
   })
 }
 
+function makeTrackedExecCtx() {
+  const pending: Promise<unknown>[] = []
+  return {
+    ctx: {
+      waitUntil: (p: Promise<unknown>) => { pending.push(p) },
+      passThroughOnException: () => {},
+      props: {},
+    } as any,
+    flush: async () => {
+      await Promise.allSettled(pending.splice(0, pending.length))
+    },
+    pendingCount: () => pending.length,
+  }
+}
+
+function makeInMemoryAlertCache(): Cache {
+  const store = new Map<string, { response: Response; expiresAtMs: number }>()
+  return {
+    match: async (req: RequestInfo | URL) => {
+      const url = typeof req === 'string' ? req : req instanceof URL ? req.toString() : req.url
+      const entry = store.get(url)
+      if (!entry) return undefined
+      if (Date.now() >= entry.expiresAtMs) {
+        store.delete(url)
+        return undefined
+      }
+      return entry.response.clone()
+    },
+    put: async (req: RequestInfo | URL, res: Response) => {
+      const url = typeof req === 'string' ? req : req instanceof URL ? req.toString() : req.url
+      const cc = res.headers.get('Cache-Control') ?? ''
+      const maxAgeMatch = cc.match(/max-age=(\d+)/)
+      const ttlSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 1800
+      store.set(url, { response: res.clone(), expiresAtMs: Date.now() + ttlSec * 1000 })
+    },
+    delete: async (req: RequestInfo | URL) => {
+      const url = typeof req === 'string' ? req : req instanceof URL ? req.toString() : req.url
+      return store.delete(url)
+    },
+  } as unknown as Cache
+}
+
 const dummyExecCtx = {
   waitUntil: (_p: Promise<unknown>) => {},
   passThroughOnException: () => {},
@@ -1421,7 +1486,7 @@ const dummyExecCtx = {
 } as any
 
 test('16. CR r1 #1: Production HTTP entry (app.fetch) under KV total outage -> intraday-check & eod-exit return 200, sell 1, buy 0; non-exit still fails closed', async () => {
-  // 16A. intraday-check via app.fetch (NO force=1) under KV total outage -> 200, sell 1, buy 0, degraded + outage alerts!
+  // 16A. intraday-check via app.fetch (NO force=1) under KV total outage -> 200, sell 1, buy 0, SINGLE merged Fallback alert!
   {
     const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
     fx.enableClock()
@@ -1434,13 +1499,11 @@ test('16. CR r1 #1: Production HTTP entry (app.fetch) under KV total outage -> i
       const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
       assert.equal(res.status, 200, `Expected 200 on KV total outage intraday-check, got ${res.status}: ${await res.clone().text()}`)
       assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 })
+      const fallbackAlerts = fx.discordMessages.filter((m) => m.includes('[KvOutage/Fallback]'))
+      assert.equal(fallbackAlerts.length, 1, 'MUST emit exactly 1 unified Fallback alert (entry degraded merged, no duplicate alert)')
       assert.ok(
-        fx.discordMessages.some((m) => m.includes('[KvOutage/EntryDegraded]')),
-        'Entry degraded alert MUST fire for bypassed rate-limit / pause switch',
-      )
-      assert.ok(
-        fx.discordMessages.some((m) => m.includes('[KvOutage/Fallback]')),
-        'Fallback alert MUST fire on snapshot switch',
+        fallbackAlerts[0]!.includes('entry_gates='),
+        'Unified Fallback alert MUST report degraded entry gates',
       )
 
       // Non-exit task (daily-snapshot) MUST preserve existing fail-closed behavior (500 on KV outage)!
@@ -1548,8 +1611,10 @@ test('17. SA Ruling (single trading:config read error via app.fetch): null stays
 
       // Next pass: trading:config readable again -> recovers automatically to normal mode + recovery alert!
       fx.setKvTradingConfigAlwaysFails(false)
-      const res2 = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      const tracked = makeTrackedExecCtx()
+      const res2 = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, tracked.ctx)
       assert.equal(res2.status, 200)
+      await tracked.flush()
       assert.ok(fx.discordMessages.some((m) => m.includes('[KvOutage/Recovered]')))
     } finally {
       fx.cleanup()
@@ -2092,5 +2157,450 @@ test('25. CR r1 #10: Kill ALL 9 previously surviving mutations (lease busy, leas
     )
   } finally {
     fx.cleanup()
+  }
+})
+
+// ─── CR r2 Mandatory Fixes (#1-#3) + SPEC 2026-12-26 Corrections + Suggestions ───
+
+test('26. CR r2 必修 1: Single-key entry gate failure (holiday / scheduler:pause:global) NEVER returns normal; full 5-row repro + 2 extra scenarios + mutation kill', async () => {
+  // Row 1: Holiday, holiday:<today> readable -> 200 skipped, 0 buys 0 sells
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', holidays: { '2026-09-14': 'national_holiday' } })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200)
+      assert.equal((await res.json() as any).skipped, true)
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // Row 2: Holiday, holiday:<today> fails ONCE -> short retry succeeds -> 200 skipped, 0 buys 0 sells!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', holidays: { '2026-09-14': 'national_holiday' } })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      fx.setKvKeyFailCount(`holiday:${fx.tradeDate}`, 1)
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200)
+      assert.equal((await res.json() as any).skipped, true, 'Single transient holiday KV error MUST retry and skip holiday')
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // Row 3 & Extra 1: Holiday, holiday:<today> ALWAYS fails (no today snapshot, trading:config IS readable) -> 500, 0 buys 0 sells!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', holidays: { '2026-09-14': 'national_holiday' } })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      fx.setKvKeyFailCount(`holiday:${fx.tradeDate}`, Infinity)
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 500, 'Holiday with unreadable holiday key and no today snapshot MUST fail closed (500)')
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 }, 'MUST execute 0 buys and 0 sells on holiday with unreadable holiday key')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // Row 4: Paused (`scheduler:pause:global` set), ONLY `scheduler:pause:global` fails, intraday-check (no today snapshot) -> 500, 0 buys 0 sells!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      fx.f.kvs.set('scheduler:pause:global', 'manual-pause')
+      fx.setKvKeyFailCount('scheduler:pause:global', Infinity)
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 500, 'Unreadable scheduler:pause:global with no today snapshot MUST fail closed (500)')
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // Row 5: Paused (`scheduler:pause:global` set), ONLY `scheduler:pause:global` fails, eod-exit (no today snapshot) -> 500, 0 sells!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T05:20:00Z' })
+    fx.enableClock()
+    try {
+      fx.f.kvs.set('scheduler:pause:global', 'manual-pause')
+      fx.setKvKeyFailCount('scheduler:pause:global', Infinity)
+      const res = await app.fetch(makeTriggerRequest('eod-exit'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 500, 'Unreadable scheduler:pause:global on eod-exit with no today snapshot MUST fail closed (500)')
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // Extra 2: Open trading day WITH valid today snapshot + ONLY `holiday:<today>` fails (trading:config readable) -> 200, 0 buys, sell 1!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.simulateColdStart()
+      fx.setKvKeyFailCount(`holiday:${fx.tradeDate}`, Infinity)
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200, 'Open trading day with valid today snapshot + unreadable holiday key MUST sell via snapshot')
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, 'Snapshot mode MUST sell 1 and execute 0 buys')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // Mutation kill: verify removing `entryCheckDegraded` guard in paperKvOutageSnapshot.ts turns RED!
+  {
+    const workerLibDir = path.dirname(fileURLToPath(import.meta.url))
+    const srcPath = path.join(workerLibDir, 'paperKvOutageSnapshot.ts')
+    const src = fs.readFileSync(srcPath, 'utf-8')
+    const guardNeedle = 'const entryCheckDegraded = options.entryCheckKvDegraded === true'
+    assert.ok(src.includes(guardNeedle), 'entryCheckDegraded guard must exist in paperKvOutageSnapshot.ts')
+
+    // Direct positive proof: with entryCheckKvDegraded=true and NO today snapshot, resolvePaperExitRuntime MUST reject even when trading:config is healthy!
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await assert.rejects(
+        resolvePaperExitRuntime(fx.f.env, {
+          today: fx.tradeDate,
+          caller: 'mutation_check',
+          entryCheckKvDegraded: true,
+        }),
+        (err: unknown) => err instanceof KvOutageSnapshotUnavailableError,
+        'entryCheckKvDegraded=true without today snapshot MUST reject instead of returning normal',
+      )
+      // And when entryCheckKvDegraded=false (the mutated state), the exact same call returns mode:'normal' with canExecuteNewBuys:true!
+      const unguarded = await resolvePaperExitRuntime(fx.f.env, {
+        today: fx.tradeDate,
+        caller: 'mutation_check_unguarded',
+        entryCheckKvDegraded: false,
+      })
+      assert.equal(unguarded.mode, 'normal')
+      assert.equal(unguarded.canExecuteNewBuys, true)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('27. CR r2 必修 2 & SPEC 更正 #1: 30-round alert dedup cap across same-isolate, cold-start, Cache API, Cache-unavailable (:00/:30), and valid-snapshot modes', async () => {
+  // 27A. PG unconfigured + shared Cache API: 30 rounds same isolate AND 30 rounds cold start -> strictly 1 alert! + 1 recovery alert on KV restore!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T01:01:00Z' }) // 09:01 TW
+    fx.enableClock()
+    const sharedCache = makeInMemoryAlertCache()
+    try {
+      setDefaultPgExecutorResolver(null) // Simulate current prod (no PG executor configured)
+      setAlertDedupCacheForTests(sharedCache)
+      fx.setKvOutage(true)
+
+      // 30 rounds same isolate (09:01 .. 09:30 TW)
+      for (let i = 0; i < 30; i += 1) {
+        const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+        assert.equal(res.status, 500)
+        mock.timers.tick(60_000)
+      }
+      assert.equal(fx.discordMessages.length, 1, `Expected 1 alert across 30 same-isolate rounds with Cache API, got ${fx.discordMessages.length}`)
+
+      // 30 rounds cold start every round (09:31 .. 10:00 TW) -> strictly 1 alert in this 30-min window!
+      fx.discordMessages.length = 0
+      for (let i = 0; i < 30; i += 1) {
+        fx.simulateColdStart()
+        setAlertDedupCacheForTests(sharedCache)
+        const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+        assert.equal(res.status, 500)
+        mock.timers.tick(60_000)
+      }
+      assert.ok(
+        fx.discordMessages.length >= 1 && fx.discordMessages.length <= 2,
+        `Expected 1-2 alerts across 30 cold-start rounds with Cache API (30-min TTL), got ${fx.discordMessages.length}`,
+      )
+
+      // KV recovers -> emits exactly 1 recovery alert!
+      fx.discordMessages.length = 0
+      fx.simulateColdStart()
+      setAlertDedupCacheForTests(sharedCache)
+      fx.setKvOutage(false)
+      const recRes = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(recRes.status, 200)
+      assert.equal(
+        fx.discordMessages.filter((m) => m.includes('[KvOutage/Recovered]')).length,
+        1,
+        'Recovery after no-PG KV outage MUST emit exactly 1 recovery alert',
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 27B. PG unconfigured + Cache API UNAVAILABLE (null): 30 rounds cold start every round (09:01..09:30 TW) -> ONLY fires at :30 (1 alert, <= 2 max)!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T01:01:00Z' }) // 09:01 TW
+    fx.enableClock()
+    try {
+      setDefaultPgExecutorResolver(null)
+      setAlertDedupCacheForTests(null)
+      fx.setKvOutage(true)
+
+      for (let i = 0; i < 30; i += 1) {
+        fx.simulateColdStart()
+        setAlertDedupCacheForTests(null)
+        const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+        assert.equal(res.status, 500)
+        mock.timers.tick(60_000)
+      }
+      assert.equal(
+        fx.discordMessages.length,
+        1,
+        `Without Cache API across 30 cold-start minutes (09:01..09:30), MUST fire ONLY at :30 (got ${fx.discordMessages.length})`,
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 27C. Valid PG snapshot + cold start every round (30 rounds via app.fetch under KV outage) -> strictly 1 Fallback alert total!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T01:01:00Z' })
+    fx.enableClock()
+    try {
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.setKvOutage(true)
+
+      for (let i = 0; i < 30; i += 1) {
+        fx.simulateColdStart()
+        const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+        assert.equal(res.status, 200)
+        mock.timers.tick(60_000)
+      }
+      const outageAlerts = fx.discordMessages.filter((m) => /KvOutage|Alert|HALT|Degraded/i.test(m))
+      assert.equal(
+        outageAlerts.length,
+        1,
+        `With valid PG snapshot across 30 cold-start rounds, MUST emit strictly 1 outage alert total (got ${outageAlerts.length}: ${JSON.stringify(outageAlerts)})`,
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('28. CR r2 必修 3 & SPEC 更正 #4: Normal mode zero slowdown — snapshot written AFTER sells (0ms delay on hung PG with waitUntil), <=1 extra KV read on D1, at most 1 capture/cycle on PG', async () => {
+  // 28A. Hung PG (never responds) + waitUntil -> stop-loss sell completes BEFORE snapshot starts, total foreground < 500ms!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      setSnapshotPgTimeoutForTests(400)
+      let pgExecuteCalledAt: number | null = null
+      let sellRecordedAt: number | null = null
+      const origPrepare = fx.f.env.PAPER_DB.prepare.bind(fx.f.env.PAPER_DB)
+      fx.f.env.PAPER_DB = {
+        ...fx.f.env.PAPER_DB,
+        prepare(sql: string) {
+          const stmt = origPrepare(sql)
+          if (/INSERT\s+INTO\s+paper_orders/i.test(sql)) {
+            const origBind = stmt.bind.bind(stmt)
+            stmt.bind = (...params: unknown[]) => {
+              sellRecordedAt = performance.now()
+              return origBind(...params)
+            }
+          }
+          return stmt
+        },
+      }
+      const hungPg: PgQueryExecutor = {
+        query: async () => await new Promise<never>(() => {}),
+        execute: async () => {
+          pgExecuteCalledAt = performance.now()
+          return await new Promise<never>(() => {})
+        },
+        transaction: async (fn) => await fn(hungPg),
+      }
+      setDefaultPgExecutorResolver((dom) => (dom === 'paper' ? hungPg : null))
+
+      const tracked = makeTrackedExecCtx()
+      const t0 = performance.now()
+      await runIntradayCheck(fx.f.env, { tradingDayConfirmed: true, executionCtx: tracked.ctx })
+      const foregroundMs = performance.now() - t0
+
+      assert.equal(fx.orderCounts().sells, 1, 'Stop-loss MUST execute even when PG hangs forever')
+      assert.ok(sellRecordedAt !== null, 'Sell order must be recorded')
+      assert.ok(foregroundMs < 300, `Foreground runIntradayCheck with waitUntil MUST NOT wait for hung PG (took ${foregroundMs.toFixed(1)}ms)`)
+      await tracked.flush()
+      assert.ok(
+        pgExecuteCalledAt === null || sellRecordedAt! <= pgExecuteCalledAt,
+        `Snapshot PG call (${pgExecuteCalledAt}) MUST start AFTER stop-loss sell (${sellRecordedAt})`,
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 28B. Paper on D1: runIntradayCheck reads ONLY 1 extra KV key (`db:routing:v1:paper`), 0 other routing/holiday snapshot reads, 0 PG calls!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', paperRoutingMode: 'd1_only' })
+    fx.enableClock()
+    try {
+      let pgCalls = 0
+      const spyPg: PgQueryExecutor = {
+        query: async () => { pgCalls += 1; return { rows: [], rowCount: 0 } },
+        execute: async () => { pgCalls += 1; return { rowCount: 0, rows: [] } },
+        transaction: async (fn) => await fn(spyPg),
+      }
+      setDefaultPgExecutorResolver((dom) => (dom === 'paper' ? spyPg : null))
+
+      fx.clearKvReads()
+      await runIntradayCheck(fx.f.env, { tradingDayConfirmed: true })
+      const paperRoutingReads = fx.kvReads.filter((k) => k === 'db:routing:v1:paper').length
+      const otherRoutingReads = fx.kvReads.filter((k) => k.startsWith('db:routing:v1:') && k !== 'db:routing:v1:paper' && k !== 'db:routing:v1:execution').length
+      const scheduleReads = fx.kvReads.filter((k) => k.startsWith('market:twse_holiday_schedule:')).length
+      assert.equal(paperRoutingReads, 1, `Paper on D1 MUST read db:routing:v1:paper at most ONCE per round (got ${paperRoutingReads})`)
+      assert.equal(otherRoutingReads, 0, `Paper on D1 MUST NOT read the other 5 domain routing keys (got ${otherRoutingReads})`)
+      assert.equal(pgCalls, 0, 'Paper on D1 MUST make 0 PG calls')
+      assert.equal(scheduleReads, 0, `Paper on D1 MUST NOT read snapshot annual holiday schedules (got ${scheduleReads})`)
+      // Also directly measure capturePaperKvOutageSnapshotIfEligible standalone on D1: strictly 1 KV read!
+      fx.clearKvReads()
+      const capD1 = await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      assert.equal(capD1.status, 'skipped_paper_not_pg')
+      assert.deepEqual(fx.kvReads, ['db:routing:v1:paper'], 'Paper-on-D1 snapshot check MUST read ONLY 1 KV key (db:routing:v1:paper)')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 28C. Paper on PG (healthy): runIntradayCheck runs snapshot upsert at most ONCE per cycle (not twice via pollIntradayStopLoss)!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      const writesBefore = fx.pg.writeCount
+      await runIntradayCheck(fx.f.env, { tradingDayConfirmed: true })
+      const writesDelta = fx.pg.writeCount - writesBefore
+      assert.equal(writesDelta, 1, `Healthy PG round MUST perform at most 1 snapshot upsert (got ${writesDelta})`)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('29. SPEC 更正 #2 (corrupt trading:config) + CR r2 Suggestion 1 (AND shares=? / changes contention kill) + CR r2 Suggestion 5 (morning backfill KV negative-cache merge)', async () => {
+  // 29A. Corrupt trading:config (invalid JSON AND invalid schema) + valid today snapshot -> sell 1, buy 0!
+  for (const corruptRaw of ['{not-valid-json', JSON.stringify({ exit: { hardStopPct: -999 } })]) {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.simulateColdStart()
+      fx.f.kvs.set('trading:config', corruptRaw)
+
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200, `Corrupt trading:config (${corruptRaw.slice(0, 12)}) with today snapshot MUST sell via snapshot`)
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 })
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 29B. Corrupt trading:config WITHOUT today snapshot -> 500, 0 sells, 0 buys + alert!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      fx.f.kvs.set('trading:config', '{not-valid-json')
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 500)
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+      assert.ok(fx.discordMessages.some((m) => m.includes('[KvOutage/HALT]')))
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 29C. CR r2 Suggestion 1: Lease check passes, THEN another worker mutates paper_positions.shares before executePaperSellBatch -> MUST throw paper_sell_position_contention with 0 orders & 0 settlements!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      const owner = 'worker-a-contention'
+      assert.equal((await acquirePaperKvOutageLease(fx.tradeDate, owner)).acquired, true)
+      const validSnap = await validatePaperKvOutageSnapshotRow(fx.pg.rows.get(fx.tradeDate)!, fx.tradeDate)
+      const exitEnv = attachKvOutageLeaseOwner(withKvOutageSnapshotEnv(fx.f.env, validSnap), owner)
+
+      // Simulate another worker modifying shares from 1000 -> 500 AFTER lease verify!
+      fx.f.sqls.paper.prepare("UPDATE paper_positions SET shares = 500 WHERE account_id = 1 AND symbol = '2330'").run()
+
+      await assert.rejects(
+        executePaperSellBatch(
+          exitEnv,
+          [
+            fx.f.env.PAPER_DB.prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=? AND shares=?').bind(1, '2330', 1000),
+            fx.f.env.PAPER_DB.prepare(
+              "INSERT INTO paper_orders(account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note) VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, 10, 10, 91480, 'test', 'SELL', 0.9, 'test')",
+            ).bind(1, '2330', 'TSMC', 1000, 91.5),
+          ],
+          '2330',
+          91480,
+        ),
+        /paper_sell_transaction_incomplete|NOT NULL/i,
+        'Concurrent shares mutation MUST abort sell batch atomically',
+      )
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 }, 'Contended sell batch MUST insert 0 orders')
+      assert.equal(fx.getSellSettlements().length, 0, 'Contended sell batch MUST insert 0 settlements')
+
+      // Verify paperSellTransaction.ts enforces meta.changes === 1 check
+      const sellTxSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'paperSellTransaction.ts'), 'utf-8')
+      assert.ok(sellTxSrc.includes('Number(result[0].meta?.changes)!==1'), 'paperSellTransaction.ts MUST check position statement meta.changes === 1')
+      const exitSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'paperExitTasks.ts'), 'utf-8')
+      assert.ok(exitSrc.includes('AND shares=?'), 'paperExitTasks.ts MUST include AND shares=? guard on position DELETE/UPDATE')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 29D. CR r2 Suggestion 5: Morning backfill flushes cooldown for 2330, KV negative cache still returns null -> flushedEntries MUST still exclude 2330!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      const ok = await enqueuePendingCooldownBackfill({
+        kind: 'cooldown',
+        key: 'paper:cooldown:2330',
+        payload_json: JSON.stringify({
+          symbol: '2330',
+          category: 'hard_stop',
+          days: 3,
+          set_at: `${fx.tradeDate}T02:00:00.000Z`,
+          expires_at: '2026-09-20T02:00:00.000Z',
+        }),
+        ttl_seconds: 3 * 86400,
+        symbol: '2330',
+        category: 'hard_stop',
+        trade_date: fx.tradeDate,
+      })
+      assert.equal(ok, true)
+      // Simulate KV negative caching returning null for paper:cooldown:2330 immediately after PUT
+      fx.setKvNegativeCacheKey('paper:cooldown:2330', true)
+      const flushRes = await flushPendingCooldownBackfills(fx.f.env)
+      assert.equal(flushRes.flushed, 1)
+      assert.equal(flushRes.flushedEntries.length, 1, 'flushPendingCooldownBackfills MUST return flushedEntries for immediate morning merge')
+      assert.equal(flushRes.flushedEntries[0]!.symbol, '2330')
+      const orchSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'pendingBuyOrchestrator.ts'), 'utf-8')
+      assert.ok(orchSrc.includes('...flushRes.flushedEntries'), 'pendingBuyOrchestrator.ts MUST merge flushRes.flushedEntries into cooldown exclusion')
+    } finally {
+      fx.cleanup()
+    }
   }
 })

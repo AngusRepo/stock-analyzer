@@ -38,6 +38,101 @@ VALID_DOMAINS: frozenset[str] = frozenset({
 D1_MODES: frozenset[str] = frozenset({"d1", "d1_only", "dual_write_read_d1"})
 PG_MODES: frozenset[str] = frozenset({"pg", "pg_native", "pg_only"})
 VALID_MODES: frozenset[str] = D1_MODES | PG_MODES
+DEFAULT_SQL_INVENTORY_PATH: Path = SCRIPT_DIR / "all_sql_inventory.json"
+PAPER_EXIT_SQL_FILES: tuple[str, ...] = (
+    "worker/src/lib/paperExitTasks.ts",
+    "worker/src/lib/paperSellTransaction.ts",
+    "worker/src/lib/paperWorkerTasks.ts",
+    "worker/src/lib/paperEntryTasks.ts",
+)
+
+
+def verify_paper_exit_pg_cutover_ready(
+    inventory_path: Path | None = None,
+) -> dict[str, Any]:
+    """Fail-closed forward-cutover guard (Card #965 SPEC 2026-12-26 更正 #5 / CR r2 必修 4).
+
+    Refuses to switch `db:routing:v1:paper` to any Cloud SQL PG mode (`pg`, `pg_native`, `pg_only`)
+    until Card #953 has actually migrated and verified ALL paper exit SQL statements onto PostgreSQL
+    in `scripts/cloudsql/all_sql_inventory.json` (no bypass flag).
+    """
+    inv_path = Path(inventory_path) if inventory_path is not None else DEFAULT_SQL_INVENTORY_PATH
+    if not inv_path.is_file():
+        return {
+            "ok": False,
+            "errors": [f"paper_pg_cutover_inventory_missing:{inv_path}"],
+            "paper_pg_native_pending": None,
+            "paper_pg_native_migrated_verified": None,
+            "exit_files_pending": {},
+        }
+    try:
+        data = json.loads(inv_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {
+            "ok": False,
+            "errors": [f"paper_pg_cutover_inventory_invalid_json:{inv_path}"],
+            "paper_pg_native_pending": None,
+            "paper_pg_native_migrated_verified": None,
+            "exit_files_pending": {},
+        }
+
+    errors: list[str] = []
+    paper_summary = (data.get("summary") or {}).get("by_domain", {}).get("paper")
+    if not isinstance(paper_summary, dict):
+        return {
+            "ok": False,
+            "errors": ["paper_pg_cutover_inventory_missing_paper_summary"],
+            "paper_pg_native_pending": None,
+            "paper_pg_native_migrated_verified": None,
+            "exit_files_pending": {},
+        }
+
+    pending_total = paper_summary.get("pg_native_pending")
+    migrated_total = paper_summary.get("pg_native_migrated_verified")
+    if not isinstance(pending_total, int) or not isinstance(migrated_total, int):
+        errors.append("paper_pg_cutover_inventory_invalid_counts")
+    else:
+        if pending_total > 0:
+            errors.append(
+                f"paper_exit_sql_not_migrated_to_pg:by_domain.paper.pg_native_pending={pending_total}: "
+                "refusing to switch db:routing:v1:paper to pg before Card #953 migrates paper exit SQL to PG"
+            )
+        if migrated_total <= 0:
+            errors.append(
+                f"paper_exit_sql_zero_verified_pg_statements:pg_native_migrated_verified={migrated_total}"
+            )
+
+    exit_files_pending: dict[str, int] = {}
+    exit_files_seen: set[str] = set()
+    statements = data.get("statements")
+    if not isinstance(statements, list):
+        errors.append("paper_pg_cutover_inventory_missing_statements")
+    else:
+        for stmt in statements:
+            if not isinstance(stmt, dict):
+                continue
+            fpath = str(stmt.get("file") or "")
+            if fpath not in PAPER_EXIT_SQL_FILES:
+                continue
+            if stmt.get("domain") != "paper":
+                continue
+            exit_files_seen.add(fpath)
+            status = str(stmt.get("pg_native_status") or "pending")
+            if status != "migrated_verified":
+                exit_files_pending[fpath] = exit_files_pending.get(fpath, 0) + 1
+
+        for fpath, count in sorted(exit_files_pending.items()):
+            errors.append(f"paper_exit_file_not_migrated_to_pg:{fpath}:pending={count}")
+        if not exit_files_seen:
+            errors.append("paper_exit_sql_files_missing_from_inventory")
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "paper_pg_native_pending": pending_total,
+        "paper_pg_native_migrated_verified": migrated_total,
+        "exit_files_pending": exit_files_pending,
+    }
 
 
 def routing_key(domain: str) -> str:
@@ -68,8 +163,10 @@ def switch_domain_routing(
     rollback_readback_payload: Any = None,
     pg_dsn: str | None = None,
     writes_stopped_confirmed: Any = False,
+    today_tw: str | None = None,
+    inventory_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Switch `db:routing:v1:<domain>` with mandatory P5 rollback guard for `paper` -> D1."""
+    """Switch `db:routing:v1:<domain>` with mandatory guards for `paper` -> PG and `paper` -> D1."""
     clean_domain = str(domain or "").strip().lower()
     if clean_domain not in VALID_DOMAINS:
         return {"ok": False, "errors": [f"invalid_domain:{clean_domain!r}"], "switched": False}
@@ -84,6 +181,19 @@ def switch_domain_routing(
     current_raw = kv.get_json(key)
     current_engine = _parse_current_engine(current_raw)
     target_engine = "d1" if clean_mode in D1_MODES else "pg"
+
+    # Card #965 (SPEC 2026-12-26 更正 #5 / CR r2 必修 4):
+    # Refuse switching `db:routing:v1:paper` to PG until Card #953 migrates paper exit SQL to PG!
+    cutover_readiness: dict[str, Any] | None = None
+    if clean_domain == "paper" and target_engine == "pg":
+        cutover_readiness = verify_paper_exit_pg_cutover_ready(inventory_path=inventory_path)
+        if not cutover_readiness.get("ok"):
+            return {
+                "ok": False,
+                "errors": list(cutover_readiness.get("errors") or ["paper_exit_sql_not_migrated_to_pg"]),
+                "cutover_readiness": cutover_readiness,
+                "switched": False,
+            }
 
     guard_result: dict[str, Any] | None = None
     # Card #965 (CR r1 #7): Switching `paper` back to D1 (when currently PG or unknown) MUST
@@ -100,9 +210,13 @@ def switch_domain_routing(
                 pg_dsn,
                 trade_date,
                 writes_stopped_confirmed=writes_stopped_confirmed,
+                today_tw=today_tw,
             )
         elif rollback_readback_payload is not None:
-            guard_result = rollback_guard.verify_rollback_preconditions_from_payload(rollback_readback_payload)
+            guard_result = rollback_guard.verify_rollback_preconditions_from_payload(
+                rollback_readback_payload,
+                today_tw=today_tw,
+            )
             if trade_date and guard_result.get("trade_date") != trade_date:
                 guard_result = {
                     **guard_result,

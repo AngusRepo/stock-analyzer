@@ -119,6 +119,16 @@ PG_ONLY_INDEXES: dict[str, tuple[dict[str, Any], ...]] = {
                 "AND (POSITION(('r33-roster-isotonic-v1'::text) IN (forecast_data)) > 0) "
                 "AND (forecast_data IS JSON OBJECT))"
             ),
+            # Exact pg_get_indexdef() text: also catches a non-default opclass, collation or access method.
+            "indexdef": (
+                "CREATE INDEX idx_pred_p7_r33_valid_pg ON learning.predictions USING btree "
+                "(prediction_date DESC, stock_id, generated_at DESC NULLS LAST, id DESC) "
+                "INCLUDE (verified_at, actual_return_pct, verification_label_known_date, "
+                "verification_label_end_date, verification_label_schema_version) "
+                "WHERE ((model_name = 'ensemble'::text) "
+                "AND (POSITION(('r33-roster-isotonic-v1'::text) IN (forecast_data)) > 0) "
+                "AND (forecast_data IS JSON OBJECT))"
+            ),
             "ddl": (
                 'CREATE INDEX IF NOT EXISTS "idx_pred_p7_r33_valid_pg" ON "learning"."predictions" '
                 '("prediction_date" DESC, "stock_id", "generated_at" DESC NULLS LAST, "id" DESC) '

@@ -675,6 +675,9 @@ def diff_pg_catalog_against_logical(
                             "actual": pg_sig,
                         }
                     )
+            exp_def, pg_def = pg_only_idx.get("indexdef"), pi.get("def")
+            if exp_def and pg_def and exp_def != pg_def:
+                diffs.append({"kind": "index_def_mismatch", "index": pname, "expected": exp_def, "actual": pg_def})
 
     for iname in sorted(set(exp_idxs) - set(pg_idxs)):
         diffs.append({"kind": "missing_index_in_pg", "index": iname, "table": exp_idxs[iname]["table"]})

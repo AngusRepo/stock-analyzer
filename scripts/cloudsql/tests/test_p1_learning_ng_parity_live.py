@@ -1737,6 +1737,16 @@ class TestP1LearningNgParityLive(unittest.TestCase):
                     "WHERE model_name = 'ensemble' AND position('r33-roster-isotonic-v1' in forecast_data) > 0",
                     "index_where_mismatch",
                 ),
+                (
+                    "wrong_opclass",
+                    "CREATE INDEX idx_pred_p7_r33_valid_pg ON learning.predictions "
+                    "(prediction_date text_pattern_ops DESC, stock_id, generated_at DESC NULLS LAST, id DESC) "
+                    "INCLUDE (verified_at, actual_return_pct, verification_label_known_date, "
+                    "verification_label_end_date, verification_label_schema_version) "
+                    "WHERE model_name = 'ensemble' AND position('r33-roster-isotonic-v1' in forecast_data) > 0 "
+                    "AND forecast_data IS JSON OBJECT",
+                    "index_def_mismatch",
+                ),
             ]
             for label, bad_ddl, expected_diff_kind in bad_defs:
                 with psycopg.connect(self.dsn, autocommit=True) as ac:

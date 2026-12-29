@@ -44,6 +44,8 @@
 -- ============================================================================
 
 -- Step 1: Drop any leftover INVALID index from an aborted CONCURRENTLY build.
+-- DROP INDEX needs ACCESS EXCLUSIVE; give up after 5 s instead of queueing readers behind it.
+SET lock_timeout = '5s';
 DO $$
 BEGIN
   IF EXISTS (
@@ -58,6 +60,8 @@ BEGIN
     EXECUTE 'DROP INDEX learning.idx_pred_p7_r33_valid_pg';
   END IF;
 END $$;
+
+RESET lock_timeout;
 
 -- Step 2: Online non-blocking creation (idempotent when valid index already exists).
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_pred_p7_r33_valid_pg
@@ -88,8 +92,15 @@ DECLARE
   v_key_opts int2[];
   v_inc_cols text[];
   v_pred text;
+  v_def text;
   v_expected_pred constant text :=
     '((model_name = ''ensemble''::text) AND (POSITION((''r33-roster-isotonic-v1''::text) IN (forecast_data)) > 0) AND (forecast_data IS JSON OBJECT))';
+  v_expected_def constant text :=
+    'CREATE INDEX idx_pred_p7_r33_valid_pg ON learning.predictions USING btree '
+    '(prediction_date DESC, stock_id, generated_at DESC NULLS LAST, id DESC) '
+    'INCLUDE (verified_at, actual_return_pct, verification_label_known_date, '
+    'verification_label_end_date, verification_label_schema_version) '
+    'WHERE ((model_name = ''ensemble''::text) AND (POSITION((''r33-roster-isotonic-v1''::text) IN (forecast_data)) > 0) AND (forecast_data IS JSON OBJECT))';
 BEGIN
   SELECT
     tc.relname,
@@ -115,8 +126,9 @@ BEGIN
       WHERE k.ord > i.indnkeyatts
       ORDER BY k.ord
     ),
-    pg_catalog.pg_get_expr(i.indpred, i.indrelid)
-  INTO v_table, v_unique, v_valid, v_key_cols, v_key_opts, v_inc_cols, v_pred
+    pg_catalog.pg_get_expr(i.indpred, i.indrelid),
+    pg_catalog.pg_get_indexdef(i.indexrelid)
+  INTO v_table, v_unique, v_valid, v_key_cols, v_key_opts, v_inc_cols, v_pred, v_def
   FROM pg_catalog.pg_index i
   JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
   JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
@@ -148,5 +160,9 @@ BEGIN
   END IF;
   IF v_pred IS DISTINCT FROM v_expected_pred THEN
     RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg WHERE predicate mismatch: got %', v_pred;
+  END IF;
+  -- Whole definition: also catches a non-default opclass, collation or access method.
+  IF v_def IS DISTINCT FROM v_expected_def THEN
+    RAISE EXCEPTION 'idx_pred_p7_r33_valid_pg definition mismatch: got %', v_def;
   END IF;
 END $$;

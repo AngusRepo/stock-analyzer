@@ -1889,3 +1889,63 @@ def test_card_206_official_calendar_makeup_workday_bridge_holiday_and_year_bound
     assert res_ny_fail.status == "FAIL"
     assert "calendar_unreadable" in res_ny_fail.observed
     assert "2027" in res_ny_fail.observed
+
+
+@pytest.mark.parametrize("last_error", [None, "", "pipeline_modal_recovery_source_changed"])
+def test_card_206_waiting_without_l3_seal_is_a_failure_not_waiting(last_error):
+    # commitPipelineExecutionDispatch also writes status=waiting (last_error NULL) while the evening job runs.
+    # If that job dies without a callback the row stays there: it must not read as "waiting for premarket".
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": last_error}],
+            pred_rows=[],
+            holidays={"2026-12-25"},
+        ),
+    )
+    assert res.status == "FAIL", res.observed
+    assert res.meta and res.meta["reason"] == "evening_run_not_sealed"
+
+
+@pytest.mark.parametrize(
+    ("pred_rows", "error"),
+    [
+        ([{"model_name": "m0", "row_count": 596}, {"model_name": "ensemble", "row_count": 595}], "ensemble_count_mismatch"),
+        ([{"model_name": "ensemble", "row_count": 596}], "base_models_missing"),
+    ],
+)
+def test_card_206_waiting_with_bad_counts_fails_before_deadline(pred_rows, error):
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=pred_rows,
+            holidays={"2026-12-25"},
+        ),
+    )
+    assert res.status == "FAIL"
+    assert error in res.observed
+
+
+@pytest.mark.parametrize(
+    ("holidays", "schedule_dates"),
+    [
+        ({"2026-12-25", "2026-12-28"}, {"2026-12-25"}),  # ad-hoc closure: only holiday:<date> knows
+        ({"2026-12-25"}, {"2026-12-25", "2026-12-28"}),  # annual schedule only: holiday:<date> not filled
+    ],
+)
+def test_card_206_either_calendar_source_alone_moves_the_deadline(holidays, schedule_dates):
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 28, 9, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=[],
+            holidays=holidays,
+            schedule_dates=schedule_dates,
+        ),
+    )
+    assert res.status == "等待中", res.observed
+    assert "2026-12-29 08:45 TW" in res.observed

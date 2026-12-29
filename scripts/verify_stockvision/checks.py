@@ -53,6 +53,9 @@ ENSEMBLE_ERROR_CODES = (
     "formal_layer3_active8_ensemble_incomplete",
 )
 WAITING_STATUS = "等待中"
+# acceptPipelineL3Seal (worker/src/lib/pipelineL3SealAcceptance.ts) is the only writer of this reason. A
+# `waiting` row without it is a dispatched evening run whose completion callback never arrived.
+PREMARKET_WAIT_REASON = "awaiting_premarket"
 OFFICIAL_HOLIDAY_SCHEDULE_SOURCES = frozenset({
     "twse.openapi.holidaySchedule",
     "twse.rwd.holidaySchedule",
@@ -2296,6 +2299,24 @@ def check_ensemble_coverage(
                         "base_model_count": len(base_counts),
                     },
                 )
+
+        if raw_last_error.strip() != PREMARKET_WAIT_REASON:
+            return CheckResult(
+                index=9,
+                key="ensemble_coverage",
+                label="ensemble coverage",
+                status="FAIL",
+                observed=f"date={iso} pipeline=waiting(晚上流程未封存，不是等盤前) {counts_str}",
+                expected=expected_str,
+                evidence="已證實",
+                meta={
+                    "target_date": iso,
+                    "pipeline_status": "waiting",
+                    "reason": "evening_run_not_sealed",
+                    "ensemble_count": ensemble_count,
+                    "base_model_count": len(base_counts),
+                },
+            )
 
         expected_at, cal_note = compute_session_expected_completion_tw(
             resolved_date, repo_root=repo_root, runner=runner, env=env, cached=cache,

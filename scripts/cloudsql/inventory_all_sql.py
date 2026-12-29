@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
+import functools
 import hashlib
 import json
 import re
@@ -690,19 +692,53 @@ _TS_FUNC_RE = re.compile(
 )
 
 
-def _find_ts_enclosing_function(txt: str, offset: int) -> str:
+_TS_NON_FUNC_NAMES = frozenset({"if", "for", "while", "switch", "catch", "return", "new"})
+
+
+def _ts_func_name(m: re.Match[str]) -> str | None:
+    name = m.group(1) or m.group(2) or m.group(3)
+    return name if name and name not in _TS_NON_FUNC_NAMES else None
+
+
+@functools.lru_cache(maxsize=4)
+def _ts_function_index(txt: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """One scan per file: the end offset of every match, and the last function name seen up to it."""
+    ends: list[int] = []
+    names: list[str] = []
     best = "<module>"
-    best_pos = -1
-    for m in _TS_FUNC_RE.finditer(txt, 0, offset):
-        name = m.group(1) or m.group(2) or m.group(3)
-        if name and name not in ("if", "for", "while", "switch", "catch", "return", "new"):
-            if m.start() >= best_pos:
-                best = name
-                best_pos = m.start()
+    for m in _TS_FUNC_RE.finditer(txt):
+        best = _ts_func_name(m) or best
+        ends.append(m.end())
+        names.append(best)
+    return tuple(ends), tuple(names)
+
+
+def _find_ts_enclosing_function(txt: str, offset: int) -> str:
+    """Same answer as scanning `txt[0:offset]` from the start, without rescanning it for every statement.
+
+    Matches that end at or before `offset` are the same in both scans; only the tail after the last one can
+    differ (a match cut off by `offset`), so that tail is scanned again with the original bound.
+    """
+    ends, names = _ts_function_index(txt)
+    k = bisect.bisect_right(ends, offset)
+    best, pos = (names[k - 1], ends[k - 1]) if k else ("<module>", 0)
+    for m in _TS_FUNC_RE.finditer(txt, pos, offset):
+        best = _ts_func_name(m) or best
     return best
 
 
 def _extract_ts_sql_literals(txt: str, rel_path: str = "<unknown>") -> list[tuple[str, str]]:
+    """See `_extract_ts_sql_literals_uncached`. The result depends only on the text and path, and every batch
+    catalog asks for the same files again, so one process parses each file version once."""
+    return list(_extract_ts_sql_literals_cached(txt, rel_path))
+
+
+@functools.lru_cache(maxsize=4096)
+def _extract_ts_sql_literals_cached(txt: str, rel_path: str) -> tuple[tuple[str, str], ...]:
+    return tuple(_extract_ts_sql_literals_uncached(txt, rel_path))
+
+
+def _extract_ts_sql_literals_uncached(txt: str, rel_path: str) -> list[tuple[str, str]]:
     """Fail-closed ECMAScript/TS lexer extracting SQL strings, template literals,
     `+` string concatenations, and `['...', '...'].join(...)` SQL arrays.
     Properly handles regex literals (`/"/g`), postfix non-null `!`, comments, and nested `${...}`.

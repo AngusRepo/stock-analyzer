@@ -17,6 +17,7 @@
 // was scored (score and expected_excess, the controller's r33_unscored test) and has a matured label. A pool
 // with an unscored name is a coverage_blocker day in the controller, so the whole day is left out here too.
 import { ehatFromPlanRow, type EhatReading, type PlanTargetRow } from './positionEhat'
+import { routedQueryFirst, type DualSqlSpec, type FlowRoutingContext } from './pgNativeRouting'
 
 export const DRAWDOWN_SNAPSHOTS_SQL = `
   SELECT date, total_value, sharpe_30d FROM paper_daily_snapshots WHERE account_id = ? ORDER BY date ASC`
@@ -24,6 +25,14 @@ export const DRAWDOWN_SNAPSHOTS_SQL = `
 export const BACKTEST_REFERENCE_SQL = `
   SELECT id, run_date, strategy, timerange, total_trades, max_drawdown
     FROM backtest_results ORDER BY run_date DESC, created_at DESC, id DESC LIMIT 1`
+
+export const BACKTEST_REFERENCE_DUAL_SQL: DualSqlSpec = {
+  id: 'research.drawdown_check.backtest_reference',
+  d1Sql: BACKTEST_REFERENCE_SQL,
+  pgSql:
+    'SELECT id, run_date, strategy, timerange, total_trades, max_drawdown ' +
+    'FROM research.backtest_results ORDER BY run_date DESC, created_at DESC NULLS LAST, id DESC LIMIT 1',
+}
 
 export const MONTE_CARLO_REFERENCE_SQL = `
   WITH m AS (SELECT * FROM monte_carlo_results WHERE source = 'paper' ORDER BY run_date DESC, created_at DESC, id DESC LIMIT 1)
@@ -33,6 +42,19 @@ export const MONTE_CARLO_REFERENCE_SQL = `
          CASE WHEN json_valid(raw_distribution) THEN json_extract(raw_distribution, '$.source_provenance.source_first_date') END AS source_first_date,
          CASE WHEN json_valid(raw_distribution) THEN json_extract(raw_distribution, '$.source_provenance.source_last_date') END AS source_last_date
     FROM m`
+
+export const MONTE_CARLO_REFERENCE_DUAL_SQL: DualSqlSpec = {
+  id: 'research.drawdown_check.monte_carlo_reference',
+  d1Sql: MONTE_CARLO_REFERENCE_SQL,
+  pgSql:
+    "WITH m AS (SELECT * FROM research.monte_carlo_results WHERE source = 'paper' ORDER BY run_date DESC, created_at DESC NULLS LAST, id DESC LIMIT 1) " +
+    'SELECT id, run_date, source, n_simulations, n_trades, mdd_95th, ' +
+    "CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.simulation_method') END AS simulation_method, " +
+    "CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.return_semantics') END AS return_semantics, " +
+    "CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.source_provenance.source_first_date') END AS source_first_date, " +
+    "CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.source_provenance.source_last_date') END AS source_last_date " +
+    'FROM m',
+}
 
 /** Recent buys with the L4 plan they executed (binds: account, limit). */
 export const ENTRY_BUYS_SQL = `
@@ -433,11 +455,26 @@ export async function loadOwnTradeCalibration(dbs: DrawdownCheckDatabases, input
 
 export async function loadDrawdownCheck(dbs: DrawdownCheckDatabases, input: { accountId: number; today: string;
   heldSymbols: Set<string>; closed: (date: string) => Promise<boolean>; poolStore?: PoolMeanStore;
-  sharpeThreshold?: number | null }): Promise<DrawdownCheckResponse> {
+  sharpeThreshold?: number | null; routing: FlowRoutingContext | null }): Promise<DrawdownCheckResponse> {
+  const routingMissing = input.routing === null
   const [snapshots, backtest, monteCarlo] = await Promise.all([
     dbs.paper.prepare(DRAWDOWN_SNAPSHOTS_SQL).bind(input.accountId).all<SnapshotRow>(),
-    dbs.research.prepare(BACKTEST_REFERENCE_SQL).bind().first<BacktestReferenceRow>().catch(() => undefined),
-    dbs.research.prepare(MONTE_CARLO_REFERENCE_SQL).bind().first<MonteCarloReferenceRow>().catch(() => undefined),
+    routingMissing
+      ? Promise.resolve(undefined)
+      : routedQueryFirst<BacktestReferenceRow>({
+          domain: 'research',
+          db: dbs.research as unknown as D1Database,
+          routing: input.routing!,
+          sql: BACKTEST_REFERENCE_DUAL_SQL,
+        }).catch(() => undefined),
+    routingMissing
+      ? Promise.resolve(undefined)
+      : routedQueryFirst<MonteCarloReferenceRow>({
+          domain: 'research',
+          db: dbs.research as unknown as D1Database,
+          routing: input.routing!,
+          sql: MONTE_CARLO_REFERENCE_DUAL_SQL,
+        }).catch(() => undefined),
   ])
   let ownTrades: DrawdownCheckResponse['own_trades']
   try {
@@ -452,8 +489,12 @@ export async function loadDrawdownCheck(dbs: DrawdownCheckDatabases, input: { ac
     drawdown: drawdownFromSnapshots(snapshotRows),
     rolling_sharpe: rollingSharpeFromSnapshots(snapshotRows, input.sharpeThreshold),
     references: {
-      backtest_mdd: backtest === undefined ? { status: 'missing', key: 'backtest_mdd', reason: 'backtest_query_failed' } : backtestReference(backtest),
-      mc_p95: monteCarlo === undefined ? { status: 'missing', key: 'mc_p95', reason: 'monte_carlo_query_failed' } : monteCarloReference(monteCarlo),
+      backtest_mdd: backtest === undefined
+        ? { status: 'missing', key: 'backtest_mdd', reason: routingMissing ? 'research_routing_unavailable' : 'backtest_query_failed' }
+        : backtestReference(backtest),
+      mc_p95: monteCarlo === undefined
+        ? { status: 'missing', key: 'mc_p95', reason: routingMissing ? 'research_routing_unavailable' : 'monte_carlo_query_failed' }
+        : monteCarloReference(monteCarlo),
     },
     own_trades: ownTrades,
   }

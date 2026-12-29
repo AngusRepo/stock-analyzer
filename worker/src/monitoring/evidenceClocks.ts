@@ -2,6 +2,12 @@
  * main Worker's own (shadowAClockFromRows, summarizeRfs, executionParityClockFromRows).
  * Not served (they SCAN today, see the P3 report): RFS cohort totals and matured outcomes. */
 import { executionParityClockFromRows, shadowAClockFromRows, type EvidenceClock, type IntentRow } from '../lib/shadowEvidenceClocks'
+import {
+  freezeFlowRouting,
+  routedQueryAll,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from '../lib/pgNativeRouting'
 import { summarizeRfs, type RfsSummary } from '../lib/rfsSparseClock'
 import { STRATEGY_ROUTE_CHALLENGER_VERSION } from '../lib/strategyRouteCalibration'
 import { addDays, type MonitoringEnv } from './env'
@@ -52,16 +58,35 @@ async function rfsClock(learning: D1Database, paper: D1Database): Promise<Eviden
   }
 }
 
+export const MONITORING_EXECUTION_PARITY_INTENTS_SQL: DualSqlSpec = {
+  id: 'exec.monitoring_clock.intents_since',
+  d1Sql: `SELECT trade_date, symbol, lower(side) AS side, status FROM broker_execution_intents
+      WHERE trade_date >= ?`,
+  pgSql:
+    'SELECT trade_date, symbol, LOWER(side) AS side, status ' +
+    'FROM execution.broker_execution_intents WHERE trade_date >= $1',
+}
+
 /** No ORDER BY (the parity judgment is order-free; a sort would bill every row twice). */
-async function executionParityClock(paper: D1Database, execution: D1Database, nowMs: number): Promise<EvidenceClock> {
+async function executionParityClock(
+  paper: D1Database,
+  execution: D1Database,
+  nowMs: number,
+  routing: FlowRoutingContext,
+): Promise<EvidenceClock> {
   const since = addDays(new Date(nowMs).toISOString().slice(0, 10), -30)
-  const [paperResult, realResult] = await Promise.all([
+  const [paperResult, realRows] = await Promise.all([
     paper.prepare(`SELECT trade_date, symbol, lower(side) AS side, status FROM paper_order_intents
       WHERE trade_date >= ?`).bind(since).all<IntentRow>(),
-    execution.prepare(`SELECT trade_date, symbol, lower(side) AS side, status FROM broker_execution_intents
-      WHERE trade_date >= ?`).bind(since).all<IntentRow>(),
+    routedQueryAll<IntentRow>({
+      domain: 'execution',
+      db: execution,
+      routing,
+      sql: MONITORING_EXECUTION_PARITY_INTENTS_SQL,
+      params: [since],
+    }),
   ])
-  return executionParityClockFromRows(paperResult.results ?? [], realResult.results ?? [])
+  return executionParityClockFromRows(paperResult.results ?? [], realRows)
 }
 
 function unavailable(mechanism: EvidenceClock['mechanism'], label: string, governance: EvidenceClock['governance'], error: unknown): EvidenceClock {
@@ -72,11 +97,20 @@ function unavailable(mechanism: EvidenceClock['mechanism'], label: string, gover
   }
 }
 
-export async function evidenceClocksReport(env: MonitoringEnv, nowMs: number) {
+export async function evidenceClocksReport(
+  env: MonitoringEnv,
+  nowMs: number,
+  flowRouting?: FlowRoutingContext,
+) {
+  const executionRoutingPromise = flowRouting
+    ? Promise.resolve(flowRouting)
+    : freezeFlowRouting(env, ['execution'])
   const clocks = await Promise.all([
     shadowAClock(env.LEARNING_DB).catch((error) => unavailable('shadow_a', 'Shadow A route comparison', 'comparison_only', error)),
     rfsClock(env.LEARNING_DB, env.PAPER_DB).catch((error) => unavailable('rfs_allocator', 'RFS allocator comparison', 'comparison_only', error)),
-    executionParityClock(env.PAPER_DB, env.EXECUTION_DB, nowMs).catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
+    executionRoutingPromise
+      .then((routing) => executionParityClock(env.PAPER_DB, env.EXECUTION_DB, nowMs, routing))
+      .catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
   ])
   return {
     schema_version: 'shadow-evidence-clocks-v1', production_effect: false,

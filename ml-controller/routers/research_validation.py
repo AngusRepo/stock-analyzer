@@ -8,14 +8,15 @@ import logging
 import re
 import uuid
 import anyio
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from services.d1_domain_client import DomainD1Client, D1DataDomain
+from services.pg_native_routing import flow_routing_dependency
 from services.research_trial_ledger import verified_rows, search_inventory, checksum, observation, append
 from services.research_validation import robustness_report, bundle, bundle_drift, causal_replay_audit, execution_component
 from services.worker_config_client import worker_fetch
 
-router=APIRouter(prefix='/research_validation',tags=['research_validation'])
+router=APIRouter(prefix='/research_validation',tags=['research_validation'],dependencies=[Depends(flow_routing_dependency(('research',)))])
 logger=logging.getLogger(__name__)
 
 

@@ -158,6 +158,94 @@ def _pbo_attempt_identity(payload: dict) -> tuple[str, str]:
     return f"pbo-attempt-v1-{digest}", provenance_json
 
 
+from services.pg_native_routing import (
+    DualSql,
+    routed_async_execute_bool,
+    routed_async_query,
+)
+
+PBO_ATTEMPT_INSERT_SQL = DualSql(
+    statement_id="research.pbo.insert_attempt_receipt",
+    d1_sql="""INSERT OR IGNORE INTO pbo_attempt_receipts
+           (attempt_id, run_date, source, status, n_partitions, observed_trades,
+            required_trades, source_provenance_json, pbo_result_id, production_effect)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+    pg_sql=(
+        "INSERT INTO research.pbo_attempt_receipts "
+        "(attempt_id, run_date, source, status, n_partitions, observed_trades, "
+        "required_trades, source_provenance_json, pbo_result_id, production_effect) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0) "
+        "ON CONFLICT DO NOTHING"
+    ),
+)
+
+PBO_ATTEMPT_READBACK_SQL = DualSql(
+    statement_id="research.pbo.readback_attempt_receipt",
+    d1_sql="""SELECT attempt_id, run_date, source, status, n_partitions, observed_trades,
+                  required_trades, source_provenance_json, pbo_result_id, production_effect
+             FROM pbo_attempt_receipts WHERE attempt_id = ? LIMIT 1""",
+    pg_sql=(
+        "SELECT attempt_id, run_date, source, status, n_partitions, observed_trades, "
+        "required_trades, source_provenance_json, pbo_result_id, production_effect "
+        "FROM research.pbo_attempt_receipts WHERE attempt_id = $1 LIMIT 1"
+    ),
+)
+
+PBO_BACKTEST_BY_DATE_SQL = DualSql(
+    statement_id="research.pbo.backtest_by_date",
+    d1_sql="""SELECT id, run_date, created_at, raw_results FROM backtest_results
+                   WHERE run_date = ?
+                     AND strategy = 'replay_mode_b'
+                   ORDER BY created_at DESC LIMIT 1""",
+    pg_sql=(
+        "SELECT id, run_date, created_at, raw_results FROM research.backtest_results "
+        "WHERE run_date = $1 AND strategy = 'replay_mode_b' "
+        "ORDER BY created_at DESC NULLS LAST LIMIT 1"
+    ),
+)
+
+PBO_FIND_EXISTING_SQL = DualSql(
+    statement_id="research.pbo.find_existing",
+    d1_sql="""SELECT id, raw_details
+                   FROM pbo_results
+                   WHERE run_date = ? AND source = ?
+                   LIMIT 1""",
+    pg_sql=(
+        "SELECT id, raw_details FROM research.pbo_results "
+        "WHERE run_date = $1 AND source = $2 LIMIT 1"
+    ),
+)
+
+PBO_INSERT_IGNORE_SQL = DualSql(
+    statement_id="research.pbo.insert_ignore",
+    d1_sql="""INSERT OR IGNORE INTO pbo_results
+                       (run_date, source, n_partitions, n_combinations, n_trades,
+                        pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation,
+                        go_live_verdict, verdict_reason, raw_details)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+    pg_sql=(
+        "INSERT INTO research.pbo_results "
+        "(run_date, source, n_partitions, n_combinations, n_trades, "
+        "pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation, "
+        "go_live_verdict, verdict_reason, raw_details) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) "
+        "ON CONFLICT DO NOTHING"
+    ),
+)
+
+PBO_READBACK_INSERTED_SQL = DualSql(
+    statement_id="research.pbo.readback_inserted",
+    d1_sql="""SELECT id, raw_details
+                           FROM pbo_results
+                           WHERE run_date = ? AND source = ?
+                           LIMIT 1""",
+    pg_sql=(
+        "SELECT id, raw_details FROM research.pbo_results "
+        "WHERE run_date = $1 AND source = $2 LIMIT 1"
+    ),
+)
+
+
 async def persist_pbo_attempt_receipt(
     client: httpx.AsyncClient,
     *,
@@ -182,12 +270,10 @@ async def persist_pbo_attempt_receipt(
         "pbo_result_id": int(pbo_result_id) if pbo_result_id is not None else None,
     }
     attempt_id, provenance_json = _pbo_attempt_identity(payload)
-    inserted = await _d1_exec(
-        client,
-        """INSERT OR IGNORE INTO pbo_attempt_receipts
-           (attempt_id, run_date, source, status, n_partitions, observed_trades,
-            required_trades, source_provenance_json, pbo_result_id, production_effect)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+    inserted = await routed_async_execute_bool(
+        "research",
+        lambda sql, p=None: _d1_exec(client, sql, p, domain=D1DataDomain.RESEARCH),
+        PBO_ATTEMPT_INSERT_SQL,
         [
             attempt_id,
             run_date,
@@ -199,17 +285,14 @@ async def persist_pbo_attempt_receipt(
             provenance_json,
             payload["pbo_result_id"],
         ],
-        domain=D1DataDomain.RESEARCH,
     )
     if not inserted:
         return None
-    rows = await _d1_query(
-        client,
-        """SELECT attempt_id, run_date, source, status, n_partitions, observed_trades,
-                  required_trades, source_provenance_json, pbo_result_id, production_effect
-             FROM pbo_attempt_receipts WHERE attempt_id = ? LIMIT 1""",
+    rows = await routed_async_query(
+        "research",
+        lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+        PBO_ATTEMPT_READBACK_SQL,
         [attempt_id],
-        domain=D1DataDomain.RESEARCH,
     )
     if not rows:
         return None
@@ -658,14 +741,11 @@ async def run_pbo_analysis(
                     "error": "expected_run_date is required for backtest PBO evidence",
                     "status": "failed",
                 }
-            row = await _d1_query(
-                client,
-                """SELECT id, run_date, created_at, raw_results FROM backtest_results
-                   WHERE run_date = ?
-                     AND strategy = 'replay_mode_b'
-                   ORDER BY created_at DESC LIMIT 1""",
+            row = await routed_async_query(
+                "research",
+                lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+                PBO_BACKTEST_BY_DATE_SQL,
                 [expected_run_date],
-                domain=D1DataDomain.RESEARCH,
             )
             if not row or not row[0].get("raw_results"):
                 return {"error": f"No backtest results found for run_date={expected_run_date}", "status": "failed"}
@@ -856,14 +936,11 @@ async def run_pbo_analysis(
         pbo_result_id: int | None = None
         attempt_id: str | None = None
         if persist:
-            existing = await _d1_query(
-                client,
-                """SELECT id, raw_details
-                   FROM pbo_results
-                   WHERE run_date = ? AND source = ?
-                   LIMIT 1""",
+            existing = await routed_async_query(
+                "research",
+                lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+                PBO_FIND_EXISTING_SQL,
                 [evidence_run_date, source],
-                domain=D1DataDomain.RESEARCH,
             )
             if existing:
                 if str(existing[0].get("raw_details") or "") != raw_json:
@@ -877,30 +954,23 @@ async def run_pbo_analysis(
                 pbo_result_id = int(existing[0]["id"])
                 idempotent = True
             else:
-                success = await _d1_exec(
-                    client,
-                    """INSERT OR IGNORE INTO pbo_results
-                       (run_date, source, n_partitions, n_combinations, n_trades,
-                        pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation,
-                        go_live_verdict, verdict_reason, raw_details)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                success = await routed_async_execute_bool(
+                    "research",
+                    lambda sql, p=None: _d1_exec(client, sql, p, domain=D1DataDomain.RESEARCH),
+                    PBO_INSERT_IGNORE_SQL,
                     [
                         evidence_run_date, source, pbo.n_partitions, pbo.n_combinations, pbo.n_trades,
                         pbo.pbo, pbo.n_oos_negative, pbo.oos_mean_return, pbo.is_mean_return,
                         pbo.degradation, pbo.go_live_verdict, pbo.verdict_reason,
                         raw_json,
                     ],
-                    domain=D1DataDomain.RESEARCH,
                 )
                 if success:
-                    inserted = await _d1_query(
-                        client,
-                        """SELECT id, raw_details
-                           FROM pbo_results
-                           WHERE run_date = ? AND source = ?
-                           LIMIT 1""",
+                    inserted = await routed_async_query(
+                        "research",
+                        lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+                        PBO_READBACK_INSERTED_SQL,
                         [evidence_run_date, source],
-                        domain=D1DataDomain.RESEARCH,
                     )
                     if inserted and str(inserted[0].get("raw_details") or "") == raw_json:
                         pbo_result_id = int(inserted[0]["id"])

@@ -630,7 +630,7 @@
     },
     {
       "file": "worker/src/lib/marketRiskMaterialization.ts",
-      "line": 24,
+      "line": 26,
       "verb": "INSERT OR REPLACE INTO",
       "table": "market_risk_stress_v2",
       "context": "W1",
@@ -653,7 +653,7 @@
     },
     {
       "file": "worker/src/lib/marketRiskMaterialization.ts",
-      "line": 86,
+      "line": 193,
       "verb": "INSERT OR REPLACE INTO",
       "table": "market_risk",
       "context": "W1",
@@ -676,7 +676,7 @@
     },
     {
       "file": "worker/src/lib/marketRiskMaterialization.ts",
-      "line": 111,
+      "line": 218,
       "verb": "INSERT OR REPLACE INTO",
       "table": "market_risk_quality_v1",
       "context": "W1",
@@ -819,7 +819,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5578,
+      "line": 5582,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -2122,7 +2122,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 115,
+      "line": 117,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -2377,7 +2377,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 633,
+      "line": 638,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -2400,7 +2400,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 51,
+      "line": 137,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",
@@ -2574,7 +2574,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 598,
+      "line": 599,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",

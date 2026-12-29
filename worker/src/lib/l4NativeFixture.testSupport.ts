@@ -30,7 +30,11 @@ export function l4NativeFixture() {
     dbs[domain]={prepare:statement,batch:async(statements:any[])=>{sql.exec('SAVEPOINT fixture_batch');try {const rows=[];for(const s of statements)rows.push(await s.run());sql.exec('RELEASE fixture_batch');return rows} catch(error) {sql.exec('ROLLBACK TO fixture_batch; RELEASE fixture_batch');throw error}}}
   }
   const cfg=withR33LossGuard(withSwingExit(buildChampionTradingConfig({position:{maxPositions:5}})))
-  const kvs=new Map([['trading:config',JSON.stringify(cfg)]])
+  const kvs=new Map([
+    ['trading:config',JSON.stringify(cfg)],
+    ['db:routing:v1:execution',JSON.stringify({mode:'d1_only'})],
+    ['db:routing:v1:research',JSON.stringify({mode:'d1_only'})],
+  ])
   const kv:any={get:async(k:string,type?:string)=>{const v=kvs.get(k) ?? null;return type==='json' && v!==null?JSON.parse(v):v},put:async(k:string,v:string)=>{kvs.set(k,v)},delete:async(k:string)=>{kvs.delete(k)},list:async(opts?:{prefix?:string})=>({keys:[...kvs.keys()].filter(k=>!opts?.prefix||k.startsWith(opts.prefix)).map(name=>({name})),list_complete:true})}
   const env:any={DB:dbs.core,KV:kv,MULTI_D1_ACTIVE_DOMAINS:domains.join(','),MULTI_D1_STRICT:'true'}
   const artifacts=new Map<string,string>()

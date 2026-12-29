@@ -4343,6 +4343,9 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       strategyOofReturns,
     )
     const { loadPromotedStrategyRouteCalibration } = await import('./strategyRouteCalibration')
+    const researchRouting = monthlyRevenue.evidenceMode === 'live_current'
+      ? await (await import('./pgNativeRouting')).freezeFlowRouting(env, ['research'])
+      : undefined
     const [strategyPortfolioMetrics, strategySimilarityEvidence, runtimeTeacherEvidence, previousL15SlateLoad, promotedRouteCalibrationLoad] = await Promise.all([
       loadStrategyPortfolioMetricOverrides(databaseForDataDomain(env, 'learning'), {
         // Intentional (board#658 / Wei 12/13 AQ Q3): L1.5 portfolio metric overrides follow the
@@ -4353,6 +4356,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
         evidenceMode: monthlyRevenue.evidenceMode,
         minSamples: 5,
         knownStrategyIds: specs.map((spec: any) => String(spec.id || '').trim()).filter(Boolean),
+        routing: researchRouting,
       }),
       loadL125StrategySimilarityGraphEvidence(env, strategySimilarityPayload, endDate),
       loadRuntimeTeacherEvidence(

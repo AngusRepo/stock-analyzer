@@ -112,9 +112,13 @@ def test_gateway_control_plane_reads_import_inside_image_layout(tmp_path: Path) 
                            "CF_API_TOKEN": "test", "CF_ACCOUNT_ID": "test", "CF_KV_NAMESPACE_ID": "test"})
         from services import d1_client, kv_client
         d1_client._post = lambda body, timeout=0, database_id=None: {"result": [{"results": [{"n": 0}]}]}
-        kv_client._get_remote = lambda key, timeout=0, strict=False: '{"system": {}}'
+        kv_client._get_remote = lambda key, timeout=0, strict=False: (
+            '{"mode": "d1_only"}' if key == "db:routing:v1:execution" else '{"system": {}}'
+        )
         from services.broker_execution_repository import D1BrokerExecutionRepository
-        assert D1BrokerExecutionRepository().daily_side_order_count("2026-11-30", "sell") == 0
+        from services.pg_native_routing import flow_routing_scope, freeze_flow_routing
+        with flow_routing_scope(freeze_flow_routing(["execution"])):
+            assert D1BrokerExecutionRepository().daily_side_order_count("2026-11-30", "sell") == 0
         from services.finlab_execution_shadow_service import _default_risk_loader
         assert _default_risk_loader() == {"system": {}}
         print("ok")

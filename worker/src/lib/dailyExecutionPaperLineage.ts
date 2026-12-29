@@ -4,10 +4,57 @@ import { writeEvidenceArtifact, type EvidenceArtifactManifest } from './artifact
 import {
   activeDataDomains, databaseForDataDomain, MULTI_D1_STRICT_ROUTING_READY,
 } from './dataDomainRegistry'
+import {
+  freezeFlowRouting,
+  routedQueryFirst,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
 
 export const DAILY_EXECUTION_PAPER_LINEAGE_SCHEMA_VERSION = 'daily-execution-paper-lineage-v1'
 
+export const EXECUTION_LINEAGE_INTENTS_COUNT_SQL: DualSqlSpec = {
+  id: 'exec.lineage.intents_count',
+  d1Sql: 'SELECT COUNT(*) count FROM broker_execution_intents WHERE trade_date=?',
+  pgSql: 'SELECT COUNT(*) AS count FROM execution.broker_execution_intents WHERE trade_date = $1',
+}
+
+export const EXECUTION_LINEAGE_EVENTS_COUNT_SQL: DualSqlSpec = {
+  id: 'exec.lineage.events_count',
+  d1Sql: `
+      SELECT COUNT(*) count
+        FROM broker_execution_events
+       WHERE date(event_time)=date(?) OR date(received_at)=date(?)
+    `,
+  pgSql:
+    'SELECT COUNT(*) AS count FROM execution.broker_execution_events ' +
+    'WHERE sv_compat.sqlite_date(event_time) = sv_compat.sqlite_date($1::text) ' +
+    'OR sv_compat.sqlite_date(received_at) = sv_compat.sqlite_date($2::text)',
+}
+
 type CountResult = { count: number | string | null }
+
+async function countExecutionRows(
+  db: D1Database | undefined,
+  sql: DualSqlSpec,
+  routing: FlowRoutingContext,
+  ...binds: unknown[]
+): Promise<number | null> {
+  if (!db && routing.getEngine('execution') !== 'pg') return null
+  try {
+    const row = await routedQueryFirst<CountResult>({
+      domain: 'execution',
+      db: db as D1Database,
+      routing,
+      sql,
+      params: binds,
+    })
+    return Math.max(0, Number(row?.count ?? 0))
+  } catch (error) {
+    if (/no such table/i.test(String(error))) return null
+    throw error
+  }
+}
 
 async function countRows(db: D1Database | undefined, sql: string, ...binds: unknown[]): Promise<number | null> {
   if (!db) return null
@@ -39,7 +86,9 @@ export interface DailyExecutionPaperClosureResult {
 export async function writeDailyExecutionPaperClosureArtifacts(
   env: Bindings,
   businessDate: string,
+  flowRouting?: FlowRoutingContext,
 ): Promise<DailyExecutionPaperClosureResult> {
+  const executionRouting = flowRouting ?? await freezeFlowRouting(env, ['execution'])
   const activeDomains = [...activeDataDomains(env)].sort()
   const canonicalPaperDb = databaseForDataDomain(env, 'paper')
   const [
@@ -49,12 +98,8 @@ export async function writeDailyExecutionPaperClosureArtifacts(
     splitPaperEvents,
     snapshot,
   ] = await Promise.all([
-    countRows(env.EXECUTION_DB, 'SELECT COUNT(*) count FROM broker_execution_intents WHERE trade_date=?', businessDate),
-    countRows(env.EXECUTION_DB, `
-      SELECT COUNT(*) count
-        FROM broker_execution_events
-       WHERE date(event_time)=date(?) OR date(received_at)=date(?)
-    `, businessDate, businessDate),
+    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_INTENTS_COUNT_SQL, executionRouting, businessDate),
+    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_EVENTS_COUNT_SQL, executionRouting, businessDate, businessDate),
     countRows(env.PAPER_DB, 'SELECT COUNT(*) count FROM paper_orders WHERE date(created_at)=date(?)', businessDate),
     countRows(env.PAPER_DB, 'SELECT COUNT(*) count FROM paper_execution_events WHERE trade_date=?', businessDate),
     paperSnapshot(canonicalPaperDb, businessDate),
@@ -125,7 +170,9 @@ export async function writeDailyExecutionPaperClosureArtifacts(
 export async function ensureDailyExecutionPaperClosureArtifacts(
   env: Bindings,
   businessDate: string,
+  flowRouting?: FlowRoutingContext,
 ): Promise<{ status: 'reused' | 'written'; business_date: string; execution_ready: boolean; paper_ready: boolean }> {
+  const executionRouting = flowRouting ?? await freezeFlowRouting(env, ['execution'])
   const canonicalPaperDb = databaseForDataDomain(env, 'paper')
   const snapshot = await canonicalPaperDb.prepare(`
     SELECT COUNT(*) count FROM paper_daily_snapshots WHERE date=? AND account_id=?
@@ -154,6 +201,6 @@ export async function ensureDailyExecutionPaperClosureArtifacts(
     return { status: 'reused', business_date: businessDate, execution_ready: true, paper_ready: true }
   }
 
-  await writeDailyExecutionPaperClosureArtifacts(env, businessDate)
+  await writeDailyExecutionPaperClosureArtifacts(env, businessDate, executionRouting)
   return { status: 'written', business_date: businessDate, execution_ready: true, paper_ready: true }
 }

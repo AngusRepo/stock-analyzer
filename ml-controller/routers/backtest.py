@@ -11,9 +11,11 @@ import json
 import hashlib
 import logging
 import os
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from typing import Optional
+
+from services.pg_native_routing import DualSql, flow_routing_dependency, routed_async_query
 
 from services.monte_carlo_service import run_monte_carlo_mdd
 from services.pbo_service import run_pbo_analysis, persist_pbo_attempt_receipt
@@ -48,6 +50,47 @@ from services.backtest_engine import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/backtest", tags=["backtest"])
+_RESEARCH_ROUTING_DEP = [Depends(flow_routing_dependency(("research",)))]
+
+RECONCILE_BACKTEST_BY_DATE_SQL = DualSql(
+    statement_id="research.reconcile.backtest_by_date",
+    d1_sql="""SELECT id, total_trades, raw_results, created_at
+                 FROM backtest_results
+                WHERE run_date = ? AND strategy = 'replay_mode_b'
+                ORDER BY created_at DESC LIMIT 1""",
+    pg_sql=(
+        "SELECT id, total_trades, raw_results, created_at "
+        "FROM research.backtest_results "
+        "WHERE run_date = $1 AND strategy = 'replay_mode_b' "
+        "ORDER BY created_at DESC NULLS LAST LIMIT 1"
+    ),
+)
+RECONCILE_MC_BY_DATE_SQL = DualSql(
+    statement_id="research.reconcile.mc_by_date",
+    d1_sql="""SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at
+                 FROM monte_carlo_results
+                WHERE run_date = ? AND source IN ('paper', 'backtest')
+                ORDER BY created_at DESC""",
+    pg_sql=(
+        "SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at "
+        "FROM research.monte_carlo_results "
+        "WHERE run_date = $1 AND source IN ('paper', 'backtest') "
+        "ORDER BY created_at DESC NULLS LAST"
+    ),
+)
+RECONCILE_PBO_BY_DATE_SQL = DualSql(
+    statement_id="research.reconcile.pbo_by_date",
+    d1_sql="""SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at
+                 FROM pbo_results
+                WHERE run_date = ? AND source = 'backtest'
+                ORDER BY created_at DESC LIMIT 1""",
+    pg_sql=(
+        "SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at "
+        "FROM research.pbo_results "
+        "WHERE run_date = $1 AND source = 'backtest' "
+        "ORDER BY created_at DESC NULLS LAST LIMIT 1"
+    ),
+)
 BACKTEST_RESEARCH_JOB_NAME = (
     os.environ.get("BACKTEST_RESEARCH_JOB_NAME")
     or os.environ.get("OPTUNA_JOB_NAME")
@@ -176,7 +219,7 @@ class WeeklyBacktestEvidenceReconciliationRequest(BaseModel):
     pbo_partitions: int = Field(default=10, ge=4, le=20)
 
 
-@router.post("/research-bundle/reconcile")
+@router.post("/research-bundle/reconcile", dependencies=_RESEARCH_ROUTING_DEP)
 async def reconcile_weekly_backtest_research_bundle(
     req: WeeklyBacktestEvidenceReconciliationRequest = Body(...),
 ):
@@ -189,32 +232,23 @@ async def reconcile_weekly_backtest_research_bundle(
         return {"status": "error", "error": "httpx not installed"}
 
     async with httpx.AsyncClient() as client:
-        backtest_rows = await _d1_query(
-            client,
-            """SELECT id, total_trades, raw_results, created_at
-                 FROM backtest_results
-                WHERE run_date = ? AND strategy = 'replay_mode_b'
-                ORDER BY created_at DESC LIMIT 1""",
+        backtest_rows = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            RECONCILE_BACKTEST_BY_DATE_SQL,
             [req.run_date],
-            domain=D1DataDomain.RESEARCH,
         )
-        mc_rows = await _d1_query(
-            client,
-            """SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at
-                 FROM monte_carlo_results
-                WHERE run_date = ? AND source IN ('paper', 'backtest')
-                ORDER BY created_at DESC""",
+        mc_rows = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            RECONCILE_MC_BY_DATE_SQL,
             [req.run_date],
-            domain=D1DataDomain.RESEARCH,
         )
-        pbo_rows = await _d1_query(
-            client,
-            """SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at
-                 FROM pbo_results
-                WHERE run_date = ? AND source = 'backtest'
-                ORDER BY created_at DESC LIMIT 1""",
+        pbo_rows = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            RECONCILE_PBO_BY_DATE_SQL,
             [req.run_date],
-            domain=D1DataDomain.RESEARCH,
         )
 
     if not backtest_rows:
@@ -394,7 +428,7 @@ async def reconcile_weekly_backtest_research_bundle(
     }
 
 
-@router.post("/run")
+@router.post("/run", dependencies=_RESEARCH_ROUTING_DEP)
 async def trigger_backtest(
     run_date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
 ):
@@ -414,7 +448,7 @@ async def trigger_backtest(
         return {"status": "error", "error": str(e)}
 
 
-@router.post("/monte-carlo")
+@router.post("/monte-carlo", dependencies=_RESEARCH_ROUTING_DEP)
 async def trigger_monte_carlo(
     n: int = Query(default=1000, ge=100, le=10000, description="Number of simulations"),
     source: str = Query(default="paper", pattern="^(paper|backtest)$",
@@ -528,7 +562,7 @@ class HistoricalWeeklyReplayRequest(BaseModel):
     pbo_partitions: int = Field(default=10, ge=4, le=20)
 
 
-@router.post("/historical-weekly-replay")
+@router.post("/historical-weekly-replay", dependencies=_RESEARCH_ROUTING_DEP)
 def post_historical_weekly_replay(req: HistoricalWeeklyReplayRequest = Body(...)):
     """Run frozen-snapshot Mode B + MC + PBO as comparison-only evidence."""
     try:
@@ -588,7 +622,7 @@ class AlphaEvidenceRequest(BaseModel):
     )
 
 
-@router.post("/alpha-evidence")
+@router.post("/alpha-evidence", dependencies=_RESEARCH_ROUTING_DEP)
 def post_alpha_evidence(req: AlphaEvidenceRequest = Body(...)):
     """Generate candidate-specific alpha evidence. Read-only: no D1/KV/promote writes."""
     logger.info("[AlphaEvidence] Running candidate-specific replay/MC/PBO")
@@ -770,7 +804,7 @@ def _trigger_replay_sync(req: ReplayRequest) -> dict:
         return {"status": "error", "error": str(e)}
 
 
-@router.post("/replay")
+@router.post("/replay", dependencies=_RESEARCH_ROUTING_DEP)
 async def trigger_replay(req: ReplayRequest = Body(...)):
     """
     Sprint 6a Mode A parameterized backtest replay.
@@ -891,7 +925,7 @@ async def trigger_diagnose(req: DiagnoseRequest = Body(...)):
         return {"status": "error", "error": str(e)}
 
 
-@router.post("/pbo")
+@router.post("/pbo", dependencies=_RESEARCH_ROUTING_DEP)
 async def trigger_pbo(
     partitions: int = Query(default=10, ge=4, le=20, description="Number of time partitions"),
     source: str = Query(default="backtest", pattern="^(paper|backtest)$",
@@ -940,7 +974,7 @@ async def trigger_pbo(
         return {"status": "error", "error": str(e)}
 
 
-@router.get("/promotion-gate")
+@router.get("/promotion-gate", dependencies=_RESEARCH_ROUTING_DEP)
 async def get_promotion_gate(
     source: str = Query(default="backtest", pattern="^(paper|backtest)$",
                         description="Risk source for Monte Carlo rows"),
@@ -964,7 +998,7 @@ async def get_promotion_gate(
         return {"status": "error", "error": str(e)}
 
 
-@router.post("/alpha-promotion-gate")
+@router.post("/alpha-promotion-gate", dependencies=_RESEARCH_ROUTING_DEP)
 async def post_alpha_promotion_gate(req: AlphaPromotionGateRequest = Body(...)):
     """
     Read-only alpha policy promotion gate.

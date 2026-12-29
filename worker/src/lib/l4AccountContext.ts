@@ -1,7 +1,7 @@
 import { getPrevTradingDay } from './paperMarketData'
 import { getAvailableCash, getSettlementDate, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { paperExecutionDate, privateL4ResearchAllowed, scopedPaperAccountId } from './paperExecutionScope'
+import { paperExecutionDate, paperExecutionNow, privateL4ResearchAllowed, scopedPaperAccountId } from './paperExecutionScope'
 import {
   decisionFees,
   getTradingConfig,
@@ -28,6 +28,9 @@ import {
   notifyTradingRestrictionEvidenceIncomplete,
   PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
   PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
+  readPremarketRestrictionsDeadlineState,
+  readPremarketRestrictionsHaltRecord,
+  recordPremarketRestrictionsHaltAndAlert,
   refreshPremarketOfficialRestrictions,
   type TradingRestrictionBuckets,
 } from './tradingRestrictions'
@@ -71,6 +74,7 @@ export async function captureL4AccountContext(
   let restrictionPolicy: TradingRestrictionBuckets | null = null
   let restrictionsUnavailable = false
   let restrictionsUnavailableReason: string | null = null
+  let restrictionsUnavailableCompleteness = 'READ_ERROR'
   if (isPremarketAllocationRead) {
     const allowOfficialRestrictionRefresh = !privateL4ResearchAllowed(env.KV)
       && (options?.refreshOfficialRestrictions ?? scopedPaperAccountId() === null)
@@ -90,18 +94,14 @@ export async function captureL4AccountContext(
       if (!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
         restrictionsUnavailable = true
         restrictionsUnavailableReason = restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness
-        await notifyTradingRestrictionEvidenceIncomplete(
-          env, todayTw, 'l4_account_context', restrictionsUnavailableReason, restrictionPolicy.evidenceStatus.completeness,
-        )
+        restrictionsUnavailableCompleteness = restrictionPolicy.evidenceStatus.completeness
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       restrictionsUnavailable = true
       restrictionsUnavailableReason = message
+      restrictionsUnavailableCompleteness = 'READ_ERROR'
       console.warn(`[L4AccountContext] trading restriction load failed: ${message}`)
-      await notifyTradingRestrictionEvidenceIncomplete(
-        env, todayTw, 'l4_account_context', message, 'READ_ERROR',
-      )
       restrictionPolicy = null
     }
   }
@@ -247,12 +247,46 @@ export async function captureL4AccountContext(
   const riskConfigOutage = riskConfigUnavailable(risk)
   const riskConfigOutageHoldOnly = riskConfigOutage && cb.targetExposurePct !== 0
   const holdOnly = unknownEHalt || riskConfigOutageHoldOnly
-  // SA #2 + SA 12/28 ruling: distinguish unreadable risk/restriction inputs from a genuine halt
-  // (e.g. black market or active killSwitch). Premarket controller refuses to seal a plan or
-  // `buys_halted` on unreadable risk/restriction data and retries under the same bounded rule,
-  // while intraday replan and fail-closed callers keep the fail-closed `risk_limits` contract.
+  // SA #2 + SA 12/28 + SA 12/29 rulings:
+  // - Distinguish unreadable risk/restriction inputs from a genuine halt (black market or killSwitch).
+  // - Before the configured trading-restriction deadline (default 08:30 TW), unreadable restrictions
+  //   mark `risk_data_unavailable` so premarket controller retries instead of sealing `buys_halted`.
+  // - At/after that deadline on a live normal day (never in privateL4ResearchAllowed paired eval),
+  //   treat TODAY ONLY as `buys_halted: true` (no `risk_data_unavailable` for restrictions) so L4
+  //   still publishes a formal plan with zero new buys and intact plan-driven exits, alerted once.
   const hasGenuineHalt = Boolean(cb.halt && !cb.dataUnavailable)
-  const restrictionsDataUnavailable = restrictionsUnavailable && !hasGenuineHalt
+  const isPrivateResearch = privateL4ResearchAllowed(env.KV)
+  const priorRestrictionsDeadlineHalt = isPremarketAllocationRead && !isPrivateResearch && !hasGenuineHalt
+    ? await readPremarketRestrictionsHaltRecord(env.KV, todayTw)
+    : null
+  let restrictionsDeadlineHalted = Boolean(priorRestrictionsDeadlineHalt)
+  let restrictionsDataUnavailable = false
+  if (restrictionsUnavailable) {
+    if (hasGenuineHalt) {
+      await notifyTradingRestrictionEvidenceIncomplete(
+        env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
+      )
+    } else {
+      const deadlineState = isPremarketAllocationRead && !isPrivateResearch
+        ? await readPremarketRestrictionsDeadlineState(env.KV, todayTw, paperExecutionNow())
+        : { past: false, deadlineTw: '08:30', deadlineMs: Number.NaN }
+      if (deadlineState.past && !isPrivateResearch) {
+        restrictionsDeadlineHalted = true
+        await recordPremarketRestrictionsHaltAndAlert(env, {
+          date: todayTw,
+          deadlineTw: deadlineState.deadlineTw,
+          caller: 'l4_account_context',
+          reason: restrictionsUnavailableReason ?? 'incomplete',
+          completeness: restrictionsUnavailableCompleteness,
+        })
+      } else {
+        restrictionsDataUnavailable = true
+        await notifyTradingRestrictionEvidenceIncomplete(
+          env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
+        )
+      }
+    }
+  }
   const riskDataUnavailable = Boolean(cb.halt && cb.dataUnavailable)
     || (riskConfigOutage && !hasGenuineHalt)
     || restrictionsDataUnavailable
@@ -292,7 +326,7 @@ export async function captureL4AccountContext(
     name_cap: nameCap,
     max_positions: cfg.position.maxPositions,
     min_trade_value: cfg.position.minPositionValue,
-    buys_halted: cb.halt || risk.system.killSwitch || holdOnly || restrictionsDataUnavailable,
+    buys_halted: cb.halt || risk.system.killSwitch || holdOnly || restrictionsDataUnavailable || restrictionsDeadlineHalted,
     max_per_sector: risk.position.maxPerSector,
     correlation_threshold: risk.position.correlationThreshold,
     correlation_window: risk.position.correlationWindow,

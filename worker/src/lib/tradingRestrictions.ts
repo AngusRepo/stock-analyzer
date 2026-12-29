@@ -6,6 +6,7 @@ import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { sendDiscordNotification } from './discordWebhook'
 import { listRecentTradingDays } from './l4UnfillableFeedback'
 import {
+  isPastPremarketRestrictionsDeadline,
   resolveDispositionPrecursorConfig,
   type ResolvedDispositionPrecursorConfig,
   type TradingConfig,
@@ -394,6 +395,127 @@ export async function notifyTradingRestrictionEvidenceIncomplete(
     // Dedup only a delivered alert, so a failed webhook is retried next round.
     if (sent) await env.KV?.put(dedupKey, detailReason, { expirationTtl: 86400 }).catch(() => {})
   }
+}
+
+export const PREMARKET_RESTRICTIONS_HALT_LABEL = '停牌名單讀不到，今天停買'
+
+export interface PremarketRestrictionsHaltRecord {
+  date: string
+  deadline_tw: string
+  triggered_at: string
+  caller: string
+  completeness: string
+  reason: string
+  label: string
+}
+
+/** Uses the `paper:` KV prefix so paired-nav private isolation allows reading/writing without mutating allowlists. */
+export function premarketRestrictionsHaltKvKey(date: string): string {
+  return `paper:premarket_restrictions_halt:${date}`
+}
+
+export async function readPremarketRestrictionsDeadlineState(
+  kv: KVNamespace | undefined,
+  tradeDate: string,
+  nowMs: number = paperExecutionNow(),
+): Promise<{ past: boolean; deadlineTw: string; deadlineMs: number }> {
+  const rawCfg = kv
+    ? await kv.get('trading:config', 'json').catch(() => null) as Pick<TradingConfig, 'premarket'> | null
+    : null
+  return isPastPremarketRestrictionsDeadline(tradeDate, nowMs, rawCfg)
+}
+
+export async function readPremarketRestrictionsHaltRecord(
+  kv: KVNamespace | undefined,
+  date: string,
+): Promise<PremarketRestrictionsHaltRecord | null> {
+  if (!kv) return null
+  try {
+    const raw = await kv.get(premarketRestrictionsHaltKvKey(date), 'json') as PremarketRestrictionsHaltRecord | null
+    if (!raw || raw.date !== date) return null
+    return {
+      ...raw,
+      label: typeof raw.label === 'string' && raw.label.trim() ? raw.label : PREMARKET_RESTRICTIONS_HALT_LABEL,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Card #1018 SA 12/29 ruling: when trading restrictions stay unreadable past the configured deadline
+ * (default 08:30 TW in trading:config.premarket.restrictionsDeadlineTw), treat TODAY ONLY as buys-halted
+ * so the formal plan still seals with zero new buys and intact plan-driven sells, emit ONE Discord alert
+ * across all premarket checkpoints, and expose the day-only homepage status without touching account halt state.
+ */
+export async function recordPremarketRestrictionsHaltAndAlert(
+  env: Partial<Bindings>,
+  params: {
+    date: string
+    deadlineTw: string
+    caller: string
+    reason: string
+    completeness?: string
+  },
+): Promise<{ alerted: boolean }> {
+  const detailReason = String(params.reason || 'unknown').slice(0, 240)
+  const completeness = params.completeness ?? 'READ_ERROR'
+  console.error(
+    `[TradingRestrictions] ${params.caller} deadline buy-halt (${params.date}, deadline=${params.deadlineTw}): completeness=${completeness} reason=${detailReason}`,
+  )
+  if (env.KV) {
+    const statusKey = premarketRestrictionsHaltKvKey(params.date)
+    const existing = await env.KV.get(statusKey).catch(() => null)
+    if (!existing) {
+      const record: PremarketRestrictionsHaltRecord = {
+        date: params.date,
+        deadline_tw: params.deadlineTw,
+        triggered_at: paperExecutionDate().toISOString(),
+        caller: params.caller,
+        completeness,
+        reason: detailReason,
+        label: PREMARKET_RESTRICTIONS_HALT_LABEL,
+      }
+      await env.KV.put(statusKey, JSON.stringify(record), { expirationTtl: 86400 }).catch(() => {})
+    }
+  }
+  await recordPaperExecutionEvent(env as Bindings, {
+    tradeDate: params.date,
+    side: 'buy',
+    eventType: 'paper_order',
+    status: 'warning',
+    reason: 'premarket_restrictions_deadline_buy_halt',
+    source: params.caller,
+    detail: {
+      trade_date: params.date,
+      deadline_tw: params.deadlineTw,
+      caller: params.caller,
+      completeness,
+      reason: detailReason,
+      label: PREMARKET_RESTRICTIONS_HALT_LABEL,
+    },
+  }).catch(() => {})
+  const dedupKey = `paper:alert:premarket_restrictions_deadline_halt:${params.date}`
+  let shouldSend = true
+  if (env.KV) {
+    try {
+      shouldSend = !(await env.KV.get(dedupKey))
+    } catch {
+      // KV unavailable: best-effort send alert anyway.
+    }
+  }
+  let alerted = false
+  if (shouldSend) {
+    const sent = await sendDiscordNotification(
+      env.DISCORD_WEBHOOK_URL,
+      `⚠️ [盤前停買] ${params.date} 超過停牌／處置名單等待期限（${params.deadlineTw}）仍無法讀取（${completeness}），今日當成停買處理：照常出計畫、新買歸零、賣出照計畫執行（${detailReason}）`,
+    )
+    if (sent) {
+      alerted = true
+      await env.KV?.put(dedupKey, detailReason, { expirationTtl: 86400 }).catch(() => {})
+    }
+  }
+  return { alerted }
 }
 
 export interface KvRestrictionFallbackFreshness {

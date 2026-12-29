@@ -10,6 +10,8 @@ import {
   formatPremarketMissingSourcesLabel,
   readPremarketMissingSourcesRecord,
 } from '../lib/premarketOptionalSources'
+import { readPremarketRestrictionsHaltRecord } from '../lib/tradingRestrictions'
+import { paperExecutionNow } from '../lib/paperExecutionScope'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
 import { loadCoreStockIdentitiesByIds, loadMarketPriceHistoryBySymbols } from '../lib/stockIdentityMarketBridge'
@@ -2685,20 +2687,33 @@ ml.get('/predict/:stockId', async (c) => {
 // Market Risk routes
 // ════════════════════════════════════════════════════════════════════════════
 
-async function attachPremarketStatusIfDegraded(env: Bindings, packet: Record<string, any>): Promise<Record<string, any>> {
-  const twToday = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-  const record = await readPremarketMissingSourcesRecord(env.KV, twToday)
-  if (!record) return packet
-  const label = formatPremarketMissingSourcesLabel(record.missing_sources)
-  if (!label) return packet
+export async function attachPremarketStatusIfDegraded(env: Bindings, packet: Record<string, any>): Promise<Record<string, any>> {
+  const twToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const [record, restrictionsHalt] = await Promise.all([
+    readPremarketMissingSourcesRecord(env.KV, twToday),
+    readPremarketRestrictionsHaltRecord(env.KV, twToday),
+  ])
+  const label = record ? formatPremarketMissingSourcesLabel(record.missing_sources) : null
+  if (!label && !restrictionsHalt) return packet
   return {
     ...packet,
     premarketStatus: {
-      date: record.date,
+      date: twToday,
       status: 'degraded',
-      missing_sources: record.missing_sources,
-      label,
-      deadline_tw: record.deadline_tw,
+      ...(record && label
+        ? {
+            missing_sources: record.missing_sources,
+            label,
+            deadline_tw: record.deadline_tw,
+          }
+        : {}),
+      ...(restrictionsHalt
+        ? {
+            restrictions_buy_halted: true,
+            restrictions_halt_label: restrictionsHalt.label,
+            restrictions_deadline_tw: restrictionsHalt.deadline_tw,
+          }
+        : {}),
     },
   }
 }

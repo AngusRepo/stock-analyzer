@@ -16,11 +16,13 @@ import { getTradingConfig, isPastPremarketOptionalSourcesDeadline } from './trad
 import type { PremarketWork } from './premarketEventChain'
 import { prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks } from './paperIntradayData'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
+import { paperAccountId, paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionScope'
 import {
   isTradingRestrictionEvidenceComplete,
   loadTradingRestrictionBuckets,
   notifyTradingRestrictionEvidenceIncomplete,
+  readPremarketRestrictionsDeadlineState,
+  recordPremarketRestrictionsHaltAndAlert,
 } from './tradingRestrictions'
 
 async function contextIdentity(env: Bindings, date: string): Promise<string> {
@@ -43,27 +45,47 @@ async function recordNoEntryPendingRun(env: Bindings, date: string, input: Recor
 }
 
 /** The L4 plan captures `buys_halted` and non-held restrictions once and keeps them for the day, so it must not be
- * dispatched on unreadable risk or trading-restriction data: same checks as captureL4AccountContext.
- * A genuine halt still dispatches (it is the decision). */
+ * dispatched on unreadable risk or trading-restriction data before the restriction wait deadline (default 08:30 TW).
+ * Past that deadline, unreadable trading restrictions switch to today-only buys-halted so the daily plan still seals
+ * with zero new buys and intact plan-driven exits. A genuine halt always dispatches (it is the decision). */
 async function assertPremarketRiskReadable(env: Bindings, date?: string): Promise<void> {
   const cb = await checkCircuitBreakersForDomains(env, await getTradingConfig(env.KV), env.KV, { newBuyScale: false })
   if (cb.halt && cb.dataUnavailable) throw new Error(
     `premarket_wait:risk_data_unavailable:${(cb.unavailableLayers ?? []).join(',') || 'risk'}:${(cb.reason ?? '').slice(0, 180)}`)
   if (date && !(cb.halt && !cb.dataUnavailable)) {
-    let restrictionPolicy
+    let failure: { reason: string; completeness: string } | null = null
     try {
-      restrictionPolicy = await loadTradingRestrictionBuckets(env, date, { refreshOfficialIfStale: false })
+      const restrictionPolicy = await loadTradingRestrictionBuckets(env, date, { refreshOfficialIfStale: false })
+      if (!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
+        failure = {
+          reason: restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness,
+          completeness: restrictionPolicy.evidenceStatus.completeness,
+        }
+      }
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      await notifyTradingRestrictionEvidenceIncomplete(env, date, 'premarket_pre_dispatch', reason, 'READ_ERROR')
-      throw new Error(`premarket_wait:trading_restrictions_unavailable:${reason.slice(0, 160)}`)
+      failure = {
+        reason: error instanceof Error ? error.message : String(error),
+        completeness: 'READ_ERROR',
+      }
     }
-    if (!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
-      const reason = restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness
+    if (failure) {
+      const deadlineState = !privateL4ResearchAllowed(env.KV)
+        ? await readPremarketRestrictionsDeadlineState(env.KV, date, paperExecutionNow())
+        : { past: false, deadlineTw: '08:30', deadlineMs: Number.NaN }
+      if (deadlineState.past && !privateL4ResearchAllowed(env.KV)) {
+        await recordPremarketRestrictionsHaltAndAlert(env, {
+          date,
+          deadlineTw: deadlineState.deadlineTw,
+          caller: 'premarket_pre_dispatch',
+          reason: failure.reason,
+          completeness: failure.completeness,
+        })
+        return
+      }
       await notifyTradingRestrictionEvidenceIncomplete(
-        env, date, 'premarket_pre_dispatch', reason, restrictionPolicy.evidenceStatus.completeness,
+        env, date, 'premarket_pre_dispatch', failure.reason, failure.completeness,
       )
-      throw new Error(`premarket_wait:trading_restrictions_unavailable:${reason.slice(0, 160)}`)
+      throw new Error(`premarket_wait:trading_restrictions_unavailable:${failure.reason.slice(0, 160)}`)
     }
   }
 }

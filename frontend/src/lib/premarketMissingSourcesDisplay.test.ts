@@ -8,8 +8,18 @@ test('Card #1018 SPEC §G.7: MarketHomePage and BotDashboard surface degraded pr
 
   assert.match(
     home,
+    /risk\?\.premarketStatus\?\.restrictions_halt_label[\s\S]{0,120}<StatusBadge tone="warn">\{risk\.premarketStatus\.restrictions_halt_label\}<\/StatusBadge>/,
+    'MarketHomePage must render a warn StatusBadge when premarketStatus.restrictions_halt_label is present',
+  )
+  assert.match(
+    home,
     /risk\?\.premarketStatus\?\.label[\s\S]{0,120}<StatusBadge tone="warn">盤前\{risk\.premarketStatus\.label\}<\/StatusBadge>/,
     'MarketHomePage must render a warn StatusBadge when premarketStatus.label is present',
+  )
+  assert.match(
+    bot,
+    /meta\?\.premarket_restrictions_halt_label[\s\S]{0,120}<StatusText tone="warn">\{meta\.premarket_restrictions_halt_label\}<\/StatusText>/,
+    'BotDashboard PendingBuyStateBadges must render a warn StatusText when premarket_restrictions_halt_label is present',
   )
   assert.match(
     bot,

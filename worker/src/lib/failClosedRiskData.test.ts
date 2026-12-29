@@ -11,11 +11,24 @@ import { checkP6Momentum, notifyP6RiskDataUnavailable } from './riskChecks/p6Mom
 import { expectedP6SnapshotDates, runPortfolioChecks } from './riskChain'
 import {
   OFFICIAL_KV_SNAPSHOT_DATE_KEY,
+  PREMARKET_RESTRICTIONS_HALT_LABEL,
   assertTradingRestrictionPromotionAuthority,
   evaluateKvRestrictionFallbackFreshness,
   loadTradingRestrictionBuckets,
   notifyTradingRestrictionEvidenceIncomplete,
+  premarketRestrictionsHaltKvKey,
+  readPremarketRestrictionsHaltRecord,
 } from './tradingRestrictions'
+import {
+  PREMARKET_CONFIG_DEFAULTS,
+  isPastPremarketRestrictionsDeadline,
+  resolvePremarketRestrictionsConfig,
+  validateTradingConfig,
+} from './tradingConfig'
+import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
+import { evaluateL4ExitDecision } from './paperExitTasks'
+import { publicMarketRisk } from './marketRiskPublic'
+import { attachPremarketStatusIfDegraded } from '../routes/other'
 import { loadRestrictedScreenerSymbols } from './marketScreener'
 import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
 import { checkS1KillSwitch } from './riskChecks/s1KillSwitch'
@@ -1372,6 +1385,339 @@ test('CR r4: a genuine halt still seals the daily plan (exits keep their target)
     })
     await withPaperExecutionScope(f.ports, () => work('allocate', { signal_date: '2026-09-11' }, async () => {}))
     assert.equal(dispatched, 1)
+  } finally {
+    f.close()
+  }
+})
+
+// ── SA 12/29 ruling (PR #998 r5): normal-day restriction wait deadline (default 08:30 TW in trading:config) ──
+
+async function seedBuyAndSellL4Plan(
+  f: ReturnType<typeof l4NativeFixture>,
+  opts: { signalDate?: string; buyWeight?: number; heldWeight?: number; heldTargetWeight?: number } = {},
+) {
+  const signalDate = opts.signalDate ?? '2026-09-11'
+  const buyWeight = opts.buyWeight ?? 0.2
+  const heldWeight = opts.heldWeight ?? 0.2
+  const heldTargetWeight = opts.heldTargetWeight ?? 0
+  const snapId = '0'.repeat(64)
+  const l3 = { artifact_id: 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
+  const modelChecksum = 'c'.repeat(64)
+  const regimeState = JSON.parse(f.kvs.get('market_regime_state')!)
+  const unsignedPlan: Record<string, unknown> = {
+    schema_version: 'l4-portfolio-plan-v1',
+    owner: 'l4_distribution',
+    execution_scope: 'paper',
+    account_id: 1,
+    signal_date: signalDate,
+    parent_plan_id: null,
+    policy_identity: 'b'.repeat(64),
+    model_checksum: modelChecksum,
+    l3_identity: l3,
+    hmm_lineage: hmmLineage(regimeState),
+    nav_at_decision: 1_000_000,
+    account_anchor: {
+      order_watermark: 0,
+      cash: 800_000,
+      positions: [{ symbol: '2317', shares: 1000 }],
+      settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+    },
+    weights: { '2317': heldTargetWeight, '2330': buyWeight },
+    targets: {
+      '2317': { weight: heldTargetWeight, current_weight: heldWeight, locked: false, expected_return_gross: -0.02 },
+      '2330': { weight: buyWeight, current_weight: 0, locked: false, expected_return_gross: 0.05 },
+    },
+    constraints: { exposure_cap: 0.8, name_cap: 0.25, min_weight: 0.03, max_positions: 5 },
+    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 2, preselection: false },
+    opb: { enabled: false, status: 'disabled', arm_id: 'base' },
+  }
+  const canonicalPayload = JSON.stringify(unsignedPlan)
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalPayload))
+  const planId = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('')
+  const plan = { ...unsignedPlan, plan_id: planId }
+  f.sqls.paper.prepare(`
+    INSERT OR IGNORE INTO allocation_context_manifests_v1 (
+      snapshot_id, signal_date, source_run_id, snapshot_kind, manifest_checksum,
+      cold_locator, payload_bytes, part_count, prospective, frozen_at
+    ) VALUES (?, ?, ?, 'allocation_context', ?, 'gs://bucket/snap', 100, 1, 1, ?)
+  `).run(snapId, signalDate, `fixture-${signalDate}`, snapId, `${signalDate}T14:00:00Z`)
+  f.sqls.paper.prepare(`
+    INSERT OR REPLACE INTO l4_portfolio_plans_v1 (plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
+    VALUES (?, 1, ?, ?, 1, ?, ?)
+  `).run(planId, signalDate, 'b'.repeat(64), snapId, JSON.stringify(plan))
+  f.sqls.paper.prepare('INSERT OR REPLACE INTO l4_portfolio_head_v1 (account_id, plan_id) VALUES (1, ?)').run(planId)
+  return planId
+}
+
+test('SA 12/29 config: trading:config.premarket.restrictionsDeadlineTw defaults to 08:30 TW, validates [06:45, 08:40], and overrides wait cutoff', () => {
+  const f = l4NativeFixture()
+  try {
+    assert.equal(PREMARKET_CONFIG_DEFAULTS.restrictionsDeadlineTw, '08:30')
+    assert.deepEqual(resolvePremarketRestrictionsConfig(null), {
+      restrictionsDeadlineTw: '08:30',
+      deadlineMinutes: 8 * 60 + 30,
+      fromKv: false,
+    })
+    assert.deepEqual(resolvePremarketRestrictionsConfig({ premarket: { restrictionsDeadlineTw: '08:20' } }), {
+      restrictionsDeadlineTw: '08:20',
+      deadlineMinutes: 8 * 60 + 20,
+      fromKv: true,
+    })
+    assert.equal(
+      isPastPremarketRestrictionsDeadline('2026-09-14', Date.parse('2026-09-14T08:29:59+08:00'), null).past,
+      false,
+    )
+    assert.equal(
+      isPastPremarketRestrictionsDeadline('2026-09-14', Date.parse('2026-09-14T08:30:00+08:00'), null).past,
+      true,
+    )
+    // Custom KV deadline 08:15 overrides default 08:30 (not hardcoded).
+    const custom = { premarket: { restrictionsDeadlineTw: '08:15' } }
+    assert.equal(isPastPremarketRestrictionsDeadline('2026-09-14', Date.parse('2026-09-14T08:14:59+08:00'), custom).past, false)
+    assert.equal(isPastPremarketRestrictionsDeadline('2026-09-14', Date.parse('2026-09-14T08:15:00+08:00'), custom).past, true)
+
+    // Validation bounds [06:45, 08:40]
+    assert.deepEqual(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '06:45' } }), [])
+    assert.deepEqual(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:40' } }), [])
+    assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '06:44' } }).length > 0)
+    assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:41' } }).length > 0)
+    assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '09:00' } }).length > 0)
+    assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: 'bad' } }).length > 0)
+    // Invalid KV falls back to default 08:30.
+    assert.deepEqual(resolvePremarketRestrictionsConfig({ premarket: { restrictionsDeadlineTw: '08:41' } }), {
+      restrictionsDeadlineTw: '08:30',
+      deadlineMinutes: 8 * 60 + 30,
+      fromKv: false,
+    })
+  } finally {
+    f.close()
+  }
+})
+
+test('SA 12/29 full lifecycle: before deadline waits & recovers to normal buys; past deadline halts today buys only, seals plan with sells executing, alerts once, shows homepage badge, ignores late recovery, and restores normal trading next day', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.sqls.paper.exec(fs.readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    setupReadyMarketRisk(f, '2026-09-11')
+    // Seed a held position 2317 (1000 shares @ 200 = 200k / 1M NAV = 20% weight) that today's plan wants to sell (target weight 0).
+    f.sqls.core.prepare(`INSERT OR IGNORE INTO stocks (id, symbol, name, market, in_current_watchlist) VALUES (1, '2330', '台積電', 'TWSE', 1), (2, '2317', '鴻海', 'TWSE', 1)`).run()
+    f.sqls.market.prepare(`INSERT OR REPLACE INTO stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES (1, '2026-09-11', 1000, 1010, 995, 1000, 1000, 100000), (2, '2026-09-11', 200, 202, 198, 200, 200, 100000)`).run()
+    f.sqls.paper.prepare(`UPDATE paper_accounts SET cash = 800000 WHERE id = 1`).run()
+    f.sqls.paper.prepare(`INSERT INTO paper_positions (account_id, symbol, shares, avg_cost, entry_date) VALUES (1, '2317', 1000, 190, '2026-09-01')`).run()
+
+    // Use custom KV deadline 08:25 to prove trading:config drives all 3 places (not hardcoded 08:30).
+    f.kvs.set('trading:config', JSON.stringify({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:25' } }))
+    const planIdDay1 = await seedBuyAndSellL4Plan(f, { signalDate: '2026-09-11', buyWeight: 0.2, heldWeight: 0.2, heldTargetWeight: 0 })
+    f.sqls.paper.prepare(`
+      INSERT INTO pending_buy_runs (id, trade_date, source_reco_date, status, debate_status, candidate_count)
+      VALUES (1, '2026-09-14', '2026-09-11', 'ready', 'skipped', 1)
+    `).run()
+
+    // ── Phase 1: BEFORE deadline (08:20 < 08:25) with unreadable restrictions -> all 3 places WAIT ──
+    f.ports.nowMs = Date.parse('2026-09-14T08:20:00+08:00')
+    f.sqls.market.exec('ALTER TABLE canonical_trading_restrictions RENAME TO restrictions_offline')
+    let dispatched = 0
+    const workDay1 = premarketWork(f.env, '2026-09-14', {
+      dispatchSinglePlan: async () => { dispatched++; return planIdDay1 },
+      recoverPaperMorningSetup: async () => 'preserved_existing_decision',
+    })
+    await withPaperExecutionScope(f.ports, async () => {
+      await assert.rejects(() => workDay1('allocate', { signal_date: '2026-09-11' }, async () => {}), /premarket_wait:trading_restrictions_unavailable/)
+      assert.equal(dispatched, 0)
+      const acctBefore = await captureL4AccountContext(f.env, '2026-09-11')
+      assert.equal((acctBefore as any).risk_data_unavailable, true, 'Place 2 must retry before deadline')
+      assert.deepEqual((acctBefore as any).risk_unavailable_layers, ['trading_restrictions'])
+      await assert.rejects(
+        () => finalizeSinglePlan(f.env, '2026-09-14', { plan_id: planIdDay1, signal_date: '2026-09-11', context_hash: 'a'.repeat(64) }),
+        /premarket_wait:trading_restrictions_unavailable/,
+      )
+    })
+    assert.equal(await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-14'), null, 'no halt badge before deadline')
+
+    // ── Phase 2: Recover BEFORE deadline (08:22 < 08:25) -> normal allocation & buys allowed ──
+    f.ports.nowMs = Date.parse('2026-09-14T08:22:00+08:00')
+    f.sqls.market.exec('ALTER TABLE restrictions_offline RENAME TO canonical_trading_restrictions')
+    const recoveredBefore = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
+    assert.equal((recoveredBefore as any).risk_data_unavailable, undefined)
+    assert.equal(recoveredBefore.risk_limits.buys_halted, false, 'recovery before deadline allows normal buys')
+
+    // ── Phase 3: Break again and reach deadline (08:25 >= 08:25) -> all 3 places treat TODAY ONLY as buys halted ──
+    f.ports.nowMs = Date.parse('2026-09-14T08:25:00+08:00')
+    f.sqls.market.exec('ALTER TABLE canonical_trading_restrictions RENAME TO restrictions_offline')
+    const deadlineRun = await withPaperExecutionScope(f.ports, async () => {
+      // Place 1: pre-dispatch proceeds (does NOT wait)
+      const allocRes = await workDay1('allocate', { signal_date: '2026-09-11' }, async () => {})
+      assert.equal(allocRes.next, 'publish:0')
+      assert.equal(dispatched, 1)
+
+      // Place 2: L4 account read returns buys_halted=true WITHOUT risk_data_unavailable (controller proceeds!)
+      const acctPast = await captureL4AccountContext(f.env, '2026-09-11')
+      assert.equal((acctPast as any).risk_data_unavailable, undefined, 'past deadline must not retry controller')
+      assert.equal(acctPast.risk_limits.buys_halted, true, 'past deadline halts new buys for today')
+      assert.ok(acctPast.risk_limits.exposure_cap > 0, 'normal exposure_cap preserved (not holdOnly)')
+
+      // Place 3: finalizeSinglePlan seals formal plan with new buys zeroed (2330=0) and sell target intact (2317=0 from 0.2)
+      const sealed = await finalizeSinglePlan(f.env, '2026-09-14', {
+        plan_id: planIdDay1,
+        signal_date: '2026-09-11',
+        context_hash: 'a'.repeat(64),
+      })
+      assert.equal(sealed.ready, true)
+      assert.equal(sealed.pending_status, 'halted')
+      assert.deepEqual(sealed.symbols, [])
+      return sealed
+    })
+
+    // Verify EXACTLY ONE deadline Discord alert across all 3 places!
+    const deadlineDiscordAlerts = deadlineRun.notifications.filter(
+      (n) => n.channel === 'discord' && n.message.includes('超過停牌／處置名單等待期限'),
+    )
+    assert.equal(deadlineDiscordAlerts.length, 1, 'must alert Discord exactly once across all 3 places')
+    assert.ok(deadlineDiscordAlerts[0].message.includes('08:25'), 'alert includes configured KV deadline')
+    // No duplicate per-caller pre-deadline alerts emitted after deadline.
+    const postDeadlineRetryAlerts = deadlineRun.notifications.filter(
+      (n) => n.channel === 'discord' && n.message.includes('本輪暫停新買'),
+    )
+    assert.equal(postDeadlineRetryAlerts.length, 0)
+
+    // Verify sealed daily review: new buy 2330 === 0, held sell 2317 === 0 (from 0.20)
+    const sealedPlan = (await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env, undefined, '2026-09-14'))).result
+    assert.equal(sealedPlan?.execution_review?.weights['2330'], 0, 'new buy 2330 must be zeroed')
+    assert.equal(sealedPlan?.execution_review?.weights['2317'], 0, 'held sell 2317 target weight stays 0')
+
+    // Verify plan-driven sell ACTUALLY EXECUTES on the sealed plan even while restriction table is still down!
+    const exitDecision = (await withPaperExecutionScope(f.ports, () => evaluateL4ExitDecision(f.env, {
+      tradeDate: '2026-09-14',
+      symbol: '2317',
+      shares: 1000,
+      originalShares: 1000,
+      currentPrice: 200,
+      l4CurrentNav: 1_000_000,
+      applicableL4Plan: sealedPlan,
+      riskDecision: null,
+      positionDecision: { action: 'hold', reason: 'hold' },
+      positions: [{ symbol: '2317', shares: 1000, entry_date: '2026-09-01' }],
+      prices: new Map([['2317', 200]]),
+      cfg: f.cfg,
+      risk: { halt: false, maxPositionPct: 0.08, buyConfThreshold: 0.6, sellConfThreshold: 0.65 },
+    }))).result
+    assert.ok(exitDecision, 'plan-driven sell must execute on sealed plan')
+    assert.equal(exitDecision!.action, 'full_sell')
+    assert.equal(exitDecision!.sellShares, 1000)
+
+    // Verify homepage (/api/market/risk) displays exact SA 12/29 message: 「停牌名單讀不到，今天停買」
+    const homeRiskDay1 = publicMarketRisk(
+      (await withPaperExecutionScope(f.ports, () => attachPremarketStatusIfDegraded(f.env, { date: '2026-09-11', risk_level: 'green' }))).result,
+    ) as any
+    assert.equal(homeRiskDay1.premarketStatus?.restrictions_buy_halted, true)
+    assert.equal(homeRiskDay1.premarketStatus?.restrictions_halt_label, PREMARKET_RESTRICTIONS_HALT_LABEL)
+    assert.equal(homeRiskDay1.premarketStatus?.restrictions_halt_label, '停牌名單讀不到，今天停買')
+    assert.equal(homeRiskDay1.premarketStatus?.restrictions_deadline_tw, '08:25')
+
+    // Verify account halt state (trading:risk_config killSwitch) was NOT mutated!
+    const storedRiskCfg = JSON.parse(f.kvs.get('trading:risk_config')!)
+    assert.equal(storedRiskCfg.system.killSwitch, false, 'today-only halt must NEVER write account killSwitch')
+
+    // ── Phase 4: Restrictions recover AFTER deadline & sealing (08:35) -> do NOT redo today's plan, stay halted ──
+    f.ports.nowMs = Date.parse('2026-09-14T08:35:00+08:00')
+    f.sqls.market.exec('ALTER TABLE restrictions_offline RENAME TO canonical_trading_restrictions')
+    const afterRecovery = (await withPaperExecutionScope(f.ports, () => finalizeSinglePlan(f.env, '2026-09-14', {
+      plan_id: planIdDay1,
+      signal_date: '2026-09-11',
+      context_hash: 'a'.repeat(64),
+    }))).result
+    assert.equal(afterRecovery.ready, true)
+    assert.equal(afterRecovery.review_checksum, deadlineRun.result.review_checksum, 'must keep already-sealed plan without redoing')
+    assert.equal(afterRecovery.pending_status, 'halted')
+    const afterRecoveryPlan = (await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env, undefined, '2026-09-14'))).result
+    assert.equal(afterRecoveryPlan?.execution_review?.weights['2330'], 0, 'new buy stays 0 after late recovery')
+
+    // ── Phase 5: NEXT trading day (2026-09-15 08:10) -> completely normal, no leftover halt or homepage badge ──
+    f.ports.nowMs = Date.parse('2026-09-15T08:10:00+08:00')
+    setupReadyMarketRisk(f, '2026-09-14')
+    f.sqls.market.prepare(`INSERT OR REPLACE INTO stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES (1, '2026-09-14', 1000, 1010, 995, 1000, 1000, 100000), (2, '2026-09-14', 200, 202, 198, 200, 200, 100000)`).run()
+    f.sqls.ops.prepare(`INSERT OR IGNORE INTO pipeline_stage_runs(business_date,stage,canonical_run_id,status) VALUES('2026-09-14','pipeline_execution','fixture-2026-09-14','success')`).run()
+
+    assert.ok(f.kvs.has(premarketRestrictionsHaltKvKey('2026-09-14')), 'day 1 key exists only for day 1')
+    assert.equal(await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-15'), null, 'day 2 has no halt record')
+
+    const acctDay2 = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-14'))).result
+    assert.equal((acctDay2 as any).risk_data_unavailable, undefined)
+    assert.equal(acctDay2.risk_limits.buys_halted, false, 'next trading day buys_halted must be false')
+
+    const planIdDay2 = await seedBuyAndSellL4Plan(f, { signalDate: '2026-09-14', buyWeight: 0.2, heldWeight: 0.2, heldTargetWeight: 0.2 })
+    f.sqls.paper.prepare(`
+      INSERT INTO pending_buy_runs (id, trade_date, source_reco_date, status, debate_status, candidate_count)
+      VALUES (99, '2026-09-15', '2026-09-14', 'ready', 'skipped', 1)
+    `).run()
+    const sealedDay2 = (await withPaperExecutionScope(f.ports, () => finalizeSinglePlan(f.env, '2026-09-15', {
+      plan_id: planIdDay2,
+      signal_date: '2026-09-14',
+      context_hash: 'b'.repeat(64),
+    }))).result
+    assert.equal(sealedDay2.ready, true)
+    assert.equal(sealedDay2.pending_status, 'ready')
+    const day2Plan = (await withPaperExecutionScope(f.ports, () => readL4ExecutionPlan(f.env, undefined, '2026-09-15'))).result
+    assert.equal(day2Plan?.execution_review?.weights['2330'], 0.2, 'next day buys proceed normally')
+
+    const homeRiskDay2 = publicMarketRisk(
+      (await withPaperExecutionScope(f.ports, () => attachPremarketStatusIfDegraded(f.env, { date: '2026-09-14', risk_level: 'green' }))).result,
+    ) as any
+    assert.equal(homeRiskDay2.premarketStatus, undefined, 'next day homepage has no leftover restriction halt badge')
+  } finally {
+    f.close()
+  }
+})
+
+test('SA 12/29 paired-eval & morning-setup safety: privateL4ResearchAllowed still marks risk_data_unavailable past 08:30, and live setupMorningPendingBuys past 08:30 writes halted instead of waiting', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.ports.nowMs = Date.parse('2026-09-14T08:31:00+08:00')
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+
+    // 1. In private_research (paired evaluation), unreadable restrictions past 08:30 MUST STILL mark risk_data_unavailable (never quietly halt).
+    f.ports.allocateL4Private = async () => ({})
+    const privateAcct = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
+    assert.equal((privateAcct as any).risk_data_unavailable, true, 'paired eval must fail cell rather than silently halting')
+    assert.deepEqual((privateAcct as any).risk_unavailable_layers, ['trading_restrictions'])
+    assert.equal(await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-14'), null)
+    delete f.ports.allocateL4Private
+
+    // 2. Live setupMorningPendingBuys past 08:30 writes today-only halted run instead of throwing premarket_wait forever.
+    f.kvs.set('trading:config', JSON.stringify(f.cfg))
+    f.sqls.core.prepare(`INSERT OR IGNORE INTO stocks (id, symbol, name, market, in_current_watchlist) VALUES (1, '2330', '台積電', 'TWSE', 1)`).run()
+    f.sqls.market.prepare(`INSERT OR REPLACE INTO stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES (1, '2026-09-11', 1000, 1010, 995, 1000, 1000, 100000)`).run()
+    const regimeState = JSON.parse(f.kvs.get('market_regime_state')!)
+    f.sqls.core.prepare(`
+      INSERT INTO daily_recommendations (
+        date, rank, stock_id, symbol, name, score, signal, confidence, current_price, reason,
+        score_components, has_buy_signal, eligible_for_ml, eligible_for_pending_buy, alpha_allocation
+      ) VALUES (
+        '2026-09-11', 1, 1, '2330', '台積電', 80, 'BUY', 0.8, 1000, 'test',
+        '{"schema_version":"score_v2","finalScore":80,"components":{"mlEdge":80,"chipFlow":70,"technicalStructure":75}}',
+        1, 1, 1, ?
+      )
+    `).run(JSON.stringify({
+      selected: true,
+      engine: 'sparse_tangent_inverse_risk',
+      allocation_weight: 0.2,
+      hmm_lineage: hmmLineage(regimeState),
+    }))
+    const setupRun = await withPaperExecutionScope(f.ports, () => materializePaperPendingDecision(f.env, '2026-09-14'))
+    assert.equal(setupRun.result, 'recovered_missing_morning_decision')
+    const latestRun = f.sqls.paper.prepare(
+      `SELECT status, candidate_count, error_message FROM pending_buy_runs WHERE trade_date='2026-09-14' ORDER BY id DESC LIMIT 1`,
+    ).get() as any
+    assert.equal(latestRun?.status, 'halted')
+    assert.equal(latestRun?.candidate_count, 0)
+    assert.equal(latestRun?.error_message, 'trading_restrictions_unavailable_deadline')
+    assert.equal((await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-14'))?.label, '停牌名單讀不到，今天停買')
   } finally {
     f.close()
   }

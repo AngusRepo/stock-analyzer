@@ -457,7 +457,7 @@ def prepare_replay_day_context(recommendations, policy, *, return_history):
         'base_forbidden': frozenset(base_forbidden),
         'base_forbidden_reasons': base_forbidden_reasons,
         'membership_groups': membership_groups,
-        'excluded_pairs': excluded_pairs,
+        'pair_exclusions': excluded_pairs,
         'execution_config': execution_config,
         'trade_uncertainty': trade_uncertainty,
         'buy_extra': buy_extra,
@@ -558,7 +558,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                 for symbol in sorted(beta_forbidden):
                     record_forbidden_reason(symbol, 'beta_unavailable')
         membership_groups = shared_day_context['membership_groups']
-        excluded_pairs = shared_day_context['excluded_pairs']
+        excluded_pairs = shared_day_context['pair_exclusions']
         execution_config = shared_day_context['execution_config']
         trade_uncertainty = shared_day_context['trade_uncertainty']
         buy_extra = shared_day_context['buy_extra']

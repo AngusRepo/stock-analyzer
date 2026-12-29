@@ -418,183 +418,176 @@ def replay_day_v3(*, live, signal_date, business_date, paper, learning, market, 
     targets. `solve=False` (premarket) never reads them and returns `needs_solve`.
     frozen_override/artifact (cutover warm start only) rewrite the frozen day's
     L3 inputs and the bundle's declared label horizon; see l4_opb_cutover_warm_start."""
+    from services.l4_numeric_contract import WEIGHT_SUPPORT
     from services.l4_opb_replay_timing import day_timing_scope
     n_arms = len((live.get('opb') or {}).get('arms') or ()) if isinstance(live, dict) else 0
     with day_timing_scope(signal_date=signal_date, n_arms=n_arms) as timing:
+        def _done(receipt):
+            if isinstance(receipt, dict):
+                timing.status = str(receipt.get('status') or 'unknown')
+                timing.rows_written = int(receipt.get('rows') or 0)
+                timing.sessions = int(receipt.get('sessions') or 0)
+            return receipt
+
         try:
-            receipt = _replay_day_v3_inner(
-                live=live, signal_date=signal_date, business_date=business_date, paper=paper,
-                learning=learning, market=market, run=run, now=now, row_kind=row_kind,
-                frozen_override=frozen_override, score_source=score_source, artifact=artifact,
-                solve=solve, timing=timing,
-            )
+            proxy = market_proxy(live)
+            sessions_all = market.query("SELECT date FROM canonical_market_daily WHERE stock_id=? AND source='finlab.price' "
+                                        "AND date>? ORDER BY date LIMIT ?", [proxy, signal_date, HORIZON_SESSIONS])
+            calendar = [str(r['date'])[:10] for r in sessions_all]
+            if not calendar:
+                return _done({'status': 'immature'})
+            if calendar != sorted(set(calendar)) or calendar[0] <= signal_date:
+                raise ValueError('forward_net_return_calendar_invalid')
+            sessions = [day for day in calendar if day < business_date]
+            if not sessions:
+                return _done({'status': 'immature'})
+            entry = calendar[0]
+            context = context_identity(live, live['artifact']['l3_identity'])
+            arms = _arms(live)
+            # Booked rows first: a fully booked day costs one indexed read, not the plan payload.
+            existing = learning.query(
+                'SELECT arm_digest,session_offset,weights_json,current_json,replay_plan_id,effective_digest,arm_exposure,'
+                'row_kind,status,known_date,arm_piece,market_piece,consistency,snapshot_id,plan_id FROM l4_opb_arm_replay_v2 '
+                'WHERE context_identity=? AND signal_date=?', [context, signal_date])
+            have = {(r['arm_digest'], int(r['session_offset'])) for r in existing}
+            wanted = {(d, i + 1) for _, d in arms for i in range(len(sessions))}
+            if wanted <= have:
+                return _done({'status': 'already_materialized'})
+            terminal = frozen_override is None and row_kind == ROW_LIVE
+            stored_by_arm = {}
+            for r in existing:
+                stored_by_arm.setdefault(r['arm_digest'], r)
+            # Per arm: an arm with booked sessions keeps the targets, row kind and verdict of
+            # the night it was solved; only arms without rows take tonight's solve.
+            targets, consistency_by_arm, kind_by_arm = {}, {}, {}
+            for _, arm_digest in arms:
+                r = stored_by_arm.get(arm_digest)
+                if r is not None:
+                    targets[arm_digest] = {'weights': json.loads(r['weights_json']), 'current': json.loads(r['current_json']),
+                                           'replay_plan_id': r['replay_plan_id'], 'effective_digest': r['effective_digest'],
+                                           'inert': r['status'] == 'inert',
+                                           **({'solve_failed': 'booked'} if r['status'] == STATUS_SOLVE_FAILED else {})}
+                    consistency_by_arm[arm_digest], kind_by_arm[arm_digest] = r['consistency'], r['row_kind']
+            new_failures = {}
+            if len(targets) == len(arms) and all((d, 1) in have for _, d in arms):
+                # Every arm is booked from session 1: later sessions need only prices. No plan
+                # payload, no snapshot (0.8-2.4 GB), no solve. Session 1 carries the only
+                # rebalance cost and is already booked, so the fees are not needed either.
+                base_row = stored_by_arm[dict(arms)['base']]
+                snapshot_id, plan_id = base_row['snapshot_id'], base_row['plan_id']
+                fees = {'buy_cost': 0., 'sell_cost': 0.}
+            elif not solve:
+                # Premarket refresh: a solve needs the snapshot and minutes of CPU; the nightly
+                # owner does it. Only booked targets are priced here.
+                return _done({'status': 'needs_solve'})
+            else:
+                solved = _solve_arms(live=live, signal_date=signal_date, entry=entry, arms=arms, paper=paper,
+                                     learning=learning, run=run, now=now, context=context, terminal=terminal,
+                                     row_kind=row_kind, frozen_override=frozen_override, artifact=artifact)
+                if 'receipt' in solved:
+                    return _done(solved['receipt'])    # terminal verdict or not applicable: no rows
+                snapshot_id, plan_id, fees = solved['snapshot_id'], solved['plan_id'], solved['fees']
+                new_failures = solved['solve_failed']
+                for _, arm_digest in arms:
+                    if arm_digest not in targets:
+                        targets[arm_digest] = solved['targets'][arm_digest]
+                        consistency_by_arm[arm_digest] = solved['consistency']
+                        kind_by_arm[arm_digest] = solved['row_kind']
+            base_digest = dict(arms)['base']
+            held = {s for t in targets.values() for s in t['weights']} | {proxy}
+            t_prices = time.perf_counter()
+            prices = load_session_prices(held, sessions, query=market.query)
+            timing.read_prices_s += time.perf_counter() - t_prices
+
+            t_post = time.perf_counter()
+            def priced(through):
+                window = sessions[:through]
+                out = {d: session_pieces(t['weights'], t['current'], sessions=window, prices=prices,
+                                         buy_cost=fees['buy_cost'], sell_cost=fees['sell_cost']) for d, t in targets.items()}
+                market_piece = session_pieces({proxy: 1.}, {proxy: 1.}, sessions=window, prices=prices,
+                                              buy_cost=0., sell_cost=0.)
+                return None if market_piece is None or any(value is None for value in out.values()) else (out, market_piece)
+            missing = None
+            pricing = priced(len(sessions))
+            if pricing is None:
+                missing = sorted(s for s in held if not all((s, d) in prices and None not in prices[(s, d)] for d in sessions))
+                # A held name not priced yet (suspended, not loaded): book the sessions that are
+                # final now, exactly what a night with business_date = sessions[k] books (pieces
+                # use prices up to their own session only); the rest waits for the prices.
+                for through in range(len(sessions) - 1, 0, -1):
+                    pricing = priced(through)
+                    if pricing is not None:
+                        sessions = sessions[:through]
+                        break
+                if pricing is None:
+                    timing.post_calc_s += time.perf_counter() - t_post
+                    return _done({'status': 'missing_price', 'symbols': missing})
+            pieces, proxy_pieces = pricing
+            base_exposure = sum(targets[base_digest]['weights'].values())
+            # A session already booked keeps its booked base and market-proxy pieces: an arm added
+            # later (or a re-adjusted price) must not give one session two market pieces.
+            booked = {}
+            for r in existing:
+                offset = int(r['session_offset'])
+                if offset > len(sessions):
+                    continue                 # booked by a later business-date run; not rewritten here
+                if str(r['known_date']) != sessions[offset - 1]:
+                    raise ValueError('l4_opb_arm_replay_calendar_changed')
+                booked.setdefault(offset, {})['market'] = float(r['market_piece'])
+                if r['arm_digest'] == base_digest:
+                    booked[offset]['base'] = float(r['arm_piece'])
+            materialized_at = (now or datetime.now(timezone.utc)).isoformat()
+            records = []
+            for arm_id, arm_digest in arms:
+                target = targets[arm_digest]
+                exposure = sum(target['weights'].values())
+                for i, day in enumerate(sessions):
+                    if (arm_digest, i + 1) in have:
+                        continue
+                    base_piece = booked.get(i + 1, {}).get('base', pieces[base_digest][i])
+                    arm_piece = 0. if 'solve_failed' in target else pieces[arm_digest][i]
+                    if arm_digest == base_digest:
+                        arm_piece = base_piece
+                    market_piece = booked.get(i + 1, {}).get('market', proxy_pieces[i])
+                    if 'solve_failed' in target:
+                        status, delta = STATUS_SOLVE_FAILED, 0.
+                    elif target['inert'] or targets[base_digest]['inert']:
+                        status, delta = 'inert', 0.
+                    elif exposure <= WEIGHT_SUPPORT or base_exposure <= WEIGHT_SUPPORT:
+                        status, delta = 'no_exposure', 0.
+                    else:
+                        status, delta = 'complete', arm_piece * base_exposure / exposure - base_piece
+                    body = {'context_identity': context, 'signal_date': signal_date, 'arm_digest': arm_digest,
+                            'session_offset': i + 1, 'arm_id': arm_id, 'schema_version': LEDGER_SCHEMA_V2,
+                            'reward_semantic': REWARD_EXPOSURE_NORMALIZED, 'row_kind': kind_by_arm[arm_digest], 'status': status,
+                            'known_date': day, 'arm_piece': arm_piece, 'base_piece': base_piece, 'market_piece': market_piece,
+                            'arm_exposure': exposure, 'base_exposure': base_exposure, 'delta': delta,
+                            'effective_digest': target['effective_digest'],
+                            'weights_json': json.dumps(target['weights'], sort_keys=True, separators=(',', ':')),
+                            'current_json': json.dumps(target['current'], sort_keys=True, separators=(',', ':')),
+                            'score_source': score_source, 'snapshot_id': snapshot_id,
+                            'plan_id': plan_id, 'replay_plan_id': target['replay_plan_id'],
+                            'consistency': consistency_by_arm[arm_digest]}
+                    records.append({**body, 'payload_checksum': digest(body), 'materialized_at': materialized_at})
+            timing.post_calc_s += time.perf_counter() - t_post
+            t_write = time.perf_counter()
+            _insert_v2(learning, records)
+            timing.write_insert_v2_s += time.perf_counter() - t_write
+            kinds = {kind_by_arm[d] for _, d in arms}
+            verdicts = {consistency_by_arm[d] for _, d in arms}
+            receipt = {'status': 'materialized', 'rows': len(records), 'sessions': len(sessions),
+                       **({'missing_price': missing} if missing is not None else {}),
+                       'row_kind': kinds.pop() if len(kinds) == 1 else 'mixed',
+                       'consistency': verdicts.pop() if len(verdicts) == 1 else 'mixed'}
+            if new_failures:
+                receipt['solve_failed'] = new_failures
+            if receipt['consistency'] == 'mixed' or receipt['row_kind'] == 'mixed':
+                receipt['by_arm'] = {arm_id: {'row_kind': kind_by_arm[d], 'consistency': consistency_by_arm[d]}
+                                     for arm_id, d in arms}
+            return _done(receipt)
         except Exception:
             timing.status = 'failed'
             raise
-        if isinstance(receipt, dict):
-            timing.status = str(receipt.get('status') or 'unknown')
-            timing.rows_written = int(receipt.get('rows') or 0)
-            timing.sessions = int(receipt.get('sessions') or 0)
-        return receipt
-
-
-def _replay_day_v3_inner(*, live, signal_date, business_date, paper, learning, market, run, now,
-                         row_kind, frozen_override, score_source, artifact, solve, timing):
-    from services.l4_numeric_contract import WEIGHT_SUPPORT
-    proxy = market_proxy(live)
-    sessions_all = market.query("SELECT date FROM canonical_market_daily WHERE stock_id=? AND source='finlab.price' "
-                                "AND date>? ORDER BY date LIMIT ?", [proxy, signal_date, HORIZON_SESSIONS])
-    calendar = [str(r['date'])[:10] for r in sessions_all]
-    if not calendar:
-        return {'status': 'immature'}
-    if calendar != sorted(set(calendar)) or calendar[0] <= signal_date:
-        raise ValueError('forward_net_return_calendar_invalid')
-    sessions = [day for day in calendar if day < business_date]
-    if not sessions:
-        return {'status': 'immature'}
-    entry = calendar[0]
-    context = context_identity(live, live['artifact']['l3_identity'])
-    arms = _arms(live)
-    # Booked rows first: a fully booked day costs one indexed read, not the plan payload.
-    existing = learning.query(
-        'SELECT arm_digest,session_offset,weights_json,current_json,replay_plan_id,effective_digest,arm_exposure,'
-        'row_kind,status,known_date,arm_piece,market_piece,consistency,snapshot_id,plan_id FROM l4_opb_arm_replay_v2 '
-        'WHERE context_identity=? AND signal_date=?', [context, signal_date])
-    have = {(r['arm_digest'], int(r['session_offset'])) for r in existing}
-    wanted = {(d, i + 1) for _, d in arms for i in range(len(sessions))}
-    if wanted <= have:
-        return {'status': 'already_materialized'}
-    terminal = frozen_override is None and row_kind == ROW_LIVE
-    stored_by_arm = {}
-    for r in existing:
-        stored_by_arm.setdefault(r['arm_digest'], r)
-    # Per arm: an arm with booked sessions keeps the targets, row kind and verdict of
-    # the night it was solved; only arms without rows take tonight's solve.
-    targets, consistency_by_arm, kind_by_arm = {}, {}, {}
-    for _, arm_digest in arms:
-        r = stored_by_arm.get(arm_digest)
-        if r is not None:
-            targets[arm_digest] = {'weights': json.loads(r['weights_json']), 'current': json.loads(r['current_json']),
-                                   'replay_plan_id': r['replay_plan_id'], 'effective_digest': r['effective_digest'],
-                                   'inert': r['status'] == 'inert',
-                                   **({'solve_failed': 'booked'} if r['status'] == STATUS_SOLVE_FAILED else {})}
-            consistency_by_arm[arm_digest], kind_by_arm[arm_digest] = r['consistency'], r['row_kind']
-    new_failures = {}
-    if len(targets) == len(arms) and all((d, 1) in have for _, d in arms):
-        # Every arm is booked from session 1: later sessions need only prices. No plan
-        # payload, no snapshot (0.8-2.4 GB), no solve. Session 1 carries the only
-        # rebalance cost and is already booked, so the fees are not needed either.
-        base_row = stored_by_arm[dict(arms)['base']]
-        snapshot_id, plan_id = base_row['snapshot_id'], base_row['plan_id']
-        fees = {'buy_cost': 0., 'sell_cost': 0.}
-    elif not solve:
-        # Premarket refresh: a solve needs the snapshot and minutes of CPU; the nightly
-        # owner does it. Only booked targets are priced here.
-        return {'status': 'needs_solve'}
-    else:
-        solved = _solve_arms(live=live, signal_date=signal_date, entry=entry, arms=arms, paper=paper,
-                             learning=learning, run=run, now=now, context=context, terminal=terminal,
-                             row_kind=row_kind, frozen_override=frozen_override, artifact=artifact)
-        if 'receipt' in solved:
-            return solved['receipt']    # terminal verdict or not applicable: no rows
-        snapshot_id, plan_id, fees = solved['snapshot_id'], solved['plan_id'], solved['fees']
-        new_failures = solved['solve_failed']
-        for _, arm_digest in arms:
-            if arm_digest not in targets:
-                targets[arm_digest] = solved['targets'][arm_digest]
-                consistency_by_arm[arm_digest] = solved['consistency']
-                kind_by_arm[arm_digest] = solved['row_kind']
-    base_digest = dict(arms)['base']
-    held = {s for t in targets.values() for s in t['weights']} | {proxy}
-    t_prices = time.perf_counter()
-    prices = load_session_prices(held, sessions, query=market.query)
-    timing.read_prices_s += time.perf_counter() - t_prices
-
-    t_post = time.perf_counter()
-    def priced(through):
-        window = sessions[:through]
-        out = {d: session_pieces(t['weights'], t['current'], sessions=window, prices=prices,
-                                 buy_cost=fees['buy_cost'], sell_cost=fees['sell_cost']) for d, t in targets.items()}
-        market_piece = session_pieces({proxy: 1.}, {proxy: 1.}, sessions=window, prices=prices,
-                                      buy_cost=0., sell_cost=0.)
-        return None if market_piece is None or any(value is None for value in out.values()) else (out, market_piece)
-    missing = None
-    pricing = priced(len(sessions))
-    if pricing is None:
-        missing = sorted(s for s in held if not all((s, d) in prices and None not in prices[(s, d)] for d in sessions))
-        # A held name not priced yet (suspended, not loaded): book the sessions that are
-        # final now, exactly what a night with business_date = sessions[k] books (pieces
-        # use prices up to their own session only); the rest waits for the prices.
-        for through in range(len(sessions) - 1, 0, -1):
-            pricing = priced(through)
-            if pricing is not None:
-                sessions = sessions[:through]
-                break
-        if pricing is None:
-            return {'status': 'missing_price', 'symbols': missing}
-    pieces, proxy_pieces = pricing
-    base_exposure = sum(targets[base_digest]['weights'].values())
-    # A session already booked keeps its booked base and market-proxy pieces: an arm added
-    # later (or a re-adjusted price) must not give one session two market pieces.
-    booked = {}
-    for r in existing:
-        offset = int(r['session_offset'])
-        if offset > len(sessions):
-            continue                 # booked by a later business-date run; not rewritten here
-        if str(r['known_date']) != sessions[offset - 1]:
-            raise ValueError('l4_opb_arm_replay_calendar_changed')
-        booked.setdefault(offset, {})['market'] = float(r['market_piece'])
-        if r['arm_digest'] == base_digest:
-            booked[offset]['base'] = float(r['arm_piece'])
-    materialized_at = (now or datetime.now(timezone.utc)).isoformat()
-    records = []
-    for arm_id, arm_digest in arms:
-        target = targets[arm_digest]
-        exposure = sum(target['weights'].values())
-        for i, day in enumerate(sessions):
-            if (arm_digest, i + 1) in have:
-                continue
-            base_piece = booked.get(i + 1, {}).get('base', pieces[base_digest][i])
-            arm_piece = 0. if 'solve_failed' in target else pieces[arm_digest][i]
-            if arm_digest == base_digest:
-                arm_piece = base_piece
-            market_piece = booked.get(i + 1, {}).get('market', proxy_pieces[i])
-            if 'solve_failed' in target:
-                status, delta = STATUS_SOLVE_FAILED, 0.
-            elif target['inert'] or targets[base_digest]['inert']:
-                status, delta = 'inert', 0.
-            elif exposure <= WEIGHT_SUPPORT or base_exposure <= WEIGHT_SUPPORT:
-                status, delta = 'no_exposure', 0.
-            else:
-                status, delta = 'complete', arm_piece * base_exposure / exposure - base_piece
-            body = {'context_identity': context, 'signal_date': signal_date, 'arm_digest': arm_digest,
-                    'session_offset': i + 1, 'arm_id': arm_id, 'schema_version': LEDGER_SCHEMA_V2,
-                    'reward_semantic': REWARD_EXPOSURE_NORMALIZED, 'row_kind': kind_by_arm[arm_digest], 'status': status,
-                    'known_date': day, 'arm_piece': arm_piece, 'base_piece': base_piece, 'market_piece': market_piece,
-                    'arm_exposure': exposure, 'base_exposure': base_exposure, 'delta': delta,
-                    'effective_digest': target['effective_digest'],
-                    'weights_json': json.dumps(target['weights'], sort_keys=True, separators=(',', ':')),
-                    'current_json': json.dumps(target['current'], sort_keys=True, separators=(',', ':')),
-                    'score_source': score_source, 'snapshot_id': snapshot_id,
-                    'plan_id': plan_id, 'replay_plan_id': target['replay_plan_id'],
-                    'consistency': consistency_by_arm[arm_digest]}
-            records.append({**body, 'payload_checksum': digest(body), 'materialized_at': materialized_at})
-    timing.post_calc_s += time.perf_counter() - t_post
-    t_write = time.perf_counter()
-    _insert_v2(learning, records)
-    timing.write_insert_v2_s += time.perf_counter() - t_write
-    kinds = {kind_by_arm[d] for _, d in arms}
-    verdicts = {consistency_by_arm[d] for _, d in arms}
-    receipt = {'status': 'materialized', 'rows': len(records), 'sessions': len(sessions),
-               **({'missing_price': missing} if missing is not None else {}),
-               'row_kind': kinds.pop() if len(kinds) == 1 else 'mixed',
-               'consistency': verdicts.pop() if len(verdicts) == 1 else 'mixed'}
-    if new_failures:
-        receipt['solve_failed'] = new_failures
-    if receipt['consistency'] == 'mixed' or receipt['row_kind'] == 'mixed':
-        receipt['by_arm'] = {arm_id: {'row_kind': kind_by_arm[d], 'consistency': consistency_by_arm[d]}
-                             for arm_id, d in arms}
-    return receipt
 
 
 VERDICT_SCHEMA = 'l4-opb-arm-replay-verdict-v1'

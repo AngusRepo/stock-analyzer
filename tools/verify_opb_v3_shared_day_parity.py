@@ -5,13 +5,15 @@ Runs official `l4_opb_arm_replay.replay_day_v3()` on local read-only snapshots u
   1. Baseline unshared path (4 independent `l4_distribution_runtime.run()` calls per day)
   2. PR 2 shared-day-context path (`prepare_replay_day_context` + `shared_day_context` + `plan_only=True`)
 
-Does NOT modify BLAS/OpenMP thread settings so Linux container verification exercises exact
-runtime defaults. Output JSON contains ONLY parity verdicts, row counts, stage call counts,
-timing, and runtime versions — NEVER stock symbols, weights, or monetary amounts.
+Uses pure-Python in-memory domain stubs (zero SQL queries, zero DB writes) and does NOT
+modify BLAS/OpenMP thread settings so Linux container verification exercises exact runtime
+defaults. Output JSON contains ONLY parity verdicts, row counts, stage call counts, timing,
+and runtime versions — NEVER stock symbols, weights, or monetary amounts.
 """
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -20,7 +22,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import sqlite3
 import sys
 import time
 import warnings
@@ -39,79 +40,123 @@ COMPARE_COLUMNS = (
 )
 
 
-class _SQLiteClient:
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
+class _MarketStub:
+    """In-memory market price reader matching `replay_day_v3` and `load_session_prices`."""
+
+    def __init__(self, prices_path: Path):
+        doc = json.loads(gzip.decompress(prices_path.read_bytes()))
+        self._calendar_by_proxy: dict[str, list[str]] = {}
+        self._rows_by_symbol: dict[str, list[dict]] = {}
+        cal_sets: dict[str, set[str]] = {}
+        for row in doc['rows']:
+            sym = str(row['stock_id'])
+            day = str(row['date'])[:10]
+            src = str(row['source'])
+            entry = {
+                'stock_id': sym,
+                'date': day,
+                'source': src,
+                'adj_open': row.get('adj_open'),
+                'adj_close': row.get('adj_close'),
+            }
+            self._rows_by_symbol.setdefault(sym, []).append(entry)
+            if src == 'finlab.price':
+                cal_sets.setdefault(sym, set()).add(day)
+        for sym, days in cal_sets.items():
+            self._calendar_by_proxy[sym] = sorted(days)
 
     def query(self, sql: str, params=()):
-        cur = self.conn.execute(sql, list(params))
-        cols = [d[0] for d in cur.description] if cur.description else []
-        return [dict(zip(cols, row)) for row in cur.fetchall()]
+        params = list(params)
+        if 'ORDER BY date LIMIT' in sql:
+            proxy, after_date, limit = str(params[0]), str(params[1]), int(params[2])
+            days = self._calendar_by_proxy.get(proxy) or []
+            idx = bisect_right(days, after_date)
+            return [{'date': d} for d in days[idx:idx + limit]]
+        symbols = [str(s) for s in params[:-2]]
+        start_d, end_d = str(params[-2]), str(params[-1])
+        out = []
+        for sym in symbols:
+            for row in self._rows_by_symbol.get(sym, ()):
+                if start_d <= row['date'] <= end_d and row['source'] in ('finlab.price', 'finlab.rotc_price'):
+                    out.append(row)
+        return out
+
+
+class _PaperStub:
+    """In-memory formal-plan reader for local snapshot dates."""
+
+    def __init__(self, cache_dir: Path, dates: list[str]):
+        from services.l4_opb_selection import decision_inputs_digest
+
+        self._plans: dict[str, list[dict]] = {}
+        for dt in dates:
+            raw_doc = json.loads(gzip.decompress((cache_dir / f'{dt}.json.gz').read_bytes()))
+            inp = raw_doc['inputs']
+            inp_digest = decision_inputs_digest(
+                inp['recommendations'], inp['l4Distribution'], inp['return_history'], inp.get('opb_reward_ledger')
+            )
+            plan_payload = {
+                'execution_scope': 'paper',
+                'l3_identity': inp['l4Distribution']['runtime']['l3_identity'],
+                'opb': {'arm_id': 'base', 'decision_inputs_digest': inp_digest},
+                'weights': {},
+            }
+            self._plans[dt] = [{
+                'plan_id': f'plan-{dt}',
+                'allocation_snapshot_id': dt,
+                'created_at': f'{dt}T13:35:00+00:00',
+                'payload_json': json.dumps(plan_payload),
+            }]
+
+    def query(self, _sql: str, params=()):
+        signal_date = str(list(params)[0])
+        return list(self._plans.get(signal_date, ()))
+
+
+class _LearningStub:
+    """In-memory OPB v3 ledger/verdict store matching `_insert_v2` and `_record_verdict`."""
+
+    def __init__(self, columns_v2: tuple[str, ...], verdict_columns: tuple[str, ...]):
+        self._columns_v2 = columns_v2
+        self._verdict_columns = verdict_columns
+        self._v2_rows: dict[tuple[str, str, str, int], dict] = {}
+        self._verdicts: dict[tuple[str, str], dict] = {}
+
+    def query(self, sql: str, params=()):
+        params = list(params)
+        ctx, signal_date = str(params[0]), str(params[1])
+        if 'l4_opb_arm_replay_verdicts_v1' in sql:
+            row = self._verdicts.get((ctx, signal_date))
+            return [dict(row)] if row is not None else []
+        return [
+            dict(row)
+            for (c, d, _, _), row in self._v2_rows.items()
+            if c == ctx and d == signal_date
+        ]
 
     def batch_execute(self, statements):
-        with self.conn:
-            for sql, params in statements:
-                self.conn.execute(sql, list(params))
+        for sql, values in statements:
+            if 'l4_opb_arm_replay_verdicts_v1' in sql:
+                rec = dict(zip(self._verdict_columns, values))
+                self._verdicts.setdefault((str(rec['context_identity']), str(rec['signal_date'])), rec)
+            else:
+                rec = dict(zip(self._columns_v2, values))
+                key = (
+                    str(rec['context_identity']),
+                    str(rec['signal_date']),
+                    str(rec['arm_digest']),
+                    int(rec['session_offset']),
+                )
+                self._v2_rows.setdefault(key, rec)
 
-
-def _build_market_db(prices_path: Path) -> _SQLiteClient:
-    conn = sqlite3.connect(':memory:')
-    conn.execute(
-        'CREATE TABLE canonical_market_daily '
-        '(stock_id TEXT, date TEXT, source TEXT, adj_open REAL, adj_close REAL)'
-    )
-    conn.execute('CREATE INDEX idx_cmd ON canonical_market_daily(stock_id, source, date)')
-    doc = json.loads(gzip.decompress(prices_path.read_bytes()))
-    with conn:
-        conn.executemany(
-            'INSERT INTO canonical_market_daily VALUES (?,?,?,?,?)',
-            [(r['stock_id'], r['date'], r['source'], r['adj_open'], r['adj_close']) for r in doc['rows']],
-        )
-    return _SQLiteClient(conn)
-
-
-def _build_learning_db(columns_v2: tuple[str, ...], verdict_columns: tuple[str, ...]) -> _SQLiteClient:
-    conn = sqlite3.connect(':memory:')
-    cols_v2 = ', '.join(f'{c} TEXT' for c in columns_v2)
-    conn.execute(
-        f'CREATE TABLE l4_opb_arm_replay_v2 ({cols_v2}, '
-        'PRIMARY KEY(context_identity, signal_date, arm_digest, session_offset))'
-    )
-    cols_vd = ', '.join(f'{c} TEXT' for c in verdict_columns)
-    conn.execute(
-        f'CREATE TABLE l4_opb_arm_replay_verdicts_v1 ({cols_vd}, '
-        'PRIMARY KEY(context_identity, signal_date))'
-    )
-    return _SQLiteClient(conn)
-
-
-def _build_paper_db(cache_dir: Path, dates: list[str]) -> _SQLiteClient:
-    from services.l4_opb_selection import decision_inputs_digest
-
-    conn = sqlite3.connect(':memory:')
-    conn.execute(
-        'CREATE TABLE l4_portfolio_plans_v1 '
-        '(account_id INTEGER, signal_date TEXT, activated INTEGER, plan_id TEXT, '
-        'allocation_snapshot_id TEXT, created_at TEXT, payload_json TEXT)'
-    )
-    for dt in dates:
-        raw_doc = json.loads(gzip.decompress((cache_dir / f'{dt}.json.gz').read_bytes()))
-        inp = raw_doc['inputs']
-        inp_digest = decision_inputs_digest(
-            inp['recommendations'], inp['l4Distribution'], inp['return_history'], inp.get('opb_reward_ledger')
-        )
-        plan_payload = {
-            'execution_scope': 'paper',
-            'l3_identity': inp['l4Distribution']['runtime']['l3_identity'],
-            'opb': {'arm_id': 'base', 'decision_inputs_digest': inp_digest},
-            'weights': {},
-        }
-        conn.execute(
-            'INSERT INTO l4_portfolio_plans_v1 VALUES (1, ?, 1, ?, ?, ?, ?)',
-            [dt, f'plan-{dt}', dt, f'{dt}T13:35:00+00:00', json.dumps(plan_payload)],
-        )
-    conn.commit()
-    return _SQLiteClient(conn)
+    def rows_for_day(self, signal_date: str) -> list[dict]:
+        matched = [
+            {c: row[c] for c in COMPARE_COLUMNS}
+            for (_, d, _, _), row in self._v2_rows.items()
+            if d == signal_date
+        ]
+        matched.sort(key=lambda r: (str(r['arm_digest']), int(r['session_offset'])))
+        return matched
 
 
 def _load_live_policy(cache_dir: Path, release_json: Path, template_date: str) -> dict:
@@ -180,7 +225,7 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
             recommendations, policy, return_history=return_history, forced_arm=forced_arm
         )
 
-    def _run_pass(use_shared: bool, market: _SQLiteClient, paper: _SQLiteClient, live: dict):
+    def _run_pass(use_shared: bool, market: _MarketStub, paper: _PaperStub, live: dict):
         counts: dict[str, int] = {}
         originals = []
 
@@ -202,7 +247,7 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
         hook(l4_sealed_execution, 'aligned_covariance', 'aligned_cov')
         hook(l4_allocation_contract, 'full_l3_attribution', 'full_l3_attribution')
 
-        learning = _build_learning_db(l4_opb_arm_replay.COLUMNS_V2, l4_opb_arm_replay.VERDICT_COLUMNS)
+        learning = _LearningStub(l4_opb_arm_replay.COLUMNS_V2, l4_opb_arm_replay.VERDICT_COLUMNS)
         results = {}
         try:
             t0 = time.perf_counter()
@@ -217,12 +262,7 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
                     now=FIXED_NOW,
                     run=None if use_shared else _unshared_run,
                 )
-                rows = learning.query(
-                    f"SELECT {','.join(COMPARE_COLUMNS)} FROM l4_opb_arm_replay_v2 "
-                    'WHERE signal_date=? ORDER BY arm_digest,session_offset',
-                    [dt],
-                )
-                results[dt] = {'receipt': receipt, 'rows': rows}
+                results[dt] = {'receipt': receipt, 'rows': learning.rows_for_day(dt)}
             wall_s = round(time.perf_counter() - t0, 3)
         finally:
             for mod, attr, orig in originals:
@@ -232,8 +272,8 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
     official_tp._load = _local_tp
     paired_nav_journal.read_snapshot = _local_read_snapshot
     try:
-        market = _build_market_db(cache_dir / 'prices.json.gz')
-        paper = _build_paper_db(cache_dir, dates)
+        market = _MarketStub(cache_dir / 'prices.json.gz')
+        paper = _PaperStub(cache_dir, dates)
         live = _load_live_policy(cache_dir, release_json, template_date=dates[-1])
         n_arms = len(live['opb']['arms'])
         with warnings.catch_warnings():

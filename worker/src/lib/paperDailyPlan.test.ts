@@ -2,7 +2,16 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {readFileSync} from 'node:fs'
 import {l4NativeFixture} from './l4NativeFixture.testSupport'
-import {sealDailyReview,verifyDailyReview,persistDailyReview,reviewedTarget} from './paperDailyPlan'
+import {
+  applyBackfillsToDailyReview,
+  evaluateL4InPlanBackfills,
+  persistDailyReview,
+  reviewedTarget,
+  sealDailyReview,
+  selectL4InPlanBackfills,
+  validateDailyReview,
+  verifyDailyReview,
+} from './paperDailyPlan'
 const date='2026-10-02', clock=(s:string)=>Date.parse(date+'T'+s+':00+08:00')
 const plan:any={account_anchor:{positions:[{symbol:'B',shares:2000},{symbol:'C',shares:2000},{symbol:'D',shares:1000}]},schema_version:'l4-portfolio-plan-v1',owner:'l4_distribution',account_id:1,signal_date:'2026-10-01',
   plan_id:'a'.repeat(64),parent_plan_id:null,model_checksum:'b'.repeat(64),policy_identity:'c'.repeat(64),nav_at_decision:1e6,
@@ -127,4 +136,171 @@ test('full five-slot account waits for actual sale; planned replacement alone ca
  assert.notEqual(l4TargetExecutionDecision(input).action,'buy')
  assert.equal(l4TargetExecutionDecision({...input,holdings:holdings.slice(1)}).action,'buy')
  assert.notEqual(l4TargetExecutionDecision({...input,holdings:holdings.slice(1),cash:0}).action,'buy')
+})
+
+test('board#998: intraday backfill excludes plan.forbidden_buys, fail-closes missing field & risk_limits halt, logs counts/reasons, and preserves null cutoff parity', async () => {
+  const makeBackfillPlan = (overrides: Record<string, unknown> = {}): any => ({
+    schema_version: 'l4-portfolio-plan-v1',
+    owner: 'l4_distribution',
+    execution_scope: 'paper',
+    account_id: 1,
+    signal_date: '2026-10-01',
+    plan_id: '9'.repeat(64),
+    parent_plan_id: null,
+    model_checksum: 'b'.repeat(64),
+    policy_identity: 'c'.repeat(64),
+    nav_at_decision: 1_000_000,
+    account_anchor: { order_watermark: 0, cash: 1_000_000, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+    weights: { '2330': 0.10, '2308': 0, '2303': 0, '2881': 0 },
+    targets: {
+      '2330': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+      '2308': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.06 }, // highest E-hat
+      '2303': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.045 }, // second highest E-hat
+      '2881': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.035 },
+    },
+    forbidden_buys: [],
+    constraints: { exposure_cap: 0.45, name_cap: 0.12, min_weight: 0.03, max_positions: 5 },
+    proof: { within_tolerance: true, preselection: false, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 4 },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+    ...overrides,
+  })
+  const common = {
+    tradeDate: date,
+    nowMs: clock('10:30'),
+    backfillCutoff: '10:30' as string | null,
+    roundTripCost: 0.005,
+    donorSymbolsWithoutFirstSignal: new Set(['2330']),
+    candidatesWithFirstSignal: new Set(['2308', '2303', '2881']),
+  }
+
+  // 1. Top expected-return backup (2308) is in plan.forbidden_buys -> skips 2308 and selects next eligible (2303), logging count & reason code.
+  {
+    const p = makeBackfillPlan({
+      forbidden_buys: ['2308'],
+      forbidden_buy_reasons: { '2308': 'post_exit_cooldown' },
+    })
+    const review = await sealDailyReview({ plan: p, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const evalRes = evaluateL4InPlanBackfills({ ...common, plan: p, review })
+    assert.equal(evalRes.transfers.length, 1)
+    assert.equal(evalRes.transfers[0].fromSymbol, '2330')
+    assert.equal(evalRes.transfers[0].toSymbol, '2303')
+    assert.equal(evalRes.diagnostics.blockedReason, null)
+    assert.equal(evalRes.diagnostics.excludedBackupsCount, 1)
+    assert.deepEqual(evalRes.diagnostics.excludedReasonCounts, { post_exit_cooldown: 1 })
+    assert.deepEqual(evalRes.diagnostics.excludedReasonCodes, ['post_exit_cooldown'])
+    assert.deepEqual(selectL4InPlanBackfills({ ...common, plan: p, review }), evalRes.transfers)
+
+    // Defense-in-depth: validateDailyReview rejects tampered backfill targeting a forbidden_buys symbol.
+    const rev1 = await applyBackfillsToDailyReview({ plan: p, previous: review, tradeDate: date, nowMs: clock('10:30'), transfers: evalRes.transfers })
+    const tampered = structuredClone(rev1)
+    tampered.weights['2303'] = 0
+    tampered.weights['2308'] = 0.10
+    tampered.backfills![0].toSymbol = '2308'
+    assert.throws(() => validateDailyReview(p, tampered), /daily_plan_backfill_constraint_violation/)
+  }
+
+  // 1b. When forbidden_buy_reasons is absent, reason code falls back to 'plan_forbidden_buy'.
+  {
+    const p = makeBackfillPlan({ forbidden_buys: ['2308'] })
+    const review = await sealDailyReview({ plan: p, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const evalRes = evaluateL4InPlanBackfills({ ...common, plan: p, review })
+    assert.equal(evalRes.transfers.length, 1)
+    assert.equal(evalRes.transfers[0].toSymbol, '2303')
+    assert.equal(evalRes.diagnostics.excludedBackupsCount, 1)
+    assert.deepEqual(evalRes.diagnostics.excludedReasonCounts, { plan_forbidden_buy: 1 })
+    assert.deepEqual(evalRes.diagnostics.excludedReasonCodes, ['plan_forbidden_buy'])
+  }
+
+  // 2. All backups in plan.forbidden_buys -> no backfill selected, excluded count & sorted reason codes recorded.
+  {
+    const p = makeBackfillPlan({
+      forbidden_buys: ['2308', '2303', '2881'],
+      forbidden_buy_reasons: {
+        '2308': 'post_exit_cooldown',
+        '2303': 'unfillable',
+        '2881': 'disposition_precursor',
+      },
+    })
+    const review = await sealDailyReview({ plan: p, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const evalRes = evaluateL4InPlanBackfills({ ...common, plan: p, review })
+    assert.deepEqual(evalRes.transfers, [])
+    assert.equal(evalRes.diagnostics.blockedReason, null)
+    assert.equal(evalRes.diagnostics.excludedBackupsCount, 3)
+    assert.deepEqual(evalRes.diagnostics.excludedReasonCounts, {
+      disposition_precursor: 1,
+      post_exit_cooldown: 1,
+      unfillable: 1,
+    })
+    assert.deepEqual(evalRes.diagnostics.excludedReasonCodes, [
+      'disposition_precursor',
+      'post_exit_cooldown',
+      'unfillable',
+    ])
+    assert.deepEqual(selectL4InPlanBackfills({ ...common, plan: p, review }), [])
+  }
+
+  // 3. Legacy plan missing forbidden_buys field with backfillCutoff ON -> fail-closed (no backfill) + reason recorded.
+  {
+    const legacyPlan = makeBackfillPlan()
+    delete legacyPlan.forbidden_buys
+    const review = await sealDailyReview({ plan: legacyPlan, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const evalRes = evaluateL4InPlanBackfills({ ...common, plan: legacyPlan, review })
+    assert.deepEqual(evalRes.transfers, [])
+    assert.equal(evalRes.diagnostics.blockedReason, 'plan_forbidden_buys_missing')
+    assert.deepEqual(evalRes.diagnostics.excludedReasonCodes, ['plan_forbidden_buys_missing'])
+    assert.deepEqual(selectL4InPlanBackfills({ ...common, plan: legacyPlan, review }), [])
+
+    // Also test explicit undefined forbidden_buys -> still fail-closed.
+    const undefPlan = makeBackfillPlan({ forbidden_buys: undefined })
+    const undefRes = evaluateL4InPlanBackfills({ ...common, plan: undefPlan, review })
+    assert.deepEqual(undefRes.transfers, [])
+    assert.equal(undefRes.diagnostics.blockedReason, 'plan_forbidden_buys_missing')
+  }
+
+  // 4. risk_limits halting buys (both via input.riskLimits and plan.risk_limits) -> no backfill + reason recorded.
+  {
+    const p = makeBackfillPlan({ forbidden_buys: [] })
+    const review = await sealDailyReview({ plan: p, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const viaInput = evaluateL4InPlanBackfills({
+      ...common,
+      plan: p,
+      review,
+      riskLimits: { buys_halted: true },
+    })
+    assert.deepEqual(viaInput.transfers, [])
+    assert.equal(viaInput.diagnostics.blockedReason, 'risk_limits_buys_halted')
+    assert.deepEqual(viaInput.diagnostics.excludedReasonCodes, ['risk_limits_buys_halted'])
+    assert.deepEqual(selectL4InPlanBackfills({ ...common, plan: p, review, riskLimits: { buys_halted: true } }), [])
+
+    const haltedPlan = makeBackfillPlan({ forbidden_buys: [], risk_limits: { buys_halted: true } })
+    const reviewHalted = await sealDailyReview({ plan: haltedPlan, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const viaPlan = evaluateL4InPlanBackfills({ ...common, plan: haltedPlan, review: reviewHalted })
+    assert.deepEqual(viaPlan.transfers, [])
+    assert.equal(viaPlan.diagnostics.blockedReason, 'risk_limits_buys_halted')
+    assert.deepEqual(viaPlan.diagnostics.excludedReasonCodes, ['risk_limits_buys_halted'])
+  }
+
+  // 5. backfillCutoff === null -> bit-for-bit identical empty output regardless of forbidden_buys / missing field / risk_limits.
+  {
+    const pNormal = makeBackfillPlan({ forbidden_buys: [] })
+    const pForbidden = makeBackfillPlan({ forbidden_buys: ['2308'], forbidden_buy_reasons: { '2308': 'post_exit_cooldown' } })
+    const pLegacy = makeBackfillPlan()
+    delete pLegacy.forbidden_buys
+    const pHalted = makeBackfillPlan({ forbidden_buys: [], risk_limits: { buys_halted: true } })
+
+    const rNormal = await sealDailyReview({ plan: pNormal, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const rForbidden = await sealDailyReview({ plan: pForbidden, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const rLegacy = await sealDailyReview({ plan: pLegacy, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+    const rHalted = await sealDailyReview({ plan: pHalted, tradeDate: date, contextHash: 'e'.repeat(64), nowMs: clock('08:10'), restrictions: [] })
+
+    const baseline = JSON.stringify(evaluateL4InPlanBackfills({ ...common, backfillCutoff: null, plan: pNormal, review: rNormal }))
+    assert.equal(baseline, JSON.stringify({
+      transfers: [],
+      diagnostics: { blockedReason: null, excludedBackupsCount: 0, excludedReasonCounts: {}, excludedReasonCodes: [] },
+    }))
+    assert.equal(JSON.stringify(evaluateL4InPlanBackfills({ ...common, backfillCutoff: null, plan: pForbidden, review: rForbidden })), baseline)
+    assert.equal(JSON.stringify(evaluateL4InPlanBackfills({ ...common, backfillCutoff: null, plan: pLegacy, review: rLegacy })), baseline)
+    assert.equal(JSON.stringify(evaluateL4InPlanBackfills({ ...common, backfillCutoff: null, plan: pHalted, review: rHalted, riskLimits: { buys_halted: true } })), baseline)
+    assert.equal(JSON.stringify(selectL4InPlanBackfills({ ...common, backfillCutoff: null, plan: pLegacy, review: rLegacy })), '[]')
+  }
 })

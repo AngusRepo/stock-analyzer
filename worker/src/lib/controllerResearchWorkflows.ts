@@ -999,30 +999,52 @@ export async function runMonthlyStrategyMining(
   await env.KV.put(dispatchKey, JSON.stringify(pendingDispatch), { expirationTtl: 7 * 24 * 60 * 60 })
 
 
-  const resp = await controllerFetch(env, '/strategy_mining/monthly_pymoo/run', {
-    method: 'POST',
-    headers: opsCorrelationHeaders(),
-    jsonBody: {
-      run_id: runId,
-      cadence: 'monthly',
-      run_date: dispatchRunDate,
-      persist: true,
-      dry_run: false,
-      trigger_source: 'worker_scheduler',
-    },
-    timeoutMs: 60_000,
-  })
+  const markDispatchFailed = async (reason: string) => {
+    await env.KV.put(dispatchKey, JSON.stringify({
+      ...pendingDispatch,
+      status: 'dispatch_failed',
+      error: reason.slice(0, 500),
+      failed_at: new Date().toISOString(),
+    }), { expirationTtl: 7 * 24 * 60 * 60 }).catch(() => undefined)
+  }
+
+  let resp: Response
+  try {
+    resp = await controllerFetch(env, '/strategy_mining/monthly_pymoo/run', {
+      method: 'POST',
+      headers: opsCorrelationHeaders(),
+      jsonBody: {
+        run_id: runId,
+        cadence: 'monthly',
+        run_date: dispatchRunDate,
+        persist: true,
+        dry_run: false,
+        trigger_source: 'worker_scheduler',
+      },
+      timeoutMs: 60_000,
+    })
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    await markDispatchFailed(`controller_fetch_failed:${reason}`)
+    throw error
+  }
   const text = await resp.text().catch(() => '')
   if (!resp.ok) {
-    throw new Error(`monthly strategy mining HTTP${resp.status}${text ? `(${text.slice(0, 300)})` : ''}`)
+    const reason = `monthly strategy mining HTTP${resp.status}${text ? `(${text.slice(0, 300)})` : ''}`
+    await markDispatchFailed(reason)
+    throw new Error(reason)
   }
   const data = text ? JSON.parse(text) as Record<string, any> : {}
   if (data.status === 'blocked' || data.status === 'failed' || data.status === 'error') {
-    throw new Error(`monthly strategy mining ${data.status}: ${(data.errors ?? data.error ?? data.detail ?? []).toString().slice(0, 300)}`)
+    const reason = `monthly strategy mining ${data.status}: ${(data.errors ?? data.error ?? data.detail ?? []).toString().slice(0, 300)}`
+    await markDispatchFailed(reason)
+    throw new Error(reason)
   }
   if (data.status === 'triggered') {
     if (String(data.run_id ?? '') !== runId) {
-      throw new Error(`monthly strategy mining run_id mismatch: expected=${runId} actual=${data.run_id ?? 'missing'}`)
+      const reason = `monthly strategy mining run_id mismatch: expected=${runId} actual=${data.run_id ?? 'missing'}`
+      await markDispatchFailed(reason)
+      throw new Error(reason)
     }
     const remote = normalizeRemoteExecution(data)
     const current = await env.KV.get(dispatchKey, 'json') as Record<string, unknown> | null
@@ -1057,11 +1079,13 @@ export async function runMonthlyStrategyMining(
       'callback expected',
     ].join(' ')
   }
-  throw new Error(
+  const reason = (
     `monthly strategy mining dispatch not confirmed: status=${data.status ?? 'missing'} `
     + `triggered=${data.triggered === true ? '1' : '0'} `
-    + `reason=${data.trigger_reason ?? data.detail ?? 'unexpected_controller_response'}`,
+    + `reason=${data.trigger_reason ?? data.detail ?? 'unexpected_controller_response'}`
   )
+  await markDispatchFailed(reason)
+  throw new Error(reason)
 }
 
 function isFailureSummary(value: string): boolean {

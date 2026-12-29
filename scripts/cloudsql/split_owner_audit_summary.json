@@ -25,11 +25,11 @@
   },
   "totals": {
     "domains": 7,
-    "total_tables": 361,
+    "total_tables": 359,
     "single_writer_tables": 179,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
-    "unwritten_tables": 56
+    "unwritten_tables": 54
   },
   "domains": {
     "learning": {
@@ -94,22 +94,22 @@
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_core.csv"
     },
     "paper": {
-      "total_tables": 42,
+      "total_tables": 41,
       "single_writer_tables": 36,
       "multi_writer_tables": 4,
       "trigger_only_tables": 0,
-      "unwritten_tables": 2,
+      "unwritten_tables": 1,
       "multi_writer_pattern_counts": {
         "shared_ts_worker_and_node_runner": 4
       },
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_paper.csv"
     },
     "research": {
-      "total_tables": 38,
+      "total_tables": 37,
       "single_writer_tables": 11,
       "multi_writer_tables": 4,
       "trigger_only_tables": 0,
-      "unwritten_tables": 23,
+      "unwritten_tables": 22,
       "multi_writer_pattern_counts": {
         "business(controller_direct_rest)+retention_only(worker_binding)": 2,
         "cross_path:controller_client+controller_direct_rest+worker_binding": 2

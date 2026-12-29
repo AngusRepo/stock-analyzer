@@ -778,6 +778,7 @@ class PipelineStateV2(TypedDict, total=False):
     pipeline_recommendation_source_context: dict  # Original fundamental/sector observations, shared across arms
     paired_nav_atomic_recommendation: dict  # Own recommendation execution, not native NAV completion
     pipeline_allocator_history_context: dict  # Original risk lookback and adjusted return history
+    pipeline_fusion_market_context_pit: dict  # Point-in-time D1 market context loaded once per recommend run
     pipeline_hmm_contract: dict  # Frozen HMM version and certified input for this decision.
     paired_nav_atomic_allocation: dict      # Original sparse/OPB outputs; no native/ledger authority
     pipeline_screener_seed_context: dict    # Actual OPS/Core inputs and original merge, no historical PIT credit
@@ -2728,6 +2729,51 @@ def _require_frozen_allocation_context(collection: dict | None) -> str:
 from services.paired_nav_journal import reuse_published_allocation
 
 
+def _load_runtime_fusion_market_context_pit(run_date: str) -> dict[str, Any]:
+    """Load point-in-time D1 market context once per recommend run without failing premarket."""
+    from services.fusion_market_context import (
+        load_pit_market_contexts,
+        serialize_pit_market_contexts,
+    )
+    try:
+        contexts = load_pit_market_contexts(
+            MARKET_D1_CLIENT.query,
+            [run_date],
+            core_query_fn=CORE_D1_CLIENT.query,
+        )
+        return serialize_pit_market_contexts(contexts)
+    except Exception as exc:  # noqa: BLE001 - premarket recommendation must never fail on fusion context load.
+        logger.warning(
+            "[Pipeline V2] fusion_market_context_pit D1 load failed run_date=%s error=%s: %s",
+            run_date,
+            type(exc).__name__,
+            exc,
+        )
+        return {
+            "status": "load_failed",
+            "signal_date": str(run_date)[:10],
+            "error": f"{type(exc).__name__}:{exc}"[:200],
+        }
+
+
+def _attach_fusion_market_context_pit(
+    payloads: list[dict[str, Any]],
+    pit_context: dict[str, Any],
+) -> list[dict[str, Any]]:
+    attached: list[dict[str, Any]] = []
+    for payload in payloads or []:
+        if not isinstance(payload, dict):
+            attached.append(payload)
+            continue
+        row = dict(payload)
+        raw_env = row.get("market_env")
+        env = dict(raw_env) if isinstance(raw_env, dict) else {}
+        env["fusion_market_context_pit"] = pit_context
+        row["market_env"] = env
+        attached.append(row)
+    return attached
+
+
 @artifact_reads
 @reuse_published_allocation
 async def node_recommend(state: PipelineStateV2) -> dict:
@@ -2917,6 +2963,18 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     }
 
     fundamental_quality_by_symbol = recommendation_sources['formal']['fundamental_quality_by_symbol']
+    saved_fusion_pit = state.get("pipeline_fusion_market_context_pit")
+    if isinstance(saved_fusion_pit, dict):
+        fusion_market_context_pit = saved_fusion_pit
+    else:
+        fusion_market_context_pit = await asyncio.to_thread(
+            _load_runtime_fusion_market_context_pit,
+            state["run_date"],
+        )
+    recommend_payloads = _attach_fusion_market_context_pit(
+        state["payloads"],
+        fusion_market_context_pit,
+    )
 
     from services.paired_nav_recommendation_path import run_and_capture_recommendation_path
     from services.paired_nav_l3_candidate import load_candidate_ensembles
@@ -2926,7 +2984,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     recommendation_result, recommendation_context = run_and_capture_recommendation_path(
         inputs={
             "screener_recs": screener_recs, "predictions": state["predictions"],
-            "payloads": state["payloads"],
+            "payloads": recommend_payloads,
             "persona_context": state.get("pipeline_persona_context"),
             "screener_seed_context": state.get("pipeline_screener_seed_context"),
             "recommendation_source_context": recommendation_sources,
@@ -3042,7 +3100,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         from services.l4_risk_history import load_beta_reference_payload, load_canonical_risk_payloads
         held_risk_payloads = await asyncio.to_thread(_load_held_risk_payloads_or_placeholders,
             holdings=alpha_policy['l4Distribution']['runtime']['account']['holdings'],
-            payloads=state['payloads'], signal_date=state['run_date'], lookback=risk_lookback)
+            payloads=recommend_payloads, signal_date=state['run_date'], lookback=risk_lookback)
         if needs_beta_ref:
             beta_symbol = market_proxy(distribution_policy)
             try:
@@ -3064,14 +3122,14 @@ async def node_recommend(state: PipelineStateV2) -> dict:
                     'load_error': load_error,
                 }
         canonical_kwargs = dict(
-            payloads=state['payloads'], held_payloads=held_risk_payloads,
+            payloads=recommend_payloads, held_payloads=held_risk_payloads,
             signal_date=state['run_date'], lookback=risk_lookback,
             capture_source=state.get('timexer_feature_source'),
         )
         if beta_reference_payload is not None:
             canonical_kwargs['beta_reference_payload'] = beta_reference_payload
         canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads, **canonical_kwargs)
-    allocator_history = capture_allocator_return_history(payloads=state['payloads'], signal_date=state['run_date'],
+    allocator_history = capture_allocator_return_history(payloads=recommend_payloads, signal_date=state['run_date'],
         saved=state.get('pipeline_allocator_history_context'), held_payloads=held_risk_payloads,
         canonical_risk_payloads=canonical_risk_payloads, lookback=risk_lookback,
         beta_reference_payload=beta_reference_payload)
@@ -3253,6 +3311,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         "pipeline_recommendation_source_context": recommendation_sources,
         "paired_nav_atomic_recommendation": atomic_recommendation,
         "pipeline_allocator_history_context": allocator_history,
+        "pipeline_fusion_market_context_pit": fusion_market_context_pit,
         "l4_pending_plan": l4_pending_plan,
         **({"l4_held_risk_load": l4_held_risk_load} if l4_held_risk_load is not None else {}),
         **({"opb_pre_plan_replay": opb_pre_plan_replay} if opb_pre_plan_replay is not None else {}),

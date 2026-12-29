@@ -366,3 +366,29 @@ def test_observed_cash_flow_including_zero_remains_available(value):
                                           knowledge_cutoff=DECISION_CUTOFF)["2330"]
     assert expert["status"] == "loaded" and expert["features"]["sector_alpha_available"] == 1
     assert expert["features"]["sector_flow_consensus"] == 0  # genuine observed tied rank
+
+
+def test_sector_defensive_interaction_stays_numeric_when_continuous_market_context_missing():
+    expert = load_pit_sector_alpha_experts(
+        _query,
+        signal_date="2026-07-24",
+        symbols=["2330"],
+        knowledge_cutoff=DECISION_CUTOFF,
+    )["2330"]
+    values = sector_alpha_feature_values({
+        "prediction_date": "2026-07-24",
+        "alpha_context": {
+            "pit_sector_alpha_expert": expert,
+            "market_regime_context": {
+                "source_date": "2026-07-24",
+                "source": "market_regime_state_plus_runtime_pit_d1_unavailable",
+                "market_return_5d": None,
+                "market_bias_20d": None,
+                "risk_score": None,
+                "advance_ratio": None,
+                "bull_alignment_pct": None,
+                "regime_surface": {"bear": 0.6, "volatile": 0.2, "bull": 0.2},
+            },
+        },
+    })
+    assert values["sector_defensive_rs_interaction"] == pytest.approx(0.8)

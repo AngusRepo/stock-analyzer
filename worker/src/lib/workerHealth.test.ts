@@ -14,7 +14,11 @@ test('board#736 /api/health riskConfigNeedsRepair: false only for a complete KV 
   assert.equal((await buildWorkerHealthResponse({ KV: kvOf(complete()) })).riskConfigNeedsRepair, false)
   for (const [section, fields] of [['portfolio', KV_OWNED_PORTFOLIO_FIELDS], ['position', KV_OWNED_POSITION_FIELDS]] as const) {
     for (const key of fields) {
-      const raw = complete(); delete raw[section][key]
+      const raw = complete()
+      const parts = key.split('.')
+      let target: any = raw[section]
+      for (const seg of parts.slice(0, -1)) target = target[seg]
+      delete target[parts[parts.length - 1]]
       assert.equal((await buildWorkerHealthResponse({ KV: kvOf(raw) })).riskConfigNeedsRepair, true, `${section}.${key}`)
     }
   }

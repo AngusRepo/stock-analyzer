@@ -11,6 +11,7 @@ import {
   OFFICIAL_RESTRICTION_CHECKED_AT_KEY,
   OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS,
   OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY,
+  PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
   refreshOfficialSourcesIfStale,
   type OfficialRestrictionRefreshStatus,
 } from './tradingRestrictions'
@@ -144,6 +145,8 @@ export interface ResolveConfirmedHaltedHoldingsInput {
    */
   resumeSnapshotDate?: string
   refreshTtlMs?: number
+  /** Card #973 (CR r1 suggestion #4): bounded wall-clock timeout cap (ms) for stale halt-source refresh (default 12_000, 8s per source). */
+  refreshTimeoutMs?: number
 }
 
 interface ActiveHaltDbRow {
@@ -1271,6 +1274,7 @@ export async function resolveConfirmedHaltedHoldings(
     if (anyStale) {
       const refreshAttempt = await refreshOfficialSourcesIfStale(env as Bindings, refreshDate, OFFICIAL_HALT_SOURCES, {
         refreshTtlMs,
+        timeoutMs: input.refreshTimeoutMs ?? PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
       }).catch(() => ({ ok: false, refreshed: [] as string[], counts: {} }))
       try {
         const nextState = await readRefreshState()

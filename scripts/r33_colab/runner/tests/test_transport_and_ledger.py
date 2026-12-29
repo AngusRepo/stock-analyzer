@@ -137,12 +137,27 @@ class TestZeroVmCredentials:
 
 
 class TestTransportParsingAndGuards:
-    def test_create_session_forbids_a100_or_non_l4(self) -> None:
+    def test_create_session_forbids_a100_or_non_l4(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Card #996 §1: Only exact uppercase "A100" and "L4" are permitted; lowercase / T4 / other fail closed.
         transport = ColabTransport(colab_bin="colab")
-        with pytest.raises(ValueError, match="disallowed_gpu_type"):
-            transport.create_session("sv-r33-test", gpu_type="A100")
-        with pytest.raises(ValueError, match="disallowed_gpu_type"):
-            transport.create_session("sv-r33-test", gpu_type="T4")
+        seen_cmds: list[list[str]] = []
+
+        def fake_cli(args, *, timeout=None):
+            seen_cmds.append(list(args))
+            return subprocess.CompletedProcess(args=["colab", *args], returncode=0, stdout="ok", stderr="")
+
+        monkeypatch.setattr(transport, "_cli", fake_cli)
+        for bad in ("T4", "V100", "a100", "l4", "A100 ", ""):
+            with pytest.raises(ValueError, match="disallowed_gpu_type"):
+                transport.create_session("sv-r33-test", gpu_type=bad)
+        res_a100 = transport.create_session("sv-r33-test", gpu_type="A100")
+        assert res_a100["gpu_type"] == "A100"
+        res_l4 = transport.create_session("sv-r33-test", gpu_type="L4")
+        assert res_l4["gpu_type"] == "L4"
+        assert seen_cmds == [
+            ["new", "-s", "sv-r33-test", "--gpu", "A100"],
+            ["new", "-s", "sv-r33-test", "--gpu", "L4"],
+        ]
 
     def test_create_session_detects_l4_unavailability(self, monkeypatch: pytest.MonkeyPatch) -> None:
         transport = ColabTransport(colab_bin="colab")

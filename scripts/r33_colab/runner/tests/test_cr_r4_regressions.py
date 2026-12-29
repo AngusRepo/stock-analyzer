@@ -194,6 +194,7 @@ class TestF1ProcessLockFlock:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,

@@ -169,6 +169,41 @@ TS_REGEX_PREV_KEYWORDS = {
     "default",
 }
 
+# GitHub approval-API guard (board#192 PR A, SPEC §5.2): repo code under ci/, tools/, scripts/, .github/
+# must NEVER call GitHub deployment or PR approval endpoints/commands on Wei's behalf.
+APPROVAL_GUARD_PREFIXES = (
+    "ci/",
+    "tools/",
+    "scripts/",
+    ".github/",
+)
+ALLOWED_APPROVAL_GUARD_FILES = {
+    "ci/check_repo_hygiene.py",
+    "ci/test_check_repo_hygiene.py",
+}
+GITHUB_APPROVAL_API_PATTERNS = (
+    (re.compile(r"\bpending_deployments\b"), "pending_deployments"),
+    (re.compile(r"\bgh\s+run\s+review\b"), "gh run review"),
+    (re.compile(r"\bgh\s+pr\s+review\b[^\n]*(?:--approve\b|\s-a\b)"), "gh pr review --approve"),
+    (re.compile(r"\bdeployment_protection_rule\b"), "deployment_protection_rule"),
+    (
+        re.compile(r"\b(?:approveDeployments|addPullRequestReview|submitPullRequestReview)\b"),
+        "GraphQL approval mutation",
+    ),
+    (re.compile(r"/pulls/[^\s\"'`]+/reviews\b"), "/pulls/.../reviews"),
+    (
+        re.compile(
+            r"/reviews\b[^\n]*(?:\bAPPROVE\b|--approve\b|state\s*[:=]\s*['\"]?approved\b)",
+            re.IGNORECASE,
+        ),
+        "/reviews approval",
+    ),
+    (
+        re.compile(r"(?:\bAPPROVE\b|--approve\b)[^\n]*/reviews\b", re.IGNORECASE),
+        "/reviews approval",
+    ),
+)
+
 WALK_SKIP_DIRS = {
     ".git",
     "node_modules",
@@ -797,6 +832,26 @@ def check_miniflare_sync_proxy(root: Path, scoped_files: list[str]) -> list[str]
     return findings
 
 
+def check_no_github_approval_automation(root: Path, scoped_files: list[str]) -> list[str]:
+    """Forbid programmatic GitHub approval API/CLI calls in ci/, tools/, scripts/, .github/ (board#192 §5.2)."""
+    findings: list[str] = []
+    for rel in scoped_files:
+        if not any(rel.startswith(prefix) for prefix in APPROVAL_GUARD_PREFIXES):
+            continue
+        if rel in ALLOWED_APPROVAL_GUARD_FILES:
+            continue
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = _read_text(path)
+        for pattern, label in GITHUB_APPROVAL_API_PATTERNS:
+            if pattern.search(text):
+                findings.append(
+                    f"github-approval-api-forbidden: {rel} references {label}; approvals must remain human-only"
+                )
+    return findings
+
+
 def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list[str], int]:
     all_files = list_repo_files(root)
     diff_mode = base_ref is not None
@@ -810,6 +865,7 @@ def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list
     findings.extend(check_kv_and_deploy_guards(root, scoped_files))
     findings.extend(check_modal_adhoc_scripts(root, scoped_files, diff_mode=diff_mode))
     findings.extend(check_miniflare_sync_proxy(root, scoped_files))
+    findings.extend(check_no_github_approval_automation(root, scoped_files))
     return sorted(set(findings)), len(scoped_files)
 
 

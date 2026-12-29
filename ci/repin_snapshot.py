@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -55,6 +56,7 @@ for _entry in (
         sys.path.insert(0, _entry)
 
 import release_admission as admission  # noqa: E402
+import repin_static  # noqa: E402
 import rules as replay_rules  # noqa: E402
 import runtime_context as rt_ctx  # noqa: E402
 
@@ -158,8 +160,32 @@ def _http_key(method: str, url: str) -> str:
     return f'http:{method}:{url}'
 
 
+_MISSING = object()
+CHANGED_FIELD_RE = re.compile(r'^(?:behavior|source)\.[a-z0-9_]+$')
+PR_NUMBER_RE = re.compile(r'^[1-9][0-9]*$')
+
+
 def _short_sha(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()[:16]
+
+
+def _prefix12(value: Any) -> str:
+    """Return a safe 12-char digest/prefix for mismatch details — NEVER emit raw config values."""
+    if isinstance(value, str):
+        if HEX64_RE.fullmatch(value) or HEX40_RE.fullmatch(value) or OWNER_RE.fullmatch(value):
+            return value[:12]
+        return hashlib.sha256(value.encode('utf-8', errors='replace')).hexdigest()[:12]
+    try:
+        raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    except Exception:
+        raw = repr(type(value).__name__).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _manifest_mismatch(file_tag: str, field: str, expected: Any = None, actual: Any = None) -> SnapshotError:
+    """SPEC §4: `manifest_field_mismatch:<file>.<field>` with only field name and 12-char prefix."""
+    detail = f'field={file_tag}.{field} expected={_prefix12(expected)} actual={_prefix12(actual)}'
+    return SnapshotError(f'manifest_field_mismatch:{file_tag}.{field}', detail)
 
 
 def _safe_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -470,7 +496,7 @@ def record_snapshot(
     new_key = admission.GRANT_PREFIX + release_id
     chain = json.loads(policy_chain.read_bytes()) if (policy_chain and policy_chain.is_file()) else []
     policy_keys = [f'{new_key}-p{n}' for n in range(1, len(chain) + 1)]
-    kv_keys = list(dict.fromkeys([*candidates, new_key, *policy_keys, 'trading:risk_config']))
+    kv_keys = list(dict.fromkeys([*candidates, new_key, *policy_keys, 'trading:risk_config', 'trading:config']))
     kv_base = f'https://api.cloudflare.com/client/v4/accounts/{cf_account_id}/storage/kv/namespaces/{cf_kv_ns}/values/'
     for k in kv_keys:
         rec_http('GET', kv_base + quote(k, safe=''))
@@ -552,6 +578,314 @@ def _is_safe_relative_review(pr_dir: Path, review: str) -> bool:
     return root in candidate.parents and candidate.is_file()
 
 
+def _load_main_g2_helpers(main_dir: Path, pr_dir: Path | None = None) -> dict[str, Any]:
+    """Import main's own G2 verification helpers, proving none resolve inside `pr_dir`."""
+    main_resolved = main_dir.resolve()
+    pr_resolved = pr_dir.resolve() if pr_dir is not None else None
+    main_ctl = str(main_resolved / 'ml-controller')
+    if main_ctl not in sys.path:
+        sys.path.append(main_ctl)
+
+    from services import active8_paper_admission as adm_svc
+    from services import opb_nav_control as opb_svc
+    from services import paired_native_runtime as native_rt
+    from services import paired_nav_execution_environment as exec_env
+    from services import paired_nav_journal as journal_svc
+
+    for mod in (adm_svc, opb_svc, native_rt, exec_env, journal_svc):
+        mod_file = Path(str(getattr(mod, '__file__', ''))).resolve()
+        if pr_resolved is not None and pr_resolved != main_resolved and (
+            mod_file == pr_resolved or pr_resolved in mod_file.parents
+        ):
+            raise SnapshotError('main_import_contaminated_by_pr', mod.__name__)
+
+    return {
+        'digest': journal_svc.digest,
+        'runtime_configuration_identity': adm_svc.runtime_configuration_identity,
+        'execution_policy': exec_env.execution_policy,
+        'KV_READ_POLICY': native_rt.KV_READ_POLICY,
+        '_same_json': opb_svc._same_json,
+    }
+
+
+def _decode_snapshot_http_json(
+    snapshot: dict[str, Any],
+    method: str,
+    url: str,
+    *,
+    allow_404: bool = False,
+    error_code: str = 'snapshot_http_entry_invalid',
+) -> tuple[int, Any]:
+    http_map = snapshot.get('http') if isinstance(snapshot.get('http'), dict) else {}
+    entry = http_map.get(_http_key(method, url))
+    if not isinstance(entry, dict) or 'status' not in entry or 'body_b64' not in entry:
+        raise SnapshotError(error_code, f'missing:{_short_sha(url)}')
+    status = int(entry['status'])
+    if status == 404 and allow_404:
+        return status, None
+    if status != 200:
+        raise SnapshotError(error_code, f'status={status}:{_short_sha(url)}')
+    try:
+        raw = base64.b64decode(entry['body_b64'])
+        return status, json.loads(raw.decode('utf-8'))
+    except Exception:
+        raise SnapshotError(error_code, f'invalid_json:{_short_sha(url)}') from None
+
+
+def compute_expected_manifest_fields(
+    *,
+    pr_dir: Path,
+    head_sha: str,
+    main_dir: Path,
+    snapshot: dict[str, Any],
+    bundle_sha256: str,
+    release_id: str,
+    review: str,
+    auth_bytes: bytes,
+    expected_policy_keys: list[str] | None = None,
+    expected_policy_activations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Recompute every expected manifest field in B using ONLY main's code, B's snapshot, and PR blobs (G2)."""
+    if not isinstance(bundle_sha256, str) or not HEX64_RE.fullmatch(bundle_sha256):
+        raise SnapshotError('expect_bundle_sha256_invalid')
+    if not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id):
+        raise SnapshotError('release_id_invalid')
+
+    live_sha = str(snapshot.get('live_sha') or '')
+    if not HEX40_RE.fullmatch(live_sha):
+        raise SnapshotError('snapshot_live_sha_invalid')
+
+    controller_url = str(snapshot.get('controller_url') or '').rstrip('/')
+    worker_url = str(snapshot.get('worker_url') or '').rstrip('/')
+    cf_account = str(snapshot.get('cf_account_id') or '')
+    cf_ns = str(snapshot.get('cf_kv_namespace_id') or '')
+    if not controller_url or not worker_url or not cf_account or not cf_ns:
+        raise SnapshotError('snapshot_metadata_incomplete')
+
+    helpers = _load_main_g2_helpers(main_dir, pr_dir=pr_dir)
+    main_digest = helpers['digest']
+    main_runtime_cfg_id = helpers['runtime_configuration_identity']
+    main_exec_policy = helpers['execution_policy']
+    main_kv_read_policy = helpers['KV_READ_POLICY']
+    main_same_json = helpers['_same_json']
+
+    # 1) production_baseline_receipt_checksum from snapshot's production_bundle response
+    _, prod_bundle = _decode_snapshot_http_json(
+        snapshot,
+        'GET',
+        f'{controller_url}/research_validation/production_bundle',
+        error_code='snapshot_production_bundle_invalid',
+    )
+    receipt_checksum = prod_bundle.get('source_receipt_checksum') if isinstance(prod_bundle, dict) else None
+    if (
+        not isinstance(prod_bundle, dict)
+        or prod_bundle.get('status') != 'PASS'
+        or not isinstance(receipt_checksum, str)
+        or not HEX64_RE.fullmatch(receipt_checksum)
+    ):
+        raise SnapshotError('snapshot_production_bundle_invalid')
+
+    # 2) G1 static approved_sources & G2 static native execution_owner_version from PR git blobs
+    try:
+        expected_approved_sources = repin_static.static_source_identities(pr_dir, head_sha)
+        native_parts = repin_static.static_native_execution_parts(
+            pr_dir,
+            head_sha,
+            bundle_sha256=bundle_sha256,
+        )
+        pr_retired_vars, pr_retired_frozen_kv = repin_static.static_retired_constants(pr_dir, head_sha)
+    except repin_static.StaticIdentityError as exc:
+        raise SnapshotError(exc.code, exc.detail) from None
+
+    expected_owner = 'native-paper-v1:' + main_digest(native_parts)
+
+    # 3) Reconstruct current live configuration strictly from B's snapshot + main's code
+    kv_base = f'https://api.cloudflare.com/client/v4/accounts/{cf_account}/storage/kv/namespaces/{cf_ns}/values/'
+
+    _, trading_config = _decode_snapshot_http_json(
+        snapshot,
+        'GET',
+        f'{worker_url}/api/admin/config?fresh=1',
+        error_code='snapshot_worker_config_invalid',
+    )
+    if not isinstance(trading_config, dict):
+        raise SnapshotError('snapshot_worker_config_invalid')
+    trading_config = deepcopy(trading_config)
+    if trading_config.get('l4Distribution') is not None:
+        _, raw_kv_trading = _decode_snapshot_http_json(
+            snapshot,
+            'GET',
+            kv_base + quote('trading:config', safe=''),
+            error_code='snapshot_trading_config_kv_invalid',
+        )
+        original_l4 = raw_kv_trading.get('l4Distribution') if isinstance(raw_kv_trading, dict) else None
+        if not isinstance(original_l4, dict) or not main_same_json(trading_config['l4Distribution'], original_l4):
+            raise SnapshotError('snapshot_trading_config_l4_mismatch')
+        trading_config['l4Distribution'] = original_l4
+
+    _, risk_config = _decode_snapshot_http_json(
+        snapshot,
+        'GET',
+        kv_base + quote('trading:risk_config', safe=''),
+        error_code='snapshot_risk_config_invalid',
+    )
+    if not isinstance(risk_config, dict):
+        raise SnapshotError('snapshot_risk_config_invalid')
+
+    ctx_url = f'{worker_url}/api/internal/paper-native/context'
+    http_map = snapshot.get('http') if isinstance(snapshot.get('http'), dict) else {}
+    ctx_entry = http_map.get(_http_key('POST', ctx_url))
+    if not isinstance(ctx_entry, dict) or int(ctx_entry.get('status', 0)) != 200 or 'body_b64' not in ctx_entry:
+        raise SnapshotError('snapshot_worker_context_invalid')
+    try:
+        worker_context = replay_rules.validate_context_contract(base64.b64decode(ctx_entry['body_b64']))
+    except Exception:
+        raise SnapshotError('replay_context_contract_invalid') from None
+
+    try:
+        native_policy = main_exec_policy({
+            'schema_version': 'paired-nav-execution-environment-v1',
+            'execution_owner_version': expected_owner,
+            'account_id': 1,
+            'kv_read_policy': deepcopy(main_kv_read_policy),
+            'source_context': deepcopy(worker_context),
+        })
+    except Exception as exc:
+        raise SnapshotError('snapshot_execution_policy_invalid', type(exc).__name__) from None
+
+    current: dict[str, Any] = {
+        'trading_config': trading_config,
+        'risk_config': risk_config,
+        'allocator_source_identity': expected_approved_sources['allocator_source_identity'],
+        'l3_inference_source_identity': expected_approved_sources['l3_inference_source_identity'],
+        'native_execution_policy': native_policy,
+    }
+
+    # 4) Match live grant via main's `admission.match_live_step` (0 or >=2 matches fail closed)
+    live_behavior = json.loads(_run_git(pr_dir, 'show', f'{live_sha}:{admission.MANIFEST_PATHS[0]}', raw=True))
+    candidates: list[str] = [live_behavior['runtime_admission']]
+    if isinstance(live_behavior.get('policy_runtime_admissions'), list):
+        candidates.extend(live_behavior['policy_runtime_admissions'])
+    elif isinstance(live_behavior.get('policy_runtime_admission'), str):
+        candidates.append(live_behavior['policy_runtime_admission'])
+    if len(set(candidates)) != len(candidates):
+        raise SnapshotError('live_grant_keys_not_distinct')
+
+    reads: dict[str, dict[str, Any]] = {}
+    for cand_key in candidates:
+        status, body = _decode_snapshot_http_json(
+            snapshot,
+            'GET',
+            kv_base + quote(cand_key, safe=''),
+            allow_404=True,
+            error_code='snapshot_live_grant_read_invalid',
+        )
+        reads[cand_key] = {'http_status': status, 'body': body}
+
+    after_initial = main_runtime_cfg_id(current)
+    try:
+        live_step = admission.match_live_step(
+            candidates,
+            reads,
+            after_initial,
+            main_runtime_cfg_id,
+            main_digest,
+        )
+    except RuntimeError as exc:
+        raise SnapshotError(str(exc)) from None
+
+    prior_key = candidates[live_step]
+    prior = reads[prior_key]['body']
+    if (
+        not isinstance(prior, dict)
+        or prior.get('scope') != 'paper'
+        or prior.get('approved') is not True
+        or prior.get('efficacy_status') != 'unproven'
+        or prior.get('maturity_transfer') is not False
+    ):
+        raise SnapshotError('live_paper_grant_invalid')
+
+    recomputed_prior_approval = main_digest({k: v for k, v in prior.items() if k != 'approval_checksum'})
+    if prior.get('approval_checksum') != recomputed_prior_approval:
+        raise SnapshotError('live_paper_grant_invalid')
+
+    before = main_runtime_cfg_id(prior['configuration'])
+    expected_prior_config_checksum = main_digest(before)
+
+    # 5) Recompute retired_execution_variables & retired_frozen_kv using PR's AST constant tables
+    #    and the exact rule from `release_admission.new_grant()` (empty => field MUST be absent).
+    current_after_retire = deepcopy(current)
+    variables = current_after_retire['native_execution_policy']['variables']
+    prior_vars = before['native_execution_policy']['variables']
+    for var_name, var_val in pr_retired_vars.items():
+        if prior_vars.get(var_name) == var_val and variables.get(var_name) == var_val:
+            del variables[var_name]
+
+    frozen = current_after_retire['native_execution_policy'].get('frozen_kv') or {}
+    prior_frozen = before['native_execution_policy'].get('frozen_kv') or {}
+    for fk, fv in pr_retired_frozen_kv.items():
+        if prior_frozen.get(fk, _MISSING) == fv and frozen.get(fk, _MISSING) == fv:
+            del frozen[fk]
+
+    after_retired = main_runtime_cfg_id(current_after_retire)
+    after_vars = after_retired['native_execution_policy']['variables']
+    after_frozen = after_retired['native_execution_policy'].get('frozen_kv') or {}
+    expected_retired_vars = {
+        name: value for name, value in pr_retired_vars.items()
+        if prior_vars.get(name) == value and name not in after_vars
+    }
+    expected_retired_frozen_kv = {
+        key: value for key, value in pr_retired_frozen_kv.items()
+        if key in prior_frozen and prior_frozen[key] == value and key not in after_frozen
+    }
+
+    return {
+        'live_sha': live_sha,
+        'live_step': live_step,
+        'prior_key': prior_key,
+        'live_candidates': list(candidates),
+        'release_id': release_id,
+        'runtime_admission': admission.GRANT_PREFIX + release_id,
+        'review': review,
+        'auth_bytes': auth_bytes,
+        'execution_owner_version': expected_owner,
+        'production_baseline_source': live_sha,
+        'production_baseline_receipt_checksum': receipt_checksum,
+        'prior_approval_checksum': recomputed_prior_approval,
+        'prior_configuration_checksum': expected_prior_config_checksum,
+        'approved_sources': expected_approved_sources,
+        'retired_execution_variables': expected_retired_vars,
+        'retired_frozen_kv': expected_retired_frozen_kv,
+        'policy_keys': list(expected_policy_keys or []),
+        'policy_activations': expected_policy_activations,
+    }
+
+
+def changed_manifest_field_names(
+    head_behavior: dict[str, Any],
+    new_behavior: dict[str, Any],
+    head_source: dict[str, Any],
+    new_source: dict[str, Any],
+) -> list[str]:
+    """Return sorted `<file>.<field>` names that changed between HEAD and the new manifests (names only)."""
+    changed: list[str] = []
+    for prefix, old_obj, new_obj in (
+        ('behavior', head_behavior, new_behavior),
+        ('source', head_source, new_source),
+    ):
+        for key in sorted(set(old_obj.keys()) | set(new_obj.keys())):
+            if old_obj.get(key, _MISSING) != new_obj.get(key, _MISSING):
+                tag = f'{prefix}.{key}'
+                if CHANGED_FIELD_RE.fullmatch(tag):
+                    changed.append(tag)
+    return changed
+
+
+def _manifest_bytes(value: dict[str, Any]) -> bytes:
+    """The one serialization `release_admission.new_grant()` writes."""
+    return (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+
+
 def validate_manifests(
     pr_dir: Path,
     head_sha: str,
@@ -559,16 +893,19 @@ def validate_manifests(
     auth_bytes: bytes,
     release_id: str,
     review: str,
-    live_sha: str | None = None,
+    expected: dict[str, Any],
     expected_policy_keys: list[str] | None = None,
     expected_policy_activations: list[dict[str, Any]] | None = None,
     manifest_raw_bytes: dict[str, bytes] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validate that ONLY the two release manifests changed and every key/value is strictly allowed (design §2.4).
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Validate ONLY the two release manifests changed and EVERY field equals B's recomputed expectation (G2).
 
     When `manifest_raw_bytes` is provided (CR F3 TOCTOU fix), parses exclusively from those
     in-memory bytes rather than re-reading files from disk.
     """
+    if not isinstance(expected, dict):
+        raise SnapshotError('expected_manifest_fields_required')
+
     _assert_manifests_not_symlinks(pr_dir, [pr_dir / rel for rel in admission.MANIFEST_PATHS])
     diff_paths = [p for p in _run_git(pr_dir, 'diff', '--name-only', head_sha).splitlines() if p]
     status_lines = [line for line in _run_git(pr_dir, 'status', '--porcelain').splitlines() if line]
@@ -599,128 +936,148 @@ def validate_manifests(
         new_source = json.loads(raw_source.decode('utf-8'))
     except Exception:
         raise SnapshotError('manifest_field_not_allowed:invalid_json') from None
+    if not isinstance(new_behavior, dict) or not isinstance(new_source, dict):
+        raise SnapshotError('manifest_field_not_allowed:invalid_json')
+
+    eff_policy_activations = (
+        expected_policy_activations
+        if expected_policy_activations is not None
+        else expected.get('policy_activations')
+    )
+    eff_policy_keys = (
+        list(expected_policy_keys)
+        if expected_policy_keys is not None
+        else list(expected.get('policy_keys') or [])
+    )
 
     # 1) native_execution_behavior_release.json
     allowed_b_keys = set(head_behavior.keys()) | set(BEHAVIOR_ALLOWED_KEYS)
     extra_b = set(new_behavior.keys()) - allowed_b_keys
     if extra_b:
         raise SnapshotError(f'manifest_field_not_allowed:behavior.{sorted(extra_b)[0]}')
+    # new_grant() updates this file in place, so a key B does not recompute must still hold HEAD's value.
+    for key in sorted(set(head_behavior.keys()) - set(BEHAVIOR_ALLOWED_KEYS)):
+        if new_behavior.get(key, _MISSING) != head_behavior[key]:
+            raise _manifest_mismatch('behavior', key, head_behavior[key], new_behavior.get(key))
+
     expected_key = admission.GRANT_PREFIX + release_id
-    b_checks = {
-        'schema_version': lambda v: v == head_behavior.get('schema_version') or v == 'native-paper-behavior-release-v1',
-        'execution_owner_version': lambda v: isinstance(v, str) and bool(OWNER_RE.fullmatch(v)),
-        'scope': lambda v: v == 'paper',
-        'source_equivalence': lambda v: v is False,
-        'maturity_transfer': lambda v: v is False,
-        'efficacy_status': lambda v: v == 'unproven',
-        'authorization': lambda v: isinstance(v, str) and v.encode('utf-8') == auth_bytes,
-        'review': lambda v: isinstance(v, str) and v == review,
-        'runtime_admission': lambda v: isinstance(v, str) and v == expected_key,
+    expected_owner = expected['execution_owner_version']
+    behavior_expected_values: dict[str, Any] = {
+        'schema_version': head_behavior.get('schema_version') or 'native-paper-behavior-release-v1',
+        'execution_owner_version': expected_owner,
+        'scope': 'paper',
+        'source_equivalence': False,
+        'maturity_transfer': False,
+        'efficacy_status': 'unproven',
+        'review': review,
+        'runtime_admission': expected_key,
     }
-    for k, fn in b_checks.items():
-        if k not in new_behavior or not fn(new_behavior[k]):
-            raise SnapshotError(f'manifest_field_not_allowed:behavior.{k}')
-    if expected_policy_activations is None:
+    for field_name, exp_val in behavior_expected_values.items():
+        actual_val = new_behavior.get(field_name, _MISSING)
+        if actual_val is _MISSING or type(actual_val) is not type(exp_val) or actual_val != exp_val:
+            raise _manifest_mismatch('behavior', field_name, exp_val, actual_val)
+
+    manifest_auth = new_behavior.get('authorization')
+    if not isinstance(manifest_auth, str) or manifest_auth.encode('utf-8') != auth_bytes:
+        raise _manifest_mismatch('behavior', 'authorization', auth_bytes.decode('utf-8', errors='replace'), manifest_auth)
+
+    # new_grant() + with_policy_activations() always pop legacy singular `policy_runtime_admission`
+    # and emit ONLY `policy_runtime_admissions` when a chain is present, so A cannot pick between them.
+    if 'policy_runtime_admission' in new_behavior:
+        raise _manifest_mismatch('behavior', 'policy_runtime_admission', None, new_behavior['policy_runtime_admission'])
+    if eff_policy_activations is None:
         if 'policy_runtime_admissions' in new_behavior:
-            raise SnapshotError('manifest_field_not_allowed:behavior.policy_runtime_admissions')
-        if 'policy_runtime_admission' in new_behavior:
-            raise SnapshotError('manifest_field_not_allowed:behavior.policy_runtime_admission')
+            raise _manifest_mismatch('behavior', 'policy_runtime_admissions', None, new_behavior['policy_runtime_admissions'])
     else:
-        if 'policy_runtime_admissions' in new_behavior:
-            pkeys = new_behavior['policy_runtime_admissions']
-            want_pkeys = list(expected_policy_keys or [])
-            if not isinstance(pkeys, list) or not all(isinstance(x, str) and re.fullmatch(rf'{re.escape(expected_key)}-p[1-9][0-9]*', x) for x in pkeys):
-                raise SnapshotError('manifest_field_not_allowed:behavior.policy_runtime_admissions')
-            if pkeys != want_pkeys:
-                raise SnapshotError('manifest_field_not_allowed:behavior.policy_runtime_admissions')
-        if 'policy_runtime_admission' in new_behavior:
-            val = new_behavior['policy_runtime_admission']
-            if not isinstance(val, str) or not re.fullmatch(rf'{re.escape(expected_key)}-p[1-9][0-9]*', val):
-                raise SnapshotError('manifest_field_not_allowed:behavior.policy_runtime_admission')
+        if 'policy_runtime_admissions' not in new_behavior:
+            raise _manifest_mismatch('behavior', 'policy_runtime_admissions', eff_policy_keys, None)
+        pkeys = new_behavior['policy_runtime_admissions']
+        if (
+            not isinstance(pkeys, list)
+            or not all(isinstance(x, str) and re.fullmatch(rf'{re.escape(expected_key)}-p[1-9][0-9]*', x) for x in pkeys)
+            or pkeys != eff_policy_keys
+        ):
+            raise _manifest_mismatch('behavior', 'policy_runtime_admissions', eff_policy_keys, pkeys)
 
     # 2) strategy_nav_source_release.json
-    allowed_s_keys = set(head_source.keys()) | set(SOURCE_MANIFEST_ALLOWED_KEYS)
-    extra_s = set(new_source.keys()) - allowed_s_keys
+    # new_grant() writes this file from scratch: a HEAD-only key never survives.
+    extra_s = set(new_source.keys()) - set(SOURCE_MANIFEST_ALLOWED_KEYS)
     if extra_s:
         raise SnapshotError(f'manifest_field_not_allowed:source.{sorted(extra_s)[0]}')
-    s_checks = {
-        'schema_version': lambda v: v == head_source.get('schema_version') or v == 'strategy-nav-source-release-v1',
-        'scope': lambda v: v == 'paper',
-        'source_equivalence': lambda v: v is False,
-        'maturity_transfer': lambda v: v is False,
-        'production_baseline_verified': lambda v: v is True,
-        'production_baseline_source': lambda v: isinstance(v, str) and bool(HEX40_RE.fullmatch(v)),
-        'production_baseline_receipt_checksum': lambda v: isinstance(v, str) and bool(HEX64_RE.fullmatch(v)),
-        'prior_approval_checksum': lambda v: isinstance(v, str) and bool(HEX64_RE.fullmatch(v)),
-        'prior_configuration_checksum': lambda v: isinstance(v, str) and bool(HEX64_RE.fullmatch(v)),
-        'execution_owner_version': lambda v: isinstance(v, str) and bool(OWNER_RE.fullmatch(v)) and v == new_behavior['execution_owner_version'],
-        'review': lambda v: isinstance(v, str) and v == review,
+
+    source_expected_values: dict[str, Any] = {
+        'schema_version': head_source.get('schema_version') or 'strategy-nav-source-release-v1',
+        'scope': 'paper',
+        'source_equivalence': False,
+        'maturity_transfer': False,
+        'production_baseline_verified': True,
+        'production_baseline_source': expected['production_baseline_source'],
+        'production_baseline_receipt_checksum': expected['production_baseline_receipt_checksum'],
+        'prior_approval_checksum': expected['prior_approval_checksum'],
+        'prior_configuration_checksum': expected['prior_configuration_checksum'],
+        'execution_owner_version': expected_owner,
+        'review': review,
     }
-    for k, fn in s_checks.items():
-        if k not in new_source or not fn(new_source[k]):
-            raise SnapshotError(f'manifest_field_not_allowed:source.{k}')
+    for field_name, exp_val in source_expected_values.items():
+        actual_val = new_source.get(field_name, _MISSING)
+        if actual_val is _MISSING or type(actual_val) is not type(exp_val) or actual_val != exp_val:
+            raise _manifest_mismatch('source', field_name, exp_val, actual_val)
 
-    approved_sources = new_source.get('approved_sources')
-    if not isinstance(approved_sources, dict) or set(approved_sources.keys()) != {'allocator_source_identity', 'l3_inference_source_identity'}:
-        raise SnapshotError('manifest_field_not_allowed:source.approved_sources')
-    services_dir = (pr_dir / 'ml-controller' / 'services').resolve()
-    added_services_count = 0
-    if live_sha and HEX40_RE.fullmatch(live_sha) and live_sha != head_sha:
-        added_lines = _run_git(
-            pr_dir, 'diff', '--diff-filter=A', '--name-only', live_sha, head_sha, '--', 'ml-controller/services/',
-        ).splitlines()
-        added_services_count = len([p for p in added_lines if p.strip()])
-    head_approved = head_source.get('approved_sources') if isinstance(head_source.get('approved_sources'), dict) else {}
-    for group_name, mapping in approved_sources.items():
-        if not isinstance(mapping, dict) or not mapping:
-            raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
-        head_group = head_approved.get(group_name) if isinstance(head_approved.get(group_name), dict) else {}
-        max_group_count = len(head_group) + added_services_count
-        if len(mapping) > max_group_count:
-            raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}.count')
-        for fname, digest_val in mapping.items():
-            if (
-                not isinstance(fname, str)
-                or fname in ('.', '..')
-                or not re.fullmatch(r'[A-Za-z0-9_.-]+', fname)
-            ):
-                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
-            if not isinstance(digest_val, str) or not HEX64_RE.fullmatch(digest_val):
-                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
-            # CR r2 N2 + S3: every filename must be a real non-symlink regular file under pr/ml-controller/services/
-            # and its digest must match B's recomputed SHA-256 of the file bytes.
-            candidate = pr_dir / 'ml-controller' / 'services' / fname
-            if candidate.is_symlink() or not candidate.exists():
-                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
-            st = candidate.lstat()
-            if not stat.S_ISREG(st.st_mode) or candidate.resolve().parent != services_dir:
-                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
-            actual_sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
-            if digest_val != actual_sha:
-                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
+    # approved_sources: EXACT equality against B's G1 static recomputation (no count-cap heuristic).
+    expected_approved = expected['approved_sources']
+    actual_approved = new_source.get('approved_sources')
+    if (
+        not isinstance(actual_approved, dict)
+        or set(actual_approved.keys()) != {'allocator_source_identity', 'l3_inference_source_identity'}
+        or actual_approved != expected_approved
+    ):
+        raise _manifest_mismatch('source', 'approved_sources', expected_approved, actual_approved)
 
-    # design.md §2.4:246: retired_execution_variables must match HEAD verbatim (absent when absent in HEAD).
-    if 'retired_execution_variables' in head_source:
-        if new_source.get('retired_execution_variables') != head_source['retired_execution_variables']:
-            raise SnapshotError('manifest_field_not_allowed:source.retired_execution_variables')
-    elif 'retired_execution_variables' in new_source:
-        raise SnapshotError('manifest_field_not_allowed:source.retired_execution_variables')
-    # Same rule for retired_frozen_kv.
-    if 'retired_frozen_kv' in head_source:
-        if new_source.get('retired_frozen_kv') != head_source['retired_frozen_kv']:
-            raise SnapshotError('manifest_field_not_allowed:source.retired_frozen_kv')
-    elif 'retired_frozen_kv' in new_source:
-        raise SnapshotError('manifest_field_not_allowed:source.retired_frozen_kv')
+    # retired_execution_variables & retired_frozen_kv: B recomputes from PR AST constants + prior grant.
+    # If expected is empty, the field MUST NOT be present.
+    for retired_field in ('retired_execution_variables', 'retired_frozen_kv'):
+        exp_retired = expected.get(retired_field) or {}
+        if not exp_retired:
+            if retired_field in new_source:
+                raise _manifest_mismatch('source', retired_field, {}, new_source[retired_field])
+        else:
+            if new_source.get(retired_field) != exp_retired:
+                raise _manifest_mismatch('source', retired_field, exp_retired, new_source.get(retired_field))
 
-    # design.md §2.4:246: policy_activations must match B's SHA-256-verified policy chain verbatim.
-    if expected_policy_activations is None:
+    # policy_activations: exact equality against B's SHA-256-verified policy chain.
+    if eff_policy_activations is None:
         if 'policy_activations' in new_source:
-            raise SnapshotError('manifest_field_not_allowed:source.policy_activations')
+            raise _manifest_mismatch('source', 'policy_activations', None, new_source['policy_activations'])
     else:
-        if new_source.get('policy_activations') != expected_policy_activations:
-            raise SnapshotError('manifest_field_not_allowed:source.policy_activations')
+        if new_source.get('policy_activations') != eff_policy_activations:
+            raise _manifest_mismatch('source', 'policy_activations', eff_policy_activations, new_source.get('policy_activations'))
 
-    return new_behavior, new_source
+    # Sandbox A can read the live config and this commit goes to a public repo: the committed bytes must be exactly
+    # what B renders from its own values (no duplicate keys, spare whitespace, escapes, or chosen key order).
+    policy_fields = ('policy_runtime_admission', 'policy_runtime_admissions')
+    rendered_behavior = {k: v for k, v in head_behavior.items() if k not in policy_fields}
+    rendered_behavior.update(behavior_expected_values, authorization=auth_bytes.decode('utf-8'))
+    if eff_policy_activations is not None:
+        rendered_behavior['policy_runtime_admissions'] = eff_policy_keys
+    rendered_source: dict[str, Any] = {}
+    for key, value in source_expected_values.items():
+        if key == 'execution_owner_version':
+            rendered_source['approved_sources'] = expected_approved
+        rendered_source[key] = value
+    for retired_field in ('retired_execution_variables', 'retired_frozen_kv'):
+        if expected.get(retired_field):
+            rendered_source[retired_field] = expected[retired_field]
+    if eff_policy_activations is not None:
+        rendered_source['policy_activations'] = eff_policy_activations
+    for file_tag, raw, rendered in (
+        ('behavior', raw_behavior, rendered_behavior),
+        ('source', raw_source, rendered_source),
+    ):
+        if raw != _manifest_bytes(rendered):
+            raise SnapshotError(f'manifest_bytes_not_canonical:{file_tag}')
+
+    changed_fields = changed_manifest_field_names(head_behavior, new_behavior, head_source, new_source)
+    return new_behavior, new_source, changed_fields
 
 
 def build_sandbox_env(
@@ -1069,23 +1426,153 @@ print(json.dumps(results))
         return {k: bool(res[k]) for k in required_keys}
 
 
+def _read_sandbox_bundle_bytes(run_out: Path) -> bytes:
+    """Read `<run_out>/bundle/native-paper.cjs` in B, refusing symlinks or escapes outside `run_out`."""
+    root = run_out.resolve()
+    bundle_dir = run_out / 'bundle'
+    bundle_file = bundle_dir / 'native-paper.cjs'
+    for candidate in (bundle_dir, bundle_file):
+        if candidate.is_symlink():
+            raise SnapshotError('sandbox_bundle_symlink_forbidden')
+    if not bundle_file.exists():
+        raise SnapshotError('sandbox_bundle_output_missing')
+    st = bundle_file.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise SnapshotError('sandbox_bundle_not_regular_file')
+    resolved = bundle_file.resolve()
+    if root not in resolved.parents:
+        raise SnapshotError('sandbox_bundle_symlink_forbidden')
+    raw = bundle_file.read_bytes()
+    if not raw:
+        raise SnapshotError('sandbox_bundle_empty')
+    return raw
+
+
+def run_sandbox_bundle_twice(
+    *,
+    pr_dir: Path,
+    main_dir: Path,
+    out_dir: Path,
+    github_output: Path | None = None,
+    use_linux_isolation: bool = True,
+    deps: SnapshotDeps | None = None,
+) -> dict[str, Any]:
+    """G1: build native-paper.cjs twice inside sandbox A; B reads and hashes both files directly."""
+    deps = deps or SnapshotDeps()
+    pr_dir = pr_dir.resolve()
+    main_dir = main_dir.resolve()
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    _assert_no_tracked_symlinks(pr_dir)
+
+    runs_dir = out_dir / 'bundle-runs'
+    miss_dir = out_dir / 'bundle-miss'
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    miss_dir.mkdir(parents=True, exist_ok=True)
+
+    empty_snap = out_dir / 'empty-snapshot.json'
+    empty_snap.write_text('{"http":{},"gcloud":{},"worker_host":""}\n', encoding='utf-8')
+    os.chmod(empty_snap, 0o644)
+
+    venv_dir = _detect_venv_dir(deps.python)
+    ro_binds: list[Path] = [main_dir]
+    if venv_dir is not None:
+        ro_binds.append(venv_dir)
+
+    if use_linux_isolation:
+        _ensure_sandbox_user(deps)
+        for d in (out_dir, runs_dir, miss_dir):
+            os.chmod(d, 0o755)
+        _run_perm_checked(
+            deps,
+            ['sudo', 'chown', '-hR', f'{SANDBOX_USER}:{SANDBOX_USER}', str(runs_dir), str(miss_dir)],
+            'sandbox_perm_failed',
+        )
+
+    shas: list[str] = []
+    for idx in (1, 2):
+        run_out = runs_dir / f'run-{idx}'
+        miss_out = miss_dir / f'miss-{idx}.json'
+        sandbox_home = out_dir / f'home-{idx}'
+        sandbox_home.mkdir(parents=True, exist_ok=True)
+        if use_linux_isolation:
+            os.chmod(sandbox_home, 0o755)
+            _run_perm_checked(
+                deps,
+                ['sudo', 'chown', '-hR', f'{SANDBOX_USER}:{SANDBOX_USER}', str(sandbox_home)],
+                'sandbox_perm_failed',
+            )
+        s_env = build_sandbox_env(
+            main_dir=main_dir,
+            snapshot_path=empty_snap,
+            miss_out=miss_out,
+            sandbox_home=sandbox_home,
+        )
+        script_argv = [
+            str(main_dir / 'ci' / 'repin_release.py'),
+            'bundle',
+            '--source', str(pr_dir),
+            '--out', str(run_out),
+        ]
+        cmd = sandbox_command(
+            python_bin=deps.python,
+            script_argv=script_argv,
+            sandbox_env=s_env,
+            use_linux_isolation=use_linux_isolation,
+            readonly_binds=ro_binds,
+        )
+        try:
+            proc = deps.run_sandbox(cmd, s_env, pr_dir)
+        finally:
+            if use_linux_isolation:
+                _kill_and_verify_no_sandbox_procs(deps)
+        if proc.returncode != 0:
+            meta = _write_temp_error_log(out_dir, idx, 'sandbox_bundle_failed', proc.stderr or '')
+            raise SnapshotError('sandbox_bundle_failed', f'run={idx} rc={proc.returncode} {meta}')
+        raw_bundle = _read_sandbox_bundle_bytes(run_out)
+        shas.append(hashlib.sha256(raw_bundle).hexdigest())
+
+    if shas[0] != shas[1]:
+        raise SnapshotError(
+            'bundle_sha_ci_mismatch',
+            f'run1={shas[0][:12]} run2={shas[1][:12]}',
+        )
+
+    verified_sha = shas[0]
+    (out_dir / 'bundle.sha256').write_text(verified_sha + '\n', encoding='utf-8', newline='\n')
+    if github_output is not None:
+        with github_output.open('a', encoding='utf-8', newline='\n') as fh:
+            fh.write(f'bundle_sha256={verified_sha}\n')
+    return {
+        'status': 'ok',
+        'bundle_sha256': verified_sha,
+        'runs': 2,
+    }
+
+
 def render_sanitized_summary(
     *,
     prepare_summary: dict[str, Any],
     commit_sha: str,
     push_enabled: bool,
+    pr_number: str | int | None = None,
+    head_sha: str | None = None,
+    changed_fields: Sequence[str] | None = None,
     expected_release_id: str | None = None,
     expected_live_sha: str | None = None,
+    expected_live_step: int | None = None,
     expected_prior_key: str | None = None,
     expected_live_candidates: Sequence[str] | None = None,
     expected_bundle_sha256: str | None = None,
     expected_auth_sha256: str | None = None,
     expected_policy_keys: list[str] | None = None,
 ) -> str:
-    """Validate and render job summary strictly from B-verified fields (CR F2 + CR r2 N2, design §2.1 #9).
+    """Validate and render factual-only job summary strictly from B-verified fields (CR F2 + G2 + §5.3).
 
     Every field from sandbox A's `prepare_summary` is validated by regex/type/bounds and cross-checked
     against B's own trusted values; any deviation fails closed with `summary_field_not_allowed:<field>`.
+    Never includes templates, copy-paste prompts, authorization text, or config values.
     """
     if not isinstance(prepare_summary, dict):
         raise SnapshotError('summary_field_not_allowed:root')
@@ -1105,6 +1592,8 @@ def render_sanitized_summary(
     live_step = prepare_summary.get('live_step')
     if type(live_step) is not int or live_step < 0:
         raise SnapshotError('summary_field_not_allowed:live_step')
+    if expected_live_step is not None and live_step != expected_live_step:
+        raise SnapshotError('summary_field_not_allowed:live_step')
     if expected_live_candidates is not None:
         if live_step >= len(expected_live_candidates):
             raise SnapshotError('summary_field_not_allowed:live_step')
@@ -1114,11 +1603,11 @@ def render_sanitized_summary(
     prior_key = prepare_summary.get('prior_key')
     if not isinstance(prior_key, str) or not GRANT_KEY_RE.fullmatch(prior_key):
         raise SnapshotError('summary_field_not_allowed:prior_key')
+    if expected_prior_key is not None and prior_key != expected_prior_key:
+        raise SnapshotError('summary_field_not_allowed:prior_key')
     if expected_live_candidates is not None:
         if prior_key != expected_live_candidates[live_step]:
             raise SnapshotError('summary_field_not_allowed:prior_key')
-    elif expected_prior_key is not None and prior_key != expected_prior_key:
-        raise SnapshotError('summary_field_not_allowed:prior_key')
 
     expected_new_key = admission.GRANT_PREFIX + rid
     new_key = prepare_summary.get('new_key')
@@ -1154,6 +1643,26 @@ def render_sanitized_summary(
     if not isinstance(commit_sha, str) or not HEX40_RE.fullmatch(commit_sha):
         raise SnapshotError('summary_field_not_allowed:commit_sha')
 
+    pr_num_str: str | None = None
+    if pr_number is not None and str(pr_number).strip() != '':
+        pr_num_str = str(pr_number).strip()
+        if not PR_NUMBER_RE.fullmatch(pr_num_str):
+            raise SnapshotError('summary_field_not_allowed:pr_number')
+
+    head_sha_str: str | None = None
+    if head_sha is not None:
+        if not isinstance(head_sha, str) or not HEX40_RE.fullmatch(head_sha):
+            raise SnapshotError('summary_field_not_allowed:head_sha')
+        head_sha_str = head_sha
+
+    safe_changed_fields: list[str] | None = None
+    if changed_fields is not None:
+        safe_changed_fields = []
+        for field_tag in changed_fields:
+            if not isinstance(field_tag, str) or not CHANGED_FIELD_RE.fullmatch(field_tag):
+                raise SnapshotError('summary_field_not_allowed:changed_fields')
+            safe_changed_fields.append(field_tag)
+
     checks = prepare_summary.get('checks')
     if not isinstance(checks, dict) or not checks:
         raise SnapshotError('summary_field_not_allowed:checks')
@@ -1161,7 +1670,7 @@ def render_sanitized_summary(
         if not isinstance(cid, str) or cid not in ALLOWED_CHECK_IDS or type(ok) is not bool:
             raise SnapshotError('summary_field_not_allowed:checks')
 
-    # Render using B-validated values only.
+    # Render factual-only summary using B-validated values only (SPEC §5.3).
     trusted_rid = expected_release_id if expected_release_id is not None else rid
     trusted_live = expected_live_sha if expected_live_sha is not None else live
     trusted_bundle = expected_bundle_sha256 if expected_bundle_sha256 is not None else bundle_sha
@@ -1171,6 +1680,13 @@ def render_sanitized_summary(
     lines = [
         f'## CI Re-Pin Summary (`{trusted_rid}`)',
         '',
+    ]
+    if pr_num_str is not None:
+        lines.append(f'- pr_number: `{pr_num_str}`')
+    if head_sha_str is not None:
+        lines.append(f'- pr_head_sha: `{head_sha_str}`')
+    lines.extend([
+        f'- release_id: `{trusted_rid}`',
         f'- live: `{trusted_live}`',
         f'- live_step: `{live_step}`',
         f'- prior_key: `{prior_key}`',
@@ -1182,9 +1698,12 @@ def render_sanitized_summary(
         f'- cloud_writes: `{cloud_writes}`',
         f'- commit_sha: `{commit_sha}`',
         f'- push_enabled: `{str(push_enabled).lower()}`',
-        '',
-        '### Checks',
-    ]
+    ])
+    if safe_changed_fields is not None:
+        lines.extend(['', '### Changed Manifest Fields'])
+        for field_tag in sorted(safe_changed_fields):
+            lines.append(f'- `{field_tag}`')
+    lines.extend(['', '### Checks'])
     for cid in sorted(checks.keys()):
         lines.append(f'- `{cid}`: `{str(checks[cid]).lower()}`')
     return '\n'.join(lines) + '\n'
@@ -1207,11 +1726,12 @@ def run_orchestrator(
     out_dir: Path,
     expect_bundle_sha256: str,
     policy_chain_sha256: str | None = None,
+    pr_number: str | int | None = None,
     push_enabled: bool = False,
     use_linux_isolation: bool = True,
     deps: SnapshotDeps | None = None,
 ) -> dict[str, Any]:
-    """B orchestrator: record -> sandbox A loop (max 5 misses) -> drift re-read -> validate manifests -> commit."""
+    """B orchestrator: record -> sandbox A loop (max 5 misses) -> drift re-read -> B recompute & validate manifests -> commit."""
     deps = deps or SnapshotDeps()
     if not isinstance(expect_bundle_sha256, str) or not HEX64_RE.fullmatch(expect_bundle_sha256):
         raise SnapshotError('expect_bundle_sha256_invalid')
@@ -1226,6 +1746,8 @@ def run_orchestrator(
 
     auth_file = auth_dir / 'authorization.txt'
     approval_meta = json.loads((auth_dir / 'approval.json').read_text(encoding='utf-8'))
+    if 'release_id' in approval_meta and approval_meta['release_id'] != release_id:
+        raise SnapshotError('approval_release_id_mismatch')
     auth_bytes = auth_file.read_bytes()
     auth_sha = hashlib.sha256(auth_bytes).hexdigest()
 
@@ -1398,31 +1920,52 @@ def run_orchestrator(
     # B drift re-read after A succeeds
     verify_no_drift(snapshot, deps)
 
-    # CR F3 TOCTOU + N1 fix: verify non-symlink, read manifest bytes ONCE, validate exclusively on those bytes,
-    # then reset working tree and atomically write the validated bytes onto fresh runner-owned inodes.
-    live_sha = str(snapshot['live_sha'])
-    live_candidates = list(snapshot.get('live_candidates') or [])
+    # G2: B independently recomputes EVERY expected manifest field from main's code + B's snapshot + PR blobs.
+    expected_fields = compute_expected_manifest_fields(
+        pr_dir=pr_dir,
+        head_sha=head_sha,
+        main_dir=main_dir,
+        snapshot=snapshot,
+        bundle_sha256=expect_bundle_sha256,
+        release_id=release_id,
+        review=review,
+        auth_bytes=auth_bytes,
+        expected_policy_keys=expected_policy_keys,
+        expected_policy_activations=expected_policy_activations,
+    )
+
+    # CR F3 TOCTOU + N1 + G2 fix: verify non-symlink, read manifest bytes ONCE, validate exclusively on those bytes
+    # against B's recomputed expectations, then reset working tree and atomically write onto fresh runner-owned inodes.
+    live_sha = str(expected_fields['live_sha'])
+    live_candidates = list(expected_fields['live_candidates'])
+    expected_live_step = int(expected_fields['live_step'])
+    expected_prior_key = str(expected_fields['prior_key'])
     _assert_manifests_not_symlinks(pr_dir, manifest_files)
     raw_manifests = {rel: (pr_dir / rel).read_bytes() for rel in admission.MANIFEST_PATHS}
-    validate_manifests(
+    _new_b, _new_s, changed_fields = validate_manifests(
         pr_dir,
         head_sha,
         auth_bytes=auth_bytes,
         release_id=release_id,
         review=review,
-        live_sha=live_sha,
+        expected=expected_fields,
         expected_policy_keys=expected_policy_keys,
         expected_policy_activations=expected_policy_activations,
         manifest_raw_bytes=raw_manifests,
     )
 
-    # Validate A's summary fields BEFORE committing (CR F2 + N2: reject malicious summary / exfil / bundle_sha injection).
+    # Validate A's summary fields BEFORE committing (CR F2 + N2 + G2: reject malicious summary / exfil / bundle_sha injection).
     render_sanitized_summary(
         prepare_summary=prepare_summary,
         commit_sha='0' * 40,
         push_enabled=push_enabled,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        changed_fields=changed_fields,
         expected_release_id=release_id,
         expected_live_sha=live_sha,
+        expected_live_step=expected_live_step,
+        expected_prior_key=expected_prior_key,
         expected_live_candidates=live_candidates,
         expected_bundle_sha256=expect_bundle_sha256,
         expected_auth_sha256=auth_sha,
@@ -1444,13 +1987,15 @@ def run_orchestrator(
     if set(staged) != set(admission.MANIFEST_PATHS):
         raise SnapshotError('manifest_field_not_allowed:staged_mismatch')
 
-    # CR F2: write trailer using B's trusted expect_bundle_sha256, auth_sha, and live_sha.
+    # CR F2 + SPEC §5.1: write trailers using B's trusted values, binding commit to exact head_sha & release_id.
     commit_msg = (
         f'chore(release): re-pin native identity {release_id}\n\n'
         f'Repin-Approval-Run: {run_id}/{run_attempt}\n'
         f'Repin-Authorization-Sha256: {auth_sha}\n'
         f'Repin-Bundle-Sha256: {expect_bundle_sha256}\n'
         f'Repin-Live: {live_sha}\n'
+        f'Repin-Head: {head_sha}\n'
+        f'Repin-Release-Id: {release_id}\n'
     )
     commit_extra_env = {
         'GIT_AUTHOR_NAME': os.environ.get('REPIN_GIT_AUTHOR_NAME', 'stockvision-repin-bot'),
@@ -1464,8 +2009,13 @@ def run_orchestrator(
         prepare_summary=prepare_summary,
         commit_sha=commit_sha,
         push_enabled=push_enabled,
+        pr_number=pr_number,
+        head_sha=head_sha,
+        changed_fields=changed_fields,
         expected_release_id=release_id,
         expected_live_sha=live_sha,
+        expected_live_step=expected_live_step,
+        expected_prior_key=expected_prior_key,
         expected_live_candidates=live_candidates,
         expected_bundle_sha256=expect_bundle_sha256,
         expected_auth_sha256=auth_sha,
@@ -1475,6 +2025,8 @@ def run_orchestrator(
     result = {
         'status': 'ok',
         'commit_sha': commit_sha,
+        'repin_head': head_sha,
+        'release_id': release_id,
         'miss_rounds': miss_rounds,
         'bundle_sha256': expect_bundle_sha256,
         'authorization_sha256': auth_sha,
@@ -1502,6 +2054,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_self.add_argument('--venv', type=Path, default=None)
     p_self.add_argument('--no-linux-isolation', action='store_true')
 
+    p_bnd = sub.add_parser('bundle', allow_abbrev=False)
+    p_bnd.add_argument('--source', type=Path, required=True)
+    p_bnd.add_argument('--main', type=Path, required=True)
+    p_bnd.add_argument('--out', type=Path, required=True)
+    p_bnd.add_argument('--github-output', type=Path)
+    p_bnd.add_argument('--no-linux-isolation', action='store_true')
+
     p_run = sub.add_parser('run', allow_abbrev=False)
     p_run.add_argument('--source', type=Path, required=True)
     p_run.add_argument('--main', type=Path, required=True)
@@ -1511,6 +2070,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument('--out', type=Path, required=True)
     p_run.add_argument('--expect-bundle-sha256', required=True)
     p_run.add_argument('--policy-chain-sha256')
+    p_run.add_argument('--pr-number')
     return parser
 
 
@@ -1532,6 +2092,17 @@ def main(argv: list[str] | None = None, *, deps: SnapshotDeps | None = None) -> 
             res = run_selftest(main_dir=args.main, venv_dir=args.venv, use_linux_isolation=not args.no_linux_isolation)
             print(json.dumps(res))
             return 0
+        if args.command == 'bundle':
+            res = run_sandbox_bundle_twice(
+                pr_dir=args.source,
+                main_dir=args.main,
+                out_dir=args.out,
+                github_output=args.github_output,
+                use_linux_isolation=not args.no_linux_isolation,
+                deps=deps,
+            )
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
         push_enabled = os.environ.get('REPIN_PUSH', 'true').lower() != 'false'
         res = run_orchestrator(
             pr_dir=args.source,
@@ -1542,6 +2113,7 @@ def main(argv: list[str] | None = None, *, deps: SnapshotDeps | None = None) -> 
             out_dir=args.out,
             expect_bundle_sha256=args.expect_bundle_sha256,
             policy_chain_sha256=args.policy_chain_sha256,
+            pr_number=args.pr_number,
             push_enabled=push_enabled,
             deps=deps,
         )

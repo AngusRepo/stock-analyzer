@@ -29,6 +29,10 @@ def _load_proxy(name: str = "shioaji_proxy_unsub_test", monkeypatch: pytest.Monk
             "SHIOAJI_ORDERBOOK_WATCHLIST",
             "SHIOAJI_MARKET_RISK_SYMBOL",
             "SHIOAJI_UNSUBSCRIBE_IDLE_MINUTES",
+            "SHIOAJI_STREAM_SUBSCRIPTION_LIMIT",
+            "SHIOAJI_SUBSCRIPTION_WARN_THRESHOLD",
+            "SHIOAJI_MAX_ORDERBOOK_WATCH_SYMBOLS",
+            "DISCORD_WEBHOOK_URL",
             "PROXY_BAR_STORE_BUCKET",
         ):
             monkeypatch.delenv(key, raising=False)
@@ -510,14 +514,15 @@ def test_broker_exception_retains_state_logs_once_allows_retry_and_never_poisons
 def test_broker_timeout_retains_state_allows_retry_and_never_poisons(monkeypatch: pytest.MonkeyPatch) -> None:
     proxy = _load_proxy("shioaji_unsub_timeout", monkeypatch)
     poisoned: list[str] = []
-    monkeypatch.setenv("SHIOAJI_STREAMING_CONTROL_TIMEOUT_SECONDS", "0.25")
+    monkeypatch.setenv("SHIOAJI_STREAMING_CONTROL_TIMEOUT_SECONDS", "0.05")
     monkeypatch.setattr(proxy, "poison_process", lambda reason, **_kw: poisoned.append(reason))
 
     slow_mode = [True]
+    release_broker = threading.Event()
 
     def _on_unsub(_code, _qtype, _odd):
         if slow_mode[0]:
-            time.sleep(0.40)
+            release_broker.wait(timeout=5.0)
 
     _install_fake_sdk(proxy, monkeypatch, on_unsubscribe=_on_unsub)
     assert proxy.subscribe_symbol("2330") is True
@@ -530,10 +535,8 @@ def test_broker_timeout_retains_state_allows_retry_and_never_poisons(monkeypatch
 
     # The broker call does finish later (it was slow, not rejected): state must follow what the broker did,
     # otherwise the next reader gets a frozen book and the Tick stream is never subscribed again.
-    deadline = time.monotonic() + 5.0
-    while proxy.streaming_control_busy() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert proxy.streaming_control_busy() is False
+    release_broker.set()
+    _wait_lane(proxy)
     assert "2330" not in proxy.subscribed and "2330" not in proxy.bidask_subscribed
     assert proxy._unsubscribe_success_count == 1
 
@@ -687,6 +690,7 @@ def test_temporary_five_scenarios_and_manual_unwatch_contract(monkeypatch: pytes
     proxy.flush_bar_store_for_shutdown(5.0)
     restarted = _load_proxy("shioaji_unsub_restarted", monkeypatch, PROXY_BAR_STORE_BUCKET="test-bucket")
     restarted._bar_store_client = store
+    monkeypatch.setattr(restarted, "get_tw_now", proxy.get_tw_now)
     monkeypatch.setattr(restarted, "recover_orderbook_symbol_async", lambda *_a, **_k: None)
     resumed = restarted.resubscribe_from_bar_store()
     assert "board_lot:2454" in resumed
@@ -855,8 +859,8 @@ def test_mutation_kill_mutating_state_on_broker_failure(monkeypatch: pytest.Monk
     """Mutation 3: removing subscription state on broker failure MUST turn failure-retention test RED."""
     mutated = _load_mutated_proxy(
         "shioaji_mut_state_on_fail",
-        '            except Exception as exc:\n                with _state_lock:\n                    _unsubscribe_failure_count += 1\n                print(f"[Shioaji] Unsubscribe failed: {lot_type}:{symbol} stream=BidAsk error={exc}", flush=True)\n                return {"ok": False, "failed": True}',
-        '            except Exception as exc:\n                with _state_lock:\n                    _unsubscribe_failure_count += 1\n                    (odd_bidask_subscribed if odd_lot else bidask_subscribed).discard(symbol)  # MUTATION\n                return {"ok": False, "failed": True}',
+        '        except Exception as exc:\n            with _state_lock:\n                _unsubscribe_failure_count += 1\n            print(f"[Shioaji] Unsubscribe failed: {lot_type}:{symbol} stream=BidAsk error={exc}", flush=True)\n            return {"ok": False, "failed": True}',
+        '        except Exception as exc:\n            with _state_lock:\n                _unsubscribe_failure_count += 1\n                (odd_bidask_subscribed if odd_lot else bidask_subscribed).discard(symbol)  # MUTATION\n            return {"ok": False, "failed": True}',
     )
     with pytest.raises(AssertionError):
         _assert_broker_failure_retains_state(mutated, monkeypatch)
@@ -875,9 +879,8 @@ def _put_book(proxy, symbol: str, age_seconds: float = 0.0, lot_type: str = "boa
 
 
 def _wait_lane(proxy) -> None:
-    deadline = time.monotonic() + 5.0
-    while proxy.streaming_control_busy() and time.monotonic() < deadline:
-        time.sleep(0.02)
+    assert proxy._streaming_control_capacity.acquire(timeout=5.0)
+    proxy._streaming_control_capacity.release()
     assert proxy.streaming_control_busy() is False
 
 
@@ -888,21 +891,23 @@ def test_late_broker_completion_never_leaves_a_dead_stream_marked_live(
     proxy = _load_proxy(f"shioaji_unsub_late_{slow_stream}", monkeypatch)
     live: set[tuple[str, str]] = set()
     slow = [True]
+    release_broker = threading.Event()
 
     def _on_unsub(code, qtype, _odd):
         if slow[0] and qtype == slow_stream:
-            time.sleep(0.4)
+            release_broker.wait(timeout=5.0)
         live.discard((code, qtype))
 
     _install_fake_sdk(proxy, monkeypatch, on_unsubscribe=_on_unsub,
                       on_subscribe=lambda code, qtype, _odd: live.add((code, qtype)))
-    monkeypatch.setattr(proxy, "streaming_control_timeout_seconds", lambda: 0.1)
+    monkeypatch.setattr(proxy, "streaming_control_timeout_seconds", lambda: 0.05)
     monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
     monkeypatch.setattr(proxy, "_wait_for_fresh_orderbook", lambda sym, *_a, **_k: proxy.last_bidasks.get(sym))
     assert proxy.subscribe_symbol("2454") is True
     _put_book(proxy, "2454", age_seconds=1900)
     proxy._watch_expired_at[("board_lot", "2454")] = time.time() - 3600.0
     assert proxy._auto_unsubscribe_once() == []
+    release_broker.set()
     _wait_lane(proxy)
     slow[0] = False
 
@@ -1342,3 +1347,369 @@ def test_mutation_kill_removing_intraday_160_gate(monkeypatch: pytest.MonkeyPatc
     )
     with pytest.raises(AssertionError):
         _assert_intraday_idle_not_unsubscribed_below_160(mutated, monkeypatch)
+
+
+# ── SA Rulings (12/29): 200-Cap Eviction, Cap Exhaustion Error+Alert, 180 Alert ─
+
+class _FakeWebhookResponse:
+    def __init__(self, status: int = 204) -> None:
+        self.status = status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+def test_sa2_200_cap_evicts_single_lru_non_protected_symbol_for_holding_candidate_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SA #2 (12/29): At the 200-stream cap, when a holding/candidate/order symbol subscribes,
+    evict ONLY the single least-recently-read non-protected symbol (never protected symbols) to make room."""
+    proxy = _load_proxy(
+        "shioaji_unsub_sa2_200cap_evict",
+        monkeypatch,
+        SHIOAJI_ORDERBOOK_WATCHLIST="2317",
+        SHIOAJI_MARKET_RISK_SYMBOL="0050",
+        SHIOAJI_MAX_ORDERBOOK_WATCH_SYMBOLS="120",
+    )
+    intraday_now = datetime(2026, 12, 29, 10, 30, 0, tzinfo=proxy.TW_TZ)
+    _, unsub_calls = _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    base = 1_800_000_000.0
+    monkeypatch.setattr(proxy.time, "time", lambda: base)
+
+    # 4 protected board-lot (0050, 2317, 2330 stop-watch, 2454 active-odd-lot-watch) + 1 odd-lot (2454) = 10 streams
+    # Give protected symbols the OLDEST read timestamps to prove protection overrides LRU!
+    for idx, sym in enumerate(("0050", "2317", "2330", "2454")):
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+        proxy.watched_orderbook_symbols[sym] = base + 3600.0
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 99_000.0 + idx
+    proxy.stop_watches["2330"] = {
+        "intent_key": "1:2330:2026-12-29:1000:950:full_sell",
+        "symbol": "2330", "stop_price": 950.0, "requested_shares": 1000,
+        "expires_at_epoch": base + 3600.0,
+    }
+    assert proxy.subscribe_symbol("2454", lot_type="odd_lot") is True
+    proxy.watched_odd_orderbook_symbols["2454"] = base + 3600.0
+    proxy._symbol_last_read_at[("odd_lot", "2454")] = base - 10.0  # recently read
+
+    # Fill remaining 190 streams with 95 active (non-expired!) non-protected board-lot symbols (4001..4095)
+    # 4001 has the oldest last_read_at, 4002 is second oldest, ..., 4095 is most recent.
+    for i in range(1, 96):
+        sym = f"{4000 + i}"
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+        proxy.watched_orderbook_symbols[sym] = base + 3600.0  # still actively watched!
+        proxy._symbol_last_read_at[("board_lot", sym)] = base - 5000.0 + i * 10.0
+
+    assert sum(proxy.subscription_counts().values()) == 200
+    unsub_calls.clear()
+
+    # Subscribing a new holding/candidate/order symbol 9001 evicts ONLY 4001 (single LRU non-protected).
+    assert proxy.subscribe_symbol("9001", lot_type="board_lot") is True
+    assert sum(proxy.subscription_counts().values()) == 200
+    assert "9001" in proxy.subscribed and "9001" in proxy.bidask_subscribed
+    assert "4001" not in proxy.subscribed and "4001" not in proxy.bidask_subscribed
+    assert "4001" not in proxy.watched_orderbook_symbols
+    assert {code for code, _, _ in unsub_calls} == {"4001"}
+    # 2nd oldest (4002) and every protected symbol remain subscribed!
+    assert "4002" in proxy.subscribed and "4002" in proxy.bidask_subscribed
+    for prot in ("0050", "2317", "2330", "2454"):
+        assert prot in proxy.subscribed and prot in proxy.bidask_subscribed
+    assert "2454" in proxy.odd_tick_subscribed and "2454" in proxy.odd_bidask_subscribed
+    assert proxy._subscription_cap_eviction_count == 1
+
+    # A temporary measurement watch at 200 cap must NEVER evict normal symbols -> explicit error + alert!
+    proxy.watch_orderbook_symbols(["8999"], lot_type="board_lot", temporary=True)
+    unsub_calls.clear()
+    with pytest.raises(proxy.SubscriptionCapacityError) as exc_info:
+        proxy.subscribe_symbol("8999", lot_type="board_lot")
+    assert exc_info.value.reason == "subscription_cap_eviction_disallowed"
+    assert unsub_calls == []
+    assert "4002" in proxy.subscribed and "8999" not in proxy.subscribed
+
+
+def test_sa2_200_cap_all_protected_returns_explicit_error_and_emits_alert(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """SA #2 (12/29): When all 200 streams are protected (no evictable symbol), subscribe & HTTP endpoints
+    MUST return an explicit error AND emit a Discord/operational alert (never fail silently, never leak URL)."""
+    synthetic_webhook = "https://discord.invalid/api/webhooks/123456789/synthetic-secret-token"
+    proxy = _load_proxy(
+        "shioaji_unsub_sa2_200cap_allprot",
+        monkeypatch,
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN="unit-service-token",
+        SHIOAJI_MARKET_RISK_SYMBOL="0050",
+        SHIOAJI_MAX_ORDERBOOK_WATCH_SYMBOLS="120",
+        DISCORD_WEBHOOK_URL=synthetic_webhook,
+    )
+    intraday_now = datetime(2026, 12, 29, 10, 45, 0, tzinfo=proxy.TW_TZ)
+    sub_calls, unsub_calls = _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    base = 1_800_000_000.0
+    monkeypatch.setattr(proxy.time, "time", lambda: base)
+
+    posted: list[tuple[str, dict]] = []
+
+    def _fake_urlopen(req, timeout=None):
+        posted.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        return _FakeWebhookResponse(204)
+
+    monkeypatch.setattr(proxy.urllib.request, "urlopen", _fake_urlopen)
+
+    # Fill all 200 streams with 100 protected symbols (0050 + 99 active stop-watch holdings)
+    assert proxy.subscribe_symbol("0050", lot_type="board_lot") is True
+    for i in range(1, 100):
+        sym = f"{6000 + i}"
+        assert proxy.subscribe_symbol(sym, lot_type="board_lot") is True
+        proxy.stop_watches[sym] = {
+            "intent_key": f"1:{sym}:2026-12-29:1000:100:full_sell",
+            "symbol": sym, "stop_price": 100.0, "requested_shares": 1000,
+            "expires_at_epoch": base + 3600.0,
+        }
+    assert sum(proxy.subscription_counts().values()) == 200
+    # Clear 180-threshold alert from setup so we inspect cap-exhaustion alerts cleanly
+    posted.clear()
+    sub_calls.clear()
+    unsub_calls.clear()
+    capsys.readouterr()
+
+    # 1) Direct subscribe_symbol -> raises SubscriptionCapacityError + emits Discord & stdout alert!
+    with pytest.raises(proxy.SubscriptionCapacityError) as exc_info:
+        proxy.subscribe_symbol("9999", lot_type="board_lot")
+    assert exc_info.value.symbol == "9999"
+    assert exc_info.value.total == 200
+    assert exc_info.value.limit == 200
+    assert exc_info.value.reason == "subscription_cap_no_evictable_symbol"
+    assert "9999" not in proxy.subscribed and "9999" not in proxy.bidask_subscribed
+    assert sub_calls == [] and unsub_calls == []
+    assert proxy._subscription_capacity_error_count == 1
+    assert proxy.orderbook_watch_rejections["board_lot:9999"]["reason"] == "subscription_limit_exceeded"
+    assert len(posted) == 1
+    assert posted[0][0] == synthetic_webhook
+    assert "subscription_cap_exhausted" in posted[0][1]["content"]
+    out = capsys.readouterr().out
+    assert "[Shioaji][ALERT]" in out and "subscription_cap_exhausted" in out
+    assert synthetic_webhook not in out, "Discord webhook URL must never leak into logs"
+
+    # 2) HTTP endpoints also return explicit 429 / subscription_limit_exceeded + alert (no silent 200/503)!
+    auth_header = "Bearer unit-service-token"
+    with pytest.raises(HTTPException) as wl_exc:
+        proxy.orderbook_watchlist(proxy.BatchRequest(symbols=["9998"]), authorization=auth_header)
+    assert wl_exc.value.status_code == 429
+    assert wl_exc.value.detail["error"] == "subscription_limit_exceeded"
+    assert "9998" not in proxy.watched_orderbook_symbols
+
+    with pytest.raises(HTTPException) as ob_exc:
+        proxy.orderbook("9997", authorization=auth_header)
+    assert ob_exc.value.status_code == 429
+    assert ob_exc.value.detail["status"] == "subscription_limit_exceeded"
+
+    with pytest.raises(HTTPException) as obs_exc:
+        proxy.batch_orderbooks(proxy.BatchRequest(symbols=["9996"]), authorization=auth_header)
+    assert obs_exc.value.status_code == 429
+    assert obs_exc.value.detail["errors"]["9996"]["status"] == "subscription_limit_exceeded"
+
+    with pytest.raises(HTTPException) as q_exc:
+        proxy.quote("9995", authorization=auth_header)
+    assert q_exc.value.status_code == 429
+    assert q_exc.value.detail["status"] == "subscription_limit_exceeded"
+
+    qs = proxy.batch_quotes(proxy.BatchRequest(symbols=["9994"]), authorization=auth_header)
+    assert qs["errors"]["9994"]["status"] == "subscription_limit_exceeded"
+
+    with pytest.raises(HTTPException) as sw_exc:
+        proxy.register_stop_watches(
+            proxy.StopWatchRequest(watches=[proxy.StopWatchItem(
+                intent_key="1:9993:2026-12-29:1000:50:full_sell",
+                symbol="9993",
+                requested_shares=1000,
+                stop_price=50.0,
+                stop_version="v1",
+            )]),
+            authorization=auth_header,
+        )
+    assert sw_exc.value.status_code == 429
+    assert sw_exc.value.detail["error"] == "subscription_limit_exceeded"
+    assert "9993" not in proxy.stop_watches
+
+    # Every one of the 7 cap-exhaustion attempts emitted a Discord alert (never silent)
+    assert len(posted) == 7
+    assert proxy._subscription_capacity_error_count == 7
+
+    # 3) /health hardening: anonymous stays minimal; authenticated exposes counts with zero URL/symbol leaks
+    anon = proxy.health(authorization=None)
+    assert anon == {"status": "ok", "service": "shioaji-proxy", "ok": True}
+    authed = proxy.health(authorization=auth_header)
+    assert authed["stream_subscription_limit"] == 200
+    assert authed["subscription_warn_threshold"] == 180
+    assert authed["subscription_capacity_error_count"] == 7
+    assert authed["last_subscription_alert_type"] == "subscription_cap_exhausted"
+    assert authed["discord_alert_configured"] is True
+    assert synthetic_webhook not in json.dumps(authed)
+    # All 100 protected symbols untouched
+    assert sum(proxy.subscription_counts().values()) == 200
+
+
+def test_sa3_180_threshold_alert_fires_once_per_day_dedup_after_send(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """SA #3 (12/29): Alert fires when subscriptions reach 180, strictly once per TW day,
+    and dedup-after-send guarantees a failed delivery is NOT deduped and retries until 2xx."""
+    import urllib.error
+
+    synthetic_webhook = "https://discord.invalid/api/webhooks/987654321/synthetic-warn-token"
+    proxy = _load_proxy(
+        "shioaji_unsub_sa3_180_alert",
+        monkeypatch,
+        DISCORD_WEBHOOK_URL=synthetic_webhook,
+    )
+    current_day = [datetime(2026, 12, 28, 10, 0, 0, tzinfo=proxy.TW_TZ)]
+    _install_fake_sdk(proxy, monkeypatch, tw_now=current_day[0])
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: current_day[0])
+
+    # First delivery attempt fails (HTTP 503); subsequent attempts succeed (HTTP 204).
+    outcomes = iter(["fail_503", "ok", "ok"])
+    deliveries: list[tuple[str, dict]] = []
+
+    def _fake_urlopen(req, timeout=None):
+        mode = next(outcomes)
+        body = json.loads(req.data.decode("utf-8"))
+        deliveries.append((mode, body))
+        if mode == "fail_503":
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+        return _FakeWebhookResponse(204)
+
+    monkeypatch.setattr(proxy.urllib.request, "urlopen", _fake_urlopen)
+
+    # 89 board-lot symbols = 178 streams (< 180) -> ZERO alerts!
+    for i in range(1, 90):
+        assert proxy.subscribe_symbol(f"{7000 + i}", lot_type="board_lot") is True
+    assert sum(proxy.subscription_counts().values()) == 178
+    assert deliveries == []
+    assert proxy._subscription_warn_alert_date is None
+
+    # 90th symbol reaches 180 streams -> first attempt fails (503) -> MUST NOT stamp dedup!
+    capsys.readouterr()
+    assert proxy.subscribe_symbol("7090", lot_type="board_lot") is True
+    assert sum(proxy.subscription_counts().values()) == 180
+    assert len(deliveries) == 1 and deliveries[0][0] == "fail_503"
+    assert proxy._subscription_warn_alert_date is None, "dedup-after-send must not stamp date on failed delivery"
+    assert proxy._subscription_warn_alert_count == 0
+    out_fail = capsys.readouterr().out
+    assert synthetic_webhook not in out_fail
+
+    # 91st symbol (182 streams >= 180) -> retries and succeeds -> stamps dedup for 2026-12-28!
+    assert proxy.subscribe_symbol("7091", lot_type="board_lot") is True
+    assert sum(proxy.subscription_counts().values()) == 182
+    assert len(deliveries) == 2 and deliveries[1][0] == "ok"
+    assert proxy._subscription_warn_alert_date == "2026-12-28"
+    assert proxy._subscription_warn_alert_count == 1
+    assert "subscription_high_water" in deliveries[1][1]["content"]
+    assert "total=182/200" in deliveries[1][1]["content"]
+    assert "7091" not in deliveries[1][1]["content"], "180 warn alert must carry counts only (no ticker symbols)"
+
+    # 92nd symbol (184 streams) & watchdog tick on SAME day -> deduped (NO extra send)!
+    assert proxy.subscribe_symbol("7092", lot_type="board_lot") is True
+    assert proxy._maybe_emit_subscription_warn_alert() is False
+    assert len(deliveries) == 2
+    assert proxy._subscription_warn_alert_count == 1
+
+    # Advance to NEXT TW day (2026-12-29) -> fires ONCE again for the new day!
+    current_day[0] = datetime(2026, 12, 29, 9, 5, 0, tzinfo=proxy.TW_TZ)
+    assert proxy._maybe_emit_subscription_warn_alert() is True
+    assert len(deliveries) == 3 and deliveries[2][0] == "ok"
+    assert proxy._subscription_warn_alert_date == "2026-12-29"
+    assert proxy._subscription_warn_alert_count == 2
+    assert proxy._maybe_emit_subscription_warn_alert() is False
+    assert len(deliveries) == 3
+
+
+def test_sa3_180_threshold_alert_without_discord_webhook_dedups_stdout_once_per_day(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When DISCORD_WEBHOOK_URL is unset, structured [Shioaji][ALERT] stdout log still fires once/day (no spam)."""
+    proxy = _load_proxy("shioaji_unsub_sa3_180_nodiscord", monkeypatch)
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    tw_now = datetime(2026, 12, 29, 10, 0, 0, tzinfo=proxy.TW_TZ)
+    _install_fake_sdk(proxy, monkeypatch, tw_now=tw_now)
+
+    for i in range(1, 90):
+        assert proxy.subscribe_symbol(f"{8000 + i}", lot_type="board_lot") is True
+    capsys.readouterr()
+
+    # Reaching 180 emits exactly 1 ALERT log line
+    assert proxy.subscribe_symbol("8090", lot_type="board_lot") is True
+    out1 = capsys.readouterr().out
+    assert out1.count("[Shioaji][ALERT] type=subscription_high_water") == 1
+    assert proxy._subscription_warn_alert_date == "2026-12-29"
+
+    # Subsequent subscribes on the same day do NOT emit duplicate ALERT lines
+    assert proxy.subscribe_symbol("8091", lot_type="board_lot") is True
+    assert proxy._maybe_emit_subscription_warn_alert() is False
+    out2 = capsys.readouterr().out
+    assert "[Shioaji][ALERT]" not in out2
+
+
+def test_r2_intraday_160_never_evicts_recently_read_active_watches_even_above_180(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r2 / SA #1 (12/29): Above 160 (even at 190 streams), active or recently-read watches are NEVER evicted
+    by _auto_unsubscribe_once(), while the 180-threshold alert fires once."""
+    proxy = _load_proxy("shioaji_unsub_r2_keep_above180", monkeypatch)
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    intraday_now = datetime(2026, 12, 29, 11, 0, 0, tzinfo=proxy.TW_TZ)
+    _, unsub_calls = _install_fake_sdk(proxy, monkeypatch, tw_now=intraday_now)
+    base = 1_800_000_000.0
+    clock = [base]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    # 95 symbols = 190 streams (> 160 and >= 180)
+    symbols = [f"{7500 + i}" for i in range(95)]
+    for sym in symbols:
+        proxy.watch_orderbook_symbols([sym], ttl_seconds=3600.0)
+        assert proxy.subscribe_symbol(sym) is True
+        proxy.minute_bars[sym].append({"ts": "2026-12-29T09:05:00+08:00"})
+
+    assert sum(proxy.subscription_counts().values()) == 190
+    assert proxy._subscription_warn_alert_date == "2026-12-29"
+    assert proxy._subscription_warn_alert_count == 1
+
+    # Advance past watch expiry (60m + 45m), but all 95 symbols were read within the last 10m
+    clock[0] = base + 3600.0 + 45 * 60.0
+    for idx, sym in enumerate(symbols):
+        proxy._symbol_last_read_at[("board_lot", sym)] = clock[0] - 600.0 + idx
+
+    # Intraday auto-unsubscribe MUST keep all 95 symbols and their minute_bars intact!
+    assert proxy._auto_unsubscribe_once() == []
+    assert unsub_calls == []
+    assert sum(proxy.subscription_counts().values()) == 190
+    assert all(proxy.minute_bars[sym] for sym in symbols)
+
+
+def test_mutation_kill_sa3_dedup_before_send_caught(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutation 5 (SA #3): stamping _subscription_warn_alert_date even when delivery failed MUST fail."""
+    mutated = _load_mutated_proxy(
+        "shioaji_mut_dedup_before_send",
+        "            if delivered:\n                _subscription_warn_alert_date = today\n                _subscription_warn_alert_count += 1",
+        "            if True:  # MUTATION: dedup even on failed send\n                _subscription_warn_alert_date = today\n                _subscription_warn_alert_count += 1",
+    )
+    import urllib.error
+
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.invalid/api/webhooks/1/mut")
+    tw_now = datetime(2026, 12, 29, 10, 0, 0, tzinfo=mutated.TW_TZ)
+    _install_fake_sdk(mutated, monkeypatch, tw_now=tw_now)
+    monkeypatch.setattr(
+        mutated.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: (_ for _ in ()).throw(
+            urllib.error.HTTPError(req.full_url, 503, "down", {}, None)
+        ),
+    )
+    for i in range(1, 91):
+        assert mutated.subscribe_symbol(f"{8200 + i}", lot_type="board_lot") is True
+    with pytest.raises(AssertionError):
+        assert mutated._subscription_warn_alert_date is None

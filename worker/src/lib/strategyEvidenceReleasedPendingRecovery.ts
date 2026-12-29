@@ -47,6 +47,28 @@ const SUPPORTED_REFERENCE_CONTRACTS = new Set<string>([
   SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
 ])
 
+export const REBUILD_LEDGER_SNAPSHOT_COLUMNS = [
+  'signal_date',
+  'status',
+  'candidate_count',
+  'strategy_count',
+  'decision_rows',
+  'evaluable_rows',
+  'unavailable_rows',
+  'matrix_rows',
+  'labeler_version',
+  'evaluation_contract_version',
+  'source_checksum',
+  'producer_run_id',
+  'source_reference_contract_version',
+  'production_policy_id',
+  'production_policy_knowledge_cutoff_date',
+  'production_policy_checksum',
+  'production_policy_source_contract',
+  'blocker_reason',
+  'updated_at',
+] as const
+
 export type RebuildLedgerRowSnapshot = {
   signal_date: string
   status: string
@@ -67,6 +89,19 @@ export type RebuildLedgerRowSnapshot = {
   production_policy_source_contract: string | null
   blocker_reason: string | null
   updated_at: string
+}
+
+/**
+ * Canonical compact JSON serialization of a `strategy_evidence_rebuild_runs_v5` row using
+ * the fixed 19-column order in `REBUILD_LEDGER_SNAPSHOT_COLUMNS` (never `SELECT *`).
+ * Used to compute and verify `rollback_plan.pre_change_row_sha256`.
+ */
+export function serializeRebuildLedgerRowSnapshot(row: RebuildLedgerRowSnapshot): string {
+  const ordered: Record<string, unknown> = {}
+  for (const col of REBUILD_LEDGER_SNAPSHOT_COLUMNS) {
+    ordered[col] = row[col]
+  }
+  return JSON.stringify(ordered)
 }
 
 export type ReleasedPendingClosureTargetFields = {
@@ -96,6 +131,7 @@ export type ReleasedPendingClosurePlan = {
   where: {
     signal_date: string
     expected_status: 'pending'
+    expected_updated_at: string
   }
   set: ReleasedPendingClosureTargetFields
 }
@@ -106,7 +142,10 @@ export type ReleasedPendingRollbackPlan = {
   affected_rows: 1
   where: {
     signal_date: string
+    expected_status: 'success'
+    expected_updated_at_placeholder: '<APPLIED_UPDATED_AT_FROM_CLOSURE_READBACK>'
   }
+  snapshot_columns: readonly string[]
   pre_change_row_sha256: string
   restore_fields: Omit<RebuildLedgerRowSnapshot, 'signal_date'>
 }
@@ -648,7 +687,7 @@ export async function auditReleasedPendingEvidenceClosure(
   }
   checks.production_policy_lineage_ok = true
 
-  const preChangeRowSha256 = await sha256Text(JSON.stringify(ledgerRow))
+  const preChangeRowSha256 = await sha256Text(serializeRebuildLedgerRowSnapshot(ledgerRow))
   const { signal_date: _ignoredSignalDate, ...restoreFields } = ledgerRow
 
   return {
@@ -666,6 +705,7 @@ export async function auditReleasedPendingEvidenceClosure(
       where: {
         signal_date: signalDate,
         expected_status: 'pending',
+        expected_updated_at: ledgerRow.updated_at,
       },
       set: {
         status: 'success',
@@ -693,7 +733,10 @@ export async function auditReleasedPendingEvidenceClosure(
       affected_rows: 1,
       where: {
         signal_date: signalDate,
+        expected_status: 'success',
+        expected_updated_at_placeholder: '<APPLIED_UPDATED_AT_FROM_CLOSURE_READBACK>',
       },
+      snapshot_columns: [...REBUILD_LEDGER_SNAPSHOT_COLUMNS],
       pre_change_row_sha256: preChangeRowSha256,
       restore_fields: restoreFields,
     },

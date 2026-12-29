@@ -266,8 +266,6 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
     'neutral_relabel_invalid_signal_date:',
     'neutral_relabel_date_below_released_floor:',
     'neutral_relabel_too_close_to_released_floor:',
-    'neutral_relabel_released_floor_unavailable:',
-    'neutral_relabel_released_floor_buffer_unavailable:',
     'neutral_relabel_canonical_run_missing:',
     'neutral_relabel_matrix_run_not_ready:',
     'neutral_relabel_unsupported_source_labeler:',
@@ -280,7 +278,6 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
     'neutral_relabel_invariant_violation:',
     'neutral_restore_invalid_signal_date:',
     'neutral_restore_date_below_released_floor:',
-    'neutral_restore_released_floor_unavailable:',
     'neutral_restore_r2_backup_missing:',
     'neutral_restore_r2_backup_invalid:',
     'neutral_restore_payload_required:',
@@ -294,6 +291,18 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
     'neutral_restore_decision_count_mismatch:',
   ]
   if (deterministicPrefixes.some((prefix) => reason.startsWith(prefix))) return true
+  // Only missing receipts table / missing floor marker / invalid session count are non-retryable;
+  // transient D1 read/busy failures before any write remain retryable on UPDATE_QUEUE.
+  if (
+    (
+      reason.startsWith('neutral_relabel_released_floor_unavailable:')
+      || reason.startsWith('neutral_relabel_released_floor_buffer_unavailable:')
+      || reason.startsWith('neutral_restore_released_floor_unavailable:')
+    )
+    && /:(receipts_table_missing|floor_marker_missing|invalid_session_count)(?:$|:)/.test(reason)
+  ) {
+    return true
+  }
   if (
     (reason.startsWith('neutral_relabel_r2_source_read_failed:') || reason.startsWith('neutral_relabel_funnel_read_failed:'))
     && /checksum_mismatch|missing|invalid|mismatch/.test(reason)

@@ -1439,6 +1439,63 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
   }, 202)
 })
 
+// Board #1036 SA Decision: M1-c-only manual release for an overdue retention rebuild hold.
+// Strictly requires service token (no browser JWT), X-Actor: m1c, confirmation header, and Wei's verbatim approval.
+adminWriteRoutes.post('/api/admin/retention/rebuild-hold/release', async (c) => {
+  const authError = await requireServiceToken(c)
+  if (authError) return authError
+
+  const headerActor = String(c.req.header('X-Actor') ?? '').trim().toLowerCase()
+  type Body = {
+    signal_date?: unknown
+    wei_approval_verbatim?: unknown
+    actor?: unknown
+    approval_ref?: unknown
+    reason?: unknown
+  }
+  const body = await c.req.json<Body>().catch(() => ({} as Body))
+  const bodyActor = body.actor == null ? '' : String(body.actor).trim().toLowerCase()
+  if (headerActor !== 'm1c' || (bodyActor && bodyActor !== 'm1c')) {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_m1c_only',
+      hint: 'Manual retention rebuild-hold release may only be executed by M1-c with service token and header X-Actor: m1c.',
+    }, 403)
+  }
+
+  const {
+    RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER,
+    recordRetentionRebuildHoldManualRelease,
+  } = await import('../lib/retentionHotWindowDrain')
+  if (c.req.header(RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER) !== 'true') {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_confirm_header_required',
+      hint: `Header ${RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER}: true is required.`,
+    }, 400)
+  }
+
+  try {
+    const receipt = await recordRetentionRebuildHoldManualRelease(c.env, {
+      signalDate: String(body.signal_date ?? ''),
+      weiApprovalVerbatim: String(body.wei_approval_verbatim ?? ''),
+      actor: 'm1c',
+      approvalRef: body.approval_ref == null ? null : String(body.approval_ref),
+      reason: body.reason == null ? null : String(body.reason),
+    })
+    return c.json({ ok: true, receipt }, 200)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const status = message.startsWith('retention_hold_release_date_already_released:')
+      || message.startsWith('retention_hold_release_no_active_hold:')
+      ? 409
+      : message.startsWith('retention_hold_release_m1c_only:')
+        ? 403
+        : 400
+    return c.json({ ok: false, error: message }, status)
+  }
+})
+
 const ARTIFACT_DIGEST_PATH_RE = /^walk_forward\/w\d+\/hmm_detector\.joblib$/
 const ARTIFACT_DIGEST_GENERATION_RE = /^[0-9]+$/
 const ARTIFACT_DIGEST_SHA256_RE = /^[0-9a-f]{64}$/

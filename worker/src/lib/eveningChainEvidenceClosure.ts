@@ -160,7 +160,7 @@ export async function auditFormalStrategyEvidenceFrontier(
   }
   let decisionLogReleasedFloor: string | null = null
   let decisionLogReleasedFloorUnreadable = false
-  if (rows.some((row) => row.ledger_status === 'pending')) {
+  if (rows.some((row) => row.ledger_status != null && row.ledger_status !== 'success')) {
     try {
       decisionLogReleasedFloor = await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET)
     } catch {
@@ -180,9 +180,14 @@ export async function auditFormalStrategyEvidenceFrontier(
       STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
       STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
     ].includes(String(row.matrix_labeler_version ?? '') as any)
-    if (row.ledger_status === 'pending' && decisionLogDateReleased(row.signal_date, decisionLogReleasedFloor)) {
+    if (
+      row.ledger_status != null
+      && row.ledger_status !== 'success'
+      && decisionLogDateReleased(row.signal_date, decisionLogReleasedFloor)
+    ) {
+      const statusToken = String(row.ledger_status).trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'unknown'
       blockers.push(
-        `formal_ledger_pending_past_released_floor(已過放行界線，無法自動補建;floor=${decisionLogReleasedFloor})`,
+        `formal_ledger_${statusToken}_past_released_floor(已過放行界線，無法自動補建;floor=${decisionLogReleasedFloor})`,
       )
     } else if (
       row.ledger_status !== 'success'
@@ -190,7 +195,7 @@ export async function auditFormalStrategyEvidenceFrontier(
       || row.evaluation_contract_version !== 'strategy-evaluation-v2'
     ) {
       blockers.push('formal_ledger_not_closed')
-      if (row.ledger_status === 'pending' && decisionLogReleasedFloorUnreadable) {
+      if (row.ledger_status != null && row.ledger_status !== 'success' && decisionLogReleasedFloorUnreadable) {
         blockers.push('formal_ledger_released_floor_unreadable')
       }
     }

@@ -9,6 +9,11 @@ import { test } from 'node:test'
 import type { Bindings } from '../types'
 import { adminWriteRoutes } from '../routes/adminWriteRoutes'
 import { createReadOnlyAuditStats, createReadOnlyD1Database } from '../../scripts/dryrun-strategy-neutral-relabel'
+import {
+  formatReleasedPendingRecoveryMarkdown,
+  parseVerifyCliArgs,
+  runLocalReleasedPendingRecoveryVerify,
+} from '../../scripts/verify-released-pending-evidence-recovery'
 import { buildLayer1WithAtomicSource } from './atomicStrategyShadow'
 import { sha256Text } from './datasetSnapshots'
 import { auditFormalStrategyEvidenceFrontier } from './eveningChainEvidenceClosure'
@@ -20,15 +25,23 @@ import {
 import {
   loadPendingStrategyEvidenceRebuildHold,
   RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER,
   runRetentionHotWindowDrain,
+  summarizeRetentionHotWindowDrain,
 } from './retentionHotWindowDrain'
+import { classifySchedulerSummary } from './schedulerRunLogger'
 import {
   buildSelectionEvidenceV4,
   persistSelectionEvidenceV4,
   SELECTION_REFERENCE_CONTRACT_VERSION,
   strategyRegistryFingerprintPayload,
 } from './selectionReferenceEvidence'
-import { auditReleasedPendingEvidenceClosure } from './strategyEvidenceReleasedPendingRecovery'
+import {
+  auditReleasedPendingEvidenceClosure,
+  REBUILD_LEDGER_SNAPSHOT_COLUMNS,
+  serializeRebuildLedgerRowSnapshot,
+  type RebuildLedgerRowSnapshot,
+} from './strategyEvidenceReleasedPendingRecovery'
 import {
   materializeStrategyDecisionDailyStats,
   rebuildHistoricalStrategyEvidenceV5,
@@ -39,7 +52,9 @@ import {
   NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
   NEUTRAL_RELABEL_MIN_TRADING_DAYS_ABOVE_FLOOR,
   runStrategyNeutralRelabelForDate,
+  runStrategyNeutralRestoreForDate,
   STRATEGY_0193_ID,
+  type NeutralRelabelRestorePayload,
 } from './strategyNeutralRelabel'
 import {
   PREVIOUS_STRATEGY_ALLOCATION_ELIGIBILITY_CONTRACT_VERSION,
@@ -338,7 +353,7 @@ async function seedFullDay(input: {
   policyState: { policy_id: string; knowledge_cutoff_date: string }
   policyChecksum: string
   labelerMode: 'v3_neutral' | 'v4_relabeled'
-  rebuildStatus: 'success' | 'pending'
+  rebuildStatus: 'success' | 'pending' | 'failed' | 'blocked'
 }) {
   const { signalDate, learningSql, opsSql, coreSql, r2Bucket, specs, strategyWeights } = input
   const learningDb = createD1FromSqlite(learningSql)
@@ -835,17 +850,22 @@ test('3. End-to-end 11/11 recurrence prevention (relabel -> drain tries to advan
     'pending',
   )
 
-  // Verify EXPLAIN QUERY PLAN for pending rebuild hold uses covering index
+  // Verify EXPLAIN QUERY PLAN for unclosed rebuild hold uses PRIMARY KEY range index (no table SCAN, no temp B-tree)
   const plan = learningSql.prepare(`
     EXPLAIN QUERY PLAN
-    SELECT signal_date
+    SELECT signal_date, status, updated_at
       FROM strategy_evidence_rebuild_runs_v5
-     WHERE status = 'pending' AND signal_date >= ? AND signal_date < ?
+     WHERE signal_date >= ? AND signal_date < ?
+       AND (status IS NULL OR status != 'success')
      ORDER BY signal_date ASC
   `).all('2026-11-02', '2026-11-13') as Array<{ detail: string }>
   assert.ok(
-    plan.some((p) => /COVERING INDEX idx_strategy_evidence_rebuild_v5_status/i.test(p.detail)),
-    `expected covering index plan, got: ${JSON.stringify(plan)}`,
+    plan.some((p) => /SEARCH strategy_evidence_rebuild_runs_v5 USING INDEX sqlite_autoindex_strategy_evidence_rebuild_runs_v5_1/i.test(p.detail)),
+    `expected PK index range search plan, got: ${JSON.stringify(plan)}`,
+  )
+  assert.ok(
+    !plan.some((p) => /\bSCAN\b|USE TEMP B-TREE/i.test(p.detail)),
+    `unexpected table scan or temp sort in plan: ${JSON.stringify(plan)}`,
   )
 
   // Step B: Retention drain runs on 2026-12-28 (45d cutoff = 2026-11-13 > 2026-11-11)!
@@ -881,6 +901,8 @@ test('3. End-to-end 11/11 recurrence prevention (relabel -> drain tries to advan
   assert.equal(dsResult.requested_cutoff_date, '2026-11-13')
   assert.deepEqual(dsResult.held_for_pending_rebuild_dates, ['2026-11-11'])
   assert.equal(dsResult.backlog_remaining, true)
+  const summaryPass1 = summarizeRetentionHotWindowDrain(drainPass1)
+  assert.match(summaryPass1, /held_rebuild=2026-11-11\(pending,2td,est=66-96MB\)/)
 
   // Verify durable OPS ledger recorded the skip & reason
   const opsItems = opsSql.prepare(`
@@ -1177,7 +1199,22 @@ test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifie
     'pending',
   )
 
-  // Simulate M1-c applying the 1-row closure plan after Wei's explicit approval
+  // Verify proposal doc version names & rollback requirements (F2/F3 regression guard)
+  const proposalDoc = readFileSync(
+    new URL('../../../docs/operations/card-1036-20261111-evidence-recovery-proposal.md', import.meta.url),
+    'utf8',
+  )
+  assert.doesNotMatch(proposalDoc, /strategy-decision-log-pit-reconstruction-v6/)
+  assert.match(proposalDoc, /strategy-decision-log-pit-reconstruction-v7-revenue-pit-fuse-v1/)
+  assert.doesNotMatch(proposalDoc, /strategy-labeler-v4(?!-neutral-sentiment-v1)/)
+  assert.match(proposalDoc, /strategy-labeler-v4-neutral-sentiment-v1/)
+  assert.match(proposalDoc, /目前沒有工具，要另外開卡/)
+  assert.match(proposalDoc, /pg_mirror_activate\.py mark-dirty --table strategy_evidence_rebuild_runs_v5 --execute/)
+
+  // Simulate M1-c applying the 1-row closure plan with CAS updated_at guard after Wei's explicit approval
+  assert.equal(auditRes.closure_plan.where.expected_updated_at, '2026-12-27T06:00:00Z')
+  assert.equal(auditRes.rollback_plan.where.expected_status, 'success')
+  assert.equal(auditRes.rollback_plan.snapshot_columns.length, REBUILD_LEDGER_SNAPSHOT_COLUMNS.length)
   const c = auditRes.closure_plan.set
   const upd = learningSql.prepare(`
     UPDATE strategy_evidence_rebuild_runs_v5
@@ -1187,7 +1224,7 @@ test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifie
            source_reference_contract_version = ?, production_policy_id = ?,
            production_policy_knowledge_cutoff_date = ?, production_policy_checksum = ?,
            production_policy_source_contract = ?, blocker_reason = ?, updated_at = CURRENT_TIMESTAMP
-     WHERE signal_date = ? AND status = ?
+     WHERE signal_date = ? AND status = ? AND updated_at = ?
   `).run(
     c.status, c.candidate_count, c.strategy_count, c.decision_rows,
     c.evaluable_rows, c.unavailable_rows, c.matrix_rows, c.source_checksum,
@@ -1195,18 +1232,31 @@ test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifie
     c.source_reference_contract_version, c.production_policy_id,
     c.production_policy_knowledge_cutoff_date, c.production_policy_checksum,
     c.production_policy_source_contract, c.blocker_reason,
-    auditRes.closure_plan.where.signal_date, auditRes.closure_plan.where.expected_status,
+    auditRes.closure_plan.where.signal_date,
+    auditRes.closure_plan.where.expected_status,
+    auditRes.closure_plan.where.expected_updated_at,
   )
   assert.equal(Number(upd.changes), 1)
+  const appliedUpdatedAt = (learningSql.prepare(
+    `SELECT updated_at FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date='2026-11-11'`,
+  ).get() as any).updated_at as string
+  assert.ok(appliedUpdatedAt && appliedUpdatedAt !== '2026-12-27T06:00:00Z')
 
   // After applying 1-row closure plan: formal frontier audit is GREEN!
   const afterAudit = await auditFormalStrategyEvidenceFrontier(learningDb, opsDb, marketDb, '2026-11-11')
   assert.deepEqual(afterAudit.backlog, [])
   assert.deepEqual(afterAudit.readyDates, ['2026-11-11'])
 
-  // Simulate rollback plan: restores the EXACT pre-change row byte-for-byte
+  // Simulate rollback plan with CAS guard: mismatched updated_at affects 0 rows; exact applied updated_at restores 1 row
   const rb = auditRes.rollback_plan.restore_fields
-  learningSql.prepare(`
+  const staleRb = learningSql.prepare(`
+    UPDATE strategy_evidence_rebuild_runs_v5
+       SET status = ?
+     WHERE signal_date = ? AND status = ? AND updated_at = ?
+  `).run(rb.status, auditRes.rollback_plan.where.signal_date, auditRes.rollback_plan.where.expected_status, '1999-01-01T00:00:00Z')
+  assert.equal(Number(staleRb.changes), 0, 'CAS rollback must refuse mismatched updated_at')
+
+  const okRb = learningSql.prepare(`
     UPDATE strategy_evidence_rebuild_runs_v5
        SET status = ?, candidate_count = ?, strategy_count = ?, decision_rows = ?,
            evaluable_rows = ?, unavailable_rows = ?, matrix_rows = ?, labeler_version = ?,
@@ -1214,7 +1264,7 @@ test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifie
            source_reference_contract_version = ?, production_policy_id = ?,
            production_policy_knowledge_cutoff_date = ?, production_policy_checksum = ?,
            production_policy_source_contract = ?, blocker_reason = ?, updated_at = ?
-     WHERE signal_date = ?
+     WHERE signal_date = ? AND status = ? AND updated_at = ?
   `).run(
     rb.status, rb.candidate_count, rb.strategy_count, rb.decision_rows,
     rb.evaluable_rows, rb.unavailable_rows, rb.matrix_rows, rb.labeler_version,
@@ -1223,7 +1273,10 @@ test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifie
     rb.production_policy_knowledge_cutoff_date, rb.production_policy_checksum,
     rb.production_policy_source_contract, rb.blocker_reason, rb.updated_at,
     auditRes.rollback_plan.where.signal_date,
+    auditRes.rollback_plan.where.expected_status,
+    appliedUpdatedAt,
   )
+  assert.equal(Number(okRb.changes), 1)
   const restoredRow = learningSql.prepare(`
     SELECT signal_date, status, candidate_count, strategy_count, decision_rows,
            evaluable_rows, unavailable_rows, matrix_rows, labeler_version,
@@ -1233,8 +1286,13 @@ test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifie
            production_policy_source_contract, blocker_reason, updated_at
       FROM strategy_evidence_rebuild_runs_v5
      WHERE signal_date = '2026-11-11'
-  `).get()
-  assert.equal(await sha256Text(JSON.stringify(restoredRow)), auditRes.rollback_plan.pre_change_row_sha256)
+  `).get() as RebuildLedgerRowSnapshot
+  assert.equal(await sha256Text(serializeRebuildLedgerRowSnapshot(restoredRow)), auditRes.rollback_plan.pre_change_row_sha256)
+  // Also prove serializeRebuildLedgerRowSnapshot produces the same hash even when input object keys come from SELECT * in physical table order
+  const selectStarRow = learningSql.prepare(
+    `SELECT * FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date = '2026-11-11'`,
+  ).get() as RebuildLedgerRowSnapshot
+  assert.equal(await sha256Text(serializeRebuildLedgerRowSnapshot(selectStarRow)), auditRes.rollback_plan.pre_change_row_sha256)
 
   // Negative fail-closed tests:
   // (a) Daily stats drift -> fails closed
@@ -1276,6 +1334,855 @@ test('6. Proposal-only 2026-11-11 recovery verifier: strictly read-only, verifie
   assert.equal(hotRes.ok, false)
   assert.equal(hotRes.closure_plan, null)
   assert.match(String(hotRes.abort_reason), /^released_pending_recovery_date_still_hot:2026-11-16:floor=2026-11-13/)
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('7a. F1: failed rebuild status holds retention drain (never deletes or advances floor) and reports past-floor closure diagnostic', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13'])
+
+  const day10 = await seedFullDay({
+    signalDate: '2026-11-10',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+  const day11 = await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'failed',
+  })
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drain = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-11')
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-10'`).get() as any).n,
+    0,
+  )
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    day11.expectedCells,
+    '2026-11-11 (failed rebuild) MUST remain hot in strategy_decision_log',
+  )
+  assert.equal(day10.expectedCells > 0, true)
+  assert.equal(drain.policies[0].datasets[0].cutoff_date, '2026-11-11')
+
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-13', { checksum: 'sha256:' + 'c'.repeat(64), rowCount: 6 }),
+  ])
+  const audit = await auditFormalStrategyEvidenceFrontier(learningDb, opsDb, marketDb, '2026-11-11')
+  assert.deepEqual(audit.readyDates, ['2026-11-10'])
+  const day11Backlog = audit.backlog.find((b) => b.date === '2026-11-11')
+  assert.ok(day11Backlog)
+  assert.match(day11Backlog.blockers[0], /formal_ledger_failed_past_released_floor\(已過放行界線，無法自動補建;floor=2026-11-13\)/)
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('7b. F1: blocked rebuild status holds retention drain (never deletes or advances floor) and reports past-floor closure diagnostic', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13'])
+
+  await seedFullDay({
+    signalDate: '2026-11-10',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+  const day11 = await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'blocked',
+  })
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drain = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-11')
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    day11.expectedCells,
+    '2026-11-11 (blocked rebuild) MUST remain hot in strategy_decision_log',
+  )
+  assert.equal(drain.policies[0].datasets[0].cutoff_date, '2026-11-11')
+
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-13', { checksum: 'sha256:' + 'd'.repeat(64), rowCount: 6 }),
+  ])
+  const audit = await auditFormalStrategyEvidenceFrontier(learningDb, opsDb, marketDb, '2026-11-11')
+  const day11Backlog = audit.backlog.find((b) => b.date === '2026-11-11')
+  assert.ok(day11Backlog)
+  assert.match(day11Backlog.blockers[0], /formal_ledger_blocked_past_released_floor\(已過放行界線，無法自動補建;floor=2026-11-13\)/)
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('7c. SA Decision: any unrecognized non-success rebuild status also holds drain (only success releases)', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-11', '2026-11-12', '2026-11-13'])
+
+  const day11 = await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
+  })
+  // Simulate an unseen future status (e.g. 'stalled_v2') via PRAGMA ignore_check_constraints
+  learningSql.exec('PRAGMA ignore_check_constraints = ON')
+  learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='stalled_v2' WHERE signal_date='2026-11-11'`).run()
+  learningSql.exec('PRAGMA ignore_check_constraints = OFF')
+
+  const hold = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-13')
+  assert.equal(hold.holdDate, '2026-11-11')
+  assert.equal(hold.holdStatus, 'stalled_v2')
+  assert.deepEqual(hold.pendingDates, ['2026-11-11'])
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drain = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 2,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    day11.expectedCells,
+    'unrecognized non-success status MUST hold drain',
+  )
+  assert.match(summarizeRetentionHotWindowDrain(drain), /held_rebuild=2026-11-11\(stalled_v2,2td,est=66-96MB\)/)
+
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-13', { checksum: 'sha256:' + 'e'.repeat(64), rowCount: 6 }),
+  ])
+  const audit = await auditFormalStrategyEvidenceFrontier(learningDb, opsDb, marketDb, '2026-11-11')
+  assert.match(
+    audit.backlog[0].blockers[0],
+    /formal_ledger_stalled_v2_past_released_floor\(已過放行界線，無法自動補建;floor=2026-11-13\)/,
+  )
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('8. SA Decision: holding same date >3 trading days never auto-releases, alerts with date/status/days/est capacity, and marks run non-success', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  // 4 trading sessions in [2026-11-09, 2026-11-13): 11/09, 11/10, 11/11, 11/12
+  seedTradingSessions(marketSql, ['2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13'])
+
+  const day09 = await seedFullDay({
+    signalDate: '2026-11-09',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'failed',
+  })
+
+  // Capture Discord operator alerts without real network I/O
+  const alertPayloads: string[] = []
+  const kvStore = new Map<string, string>()
+  const kv = {
+    async get(key: string) { return kvStore.get(key) ?? null },
+    async put(key: string, value: string) { kvStore.set(key, value) },
+    async delete(key: string) { kvStore.delete(key) },
+  }
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const body = typeof init?.body === 'string' ? init.body : ''
+    try {
+      const parsed = JSON.parse(body)
+      alertPayloads.push(String(parsed.content ?? body))
+    } catch {
+      alertPayloads.push(body)
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }) as typeof fetch
+
+  try {
+    const env = {
+      DB: createD1FromSqlite(coreSql),
+      LEARNING_DB: learningDb,
+      OPS_DB: opsDb,
+      MARKET_DB: marketDb,
+      ARTIFACTS: bucket,
+      KV: kv,
+      DISCORD_WEBHOOK_URL: 'https://discord.test/webhook-card1036',
+      MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+    } as unknown as Bindings
+
+    // Day 3: businessDate 2026-12-27 -> cutoff 2026-11-12 -> 3 trading days held (11/09, 11/10, 11/11) -> NOT overdue yet
+    const day3Drain = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-27',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 2,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(day3Drain.status, 'success')
+    assert.equal(alertPayloads.length, 0)
+    const summary3 = summarizeRetentionHotWindowDrain(day3Drain)
+    assert.match(summary3, /held_rebuild=2026-11-09\(failed,3td,est=99-144MB\)/)
+    assert.doesNotMatch(summary3, /overdue/)
+
+    // Day 4: businessDate 2026-12-28 -> cutoff 2026-11-13 -> 4 trading days held (> 3) -> OVERDUE ALERT + non-success!
+    const day4Drain = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-28',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 2,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(day4Drain.status, 'error', 'overdue rebuild hold (>3 trading days) must NOT report success')
+    assert.equal(day4Drain.policies[0].status, 'error')
+    assert.equal(
+      (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-09'`).get() as any).n,
+      day09.expectedCells,
+      'overdue hold MUST NEVER auto-release 2026-11-09',
+    )
+    const summary4 = summarizeRetentionHotWindowDrain(day4Drain)
+    assert.match(summary4, /status=error/)
+    assert.match(summary4, /held_rebuild=2026-11-09\(failed,4td,overdue,est=132-192MB\)/)
+    assert.equal(classifySchedulerSummary(summary4), 'error')
+    assert.equal(alertPayloads.length, 1)
+    assert.match(alertPayloads[0], /2026-11-09/)
+    assert.match(alertPayloads[0], /status=failed/)
+    assert.match(alertPayloads[0], /held_trading_days=4/)
+    assert.match(alertPayloads[0], /132-192 MB/)
+
+    // OPS data_retention_runs must record status='error' for the overdue day4 businessDate
+    const lastRun = opsSql.prepare(
+      `SELECT status, last_error FROM data_retention_runs WHERE business_date = '2026-12-28' ORDER BY rowid DESC LIMIT 1`,
+    ).get() as { status: string; last_error: string | null }
+    assert.equal(lastRun.status, 'error')
+    assert.match(String(lastRun.last_error), /retention_hot_drain_rebuild_hold_overdue:2026-11-09/)
+  } finally {
+    globalThis.fetch = origFetch
+    learningSql.close()
+    opsSql.close()
+    coreSql.close()
+    marketSql.close()
+  }
+})
+
+test('9. SA Decision: M1-c-only manual release entry requires service token + X-Actor:m1c + Wei verbatim approval, writes verifiable receipt, and unblocks drain', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket, objects } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-11', '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17'])
+
+  // Seed 2026-11-09 as already released (< floor 2026-11-10) and 2026-11-11 as stuck failed (>= floor)
+  await seedFullDay({
+    signalDate: '2026-11-09',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
+  })
+  const day11 = await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'failed',
+  })
+  await learningDb.batch([
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-10', { checksum: 'sha256:' + 'f'.repeat(64), rowCount: 6 }),
+  ])
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    STOCKVISION_AUTH_TOKEN: 'm1c-service-secret-token',
+    JWT_SECRET: 'jwt-secret-for-test',
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const postRelease = (headers: Record<string, string>, body: Record<string, unknown>) =>
+    adminWriteRoutes.fetch(
+      new Request('http://localhost/api/admin/retention/rebuild-hold/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      }),
+      env,
+    )
+
+  // (a) No auth token -> 401
+  assert.equal((await postRelease({}, { signal_date: '2026-11-11', wei_approval_verbatim: 'Wei 同意放行 2026-11-11' })).status, 401)
+  // (b) Wrong actor (not m1c) -> 403
+  const nonM1c = await postRelease(
+    {
+      Authorization: 'Bearer m1c-service-secret-token',
+      'X-Actor': 'dashboard-admin',
+      [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+    },
+    { signal_date: '2026-11-11', wei_approval_verbatim: 'Wei 同意放行 2026-11-11' },
+  )
+  assert.equal(nonM1c.status, 403)
+  assert.equal((await nonM1c.json() as any).error, 'retention_hold_release_m1c_only')
+
+  // (c) Missing Wei verbatim approval text -> 400
+  const noApproval = await postRelease(
+    {
+      Authorization: 'Bearer m1c-service-secret-token',
+      'X-Actor': 'm1c',
+      [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+    },
+    { signal_date: '2026-11-11', wei_approval_verbatim: '   ' },
+  )
+  assert.equal(noApproval.status, 400)
+  assert.equal((await noApproval.json() as any).error, 'retention_hold_release_wei_approval_required')
+
+  // (d) Already-released 2026-11-09 (< floor 2026-11-10) -> 409 refused
+  const alreadyRel = await postRelease(
+    {
+      Authorization: 'Bearer m1c-service-secret-token',
+      'X-Actor': 'm1c',
+      [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+    },
+    { signal_date: '2026-11-09', wei_approval_verbatim: 'Wei 同意放行 2026-11-09（測試應被拒）' },
+  )
+  assert.equal(alreadyRel.status, 409)
+  assert.match((await alreadyRel.json() as any).error, /^retention_hold_release_date_already_released:2026-11-09/)
+
+  // (e) Valid M1-c request with Wei verbatim approval -> 200 + immutable R2 & ops.run_artifacts receipt
+  const okRes = await postRelease(
+    {
+      Authorization: 'Bearer m1c-service-secret-token',
+      'X-Actor': 'm1c',
+      [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+    },
+    {
+      signal_date: '2026-11-11',
+      wei_approval_verbatim: 'Wei 2026-12-29：2026-11-11 補建已確認放棄，同意手動放行清理熱窗',
+      approval_ref: 'AngusRepo/stockvision-board#1036',
+    },
+  )
+  assert.equal(okRes.status, 200)
+  const okJson = await okRes.json() as any
+  assert.equal(okJson.ok, true)
+  assert.equal(okJson.receipt.signal_date, '2026-11-11')
+  assert.equal(okJson.receipt.actor, 'm1c')
+  assert.equal(okJson.receipt.ledger_status, 'failed')
+  assert.match(okJson.receipt.wei_approval_sha256, /^sha256:[a-f0-9]{64}$/)
+
+  // Tamper R2 receipt -> fail-closed (hold stays active!)
+  const receiptKey = okJson.receipt.r2_key as string
+  const origReceiptBody = objects.get(receiptKey)!
+  objects.set(receiptKey, origReceiptBody.replace('2026-11-11', '2026-11-19'))
+  const holdWhenTampered = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-14', {
+    opsDb,
+    artifacts: bucket,
+  })
+  assert.equal(holdWhenTampered.holdDate, '2026-11-11', 'tampered manual release receipt must NOT release hold')
+  objects.set(receiptKey, origReceiptBody)
+
+  // With intact verified receipt -> drain honors manual release and drains 2026-11-11!
+  const drained = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-29', // cutoff = 2026-11-14
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drained.status, 'success')
+  assert.equal(day11.expectedCells > 0, true)
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    0,
+    '2026-11-11 should drain once M1-c manual release receipt with Wei approval is verified',
+  )
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-14')
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('10. Mutation kill #1: retention drain fails closed when learning_retention_releases_v1 receipts table does not exist', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-11'])
+
+  const day11 = await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+
+  // Drop the receipts table (and triggers referencing it) to simulate missing learning 0050/0079
+  learningSql.exec(`
+    DROP TRIGGER IF EXISTS learning_decision_log_no_insert_released_v1;
+    DROP TRIGGER IF EXISTS learning_decision_log_no_update_released_v1;
+    DROP TRIGGER IF EXISTS learning_retention_release_floor_monotonic_v1;
+    DROP TABLE learning_retention_releases_v1;
+  `)
+
+  await assert.rejects(
+    () => loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-13'),
+    /retention_hot_drain_pending_rebuild_check_failed:receipts_table_missing/,
+  )
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drain = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 1,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drain.status, 'error')
+  assert.match(String(drain.policies[0].error), /receipts_table_missing/)
+  assert.equal(drain.deleted_rows, 0)
+  assert.equal(
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    day11.expectedCells,
+    'hot rows must remain untouched when receipts table is missing',
+  )
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('11. Mutation kill #2: restore mode re-reads live released floor right before D1 write and aborts with 0 mutations if floor advanced mid-flight', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+
+  const baseLearningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-13', '2026-11-26'])
+
+  // Seed 2026-11-26 currently at v4_relabeled
+  const day26 = await seedFullDay({
+    signalDate: '2026-11-26',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
+  })
+  await baseLearningDb.batch([
+    raiseReleasedDateFloorStatement(baseLearningDb, '2026-11-13', { checksum: 'sha256:' + 'a'.repeat(64), rowCount: 6 }),
+  ])
+
+  // Build valid restore payload targeting v3 prior labeler
+  const currentRunHeader = learningSql.prepare(`
+    SELECT producer_run_id, signal_date, reference_candidate_count, strategy_count,
+           expected_cell_count, strategy_registry_checksum, labeler_version,
+           reference_contract_version, evidence_artifact_id
+      FROM strategy_label_matrix_runs_v4
+     WHERE signal_date='2026-11-26' AND producer_run_id=?
+  `).get(day26.producerRunId) as Record<string, unknown>
+  const currentMatrixRows = learningSql.prepare(`
+    SELECT *
+      FROM strategy_label_matrix_v4
+     WHERE signal_date='2026-11-26' AND producer_run_id=?
+  `).all(day26.producerRunId) as Array<Record<string, unknown>>
+  const current0193Decs = learningSql.prepare(`
+    SELECT date, symbol, strategy_id, strategy_version, evaluable, evaluability_status,
+           unavailable_reason, evaluation_contract_version, matched, match_score,
+           reason_code, evidence_json
+      FROM strategy_decision_log
+     WHERE date='2026-11-26' AND strategy_id=?
+  `).all(STRATEGY_0193_ID) as Array<Record<string, unknown>>
+
+  const restorePayload: NeutralRelabelRestorePayload = {
+    run_header: {
+      producer_run_id: String(currentRunHeader.producer_run_id),
+      signal_date: String(currentRunHeader.signal_date),
+      reference_candidate_count: Number(currentRunHeader.reference_candidate_count),
+      strategy_count: Number(currentRunHeader.strategy_count),
+      expected_cell_count: Number(currentRunHeader.expected_cell_count),
+      strategy_registry_checksum: String(currentRunHeader.strategy_registry_checksum),
+      labeler_version: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+      reference_contract_version: String(currentRunHeader.reference_contract_version),
+      evidence_artifact_id: String(currentRunHeader.evidence_artifact_id),
+    },
+    matrix_rows: currentMatrixRows.map((row) => ({
+      ...row,
+      labeler_version: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+    })) as any,
+    decision_log_rows: current0193Decs as any,
+  }
+
+  // Advance released floor past 2026-11-26 right after entry floor check (when matrix run header is read)
+  let floorReadCount = 0
+  let midFlightRaised = false
+  const racingLearningDb = {
+    prepare(sql: string) {
+      if (sql.includes('FROM learning_retention_releases_v1')) {
+        floorReadCount += 1
+      }
+      if (!midFlightRaised && floorReadCount >= 1 && sql.includes('FROM strategy_label_matrix_runs_v4')) {
+        midFlightRaised = true
+        learningSql.prepare(`
+          INSERT INTO learning_retention_releases_v1(artifact_id, checksum, dataset_id, row_count)
+          VALUES ('released-floor:strategy_decision_log:2026-11-27', ?, 'strategy_decision_log:released_floor', 6)
+        `).run('sha256:' + '9'.repeat(64))
+      }
+      return baseLearningDb.prepare(sql)
+    },
+    batch: (stmts: D1PreparedStatement[]) => baseLearningDb.batch(stmts),
+    exec: (sql: string) => baseLearningDb.exec(sql),
+  } as unknown as D1Database
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: racingLearningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const report = await runStrategyNeutralRestoreForDate(env, {
+    signalDate: '2026-11-26',
+    dryRun: false,
+    restorePayload,
+  })
+  assert.equal(midFlightRaised, true)
+  assert.ok(floorReadCount >= 2, `expected restore to re-read floor before write, saw ${floorReadCount} reads`)
+  assert.equal(report.ok, false)
+  assert.equal(report.aborted, true)
+  assert.match(String(report.abort_reason), /^neutral_restore_date_below_released_floor:2026-11-26:floor=2026-11-27/)
+  assert.equal(report.persisted, undefined)
+  // Verify 0 D1 mutations: matrix run header stays on v4
+  assert.equal(
+    (learningSql.prepare(
+      `SELECT labeler_version FROM strategy_label_matrix_runs_v4 WHERE signal_date='2026-11-26' AND producer_run_id=?`,
+    ).get(day26.producerRunId) as any).labeler_version,
+    STRATEGY_FORMAL_LABELER_VERSION,
+  )
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('12. Mutation kill #3: proposal verifier rejects archived 0193 rows missing v4 neutral_relabel stamp even when all cell values & daily stats match', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-11'])
+
+  await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+  // Strip neutral_relabel stamp from Strategy 0193 decision rows BEFORE archiving so parity & daily stats stay 100% identical!
+  learningSql.prepare(`
+    UPDATE strategy_decision_log
+       SET evidence_json = '{"seeded":true}'
+     WHERE date = '2026-11-11' AND strategy_id = ?
+  `).run(STRATEGY_0193_ID)
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drained = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drained.status, 'success')
+  learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='pending' WHERE signal_date='2026-11-11'`).run()
+
+  // Default requireNeutralRelabelStamp (true for v4 matrix): parity passes, stamp check FAILS CLOSED!
+  const stampedAudit = await auditReleasedPendingEvidenceClosure(env, { signalDate: '2026-11-11' })
+  assert.equal(stampedAudit.ok, false)
+  assert.equal(stampedAudit.closure_plan, null)
+  assert.equal(stampedAudit.checks.archived_decision_log_parity_ok, true, 'cell parity must pass so stamp check is the sole blocker')
+  assert.equal(stampedAudit.checks.archived_s0193_relabel_stamp_ok, false)
+  assert.match(String(stampedAudit.abort_reason), /^released_pending_recovery_s0193_relabel_stamp_incomplete:0\//)
+
+  // Explicit opt-out requireNeutralRelabelStamp: false -> passes
+  const unstampedAudit = await auditReleasedPendingEvidenceClosure(env, {
+    signalDate: '2026-11-11',
+    requireNeutralRelabelStamp: false,
+  })
+  assert.equal(unstampedAudit.ok, true)
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('13. SA Decision #4 & Suggestion 1: executable read-only CLI wrapper verifies 2026-11-11 with 0 writes, enforces TW freeze window, and keeps transient D1 floor errors retryable', async () => {
+  // Suggestion 1: deterministic vs retryable floor errors
+  assert.equal(
+    isDeterministicNeutralRelabelAbort('neutral_relabel_released_floor_unavailable:2026-11-26:receipts_table_missing'),
+    true,
+  )
+  assert.equal(
+    isDeterministicNeutralRelabelAbort('neutral_relabel_released_floor_unavailable:2026-11-26:floor_marker_missing'),
+    true,
+  )
+  assert.equal(
+    isDeterministicNeutralRelabelAbort('neutral_relabel_released_floor_buffer_unavailable:2026-11-26:floor=2026-11-13:invalid_session_count'),
+    true,
+  )
+  assert.equal(
+    isDeterministicNeutralRelabelAbort('neutral_restore_released_floor_unavailable:2026-11-26:receipts_table_missing'),
+    true,
+  )
+  assert.equal(
+    isDeterministicNeutralRelabelAbort('neutral_relabel_released_floor_unavailable:2026-11-26:D1_ERROR: database is locked'),
+    false,
+    'transient D1 lock/read error must remain retryable',
+  )
+  assert.equal(
+    isDeterministicNeutralRelabelAbort('neutral_relabel_released_floor_buffer_unavailable:2026-11-26:floor=2026-11-13:SQLITE_BUSY'),
+    false,
+    'transient market_trading_sessions read error must remain retryable',
+  )
+  assert.equal(
+    isDeterministicNeutralRelabelAbort('neutral_restore_released_floor_unavailable:2026-11-26:read_failed'),
+    false,
+    'transient restore floor read error must remain retryable',
+  )
+
+  // CLI arg parsing
+  const parsedArgs = parseVerifyCliArgs([
+    '--date', '2026-11-11',
+    '--r2-transport', 'worker',
+    '--out', '/tmp/v.json',
+    '--md-out', '/tmp/v.md',
+  ])
+  assert.equal(parsedArgs.date, '2026-11-11')
+  assert.equal(parsedArgs.r2Transport, 'worker')
+  assert.equal(parsedArgs.allowUnstamped0193, false)
+  assert.equal(parsedArgs.outPath, '/tmp/v.json')
+  assert.equal(parsedArgs.mdOutPath, '/tmp/v.md')
+
+  // Setup full released pending 2026-11-11 fixture
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-11'])
+
+  await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drained = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drained.status, 'success')
+  learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='pending' WHERE signal_date='2026-11-11'`).run()
+
+  // Freeze window guard (TW 03:30 = UTC 19:30): aborts before issuing any D1 query
+  const frozenSummary = await runLocalReleasedPendingRecoveryVerify(
+    { LEARNING_DB: learningDb, OPS_DB: opsDb, ARTIFACTS: bucket },
+    { signalDate: '2026-11-11', nowMs: () => Date.parse('2026-12-29T19:30:00Z') },
+  )
+  assert.equal(frozenSummary.ok, false)
+  assert.equal(frozenSummary.freeze_window_aborted, true)
+  assert.equal(frozenSummary.read_only_audit.d1_select_queries, 0)
+
+  // Normal daytime window (TW 15:00 = UTC 07:00): passes with 0 writes and valid closure/rollback plans
+  const okSummary = await runLocalReleasedPendingRecoveryVerify(
+    { LEARNING_DB: learningDb, OPS_DB: opsDb, ARTIFACTS: bucket },
+    { signalDate: '2026-11-11', nowMs: () => Date.parse('2026-12-29T07:00:00Z') },
+  )
+  assert.equal(okSummary.ok, true)
+  assert.equal(okSummary.read_only, true)
+  assert.equal(okSummary.read_only_audit.d1_blocked_writes, 0)
+  assert.equal(okSummary.read_only_audit.r2_blocked_writes, 0)
+  assert.ok(okSummary.read_only_audit.d1_select_queries > 0)
+  assert.ok(okSummary.read_only_audit.r2_get_calls > 0)
+  const md = formatReleasedPendingRecoveryMarkdown(okSummary)
+  assert.match(md, /PASS \(READY FOR WEI APPROVAL\)/)
+  assert.match(md, /strategy-decision-log-pit-reconstruction-v7-revenue-pit-fuse-v1/)
 
   learningSql.close()
   opsSql.close()

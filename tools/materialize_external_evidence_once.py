@@ -1218,10 +1218,11 @@ POST_EXTERNAL_EVIDENCE_SUMMARY_PG_SQL = (
     "ORDER BY source_id ASC"
 )
 
+# `, as_of_date DESC` matches SQLite, which reads idx_source_quality_metrics_source for this query.
 POST_SOURCE_QUALITY_METRICS_PG_SQL = (
     "SELECT source, dataset, freshness_status, missing_rate, entity_link_confidence, "
     "latest_materialization, metrics_json "
     "FROM market.source_quality_metrics "
     "WHERE source IN ('official_rss', 'company_ir_rss', 'gdelt_events') "
-    "ORDER BY source ASC, dataset ASC"
+    "ORDER BY source ASC, dataset ASC, as_of_date DESC"
 )

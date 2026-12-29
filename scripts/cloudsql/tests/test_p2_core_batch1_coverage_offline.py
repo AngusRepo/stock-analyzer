@@ -243,6 +243,16 @@ class TestP2CoreBatch1CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(blank_locks, [], f"Batch 1 writes missing SPEC rule #5 `lock`: {blank_locks}")
         self.assertEqual(blank_rationales, [], f"Batch 1 writes missing `lock_rationale`: {blank_rationales}")
 
+    def test_lock_constants_really_lock_with_5s_timeout(self) -> None:
+        """The SHA lockfile covers parity pairs only, so pin the lock and timeout SQL text here."""
+        for rel, prefix in (
+            ("tools/materialize_external_evidence_once.py", "UPSERT_EXTERNAL"),
+            ("tools/repair_finlab_taxonomy_owner.py", "REPAIR_TAXONOMY"),
+        ):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn(f"\n{prefix}_LOCK_TIMEOUT_PG_SQL = \"SET LOCAL lock_timeout = '5s'\"\n", src)
+            self.assertIn(f'\n{prefix}_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"\n', src)
+
     def test_spec_concurrency_rule_7_sha_lockfile_matches_and_catches_drift(self) -> None:
         pairs = {sid: (spec.d1_sql, spec.pg_sql) for sid, spec in self.catalog.items()}
         errs = verify_parity_sha_lockfile(SHA_LOCK_PATH, pairs)

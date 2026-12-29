@@ -94,3 +94,17 @@ export function parseNewsAssessments(raw: unknown, evidence: NewsEvidence[]): Ne
   }
   return raw as NewsAssessment[]
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const NEWS_EVIDENCE_PG_SQL = `
+SELECT id, title, summary, url, source, published_at, created_at
+  FROM market.news
+ WHERE published_at >= left(sv_compat.sqlite_datetime($1, '-4 days'), 10)
+   AND sv_compat.julianday(published_at) <= sv_compat.julianday($2)
+   AND sv_compat.julianday(created_at) <= sv_compat.julianday($3)
+   AND sv_compat.julianday(published_at) >= sv_compat.julianday($4) - 3.0
+   AND substr(url, 1, 4) = 'http'
+ ORDER BY published_at DESC, id DESC
+ LIMIT 60
+`.trim()

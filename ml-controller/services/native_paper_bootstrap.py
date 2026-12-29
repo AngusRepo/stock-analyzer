@@ -144,3 +144,162 @@ def capture_native_bootstrap(*, domain_queries: dict, ownership: dict[str, str],
             'source_tables': source_tables, 'source_checksum': digest(first),
             'seed_rows': first['rows']['daily_recommendations'], 'stock_rows': first['rows']['stocks'],
             'production_effect': False}
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL & catalog readers (additive; D1 unchanged) ──
+# Note: `db.execute('INSERT INTO ...')` inside `capture_native_bootstrap` writes strictly into the
+# ephemeral in-memory `sqlite3.connect(':memory:')` sandbox (exempt non-D1 local SQLite).
+# The 5 domain-read statements inside `collect()` run against live D1/PG domain databases and map
+# to PG16 catalog introspection (`pg_catalog.pg_class`, `pg_index`, `pg_trigger`, `pg_attribute`)
+# and schema-qualified keyset/offset page queries (stripping SQLite-only `NOT INDEXED`).
+
+_NATIVE_BOOTSTRAP_ALLOWED_DOMAINS = frozenset({
+    "core", "execution", "learning", "market", "ops", "paper", "research",
+})
+
+NATIVE_BOOTSTRAP_LIST_TABLES_PG_SQL = """
+SELECT c.relname AS name
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = $1
+   AND c.relkind IN ('r', 'p')
+ ORDER BY c.relname ASC
+""".strip()
+
+NATIVE_BOOTSTRAP_LIST_AUXILIARY_PG_SQL = """
+SELECT name, tbl_name, sql
+  FROM (
+    SELECT c.relname AS name,
+           t.relname AS tbl_name,
+           pg_catalog.pg_get_indexdef(i.indexrelid) AS sql
+      FROM pg_catalog.pg_index i
+      JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+      JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+     WHERE n.nspname = $1
+       AND i.indisvalid
+       AND NOT i.indisprimary
+    UNION ALL
+    SELECT tg.tgname AS name,
+           t.relname AS tbl_name,
+           pg_catalog.pg_get_triggerdef(tg.oid) AS sql
+      FROM pg_catalog.pg_trigger tg
+      JOIN pg_catalog.pg_class t ON t.oid = tg.tgrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+     WHERE n.nspname = $1
+       AND NOT tg.tgisinternal
+       AND tg.tgenabled IN ('O', 'A')
+       AND tg.tgqual IS NULL
+       AND COALESCE(array_length(tg.tgattr::int2[], 1), 0) = 0
+  ) AS aux
+ ORDER BY name ASC, tbl_name ASC
+""".strip()
+
+NATIVE_BOOTSTRAP_TABLE_INFO_PG_SQL = """
+SELECT (a.attnum - 1)::int AS cid,
+       a.attname AS name,
+       pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+       CASE WHEN a.attnotnull THEN 1 ELSE 0 END AS notnull,
+       pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS dflt_value,
+       COALESCE(pk.pk_pos, 0)::int AS pk
+  FROM pg_catalog.pg_attribute a
+  JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+  LEFT JOIN (
+    SELECT u.attnum, u.ord::int AS pk_pos
+      FROM pg_catalog.pg_index i
+      JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid
+      JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace
+      CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS u(attnum, ord)
+     WHERE tn.nspname = $1
+       AND tc.relname = $2
+       AND i.indisprimary
+       AND u.ord <= i.indnkeyatts
+  ) AS pk ON pk.attnum = a.attnum
+ WHERE n.nspname = $1
+   AND c.relname = $2
+   AND a.attnum > 0
+   AND NOT a.attisdropped
+ ORDER BY a.attnum ASC
+""".strip()
+
+
+def inspect_native_bootstrap_pg_catalog(pg_query, *, domain: str, table: str) -> dict:
+    """Verify PG16 table, index/trigger, and column metadata via real catalog queries."""
+    if domain not in _NATIVE_BOOTSTRAP_ALLOWED_DOMAINS:
+        raise ValueError(f"native_bootstrap_domain_invalid:{domain}")
+    if not IDENTIFIER.fullmatch(table):
+        raise ValueError(f"native_bootstrap_table_identifier_invalid:{table}")
+    tables = [row["name"] for row in pg_query(NATIVE_BOOTSTRAP_LIST_TABLES_PG_SQL, [domain])]
+    auxiliary = list(pg_query(NATIVE_BOOTSTRAP_LIST_AUXILIARY_PG_SQL, [domain]))
+    columns = list(pg_query(NATIVE_BOOTSTRAP_TABLE_INFO_PG_SQL, [domain, table]))
+    return {"tables": tables, "auxiliary": auxiliary, "columns": columns}
+
+
+def build_native_bootstrap_integer_page_pg_sql(
+    domain: str,
+    table: str,
+    key: str,
+    *,
+    where_column: str | None = None,
+    has_cursor: bool = False,
+    columns: tuple[str, ...] | list[str] | None = None,
+) -> str:
+    """Build PG-native keyset-paginated read matching `capture_native_bootstrap` integer_key path."""
+    if domain not in _NATIVE_BOOTSTRAP_ALLOWED_DOMAINS:
+        raise ValueError(f"native_bootstrap_domain_invalid:{domain}")
+    if not IDENTIFIER.fullmatch(table) or not IDENTIFIER.fullmatch(key):
+        raise ValueError("native_bootstrap_identifier_invalid")
+    if columns is not None:
+        filtered = [col for col in columns if col != "legacy_rowid"]
+        if not filtered or any(not IDENTIFIER.fullmatch(col) for col in filtered):
+            raise ValueError("native_bootstrap_column_identifier_invalid")
+        select_sql = ", ".join(filtered)
+    else:
+        select_sql = "*"
+    clauses: list[str] = []
+    idx = 1
+    if where_column is not None:
+        if not IDENTIFIER.fullmatch(where_column):
+            raise ValueError("native_bootstrap_where_column_invalid")
+        clauses.append(f"{where_column} = ${idx}")
+        idx += 1
+    if has_cursor:
+        clauses.append(f"{key} > ${idx}")
+        idx += 1
+    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return f"SELECT {select_sql} FROM {domain}.{table}{where_sql} ORDER BY {key} ASC LIMIT ${idx}"
+
+
+def build_native_bootstrap_offset_page_pg_sql(
+    domain: str,
+    table: str,
+    primary_columns: tuple[str, ...] | list[str],
+    *,
+    where_column: str | None = None,
+    columns: tuple[str, ...] | list[str] | None = None,
+) -> str:
+    """Build PG-native offset-paginated read matching `capture_native_bootstrap` non-integer PK path."""
+    if domain not in _NATIVE_BOOTSTRAP_ALLOWED_DOMAINS:
+        raise ValueError(f"native_bootstrap_domain_invalid:{domain}")
+    if not IDENTIFIER.fullmatch(table):
+        raise ValueError("native_bootstrap_table_identifier_invalid")
+    if not primary_columns or any(not IDENTIFIER.fullmatch(col) for col in primary_columns):
+        raise ValueError("native_bootstrap_column_identifier_invalid")
+    if columns is not None:
+        filtered = [col for col in columns if col != "legacy_rowid"]
+        if not filtered or any(not IDENTIFIER.fullmatch(col) for col in filtered):
+            raise ValueError("native_bootstrap_column_identifier_invalid")
+        select_sql = ", ".join(filtered)
+    else:
+        select_sql = "*"
+    idx = 1
+    where_sql = ""
+    if where_column is not None:
+        if not IDENTIFIER.fullmatch(where_column):
+            raise ValueError("native_bootstrap_where_column_invalid")
+        where_sql = f" WHERE {where_column} = ${idx}"
+        idx += 1
+    order_sql = ", ".join(f"{col} ASC" for col in primary_columns)
+    return f"SELECT {select_sql} FROM {domain}.{table}{where_sql} ORDER BY {order_sql} LIMIT ${idx} OFFSET ${idx + 1}"

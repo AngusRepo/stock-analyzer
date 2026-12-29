@@ -388,3 +388,36 @@ export async function loadLatestNavSnapshot(paper: D1Like, accountId: number): P
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(totalValue) || totalValue <= 0) return null
   return { date, total_value: totalValue }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const PORTFOLIO_PRICE_PG_SQL = `
+SELECT d.stock_id AS symbol, d.date, d.close, d.adj_close, d.volume
+  FROM jsonb_array_elements_text($1::text::jsonb) AS ids(value)
+  CROSS JOIN LATERAL (
+    SELECT r.stock_id, r.date, r.close, r.adj_close, r.volume
+      FROM market.canonical_market_daily AS r
+     WHERE r.stock_id = ids.value
+       AND r.source = '${PRICE_SOURCE}'
+       AND r.date <= $2
+     ORDER BY r.date DESC
+     LIMIT $3
+  ) AS d
+ ORDER BY d.stock_id ASC, d.date ASC
+`.trim()
+
+export const PORTFOLIO_SECTOR_PG_SQL = `
+SELECT symbol, sector
+  FROM core.stocks
+ WHERE symbol IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS t(value))
+ ORDER BY symbol ASC
+`.trim()
+
+export const LATEST_NAV_SNAPSHOT_PG_SQL = `
+SELECT date, total_value
+  FROM paper.paper_daily_snapshots
+ WHERE account_id = $1
+   AND total_value > 0
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()

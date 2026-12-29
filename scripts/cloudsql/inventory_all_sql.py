@@ -562,7 +562,7 @@ def _is_pg_native_sql(sql: str) -> bool:
     if re.search(r"\$\d+", sql):
         return True
     dom_alt = "|".join(SUPPORTED_DOMAINS)
-    if re.search(rf"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:{dom_alt})\.(?:[a-z_][a-z0-9_]*|\$?\{{[^}}]+\}})", sql, re.IGNORECASE):
+    if re.search(rf"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:(?:{dom_alt})|\{{domain\}})\.(?:[a-z_][a-z0-9_]*|\$?\{{[^}}]+\}})", sql, re.IGNORECASE):
         return True
     if re.search(r"\b(?:pg_catalog|information_schema)\.", sql, re.IGNORECASE):
         return True

@@ -285,3 +285,33 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
 
   return signal
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const UPSERT_US_MARKET_SIGNALS_PG_SQL = `
+INSERT INTO market.us_market_signals (
+  date, sox_close, sox_return, sox_ma5, tsm_close, tsm_return, tsm_premium,
+  gspc_close, gspc_return, dxy_close, dxy_return, hy_spread, hy_spread_chg,
+  vix_close, sentiment, us_session_date, available_at, source_times
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+ON CONFLICT (date) DO UPDATE SET
+  sox_close = EXCLUDED.sox_close,
+  sox_return = EXCLUDED.sox_return,
+  sox_ma5 = EXCLUDED.sox_ma5,
+  tsm_close = EXCLUDED.tsm_close,
+  tsm_return = EXCLUDED.tsm_return,
+  tsm_premium = EXCLUDED.tsm_premium,
+  gspc_close = EXCLUDED.gspc_close,
+  gspc_return = EXCLUDED.gspc_return,
+  dxy_close = EXCLUDED.dxy_close,
+  dxy_return = EXCLUDED.dxy_return,
+  hy_spread = EXCLUDED.hy_spread,
+  hy_spread_chg = EXCLUDED.hy_spread_chg,
+  vix_close = EXCLUDED.vix_close,
+  sentiment = EXCLUDED.sentiment,
+  created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  us_session_date = EXCLUDED.us_session_date,
+  available_at = EXCLUDED.available_at,
+  source_times = EXCLUDED.source_times
+`.trim()

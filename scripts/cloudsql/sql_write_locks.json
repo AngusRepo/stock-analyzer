@@ -3476,6 +3476,326 @@
         "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL"
       ],
       "rationale": "Cross-batch shared CAS guard (aligned byte-for-byte with PR #937 pairedNavJournalFrontier.ts and PR #935 paired_nav_journal.py): acquires per-pair_id 64-bit learning:paired_nav_daily_journal:<pair_id> advisory lock + FOR SHARE row locks in ascending (pair_id, session_date) order before running JOURNAL_FRONTIER_GUARD_PG_SQL."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "DELETE FROM predictions WHERE {COL_PREDICTION_DATE} = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL",
+        "PRUNE_PREDICTIONS_BY_DATE_PG_SQL",
+        "build_prune_predictions_by_stock_ids_pg_sql"
+      ],
+      "rationale": "Prunes learning.predictions rows for one prediction_date after reading distinct stock_ids; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "DELETE FROM predictions WHERE {COL_STOCK_ID}=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ROW_LOCK_TODAY_TW_PG_SQL",
+        "build_delete_ensemble_predictions_pg_sql",
+        "build_delete_non_ensemble_predictions_pg_sql"
+      ],
+      "rationale": "Delete-then-insert replacement of learning.predictions rows for one prediction_date; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "INSERT INTO predictions ( {COL_STOCK_ID}",
+      "lock": "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_PREDICTIONS_ROW_LOCK_PG_SQL",
+        "INSERT_PER_MODEL_PREDICTION_PG_SQL"
+      ],
+      "rationale": "Per-model learning.predictions INSERT runs inside the same delete-then-insert transaction under retention_exact_delete:'learning':'predictions' + ORDER BY id ASC FOR UPDATE, shared with learning_write_outbox.py (PR #946) and retentionExactRows.ts (PR #927)."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "DELETE FROM daily_recommendations WHERE date = ? AND stock_id IN ({placeholders})",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL",
+        "build_delete_stale_recommendation_rows_pg_sql"
+      ],
+      "rationale": "Reads active tradable/ML daily_recommendations rows and deletes stale stock_ids outside the latest screener seed; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "UPDATE daily_recommendations SET symbol=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL",
+        "UPDATE_DAILY_RECOMMENDATION_PG_SQL"
+      ],
+      "rationale": "Batch updates screener-owned core.daily_recommendations rows after verifying seed ownership and deleting stale rows; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "UPDATE daily_recommendations SET score = 0, signal = 'NO_SIGNAL'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL",
+        "UPDATE_FILTERED_DAILY_RECOMMENDATION_PG_SQL"
+      ],
+      "rationale": "Batch masks ML-filtered screener seed rows in core.daily_recommendations; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "UPDATE daily_recommendations SET rank = ? WHERE date = ? AND symbol = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_DAILY_RECS_ROW_LOCK_PG_SQL",
+        "UPDATE_RECOMMENDATION_RANK_PG_SQL"
+      ],
+      "rationale": "Read-then-write rank renumbering across all core.daily_recommendations rows for one date; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "DELETE FROM screener_funnel_items WHERE run_id",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_FUNNEL_ITEMS_ROW_LOCK_PG_SQL",
+        "DELETE_L2_TIMESFM_FUNNEL_ITEMS_PG_SQL",
+        "DELETE_L3_GATE_FUNNEL_ITEMS_PG_SQL"
+      ],
+      "rationale": "Multi-row delete-then-insert replacement of ops.screener_funnel_items for (run_id, date, stage); serialized per (run_id, stage) advisory lock + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "INSERT INTO screener_funnel_items",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_FUNNEL_ITEMS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_FUNNEL_ITEMS_ROW_LOCK_PG_SQL",
+        "INSERT_L2_TIMESFM_FUNNEL_ITEM_PG_SQL",
+        "INSERT_L3_GATE_FUNNEL_ITEM_PG_SQL"
+      ],
+      "rationale": "Multi-row audit INSERT inside the same delete-then-insert replacement of ops.screener_funnel_items per (run_id, date, stage) under ops:screener_funnel_items:<run_id>:<stage> + ORDER BY id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/recommendation_service.py",
+      "sql_contains": "premarket_serving_predictions_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('paper:premarket_serving_predictions', 0))",
+        "RECOMMENDATION_LOCK_TIMEOUT_PG_SQL",
+        "RECOMMENDATION_SERVING_PREDICTIONS_ADVISORY_LOCK_PG_SQL",
+        "RECOMMENDATION_SERVING_PREDICTIONS_DATE_ROW_LOCK_PG_SQL",
+        "RECOMMENDATION_SERVING_PREDICTIONS_PRUNE_ROW_LOCK_PG_SQL",
+        "UPSERT_PREMARKET_SERVING_PREDICTION_PG_SQL",
+        "PRUNE_PREMARKET_SERVING_PREDICTIONS_PG_SQL"
+      ],
+      "rationale": "Coordinated read-stale-delete-upsert-expire-readback replacement and cutoff prune on paper.premarket_serving_predictions_v1; serialized via paper:premarket_serving_predictions advisory lock + ORDER BY prediction_date ASC, stock_id ASC FOR UPDATE."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_pit_history.py",
+      "sql_contains": "INSERT OR IGNORE INTO sector_flow_pit_generations_v1",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtext($1::text))",
+        "SECTOR_FLOW_PIT_LOCK_TIMEOUT_PG_SQL",
+        "SECTOR_FLOW_PIT_TAXONOMY_LOCK_KEY",
+        "SECTOR_FLOW_PIT_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "PUBLISH_SECTOR_GENERATION_GUARD_SECTOR_FLOW_FOR_SHARE_PG_SQL",
+        "PUBLISH_SECTOR_GENERATION_INSERT_PG_SQL"
+      ],
+      "rationale": "Reads market.sector_flow + frozen taxonomy manifests/memberships, hashes snapshot, and publishes immutable market.sector_flow_pit_generations_v1 row; serialized with sector_flow_service.py (PR #945) & repair_finlab_taxonomy_owner.py (PR #902) via shared hashtext('market:finlab_taxonomy_owner:repair') + FOR SHARE guards."
+    },
+    {
+      "file": "ml-controller/services/r33_serving_inputs.py",
+      "sql_contains": "INSERT INTO system_logs",
+      "lock": "single_row",
+      "rationale": "Append-only telemetry INSERT into ops.system_logs; independent single row with no cross-row precondition."
+    },
+    {
+      "file": "ml-controller/services/native_paper_state.py",
+      "sql_contains": "UPDATE stocks SET",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
+    },
+    {
+      "file": "ml-controller/services/native_paper_state.py",
+      "sql_contains": "INSERT INTO stocks(",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
+    },
+    {
+      "file": "ml-controller/services/native_paper_state.py",
+      "sql_contains": "DELETE FROM daily_recommendations WHERE date=?",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
+    },
+    {
+      "file": "ml-controller/services/native_paper_state.py",
+      "sql_contains": "INSERT INTO daily_recommendations(",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
+    },
+    {
+      "file": "ml-controller/services/native_paper_state.py",
+      "sql_contains": "INSERT OR IGNORE INTO l4_portfolio_head_v1",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (PrivatePaperStore); zero Cloud SQL/D1 writes."
+    },
+    {
+      "file": "ml-controller/services/native_paper_bootstrap.py",
+      "sql_contains": "INSERT INTO {EXPR}({EXPR}) VALUES({EXPR})",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') snapshot hydration write; zero Cloud SQL/D1 writes."
+    },
+    {
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "sql_contains": "canonical_trading_restrictions",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+        "TRADING_RESTRICTIONS_LOCK_TIMEOUT_PG_SQL",
+        "TRADING_RESTRICTIONS_ADVISORY_LOCK_PG_SQL",
+        "TRADING_RESTRICTIONS_ROW_LOCK_PG_SQL",
+        "RECONCILE_UPSERT_CANONICAL_RESTRICTION_PG_SQL"
+      ],
+      "rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE."
+    },
+    {
+      "file": "worker/src/lib/marketRegimeState.ts",
+      "sql_contains": "INSERT OR IGNORE INTO market_regime_state_",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:market_regime_state:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('market:market_regime_state:' || $1::text, 0))",
+        "MARKET_REGIME_STATE_LOCK_TIMEOUT_PG_SQL",
+        "MARKET_REGIME_STATE_ADVISORY_LOCK_PG_SQL",
+        "INSERT_MARKET_REGIME_STATE_HISTORY_PG_SQL",
+        "INSERT_MARKET_REGIME_STATE_REVISION_PG_SQL"
+      ],
+      "rationale": "Paired append of market.market_regime_state_history_v1 (first observation) + market.market_regime_state_revisions_v1 (append-only revision) + readback verification; serialized per run_date advisory lock."
+    },
+    {
+      "file": "worker/src/lib/paperMarketData.ts",
+      "sql_contains": "INSERT INTO paper_settlements",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+        "PAPER_MARKET_DATA_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_MARKET_DATA_HEAD_FOR_UPDATE_PG_SQL",
+        "RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL",
+        "RECORD_SELL_SETTLEMENT_INSERT_PG_SQL"
+      ],
+      "rationale": "Reads the latest sell order id from paper.paper_orders, then inserts paper.paper_settlements; serialized with every other Paper account writer (PR #903, #927, #953) via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, abort when 0 rows)."
+    },
+    {
+      "file": "worker/src/lib/paperMarketData.ts",
+      "sql_contains": "INSERT INTO exit_shadow_log",
+      "lock": "single_row",
+      "rationale": "Append-only telemetry INSERT into paper.exit_shadow_log; independent single row with no cross-row precondition."
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "sql_contains": "INSERT INTO chip_data",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row PK/UNIQUE(symbol, date) upsert on market.chip_data."
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "sql_contains": "INSERT INTO canonical_chip_daily",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row PK(stock_id, date, source) upsert on market.canonical_chip_daily for disjoint source 'twse.tpex.official_margin_fallback'."
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "sql_contains": "INSERT INTO margin_data",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row UNIQUE(stock_id, date) upsert on market.margin_data."
+    },
+    {
+      "file": "worker/src/lib/twseApi.ts",
+      "sql_contains": "INSERT INTO stock_prices",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row UNIQUE(stock_id, date) upsert on market.stock_prices (raw exchange quotes only; never overwrites adj_close)."
+    },
+    {
+      "file": "worker/src/lib/s12RuntimeBars.ts",
+      "sql_contains": "INSERT OR IGNORE INTO intraday_minute_bars",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row PK(trade_date, symbol, minute_start) ON CONFLICT DO NOTHING append on market.intraday_minute_bars."
+    },
+    {
+      "file": "worker/src/lib/marketRegimeFactorPacket.ts",
+      "sql_contains": "INSERT INTO market_regime_factor_packets",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row PK(date) upsert on market.market_regime_factor_packets (exclusive writer)."
+    },
+    {
+      "file": "worker/src/lib/momentumZone.ts",
+      "sql_contains": "INSERT INTO screener_momentum_snapshots",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row PK(date) upsert on market.screener_momentum_snapshots."
+    },
+    {
+      "file": "worker/src/lib/news.ts",
+      "sql_contains": "INSERT OR IGNORE INTO news",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row ON CONFLICT DO NOTHING insert on market.news."
+    },
+    {
+      "file": "worker/src/lib/usLeading.ts",
+      "sql_contains": "INSERT INTO us_market_signals",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row UNIQUE(date) upsert on market.us_market_signals."
     }
   ]
 }

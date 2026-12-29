@@ -1083,6 +1083,54 @@
       "rationale": "F6 unified pointer lock: single-model promotion/hotfix controller serializes archive/promote/pointer/history transition per model_name via unified 64-bit model_champion_pointer advisory lock shared with opbNavPublication.ts and opbNavRetirement.ts."
     },
     {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "final_compared_to = ?, promotion_decision = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
+      ],
+      "rationale": "F6 unified pointer lock: single-model promotion/hotfix promotes the selected artifact; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, CURRENT_TIMESTAMP)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
+      ],
+      "rationale": "F6 unified pointer lock: single-model promotion/hotfix upserts the champion pointer; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "UPDATE model_champion_history SET retired_at = ? WHERE model_name = ? AND retired_at IS NULL",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
+      ],
+      "rationale": "F6 unified pointer lock: single-model promotion/hotfix retires the open history row; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "VALUES (?, ?, ?, ?, ?, NULL, 'model_champion_history', 'exact', ?)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "MODEL_PROMOTION_OWNER_LOCK_PG_SQL"
+      ],
+      "rationale": "F6 unified pointer lock: single-model promotion/hotfix appends the new open history row; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
+    },
+    {
       "file": "ml-controller/services/paired_nav_sequential_state.py",
       "sql_contains": "INSERT OR IGNORE INTO paired_nav_nominations_v1",
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_nominations', 0))",

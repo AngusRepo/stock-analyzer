@@ -3925,6 +3925,9 @@ ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL = (
     "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
 )
 
+# Tie-break: `updated_at` / `created_at` are second-precision and batch-written, so ties are normal.
+# D1 returns ties in rowid order; PG has no stable order (it changes after any UPDATE), and with
+# LIMIT it even returns a different set. `legacy_rowid` keeps the D1 order.
 _PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
 _MODEL_ARTIFACT_REGISTRY_COLS = (
@@ -4026,10 +4029,16 @@ def build_list_artifact_registry_pg_sql(
         clauses.append(f"candidate_type = ${idx}")
         idx += 1
     where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    # A filtered D1 read walks (model_name|candidate_type, state, ...) index order before rowid.
+    tie_break = "legacy_rowid ASC"
+    if (has_model_name or has_candidate_type) and not has_state:
+        tie_break = f"state ASC, {tie_break}"
+    elif has_state and not (has_model_name or has_candidate_type):
+        tie_break = f"candidate_type ASC, {tie_break}"
     return (
         f"SELECT {_MODEL_ARTIFACT_REGISTRY_COLS} "
         f"FROM learning.model_artifact_registry {where_sql}"
-        f"ORDER BY updated_at DESC, created_at DESC LIMIT ${idx}"
+        f"ORDER BY updated_at DESC, created_at DESC, {tie_break} LIMIT ${idx}"
     )
 
 
@@ -4041,21 +4050,21 @@ def build_list_artifacts_by_ids_pg_sql(count: int) -> str:
         f"SELECT {_MODEL_ARTIFACT_REGISTRY_COLS} "
         f"FROM learning.model_artifact_registry "
         f"WHERE artifact_id IN ({slots}) "
-        "ORDER BY updated_at DESC, created_at DESC"
+        "ORDER BY updated_at DESC, created_at DESC, artifact_id ASC"
     )
 
 
 MODEL_CHAMPION_POINTERS_LIST_ALL_PG_SQL = (
     f"SELECT {_MODEL_CHAMPION_POINTER_COLS} "
     "FROM learning.model_champion_pointers "
-    "ORDER BY updated_at DESC"
+    "ORDER BY updated_at DESC, legacy_rowid ASC"
 )
 
 MODEL_CHAMPION_POINTERS_LIST_BY_MODEL_PG_SQL = (
     f"SELECT {_MODEL_CHAMPION_POINTER_COLS} "
     "FROM learning.model_champion_pointers "
     "WHERE model_name = $1 "
-    "ORDER BY updated_at DESC"
+    "ORDER BY updated_at DESC, legacy_rowid ASC"
 )
 
 MODEL_ARTIFACT_UPDATE_PROMOTION_PG_SQL = f"""
@@ -4116,13 +4125,13 @@ ACTIVE8_ENSEMBLE_ARTIFACTS_BY_RUN_PG_SQL = (
     f"SELECT {_ACTIVE8_ENSEMBLE_ARTIFACT_COLS} "
     "FROM learning.active8_ensemble_artifacts_v1 "
     "WHERE training_run_id = $1 "
-    "ORDER BY updated_at DESC"
+    "ORDER BY updated_at DESC, legacy_rowid ASC"
 )
 
 ACTIVE8_ENSEMBLE_ARTIFACTS_RECENT_PG_SQL = (
     f"SELECT {_ACTIVE8_ENSEMBLE_ARTIFACT_COLS} "
     "FROM learning.active8_ensemble_artifacts_v1 "
-    "ORDER BY updated_at DESC LIMIT 100"
+    "ORDER BY updated_at DESC, legacy_rowid ASC LIMIT 100"
 )
 
 ACTIVE8_ENSEMBLE_LATEST_VALIDATION_ATTEMPT_PG_SQL = """

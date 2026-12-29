@@ -1405,12 +1405,13 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
         ):
             _, s_trigs, _ = self.runner._run_sqlite(spec_trigs.d1_sql, (tbl_name,))
             p_cols, p_trigs, _ = self.runner._run_pg(spec_trigs.pg_sql, (tbl_name,))
-            self.assertEqual(p_cols, ["name", "table_name", "timing", "event", "raise_reason", "has_ignore_guard"])
+            self.assertEqual(p_cols, ["name", "table_name", "timing", "event", "raise_reason", "has_ignore_guard", "always_fires"])
             self.assertEqual({r[0] for r in s_trigs}, {r[0] for r in p_trigs})
             for row in p_trigs:
                 self.assertEqual(row[1], tbl_name)
                 self.assertEqual(row[2], "BEFORE")
                 self.assertEqual(row[4], expected_reason)
+                self.assertEqual(row[6], 1)
 
         def pg_dict_query(sql: str, params: list[Any]) -> list[dict[str, Any]]:
             with psycopg.RawCursor(self.pg_conn) as cur:
@@ -1438,6 +1439,25 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
             self.assertIn(f"paired_nav_assessment_immutability_missing:{err_suffix}", str(ctx.exception))
             with self.pg_conn.cursor() as cur:
                 cur.execute("ROLLBACK TO SAVEPOINT sp_f3_drop")
+                cur.execute("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = %s", (trig_name,))
+                trig_ddl = cur.fetchone()[0]
+            # A trigger that still exists but does not fire (or not per row) must be RED as well.
+            tbl, drop = f'learning."{tbl_name}"', f'DROP TRIGGER "{trig_name}" ON learning."{tbl_name}"'
+            for label, stmts in (
+                ("disabled", (f"ALTER TABLE {tbl} DISABLE TRIGGER {trig_name}",)),
+                ("replica_only", (f"ALTER TABLE {tbl} ENABLE REPLICA TRIGGER {trig_name}",)),
+                ("per_statement", (drop, trig_ddl.replace("FOR EACH ROW", "FOR EACH STATEMENT"))),
+                ("when_false", (drop, trig_ddl.replace(" EXECUTE", " WHEN (false) EXECUTE"))),
+            ):
+                with self.subTest(trigger=trig_name, mutation=label):
+                    with self.pg_conn.cursor() as cur:
+                        for stmt in stmts:
+                            cur.execute(stmt)
+                    with self.assertRaises(RuntimeError):
+                        pnss.validate_assessment_schema(pg_dict_query, engine="pg")
+                    with self.pg_conn.cursor() as cur:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_f3_drop")
+            with self.pg_conn.cursor() as cur:
                 cur.execute("RELEASE SAVEPOINT sp_f3_drop")
         self.pg_conn.commit()
 
@@ -2048,6 +2068,69 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
             cur.execute("DELETE FROM learning.strategy_production_policy_history_v1 WHERE policy_id = 'race-pol'")
             cur.execute("DELETE FROM learning.strategy_spec_registry WHERE strategy_id LIKE 'race_s%'")
         self.pg_conn.commit()
+
+    def test_10b_registry_ties_match_d1_order_and_limit_set(self) -> None:
+        """Rows written in the same second: same order and same LIMIT set as D1, also after an
+        UPDATE moved the heap tuples and with index scans disabled."""
+        from services import model_artifact_registry as mar
+
+        self.pg_conn.rollback()
+        cols = [c for c in _all_schema_cols("model_artifact_registry")]
+        self.scon.execute("SAVEPOINT ties")
+        with self.pg_conn.cursor() as cur:
+            cur.execute("SELECT artifact_id FROM learning.model_artifact_registry LIMIT 1")
+            template_id = cur.fetchone()[0]
+            col_csv = ", ".join(c for c in cols if c not in ("artifact_id", "created_at", "updated_at"))
+            for i in range(120):
+                aid, ts = f"tie-{(i * 37) % 120:03d}", f"2027-01-01 00:00:0{i % 2}"
+                for execute, table, mark in (
+                    (self.scon.execute, "model_artifact_registry", "?"),
+                    (cur.execute, "learning.model_artifact_registry", "%s"),
+                ):
+                    execute(
+                        f"INSERT INTO {table} (artifact_id, created_at, updated_at, {col_csv}) "
+                        f"SELECT {mark}, '2027-01-01 00:00:00', {mark}, {col_csv} FROM {table} WHERE artifact_id = {mark}",
+                        (aid, ts, template_id),
+                    )
+            cur.execute(
+                "UPDATE learning.model_artifact_registry SET is_monthly = is_monthly "
+                "WHERE artifact_id LIKE 'tie-%' AND right(artifact_id, 1) IN ('0', '3', '7')"
+            )
+            for execute, table in (
+                (self.scon.execute, "model_artifact_registry"),
+                (cur.execute, "learning.model_artifact_registry"),
+            ):
+                execute(f"UPDATE {table} SET state = 'archived' WHERE artifact_id LIKE 'tie-%' AND substr(artifact_id, 6, 1) < '5'")
+            cur.execute(
+                "SELECT model_name, candidate_type FROM learning.model_artifact_registry WHERE artifact_id = %s",
+                (template_id,),
+            )
+            model_name, candidate_type = cur.fetchone()
+        ids = [f"tie-{i:03d}" for i in (90, 10, 50, 30, 70)]
+        order = "ORDER BY updated_at DESC, created_at DESC"
+        cases: list[tuple[str, str, tuple[Any, ...]]] = [
+            (f"{order} LIMIT ?", mar.build_list_artifact_registry_pg_sql(), (50,)),
+            (f"WHERE model_name = ? {order} LIMIT ?", mar.build_list_artifact_registry_pg_sql(has_model_name=True), (model_name, 50)),
+            (f"WHERE state = ? {order} LIMIT ?", mar.build_list_artifact_registry_pg_sql(has_state=True), ("archived", 50)),
+            (
+                f"WHERE candidate_type = ? {order} LIMIT ?",
+                mar.build_list_artifact_registry_pg_sql(has_candidate_type=True),
+                (candidate_type, 50),
+            ),
+            (f"WHERE artifact_id IN (?, ?, ?, ?, ?) {order}", mar.build_list_artifacts_by_ids_pg_sql(5), tuple(ids)),
+        ]
+        for tail, pg_sql, params in cases:
+            d1 = self.scon.execute(f"SELECT artifact_id FROM model_artifact_registry {tail}", params).fetchall()
+            for index_scan in ("on", "off"):
+                with self.subTest(d1=tail, enable_indexscan=index_scan):
+                    with self.pg_conn.cursor() as cur:
+                        cur.execute(f"SET LOCAL enable_indexscan = {index_scan}")
+                        cur.execute(f"SET LOCAL enable_bitmapscan = {index_scan}")
+                    _, pg_rows, _ = self.runner._run_pg(pg_sql, params)
+                    self.assertEqual([r[0] for r in pg_rows], [r[0] for r in d1])
+        self.pg_conn.rollback()
+        self.scon.execute("ROLLBACK TO ties")
+        self.scon.execute("RELEASE ties")
 
     def test_11_all_137_catalog_and_7_variants_executed_and_sha_lock_verified(self) -> None:
         self.assertEqual(sorted(set(CATALOG.keys()) - self.executed_keys), [])

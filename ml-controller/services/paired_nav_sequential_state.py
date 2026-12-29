@@ -59,6 +59,7 @@ def validate_assessment_schema(query: Query, *, engine: str = 'd1') -> None:
                 if (tr is None
                         or tr.get('table_name') != table
                         or str(tr.get('timing') or '').upper() != 'BEFORE'
+                        or int(tr.get('always_fires') or 0) != 1
                         or str(tr.get('event') or '').upper() != operation
                         or tr.get('raise_reason') != reason
                         or (suffix == 'replace' and int(tr.get('has_ignore_guard') or 0) != 1)):
@@ -372,7 +373,10 @@ PAIRED_NAV_SEQ_SCHEMA_TRIGGERS_PG_SQL = (
     "WHEN (tg.tgtype & 16) <> 0 THEN 'UPDATE' "
     "ELSE 'OTHER' END AS event, "
     "COALESCE((regexp_match(pg_catalog.pg_get_functiondef(tg.tgfoid), $$MESSAGE\\s*=\\s*'([^']+)'$$))[1], '') AS raise_reason, "
-    "CASE WHEN pg_catalog.pg_get_functiondef(tg.tgfoid) ~* '\\mRETURN\\s+NULL\\s*;' THEN 1 ELSE 0 END AS has_ignore_guard "
+    "CASE WHEN pg_catalog.pg_get_functiondef(tg.tgfoid) ~* '\\mRETURN\\s+NULL\\s*;' THEN 1 ELSE 0 END AS has_ignore_guard, "
+    # Enabled for normal sessions, FOR EACH ROW, no WHEN clause, no column list.
+    "CASE WHEN tg.tgenabled IN ('O', 'A') AND (tg.tgtype & 1) <> 0 AND tg.tgqual IS NULL "
+    "AND COALESCE(array_length(tg.tgattr::int2[], 1), 0) = 0 THEN 1 ELSE 0 END AS always_fires "
     'FROM pg_catalog.pg_trigger tg '
     'JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid '
     'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '

@@ -11352,8 +11352,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: single-model promotion/hotfix upserts the champion pointer; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
     },
     {
       "statement_key": "learning:write:3cc802327a92bf80",
@@ -11374,8 +11374,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: single-model promotion/hotfix promotes the selected artifact; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
     },
     {
       "statement_key": "learning:write:bfde682e0d0d2e49",
@@ -11418,8 +11418,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: single-model promotion/hotfix appends the new open history row; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
     },
     {
       "statement_key": "learning:write:e3eb4ffbd7eb15e2",
@@ -11440,8 +11440,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: single-model promotion/hotfix retires the open history row; same READ COMMITTED transaction and same per-model_name lock as the archive statement, otherwise two promotions leave two open history rows / two production artifacts."
     },
     {
       "statement_key": "learning:read:6c035e1ab8540918",

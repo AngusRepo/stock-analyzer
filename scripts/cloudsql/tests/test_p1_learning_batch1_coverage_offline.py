@@ -181,6 +181,9 @@ def _where_ne_literals(sql: str) -> set[tuple[str, str]]:
     return out
 
 
+_UNIQUE_TIE_BREAKS = (("legacy_rowid", "ASC", None), ("artifact_id", "ASC", None))
+
+
 def _table_has_legacy_rowid(tbl: Any) -> bool:
     pk_cols = [c for c in tbl.columns if c.pk_order > 0]
     return not (len(pk_cols) == 1 and pk_cols[0].pg_type == "BIGINT")
@@ -242,6 +245,9 @@ def validate_batch1_dual_sql_pair(spec: Batch1DualSql, learning_schema: Any) -> 
         ("json_build_array(" in pg_sql.lower() or "string_agg(" in pg_sql.lower() or spec.is_guard_abort)
         and "order by" not in pg_sql.lower().rsplit(")", 1)[-1]
     ):
+        # PG-only trailing tie-break: D1 returns ties in rowid order, PG has no stable order.
+        if len(pg_order) == len(d1_order) + 1 and pg_order[-1] in _UNIQUE_TIE_BREAKS:
+            pg_order = pg_order[:-1]
         if len(d1_order) != len(pg_order):
             errors.append(f"order_by_arity_mismatch: d1={d1_order} vs pg={pg_order}")
         else:
@@ -329,6 +335,24 @@ class TestP1LearningBatch1CoverageAndGuardsOffline(unittest.TestCase):
             if not (st.get("lock") or "").strip() or not (st.get("lock_rationale") or "").strip()
         ]
         self.assertEqual(missing, [], f"Batch 1 writes missing SPEC #5 lock metadata: {missing}")
+        promo_locks = {st["lock"] for st in b1_writes if st["function"] == "run_promotion_controller"}
+        self.assertEqual(
+            promo_locks,
+            {"pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"},
+            "every run_promotion_controller write must share the unified model_champion_pointer lock",
+        )
+
+    def test_registry_reads_on_second_precision_timestamps_have_unique_tie_break(self) -> None:
+        symbols = (
+            "build_list_artifact_registry_pg_sql", "build_list_artifacts_by_ids_pg_sql",
+            "MODEL_CHAMPION_POINTERS_LIST_ALL_PG_SQL", "ACTIVE8_ENSEMBLE_ARTIFACTS_BY_RUN_PG_SQL",
+            "ACTIVE8_ENSEMBLE_ARTIFACTS_RECENT_PG_SQL",
+        )
+        for symbol in symbols:
+            specs = [s for s in [*self.catalog.values(), *self.variants.values()] if symbol in s.symbol]
+            self.assertTrue(specs, symbol)
+            for spec in specs:
+                self.assertIn(_parse_order_items(spec.pg_sql)[-1], _UNIQUE_TIE_BREAKS, spec.symbol)
 
     def test_all_137_plus_variants_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}

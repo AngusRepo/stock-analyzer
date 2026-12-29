@@ -148,8 +148,9 @@ export async function adoptNavAtomicStrategy(db: D1Database, env: Bindings, requ
 //   standalone first lock of the READ COMMITTED transaction before all registry/route/policy guards
 //   and writes. Shared with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts because
 //   strategy adoption checks route head while route adoption checks strategy_spec_registry.
-// - Future batches: ANY future writer modifying `strategy_spec_registry` or
-//   `strategy_route_calibration_head_v1` MUST acquire this exact same `learning:nav_adoption` lock
+// - Future batches: ANY future writer modifying `strategy_spec_registry`,
+//   `strategy_route_calibration_head_v1` or `strategy_production_policy_history_v1` (e.g.
+//   `worker/src/lib/strategyProductionPolicyStore.ts:579`; adoption guards its latest row) MUST acquire this exact same `learning:nav_adoption` lock
 //   (preceded by `SET LOCAL lock_timeout = '5s'`) as the first statement of its transaction.
 // - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"`; match via
 //   `.includes('<reason>')`.

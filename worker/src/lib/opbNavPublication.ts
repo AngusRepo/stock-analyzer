@@ -2,6 +2,14 @@ import { readPairedNavSnapshotRaw } from './pairedNavSnapshotRead'
 /** OPB NAV-authorized D1 adoption. No offline efficacy veto or fabricated flags.
  * Reuses original model registry/pointer/history and the shared NAV verifier.
  * Publication is NOT yet the separate live allocator control activation.
+ *
+ * PG-native concurrency contract (Card #954 F4a): Before executing
+ * `buildNavPointerCompareAndSwapGuardPgSql` in this caller's READ COMMITTED tx,
+ * acquire `PAIRED_NAV_PROMOTION_GUARD_LOCK_TIMEOUT_PG_SQL`,
+ * `PAIRED_NAV_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL`, and
+ * `PAIRED_NAV_PROMOTION_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL` (from
+ * `pairedNavPromotionContext.ts`) so concurrent `learning:active8_bundle_promotion`
+ * swaps cannot commit between guard evaluation and adoption commit.
  */
 import { verifyNavPromotionEvidence, originalNavComparisonContext, navJournalFrontierGuard } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, verifyNavFormalBaseline, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'

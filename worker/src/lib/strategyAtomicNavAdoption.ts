@@ -1,4 +1,13 @@
-/** Original NAV authority -> original registry AND daily policy, one D1 batch. */
+/** Original NAV authority -> original registry AND daily policy, one D1 batch.
+ *
+ * PG-native concurrency contract (Card #954 F4a): Before executing
+ * `buildNavPointerCompareAndSwapGuardPgSql` in this caller's READ COMMITTED tx,
+ * acquire `PAIRED_NAV_PROMOTION_GUARD_LOCK_TIMEOUT_PG_SQL`,
+ * `PAIRED_NAV_PROMOTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL`, and
+ * `PAIRED_NAV_PROMOTION_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL` (from
+ * `pairedNavPromotionContext.ts`) so concurrent `learning:active8_bundle_promotion`
+ * swaps cannot commit between guard evaluation and adoption commit.
+ */
 import type { Bindings } from '../types'
 import type { StrategySpecRegistryRow } from './strategyLearning'
 import { registryRowToStrategySpec } from './strategyLearning'

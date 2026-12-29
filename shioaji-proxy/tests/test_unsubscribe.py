@@ -42,6 +42,7 @@ def _load_proxy(name: str = "shioaji_proxy_unsub_test", monkeypatch: pytest.Monk
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module._start_alert_thread = lambda target: target()  # deterministic; the threaded path has its own test
     return module
 
 
@@ -52,6 +53,7 @@ def _load_mutated_proxy(name: str, old_snippet: str, new_snippet: str) -> Module
     module = ModuleType(name)
     module.__file__ = str(MODULE_PATH)
     exec(compile(mutated, f"<mutated:{name}>", "exec"), module.__dict__)
+    module._start_alert_thread = lambda target: target()
     return module
 
 
@@ -1508,7 +1510,7 @@ def test_sa2_200_cap_all_protected_returns_explicit_error_and_emits_alert(
 
     with pytest.raises(HTTPException) as obs_exc:
         proxy.batch_orderbooks(proxy.BatchRequest(symbols=["9996"]), authorization=auth_header)
-    assert obs_exc.value.status_code == 429
+    assert obs_exc.value.status_code == 503  # Worker reads per-symbol errors only from 503
     assert obs_exc.value.detail["errors"]["9996"]["status"] == "subscription_limit_exceeded"
 
     with pytest.raises(HTTPException) as q_exc:
@@ -1534,8 +1536,9 @@ def test_sa2_200_cap_all_protected_returns_explicit_error_and_emits_alert(
     assert sw_exc.value.detail["error"] == "subscription_limit_exceeded"
     assert "9993" not in proxy.stop_watches
 
-    # Every one of the 7 cap-exhaustion attempts emitted a Discord alert (never silent)
-    assert len(posted) == 7
+    # All 7 rejections are counted; Discord gets one message per 10 minutes, without any symbol
+    assert len(posted) == 1
+    assert "9999" not in json.dumps(posted[0][1])
     assert proxy._subscription_capacity_error_count == 7
 
     # 3) /health hardening: anonymous stays minimal; authenticated exposes counts with zero URL/symbol leaks
@@ -1713,3 +1716,168 @@ def test_mutation_kill_sa3_dedup_before_send_caught(monkeypatch: pytest.MonkeyPa
         assert mutated.subscribe_symbol(f"{8200 + i}", lot_type="board_lot") is True
     with pytest.raises(AssertionError):
         assert mutated._subscription_warn_alert_date is None
+
+
+# ── CR r3: full-cap chain eviction, alert isolation, reads of live symbols ─
+
+
+def _full_cap_proxy(name: str, monkeypatch: pytest.MonkeyPatch, *, boards: int = 80, odds: int = 20, **env: str):
+    """Default watch capacity (80 board / 40 odd): 80*2 + 20*2 = 200 streams, everything watched and just read."""
+    proxy = _load_proxy(name, monkeypatch, **env)
+    _, unsub_calls = _install_fake_sdk(
+        proxy, monkeypatch, tw_now=datetime(2026, 12, 29, 10, 30, 0, tzinfo=proxy.TW_TZ)
+    )
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+    monkeypatch.setattr(proxy, "recover_orderbook_symbol_async", proxy.recover_orderbook_symbol)
+    monkeypatch.setattr(proxy, "orderbook_refresh_wait_seconds", lambda: 0.0)
+    board = [f"{10000 + i}" for i in range(boards)]
+    odd = [f"{20000 + i}" for i in range(odds)]
+    for lot, symbols in (("board_lot", board), ("odd_lot", odd)):
+        for sym in symbols:
+            proxy.watch_orderbook_symbols([sym], lot_type=lot)
+            assert proxy.subscribe_symbol(sym, lot_type=lot) is True
+            if lot == "board_lot":
+                proxy.minute_bars[sym].append({"ts": "2026-12-29T09:05:00+08:00"})
+    unsub_calls.clear()
+    return proxy, unsub_calls, clock, board, odd
+
+
+def test_r3_one_new_symbol_at_full_cap_never_starts_a_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, unsub_calls, clock, board, odd = _full_cap_proxy("shioaji_r3_chain", monkeypatch)
+    polled = [("board_lot", s) for s in board] + [("odd_lot", s) for s in [*odd, "29999"]]
+    for _ in range(5):
+        for lot, sym in polled:
+            clock[0] += 0.05
+            proxy._orderbook_payload(sym, lot_type=lot)
+    assert "29999" in proxy.odd_bidask_subscribed
+    assert proxy._subscription_cap_eviction_count == 1
+    unsub_calls = [call for call in unsub_calls if call[1] == "tick"]  # BidAsk alone is a refresh, not an eviction
+    assert len({(code, odd_flag) for code, _, odd_flag in unsub_calls}) == 1
+    assert sum(bool(proxy.minute_bars.get(s)) for s in board) >= len(board) - 1
+    assert proxy._subscription_capacity_error_count > 0  # the evicted one is refused loudly, not silently
+
+    # Once something has really been left unread, the evicted symbol may come back.
+    victim_code, _, victim_odd = unsub_calls[0]
+    victim_lot = "odd_lot" if victim_odd else "board_lot"
+    clock[0] += proxy.CAP_EVICTED_VICTIM_IDLE_SECONDS + 1
+    proxy.watch_orderbook_symbols([victim_code], lot_type=victim_lot)
+    assert proxy.subscribe_symbol(victim_code, lot_type=victim_lot) is True
+
+
+def test_r3_slow_discord_never_holds_quotes_and_rejections_are_coalesced(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, _, clock, _, _ = _full_cap_proxy(
+        "shioaji_r3_slow_discord", monkeypatch, DISCORD_WEBHOOK_URL="https://discord.invalid/api/webhooks/1/x"
+    )
+    monkeypatch.setattr(proxy, "_protected_reason", lambda *_a, **_k: "test")
+    release, entered, done = threading.Event(), threading.Event(), threading.Event()
+    bodies: list[str] = []
+
+    def _slow(req, timeout=None):
+        bodies.append(req.data.decode("utf-8"))
+        entered.set()
+        assert release.wait(10)
+        return _FakeWebhookResponse(204)
+
+    monkeypatch.setattr(proxy.urllib.request, "urlopen", _slow)
+
+    def _threaded(target):
+        def run():
+            target()
+            done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+
+    monkeypatch.setattr(proxy, "_start_alert_thread", _threaded)
+    symbols = [f"{30000 + i}" for i in range(10)]
+    # Returns while Discord is still hanging (release is not set yet).
+    result = proxy.batch_quotes(proxy.BatchRequest(symbols=symbols))
+    assert set(result["errors"]) == set(symbols)
+    assert entered.wait(5) and not done.is_set()
+    release.set()
+    assert done.wait(5)
+    proxy.batch_quotes(proxy.BatchRequest(symbols=symbols))
+    assert len(bodies) == 1 and not any(sym in bodies[0] for sym in symbols)
+    assert proxy._subscription_capacity_error_count == 20
+
+    done.clear()
+    clock[0] += proxy.CAP_ALERT_INTERVAL_SECONDS + 1
+    proxy.batch_quotes(proxy.BatchRequest(symbols=symbols[:1]))
+    assert done.wait(5) and len(bodies) == 2
+
+
+def test_r3_real_alert_thread_is_daemon() -> None:
+    spec = importlib.util.spec_from_file_location("shioaji_r3_alert_thread", MODULE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    seen: list[tuple[bool, bool]] = []
+    ran = threading.Event()
+
+    def _target():
+        seen.append((threading.current_thread().daemon, threading.current_thread() is threading.main_thread()))
+        ran.set()
+
+    module._start_alert_thread(_target)
+    assert ran.wait(5) and seen == [(True, False)]
+
+
+def test_r3_live_half_subscribed_symbol_is_still_readable_at_full_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Odd-lot Tick subscribe may fail while BidAsk works; that live book must not turn into a 429."""
+    proxy, _, _, _, odd = _full_cap_proxy("shioaji_r3_half", monkeypatch)
+    sym = odd[0]
+    proxy.odd_tick_subscribed.discard(sym)
+    proxy.subscribed.add("19999")  # keep the total at 200
+    monkeypatch.setattr(proxy, "_protected_reason", lambda *_a, **_k: "test")
+    assert sum(proxy.subscription_counts().values()) == 200
+    now = proxy.get_tw_now().isoformat()
+    proxy.last_odd_bidasks[sym] = {
+        "symbol": sym, "bid_prices": [100.0], "bid_volumes": [1], "ask_prices": [100.5], "ask_volumes": [1],
+        "price": 100.25, "timestamp": now, "updated_at": now, "confirmed_at": now,
+        "session_epoch": 3, "lot_type": "odd_lot", "intraday_odd": True,
+    }
+    code, body = proxy._orderbook_payload(sym, lot_type="odd_lot")
+    assert (code, body["status"]) == (200, "ok")
+    assert proxy._subscription_capacity_error_count == 0
+
+
+def test_r3_failing_broker_unsubscribe_stops_after_three_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, _, _, _, _ = _full_cap_proxy("shioaji_r3_bounded", monkeypatch)
+    tried: list[str] = []
+
+    def _fail(contract, quote_type, version, intraday_odd=False):
+        tried.append(contract.code)
+        raise RuntimeError("broker down")
+
+    monkeypatch.setattr(proxy.api.quote, "unsubscribe", _fail)
+    for sym in ("30001", "30002"):
+        with pytest.raises(proxy.SubscriptionCapacityError):
+            proxy.subscribe_symbol(sym)
+    # three each, and the second request does not retry the ones that just failed
+    assert len(tried) == len(set(tried)) == 2 * proxy.CAP_EVICTION_MAX_ATTEMPTS
+
+
+def test_r3_batch_cannot_promise_the_last_slot_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, _, _, _, _ = _full_cap_proxy("shioaji_r3_last_slot", monkeypatch, boards=79)
+    monkeypatch.setattr(proxy, "_protected_reason", lambda *_a, **_k: "test")
+    assert sum(proxy.subscription_counts().values()) == 198
+    # In production the subscribe runs on another thread, so the first symbol is not subscribed yet here.
+    monkeypatch.setattr(proxy, "recover_orderbook_symbol_async", lambda *_a, **_k: None)
+    result = proxy.batch_quotes(proxy.BatchRequest(symbols=["30001", "30002"]))
+    assert result["errors"]["30001"].get("status") != "subscription_limit_exceeded"
+    assert result["errors"]["30002"]["status"] == "subscription_limit_exceeded"
+
+
+def test_r3_auto_unsubscribe_rechecks_a_symbol_read_after_it_was_picked(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, unsub_calls, clock, board, _ = _full_cap_proxy("shioaji_r3_recheck", monkeypatch)
+    clock[0] += 3600.0 + 31 * 60.0
+    pick = proxy._auto_unsubscribe_candidates
+
+    def _pick_then_read(**kwargs):
+        picked = pick(**kwargs)
+        for sym, lot in picked:
+            proxy._record_symbol_read(sym, lot)
+        return picked
+
+    monkeypatch.setattr(proxy, "_auto_unsubscribe_candidates", _pick_then_read)
+    assert proxy._auto_unsubscribe_once() == []
+    assert unsub_calls == [] and all(proxy.minute_bars[sym] for sym in board)

@@ -20,6 +20,57 @@ const metricColumns=`trade_date AS tradeDate,candidate_id AS candidateId,paper_d
   runtime_speedup_pct AS runtimeSpeedupPct,metrics_json AS metricsJson`
 const auditColumns=`candidate_id AS candidateId,from_state AS fromState,to_state AS toState,decision,
   failed_gates_json AS failedGatesJson,packet_json AS packetJson,real_trading_effect AS realTradingEffect`
+
+// Card #957 (P4 paper Batch 2): PG-native SQL builders (additive only; D1 runtime untouched).
+// Mixed-case aliases MUST be double-quoted in PostgreSQL to preserve exact CamelCase column names.
+const pgCandidateColumns = `candidate_id AS "candidateId", candidate_type AS "candidateType", current_state AS "currentState", source,
+  feature_set_version AS "featureSetVersion", promotion_packet_json AS "promotionPacketJson", notes`
+const pgMetricColumns = `trade_date AS "tradeDate", candidate_id AS "candidateId", paper_decision_count AS "paperDecisionCount",
+  precision_at_k AS "precisionAtK", hit_rate AS "hitRate", avg_return_pct AS "avgReturnPct", max_drawdown_pct AS "maxDrawdownPct",
+  turnover_ratio AS "turnoverRatio", topk_overlap AS "topkOverlap", regime_split_passed AS "regimeSplitPassed",
+  runtime_speedup_pct AS "runtimeSpeedupPct", metrics_json AS "metricsJson"`
+const pgAuditColumns = `candidate_id AS "candidateId", from_state AS "fromState", to_state AS "toState", decision,
+  failed_gates_json AS "failedGatesJson", packet_json AS "packetJson", real_trading_effect AS "realTradingEffect"`
+
+export type PostVerifyPaperTable =
+  | 'paper_challenger_candidates'
+  | 'paper_challenger_daily_metrics'
+  | 'promotion_audit_events'
+
+export function buildPostVerifyPaperRowsPgSql(table: PostVerifyPaperTable, idCount: number): string {
+  if (!Number.isInteger(idCount) || idCount <= 0) {
+    throw new Error('idCount must be a positive integer')
+  }
+  if (table === 'paper_challenger_candidates') {
+    const placeholders = Array.from({ length: idCount }, (_, i) => `$${i + 1}`).join(', ')
+    return ({ pgSql: `SELECT ${pgCandidateColumns} FROM paper.paper_challenger_candidates WHERE candidate_id IN (${placeholders}) ORDER BY candidate_id ASC` }).pgSql
+  }
+  if (table === 'paper_challenger_daily_metrics') {
+    const placeholders = Array.from({ length: idCount }, (_, i) => `$${i + 2}`).join(', ')
+    return ({ pgSql: `SELECT ${pgMetricColumns} FROM paper.paper_challenger_daily_metrics WHERE trade_date = $1 AND candidate_id IN (${placeholders}) ORDER BY candidate_id ASC` }).pgSql
+  }
+  if (table === 'promotion_audit_events') {
+    const placeholders = Array.from({ length: idCount }, (_, i) => `$${i + 1}`).join(', ')
+    return ({ pgSql: `SELECT ${pgAuditColumns} FROM paper.promotion_audit_events WHERE id IN (${placeholders}) ORDER BY id ASC` }).pgSql
+  }
+  throw new Error(`unsupported_post_verify_paper_table:${String(table)}`)
+}
+
+export function buildPostVerifyAuditLookupPgSql(candidateCount: number): string {
+  if (!Number.isInteger(candidateCount) || candidateCount <= 0) {
+    throw new Error('candidateCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: candidateCount }, (_, i) => `$${i + 1}`).join(', ')
+  return ({ pgSql: `SELECT id, ${pgAuditColumns} FROM paper.promotion_audit_events WHERE candidate_id IN (${placeholders}) ORDER BY id DESC LIMIT 512` }).pgSql
+}
+
+export function buildPostVerifySignalBucketCountPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount <= 0) {
+    throw new Error('dateCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: dateCount }, (_, i) => `$${i + 1}`).join(', ')
+  return ({ pgSql: `SELECT COUNT(*)::bigint AS n FROM learning.signal_strength_bucket_daily_v1 WHERE bucket_scheme = 'ehat-over-cost-v1' AND prediction_date IN (${placeholders})` }).pgSql
+}
 const records=(value:any):Record<string,any>[]=>Array.isArray(value)?value.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)):[]
 async function paperRows(env:Bindings,proof:any){
   if(!Array.isArray(proof.candidateIds)||!Array.isArray(proof.metricIds)||!Array.isArray(proof.auditIds)

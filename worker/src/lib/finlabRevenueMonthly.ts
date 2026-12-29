@@ -99,6 +99,18 @@ export const REVENUE_READBACK_SQL = `SELECT source, as_of_date, COUNT(*) AS n
  WHERE revenue_month = ?
  GROUP BY source, as_of_date`
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared table: market.canonical_revenue_monthly (read-only).
+export const REVENUE_MONTH_COUNTS_PG_SQL = `SELECT revenue_month, source, COUNT(*) AS n
+  FROM market.canonical_revenue_monthly
+ WHERE revenue_month >= $1 AND revenue_month <= $2
+ GROUP BY revenue_month, source`
+
+export const REVENUE_READBACK_PG_SQL = `SELECT source, as_of_date, COUNT(*) AS n
+  FROM market.canonical_revenue_monthly
+ WHERE revenue_month = $1
+ GROUP BY source, as_of_date`
+
 async function readRevenueMonthCounts(env: Bindings, from: string, to: string): Promise<RevenueMonthCounts> {
   const { results } = await databaseForDataDomain(env, 'market').prepare(REVENUE_MONTH_COUNTS_SQL)
     .bind(from, to).all<{ revenue_month: string; source: string; n: number }>()

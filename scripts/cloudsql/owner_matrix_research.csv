@@ -10,7 +10,6 @@ research,candidates,in_scope,unwritten,NONE,,,,none,,retired_migration_helper:wo
 research,codex_imports,in_scope,unwritten,NONE,,,,none,,retired_migration_helper:worker/src/lib/dataDomainShadowBackfill.ts,,d1,single_source_via_routing_key:db:routing:v1:research,false,,none
 research,cross_examinations,in_scope,unwritten,NONE,,,,none,,retired_migration_helper:worker/src/lib/dataDomainShadowBackfill.ts,,d1,single_source_via_routing_key:db:routing:v1:research,false,,none
 research,data_domain_cutover_probe_canary,in_scope,single_writer,worker_binding,worker_binding,worker,worker,none,,,worker,d1,single_source_via_routing_key:db:routing:v1:research,false,worker/src/lib/dataDomainWriterEpoch.ts,none
-research,debate_ab_log,in_scope,unwritten,NONE,,,,none,,,,d1,single_source_via_routing_key:db:routing:v1:research,false,,none
 research,feature_clusters,in_scope,unwritten,NONE,,,,none,,retired_migration_helper:worker/src/lib/dataDomainShadowBackfill.ts,,d1,single_source_via_routing_key:db:routing:v1:research,false,,none
 research,feature_versions,in_scope,unwritten,NONE,,,,none,,retired_migration_helper:worker/src/lib/dataDomainShadowBackfill.ts,,d1,single_source_via_routing_key:db:routing:v1:research,false,,none
 research,features,in_scope,unwritten,NONE,,,,none,,retired_migration_helper:worker/src/lib/dataDomainShadowBackfill.ts,,d1,single_source_via_routing_key:db:routing:v1:research,false,,none

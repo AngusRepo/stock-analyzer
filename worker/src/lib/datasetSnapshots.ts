@@ -586,3 +586,132 @@ export async function buildDatasetRetentionPlan(
     note: 'This endpoint is an archive-gated dry-run plan only; it does not delete D1 cold rows.',
   }
 }
+
+// ---- Cloud SQL PostgreSQL 16 PG-native SQL constants & builders (Card #954-ng, Phase 1 unwired) ----
+// Shared writers across batches on `learning.dataset_snapshots`:
+//   - worker/src/lib/datasetSnapshots.ts::upsertDatasetSnapshotManifest (954-ng, single_row PK upsert)
+//   - ml-controller/services/dataset_snapshots.py::upsert_dataset_snapshot_manifest (single_row PK upsert)
+//   - ml-controller/services/retention_archive.py::{insert_history_projection_row,restore_archives} (single_row)
+//   - worker/src/lib/retentionExactRows.ts::buildExactRetentionDelete (exact-key retention delete)
+// D1 SQL above remains 100% untouched.
+
+export const DATASET_SNAPSHOTS_PG_COLUMNS =
+  'snapshot_id, kind, business_date, market_segment, schema_version, row_count, checksum, ' +
+  'primary_store, access_tier, gcs_uri, r2_key, producer_run_id, status, metadata_json, created_at, updated_at'
+
+export const GET_DATASET_SNAPSHOT_MANIFEST_PG_SQL =
+  `SELECT ${DATASET_SNAPSHOTS_PG_COLUMNS} FROM learning.dataset_snapshots WHERE snapshot_id = $1 LIMIT 1`
+
+export const UPSERT_DATASET_SNAPSHOT_MANIFEST_PG_SQL = `
+INSERT INTO learning.dataset_snapshots (
+  snapshot_id, kind, business_date, market_segment, schema_version,
+  row_count, checksum, primary_store, access_tier, gcs_uri, r2_key,
+  producer_run_id, status, metadata_json, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (snapshot_id) DO UPDATE SET
+  kind = EXCLUDED.kind,
+  business_date = EXCLUDED.business_date,
+  market_segment = EXCLUDED.market_segment,
+  schema_version = EXCLUDED.schema_version,
+  row_count = EXCLUDED.row_count,
+  checksum = EXCLUDED.checksum,
+  primary_store = EXCLUDED.primary_store,
+  access_tier = EXCLUDED.access_tier,
+  gcs_uri = EXCLUDED.gcs_uri,
+  r2_key = EXCLUDED.r2_key,
+  producer_run_id = EXCLUDED.producer_run_id,
+  status = EXCLUDED.status,
+  metadata_json = EXCLUDED.metadata_json,
+  created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  updated_at = EXCLUDED.updated_at`
+
+export const FIND_COLD_ARCHIVE_COVERAGE_PG_SQL = `
+SELECT snapshot_id, gcs_uri, metadata_json
+  FROM learning.dataset_snapshots
+ WHERE kind = $1
+   AND access_tier = 'archive'
+   AND primary_store = 'gcs'
+   AND status = 'ready'
+ ORDER BY business_date DESC, created_at DESC, legacy_rowid ASC
+ LIMIT 50`
+
+export function buildListDatasetSnapshotsPgSql(filters: SnapshotListFilters = {}): { sql: string; params: unknown[] } {
+  const where: string[] = ['1=1']
+  const params: unknown[] = []
+  let idx = 1
+
+  if (filters.kind) {
+    where.push(`kind = $${idx++}`)
+    params.push(filters.kind)
+  }
+  if (filters.businessDate) {
+    where.push(`business_date = $${idx++}`)
+    params.push(filters.businessDate)
+  }
+  if (filters.accessTier) {
+    where.push(`access_tier = $${idx++}`)
+    params.push(filters.accessTier)
+  }
+
+  params.push(capLimit(filters.limit))
+  const sql = `
+    SELECT ${DATASET_SNAPSHOTS_PG_COLUMNS}
+    FROM learning.dataset_snapshots
+    WHERE ${where.join(' AND ')}
+    ORDER BY business_date DESC, created_at DESC, legacy_rowid ASC
+    LIMIT $${idx}
+  `
+  return { sql, params }
+}
+
+const PG_DATASET_TABLE_DOMAIN: Record<string, { domain: 'market' | 'learning'; dateColumns: readonly string[] }> = {
+  stock_prices: { domain: 'market', dateColumns: ['date'] },
+  technical_indicators: { domain: 'market', dateColumns: ['date'] },
+  chip_data: { domain: 'market', dateColumns: ['date'] },
+  margin_data: { domain: 'market', dateColumns: ['date'] },
+  monthly_revenue: { domain: 'market', dateColumns: ['date'] },
+  predictions: { domain: 'learning', dateColumns: ['prediction_date'] },
+  canonical_fundamental_features: { domain: 'market', dateColumns: ['available_date'] },
+}
+
+function assertAllowedDatasetTable(table: string, dateColumn: string): { domain: 'market' | 'learning' } {
+  const entry = PG_DATASET_TABLE_DOMAIN[table]
+  if (!entry || !entry.dateColumns.includes(dateColumn)) {
+    throw new Error(`dataset_snapshots_pg_disallowed_table_or_column:${table}.${dateColumn}`)
+  }
+  return { domain: entry.domain }
+}
+
+export function buildHotWindowManifestStatsPgSql(table: string, dateColumn: string, whereClause?: string): string {
+  const { domain } = assertAllowedDatasetTable(table, dateColumn)
+  const where = whereClause ? ` WHERE ${whereClause}` : ''
+  return domain === 'learning'
+    ? `SELECT MAX(${dateColumn}) AS latest_date, COUNT(*) AS row_count FROM learning.${table}${where}`
+    : `SELECT MAX(${dateColumn}) AS latest_date, COUNT(*) AS row_count FROM market.${table}${where}`
+}
+
+export function buildDatasetRetentionStatsPgSql(table: string, dateColumn: string): string {
+  const { domain } = assertAllowedDatasetTable(table, dateColumn)
+  return domain === 'learning'
+    ? `
+      SELECT COUNT(*) AS cold_rows,
+             MIN(${dateColumn}) AS min_date,
+             MAX(${dateColumn}) AS max_date
+        FROM learning.${table}
+       WHERE ${dateColumn} IS NOT NULL
+         AND ${dateColumn} < $1`
+    : `
+      SELECT COUNT(*) AS cold_rows,
+             MIN(${dateColumn}) AS min_date,
+             MAX(${dateColumn}) AS max_date
+        FROM market.${table}
+       WHERE ${dateColumn} IS NOT NULL
+         AND ${dateColumn} < $1`
+}
+
+export function buildDatasetRetentionDeletePgSql(table: string, dateColumn: string): string {
+  const { domain } = assertAllowedDatasetTable(table, dateColumn)
+  return domain === 'learning'
+    ? `DELETE FROM learning.${table} WHERE ${dateColumn} IS NOT NULL AND ${dateColumn} < $1`
+    : `DELETE FROM market.${table} WHERE ${dateColumn} IS NOT NULL AND ${dateColumn} < $1`
+}

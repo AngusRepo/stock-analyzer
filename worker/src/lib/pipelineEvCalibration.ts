@@ -322,6 +322,55 @@ export const EV_CALIBRATION_LABELS_SQL = `
     FROM price_horizon_labels_v1 INDEXED BY idx_price_horizon_labels_date
    WHERE price_date=? AND stock_id IN (SELECT value FROM json_each(?))`
 
+// Card #957 (P4 paper Batch 2): PG-native SQL constants (additive only; D1 runtime untouched).
+export const EV_CALIBRATION_PLANS_PG_SQL = `
+  SELECT plan_id, signal_date, created_at
+    FROM paper.l4_portfolio_plans_v1
+   WHERE account_id = 1 AND signal_date >= $1 AND signal_date <= $2 AND activated = 1
+   ORDER BY signal_date DESC, created_at DESC`
+
+export const EV_CALIBRATION_R33_PLANS_PG_SQL = `
+  SELECT plan_id
+    FROM paper.l4_portfolio_plans_v1
+   WHERE plan_id IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))
+     AND substr(sv_compat.json_extract(payload_json, '$.strategy_mode'), 1, ${R33_STRATEGY_MODE_PREFIX.length}) = $2`
+
+export const EV_CALIBRATION_MATURITY_PG_SQL = `
+  SELECT signal_date, entry_date, exit_date, status
+    FROM ops.price_horizon_projection_status
+   WHERE signal_date IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))`
+
+export const EV_CALIBRATION_TARGETS_PG_SQL = `
+  SELECT p.plan_id, t.key AS symbol,
+         CASE WHEN jsonb_typeof(t.value -> 'expected_return_gross') = 'number'
+              THEN (t.value ->> 'expected_return_gross')::double precision
+              ELSE NULL END AS ehat,
+         (t.value #>> '{distribution,expected_return_semantic}') AS semantic,
+         CASE WHEN jsonb_typeof(t.value #> '{r33,score}') = 'number'
+              THEN (t.value #>> '{r33,score}')::double precision
+              ELSE NULL END AS score
+    FROM paper.l4_portfolio_plans_v1 p
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof((p.payload_json::jsonb) -> 'targets') = 'object'
+           THEN (p.payload_json::jsonb) -> 'targets'
+           ELSE '{}'::jsonb END
+    ) AS t(key, value)
+   WHERE p.plan_id IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))
+     AND substr(sv_compat.json_extract(p.payload_json, '$.strategy_mode'), 1, ${R33_STRATEGY_MODE_PREFIX.length}) = $2
+     AND (t.value #>> '{r33,role}') = 'pool'`
+
+export const EV_CALIBRATION_STOCK_IDS_PG_SQL = `
+  SELECT id, symbol
+    FROM core.stocks
+   WHERE symbol IN (SELECT value FROM jsonb_array_elements_text($1::text::jsonb) AS j(value))`
+
+export const EV_CALIBRATION_LABELS_PG_SQL = `
+  SELECT stock_id,
+         ((exit_raw_close * exit_adjustment_factor) / (entry_raw_open * entry_adjustment_factor) - 1.0::double precision)::double precision AS gross_return
+    FROM learning.price_horizon_labels_v1
+   WHERE price_date = $1
+     AND stock_id IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS j(value))`
+
 type PlanRow = { plan_id: string; signal_date: string; created_at: string }
 
 export async function readPipelineEvCalibration(env: Pick<Bindings, 'DB'> & Partial<Bindings>, asOf: string): Promise<EvCalibrationPacket> {

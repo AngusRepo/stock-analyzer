@@ -124,16 +124,31 @@ export async function readP9IntradayHalt(
   } catch { return unavailableP9Risk(deps,'authoritative_state_read_failed') }
 }
 
+export interface CheckP9IntradayDrawdownOptions {
+  /**
+   * Whether this round's NAV may seed or raise today's committed P9 peak.
+   * Must be `false` whenever any holding is valued via a previous-session close fallback
+   * (so an overnight gap down is never misread as an intraday drawdown).
+   */
+  allowPeakUpdate: boolean
+  currentNavUpperBound?: number
+}
+
 export async function checkP9IntradayDrawdown(
   db: D1Database, kv: KVNamespace, accountId: number, tradeDate: string, currentNav: number,
-  riskConfig: RiskConfig, deps: LegacyLayerDeps, currentNavUpperBound?: number,
+  riskConfig: RiskConfig, deps: LegacyLayerDeps, options: CheckP9IntradayDrawdownOptions,
 ): Promise<{state: CircuitBreakerState | null; evaluation: IntradayDrawdownEvaluation | null}> {
   try {
     if (!Number.isInteger(accountId) || accountId <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) throw new Error('p9_scope_invalid')
-    const lower = finitePositive(currentNav), upper = finitePositive(currentNavUpperBound ?? currentNav)
+    const lower = finitePositive(currentNav), upper = finitePositive(options.currentNavUpperBound ?? currentNav)
     const threshold = riskConfig.portfolio.intradayDrawdownHalt
     if (lower == null || upper == null || upper < lower || !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) throw new Error('p9_input_invalid')
-    await readOrAdoptP9(db,kv,accountId,tradeDate)
+    const existing = await readOrAdoptP9(db,kv,accountId,tradeDate)
+    if (!options.allowPeakUpdate && !existing) {
+      return {state:null,evaluation:null}
+    }
+    const effectiveLower = options.allowPeakUpdate ? lower : Math.min(lower, existing!.peakNav)
+    const effectiveUpper = options.allowPeakUpdate ? upper : Math.min(upper, existing!.peakNav)
     const now = paperExecutionDate().toISOString()
     // A single write evaluates the latest committed peak and OR-latches halt. Concurrent/stale callers cannot lower either.
     const row = await primaryP9(db).prepare(`INSERT INTO paper_intraday_nav_risk_v1
@@ -145,7 +160,7 @@ export async function checkP9IntradayDrawdown(
           CASE WHEN (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)>=? THEN 1 ELSE 0 END),
         updated_at=excluded.updated_at
       RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at`)
-      .bind(accountId,tradeDate,upper,lower,(upper-lower)/upper >= threshold ? 1 : 0,now,threshold).first<P9Row>()
+      .bind(accountId,tradeDate,effectiveUpper,effectiveLower,(effectiveUpper-effectiveLower)/effectiveUpper >= threshold ? 1 : 0,now,threshold).first<P9Row>()
     if (!row) throw new Error('p9_write_unacknowledged')
     const state = navState(row)
     const evaluation = {state, drawdown:(state.peakNav-state.lastNav)/state.peakNav, triggered:state.halted}
@@ -175,3 +190,74 @@ export function mergeIntradayPortfolioRisk(
     reason: [base.reason, overlay.reason].filter(Boolean).join(' | '),
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+// Concurrency note: `paper_intraday_nav_risk_v1` has a single writer file (`intradayPortfolioRisk.ts`);
+// both upserts are atomic single-row `ON CONFLICT (account_id, trade_date) DO UPDATE` (`single_row`).
+// Scalar SQLite `MAX(a, b)` is translated with explicit NULL propagation (SPEC PG007) instead of `GREATEST`.
+export const PAPER_P9_INTRADAY_NAV_READ_PG_SQL =
+  'SELECT account_id, trade_date, peak_nav, last_nav, halted, updated_at ' +
+  'FROM paper.paper_intraday_nav_risk_v1 WHERE account_id = $1 AND trade_date = $2'
+
+export const PAPER_P9_INTRADAY_NAV_ADOPT_UPSERT_PG_SQL = `INSERT INTO paper.paper_intraday_nav_risk_v1
+  (account_id, trade_date, peak_nav, last_nav, halted, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6)
+  ON CONFLICT (account_id, trade_date) DO UPDATE SET
+    peak_nav = CASE
+      WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+      ELSE EXCLUDED.peak_nav
+    END,
+    halted = CASE
+      WHEN paper_intraday_nav_risk_v1.halted IS NULL OR EXCLUDED.halted IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.halted >= EXCLUDED.halted THEN paper_intraday_nav_risk_v1.halted
+      ELSE EXCLUDED.halted
+    END
+  RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at`
+
+export const PAPER_P9_INTRADAY_NAV_CHECK_UPSERT_PG_SQL = `INSERT INTO paper.paper_intraday_nav_risk_v1
+  (account_id, trade_date, peak_nav, last_nav, halted, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6)
+  ON CONFLICT (account_id, trade_date) DO UPDATE SET
+    peak_nav = CASE
+      WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+      ELSE EXCLUDED.peak_nav
+    END,
+    last_nav = EXCLUDED.last_nav,
+    halted = CASE
+      WHEN paper_intraday_nav_risk_v1.halted IS NULL THEN NULL
+      WHEN (CASE
+        WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL
+        WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+        ELSE EXCLUDED.peak_nav
+      END) IS NULL THEN NULL
+      WHEN paper_intraday_nav_risk_v1.halted >= (
+        CASE WHEN ((
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) - EXCLUDED.last_nav) / (
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) >= $7 THEN 1 ELSE 0 END
+      ) THEN paper_intraday_nav_risk_v1.halted
+      ELSE (
+        CASE WHEN ((
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) - EXCLUDED.last_nav) / (
+          CASE
+            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav
+            ELSE EXCLUDED.peak_nav
+          END
+        ) >= $7 THEN 1 ELSE 0 END
+      )
+    END,
+    updated_at = EXCLUDED.updated_at
+  RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at`

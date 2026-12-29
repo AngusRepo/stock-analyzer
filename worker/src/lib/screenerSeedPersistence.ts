@@ -41,3 +41,39 @@ export async function readScreenerCoreBeforeWrite(db: D1Database, runDate: strin
     stock_rows: stockRows, daily_rows: dailyRows,
     knowledge_scope: 'observed_before_seed_write_not_historical_asof' as const }
 }
+
+// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+//
+// NOTE (Card #955 CR r1 F2 — `design_change_required`, deferred to Card #955 Batch 2):
+// The two `system_meta` reads above (`sqlite_master` table DDL and `sqlite_sequence`
+// autoincrement seq for `daily_recommendations`) are consumed by
+// `ml-controller/services/screener_core_replay.py` to rebuild an in-memory SQLite table
+// and replay writes. PG catalog output lacks SQLite PK/UNIQUE/DEFAULT syntax and PG
+// sequences advance on ON CONFLICT updates, so those 2 statements are NOT migrated to PG
+// SQL here; Card #955 Batch 2 will redesign `screener_core_replay.py` to load fixed
+// SQLite DDL from `worker/domain-schemas/core.sql` and compare replay state without `id`.
+
+export function buildScreenerCoreBeforeStocksPgSql(symbolCount: number): string {
+  const count = Math.max(0, Math.floor(Number(symbolCount) || 0))
+  if (count <= 0) {
+    throw new Error('buildScreenerCoreBeforeStocksPgSql requires positive symbolCount')
+  }
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(',')
+  return `SELECT id, symbol, name, sector, market FROM core.stocks WHERE symbol IN (${placeholders})`
+}
+
+export function buildScreenerCoreBeforeDailyRecsPgSql(symbolCount: number): string {
+  const count = Math.max(0, Math.floor(Number(symbolCount) || 0))
+  if (count <= 0) {
+    throw new Error('buildScreenerCoreBeforeDailyRecsPgSql requires positive symbolCount')
+  }
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 2}`).join(',')
+  return (
+    'SELECT id, date, stock_id, symbol, name, sector, industry, rank, score, signal, ' +
+    'confidence, reason, watch_points, has_buy_signal, current_price, foreign_net_5d, ' +
+    'trust_net_5d, rsi14, macd_hist, sector_rank, chip_score, tech_score, momentum_score, ' +
+    'ml_score, market_segment, recommendation_lane, eligible_for_ml, eligible_for_pending_buy, ' +
+    'alpha_context, alpha_allocation, ml_vote_summary, score_components, created_at ' +
+    `FROM core.daily_recommendations WHERE date = $1 AND symbol IN (${placeholders})`
+  )
+}

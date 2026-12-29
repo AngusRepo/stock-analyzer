@@ -16,6 +16,8 @@ REDACTED_TOKEN = "<REDACTED_TOKEN>"
 REDACTED_WEBHOOK = "<REDACTED_DISCORD_WEBHOOK>"
 REDACTED_BUCKET = "<REDACTED_BUCKET>"
 REDACTED_SA = "<REDACTED_SERVICE_ACCOUNT>"
+REDACTED_COLAB_URL = "<REDACTED_COLAB_URL>"
+REDACTED_PROJECT = "<REDACTED_PROJECT>"
 
 # Order matters: more specific patterns run before broader key=value patterns.
 _AUTH_COMMAND_RE = re.compile(
@@ -41,6 +43,12 @@ _PEM_BLOCK_RE = re.compile(
 )
 _GCS_URI_RE = re.compile(r"\bgs://([a-z0-9][a-z0-9._-]{1,220})(?=/|\b)")
 _GCS_API_BUCKET_RE = re.compile(r"(/b/)([a-z0-9][a-z0-9._-]{1,220})(?=/|\?|\s|$)")
+_COLAB_DEV_URL_RE = re.compile(r"https?://[^\s'\"<>)\]}]*\.colab\.dev[^\s'\"<>)\]}]*", re.IGNORECASE)
+_QUOTA_PROJECT_KV_RE = re.compile(
+    r"(?i)\b(x-goog-user-project|colab_public_api_quota_project|google_cloud_quota_project|"
+    r"google_cloud_project|gcloud_project|quota_project_id|quota_project)"
+    r"(\s*[:=]\s*)(['\"]?)([^\s'\",;}{]{3,})\3"
+)
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(totp_secret|secret_key|api_key|access_token|refresh_token|auth_token|"
     r"service_token|webhook_url|private_key|password|passwd|token|secret)"
@@ -80,6 +88,8 @@ def redact_sensitive_text(
     out = _BEARER_RE.sub(rf"\1{REDACTED_TOKEN}", out)
     out = _GCS_URI_RE.sub(f"gs://{REDACTED_BUCKET}", out)
     out = _GCS_API_BUCKET_RE.sub(rf"\1{REDACTED_BUCKET}", out)
+    out = _COLAB_DEV_URL_RE.sub(REDACTED_COLAB_URL, out)
+    out = _QUOTA_PROJECT_KV_RE.sub(rf"\1\2\3{REDACTED_PROJECT}\3", out)
     out = _AUTH_COMMAND_RE.sub(rf"\1\2\3\4{REDACTED_TOTP}", out)
     out = _LABELED_TOTP_RE.sub(rf"\1\2\3{REDACTED_TOTP}\3", out)
     out = _KV_SECRET_RE.sub(rf"\1\2\3{REDACTED_SECRET}\3", out)

@@ -20,6 +20,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -46,7 +47,53 @@ UPLOAD_KEEPALIVE_SCRIPT_FILENAME = "_upload_keepalive.py"
 FOLD_HEARTBEAT_INTERVAL_S = 30.0
 FOLD_START_DEADLINE_S = 180.0
 FOLD_EXEC_IDLE_TIMEOUT_S = 180
-ALLOWED_GPU_TYPE = "L4"
+VALID_GPU_TYPES: frozenset[str] = frozenset({"A100", "L4"})
+ALLOWED_GPU_TYPES: frozenset[str] = VALID_GPU_TYPES
+DEFAULT_GPU_TYPE = "A100"
+ALLOWED_GPU_TYPE = "L4"  # Legacy constant kept for backwards compatibility; use VALID_GPU_TYPES / DEFAULT_GPU_TYPE.
+
+_GPU_NAME_A100_RE = re.compile(r"(?i)(?:^|[^A-Z0-9])A100(?:$|[^A-Z0-9])")
+_GPU_NAME_L4_RE = re.compile(r"(?i)(?:^|[^A-Z0-9])L4(?:$|[^A-Z0-9])")
+_GPU_NAME_T4_RE = re.compile(r"(?i)(?:^|[^A-Z0-9])T4(?:$|[^A-Z0-9])")
+_GPU_NAME_G4_RE = re.compile(r"(?i)(?:^|[^A-Z0-9])G4(?:$|[^A-Z0-9])")
+_GPU_NAME_V100_RE = re.compile(r"(?i)(?:^|[^A-Z0-9])V100(?:$|[^A-Z0-9])")
+_GPU_NAME_H100_RE = re.compile(r"(?i)(?:^|[^A-Z0-9])H100(?:$|[^A-Z0-9])")
+_GPU_NAME_L40_RE = re.compile(r"(?i)(?:^|[^A-Z0-9])L40S?(?:$|[^A-Z0-9])")
+
+
+def validate_gpu_type(value: Any, *, field_name: str = "gpu_type") -> str:
+    """Strictly validate monthly GPU type (`'A100'` or `'L4'`, exact uppercase; fail-closed)."""
+    if not isinstance(value, str) or value not in VALID_GPU_TYPES:
+        raise ValueError(
+            f"disallowed_gpu_type:{field_name}={value!r}:must_be_exact_A100_or_L4"
+        )
+    return value
+
+
+def normalize_gpu_name_to_type(raw_gpu_name: Any) -> str | None:
+    """Map an `nvidia-smi` GPU name or accelerator label to canonical GPU type token (e.g. 'A100', 'L4')."""
+    if not isinstance(raw_gpu_name, str):
+        return None
+    text = raw_gpu_name.strip()
+    if not text:
+        return None
+    if text in VALID_GPU_TYPES:
+        return text
+    if _GPU_NAME_A100_RE.search(text):
+        return "A100"
+    if _GPU_NAME_L40_RE.search(text):
+        return "L40"
+    if _GPU_NAME_L4_RE.search(text):
+        return "L4"
+    if _GPU_NAME_T4_RE.search(text):
+        return "T4"
+    if _GPU_NAME_G4_RE.search(text):
+        return "G4"
+    if _GPU_NAME_H100_RE.search(text):
+        return "H100"
+    if _GPU_NAME_V100_RE.search(text):
+        return "V100"
+    return text.upper()
 
 REDACTED_TOKEN = "REDACTED"
 REDACTED_BUCKET_TOKEN = "<redacted-bucket>"
@@ -193,15 +240,16 @@ _NON_RETRYABLE_ALLOC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out"),
     re.compile(r"(?i)not\s+have\s+quota\s+or\s+entitlement"),
 )
-_L4_UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+_GPU_UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)allocation\s+refused\s*\(\s*precondition\s+failed\s*\)"),
     re.compile(r"(?i)temporary\s+usage\s+or\s+capacity\s+limit"),
     re.compile(r"(?i)backend\s+returned\s+http\s+50[234]\s+while\s+allocating"),
     re.compile(r"(?i)capacity\s+for\s+this\s+runtime\s+may\s+be\s+temporarily\s+unavailable"),
-    re.compile(r"(?i)\b(?:no\s+l4|l4\s+(?:is\s+)?unavailable|no\s+gpu|gpu\s+unavailable)\b"),
+    re.compile(r"(?i)\b(?:no\s+(?:l4|a100)|(?:l4|a100)\s+(?:is\s+)?unavailable|no\s+gpu|gpu\s+unavailable)\b"),
     re.compile(r"(?i)\b(?:no\s+available\s+(?:backend|runtime|accelerator)|cannot\s+connect\s+to\s+gpu)\b"),
-    re.compile(r"(?i)\b(?:resource\s+exhausted|unavailable_accelerator|l4_unavailable)\b"),
+    re.compile(r"(?i)\b(?:resource\s+exhausted|unavailable_accelerator|l4_unavailable|a100_unavailable|gpu_unavailable)\b"),
 )
+_L4_UNAVAILABLE_PATTERNS = _GPU_UNAVAILABLE_PATTERNS
 _SESSION_NOT_FOUND_RE = re.compile(r"(?i)session\s+['\"]?[^'\"]+['\"]?\s+not\s+found")
 _COLAB_SESSION_LINE_RE = re.compile(
     r"^\[([^\]]+)\]\s+(\S+)(?:\s+\|\s+.*)?$"
@@ -217,8 +265,12 @@ class TransportError(RuntimeError):
         self.abuse_signal: str | None = abuse_signal
 
 
-class L4UnavailableError(TransportError):
-    """Raised when Colab reports L4 GPU capacity is currently unavailable."""
+class GpuUnavailableError(TransportError):
+    """Raised when Colab reports requested GPU capacity is currently unavailable."""
+
+
+# Backwards-compatible alias kept so existing L4 tests/callers catching L4UnavailableError still match.
+L4UnavailableError = GpuUnavailableError
 
 
 class SessionCreationTimeoutError(TransportError):
@@ -860,7 +912,7 @@ class ColabTransport:
     monotonic_fn: Callable[[], float] = time.monotonic
     use_public_api: bool = False
     assign_retries: int = 0
-    before_cli_hook: Callable[[str], None] | None = None
+    before_cli_hook: Callable[..., None] | None = None
     on_session_not_found_hook: Callable[[str, str], bool] | None = None
 
     def __post_init__(self) -> None:
@@ -899,9 +951,35 @@ class ColabTransport:
         """
         return ["--public-api"] if self.use_public_api else []
 
-    def _run_before_cli_hook(self, op: str) -> None:
-        if self.before_cli_hook is not None:
-            self.before_cli_hook(op)
+    def _run_before_cli_hook(self, op: str, timeout_s: float | None = None) -> None:
+        hook = self.before_cli_hook
+        if hook is None:
+            return
+        eff_timeout = max(0.0, float(timeout_s or 0.0))
+        accepts_timeout = False
+        try:
+            sig = inspect.signature(hook)
+            params = list(sig.parameters.values())
+            pos_count = sum(
+                1
+                for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            has_kw = any(
+                p.name == "cmd_timeout_s" or p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params
+            )
+            accepts_timeout = has_varargs or pos_count >= 2 or has_kw
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            try:
+                hook(op, eff_timeout)
+                return
+            except TypeError:
+                pass
+        hook(op)
 
     def _build_cli_env(self) -> dict[str, str]:
         """Force `COLAB_CLI_ASSIGN_RETRIES=0` on every `colab` CLI subprocess call (Wei 12/26 AQ)."""
@@ -934,7 +1012,7 @@ class ColabTransport:
     ) -> str:
         eff_timeout = self.cli_timeout_s if timeout is None else timeout
         if op in ("sessions", "upload", "download", "ls", "exec"):
-            self._run_before_cli_hook(op)
+            self._run_before_cli_hook(op, eff_timeout)
         proc = self._cli(cli_args, timeout=eff_timeout)
         if proc.returncode != 0:
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
@@ -1096,23 +1174,19 @@ class ColabTransport:
 
         return stopped, stop_err
 
-    def create_session(self, session_name: str, *, gpu_type: str = ALLOWED_GPU_TYPE) -> dict[str, Any]:
-        """Run `colab new -s <session_name> --gpu L4` strictly for L4 GPU (D9 forbids A100 fallback).
+    def create_session(self, session_name: str, *, gpu_type: str = DEFAULT_GPU_TYPE) -> dict[str, Any]:
+        """Run `colab new -s <session_name> --gpu <A100|L4>` strictly for validated GPU type (Card #996).
 
         Signal-safe (Card #924): on SIGTERM/SIGHUP/SIGINT during `colab new`, does NOT kill the
         `colab new` child; waits for it to return or time out under signal shielding, stops ONLY
         our own VM (`session_name` or recorded `endpoint`), and raises `SessionCreationInterruptedError`.
         """
-        clean_gpu = str(gpu_type or "").strip().upper()
-        if clean_gpu != ALLOWED_GPU_TYPE:
-            raise ValueError(
-                f"disallowed_gpu_type:{clean_gpu!r}:only_{ALLOWED_GPU_TYPE}_permitted"
-            )
+        clean_gpu = validate_gpu_type(gpu_type, field_name="gpu_type")
         clean_name = str(session_name or "").strip()
         if not clean_name or any(ch in clean_name for ch in ("/", "\\", "..", " ")):
             raise ValueError(f"invalid_session_name:{session_name!r}")
 
-        cli_args = ["new", "-s", clean_name, "--gpu", ALLOWED_GPU_TYPE]
+        cli_args = ["new", "-s", clean_name, "--gpu", clean_gpu]
         cli_overridden = ("_cli" in self.__dict__) or (type(self)._cli is not ColabTransport._cli)
 
         with convert_termination_signals_to_keyboard_interrupt():
@@ -1221,7 +1295,7 @@ class ColabTransport:
             if re.search(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out", raw_err):
                 raise SessionCreationTimeoutError(f"colab_new_backend_timeout:{detail}")
             if _is_l4_unavailable_detail(raw_err):
-                raise L4UnavailableError(f"colab_new_l4_unavailable:{detail}")
+                raise GpuUnavailableError(f"colab_new_gpu_unavailable:{clean_gpu}:{detail}")
             raise TransportError(f"colab_new_failed:{proc.returncode}:{detail}")
         parsed = _parse_last_json_obj(proc.stdout or "") or {}
         endpoint = (
@@ -1236,11 +1310,29 @@ class ColabTransport:
                         break
             except Exception:
                 pass
+        raw_reported_gpu = (
+            parsed.get("actual_gpu_type")
+            or parsed.get("gpu_type")
+            or parsed.get("accelerator")
+            or parsed.get("gpu_name")
+            or parsed.get("gpu")
+        )
+        reported_gpu = (
+            normalize_gpu_name_to_type(str(raw_reported_gpu))
+            if raw_reported_gpu is not None and str(raw_reported_gpu).strip()
+            else None
+        )
         result: dict[str, Any] = {
             "session_name": clean_name,
-            "gpu_type": ALLOWED_GPU_TYPE,
+            "requested_gpu_type": clean_gpu,
+            "gpu_type": reported_gpu or clean_gpu,
+            **({"actual_gpu_type": reported_gpu} if reported_gpu is not None else {}),
             "raw": self.redact(proc.stdout or "").strip(),
-            **{k: self.redact(v) if isinstance(v, str) else v for k, v in parsed.items()},
+            **{
+                k: self.redact(v) if isinstance(v, str) else v
+                for k, v in parsed.items()
+                if k not in ("gpu_type", "requested_gpu_type", "actual_gpu_type")
+            },
         }
         if endpoint:
             result["endpoint"] = self.redact(endpoint)
@@ -1455,7 +1547,7 @@ class ColabTransport:
 
         Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._exec_script`.
         """
-        self._run_before_cli_hook("exec")
+        self._run_before_cli_hook("exec", timeout)
         cmd = [
             self.colab_bin,
             *self._public_api_prefix(),
@@ -1524,9 +1616,12 @@ class ColabTransport:
         - Enforces `idle_timeout_s` (default 180s) max gap between subsequent stdout lines.
         - Passes `--timeout <idle_timeout_s>` to `colab exec` as second line of defense.
         """
-        self._run_before_cli_hook("exec")
         eff_start = self.fold_start_deadline_s if start_deadline_s is None else float(start_deadline_s)
         eff_idle = self.fold_idle_timeout_s if idle_timeout_s is None else float(idle_timeout_s)
+        self._run_before_cli_hook(
+            "exec",
+            min(max(0.0, float(overall_timeout_s)), max(eff_idle, float(self.cli_timeout_s))),
+        )
         cmd = [
             self.colab_bin,
             *self._public_api_prefix(),

@@ -726,3 +726,136 @@ export async function runEveningChainRootDeadlineSweepOnce(
   await kv.put(markerKey, summary, { expirationTtl: EVENING_CHAIN_ROOT_SWEEP_MARKER_TTL_SECONDS })
   return summary
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ * Explicit column list on `scheduler_execution_tickets_v1` prevents A10 `legacy_rowid` leakage.
+ */
+export const EVENING_CHAIN_ROOT_CLOSURE_PG_SQL = {
+  resolveCanonicalRunId: {
+    statementKey: 'ops:read:d6821c7defb6d56e',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution'
+ LIMIT 1`,
+  },
+  loadActive8Child: {
+    statementKey: 'ops:read:e62ba0b5160ce453',
+    pgSql: `SELECT active8.ticket_id, active8.dedupe_key, active8.root_ticket_id, active8.parent_ticket_id,
+       active8.scheduler_job_id, active8.task, active8.business_date, active8.scheduled_at,
+       active8.run_id, active8.attempt_id, active8.ticket_kind, active8.status,
+       active8.status_authority, active8.attempt_count, active8.payload_checksum,
+       active8.last_summary, active8.last_error, active8.metadata_json,
+       active8.accepted_at, active8.started_at, active8.completed_at, active8.expires_at,
+       active8.created_at, active8.updated_at,
+       snapshot.status AS snapshot_status,
+       snapshot.run_id AS snapshot_run_id
+  FROM ops.scheduler_execution_tickets_v1 active8
+  LEFT JOIN ops.scheduler_execution_tickets_v1 snapshot
+    ON snapshot.ticket_id = active8.parent_ticket_id
+   AND snapshot.root_ticket_id = active8.root_ticket_id
+   AND snapshot.task = 'dataset-snapshot-export'
+ WHERE active8.root_ticket_id = $1
+   AND active8.ticket_kind = 'logical_child'
+   AND active8.task = 'active8-oof-daily'
+   AND sv_compat.json_extract(active8.metadata_json, '$.origin') = 'dataset_snapshot_ready'
+ ORDER BY active8.updated_at DESC NULLS LAST, active8.ticket_id DESC
+ LIMIT 1`,
+  },
+  loadRequiredStages: {
+    statementKey: 'ops:read:89fb2e28b8d9d77b',
+    pgSql: `SELECT stage, canonical_run_id, status, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage IN ('pipeline_execution', 'post_pipeline_chain', 'verify_v2', 'screener_v2', 'post_verify_chain')`,
+  },
+  loadStrategyLearningClosure: {
+    statementKey: 'ops:read:31e4d316452ebb84',
+    pgSql: `SELECT canonical_run_id, producer_run_id, status,
+       expected_candidates, processed_candidates,
+       expected_decision_rows, persisted_decision_rows,
+       production_authority_intent, policy_closure_status, policy_closure_reason, completed_at
+  FROM ops.strategy_learning_runs
+ WHERE business_date = $1 AND canonical_run_id = $2
+ LIMIT 1`,
+  },
+  sweepExpiredRoots: {
+    statementKey: 'ops:read:6955d03326ad342d',
+    pgSql: `SELECT DISTINCT t.business_date
+  FROM ops.scheduler_execution_tickets_v1 t
+ WHERE t.scheduler_job_id = 'evening-chain'
+   AND t.ticket_kind = 'physical_root'
+   AND t.business_date BETWEEN $1 AND $2
+   AND t.status NOT IN ('success', 'error', 'skipped', 'blocked')
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.scheduler_execution_tickets_v1 n
+      WHERE n.scheduler_job_id = t.scheduler_job_id
+        AND n.business_date = t.business_date
+        AND n.ticket_kind = 'physical_root'
+        AND (n.updated_at > t.updated_at OR (n.updated_at = t.updated_at AND n.ticket_id > t.ticket_id))
+   )
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs s
+      WHERE s.business_date = t.business_date
+        AND (
+          (s.stage = 'pipeline_execution' AND s.status = 'waiting' AND t.business_date >= $3)
+          OR (s.lease_owner IS NOT NULL AND s.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+        )
+   )
+ ORDER BY t.business_date ASC NULLS FIRST
+ LIMIT $4`,
+  },
+  premarketResumeObserved: {
+    statementKey: 'ops:read:eb837b8fd89c1ceb',
+    pgSql: `SELECT 1 AS resumed
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND (stage = 'premarket_v3:allocate' OR stage LIKE 'premarket_v3:publish:%')
+   AND status = 'success'
+   AND strpos(COALESCE(cursor_key, ''), $3) > 0
+ LIMIT 1`,
+  },
+  listExpiredPremarketWaitingExecutions: {
+    statementKey: 'ops:read:dcc5e85dba8d673c',
+    pgSql: `SELECT e.business_date, e.canonical_run_id, e.status
+  FROM ops.pipeline_stage_runs e
+ WHERE e.stage = 'pipeline_execution'
+   AND e.business_date BETWEEN $1 AND $2
+   AND (
+     (e.status = 'waiting' AND e.last_error = 'awaiting_premarket')
+     OR (
+       e.status = 'error'
+       AND e.last_error LIKE 'premarket_resume_window_expired%'
+       AND EXISTS (
+         SELECT 1
+           FROM ops.scheduler_execution_tickets_v1 t
+          WHERE t.scheduler_job_id = 'evening-chain'
+            AND t.business_date = e.business_date
+            AND t.ticket_kind = 'physical_root'
+            AND t.status NOT IN ('success', 'error', 'skipped', 'blocked')
+            AND NOT EXISTS (
+              SELECT 1
+                FROM ops.scheduler_execution_tickets_v1 n
+               WHERE n.scheduler_job_id = t.scheduler_job_id
+                 AND n.business_date = t.business_date
+                 AND n.ticket_kind = 'physical_root'
+                 AND (n.updated_at > t.updated_at OR (n.updated_at = t.updated_at AND n.ticket_id > t.ticket_id))
+            )
+       )
+     )
+   )
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs s
+      WHERE s.business_date = e.business_date
+        AND s.lease_owner IS NOT NULL
+        AND s.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   )
+ ORDER BY e.business_date ASC NULLS FIRST
+ LIMIT $3`,
+  },
+} as const

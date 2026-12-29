@@ -9,7 +9,33 @@
  */
 
 import { validFactorPacketPolicy } from './marketRegimeFactorPacket'
-import { validRiskLevelThresholds, validStoredRiskV2Policy } from './marketRiskStressV2'
+import { RISK_LEVELS, validRiskLevelThresholds, validStoredRiskV2MemberRules, validStoredRiskV2Policy, type RiskLevel } from './marketRiskStressV2'
+
+export type MemberRuleBandOp = '<' | '<=' | '>' | '>='
+export interface MemberRuleBand { op: MemberRuleBandOp; cut: number; severity: number }
+export type MemberRule =
+  | { kind: 'bands'; transform: 'none' | 'abs'; interp: 'step'; bands: MemberRuleBand[]; otherwise: number }
+  | { kind: 'category'; map: Record<string, number> }
+
+export const STORED_RISK_V2_RULE_MEMBERS = [
+  'vix', 'twii_vol20', 'twii_bias', 'foreign_consecutive_sell', 'foreign_net_5d', 'adl_trend', 'bull_alignment_pct',
+] as const
+export type StoredRiskV2RuleMember = typeof STORED_RISK_V2_RULE_MEMBERS[number]
+export type StoredRiskV2MemberRules = Record<StoredRiskV2RuleMember, MemberRule>
+
+export interface RegimeFamilyLevelsPolicy {
+  bear: RiskLevel
+  volatile: RiskLevel
+  volatileConstructive: RiskLevel
+  sideways: RiskLevel
+  bull: RiskLevel
+}
+
+export interface ConstructiveVolatilePolicy {
+  minBullAlignmentPct: number
+  minAdvanceRatio: number
+  maxVol10dShockMultiple: number
+}
 
 export type FactorPacketBandOp = '<' | '<=' | '>' | '>='
 export interface FactorPacketBand { op: FactorPacketBandOp; cut: number; score: number }
@@ -68,6 +94,10 @@ export interface RiskConfig {
     storedRiskV2: StoredRiskV2Policy
     regimeConfirmSessions: number            // HMM family must repeat this many sessions before it maps to a level
     storedBlackRequiresFastConfirmation: boolean // stored black without shock/breadth >= red is capped at red
+    // Single owner of HMM family -> canonical market risk level mapping (board#750 / #732 D3 Phase 1).
+    regimeFamilyLevels: RegimeFamilyLevelsPolicy
+    // Single owner of constructive-volatile relief thresholds (board#750 / #732 D3 Phase 1).
+    constructiveVolatile: ConstructiveVolatilePolicy
   }
   position: {
     maxPerSector: number                    // N1: max holdings per sector
@@ -88,11 +118,11 @@ export interface RiskConfig {
 
 export interface StoredRiskV2Policy {
   groupCaps: { volatility: number; trend: number; flow: number; leverage: number; breadth: number }
-  // 外資 5 日淨額觸發方式。唯一值 'net_sell'：5 日淨額 < 0（淨賣）即觸發，不是金額門檻。
-  // v1 的 -50 原本是「億股」門檻，303b4f45（5/6）把單位改成億元後就等於淨賣即觸發；
-  // fnet 變體研究（固定 p20/p10、成交值正規化、z20/z60）沒有一個穩定勝出，所以保留這個語意。
-  foreignNet5dTrigger: 'net_sell'
   marginRatioPct: { elevated: number; extreme: number } // 融資餘額 / 融資限額（%）
+  // Single owner of the 7 stored_risk_v2 member severity curves (board#750 / #732 D3 Phase 1).
+  // Step-1 transition tolerates legacy `foreignNet5dTrigger: 'net_sell'` in KV (ignored in scoring, never persisted);
+  // Step-2 deletes the KV field and a follow-up PR removes the validator tolerance.
+  memberRules: StoredRiskV2MemberRules
 }
 
 // K16a / C28-01: KV is the only owner of these fields. They have no program default:
@@ -100,17 +130,19 @@ export interface StoredRiskV2Policy {
 export const KV_OWNED_POSITION_FIELDS = ['maxSingleNamePct', 'minCorrelationOverlap'] as const
 type KvOwnedPositionField = typeof KV_OWNED_POSITION_FIELDS[number]
 
-// board#736 (#256 design): KV is the only owner of these market-risk policy fields; they have no program default.
+// board#736 / board#750: KV is the only owner of these market-risk policy fields; they have no program default.
 // A missing one makes market risk unavailable (configUnavailable): new buys stop, existing positions keep
 // de-risking on the outage policy below. An invalid one is reported for repair and blocked by its runtime check.
 export const KV_OWNED_PORTFOLIO_FIELDS = [
   'slotFloorCapByLevel', 'blackHaltsNewBuys', 'factorPacketPolicy', 'riskLevelThresholds', 'storedRiskV2',
-  'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation', 'drawdownHalt',
+  'storedRiskV2.memberRules', 'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation', 'drawdownHalt',
+  'regimeFamilyLevels', 'constructiveVolatile',
 ] as const
 type KvOwnedPortfolioField = typeof KV_OWNED_PORTFOLIO_FIELDS[number]
+type KvOwnedPortfolioTopField = Extract<KvOwnedPortfolioField, keyof RiskConfig['portfolio']>
 
 export type RiskConfigDefaults = Omit<RiskConfig, 'position' | 'portfolio'> & {
-  portfolio: Omit<RiskConfig['portfolio'], KvOwnedPortfolioField>
+  portfolio: Omit<RiskConfig['portfolio'], KvOwnedPortfolioTopField>
   position: Omit<RiskConfig['position'], KvOwnedPositionField>
 }
 
@@ -195,11 +227,62 @@ const OUTAGE_SCORING_PORTFOLIO: RiskConfig['portfolio'] = {
     },
     storedRiskV2: {
       groupCaps: { volatility: 35, trend: 15, flow: 20, leverage: 0, breadth: 8 },
-      foreignNet5dTrigger: 'net_sell',
       marginRatioPct: { elevated: 3.7, extreme: 3.8 },
+      memberRules: {
+        vix: {
+          kind: 'bands', transform: 'none', interp: 'step',
+          bands: [
+            { op: '>=', cut: 40, severity: 1 },
+            { op: '>=', cut: 30, severity: 25 / 35 },
+            { op: '>=', cut: 20, severity: 15 / 35 },
+            { op: '>=', cut: 15, severity: 5 / 35 },
+          ],
+          otherwise: 0,
+        },
+        twii_vol20: {
+          kind: 'bands', transform: 'none', interp: 'step',
+          bands: [
+            { op: '>=', cut: 40, severity: 1 },
+            { op: '>=', cut: 25, severity: 12 / 20 },
+            { op: '>=', cut: 18, severity: 6 / 20 },
+          ],
+          otherwise: 0,
+        },
+        twii_bias: {
+          kind: 'bands', transform: 'abs', interp: 'step',
+          bands: [
+            { op: '>=', cut: 10, severity: 1 },
+            { op: '>=', cut: 6, severity: 8 / 15 },
+            { op: '>=', cut: 3, severity: 3 / 15 },
+          ],
+          otherwise: 0,
+        },
+        foreign_consecutive_sell: {
+          kind: 'bands', transform: 'none', interp: 'step',
+          bands: [
+            { op: '<=', cut: -5, severity: 1 },
+            { op: '<=', cut: -3, severity: 12 / 20 },
+            { op: '<=', cut: -1, severity: 5 / 20 },
+          ],
+          otherwise: 0,
+        },
+        foreign_net_5d: {
+          kind: 'bands', transform: 'none', interp: 'step',
+          bands: [{ op: '<', cut: 0, severity: 1 }],
+          otherwise: 0,
+        },
+        adl_trend: { kind: 'category', map: { up: 0, flat: 0, down: 1 } },
+        bull_alignment_pct: {
+          kind: 'bands', transform: 'none', interp: 'step',
+          bands: [{ op: '<', cut: 20, severity: 1 }, { op: '<', cut: 30, severity: 0.5 }],
+          otherwise: 0,
+        },
+      },
     },
     regimeConfirmSessions: 2,
     storedBlackRequiresFastConfirmation: true,
+    regimeFamilyLevels: { bear: 'red', volatile: 'orange', volatileConstructive: 'green', sideways: 'yellow', bull: 'green' },
+    constructiveVolatile: { minBullAlignmentPct: 55, minAdvanceRatio: 0.58, maxVol10dShockMultiple: 3 },
 }
 
 export const FAIL_CLOSED_RISK_CONFIG: RiskConfig = {
@@ -291,6 +374,15 @@ function failClosedOwnedFields(cfg: RiskConfig): RiskConfig {
   return { ...cfg, position }
 }
 
+function readNestedValue(root: unknown, dottedPath: string): unknown {
+  let current: unknown = root
+  for (const segment of dottedPath.split('.')) {
+    if (!isPlainRecord(current) || !(segment in current)) return undefined
+    current = current[segment]
+  }
+  return current
+}
+
 /**
  * Why market risk is unavailable under this KV value, or null: no portfolio object, or a KV-owned portfolio
  * field absent / null. Market-risk consumers then score only on the outage policy and block new risk.
@@ -298,7 +390,16 @@ function failClosedOwnedFields(cfg: RiskConfig): RiskConfig {
 function marketRiskUnavailableReason(raw: unknown): string | null {
   if (!isPlainRecord(raw) || !isPlainRecord(raw.portfolio)) return 'trading:risk_config.portfolio missing or invalid'
   const portfolio = raw.portfolio
-  const missing = KV_OWNED_PORTFOLIO_FIELDS.filter(key => portfolio[key] == null)
+  const missing = KV_OWNED_PORTFOLIO_FIELDS.filter(key => {
+    if (!key.includes('.')) return portfolio[key] == null
+    const parts = key.split('.')
+    let parent: unknown = portfolio
+    for (const seg of parts.slice(0, -1)) {
+      if (!isPlainRecord(parent)) return false
+      parent = parent[seg]
+    }
+    return isPlainRecord(parent) && parent[parts[parts.length - 1]] == null
+  })
   return missing.length ? `trading:risk_config.portfolio.{${missing.join(',')}} missing` : null
 }
 
@@ -310,12 +411,36 @@ function failClosedOwnedPortfolio(cfg: RiskConfig, raw: unknown): RiskConfig {
 export const REGIME_CONFIRMATION_LOOKBACK_SESSIONS = 10
 
 const RISK_LEVELS_ASCENDING = ['black', 'red', 'orange', 'yellow', 'green'] as const
+const REGIME_FAMILY_LEVEL_KEYS = ['bear', 'volatile', 'volatileConstructive', 'sideways', 'bull'] as const
+const CONSTRUCTIVE_VOLATILE_KEYS = ['minBullAlignmentPct', 'minAdvanceRatio', 'maxVol10dShockMultiple'] as const
 
 /** Each level a fraction of one slot, never larger at a riskier level (the runtime's slot_floor_policy_invalid). */
 export function validSlotFloorCapByLevel(value: unknown): boolean {
   const caps = RISK_LEVELS_ASCENDING.map(level => (value as Record<string, unknown> | null)?.[level])
   return isPlainRecord(value) && caps.every((cap, index) => typeof cap === 'number' && Number.isFinite(cap) && cap >= 0 && cap <= 1
     && (index === 0 || cap >= (caps[index - 1] as number)))
+}
+
+export function validRegimeFamilyLevels(value: unknown): value is RegimeFamilyLevelsPolicy {
+  if (!isPlainRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== REGIME_FAMILY_LEVEL_KEYS.length) return false
+  return REGIME_FAMILY_LEVEL_KEYS.every(key =>
+    Object.prototype.hasOwnProperty.call(value, key)
+    && typeof value[key] === 'string'
+    && (RISK_LEVELS as readonly string[]).includes(value[key] as string),
+  )
+}
+
+export function validConstructiveVolatilePolicy(value: unknown): value is ConstructiveVolatilePolicy {
+  if (!isPlainRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== CONSTRUCTIVE_VOLATILE_KEYS.length) return false
+  if (!keys.every(key => (CONSTRUCTIVE_VOLATILE_KEYS as readonly string[]).includes(key))) return false
+  const { minBullAlignmentPct, minAdvanceRatio, maxVol10dShockMultiple } = value
+  return typeof minBullAlignmentPct === 'number' && Number.isFinite(minBullAlignmentPct) && minBullAlignmentPct >= 0 && minBullAlignmentPct <= 100
+    && typeof minAdvanceRatio === 'number' && Number.isFinite(minAdvanceRatio) && minAdvanceRatio >= 0 && minAdvanceRatio <= 1
+    && typeof maxVol10dShockMultiple === 'number' && Number.isFinite(maxVol10dShockMultiple) && maxVol10dShockMultiple > 0
 }
 
 /** Same shape checks the market-risk consumers apply; a failing field is reported as invalid_portfolio.<key>. */
@@ -326,10 +451,13 @@ const VALID_OWNED_PORTFOLIO_FIELD: Record<KvOwnedPortfolioField, (value: unknown
   riskLevelThresholds: value => isPlainRecord(value) && validRiskLevelThresholds(value.storedV1)
     && validRiskLevelThresholds(value.storedV2) && validRiskLevelThresholds(value.factorPacket),
   storedRiskV2: validStoredRiskV2Policy,
+  'storedRiskV2.memberRules': validStoredRiskV2MemberRules,
   regimeConfirmSessions: value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
     && value <= REGIME_CONFIRMATION_LOOKBACK_SESSIONS,
   storedBlackRequiresFastConfirmation: value => typeof value === 'boolean',
   drawdownHalt: value => typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1,
+  regimeFamilyLevels: validRegimeFamilyLevels,
+  constructiveVolatile: validConstructiveVolatilePolicy,
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -358,8 +486,19 @@ function collectMissingFields(raw: unknown): string[] {
   }
   if (isRecord(raw.portfolio)) {
     for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
-      if (raw.portfolio[key] == null) reasons.push(`missing_portfolio.${key}`)
-      else if (!VALID_OWNED_PORTFOLIO_FIELD[key](raw.portfolio[key])) reasons.push(`invalid_portfolio.${key}`)
+      if (!key.includes('.')) {
+        if (raw.portfolio[key] == null) reasons.push(`missing_portfolio.${key}`)
+        else if (!VALID_OWNED_PORTFOLIO_FIELD[key](raw.portfolio[key])) reasons.push(`invalid_portfolio.${key}`)
+      } else {
+        const parts = key.split('.')
+        let parent: unknown = raw.portfolio
+        for (const seg of parts.slice(0, -1)) parent = isRecord(parent) ? parent[seg] : undefined
+        if (isRecord(parent)) {
+          const leaf = parent[parts[parts.length - 1]]
+          if (leaf == null) reasons.push(`missing_portfolio.${key}`)
+          else if (!VALID_OWNED_PORTFOLIO_FIELD[key](leaf)) reasons.push(`invalid_portfolio.${key}`)
+        }
+      }
     }
   }
   if (isRecord(raw.system) && typeof raw.system.killSwitch !== 'boolean') {
@@ -462,18 +601,14 @@ const KV_OWNED_FIELD_PATHS: readonly string[] = [
   ...KV_OWNED_PORTFOLIO_FIELDS.map(key => `portfolio.${key}`),
 ]
 
-/** board#736: KV-owned paths a full trading:risk_config value lacks (section not an object, field absent or null).
+/** board#736 / board#750: KV-owned paths a full trading:risk_config value lacks (section not an object, field absent or null).
  * Writers refuse such a value: it would stop new buys. tools/risk_config_owned_fields.py parses the two lists above. */
 export function missingKvOwnedFields(config: unknown): string[] {
-  return KV_OWNED_FIELD_PATHS.filter(path => {
-    const [section, key] = path.split('.')
-    const block = isRecord(config) ? (config as Record<string, unknown>)[section] : undefined
-    return !isRecord(block) || block[key] == null
-  })
+  return KV_OWNED_FIELD_PATHS.filter(path => readNestedValue(config, path) == null)
 }
 
 function fieldsFromDefault(raw: unknown): string[] {
-  return collectMissingFields(raw).filter(reason => /^missing_[a-z]+\.[A-Za-z0-9]+$/.test(reason))
+  return collectMissingFields(raw).filter(reason => /^missing_[a-z]+\.[A-Za-z0-9_.]+$/.test(reason))
     .map(reason => reason.slice('missing_'.length))
     .filter(field => !KV_OWNED_FIELD_PATHS.includes(field))
 }

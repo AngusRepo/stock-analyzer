@@ -33,6 +33,7 @@ import {
 } from '@/lib/recommendationConfidence'
 import { queryTtl, recommendationDailyKey } from '@/lib/queryPolicy'
 import { hedgeSentimentView } from '@/lib/hedgeSentimentView'
+import { creditStressView, fearGreedMissingInfo } from '@/lib/fearGreedView'
 import { listRefreshState } from '@/lib/listRefreshState'
 import { globalEventMetricText } from '@/lib/globalEventContextView'
 
@@ -72,10 +73,11 @@ type RiskFactor = {
   label?: string
   value?: string
   raw_value?: number | string | null
-  score?: number
+  score?: number | null
   status?: string
   source?: string
   detail?: string
+  staleNotice?: string | null
 }
 
 type ScaleBand = { to: number; label: string; tone: Tone; range?: string; color?: string }
@@ -837,12 +839,21 @@ function FearGreedCard({ risk, panelDate, isLoading = false }: { risk: any; pane
   const globalRiskAppetite = byFactorId('global_risk_appetite')
   const safeHavenFx = byFactorId('safe_haven_fx')
   const creditStress = byFactorId('credit_stress')
+  const creditView = creditStressView(creditStress, factorDisplay(creditStress))
+  const missingInfo = fearGreedMissingInfo(index)
   const factorTone = (factor: RiskFactor | null) => sentimentTone(asNumber(factor?.score))
 
   return (
     <section className={panelClass('min-w-0 p-4')}>
       <CardTitle icon={Gauge} title="貪婪指數" iconClass="text-muted-foreground">
-        <DateIfDiffers date={index.date ?? risk?.date} panelDate={panelDate} />
+        <div className="flex items-center gap-2">
+          {missingInfo.badgeText && (
+            <span title={missingInfo.tooltip}>
+              <StatusBadge tone="warn">{missingInfo.badgeText}</StatusBadge>
+            </span>
+          )}
+          <DateIfDiffers date={index.date ?? risk?.date} panelDate={panelDate} />
+        </div>
       </CardTitle>
 
       <div className="mt-3 flex items-center justify-between gap-3">
@@ -874,14 +885,32 @@ function FearGreedCard({ risk, panelDate, isLoading = false }: { risk: any; pane
         <HedgeFactor label="市場動能" value={factorDisplay(momentum)} note="20MA 偏離" tone={factorTone(momentum)} />
         <HedgeFactor label="全球風險偏好" value={factorDisplay(globalRiskAppetite)} note="美股 / 半導體" tone={factorTone(globalRiskAppetite)} />
         <HedgeFactor label="避險匯率" value={factorDisplay(safeHavenFx)} note="美元避險壓力" tone={factorTone(safeHavenFx)} />
-        <HedgeFactor label="信用風險" value={factorDisplay(creditStress)} note="風險補償需求" tone={factorTone(creditStress)} />
+        <HedgeFactor
+          label="信用風險"
+          value={creditView.value}
+          staleNotice={creditView.staleNotice}
+          note={creditView.note}
+          tone={creditView.isStalePriorOfficial ? 'warn' : factorTone(creditStress)}
+        />
       </div>
     </section>
   )
 }
 
 // Short notes stay visible; longer server explanations move into the tooltip.
-function HedgeFactor({ label, value, note, tone = 'slate' }: { label: string; value: string; note?: string; tone?: Tone }) {
+function HedgeFactor({
+  label,
+  value,
+  note,
+  staleNotice,
+  tone = 'slate',
+}: {
+  label: string
+  value: string
+  note?: string
+  staleNotice?: string | null
+  tone?: Tone
+}) {
   const cleanNote = note && !looksInternal(note) ? note : undefined
   const showNote = cleanNote != null && cleanNote.length <= 12
   return (
@@ -889,6 +918,7 @@ function HedgeFactor({ label, value, note, tone = 'slate' }: { label: string; va
       <p className="text-xs text-muted-foreground">{label}</p>
       {/* 純數字不含空白不會斷；「S&P 500 -0.25% / SOX -0.65%」這類組合值在窄欄換行而不是被截。 */}
       <p className={cx('mt-1 sv-num text-sm font-bold leading-snug', toneText(tone))}>{value}</p>
+      {staleNotice && <p className="mt-0.5 text-xs font-medium text-warn">{staleNotice}</p>}
       {showNote && <p className="mt-0.5 text-xs text-muted-foreground">{cleanNote}</p>}
     </div>
   )

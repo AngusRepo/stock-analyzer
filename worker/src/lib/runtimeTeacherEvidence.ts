@@ -203,3 +203,44 @@ export async function loadRuntimeTeacherEvidence(
     },
   }
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+export function buildLoadRuntimeTeacherEvidencePgSql(
+  idCount: number,
+  modelCount: number,
+  verifiedOnly = true,
+): string {
+  if (!Number.isInteger(idCount) || idCount < 1) {
+    throw new Error(`runtime_teacher_invalid_id_count:${idCount}`)
+  }
+  if (!Number.isInteger(modelCount) || modelCount < 1) {
+    throw new Error(`runtime_teacher_invalid_model_count:${modelCount}`)
+  }
+  const idPlaceholders = Array.from({ length: idCount }, (_, i) => `$${i + 1}`).join(',')
+  const modelPlaceholders = Array.from({ length: modelCount }, (_, i) => `$${idCount + i + 1}`).join(',')
+  const pRunDate1 = `$${idCount + modelCount + 1}`
+  const pRunDate2 = `$${idCount + modelCount + 2}`
+  const pLookback = `$${idCount + modelCount + 3}`
+  const verifiedClause = verifiedOnly ? '\n   AND p.verified_at IS NOT NULL' : ''
+  return `
+SELECT p.stock_id,
+       p.model_name,
+       p.direction_accuracy,
+       p.forecast_data,
+       p.prediction_date,
+       p.generated_at,
+       p.id
+  FROM learning.predictions p
+ WHERE p.stock_id IN (${idPlaceholders})
+   AND p.model_name IN (${modelPlaceholders})
+   AND p.model_name NOT ILIKE '%::challenger'
+   AND p.prediction_date < ${pRunDate1}
+   AND sv_compat.sqlite_date(p.prediction_date) >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${pRunDate2}, ${pLookback}))${verifiedClause}
+ ORDER BY p.stock_id ASC,
+          p.model_name ASC,
+          sv_compat.sqlite_date(p.prediction_date) DESC NULLS LAST,
+          p.generated_at DESC NULLS LAST,
+          p.id DESC
+`.trim()
+}

@@ -13,6 +13,7 @@ import { isTwIntradayTradingMinute } from './twMarketSession'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { settlePaperT2 } from './paperSettlementTasks'
 import { runIntradayRescore } from './paperRescoreTasks'
+import { maybeKeepWarmExecutionGateway } from './executionGatewayKeepWarm'
 export { settlePaperT2 } from './paperSettlementTasks'
 
 function twNow() {
@@ -130,10 +131,21 @@ export async function runPreMarketWarmup(env: Bindings, phase: 'all' | 'setup' |
     }
   }
 
+  if (phase !== 'setup') {
+    const gatewayWarm = await maybeKeepWarmExecutionGateway(env, { phase: 'premarket', force: true }).catch(() => null)
+    if (gatewayWarm && gatewayWarm.status !== 'skipped') {
+      results.push(`Gateway:${gatewayWarm.status === 'ok' ? 'ok' : `degraded(${gatewayWarm.reason})`}`)
+    }
+  }
+
   const summary = results.join(', ') || 'no warm targets'
   const hasDrift = results.some((item) => item.includes(':fail(') || item.includes(':error(') || item.includes('=missing'))
   return hasDrift ? `ERROR: control-plane drift ${summary}` : summary
 }
+
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+export const PAPER_CRON_INTRADAY_BUY_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS cnt FROM paper.paper_orders WHERE created_at >= $1 AND side = 'buy'"
 
 async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twTodayStr: string) {
   ctx.waitUntil((async () => {
@@ -162,6 +174,7 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
     const before = beforeRow?.cnt ?? 0
 
     const intradayLock = await env.KV.get('cron:intraday-lock')
+    ctx.waitUntil(maybeKeepWarmExecutionGateway(env, { phase: 'intraday' }).catch(() => {}))
     if (intradayLock) {
       await logCronResult(env.KV, 'intraday-check', {
         status: 'running',

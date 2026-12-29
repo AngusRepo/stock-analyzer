@@ -1,5 +1,38 @@
 import { screenerOverlayCutoff } from './screenerOverlayReads'
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared tables: market.external_evidence_items, market.source_quality_metrics (read-only).
+// Uses sv_compat.julianday(x) - 10 (never 2-arg julianday) and ILIKE for SQLite ASCII case-insensitive LIKE.
+export function buildExternalEvidenceRiskSnapshotPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`external_evidence_risk_invalid_symbol_count:${symbolCount}`)
+  }
+  const symbolPredicates = Array.from(
+    { length: symbolCount },
+    (_, i) => `symbols_json ILIKE $${7 + i}`,
+  ).join(' OR ')
+  return `
+    SELECT source_id, source_kind, title, published_at, symbols_json,
+           allowed_use, decision_effect, source_quality_score, entity_linking_confidence
+      FROM market.external_evidence_items
+     WHERE accepted = 1
+       AND sv_compat.julianday(published_at) >= sv_compat.julianday($1) - 10
+       AND sv_compat.julianday(published_at) < sv_compat.julianday($2)
+       AND sv_compat.julianday(created_at) < sv_compat.julianday($3)
+       AND EXISTS (
+         SELECT 1
+           FROM market.source_quality_metrics quality
+          WHERE quality.source = market.external_evidence_items.source_id
+            AND sv_compat.sqlite_date(quality.as_of_date) >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($4, '-4 days'))
+            AND sv_compat.sqlite_date(quality.as_of_date) <= sv_compat.sqlite_date($5)
+            AND sv_compat.julianday(quality.created_at) < sv_compat.julianday($6)
+            AND quality.freshness_status IN ('present', 'degraded_context_only')
+       )
+       AND (${symbolPredicates})
+     ORDER BY source_quality_score DESC, entity_linking_confidence DESC, published_at DESC, id DESC
+  `
+}
+
 export type ExternalEvidenceRiskAction = 'none' | 'penalize' | 'veto'
 
 export interface ExternalEvidenceRiskRow {

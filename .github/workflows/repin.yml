@@ -1,9 +1,11 @@
 name: repin
+run-name: repin ${{ github.event.workflow_run.head_sha }}
 
-# Automated new-grant re-pin and PR native bundle builder (board#192 PR-1, merges #80).
+# Automated new-grant re-pin and PR native bundle builder (board#192 PR A: G1 + G2 + §5, merges #80).
 # Triggered via workflow_run on main so OIDC claims always bind to refs/heads/main and the
-# privileged process B executes only merged main code. PR code runs exclusively inside sandbox A
-# (separate uid repin-sandbox, unshare --net --pid --mount, tmpfs /run, clean env allowlist, replay shims).
+# privileged process B executes only merged main code. Detect runs strictly on git objects + AST
+# with zero PR execution; PR code and bundling run exclusively inside sandbox A (separate uid
+# repin-sandbox, unshare --net --pid --mount, tmpfs /run, clean env allowlist, replay shims).
 # Inert until repository variable CD_REPIN_ENABLED is 'true'.
 on:
   workflow_run:
@@ -41,7 +43,6 @@ jobs:
       review: ${{ steps.classify.outputs.review }}
       policy_chain_sha256: ${{ steps.classify.outputs.policy_chain_sha256 }}
       live_sha: ${{ steps.classify.outputs.live_sha }}
-      bundle_sha256: ${{ steps.bundle.outputs.bundle_sha256 }}
     steps:
       - name: Checkout main tooling
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,20 +51,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch PR head as data worktree
+      - name: Fetch PR head as git objects
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -e
-          # Fetch the PR commit into a separate worktree (pr/) read only as data, refusing any symlink or pre-existing node_modules (CR r2 N1).
+          # G1: fetch PR commit as git objects only (never checked out, never executed), refusing tracked symlinks.
           git -C main fetch --no-tags origin "$HEAD_SHA"
-          git -C main worktree add --detach ../pr "$HEAD_SHA"
-          if [ -n "$(git -C pr ls-files -s | awk '$1=="120000"')" ]; then
+          if [ -n "$(git -C main ls-tree -r "$HEAD_SHA" | awk '$1=="120000"')" ]; then
             echo "pr_symlink_forbidden" >&2
-            exit 1
-          fi
-          if [ -e pr/worker/node_modules ] || [ -L pr/worker/node_modules ]; then
-            echo "pr_node_modules_forbidden" >&2
             exit 1
           fi
 
@@ -71,12 +67,6 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.11'
-
-      - name: Install controller requirements
-        run: |
-          set -e
-          # This job has no OIDC token and no default-branch pip cache; install controller packages for classify.
-          python -m pip install -r main/ml-controller/requirements.txt -c main/ml-controller/constraints.txt
 
       - name: Classify PR and parse release fields
         id: classify
@@ -87,30 +77,12 @@ jobs:
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -e
-          # Determine mode (reuse / already-repinned / new-grant) and validate PR header fields.
+          # G1: determine mode (reuse / already-repinned / new-grant) using static AST/git-blob identities only.
           python main/ci/repin_release.py detect \
-            --source pr \
+            --source main \
             --pr "$PR_NUMBER" \
             --head "$HEAD_SHA" \
             --head-branch "$HEAD_BRANCH" \
-            --github-output "$GITHUB_OUTPUT"
-
-      - name: Setup Node for native bundle (#80)
-        if: steps.classify.outputs.mode == 'new-grant'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
-
-      - name: Build PR native bundle (#80)
-        id: bundle
-        if: steps.classify.outputs.mode == 'new-grant'
-        run: |
-          set -e
-          # Install lockfile deps without lifecycle scripts, then bundle nativePaperJobMain.ts.
-          (cd pr/worker && npm ci --ignore-scripts --no-audit --no-fund)
-          python main/ci/repin_release.py bundle \
-            --source pr \
-            --out "$RUNNER_TEMP/detect-bundle" \
             --github-output "$GITHUB_OUTPUT"
 
   repin:
@@ -174,12 +146,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEW_GRANT_APPROVERS: ${{ vars.NEW_GRANT_APPROVERS }}
+          RELEASE_ID: ${{ needs.detect.outputs.release_id }}
         run: |
           set -e
-          # Capture the exact approval comment bytes as authorization.txt without normalization.
+          # Capture the exact approval comment bytes as authorization.txt without normalization and require release_id (§5.3).
           python3 main/ci/new_grant_auth.py read \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --release-id "$RELEASE_ID" \
             --environment new-grant \
             --out "$RUNNER_TEMP/auth"
 
@@ -271,6 +245,17 @@ jobs:
           # env allowlist, and read-only host path write-probe (main/.git/hooks, main/ci, venv).
           "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py selftest --main main --venv "$RUNNER_TEMP/venv"
 
+      - name: Build PR native bundle twice inside sandbox A (#80, G1)
+        id: sandbox_bundle
+        run: |
+          set -e
+          # G1: build native-paper.cjs twice inside sandbox A (no network, no creds); B hashes both files directly.
+          "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py bundle \
+            --source pr \
+            --main main \
+            --out "$RUNNER_TEMP/repin-bundle" \
+            --github-output "$GITHUB_OUTPUT"
+
       - name: Authenticate read-only GCP service account
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
@@ -322,16 +307,20 @@ jobs:
           CF_API_TOKEN: ${{ steps.sm_read.outputs.kv_read_token }}
           GH_TOKEN: ${{ github.token }}
           REPIN_PUSH: ${{ vars.REPIN_PUSH || 'true' }}
+          PR_NUMBER: ${{ needs.detect.outputs.pr_number }}
           RELEASE_ID: ${{ needs.detect.outputs.release_id }}
           REVIEW_PATH: ${{ needs.detect.outputs.review }}
           POLICY_CHAIN_SHA256: ${{ needs.detect.outputs.policy_chain_sha256 }}
-          EXPECT_BUNDLE_SHA256: ${{ needs.detect.outputs.bundle_sha256 }}
+          EXPECT_BUNDLE_SHA256: ${{ steps.sandbox_bundle.outputs.bundle_sha256 }}
         run: |
           set -e
           # Execute main orchestrator B; PR code runs only inside sandbox A without credentials.
           extra_args=()
           if [ -n "$POLICY_CHAIN_SHA256" ]; then
             extra_args+=(--policy-chain-sha256 "$POLICY_CHAIN_SHA256")
+          fi
+          if [ -n "$PR_NUMBER" ]; then
+            extra_args+=(--pr-number "$PR_NUMBER")
           fi
           "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py run \
             --source pr \

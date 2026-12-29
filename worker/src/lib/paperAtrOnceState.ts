@@ -20,3 +20,17 @@ export async function latchAtrOnce(db:D1Database,account:number,date:string,symb
   if(!saved || saved.firstSignalMs!==value.firstSignalMs) throw new Error('swing_atr_first_signal_conflict')
   return saved
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_ATR_ONCE_READ_PG_SQL =
+  'SELECT evidence_json FROM paper.paper_atr_once_v1 ' +
+  'WHERE account_id = $1 AND trade_date = $2 AND symbol = $3 AND policy = $4'
+
+export const PAPER_ATR_ONCE_LATCH_UPSERT_PG_SQL = `INSERT INTO paper.paper_atr_once_v1
+  (account_id, trade_date, symbol, policy, first_signal_ms, status, evidence_json)
+  VALUES ($1, $2, $3, $4, $5, $6, $7)
+  ON CONFLICT (account_id, trade_date, symbol, policy) DO UPDATE SET
+    status = EXCLUDED.status,
+    evidence_json = EXCLUDED.evidence_json
+  WHERE paper_atr_once_v1.status = 'unknown'
+    AND paper_atr_once_v1.first_signal_ms = EXCLUDED.first_signal_ms`

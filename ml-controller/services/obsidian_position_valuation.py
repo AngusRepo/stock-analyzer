@@ -6,6 +6,31 @@ from typing import Any, Awaitable, Callable
 QueryFn = Callable[..., Awaitable[list[dict]]]
 
 
+# Card #955 Batch 955-b2: Additive PG-native SQL builders (Phase 1 — not wired at runtime).
+def build_load_stock_identities_by_symbols_pg_sql(symbol_count: int) -> str:
+    if symbol_count < 1:
+        raise ValueError("symbol_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders})"
+
+
+def build_load_latest_closes_by_stock_ids_pg_sql(stock_id_count: int) -> str:
+    if stock_id_count < 1:
+        raise ValueError("stock_id_count must be >= 1")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, stock_id_count + 1))
+    p_le = f"${stock_id_count + 1}"
+    p_ge = f"${stock_id_count + 2}"
+    return (
+        "SELECT stock_id, date, close "
+        "FROM market.stock_prices "
+        f"WHERE stock_id IN ({placeholders}) "
+        f"AND date <= {p_le} "
+        f"AND date >= left(sv_compat.sqlite_datetime({p_ge}, '-40 days'), 10) "
+        "AND close IS NOT NULL AND close > 0 "
+        "ORDER BY stock_id ASC, date DESC"
+    )
+
+
 def _finite_number(value: Any) -> float | None:
     try:
         number = float(value)

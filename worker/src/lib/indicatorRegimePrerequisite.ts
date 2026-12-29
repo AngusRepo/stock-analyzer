@@ -5,10 +5,14 @@ export interface MaterializedMarketRisk {
   date: string
   owner: string
   quality_status: string
-  known_score: number
-  upper_score: number
-  quality_checksum: string
+  known_score: number | null
+  upper_score: number | null
+  quality_checksum: string | null
   risk_config_unavailable?: boolean
+  skipped?: boolean
+  written?: boolean
+  skip_reason?: string
+  holiday_calendar_unavailable?: boolean
 }
 
 /** Day-t quality is an HMM input, so it cannot wait for downstream pipeline dispatch.
@@ -23,6 +27,7 @@ export async function prepareIndicatorRegime(
   const risk = await materialize(env, date)
   if (risk.date !== date || risk.owner !== 'market-risk-quality-v1'
       || !['complete', 'bounded'].includes(risk.quality_status)
+      || typeof risk.known_score !== 'number'
       || !Number.isFinite(risk.known_score) || risk.known_score < 0 || risk.known_score > 100
       || risk.known_score !== risk.upper_score || !risk.quality_checksum) {
     throw new Error(`same_date_regime_risk_not_qualified:${date}:${risk.quality_status}`)

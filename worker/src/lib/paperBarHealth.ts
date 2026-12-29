@@ -40,6 +40,33 @@ export const OR_RANGE_SUBSCRIBED_SQL = `
     FROM paper_or_range_v1
    WHERE account_id = ? AND trade_date = ?`
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+export const PAPER_BAR_HEALTH_PG_SQL = `
+  WITH e AS (
+    SELECT id, symbol, created_at,
+           CASE WHEN sv_compat.json_valid(detail_json) THEN detail_json::jsonb END AS j
+      FROM paper.paper_execution_events
+     WHERE account_id = $1 AND event_type = 'intraday_technical_decision' AND trade_date = $2
+       AND source IN ('or15-5m-orl8-20-v1', 'or15_vwap_entry_v1')
+  )
+  SELECT id, symbol, created_at,
+         CASE WHEN j IS NOT NULL AND jsonb_typeof(j -> 'bar_source') IS DISTINCT FROM 'null' THEN j ->> 'bar_source' END AS bar_source,
+         CASE WHEN j IS NOT NULL AND jsonb_typeof(j -> 'bar_error') IS DISTINCT FROM 'null' THEN j ->> 'bar_error' END AS bar_error,
+         CASE WHEN j IS NOT NULL AND jsonb_typeof(j #> '{signal,assessedAtMs}') = 'number' THEN (j #>> '{signal,assessedAtMs}')::bigint END AS assessed_at_ms,
+         CASE WHEN j IS NOT NULL AND jsonb_typeof(j #> '{signal,quoteObservedAtMs}') = 'number' THEN (j #>> '{signal,quoteObservedAtMs}')::bigint END AS quote_observed_at_ms,
+         CASE WHEN j IS NULL THEN NULL
+              WHEN (j #> '{signal,conditions,bars}') = 'true'::jsonb THEN 1::bigint
+              WHEN (j #> '{signal,conditions,bars}') = 'false'::jsonb THEN 0::bigint
+              WHEN jsonb_typeof(j #> '{signal,conditions,bars}') = 'number' THEN (j #>> '{signal,conditions,bars}')::bigint
+              ELSE NULL END AS bars_complete
+    FROM e
+   ORDER BY id ASC`
+
+export const PAPER_OR_RANGE_SUBSCRIBED_PG_SQL = `
+  SELECT symbol, subscribed_at
+    FROM paper.paper_or_range_v1
+   WHERE account_id = $1 AND trade_date = $2`
+
 export interface BarHealthEventRow {
   id: number
   symbol: string | null

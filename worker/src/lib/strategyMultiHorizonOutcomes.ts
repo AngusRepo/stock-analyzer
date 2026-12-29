@@ -424,3 +424,190 @@ export async function materializeStrategyMultiHorizonOutcomes(
   return { asOfDate, referenceRows: references.length, horizons: results,
     summary: `strategy_multi_horizon_outcomes window=${startDate}..${endDate} references=${references.length} ${summary}` }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.canonical_selection_outcomes_v1`:
+//   - worker/src/lib/strategyMultiHorizonOutcomes.ts (954-b5):
+//     MULTI_HORIZON_PERSIST_OUTCOMES_PG_SQL, buildMultiHorizonRetireRejectedOutcomesPgSql
+//   - ml-controller/services/retention_archive.py (retention cold archive/restore)
+//   - worker/src/lib/retentionExactRows.ts (retention hot-window drain)
+//
+// Transaction lock sequence (READ COMMITTED):
+//   1. MULTI_HORIZON_OUTCOMES_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. MULTI_HORIZON_OUTCOMES_ADVISORY_LOCK_PG_SQL
+//      (`learning:canonical_selection_outcomes:<horizon_days>:<label_schema_version>`)
+//   3. For `retireRejectedOutcomes`:
+//      - MULTI_HORIZON_OUTCOMES_ROW_LOCK_DELETE_PG_SQL (`FOR UPDATE` on target outcome row)
+//      - MULTI_HORIZON_OUTCOMES_GUARD_LOCK_REJECTIONS_SHARE_PG_SQL (`FOR SHARE`)
+//      - buildMultiHorizonRetireRejectedOutcomesPgSql()
+//   4. For `persistOutcomes`:
+//      - MULTI_HORIZON_PERSIST_OUTCOMES_PG_SQL
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const MULTI_HORIZON_OUTCOMES_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const MULTI_HORIZON_OUTCOMES_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:canonical_selection_outcomes:' || $1::text || ':' || $2::text, 0))"
+
+export const MULTI_HORIZON_OUTCOMES_ROW_LOCK_DELETE_PG_SQL = `
+SELECT signal_date, symbol, producer_run_id, horizon_days, label_schema_version
+  FROM learning.canonical_selection_outcomes_v1
+ WHERE signal_date = $1
+   AND symbol = $2
+   AND producer_run_id = $3
+   AND horizon_days = $4
+   AND label_schema_version = $5
+ ORDER BY signal_date ASC, symbol ASC, producer_run_id ASC, horizon_days ASC, label_schema_version ASC
+   FOR UPDATE
+`.trim()
+
+export const MULTI_HORIZON_OUTCOMES_GUARD_LOCK_REJECTIONS_SHARE_PG_SQL = `
+SELECT stock_id, price_date, horizon_days, projection_version
+  FROM learning.price_horizon_label_rejections_v2
+ WHERE stock_id = $1
+   AND price_date = $2
+   AND horizon_days = $3
+   AND projection_version = $4
+ ORDER BY stock_id ASC, price_date ASC, horizon_days ASC, projection_version ASC
+   FOR SHARE
+`.trim()
+
+export function buildMultiHorizonCanonicalRunIdsPgSql(hasStartDate: boolean): string {
+  const clauses = ["logical_run_key ILIKE 'screener:%:TW:production:market_screener'"]
+  let idx = 0
+  if (hasStartDate) clauses.push(`substr(logical_run_key, 10, 10) >= $${++idx}`)
+  clauses.push(`substr(logical_run_key, 10, 10) <= $${++idx}`)
+  return `SELECT run_id FROM ops.canonical_run_heads WHERE ${clauses.join(' AND ')}`
+}
+
+export function buildMultiHorizonListReferencesPgSql(
+  contractVersionCount: number,
+  hasStartDate: boolean,
+): string {
+  const n = Math.floor(contractVersionCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_contract_version_count:${contractVersionCount}`)
+  let idx = 1
+  const verPh = Array.from({ length: n }, () => `$${++idx}`).join(', ')
+  const c1 = `$${++idx}`, c2 = `$${++idx}`, c3 = `$${++idx}`
+  const clauses = [
+    'signal_date <= $1',
+    'hard_gate_passed = 1',
+    `feature_contract_version IN (${verPh})`,
+    `(signal_date, symbol, producer_run_id) > (${c1}, ${c2}, ${c3})`,
+  ]
+  if (hasStartDate) clauses.push(`signal_date >= $${++idx}`)
+  return `
+SELECT signal_date, symbol, producer_run_id, stock_id, market_segment, sector, feature_contract_version
+  FROM learning.selection_reference_snapshots_v1
+ WHERE ${clauses.join(' AND ')}
+ ORDER BY signal_date ASC, symbol ASC, producer_run_id ASC
+ LIMIT 500
+`.trim()
+}
+
+export function buildMultiHorizonLoadPriceOutcomesPgSql(stockIdCount: number): string {
+  const n = Math.floor(stockIdCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_stock_id_count:${stockIdCount}`)
+  const idPh = Array.from({ length: n }, (_, i) => `$${i + 2}`).join(', ')
+  const pMin = `$${n + 2}`
+  const pMax = `$${n + 3}`
+  const pVer = `$${n + 4}`
+  return `
+SELECT stock_id, price_date, horizon_days, entry_date, entry_raw_open,
+       entry_adjustment_factor, exit_date, exit_raw_close,
+       exit_adjustment_factor, outcome_known_date
+  FROM learning.price_horizon_labels_v2
+ WHERE horizon_days = $1
+   AND stock_id IN (${idPh})
+   AND price_date >= ${pMin}
+   AND price_date <= ${pMax}
+   AND projection_version = ${pVer}
+`.trim()
+}
+
+export function buildMultiHorizonUnchangedOutcomesPgSql(dateCount: number): string {
+  const n = Math.floor(dateCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_date_count:${dateCount}`)
+  const datePh = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  const pHorizon = `$${n + 1}`
+  const pSchema = `$${n + 2}`
+  return `
+SELECT signal_date, symbol, producer_run_id, ${STORED_OUTCOME_COLUMNS.join(', ')}
+  FROM learning.canonical_selection_outcomes_v1
+ WHERE signal_date IN (${datePh})
+   AND horizon_days = ${pHorizon}
+   AND label_schema_version = ${pSchema}
+`.trim()
+}
+
+export const MULTI_HORIZON_PERSIST_OUTCOMES_PG_SQL = `
+INSERT INTO learning.canonical_selection_outcomes_v1 (
+  signal_date, symbol, producer_run_id, horizon_days, label_schema_version,
+  market_segment, sector, entry_date, exit_date, outcome_known_date,
+  gross_return, transaction_cost_bps, absolute_return_net,
+  benchmark_return_net, benchmark_scope, residual_return_net, cross_section_rank,
+  adjustment_source, reference_contract_version
+)
+SELECT (elem.value ->> 0)::text,
+       (elem.value ->> 1)::text,
+       (elem.value ->> 2)::text,
+       (elem.value ->> 3)::bigint,
+       (elem.value ->> 4)::text,
+       (elem.value ->> 5)::text,
+       (elem.value ->> 6)::text,
+       (elem.value ->> 7)::text,
+       (elem.value ->> 8)::text,
+       (elem.value ->> 9)::text,
+       (elem.value ->> 10)::double precision,
+       (elem.value ->> 11)::double precision,
+       (elem.value ->> 12)::double precision,
+       (elem.value ->> 13)::double precision,
+       (elem.value ->> 14)::text,
+       (elem.value ->> 15)::double precision,
+       (elem.value ->> 16)::double precision,
+       (elem.value ->> 17)::text,
+       (elem.value ->> 18)::text
+  FROM jsonb_array_elements($1::text::jsonb) AS elem(value)
+ON CONFLICT (signal_date, symbol, producer_run_id, horizon_days, label_schema_version) DO UPDATE SET
+  market_segment = EXCLUDED.market_segment,
+  sector = EXCLUDED.sector,
+  entry_date = EXCLUDED.entry_date,
+  exit_date = EXCLUDED.exit_date,
+  outcome_known_date = EXCLUDED.outcome_known_date,
+  gross_return = EXCLUDED.gross_return,
+  transaction_cost_bps = EXCLUDED.transaction_cost_bps,
+  absolute_return_net = EXCLUDED.absolute_return_net,
+  benchmark_return_net = EXCLUDED.benchmark_return_net,
+  benchmark_scope = EXCLUDED.benchmark_scope,
+  residual_return_net = EXCLUDED.residual_return_net,
+  cross_section_rank = EXCLUDED.cross_section_rank,
+  adjustment_source = EXCLUDED.adjustment_source,
+  reference_contract_version = EXCLUDED.reference_contract_version,
+  created_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export function buildMultiHorizonRetireRejectedOutcomesPgSql(
+  rowCount: number,
+  hasReceiptsTable: boolean,
+): string {
+  const n = Math.floor(rowCount)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid_retire_row_count:${rowCount}`)
+  const floorPredicate = hasReceiptsTable
+    ? `\n   AND COALESCE((SELECT RIGHT(MAX(artifact_id), 10) FROM learning.learning_retention_releases_v1 WHERE dataset_id = '${PRICE_HORIZON_V2_FLOOR_DATASET}:released_floor'), '') <= signal_date`
+    : ''
+  let idx = 0
+  const clauses = Array.from({ length: n }, () => {
+    const p1 = `$${++idx}`, p2 = `$${++idx}`, p3 = `$${++idx}`, p4 = `$${++idx}`, p5 = `$${++idx}`
+    const p6 = `$${++idx}`, p7 = `$${++idx}`, p8 = `$${++idx}`, p9 = `$${++idx}`, p10 = `$${++idx}`
+    const p11 = `$${++idx}`, p12 = `$${++idx}`, p13 = `$${++idx}`, p14 = `$${++idx}`
+    return `(signal_date = ${p1} AND symbol = ${p2} AND producer_run_id = ${p3} AND horizon_days = ${p4} AND label_schema_version = ${p5}${floorPredicate}
+   AND EXISTS (SELECT 1 FROM learning.price_horizon_label_rejections_v2 r
+     WHERE r.stock_id = ${p6} AND r.price_date = ${p7} AND r.horizon_days = ${p8} AND r.projection_version = ${p9}
+       AND r.exit_date IS NOT NULL AND r.exit_date <= ${p10})
+   AND NOT EXISTS (SELECT 1 FROM learning.price_horizon_labels_v2 p
+     WHERE p.stock_id = ${p11} AND p.price_date = ${p12} AND p.horizon_days = ${p13} AND p.projection_version = ${p14}))`
+  })
+  return `DELETE FROM learning.canonical_selection_outcomes_v1 WHERE ${clauses.join(' OR ')}`
+}

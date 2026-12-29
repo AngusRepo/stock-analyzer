@@ -7,6 +7,177 @@ import { MARKET_RISK_LATEST_CACHE_KEYS } from './marketRiskMaterialization'
 
 const D1_SAFE_IN_BIND_LIMIT = 90
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared writers across tables written by localMaintenance.ts:
+//   - ops.scheduler_execution_tickets_v1: localMaintenance.ts, premarketReadinessTickets.ts,
+//     schedulerExecutionTickets.ts, active8PremarketWait.ts, maintenanceBacklogDrain.ts,
+//     pipelineL3SealAcceptance.ts, postVerifyTaskCheckpoint.ts, updateOrchestrator.ts,
+//     adminControlRoutes.ts, ml-controller/scripts/plan_future_scheduler_ticket_repair.py
+//   - ops.data_retention_run_items & ops.data_retention_runs: localMaintenance.ts,
+//     retentionRunLedger.ts, retentionColdRestamp.ts, retentionEveningChainGuard.ts,
+//     retentionReleaseReconciliation.ts, ml-controller/scripts/ops_ledger_retention.py,
+//     ml-controller/services/oof_storage_archive.py, ml-controller/routers/walk_forward.py
+//   - core.alert_rules & core.alert_notifications: localMaintenance.ts, worker/src/routes/other.ts
+//     (shares advisory lock key `core:alert_rules:user:<user_id>` with other.ts from Batch 955-b2)
+//   - market.intraday_minute_bars: localMaintenance.ts, s12RuntimeBars.ts
+//   - market.shareholding: localMaintenance.ts (sole writer)
+//   - market.factor_scores: dead legacy schema-mismatched write in runWeeklyICAudit (tracked in
+//     DESIGN_CHANGE_REQUIRED_STATEMENTS; `market.factor_scores` schema has `(stock_id, date, ...)`
+//     not `(feature, ic_mean, ...)`).
+export const LOCAL_MAINT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const O4_TICKET_CLEANUP_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:scheduler_execution_tickets_cleanup', 0))"
+
+export const O4_NOOP_RETENTION_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:data_retention_noop_cleanup', 0))"
+
+export const ALERT_RULES_USER_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))"
+
+export const LOCAL_MAINT_WATCHLIST_STOCKS_PG_SQL =
+  'SELECT id, symbol FROM core.stocks WHERE in_current_watchlist = 1'
+
+export function buildLocalMaintStockPriceCountsPgSql(stockIdCount: number): string {
+  if (!Number.isInteger(stockIdCount) || stockIdCount < 1) {
+    throw new Error(`local_maint_invalid_stock_id_count:${stockIdCount}`)
+  }
+  const marks = Array.from({ length: stockIdCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT stock_id, COUNT(*) AS rows
+        FROM market.stock_prices
+       WHERE stock_id IN (${marks})
+       GROUP BY stock_id`
+}
+
+export const IC_AUDIT_PRICES_PG_SQL =
+  'SELECT date, close, high, low, open, volume FROM market.stock_prices WHERE stock_id = $1 ORDER BY date DESC LIMIT 500'
+
+// Quoted camelCase aliases preserve exact SQLite column names under PostgreSQL identifier folding.
+export const IC_AUDIT_INDICATORS_PG_SQL =
+  `SELECT date, ma5, ma10, ma20, ma60, rsi14, macd_hist AS "macdHist", bb_upper, bb_lower, atr14, plus_di14 AS "plusDi14", minus_di14 AS "minusDi14", adx14, parabolic_sar AS "parabolicSar", cci20, volume_weighted_rsi14 AS "volumeWeightedRsi14", volume_momentum_divergence_13_27_10 AS "volumeMomentumDivergence132710" FROM market.technical_indicators WHERE stock_id = $1 ORDER BY date DESC LIMIT 500`
+
+export const IC_AUDIT_CHIPS_PG_SQL =
+  'SELECT date, foreign_net, trust_net, dealer_net FROM market.chip_data WHERE symbol = $1 ORDER BY date DESC LIMIT 200'
+
+export const DRIFT_CHECK_PRICES_PG_SQL =
+  'SELECT * FROM market.stock_prices WHERE stock_id = $1 ORDER BY date DESC LIMIT 252'
+
+export const DRIFT_CHECK_INDICATORS_PG_SQL =
+  'SELECT * FROM market.technical_indicators WHERE stock_id = $1 ORDER BY date DESC LIMIT 252'
+
+export const DRIFT_CHECK_CHIPS_PG_SQL =
+  'SELECT * FROM market.chip_data WHERE symbol = $1 ORDER BY date DESC LIMIT 252'
+
+/** Standalone row-level FOR UPDATE lock between advisory lock and 45d ticket DELETE (Rule #2). */
+export const O4_TICKET_TERMINAL_45D_ROW_LOCK_PG_SQL = `SELECT ticket_id, legacy_rowid
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE business_date < to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + INTERVAL '8 hours' - INTERVAL '45 days', 'YYYY-MM-DD')
+   AND status IN ('success', 'error', 'skipped', 'blocked')
+ ORDER BY legacy_rowid ASC
+ LIMIT 250
+ FOR UPDATE`
+
+export const O4_TICKET_TERMINAL_45D_PG_SQL = `DELETE FROM ops.scheduler_execution_tickets_v1
+ WHERE legacy_rowid IN (
+   SELECT legacy_rowid FROM ops.scheduler_execution_tickets_v1
+    WHERE business_date < to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + INTERVAL '8 hours' - INTERVAL '45 days', 'YYYY-MM-DD')
+      AND status IN ('success', 'error', 'skipped', 'blocked')
+    ORDER BY legacy_rowid ASC
+    LIMIT 250
+ )
+   AND status IN ('success', 'error', 'skipped', 'blocked')`
+
+/** Standalone row-level FOR UPDATE lock between advisory lock and 400d ticket DELETE (Rule #2). */
+export const O4_TICKET_TERMINAL_400D_ROW_LOCK_PG_SQL = `SELECT ticket_id, legacy_rowid
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE expires_at < to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND status IN ('success', 'error', 'skipped', 'blocked')
+ ORDER BY legacy_rowid ASC
+ FOR UPDATE`
+
+export const O4_TICKET_TERMINAL_400D_PG_SQL = `DELETE FROM ops.scheduler_execution_tickets_v1
+ WHERE expires_at < to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND status IN ('success', 'error', 'skipped', 'blocked')`
+
+// Single JSON parse via sv_compat.json_extract (validates jsonb internally; zero duplicate parsing).
+export const O4_NOOP_ITEMS_SELECT_PG_SQL = `SELECT run_id, dataset_id
+  FROM ops.data_retention_run_items
+ WHERE deleted_rows = 0 AND archived_rows = 0 AND scrubbed_rows = 0
+   AND completed_at < $1
+   AND sv_compat.json_extract(evidence_json, '$.artifact_id') IS NULL
+ ORDER BY completed_at ASC, run_id ASC, dataset_id ASC
+ LIMIT $2`
+
+export const O4_NOOP_ITEM_ROW_LOCK_PG_SQL =
+  'SELECT run_id, dataset_id FROM ops.data_retention_run_items WHERE run_id = $1 AND dataset_id = $2 ORDER BY run_id ASC, dataset_id ASC FOR UPDATE'
+
+export const O4_NOOP_ITEM_DELETE_PG_SQL =
+  'DELETE FROM ops.data_retention_run_items WHERE run_id = $1 AND dataset_id = $2'
+
+export const O4_NOOP_RUNS_SELECT_PG_SQL = `SELECT run_id
+  FROM ops.data_retention_runs
+ WHERE policy_id = $1
+   AND business_date < $2
+   AND status <> 'running'
+   AND deleted_rows = 0 AND archived_rows = 0 AND scrubbed_rows = 0
+   AND NOT EXISTS (SELECT 1 FROM ops.data_retention_run_items i WHERE i.run_id = ops.data_retention_runs.run_id)
+ ORDER BY legacy_rowid ASC
+ LIMIT $3`
+
+export const O4_NOOP_RUN_ROW_LOCK_PG_SQL =
+  'SELECT run_id FROM ops.data_retention_runs WHERE run_id = $1 ORDER BY run_id ASC FOR UPDATE'
+
+export const O4_NOOP_RUN_ITEMS_GUARD_SHARE_PG_SQL =
+  'SELECT 1 FROM ops.data_retention_run_items WHERE run_id = $1 FOR SHARE'
+
+export const O4_NOOP_RUN_DELETE_PG_SQL =
+  'DELETE FROM ops.data_retention_runs WHERE run_id = $1'
+
+export const CLEANUP_ALERT_NOTIFICATIONS_PG_SQL =
+  "DELETE FROM core.alert_notifications WHERE created_at < to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '1 year', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const CLEANUP_INTRADAY_MINUTE_BARS_PG_SQL =
+  "DELETE FROM market.intraday_minute_bars WHERE trade_date < to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '90 days', 'YYYY-MM-DD')"
+
+export const CHECK_ALERTS_SELECT_ACTIVE_PG_SQL =
+  'SELECT a.*, s.symbol, s.market FROM core.alert_rules a JOIN core.stocks s ON a.stock_id = s.id WHERE a.is_active = 1'
+
+export const CHECK_ALERTS_RULE_ROW_LOCK_PG_SQL =
+  'SELECT id, user_id, is_active FROM core.alert_rules WHERE id = $1 ORDER BY id ASC FOR UPDATE'
+
+export const CHECK_ALERTS_DEACTIVATE_RULE_PG_SQL =
+  "UPDATE core.alert_rules SET last_triggered = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), is_active = 0 WHERE id = $1"
+
+export const CHECK_ALERTS_INSERT_NOTIFICATION_PG_SQL = `INSERT INTO core.alert_notifications
+  (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id`
+
+export const SHAREHOLDING_UPSERT_PG_SQL = `INSERT INTO market.shareholding
+  (stock_id, date, total_shares, holder_count, retail_shares, retail_pct, large_holder_shares, large_holder_pct)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (stock_id, date) DO UPDATE SET
+  total_shares = EXCLUDED.total_shares,
+  holder_count = EXCLUDED.holder_count,
+  retail_shares = EXCLUDED.retail_shares,
+  retail_pct = EXCLUDED.retail_pct,
+  large_holder_shares = EXCLUDED.large_holder_shares,
+  large_holder_pct = EXCLUDED.large_holder_pct`
+
+export const BACKUP_D1_SNAPSHOT_PG_SQL_BY_TABLE = {
+  paper_accounts: 'SELECT * FROM paper.paper_accounts',
+  paper_positions: 'SELECT * FROM paper.paper_positions',
+  paper_orders: 'SELECT * FROM paper.paper_orders',
+} as const
+
+export function buildBackupD1SnapshotPgSql(
+  table: 'paper_accounts' | 'paper_positions' | 'paper_orders',
+): string {
+  const sql = BACKUP_D1_SNAPSHOT_PG_SQL_BY_TABLE[table]
+  if (!sql) throw new Error(`backup_d1_snapshot_pg_table_not_allowed:${table}`)
+  return sql
+}
+
 async function selectTopStockByMarketHistory(env: Bindings): Promise<{ id: number; symbol: string } | null> {
   const { results: identities } = await databaseForDataDomain(env, 'core').prepare(`
     SELECT id, symbol FROM stocks WHERE in_current_watchlist=1

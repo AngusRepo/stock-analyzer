@@ -42,8 +42,11 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
+import urllib.error
+import urllib.request
 
 try:
     from .ledger import append_ledger_event as _append_runner_ledger_event
@@ -82,6 +85,7 @@ DEFAULT_WATCHDOG_READY_POLL_INTERVAL_S = 0.25
 DEFAULT_WATCHDOG_DELETE_BACKOFF_S: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 30.0, 60.0)
 MAX_WATCHDOG_DELETE_BACKOFF_S = 60.0
 WATCHDOG_NOTIFY_FAILURE_THRESHOLD = 5
+MAX_WATCHDOG_RUNTIME_S = 30 * 3600  # 108,000 s (30h hard max, matching monthly MAX_VM_WALL_S; Card #992 §5)
 _OWNER_ONLY_MODE = 0o600
 
 
@@ -216,7 +220,7 @@ def _safe_launchd_label(run_key: str, runtime_id: str) -> str:
 
 
 def _send_macos_notification_best_effort(title: str, message: str) -> bool:
-    """Best-effort macOS desktop alert via `osascript` after repeated watchdog delete failures."""
+    """Best-effort macOS desktop alert via `osascript` (secondary channel; NEVER raises or blocks teardown)."""
     if sys.platform != "darwin":
         return False
     safe_title = str(redact_public_api_secrets(title)).replace("\\", "\\\\").replace('"', "'")[:120]
@@ -232,6 +236,231 @@ def _send_macos_notification_best_effort(title: str, message: str) -> bool:
         return proc.returncode == 0
     except Exception:
         return False
+
+
+class WatchdogLaunchdLoadError(RuntimeError):
+    """Raised fail-closed when BOTH `gui/<uid>` and `user/<uid>` LaunchAgent loads fail (Card #992 Mandatory #8)."""
+
+
+def _read_discord_webhook_from_0600_secrets(
+    secrets_config_path: Path | str | None,
+) -> tuple[str | None, tuple[str, ...], str | None]:
+    """Read Discord webhook URL strictly in memory from a `0600` secrets JSON file (never logs/persists URL)."""
+    raw = str(secrets_config_path or "").strip()
+    if not raw:
+        return None, (), None
+    p = Path(raw)
+    try:
+        if p.is_symlink() or not p.is_file():
+            return None, (), "watchdog_secrets_file_missing_or_symlink"
+        if os.name == "posix":
+            st = p.stat()
+            if (st.st_mode & 0o077) != 0:
+                return None, (), f"watchdog_secrets_file_insecure_mode:{oct(st.st_mode & 0o777)}"
+        parsed = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(parsed, Mapping):
+            return None, (), "watchdog_secrets_file_not_object"
+        webhook = str(parsed.get("discord_webhook_url") or "").strip()
+        extra: list[str] = []
+        for key in ("discord_webhook_url", "gcs_models_bucket", "colab_public_api_quota_project"):
+            val = str(parsed.get(key) or "").strip()
+            if val:
+                extra.append(val)
+        if not webhook:
+            return None, tuple(extra), "watchdog_discord_webhook_missing"
+        if not webhook.startswith("https://"):
+            return None, tuple(extra), "watchdog_discord_webhook_invalid_scheme"
+        return webhook, tuple(extra), None
+    except Exception as exc:
+        return None, (), f"watchdog_secrets_read_error:{type(exc).__name__}"
+
+
+def _default_watchdog_http_post(
+    url: str,
+    body_bytes: bytes,
+    headers: Mapping[str, str],
+    timeout_s: float,
+) -> int:
+    req = urllib.request.Request(url, data=body_bytes, headers=dict(headers), method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return int(getattr(resp, "status", 200))
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+
+
+def _post_card_comment_via_gh(
+    issue_number: int,
+    board_repo: str,
+    body: str,
+    *,
+    gh_bin: str = "gh",
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    timeout_s: float = 15.0,
+) -> tuple[bool, str | None]:
+    """Post a redacted comment to the GitHub confirmation card (never raises)."""
+    runner = subprocess_runner or subprocess.run
+    try:
+        proc = runner(
+            [
+                str(gh_bin or "gh"),
+                "issue",
+                "comment",
+                str(int(issue_number)),
+                "-R",
+                str(board_repo).strip(),
+                "--body",
+                str(body),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True, None
+        err = (proc.stderr or proc.stdout or "").strip()[:200]
+        return False, f"gh_comment_rc={proc.returncode}:{err}"
+    except Exception as exc:
+        return False, f"gh_comment_error:{type(exc).__name__}:{exc}"
+
+
+def _post_discord_webhook_stdlib(
+    webhook_url: str,
+    content: str,
+    *,
+    http_post_fn: Callable[[str, bytes, Mapping[str, str], float], int] | None = None,
+    timeout_s: float = 10.0,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[bool, str | None]:
+    """Post a redacted message to Discord webhook via stdlib `urllib` (never raises)."""
+    all_secrets = tuple(dict.fromkeys((webhook_url, *extra_secrets)))
+    safe_content = str(redact_public_api_secrets(content, extra_secrets=all_secrets))[:1950]
+    payload = json.dumps({"content": safe_content}, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "stockvision-r33-colab-watchdog/1.0",
+    }
+    post_fn = http_post_fn or _default_watchdog_http_post
+    try:
+        status = int(post_fn(webhook_url, payload, headers, float(timeout_s)))
+        if 200 <= status < 300:
+            return True, None
+        return False, f"discord_http_status={status}"
+    except Exception as exc:
+        safe_err = str(redact_public_api_secrets(f"{type(exc).__name__}:{exc}", extra_secrets=all_secrets))
+        return False, f"discord_post_error:{safe_err}"
+
+
+def dispatch_watchdog_notification(
+    doc: Mapping[str, Any],
+    title: str,
+    message: str,
+    *,
+    secrets: Sequence[str] = (),
+    card_comment_fn: Callable[[int, str], Any] | None = None,
+    discord_notify_fn: Callable[[str], Any] | None = None,
+    desktop_notify_fn: Callable[[str, str], Any] | None = None,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    http_post_fn: Callable[[str, bytes, Mapping[str, str], float], int] | None = None,
+) -> dict[str, Any]:
+    """Send watchdog notifications via Card comment + Discord (primary), with macOS desktop best-effort secondary.
+
+    Failures in ANY channel (especially macOS desktop `osascript` under headless `r33poller`) NEVER raise
+    and NEVER block teardown, ledger closure, or watchdog disarming (Card #992 Mandatory #8).
+    """
+    webhook_url: str | None = None
+    file_secrets: tuple[str, ...] = ()
+    secrets_read_err: str | None = None
+    if discord_notify_fn is None and doc.get("notification_secrets_config_path"):
+        webhook_url, file_secrets, secrets_read_err = _read_discord_webhook_from_0600_secrets(
+            doc.get("notification_secrets_config_path")
+        )
+
+    all_secrets = tuple(dict.fromkeys((*secrets, *file_secrets)))
+    safe_title = str(redact_public_api_secrets(title, extra_secrets=all_secrets))
+    safe_message = str(redact_public_api_secrets(message, extra_secrets=all_secrets))
+    full_body = f"[R33 Colab Watchdog] {safe_title}：{safe_message}"
+
+    card_sent = False
+    card_error: str | None = None
+    raw_issue = doc.get("notification_card_issue_number")
+    board_repo = str(doc.get("notification_board_repo") or "").strip()
+    gh_bin = str(doc.get("notification_gh_bin") or "gh").strip() or "gh"
+    if card_comment_fn is not None:
+        try:
+            issue_num = int(raw_issue) if raw_issue is not None else 0
+            card_comment_fn(issue_num, full_body)
+            card_sent = True
+        except Exception as exc:
+            card_error = str(
+                redact_public_api_secrets(f"card_callback_error:{type(exc).__name__}:{exc}", extra_secrets=all_secrets)
+            )
+    elif raw_issue is not None and board_repo:
+        try:
+            issue_num = int(raw_issue)
+        except (TypeError, ValueError):
+            card_error = f"invalid_card_issue_number:{raw_issue!r}"
+        else:
+            ok_c, err_c = _post_card_comment_via_gh(
+                issue_num,
+                board_repo,
+                full_body,
+                gh_bin=gh_bin,
+                subprocess_runner=subprocess_runner,
+            )
+            card_sent = ok_c
+            card_error = (
+                str(redact_public_api_secrets(err_c, extra_secrets=all_secrets)) if err_c else None
+            )
+
+    discord_sent = False
+    discord_error: str | None = None
+    if discord_notify_fn is not None:
+        try:
+            discord_notify_fn(full_body)
+            discord_sent = True
+        except Exception as exc:
+            discord_error = str(
+                redact_public_api_secrets(
+                    f"discord_callback_error:{type(exc).__name__}:{exc}",
+                    extra_secrets=all_secrets,
+                )
+            )
+    elif webhook_url:
+        ok_d, err_d = _post_discord_webhook_stdlib(
+            webhook_url,
+            full_body,
+            http_post_fn=http_post_fn,
+            extra_secrets=all_secrets,
+        )
+        discord_sent = ok_d
+        discord_error = (
+            str(redact_public_api_secrets(err_d, extra_secrets=all_secrets)) if err_d else None
+        )
+    elif secrets_read_err:
+        discord_error = secrets_read_err
+
+    desktop_sent = False
+    desktop_error: str | None = None
+    desktop_fn = desktop_notify_fn or _send_macos_notification_best_effort
+    try:
+        res_desktop = desktop_fn(safe_title, safe_message)
+        desktop_sent = bool(res_desktop) if isinstance(res_desktop, bool) else True
+    except Exception as exc:
+        desktop_sent = False
+        desktop_error = str(
+            redact_public_api_secrets(f"desktop_notify_error:{type(exc).__name__}:{exc}", extra_secrets=all_secrets)
+        )
+
+    return {
+        "card_sent": card_sent,
+        "card_error": card_error,
+        "discord_sent": discord_sent,
+        "discord_error": discord_error,
+        "desktop_sent": desktop_sent,
+        "desktop_error": desktop_error,
+    }
 
 
 def _is_pid_alive(pid: int | None) -> bool:
@@ -390,6 +619,101 @@ def _record_watchdog_abuse_block_once(
             pass
 
 
+def _load_launchd_plist_with_fallback(
+    label: str,
+    plist_path: Path,
+    *,
+    uid: int | None = None,
+    launchctl_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Load & kickstart a watchdog LaunchAgent trying `gui/<uid>` first, then `user/<uid>` (Card #992 Mandatory #8).
+
+    Under headless LaunchDaemon (`r33poller` with no GUI session), `gui/<uid>` fails; falling back to
+    `user/<uid>` allows the watchdog LaunchAgent to load reliably. If BOTH fail, raises
+    `WatchdogLaunchdLoadError` fail-closed so the caller refuses to boot!
+    """
+    eff_uid = os.getuid() if uid is None else int(uid)
+    runner = launchctl_runner or subprocess.run
+    failures: list[str] = []
+
+    for domain in (f"gui/{eff_uid}", f"user/{eff_uid}"):
+        service_target = f"{domain}/{label}"
+        try:
+            runner(
+                ["launchctl", "bootout", service_target],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except Exception:
+            pass
+
+        try:
+            boot_proc = runner(
+                ["launchctl", "bootstrap", domain, str(plist_path)],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except Exception as exc:
+            failures.append(f"{domain}:bootstrap_exc={type(exc).__name__}:{exc}")
+            continue
+
+        if boot_proc.returncode != 0:
+            err = (boot_proc.stderr or boot_proc.stdout or "").strip().replace("\n", " ")[:160]
+            failures.append(f"{domain}:bootstrap_rc={boot_proc.returncode}:{err}")
+            continue
+
+        try:
+            kick_proc = runner(
+                ["launchctl", "kickstart", service_target],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except Exception as exc:
+            try:
+                runner(
+                    ["launchctl", "bootout", service_target],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+            failures.append(f"{domain}:kickstart_exc={type(exc).__name__}:{exc}")
+            continue
+
+        if kick_proc.returncode != 0:
+            err = (kick_proc.stderr or kick_proc.stdout or "").strip().replace("\n", " ")[:160]
+            try:
+                runner(
+                    ["launchctl", "bootout", service_target],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+            except Exception:
+                pass
+            failures.append(f"{domain}:kickstart_rc={kick_proc.returncode}:{err}")
+            continue
+
+        return domain
+
+    try:
+        Path(plist_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise WatchdogLaunchdLoadError(
+        f"watchdog_launchd_load_failed:label={label}:attempts={'; '.join(failures)}"
+    )
+
+
 def install_launchd_plist(
     state_path: Path,
     *,
@@ -399,6 +723,9 @@ def install_launchd_plist(
     repo_root: Path | None = None,
     launchd_dir: Path | None = None,
     load_with_launchctl: bool = False,
+    uid: int | None = None,
+    launchctl_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    loaded_domain_out: dict[str, str] | None = None,
 ) -> tuple[str, Path]:
     """Write a zero-secret macOS LaunchAgent plist for reboot catch-up & readiness self-check."""
     label = _safe_launchd_label(run_key, runtime_id)
@@ -423,6 +750,8 @@ def install_launchd_plist(
             "PYTHONPATH": str(cwd_path),
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
         },
+        # Without "Background", `launchctl bootstrap user/<uid>` fails (rc=5) and headless `r33poller` has no watchdog.
+        "LimitLoadToSessionType": ["Aqua", "Background"],
         "RunAtLoad": True,
         "StartInterval": 60,
         "StandardOutPath": str(log_path.resolve()),
@@ -439,32 +768,15 @@ def install_launchd_plist(
     except OSError:
         pass
 
-    if load_with_launchctl and sys.platform == "darwin":
-        try:
-            uid = os.getuid()
-            subprocess.run(
-                ["launchctl", "bootout", f"gui/{uid}/{label}"],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                check=False,
-            )
-            subprocess.run(
-                ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                check=False,
-            )
-            subprocess.run(
-                ["launchctl", "kickstart", f"gui/{uid}/{label}"],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                check=False,
-            )
-        except Exception:
-            pass
+    if load_with_launchctl and (sys.platform == "darwin" or launchctl_runner is not None):
+        loaded_domain = _load_launchd_plist_with_fallback(
+            label,
+            plist_path,
+            uid=uid,
+            launchctl_runner=launchctl_runner,
+        )
+        if loaded_domain_out is not None:
+            loaded_domain_out["domain"] = loaded_domain
     return label, plist_path
 
 
@@ -472,28 +784,107 @@ def uninstall_launchd_plist(
     plist_path: Path | str | None,
     *,
     label: str | None = None,
+    domain: str | None = None,
     unload_with_launchctl: bool = False,
+    uid: int | None = None,
+    launchctl_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> None:
     if not plist_path:
         return
     p = Path(plist_path)
-    if unload_with_launchctl and sys.platform == "darwin":
-        try:
-            uid = os.getuid()
-            target = f"gui/{uid}/{label}" if label else str(p)
-            subprocess.run(
-                ["launchctl", "bootout", target],
-                capture_output=True,
-                text=True,
-                timeout=10.0,
-                check=False,
-            )
-        except Exception:
-            pass
+    if unload_with_launchctl and (sys.platform == "darwin" or launchctl_runner is not None):
+        eff_uid = os.getuid() if uid is None else int(uid)
+        runner = launchctl_runner or subprocess.run
+        if label:
+            if domain:
+                targets = (f"{str(domain).strip()}/{label}",)
+            else:
+                targets = (f"gui/{eff_uid}/{label}", f"user/{eff_uid}/{label}")
+        else:
+            targets = (str(p),)
+        for target in targets:
+            try:
+                runner(
+                    ["launchctl", "bootout", target],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+            except Exception:
+                pass
     try:
         p.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def run_launchd_dry_load_test(
+    *,
+    python_executable: str = sys.executable,
+    repo_root: Path | None = None,
+    launchd_dir: Path | None = None,
+    uid: int | None = None,
+    launchctl_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Repeatable 0-CU LaunchAgent dry-load test (verifies `gui/<uid>` -> `user/<uid>` & always auto-unloads).
+
+    Writes a temporary already-disarmed state JSON so `--reconcile-once` exits immediately with 0 API calls
+    and 0 Keychain reads, loads the plist via `_load_launchd_plist_with_fallback`, and unconditionally
+    `bootout`s and removes the temporary plist in `finally:` (Card #992 Mandatory #8).
+    """
+    label: str | None = None
+    plist_path: Path | None = None
+    domain_box: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="r33-watchdog-dry-load-") as tmp_dir:
+        state_path = Path(tmp_dir) / WATCHDOG_STATE_FILENAME
+        _atomic_write_json_private(
+            state_path,
+            {
+                "schema_version": WATCHDOG_SCHEMA_VERSION,
+                "run_key": "dry-load",
+                "session_name": "dry-load-test",
+                "runtime_id": "dry-load-test",
+                "status": "disarmed",
+                "disarmed": True,
+                "disarmed_reason": "dry_load_test",
+            },
+        )
+        try:
+            label, plist_path = install_launchd_plist(
+                state_path,
+                run_key="dry-load",
+                runtime_id="test",
+                python_executable=python_executable,
+                repo_root=repo_root,
+                launchd_dir=launchd_dir,
+                load_with_launchctl=True,
+                uid=uid,
+                launchctl_runner=launchctl_runner,
+                loaded_domain_out=domain_box,
+            )
+            loaded_domain = domain_box.get("domain")
+            if not loaded_domain:
+                raise WatchdogLaunchdLoadError(
+                    f"watchdog_dry_load_no_domain_loaded:platform={sys.platform}"
+                )
+        finally:
+            if plist_path is not None:
+                uninstall_launchd_plist(
+                    plist_path,
+                    label=label,
+                    domain=domain_box.get("domain"),
+                    unload_with_launchctl=True,
+                    uid=uid,
+                    launchctl_runner=launchctl_runner,
+                )
+    return {
+        "ok": True,
+        "domain": loaded_domain,
+        "label": label,
+        "unloaded": True,
+        "zero_cu": True,
+    }
 
 
 def arm_watchdog_state(
@@ -517,15 +908,20 @@ def arm_watchdog_state(
     boot_confirmed: bool | None = None,
     ambiguous_absence_window_s: float = DEFAULT_AMBIGUOUS_ABSENCE_WINDOW_S,
     ambiguous_poll_interval_s: float = DEFAULT_AMBIGUOUS_POLL_INTERVAL_S,
+    notification_card_issue_number: int | None = None,
+    notification_board_repo: str | None = None,
+    notification_gh_bin: str | None = None,
+    notification_secrets_config_path: Path | str | None = None,
 ) -> Path:
     """Persist armed watchdog target BEFORE sending `POST /v1beta/runtimes` (F1: `boot_attempts_ledger` required)."""
     if boot_attempts_ledger is None or not str(boot_attempts_ledger).strip():
         raise ValueError("boot_attempts_ledger_must_be_non_empty")
     clean_rt_id = validate_runtime_id(runtime_id)
     eff_max_s = float(max_runtime_s)
-    if eff_max_s <= 0.0 or eff_max_s > float(MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S):
+    hard_cap_s = max(float(MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S), float(MAX_WATCHDOG_RUNTIME_S))
+    if eff_max_s <= 0.0 or eff_max_s > hard_cap_s:
         raise ValueError(
-            f"invalid_max_runtime_s:{max_runtime_s!r}:must_be_in_(0,{MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S}]"
+            f"invalid_max_runtime_s:{max_runtime_s!r}:must_be_in_(0,{int(hard_cap_s)}]"
         )
     boot_dt = boot_requested_at_utc.astimezone(timezone.utc)
     boot_epoch = float(boot_dt.timestamp())
@@ -575,6 +971,28 @@ def arm_watchdog_state(
         "block_not_recorded": False,
         "launchd_label": None,
         "launchd_plist_path": None,
+        "launchd_domain": None,
+        "notification_card_issue_number": (
+            int(notification_card_issue_number)
+            if notification_card_issue_number is not None
+            else None
+        ),
+        "notification_board_repo": (
+            str(notification_board_repo).strip()
+            if notification_board_repo is not None and str(notification_board_repo).strip()
+            else None
+        ),
+        "notification_gh_bin": (
+            str(notification_gh_bin).strip()
+            if notification_gh_bin is not None and str(notification_gh_bin).strip()
+            else None
+        ),
+        "notification_secrets_config_path": (
+            str(Path(notification_secrets_config_path))
+            if notification_secrets_config_path is not None and str(notification_secrets_config_path).strip()
+            else None
+        ),
+        "last_notification": None,
     }
     _atomic_write_json_private(target_path, doc)
     return target_path
@@ -621,6 +1039,8 @@ def spawn_detached_watchdog(
     api_client: ColabPublicApiClient | None = None,
     oauth_credentials_json: str | Mapping[str, Any] | None = None,
     quota_project: str | None = None,
+    launchctl_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    uid: int | None = None,
 ) -> int:
     """Launch an independent detached watchdog process that receives credentials ONLY via `stdin=PIPE` (F2)."""
     state_path = Path(state_path).resolve()
@@ -689,17 +1109,41 @@ def spawn_detached_watchdog(
 
     updates: dict[str, Any] = {"watchdog_pid": int(proc.pid)}
     if enable_launchd:
-        label, plist_path = install_launchd_plist(
-            state_path,
-            run_key=str(doc.get("run_key") or ""),
-            runtime_id=str(doc["runtime_id"]),
-            python_executable=python_executable,
-            repo_root=cwd_path,
-            launchd_dir=launchd_dir,
-            load_with_launchctl=load_with_launchctl,
-        )
+        domain_box: dict[str, str] = {}
+        try:
+            label, plist_path = install_launchd_plist(
+                state_path,
+                run_key=str(doc.get("run_key") or ""),
+                runtime_id=str(doc["runtime_id"]),
+                python_executable=python_executable,
+                repo_root=cwd_path,
+                launchd_dir=launchd_dir,
+                load_with_launchctl=load_with_launchctl,
+                uid=uid,
+                launchctl_runner=launchctl_runner,
+                loaded_domain_out=domain_box,
+            )
+        except WatchdogLaunchdLoadError as load_exc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            _update_watchdog_state_fields(
+                state_path,
+                {
+                    "watchdog_pid": int(proc.pid),
+                    "launchagent_ready_error": str(load_exc),
+                },
+            )
+            raise
         updates["launchd_label"] = label
         updates["launchd_plist_path"] = str(plist_path)
+        if domain_box.get("domain"):
+            updates["launchd_domain"] = domain_box["domain"]
     _update_watchdog_state_fields(state_path, updates)
     return int(proc.pid)
 
@@ -771,6 +1215,8 @@ def perform_watchdog_readiness_probe(
     api_client: ColabPublicApiClient | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     notify_fn: Callable[[str, str], Any] | None = None,
+    card_comment_fn: Callable[[int, str], Any] | None = None,
+    discord_notify_fn: Callable[[str], Any] | None = None,
 ) -> bool:
     """Startup self-check: run 0-CU `GET /v1beta/runtimes` and write `*_ready_at` ONLY on success."""
     p = Path(state_path)
@@ -782,7 +1228,19 @@ def perform_watchdog_readiness_probe(
     err_key = "detached_ready_error" if role == "detached" else "launchagent_ready_error"
     client = api_client or _make_forbid_keychain_client(api_base)
     secrets = client.get_secrets_best_effort()
-    notifier = notify_fn or _send_macos_notification_best_effort
+
+    def _probe_notifier(title: str, message: str) -> dict[str, Any]:
+        return dispatch_watchdog_notification(
+            load_watchdog_state(p) or doc,
+            title,
+            message,
+            secrets=secrets,
+            card_comment_fn=card_comment_fn,
+            discord_notify_fn=discord_notify_fn,
+            desktop_notify_fn=notify_fn,
+        )
+
+    notifier = _probe_notifier
     try:
         client.list_runtimes()
     except Exception as exc:
@@ -831,6 +1289,7 @@ def disarm_watchdog_state(
             return doc
         captured["plist_path"] = doc.get("launchd_plist_path")
         captured["label"] = doc.get("launchd_label")
+        captured["domain"] = doc.get("launchd_domain")
         captured["pid"] = doc.get("watchdog_pid")
         doc["disarmed"] = True
         doc["status"] = "disarmed"
@@ -846,13 +1305,16 @@ def disarm_watchdog_state(
 
     plist_path = captured.get("plist_path")
     label = captured.get("label")
+    domain = captured.get("domain")
     pid = captured.get("pid")
 
-    uninstall_launchd_plist(
-        plist_path,
-        label=str(label) if label else None,
-        unload_with_launchctl=unload_with_launchctl,
-    )
+    uninstall_kwargs: dict[str, Any] = {
+        "label": str(label) if label else None,
+        "unload_with_launchctl": unload_with_launchctl,
+    }
+    if domain:
+        uninstall_kwargs["domain"] = str(domain)
+    uninstall_launchd_plist(plist_path, **uninstall_kwargs)
     if isinstance(pid, int) and pid > 0 and pid != os.getpid():
         try:
             os.kill(pid, signal.SIGTERM)
@@ -939,6 +1401,8 @@ def execute_force_delete_for_state(
     monotonic_fn: Callable[[], float] = time.monotonic,
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     notify_fn: Callable[[str, str], Any] | None = None,
+    card_comment_fn: Callable[[int, str], Any] | None = None,
+    discord_notify_fn: Callable[[str], Any] | None = None,
     unload_with_launchctl: bool = False,
 ) -> dict[str, Any]:
     """Execute forced teardown (or F4 10-min continuous absence check for ambiguous unconfirmed boots)."""
@@ -956,7 +1420,19 @@ def execute_force_delete_for_state(
     run_dir_raw = str(doc.get("run_dir") or "").strip()
     run_dir = Path(run_dir_raw) if run_dir_raw else p.parent
 
-    notifier = notify_fn or _send_macos_notification_best_effort
+    def _dispatch_primary_and_desktop(title: str, message: str) -> dict[str, Any]:
+        cur_notify_doc = load_watchdog_state(p) or doc
+        return dispatch_watchdog_notification(
+            cur_notify_doc,
+            title,
+            message,
+            secrets=client.get_secrets_best_effort(),
+            card_comment_fn=card_comment_fn,
+            discord_notify_fn=discord_notify_fn,
+            desktop_notify_fn=notify_fn,
+        )
+
+    notifier = _dispatch_primary_and_desktop
     client = api_client or _make_forbid_keychain_client(api_base)
     secrets = client.get_secrets_best_effort()
     consecutive_failures = int(doc.get("consecutive_delete_failures") or 0)
@@ -1112,7 +1588,7 @@ def execute_force_delete_for_state(
                 pass
 
     triggered_at = now_fn().astimezone(timezone.utc).isoformat()
-    plist_to_uninstall: tuple[Path | str | None, str | None] = (None, None)
+    plist_to_uninstall: tuple[Path | str | None, str | None, str | None] = (None, None, None)
 
     def _finalize_state(cur_state: dict[str, Any]) -> dict[str, Any]:
         nonlocal plist_to_uninstall
@@ -1128,12 +1604,25 @@ def execute_force_delete_for_state(
             plist_to_uninstall = (
                 cur_state.get("launchd_plist_path"),
                 str(cur_state["launchd_label"]) if cur_state.get("launchd_label") else None,
+                str(cur_state["launchd_domain"]) if cur_state.get("launchd_domain") else None,
             )
         else:
             cur_state["status"] = "retrying_delete"
         return cur_state
 
     doc = _mutate_watchdog_state(p, _finalize_state)
+
+    notification_summary: dict[str, Any] | None = None
+    if verified:
+        run_key_label = str(doc.get("run_key") or "").strip() or "unknown"
+        notification_summary = _dispatch_primary_and_desktop(
+            "Watchdog Force-Deleted Colab VM",
+            (
+                f"看守程序已確認關閉 Colab VM（run_key=`{run_key_label}` / runtime=`{runtime_id}` / "
+                f"reason=`{stopped_reason}` / attempts=`{attempts_done}` / at=`{triggered_at}`）。"
+            ),
+        )
+        doc = _update_watchdog_state_fields(p, {"last_notification": notification_summary})
 
     secrets_final = client.get_secrets_best_effort()
     _append_watchdog_event(
@@ -1148,16 +1637,19 @@ def execute_force_delete_for_state(
             "consecutive_failures": consecutive_failures,
             "triggered_at_utc": triggered_at,
             "error": doc["last_error"],
+            "notification": notification_summary,
         },
         extra_secrets=secrets_final,
     )
 
     if verified and plist_to_uninstall[0]:
-        uninstall_launchd_plist(
-            plist_to_uninstall[0],
-            label=plist_to_uninstall[1],
-            unload_with_launchctl=unload_with_launchctl,
-        )
+        un_kwargs: dict[str, Any] = {
+            "label": plist_to_uninstall[1],
+            "unload_with_launchctl": unload_with_launchctl,
+        }
+        if plist_to_uninstall[2]:
+            un_kwargs["domain"] = plist_to_uninstall[2]
+        uninstall_launchd_plist(plist_to_uninstall[0], **un_kwargs)
 
     return {
         "action": "force_deleted" if verified else "force_delete_unverified",
@@ -1167,6 +1659,7 @@ def execute_force_delete_for_state(
         "attempts": attempts_done,
         "consecutive_failures": consecutive_failures,
         "error": doc["last_error"],
+        "notification": notification_summary,
     }
 
 
@@ -1180,6 +1673,8 @@ def run_watchdog_loop(
     monotonic_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     notify_fn: Callable[[str, str], Any] | None = None,
+    card_comment_fn: Callable[[int, str], Any] | None = None,
+    discord_notify_fn: Callable[[str], Any] | None = None,
     pid_alive_fn: Callable[[int | None], bool] = _is_pid_alive,
     max_delete_backoff_s: float = MAX_WATCHDOG_DELETE_BACKOFF_S,
     unload_with_launchctl: bool = False,
@@ -1190,24 +1685,36 @@ def run_watchdog_loop(
     doc0 = load_watchdog_state(p)
     if not doc0 or doc0.get("disarmed") is True or doc0.get("status") in ("disarmed", "triggered_deleted"):
         if doc0 and doc0.get("launchd_plist_path"):
-            uninstall_launchd_plist(
-                doc0.get("launchd_plist_path"),
-                label=str(doc0["launchd_label"]) if doc0.get("launchd_label") else None,
-                unload_with_launchctl=unload_with_launchctl,
-            )
+            un_kw0: dict[str, Any] = {
+                "label": str(doc0["launchd_label"]) if doc0.get("launchd_label") else None,
+                "unload_with_launchctl": unload_with_launchctl,
+            }
+            if doc0.get("launchd_domain"):
+                un_kw0["domain"] = str(doc0["launchd_domain"])
+            uninstall_launchd_plist(doc0.get("launchd_plist_path"), **un_kw0)
         return {"action": "disarmed", "verified": True}
 
     if not skip_startup_probe:
         if reconcile_once:
             if not doc0.get("launchagent_ready_at"):
                 ok_la = perform_watchdog_readiness_probe(
-                    p, role="launchagent", api_client=api_client, notify_fn=notify_fn
+                    p,
+                    role="launchagent",
+                    api_client=api_client,
+                    notify_fn=notify_fn,
+                    card_comment_fn=card_comment_fn,
+                    discord_notify_fn=discord_notify_fn,
                 )
                 if not ok_la and float(time_fn()) < float(doc0.get("deadline_epoch") or 0.0):
                     return {"action": "readiness_failed", "verified": False}
         else:
             ok_det = perform_watchdog_readiness_probe(
-                p, role="detached", api_client=api_client, notify_fn=notify_fn
+                p,
+                role="detached",
+                api_client=api_client,
+                notify_fn=notify_fn,
+                card_comment_fn=card_comment_fn,
+                discord_notify_fn=discord_notify_fn,
             )
             if not ok_det:
                 return {"action": "readiness_failed", "verified": False}
@@ -1222,11 +1729,13 @@ def run_watchdog_loop(
         doc = load_watchdog_state(p)
         if not doc or doc.get("disarmed") is True or doc.get("status") in ("disarmed", "triggered_deleted"):
             if doc and doc.get("launchd_plist_path"):
-                uninstall_launchd_plist(
-                    doc.get("launchd_plist_path"),
-                    label=str(doc["launchd_label"]) if doc.get("launchd_label") else None,
-                    unload_with_launchctl=unload_with_launchctl,
-                )
+                un_kw: dict[str, Any] = {
+                    "label": str(doc["launchd_label"]) if doc.get("launchd_label") else None,
+                    "unload_with_launchctl": unload_with_launchctl,
+                }
+                if doc.get("launchd_domain"):
+                    un_kw["domain"] = str(doc["launchd_domain"])
+                uninstall_launchd_plist(doc.get("launchd_plist_path"), **un_kw)
             return {"action": "disarmed", "verified": True}
 
         deadline_epoch = float(doc.get("deadline_epoch") or 0.0)
@@ -1251,6 +1760,8 @@ def run_watchdog_loop(
                 sleep_fn=sleep_fn,
                 monotonic_fn=monotonic_fn,
                 notify_fn=notify_fn,
+                card_comment_fn=card_comment_fn,
+                discord_notify_fn=discord_notify_fn,
                 unload_with_launchctl=unload_with_launchctl,
             )
 
@@ -1273,6 +1784,9 @@ def reconcile_expired_watchdogs_under_runs_root(
     api_client: ColabPublicApiClient | None = None,
     time_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
+    notify_fn: Callable[[str, str], Any] | None = None,
+    card_comment_fn: Callable[[int, str], Any] | None = None,
+    discord_notify_fn: Callable[[str], Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Sweep armed watchdog state files under `runs_root` (catches Mac reboot/sleep orphans)."""
     root = Path(runs_root)
@@ -1298,6 +1812,9 @@ def reconcile_expired_watchdogs_under_runs_root(
                 api_client=api_client,
                 max_attempts=3,
                 sleep_fn=sleep_fn,
+                notify_fn=notify_fn,
+                card_comment_fn=card_comment_fn,
+                discord_notify_fn=discord_notify_fn,
             )
             results.append(res)
     return results
@@ -1334,7 +1851,23 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Independent Colab Public API runtime force-shutdown watchdog."
     )
-    parser.add_argument("--state-file", type=Path, required=True, help="Path to public_api_watchdog.json")
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help="Path to public_api_watchdog.json (required unless --dry-load-test is set).",
+    )
+    parser.add_argument(
+        "--dry-load-test",
+        action="store_true",
+        help="0-CU repeatable LaunchAgent dry-load test (verifies gui/<uid> -> user/<uid> & auto-unloads).",
+    )
+    parser.add_argument(
+        "--launchd-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for temporary LaunchAgent plist during --dry-load-test.",
+    )
     parser.add_argument(
         "--poll-interval-s",
         type=float,
@@ -1367,6 +1900,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.dry_load_test:
+        try:
+            res_dry = run_launchd_dry_load_test(launchd_dir=args.launchd_dir)
+        except WatchdogLaunchdLoadError as exc:
+            print(json.dumps({"ok": False, "error": str(exc), "zero_cu": True}, sort_keys=True), flush=True)
+            return 2
+        print(json.dumps(res_dry, sort_keys=True), flush=True)
+        return 0
+    if args.state_file is None:
+        print(json.dumps({"action": "error", "error": "--state-file is required"}, sort_keys=True), flush=True)
+        return 2
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
     doc0 = load_watchdog_state(args.state_file)

@@ -334,3 +334,57 @@ export async function inspectDataDomainCutoverReadiness(
     domains: results,
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// Tie-breakers match SQLite `idx_data_domain_parity_latest (domain, table_name, checked_at DESC)`
+// and `idx_data_domain_cutover_probe_latest (domain, checked_at DESC)` + implicit `rowid ASC`.
+export const DATA_DOMAIN_CUTOVER_READINESS_PG_SQL = {
+  loadBackfillCursors: {
+    statementKey: 'ops:read:802a51df76e78cdf',
+    pgSql: `SELECT table_name, status
+  FROM ops.data_domain_backfill_cursors
+ WHERE domain = $1`,
+  },
+  loadFullTableParityChecks: {
+    statementKey: 'ops:read:835d64dca8247f16',
+    pgSql: `SELECT table_name, status, source_count, target_count,
+       source_checksum, target_checksum, checked_at, evidence_json
+  FROM ops.data_domain_parity_checks
+ WHERE domain = $1 AND check_kind = 'full_table'
+ ORDER BY checked_at DESC NULLS LAST, table_name ASC, legacy_rowid ASC`,
+  },
+  countPendingProjectionOutbox: {
+    statementKey: 'ops:read:2528e1d47755ab95',
+    pgSql: `SELECT COUNT(*) AS count
+  FROM ops.domain_projection_outbox
+ WHERE (source_domain = $1 OR target_domain = $2) AND status <> 'published'`,
+  },
+  countErrorProjectionOutbox: {
+    statementKey: 'ops:read:ee84cd3e69539333',
+    pgSql: `SELECT COUNT(*) AS count
+  FROM ops.domain_projection_outbox
+ WHERE (source_domain = $1 OR target_domain = $2) AND status = 'error'`,
+  },
+  loadCutoverState: {
+    statementKey: 'ops:read:366ed9ad3f96ef68',
+    pgSql: `SELECT status, source_row_count, target_row_count,
+       source_checksum, target_checksum, parity_checked_at
+  FROM ops.data_domain_cutovers
+ WHERE domain = $1`,
+  },
+  loadLatestCutoverProbeReceipt: {
+    statementKey: 'ops:read:fb6269029caab6a8',
+    pgSql: `SELECT source_epoch, parity_checked_at, read_write_readback_passed,
+       rollback_restore_passed, status, checked_at
+  FROM ops.data_domain_cutover_probe_receipts
+ WHERE domain = $1
+ ORDER BY checked_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 1`,
+  },
+  loadWriterEpoch: {
+    statementKey: 'ops:read:04560053cabd125b',
+    pgSql: `SELECT epoch, writer_state
+  FROM ops.data_domain_writer_epochs
+ WHERE domain = $1`,
+  },
+} as const

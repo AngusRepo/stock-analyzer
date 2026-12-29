@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import {
   RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
   RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS,
+  resolveRetentionArchiveSourceTable,
+  resolveRetentionRestoreSchemaSql,
   retentionHotDrainSettings,
 } from './retentionHotWindowDrain'
 import { retentionR2PolicyConfig } from './retentionArchiveOnly'
@@ -266,4 +268,27 @@ test('Card #655 HC-15: research_runs_v1 dry-run blocks strategy_mining_runs with
   const otherDatasets = result.policies[0].datasets.filter((d) => d.dataset_id !== 'strategy_mining_runs')
   assert.equal(otherDatasets.length, 5)
   assert.ok(otherDatasets.every((d) => d.status !== 'blocked' && d.status !== 'error'))
+})
+
+test('Card #983: resolveRetentionArchiveSourceTable resolves shared physical table for tw_business_indicators (D1 & PG)', () => {
+  const marketShort = retentionR2PolicyConfig('market_short_hot_v1')
+  assert(marketShort)
+  const daily = marketShort.sources.find((s) => s.datasetId === 'canonical_regime_context_daily')
+  const biz = marketShort.sources.find((s) => s.datasetId === 'canonical_regime_context_tw_business_indicators')
+  assert(daily && biz)
+  assert.equal(resolveRetentionArchiveSourceTable(daily), 'canonical_regime_context_daily')
+  assert.equal(resolveRetentionArchiveSourceTable(biz), 'canonical_regime_context_daily')
+  assert.equal(
+    resolveRetentionArchiveSourceTable({ ...biz, deleteTable: 'canonical_regime_context_daily' }),
+    'canonical_regime_context_daily',
+  )
+  assert.match(
+    resolveRetentionRestoreSchemaSql('market', resolveRetentionArchiveSourceTable(biz)),
+    /^CREATE TABLE canonical_regime_context_daily \(/,
+  )
+  assert.throws(
+    () => resolveRetentionArchiveSourceTable({ datasetId: 'bad', fromSql: 'a JOIN b ON a.id=b.id' }),
+    /retention_restore_source_table_missing:bad/,
+  )
+  assert.match(implementation, /source_table:\s*sourceTable/)
 })

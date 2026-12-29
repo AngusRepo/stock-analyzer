@@ -48,11 +48,12 @@ const RETENTION_DAYS: Record<RetentionClass, number | null> = {
   incident_pinned: null,
 }
 
+// Display table of primary storage-lifecycle schedules (Asia/Taipei).
+// Authoritative source of truth is infra/gcp-scheduler-jobs.json;
+// row-by-row parity is enforced by artifactLifecycleScheduleContract.test.ts.
 export const STORAGE_LIFECYCLE_SCHEDULE = [
-  { task: 'legacy-hot-data-retirement', cron: '10 1-5 * * *', timezone: 'Asia/Taipei' },
-  { task: 'legacy-strategy-evidence-migration', cron: '50 1-5 * * *', timezone: 'Asia/Taipei' },
   { task: 'audit-json-retention', cron: '*/15 1-6 * * *', timezone: 'Asia/Taipei' },
-  { task: 'retention-archive-only', cron: '37,52 2-6 * * *', timezone: 'Asia/Taipei' },
+  { task: 'retention-archive-only', cron: '7,22,37,52 2-6 * * *', timezone: 'Asia/Taipei' },
   { task: 'retention-hot-window-drain', cron: '35 2 * * *', timezone: 'Asia/Taipei' },
   { task: 'artifact-reconcile', cron: '5 2 * * *', timezone: 'Asia/Taipei' },
   { task: 'r2-retention-sweep', cron: '40 2-5 * * *', timezone: 'Asia/Taipei' },
@@ -60,7 +61,7 @@ export const STORAGE_LIFECYCLE_SCHEDULE = [
   { task: 'storage-health-check', cron: '45 6 * * *', timezone: 'Asia/Taipei' },
   { task: 'learning-retention-readiness', cron: '20 2 * * *', timezone: 'Asia/Taipei' },
   { task: 'storage-integrity-audit', cron: '30 3 * * 0', timezone: 'Asia/Taipei' },
-  { task: 'weekly-cleanup-v2', cron: '0 4 * * 0', timezone: 'Asia/Taipei' },
+  { task: 'weekly-cleanup', cron: '0 4 * * 0', timezone: 'Asia/Taipei' },
   { task: 'storage-capacity-report', cron: '55 6 * * *', timezone: 'Asia/Taipei' },
 ] as const
 
@@ -1012,3 +1013,667 @@ export async function runCleanupDlqReplay(
   }
   return { candidates: (results ?? []).length, resolved, blocked }
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native SQL constants, builders & standalone advisory/row locks
+// (SPEC concurrency rules #2-#5; D1 runtime untouched).
+//
+// Shared writers across batches:
+//   - `ops.artifact_hard_references` & `ops.run_artifacts.hard_ref_count`:
+//       * `worker/src/lib/allocatorEvFeatureArchive.ts` (956-b2, PR #928): `releaseArtifactHardReference` + `recomputeArtifactHardRefCount`
+//       * `worker/src/lib/artifactLifecycle.ts` (956-ng): `retainArtifactHardReference`, `releaseArtifactHardReferencesByOwner`, `promoteCanonicalRun`,
+//         `writeEvidenceArtifact` (`checkDeletionClaimBeforeWrite` + `upsertRunArtifactManifest`)
+//       * `worker/src/lib/artifactExpiry.ts` (956-ng): `insertDeletionClaim`, `markPayloadDeleted`, `markDeletionClaimDone`
+//       * `worker/src/lib/retentionColdRestamp.ts` (956-b3, PR #934) & `worker/src/lib/retentionOrphanArchives.ts` (956-b4, PR #944): `run_artifacts` writers
+//     ALL writers/guards touching `artifact_hard_references` / `hard_ref_count` / `artifact_deletion_claims_v1`
+//     MUST share `ops:artifact_hard_ref:<artifact_id>` byte-for-byte!
+//   - `ops.canonical_run_heads`: `worker/src/lib/artifactLifecycle.ts` (sole writer; serialized via `ops:canonical_run_head:<logical_run_key>`).
+//   - `ops.pipeline_runs`: `worker/src/lib/artifactLifecycle.ts`, `worker/src/lib/marketScreener.ts`.
+//   - `ops.artifact_d1_scrub_queue`: `worker/src/lib/artifactLifecycle.ts`, `worker/src/lib/legacyEvidenceMigration.ts` (956-b4, PR #944).
+//   - `ops.artifact_cleanup_dlq`: `worker/src/lib/artifactLifecycle.ts` (sole writer).
+//   - `ops.screener_funnel_runs`, `ops.screener_funnel_items`, `learning.strategy_decision_log`, `paper.paper_execution_events`:
+//     bounded scrub updates by single PK (`SCRUB_TARGETS` allowlist).
+//
+// Deadlock-free lock acquisition order:
+//   1. `ARTIFACT_LIFECYCLE_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+//   2. `CANONICAL_RUN_HEAD_LOCK_PG_SQL` (`ops:canonical_run_head:<logical_run_key>`) — when promoting canonical run
+//   3. `ARTIFACT_HARD_REF_LOCK_PG_SQL` (`ops:artifact_hard_ref:<artifact_id>`) — ALWAYS in sorted ascending `artifact_id` order
+//   4. Standalone `FOR SHARE` guard selects / `FOR UPDATE` row locks before mutation statements.
+//
+// `writeEvidenceArtifact` transaction (after the R2 put + readback): 1 -> 3 -> `checkDeletionClaimBeforeWrite` again
+// -> `upsertRunArtifactManifest`. The check before the R2 put stays, but it does not replace this one: the
+// `artifact_delete_no_republish_v1` trigger cannot see a claim that another connection has not committed yet.
+// `promoteCanonicalRun` transaction: 1 -> 2 -> `readCanonicalRunHeadForPromote` -> 3 for {new, previous} artifact
+// -> 4 -> writes. The head must be read after lock 2.
+export const ARTIFACT_LIFECYCLE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const ARTIFACT_HARD_REF_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))"
+export const CANONICAL_RUN_HEAD_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:canonical_run_head:' || $1::text, 0))"
+export const ARTIFACT_LIFECYCLE_HARD_REF_OWNER_ROW_LOCK_PG_SQL = `SELECT artifact_id
+  FROM ops.artifact_hard_references
+ WHERE owner_type = $1
+   AND owner_id = $2
+   AND active = 1
+ ORDER BY artifact_id ASC
+   FOR UPDATE`
+export const ARTIFACT_LIFECYCLE_RUN_GUARD_FOR_SHARE_PG_SQL = `SELECT status
+  FROM ops.pipeline_runs
+ WHERE run_id = $1
+   AND logical_run_key = $2
+   FOR SHARE`
+export const ARTIFACT_LIFECYCLE_ARTIFACT_GUARD_FOR_SHARE_PG_SQL = `SELECT status, checksum_verified_at
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1
+   FOR SHARE`
+
+export function buildRunArtifactIntegrityAuditPgSql(includeBlocked: boolean): string {
+  const statuses = includeBlocked
+    ? "('ready', 'validating', 'integrity_blocked')"
+    : "('ready', 'validating')"
+  // Tie-breaker matches SQLite `idx_run_artifacts_retention(status, retain_until, pinned, legal_hold, hard_ref_count)` + rowid ASC.
+  return `SELECT artifact_id, r2_key, checksum, status
+  FROM ops.run_artifacts
+ WHERE status IN ${statuses}
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.artifact_deletion_claims_v1 c
+      WHERE c.artifact_id = ops.run_artifacts.artifact_id
+   )
+   AND payload_deleted_at IS NULL
+ ORDER BY CASE WHEN checksum_verified_at IS NULL THEN 0 ELSE 1 END ASC,
+          updated_at ASC,
+          status ASC,
+          retain_until ASC NULLS FIRST,
+          pinned ASC,
+          legal_hold ASC,
+          hard_ref_count ASC,
+          legacy_rowid ASC
+ LIMIT $1`
+}
+
+export function buildSelectD1EvidenceScrubRowsPgSql(status: 'failed' | 'pending'): string {
+  if (status !== 'failed' && status !== 'pending') {
+    throw new Error(`artifact_lifecycle_pg_invalid_scrub_status:${String(status)}`)
+  }
+  // Tie-breaker matches SQLite `idx_artifact_d1_scrub_queue_status(status, next_attempt_at, created_at)` + rowid ASC.
+  if (status === 'failed') {
+    return `SELECT q.scrub_id, q.artifact_id, q.target_table, q.target_pk_column,
+       q.target_pk_value, q.target_column, q.replacement_json,
+       a.status AS artifact_status, a.checksum_verified_at
+  FROM ops.artifact_d1_scrub_queue q
+  LEFT JOIN ops.run_artifacts a ON a.artifact_id = q.artifact_id
+ WHERE q.status = 'failed'
+   AND q.next_attempt_at <= $1
+ ORDER BY q.next_attempt_at ASC NULLS FIRST, q.created_at ASC, q.legacy_rowid ASC
+ LIMIT $2`
+  }
+  return `SELECT q.scrub_id, q.artifact_id, q.target_table, q.target_pk_column,
+       q.target_pk_value, q.target_column, q.replacement_json,
+       a.status AS artifact_status, a.checksum_verified_at
+  FROM ops.artifact_d1_scrub_queue q
+  LEFT JOIN ops.run_artifacts a ON a.artifact_id = q.artifact_id
+ WHERE q.status = 'pending'
+   AND q.next_attempt_at IS NULL
+ ORDER BY q.created_at ASC, q.legacy_rowid ASC
+ LIMIT $1`
+}
+
+const PG_SCRUB_TARGET_SPEC: Record<
+  string,
+  { domain: 'learning' | 'ops' | 'paper'; pgSql: string }
+> = {
+  'strategy_decision_log:decision_id:context_json': {
+    domain: 'learning',
+    pgSql: `UPDATE learning.strategy_decision_log
+   SET context_json = $1
+ WHERE decision_id = $2`,
+  },
+  'strategy_decision_log:decision_id:evidence_json': {
+    domain: 'learning',
+    pgSql: `UPDATE learning.strategy_decision_log
+   SET evidence_json = $1
+ WHERE decision_id = $2`,
+  },
+  'screener_funnel_runs:run_id:metadata': {
+    domain: 'ops',
+    pgSql: `UPDATE ops.screener_funnel_runs
+   SET metadata = $1
+ WHERE run_id = $2`,
+  },
+  'screener_funnel_runs:run_id:debug_log': {
+    domain: 'ops',
+    pgSql: `UPDATE ops.screener_funnel_runs
+   SET debug_log = $1
+ WHERE run_id = $2`,
+  },
+  'screener_funnel_items:id:evidence': {
+    domain: 'ops',
+    pgSql: `UPDATE ops.screener_funnel_items
+   SET evidence = $1
+ WHERE id = $2::bigint`,
+  },
+  'paper_execution_events:id:detail_json': {
+    domain: 'paper',
+    pgSql: `UPDATE paper.paper_execution_events
+   SET detail_json = $1
+ WHERE id = $2::bigint`,
+  },
+}
+
+export function buildScrubTargetUpdatePgSql(
+  targetTable: string,
+  targetPkColumn: string,
+  targetColumn: string,
+): { domain: 'learning' | 'ops' | 'paper'; pgSql: string } {
+  const key = `${targetTable}:${targetPkColumn}:${targetColumn}`
+  const spec = PG_SCRUB_TARGET_SPEC[key]
+  if (!spec) {
+    throw new Error(`unsafe_or_unverified_scrub_target:${key}`)
+  }
+  return spec
+}
+
+export const ARTIFACT_LIFECYCLE_PG_SQL = {
+  retainHardReferenceUpsert: {
+    statementKey: 'ops:write:0b0c0509d3b78d2c',
+    pgSql: `INSERT INTO ops.artifact_hard_references (
+  reference_id, artifact_id, owner_type, owner_id, active,
+  created_at, released_at, updated_at
+) VALUES (
+  $1, $2, $3, $4, 1,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  NULL,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (owner_type, owner_id, artifact_id) DO UPDATE SET
+  active = 1,
+  released_at = NULL,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  retainHardReferenceRecomputeCount: {
+    statementKey: 'ops:write:87bdfa63118bde0b',
+    pgSql: `UPDATE ops.run_artifacts
+   SET hard_ref_count = (
+         SELECT COUNT(*)::bigint
+           FROM ops.artifact_hard_references r
+          WHERE r.artifact_id = ops.run_artifacts.artifact_id
+            AND r.active = 1
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1`,
+  },
+  listActiveHardReferenceArtifactIdsByOwner: {
+    statementKey: 'ops:read:6b50b348c695a0d3',
+    pgSql: `SELECT DISTINCT artifact_id
+  FROM ops.artifact_hard_references
+ WHERE owner_type = $1
+   AND owner_id = $2
+   AND active = 1
+ ORDER BY artifact_id ASC`,
+  },
+  releaseHardReferencesByOwnerUpdate: {
+    statementKey: 'ops:write:ec4ee3825363e906',
+    pgSql: `UPDATE ops.artifact_hard_references
+   SET active = 0,
+       released_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE owner_type = $1
+   AND owner_id = $2
+   AND active = 1`,
+  },
+  releaseHardReferencesByOwnerRecomputeCount: {
+    statementKey: 'ops:write:766511ea539f6687',
+    pgSql: `UPDATE ops.run_artifacts
+   SET hard_ref_count = (
+         SELECT COUNT(*)::bigint
+           FROM ops.artifact_hard_references r
+          WHERE r.artifact_id = ops.run_artifacts.artifact_id
+            AND r.active = 1
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1`,
+  },
+  checkDeletionClaimBeforeWrite: {
+    statementKey: 'ops:read:a0237677a87f0c0d',
+    pgSql: `SELECT status
+  FROM ops.artifact_deletion_claims_v1
+ WHERE artifact_id = $1
+    OR r2_key = $2
+ ORDER BY CASE WHEN artifact_id = $1 THEN 0 ELSE 1 END ASC, legacy_rowid ASC`,
+  },
+  upsertRunArtifactManifest: {
+    statementKey: 'ops:write:f1db77a0171f388a',
+    pgSql: `INSERT INTO ops.run_artifacts (
+  artifact_id, retention_class, status, domain, business_date,
+  producer_run_id, canonical_run_id, r2_key, checksum, schema_version,
+  row_count, byte_size, created_at, retain_until, pinned, legal_hold,
+  hard_ref_count, checksum_verified_at, metadata_json, updated_at
+) VALUES (
+  $1, $2, 'ready', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, 0, 0, $14, $15,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (artifact_id) DO UPDATE SET
+  retention_class = EXCLUDED.retention_class,
+  status = 'ready',
+  domain = EXCLUDED.domain,
+  business_date = EXCLUDED.business_date,
+  producer_run_id = EXCLUDED.producer_run_id,
+  canonical_run_id = COALESCE(EXCLUDED.canonical_run_id, ops.run_artifacts.canonical_run_id),
+  r2_key = EXCLUDED.r2_key,
+  checksum = EXCLUDED.checksum,
+  schema_version = EXCLUDED.schema_version,
+  row_count = EXCLUDED.row_count,
+  byte_size = EXCLUDED.byte_size,
+  retain_until = EXCLUDED.retain_until,
+  checksum_verified_at = EXCLUDED.checksum_verified_at,
+  payload_deleted_at = NULL,
+  metadata_json = EXCLUDED.metadata_json,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  findReusablePipelineRun: {
+    statementKey: 'ops:read:4dc057b0b51fb452',
+    pgSql: `SELECT run_id
+  FROM ops.pipeline_runs
+ WHERE logical_run_key = $1
+   AND input_fingerprint = $2
+   AND code_version = $3
+   AND config_version = $4
+   AND status IN ('ready', 'canonical', 'superseded', 'reused')
+ ORDER BY updated_at DESC, legacy_rowid ASC
+ LIMIT 1`,
+  },
+  upsertPipelineRun: {
+    statementKey: 'ops:write:e11bb2294b5c2ba1',
+    pgSql: `INSERT INTO ops.pipeline_runs (
+  run_id, logical_run_key, domain, business_date, market, mode, stage,
+  status, input_fingerprint, code_version, config_version,
+  reused_from_run_id, parent_run_ids_json, updated_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (run_id) DO UPDATE SET
+  logical_run_key = EXCLUDED.logical_run_key,
+  domain = EXCLUDED.domain,
+  business_date = EXCLUDED.business_date,
+  market = EXCLUDED.market,
+  mode = EXCLUDED.mode,
+  stage = EXCLUDED.stage,
+  status = EXCLUDED.status,
+  input_fingerprint = EXCLUDED.input_fingerprint,
+  code_version = EXCLUDED.code_version,
+  config_version = EXCLUDED.config_version,
+  reused_from_run_id = EXCLUDED.reused_from_run_id,
+  parent_run_ids_json = EXCLUDED.parent_run_ids_json,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  readPipelineRunForPromote: {
+    statementKey: 'ops:read:dfb3b60459757ba0',
+    pgSql: `SELECT status
+  FROM ops.pipeline_runs
+ WHERE run_id = $1
+   AND logical_run_key = $2
+ LIMIT 1`,
+  },
+  readRunArtifactForPromote: {
+    statementKey: 'ops:read:9c33ac6f99f3b0cc',
+    pgSql: `SELECT status, checksum_verified_at
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1
+ LIMIT 1`,
+  },
+  readCanonicalRunHeadForPromote: {
+    statementKey: 'ops:read:d5093e3200220151',
+    pgSql: `SELECT h.run_id, p.artifact_id
+  FROM ops.canonical_run_heads h
+  LEFT JOIN ops.pipeline_runs p ON p.run_id = h.run_id
+ WHERE h.logical_run_key = $1
+ LIMIT 1`,
+  },
+  supersedePreviousCanonicalRun: {
+    statementKey: 'ops:write:b4f0af9053fa8972',
+    pgSql: `UPDATE ops.pipeline_runs
+   SET status = 'superseded',
+       superseded_at = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE run_id = $2
+   AND status = 'canonical'`,
+  },
+  markPipelineRunCanonical: {
+    statementKey: 'ops:write:76943b2947c1eca6',
+    pgSql: `UPDATE ops.pipeline_runs
+   SET status = 'canonical',
+       artifact_id = $1,
+       supersedes_run_id = $2,
+       canonical_at = $3,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE run_id = $4`,
+  },
+  upsertCanonicalRunHead: {
+    statementKey: 'ops:write:b11419d55b66b962',
+    pgSql: `INSERT INTO ops.canonical_run_heads (
+  logical_run_key, run_id, previous_run_id, promoted_at, updated_at
+) VALUES (
+  $1, $2, $3, $4,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (logical_run_key) DO UPDATE SET
+  run_id = EXCLUDED.run_id,
+  previous_run_id = EXCLUDED.previous_run_id,
+  promoted_at = EXCLUDED.promoted_at,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  retainCanonicalHeadHardReference: {
+    statementKey: 'ops:write:b3029d4383a247f3',
+    pgSql: `INSERT INTO ops.artifact_hard_references (
+  reference_id, artifact_id, owner_type, owner_id, active,
+  created_at, released_at, updated_at
+) VALUES (
+  $1, $2, 'canonical_run_head', $3, 1,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  NULL,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (owner_type, owner_id, artifact_id) DO UPDATE SET
+  active = 1,
+  released_at = NULL,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  promoteRecomputeNewArtifactHardRefCount: {
+    statementKey: 'ops:write:5708ad0d579bdb54',
+    pgSql: `UPDATE ops.run_artifacts
+   SET hard_ref_count = (
+         SELECT COUNT(*)::bigint
+           FROM ops.artifact_hard_references r
+          WHERE r.artifact_id = ops.run_artifacts.artifact_id
+            AND r.active = 1
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1`,
+  },
+  releasePreviousCanonicalHeadHardReference: {
+    statementKey: 'ops:write:7e4be7ce876a7c27',
+    pgSql: `UPDATE ops.artifact_hard_references
+   SET active = 0,
+       released_at = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE owner_type = 'canonical_run_head'
+   AND owner_id = $2
+   AND artifact_id = $3
+   AND active = 1`,
+  },
+  promoteRecomputePreviousArtifactHardRefCount: {
+    statementKey: 'ops:write:183bfbeeabca91b9',
+    pgSql: `UPDATE ops.run_artifacts
+   SET hard_ref_count = (
+         SELECT COUNT(*)::bigint
+           FROM ops.artifact_hard_references r
+          WHERE r.artifact_id = ops.run_artifacts.artifact_id
+            AND r.active = 1
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1`,
+  },
+  markArtifactIntegrityBlockedMissing: {
+    statementKey: 'ops:write:70e54f1d3fab2842',
+    pgSql: `UPDATE ops.run_artifacts
+   SET status = 'integrity_blocked',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1
+   AND status <> 'payload_deleted'`,
+  },
+  markArtifactIntegrityBlockedMismatch: {
+    statementKey: 'ops:write:d931917eb0802b4f',
+    pgSql: `UPDATE ops.run_artifacts
+   SET status = 'integrity_blocked',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1
+   AND status <> 'payload_deleted'`,
+  },
+  markArtifactVerifiedReady: {
+    statementKey: 'ops:write:7453624563ba56ac',
+    pgSql: `UPDATE ops.run_artifacts
+   SET status = 'ready',
+       checksum_verified_at = COALESCE(
+         checksum_verified_at,
+         to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1
+   AND status IN ('ready', 'validating', 'integrity_blocked')`,
+  },
+  markScrubQueueIntegrityBlocked: {
+    statementKey: 'ops:write:573d187cf310d6df',
+    pgSql: `UPDATE ops.artifact_d1_scrub_queue
+   SET status = 'integrity_blocked',
+       last_error = $1,
+       attempts = attempts + 1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE scrub_id = $2`,
+  },
+  markScrubQueueComplete: {
+    statementKey: 'ops:write:07878c186e17a55e',
+    pgSql: `UPDATE ops.artifact_d1_scrub_queue
+   SET status = 'complete',
+       last_error = NULL,
+       attempts = attempts + 1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE scrub_id = $1`,
+  },
+  markScrubQueueFailedWithBackoff: {
+    statementKey: 'ops:write:ffa005fad73082e1',
+    pgSql: `UPDATE ops.artifact_d1_scrub_queue
+   SET status = 'failed',
+       last_error = $1,
+       attempts = attempts + 1,
+       next_attempt_at = to_char(
+         date_trunc('second', statement_timestamp() AT TIME ZONE 'UTC') + make_interval(
+           mins => LEAST(
+             60::bigint,
+             CASE WHEN attempts < 0 THEN 0::bigint ELSE (1::bigint << LEAST(attempts, 5)::integer) END
+           )::integer
+         ),
+         'YYYY-MM-DD HH24:MI:SS'
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE scrub_id = $2`,
+  },
+  findArtifactManifestByR2Key: {
+    statementKey: 'ops:read:de17b1f691c841a6',
+    pgSql: `SELECT artifact_id
+  FROM ops.run_artifacts
+ WHERE r2_key = $1
+ LIMIT 1`,
+  },
+  healthCheckRunArtifactCounts: {
+    statementKey: 'ops:read:981988ab9fa44b50',
+    pgSql: `SELECT
+  SUM(CASE WHEN status = 'integrity_blocked' THEN 1 ELSE 0 END)::bigint AS integrity_blocked,
+  SUM(CASE WHEN status IN ('writing', 'validating')
+            AND created_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '24 hours', 'YYYY-MM-DD HH24:MI:SS')
+           THEN 1 ELSE 0 END)::bigint AS cleanup_backlog_over_24h
+  FROM ops.run_artifacts`,
+  },
+  healthCheckDlqPendingCount: {
+    statementKey: 'ops:read:0ce931fb52e2e362',
+    pgSql: `SELECT COUNT(*)::bigint AS count
+  FROM ops.artifact_cleanup_dlq
+ WHERE status IN ('pending', 'running', 'blocked')`,
+  },
+  healthCheckAllocatorSnapshots: {
+    statementKey: 'learning:read:883a2fe3eb793b7a',
+    pgSql: `SELECT COUNT(*)::bigint AS row_count,
+       COUNT(DISTINCT snapshot_date)::bigint AS date_count
+  FROM learning.allocator_ev_feature_snapshots
+ WHERE snapshot_source = 'allocator_ev_asof_backfill_v2'
+   AND as_of_guard IS NOT NULL
+   AND char_length(btrim(as_of_guard)) > 0`,
+  },
+  healthCheckAllocatorSnapshotLifecycle: {
+    statementKey: 'learning:read:ab1aee002975f66e',
+    pgSql: `SELECT
+  SUM(CASE WHEN status = 'writing'
+            AND updated_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '2 hours', 'YYYY-MM-DD HH24:MI:SS')
+           THEN 1 ELSE 0 END)::bigint AS incomplete_runs,
+  (SELECT COUNT(*)::bigint
+     FROM learning.allocator_ev_feature_snapshot_staging s
+     JOIN learning.allocator_ev_snapshot_runs r ON r.run_id = s.run_id
+    WHERE r.status IN ('writing', 'failed')
+      AND r.updated_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '7 days', 'YYYY-MM-DD HH24:MI:SS')) AS staging_orphans
+  FROM learning.allocator_ev_snapshot_runs`,
+  },
+  healthCheckHardRefDriftCount: {
+    statementKey: 'ops:read:7f7121aa2f5610ea',
+    pgSql: `SELECT COUNT(*)::bigint AS drift_count
+  FROM ops.run_artifacts a
+ WHERE a.hard_ref_count <> (
+   SELECT COUNT(*)::bigint
+     FROM ops.artifact_hard_references r
+    WHERE r.artifact_id = a.artifact_id
+      AND r.active = 1
+ )`,
+  },
+  healthCheckHardRefReachability: {
+    statementKey: 'ops:read:0e72233f87c492f2',
+    pgSql: `SELECT COUNT(*)::bigint AS active_references,
+       SUM(CASE WHEN a.artifact_id IS NULL THEN 1 ELSE 0 END)::bigint AS true_orphan_references
+  FROM ops.artifact_hard_references r
+  LEFT JOIN ops.run_artifacts a ON a.artifact_id = r.artifact_id
+ WHERE r.active = 1`,
+  },
+  healthCheckHardRefOrphanIds: {
+    statementKey: 'ops:read:3a22aef7c633ee83',
+    pgSql: `SELECT DISTINCT r.artifact_id
+  FROM ops.artifact_hard_references r
+  LEFT JOIN ops.run_artifacts a ON a.artifact_id = r.artifact_id
+ WHERE r.active = 1
+   AND a.artifact_id IS NULL
+ ORDER BY r.artifact_id ASC
+ LIMIT 25`,
+  },
+  healthCheckDailyClosureLineage: {
+    statementKey: 'ops:read:e453e336eb8ab414',
+    pgSql: `SELECT domain, status, checksum_verified_at,
+       ROW_NUMBER() OVER (PARTITION BY domain ORDER BY created_at DESC, artifact_id DESC)::bigint AS ordinal
+  FROM ops.run_artifacts
+ WHERE business_date = $1
+   AND domain IN ('execution_daily_closure', 'paper_daily_closure')
+ ORDER BY domain ASC, created_at DESC, artifact_id DESC`,
+  },
+  healthCheckLegacyRetentionBacklog: {
+    statementKey: 'multi_domain:read:ece062f86b421bd5',
+    pgSql: `SELECT
+  (
+    CASE WHEN EXISTS (SELECT 1 FROM learning.strategy_decision_log WHERE context_id IS NULL LIMIT 1) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1 FROM ops.screener_funnel_runs r
+       WHERE NOT EXISTS (SELECT 1 FROM ops.canonical_run_heads h WHERE h.run_id = r.run_id)
+         AND r.run_id <> COALESCE((
+           SELECT latest.run_id FROM ops.screener_funnel_runs latest
+            WHERE latest.date = r.date AND latest.status = 'success'
+            ORDER BY latest.created_at DESC, latest.legacy_rowid ASC LIMIT 1
+         ), '')
+       LIMIT 1
+    ) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1 FROM paper.pending_buy_items i JOIN paper.pending_buy_runs r ON r.id = i.run_id
+       WHERE r.status = 'superseded' LIMIT 1
+    ) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1 FROM paper.paper_execution_events e JOIN paper.pending_buy_runs r ON r.id = e.pending_run_id
+       WHERE r.status = 'superseded'
+         AND e.event_type IN ('pending_buy', 'debate', 'snapshot_audit', 'finlab_preview', 'finlab_execution_preview')
+       LIMIT 1
+    ) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (SELECT 1 FROM learning.predictions WHERE prediction_date IS NULL LIMIT 1) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (SELECT 1 FROM learning.dataset_snapshots WHERE kind = 'intraday_check_run_report' LIMIT 1) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1 FROM learning.state_space_shadow_results
+       WHERE run_date < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '30 days', 'YYYY-MM-DD')
+       LIMIT 1
+    ) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1
+        FROM learning.allocator_ev_snapshot_runs
+       WHERE status IN ('writing', 'failed')
+         AND updated_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '7 days', 'YYYY-MM-DD HH24:MI:SS')
+       LIMIT 1
+    ) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1 FROM learning.strategy_decision_log
+       WHERE date < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '90 days', 'YYYY-MM-DD')
+         AND context_id IS NOT NULL AND evidence_artifact_id IS NOT NULL
+         AND (
+           (char_length(COALESCE(context_json, '')) > 64 AND context_json NOT ILIKE '%"archived_to_r2":true%') OR
+           (char_length(COALESCE(evidence_json, '')) > 64 AND evidence_json NOT ILIKE '%"archived_to_r2":true%')
+         )
+       LIMIT 1
+    ) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1 FROM ops.screener_funnel_items
+       WHERE date < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '90 days', 'YYYY-MM-DD')
+         AND char_length(COALESCE(evidence, '')) > 64
+         AND evidence NOT ILIKE '%"archived_to_r2":true%'
+       LIMIT 1
+    ) THEN 1 ELSE 0 END +
+    CASE WHEN EXISTS (
+      SELECT 1 FROM paper.paper_execution_events
+       WHERE trade_date < to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '90 days', 'YYYY-MM-DD')
+         AND char_length(COALESCE(detail_json, '')) > 64
+         AND detail_json NOT ILIKE '%"archived_to_r2":true%'
+       LIMIT 1
+    ) THEN 1 ELSE 0 END
+  )::bigint AS backlog_cohorts,
+  ((SELECT COUNT(*)::bigint FROM ops.run_artifacts
+     WHERE domain ILIKE 'legacy_%'
+       AND status = 'ready'
+       AND checksum_verified_at IS NOT NULL
+       AND created_at >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '24 hours', 'YYYY-MM-DD HH24:MI:SS')) +
+   (SELECT COUNT(*)::bigint FROM learning.dataset_snapshots
+     WHERE kind = 'd1_audit_json_archive'
+       AND status = 'ready'
+       AND created_at >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '24 hours', 'YYYY-MM-DD HH24:MI:SS')))::bigint AS progress_24h`,
+  },
+  selectDueCleanupDlqRows: {
+    statementKey: 'ops:read:966a177c18104381',
+    pgSql: `SELECT dlq_id, artifact_id
+  FROM ops.artifact_cleanup_dlq
+ WHERE status IN ('pending', 'blocked')
+   AND (next_attempt_at IS NULL OR next_attempt_at <= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ ORDER BY created_at ASC, dlq_id ASC
+ LIMIT $1`,
+  },
+  readArtifactStatusForDlqReplay: {
+    statementKey: 'ops:read:27127307c5e639ed',
+    pgSql: `SELECT status
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1
+ LIMIT 1`,
+  },
+  markCleanupDlqResolved: {
+    statementKey: 'ops:write:c2c11f38b36dad3e',
+    pgSql: `UPDATE ops.artifact_cleanup_dlq
+   SET status = 'resolved',
+       attempts = attempts + 1,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE dlq_id = $1`,
+  },
+  markCleanupDlqBlockedWithBackoff: {
+    statementKey: 'ops:write:176e993de1b7a29a',
+    pgSql: `UPDATE ops.artifact_cleanup_dlq
+   SET status = 'blocked',
+       attempts = attempts + 1,
+       next_attempt_at = to_char(
+         date_trunc('second', statement_timestamp() AT TIME ZONE 'UTC') + make_interval(
+           mins => LEAST(
+             1440::bigint,
+             CASE WHEN attempts < 0 THEN 0::bigint ELSE (1::bigint << LEAST(attempts, 10)::integer) END
+           )::integer
+         ),
+         'YYYY-MM-DD HH24:MI:SS'
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE dlq_id = $1`,
+  },
+} as const

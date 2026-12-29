@@ -154,3 +154,47 @@ export async function inspectActiveDataDomainOwnerProof(
     anchor_rows: numeric(anchor?.anchor_rows),
   })
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+// Probe tie-breaker matches SQLite idx_data_domain_cutover_probe_latest (domain, checked_at DESC, rowid ASC).
+export const DATA_DOMAIN_ACTIVE_OWNER_PROOF_PG_SQL = {
+  readCutover: {
+    statementKey: 'ops:read:fb223b1980e55563',
+    pgSql: `SELECT status, parity_checked_at
+  FROM ops.data_domain_cutovers
+ WHERE domain = $1`,
+  },
+  readWriterEpoch: {
+    statementKey: 'ops:read:ab2298fd85cf512c',
+    pgSql: `SELECT epoch, writer_state
+  FROM ops.data_domain_writer_epochs
+ WHERE domain = $1`,
+  },
+  readLatestProbeReceipt: {
+    statementKey: 'ops:read:028ef13e0b5b14b8',
+    pgSql: `SELECT source_epoch, parity_checked_at, read_write_readback_passed,
+       rollback_restore_passed, status, checked_at
+  FROM ops.data_domain_cutover_probe_receipts
+ WHERE domain = $1
+ ORDER BY checked_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 1`,
+  },
+  readProjectionOutboxCounts: {
+    statementKey: 'ops:read:235e893b07dd4b70',
+    pgSql: `SELECT SUM(CASE WHEN status <> 'published' THEN 1 ELSE 0 END) AS pending,
+       SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors
+  FROM ops.domain_projection_outbox
+ WHERE source_domain = $1 OR target_domain = $2`,
+  },
+  readMarketOwnerAnchor: {
+    statementKey: 'market:read:d07b4d93927b6cb7',
+    pgSql: `SELECT MAX(date) AS anchor_date, COUNT(*) AS anchor_rows
+  FROM market.canonical_market_daily
+ WHERE source IN ('finlab.price', 'finlab.rotc_price')
+   AND date = (
+     SELECT MAX(date)
+       FROM market.canonical_market_daily
+      WHERE source IN ('finlab.price', 'finlab.rotc_price')
+   )`,
+  },
+} as const

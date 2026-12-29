@@ -596,6 +596,7 @@ def run_shim_job(
     ram_budget_mb: int = DEFAULT_RAM_BUDGET_MB,
     execution_mode: str = "auto",
     producer_runtime: str = DEFAULT_PRODUCER_RUNTIME,
+    gpu_type: str | None = None,
     check_default_vm_credential_paths: bool = False,
 ) -> dict[str, Any]:
     """Execute OOF or full-fit orchestrator inside `ShimRuntime` and return result + receipt."""
@@ -660,6 +661,7 @@ def run_shim_job(
         bucket_source=bucket_source,
         execution_mode=execution_mode,  # type: ignore[arg-type]
         producer_runtime=producer_runtime,
+        gpu_type=gpu_type,
         enable_net_guard=True,
         check_default_vm_credential_paths=check_default_vm_credential_paths,
         rss_log_path=effective_rss_log_path,
@@ -763,6 +765,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ram-budget-mb", type=int, default=DEFAULT_RAM_BUDGET_MB)
     parser.add_argument("--execution-mode", default="auto", choices=("auto", "process", "thread"))
     parser.add_argument("--producer-runtime", default=DEFAULT_PRODUCER_RUNTIME)
+    parser.add_argument("--gpu-type", default=os.environ.get("R33_GPU_TYPE", ""))
     parser.add_argument(
         "--check-vm-credential-paths",
         action=argparse.BooleanOptionalAction,
@@ -826,6 +829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ram_budget_mb=args.ram_budget_mb,
         execution_mode=args.execution_mode,
         producer_runtime=args.producer_runtime,
+        gpu_type=(str(args.gpu_type).strip() or None),
         check_default_vm_credential_paths=bool(args.check_vm_credential_paths),
     )
     print(json.dumps({

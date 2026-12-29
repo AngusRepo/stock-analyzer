@@ -34,6 +34,19 @@ REPO = Path(__file__).resolve().parents[1]
 # Every TradingConfig leaf (required fields and named interfaces included) that had no official write
 # tool when the gate landed. One path per line; only ever remove lines.
 UNWRITABLE_BASELINE = 'tools/trading_config_unwritable_baseline.txt'
+# Sub-fields audited through their parent entry. A new sub-field must be added here together with its
+# write path (e.g. the prepare-swing-entry key allowlist), otherwise it would hide behind the parent.
+PARENT_AUDITED_SUBFIELDS = {
+    'position.executionQuoteMaxAgeMs': {'book', 'l5Board', 'l5OddLot', 'oddLotConnectionAlive',
+                                        'oddLotStaleBoardPriceMaxTicks', 'signal'},
+    'position.l4Rotation': {'consecutiveAttentionDays', 'pooledFallback', 'simtradeLookbackMinutes'},
+    'position.l4UnfillableFeedback': {'blockSessions', 'consecutiveSessions', 'enabled'},
+    'position.l5MinDepthLevels': {'boardLot', 'oddLot'},
+    'position.swingEntry': {'atrMultiplier', 'backfillCutoff', 'firstSignalStart', 'orTouchToleranceTicks',
+                            'orWindowMinutes', 'rsBetaAdjusted', 'rsThreshold', 'signalRecheckMaxRetries',
+                            'signalRecheckMaxWaitMs'},
+    'screener.dispositionPrecursor': {'enabled', 'listedConsecutiveDays', 'otcConsecutiveDays', 'refreshTtlMinutes'},
+}
 
 # Structural containers, Optuna-managed overlays, or explicitly retired compatibility fields in
 # `TradingConfig` (worker/src/lib/tradingConfig.ts) that are NOT standalone human-toggled switches.
@@ -327,6 +340,9 @@ def unlisted_unwritable_leaves(ts_text: str, known: set[str]) -> set[str]:
     """Leaves with no entry (own path, a parent or a child) among the audited / written / excluded paths."""
     def covered(path: str) -> bool:
         parts = path.split('.')
+        audited = PARENT_AUDITED_SUBFIELDS.get('.'.join(parts[:2]))
+        if audited is not None and len(parts) > 2 and path not in known:
+            return parts[2] in audited
         return (any('.'.join(parts[:n]) in known for n in range(1, len(parts) + 1))
                 or any(k.startswith(path + '.') for k in known))
     return {path for path in extract_ts_leaf_paths(ts_text) if not covered(path)}

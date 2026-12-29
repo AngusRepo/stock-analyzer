@@ -77,6 +77,10 @@
                   state to --to (default: end of chain) before writing anything; if any step fails
                   mid-chain, automatically roll back all written steps in reverse order with full
                   readback. If rollback also fails, exits non-zero and prints the exact stopped step.
+                  Rollback restores every KV value first and verifies afterwards; it never overwrites
+                  a value another writer put there meanwhile (rollback_failed: resolve by hand). A
+                  killed process rolls nothing back: re-run with --to source (or activate --to for a
+                  half-written step).
 
 Operational Runbook & Fixed Ordering (SA 12/28):
   - Always pass --authorization "<verbatim Wei authorization>" to grant / activate / activate-chain.
@@ -841,7 +845,7 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
             completed_steps.append((s, t, rb_writes))
             receipt['completed_steps'].append({'from': label(s), 'to': label(t), 'grant_checksum': selected['approval_checksum']})
             save(out, stem + '-receipt.json', receipt)
-        except Exception as step_exc:
+        except BaseException as step_exc:   # Ctrl-C too: a completed step never stays behind on its own
             # Build reverse rollback sequence: partial current step first, then completed steps in reverse order.
             rollback_plan = []
             if current_step_written:
@@ -860,9 +864,12 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                     f'chain_step_failed_before_write:failed_step={chain_label(s, t)}:stopped_at={stopped_at}:reason={step_exc}'
                 ) from step_exc
 
-            rb_risk_before = step_risk_before
-            for rb_from, rb_to, rb_list in rollback_plan:
-                try:
+            # Undo every KV write first, verify afterwards: a verification that is down for the failed
+            # step is usually down for the rollback too, and must not leave a completed step behind.
+            kv_restored = False
+            rb_from, rb_to = rollback_plan[0][:2]
+            try:
+                for rb_from, rb_to, rb_list in rollback_plan:
                     for key, cur_val, restore_val in rb_list:
                         if key == 'trading:config':
                             rb_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
@@ -872,52 +879,55 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                                 push_id=grant_for(rb_to)['approval_checksum'], kv_get=kv_get, put=put,
                             )
                             receipt['snapshot_ids'].append(snap_id)
+                        # Only this run's own value (or the one it replaced) may be overwritten.
+                        if read(key) not in (cur_val, restore_val):
+                            raise RuntimeError('production_config_changed_before_rollback_write:' + key)
                         put(key, restore_val)
-                    raw_rb_map = {k: read(k) for k in active_keys}
-                    if any(raw_rb_map[k] != states[rb_to][k] for k in active_keys):
-                        raise RuntimeError('rollback_kv_readback_mismatch:' + label(rb_to))
-                    rb_risk_after = verify_worker_risk_step(
-                        make_post_risk_view(require_no_repair=False), rb_risk_before, chain, rb_from, rb_to)
-                    rb_expected = grant_for(rb_to)['configuration']
-                    rb_actual = current_execution_configuration()
-                    if digest(runtime_configuration_identity(rb_actual)) != digest(runtime_configuration_identity(rb_expected)):
-                        raise RuntimeError('rollback_runtime_configuration_mismatch:' + label(rb_to))
-                    rb_selected = verify_active_approval(grants[0]['admission'])
-                    if rb_selected['approval_checksum'] != grant_for(rb_to)['approval_checksum']:
-                        raise RuntimeError('rollback_grant_mismatch:' + label(rb_to))
-                    rb_risk_before = rb_risk_after
                     receipt['rollback_steps'].append({
-                        'from': label(rb_from), 'to': label(rb_to),
-                        'status': 'rolled_back_readback_verified',
-                        'grant_checksum': rb_selected['approval_checksum'],
+                        'from': label(rb_from), 'to': label(rb_to), 'status': 'kv_restored',
+                        'grant_checksum': grant_for(rb_to)['approval_checksum'],
                     })
                     save(out, stem + '-receipt.json', receipt)
-                except Exception as rb_exc:
-                    stopped_at = _detect_stopped_state(
-                        states, active_keys, read, label,
-                        fallback='during_rollback_' + chain_label(rb_from, rb_to),
-                    )
-                    receipt.update(
-                        status='rollback_failed',
-                        failed_step=chain_label(s, t),
-                        failure_reason=str(step_exc),
-                        rollback_failed_step=chain_label(rb_from, rb_to),
-                        rollback_failure_reason=str(rb_exc),
-                        stopped_at=stopped_at,
-                        completed_at=datetime.now(timezone.utc).isoformat(),
-                    )
-                    save(out, stem + '-receipt.json', receipt)
-                    print(json.dumps({
-                        'status': 'rollback_failed',
-                        'failed_step': chain_label(s, t),
-                        'rollback_failed_step': chain_label(rb_from, rb_to),
-                        'stopped_at': stopped_at,
-                    }), file=sys.stderr)
-                    raise RuntimeError(
-                        f'chain_rollback_failed:failed_step={chain_label(s, t)}'
-                        f':rollback_failed_at={chain_label(rb_from, rb_to)}'
-                        f':stopped_at={stopped_at}:reason={rb_exc}'
-                    ) from rb_exc
+                kv_restored = True
+                rb_from, rb_to = rollback_plan[0][0], start_idx
+                if any(read(k) != states[start_idx][k] for k in active_keys):
+                    raise RuntimeError('rollback_kv_readback_mismatch:' + label(start_idx))
+                _poll_worker_risk_view(make_post_risk_view(require_no_repair=False), lambda view: view == risk_before)
+                rb_expected = grant_for(start_idx)
+                if (digest(runtime_configuration_identity(current_execution_configuration()))
+                        != digest(runtime_configuration_identity(rb_expected['configuration']))):
+                    raise RuntimeError('rollback_runtime_configuration_mismatch:' + label(start_idx))
+                if verify_active_approval(grants[0]['admission'])['approval_checksum'] != rb_expected['approval_checksum']:
+                    raise RuntimeError('rollback_grant_mismatch:' + label(start_idx))
+                for row in receipt['rollback_steps']:
+                    row['status'] = 'rolled_back_readback_verified'
+                save(out, stem + '-receipt.json', receipt)
+            except BaseException as rb_exc:
+                stopped_at = _detect_stopped_state(
+                    states, active_keys, read, label,
+                    fallback='during_rollback_' + chain_label(rb_from, rb_to),
+                )
+                receipt.update(
+                    status='rollback_unverified' if kv_restored else 'rollback_failed',
+                    failed_step=chain_label(s, t),
+                    failure_reason=str(step_exc),
+                    rollback_failed_step=chain_label(rb_from, rb_to),
+                    rollback_failure_reason=str(rb_exc),
+                    stopped_at=stopped_at,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                )
+                save(out, stem + '-receipt.json', receipt)
+                print(json.dumps({
+                    'status': receipt['status'],
+                    'failed_step': chain_label(s, t),
+                    'rollback_failed_step': chain_label(rb_from, rb_to),
+                    'stopped_at': stopped_at,
+                }), file=sys.stderr)
+                raise RuntimeError(
+                    f'chain_{receipt["status"]}:failed_step={chain_label(s, t)}'
+                    f':rollback_failed_at={chain_label(rb_from, rb_to)}'
+                    f':stopped_at={stopped_at}:reason={rb_exc}'
+                ) from rb_exc
 
             raw_final_rb = {k: read(k) for k in active_keys}
             receipt.update(

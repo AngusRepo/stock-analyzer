@@ -865,6 +865,77 @@ def test_sa1_activate_chain_rollback_failure_exits_nonzero_and_reports_exact_sto
     assert receipt['stopped_at'] == 'P2'
 
 
+@pytest.mark.parametrize('failure', ['foreign_write', 'verify_down', 'ctrl_c'])
+def test_sa1_rollback_never_leaves_step1_or_overwrites_another_writer(tmp_path, monkeypatch, failure):
+    """Step 2 fails for good: this run's values all go back, but a value another writer put there stays."""
+    from services import active8_paper_admission
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    foreign = {**json.loads(json.dumps(world.states[1]['trading:config'])), 'otherWriter': {'v': 1}}
+    orig_verify = active8_paper_admission.verify_active_approval
+    calls = {'n': 0}
+
+    def verify(adm):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return orig_verify(adm)
+        if failure == 'ctrl_c' and calls['n'] > 2:
+            return orig_verify(adm)
+        if failure == 'foreign_write':
+            world.kv['trading:config'] = json.loads(json.dumps(foreign))
+        raise KeyboardInterrupt() if failure == 'ctrl_c' else RuntimeError('verify_down')
+
+    monkeypatch.setattr(active8_paper_admission, 'verify_active_approval', verify)
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    status, stopped, kv = {
+        'foreign_write': ('rollback_failed', None, foreign),
+        'verify_down': ('rollback_unverified', 'source', raw),
+        'ctrl_c': ('rolled_back_after_step_failure', 'source', raw),
+    }[failure]
+    with pytest.raises(RuntimeError):
+        world.tool.main()
+    receipt = world.receipt('activation-chain-source-P2-receipt.json')
+    assert world.kv['trading:config'] == kv
+    assert receipt['status'] == status
+    if stopped:
+        assert receipt['stopped_at'] == stopped
+    else:
+        assert 'unknown' in receipt['stopped_at']
+        assert 'production_config_changed_before_rollback_write' in receipt['rollback_failure_reason']
+
+
+def test_sa1_chain_rechecks_live_value_before_each_step_write(tmp_path, monkeypatch):
+    """trading:config moved by another writer between P1 and P2: no P2 write and no rollback over it."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, _ = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    foreign = {**json.loads(json.dumps(world.states[1]['trading:config'])), 'otherWriter': {'v': 1}}
+    orig_request = sys.modules['runtime_context'].request
+    index_writes = {'n': 0}
+
+    def request(url, *, method='GET', body=None, headers=None, timeout=120):
+        reply = orig_request(url, method=method, body=body, headers=headers, timeout=timeout)
+        if method == 'PUT' and unquote(url.split('/values/')[1].split('?')[0]) == 'trading:config:snapshot_index':
+            index_writes['n'] += 1
+            if index_writes['n'] == 2:   # snapshot of step 2 written, step 2 itself not yet
+                world.kv['trading:config'] = json.loads(json.dumps(foreign))
+        return reply
+
+    sys.modules['runtime_context'].request = request
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_rollback_failed:failed_step=P1->P2'):
+        world.tool.main()
+    assert world.kv['trading:config'] == foreign
+    receipt = world.receipt('activation-chain-source-P2-receipt.json')
+    assert receipt['failure_reason'].startswith('production_config_changed_before_write')
+
+
 def test_sa1_and_sa3_command_help_documents_fixed_111_order_and_115_delisting_placement():
     """SA #1 & SA #3: --help / docstring documents 1/11 fixed cutover order, SA #2 remove, SA #3 placement, and --authorization."""
     proc = subprocess.run(

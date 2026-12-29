@@ -69,6 +69,8 @@ def test_new_trading_config_ts_optional_switch_without_write_tool_fails_ci_red(t
     ('  mlTraining?: MlTrainingConfig\n', '  newKill: boolean\n', 'newKill'),
     ('    liquidityPoolMedianRatio?: number\n', '    newGateEnabled?: boolean\n',
      'alphaFramework.riskOverlay.newGateEnabled'),
+    ('export interface SwingEntryConfig {\n', '  newSub?: boolean\n', 'position.swingEntry.newSub'),
+    ('export interface DispositionPrecursorConfig {\n', '  newSub?: boolean\n', 'screener.dispositionPrecursor.newSub'),
 ])
 def test_required_and_named_interface_switches_without_write_tool_fail_ci_red(tmp_path, anchor, added, expected):
     ts_text = (REPO / 'worker/src/lib/tradingConfig.ts').read_text(encoding='utf-8')

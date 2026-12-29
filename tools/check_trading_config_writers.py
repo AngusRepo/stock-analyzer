@@ -31,6 +31,9 @@ import sys
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[1]
+# Every TradingConfig leaf (required fields and named interfaces included) that had no official write
+# tool when the gate landed. One path per line; only ever remove lines.
+UNWRITABLE_BASELINE = 'tools/trading_config_unwritable_baseline.txt'
 
 # Structural containers, Optuna-managed overlays, or explicitly retired compatibility fields in
 # `TradingConfig` (worker/src/lib/tradingConfig.ts) that are NOT standalone human-toggled switches.
@@ -273,6 +276,62 @@ def extract_ts_optional_trading_config_fields(ts_text: str) -> tuple[set[str], s
     return optional_paths, sealed_keys
 
 
+def _split_members(body: str) -> list[str]:
+    members, depth, start = [], 0, 0
+    for index, char in enumerate(body):
+        if char in '{[(<':
+            depth += 1
+        elif char in '}])' or (char == '>' and body[index - 1] != '='):
+            depth -= 1
+        elif char in ';,\n' and depth == 0:
+            members.append(body[start:index])
+            start = index + 1
+    members.append(body[start:])
+    return [m.strip() for m in members if m.strip()]
+
+
+def extract_ts_leaf_paths(ts_text: str) -> set[str]:
+    """Every leaf path of `TradingConfig`, required or optional, through interfaces of the same file."""
+    text = re.sub(r'/\*.*?\*/', '', ts_text, flags=re.S)
+    text = re.sub(r'(?m)(^|\s)//.*$', '', text)
+    bodies: dict[str, str] = {}
+    for match in re.finditer(r'(?:interface\s+(\w+)[^{=;]*|type\s+(\w+)\s*=\s*)\{', text):
+        depth, end = 1, match.end()
+        while depth:
+            depth += {'{': 1, '}': -1}.get(text[end], 0)
+            end += 1
+        bodies.setdefault(match.group(1) or match.group(2), text[match.end():end - 1])
+    if 'TradingConfig' not in bodies:
+        raise RuntimeError('trading_config_interface_not_found')
+    leaves: set[str] = set()
+
+    def walk(body: str, prefix: str, seen: tuple[str, ...]) -> None:
+        for member in _split_members(body):
+            field = re.match(r'(?:readonly\s+)?(\w+)\??\s*:\s*(.*)$', member, re.S)
+            if not field:
+                continue
+            path, kind = prefix + field.group(1), field.group(2).strip()
+            kind = re.sub(r'\s*\|\s*(null|undefined)\s*$', '', kind)
+            if kind.startswith('{') and kind.endswith('}'):
+                walk(kind[1:-1], path + '.', seen)
+            elif kind in bodies and kind not in seen:
+                walk(bodies[kind], path + '.', (*seen, kind))
+            else:
+                leaves.add(path)
+
+    walk(bodies['TradingConfig'], '', ('TradingConfig',))
+    return leaves
+
+
+def unlisted_unwritable_leaves(ts_text: str, known: set[str]) -> set[str]:
+    """Leaves with no entry (own path, a parent or a child) among the audited / written / excluded paths."""
+    def covered(path: str) -> bool:
+        parts = path.split('.')
+        return (any('.'.join(parts[:n]) in known for n in range(1, len(parts) + 1))
+                or any(k.startswith(path + '.') for k in known))
+    return {path for path in extract_ts_leaf_paths(ts_text) if not covered(path)}
+
+
 def audit_trading_config_writers(
     *,
     repo: Path = REPO,
@@ -351,14 +410,25 @@ def audit_trading_config_writers(
     new_unwritable = sorted(unwritable_names - set(allowlist))
     stale_legacy = sorted(set(allowlist) - unwritable_names)
 
+    baseline = {line.strip() for line in (repo / UNWRITABLE_BASELINE).read_text(encoding='utf-8').splitlines()
+                if line.strip() and not line.startswith('#')}
+    known = set(trading_fields) | set(official_writers) | set(allowlist) | {'l4Distribution', 'l4R2Learning', 'sltp_per_regime'}
+    unlisted = unlisted_unwritable_leaves(ts_file.read_text(encoding='utf-8'), known)
+    new_unwritable = sorted(set(new_unwritable) | {
+        path for path in unlisted - baseline
+        if not any(path == n or path.startswith(n + '.') for n in new_unwritable)})
+    stale_baseline = sorted(baseline - unlisted)
+
     return {
-        'passed': not new_unwritable and not stale_legacy and not phantom_written_by,
+        'passed': not new_unwritable and not stale_legacy and not stale_baseline and not phantom_written_by,
         'counts': {
             'audited': len(all_audited_fields),
             'writable': len(writable),
             'unwritable': len(unwritable),
             'new_unwritable': len(new_unwritable),
             'stale_legacy': len(stale_legacy),
+            'baseline_unwritable': len(unlisted),
+            'stale_baseline': len(stale_baseline),
             'phantom_written_by': len(phantom_written_by),
             'deprecated': len(deprecated_fields),
             'optuna_managed': len(optuna_fields),
@@ -367,6 +437,8 @@ def audit_trading_config_writers(
         'unwritable': unwritable,
         'new_unwritable': new_unwritable,
         'stale_legacy': stale_legacy,
+        'baseline_unwritable': sorted(unlisted),
+        'stale_baseline': stale_baseline,
         'phantom_written_by': phantom_written_by,
         'deprecated': deprecated_fields,
         'optuna_managed': optuna_fields,
@@ -386,6 +458,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     ]
     for idx, item in enumerate(report['unwritable'], start=1):
         lines.append(f"| {idx} | `{item['field']}` | `{item['source']}` | {item['reason']} |")
+    lines.extend(['', f"### 其他沒有正式工具的欄位（既有基準，{report['counts']['baseline_unwritable']} 項）", ''])
+    lines.extend(f'- `{path}`' for path in report['baseline_unwritable'])
     lines.extend([
         '',
         '### 已有正式寫入工具的 `trading:config` 欄位（摘要）',
@@ -418,6 +492,10 @@ def main(argv: list[str] | None = None) -> int:
         for item in report['unwritable']:
             tag = 'LEGACY' if item['legacy_known'] else 'NEW-FAIL'
             print(f"  [{tag}] {item['field']} ({item['source']}): {item['reason']}")
+        for field in report['new_unwritable']:
+            print(f"  [NEW-FAIL] {field}")
+        for field in report['stale_baseline']:
+            print(f"  [STALE-BASELINE] {field}")
         if report['stale_legacy']:
             for field in report['stale_legacy']:
                 print(f"  [STALE-LEGACY] {field}")

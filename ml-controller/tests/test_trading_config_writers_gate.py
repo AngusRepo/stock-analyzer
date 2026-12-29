@@ -65,11 +65,27 @@ def test_new_trading_config_ts_optional_switch_without_write_tool_fails_ci_red(t
     assert report['new_unwritable'] == ['brandNewKillSwitch']
 
 
+@pytest.mark.parametrize('anchor,added,expected', [
+    ('  mlTraining?: MlTrainingConfig\n', '  newKill: boolean\n', 'newKill'),
+    ('    liquidityPoolMedianRatio?: number\n', '    newGateEnabled?: boolean\n',
+     'alphaFramework.riskOverlay.newGateEnabled'),
+])
+def test_required_and_named_interface_switches_without_write_tool_fail_ci_red(tmp_path, anchor, added, expected):
+    ts_text = (REPO / 'worker/src/lib/tradingConfig.ts').read_text(encoding='utf-8')
+    assert anchor in ts_text
+    ts_file = tmp_path / 'tradingConfig.ts'
+    ts_file.write_text(ts_text.replace(anchor, anchor + added, 1), encoding='utf-8')
+    report = audit.audit_trading_config_writers(repo=REPO, ts_path=ts_file)
+    assert report['passed'] is False
+    assert report['new_unwritable'] == [expected]
+
+
 def test_new_sealed_execution_key_without_write_tool_fails_ci_red(tmp_path):
     ts_text = (REPO / 'worker/src/lib/tradingConfig.ts').read_text(encoding='utf-8')
+    # Anchor on the first key: later switches (e.g. covariance_estimator, PR #1003) append to the tail.
     injected = ts_text.replace(
-        "'minimum_covariance_windows'])",
-        "'minimum_covariance_windows','unmanaged_future_switch'])",
+        "const keys=new Set(['schema_version','rotation_mode','expiry',",
+        "const keys=new Set(['unmanaged_future_switch','schema_version','rotation_mode','expiry',",
         1,
     )
     assert injected != ts_text

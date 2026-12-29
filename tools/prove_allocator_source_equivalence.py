@@ -837,10 +837,7 @@ def _detect_day_scenarios(
     total_weight = sum(float(w) for w in weights.values() if float(w) > WEIGHT_SUPPORT)
     constraints = plan.get('constraints') if isinstance(plan.get('constraints'), dict) else {}
     ep_v2 = constraints.get('excluded_pairs_v2')
-    has_corr_excl = (
-        (isinstance(ep_v2, dict) and int(ep_v2.get('pair_count') or 0) > 0)
-        or (isinstance(constraints.get('excluded_pairs'), list) and len(constraints['excluded_pairs']) > 0)
-    )
+    has_corr_excl = isinstance(ep_v2, dict) and int(ep_v2.get('pair_count') or 0) > 0
 
     return {
         'has_holdings_with_reduction': has_holdings_with_reduction,

@@ -1338,3 +1338,41 @@ test('SA 12/28 (Rebase PR #926 + PR #998): finalizeSinglePlan returns already-fi
     f.close()
   }
 })
+
+test('CR r4: a genuine halt still seals the daily plan (exits keep their target) while the restriction list is unreadable', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.sqls.paper.exec(fs.readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.ports.nowMs = Date.parse('2026-09-14T08:10:00+08:00')
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    const planId = await seedSimpleL4Plan(f, 'paper')
+    f.sqls.paper.prepare(`
+      INSERT INTO pending_buy_runs (id, trade_date, source_reco_date, status, debate_status, candidate_count)
+      VALUES (1, '2026-09-14', '2026-09-11', 'halted', 'skipped', 0)
+    `).run()
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    const sealed = (await withPaperExecutionScope(f.ports, () =>
+      finalizeSinglePlan(f.env, '2026-09-14', { plan_id: planId, signal_date: '2026-09-11', context_hash: 'a'.repeat(64) }))).result
+    assert.equal(sealed.ready, true)
+    assert.equal(sealed.pending_status, 'halted')
+    const review = JSON.parse(String((f.sqls.paper.prepare('SELECT payload_json FROM paper_daily_plan_reviews_v1').get() as any).payload_json))
+    assert.equal(review.weights['2330'], 0, 'a genuine halt still buys nothing new')
+
+    // The pre-dispatch gate has the same exception: a genuine halt does not wait on the list.
+    f.kvs.set('trading:risk_config', JSON.stringify({
+      ...RISK_CONFIG_FIXTURE,
+      system: { ...(RISK_CONFIG_FIXTURE as any).system, killSwitch: true },
+    }))
+    let dispatched = 0
+    const work = premarketWork(f.env, '2026-09-14', {
+      dispatchSinglePlan: async () => { dispatched++; return planId },
+      recoverPaperMorningSetup: async () => 'preserved_existing_decision',
+    })
+    await withPaperExecutionScope(f.ports, () => work('allocate', { signal_date: '2026-09-11' }, async () => {}))
+    assert.equal(dispatched, 1)
+  } finally {
+    f.close()
+  }
+})

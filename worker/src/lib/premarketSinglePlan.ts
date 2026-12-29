@@ -221,21 +221,23 @@ export async function finalizeSinglePlan(
        refreshTtlMs: options?.restrictionRefreshTtlMs ?? PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS,
      }).catch(()=>{})
    }
-   let restrictionPolicy
+   // A genuine halt already zeroed every new allocation above, so the list cannot let a buy through. Waiting on it would
+   // only drop the day's plan and with it the plan-owned exits; exits never wait on this list.
+   const waitUnlessHalted=async(reason:string,completeness:string)=>{
+     await notifyTradingRestrictionEvidenceIncomplete(env,date,'premarket_single_plan',reason,completeness)
+     if(state.meta?.status!=='halted')throw new Error('premarket_wait:trading_restrictions_unavailable:'+reason.slice(0,160))
+   }
+   let restrictionPolicy:Awaited<ReturnType<typeof loadTradingRestrictionBuckets>>|null=null
    try {
      restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false})
    } catch(error) {
-     const reason=error instanceof Error?error.message:String(error)
-     await notifyTradingRestrictionEvidenceIncomplete(env,date,'premarket_single_plan',reason,'READ_ERROR')
-     throw new Error('premarket_wait:trading_restrictions_unavailable:'+reason.slice(0,160))
+     await waitUnlessHalted(error instanceof Error?error.message:String(error),'READ_ERROR')
    }
-   if(!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
-     const reason=restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness
-     await notifyTradingRestrictionEvidenceIncomplete(env,date,'premarket_single_plan',reason,restrictionPolicy.evidenceStatus.completeness)
-     throw new Error('premarket_wait:trading_restrictions_unavailable:'+reason.slice(0,160))
-   }
+   if(restrictionPolicy&&!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus))
+     await waitUnlessHalted(restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness,
+       restrictionPolicy.evidenceStatus.completeness)
    const lateRestrictions: Array<{ symbol: string; previous_weight: number; late_sources: string[] }> = []
-   if(restrictionPolicy.hardBlockedSymbols.size) {
+   if(restrictionPolicy?.hardBlockedSymbols.size) {
      for(const [symbol,t]of Object.entries(plan.targets)) {
        if(!t.locked&&t.current_weight===0&&restrictionPolicy.hardBlockedSymbols.has(symbol)) {
          restrictions.push({symbol,maxWeight:0,reason:'premarket_disposition_restricted'})

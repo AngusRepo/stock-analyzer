@@ -1038,3 +1038,101 @@ export async function backfillSignalStrengthBuckets(
     if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
+
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+// Sole writer to `learning.signal_strength_bucket_daily_v1` (single-row PK upsert
+// on `(prediction_date, bucket_scheme, bucket)`).
+
+export const READ_ENSEMBLE_PREDICTIONS_FOR_DATE_PG_SQL = `
+SELECT stock_id, forecast_data, actual_return_pct, verification_label_schema_version
+  FROM learning.predictions
+ WHERE prediction_date = $1
+   AND model_name = 'ensemble'
+`.trim()
+
+export const UPSERT_SIGNAL_STRENGTH_BUCKET_DAILY_PG_SQL = `
+INSERT INTO learning.signal_strength_bucket_daily_v1 (
+  prediction_date, bucket_scheme, bucket,
+  n_rows, n_matured,
+  sum_ehat_over_cost,
+  sum_net_return, sum_net_return_sq,
+  sum_excess_return, sum_excess_return_sq,
+  day_rows, round_trip_cost, label_schema_version, computed_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+ON CONFLICT (prediction_date, bucket_scheme, bucket) DO UPDATE SET
+  n_rows = EXCLUDED.n_rows,
+  n_matured = EXCLUDED.n_matured,
+  sum_ehat_over_cost = EXCLUDED.sum_ehat_over_cost,
+  sum_net_return = EXCLUDED.sum_net_return,
+  sum_net_return_sq = EXCLUDED.sum_net_return_sq,
+  sum_excess_return = EXCLUDED.sum_excess_return,
+  sum_excess_return_sq = EXCLUDED.sum_excess_return_sq,
+  day_rows = EXCLUDED.day_rows,
+  round_trip_cost = EXCLUDED.round_trip_cost,
+  label_schema_version = EXCLUDED.label_schema_version,
+  computed_at = EXCLUDED.computed_at
+`.trim()
+
+export function buildStoredSummaryForDatesPgSql(dateCount: number): string {
+  const count = Math.max(1, Math.floor(dateCount))
+  const placeholders = Array.from({ length: count }, (_, i) => `$${i + 2}`).join(', ')
+  return `
+SELECT prediction_date,
+       COUNT(*) AS bucket_rows,
+       COALESCE(SUM(n_matured), 0)::bigint AS stored_matured_rows,
+       MAX(day_rows) AS day_rows
+  FROM learning.signal_strength_bucket_daily_v1
+ WHERE bucket_scheme = $1
+   AND prediction_date IN (${placeholders})
+ GROUP BY prediction_date
+`.trim()
+}
+
+export function buildPredSummaryForDatesPgSql(dateCount: number): string {
+  const count = Math.max(1, Math.floor(dateCount))
+  const placeholders = Array.from({ length: count }, (_, i) => `$${i + 2}`).join(', ')
+  return `
+SELECT prediction_date,
+       COUNT(*) AS total_rows,
+       SUM(CASE
+         WHEN actual_return_pct IS NOT NULL
+          AND verification_label_known_date IS NOT NULL
+          AND verification_label_known_date <= $1
+         THEN 1 ELSE 0
+       END) AS known_matured_rows
+  FROM learning.predictions
+ WHERE prediction_date IN (${placeholders})
+   AND model_name = 'ensemble'
+ GROUP BY prediction_date
+`.trim()
+}
+
+export function buildBackfillDateDiscoveryPgSql(dateCount: number): string {
+  const count = Math.max(1, Math.floor(dateCount))
+  const placeholders = Array.from({ length: count }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT prediction_date
+  FROM learning.predictions
+ WHERE prediction_date IN (${placeholders})
+   AND model_name = 'ensemble'
+ GROUP BY prediction_date
+`.trim()
+}
+
+export const RESOLVE_LOOKBACK_SESSION_DATES_PG_SQL = `
+SELECT session_date
+  FROM market.market_trading_sessions
+ WHERE session_date < $1
+ ORDER BY session_date DESC
+ LIMIT $2
+`.trim()
+
+export const RESOLVE_BACKFILL_CANDIDATE_DATES_PG_SQL = `
+SELECT session_date
+  FROM market.market_trading_sessions
+ WHERE session_date >= $1
+   AND session_date <= $2
+ ORDER BY session_date ASC
+ LIMIT 46
+`.trim()

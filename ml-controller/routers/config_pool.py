@@ -940,3 +940,74 @@ async def _weekly_eval_impl(req: WeeklyEvalRequest):
     })
 
     return {"status": "applied", **eval_result}
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+# Shared writers on `learning.parameter_candidate_registry`:
+#   - ml-controller/routers/config_pool.py (954-b4): candidate-scoped INSERT/UPDATE by `candidate_id`
+#   - worker/src/lib/gaProductionShadow.ts (954-b4): single-row status UPDATE by `candidate_id`
+
+
+def build_load_parameter_candidate_rows_by_ids_pg_sql(candidate_id_count: int) -> str:
+    if not isinstance(candidate_id_count, int) or candidate_id_count < 1:
+        raise ValueError(f"config_pool_invalid_candidate_id_count:{candidate_id_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, candidate_id_count + 1))
+    limit_param = f"${candidate_id_count + 1}"
+    return (
+        "SELECT candidate_id, source, config_hash, sandbox_id, cadence, run_id, status,\n"
+        "       metadata_json, latest_evidence_json, promotion_packet_id, created_at, updated_at\n"
+        "  FROM learning.parameter_candidate_registry\n"
+        f" WHERE candidate_id IN ({placeholders})\n"
+        " ORDER BY updated_at DESC NULLS LAST, candidate_id ASC\n"
+        f" LIMIT {limit_param}"
+    )
+
+
+LOAD_PARAMETER_CANDIDATE_ROWS_BY_STATUS_PG_SQL = """
+SELECT candidate_id, source, config_hash, sandbox_id, cadence, run_id, status,
+       metadata_json, latest_evidence_json, promotion_packet_id, created_at, updated_at
+  FROM learning.parameter_candidate_registry
+ WHERE status IN ('SHADOW_COLLECTING', 'VALIDATION_BLOCKED', 'APPROVAL_REQUIRED')
+ ORDER BY updated_at DESC NULLS LAST, status ASC, legacy_rowid ASC
+ LIMIT $1
+""".strip()
+
+DELETE_PARAMETER_CANDIDATE_EVIDENCE_PG_SQL = """
+DELETE FROM learning.parameter_candidate_evidence
+ WHERE candidate_id = $1
+   AND evidence_type = $2
+   AND CASE
+         WHEN sv_compat.json_valid(evidence_json)
+         THEN evidence_json::jsonb ->> 'validation_run_id'
+       END = $3
+""".strip()
+
+INSERT_PARAMETER_CANDIDATE_REGISTRY_PG_SQL = """
+INSERT INTO learning.parameter_candidate_registry (
+  candidate_id, source, status, latest_evidence_json, promotion_packet_id, updated_at
+) VALUES ($1, $2, $3, $4, $5, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (candidate_id) DO NOTHING
+""".strip()
+
+INSERT_PARAMETER_CANDIDATE_EVIDENCE_PG_SQL = """
+INSERT INTO learning.parameter_candidate_evidence (
+  candidate_id, evidence_type, decision, evidence_json, promotion_packet_id
+) VALUES ($1, $2, $3, $4, $5)
+""".strip()
+
+UPDATE_PARAMETER_CANDIDATE_REGISTRY_PG_SQL = """
+UPDATE learning.parameter_candidate_registry
+   SET status = $1,
+       latest_evidence_json = $2,
+       promotion_packet_id = $3,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE candidate_id = $4
+""".strip()
+
+INSERT_PARAMETER_CANDIDATE_EVENT_PG_SQL = """
+INSERT INTO learning.parameter_candidate_events (
+  candidate_id, event_type, detail_json
+) VALUES ($1, $2, $3)
+""".strip()
+
+RECORD_PARAMETER_CANDIDATE_VALIDATION_RUNNING_PG_SQL = INSERT_PARAMETER_CANDIDATE_EVENT_PG_SQL

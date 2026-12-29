@@ -162,3 +162,85 @@ def _identity(identity, rowid, row):
 
 def _digest(row):
     return hashlib.sha256(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).digest()
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+_PG_BIGINT_IDENTITY_COLS = frozenset({'id', 'stock_id', 'horizon_days'})
+
+
+def build_retention_learning_hot_keys_pg_sql(dataset: str, columns: tuple[str, ...]) -> str:
+    if dataset not in DATASETS or columns not in DATASETS[dataset][1]:
+        raise ValueError(f'retention_learning_hot_keys_invalid:{dataset}:{columns}')
+    select_cols = ', '.join(f't.{c}' for c in columns)
+    join_preds = []
+    for c in columns:
+        if c in _PG_BIGINT_IDENTITY_COLS:
+            join_preds.append(f"t.{c} IS NOT DISTINCT FROM ((j.value ->> '{c}')::bigint)")
+        else:
+            join_preds.append(f"t.{c} IS NOT DISTINCT FROM (j.value ->> '{c}')")
+    return (
+        f"SELECT {select_cols}\n"
+        f"  FROM learning.{dataset} t\n"
+        "  JOIN jsonb_array_elements($1::text::jsonb) AS j(value)\n"
+        f"    ON {' AND '.join(join_preds)}"
+    )
+
+
+ARCHIVED_LEARNING_MANIFESTS_PG_SQL = """
+WITH item_ev AS MATERIALIZED (
+  SELECT i.completed_at,
+         i.deleted_rows,
+         CASE WHEN sv_compat.json_valid(i.evidence_json) THEN i.evidence_json::jsonb END AS ev
+    FROM ops.data_retention_run_items i
+   WHERE i.status = 'success'
+),
+art_meta AS MATERIALIZED (
+  SELECT a.artifact_id,
+         a.domain,
+         a.schema_version,
+         a.checksum,
+         a.row_count,
+         a.byte_size,
+         a.metadata_json,
+         CASE WHEN sv_compat.json_valid(a.metadata_json) THEN a.metadata_json::jsonb END AS meta
+    FROM ops.run_artifacts a
+   WHERE a.domain = $1
+     AND a.schema_version = $2
+     AND a.retention_class = 'ten_year_cold_archive'
+     AND a.status = 'ready'
+     AND a.checksum_verified_at IS NOT NULL
+     AND a.payload_deleted_at IS NULL
+     AND a.artifact_id > $3
+)
+SELECT a.artifact_id,
+       a.domain,
+       a.schema_version,
+       a.checksum,
+       a.row_count,
+       a.byte_size,
+       a.metadata_json,
+       (SELECT MAX(ie.completed_at)
+          FROM item_ev ie
+         WHERE ie.deleted_rows = a.row_count
+           AND ie.ev ->> 'artifact_id' = a.artifact_id
+           AND ie.ev ->> 'checksum' = a.checksum) AS release_verified_at
+  FROM art_meta a
+ WHERE COALESCE(a.meta ->> 'coverage_end', '9999-12-31') >= $4
+   AND COALESCE(a.meta ->> 'coverage_start', '0000-01-01') <= $5
+ ORDER BY a.artifact_id ASC
+ LIMIT 100
+""".strip()
+
+LEARNING_RETENTION_RECEIPT_TABLE_EXISTS_PG_SQL = """
+SELECT tablename AS name
+  FROM pg_catalog.pg_tables
+ WHERE schemaname = 'learning'
+   AND tablename = $1
+""".strip()
+
+LEARNING_RETENTION_RECEIPT_PRESENT_PG_SQL = """
+SELECT 1 AS present
+  FROM learning.learning_retention_releases_v1
+ WHERE artifact_id = $1
+""".strip()

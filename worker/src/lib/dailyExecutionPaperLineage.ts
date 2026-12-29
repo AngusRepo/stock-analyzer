@@ -204,3 +204,25 @@ export async function ensureDailyExecutionPaperClosureArtifacts(
   await writeDailyExecutionPaperClosureArtifacts(env, businessDate, executionRouting)
   return { status: 'written', business_date: businessDate, execution_ready: true, paper_ready: true }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants for the 5 remaining pending
+// queries (2 execution queries already `migrated_verified` via P0; additive only, D1 runtime untouched).
+export const DAILY_LINEAGE_PAPER_SNAPSHOT_PG_SQL =
+  'SELECT account_id, date, cash, positions_value, total_value, pnl, pnl_pct, created_at ' +
+  'FROM paper.paper_daily_snapshots WHERE date = $1 AND account_id = $2 ORDER BY account_id ASC, id ASC LIMIT 1'
+
+export const DAILY_LINEAGE_PAPER_ORDERS_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS count FROM paper.paper_orders ' +
+  'WHERE sv_compat.sqlite_date(created_at) = sv_compat.sqlite_date($1::text)'
+
+export const DAILY_LINEAGE_PAPER_EVENTS_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS count FROM paper.paper_execution_events WHERE trade_date = $1'
+
+export const DAILY_LINEAGE_PAPER_SNAPSHOT_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS count FROM paper.paper_daily_snapshots WHERE date = $1 AND account_id = $2'
+
+export const DAILY_LINEAGE_OPS_CLOSURE_ARTIFACTS_PG_SQL =
+  'SELECT domain, status, checksum_verified_at, ' +
+  'ROW_NUMBER() OVER (PARTITION BY domain ORDER BY created_at DESC, artifact_id DESC) AS ordinal ' +
+  'FROM ops.run_artifacts ' +
+  "WHERE business_date = $1 AND domain IN ('execution_daily_closure', 'paper_daily_closure')"

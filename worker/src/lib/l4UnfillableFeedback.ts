@@ -639,3 +639,29 @@ export async function listUnfillableBuys(
     }
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const L4_UNFILLABLE_ACTIVATED_PLANS_PG_SQL =
+  'SELECT signal_date, plan_id, payload_json, created_at FROM paper.l4_portfolio_plans_v1 ' +
+  'WHERE account_id = $1 AND signal_date >= $2 AND signal_date <= $3 AND activated = 1 ' +
+  'ORDER BY signal_date ASC, created_at ASC, legacy_rowid ASC, plan_id ASC'
+
+export const L4_UNFILLABLE_BUY_ORDERS_PG_SQL =
+  "SELECT symbol, created_at FROM paper.paper_orders WHERE account_id = $1 AND side = 'buy' " +
+  'AND created_at >= $2 AND created_at < $3'
+
+export const L4_UNFILLABLE_TECH_DECISION_COUNTS_PG_SQL =
+  'SELECT trade_date, symbol, reason, COUNT(*) AS cnt FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'intraday_technical_decision' " +
+  'AND trade_date >= $2 AND trade_date <= $3 GROUP BY trade_date, symbol, reason'
+
+export const L4_UNFILLABLE_PENDING_BUY_COUNTS_PG_SQL =
+  'SELECT trade_date, symbol, status, reason, COUNT(*) AS cnt FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'pending_buy' AND trade_date >= $2 AND trade_date <= $3 " +
+  "AND ((status = 'cancelled' AND reason = 'rod_cancelled') OR reason = 'l4_hard_risk_veto') " +
+  'GROUP BY trade_date, symbol, status, reason'
+
+export const L4_UNFILLABLE_FEEDBACK_RECORDED_PG_SQL =
+  'SELECT id FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'l4_unfillable_feedback' AND trade_date = $2 AND status <> 'warning' " +
+  'ORDER BY id ASC LIMIT 1'

@@ -3796,6 +3796,376 @@
       "sql_contains": "INSERT INTO us_market_signals",
       "lock": "single_row",
       "rationale": "Idempotent single-row UNIQUE(date) upsert on market.us_market_signals."
+    },
+    {
+      "file": "worker/src/lib/intradayPortfolioRisk.ts",
+      "sql_contains": "INSERT INTO paper_intraday_nav_risk_v1 (account_id,trade_date,peak_nav,last_nav,halted,updated_at)",
+      "lock": "single_row",
+      "rationale": "Single writer file (`intradayPortfolioRisk.ts`) executing atomic single-row ON CONFLICT (account_id, trade_date) DO UPDATE with scalar MAX(a, b); does not inspect other rows or tables."
+    },
+    {
+      "file": "worker/src/lib/l4PortfolioPlan.ts",
+      "sql_contains": "INSERT INTO l4_portfolio_plans_v1(",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "L4_PORTFOLIO_PLAN_LOCK_TIMEOUT_PG_SQL",
+        "L4_PORTFOLIO_PLAN_HEAD_FOR_UPDATE_PG_SQL",
+        "L4_PORTFOLIO_PLAN_INSERT_PG_SQL"
+      ],
+      "rationale": "Plan publication inserts into l4_portfolio_plans_v1 inside the same transaction as head swap; serialized with premarketInfraHaltRebuild/replan/order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/l4PortfolioPlan.ts",
+      "sql_contains": "UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1 AND plan_id IS ?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "L4_PORTFOLIO_PLAN_LOCK_TIMEOUT_PG_SQL",
+        "L4_PORTFOLIO_PLAN_HEAD_FOR_UPDATE_PG_SQL",
+        "L4_PORTFOLIO_PLAN_CAS_HEAD_PG_SQL"
+      ],
+      "rationale": "Head CAS swap inspects l4_portfolio_plans_v1, paper_order_intents, paper_exit_intents, paper_orders, paper_accounts, paper_positions, and paper_settlements; acquires standalone FOR UPDATE on paper.l4_portfolio_head_v1 (fail closed if 0 rows)."
+    },
+    {
+      "file": "worker/src/lib/l4PortfolioPlan.ts",
+      "sql_contains": "UPDATE l4_portfolio_plans_v1 SET activated=1 WHERE plan_id=? AND EXISTS(",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "L4_PORTFOLIO_PLAN_LOCK_TIMEOUT_PG_SQL",
+        "L4_PORTFOLIO_PLAN_HEAD_FOR_UPDATE_PG_SQL",
+        "L4_PORTFOLIO_PLAN_ACTIVATE_PG_SQL"
+      ],
+      "rationale": "Plan activation gated on l4_portfolio_head_v1; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
+    },
+    {
+      "file": "worker/src/lib/l4Replan.ts",
+      "sql_contains": "INTO l4_replan_outbox_v1(",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "L4_REPLAN_LOCK_TIMEOUT_PG_SQL",
+        "L4_REPLAN_HEAD_FOR_UPDATE_PG_SQL",
+        "L4_REPLAN_INSERT_OUTBOX_PG_SQL"
+      ],
+      "rationale": "Shared writer on l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/l4Replan.ts",
+      "sql_contains": "UPDATE l4_replan_outbox_v1 SET",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "L4_REPLAN_LOCK_TIMEOUT_PG_SQL",
+        "L4_REPLAN_HEAD_FOR_UPDATE_PG_SQL",
+        "L4_REPLAN_EXPIRE_STALE_OUTBOX_PG_SQL"
+      ],
+      "rationale": "Outbox expiration/completion/failure updates inspect l4_portfolio_plans_v1 and share l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperDailyPlan.ts",
+      "sql_contains": "INSERT INTO paper_daily_plan_reviews_v1(",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_DAILY_PLAN_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_DAILY_PLAN_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_DAILY_PLAN_INSERT_REVISION_REVIEW_PG_SQL"
+      ],
+      "rationale": "Daily plan review inserts inspect paper_daily_plan_heads_v1 and share table with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperDailyPlan.ts",
+      "sql_contains": "paper_daily_plan_heads_v1",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_DAILY_PLAN_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_DAILY_PLAN_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_DAILY_PLAN_CAS_ADVANCE_HEAD_PG_SQL"
+      ],
+      "rationale": "Daily plan head insert/CAS advance inspect paper_order_intents and paper_daily_plan_reviews_v1; serialized with buy/rebuild writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperOrderIntent.ts",
+      "sql_contains": "paper_order_intents",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ORDER_INTENT_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ORDER_INTENT_HEAD_FOR_UPDATE_PG_SQL",
+        "buildPaperOrderIntentAcquirePgSql"
+      ],
+      "rationale": "Buy intent acquire/recover/complete inspect l4_portfolio_head_v1, paper_positions, paper_daily_plan_heads_v1, and paper_orders; serialized with plan swaps and order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperOrderIntent.ts",
+      "sql_contains": "INSERT INTO paper_settlements (account_id,order_id,symbol,side,amount,trade_date,settlement_date)",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ORDER_INTENT_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ORDER_INTENT_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_ORDER_INTENT_L4_BUY_SETTLEMENT_PG_SQL"
+      ],
+      "rationale": "L4 buy settlement selects latest order_id from paper_orders and writes paper_settlements; serialized with plan swaps/buys/settlements via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperEntryTasks.ts",
+      "sql_contains": "INSERT INTO paper_positions (",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ENTRY_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_ENTRY_UPSERT_POSITION_PG_SQL"
+      ],
+      "rationale": "Auto buy fill mutates paper_positions from locked cash/holdings reads; serialized with all Paper account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, fail closed if 0 rows)."
+    },
+    {
+      "file": "worker/src/lib/paperEntryTasks.ts",
+      "sql_contains": "INSERT INTO paper_orders (",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ENTRY_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_ENTRY_INSERT_BUY_ORDER_PG_SQL"
+      ],
+      "rationale": "Auto buy order insert shares paper_orders with plan swaps, manual routes, exits, and P5 recovery; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperEntryTasks.ts",
+      "sql_contains": "INSERT INTO paper_settlements (",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_ENTRY_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_ENTRY_INSERT_BUY_SETTLEMENT_PG_SQL"
+      ],
+      "rationale": "Auto buy settlement shares paper_settlements with settlePaperT2, sells, and plan swaps; executes in same PG transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "sql_contains": "paper_positions",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_EXIT_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_EXIT_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_EXIT_DELETE_POSITION_PG_SQL"
+      ],
+      "rationale": "Exit trail updates, partial TP1 reductions, and full position deletes share paper_positions with buys, corporate actions, manual routes, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "sql_contains": "INSERT INTO paper_orders (",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_EXIT_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_EXIT_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_EXIT_INSERT_INTRADAY_EXIT_SELL_ORDER_PG_SQL"
+      ],
+      "rationale": "Exit sell order inserts share paper_orders with buys, manual routes, rescore sells, and plan swaps; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperSellTransaction.ts",
+      "sql_contains": "INSERT INTO paper_settlements (account_id,order_id,symbol,side,amount,trade_date,settlement_date)",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_SELL_TX_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_SELL_TX_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_SELL_TX_INSERT_SETTLEMENT_PG_SQL"
+      ],
+      "rationale": "Atomic sell settlement references the just-inserted paper_orders.id via currval and writes paper_settlements; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperSettlementTasks.ts",
+      "sql_contains": "UPDATE paper_accounts SET cash=cash+(",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_SETTLEMENT_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_SETTLEMENT_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_SETTLEMENT_APPLY_CASH_PG_SQL"
+      ],
+      "rationale": "T+2 settlement aggregates unsettled paper_settlements into paper_accounts.cash; serialized with buys/sells/resets/plan swaps via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, ascending account_id when all accounts)."
+    },
+    {
+      "file": "worker/src/lib/paperSettlementTasks.ts",
+      "sql_contains": "UPDATE paper_settlements SET settled=1,settled_at=datetime('now')",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_SETTLEMENT_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_SETTLEMENT_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_SETTLEMENT_MARK_SETTLED_PG_SQL"
+      ],
+      "rationale": "T+2 settlement marks paper_settlements settled=1 in same transaction as cash credit; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperCorporateActions.ts",
+      "sql_contains": "paper_positions",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_CORPORATE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_CORPORATE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_CORPORATE_ADJUST_POSITION_BASIS_PG_SQL"
+      ],
+      "rationale": "Corporate actions adjust paper_positions shares, avg_cost (NULL-propagating MAX), and stock-dividend holdings; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperCorporateActions.ts",
+      "sql_contains": "UPDATE paper_accounts SET cash=cash+?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_CORPORATE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_CORPORATE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_CORPORATE_CREDIT_ACCOUNT_CASH_PG_SQL"
+      ],
+      "rationale": "Corporate cash dividend credit mutates paper_accounts.cash in same session transaction; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperCorporateActions.ts",
+      "sql_contains": "paper_corporate_entitlements_v1",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_CORPORATE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_CORPORATE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_CORPORATE_INSERT_ENTITLEMENT_FULL_PG_SQL"
+      ],
+      "rationale": "Corporate entitlement recognition/settlement runs atomically with position/cash updates under standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperCorporateActions.ts",
+      "sql_contains": "INSERT INTO paper_corporate_sessions_v1(",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_CORPORATE_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_CORPORATE_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_CORPORATE_INSERT_SESSION_PG_SQL"
+      ],
+      "rationale": "Corporate session ledger marker commits atomically inside same FOR UPDATE transaction on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperWorkerTasks.ts",
+      "sql_contains": "INSERT INTO paper_daily_snapshots (",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_WORKER_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_WORKER_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_WORKER_UPSERT_DAILY_SNAPSHOT_PG_SQL"
+      ],
+      "rationale": "Daily snapshot upsert shares paper_daily_snapshots with routes/paper.ts reset; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperWorkerTasks.ts",
+      "sql_contains": "paper_positions",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_WORKER_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_WORKER_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_WORKER_RESCORE_DECREMENT_POSITION_PG_SQL"
+      ],
+      "rationale": "Rescore sell deletes/decrements paper_positions after reading holdings; serialized with all account writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperWorkerTasks.ts",
+      "sql_contains": "INSERT INTO paper_orders (",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_WORKER_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_WORKER_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_WORKER_RESCORE_INSERT_SELL_ORDER_PG_SQL"
+      ],
+      "rationale": "Rescore sell order insert executes in same locked transaction as position reduction and paperSellTransaction settlement via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperSwingRuntime.ts",
+      "sql_contains": "UPDATE paper_positions SET trade_lifecycle_json=?",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_SWING_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_SWING_HEAD_FOR_UPDATE_PG_SQL",
+        "PAPER_SWING_UPDATE_POSITION_LIFECYCLE_CAS_PG_SQL"
+      ],
+      "rationale": "Swing lifecycle CAS updates share paper_positions with buys/exits/corporate actions/manual routes; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/pendingBuyStore.ts",
+      "sql_contains": "pending_buy_runs",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PENDING_BUY_STORE_LOCK_TIMEOUT_PG_SQL",
+        "PENDING_BUY_STORE_HEAD_FOR_UPDATE_PG_SQL",
+        "PENDING_BUY_STORE_INSERT_RUN_PG_SQL"
+      ],
+      "rationale": "replacePendingBuyState supersedes and inserts pending_buy_runs shared with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/pendingBuyStore.ts",
+      "sql_contains": "INSERT INTO pending_buy_items (",
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PENDING_BUY_STORE_LOCK_TIMEOUT_PG_SQL",
+        "PENDING_BUY_STORE_HEAD_FOR_UPDATE_PG_SQL",
+        "PENDING_BUY_STORE_INSERT_ITEM_WITH_TURNS_PG_SQL"
+      ],
+      "rationale": "Pending buy items are inserted atomically under the same paper.l4_portfolio_head_v1 FOR UPDATE lock as pending_buy_runs replacement (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/paperSecondBreakoutState.ts",
+      "sql_contains": "INSERT INTO paper_second_breakout_signals_v2(",
+      "lock": "SELECT first_signal_ms FROM paper.paper_second_breakout_state_v2 WHERE account_id = $1 AND trade_date = $2 AND symbol = $3 AND policy = $4 FOR SHARE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "PAPER_SECOND_BREAKOUT_LOCK_TIMEOUT_PG_SQL",
+        "PAPER_SECOND_BREAKOUT_STATE_FOR_SHARE_PG_SQL",
+        "PAPER_SECOND_BREAKOUT_INSERT_SIGNAL_PG_SQL"
+      ],
+      "rationale": "Same transaction and order as the D1 batch: 5s lock_timeout, state UPSERT (creates and row-locks the parent row, also on the first signal of the day), standalone FOR SHARE on that row (0 rows = roll back), then signal inserts. FOR SHARE before the UPSERT would block every first latch and can deadlock two latchers."
     }
   ]
 }

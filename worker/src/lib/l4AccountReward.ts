@@ -80,3 +80,30 @@ export async function recordL4AccountReward(env: Bindings, day: string, endNav: 
   if (saved?.payload_json!==payload) throw new Error('l4_reward_snapshot_changed_requires_reconciliation')
   return {status:'recorded', reason:receipt.reason, learning_eligible:receipt.complete, receipt_id:receipt.receipt_id}
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+// `l4_policy_account_rewards_v1` has a single writer file (`l4AccountReward.ts`); insert is `ON CONFLICT (receipt_id) DO NOTHING` (`single_row`).
+export const L4_REWARD_ACTIVATED_PLANS_PG_SQL =
+  'SELECT payload_json, created_at FROM paper.l4_portfolio_plans_v1 ' +
+  'WHERE account_id = $1 AND activated = 1 AND signal_date = $2 ORDER BY legacy_rowid ASC, plan_id ASC'
+
+export const L4_REWARD_DAILY_PLAN_HEAD_PG_SQL =
+  'SELECT checksum FROM paper.paper_daily_plan_heads_v1 WHERE account_id = $1 AND trade_date = $2'
+
+export const L4_REWARD_MANUAL_ORDERS_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS n FROM paper.paper_orders WHERE account_id = $1 AND source = 'manual' " +
+  "AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(created_at, '+8 hours')) = $2"
+
+export const L4_REWARD_HOLDINGS_LIFECYCLE_PG_SQL =
+  'SELECT trade_lifecycle_json FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const L4_REWARD_DAY_ORDER_NOTES_PG_SQL =
+  'SELECT note FROM paper.paper_orders WHERE account_id = $1 ' +
+  "AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(created_at, '+8 hours')) = $2"
+
+export const L4_REWARD_INSERT_RECEIPT_PG_SQL =
+  'INSERT INTO paper.l4_policy_account_rewards_v1 (receipt_id, known_date, policy_identity, payload_json) ' +
+  'VALUES ($1, $2, $3, $4) ON CONFLICT (receipt_id) DO NOTHING'
+
+export const L4_REWARD_READ_RECEIPT_PG_SQL =
+  'SELECT payload_json FROM paper.l4_policy_account_rewards_v1 WHERE receipt_id = $1'

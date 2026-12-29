@@ -1126,3 +1126,67 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     throw error
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & builders (additive only; D1 runtime untouched).
+// `PENDING_BUY_ORCH_CANDIDATE_RECOMMENDATIONS_PG_SQL` parses `dr.alpha_allocation` at most once per
+// filtered row inside `parsed AS MATERIALIZED` (SPEC PG001) and appends `p.id ASC` tie-breaker (SPEC PG006).
+export const PENDING_BUY_ORCH_INSERT_FILTER_AUDIT_PG_SQL = `INSERT INTO paper.pending_buy_filter_audit
+  (run_id, trade_date, source_reco_date, symbol, name, stage, action, reason_code, theme, classification,
+   quadrant, rs_ratio, rs_momentum, risk_multiplier, details_json, created_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PENDING_BUY_ORCH_PIPELINE_STAGE_STATUS_PG_SQL =
+  "SELECT status FROM ops.pipeline_stage_runs WHERE business_date = $1 AND stage = 'pipeline_execution'"
+
+export const PENDING_BUY_ORCH_CANDIDATE_RECOMMENDATIONS_PG_SQL = `WITH parsed AS MATERIALIZED (
+    SELECT
+      dr.id, dr.symbol, dr.name, dr.signal, dr.confidence, dr.has_buy_signal,
+      dr.eligible_for_ml, dr.eligible_for_pending_buy, dr.reason, dr.watch_points,
+      dr.score_components, dr.alpha_allocation,
+      CASE WHEN sv_compat.json_valid(dr.alpha_allocation) THEN dr.alpha_allocation::jsonb END AS alloc_j
+    FROM core.daily_recommendations dr
+    WHERE dr.date = $1
+      AND dr.eligible_for_pending_buy = 1
+      AND ($2 = 1 OR COALESCE(dr.has_buy_signal, 0) = 1)
+  )
+  SELECT
+    s.id AS stock_id, p.symbol, p.name, p.signal, p.confidence, p.has_buy_signal,
+    p.eligible_for_ml, p.eligible_for_pending_buy, p.reason, p.watch_points,
+    p.score_components, p.alpha_allocation,
+    COALESCE(s.listing_market, s.market) AS market,
+    NULL AS ml_entry_price, NULL AS ml_stop_loss, NULL AS ml_target1, NULL AS ml_target2,
+    NULL AS latest_close, NULL AS latest_open, NULL AS latest_avg_price, NULL AS forecast_data,
+    COALESCE(p.alloc_j ->> 'engine', p.alloc_j ->> 'controller') AS signal_source
+  FROM parsed p
+  LEFT JOIN core.stocks s ON s.symbol = p.symbol
+  WHERE p.alloc_j IS NOT NULL
+    AND ($3 = 1 OR (p.alloc_j -> 'selected' IN ('true'::jsonb, '1'::jsonb)))
+    AND (p.alloc_j ->> 'engine') = 'sparse_tangent_inverse_risk'
+    AND ($4 = 1 OR COALESCE(UPPER(COALESCE(s.listing_market, s.market)), '') NOT IN ('EMERGING', 'ESB', 'ROTC'))
+  ORDER BY CAST(p.alloc_j ->> 'allocation_rank' AS BIGINT) ASC NULLS FIRST, p.symbol ASC, p.id ASC`
+
+export function buildPendingBuyPremarketPredictionsPgSql(stockCount: number): string {
+  if (!Number.isInteger(stockCount) || stockCount <= 0) {
+    throw new Error('stockCount must be a positive integer')
+  }
+  const params = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(', ')
+  const dateParam = `$${stockCount + 1}`
+  return `SELECT stock_id, entry_price, stop_loss, target1, target2, forecast_data
+    FROM paper.premarket_serving_predictions_v1
+    WHERE stock_id IN (${params}) AND model_name = 'ensemble' AND prediction_date = ${dateParam}
+    ORDER BY stock_id ASC, prediction_date ASC`
+}
+
+export function buildPendingBuyPerModelPredictionsPgSql(stockCount: number): string {
+  if (!Number.isInteger(stockCount) || stockCount <= 0) {
+    throw new Error('stockCount must be a positive integer')
+  }
+  const params = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(', ')
+  const dateParam = `$${stockCount + 1}`
+  return `SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
+    FROM learning.predictions
+    WHERE stock_id IN (${params}) AND model_name <> 'ensemble' AND strpos(model_name, '::') = 0
+      AND prediction_date = ${dateParam}
+    ORDER BY stock_id ASC, model_name ASC, generated_at DESC, id DESC`
+}

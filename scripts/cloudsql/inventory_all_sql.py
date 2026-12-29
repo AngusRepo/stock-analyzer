@@ -1498,6 +1498,16 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                     )
                 ):
                     pg_native_status = "migrated_verified"
+                elif rel in (
+                    "ml-controller/services/l4_private_execution.py",
+                    "ml-controller/services/paired_native_sources.py",
+                ) or (
+                    rel == "ml-controller/services/paired_native_registration.py"
+                    and domain in ("paper", "core")
+                ):
+                    # Card #957 (957-ng): These 10 statements execute exclusively against the
+                    # local in-memory SQLite `PrivatePaperStore` sandbox (never D1/Cloud SQL).
+                    pg_native_status = "local_sqlite_exempt"
                 elif _is_in_verified_catalog(rel, norm_sql, exact_catalog_pairs, catalog_by_file):
                     pg_native_status = "migrated_verified"
                 else:

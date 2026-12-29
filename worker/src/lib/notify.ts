@@ -480,3 +480,17 @@ export function buildTripartiteDailyEmbed(args: {
     timestamp: paperExecutionDate().toISOString(),
   }
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native SQL constants (D1 runtime untouched).
+// Shared writers across batches on `ops.system_logs` (append-only INSERT, single_row):
+//   - worker/src/lib/notify.ts (956-ng): `writeSystemLog`
+//   - ml-controller/services/pipeline_prediction_recovery.py (956-b4 / PR #944)
+//   - ml-controller/services/finlab_canonical_materializer.py, modal_app_inventory.py, r33_serving_inputs.py
+//   - tools/finlab_v4_remote_backfill.py, worker/src/lib/l4PortfolioPlan.ts, premarketInfraHaltRebuild.ts
+export const NOTIFY_PG_SQL = {
+  writeSystemLog: {
+    statementKey: 'ops:write:436645e429ef7c79',
+    pgSql: `INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at)
+VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`,
+  },
+} as const

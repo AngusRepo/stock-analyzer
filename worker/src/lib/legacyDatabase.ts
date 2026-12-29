@@ -112,3 +112,41 @@ export function requireLegacyShadowSource(env: LegacyEnv, purpose: string): D1Da
   }
   return requireLegacyDatabase(env, purpose)
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native SQL constants & builder (D1 runtime untouched).
+// Read-only queries over `ops.data_domain_*` control-plane tables; zero writes in this module.
+export function buildVerifyDataDomainControlPlanePgSql(domainCount: number): string {
+  const n = Math.floor(domainCount)
+  if (!Number.isSafeInteger(n) || n < 1 || n > 32) {
+    throw new Error(`legacy_database_pg_invalid_domain_count:${domainCount}`)
+  }
+  const ph = (offset: number) => Array.from({ length: n }, (_, i) => `$${offset + i + 1}`).join(', ')
+  const cutoverPh = ph(0)
+  const epochPh = ph(n)
+  const parityPh = ph(2 * n)
+  return `SELECT
+  (SELECT COUNT(DISTINCT c.domain)::bigint
+     FROM ops.data_domain_cutovers c
+     JOIN ops.data_domain_writer_epochs w ON w.domain = c.domain
+    WHERE c.domain IN (${cutoverPh})
+      AND c.status = 'complete'
+      AND w.writer_state = 'cutover') AS complete_domains,
+  (SELECT COUNT(DISTINCT domain)::bigint
+     FROM ops.data_domain_table_writer_epochs
+    WHERE domain IN (${epochPh})) AS epoch_domains,
+  (SELECT COUNT(DISTINCT domain)::bigint
+     FROM ops.data_domain_parity_checks
+    WHERE domain IN (${parityPh})) AS parity_domains`
+}
+
+export const LEGACY_DATABASE_PG_SQL = {
+  legacyDatabaseFrozen: {
+    statementKey: 'ops:read:25f03d90b0e741ce',
+    pgSql: `SELECT COUNT(DISTINCT c.domain)::bigint AS frozen_domains
+  FROM ops.data_domain_cutovers c
+  JOIN ops.data_domain_writer_epochs w ON w.domain = c.domain
+ WHERE c.domain IN ('core', 'market', 'learning', 'ops', 'execution', 'paper', 'research')
+   AND c.status = 'complete'
+   AND w.writer_state = 'cutover'`,
+  },
+} as const

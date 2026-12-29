@@ -2205,6 +2205,355 @@
         "PIT_RESIDUAL_FUNNEL_ITEMS_ROW_LOCK_PG_SQL"
       ],
       "rationale": "Card #956 956-b4 (SPEC #2-#4 locking symmetry): paired in same PG transaction with deleteResidualFunnelItems under ops:pit_residual_funnel_enrichment:<run_id> advisory lock + FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/routers/retrain_trigger.py",
+      "sql_contains": "INSERT INTO webhook_log",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on PRIMARY KEY idempotency_key via ON CONFLICT (idempotency_key) DO UPDATE."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "INSERT INTO source_quality_metrics (source, dataset, as_of_date, freshness_status, latest_materialization, metrics_json)",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "TAXONOMY_PRUNE_GUARD_RECEIPT_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Taxonomy prune-guard baseline reads COUNT(*) from market.finlab_taxonomy_tags + latest receipt from market.source_quality_metrics before upserting prune_pending receipt; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py and sector_flow_service.py under 5s lock_timeout."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "SET metrics_json=json_set(metrics_json, '$.retained_rows'",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "TAXONOMY_PRUNE_GUARD_RECEIPT_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Computes retained_rows and group_rows_after_upsert from market.finlab_taxonomy_tags into market.source_quality_metrics; serialized under shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock on the pending receipt."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "SET freshness_status=CASE WHEN",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "TAXONOMY_PRUNE_GUARD_RECEIPT_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Transitions prune_pending receipt to prune_applied/prune_skipped from retained_rows/baseline_rows in metrics_json; serialized under shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "AND EXISTS (SELECT 1 FROM source_quality_metrics",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "TAXONOMY_PRUNE_GUARD_RECEIPT_SHARE_PG_SQL",
+        "TAXONOMY_PRUNE_STALE_TAGS_ROW_LOCK_PG_SQL",
+        "FOR SHARE",
+        "FOR UPDATE"
+      ],
+      "rationale": "Cross-table EXISTS prune delete on market.finlab_taxonomy_tags guarded by market.source_quality_metrics.freshness_status='prune_applied'; acquires shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + FOR SHARE on the guard receipt + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock on target tags."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "DELETE FROM finlab_taxonomy_tags WHERE tag_type IN ('industry','industry_theme','subindustry')",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "TAXONOMY_WRONG_OWNER_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Owner-enforcement cleanup deleting non-canonical sources from market.finlab_taxonomy_tags; acquires shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "DELETE FROM finlab_taxonomy_tags WHERE symbol=? AND tag=? AND tag_type=? AND source=?",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES",
+        "build_finlab_upsert_lock_pg_sql"
+      ],
+      "rationale": "Exact 4-column PRIMARY KEY delete on market.finlab_taxonomy_tags; changes the row counts the prune guard compares, so it takes the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock first (build_finlab_upsert_lock_pg_sql)."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "INSERT INTO {table} ({column_sql})",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "FINLAB_TAXONOMY_OWNER_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES",
+        "build_finlab_upsert_lock_pg_sql"
+      ],
+      "rationale": "Upsert builder across 19 canonical tables. finlab_taxonomy_tags (FINLAB_TAXONOMY_OWNER_LOCKED_PG_TABLES) is counted and pruned as a set by the prune guard, so its upserts take the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock first; the other 18 tables are per-PK/UNIQUE upserts whose guards read only the conflicting row and take no shared lock."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "INSERT INTO system_logs",
+      "lock": "single_row",
+      "rationale": "Append-only operational alert insert into ops.system_logs with surrogate PK id."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "INSERT OR IGNORE INTO finlab_materialization_receipts_v1",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row insert keyed on PRIMARY KEY receipt_id via ON CONFLICT (receipt_id) DO NOTHING."
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "sql_contains": "UPDATE canonical_market_daily SET adj_open=?",
+      "lock": "single_row",
+      "rationale": "Single-row UPDATE scoped to exact PRIMARY KEY (stock_id, date, source) on market.canonical_market_daily."
+    },
+    {
+      "file": "ml-controller/services/screener_core_replay.py",
+      "sql_contains": "INSERT INTO DAILY_RECOMMENDATIONS",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory SQLite validation prefix in sqlite3.connect(':memory:') sandbox (zero remote D1/PG writes)."
+    },
+    {
+      "file": "ml-controller/services/screener_core_replay.py",
+      "sql_contains": "INSERT INTO stocks VALUES(?,?,?,?,?)",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (zero remote D1/PG writes)."
+    },
+    {
+      "file": "ml-controller/services/screener_core_replay.py",
+      "sql_contains": "INSERT INTO daily_recommendations (",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sandbox write (zero remote D1/PG writes)."
+    },
+    {
+      "file": "ml-controller/services/screener_core_replay.py",
+      "sql_contains": "UPDATE sqlite_sequence SET seq=?",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sqlite_sequence seed (zero remote D1/PG writes)."
+    },
+    {
+      "file": "ml-controller/services/screener_core_replay.py",
+      "sql_contains": "INSERT INTO sqlite_sequence(name,seq)",
+      "lock": "single_row",
+      "rationale": "Exempt non-D1 local in-memory sqlite3.connect(':memory:') sqlite_sequence seed (zero remote D1/PG writes)."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "WHERE NOT EXISTS ( SELECT 1 FROM sector_flow_pit_rebuild_runs_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:sector_flow_closure:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_CLOSURE_ADVISORY_LOCK_PG_SQL",
+        "SECTOR_FLOW_CLOSURE_ACTIVE_CLAIM_SHARE_PG_SQL",
+        "FOR SHARE"
+      ],
+      "rationale": "Concurrent READ COMMITTED callers claiming daily sector_flow closure via INSERT ... SELECT WHERE NOT EXISTS could both insert running rows; serialized per signal_date via advisory xact lock + FOR SHARE guard under 5s lock_timeout."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "DELETE FROM sector_flow WHERE date=? AND classification=?",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "SECTOR_FLOW_DELETE_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Delete-then-insert slice replacement on market.sector_flow; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "INSERT INTO sector_flow (",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "UPSERT_SECTOR_FLOW_PG_SQL"
+      ],
+      "rationale": "Paired insert phase of write_sector_flow slice replacement; runs inside the same 'market:finlab_taxonomy_owner:repair' advisory xact lock as DELETE FROM market.sector_flow."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "DELETE FROM sector_flow_stocks WHERE date = ?",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "SECTOR_FLOW_STOCKS_DELETE_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Delete-then-insert slice replacement on market.sector_flow_stocks; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "INSERT INTO sector_flow_stocks",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "INSERT_SECTOR_FLOW_STOCK_DETAIL_PG_SQL"
+      ],
+      "rationale": "Paired insert phase of write_sector_flow_stock_details; runs inside the same 'market:finlab_taxonomy_owner:repair' advisory xact lock as DELETE FROM market.sector_flow_stocks."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "INSERT INTO sector_taxonomy_snapshot_runs_v1",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "TAXONOMY_SNAPSHOT_RUN_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Select-then-upsert immutable taxonomy snapshot manifest/receipt on market.sector_taxonomy_snapshot_runs_v1; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "INSERT OR IGNORE INTO sector_taxonomy_membership_snapshots_v1",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "INSERT_TAXONOMY_MEMBERSHIP_SNAPSHOT_PG_SQL"
+      ],
+      "rationale": "Membership rows written inside _persist_taxonomy_snapshot under the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock (serialized against PR #902 tools/repair_finlab_taxonomy_owner.py)."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "UPDATE sector_taxonomy_snapshot_runs_v1",
+      "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL",
+        "market:finlab_taxonomy_owner:repair",
+        "TAXONOMY_SNAPSHOT_RUN_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Completes or fails a taxonomy snapshot run inside the shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+      "lock": "single_row",
+      "rationale": "Append-only rebuild audit row insert into ops.sector_flow_pit_rebuild_runs_v1 keyed on unique run_id."
+    },
+    {
+      "file": "ml-controller/services/sector_flow_service.py",
+      "sql_contains": "DELETE FROM sector_flow_pit_rebuild_runs_v1 WHERE run_id = ? AND status = 'running'",
+      "lock": "single_row",
+      "rationale": "Single-row claim release scoped to exact PRIMARY KEY run_id AND status='running'."
+    },
+    {
+      "file": "worker/src/lib/officialMarketSummaryRefresh.ts",
+      "sql_contains": "INSERT INTO canonical_market_summary_daily",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on PRIMARY KEY (date, market_segment) via ON CONFLICT (date, market_segment) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/pttBuzz.ts",
+      "sql_contains": "INSERT INTO concept_buzz",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on UNIQUE(date, concept, source) via ON CONFLICT (date, concept, source) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/timeverse.ts",
+      "sql_contains": "INSERT INTO stock_profiles",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on UNIQUE(symbol) via ON CONFLICT (symbol) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/v41DataRuntime.ts",
+      "sql_contains": "INSERT INTO theme_signals",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on UNIQUE(date, concept, source) via ON CONFLICT (date, concept, source) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/v41DataRuntime.ts",
+      "sql_contains": "INSERT INTO stock_theme_features",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on UNIQUE(date, symbol, concept) via ON CONFLICT (date, symbol, concept) DO UPDATE."
+    },
+    {
+      "file": "worker/src/routes/stocks.ts",
+      "sql_contains": "UPDATE stocks SET in_current_watchlist=1, name=?, sector=? WHERE id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "STOCKS_ROUTE_WATCHLIST_ADVISORY_LOCK_PG_SQL",
+        "STOCKS_ROUTE_LOCK_BY_SYMBOL_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Select-then-update admin watchlist activation on core.stocks; shares 'core:stocks:screener_watchlist' advisory xact lock with PR #936 worker/src/lib/marketScreener.ts (CR r1 S4) + standalone ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/routes/stocks.ts",
+      "sql_contains": "INSERT INTO stocks (symbol, name, market, sector) VALUES (?,?,?,?) RETURNING id",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "STOCKS_ROUTE_WATCHLIST_ADVISORY_LOCK_PG_SQL",
+        "STOCKS_ROUTE_LOCK_BY_SYMBOL_PG_SQL",
+        "STOCKS_INSERT_RETURNING_ID_PG_SQL"
+      ],
+      "rationale": "Select-then-insert admin stock creation on core.stocks; shares 'core:stocks:screener_watchlist' advisory xact lock with PR #936 worker/src/lib/marketScreener.ts so concurrent screener rotation and admin add do not race."
+    },
+    {
+      "file": "worker/src/routes/stocks.ts",
+      "sql_contains": "UPDATE stocks SET in_current_watchlist=0 WHERE id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "STOCKS_ROUTE_WATCHLIST_ADVISORY_LOCK_PG_SQL",
+        "STOCKS_ROUTE_LOCK_BY_ID_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Admin watchlist deactivation on core.stocks; shares 'core:stocks:screener_watchlist' advisory xact lock with PR #936 worker/src/lib/marketScreener.ts + standalone ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/routes/stocks.ts",
+      "sql_contains": "INSERT INTO stock_prices (stock_id, date, open, high, low, close, volume)",
+      "lock": "single_row",
+      "rationale": "Idempotent single-row insert keyed on UNIQUE(stock_id, date) via ON CONFLICT (stock_id, date) DO NOTHING."
     }
   ]
 }

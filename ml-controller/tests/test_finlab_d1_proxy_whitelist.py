@@ -652,6 +652,19 @@ def _enclosing_function(node: ast.AST, parent_map: dict[int, ast.AST]) -> str:
     return "<module>"
 
 
+def _is_pg_native_sql_site(node: ast.AST, parent_map: dict[int, ast.AST]) -> bool:
+    """PG-native SQL (`*_PG_SQL` constants, `*_pg_sql` builders) never goes through the D1 proxy."""
+    cur = node
+    while id(cur) in parent_map:
+        cur = parent_map[id(cur)]
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return cur.name.endswith("_pg_sql")
+        targets = cur.targets if isinstance(cur, ast.Assign) else [cur.target] if isinstance(cur, ast.AnnAssign) else []
+        if any(isinstance(target, ast.Name) and target.id.endswith("_PG_SQL") for target in targets):
+            return True
+    return False
+
+
 def _direct_call_domain(node: ast.AST, parent_map: dict[int, ast.AST]) -> str | None:
     cur = node
     while id(cur) in parent_map:
@@ -826,7 +839,7 @@ def test_static_sql_tables_across_proxy_tools_match_domain_whitelist() -> None:
 
             if isinstance(node, ast.JoinedStr):
                 preview = _render_fstring_preview(node)
-                if _SQL_ANY_PATTERN_RE.search(preview):
+                if _SQL_ANY_PATTERN_RE.search(preview) and not _is_pg_native_sql_site(node, parent_map):
                     func_name = _enclosing_function(node, parent_map)
                     fingerprint = _classify_fstring_fingerprint(rel_path, func_name, preview)
                     discovered_fstrings.add((rel_path, func_name, fingerprint))
@@ -837,6 +850,9 @@ def test_static_sql_tables_across_proxy_tools_match_domain_whitelist() -> None:
             raw_sql = node.value.strip()
             candidate_sql = raw_sql[1:-1].strip() if raw_sql.startswith("(") and raw_sql.endswith(")") else raw_sql
             if not _SQL_LEADING_VERB_RE.match(candidate_sql):
+                continue
+            if _is_pg_native_sql_site(node, parent_map):
+                assert "?" not in candidate_sql, f"D1 SQL under a PG name at {rel_path}:{node.lineno}"
                 continue
             try:
                 tokens = finlab._tokenize_d1_proxy_sql(candidate_sql)

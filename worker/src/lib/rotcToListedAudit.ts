@@ -271,3 +271,35 @@ export async function auditRotcToListedDrift(
   }
   return { receipt, alertResult }
 }
+
+// ── Card #955 Closure Item A (P2 market+core): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+export const ROTC_LISTED_AUDIT_ACTIVE_SYMBOLS_PG_SQL =
+  "SELECT symbol FROM core.stocks WHERE listing_market = 'ROTC' AND delisted_date IS NULL ORDER BY symbol ASC"
+
+export const ROTC_LISTED_AUDIT_RECENT_SESSIONS_PG_SQL =
+  'SELECT session_date FROM market.finlab_source_sessions_v1 WHERE session_date <= $1 ORDER BY session_date DESC LIMIT $2'
+
+export function buildRotcListedAuditTradedSymbolsPgSql(symbolCount: number): string {
+  if (!Number.isSafeInteger(symbolCount) || symbolCount < 1 || symbolCount > SYMBOL_CHUNK_SIZE) {
+    throw new RangeError(`invalid_rotc_audit_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  const startParam = `$${symbolCount + 1}`
+  const endParam = `$${symbolCount + 2}`
+  return `
+    SELECT stock_id,
+           MIN(date) AS first_recent_date,
+           MAX(date) AS latest_date,
+           COUNT(*) AS trading_days
+      FROM market.canonical_market_daily
+     WHERE source = 'finlab.price'
+       AND stock_id IN (${placeholders})
+       AND date >= ${startParam}
+       AND date <= ${endParam}
+       AND close > 0
+       AND volume > 0
+     GROUP BY stock_id
+     ORDER BY stock_id ASC
+  `
+}

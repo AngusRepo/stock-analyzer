@@ -1798,3 +1798,65 @@ test('CR r8 + SA Supplement (PR #895 rebase): odd-lot holding (300 shares) with 
     }
   }
 })
+
+test('PR #895 CR r9: one live holding, or a feed the proxy still reports alive, never halts new buys', async () => {
+  const boardTrade = () => ({
+    board_trade_price: 98, board_trade_source_time: new Date(Date.now() - 8_000).toISOString(), board_trade_age_ms: 8_000,
+  })
+  const cases = [
+    // One odd-lot holding is disconnected, the other still has a live book: buys go on (card #462).
+    { label: 'one_live_one_dead', shares: 300, liveSecond: true, lot: 'odd_lot',
+      error: () => ({ status: 'proxy_disconnected', odd_lot_connection_alive: false, ...boardTrade() }) },
+    // The board-lot book is heartbeat-stale after 10 s, but the connection is alive on the 60 s rule.
+    { label: 'board_lot_quiet_15s', shares: 1000, liveSecond: false, lot: 'board_lot',
+      error: () => ({ status: 'stale_depth', confirmation_mode: 'stream_heartbeat_stale', stream_heartbeat_age_ms: 15_000, odd_lot_connection_alive: true }) },
+  ]
+  for (const tc of cases) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({ nowIso: '2026-09-14T02:50:00Z', routingMode: 'd1_only', quoteMode: 'derisk_only_above_stop' })
+    fx.enableClock()
+    try {
+      fx.f.sqls.paper.exec(`UPDATE paper_positions SET shares=${tc.shares}, original_shares=${tc.shares} WHERE symbol='2330'`)
+      fx.f.sqls.paper.exec(`UPDATE paper_accounts SET cash=${1_100_000 - tc.shares * 98} WHERE id=1`)
+      if (tc.liveSecond) {
+        fx.f.sqls.core.exec(`INSERT INTO stocks(id, symbol, name, market, sector) VALUES (3, '2454', 'MTK', 'TWSE', 'fixture_other')`)
+        fx.f.sqls.market.exec(`INSERT INTO stock_prices(stock_id, date, open, high, low, close, volume) VALUES (3, '2026-09-11', 200, 202, 198, 200, 10000000)`)
+        fx.f.sqls.paper.exec(`INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry, original_shares)
+          VALUES (1, '2454', 'MTK', 200, 195, 195, '2026-09-10', 180, 185, 205, 200)`)
+      }
+      const baseFetch = globalThis.fetch
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const sent = url + String(init?.body ?? '')
+        if (!sent.includes('2330') && !sent.includes('2454')) return baseFetch(input, init)
+        if (url.includes('/orderbook')) {
+          const now = new Date(Date.now()).toISOString()
+          const data = tc.liveSecond && sent.includes('2454')
+            ? { '2454': { symbol: '2454', status: 'ok', lot_type: 'odd_lot', source_time: now, confirmed_at: now, quote_age_ms: 0, source_age_ms: 0,
+              last: 200, bid_prices: [200], ask_prices: [200.5], bid_volumes: [500], ask_volumes: [500] } }
+            : {}
+          const errors = { '2330': { symbol: '2330', lot_type: tc.lot, ...tc.error() } }
+          return Object.keys(data).length > 0
+            ? Response.json({ status: 'partial', data, errors })
+            : Response.json({ detail: { status: 'empty', data, errors, lot_type: tc.lot } }, { status: 503 })
+        }
+        if (url.includes('/quotes') || url.includes('/snapshots')) return Response.json({ status: 'ok', data: {}, errors: {} })
+        return baseFetch(input, init)
+      }) as typeof fetch
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14', status: 'ready', sourceRecoDate: '2026-09-11',
+        pendingBuys: [{
+          symbol: '2317', name: 'HonHai', signal: 'BUY', confidence: 0.85, ml_entry_price: 50, ml_stop_loss: 46,
+          ml_target1: 55, ml_target2: 60, reason: 'fixture_buy', watch_points: [], debate_verdict: 'APPROVE', risk_pct: 0.015, kelly_pct: null,
+        }],
+      })
+      const result = await runIntradayCheck(fx.f.env)
+      assert.equal(result.status, 'partial', tc.label)
+      assert.deepEqual(result.missing_symbols, ['2330'], tc.label)
+      assert.equal(fx.orderCounts().buys, 1, `${tc.label}: new buys must continue`)
+      assert.equal(fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED')).length, 0, tc.label)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})

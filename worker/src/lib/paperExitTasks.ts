@@ -1596,7 +1596,8 @@ export async function pollIntradayStopLoss(
       || book?.status === 'proxy_disconnected'
       || book?.status === 'stream_heartbeat_stale'
       || book?.confirmation_mode === 'proxy_disconnected'
-      || book?.confirmation_mode === 'stream_heartbeat_stale'
+      // A board-lot book turns heartbeat-stale after 10 s; the proxy's 60 s connection flag decides whether it is a disconnect.
+      || (book?.confirmation_mode === 'stream_heartbeat_stale' && book?.odd_lot_connection_alive !== 'true')
       || book?.odd_lot_connection_alive === 'false'
       || isBrokerGatewayStatus(book?.status)
     ) {

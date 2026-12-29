@@ -11,9 +11,46 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from pathlib import Path
+import re
+import subprocess
 import sys
 
 import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+_BASE_TRADING_CONFIG_TS = (REPO / 'worker/src/lib/tradingConfig.ts').read_text(encoding='utf-8')
+# Strip delistingAutoSell so negative tests work both before and after PR #996 merges.
+UNSUPPORTED_DELISTING_TS = re.sub(
+    r'function\s+resolveDelistingAutoSellConfig\b',
+    'function _removedResolveDelistingAutoSellConfig',
+    re.sub(r'^\s*delistingAutoSell\??:.*$', '', _BASE_TRADING_CONFIG_TS, flags=re.M),
+)
+PR996_TRADING_CONFIG_TS = UNSUPPORTED_DELISTING_TS.replace(
+    '  mlTraining?: MlTrainingConfig\n',
+    '  mlTraining?: MlTrainingConfig\n  delistingAutoSell?: DelistingAutoSellConfig\n',
+    1,
+).replace(
+    'export interface MlTrainingConfig {\n  priceLookbackSessions: number\n}',
+    'export interface MlTrainingConfig {\n  priceLookbackSessions: number\n}\n\nexport interface DelistingAutoSellConfig {\n  enabled?: boolean\n}',
+    1,
+).replace(
+    'function mergeConfig(partial: Partial<any>): TradingConfig {',
+    'export function resolveDelistingAutoSellConfig(raw: unknown) { return { values: { enabled: true }, warnings: [], source: "trading:config" } }\nfunction mergeConfig(partial: Partial<any>): TradingConfig {\n  const resolvedDelistingAutoSell = resolveDelistingAutoSellConfig(partial.delistingAutoSell)',
+    1,
+)
+
+
+def _enable_worker_health(monkeypatch, tool, *, live_sha='b' * 40, ts_text=PR996_TRADING_CONFIG_TS):
+    orig_request = sys.modules['runtime_context'].request
+
+    def wrapped_request(url, *, method='GET', body=None, headers=None, timeout=120):
+        if url.endswith('/api/health') and method == 'GET':
+            return {'http_status': 200, 'body': {'ok': True, 'provenance': {'sourceSha': live_sha}}}
+        return orig_request(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    sys.modules['runtime_context'].request = wrapped_request
+    monkeypatch.setattr(tool, 'read_worker_trading_config_at_sha', lambda sha, repo=REPO: ts_text)
 
 from services.l4_policy_activation import (
     DELISTING_AUTO_SELL_SCHEMA,
@@ -249,6 +286,7 @@ def _delisting_activate_world(tmp_path, monkeypatch, *, authorization='Wei 12/28
 
     monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration', lambda: live()['configuration'])
     monkeypatch.setattr(active8_paper_admission, 'verify_active_approval', lambda adm: live())
+    _enable_worker_health(monkeypatch, world.tool, ts_text=PR996_TRADING_CONFIG_TS)
     return world, raw
 
 
@@ -297,6 +335,7 @@ def test_prepare_delisting_auto_sell_cli_and_no_value_leak(tmp_path, monkeypatch
     kv = {'trading:config': raw, 'trading:risk_config': risk}
     sys.modules['runtime_context'].kv_get = lambda key: {'http_status': 200, 'body': json.loads(json.dumps(kv[key]))}
     monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: json.loads(json.dumps(merged)))
+    _enable_worker_health(monkeypatch, tool, ts_text=PR996_TRADING_CONFIG_TS)
     base = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
 
     # Step 1: prepare false (off)
@@ -385,3 +424,89 @@ def test_delisting_auto_sell_on_off_on_validates_on_real_grant_path_and_rejects_
     seal(tampered)
     with pytest.raises(RuntimeError):
         validate_runtime_approval(tampered, admission, now=CLOCK)
+
+
+# --- SA #4: Live Worker config validator guardrail (delistingAutoSell) -----------------------------
+
+@pytest.mark.parametrize('target_flag', ['false', 'true'])
+def test_sa4_live_worker_guardrail_rejects_unrecognized_delisting_auto_sell_on_prepare_and_activate(
+    tmp_path, monkeypatch, target_flag
+):
+    """SA #4: when live Worker tradingConfig.ts does NOT yet recognize delistingAutoSell (e.g. current main
+    before PR #996), BOTH prepare-delisting-auto-sell AND activate / activate-chain directly refuse."""
+    from services import worker_config_client
+
+    tool, _clock, out, _calls = _prepare(tmp_path, monkeypatch, [{'http_status': 200, 'body': {}}])
+    assert tool.worker_trading_config_recognizes_field(
+        UNSUPPORTED_DELISTING_TS, 'delistingAutoSell.enabled',
+    ) is False
+    assert tool.worker_trading_config_recognizes_field(
+        PR996_TRADING_CONFIG_TS, 'delistingAutoSell.enabled',
+    ) is True
+    # Type declaration alone without mergeConfig wiring is still rejected.
+    type_only = UNSUPPORTED_DELISTING_TS.replace(
+        '  mlTraining?: MlTrainingConfig\n',
+        '  mlTraining?: MlTrainingConfig\n  delistingAutoSell?: { enabled?: boolean }\n',
+        1,
+    )
+    assert tool.worker_trading_config_recognizes_field(type_only, 'delistingAutoSell.enabled') is False
+
+    # Live Worker running pre-PR #996 tradingConfig.ts rejects prepare-delisting-auto-sell directly!
+    head_sha = subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip()
+    raw, merged, risk = _delisting_world()
+    kv = {'trading:config': raw, 'trading:risk_config': risk}
+    sys.modules['runtime_context'].kv_get = lambda key: {'http_status': 200, 'body': json.loads(json.dumps(kv[key]))}
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: json.loads(json.dumps(merged)))
+    _enable_worker_health(monkeypatch, tool, live_sha=head_sha, ts_text=UNSUPPORTED_DELISTING_TS)
+    base = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
+    monkeypatch.setattr(sys, 'argv', [
+        'activate_l4_policy.py', 'prepare-delisting-auto-sell', *base, '--delisting-auto-sell', target_flag,
+    ])
+    with pytest.raises(RuntimeError, match=r'live_worker_config_validator_unrecognized_field:delistingAutoSell\.enabled'):
+        tool.main()
+    assert not (out / 'policy-chain.json').exists()
+
+    # activate AND activate-chain also refuse BEFORE any KV write when live Worker doesn't recognize it!
+    auth = 'Wei 12/28 AQ delisting toggle'
+    world, raw_before = _delisting_activate_world(tmp_path / 'act', monkeypatch, authorization=auth)
+    _enable_worker_health(monkeypatch, world.tool, ts_text=UNSUPPORTED_DELISTING_TS)
+    world.sync_admission()
+    sys.argv = ['activate_l4_policy.py', 'activate', '--workspace-root', str(tmp_path / 'act'),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '1', '--execute']
+    with pytest.raises(RuntimeError, match=r'live_worker_config_validator_unrecognized_field:delistingAutoSell\.enabled'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw_before
+
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path / 'act'),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match=r'live_worker_config_validator_unrecognized_field:delistingAutoSell\.enabled'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw_before
+
+
+def test_sa1_activate_chain_delisting_off_on_auto_rolls_back_on_step2_failure(tmp_path, monkeypatch):
+    """SA #1: in a 2-step delisting chain (S -> P1 off -> P2 on), if step 2 fails, step 1 auto-rolls back to S."""
+    from services import active8_paper_admission
+
+    auth = 'Wei 12/28 AQ delisting toggle'
+    world, raw = _delisting_activate_world(tmp_path, monkeypatch, authorization=auth)
+    world.sync_admission()
+    orig_verify = active8_paper_admission.verify_active_approval
+    calls = {'n': 0}
+
+    def fail_step2(adm):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            raise RuntimeError('simulated_step2_delisting_failure')
+        return orig_verify(adm)
+
+    monkeypatch.setattr(active8_paper_admission, 'verify_active_approval', fail_step2)
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match=r'chain_step_failed_and_rolled_back:failed_step=P1->P2:rolled_back_to=source'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw
+    assert 'delistingAutoSell' not in world.kv['trading:config']

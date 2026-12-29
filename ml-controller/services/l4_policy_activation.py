@@ -1139,12 +1139,18 @@ def drawdown_halt_move_document(trading_config, risk_config, *, engineering_rece
     return activation, next_trading, next_risk
 
 
-def next_covariance_estimator_policy(l4, covariance_estimator):
-    """Card #1031: update ONLY l4Distribution.sealedExecution.covariance_estimator; identity recomputed.
+def next_covariance_estimator_policy(l4, covariance_estimator=None, *, remove=False):
+    """Card #1031 (+ SA #2 12/28): update or remove ONLY l4Distribution.sealedExecution.covariance_estimator;
+    policy identity is recomputed.
 
-    Accepts strictly `pairwise_fallback_v1` or `constant_correlation_lw_v1`. Rejects any other
-    value, non-v2/non-paper source, missing sealedExecution, R1 without require_matched_risk_horizon=True,
-    corrupted source policy identity, or canonical no-op. Every other policy field stays byte-identical.
+    - Set mode (`remove=False`): accepts strictly `pairwise_fallback_v1` or `constant_correlation_lw_v1`.
+      Rejects any other value (including None), non-v2/non-paper source, missing sealedExecution,
+      R1 without require_matched_risk_horizon=True, corrupted source policy identity, or canonical no-op.
+    - Remove mode (`remove=True`, SA #2): removes `l4Distribution.sealedExecution.covariance_estimator`
+      completely (for rollback after a monthly model cutover without rewriting to `pairwise_fallback_v1`)
+      so the recomputed `approved_policy_identity` matches the pre-enable policy identity. Rejects if
+      the field is already absent or if `covariance_estimator` is also supplied.
+    Every other policy field stays byte-identical.
     """
     from services.l4_distribution_runtime import distribution_policy_identity
     from services.l4_opb_selection import is_v2, validate_arms, validate_constraints
@@ -1156,18 +1162,28 @@ def next_covariance_estimator_policy(l4, covariance_estimator):
     sealed = l4.get('sealedExecution')
     if not isinstance(sealed, dict) or sealed.get('schema_version') != 'l4-sealed-execution-v1':
         raise _fail('covariance_estimator_sealed_execution_missing')
-    if type(covariance_estimator) is not str or covariance_estimator not in COVARIANCE_ESTIMATOR_VALUES:
-        raise _fail('covariance_estimator_value')
-    if covariance_estimator == 'constant_correlation_lw_v1' and sealed.get('require_matched_risk_horizon') is not True:
-        raise _fail('covariance_estimator_requires_matched_risk_horizon')
+    if type(remove) is not bool:
+        raise _fail('covariance_estimator_remove_invalid')
     previous_identity = l4['opb'].get('approved_policy_identity')
     if (not isinstance(previous_identity, str)
             or previous_identity != distribution_policy_identity(l4, l4['artifact']['l3_identity'])):
         raise _fail('covariance_estimator_source_identity')
-    if sealed.get('covariance_estimator', _ABSENT) == covariance_estimator:
-        raise _fail('covariance_estimator_noop')
-    policy = deepcopy(l4)
-    policy['sealedExecution']['covariance_estimator'] = covariance_estimator
+    if remove:
+        if covariance_estimator is not None:
+            raise _fail('covariance_estimator_value')
+        if 'covariance_estimator' not in sealed:
+            raise _fail('covariance_estimator_absent_nothing_to_remove')
+        policy = deepcopy(l4)
+        del policy['sealedExecution']['covariance_estimator']
+    else:
+        if type(covariance_estimator) is not str or covariance_estimator not in COVARIANCE_ESTIMATOR_VALUES:
+            raise _fail('covariance_estimator_value')
+        if covariance_estimator == 'constant_correlation_lw_v1' and sealed.get('require_matched_risk_horizon') is not True:
+            raise _fail('covariance_estimator_requires_matched_risk_horizon')
+        if sealed.get('covariance_estimator', _ABSENT) == covariance_estimator:
+            raise _fail('covariance_estimator_noop')
+        policy = deepcopy(l4)
+        policy['sealedExecution']['covariance_estimator'] = covariance_estimator
     validate_constraints(policy['constraints'])
     validate_arms(policy)
     policy['opb']['approved_policy_identity'] = distribution_policy_identity(policy, policy['artifact']['l3_identity'])
@@ -1176,11 +1192,11 @@ def next_covariance_estimator_policy(l4, covariance_estimator):
     return policy
 
 
-def covariance_estimator_change_document(trading_config, *, covariance_estimator,
+def covariance_estimator_change_document(trading_config, *, covariance_estimator=None, remove=False,
                                          engineering_receipt_checksum, source_reference):
-    """Card #1031 link: change l4Distribution.sealedExecution.covariance_estimator; everything else stays."""
+    """Card #1031 (+ SA #2): set or remove l4Distribution.sealedExecution.covariance_estimator; everything else stays."""
     old = trading_config.get('l4Distribution')
-    l4 = next_covariance_estimator_policy(old, covariance_estimator)
+    l4 = next_covariance_estimator_policy(old, covariance_estimator, remove=remove)
     if (not isinstance(engineering_receipt_checksum, str) or not engineering_receipt_checksum.strip()
             or not isinstance(source_reference, str) or not source_reference.strip()):
         raise _fail('review_reference')
@@ -1189,7 +1205,7 @@ def covariance_estimator_change_document(trading_config, *, covariance_estimator
         'scope': 'paper',
         'maturity_transfer': False,
         'account_reset': False,
-        'covariance_estimator': covariance_estimator,
+        'covariance_estimator': None if remove else covariance_estimator,
         'previous_covariance_estimator': old['sealedExecution'].get('covariance_estimator'),
         'previous_policy_identity': old['opb']['approved_policy_identity'],
         'previous_policy_checksum': digest(old),
@@ -1198,6 +1214,8 @@ def covariance_estimator_change_document(trading_config, *, covariance_estimator
         'engineering_receipt_checksum': engineering_receipt_checksum,
         'source_reference': source_reference,
     }
+    if remove:
+        activation['action'] = 'remove'
     return activation, {**deepcopy(trading_config), 'l4Distribution': l4}
 
 
@@ -1457,7 +1475,15 @@ def expected_configuration(state, activation):
         l4 = trading['l4Distribution']
     elif activation.get('schema_version') == COVARIANCE_ESTIMATOR_SCHEMA:
         old_l4 = trading.get('l4Distribution')
-        l4 = next_covariance_estimator_policy(old_l4, activation.get('covariance_estimator'))
+        action = activation.get('action', 'set')
+        if action == 'remove':
+            if activation.get('covariance_estimator') is not None:
+                raise _fail('covariance_estimator_change')
+            l4 = next_covariance_estimator_policy(old_l4, None, remove=True)
+        elif action == 'set':
+            l4 = next_covariance_estimator_policy(old_l4, activation.get('covariance_estimator'))
+        else:
+            raise _fail('covariance_estimator_change')
         if (activation.get('previous_covariance_estimator') != old_l4['sealedExecution'].get('covariance_estimator')
                 or activation.get('previous_policy_identity') != old_l4['opb'].get('approved_policy_identity')):
             raise _fail('covariance_estimator_change')

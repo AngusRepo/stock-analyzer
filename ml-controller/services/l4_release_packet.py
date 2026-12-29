@@ -561,19 +561,21 @@ def prepare_policy_adaptive_meta_packet(*,raw_config,merged_config,risk_config,a
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
-def prepare_policy_covariance_estimator_packet(*,raw_config,merged_config,risk_config,covariance_estimator,engineering_receipt,source_reference):
-    """Card #1031: change ONLY l4Distribution.sealedExecution.covariance_estimator (and recomputed policy identity).
+def prepare_policy_covariance_estimator_packet(*,raw_config,merged_config,risk_config,covariance_estimator=None,remove=False,engineering_receipt,source_reference):
+    """Card #1031 (+ SA #2): set or remove ONLY l4Distribution.sealedExecution.covariance_estimator
+    (and recomputed policy identity).
 
     Only trading:config is written; risk_config and every other field stay byte-identical.
-    Rollback restores the exact prior raw trading:config (never rewriting an absent field to
-    `pairwise_fallback_v1`, which would produce a different policy identity).
+    Same-chain rollback restores the exact prior raw trading:config; post-model-cutover rollback
+    uses `remove=True` to delete `covariance_estimator` so `approved_policy_identity` matches the
+    pre-enable policy identity (never rewriting to `pairwise_fallback_v1`).
     """
     from services.l4_policy_activation import covariance_estimator_change_document
     from services.paired_nav_journal import digest as approval_digest
     if approval_digest(raw_config.get('l4Distribution'))!=approval_digest(merged_config.get('l4Distribution')):
         raise ValueError('l4_policy_covariance_estimator_raw_policy_not_merged_policy')
     activation,next_merged=covariance_estimator_change_document(merged_config,
-        covariance_estimator=covariance_estimator,
+        covariance_estimator=covariance_estimator,remove=remove,
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
     next_raw={**deepcopy(raw_config),'l4Distribution':deepcopy(next_merged['l4Distribution'])}
     return {'schema_version':'l4-policy-covariance-estimator-packet-v1','activation':activation,

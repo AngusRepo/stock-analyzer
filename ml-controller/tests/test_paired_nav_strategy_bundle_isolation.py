@@ -788,3 +788,64 @@ def test_sa2_node_recommend_genuine_buys_halted_without_risk_data_unavailable_re
             asyncio.run(graph.node_recommend(state))
     finally:
         premarket_pipeline._recommend_progress.reset(token)
+
+
+def test_sa_1228_node_recommend_retries_when_l4_account_reports_trading_restrictions_unavailable(monkeypatch):
+    """Card #1018 SA 12/28 ruling: when Worker L4 account read flags unreadable trading restrictions,
+    node_recommend raises retryable premarket_risk_data_unavailable:trading_restrictions:... in pre_seal
+    and writes nothing so capital is never allocated blind into restricted names."""
+    from services import premarket_pipeline
+
+    def restrictions_unavailable_prepare_policy(**kw):
+        policy = dict(kw['policy'])
+        policy['runtime'] = {
+            'signal_date': kw['signal_date'],
+            'l3_identity': {'ensemble': 'test'},
+            'account': {
+                'schema_version': 'l4-account-context-v1',
+                'account_id': 1,
+                'signal_date': kw['signal_date'],
+                'complete': True,
+                'nav': 1_000_000.0,
+                'available_cash': 1_000_000.0,
+                'holdings': [],
+                'risk_data_unavailable': True,
+                'risk_unavailable_layers': ['trading_restrictions'],
+                'risk_unavailable_reason': 'trading_restrictions_unavailable:live_restriction_d1_incomplete_using_current_kv_safety_fallback',
+                'risk_limits': {
+                    'exposure_cap': 0.85,
+                    'name_cap': 0.25,
+                    'max_positions': 10,
+                    'min_trade_value': 30000,
+                    'buys_halted': True,
+                    'max_per_sector': 3,
+                    'correlation_threshold': 0.7,
+                    'correlation_window': 60,
+                    'min_correlation_overlap': 30,
+                },
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+            'predictions': kw['predictions'],
+        }
+        policy['_account_rewards'] = []
+        return policy
+
+    state, db, *_ = _setup_node_recommend_env(
+        monkeypatch,
+        with_bundle=True,
+        prepare_policy_stub=restrictions_unavailable_prepare_policy,
+    )
+    progress = {'stage': None}
+    token = premarket_pipeline._recommend_progress.set(progress)
+    try:
+        with pytest.raises(RuntimeError, match=r'^premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:'):
+            asyncio.run(graph.node_recommend(state))
+        assert progress['stage'] == 'pre_seal', f'must fail before seal, got {progress}'
+        assert premarket_pipeline.failed_phase_status(
+            'node_recommend',
+            progress,
+            RuntimeError('premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK'),
+        ) == 'failed'
+    finally:
+        premarket_pipeline._recommend_progress.reset(token)
+    assert db.query('SELECT * FROM paired_nav_frozen_manifests_v1', []) == []

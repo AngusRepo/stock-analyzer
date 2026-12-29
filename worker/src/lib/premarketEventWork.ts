@@ -17,6 +17,11 @@ import type { PremarketWork } from './premarketEventChain'
 import { prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks } from './paperIntradayData'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
+import {
+  isTradingRestrictionEvidenceComplete,
+  loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
+} from './tradingRestrictions'
 
 async function contextIdentity(env: Bindings, date: string): Promise<string> {
   const report = await readCurrentNewsReport(env.KV,date)
@@ -37,12 +42,30 @@ async function recordNoEntryPendingRun(env: Bindings, date: string, input: Recor
     debateStatus:'skipped',pendingBuys:[],meta:{entry_decision:'no_new_entries',l1_empty_reason:input.l1_empty_reason}})
 }
 
-/** The L4 plan captures `buys_halted` once and keeps it for the day, so it must not be dispatched on unreadable risk
- * data: same check and options as captureL4AccountContext. A genuine halt still dispatches (it is the decision). */
-async function assertPremarketRiskReadable(env: Bindings): Promise<void> {
+/** The L4 plan captures `buys_halted` and non-held restrictions once and keeps them for the day, so it must not be
+ * dispatched on unreadable risk or trading-restriction data: same checks as captureL4AccountContext.
+ * A genuine halt still dispatches (it is the decision). */
+async function assertPremarketRiskReadable(env: Bindings, date?: string): Promise<void> {
   const cb = await checkCircuitBreakersForDomains(env, await getTradingConfig(env.KV), env.KV, { newBuyScale: false })
   if (cb.halt && cb.dataUnavailable) throw new Error(
     `premarket_wait:risk_data_unavailable:${(cb.unavailableLayers ?? []).join(',') || 'risk'}:${(cb.reason ?? '').slice(0, 180)}`)
+  if (date && !(cb.halt && !cb.dataUnavailable)) {
+    let restrictionPolicy
+    try {
+      restrictionPolicy = await loadTradingRestrictionBuckets(env, date, { refreshOfficialIfStale: false })
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      await notifyTradingRestrictionEvidenceIncomplete(env, date, 'premarket_pre_dispatch', reason, 'READ_ERROR')
+      throw new Error(`premarket_wait:trading_restrictions_unavailable:${reason.slice(0, 160)}`)
+    }
+    if (!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
+      const reason = restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness
+      await notifyTradingRestrictionEvidenceIncomplete(
+        env, date, 'premarket_pre_dispatch', reason, restrictionPolicy.evidenceStatus.completeness,
+      )
+      throw new Error(`premarket_wait:trading_restrictions_unavailable:${reason.slice(0, 160)}`)
+    }
+  }
 }
 
 const defaultDependencies = {
@@ -183,7 +206,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
         const runId=await deps.recordNoEntryPendingRun(env,date,input)
         return {next:'publish:0',receipt:{...input,plan_id:null,pending_run_id:runId}}
       }
-      await deps.assertPremarketRiskReadable(env)
+      await deps.assertPremarketRiskReadable(env, date)
       const planId=await deps.dispatchSinglePlan(env,input)
       await guard()
       await deps.recoverPaperMorningSetup(env,date,deps.settle)

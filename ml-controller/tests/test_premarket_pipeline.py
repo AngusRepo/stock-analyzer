@@ -950,6 +950,7 @@ def test_resume_all_optional_sources_present_matches_baseline_without_degraded_k
 
 @pytest.mark.parametrize('exc_msg', [
     'premarket_risk_data_unavailable:P6:P6 risk check unavailable',
+    'premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK',
     'l4_distribution_worker_transport_failed',
     'l4_distribution_worker_http_failed:503',
     'l4_distribution_worker_http_failed:429',
@@ -1041,6 +1042,51 @@ def test_sa2_redispatch_limit_exhausted_preserves_risk_unavailable_reason(f):
         })
     )
     with pytest.raises(ValueError, match=r'^premarket_redispatch_limit_exhausted:3:premarket_risk_data_unavailable:P6:missing$'):
+        m.dispatch(r, c, jobs_client=j, client=s)
+
+
+def test_sa_1228_trading_restrictions_unreadable_respects_redispatch_cap_and_0845_cutoff(f, monkeypatch):
+    """Card #1018 SA 12/28 ruling: trading_restrictions retries have a hard cap (3) and never drag past 08:45 TW."""
+    s, state, c = f
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    root = m.prefix(r['run_date'], r['run_id'])
+    m.dispatch(r, c, jobs_client=j, client=s)
+    j.state = 'failed'
+    s.blob(root + '/phases/node_recommend.claim.json').upload_from_string(
+        m.json_bytes({
+            'input_checksum': c['checksum'],
+            'phase': 'node_recommend',
+            'status': 'failed',
+            'failure_reason': 'premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK',
+        })
+    )
+    # At 08:45 TW cutoff, even with 0 prior redispatches, redispatch is forbidden (must never drag past 08:45).
+    at_0845_utc = datetime(2026, 10, 2, 0, 45, tzinfo=timezone.utc)
+    decision_0845 = m.resume_redispatch_decision(r, c, client=s, now=at_0845_utc)
+    assert decision_0845['redispatchable'] is False
+    assert decision_0845['reason'] == 'cutoff_or_context:premarket_allocation_cutoff'
+
+    # Also verify dispatch() itself blocks at 08:45 TW without launching a new job:
+    orig_clock = m.datetime
+    class Clock0845(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at_0845_utc
+    monkeypatch.setattr(m, 'datetime', Clock0845)
+    with pytest.raises(ValueError, match='premarket_allocation_cutoff'):
+        m.dispatch(r, c, jobs_client=j, client=s)
+    assert len(j.calls) == 1
+    monkeypatch.setattr(m, 'datetime', orig_clock)
+
+    # Before 08:45 TW, redispatch is allowed up to PREMARKET_RESUME_REDISPATCH_LIMIT (3), then stops with exact reason.
+    for expected_count in range(1, m.PREMARKET_RESUME_REDISPATCH_LIMIT + 1):
+        res = m.dispatch(r, c, jobs_client=j, client=s)
+        assert res['redispatch_count'] == expected_count
+    with pytest.raises(
+        ValueError,
+        match=r'^premarket_redispatch_limit_exhausted:3:premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK$',
+    ):
         m.dispatch(r, c, jobs_client=j, client=s)
 
 

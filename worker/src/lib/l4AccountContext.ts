@@ -22,8 +22,10 @@ import { dailyPlanOwner } from './paperDailyPlanRuntime'
 import { listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
 import {
+  isTradingRestrictionEvidenceComplete,
   loadDispositionPrecursorHits,
   loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
   PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
   PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
   refreshPremarketOfficialRestrictions,
@@ -53,17 +55,22 @@ export async function captureL4AccountContext(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) throw new Error('l4_account_date_invalid')
   const todayTw = twToday()
   if (![todayTw,await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV)].includes(signalDate)) throw new Error('l4_account_signal_expired')
-  // Card #973 (SPEC Part A + Claude 12/26 rulings):
+  // Card #973 (SPEC Part A + Claude 12/26 rulings) + Card #1018 (SA 12/28 ruling):
   // - Skip restriction refresh & load on evening calls (`signalDate === todayTw`, used by
   //   `node_load_market_env` only for current holdings; avoids adding latency to the evening 45s budget).
   // - On morning premarket calls (`signalDate !== todayTw`), refresh official disposition/halt feeds
   //   with a 30-minute staleness interval (so a post-midnight 00:30 fetch does not mask 07:20 premarket),
-  //   bounded (8s per source / 12s wall-clock cap), fail-open, never in sealed replay, BEFORE reading account state.
+  //   bounded (8s per source / 12s wall-clock cap), never in sealed replay, BEFORE reading account state.
+  // - If official refresh times out / fails while D1 remains readable (`COMPLETE`), keep using D1.
+  // - If D1 restriction evidence itself is unreadable or incomplete, mark `risk_data_unavailable` so
+  //   premarket L4 retries (capped, <= 08:45) instead of allocating capital into restricted symbols.
   const isPremarketAllocationRead = signalDate !== todayTw
   const refreshTimeoutMs = options?.restrictionRefreshTimeoutMs ?? PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS
   let preL4RefreshTimedOut = false
   let preL4RefreshElapsedMs = 0
   let restrictionPolicy: TradingRestrictionBuckets | null = null
+  let restrictionsUnavailable = false
+  let restrictionsUnavailableReason: string | null = null
   if (isPremarketAllocationRead) {
     const allowOfficialRestrictionRefresh = !privateL4ResearchAllowed(env.KV)
       && (options?.refreshOfficialRestrictions ?? scopedPaperAccountId() === null)
@@ -76,13 +83,27 @@ export async function captureL4AccountContext(
       preL4RefreshElapsedMs = Math.ceil(performance.now() - refreshStartedAt)
       preL4RefreshTimedOut = Boolean(refreshRes.timedOut)
     }
-    restrictionPolicy = await loadTradingRestrictionBuckets(env, todayTw, {
-      refreshOfficialIfStale: false,
-    }).catch((error) => {
+    try {
+      restrictionPolicy = await loadTradingRestrictionBuckets(env, todayTw, {
+        refreshOfficialIfStale: false,
+      })
+      if (!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
+        restrictionsUnavailable = true
+        restrictionsUnavailableReason = restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness
+        await notifyTradingRestrictionEvidenceIncomplete(
+          env, todayTw, 'l4_account_context', restrictionsUnavailableReason, restrictionPolicy.evidenceStatus.completeness,
+        )
+      }
+    } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[L4AccountContext] trading restriction load failed (fail-open): ${message}`)
-      return null
-    })
+      restrictionsUnavailable = true
+      restrictionsUnavailableReason = message
+      console.warn(`[L4AccountContext] trading restriction load failed: ${message}`)
+      await notifyTradingRestrictionEvidenceIncomplete(
+        env, todayTw, 'l4_account_context', message, 'READ_ERROR',
+      )
+      restrictionPolicy = null
+    }
   }
   const cfg=await getTradingConfig(env.KV)
   const risk=await getRiskConfig(env.KV)
@@ -226,17 +247,30 @@ export async function captureL4AccountContext(
   const riskConfigOutage = riskConfigUnavailable(risk)
   const riskConfigOutageHoldOnly = riskConfigOutage && cb.targetExposurePct !== 0
   const holdOnly = unknownEHalt || riskConfigOutageHoldOnly
-  // SA #2: distinguish unreadable risk inputs from a genuine halt (e.g. black market or active killSwitch).
-  // Premarket controller refuses to seal `buys_halted` on unreadable risk data and retries under the same rule,
-  // while intraday replan and fail-closed callers keep the holdOnly `risk_limits` contract unchanged.
+  // SA #2 + SA 12/28 ruling: distinguish unreadable risk/restriction inputs from a genuine halt
+  // (e.g. black market or active killSwitch). Premarket controller refuses to seal a plan or
+  // `buys_halted` on unreadable risk/restriction data and retries under the same bounded rule,
+  // while intraday replan and fail-closed callers keep the fail-closed `risk_limits` contract.
   const hasGenuineHalt = Boolean(cb.halt && !cb.dataUnavailable)
-  const riskDataUnavailable = Boolean(cb.halt && cb.dataUnavailable) || (riskConfigOutage && !hasGenuineHalt)
+  const restrictionsDataUnavailable = restrictionsUnavailable && !hasGenuineHalt
+  const riskDataUnavailable = Boolean(cb.halt && cb.dataUnavailable)
+    || (riskConfigOutage && !hasGenuineHalt)
+    || restrictionsDataUnavailable
   const riskUnavailableLayers = riskDataUnavailable
     ? [...new Set([
         ...(cb.unavailableLayers ?? []),
         ...(riskConfigOutage ? ['risk_config'] : []),
+        ...(restrictionsDataUnavailable ? ['trading_restrictions'] : []),
       ])]
     : []
+  const riskUnavailableReason = (
+    (cb.halt && cb.dataUnavailable ? cb.reason : null)
+    ?? (riskConfigOutage ? 'risk_config_unavailable' : null)
+    ?? (restrictionsDataUnavailable
+      ? `trading_restrictions_unavailable:${restrictionsUnavailableReason ?? 'incomplete'}`
+      : null)
+    ?? 'risk_config_unavailable'
+  ).slice(0, 180)
   const p1Scale = typeof cb.exposureInputs?.P1 === 'number' && Number.isFinite(cb.exposureInputs.P1)
     ? Math.min(1, Math.max(0, cb.exposureInputs.P1))
     : 1
@@ -258,7 +292,7 @@ export async function captureL4AccountContext(
     name_cap: nameCap,
     max_positions: cfg.position.maxPositions,
     min_trade_value: cfg.position.minPositionValue,
-    buys_halted: cb.halt || risk.system.killSwitch || holdOnly,
+    buys_halted: cb.halt || risk.system.killSwitch || holdOnly || restrictionsDataUnavailable,
     max_per_sector: risk.position.maxPerSector,
     correlation_threshold: risk.position.correlationThreshold,
     correlation_window: risk.position.correlationWindow,
@@ -332,7 +366,7 @@ export async function captureL4AccountContext(
       ? {
           risk_data_unavailable: true as const,
           risk_unavailable_layers: riskUnavailableLayers,
-          risk_unavailable_reason: (cb.reason ?? 'risk_config_unavailable').slice(0, 180),
+          risk_unavailable_reason: riskUnavailableReason,
         }
       : {}),
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),

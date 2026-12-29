@@ -1154,3 +1154,187 @@ test('CR r2 suggestion: sendDiscordNotification enforces timeout and aborts stal
     globalThis.fetch = origFetch
   }
 })
+
+// ── SA 12/28 ruling (PR #998 r4 + PR #926 rebase): L4 account read unreadable trading restrictions -> retry ──
+
+test('SA 12/28 (Worker L4 account read): unreadable trading restrictions on premarket read marks risk_data_unavailable, alerts via paper:alert:, respects genuine halt, evening skip, and genuine exclusions', async () => {
+  const f = l4NativeFixture()
+  try {
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.ports.nowMs = Date.parse('2026-09-14T07:30:00+08:00')
+
+    // 1. Healthy D1 with genuine non-held disposition symbol ('2330') still excludes '2330' without marking unavailable.
+    f.sqls.market.prepare(`
+      INSERT INTO canonical_trading_restrictions
+        (symbol, restriction_type, source, source_date, start_date, end_date, active, lineage_json)
+      VALUES ('2330', 'disposition', 'official.tpex_punish', '2026-09-14', '2026-09-14', '2026-09-14', 1, '{}')
+    `).run()
+    const healthy = (await withPaperExecutionScope(f.ports, () =>
+      captureL4AccountContext(f.env, '2026-09-11'))).result
+    assert.equal((healthy as any).risk_data_unavailable, undefined)
+    assert.equal(healthy.risk_limits.buys_halted, false)
+    assert.ok(healthy.forbidden_buys.includes('2330'), 'genuine restricted non-held symbol must be excluded pre-L4')
+    assert.equal(healthy.forbidden_buy_reasons['2330'], 'trading_restriction')
+
+    // 2. Break canonical_trading_restrictions -> DEGRADED_KV_FALLBACK -> morning L4 read MUST mark risk_data_unavailable.
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    const unreadableRun = await withPaperExecutionScope(f.ports, () =>
+      captureL4AccountContext(f.env, '2026-09-11'))
+    const unreadable = unreadableRun.result
+    assert.equal((unreadable as any).risk_data_unavailable, true)
+    assert.deepEqual((unreadable as any).risk_unavailable_layers, ['trading_restrictions'])
+    assert.match(String((unreadable as any).risk_unavailable_reason ?? ''), /^trading_restrictions_unavailable:/)
+    assert.equal(unreadable.risk_limits.buys_halted, true, 'non-premarket fail-closed callers see buys_halted=true')
+    assert.ok(
+      f.kvs.has('paper:alert:trading_restrictions_unavailable:2026-09-14:l4_account_context'),
+      'dedup key must use paper:alert: prefix (allowed in paired-nav isolation)',
+    )
+    assert.ok(
+      unreadableRun.notifications.some((n) => n.channel === 'discord' && n.message.includes('l4_account_context')),
+      'Discord alert sent on unreadable restrictions during L4 account read',
+    )
+
+    // 3. Genuine halt (killSwitch=true) alongside unreadable restrictions MUST NOT be marked risk_data_unavailable.
+    f.kvs.set('trading:risk_config', JSON.stringify({
+      ...RISK_CONFIG_FIXTURE,
+      system: { ...(RISK_CONFIG_FIXTURE as any).system, killSwitch: true },
+    }))
+    const genuineHalt = (await withPaperExecutionScope(f.ports, () =>
+      captureL4AccountContext(f.env, '2026-09-11'))).result
+    assert.equal(genuineHalt.risk_limits.buys_halted, true)
+    assert.equal((genuineHalt as any).risk_data_unavailable, undefined)
+    f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+
+    // 4. Evening call (signalDate === todayTw) skips restriction load per PR #926 and stays unaffected.
+    const evening = (await withPaperExecutionScope(f.ports, () =>
+      captureL4AccountContext(f.env, '2026-09-14'))).result
+    assert.equal((evening as any).risk_data_unavailable, undefined)
+    assert.equal(evening.risk_limits.buys_halted, false)
+  } finally {
+    f.close()
+  }
+})
+
+test('SA 12/28 (Worker pre-dispatch gate): premarketWork allocate waits on unreadable trading restrictions and dispatches once readable', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.ports.nowMs = Date.parse('2026-09-14T07:35:00+08:00')
+    let dispatched = 0
+    const work = premarketWork(f.env, '2026-09-14', {
+      dispatchSinglePlan: async () => { dispatched++; return 'plan-sa1228' },
+      recoverPaperMorningSetup: async () => 'preserved_existing_decision',
+    })
+    const allocate = async () => (await withPaperExecutionScope(f.ports, () =>
+      work('allocate', { signal_date: '2026-09-11' }, async () => {}))).result
+
+    // Break restriction table -> pre-dispatch gate waits instead of launching L4
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    await assert.rejects(allocate, /premarket_wait:trading_restrictions_unavailable/)
+    assert.equal(dispatched, 0)
+
+    // Restore restriction table with a valid restricted symbol -> allocate dispatches normally
+    f.sqls.market.exec(`
+      CREATE TABLE canonical_trading_restrictions (
+        symbol TEXT NOT NULL,
+        restriction_type TEXT NOT NULL,
+        market_segment TEXT,
+        start_date TEXT,
+        end_date TEXT,
+        source TEXT NOT NULL,
+        source_date TEXT NOT NULL,
+        title TEXT,
+        source_url TEXT,
+        lineage_json TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT
+      )
+    `)
+    f.sqls.market.prepare(`
+      INSERT INTO canonical_trading_restrictions
+        (symbol, restriction_type, source, source_date, start_date, end_date, active, lineage_json)
+      VALUES ('2330', 'disposition', 'official.tpex_punish', '2026-09-14', '2026-09-14', '2026-09-14', 1, '{}')
+    `).run()
+    assert.equal((await allocate()).next, 'publish:0')
+    assert.equal(dispatched, 1)
+  } finally {
+    f.close()
+  }
+})
+
+test('SA 12/28 (Worker 08:45 deadline cutoff): exhausted trading_restrictions retries stop at 08:45, write premarket_no_decision, and alert', async () => {
+  const f = l4NativeFixture()
+  try {
+    const date = '2026-09-14'
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.sqls.ops.prepare(`
+      INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status, cursor_key, attempt_count, last_error)
+      VALUES (?, 'premarket_v3:allocate', ?, 'error', '{}', 3,
+        'Error: premarket_redispatch_limit_exhausted:3:premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK')
+    `).run(date, `${date}:premarket-v3`)
+    const pastDeadlineMs = Date.parse(`${date}T08:46:00+08:00`)
+    f.ports.nowMs = pastDeadlineMs
+    let executedPastDeadline = false
+    const run = await withPaperExecutionScope(f.ports, () => processPremarketEvent(
+      f.env,
+      { type: 'premarket_stage', cursor: 0, triggerTime: date, runId: `${date}:premarket-v3`, premarketStage: 'allocate' },
+      async () => { executedPastDeadline = true; return { next: null, receipt: {} } },
+      pastDeadlineMs,
+    ))
+    assert.equal(executedPastDeadline, false, 'retries must never execute past 08:45 deadline')
+    const pendingRun = f.sqls.paper.prepare('SELECT status, error_message FROM pending_buy_runs WHERE trade_date = ?')
+      .get(date) as { status: string; error_message: string } | undefined
+    assert.equal(pendingRun?.status, 'error')
+    assert.match(String(pendingRun?.error_message ?? ''), /premarket_no_decision:allocate:.*trading_restrictions/)
+    assert.ok(
+      run.notifications.some((n) => n.channel === 'discord'
+        && n.message.includes('今日沒有正式計畫')
+        && n.message.includes('trading_restrictions')),
+      'must emit no-plan Discord alert naming trading_restrictions',
+    )
+  } finally {
+    f.close()
+  }
+})
+
+test('SA 12/28 (Rebase PR #926 + PR #998): finalizeSinglePlan returns already-finalized review even if restrictions D1 later breaks, while unfinalized still waits', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.sqls.paper.exec(fs.readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    setupReadyMarketRisk(f, '2026-09-11')
+    f.ports.nowMs = Date.parse('2026-09-14T08:10:00+08:00')
+    f.ports.fetchFrozen = async () => new Response('', { status: 503 })
+    const planId = await seedSimpleL4Plan(f, 'paper')
+    const contextHash = 'a'.repeat(64)
+    f.sqls.paper.prepare(`
+      INSERT INTO pending_buy_runs (id, trade_date, source_reco_date, status, debate_status, candidate_count)
+      VALUES (1, '2026-09-14', '2026-09-11', 'ready', 'skipped', 0)
+    `).run()
+
+    // First finalize with healthy D1 -> seals daily review cleanly.
+    const first = (await withPaperExecutionScope(f.ports, () =>
+      finalizeSinglePlan(f.env, '2026-09-14', {
+        plan_id: planId,
+        signal_date: '2026-09-11',
+        context_hash: contextHash,
+      }))).result
+    assert.equal(first.ready, true)
+
+    // Now break canonical_trading_restrictions -> retry on already-finalized plan returns immediately (PR #926 CR r1 F2).
+    f.sqls.market.exec('DROP TABLE canonical_trading_restrictions')
+    const retry = (await withPaperExecutionScope(f.ports, () =>
+      finalizeSinglePlan(f.env, '2026-09-14', {
+        plan_id: planId,
+        signal_date: '2026-09-11',
+        context_hash: contextHash,
+      }))).result
+    assert.equal(retry.ready, true)
+    assert.equal(retry.review_checksum, first.review_checksum)
+  } finally {
+    f.close()
+  }
+})

@@ -233,45 +233,45 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "PAPER_P9_INTRADAY_NAV_CHECK_UPSERT_PG_SQL",
     ),
     # 5. worker/src/lib/l4AccountContext.ts (12)
-    "paper:read:792c9f45b12abcc2": (
+    "paper:read:bd1650a2c186734e": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_HEAD_PLAN_PG_SQL",
     ),
-    "paper:read:bf834d417881cf2a": (
+    "paper:read:3862f2ccc3853ef9": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_MAX_ORDER_ID_PG_SQL",
     ),
-    "paper:read:d44e5ad70ac794ac": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
-    "paper:read:a2994b5f16fd1e0d": (
+    "paper:read:8a042547b5070b7f": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
+    "paper:read:25d9f88a9d14a2e5": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_POSITIONS_PG_SQL",
     ),
-    "paper:read:58a6e6874c08bae4": (
+    "paper:read:d0aa619acb9a3cc1": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_RUNNING_BUY_INTENTS_COUNT_PG_SQL",
     ),
-    "paper:read:af8c3b40b67d7072": (
+    "paper:read:f6e6d26f4f1d55cf": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_SUBMITTING_EXIT_INTENTS_COUNT_PG_SQL",
     ),
-    "paper:read:28ea99270b2b3a82": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
-    "paper:read:fcd450fa5215c016": (
+    "paper:read:4a26fc7d523ea956": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
+    "paper:read:e2941459616905a2": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_POSITIONS_ORDERED_PG_SQL",
     ),
-    "paper:read:35f231f5a90d72b0": (
+    "paper:read:81b809c496f22d27": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_HEAD_PLAN_PG_SQL",
     ),
-    "paper:read:9893ae8d1baa24a4": (
+    "paper:read:0b186182207f0164": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_MAX_ORDER_ID_PG_SQL",
     ),
-    "paper:read:c56e8d97340797f3": (
+    "paper:read:b16d58dbb54e91f0": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_ACTIVE_REPLAN_REQUESTS_PG_SQL",
     ),
-    "core:read:aabf7cab263b9293": (
+    "core:read:200bfca638bd02f0": (
         "worker/src/lib/l4AccountContext.ts",
         "buildL4AccountContextStockSectorsPgSql(2)",
     ),
@@ -647,6 +647,10 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperEntryTasks.ts",
         "PAPER_ENTRY_LAST_BUY_ORDER_ID_PG_SQL",
     ),
+    "paper:write:bb8347e9b01b6946": (
+        "worker/src/lib/paperEntryTasks.ts",
+        "PAPER_ENTRY_INSERT_ORDER_SIZING_PG_SQL",
+    ),
     "paper:write:0a7079f9afcb27cd": (
         "worker/src/lib/paperEntryTasks.ts",
         "PAPER_ENTRY_INSERT_BUY_SETTLEMENT_PG_SQL",
@@ -705,24 +709,23 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_POSITIONS_WITH_ENTRY_NOTE_PG_SQL",
     ),
-    "paper:read:90f29ce4427bd719": ("worker/src/lib/paperExitTasks.ts", "PAPER_EXIT_ACCOUNT_CASH_PG_SQL"),
-    "core:read:4906c67860d391b1": (
+    "core:read:f1f27ac52b093927": (
         "worker/src/lib/paperExitTasks.ts",
         "buildPaperExitSellRecommendationsPgSql(2)",
     ),
-    "paper:write:aa5565a6980adc4c": (
+    "paper:write:95bd7ac2b90dbfa8": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_DELETE_POSITION_PG_SQL",
     ),
-    "paper:write:d92f0733de7037e0": (
+    "paper:write:c66b41ae6d587797": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_EOD_SELL_ORDER_PG_SQL",
     ),
-    "paper:write:6a96c519036d4964": (
+    "paper:write:f23a7f3b8b38d904": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_UPDATE_POSITION_EOD_TP1_PG_SQL",
     ),
-    "paper:write:4c93ed1e6e4d0e7d": (
+    "paper:write:11b3389ca44b298c": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_EOD_TP1_SELL_ORDER_PG_SQL",
     ),
@@ -734,7 +737,7 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_RECENT_QUOTE_UNAVAILABLE_EVENT_PG_SQL",
     ),
-    "paper:read:a6b30c3eea0b23e5": ("worker/src/lib/paperExitTasks.ts", "PAPER_EXIT_ACCOUNT_CASH_PG_SQL"),
+    "paper:read:faf6044052c06bc6": ("worker/src/lib/paperExitTasks.ts", "PAPER_EXIT_ACCOUNT_CASH_PG_SQL"),
     "paper:read:0ad143d8f6d0d912": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_LATEST_OR15_VWAP_HOLDING_EVENT_PG_SQL",

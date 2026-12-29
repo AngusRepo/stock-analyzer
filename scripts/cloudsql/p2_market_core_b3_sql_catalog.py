@@ -1745,11 +1745,11 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
     )
     # Note: inventory_all_sql misclassified leading `-- ... SELECT` as market:write:e20a27488ee2b721;
     # the real SQL is a pure read-only SELECT (strip leading SQLite single-line comment in normalized form).
-    d1_sf_raw = d1["market:write:e20a27488ee2b721"]
+    d1_sf_raw = d1["market:read:f1969be691d9cb38"]
     d1_sf_select = d1_sf_raw[d1_sf_raw.upper().index("SELECT ") :]
     add(
         "market.screener.strategy_raw_sector_flow_2",
-        "market:write:e20a27488ee2b721",
+        "market:read:f1969be691d9cb38",
         "market",
         ("market",),
         rel,

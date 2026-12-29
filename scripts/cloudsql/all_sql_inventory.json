@@ -25638,6 +25638,50 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "learning:read:3a056d230dafa422",
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "function": "<module>",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_spec_registry"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:f27d995c2bdecf9e",
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "function": "<module>",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_production_policy_history_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "learning:read:2ecf74105cb02889",
       "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
       "function": "adoptNavAtomicStrategy",
@@ -25792,50 +25836,6 @@
       "requires_lock": false,
       "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
       "lock_rationale": "Card #954 closure Item 2 (954-ng-2): same promotion transaction as `INSERT INTO strategy_atomic_nav_adoptions_v1`; every write of the transaction carries the unified lock (first lock active8_bundle_promotion)."
-    },
-    {
-      "statement_key": "learning:read:40985e0e5fff254f",
-      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "function": "contract",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "strategy_production_policy_history_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:b81c6c0c019f5384",
-      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
-      "function": "contract",
-      "runtime": "worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "strategy_spec_registry"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
     },
     {
       "statement_key": "learning:read:baed01eaf7b6a6db",

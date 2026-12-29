@@ -4048,6 +4048,11 @@ export const PAPER_ENTRY_INSERT_BUY_ORDER_PG_SQL = `INSERT INTO paper.paper_orde
 export const PAPER_ENTRY_LAST_BUY_ORDER_ID_PG_SQL =
   "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'buy' ORDER BY id DESC LIMIT 1"
 
+// Run in its own transaction after the buy commits, as D1 does: a failed write must not roll the buy back.
+export const PAPER_ENTRY_INSERT_ORDER_SIZING_PG_SQL =
+  'INSERT INTO paper.paper_order_sizing_v1 (order_id, portfolio_value) VALUES ($1, $2) ' +
+  'ON CONFLICT (order_id) DO NOTHING'
+
 export const PAPER_ENTRY_INSERT_BUY_SETTLEMENT_PG_SQL = `INSERT INTO paper.paper_settlements
   (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
   VALUES ($1, $2, $3, 'buy', $4, $5, $6)`

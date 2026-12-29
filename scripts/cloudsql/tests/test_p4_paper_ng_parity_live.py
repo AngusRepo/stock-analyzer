@@ -735,18 +735,18 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         self._run_catalog_case("paper:read:ead76cc1a7ebb0c8", ("2026-12-21", "2026-12-21", 1))
 
         # 4. l4AccountContext.ts (12)
-        self._run_catalog_case("paper:read:792c9f45b12abcc2", ())
-        self._run_catalog_case("paper:read:bf834d417881cf2a", ())
-        self._run_catalog_case("paper:read:d44e5ad70ac794ac", ())
-        self._run_catalog_case("paper:read:a2994b5f16fd1e0d", (), ordered=False)
-        self._run_catalog_case("paper:read:58a6e6874c08bae4", ())
-        self._run_catalog_case("paper:read:af8c3b40b67d7072", ())
-        self._run_catalog_case("paper:read:28ea99270b2b3a82", ())
-        self._run_catalog_case("paper:read:fcd450fa5215c016", ())
-        self._run_catalog_case("paper:read:35f231f5a90d72b0", ())
-        self._run_catalog_case("paper:read:9893ae8d1baa24a4", ())
-        self._run_catalog_case("paper:read:c56e8d97340797f3", ("2026-12-19",), ordered=False)
-        self._run_catalog_case("core:read:aabf7cab263b9293", ("2330", "2317"), ordered=False)
+        self._run_catalog_case("paper:read:bd1650a2c186734e", ())
+        self._run_catalog_case("paper:read:3862f2ccc3853ef9", ())
+        self._run_catalog_case("paper:read:8a042547b5070b7f", ())
+        self._run_catalog_case("paper:read:25d9f88a9d14a2e5", (), ordered=False)
+        self._run_catalog_case("paper:read:d0aa619acb9a3cc1", ())
+        self._run_catalog_case("paper:read:f6e6d26f4f1d55cf", ())
+        self._run_catalog_case("paper:read:4a26fc7d523ea956", ())
+        self._run_catalog_case("paper:read:e2941459616905a2", ())
+        self._run_catalog_case("paper:read:81b809c496f22d27", ())
+        self._run_catalog_case("paper:read:0b186182207f0164", ())
+        self._run_catalog_case("paper:read:b16d58dbb54e91f0", ("2026-12-19",), ordered=False)
+        self._run_catalog_case("core:read:200bfca638bd02f0", ("2330", "2317"), ordered=False)
 
         # 5. l4AccountReward.ts (7)
         self._run_catalog_case("paper:read:ddbf41ca2a185f4e", (1, "2026-12-19"))
@@ -1346,6 +1346,21 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
+        self._run_catalog_case(
+            "paper:write:bb8347e9b01b6946",
+            (13, 250000.5),
+            verify_table="paper_order_sizing_v1",
+            verify_order_by="order_id ASC",
+            clock_columns=("created_at",),
+        )
+        # Same order again: both engines keep the first portfolio_value.
+        self._run_catalog_case(
+            "paper:write:bb8347e9b01b6946",
+            (13, 999999.0),
+            verify_table="paper_order_sizing_v1",
+            verify_order_by="order_id ASC",
+            clock_columns=("created_at",),
+        )
         self._run_catalog_case("core:read:7e120fe7826f1edd", ("2026-12-20", "2330"))
         self._run_catalog_case(
             "paper:write:8ae493dfff35dad1",
@@ -1525,14 +1540,13 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         )
         self._run_catalog_case("paper:read:dc61c3ab63957065", (1, "2026-12-20"), ordered=False)
         self._run_catalog_case("paper:read:dc9cbfba115e1a9b", (1,), ordered=False)
-        self._run_catalog_case("paper:read:90f29ce4427bd719", (1,))
-        self._run_catalog_case("core:read:4906c67860d391b1", ("2026-12-20", "2454", "2330", 0.5), ordered=False)
+        self._run_catalog_case("core:read:f1f27ac52b093927", ("2026-12-20", "2454", "2330", 0.5), ordered=False)
         self._run_catalog_case("paper:read:816fc0f68d9fb52e", (1,), ordered=False)
         self._run_catalog_case("paper:read:2fc2754e7d522a98", (1, "2026-12-20", "2330"))
-        self._run_catalog_case("paper:read:a6b30c3eea0b23e5", (1,))
+        self._run_catalog_case("paper:read:faf6044052c06bc6", (1,))
         self._run_catalog_case("paper:read:0ad143d8f6d0d912", (1, "2026-12-20", "2330"))
         self._run_catalog_case(
-            "paper:write:6a96c519036d4964",
+            "paper:write:f23a7f3b8b38d904",
             (150, 99.0, 99.0, None, 1, "2330"),
             verify_table="paper_positions",
             verify_order_by="id ASC",
@@ -1560,14 +1574,14 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:d92f0733de7037e0",
+            "paper:write:c66b41ae6d587797",
             (1, "2317", "HonHai", 50, 51.0, 4.0, 7.0, 2539.0, "SELL", 0.8, "eod"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:4c93ed1e6e4d0e7d",
+            "paper:write:11b3389ca44b298c",
             (1, "2330", "TSMC", 20, 110.0, 3.0, 6.0, 2191.0, 0.8, "tp1"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
@@ -1600,7 +1614,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         for idx, (del_key, sym) in enumerate(
             [
                 ("paper:write:36cf9e195b4b1704", "3008"),
-                ("paper:write:aa5565a6980adc4c", "3034"),
+                ("paper:write:95bd7ac2b90dbfa8", "3034"),
                 ("paper:write:9ebb2a6f67246a92", "2882"),
             ],
             start=200,

@@ -992,7 +992,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
     rel = "worker/src/lib/tradingRestrictions.ts"
     d1, pgc = add_static_ts(rel, [
         ("market.trading_restrictions.historical_canonical_set", "market:read:2e0ebd504428c330", "market", ("market",), "HISTORICAL_CANONICAL_RESTRICTION_SET_PG_SQL", "read"),
-        ("market.trading_restrictions.historical_canonical_detail", "market:read:30ad5f45dac6e231", "market", ("market",), "HISTORICAL_CANONICAL_RESTRICTION_DETAIL_PG_SQL", "read"),
+        ("market.trading_restrictions.historical_canonical_detail", "market:read:d8c6190366f0bfc9", "market", ("market",), "HISTORICAL_CANONICAL_RESTRICTION_DETAIL_PG_SQL", "read"),
         ("market.trading_restrictions.existing_attention_snapshot", "market:read:4cb4805fe3879a4c", "market", ("market",), "EXISTING_ATTENTION_SNAPSHOT_PG_SQL", "read"),
         ("market.trading_restrictions.reconcile_close_attention", "market:write:e24fe5aec3dd4713", "market", ("market",), "RECONCILE_CLOSE_ATTENTION_PG_SQL", "write"),
         ("market.trading_restrictions.reconcile_close_period", "market:write:1e80b1548af9ddd5", "market", ("market",), "RECONCILE_CLOSE_PERIOD_PG_SQL", "write"),
@@ -1047,25 +1047,25 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         )
         add(
             f"market.trading_restrictions.governance_buckets_{mode}",
-            "market:read:dfe23911f9158c0b",
+            "market:read:7b3fcaa075060c07",
             "market",
             ("market",),
             rel,
             f"buildLoadGovernanceRestrictionBucketsPgSql('{mode}')",
             "read",
-            d1["market:read:dfe23911f9158c0b"].replace("${activeClause}", act_buckets),
+            d1["market:read:7b3fcaa075060c07"].replace("${activeClause}", act_buckets),
             _run_ts_builder(rel, "buildLoadGovernanceRestrictionBucketsPgSql", {"evidenceMode": mode}, repo_root),
         )
     traded_sources_sql = tr_env["TRADED_UNIVERSE_SOURCES_SQL"]
     add(
         "market.trading_restrictions.traded_universe_latest",
-        "market:read:c08b54a4f96587f3",
+        "market:read:1e197b4bca000d1e",
         "market",
         ("market",),
         rel,
         "TRADED_UNIVERSE_LATEST_DATE_PG_SQL",
         "read",
-        d1["market:read:c08b54a4f96587f3"].replace("${TRADED_UNIVERSE_SOURCES_SQL}", traded_sources_sql),
+        d1["market:read:1e197b4bca000d1e"].replace("${TRADED_UNIVERSE_SOURCES_SQL}", traded_sources_sql),
         pgc["TRADED_UNIVERSE_LATEST_DATE_PG_SQL"],
     )
     add(

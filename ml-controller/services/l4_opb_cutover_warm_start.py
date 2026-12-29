@@ -368,12 +368,16 @@ def warm_artifact(bundle, *, day, label_known_max):
 
 
 def _day_payload(payload: dict | None, *, symbol: str | None, day: str) -> dict:
-    """Slice a symbol payload to rows on or before `day` so warm-start never reads future bars."""
+    """The symbol's bars on or before `day`. As in live (training_price_capture, payload_builder), a
+    session without a raw close is not a bar: canonical_market_daily keeps halted / no-trade sessions
+    as rows, and counting one would grade the name adj_close_missing where live does not."""
+    from services.alpha_framework import _finite_positive
     raw_prices = (payload or {}).get('prices') if isinstance(payload, dict) else None
     if not isinstance(raw_prices, list):
         return {'symbol': symbol, 'prices': []}
     kept = [row for row in raw_prices if isinstance(row, dict)
-            and (not row.get('date') or str(row.get('date'))[:10] <= day)]
+            and (not row.get('date') or str(row.get('date'))[:10] <= day)
+            and ('close' not in row or _finite_positive(row['close']) is not None)]
     return {'symbol': (payload or {}).get('symbol') or symbol, 'prices': kept}
 
 
@@ -477,7 +481,7 @@ def load_pool_volumes(market_query, symbols, *, day) -> list[dict]:
     for i in range(0, len(ordered), _WARM_BIND_CHUNK):
         chunk = ordered[i:i + _WARM_BIND_CHUNK]
         rows = market_query(
-            "SELECT stock_id, date, volume, adj_close FROM canonical_market_daily WHERE stock_id IN ("
+            "SELECT stock_id, date, volume, close, adj_close FROM canonical_market_daily WHERE stock_id IN ("
             + ",".join("?" * len(chunk)) + ") AND source='finlab.price' AND date>=? AND date<=? ORDER BY stock_id, date",
             [*chunk, start, day])
         for row in rows:
@@ -485,6 +489,7 @@ def load_pool_volumes(market_query, symbols, *, day) -> list[dict]:
                 bars[str(row['stock_id'])].append({
                     'date': str(row['date'])[:10],
                     'volume': row.get('volume'),
+                    'close': row.get('close'),
                     'adj_close': row.get('adj_close'),
                 })
     return [{'symbol': symbol, 'prices': bars[symbol]} for symbol in ordered]

@@ -116,7 +116,8 @@ def _market(volumes=None, sessions=20, adj_closes=None):
     def query(sql, params):
         calls.append((sql, list(params)))
         assert 'canonical_market_daily' in sql and "source='finlab.price'" in sql and params[-1] == DAY
-        return [{'stock_id': s, 'date': d, 'volume': (volumes or {}).get(s, 1e6), 'adj_close': _price(s, i)}
+        return [{'stock_id': s, 'date': d, 'volume': (volumes or {}).get(s, 1e6), 'close': 100.0,
+                 'adj_close': _price(s, i)}
                 for s in params[:-2] for i, d in enumerate(days) if (volumes or {}).get(s, 1e6) is not None]
     query.calls = calls
     return query
@@ -275,6 +276,55 @@ def test_warm_day_recomputes_volatility_from_adj_close_both_directions():
                               calibration=cal_preceding, alpha_policy={}, round_trip_cost=COST, payloads=payloads)
     assert ov_up['skip'] is False and ov_up['extreme_vol_admission']['status'] == 'admitted'
     assert ov_miss['skip'] is True and ov_miss['extreme_vol_admission']['status'] == 'blocked_adj_close_missing'
+
+
+def test_a_session_without_a_close_is_not_a_bar_on_a_warm_day_as_in_live():
+    # canonical_market_daily keeps halted / no-trade sessions (volume 0, close NULL) as rows; live
+    # payloads drop them. The warm day must neither grade the name adj_close_missing nor count a
+    # carried-forward adj_close as a zero return, and a traded bar without adj_close still blocks.
+    from services.alpha_framework import build_risk_overlay
+    days = [f'2026-10-{d:02d}' for d in range(10, 29)] + [DAY]
+    halted = days[-6:-3]
+    bars = [{'date': d, 'volume': 5e6, 'close': 100.0, 'adj_close': 100.0 * (1.03 if i % 2 else 0.97)}
+            for i, d in enumerate(days)]
+    live = build_risk_overlay({'symbol': 'A', 'prices': [b for b in bars if b['date'] not in halted]}).to_dict()
+
+    def warm_overlay(stored):
+        payloads = warm.load_pool_volumes(lambda _sql, _params: [{'stock_id': 'A', **b} for b in stored], ['A'], day=DAY)
+        assert len(payloads[0]['prices']) == len(stored)  # liquidity still sees every stored session
+        row = _overlay_row('A', level='normal')
+        warm.redecide_extreme_vol([row], day=DAY, evidence={}, calibration=_ensemble()['serving_calibration'],
+                                  alpha_policy={}, round_trip_cost=0.00585, payloads=payloads)
+        return row['alpha_context']['risk_overlay']
+
+    for carried in (None, 97.0):
+        got = warm_overlay([{**b, 'volume': 0.0, 'close': None, 'adj_close': carried}
+                            if b['date'] in halted else b for b in bars])
+        assert got['volatility_level'] == live['volatility_level'] == 'high' and got['skip'] is False
+        assert got['volatility_detail'] == live['volatility_detail']
+    blocked = warm_overlay([{**b, 'adj_close': None} if b['date'] == days[-2] else b for b in bars])
+    assert blocked['skip'] is True and 'adj_close_missing' in blocked['flags']
+
+
+def test_volatility_tier_is_extreme_at_exactly_the_threshold(monkeypatch):
+    from services import alpha_framework as af
+    policy = af.normalize_alpha_policy({})['risk_overlay']
+    payload = {'prices': [{'date': f'2026-10-{d:02d}', 'adj_close': 100.0} for d in range(1, 21)]}
+    for vol, level in ((np.nextafter(0.07, 0), 'high'), (0.07, 'extreme')):
+        monkeypatch.setattr(af, 'overlay_volatility', lambda _c, v=vol: (
+            v, {'vol_3d': 0.0, 'vol_10d': v, 'vol_20d': v, 'expansion_ratio': 1.0}))
+        assert af.volatility_tier(payload, policy)[0] == level
+
+
+def test_warm_day_volatility_never_reads_bars_after_the_day():
+    days = [f'2026-10-{d:02d}' for d in range(10, 29)] + [DAY]
+    calm = [{'date': d, 'adj_close': 100.0} for d in days]
+    after = [{'date': f'2026-11-{d:02d}', 'adj_close': 100.0 * (1.2 if d % 2 else 0.8)} for d in range(10, 20)]
+    row = _overlay_row('A', level='extreme', skip=True)
+    warm.redecide_extreme_vol([row], day=DAY, evidence={}, calibration=_ensemble()['serving_calibration'],
+                              alpha_policy={}, round_trip_cost=0.00585,
+                              payloads=[{'symbol': 'A', 'prices': calm + after}])
+    assert row['alpha_context']['risk_overlay']['volatility_level'] == 'normal'
 
 
 def test_warm_day_volatility_parity_with_live_build_risk_overlay():
@@ -882,7 +932,7 @@ def test_c3_rebuilds_five_session_risk_from_canonical_without_ffill_and_keeps_fo
                         rows.append({'stock_id': s, 'date': d, 'source': 'finlab.rotc_price', 'adj_close': 99999.0})
             return rows
         # Volume + adj_close query for liquidity & extreme-vol warm-start
-        return [{'stock_id': s, 'date': d, 'volume': 1e6, 'adj_close': float(base_prices[s][i])}
+        return [{'stock_id': s, 'date': d, 'volume': 1e6, 'close': 100.0, 'adj_close': float(base_prices[s][i])}
                 for s in params[:-2] for i, d in enumerate(sessions[-20:], start=len(sessions) - 20)]
 
     runtime = {

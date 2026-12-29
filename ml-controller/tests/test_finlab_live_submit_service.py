@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
+import logging
 from pathlib import Path
 import sys
 from typing import Any, Mapping
@@ -393,3 +395,90 @@ def test_live_submit_fails_closed_when_quote_max_age_missing_or_exceeds_hard_cap
     assert res_cap["status"] == "blocked"
     assert "execution_quote_max_age_invalid" in res_cap["blocked_reasons"]
     assert gateway.calls == []
+
+
+def test_unknown_submit_outcome_returns_only_fixed_error_code_and_scrubs_server_log(
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    jwt_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123"
+    bearer_token = "tok_live_abc123XYZ"
+    raw_exc_marker = "broker-socket-reset-raw-exception-text"
+
+    class SecretLeakingGateway(FakeGateway):
+        def submit_leg(self, **kwargs: Any) -> str:
+            self.calls.append(kwargs)
+            if len(self.calls) == 2:
+                raise RuntimeError(
+                    f"{raw_exc_marker} /app/services/finlab_live_submit_service.py "
+                    f"symbol=4953 2330.TW price=142 shares=3209 qty=209 amount=455678 "
+                    f"NT$123,456 987,654.50元 api_key=api-key secret=secret-key "
+                    f"Bearer {bearer_token} jwt={jwt_token} "
+                    f"cert-password unit-test-signing-secret"
+                )
+            return f"order-{len(self.calls)}"
+
+    repo = MemoryRepository()
+    gateway = SecretLeakingGateway()
+    packet = _packet()
+
+    with caplog.at_level(logging.ERROR, logger="services.finlab_live_submit_service"):
+        first = _run(tmp_path, repo, gateway, packet)
+
+    # Caller unknown-outcome contract stays intact with fixed error code only.
+    assert first["status"] == "unknown"
+    assert first["reason"] == "broker_submit_outcome_unknown_reconciliation_required"
+    assert first["error_code"] == "broker_submit_outcome_unknown"
+    assert "error" not in first
+    assert "trace_tail" not in first
+    assert "error_type" not in first
+    assert [row["status"] for row in first["legs"]] == ["ACKNOWLEDGED", "UNKNOWN"]
+    assert first["legs"][1]["last_error"] == "broker_submit_outcome_unknown"
+
+    # Response must NEVER expose container paths, traceback lines, raw exception text, or secrets.
+    serialized = json.dumps(first, ensure_ascii=False)
+    for forbidden in (
+        raw_exc_marker,
+        "Traceback",
+        "File \"",
+        "/app/services/",
+        "finlab_live_submit_service.py",
+        "test_finlab_live_submit_service.py",
+        "api-key",
+        "secret-key",
+        "cert-password",
+        "unit-test-signing-secret",
+        bearer_token,
+        jwt_token,
+    ):
+        assert forbidden not in serialized, f"Response leaked forbidden diagnostic/secret: {forbidden}"
+
+    # Server log captures sanitized diagnostic info, with NO stock ticker, amount, or token.
+    error_records = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert len(error_records) == 1
+    log_text = error_records[0].getMessage()
+    assert "broker_submit_outcome_unknown" in log_text
+    assert "RuntimeError" in log_text
+    assert raw_exc_marker in log_text
+    for forbidden_in_log in (
+        "4953",
+        "2330.TW",
+        "142",
+        "3209",
+        "209",
+        "455678",
+        "123,456",
+        "987,654.50",
+        "api-key",
+        "secret-key",
+        "cert-password",
+        "unit-test-signing-secret",
+        bearer_token,
+        jwt_token,
+    ):
+        assert forbidden_in_log not in log_text, f"Server log leaked sensitive value: {forbidden_in_log}"
+
+    # Idempotent replay behavior after unknown outcome remains unchanged.
+    second = _run(tmp_path, repo, gateway, packet)
+    assert second["status"] == "idempotent_replay"
+    assert len(gateway.calls) == 2

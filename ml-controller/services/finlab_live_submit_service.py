@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import threading
 import traceback
 from datetime import datetime, timezone
@@ -23,6 +25,8 @@ from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
 
 
 SCHEMA_VERSION = "finlab-live-submit-service-v2"
+SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE = "broker_submit_outcome_unknown"
+logger = logging.getLogger(__name__)
 SENSITIVE_ENV_KEYS = [
     "SHIOAJI_API_KEY",
     "SHIOAJI_SECRET_KEY",
@@ -31,7 +35,40 @@ SENSITIVE_ENV_KEYS = [
     "SHIOAJI_CERT_PASSWORD",
     "SHIOAJI_ACCOUNT_ID",
     "LIVE_EXECUTION_HMAC_SECRET",
+    "EXECUTION_GATEWAY_SERVICE_TOKEN",
+    "ML_CONTROLLER_SECRET",
 ]
+_SENSITIVE_ENV_KEY_MARKERS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "CREDENTIAL",
+    "PERSON_ID",
+    "ACCOUNT_ID",
+)
+_BEARER_TOKEN_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+")
+_JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(token|access_token|refresh_token|id_token|api[_-]?key|secret|password|passwd|authorization|signature|hmac)"
+    r"([ \t]*[:=][ \t]*)['\"]?[^\s'\",;)}\]]+['\"]?"
+)
+_LABELED_SYMBOL_RE = re.compile(
+    r"(?i)\b(symbol|ticker|stock[_-]?id|stock[_-]?code)([ \t]*[:=][ \t]*|[ \t]+)['\"]?[A-Za-z0-9._-]+['\"]?"
+)
+_TW_TICKER_SUFFIX_RE = re.compile(r"\b\d{4,6}[A-Za-z]?\.(?:TW|TWO)\b")
+_LABELED_AMOUNT_RE = re.compile(
+    r"(?i)\b(amount|notional|value|cash|balance|price|limit[_-]?price|qty|quantity|shares|lots|ntd|twd|usd|cost|total)"
+    r"([ \t]*[:=][ \t]*|[ \t]+)['\"]?[+-]?\d+(?:,\d{3})*(?:\.\d+)?['\"]?"
+)
+_CURRENCY_PREFIX_AMOUNT_RE = re.compile(
+    r"(?:NT\$|\$|(?:TWD|NTD|USD)[ \t]*)[+-]?\d+(?:,\d{3})*(?:\.\d+)?"
+)
+_CURRENCY_SUFFIX_AMOUNT_RE = re.compile(
+    r"[+-]?\d+(?:,\d{3})*(?:\.\d+)?[ \t]*(?:元|股|張|(?:TWD|NTD|USD)\b)"
+)
+_COMMA_NUMBER_RE = re.compile(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b")
 _SUBMIT_LOCK = threading.RLock()
 
 
@@ -41,10 +78,79 @@ def _truthy(value: str | None) -> bool:
 
 def _sanitize(text: str, env: Mapping[str, str]) -> str:
     sanitized = text
+    secret_values: set[str] = set()
     for key in SENSITIVE_ENV_KEYS:
         value = env.get(key)
         if value and len(value) >= 3:
-            sanitized = sanitized.replace(value, "***")
+            secret_values.add(value)
+    for key, value in env.items():
+        if not value or len(value) < 3:
+            continue
+        upper = key.upper()
+        if any(marker in upper for marker in _SENSITIVE_ENV_KEY_MARKERS):
+            secret_values.add(value)
+    for value in sorted(secret_values, key=len, reverse=True):
+        sanitized = sanitized.replace(value, "***")
+    sanitized = _BEARER_TOKEN_RE.sub("Bearer ***", sanitized)
+    sanitized = _JWT_TOKEN_RE.sub("***", sanitized)
+    sanitized = _KV_SECRET_RE.sub(r"\1\2***", sanitized)
+    return sanitized
+
+
+def _numeric_redaction_tokens(numbers: list[int | float | None]) -> list[str]:
+    tokens: set[str] = set()
+    for raw in numbers:
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if val <= 0:
+            continue
+        if val.is_integer():
+            iv = int(val)
+            if iv >= 10:
+                tokens.add(str(iv))
+                if iv >= 1000:
+                    tokens.add(f"{iv:,}")
+        else:
+            tokens.add(f"{val:g}")
+            tokens.add(f"{val:.2f}")
+            if val >= 1000:
+                tokens.add(f"{val:,.2f}")
+    return sorted(tokens, key=len, reverse=True)
+
+
+def _sanitize_diagnostic_log(
+    text: str,
+    env: Mapping[str, str],
+    *,
+    symbol: str,
+    numbers: list[int | float | None],
+) -> str:
+    """Scrub tokens/secrets, stock symbols, and monetary/share amounts for server logs."""
+    sanitized = _sanitize(text, env)
+    sanitized = _LABELED_SYMBOL_RE.sub(r"\1\2[REDACTED_SYMBOL]", sanitized)
+    sanitized = _TW_TICKER_SUFFIX_RE.sub("[REDACTED_SYMBOL]", sanitized)
+    clean_symbol = symbol.strip()
+    if clean_symbol:
+        sanitized = re.sub(
+            rf"(?<![A-Za-z0-9]){re.escape(clean_symbol)}(?![A-Za-z0-9])",
+            "[REDACTED_SYMBOL]",
+            sanitized,
+            flags=re.IGNORECASE,
+        )
+    sanitized = _LABELED_AMOUNT_RE.sub(r"\1\2[REDACTED_AMOUNT]", sanitized)
+    sanitized = _CURRENCY_PREFIX_AMOUNT_RE.sub("[REDACTED_AMOUNT]", sanitized)
+    sanitized = _CURRENCY_SUFFIX_AMOUNT_RE.sub("[REDACTED_AMOUNT]", sanitized)
+    sanitized = _COMMA_NUMBER_RE.sub("[REDACTED_AMOUNT]", sanitized)
+    for token in _numeric_redaction_tokens(numbers):
+        sanitized = re.sub(
+            rf"(?<![A-Za-z0-9.]){re.escape(token)}(?![A-Za-z0-9.])",
+            "[REDACTED_AMOUNT]",
+            sanitized,
+        )
     return sanitized
 
 
@@ -302,16 +408,49 @@ def run_finlab_live_submit(
                     "env_status": env_status,
                 }
             except Exception as exc:
-                error = _sanitize(f"{exc.__class__.__name__}:{exc}", values)
+                requested_shares = int(packet_intent.get("requestedShares") or 0)
+                leg_shares = int(claimed.get("requested_shares") or 0)
+                sensitive_numbers: list[int | float | None] = [
+                    price,
+                    quantity,
+                    requested_shares,
+                    leg_shares,
+                    price * requested_shares if price and requested_shares else None,
+                    price * leg_shares if price and leg_shares else None,
+                    broker_truth.get("available_cash") if isinstance(broker_truth.get("available_cash"), (int, float)) else None,
+                    broker_truth.get("position_shares") if isinstance(broker_truth.get("position_shares"), (int, float)) else None,
+                ]
+                diagnostic_detail = _sanitize_diagnostic_log(
+                    str(exc),
+                    values,
+                    symbol=symbol,
+                    numbers=sensitive_numbers,
+                )
+                diagnostic_trace = _sanitize_diagnostic_log(
+                    traceback.format_exc(limit=2),
+                    values,
+                    symbol=symbol,
+                    numbers=sensitive_numbers,
+                )
+                logger.error(
+                    "[live-submit] broker submit outcome unknown intent_id=%s leg_key=%s error_code=%s error_type=%s detail=%s trace=%s",
+                    intent_id,
+                    leg_key,
+                    SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE,
+                    exc.__class__.__name__,
+                    diagnostic_detail,
+                    diagnostic_trace,
+                )
                 repo.mark_submit_unknown(
                     str(claimed.get("leg_id") or ""),
-                    error,
+                    SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE,
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "status": "unknown",
                     "reason": "broker_submit_outcome_unknown_reconciliation_required",
+                    "error_code": SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE,
                     "symbol": symbol,
                     "side": side,
                     "intent_id": intent_id,
@@ -320,9 +459,6 @@ def run_finlab_live_submit(
                     "can_submit_real_order": True,
                     "live_submit_enabled": True,
                     "env_status": env_status,
-                    "error_type": exc.__class__.__name__,
-                    "error": error,
-                    "trace_tail": _sanitize(traceback.format_exc(limit=2), values),
                 }
 
         return {

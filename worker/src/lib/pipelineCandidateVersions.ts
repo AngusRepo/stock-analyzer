@@ -93,3 +93,28 @@ export async function readActiveMlEnsembleVersion(db: D1Database, env?: Bindings
     promoted_at: row?.promoted_at ?? null,
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+export const ACTIVE_ML_ENSEMBLE_VERSION_PG_SQL = `
+SELECT p.singleton_id, p.artifact_id, p.cohort_id, p.payload_checksum,
+       p.base_artifact_set_checksum, p.promoted_at, p.promotion_reason,
+       p.promotion_evidence_json,
+       a.knowledge_cutoff_date, a.validation_decision,
+       CASE
+         WHEN sv_compat.json_valid(a.validation_json)
+         THEN a.validation_json::jsonb ->> 'validation_end_date'
+       END AS validation_end_date,
+       CASE
+         WHEN a.artifact_id IS NOT NULL
+          AND a.cohort_id = p.cohort_id
+          AND a.payload_checksum = p.payload_checksum
+          AND a.base_artifact_set_checksum = p.base_artifact_set_checksum
+          AND a.state = 'production'
+          AND a.production_effect = 1
+         THEN 1 ELSE 0
+       END AS valid_serving
+  FROM learning.active8_ensemble_pointer_v1 p
+  LEFT JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id
+ WHERE p.singleton_id = 1
+`.trim()

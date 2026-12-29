@@ -3192,6 +3192,290 @@
         "CANONICAL_RUN_HEAD_LOCK_PG_SQL"
       ],
       "rationale": "Card #956 956-ng (CR r1 F1): supersedes_run_id comes from the head read under this lock; without it two runs stay canonical."
+    },
+    {
+      "file": "worker/src/lib/learningReleasedDateFloor.ts",
+      "sql_contains": "INSERT INTO learning_retention_releases_v1(artifact_id,checksum,dataset_id,row_count)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
+        "LEARNING_RELEASED_FLOOR_LOCK_TIMEOUT_PG_SQL",
+        "LEARNING_RELEASED_FLOOR_LOCK_PG_SQL",
+        "LEARNING_RELEASED_FLOOR_GUARD_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 strategyLearning.ts and PR #934 retentionColdRestamp.ts): NOT EXISTS monotonic floor raise on learning_retention_releases_v1 serialized via 64-bit learning:decision_log_released_floor advisory lock + FOR SHARE guard."
+    },
+    {
+      "file": "worker/src/lib/learningReleasedDateFloor.ts",
+      "sql_contains": "INSERT INTO market_retention_releases_v1(artifact_id,checksum,dataset_id,row_count)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('market:retention_released_floor', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('market:retention_released_floor', 0))",
+        "LEARNING_RELEASED_FLOOR_LOCK_TIMEOUT_PG_SQL",
+        "MARKET_RELEASED_FLOOR_LOCK_PG_SQL",
+        "MARKET_RELEASED_FLOOR_GUARD_SHARE_PG_SQL"
+      ],
+      "rationale": "NOT EXISTS monotonic MK-6a floor raise on market_retention_releases_v1 serialized via 64-bit market:retention_released_floor advisory lock + FOR SHARE guard."
+    },
+    {
+      "file": "worker/src/lib/legacyStrategyEvidenceMigration.ts",
+      "sql_contains": "UPDATE strategy_decision_log SET context_json=?, evidence_json=?, context_id=?, evidence_artifact_id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+        "LEGACY_STRATEGY_EVIDENCE_LOCK_TIMEOUT_PG_SQL",
+        "LEGACY_STRATEGY_EVIDENCE_LOCK_GRID_REPAIR_PG_SQL",
+        "LEGACY_STRATEGY_EVIDENCE_ROW_LOCK_DECISION_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared per-date lock (aligned byte-for-byte with PR #930 strategyLearning.ts and PR #937 strategyNeutralRelabel.ts): content-checked UPDATE on strategy_decision_log serialized via 64-bit learning:strategy_decision_grid_repair:<date> advisory lock + standalone FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/legacyStrategyEvidenceMigration.ts",
+      "sql_contains": "INSERT OR IGNORE INTO strategy_candidate_contexts",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
+        "LEGACY_STRATEGY_EVIDENCE_LOCK_GRID_REPAIR_PG_SQL"
+      ],
+      "rationale": "Paired with strategy_decision_log pointer compaction under the same per-date learning:strategy_decision_grid_repair:<date> advisory lock (shared with strategyLearning.ts)."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT INTO expected_return_artifact_payloads",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_SERVING_LOCK_TIMEOUT_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #905 model_artifact_registry.py/opbNavPublication.ts/opbNavRetirement.ts and PR #930 expected_return_candidate_forward_evaluator.py): atomic expected-return champion commit upserts expected_return_artifact_payloads under learning:model_champion_pointer:<model_name>."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "UPDATE model_artifact_registry SET state = 'archived'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock on model_artifact_registry demotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock in ascending artifact_id order."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "UPDATE model_artifact_registry SET state = 'production'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_ROW_LOCK_REGISTRY_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock on model_artifact_registry promotion: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT INTO model_champion_pointers",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock on model_champion_pointers upsert: serialized with PR #905 and PR #930 via learning:model_champion_pointer:<model_name>."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT INTO expected_return_owner_state_v2",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Atomic expected_return_owner_state_v2 upsert paired with model_champion_pointers under learning:model_champion_pointer:<model_name>."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "UPDATE model_champion_history SET retired_at = CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_ROW_LOCK_HISTORY_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock retiring open model_champion_history rows: serialized with PR #905 via learning:model_champion_pointer:<model_name> + standalone FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/expectedReturnServingRegistry.ts",
+      "sql_contains": "INSERT OR IGNORE INTO model_champion_history",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+        "EXPECTED_RETURN_SERVING_LOCK_OWNER_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_BUNDLE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL",
+        "EXPECTED_RETURN_SERVING_LOCK_CHAMPION_POINTERS_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock appending exact model_champion_history event: serialized with PR #905 via learning:model_champion_pointer:<model_name>."
+    },
+    {
+      "file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
+      "sql_contains": "INSERT INTO allocator_ev_daily_lifecycle",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_daily_lifecycle:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:allocator_ev_daily_lifecycle:' || $1::text, 0))",
+        "ALLOCATOR_EV_LIFECYCLE_LOCK_TIMEOUT_PG_SQL",
+        "ALLOCATOR_EV_LIFECYCLE_LOCK_DATE_PG_SQL",
+        "ALLOCATOR_EV_LIFECYCLE_GUARD_AUTHORITY_SHARE_PG_SQL",
+        "ALLOCATOR_EV_LIFECYCLE_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Cross-table EXISTS (ops.pipeline_stage_runs authority) and self-table EXISTS guarded upsert on learning.allocator_ev_daily_lifecycle; serialized per business_date via 64-bit advisory lock + FOR SHARE authority guard + FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
+      "sql_contains": "UPDATE strategy_route_backfill_eligibility_v1 SET status='unavailable'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_route_backfill_eligibility', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_route_backfill_eligibility', 0))",
+        "STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_LOCK_PG_SQL",
+        "STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_ROW_LOCK_PG_SQL"
+      ],
+      "rationale": "Range UPDATE with NOT EXISTS json_each guard marking non-canonical runs unavailable on strategy_route_backfill_eligibility_v1; serialized with canonical upserts via 64-bit learning:strategy_route_backfill_eligibility advisory lock + ascending PK FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
+      "sql_contains": "INSERT INTO strategy_route_backfill_eligibility_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_route_backfill_eligibility', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:strategy_route_backfill_eligibility', 0))",
+        "STRATEGY_ROUTE_BACKFILL_ELIGIBILITY_LOCK_PG_SQL"
+      ],
+      "rationale": "Canonical upsert into strategy_route_backfill_eligibility_v1 paired with range supersession UPDATE under the same 64-bit learning:strategy_route_backfill_eligibility advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningCutoverContinuity.ts",
+      "sql_contains": "UPDATE selection_reference_snapshots_v1 SET strategy_router_version=COALESCE",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))",
+        "CUTOVER_CONTINUITY_LOCK_TIMEOUT_PG_SQL",
+        "CUTOVER_CONTINUITY_LOCK_SELECTION_RUN_PG_SQL",
+        "CUTOVER_CONTINUITY_ROW_LOCK_SNAPSHOT_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #937 selectionReferenceEvidence.ts): NULL-guarded route repair UPDATE on learning.selection_reference_snapshots_v1 serialized per producer_run_id via 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/s12TwEquityCalibration.ts",
+      "sql_contains": "DELETE FROM s12_tw_calibration_artifacts WHERE run_id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+        "S12_TW_CALIBRATION_LOCK_TIMEOUT_PG_SQL",
+        "S12_TW_CALIBRATION_LOCK_PG_SQL",
+        "S12_TW_CALIBRATION_ROW_LOCK_RUN_PG_SQL"
+      ],
+      "rationale": "Atomic calibration batch deletes prior run artifacts before superseding/upserting approved scopes; serialized via 64-bit learning:s12_tw_calibration advisory lock + standalone FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/s12TwEquityCalibration.ts",
+      "sql_contains": "UPDATE s12_tw_calibration_artifacts SET superseded_at = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+        "S12_TW_CALIBRATION_LOCK_PG_SQL",
+        "S12_TW_CALIBRATION_ROW_LOCK_SUPERSEDE_PG_SQL"
+      ],
+      "rationale": "Supersedes active approved calibration artifacts per scope atomically under 64-bit learning:s12_tw_calibration advisory lock + standalone FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/s12TwEquityCalibration.ts",
+      "sql_contains": "INSERT OR REPLACE INTO s12_tw_calibration_artifacts",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+        "S12_TW_CALIBRATION_LOCK_PG_SQL"
+      ],
+      "rationale": "Upserts calibration artifact inside atomic supersession batch under 64-bit learning:s12_tw_calibration advisory lock."
+    },
+    {
+      "file": "worker/src/lib/s12TwEquityCalibration.ts",
+      "sql_contains": "INSERT OR REPLACE INTO s12_tw_calibration_runs",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:s12_tw_calibration', 0))",
+        "S12_TW_CALIBRATION_LOCK_PG_SQL"
+      ],
+      "rationale": "Records calibration run summary inside atomic supersession batch under 64-bit learning:s12_tw_calibration advisory lock."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_journal_frontier.py",
+      "sql_contains": "active8_nav_journal_frontier_changed",
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))",
+        "FOR SHARE",
+        "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_TIMEOUT_PG_SQL",
+        "PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL",
+        "PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL"
+      ],
+      "rationale": "Cross-batch shared CAS guard (aligned byte-for-byte with PR #937 pairedNavJournalFrontier.ts and PR #935 paired_nav_journal.py): acquires per-pair_id 64-bit learning:paired_nav_daily_journal:<pair_id> advisory lock + FOR SHARE row locks in ascending (pair_id, session_date) order before running JOURNAL_FRONTIER_GUARD_PG_SQL."
     }
   ]
 }

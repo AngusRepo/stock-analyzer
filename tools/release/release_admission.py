@@ -37,7 +37,6 @@ SOURCE_ENV = ('STOCKVISION_SOURCE_SHA', 'STOCKVISION_SOURCE_TREE_SHA',
               'STOCKVISION_SOURCE_BRANCH', 'STOCKVISION_SCHEDULER_MANIFEST_SHA256')
 MANIFESTS = ('native_execution_behavior_release.json', 'strategy_nav_source_release.json')
 MANIFEST_PATHS = tuple('ml-controller/services/' + name for name in MANIFESTS)
-EQUIVALENCE_CERT_PATH = 'ml-controller/services/allocator_source_equivalence.json'
 GRANT_PREFIX = 'ml:active8:paper_runtime_approval:v1:'
 # native_execution_identity() inputs besides its pipeline members (see new_grant's old_parts).
 NATIVE_HOST = 'ml-controller/services/native_paper_sandbox.py'
@@ -299,6 +298,9 @@ def native_identity_changes(source: Path, live_sha: str, head: str) -> list[str]
     finally:
         blobs.close()
     return sorted(path for path in changed if path in inputs or path.startswith(NATIVE_RUNNER_DIR))
+
+
+EQUIVALENCE_CERT_PATH = 'ml-controller/services/allocator_source_equivalence.json'
 
 
 def _optional_git_blob(source: Path, rev: str, path: str) -> bytes | None:

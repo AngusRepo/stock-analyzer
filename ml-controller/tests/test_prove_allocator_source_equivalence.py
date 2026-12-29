@@ -162,6 +162,20 @@ def test_full_output_comparison_catches_non_allowlisted_fields_and_ignores_only_
     p_fb['forbidden_buys'] = ['9999', '2317']
     assert any('forbidden_buys' in d['path'] for d in tool.bit_exact_diffs(tool.extract_full_output(p1, r1), tool.extract_full_output(p_fb, r_fb)))
 
+    # CR r2 surviving mutation: effective_digest & arm_inert MUST NOT be excluded!
+    p_ed, r_ed = _make_plan(weights={'2330': 0.2, '2317': 0.1})
+    p_ed['opb']['effective_digest'] = 'b' * 64
+    assert any('effective_digest' in d['path'] for d in tool.bit_exact_diffs(tool.extract_full_output(p1, r1), tool.extract_full_output(p_ed, r_ed)))
+
+    p_in, r_in = _make_plan(weights={'2330': 0.2, '2317': 0.1})
+    p_in['opb']['arm_inert'] = True
+    assert any('arm_inert' in d['path'] for d in tool.bit_exact_diffs(tool.extract_full_output(p1, r1), tool.extract_full_output(p_in, r_in)))
+
+    # CR r2 suggestion #1: swapping output_rows order MUST be caught!
+    p_ord, r_ord = _make_plan(weights={'2330': 0.2, '2317': 0.1})
+    r_ord = list(reversed(r_ord))
+    assert any('rows[0].symbol' in d['path'] for d in tool.bit_exact_diffs(tool.extract_full_output(p1, r1), tool.extract_full_output(p_ord, r_ord)))
+
     # Non-finite fails closed
     p_nan, r_nan = _make_plan(weights={'2330': float('nan')})
     with pytest.raises(tool.EquivalenceProofError, match='non_finite_economic_output'):
@@ -222,6 +236,20 @@ def test_snapshot_loading_enforces_date_match_and_both_shapes(tmp_path: Path):
     with pytest.raises(tool.EquivalenceProofError, match='snapshot_signal_date_mismatch'):
         tool.load_snapshot_file(p_bad)
 
+    # CR r2 surviving mutation: account.signal_date != runtime.signal_date MUST raise
+    s_bad_acct = {
+        'signal_date': '2026-11-10',
+        'inputs': {
+            'recommendations': [{'symbol': '2330'}],
+            'return_history': {'2330': [0.01]},
+            'l4Distribution': {'runtime': {'signal_date': '2026-11-10', 'account': {'signal_date': '2026-11-09'}}},
+        },
+    }
+    p_bad_acct = tmp_path / 'acct_mismatch.json'
+    p_bad_acct.write_text(json.dumps(s_bad_acct), encoding='utf-8')
+    with pytest.raises(tool.EquivalenceProofError, match='snapshot_account_signal_date_mismatch'):
+        tool.load_snapshot_file(p_bad_acct)
+
 
 # ---------------------------------------------------------------------------
 # Full Synthetic 8-Scenario Mini-Repo Fixture
@@ -250,6 +278,15 @@ def _create_full_mini_repo(
         "def allocator_runtime_source_identity():\n"
         "    base = Path(__file__).resolve().parent\n"
         "    names = ('paired_nav_collection.py', 'l4_portfolio.py', 'l4_opb_arm_replay.py', 'opb_nav_serving_source.json')\n"
+        "    return {name: hashlib.sha256((base / name).read_bytes()).hexdigest() for name in names}\n",
+        encoding='utf-8',
+    )
+    (svc / 'paired_nav_recommendation_path.py').write_text(
+        "import hashlib\n"
+        "from pathlib import Path\n"
+        "def recommendation_source_identity():\n"
+        "    base = Path(__file__).resolve().parent\n"
+        "    names = ('paired_nav_recommendation_path.py',)\n"
         "    return {name: hashlib.sha256((base / name).read_bytes()).hexdigest() for name in names}\n",
         encoding='utf-8',
     )
@@ -521,17 +558,13 @@ def test_cr1_unexecuted_change_in_session_pieces_or_helper_is_blocked(tmp_path: 
 
 
 def test_cr1_executed_equivalent_refactor_and_comment_only_pass_with_chained_cert(tmp_path: Path):
-    p0 = {
-        'paired_nav_collection.py': '1' * 64,
-        'l4_portfolio.py': '2' * 64,
-        'l4_opb_arm_replay.py': '3' * 64,
-        'opb_nav_serving_source.json': '4' * 64,
-    }
-    repo, snaps, policy_path, manifest_path = _create_full_mini_repo(tmp_path, chained_policy_id=p0)
-    old_sha = _git(repo, 'rev-parse', 'HEAD')
+    repo, snaps, policy_path, manifest_path = _create_full_mini_repo(tmp_path)
+    svc = repo / 'ml-controller' / 'services'
+    commit_0 = _git(repo, 'rev-parse', 'HEAD')
+    p0 = repin_static._raw_allocator_runtime_identity_at_commit(repo, commit_0)
 
-    # 1. Executed behavior-preserving refactor in l4_portfolio.compute_weight + comment-only edit in l4_opb_arm_replay.py
-    lp = repo / 'ml-controller' / 'services' / 'l4_portfolio.py'
+    # Hop 1: executed behavior-preserving refactor in l4_portfolio.compute_weight + comment-only edit
+    lp = svc / 'l4_portfolio.py'
     lp.write_text(
         lp.read_text(encoding='utf-8').replace(
             '    return base_w + WEIGHT_DELTA + extra\n',
@@ -539,32 +572,51 @@ def test_cr1_executed_equivalent_refactor_and_comment_only_pass_with_chained_cer
         ),
         encoding='utf-8',
     )
-    rp = repo / 'ml-controller' / 'services' / 'l4_opb_arm_replay.py'
+    rp = svc / 'l4_opb_arm_replay.py'
     rp.write_text(rp.read_text(encoding='utf-8') + '# harmless comment only\n', encoding='utf-8')
-    _git(repo, 'commit', '-qam', 'executed refactor + comment edit')
-    new_sha = _git(repo, 'rev-parse', 'HEAD')
+    _git(repo, 'commit', '-qam', 'hop 1 executed refactor + comment edit')
+    commit_1 = _git(repo, 'rev-parse', 'HEAD')
 
-    cert_out = tmp_path / 'out' / 'allocator_source_equivalence.json'
-    report_out = tmp_path / 'out' / 'allocator_source_equivalence_proof.json'
-    report = tool.prove_equivalence(
-        repo=repo, old_ref=old_sha, new_ref=new_sha, snapshot_paths=snaps,
+    cert_path = svc / 'allocator_source_equivalence.json'
+    report_path = svc / 'allocator_source_equivalence_proof.json'
+    report1 = tool.prove_equivalence(
+        repo=repo, old_ref=commit_0, new_ref=commit_1, snapshot_paths=snaps,
         policy_path=policy_path, snapshot_manifest=manifest_path,
-        out_report=report_out, write_cert=cert_out,
+        out_report=report_path, write_cert=cert_path,
     )
-    assert report['verdict'] == 'EQUIVALENT'
-    assert report['gates'] == {k: True for k in report['gates']}
-    assert report['coverage_gate']['l4_portfolio.py']['passed'] is True
-    assert report['coverage_gate']['l4_opb_arm_replay.py']['classification'] == 'comment_or_docstring_only'
-    assert cert_out.is_file() and report_out.is_file()
+    assert report1['verdict'] == 'EQUIVALENT'
+    assert report1['gates'] == {k: True for k in repin_static.REQUIRED_PROOF_GATES}
+    assert report1['coverage_gate']['l4_portfolio.py']['passed'] is True
+    assert report1['coverage_gate']['l4_opb_arm_replay.py']['classification'] == 'comment_or_docstring_only'
+    assert len(report1['tool_sha256']) == 64
+    assert cert_path.is_file() and report_path.is_file()
 
-    # SA Ruling #2: cert + proof report pass repin_static & hygiene verification and contain zero stock codes
-    cert_bytes = cert_out.read_bytes()
-    report_bytes = report_out.read_bytes()
-    cert = json.loads(cert_bytes.decode('utf-8'))
-    assert cert['policy_source_identity'] == p0
-    ok, reason = repin_static.verify_allocator_equivalence_proof(cert, report_bytes)
-    assert ok, reason
-    assert repin_static._apply_allocator_equivalence(cert['runtime_source_identity'], cert_bytes, proof_bytes=report_bytes) == p0
+    # Commit hop 1 cert + proof report; verify static_source_identities & hygiene.run_all_checks
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-qm', 'commit hop 1 cert and proof')
+    commit_1_certified = _git(repo, 'rev-parse', 'HEAD')
+    assert repin_static.static_source_identities(repo, commit_1_certified)['allocator_source_identity'] == p0
+    assert hygiene.run_all_checks(repo, base_ref=commit_0) == []
+
+    # Hop 2 (chained cert): comment-only edit on top of commit_1_certified -> cert MUST still chain back to p0!
+    rp.write_text(rp.read_text(encoding='utf-8') + '# hop 2 comment\n', encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'hop 2 comment edit')
+    commit_2 = _git(repo, 'rev-parse', 'HEAD')
+
+    report2 = tool.prove_equivalence(
+        repo=repo, old_ref=commit_1_certified, new_ref=commit_2, snapshot_paths=snaps,
+        policy_path=policy_path, snapshot_manifest=manifest_path,
+        out_report=report_path, write_cert=cert_path,
+    )
+    assert report2['verdict'] == 'EQUIVALENT'
+    cert2 = json.loads(cert_path.read_text(encoding='utf-8'))
+    assert cert2['policy_source_identity'] == p0
+    assert cert2['tool_sha256'] == report2['tool_sha256']
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-qm', 'commit hop 2 chained cert and proof')
+    commit_2_certified = _git(repo, 'rev-parse', 'HEAD')
+    assert repin_static.static_source_identities(repo, commit_2_certified)['allocator_source_identity'] == p0
+    assert hygiene.run_all_checks(repo, base_ref=commit_0) == []
 
 
 def test_cr1_non_python_json_semantic_change_fails_closed(tmp_path: Path):
@@ -850,7 +902,7 @@ def test_sa_ruling2_hygiene_rejects_handwritten_or_mismatched_cert_and_privacy_l
         'schema_version': tool.PROOF_SCHEMA_VERSION,
         'generated_at': '2026-12-29T00:00:00+00:00',
         'verdict': 'EQUIVALENT',
-        'gates': {'bit_exact': True},
+        'gates': {k: True for k in sorted(repin_static.REQUIRED_PROOF_GATES)},
         'old_commit': 'a' * 40,
         'new_commit': 'b' * 40,
         'evidence_fixture_sha256': 'c' * 64,
@@ -875,3 +927,217 @@ def test_sa_ruling2_hygiene_rejects_handwritten_or_mismatched_cert_and_privacy_l
     (svc / 'allocator_source_equivalence_proof.json').write_text(json.dumps(bad_rep), encoding='utf-8')
     findings2 = hygiene.check_allocator_equivalence_proof_contract(tmp_path, [cert_rel, proof_rel], diff_mode=True)
     assert len(findings2) == 1 and 'proof_report_privacy_violation' in findings2[0]
+
+
+# ---------------------------------------------------------------------------
+# CR r2 Mandatory #1, #2, #3, #4, #5: Adversarial & Surviving-Mutation Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('case_name,old_snippet,new_snippet', [
+    # CR r2 #1: module top-level constant / class attr / base class / lambda / import / decorator
+    ('top_level_constant', 'COST_SIGN = -1\n', 'COST_SIGN = 1\n'),
+    ('class_attribute', 'class Cfg:\n    LIMIT = 5\n', 'class Cfg:\n    LIMIT = 10\n'),
+    ('class_base', 'class Sub(BaseA):\n    pass\n', 'class Sub(BaseB):\n    pass\n'),
+    ('top_level_lambda', 'OP = lambda a, b: a - b\n', 'OP = lambda a, b: a + b\n'),
+    ('module_import', 'from math import floor as _fn\n', 'from math import ceil as _fn\n'),
+    ('func_decorator', '@dec_a\ndef f(x):\n    return x\n', '@dec_b\ndef f(x):\n    return x\n'),
+    # CR r2 #2: ternary IfExp (multi-line & single-line), BoolOp (and/or), comprehension, match/case
+    (
+        'multiline_ifexp',
+        'def f(x):\n    return (\n        x\n        if x > 0\n        else -1\n    )\n',
+        'def f(x):\n    return (\n        x\n        if x > 0\n        else -999\n    )\n',
+    ),
+    (
+        'singleline_ifexp',
+        'def f(x):\n    return x if x > 0 else -1\n',
+        'def f(x):\n    return x if x > 0 else -999\n',
+    ),
+    (
+        'shortcircuit_boolop',
+        'def f(x, y):\n    if (\n        x > 0.5\n        and y > 1\n    ):\n        return 1\n    return 0\n',
+        'def f(x, y):\n    if (\n        x > 0.5\n        and y > 999\n    ):\n        return 1\n    return 0\n',
+    ),
+    (
+        'list_comprehension',
+        'def f(xs):\n    return [v + 1 for v in xs]\n',
+        'def f(xs):\n    return [v + 2 for v in xs]\n',
+    ),
+    (
+        'match_case',
+        'def f(k):\n    match k:\n        case "a":\n            return 1\n    return 0\n',
+        'def f(k):\n    match k:\n        case "b":\n            return 1\n    return 0\n',
+    ),
+])
+def test_cr_r2_1_and_2_conservative_ast_gate_blocks_all_unprovable_constructs(
+    tmp_path: Path, case_name: str, old_snippet: str, new_snippet: str
+):
+    old_dir = tmp_path / 'old'
+    new_dir = tmp_path / 'new'
+    (old_dir / 'ml-controller' / 'services').mkdir(parents=True)
+    (new_dir / 'ml-controller' / 'services').mkdir(parents=True)
+    (old_dir / 'ml-controller' / 'services' / 'mod.py').write_text(old_snippet, encoding='utf-8')
+    (new_dir / 'ml-controller' / 'services' / 'mod.py').write_text(new_snippet, encoding='utf-8')
+
+    analysis = tool.analyze_changed_files_for_coverage(old_dir, new_dir, ['mod.py'])
+    # Even if every line in the file was reported executed, conservative AST gate MUST refuse!
+    all_lines = {'mod.py': list(range(1, 50))}
+    ok, summary = tool.evaluate_coverage_gate(analysis, all_lines, all_lines)
+    assert not ok, f'{case_name} must be blocked by conservative AST gate'
+    assert summary['mod.py']['passed'] is False
+    assert summary['mod.py']['classification'] == 'unprovable_conservative_ast_change'
+
+
+def test_cr_r2_1_e2e_top_level_constant_and_deleted_unexecuted_line_and_def_sig_blocked(tmp_path: Path):
+    repo, snaps, policy_path, manifest_path = _create_full_mini_repo(tmp_path)
+    svc = repo / 'ml-controller' / 'services'
+    lp = svc / 'l4_portfolio.py'
+    orig = lp.read_text(encoding='utf-8')
+    lp.write_text(
+        orig + 'COST_SIGN = -1\ndef uncalled_with_default(x, scale=1):\n    dead = x + 1\n    return x * scale * COST_SIGN\n',
+        encoding='utf-8',
+    )
+    _git(repo, 'commit', '-qam', 'add top-level constant and uncalled helper')
+    sha_base = _git(repo, 'rev-parse', 'HEAD')
+
+    # Case A: Top-level constant changed -> CANNOT_PROVE_UNCOVERED_CHANGES (never EQUIVALENT)
+    lp.write_text(lp.read_text(encoding='utf-8').replace('COST_SIGN = -1', 'COST_SIGN = 1'), encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'flip top-level constant')
+    sha_const = _git(repo, 'rev-parse', 'HEAD')
+    cert_a = tmp_path / 'cert_a.json'
+    rep_a = tool.prove_equivalence(
+        repo=repo, old_ref=sha_base, new_ref=sha_const, snapshot_paths=snaps,
+        policy_path=policy_path, snapshot_manifest=manifest_path, write_cert=cert_a,
+    )
+    assert rep_a['verdict'] == 'CANNOT_PROVE_UNCOVERED_CHANGES'
+    assert not cert_a.exists()
+
+    # Case B (CR r2 #5 surviving mutation): deleting an unexecuted line in old -> caught via uncovered_old_lines
+    _git(repo, 'checkout', sha_base, '--', 'ml-controller/services/l4_portfolio.py')
+    lp.write_text(lp.read_text(encoding='utf-8').replace('    dead = x + 1\n', ''), encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'delete unexecuted line in old')
+    sha_del = _git(repo, 'rev-parse', 'HEAD')
+    rep_b = tool.prove_equivalence(
+        repo=repo, old_ref=sha_base, new_ref=sha_del, snapshot_paths=snaps,
+        policy_path=policy_path, snapshot_manifest=manifest_path,
+    )
+    assert rep_b['verdict'] == 'CANNOT_PROVE_UNCOVERED_CHANGES'
+    assert rep_b['coverage_gate']['l4_portfolio.py']['uncovered_old_lines']
+
+    # Case C (CR r2 #5 surviving mutation): changing default arg on uncalled def -> NOT passed via import!
+    _git(repo, 'checkout', sha_base, '--', 'ml-controller/services/l4_portfolio.py')
+    lp.write_text(lp.read_text(encoding='utf-8').replace('scale=1', 'scale=2'), encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'change uncalled def signature')
+    sha_sig = _git(repo, 'rev-parse', 'HEAD')
+    rep_c = tool.prove_equivalence(
+        repo=repo, old_ref=sha_base, new_ref=sha_sig, snapshot_paths=snaps,
+        policy_path=policy_path, snapshot_manifest=manifest_path,
+    )
+    assert rep_c['verdict'] == 'CANNOT_PROVE_UNCOVERED_CHANGES'
+    assert rep_c['coverage_gate']['l4_portfolio.py']['passed'] is False
+
+
+def test_cr_r2_3_main_deletes_stale_cert_and_report_when_snapshot_path_missing(tmp_path: Path):
+    stale_cert = tmp_path / 'stale_cert.json'
+    stale_report = tmp_path / 'stale_report.json'
+    stale_cert.write_text('{"stale": 1}', encoding='utf-8')
+    stale_report.write_text('{"stale": 1}', encoding='utf-8')
+
+    with pytest.raises(tool.EquivalenceProofError, match='snapshots_dir_missing'):
+        tool.main([
+            '--old-ref', 'HEAD', '--new-ref', 'HEAD',
+            '--snapshots-dir', str(tmp_path / 'does-not-exist'),
+            '--write-cert', str(stale_cert), '--out-report', str(stale_report),
+        ])
+    assert not stale_cert.exists() and not stale_report.exists()
+
+    stale_cert.write_text('{"stale": 2}', encoding='utf-8')
+    stale_report.write_text('{"stale": 2}', encoding='utf-8')
+    with pytest.raises(tool.EquivalenceProofError, match='snapshot_file_missing'):
+        tool.main([
+            '--old-ref', 'HEAD', '--new-ref', 'HEAD',
+            '--snapshot', str(tmp_path / 'missing-snap.json.gz'),
+            '--write-cert', str(stale_cert), '--out-report', str(stale_report),
+        ])
+    assert not stale_cert.exists() and not stale_report.exists()
+
+
+def test_cr_r2_5_surviving_mutations_manifest_tracking_missing_manifest_and_env_files(tmp_path: Path):
+    repo, snaps, policy_path, manifest_path = _create_full_mini_repo(tmp_path)
+    base_sha = _git(repo, 'rev-parse', 'HEAD')
+
+    # 1. Missing --snapshot-manifest with --write-cert -> cert_requires_snapshot_manifest
+    with pytest.raises(tool.EquivalenceProofError, match='cert_requires_snapshot_manifest'):
+        tool.prove_equivalence(
+            repo=repo, old_ref=base_sha, new_ref=base_sha, snapshot_paths=snaps,
+            policy_path=policy_path, snapshot_manifest=None, write_cert=tmp_path / 'c.json',
+        )
+
+    # 2. Untracked manifest outside git commit with --write-cert -> snapshot_manifest_not_tracked_at_commit
+    untracked_manifest = repo / 'config' / 'untracked_manifest.json'
+    untracked_manifest.write_text(manifest_path.read_text(encoding='utf-8'), encoding='utf-8')
+    with pytest.raises(tool.EquivalenceProofError, match='snapshot_manifest_not_tracked_at_commit'):
+        tool.prove_equivalence(
+            repo=repo, old_ref=base_sha, new_ref=base_sha, snapshot_paths=snaps,
+            policy_path=policy_path, snapshot_manifest=untracked_manifest, write_cert=tmp_path / 'c.json',
+        )
+
+    # 3. constraints.txt changed -> runtime_environment_changed
+    (repo / 'ml-controller' / 'constraints.txt').write_text('scipy==1.99.0\n', encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'change constraints')
+    sha_con = _git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(tool.EquivalenceProofError, match='runtime_environment_changed:ml-controller/constraints.txt'):
+        tool.prove_equivalence(
+            repo=repo, old_ref=base_sha, new_ref=sha_con, snapshot_paths=snaps, policy_path=policy_path,
+        )
+
+    # 4. Dockerfile changed -> runtime_environment_changed
+    _git(repo, 'checkout', base_sha, '--', 'ml-controller/constraints.txt')
+    (repo / 'Dockerfile').write_text('FROM python:3.12-slim\n', encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'change Dockerfile')
+    sha_df = _git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(tool.EquivalenceProofError, match='runtime_environment_changed:Dockerfile'):
+        tool.prove_equivalence(
+            repo=repo, old_ref=base_sha, new_ref=sha_df, snapshot_paths=snaps, policy_path=policy_path,
+        )
+
+
+def test_cr_r2_4_and_5_hygiene_run_all_checks_blocks_forged_cert_and_fake_gates(tmp_path: Path):
+    repo, _, _, _ = _create_full_mini_repo(tmp_path)
+    base_sha = _git(repo, 'rev-parse', 'HEAD')
+    svc = repo / 'ml-controller' / 'services'
+    policy_id = repin_static._raw_allocator_runtime_identity_at_commit(repo, base_sha)
+
+    # Forged cert + report with non-existent commits 'a'*40/'b'*40 and fake gates {'x': True}
+    forged_rep = {
+        'schema_version': tool.PROOF_SCHEMA_VERSION,
+        'generated_at': '2026-12-29T00:00:00+00:00',
+        'verdict': 'EQUIVALENT',
+        'gates': {'x': True},
+        'old_commit': 'a' * 40,
+        'new_commit': 'b' * 40,
+        'evidence_fixture_sha256': 'c' * 64,
+        'old_effective_policy_source_identity_digest': repin_static._canonical_json_sha256(policy_id),
+        'new_runtime_source_identity_digest': repin_static._canonical_json_sha256(policy_id),
+        'diffs': [],
+    }
+    forged_rep['proof_receipt_sha256'] = repin_static._canonical_json_sha256(
+        {k: v for k, v in forged_rep.items() if k not in ('generated_at', 'certificate_written', 'proof_receipt_sha256')}
+    )
+    (svc / 'allocator_source_equivalence.json').write_text(json.dumps({
+        'schema_version': tool.SCHEMA_VERSION,
+        'scope': tool.SCOPE,
+        'evidence_fixture_sha256': 'c' * 64,
+        'proof_receipt_sha256': forged_rep['proof_receipt_sha256'],
+        'old_commit': 'a' * 40,
+        'new_commit': 'b' * 40,
+        'policy_source_identity': policy_id,
+        'runtime_source_identity': policy_id,
+    }), encoding='utf-8')
+    (svc / 'allocator_source_equivalence_proof.json').write_text(json.dumps(forged_rep), encoding='utf-8')
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-qm', 'forged cert + report')
+
+    # Verify full hygiene.run_all_checks (NOT just helper) catches it!
+    findings = hygiene.run_all_checks(repo, base_ref=base_sha)
+    assert any('allocator-equivalence-proof-invalid' in f for f in findings), findings
+

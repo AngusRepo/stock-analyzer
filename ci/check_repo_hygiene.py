@@ -887,7 +887,13 @@ def check_allocator_equivalence_proof_contract(
         sys.path.insert(0, ci_dir)
     import repin_static
 
-    ok, reason = repin_static.verify_allocator_equivalence_proof(cert, proof_path.read_bytes())
+    git_repo = root if (root / ".git").exists() else None
+    ok, reason = repin_static.verify_allocator_equivalence_proof(
+        cert,
+        proof_path.read_bytes(),
+        repo=git_repo,
+        rev="HEAD" if git_repo is not None else None,
+    )
     if not ok:
         return [f"allocator-equivalence-proof-invalid: {reason}"]
     return []

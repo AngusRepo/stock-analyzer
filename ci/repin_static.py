@@ -34,6 +34,17 @@ EQUIVALENCE_PROOF_PATH = SERVICES_PREFIX + 'allocator_source_equivalence_proof.j
 NATIVE_SANDBOX_PATH = SERVICES_PREFIX + 'native_paper_sandbox.py'
 RETIRED_APPROVAL_PATH = SERVICES_PREFIX + 'strategy_nav_runtime_approval.py'
 
+# Content SHA-256 of the single historical pre-L4 certificate already committed in repo.
+# Any other certificate MUST pass full proof-report + git-commit verification (board#1038 CR r2 #4).
+LEGACY_HISTORICAL_CERT_SHA256 = '8dd4cf7e08793328525a6e728919f5cf67af84754470c80576bc28228db8d564'
+REQUIRED_PROOF_GATES = frozenset({
+    'bit_exact',
+    'coverage_gate',
+    'scenarios_gate',
+    'non_halted_min_dates_gate',
+    'per_arm_non_halted_floor_gate',
+})
+
 PROOF_FORBIDDEN_KEYS = frozenset({
     'weights', 'holdings', 'targets', 'trades', 'symbols', 'symbol',
     'return_history', 'returns', 'pnl', 'nav', 'nav_at_decision',
@@ -232,13 +243,61 @@ def _find_forbidden_proof_content(obj: Any, path: str = '$') -> str | None:
     return None
 
 
+def _git_commit_exists(repo: Path, commit_sha: str) -> bool:
+    proc = _git_run(repo, 'cat-file', '-e', f'{commit_sha}^{{commit}}')
+    return proc.returncode == 0
+
+
+def _git_is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    proc = _git_run(repo, 'merge-base', '--is-ancestor', ancestor, descendant)
+    return proc.returncode == 0
+
+
+def _raw_allocator_runtime_identity_at_commit(repo: Path, rev: str) -> dict[str, str]:
+    alloc_src = read_regular_git_blob(repo, rev, ALLOCATOR_MODULE_PATH)
+    alloc_names = _extract_single_string_tuple_from_function(alloc_src, 'allocator_runtime_source_identity')
+    return {
+        name: hashlib.sha256(read_regular_git_blob(repo, rev, SERVICES_PREFIX + name)).hexdigest()
+        for name in alloc_names
+    }
+
+
+def _effective_allocator_identity_at_commit(
+    repo: Path,
+    rev: str,
+    *,
+    _seen: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    resolved_rev = _git_run(repo, 'rev-parse', '--verify', f'{rev}^{{commit}}').stdout.decode('utf-8').strip()
+    actual = _raw_allocator_runtime_identity_at_commit(repo, resolved_rev)
+    if resolved_rev in _seen:
+        return actual
+    cert_bytes = _read_optional_regular_git_blob(repo, resolved_rev, EQUIVALENCE_CERT_PATH)
+    if cert_bytes is None:
+        return actual
+    proof_bytes = _read_optional_regular_git_blob(repo, resolved_rev, EQUIVALENCE_PROOF_PATH)
+    return _apply_allocator_equivalence(
+        actual,
+        cert_bytes,
+        proof_bytes=proof_bytes,
+        repo=repo,
+        rev=resolved_rev,
+        _seen=_seen | {resolved_rev},
+    )
+
+
 def verify_allocator_equivalence_proof(
     certificate: dict[str, Any],
     proof_bytes: bytes | None,
+    *,
+    repo: Path | None = None,
+    rev: str | None = None,
+    head_runtime_id: dict[str, str] | None = None,
+    _seen: frozenset[str] = frozenset(),
 ) -> tuple[bool, str]:
-    """Verify co-committed proof report matches certificate SHA, commits, and old/new identities.
+    """Verify co-committed proof report matches certificate SHA, commits, gates, and git identities.
 
-    Data-only (stdlib JSON/hashlib). Returns `(True, 'ok')` or `(False, reason)`.
+    Data-only (stdlib JSON/hashlib + read-only git). Returns `(True, 'ok')` or `(False, reason)`.
     """
     if proof_bytes is None:
         return False, 'proof_report_missing'
@@ -256,8 +315,12 @@ def verify_allocator_equivalence_proof(
         return False, 'proof_report_has_diffs'
 
     gates = report.get('gates')
-    if not isinstance(gates, dict) or not gates or any(v is not True for v in gates.values()):
-        return False, 'proof_report_gates_not_all_true'
+    if (
+        not isinstance(gates, dict)
+        or set(gates.keys()) != REQUIRED_PROOF_GATES
+        or any(gates[k] is not True for k in REQUIRED_PROOF_GATES)
+    ):
+        return False, 'proof_report_gates_invalid'
 
     cert_receipt = certificate.get('proof_receipt_sha256')
     rep_receipt = report.get('proof_receipt_sha256')
@@ -270,6 +333,12 @@ def verify_allocator_equivalence_proof(
     )
     if recomputed != cert_receipt:
         return False, 'proof_receipt_sha256_tampered'
+
+    if 'tool_sha256' in certificate or 'tool_sha256' in report:
+        c_tool = certificate.get('tool_sha256')
+        r_tool = report.get('tool_sha256')
+        if not isinstance(c_tool, str) or not HEX64_RE.fullmatch(c_tool) or r_tool != c_tool:
+            return False, 'tool_sha256_mismatch'
 
     for commit_key in ('old_commit', 'new_commit'):
         c_val = certificate.get(commit_key)
@@ -298,6 +367,39 @@ def verify_allocator_equivalence_proof(
     if leak is not None:
         return False, f'proof_report_privacy_violation:{leak}'
 
+    # Git commit & 45-file identity cross-check (CR r2 Mandatory #4)
+    if repo is not None:
+        old_commit = str(certificate['old_commit'])
+        new_commit = str(certificate['new_commit'])
+        if not _git_commit_exists(repo, old_commit):
+            return False, f'old_commit_not_found:{old_commit}'
+        if not _git_commit_exists(repo, new_commit):
+            return False, f'new_commit_not_found:{new_commit}'
+        if rev is not None and not _git_is_ancestor(repo, new_commit, rev):
+            return False, f'new_commit_not_ancestor_of_rev:{new_commit}'
+        try:
+            actual_new_runtime = _raw_allocator_runtime_identity_at_commit(repo, new_commit)
+        except StaticIdentityError as exc:
+            return False, f'new_commit_runtime_unreadable:{exc.detail}'
+        if actual_new_runtime != runtime_id:
+            return False, 'new_commit_runtime_identity_mismatch'
+
+        try:
+            actual_old_effective = _effective_allocator_identity_at_commit(repo, old_commit, _seen=_seen)
+        except StaticIdentityError as exc:
+            return False, f'old_commit_identity_unreadable:{exc.detail}'
+        if actual_old_effective != policy_id:
+            return False, 'old_commit_policy_identity_mismatch'
+
+        check_head_runtime = head_runtime_id
+        if check_head_runtime is None and rev is not None:
+            try:
+                check_head_runtime = _raw_allocator_runtime_identity_at_commit(repo, rev)
+            except StaticIdentityError as exc:
+                return False, f'head_runtime_unreadable:{exc.detail}'
+        if check_head_runtime is not None and check_head_runtime != runtime_id:
+            return False, 'head_runtime_identity_mismatch'
+
     return True, 'ok'
 
 
@@ -315,12 +417,15 @@ def _apply_allocator_equivalence(
     cert_bytes: bytes,
     *,
     proof_bytes: bytes | None = None,
+    repo: Path | None = None,
+    rev: str | None = None,
+    _seen: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """Apply `allocator_source_equivalence.json` data-only, matching `allocator_source_identity()`.
 
-    When a certificate references a proof report (`proof_receipt_sha256`) or a co-committed
-    proof report is present, verify both files' SHA, commits, and old/new identity digests;
-    any mismatch treats the certificate as absent (returns `actual`).
+    Every certificate except the exact legacy pre-L4 historical file (`LEGACY_HISTORICAL_CERT_SHA256`)
+    MUST carry a matching, verified co-committed proof report; any missing/mismatched/forged proof
+    treats the certificate as absent (returns `actual`).
     """
     try:
         certificate = json.loads(cert_bytes.decode('utf-8'))
@@ -351,10 +456,19 @@ def _apply_allocator_equivalence(
     if actual != runtime_id:
         return actual
 
-    if 'proof_receipt_sha256' in certificate or proof_bytes is not None:
-        ok, _reason = verify_allocator_equivalence_proof(certificate, proof_bytes)
-        if not ok:
-            return actual
+    if hashlib.sha256(cert_bytes).hexdigest() == LEGACY_HISTORICAL_CERT_SHA256:
+        return dict(policy_id)
+
+    ok, _reason = verify_allocator_equivalence_proof(
+        certificate,
+        proof_bytes,
+        repo=repo,
+        rev=rev,
+        head_runtime_id=actual,
+        _seen=_seen,
+    )
+    if not ok:
+        return actual
 
     return dict(policy_id)
 
@@ -364,15 +478,18 @@ def static_source_identities(repo: Path, rev: str) -> dict[str, dict[str, str]]:
 
     Reads only git blobs (no checkout, no import, no PR execution).
     """
-    alloc_src = read_regular_git_blob(repo, rev, ALLOCATOR_MODULE_PATH)
-    alloc_names = _extract_single_string_tuple_from_function(alloc_src, 'allocator_runtime_source_identity')
-    alloc_actual = {
-        name: hashlib.sha256(read_regular_git_blob(repo, rev, SERVICES_PREFIX + name)).hexdigest()
-        for name in alloc_names
-    }
-    cert_bytes = read_regular_git_blob(repo, rev, EQUIVALENCE_CERT_PATH)
-    proof_bytes = _read_optional_regular_git_blob(repo, rev, EQUIVALENCE_PROOF_PATH)
-    allocator_identity = _apply_allocator_equivalence(alloc_actual, cert_bytes, proof_bytes=proof_bytes)
+    resolved_rev = _git_run(repo, 'rev-parse', '--verify', f'{rev}^{{commit}}').stdout.decode('utf-8').strip()
+    alloc_actual = _raw_allocator_runtime_identity_at_commit(repo, resolved_rev)
+    cert_bytes = read_regular_git_blob(repo, resolved_rev, EQUIVALENCE_CERT_PATH)
+    proof_bytes = _read_optional_regular_git_blob(repo, resolved_rev, EQUIVALENCE_PROOF_PATH)
+    allocator_identity = _apply_allocator_equivalence(
+        alloc_actual,
+        cert_bytes,
+        proof_bytes=proof_bytes,
+        repo=repo,
+        rev=resolved_rev,
+        _seen=frozenset({resolved_rev}),
+    )
 
     rec_src = read_regular_git_blob(repo, rev, RECOMMENDATION_MODULE_PATH)
     rec_names = _extract_single_string_tuple_from_function(rec_src, 'recommendation_source_identity')

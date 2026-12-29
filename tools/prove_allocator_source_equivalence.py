@@ -223,7 +223,9 @@ def compute_source_identities(repo: Path, ref: str) -> dict[str, Any]:
         check=False,
     )
     proof_bytes = proof_res.stdout if proof_res.returncode == 0 else None
-    effective_id = _apply_allocator_equivalence(runtime_id, cert_bytes, proof_bytes=proof_bytes)
+    effective_id = _apply_allocator_equivalence(
+        runtime_id, cert_bytes, proof_bytes=proof_bytes, repo=repo, rev=commit_sha
+    )
     return {
         'ref': ref,
         'kind': 'git_rev',
@@ -311,16 +313,41 @@ _COMPOUND_STMTS = (
 )
 
 
-def _build_line_requirement_map(src: str) -> dict[int, set[int]]:
-    """Map each executable source line to the set of trace lines proving that statement ran.
+_UNPROVABLE_EXPR_NODES = (
+    ast.IfExp,
+    ast.BoolOp,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+_MATCH_NODE = getattr(ast, 'Match', None)
 
-    - For simple statements (including multi-line expressions/assignments/returns),
-      any trace hit within that exact simple statement proves it ran.
-    - For `def` / `async def` header lines (signature/defaults/decorators), requires
-      the function's FIRST executable body statement to run (not merely module import!).
-    - For compound statement headers (`if`, `for`, `while`, `with`), requires the
-      header/test line itself to run.
-    - Docstring and pure comment/blank lines are excluded (not mapped).
+
+def _node_contains_unprovable_expr(node: ast.AST | None) -> str | None:
+    if node is None:
+        return None
+    for sub in ast.walk(node):
+        if _MATCH_NODE is not None and isinstance(sub, _MATCH_NODE):
+            return 'match_statement'
+        if isinstance(sub, _UNPROVABLE_EXPR_NODES):
+            return f'conditional_or_shortcircuit_expr:{type(sub).__name__}'
+    return None
+
+
+def _analyze_python_source_lines(src: str) -> tuple[dict[int, set[int]], dict[int, str]]:
+    """Conservatively classify executable lines in a Python module (board#1038 SA rule).
+
+    Returns `(line_to_required_set, unprovable_lines)`:
+    - Module top-level non-def statements (constants, imports, assignments, lambdas, etc.)
+      and ALL class-level constructs (headers, bases, decorators, attributes) -> `unprovable_lines`.
+    - Function decorators -> `unprovable_lines`.
+    - Any statement (or compound header) containing `IfExp`, `BoolOp` (`and`/`or`),
+      `Lambda`, comprehensions, or `match`/`case` -> `unprovable_lines`.
+    - Remaining simple/header statements inside function bodies -> `line_to_required_set`
+      requiring call-time runtime execution (`sys.settrace` disabled during imports).
+    - Docstrings and pure comment/blank lines are excluded from both maps.
     """
     try:
         tree = ast.parse(src)
@@ -328,6 +355,11 @@ def _build_line_requirement_map(src: str) -> dict[int, set[int]]:
         raise EquivalenceProofError(f'allocator_source_syntax_error:{exc.msg}') from None
     doc_ids = _collect_docstring_expr_ids(tree)
     line_to_required_set: dict[int, set[int]] = {}
+    unprovable_lines: dict[int, str] = {}
+
+    def _mark_unprovable(start: int, end: int | None, reason: str) -> None:
+        for ln in range(start, max(start, end or start) + 1):
+            unprovable_lines[ln] = reason
 
     def _first_exec_lines_in_body(body: list[ast.stmt]) -> set[int]:
         for stmt in body:
@@ -339,7 +371,7 @@ def _build_line_requirement_map(src: str) -> dict[int, set[int]]:
                 return set(range(start, (end or start) + 1))
         return set()
 
-    def _walk_stmt(stmt: ast.stmt) -> None:
+    def _walk_func_stmt(stmt: ast.stmt) -> None:
         if id(stmt) in doc_ids:
             return
         start = getattr(stmt, 'lineno', None)
@@ -348,47 +380,87 @@ def _build_line_requirement_map(src: str) -> dict[int, set[int]]:
             return
 
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in stmt.decorator_list:
+                _mark_unprovable(dec.lineno, getattr(dec, 'end_lineno', dec.lineno), 'decorator_change')
             body_first = _first_exec_lines_in_body(stmt.body)
             body_start = min((getattr(s, 'lineno', start) for s in stmt.body), default=start)
-            dec_start = min((getattr(d, 'lineno', start) for d in stmt.decorator_list), default=start)
             if body_first:
-                for ln in range(dec_start, body_start):
+                for ln in range(start, body_start):
                     line_to_required_set[ln] = body_first
+            else:
+                _mark_unprovable(start, end, 'empty_function_body')
             for child in stmt.body:
-                _walk_stmt(child)
+                _walk_func_stmt(child)
             return
 
         if isinstance(stmt, ast.ClassDef):
-            for child in stmt.body:
-                _walk_stmt(child)
+            _mark_unprovable(start, end, 'class_level_change')
+            return
+
+        if _MATCH_NODE is not None and isinstance(stmt, _MATCH_NODE):
+            _mark_unprovable(start, end, 'match_statement')
             return
 
         if isinstance(stmt, _COMPOUND_STMTS):
-            # Header lines (e.g. if/elif/for/while condition) map to header line range
             test_node = getattr(stmt, 'test', None) or getattr(stmt, 'iter', None)
             hdr_end = getattr(test_node, 'end_lineno', start) if test_node is not None else start
-            hdr_set = set(range(start, max(start, hdr_end) + 1))
-            for ln in hdr_set:
-                line_to_required_set[ln] = hdr_set
+            hdr_unprov = _node_contains_unprovable_expr(test_node)
+            if hdr_unprov is not None:
+                _mark_unprovable(start, hdr_end, hdr_unprov)
+            else:
+                hdr_set = set(range(start, max(start, hdr_end) + 1))
+                for ln in hdr_set:
+                    line_to_required_set[ln] = hdr_set
             for attr in ('body', 'orelse', 'finalbody'):
                 for child in getattr(stmt, attr, []) or []:
-                    _walk_stmt(child)
+                    _walk_func_stmt(child)
             for handler in getattr(stmt, 'handlers', []) or []:
                 h_start = getattr(handler, 'lineno', None)
                 if h_start is not None:
                     line_to_required_set[h_start] = {h_start}
                 for child in handler.body:
-                    _walk_stmt(child)
+                    _walk_func_stmt(child)
             return
 
-        # Simple statement (Assign, Return, Expr, Raise, Assert, Import, etc.)
+        # Simple statement inside a function body
+        unprov = _node_contains_unprovable_expr(stmt)
+        if unprov is not None:
+            _mark_unprovable(start, end, unprov)
+            return
         stmt_lines = set(range(start, (end or start) + 1))
         for ln in stmt_lines:
             line_to_required_set[ln] = stmt_lines
 
     for top_stmt in tree.body:
-        _walk_stmt(top_stmt)
-    return line_to_required_set
+        if id(top_stmt) in doc_ids:
+            continue
+        start = getattr(top_stmt, 'lineno', None)
+        end = getattr(top_stmt, 'end_lineno', start)
+        if start is None:
+            continue
+        if isinstance(top_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _walk_func_stmt(top_stmt)
+        elif isinstance(top_stmt, ast.ClassDef):
+            # Entire class definition (bases, decorators, attributes, methods) conservatively unprovable
+            # if class header/attributes change; method bodies still checked if only method body changes.
+            for dec in top_stmt.decorator_list:
+                _mark_unprovable(dec.lineno, getattr(dec, 'end_lineno', dec.lineno), 'class_level_change')
+            body_start = min((getattr(s, 'lineno', start) for s in top_stmt.body), default=start)
+            _mark_unprovable(start, max(start, body_start - 1), 'class_level_change')
+            for member in top_stmt.body:
+                if id(member) in doc_ids:
+                    continue
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _walk_func_stmt(member)
+                else:
+                    m_start = getattr(member, 'lineno', start)
+                    m_end = getattr(member, 'end_lineno', m_start)
+                    _mark_unprovable(m_start, m_end, 'class_level_change')
+        else:
+            # Module-level constant / assignment / import / lambda / expression -> unprovable
+            _mark_unprovable(start, end, 'module_level_change')
+
+    return line_to_required_set, unprovable_lines
 
 
 def _changed_line_numbers(old_src: str, new_src: str) -> tuple[set[int], set[int]]:
@@ -426,6 +498,8 @@ def analyze_changed_files_for_coverage(
                         'needs_trace': False,
                         'old_required': {},
                         'new_required': {},
+                        'unprovable_old': {},
+                        'unprovable_new': {},
                     }
                     continue
             except (UnicodeDecodeError, json.JSONDecodeError):
@@ -435,6 +509,8 @@ def analyze_changed_files_for_coverage(
                 'needs_trace': False,
                 'old_required': {},
                 'new_required': {},
+                'unprovable_old': {},
+                'unprovable_new': {},
             }
             continue
 
@@ -446,20 +522,36 @@ def analyze_changed_files_for_coverage(
                 'needs_trace': False,
                 'old_required': {},
                 'new_required': {},
+                'unprovable_old': {},
+                'unprovable_new': {},
             }
             continue
 
         old_changed, new_changed = _changed_line_numbers(old_src, new_src)
-        old_map = _build_line_requirement_map(old_src)
-        new_map = _build_line_requirement_map(new_src)
-        old_req = {ln: old_map[ln] for ln in sorted(old_changed) if ln in old_map}
-        new_req = {ln: new_map[ln] for ln in sorted(new_changed) if ln in new_map}
-        analysis[name] = {
-            'classification': 'executable_code_changed',
-            'needs_trace': True,
-            'old_required': old_req,
-            'new_required': new_req,
-        }
+        old_map, old_unprov_map = _analyze_python_source_lines(old_src)
+        new_map, new_unprov_map = _analyze_python_source_lines(new_src)
+        unprov_old = {ln: old_unprov_map[ln] for ln in sorted(old_changed) if ln in old_unprov_map}
+        unprov_new = {ln: new_unprov_map[ln] for ln in sorted(new_changed) if ln in new_unprov_map}
+        old_req = {ln: old_map[ln] for ln in sorted(old_changed) if ln in old_map and ln not in unprov_old}
+        new_req = {ln: new_map[ln] for ln in sorted(new_changed) if ln in new_map and ln not in unprov_new}
+        if unprov_old or unprov_new:
+            analysis[name] = {
+                'classification': 'unprovable_conservative_ast_change',
+                'needs_trace': False,
+                'old_required': old_req,
+                'new_required': new_req,
+                'unprovable_old': unprov_old,
+                'unprovable_new': unprov_new,
+            }
+        else:
+            analysis[name] = {
+                'classification': 'executable_code_changed',
+                'needs_trace': True,
+                'old_required': old_req,
+                'new_required': new_req,
+                'unprovable_old': {},
+                'unprovable_new': {},
+            }
     return analysis
 
 
@@ -481,11 +573,13 @@ def evaluate_coverage_gate(
                 'uncovered_new_lines': [],
             }
             continue
-        if cls == 'unprovable_non_python_change':
+        if cls in ('unprovable_non_python_change', 'unprovable_conservative_ast_change'):
             all_covered = False
             summary[name] = {
                 'classification': cls,
                 'passed': False,
+                'unprovable_old': {str(k): v for k, v in sorted((info.get('unprovable_old') or {}).items())[:30]},
+                'unprovable_new': {str(k): v for k, v in sorted((info.get('unprovable_new') or {}).items())[:30]},
                 'uncovered_old_lines': [],
                 'uncovered_new_lines': [],
             }
@@ -499,10 +593,9 @@ def evaluate_coverage_gate(
         uncovered_new = [
             ln for ln, req_set in sorted(info['new_required'].items()) if not (new_hits & req_set)
         ]
-        # Fail-closed guard: if AST differed (not comment/docstring-only) yet both req maps
-        # ended up empty (e.g. edge syntax like class-level annotation), still require execution.
+        # Fail-closed guard: if AST differed yet both required sets are empty, refuse to prove.
         if not info['old_required'] and not info['new_required']:
-            passed = bool(old_hits and new_hits)
+            passed = False
         else:
             passed = not uncovered_old and not uncovered_new
         if not passed:
@@ -716,7 +809,8 @@ def extract_full_output(plan: dict[str, Any], output_rows: list[dict[str, Any]])
             norm_plan['opb'].pop(k, None)
 
     norm_rows: list[dict[str, Any]] = []
-    for row in sorted(output_rows, key=lambda r: str(r.get('symbol', ''))):
+    # Preserve exact row order so any output ordering change is caught (CR r2 suggestion #1).
+    for row in output_rows:
         r_copy = deepcopy(row)
         r_copy.pop('_l4_portfolio_plan', None)
         aa = r_copy.get('alpha_allocation')
@@ -947,7 +1041,7 @@ def _run_worker_in_process(
             return None
 
         _trace_fn = _trace_dispatch
-        sys.settrace(_trace_fn)
+        # Do NOT enable sys.settrace during module imports: only call-time execution counts.
 
     try:
         from services import l4_distribution_runtime, l4_tabpack_weights as official_tp
@@ -1340,10 +1434,12 @@ def compare_worker_outputs(
 
 def build_certificate(
     *,
+    repo: Path,
     policy_source_identity: dict[str, str],
     runtime_source_identity: dict[str, str],
     evidence_fixture_sha256: str,
     proof_receipt_sha256: str,
+    tool_sha256: str,
     old_commit: str,
     new_commit: str,
     dates_verified: list[str],
@@ -1359,6 +1455,7 @@ def build_certificate(
         'scope': SCOPE,
         'evidence_fixture_sha256': evidence_fixture_sha256,
         'proof_receipt_sha256': proof_receipt_sha256,
+        'tool_sha256': tool_sha256,
         'old_commit': old_commit,
         'new_commit': new_commit,
         'dates_verified': sorted(dates_verified),
@@ -1372,13 +1469,15 @@ def build_certificate(
     sys.path.insert(0, str(REPO_ROOT / 'ci'))
     from repin_static import _apply_allocator_equivalence, verify_allocator_equivalence_proof
 
-    ok, reason = verify_allocator_equivalence_proof(cert, proof_report_bytes)
+    ok, reason = verify_allocator_equivalence_proof(
+        cert, proof_report_bytes, repo=repo, rev=new_commit, head_runtime_id=runtime_source_identity
+    )
     if not ok:
         raise EquivalenceProofError(f'certificate_proof_self_verification_failed:{reason}')
 
     cert_bytes = (json.dumps(cert, indent=2, sort_keys=False) + '\n').encode('utf-8')
     resolved = _apply_allocator_equivalence(
-        runtime_source_identity, cert_bytes, proof_bytes=proof_report_bytes
+        runtime_source_identity, cert_bytes, proof_bytes=proof_report_bytes, repo=repo, rev=new_commit
     )
     if resolved != policy_source_identity:
         raise EquivalenceProofError('certificate_self_verification_failed')
@@ -1551,10 +1650,13 @@ def prove_equivalence(
     else:
         verdict = 'EQUIVALENT'
 
+    tool_sha256 = _sha256_bytes(Path(__file__).resolve().read_bytes())
+
     # Privacy contract (SA Ruling #2): EQUIVALENT report contains zero stock symbols/holdings/perf.
     report: dict[str, Any] = {
         'schema_version': PROOF_SCHEMA_VERSION,
         'generated_at': datetime.now(timezone.utc).isoformat(),
+        'tool_sha256': tool_sha256,
         'verdict': verdict,
         'requires_claude_review': True,
         'gates': gates,
@@ -1594,10 +1696,12 @@ def prove_equivalence(
     if write_cert is not None and verdict == 'EQUIVALENT':
         assert old_id['commit_sha'] is not None and new_id['commit_sha'] is not None
         cert = build_certificate(
+            repo=repo,
             policy_source_identity=old_id['effective_policy_source_identity'],
             runtime_source_identity=new_id['runtime_source_identity'],
             evidence_fixture_sha256=evidence_fixture_sha256,
             proof_receipt_sha256=proof_receipt_sha256,
+            tool_sha256=tool_sha256,
             old_commit=old_id['commit_sha'],
             new_commit=new_id['commit_sha'],
             dates_verified=dates_verified,
@@ -1657,6 +1761,13 @@ def main(argv: list[str] | None = None) -> int:
             out_file=args.worker_out,
         )
         return 0
+
+    # CR r2 Mandatory #3: remove stale cert/report IMMEDIATELY after parse_args(),
+    # BEFORE --old-ref checks or discover_snapshots() can fail early.
+    if args.write_cert is not None and args.write_cert.exists():
+        args.write_cert.unlink()
+    if args.out_report is not None and args.out_report.exists():
+        args.out_report.unlink()
 
     if not args.old_ref or not args.new_ref:
         raise SystemExit('--old-ref and --new-ref are required')

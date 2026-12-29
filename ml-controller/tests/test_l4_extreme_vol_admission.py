@@ -740,3 +740,117 @@ def test_r33_crossfit_serving_cli_out_and_verify_report_v4_metadata(monkeypatch,
     assert verify_summary["payload_checksum"] == out_summary["payload_checksum"]
     assert verify_summary["extreme_vol_admission"]["schema_version"] == gate.SCHEMA
     assert verify_summary["extreme_vol_admission"]["price_basis"] == "adj_close"
+
+
+def test_overlay_volatility_075_multiplier_exact_numeric_regression():
+    """CR r3 suggestion #2: pin the exact 0.75 * vol_3d multiplier (mutating 0.75 -> 0.5 fails)."""
+    from services.alpha_framework import volatility_tier
+
+    # 8 flat bars (0% return) followed by 3 sharp bars (+9%, -9%, +9%):
+    # vol_10d stays < 0.07 while 0.75 * vol_3d exceeds 0.07 (and 0.5 * vol_3d stays < 0.07).
+    closes = [100.0] * 8
+    for r in (0.09, -0.09, 0.09):
+        closes.append(closes[-1] * (1.0 + r))
+    vol, detail = overlay_volatility(closes)
+    assert detail["vol_10d"] < 0.07
+    assert detail["vol_3d"] * 0.5 < 0.07
+    assert detail["vol_3d"] * 0.75 > 0.07
+    assert vol == pytest.approx(detail["vol_3d"] * 0.75, rel=0.0, abs=1e-12)
+    assert vol == pytest.approx(0.07794225, abs=1e-5)
+    payload = {"prices": [{"date": f"2026-10-{i + 1:02d}", "close": c, "adj_close": c} for i, c in enumerate(closes)]}
+    level, _penalty, flags, _detail, missing = volatility_tier(payload, normalize_alpha_policy({})["risk_overlay"])
+    assert level == "extreme" and "extreme_volatility" in flags and missing is False
+
+
+def test_extreme_vol_admission_alert_payload_filters_statistical_no_evidence_and_propagates(monkeypatch):
+    """CR r3 required #3: alert on non-statistical invalid gate; suppress valid and statistical no-evidence."""
+    import asyncio
+    import pipeline_job_main
+    from graphs import daily_pipeline_v2 as graph
+
+    table, ehat, vol = _table()
+    valid_view = _view(_fit(table, ehat, vol))
+    valid_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": valid_view}})
+    assert graph.extreme_vol_admission_alert_payload(valid_summary) is None
+
+    # Normal statistical outcomes must NOT produce an alert.
+    t_small, e_small, v_small = _table(days=10, high_excess=0.03, high_ehat=0.02)
+    insuff_view = _view(_fit(t_small, e_small, v_small))
+    insuff_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": insuff_view}})
+    assert insuff_summary["gates"][0]["status"] == "invalid"
+    assert insuff_summary["gates"][0]["reason"] == "insufficient_evidence"
+    assert graph.extreme_vol_admission_alert_payload(insuff_summary) is None
+
+    t_neg, e_neg, v_neg = _table(days=40, high_excess=-0.01, high_ehat=0.02)
+    no_floor_view = _view(_fit(t_neg, e_neg, v_neg))
+    no_floor_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": no_floor_view}})
+    assert no_floor_summary["gates"][0]["status"] == "invalid"
+    assert no_floor_summary["gates"][0]["reason"] == "no_floor_lower_bound_positive"
+    assert graph.extreme_vol_admission_alert_payload(no_floor_summary) is None
+
+    # Missing gate / old schema / wrong vol_definition / changed params MUST produce an alert payload.
+    missing_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": _view(None)}})
+    missing_alert = graph.extreme_vol_admission_alert_payload(missing_summary)
+    assert missing_alert is not None
+    assert missing_alert["status"] == "invalid"
+    assert missing_alert["reasons"] == ["gate_missing"]
+    assert missing_alert["gate_count"] == 1
+
+    from services.r33_isotonic_calibration import checksum
+    body = {k: v for k, v in _fit(table, ehat, vol).items() if k != "checksum"}
+    v3_body = dict(body, schema_version="l4-extreme-vol-admission-v3")
+    v3_view = _view(dict(v3_body, checksum=checksum(v3_body)))
+    v3_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": v3_view}})
+    v3_alert = graph.extreme_vol_admission_alert_payload(v3_summary)
+    assert v3_alert is not None
+    assert v3_alert["reasons"] == ["extreme_vol_admission_schema_invalid"]
+
+    # Terminal result propagation.
+    terminal_with_alert = graph._pipeline_terminal_result(
+        {"metrics": {"extreme_vol_admission": v3_summary}, "l4_extreme_vol_admission_alert": v3_alert},
+        run_date="2027-01-11",
+        elapsed=1.0,
+    )
+    assert terminal_with_alert["l4_extreme_vol_admission_alert"] == v3_alert
+    terminal_no_alert = graph._pipeline_terminal_result(
+        {"metrics": {"extreme_vol_admission": insuff_summary}},
+        run_date="2027-01-11",
+        elapsed=1.0,
+    )
+    assert "l4_extreme_vol_admission_alert" not in terminal_no_alert
+
+    # pipeline_job_main callback payload propagation (both alerting and suppressed).
+    callbacks: list[dict] = []
+
+    async def fake_callback(payload, **kwargs):
+        callbacks.append(dict(payload))
+
+    monkeypatch.setenv("PIPELINE_RUN_DATE", "2027-01-11")
+    monkeypatch.setenv("PIPELINE_PARENT_RUN_ID", "run-1015-alert")
+    monkeypatch.delenv("PIPELINE_PREMARKET_MODE", raising=False)
+    monkeypatch.delenv("PIPELINE_MODAL_CALLBACK_GCS_URI", raising=False)
+    monkeypatch.delenv("PIPELINE_SNAPSHOT_RECOVERY_GCS_URI", raising=False)
+    monkeypatch.setattr(pipeline_job_main, "_callback_worker", fake_callback)
+    monkeypatch.setattr(pipeline_job_main, "_emit_subtask_callbacks", lambda *a, **kw: asyncio.sleep(0))
+
+    async def run_returning(res):
+        callbacks.clear()
+        monkeypatch.setattr(graph, "run_pipeline_v2", lambda **kw: asyncio.sleep(0, result=res))
+        rc = await pipeline_job_main._run()
+        assert rc == 0
+        return callbacks[-1]
+
+    cb_alert = asyncio.run(run_returning({
+        "status": "completed",
+        "metrics": {"extreme_vol_admission": v3_summary},
+        "l4_extreme_vol_admission_alert": v3_alert,
+    }))
+    assert cb_alert["l4_extreme_vol_admission_alert"] == v3_alert
+    assert "extreme_vol_gate=invalid(extreme_vol_admission_schema_invalid)" in cb_alert["summary"]
+
+    cb_suppressed = asyncio.run(run_returning({
+        "status": "completed",
+        "metrics": {"extreme_vol_admission": insuff_summary},
+    }))
+    assert "l4_extreme_vol_admission_alert" not in cb_suppressed
+    assert "extreme_vol_gate=" not in cb_suppressed["summary"]

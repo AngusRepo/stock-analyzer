@@ -1543,6 +1543,18 @@ async function handleSchedulerCallback(c: any) {
           )
         }
       }
+      if (body.status === 'success' && body.l4_extreme_vol_admission_alert != null) {
+        // Card #1015 CR r3 #3: non-statistical invalid extreme-vol admission gate; alert once per day.
+        try {
+          const { sendL4ExtremeVolAdmissionAlertIfNeeded } = await import('../lib/l4ExtremeVolAdmissionAlert')
+          await sendL4ExtremeVolAdmissionAlertIfNeeded(c.env, callbackRunDate, body.l4_extreme_vol_admission_alert)
+        } catch (error) {
+          console.warn(
+            '[adminControlRoutes] l4_extreme_vol_admission_alert failed (non-fatal):',
+            error instanceof Error ? error.name : typeof error,
+          )
+        }
+      }
     } else {
       const stageName = body.task === 'verify-v2' ? 'verify_v2' : 'post_pipeline_chain'
       const stage = await databaseForDataDomain(c.env, 'ops').prepare(`

@@ -2119,6 +2119,153 @@ assert.throws(() => m.buildGcsPreflightColdRowCountPgSql('predictions', 'predict
         self.assertEqual(pg_bad_rows, [], "Expected malformed existing cursor_key to be skipped cleanly in PG (0 rows)")
 
     # ------------------------------------------------------------------
+    # Card #983: Dual-dataset regime cold archive (`source_table`) Live PG16 Acceptance
+    # ------------------------------------------------------------------
+    def test_17_card_983_regime_dual_dataset_restore_from_live_pg16(self) -> None:
+        """Card #983 Acceptance on live PG16:
+        1. Build PG16 cold archives for BOTH `canonical_regime_context_daily` and
+           `canonical_regime_context_tw_business_indicators` with `source_table='canonical_regime_context_daily'`
+           and `resolveRetentionRestoreSchemaSql('market', 'canonical_regime_context_daily')`.
+        2. Restore each dataset individually (`verified`) AND restore BOTH together into the same
+           SQLite table — both with live PG16 `legacy_rowid`s AND with forced colliding `__cursor_key=1` —
+           verifying 0 collisions, 100% column parity, and PK/NOT NULL preservation.
+        3. Verify legacy archive WITHOUT `source_table` for `canonical_regime_context_tw_business_indicators`
+           restores cleanly, while wrong table name and duplicate business PK still fail closed.
+        """
+        restore_map = load_ops_b3_restore_schema_map(REPO_ROOT)
+        ddl = restore_map["market.canonical_regime_context_daily"]
+        col_spec = CATALOG["system_meta:read:706685f2288ccb2e"]
+        pg_cols = [r[0] for r in self._pg_rows(col_spec.pg_sql, ("market", "canonical_regime_context_daily"))]
+        self.assertTrue(pg_cols)
+
+        # Fetch BOTH live PG16 rows seeded in test_10 (one tw_business_indicators, one other_macro)
+        col_sql = ", ".join(f'"{c}"' for c in pg_cols)
+        daily_pg_rows = self._pg_rows(
+            f"SELECT legacy_rowid, {col_sql} FROM market.canonical_regime_context_daily "
+            f"WHERE dataset <> 'tw_business_indicators' ORDER BY legacy_rowid ASC"
+        )
+        biz_pg_rows = self._pg_rows(
+            f"SELECT legacy_rowid, {col_sql} FROM market.canonical_regime_context_daily "
+            f"WHERE dataset = 'tw_business_indicators' ORDER BY legacy_rowid ASC"
+        )
+        self.assertGreaterEqual(len(daily_pg_rows), 1, "Expected >=1 non-BI regime row in PG16")
+        self.assertGreaterEqual(len(biz_pg_rows), 1, "Expected >=1 tw_business_indicators row in PG16")
+
+        def _row_to_archive_dict(raw_row: tuple[Any, ...], override_cursor_key: int | None = None) -> dict[str, Any]:
+            d: dict[str, Any] = {
+                "__cursor_key": int(override_cursor_key if override_cursor_key is not None else raw_row[0]),
+                "__archive_date": str(raw_row[1 + pg_cols.index("date")])[:10],
+            }
+            for cname, val in zip(pg_cols, raw_row[1:]):
+                if val is None or isinstance(val, (str, int, float)):
+                    d[cname] = val
+                else:
+                    d[cname] = float(val) if hasattr(val, "__float__") else str(val)
+            return d
+
+        def _make_archive(
+            dataset_id: str,
+            rows: list[dict[str, Any]],
+            *,
+            include_source_table: bool = True,
+            source_table: str = "canonical_regime_context_daily",
+            schema_sql: str = ddl,
+            artifact_id: str,
+        ) -> tuple[bytes, dict[str, Any]]:
+            archive_domain = f"retention_market_short_hot_v1_{dataset_id}"
+            payload: dict[str, Any] = {
+                "schema_version": "d1-retention-hot-window-drain-v1",
+                "policy_id": "market_short_hot_v1",
+                "dataset_id": dataset_id,
+                "source_domain": "market",
+                "cutoff_date": "2026-06-01",
+                "source_schema_sql": schema_sql,
+                "rows": rows,
+            }
+            if include_source_table:
+                payload["source_table"] = source_table
+            envelope = {
+                "schema_version": "d1-retention-hot-window-drain-v1",
+                "domain": archive_domain,
+                "payload": payload,
+            }
+            raw_bytes = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+            manifest = {
+                "artifact_id": artifact_id,
+                "domain": archive_domain,
+                "schema_version": "d1-retention-hot-window-drain-v1",
+                "row_count": len(rows),
+                "checksum": "sha256:" + hashlib.sha256(raw_bytes).hexdigest(),
+            }
+            return raw_bytes, manifest
+
+        daily_dict = _row_to_archive_dict(daily_pg_rows[0])
+        biz_dict = _row_to_archive_dict(biz_pg_rows[0])
+        daily_colliding = _row_to_archive_dict(daily_pg_rows[0], override_cursor_key=1)
+        biz_colliding = _row_to_archive_dict(biz_pg_rows[0], override_cursor_key=1)
+
+        arch_daily = _make_archive("canonical_regime_context_daily", [daily_dict], artifact_id="art-983-pg-daily")
+        arch_biz = _make_archive("canonical_regime_context_tw_business_indicators", [biz_dict], artifact_id="art-983-pg-biz")
+        arch_daily_col = _make_archive("canonical_regime_context_daily", [daily_colliding], artifact_id="art-983-pg-daily-col")
+        arch_biz_col = _make_archive("canonical_regime_context_tw_business_indicators", [biz_colliding], artifact_id="art-983-pg-biz-col")
+        arch_legacy_biz = _make_archive(
+            "canonical_regime_context_tw_business_indicators",
+            [biz_colliding],
+            include_source_table=False,
+            artifact_id="art-983-pg-legacy-biz",
+        )
+        arch_wrong_tbl = _make_archive(
+            "canonical_regime_context_tw_business_indicators",
+            [biz_colliding],
+            source_table="wrong_table_name",
+            artifact_id="art-983-pg-wrong-tbl",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # 1. Individual restores
+            self.assertEqual(restore_archives([arch_daily], tmp / "daily.sqlite")["status"], "verified")
+            self.assertEqual(restore_archives([arch_biz], tmp / "biz.sqlite")["status"], "verified")
+
+            # 2. Combined restore (live PG16 legacy_rowids) + combined restore (forced colliding __cursor_key=1)
+            for fname, pair in [
+                ("combined_live_keys.sqlite", [arch_daily, arch_biz]),
+                ("combined_colliding_keys.sqlite", [arch_daily_col, arch_biz_col]),
+                ("combined_legacy_and_new.sqlite", [arch_daily_col, arch_legacy_biz]),
+            ]:
+                out_db = tmp / fname
+                res = restore_archives(pair, out_db)
+                self.assertEqual(res["status"], "verified", fname)
+                self.assertEqual(res["tables"], {"canonical_regime_context_daily": 2}, fname)
+                rcon = sqlite3.connect(out_db)
+                try:
+                    restored_rows = rcon.execute(
+                        f'SELECT {col_sql} FROM "canonical_regime_context_daily" ORDER BY dataset ASC, date ASC'
+                    ).fetchall()
+                    expected_rows = sorted(
+                        [tuple(daily_dict[c] for c in pg_cols), tuple(biz_dict[c] for c in pg_cols)],
+                        key=lambda t: (t[pg_cols.index("dataset")], t[pg_cols.index("date")]),
+                    )
+                    self.assertEqual(restored_rows, expected_rows, f"Row parity mismatch in {fname}")
+                finally:
+                    rcon.close()
+
+            # 3. Wrong table name MUST fail closed
+            with self.assertRaisesRegex(ValueError, "retention_archive_restore_schema_missing"):
+                restore_archives([arch_wrong_tbl], tmp / "wrong.sqlite")
+
+            # 4. Duplicate business PK across both datasets MUST fail closed (IntegrityError + rollback)
+            dup_biz_in_daily = _make_archive("canonical_regime_context_daily", [biz_colliding], artifact_id="art-983-dup-pk")
+            dup_db = tmp / "dup_pk.sqlite"
+            with self.assertRaises(sqlite3.IntegrityError):
+                restore_archives([dup_biz_in_daily, arch_biz_col], dup_db)
+            rcon = sqlite3.connect(dup_db)
+            try:
+                self.assertEqual(rcon.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0], 0)
+            finally:
+                rcon.close()
+
+    # ------------------------------------------------------------------
     # Final gate: 100% coverage & SHA-256 lockfile generation/verification
     # ------------------------------------------------------------------
     def test_99_all_119_cases_executed_and_sha_lockfile_verified(self) -> None:

@@ -84,6 +84,9 @@
 
 Operational Runbook & Fixed Ordering (SA 12/28):
   - Always pass --authorization "<verbatim Wei authorization>" to grant / activate / activate-chain.
+  - Run `git fetch` first so the local repo contains the live Worker's provenance sourceSha, and
+    avoid overlapping config writers during execution (KV reads have ~1 min cache, so pre-write
+    re-read cannot catch a concurrent write still hidden behind cache).
   - 1/11 Cutover Fixed Order (SA #1): monthly model cutover (tools/r33_cutover_switch.py) is a
     separate tool and MUST NOT be merged into this chain. On 1/11, the order is strictly fixed:
       1. Run monthly model cutover (tools/r33_cutover_switch.py) and verify full readback first.
@@ -92,14 +95,17 @@ Operational Runbook & Fixed Ordering (SA 12/28):
          P2: prepare-covariance-estimator --covariance-estimator constant_correlation_lw_v1 ...
          P3: prepare-delisting-auto-sell --delisting-auto-sell false ...   (SA #3: staged in the
              post-1/11 chain so it is ready before the 1/15 live trial; DO NOT place before 1/11)
-      3. Run grant, then activate-chain --authorization "<Wei>" --to 2 --execute (atomically
+      3. Deploy a new release carrying this prepared policy chain (with its admission receipt and
+         S grant) before running grant / activation.
+      4. Run grant, then activate-chain --authorization "<Wei>" --to 2 --execute (atomically
          activates P1 -> P2 while leaving P3 staged for immediate emergency disable on 1/15).
   - Post-Model-Cutover Rollback of covariance_estimator (SA #2): start a fresh chain from live with
     `prepare-covariance-estimator --remove-covariance-estimator` (removes the field so
     approved_policy_identity equals the pre-enable identity; NEVER rewrite to pairwise_fallback_v1).
-  - Live Worker Guardrail (SA #4): prepare-covariance-estimator (set), prepare-delisting-auto-sell,
-    activate, and activate-chain verify live Worker /api/health provenance sourceSha's
-    worker/src/lib/tradingConfig.ts recognizes each written switch field, and fail closed otherwise.
+  - Live Worker Guardrail (SA #4): run `git fetch` before running; prepare-covariance-estimator
+    (set), prepare-delisting-auto-sell, activate, and activate-chain verify live Worker /api/health
+    provenance sourceSha's worker/src/lib/tradingConfig.ts recognizes each written switch field,
+    and fail closed if unrecognized or if the live SHA is missing locally.
 
 grant and activate validate grants against the release's native Paper bundle: --admission-dir
 (the new-grant admission output of tools/release/release.py) sets NATIVE_PAPER_RUNNER to its

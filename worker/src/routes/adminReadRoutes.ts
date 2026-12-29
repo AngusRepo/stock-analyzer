@@ -208,12 +208,8 @@ adminReadRoutes.get('/api/admin/observability/evidence-clocks', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const [{ buildShadowEvidenceClockReport }, { freezeFlowRouting }] = await Promise.all([
-    import('../lib/shadowEvidenceClocks'),
-    import('../lib/pgNativeRouting'),
-  ])
-  const executionRouting = await freezeFlowRouting(c.env, ['execution'])
-  return c.json(await buildShadowEvidenceClockReport(c.env, executionRouting))
+  const { buildShadowEvidenceClockReport } = await import('../lib/shadowEvidenceClocks')
+  return c.json(await buildShadowEvidenceClockReport(c.env))
 })
 
 adminReadRoutes.get('/api/admin/observability/audit', async (c) => {

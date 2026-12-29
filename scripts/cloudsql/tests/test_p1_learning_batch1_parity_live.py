@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Card #954 (P1 learning Phase 1 Batch 1): Live SQLite vs PostgreSQL 16
-row-by-row & column-by-column parity test suite covering 100% of ALL 149
+row-by-row & column-by-column parity test suite covering 100% of ALL 145
 Batch 1 inventory statements + 7 secondary dynamic variants + guard-abort
 negative tests + F2 full-row all-column write verification & 3-scenario
 ON CONFLICT tests + F3 live validate_assessment_schema(engine='pg') trigger
@@ -56,7 +56,7 @@ LOCKS = load_batch1_lock_sql(REPO_ROOT)
 LEARNING_SCHEMA = load_domain_schema("learning", REPO_ROOT / "worker/domain-schemas/learning.sql")
 LOCKFILE_PATH = CLOUDSQL_DIR / "p1_learning_batch1_parity_sha_lock.json"
 
-# Declarative manifest of all 149 Batch 1 inventory statement_keys exercised live.
+# Declarative manifest of all 145 Batch 1 inventory statement_keys exercised live.
 COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
     {
         # 1. worker/src/lib/strategyEvidenceProfilesRead.ts (10)
@@ -160,7 +160,7 @@ COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
         "learning:read:a9acfb9ca7842258",
         "learning:read:9e995ce29ac2e009",
         "learning:read:3215a09e172a3efa",
-        # 11. ml-controller/services/model_artifact_registry.py (31)
+        # 11. ml-controller/services/model_artifact_registry.py (27)
         "learning:write:156c81c2d5ea1841",
         "learning:read:6c035e1ab8540918",
         "learning:read:b5e00bd52e13cd7f",
@@ -186,10 +186,6 @@ COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
         "learning:write:8b730ded3149c9ab",
         "learning:read:4ab02a23c11bd174",
         "learning:read:0f692a491040ed10",
-        "learning:read:24f0bad211332ba7",
-        "learning:read:5d0a8cbd6829f661",
-        "learning:read:c052cdcf806e84ca",
-        "learning:read:dca8bdd0b00f7db4",
         "learning:write:0612d80e6e927126",
         "learning:write:26dbdee01bf7f992",
         # 14. ml-controller/services/r33_switch.py (6)
@@ -1375,16 +1371,7 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
         self._run_key("learning:read:4ab02a23c11bd174", (promoted_at, "LightGBM", "XGBoost"), ordered=False)
         self._run_key("learning:read:0f692a491040ed10")
 
-        # [26]..[29] precheck_active8_ensemble_bundle_promotion reads
-        self._run_key("learning:read:24f0bad211332ba7")
-        self._run_key("learning:read:5d0a8cbd6829f661", ("ens-2",))
-        self._run_key("learning:read:c052cdcf806e84ca", ("LightGBM", "XGBoost"), ordered=False)
-        self._run_key(
-            "learning:read:dca8bdd0b00f7db4",
-            ("LightGBM:v2:oof_full_fit_release", "XGBoost:v2:oof_full_fit_release"),
-            ordered=False,
-        )
-        # [30]..[31] reinstate=True: the state guard decides, so run a matching and a non-matching row
+        # [26]..[27] reinstate=True: the state guard decides, so run a matching and a non-matching row
         for record, params in (
             (True, ("LightGBM:v2:oof_full_fit_release", "tr-a8-2")),
             (False, ("TabM:v2:immutable_test", "tr-a8-2")),
@@ -2209,10 +2196,10 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
         self.scon.execute("ROLLBACK TO ties")
         self.scon.execute("RELEASE ties")
 
-    def test_11_all_149_catalog_and_7_variants_executed_and_sha_lock_verified(self) -> None:
+    def test_11_all_145_catalog_and_7_variants_executed_and_sha_lock_verified(self) -> None:
         self.assertEqual(sorted(set(CATALOG.keys()) - self.executed_keys), [])
         self.assertEqual(self.executed_keys, COVERED_STATEMENT_KEYS)
-        self.assertEqual(len(self.executed_keys), 149)
+        self.assertEqual(len(self.executed_keys), 145)
         self.assertEqual(self.executed_variants, set(VARIANTS.keys()))
         self.assertEqual(len(self.executed_variants), 7)
 

@@ -15,7 +15,6 @@ APPLICATION_JOBS = {
     'weekly-backtest-research': 'active',
     'screener-v2': 'active',
     's12-structure-batch': 'research',
-    'r33-auto-promotion': 'active',
     'strategy-mining-research': 'alternate',
 }
 

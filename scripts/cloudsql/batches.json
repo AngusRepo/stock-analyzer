@@ -30,7 +30,7 @@
       },
       {
         "file": "ml-controller/services/model_artifact_registry.py",
-        "statements": 31,
+        "statements": 27,
         "writes": 16,
         "needs_lock": 0,
         "manual": 9

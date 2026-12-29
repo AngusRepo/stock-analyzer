@@ -10347,28 +10347,6 @@
       "runtime_domain_writes_possible": false,
       "tables": []
     },
-    "controller:r33-auto-promotion": {
-      "entrypoint": "ml-controller/r33_auto_promotion_job_main.py",
-      "runtime": "controller",
-      "d1_execution_path": [
-        "controller_client",
-        "controller_direct_rest"
-      ],
-      "context": "C2",
-      "runtime_domain_writes_possible": true,
-      "tables": [
-        "compute_profile_events",
-        "cost_events",
-        "data_retention_run_items",
-        "data_retention_runs",
-        "pg_mirror_outbox_parts_v1",
-        "pg_mirror_outbox_v1",
-        "screener_funnel_items",
-        "sector_flow_pit_rebuild_runs_v1",
-        "system_logs",
-        "webhook_log"
-      ]
-    },
     "modal:finlab_backfill": {
       "entrypoint": "ml-service/modal_app.py",
       "runtime": "ml_service",

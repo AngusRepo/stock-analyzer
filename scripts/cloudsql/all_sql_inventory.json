@@ -11,59 +11,38 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3394,
-    "total_reads": 2425,
-    "total_writes": 969,
-    "total_files": 559,
-    "machine_translatable_yes": 2389,
-    "machine_translatable_no": 1005,
+    "total_statements": 3363,
+    "total_reads": 2397,
+    "total_writes": 966,
+    "total_files": 558,
+    "machine_translatable_yes": 2365,
+    "machine_translatable_no": 998,
     "pg_native_migrated_verified": 84,
     "pg_native_offline_tool_exempt": 1,
     "pg_native_local_sqlite_exempt": 17,
     "pg_native_design_change_required": 1,
-    "pg_native_pending": 3291,
-    "unclassified_count": 4,
-    "unclassified_examples": [
-      {
-        "file": "ml-controller/services/r33_auto_promotion.py",
-        "function": "_d1_get_cohort",
-        "sql": "SELECT * FROM r33_auto_promotion_v1 WHERE cohort_id=?"
-      },
-      {
-        "file": "ml-controller/services/r33_auto_promotion.py",
-        "function": "_d1_find_active",
-        "sql": "SELECT * FROM r33_auto_promotion_v1 WHERE status IN ('rolling_back','rollback_failed','applied_unverified','applying') ORDER BY updated_at DESC LIMIT 1"
-      },
-      {
-        "file": "ml-controller/services/r33_auto_promotion.py",
-        "function": "_d1_upsert",
-        "sql": "INSERT INTO r33_auto_promotion_v1 (cohort_id, status, decision_checksum, packet_checksum, receipt_checksum, degradation_status, degradation_receipt_checksum, po"
-      },
-      {
-        "file": "ml-controller/services/r33_auto_promotion.py",
-        "function": "get_auto_promotion_status",
-        "sql": "SELECT * FROM r33_auto_promotion_v1 ORDER BY updated_at DESC LIMIT 10"
-      }
-    ],
+    "pg_native_pending": 3260,
+    "unclassified_count": 0,
+    "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
     "zero_row_ratchet_failures": [],
     "migrated_missing_lock_failures": [],
     "write_lock_rule_conflicts": [],
     "by_domain": {
       "learning": {
-        "total": 1122,
-        "reads": 824,
-        "writes": 298,
-        "files": 250,
-        "machine_translatable_yes": 810,
-        "machine_translatable_no": 312,
-        "reads_translatable_yes": 579,
-        "writes_translatable_yes": 231,
+        "total": 1101,
+        "reads": 805,
+        "writes": 296,
+        "files": 249,
+        "machine_translatable_yes": 791,
+        "machine_translatable_no": 310,
+        "reads_translatable_yes": 562,
+        "writes_translatable_yes": 229,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 1122,
+        "pg_native_pending": 1101,
         "writes_requiring_lock": 54,
         "writes_missing_lock": 3
       },
@@ -85,19 +64,19 @@
         "writes_missing_lock": 5
       },
       "ops": {
-        "total": 737,
-        "reads": 411,
+        "total": 735,
+        "reads": 409,
         "writes": 326,
-        "files": 182,
-        "machine_translatable_yes": 572,
+        "files": 181,
+        "machine_translatable_yes": 570,
         "machine_translatable_no": 165,
-        "reads_translatable_yes": 317,
+        "reads_translatable_yes": 315,
         "writes_translatable_yes": 255,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 737,
+        "pg_native_pending": 735,
         "writes_requiring_lock": 48,
         "writes_missing_lock": 4
       },
@@ -119,19 +98,19 @@
         "writes_missing_lock": 1
       },
       "paper": {
-        "total": 454,
-        "reads": 322,
+        "total": 451,
+        "reads": 319,
         "writes": 132,
-        "files": 116,
-        "machine_translatable_yes": 391,
+        "files": 115,
+        "machine_translatable_yes": 388,
         "machine_translatable_no": 63,
-        "reads_translatable_yes": 288,
+        "reads_translatable_yes": 285,
         "writes_translatable_yes": 103,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 9,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 445,
+        "pg_native_pending": 442,
         "writes_requiring_lock": 25,
         "writes_missing_lock": 0
       },
@@ -187,43 +166,43 @@
         "writes_missing_lock": 1
       },
       "system_meta": {
-        "total": 89,
-        "reads": 87,
+        "total": 88,
+        "reads": 86,
         "writes": 2,
-        "files": 53,
+        "files": 52,
         "machine_translatable_yes": 0,
-        "machine_translatable_no": 89,
+        "machine_translatable_no": 88,
         "reads_translatable_yes": 0,
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 1,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 3,
         "pg_native_design_change_required": 1,
-        "pg_native_pending": 84,
+        "pg_native_pending": 83,
         "writes_requiring_lock": 0,
         "writes_missing_lock": 0
       },
       "unclassified": {
-        "total": 4,
-        "reads": 3,
-        "writes": 1,
-        "files": 1,
+        "total": 0,
+        "reads": 0,
+        "writes": 0,
+        "files": 0,
         "machine_translatable_yes": 0,
-        "machine_translatable_no": 4,
+        "machine_translatable_no": 0,
         "reads_translatable_yes": 0,
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 4,
+        "pg_native_pending": 0,
         "writes_requiring_lock": 0,
         "writes_missing_lock": 0
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 742,
-      "sqlite_system_meta": 66,
+      "dynamic_sql_template": 740,
+      "sqlite_system_meta": 65,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
       "multi_domain_shared_sql": 17,
@@ -237,7 +216,6 @@
       "json_type_manual_rewrite": 5,
       "sum_non_bigint_unsupported": 4,
       "unexpected_expression_token": 4,
-      "unclassified_or_non_domain": 4,
       "column_not_whitelisted": 3,
       "unsupported_function:json_group_array": 3,
       "forbidden_identifier_prefix:pg_": 3,
@@ -246,7 +224,8 @@
       "semicolon_not_allowed": 2,
       "unexpected_syntax": 2,
       "expected_keyword_select": 2,
-      "invalid_julianday_arity": 2
+      "invalid_julianday_arity": 2,
+      "table_not_in_domain_schema:futures_price": 2
     }
   },
   "statements": [
@@ -11179,94 +11158,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:24f0bad211332ba7",
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "function": "precheck_active8_ensemble_bundle_promotion",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_pointer_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:5d0a8cbd6829f661",
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "function": "precheck_active8_ensemble_bundle_promotion",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:c052cdcf806e84ca",
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "function": "precheck_active8_ensemble_bundle_promotion",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "model_champion_pointers"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:dca8bdd0b00f7db4",
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "function": "precheck_active8_ensemble_bundle_promotion",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "model_artifact_registry"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "learning:read:0f692a491040ed10",
       "file": "ml-controller/services/model_artifact_registry.py",
       "function": "run_active8_ensemble_bundle_promotion_controller",
@@ -14949,380 +14840,6 @@
       "dynamic": false,
       "machine_translatable": "no",
       "untranslatable_reason": "unsupported_datetime_modifier",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:38845a188b7a4379",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_build_reverse_cutover_packet",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_pointer_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:48b316e02a372856",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_build_reverse_cutover_packet",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:163a0eb1747d133c",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_default_precheck_forward",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "model_artifact_registry"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:6515e9197fb0c5ab",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_default_precheck_forward",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "model_champion_pointers"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:49cf57966944e306",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_default_promote_forward",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "model_artifact_registry"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:write:976dacbc61dac1a7",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_execute_forward_steps_and_h1",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:read:4712f59b4daf1659",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_observe_live_state",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_pointer_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:bc9bf730bd12e7c9",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_observe_live_state",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:200ba2056369fd8c",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_run_under_lock",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "r33_roster_selection_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:43a2d6dc59a01898",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_run_under_lock",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "r33_roster_selection_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:511177f8a3b252bb",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_run_under_lock",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:61ac06e8ed275a60",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_run_under_lock",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:abd6cace2125c119",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_run_under_lock",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_pointer_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:a8346c6de640bdb7",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_unwind_partial_forward",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:write:8a634ccb8a8136a3",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_unwind_partial_forward",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "write",
-      "verb": "DELETE FROM",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "learning:read:86bf4eedacbec873",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_verify_min_prior_cohorts_retained",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "r33_roster_selection_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:b000dd1e9afee030",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_verify_min_prior_cohorts_retained",
-      "runtime": "controller",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "active8_ensemble_artifacts_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,
@@ -48095,50 +47612,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:e4f17106d228defa",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_default_pipeline_status_reader._read",
-      "runtime": "controller",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "pipeline_stage_runs"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "ops:read:63d2e609b12f5c9d",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_evaluate_h2_for_cohort",
-      "runtime": "controller",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "system_logs"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "ops:read:b3647052fd9d7d37",
       "file": "ml-controller/services/r33_calibration_job.py",
       "function": "load_l2_pool",
@@ -64681,73 +64154,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:5ed3a81dee193f21",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_build_reverse_cutover_packet",
-      "runtime": "controller",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "l4_portfolio_head_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:read:d7421bdc068aa584",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_evaluate_h2_for_cohort",
-      "runtime": "controller",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "l4_portfolio_head_v1",
-        "l4_portfolio_plans_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:read:b73b5c6c6daeb728",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_run_under_lock",
-      "runtime": "controller",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "l4_portfolio_head_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "paper:write:374c3d296689900c",
       "file": "ml-controller/services/recommendation_service.py",
       "function": "prune_premarket_serving_predictions",
@@ -75212,26 +74618,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "system_meta:read:3ec9288bc6ebb6bb",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_auto_promotion_table_exists",
-      "runtime": "controller",
-      "domain": "system_meta",
-      "domains": [],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "sqlite_master"
-      ],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "sqlite_system_meta",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "system_meta:read:bb762927acfd8b7c",
       "file": "ml-controller/services/research_trial_ledger.py",
       "function": "<module>",
@@ -76340,78 +75726,6 @@
       "dynamic": false,
       "machine_translatable": "no",
       "untranslatable_reason": "sqlite_system_meta",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "unclassified:read:917c44d587360ac5",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_d1_find_active",
-      "runtime": "controller",
-      "domain": "unclassified",
-      "domains": [],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "unclassified_or_non_domain",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "unclassified:read:5ae23d16f62e072f",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_d1_get_cohort",
-      "runtime": "controller",
-      "domain": "unclassified",
-      "domains": [],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "unclassified_or_non_domain",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "unclassified:write:dc3cb09e6e14bdcd",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "_d1_upsert",
-      "runtime": "controller",
-      "domain": "unclassified",
-      "domains": [],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "unclassified_or_non_domain",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "unclassified:read:49fe6bedf7cdeb43",
-      "file": "ml-controller/services/r33_auto_promotion.py",
-      "function": "get_auto_promotion_status",
-      "runtime": "controller",
-      "domain": "unclassified",
-      "domains": [],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [],
-      "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "unclassified_or_non_domain",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,

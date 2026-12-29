@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Card #954 (P1 learning Phase 1 Batch 1): Single-source, stdlib-only loader for ALL
-149 inventory SQL statements + secondary dynamic variants + standalone lock SQLs across
+145 inventory SQL statements + secondary dynamic variants + standalone lock SQLs across
 the 13 pure-learning Batch 1 production files (8 Worker TS + 5 Controller Python).
 
 Zero copy-pasted SQL in tests, zero unhashed hand-copied fragments (CR r1 F5), zero
@@ -506,11 +506,11 @@ def _load_ts_exports_all(repo_root: Path = REPO_ROOT) -> dict[str, tuple[dict[st
 
 
 # ---------------------------------------------------------------------------
-# 5. Exact 1:1 mapping from all 149 inventory statement_keys -> production PG SQL
+# 5. Exact 1:1 mapping from all 145 inventory statement_keys -> production PG SQL
 # ---------------------------------------------------------------------------
 
 def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1DualSql]:
-    """Load 100% of all 149 Batch 1 `(d1_sql, pg_sql)` pairs directly from production sources."""
+    """Load 100% of all 145 Batch 1 `(d1_sql, pg_sql)` pairs directly from production sources."""
     tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
 
     d1_by_file: dict[str, dict[str, dict[str, Any]]] = {}
@@ -850,7 +850,7 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
     ):
         add(f, sk, sym, pc[sym])
 
-    # ---- File 11: ml-controller/services/model_artifact_registry.py (31 stmts) ----
+    # ---- File 11: ml-controller/services/model_artifact_registry.py (27 stmts) ----
     f = "ml-controller/services/model_artifact_registry.py"
     pc, pb = py_exports[f]
     mar_src = (repo_root / f).read_text(encoding="utf-8-sig")
@@ -955,19 +955,12 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
     )
     add(f, "learning:read:0f692a491040ed10", "ACTIVE8_BUNDLE_ENSEMBLE_READBACK_PG_SQL", pc["ACTIVE8_BUNDLE_ENSEMBLE_READBACK_PG_SQL"])
 
-    # precheck_active8_ensemble_bundle_promotion reads + the `reinstate=True` UPDATEs
+    # the `reinstate=True` UPDATEs
     for sk, sym in (
-        ("learning:read:24f0bad211332ba7", "ACTIVE8_ENSEMBLE_POINTER_SINGLETON_PG_SQL"),
-        ("learning:read:5d0a8cbd6829f661", "ACTIVE8_ENSEMBLE_ARTIFACT_STATE_BY_ID_PG_SQL"),
         ("learning:write:0612d80e6e927126", "ACTIVE8_BUNDLE_REINSTATE_BASE_ARTIFACT_PG_SQL"),
         ("learning:write:26dbdee01bf7f992", "ACTIVE8_BUNDLE_REINSTATE_ENSEMBLE_PG_SQL"),
     ):
         add(f, sk, sym, pc[sym])
-    for sk, builder in (
-        ("learning:read:c052cdcf806e84ca", "build_model_champion_pointers_by_models_pg_sql"),
-        ("learning:read:dca8bdd0b00f7db4", "build_active8_bundle_artifacts_by_ids_pg_sql"),
-    ):
-        add(f, sk, builder, pb[builder](2), d1_sql_override=d1_by_file[f][sk]["raw_sql"].replace("{placeholders}", "?,?"))
 
     # ---- File 12: ml-controller/services/paired_nav_sequential_state.py (14 stmts) ----
     f = "ml-controller/services/paired_nav_sequential_state.py"

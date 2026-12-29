@@ -1860,3 +1860,58 @@ test('PR #895 CR r9: one live holding, or a feed the proxy still reports alive, 
     }
   }
 })
+
+test('PR #895 self-review: a real board-lot disconnect still halts new buys; one dead and one alive missing holding does not', async () => {
+  const dead = (mode: string, heartbeatAgeMs: number | null) => ({
+    status: 'stale_depth', confirmation_mode: mode, stream_heartbeat_age_ms: heartbeatAgeMs, odd_lot_connection_alive: false,
+  })
+  const alive = { status: 'stale_depth', confirmation_mode: 'stale_symbol_event', stream_heartbeat_age_ms: 500, odd_lot_connection_alive: true }
+  const cases = [
+    { label: 'heartbeat_65s', halts: true, errors: { '2330': dead('stream_heartbeat_stale', 65_000) } },
+    // Quote session down: the proxy never says "stream_heartbeat_stale", only its connection flag tells.
+    { label: 'quote_session_down', halts: true, errors: { '2330': dead('stale_symbol_event', null) } },
+    { label: 'one_dead_one_alive', halts: false, errors: { '2330': dead('stream_heartbeat_stale', 65_000), '2454': alive } },
+  ] as Array<{ label: string; halts: boolean; errors: Record<string, Record<string, unknown>> }>
+  for (const tc of cases) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({ nowIso: '2026-09-14T02:50:00Z', routingMode: 'd1_only', quoteMode: 'derisk_only_above_stop' })
+    fx.enableClock()
+    try {
+      if (tc.errors['2454']) {
+        fx.f.sqls.core.exec(`INSERT INTO stocks(id, symbol, name, market, sector) VALUES (3, '2454', 'MTK', 'TWSE', 'fixture_other')`)
+        fx.f.sqls.market.exec(`INSERT INTO stock_prices(stock_id, date, open, high, low, close, volume) VALUES (3, '2026-09-11', 200, 202, 198, 200, 10000000)`)
+        fx.f.sqls.paper.exec(`INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry, original_shares)
+          VALUES (1, '2454', 'MTK', 1000, 195, 195, '2026-09-10', 180, 185, 205, 1000)`)
+      }
+      const baseFetch = globalThis.fetch
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const sent = url + String(init?.body ?? '')
+        if (!sent.includes('2330') && !sent.includes('2454')) return baseFetch(input, init)
+        if (url.includes('/orderbook')) {
+          const errors = Object.fromEntries(Object.entries(tc.errors).map(([symbol, error]) => [symbol, { symbol, lot_type: 'board_lot', ...error }]))
+          return Response.json({ detail: { status: 'empty', data: {}, errors, lot_type: 'board_lot' } }, { status: 503 })
+        }
+        if (url.includes('/quotes') || url.includes('/snapshots')) return Response.json({ status: 'ok', data: {}, errors: {} })
+        return baseFetch(input, init)
+      }) as typeof fetch
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14', status: 'ready', sourceRecoDate: '2026-09-11',
+        pendingBuys: [{
+          symbol: '2317', name: 'HonHai', signal: 'BUY', confidence: 0.85, ml_entry_price: 50, ml_stop_loss: 46,
+          ml_target1: 55, ml_target2: 60, reason: 'fixture_buy', watch_points: [], debate_verdict: 'APPROVE', risk_pct: 0.015, kelly_pct: null,
+        }],
+      })
+      if (tc.halts) {
+        await assert.rejects(runIntradayCheck(fx.f.env), (err: unknown) => err instanceof ExitPreconditionUnreadableError
+          && String(err.message).includes('broker_unreachable'), tc.label)
+      } else {
+        assert.equal((await runIntradayCheck(fx.f.env)).status, 'partial', tc.label)
+      }
+      assert.equal(fx.orderCounts().buys, tc.halts ? 0 : 1, tc.label)
+      assert.equal(fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED')).length, tc.halts ? 1 : 0, tc.label)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})

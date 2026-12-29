@@ -15,6 +15,7 @@
  */
 
 import { STOCKVISION_BOT_USER_AGENT } from './httpUserAgent'
+import { recordedClosure } from './twRecordedClosure'
 
 export const CREDIT_HY_OAS_KV_KEY = 'market:credit:hy_oas:latest'
 export const CREDIT_HY_OAS_SCHEMA_VERSION = 'credit-hy-oas-v1'
@@ -36,6 +37,9 @@ export const CREDIT_ALERT_DEDUP_TTL_SECONDS = 7 * 86400
 export const CREDIT_YAHOO_STREAK_TTL_SECONDS = 30 * 86400
 export const CREDIT_FRESHNESS_DAYS = 7
 export const CREDIT_D1_LOOKBACK_DAYS = 10
+/** Scheduled Taipei minute of day (06:30 TW) when daily us-leading updates official HY OAS. */
+export const CREDIT_DAILY_UPDATE_DUE_TW_MINUTES = 6 * 60 + 30
+const CREDIT_TRADING_DATE_LOOKBACK_DAYS = 14
 
 const YAHOO_HYG_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/HYG?interval=1d&range=2mo'
 const YAHOO_IEI_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/IEI?interval=1d&range=2mo'
@@ -141,9 +145,9 @@ export interface ResolvedCreditStress {
 }
 
 export interface ResolveCreditStressOptions {
-  /** Latest session TW date (e.g. latest market risk / US signal date). */
+  /** Latest expected session TW date (e.g. max of market risk date, US signal date, and latest due TW trading day). */
   latestSessionDate?: string | null
-  /** True when today's FRED fetch is known to have failed (e.g. null hy_spread on latest signal or today's alert marker). */
+  /** True when today's FRED fetch is known to have failed (e.g. null hy_spread on latest signal or today's failed marker). */
   fredFailedToday?: boolean
 }
 
@@ -846,6 +850,38 @@ export function formatCreditProxyText(proxy20dPct: number | null | undefined, pr
   if (typeof proxy5dPct === 'number' && Number.isFinite(proxy5dPct)) {
     const sign = proxy5dPct >= 0 ? '+' : ''
     return `信用代理（HYG/IEI 5 日）${sign}${proxy5dPct.toFixed(2)}%`
+  }
+  return null
+}
+
+/**
+ * Latest TW trading day whose 06:30 TW credit update is already due at `nowMs`.
+ *
+ * Uses cache-only `recordedClosure` (weekend, `holiday:YYYY-MM-DD`, ad-hoc closure, cached TWSE schedule)
+ * so homepage reads never trigger external TWSE network fetches.
+ * - On a TW trading day at/after 06:30 TW -> returns today (TW date).
+ * - Before 06:30 TW on a trading day, or on a weekend / TWSE holiday -> walks backward to the most recent TW trading day.
+ * - Returns null if KV lookup fails or no trading day is found within 14 calendar days.
+ */
+export async function resolveLatestDueCreditTradingDate(
+  kv: KVNamespace | null | undefined,
+  nowMs: number = Date.now(),
+): Promise<string | null> {
+  if (!kv || !Number.isFinite(nowMs)) return null
+  const tw = new Date(nowMs + 8 * 3600_000)
+  const todayTw = tw.toISOString().slice(0, 10)
+  const twMinutes = tw.getUTCHours() * 60 + tw.getUTCMinutes()
+  let candidate = twMinutes >= CREDIT_DAILY_UPDATE_DUE_TW_MINUTES
+    ? todayTw
+    : shiftIsoDate(todayTw, -1)
+  for (let i = 0; i < CREDIT_TRADING_DATE_LOOKBACK_DAYS; i++) {
+    try {
+      const closed = await recordedClosure(kv, candidate)
+      if (!closed) return candidate
+    } catch {
+      return null
+    }
+    candidate = shiftIsoDate(candidate, -1)
   }
   return null
 }

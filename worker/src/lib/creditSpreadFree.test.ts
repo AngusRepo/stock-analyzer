@@ -23,6 +23,7 @@ import {
   recordYahooProxyOutcomeAndMaybeAlert,
   refreshHygIeiProxy,
   resolveCreditStress,
+  resolveLatestDueCreditTradingDate,
   sanitizeCreditFreeReasonCode,
   scrubCreditLogText,
   setYahooCreditSleepForTest,
@@ -59,8 +60,9 @@ function createMemoryKv(initial?: Record<string, string>) {
   return {
     store,
     puts,
-    async get(key: string): Promise<string | null> {
-      return store.get(key) ?? null
+    async get(key: string, type?: string): Promise<any> {
+      const value = store.get(key) ?? null
+      return value && type === 'json' ? JSON.parse(value) : value
     },
     async put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
       puts.push({ key, value, options })
@@ -522,6 +524,41 @@ test('12/28 #4 + #6 + W2: Homepage builders render fred:api label and keep proxy
   assert.equal(d1PriorFallback.mode, 'oas')
   assert.equal(d1PriorFallback.isStalePriorOfficial, true)
   assert.equal(d1PriorFallback.sourceDate, '2026-12-10')
+})
+
+test('SA #2: resolveLatestDueCreditTradingDate handles 06:30 cutoff, weekends, TW holidays, and KV errors', async () => {
+  const kv = createMemoryKv({
+    'holiday:2026-12-09': '國定假日',
+    'market:twse_adhoc_closure_check:v1:2026-12-10': 'closed',
+    'market:twse_holiday_schedule:v2:2026': JSON.stringify({
+      schemaVersion: 'twse-holiday-schedule-v2',
+      dates: ['2026-12-15'],
+      loadedAt: '2026-12-01T00:00:00Z',
+      source: 'twse.rwd.holidaySchedule',
+    }),
+  }) as unknown as KVNamespace
+
+  // Trading day Tue 2026-12-08: before 06:30 TW -> Mon 2026-12-07; at/after 06:30 TW -> Tue 2026-12-08
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-07T22:29:00Z')), '2026-12-07')
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-07T22:30:00Z')), '2026-12-08')
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-08T02:00:00Z')), '2026-12-08')
+
+  // Multi-day closure (Wed 12-09 holiday key + Thu 12-10 ad-hoc closed) -> walks back to Tue 2026-12-08
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-09T02:00:00Z')), '2026-12-08')
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-10T02:00:00Z')), '2026-12-08')
+
+  // Weekend Sat 12-12 & Sun 12-13 & Mon 12-14 before 06:30 -> Fri 2026-12-11
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-12T02:00:00Z')), '2026-12-11')
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-13T10:00:00Z')), '2026-12-11')
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-13T22:15:00Z')), '2026-12-11')
+
+  // Cached TWSE schedule holiday Tue 2026-12-15 -> walks back to Mon 2026-12-14
+  assert.equal(await resolveLatestDueCreditTradingDate(kv, Date.parse('2026-12-15T02:00:00Z')), '2026-12-14')
+
+  // Missing or failing KV degrades safely to null without throwing
+  assert.equal(await resolveLatestDueCreditTradingDate(null, Date.parse('2026-12-08T02:00:00Z')), null)
+  const failingKv = { get: async () => { throw new Error('kv down') } } as unknown as KVNamespace
+  assert.equal(await resolveLatestDueCreditTradingDate(failingKv, Date.parse('2026-12-08T02:00:00Z')), null)
 })
 
 // ─── 12/28 #7: Alerts (FRED daily dedup after send + Yahoo 3 consecutive trading days) ──

@@ -272,7 +272,7 @@ import {
   formatCreditProxyText,
   readCreditHyOas,
   readCreditProxy,
-  resolveCreditStress,
+  resolveCreditStress, resolveLatestDueCreditTradingDate,
   shiftIsoDate,
 } from '../lib/creditSpreadFree'
 import { STOCKVISION_BOT_USER_AGENT } from '../lib/httpUserAgent'
@@ -2802,8 +2802,9 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     databaseForDataDomain(c.env, 'market'),
     row.date,
   ).catch(() => null)
-  const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord, creditHyOasRecord, creditProxyRecord, todayFredFailedMarker] = await Promise.all([
+  const nowMs = Date.now()
+  const todayTw = new Date(nowMs + 8 * 3600_000).toISOString().slice(0, 10)
+  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord, creditHyOasRecord, creditProxyRecord, todayFredFailedMarker, latestDueCreditTradingDate] = await Promise.all([
     loadCanonicalMarketOverview(databaseForDataDomain(c.env, 'market')),
     loadCanonicalCreditTrading(databaseForDataDomain(c.env, 'market')),
     loadCanonicalInstitutionalFlows(databaseForDataDomain(c.env, 'market')),
@@ -2816,6 +2817,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     readCreditHyOas(c.env.KV).catch(() => null),
     readCreditProxy(c.env.KV).catch(() => null),
     c.env.KV.get(`${CREDIT_FRED_FAILED_PREFIX}${todayTw}`).catch(() => null),
+    resolveLatestDueCreditTradingDate(c.env.KV, nowMs).catch(() => null),
   ])
   // Claude C2: if latest us_market_signals row has null hy_spread, look back up to 10 days for recent non-null hy_spread.
   const d1HySignal = usMarketSignal?.hySpread != null
@@ -2829,7 +2831,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
       databaseForDataDomain(c.env, 'market'),
       shiftIsoDate(todayTw, -CREDIT_D1_LOOKBACK_DAYS),
     )
-  const latestSessionDate = [row?.date, usMarketSignal?.date]
+  const latestSessionDate = [row?.date, usMarketSignal?.date, latestDueCreditTradingDate]
     .filter((d): d is string => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))
     .sort()
     .at(-1) ?? null

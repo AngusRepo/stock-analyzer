@@ -131,7 +131,7 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "market.twse_api.upsert_stock_prices",
         # 17. paperMarketData.ts (8)
         "core.paper_market_data.prev_trading_day",
-        "paper.paper_market_data.log_regime_shadow",
+        "paper.paper_market_data.log_regime_event",
         "paper.paper_market_data.last_sell_order",
         "paper.paper_market_data.insert_sell_settlement",
         "multi_domain.paper_market_data.latest_price",
@@ -1162,7 +1162,7 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
         # 17. paperMarketData.ts
         self._run_catalog_case("core.paper_market_data.prev_trading_day", ["2026-06-01"])
         self._run_catalog_case(
-            "paper.paper_market_data.log_regime_shadow",
+            "paper.paper_market_data.log_regime_event",
             ["2026-06-01T09:00:00Z", "2026-06-01", "stop", "2330", "bull", "hold", "ok", "none", "1.0"],
             verify_d1_sql="SELECT ts, date, caller, symbol, regime, actual_action FROM exit_shadow_log WHERE symbol = ?",
             verify_pg_sql="SELECT ts, date, caller, symbol, regime, actual_action FROM paper.exit_shadow_log WHERE symbol = $1",

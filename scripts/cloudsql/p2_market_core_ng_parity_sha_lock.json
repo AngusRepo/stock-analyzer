@@ -176,7 +176,7 @@
     "paper.native_bootstrap.offset_page": "f0c09852dc909590670b2dd8008900c38b1cd671954fd388e88ca7d2c5f22f37",
     "paper.paper_market_data.insert_sell_settlement": "110641a0e64ab208dcb4effbb1bf6e4015ef2c2fd0cefc69040cf95b0660abbb",
     "paper.paper_market_data.last_sell_order": "fd881e52dba414e9c8cdb378ab9c0006ed92e8f36685d00cc6f1fb107212b64b",
-    "paper.paper_market_data.log_regime_shadow": "a6f4c41ff40c85f9b6b24e847d905a7542650001a5eaa87f2bf50080e947f91c",
+    "paper.paper_market_data.log_regime_event": "a6f4c41ff40c85f9b6b24e847d905a7542650001a5eaa87f2bf50080e947f91c",
     "paper.paper_portfolio_risk.latest_nav": "9f84bd8698d07f261c62f023f1581befe40eeeb28341abd7de915b05730c7e6f",
     "paper.reco.delete_expired_serving_predictions": "357b60dddf0dd7b7862ce3222ffbf770936821af4a9e9ddefd808c3ea7ff1247",
     "paper.reco.delete_stale_serving_predictions_2": "38508a0e75e40ebf40590cbaa3f69bcb930eb76ed2375517dd05d45b54cfe520",

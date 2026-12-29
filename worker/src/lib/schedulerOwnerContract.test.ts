@@ -151,12 +151,16 @@ for (const retiredReplay of ['adaptive-meta-policy-replay', 'linucb-multiplier-r
   assert(manifest.deleteJobIds?.includes(retiredReplay), `${retiredReplay} must be an explicit deletion target`)
 }
 
-for (const chained of ['ml-warmup', 'adapt', 'daily-report', 'obsidian-sync', 'regime-compute', 'verify-v2']) {
+for (const chained of ['adapt', 'daily-report', 'obsidian-sync', 'regime-compute', 'verify-v2']) {
   assert(
     !manifest.jobs.some((job: any) => job.task === chained || job.id === chained),
     `${chained} must be callback-driven, not a fixed-time Scheduler job`,
   )
 }
+assert(
+  !manifest.jobs.some((job: any) => job.task === 'ml-warmup' || job.id === 'ml-warmup'),
+  'ml-warmup is retired (Card #1022) and must not be scheduled',
+)
 
 for (const critical of [
   'evening-chain',

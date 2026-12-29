@@ -663,6 +663,7 @@ const FORMATTERS: Record<string, Formatter> = {
 
   'morning-setup': (p) => {
     if (/^status=success event_stage=setup/.test(p.raw)) return '盤前設定完成，後續階段立即接續'
+    if (/^status=error event_stage=setup; non_blocking=true/.test(p.raw)) return '盤前設定健康探測失敗（不擋盤前流程），詳見明細'
     if (/^status=error event_stage=/.test(p.raw)) return `盤前設定失敗：卡在${stageAt(premarketStage(p.map.get('event_stage')))}`
     return premarketEventChain(p)
   },

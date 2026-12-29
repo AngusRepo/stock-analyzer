@@ -44,8 +44,12 @@ const defaultDependencies = {
   recoverPaperMorningSetup, loadPendingBuySnapshot,
   setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks,
   warmup: async (env: Bindings): Promise<unknown> => {
-    const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env,'setup')
-    if (result.startsWith('ERROR:')) throw new Error(result)
+    // Card #1022: probe GET /health to wake Cloud Run ml-controller (no Modal warmup).
+    // A /health failure must be visible in the scheduler record without blocking premarket stages.
+    const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env, 'setup')
+    if (result.startsWith('ERROR:')) {
+      console.warn('[premarket] setup health probe failed (non-blocking):', result)
+    }
     await (await import('./localMaintenance')).runMorningWarmup(env, { healthProbe: false })
     return result
   },

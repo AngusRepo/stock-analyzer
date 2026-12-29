@@ -955,30 +955,6 @@ def _l4_execution_checks(root: Path) -> list[dict[str, Any]]:
         ),
         _check_text_contains(
             root,
-            "ml-controller/main.py",
-            (
-                "_strategy_similarity_warmup_payload",
-                "\"strategy_similarity_evidence\": modal_client.strategy_similarity_evidence",
-                "kmedoids_pam_preflight_status",
-                "ml-service-modal-python",
-            ),
-            "roadmap:v4:l125_modal_warmup_preflight",
-            "Controller warmup exercises Modal L1.25 strategy similarity evidence and reports official PAM preflight status",
-        ),
-        _check_text_contains(
-            root,
-            "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
-            (
-                "summarizeMlControllerWarmupTargets",
-                "strategy_similarity_evidence",
-                "kmedoids_pam_preflight_status",
-                "ML Controller warmup ${targets.ok ? 'ok' : 'degraded'}",
-            ),
-            "roadmap:v4:l125_worker_warmup_fail_visible",
-            "Worker admin warmup reports degraded when any controller warmup target, including L1.25 PAM preflight, is degraded",
-        ),
-        _check_text_contains(
-            root,
             "worker/src/lib/marketScreener.ts",
             (
                 "buildStrategySimilarityEvidencePayload",

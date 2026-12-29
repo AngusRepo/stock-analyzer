@@ -454,3 +454,51 @@ for(const scenario of ['finalized','legacy_owner','error_run','check_unavailable
   else assert.equal(meta,input)
  }finally{f.close()}
 })
+
+test('Card #1022: failed setup /health probe logs morning-setup as error without blocking premarket publication', async () => {
+ const f = fixture()
+ f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+ f.sqls.ops.exec(`CREATE TABLE IF NOT EXISTS scheduler_execution_tickets_v1 (
+  task TEXT, business_date TEXT, status TEXT, status_authority TEXT,
+  last_summary TEXT, last_error TEXT, completed_at TEXT, updated_at TEXT, metadata_json TEXT
+ )`)
+ const ran: string[] = []
+ const failedWarmup = 'ERROR: control-plane drift Worker:self ok, Frontend:skip(no PAGES_ORIGIN), ML-Controller:fail(503)'
+ const work: PremarketWork = async (stage, input, guard) => {
+  await guard()
+  ran.push(stage)
+  if (stage === 'context') return { next: 'setup', receipt: { signal_date: '2026-09-11' } }
+  if (stage === 'setup') return { next: 'allocate', followups: ['market-health'], receipt: { ...input, warmup: failedWarmup } }
+  if (stage === 'allocate') return { next: 'publish:0', receipt: { ...input, plan_id: 'plan-1' } }
+  if (stage === 'publish:0') return { next: null, receipt: { ...input, ready: true, pending_status: 'ready' } }
+  if (stage === 'market-health') return { next: null, receipt: { ...input, market_health: 'Shioaji:ok' } }
+  throw new Error(`unexpected stage ${stage}`)
+ }
+ try {
+  await ensurePremarketEventChain(f.env, date, f.now())
+  for (let n = 0; f.messages.length && n < 20; n++) {
+   const msg = f.messages.shift()!
+   if (msg.premarketStage === 'market-health') {
+    f.ports.nowMs = Date.parse(`${date}T08:31:00+08:00`)
+   }
+   await processPremarketEvent(f.env, msg, work, f.now())
+   if (msg.premarketStage === 'setup') {
+    const setupLog = JSON.parse(f.kvs.get(`scheduler:run:morning-setup:${date}`)!)
+    assert.equal(setupLog.status, 'error', 'failed /health must never log morning-setup as success')
+    assert.match(setupLog.summary, /status=error event_stage=setup; non_blocking=true;/)
+    assert.match(setupLog.summary, /ML-Controller:fail\(503\)/)
+   }
+  }
+  assert.deepEqual(ran, ['context', 'setup', 'allocate', 'market-health', 'publish:0'])
+  assert.match(await ensurePremarketEventChain(f.env, date, f.now()), /status=success/)
+  // Subsequent stages must never overwrite the visible morning-setup /health failure back to success.
+  const finalSetupLog = JSON.parse(f.kvs.get(`scheduler:run:morning-setup:${date}`)!)
+  assert.equal(finalSetupLog.status, 'error')
+  assert.match(finalSetupLog.summary, /ML-Controller:fail\(503\)/)
+  // Premarket flow itself completed and published readiness without being blocked.
+  const premarketLog = JSON.parse(f.kvs.get(`scheduler:run:pre-market-warmup:${date}`)!)
+  assert.equal(premarketLog.status, 'success')
+ } finally {
+  f.close()
+ }
+})

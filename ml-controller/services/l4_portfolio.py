@@ -27,6 +27,74 @@ SECOND_LIFT_AFTER_ROUNDS = 15
 DIAGONAL_PEEL_MAX_ITERS = 15
 DIAGONAL_PEEL_STEP_ETA = 0.85
 DIAGONAL_RESIDUAL_PSD_TOL = -1e-10
+DOMINANCE_PRUNE_MIN_ACTIVE = 64
+DOMINANCE_PRUNE_MARGIN = 1e-10
+
+
+def _prune_dominated_active_candidates(
+    q_aa, mu_a, entry_a, lower_a, upper_a, minima_a, current_a,
+    rem_exposure, rem_count_cap, neg_group_a, *, tolerance=1e-8,
+):
+    """Exact iterative marginal zero-out dominance pruning on the active subspace.
+
+    For any active candidate j with lower_a[j] == 0, current_a[j] == 0, and
+    non-negative linear coefficients in every exposure/weighted group constraint
+    (not neg_group_a[j]), replacing any feasible portfolio w (with w_j > 0) by
+    w' = w - w_j e_j remains strictly feasible across all bounds, exposure,
+    cardinality, capital, membership, excluded-pair, and group constraints.
+    The exact objective increase of holding j is:
+      f(w) - f(w') = w_j * (Q_{AA,jj} w_j + 2 * sum_{i != j} Q_{AA,ji} w_i - mu_a[j] + entry_a[j]).
+    Lower-bounding Q_{AA,jj} w_j via minima_a[j] (or upper_a[j] if Q_{AA,jj} < 0)
+    and 2 * sum_{i != j} Q_{AA,ji} w_i via the exact cardinality/exposure knapsack
+    over surviving active candidates proves f(w) > f(w') strictly whenever the
+    lower bound exceeds DOMINANCE_PRUNE_MARGIN > 0, certifying w_j = z_j = 0 in
+    every optimal portfolio without relaxation gap or preselection.
+    """
+    m = len(mu_a)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    alive = np.ones(m, dtype=bool)
+    rem_k = int(math.ceil(float(rem_count_cap) - 1e-9))
+    while True:
+        alive_idx = np.flatnonzero(alive)
+        k_alive = len(alive_idx)
+        if not k_alive:
+            break
+        q_sub = q_aa[np.ix_(alive_idx, alive_idx)]
+        la_s = lower_a[alive_idx]
+        ua_s = upper_a[alive_idx]
+        du_s = np.maximum(0.0, ua_s - la_s)
+        base_e = float(la_s.sum())
+        must_k = int((la_s > WEIGHT_SUPPORT).sum())
+        k_add = max(0, rem_k - 1 - must_k)
+        pruned_any = False
+        idx_range = np.arange(k_alive)
+        for loc, j in enumerate(alive_idx):
+            if lower_a[j] > 0.0 or current_a[j] > 0.0 or neg_group_a[j]:
+                continue
+            cap_e = max(0.0, float(rem_exposure) - float(minima_a[j]) - base_e + float(tolerance))
+            row = 2.0 * q_sub[loc]
+            g_lo = float(row @ la_s) - float(row[loc] * la_s[loc])
+            neg_locs = np.flatnonzero((row < 0.0) & (idx_range != loc))
+            if len(neg_locs) and k_add > 0 and cap_e > 0.0:
+                rem_e, taken = cap_e, 0
+                for idx in neg_locs[np.argsort(row[neg_locs])]:
+                    if taken >= k_add or rem_e <= 0.0:
+                        break
+                    take = min(float(du_s[idx]), rem_e)
+                    g_lo += float(row[idx]) * take
+                    rem_e -= take
+                    if la_s[idx] <= WEIGHT_SUPPORT:
+                        taken += 1
+            q_jj = float(q_sub[loc, loc])
+            diag_term = q_jj * (float(minima_a[j]) if q_jj >= 0.0 else float(upper_a[j]))
+            marg_lb = diag_term + g_lo - float(mu_a[j]) + float(entry_a[j])
+            if math.isfinite(marg_lb) and marg_lb > DOMINANCE_PRUNE_MARGIN:
+                alive[j] = False
+                pruned_any = True
+        if not pruned_any:
+            break
+    return alive
 
 
 def _extract_active_diagonal(q_active, *, max_iters=DIAGONAL_PEEL_MAX_ITERS, step_eta=DIAGONAL_PEEL_STEP_ETA):
@@ -388,6 +456,44 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
         + float((entry_costs[fixed_idx] + uncertainty[fixed_idx]) @ fixed_pos)
         + float((reduce_costs[fixed_idx] + uncertainty[fixed_idx]) @ fixed_neg)
     ) if len(fixed_idx) else 0.
+    rem_exposure = effective_exposure - float(fixed_w.sum())
+    rem_count_cap = count_cap - float(fixed_z.sum())
+    rem_capital = capital_available - (
+        float(fixed_w.sum()) + float(buy_costs[fixed_idx] @ fixed_pos) + float(sell_costs[fixed_idx] @ fixed_neg)
+    ) if len(fixed_idx) else capital_available
+
+    # Exact marginal zero-out dominance pruning before diagonal extraction:
+    # candidates proven strictly suboptimal at any positive weight are fixed at 0
+    # (lower=current=0, non-negative group coefficients), tightening Q_AA diagonal
+    # peeling and eliminating dead binaries/pairs from both presolve=True/False solves.
+    if m >= DOMINANCE_PRUNE_MIN_ACTIVE:
+        neg_group_mask = np.zeros(n, dtype=bool)
+        for vec, _ in group_rows:
+            neg_group_mask |= (vec < 0.0)
+        alive = _prune_dominated_active_candidates(
+            q_aa,
+            mu[active_idx] - 2.0 * q_af_wf,
+            entry_costs[active_idx] + uncertainty[active_idx],
+            lower[active_idx],
+            upper[active_idx],
+            minima[active_idx],
+            current[active_idx],
+            rem_exposure,
+            rem_count_cap,
+            neg_group_mask[active_idx],
+            tolerance=tolerance,
+        )
+        if not alive.all():
+            pruned_idx = active_idx[~alive]
+            active_idx = active_idx[alive]
+            fixed_idx = np.sort(np.r_[fixed_idx, pruned_idx])
+            m = len(active_idx)
+            fixed_w = lower[fixed_idx]
+            fixed_z = (fixed_w > WEIGHT_SUPPORT).astype(float)
+            fixed_pos = np.maximum(fixed_w - current[fixed_idx], 0.)
+            fixed_neg = np.maximum(current[fixed_idx] - fixed_w, 0.)
+            q_aa = q_aa[np.ix_(alive, alive)] if m else np.zeros((0, 0), dtype=float)
+            q_af_wf = q_af_wf[alive] if m else np.zeros(0, dtype=float)
 
     # Outer approximation of w_A' Q_AA w_A with Q_AA = diag(d_A) + F'F + E, each part PSD:
     #   diag(d_A): heterogeneous PSD diagonal lower bound from iterative precision-scaled
@@ -403,11 +509,6 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
     by_size = np.argsort(-values)
 
     # Reduced linear constraints on active variables [w_A, z_A, pos_A, neg_A, t].
-    rem_exposure = effective_exposure - float(fixed_w.sum())
-    rem_count_cap = count_cap - float(fixed_z.sum())
-    rem_capital = capital_available - (
-        float(fixed_w.sum()) + float(buy_costs[fixed_idx] @ fixed_pos) + float(sell_costs[fixed_idx] @ fixed_neg)
-    ) if len(fixed_idx) else capital_available
     fixed_infeasible = (
         rem_exposure < -tolerance
         or rem_count_cap < -tolerance
@@ -436,10 +537,16 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
         if membership_rows:
             fixed_mem = selection[:, fixed_idx] @ fixed_z if len(fixed_idx) else np.zeros(len(membership_rows))
             rem_mem = np.asarray(membership_limits, dtype=float) - fixed_mem
+            if (rem_mem < -tolerance).any():
+                fixed_infeasible = True
             sel_a = selection[:, active_idx]
-            red_blocks.append(hstack([csc_matrix((len(membership_rows), m)), sel_a, csc_matrix((len(membership_rows), 2*m+1))]))
-            red_lhs = np.r_[red_lhs, np.full(len(membership_rows), -np.inf)]
-            red_rhs = np.r_[red_rhs, rem_mem]
+            row_nnz = np.asarray(sel_a.sum(axis=1)).ravel()
+            keep_mem = np.flatnonzero(row_nnz > rem_mem + 1e-9)
+            if len(keep_mem):
+                red_blocks.append(hstack([csc_matrix((len(keep_mem), m)), sel_a[keep_mem],
+                                          csc_matrix((len(keep_mem), 2*m+1))]))
+                red_lhs = np.r_[red_lhs, np.full(len(keep_mem), -np.inf)]
+                red_rhs = np.r_[red_rhs, rem_mem[keep_mem]]
         if group_rows:
             g_vecs = []
             g_caps = []
@@ -447,8 +554,10 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
                 rem_cap = float(cap) - (float(vec[fixed_idx] @ fixed_w) if len(fixed_idx) else 0.)
                 va = vec[active_idx]
                 if np.any(va != 0.):
-                    g_vecs.append(va)
-                    g_caps.append(rem_cap)
+                    max_lhs = float(np.maximum(va, 0.) @ upper_a + np.minimum(va, 0.) @ lower_a)
+                    if max_lhs > rem_cap - 1e-12:
+                        g_vecs.append(va)
+                        g_caps.append(rem_cap)
                 elif rem_cap < -tolerance:
                     fixed_infeasible = True
             if g_vecs:

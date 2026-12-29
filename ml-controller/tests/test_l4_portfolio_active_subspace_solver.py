@@ -4,6 +4,7 @@ fail-closed PSD verification, and edge-case parity tests for l4_portfolio.alloca
 Synthetic instances only (zero production tickers or sealed-period returns).
 """
 from itertools import combinations
+import inspect
 import numpy as np
 import pytest
 from scipy.optimize import Bounds, LinearConstraint, minimize
@@ -15,7 +16,7 @@ def _exhaustive_with_fixed(
     *, symbols, expected_gross, covariance, current_weights,
     exposure_cap, name_cap, min_weight, max_positions,
     buy_cost, sell_cost, risk_aversion=2., l2_penalty=0.,
-    locked_symbols=(), forbidden_buys=(),
+    locked_symbols=(), forbidden_buys=(), capital_available=1.0,
 ):
     """Independent exhaustive-support QP oracle supporting locked holdings & forbidden buys."""
     n = len(symbols)
@@ -54,7 +55,7 @@ def _exhaustive_with_fixed(
                 pos = np.maximum(w0 - cur, 0.)
                 neg = np.maximum(cur - w0, 0.)
                 if (w0.sum() <= eff_exp + 1e-9
-                        and w0.sum() + buy_cost * pos.sum() + sell_cost * neg.sum() <= 1. + 1e-9):
+                        and w0.sum() + buy_cost * pos.sum() + sell_cost * neg.sum() <= capital_available + 1e-9):
                     util = -(float(w0 @ q @ w0 - mu @ w0) + buy_cost * float(pos.sum()) + sell_cost * float(neg.sum()))
                     if util > best_util:
                         best_util, best_w = util, w0.copy()
@@ -101,7 +102,7 @@ def _exhaustive_with_fixed(
             ])
             b_in = np.array([
                 eff_exp - float(fixed_vec.sum()),
-                1.0 - float(fixed_vec.sum()) - inactive_sell_cost,
+                capital_available - float(fixed_vec.sum()) - inactive_sell_cost,
             ])
             w_init = np.clip(np.maximum(cur[ch], minima[ch]), lb[:k], ub[:k])
             x0 = np.r_[w_init, np.maximum(w_init - cur[ch], 0.), np.maximum(cur[ch] - w_init, 0.)]
@@ -120,7 +121,7 @@ def _exhaustive_with_fixed(
                 pos = np.maximum(w_cand - cur, 0.)
                 neg = np.maximum(cur - w_cand, 0.)
                 if (w_cand.sum() <= eff_exp + 1e-7
-                        and w_cand.sum() + buy_cost * pos.sum() + sell_cost * neg.sum() <= 1. + 1e-7):
+                        and w_cand.sum() + buy_cost * pos.sum() + sell_cost * neg.sum() <= capital_available + 1e-7):
                     util = -(float(w_cand @ q @ w_cand - mu @ w_cand) + buy_cost * float(pos.sum()) + sell_cost * float(neg.sum()))
                     if util > best_util:
                         best_util, best_w = util, w_cand.copy()
@@ -335,3 +336,196 @@ def test_locked_holdings_with_exposure_and_membership_groups_and_excluded_pairs(
     assert plan['weights']['A'] + plan['weights']['B'] + plan['weights']['C'] <= 0.25 + 1e-8
     assert sum(plan['weights'][s] > 1e-7 for s in ('A', 'B', 'C')) <= 2
     assert not (plan['weights']['B'] > 1e-7 and plan['weights']['D'] > 1e-7)
+
+
+def test_capital_cap_binding_with_locked_holdings_matches_exhaustive_oracle():
+    """CR r1 Must-Fix #3: rem_capital must subtract locked holdings so capital_available truly binds."""
+    cov = _make_pd_cov(909, 6, factor_rank=2)
+    kw = dict(
+        symbols=[f'C{i}' for i in range(6)],
+        expected_gross=[0.01, 0.01, 0.06, 0.055, 0.05, 0.045],
+        covariance=cov,
+        current_weights=[0.25, 0.20, 0.0, 0.0, 0.0, 0.0],
+        exposure_cap=0.80,
+        name_cap=0.25,
+        min_weight=0.05,
+        max_positions=5,
+        buy_cost=0.005,
+        sell_cost=0.005,
+        risk_aversion=2.0,
+        locked_symbols=['C0', 'C1'],
+        capital_available=0.60,
+    )
+    ref_util, ref_w = _exhaustive_with_fixed(**kw)
+    plan = l4_portfolio.allocate(**kw)
+    assert plan['proof']['within_tolerance']
+    assert plan['weights']['C0'] == pytest.approx(0.25, abs=1e-8)
+    assert plan['weights']['C1'] == pytest.approx(0.20, abs=1e-8)
+    got_w = np.array([plan['weights'][s] for s in kw['symbols']])
+    pos = np.maximum(got_w - np.asarray(kw['current_weights']), 0.0)
+    neg = np.maximum(np.asarray(kw['current_weights']) - got_w, 0.0)
+    spent = float(got_w.sum() + kw['buy_cost'] * pos.sum() + kw['sell_cost'] * neg.sum())
+    assert spent == pytest.approx(0.60, abs=1e-5)
+    assert float(got_w.sum()) < 0.60
+    assert plan['proof']['objective_utility'] == pytest.approx(ref_util, abs=1e-8)
+    assert np.max(np.abs(got_w - ref_w)) <= 1e-4
+
+
+def test_psd_tolerance_and_default_time_limit_are_not_relaxed():
+    """Mutation guards: PSD residual tolerance stays -1e-10 and formal time_limit default stays 30.0s."""
+    assert l4_portfolio.DIAGONAL_RESIDUAL_PSD_TOL == pytest.approx(-1e-10, abs=0.0)
+    with pytest.raises(ValueError, match='l4_portfolio_diagonal_bound_not_psd'):
+        l4_portfolio._verify_diagonal_residual_psd(np.array([-1e-6, 0.05, 0.2]))
+    assert inspect.signature(l4_portfolio.allocate).parameters['time_limit'].default == 30.0
+
+
+def test_dominance_pruning_prunes_dominated_names_and_matches_exhaustive_oracle(monkeypatch):
+    """Exact marginal zero-out dominance prunes provably suboptimal names with zero gap."""
+    # Positive correlation matrix so cross-covariances are strictly positive.
+    n = 7
+    base = np.full((n, n), 0.002) + np.diag(np.linspace(0.003, 0.006, n))
+    kw = dict(
+        symbols=[f'D{i}' for i in range(n)],
+        expected_gross=[0.020, 0.018, 0.015, -0.005, -0.008, -0.010, -0.012],
+        covariance=base,
+        current_weights=[0.0] * n,
+        exposure_cap=0.45,
+        name_cap=0.15,
+        min_weight=0.04,
+        max_positions=3,
+        buy_cost=0.001425,
+        sell_cost=0.004425,
+        risk_aversion=8.0,
+    )
+    alive = l4_portfolio._prune_dominated_active_candidates(
+        base * 8.0,
+        np.asarray(kw['expected_gross'], float),
+        np.full(n, kw['buy_cost']),
+        np.zeros(n),
+        np.full(n, kw['name_cap']),
+        np.full(n, kw['min_weight']),
+        np.zeros(n),
+        kw['exposure_cap'],
+        kw['max_positions'],
+        np.zeros(n, dtype=bool),
+    )
+    assert list(alive[:3]) == [True, True, True]
+    assert list(alive[3:]) == [False, False, False, False]
+
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 1)
+    ref_util, ref_w = _exhaustive_with_fixed(**kw)
+    plan = l4_portfolio.allocate(**kw)
+    assert plan['proof']['within_tolerance']
+    assert plan['proof']['objective_utility'] == pytest.approx(ref_util, abs=1e-8)
+    got_w = np.array([plan['weights'][s] for s in kw['symbols']])
+    assert np.max(np.abs(got_w - ref_w)) <= 1e-4
+
+
+def test_dominance_pruning_preserves_hidden_negative_correlation_hedge_winner(monkeypatch):
+    """Fail-closed optimality test: a negative-return hedge outside top-K MUST survive pruning and win."""
+    n = 8
+    cov = np.eye(n) * 0.03
+    # Inject strong negative covariance between high-alpha H0 and negative-alpha H7 (PSD!).
+    cov[0, 7] = cov[7, 0] = -0.028
+    assert float(np.linalg.eigvalsh(cov)[0]) > 0.0
+    kw = dict(
+        symbols=[f'H{i}' for i in range(n)],
+        expected_gross=[0.250, 0.010, 0.009, 0.008, 0.007, 0.006, -0.015, -0.002],
+        covariance=cov,
+        current_weights=[0.0] * n,
+        exposure_cap=0.50,
+        name_cap=0.20,
+        min_weight=0.05,
+        max_positions=3,
+        buy_cost=0.001425,
+        sell_cost=0.004425,
+        risk_aversion=80.0,
+    )
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 1)
+    ref_util, ref_w = _exhaustive_with_fixed(**kw)
+    assert ref_w[7] >= kw['min_weight'] - 1e-6, 'test setup must make negative-mu hedge H7 strictly optimal'
+    plan = l4_portfolio.allocate(**kw)
+    assert plan['proof']['within_tolerance']
+    assert plan['weights']['H7'] >= kw['min_weight'] - 1e-6
+    assert plan['proof']['objective_utility'] == pytest.approx(ref_util, abs=1e-8)
+    got_w = np.array([plan['weights'][s] for s in kw['symbols']])
+    assert np.max(np.abs(got_w - ref_w)) <= 1e-4
+
+
+def test_dominance_pruning_preserves_locked_hedge_held_name_and_weighted_beta_band(monkeypatch):
+    """Negative-mu candidates hedging a locked holding, already held, or needed for beta band must survive."""
+    # (a) Locked holding hedge + currently held name with sell cost exceeding negative mu.
+    cov = np.eye(6) * 0.02
+    cov[0, 4] = cov[4, 0] = -0.015  # N4 hedges locked N0
+    kw_a = dict(
+        symbols=[f'B{i}' for i in range(6)],
+        expected_gross=[0.005, 0.020, 0.015, -0.001, -0.003, -0.020],
+        covariance=cov,
+        current_weights=[0.20, 0.0, 0.0, 0.10, 0.0, 0.0],
+        exposure_cap=0.60, name_cap=0.20, min_weight=0.05, max_positions=4,
+        buy_cost=0.001425, sell_cost=0.010, risk_aversion=60.0,
+        locked_symbols=['B0'],
+    )
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 10_000)
+    unpruned_a = l4_portfolio.allocate(**kw_a)
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 1)
+    pruned_a = l4_portfolio.allocate(**kw_a)
+    assert pruned_a['proof']['objective_utility'] == pytest.approx(unpruned_a['proof']['objective_utility'], abs=1e-8)
+    assert pruned_a['weights'] == pytest.approx(unpruned_a['weights'], abs=1e-5)
+
+    # (b) Weighted exposure group (average beta upper bound) requiring negative-mu low-beta stock.
+    cov_b = np.full((5, 5), 0.001) + np.eye(5) * 0.004
+    kw_b = dict(
+        symbols=['G0', 'G1', 'G2', 'G3', 'G4'],
+        expected_gross=[0.05, 0.04, -0.002, -0.015, -0.020],
+        covariance=cov_b,
+        current_weights=[0.0] * 5,
+        exposure_cap=0.50, name_cap=0.25, min_weight=0.05, max_positions=3,
+        buy_cost=0.001425, sell_cost=0.004425, risk_aversion=2.0,
+        exposure_groups={
+            'beta': {
+                'basis': 'invested_weight',
+                'loadings': {'G0': 1.8, 'G1': 1.7, 'G2': 0.2, 'G3': 1.5, 'G4': 1.6},
+                'upper': 1.0,
+            },
+        },
+    )
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 10_000)
+    unpruned_b = l4_portfolio.allocate(**kw_b)
+    assert unpruned_b['weights']['G2'] >= 0.05 - 1e-6, 'test setup must require low-beta negative-mu G2'
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 1)
+    pruned_b = l4_portfolio.allocate(**kw_b)
+    assert pruned_b['proof']['objective_utility'] == pytest.approx(unpruned_b['proof']['objective_utility'], abs=1e-8)
+    assert pruned_b['weights'] == pytest.approx(unpruned_b['weights'], abs=1e-5)
+
+
+def test_dominance_pruning_and_redundant_rows_on_large_pool_with_locked_holdings(monkeypatch):
+    """End-to-end parity on n=90 pool with locked holdings, forbidden buys, redundant groups, and pairs."""
+    rng = np.random.default_rng(1037)
+    n = 90
+    f = rng.uniform(0.01, 0.03, (2, n))
+    cov = f.T @ f + np.diag(rng.uniform(0.003, 0.007, n))
+    cov = 0.5 * (cov + cov.T)
+    mu = np.concatenate([rng.uniform(0.008, 0.025, 18), rng.uniform(-0.012, -0.002, n - 18)])
+    syms = [f'L{i:03d}' for i in range(n)]
+    cur = np.zeros(n)
+    cur[0] = 0.10
+    cur[1] = 0.08
+    # Redundant single-name groups (cap 0.50 > name_cap 0.15) plus one tight group.
+    eg = {f'c{i}': {'symbols': [syms[i]], 'cap': 0.50} for i in range(40)}
+    eg['tight'] = {'symbols': syms[:10], 'cap': 0.30}
+    pairs = [(syms[i], syms[j]) for i in range(2, 40) for j in range(i + 1, min(n, i + 12))]
+    kw = dict(
+        symbols=syms, expected_gross=mu.tolist(), covariance=cov,
+        current_weights=cur.tolist(), exposure_cap=0.55, name_cap=0.15,
+        min_weight=0.04, max_positions=5, buy_cost=0.001425, sell_cost=0.004425,
+        risk_aversion=8.0, locked_symbols=[syms[0], syms[1]],
+        forbidden_buys=syms[-10:], exposure_groups=eg, excluded_pairs=pairs,
+    )
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 64)
+    pruned = l4_portfolio.allocate(**kw)
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 10_000)
+    unpruned = l4_portfolio.allocate(**kw)
+    assert pruned['proof']['within_tolerance']
+    assert pruned['proof']['objective_utility'] == pytest.approx(unpruned['proof']['objective_utility'], abs=1e-8)
+    assert pruned['weights'] == pytest.approx(unpruned['weights'], abs=1e-5)

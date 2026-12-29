@@ -230,146 +230,7 @@ def _ehat_missing_reason(evidence, scored):
     return 'r33_rank_pool_missing' if evidence is None else evidence['unscored_reason']
 
 
-def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_sink=None, private_research=False, r2_shadow=None, forced_arm=None):
-    runtime = policy.get('runtime') or {}
-    v2 = is_v2(policy)
-    if policy.get('policy_schema') not in (None, POLICY_SCHEMA):
-        raise ValueError('l4_distribution_policy_schema_invalid')
-    # A forced arm only replays a counterfactual; it is never a formal capture.
-    if forced_arm is not None and (not v2 or evidence_sink is not None):
-        raise ValueError('l4_distribution_forced_arm_not_admitted')
-    signal_date = runtime['signal_date']
-    identity = runtime['l3_identity']
-    # v3: the replay verifies the frozen snapshot against this, whatever was deployed since.
-    inputs_digest = (decision_inputs_digest(recommendations, policy, return_history, reward_ledger)
-                     if is_v3(policy) and forced_arm is None else None)
-    bundle = policy['artifact']
-    from services.l3_equal_weight_bundle import is_r33_bundle
-    r33_bundle = is_r33_bundle(bundle)
-    if r33_bundle and r2_shadow is not None:
-        raise ValueError('r33_multiple_model_owners')
-    research = private_research and policy.get('scope') == 'private_research'
-    if r2_shadow is not None and not research:
-        raise ValueError('l4_r2_formal_promotion_not_admitted')
-    if policy.get('scope') != 'paper' and not research:
-        raise ValueError('l4_distribution_scope_invalid')
-    validate_bundle(bundle,l3_identity=identity,signal_date=signal_date,require_paper_release=not research)
-    account = runtime['account']
-    if account.get('schema_version') != 'l4-account-context-v1' or account.get('account_id') != 1:
-        raise ValueError('l4_distribution_account_contract_invalid')
-    if account.get('signal_date') != signal_date or account.get('complete') is not True:
-        raise ValueError('l4_distribution_account_stale_or_incomplete')
-    nav = finite(account['nav'], 'nav')
-    available_cash = finite(account['available_cash'], 'available_cash')
-    if nav <= 0 or available_cash < 0:
-        raise ValueError('l4_distribution_account_value_invalid')
-    rows = deepcopy(recommendations)
-    by_symbol = {row['symbol']:row for row in rows}
-    if len(by_symbol) != len(rows):
-        raise ValueError('l4_distribution_duplicate_candidate')
-    holdings = {position['symbol']:position for position in account['holdings']}
-    if len(holdings) != len(account['holdings']):
-        raise ValueError('l4_distribution_duplicate_holding')
-    # Held names outside the routed pool have no alpha on the legacy path, so they
-    # stay locked there. Missing alpha is never fake zero.
-    held_outside = set(holdings)-set(by_symbol)
-    halted_holdings = account.get('halted_holdings') or []
-    halted_locked = {str(item['symbol']) for item in halted_holdings if isinstance(item, dict) and item.get('symbol') in holdings}
-    locked = set(account.get('locked_symbols') or []) | halted_locked | (set() if r33_bundle else held_outside)
-    symbols = sorted(set(by_symbol)|set(holdings))
-    predictions = runtime['predictions']
-    r33_evidence = r33_projection = None
-    held_outside_projected = set()
-    if r33_bundle:
-        # R33: the attested rank pool owns z/score/E-hat. A name it did not score
-        # is unavailable today with its reason; a missing model is z=0, not a drop.
-        from services.l3_equal_weight_bundle import project
-        feature_rows, outputs, r33_unscored, r33_evidence, r33_projection = project(
-            runtime.get('r33_rank_pool') or {}, bundle=bundle, identity=identity, signal_date=signal_date,
-            candidates=by_symbol, holdings=holdings, predictions=predictions)
-        unavailable = {s: reasons for s, reasons in r33_unscored.items() if s in by_symbol}
-        # The pool projects E-hat for held names outside it (role holding_outside_pool):
-        # those enter the optimizer and may be trimmed or exited, never added. A held
-        # name without E-hat, or one the pool scored under another role, stays locked
-        # at its current weight (the Worker receipt admits only this role unserved).
-        held_outside_projected = {s for s in held_outside & set(outputs)
-                                  if outputs[s].get('role') == 'holding_outside_pool'}
-        locked.update(held_outside - held_outside_projected)
-    else:
-        unavailable = {s: reasons for s in sorted(by_symbol)
-            if (reasons := missing_l3_evidence(predictions[s], identity, signal_date))}
-    # Missing evidence never authorizes liquidation or new buying. Its utility
-    # coefficient is inert because zero/new or existing/held weights are fixed.
-    locked.update(set(unavailable) & set(holdings))
-    modeled = sorted(set(by_symbol) - set(unavailable))
-    if r33_bundle:
-        pass
-    elif r2_shadow is None:
-        feature_rows = [{'symbol':s,'features':native_features(by_symbol[s],predictions[s],identity),
-                         'l3_baseline':native_baseline(predictions[s],identity)} for s in modeled]
-        outputs = dict(zip(modeled,
-            [attach_baseline(output,row['l3_baseline']) for row,output in
-             zip(feature_rows,predict(feature_rows,bundle['model']) if feature_rows else [],strict=True)],strict=True))
-    else:
-        from services.l4_r2_allocation import inputs
-        feature_rows,outputs=inputs(r2_shadow,identity=identity,day=signal_date,baseline=bundle,policy=policy,symbols=modeled)
-    allocation_model_checksum=bundle['model_checksum'] if r2_shadow is None else r2_shadow['forecast']['model_checksum']
-    if r2_shadow is not None and r2_shadow.get('comparison_arm')=='baseline':
-        allocation_model_checksum=r2_shadow['forecast']['baseline_model_checksum']
-    policy_identity = distribution_policy_identity(policy,identity)
-    if r2_shadow is not None:
-        policy_identity=digest(dict(base_policy_identity=policy_identity,r2_model=allocation_model_checksum,
-            evaluation_policy=r2_shadow['forecast']['policy_checksum'],comparison_arm=r2_shadow.get('comparison_arm','candidate')))
-        # The explicit private packet grants this isolated policy identity only;
-        # existing formal rewards do not acquire a new-model identity.
-        policy={**policy,'opb':{**(policy.get('opb') or {}),'approved_policy_identity':policy_identity}}
-    if v2:
-        # Risk owns the envelope; the arm only scales it. No clip, no fallback.
-        validate_constraints(policy['constraints'])
-        envelope=risk_envelope(account,nav)
-        hard=account['risk_limits']
-        constraints, opb = select_arm(policy,arm_policies(policy,envelope),reward_ledger,
-            identity=policy_identity,context=context_identity(policy,identity),
-            signal_date=signal_date,envelope=envelope,forced_arm=forced_arm)
-    else:
-        constraints, opb = choose_opb(policy,reward_ledger,policy_identity,signal_date)
-        # v1 is reachable from frozen v1 contexts only; it keeps the knob defaults it was solved with.
-        from services.l4_allocation_contract import V1_ALLOCATOR_DEFAULTS
-        constraints={**V1_ALLOCATOR_DEFAULTS,**constraints}
-        hard=account.get('risk_limits') or {}
-        if hard:
-            constraints['exposure_cap']=min(constraints['exposure_cap'],finite(hard['exposure_cap'],'risk_exposure'))
-            constraints['name_cap']=min(constraints['name_cap'],finite(hard['name_cap'],'risk_name'))
-            constraints['max_positions']=min(constraints['max_positions'] or len(symbols),int(hard['max_positions']))
-            constraints['min_weight']=max(constraints['min_weight'],min_weight_for_value(hard['min_trade_value'],nav))
-            constraints.update(account['fees'])
-    from services.l4_dated_risk import is_dated_risk,estimate_risk
-    dated_risk=None
-    if is_dated_risk(return_history):
-        if return_history['signal_date']!=signal_date:raise ValueError('l4_risk_packet_date_mismatch')
-        if return_history.get('checksum') != digest({k:v for k,v in return_history.items() if k!='checksum'}):
-            raise ValueError('l4_risk_packet_checksum_invalid')
-        dated_risk=estimate_risk(return_history,symbols) if symbols else None
-        if any(dated_risk['coverage'][s]['observations']<MIN_RETURN_OBSERVATIONS for s in holdings if s not in halted_locked):
-            raise ValueError('l4_risk_held_observations_insufficient')
-    else:
-        for symbol in symbols:
-            history = return_history.get(symbol) or []
-            if len(history)<MIN_RETURN_OBSERVATIONS or any(not math.isfinite(float(v)) for v in history):
-                raise ValueError('l4_distribution_risk_history_missing:'+symbol)
-    from services.l4_allocation_contract import risk_groups,full_l3_attribution
-    beta_ref = market_proxy(policy) if (v2 or isinstance(policy.get('opb'), dict)) else None
-    constraints,groups,pressure,horizon,risk_evidence = risk_groups(
-        symbols,return_history,by_symbol,holdings,constraints,
-        dated_covariance_packet=dated_risk,beta_reference=beta_ref)
-    covariance = np.asarray((dated_risk or ledoit_wolf_covariance(symbols,return_history,daily_vol_floor=DAILY_VOL_FLOOR))['covariance']).reshape(len(symbols),len(symbols))*horizon
-    if dated_risk is not None:
-        risk_evidence['dated_history']={k:v for k,v in dated_risk.items() if k not in ('covariance','graph_correlation')}
-
-    current = [finite(holdings[s]['market_value'],'holding_value')/nav if s in holdings else 0. for s in symbols]
-    # A locked holding's utility is constant, so its alpha coefficient is inert.
-    gross = [outputs[s]['expected_return_gross'] if s in outputs else 0. for s in symbols]
-    capital = min(1.,sum(current)+available_cash/nav)
+def _build_base_forbidden(symbols, account, by_symbol, holdings, unavailable, held_outside_projected, halted_locked, dated_risk, hard):
     symbol_set = set(symbols)
     account_forbidden = set(account.get('forbidden_buys', [])) & symbol_set
     forbidden = account_forbidden | set(unavailable) | held_outside_projected
@@ -423,61 +284,496 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                     record_forbidden_reason(symbol, 'not_eligible')
             if not_eligible:
                 record_forbidden_reason(symbol, 'not_eligible')
-    beta_ev = risk_evidence.get('beta')
-    if beta_ev:
-        if beta_ev.get('halt'):
-            forbidden.update(symbols)
-            for symbol in symbols:
-                record_forbidden_reason(symbol, 'beta_reference_halt')
-        beta_forbidden = beta_ev.get('forbidden_due_to_beta') or ()
-        forbidden.update(beta_forbidden)
-        if not beta_ev.get('halt'):
-            for symbol in sorted(beta_forbidden):
-                record_forbidden_reason(symbol, 'beta_unavailable')
+    return forbidden, forbidden_reasons
+
+
+def prepare_replay_day_context(recommendations, policy, *, return_history):
+    """Precompute read-only, arm-invariant day inputs once across all OPB replay arms.
+
+    Never used on the formal allocation path (`run()` admits it only with `forced_arm`
+    and no `evidence_sink`). Every computation is identical to `run()` and numpy arrays
+    are marked read-only so no arm can mutate shared state.
+    """
+    runtime = policy.get('runtime') or {}
+    if not is_v2(policy):
+        raise ValueError('l4_distribution_shared_context_not_admitted')
+    if policy.get('policy_schema') not in (None, POLICY_SCHEMA):
+        raise ValueError('l4_distribution_policy_schema_invalid')
+    if policy.get('scope') != 'paper':
+        raise ValueError('l4_distribution_scope_invalid')
+    signal_date = runtime['signal_date']
+    identity = runtime['l3_identity']
+    bundle = policy['artifact']
+    from services.l3_equal_weight_bundle import is_r33_bundle, UTILITY_SEMANTIC as R33_UTILITY
+    r33_bundle = is_r33_bundle(bundle)
+    validate_bundle(bundle, l3_identity=identity, signal_date=signal_date, require_paper_release=True)
+    account = runtime['account']
+    if account.get('schema_version') != 'l4-account-context-v1' or account.get('account_id') != 1:
+        raise ValueError('l4_distribution_account_contract_invalid')
+    if account.get('signal_date') != signal_date or account.get('complete') is not True:
+        raise ValueError('l4_distribution_account_stale_or_incomplete')
+    nav = finite(account['nav'], 'nav')
+    available_cash = finite(account['available_cash'], 'available_cash')
+    if nav <= 0 or available_cash < 0:
+        raise ValueError('l4_distribution_account_value_invalid')
+    by_symbol = {row['symbol']: row for row in recommendations}
+    if len(by_symbol) != len(recommendations):
+        raise ValueError('l4_distribution_duplicate_candidate')
+    holdings = {position['symbol']: position for position in account['holdings']}
+    if len(holdings) != len(account['holdings']):
+        raise ValueError('l4_distribution_duplicate_holding')
+    held_outside = set(holdings) - set(by_symbol)
+    halted_holdings = account.get('halted_holdings') or []
+    halted_locked = {str(item['symbol']) for item in halted_holdings if isinstance(item, dict) and item.get('symbol') in holdings}
+    locked = set(account.get('locked_symbols') or []) | halted_locked | (set() if r33_bundle else held_outside)
+    symbols = sorted(set(by_symbol) | set(holdings))
+    predictions = runtime['predictions']
+    r33_evidence = r33_projection = None
+    held_outside_projected = set()
+    if r33_bundle:
+        from services.l3_equal_weight_bundle import project
+        feature_rows, outputs, r33_unscored, r33_evidence, r33_projection = project(
+            runtime.get('r33_rank_pool') or {}, bundle=bundle, identity=identity, signal_date=signal_date,
+            candidates=by_symbol, holdings=holdings, predictions=predictions)
+        unavailable = {s: reasons for s, reasons in r33_unscored.items() if s in by_symbol}
+        held_outside_projected = {s for s in held_outside & set(outputs)
+                                  if outputs[s].get('role') == 'holding_outside_pool'}
+        locked.update(held_outside - held_outside_projected)
+    else:
+        unavailable = {s: reasons for s in sorted(by_symbol)
+            if (reasons := missing_l3_evidence(predictions[s], identity, signal_date))}
+    locked.update(set(unavailable) & set(holdings))
+    modeled = sorted(set(by_symbol) - set(unavailable))
+    if not r33_bundle:
+        feature_rows = [{'symbol': s, 'features': native_features(by_symbol[s], predictions[s], identity),
+                         'l3_baseline': native_baseline(predictions[s], identity)} for s in modeled]
+        outputs = dict(zip(modeled,
+            [attach_baseline(output, row['l3_baseline']) for row, output in
+             zip(feature_rows, predict(feature_rows, bundle['model']) if feature_rows else [], strict=True)], strict=True))
+    allocation_model_checksum = bundle['model_checksum']
+    policy_identity = distribution_policy_identity(policy, identity)
+    validate_constraints(policy['constraints'])
+    envelope = risk_envelope(account, nav)
+    hard = account['risk_limits']
+    resolved_arm_policies = arm_policies(policy, envelope)
+    context_id = context_identity(policy, identity)
+    from services.l4_dated_risk import is_dated_risk, estimate_risk
+    dated_risk = None
+    if is_dated_risk(return_history):
+        if return_history['signal_date'] != signal_date:
+            raise ValueError('l4_risk_packet_date_mismatch')
+        if return_history.get('checksum') != digest({k: v for k, v in return_history.items() if k != 'checksum'}):
+            raise ValueError('l4_risk_packet_checksum_invalid')
+        dated_risk = estimate_risk(return_history, symbols) if symbols else None
+        if any(dated_risk['coverage'][s]['observations'] < MIN_RETURN_OBSERVATIONS for s in holdings if s not in halted_locked):
+            raise ValueError('l4_risk_held_observations_insufficient')
+    else:
+        for symbol in symbols:
+            history = return_history.get(symbol) or []
+            if len(history) < MIN_RETURN_OBSERVATIONS or any(not math.isfinite(float(v)) for v in history):
+                raise ValueError('l4_distribution_risk_history_missing:' + symbol)
+    horizon = policy['constraints'].get('covariance_horizon_sessions', 5)
+    if type(horizon) is not int or horizon not in (1, 5):
+        raise ValueError('l4_covariance_horizon_invalid')
+    base_covariance = np.asarray(
+        (dated_risk or ledoit_wolf_covariance(symbols, return_history, daily_vol_floor=DAILY_VOL_FLOOR))['covariance']
+    ).reshape(len(symbols), len(symbols)) * horizon
+    dated_history = ({k: v for k, v in dated_risk.items() if k not in ('covariance', 'graph_correlation')}
+                     if dated_risk is not None else None)
+    current = [finite(holdings[s]['market_value'], 'holding_value') / nav if s in holdings else 0. for s in symbols]
+    gross = [outputs[s]['expected_return_gross'] if s in outputs else 0. for s in symbols]
+    capital = min(1., sum(current) + available_cash / nav)
+    base_forbidden, base_forbidden_reasons = _build_base_forbidden(
+        symbols, account, by_symbol, holdings, unavailable, held_outside_projected, halted_locked, dated_risk, hard)
     from services.l4_position_constraints import position_constraints
-    membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,hard)
-    from services.l4_sealed_execution import execution_inputs,seal_execution_evidence,aligned_covariance
-    execution_config,trade_uncertainty,buy_extra,sell_extra=execution_inputs(policy,runtime,symbols,allocation_model_checksum,signal_date,horizon)
+    membership_groups, excluded_pairs = position_constraints(symbols, by_symbol, holdings, return_history, hard)
+    from services.l4_sealed_execution import execution_inputs, aligned_covariance
+    execution_config, trade_uncertainty, buy_extra, sell_extra = execution_inputs(
+        policy, runtime, symbols, allocation_model_checksum, signal_date, horizon)
+    exec_runtime = runtime
     if execution_config and execution_config.get('require_matched_risk_horizon') and 'five_session_risk_evidence' not in runtime:
         from services.l4_execution_evidence import measured_five_session_covariance, policy_covariance_estimator
-        runtime={**runtime,'five_session_risk_evidence':measured_five_session_covariance(
-            return_history,symbols,execution_config['minimum_covariance_windows'],
+        exec_runtime = {**runtime, 'five_session_risk_evidence': measured_five_session_covariance(
+            return_history, symbols, execution_config['minimum_covariance_windows'],
             estimator=policy_covariance_estimator(execution_config))}
-    covariance,horizon_evidence=aligned_covariance(execution_config,runtime,symbols,signal_date,horizon,covariance)
-    objective=None
-    if v2:
-        objective=objective_costs(constraints['buy_cost']+buy_extra,constraints['sell_cost']+sell_extra,
-                                  policy['constraints']['cost_objective'])
+    covariance, horizon_evidence = aligned_covariance(execution_config, exec_runtime, symbols, signal_date, horizon, base_covariance)
     if horizon_evidence is not None:
-        horizon_forbidden=set(horizon_evidence.get('forbidden_buys',[]))
-        if horizon_forbidden & (set(holdings) - halted_locked):raise ValueError('l4_five_session_held_observations_insufficient')
-        forbidden.update(horizon_forbidden)
-        for symbol in sorted(horizon_forbidden):
-            record_forbidden_reason(symbol, 'risk_history_insufficient')
-        risk_evidence['measured_covariance_horizon']=horizon_evidence
-    for symbol in sorted(halted_locked & forbidden):
-        record_forbidden_reason(symbol, 'halted_holding')
-    # Fallback for any unlabelled forbidden source (legacy snapshot or newly added source):
-    # tag as unknown_source (lowest priority) instead of veto so missing reason mappings stay visible.
-    for symbol in sorted(forbidden - set(forbidden_reasons)):
-        record_forbidden_reason(symbol, 'unknown_source')
-    result = allocate(symbols=symbols,expected_gross=gross,covariance=covariance,
-                      membership_groups=membership_groups,excluded_pairs=excluded_pairs,
-                      trade_uncertainty=trade_uncertainty,
-                      buy_cost_adjustments=buy_extra,sell_cost_adjustments=sell_extra,
-                      current_weights=current,capital_available=capital,name_caps={s:min(v,constraints['name_cap']) for s,v in (account.get('name_caps') or {}).items()},
-                      locked_symbols=locked,forbidden_buys=forbidden,exposure_groups=groups,turnover_pressure=pressure,
-                      objective_costs=objective,**constraints)
-    for i,symbol in enumerate(symbols):
-        if symbol in forbidden and result['weights'][symbol]>current[i]+WEIGHT_SUPPORT:
-            raise ValueError('l4_plan_selected_non_executable:'+symbol)
-    from services.l3_equal_weight_bundle import UTILITY_SEMANTIC as R33_UTILITY
-    attribution=full_l3_attribution(by_symbol,predictions,outputs,feature_rows,
-        model_feature_names=bundle['model']['feature_names'] if r33_bundle else bundle['model']['recipe']['names'],unavailable=unavailable,
+        horizon_forbidden = set(horizon_evidence.get('forbidden_buys', []))
+        if horizon_forbidden & (set(holdings) - halted_locked):
+            raise ValueError('l4_five_session_held_observations_insufficient')
+    for arr in (covariance, trade_uncertainty, buy_extra, sell_extra):
+        arr.setflags(write=False)
+    from services.l4_allocation_contract import full_l3_attribution
+    attribution = full_l3_attribution(
+        by_symbol, predictions, outputs, feature_rows,
+        model_feature_names=bundle['model']['feature_names'] if r33_bundle else bundle['model']['recipe']['names'],
+        unavailable=unavailable,
         utility_semantic=R33_UTILITY if r33_bundle else 'five_session_gross_decimal')
+    return {
+        'signal_date': signal_date,
+        'l3_identity': identity,
+        'rec_count': len(recommendations),
+        'bundle': bundle,
+        'r33_bundle': r33_bundle,
+        'account': account,
+        'account_checksum': digest(account),
+        'nav': nav,
+        'by_symbol': by_symbol,
+        'holdings': holdings,
+        'halted_holdings': halted_holdings,
+        'halted_locked': frozenset(halted_locked),
+        'locked': frozenset(locked),
+        'symbols': symbols,
+        'predictions': predictions,
+        'r33_evidence': r33_evidence,
+        'r33_projection': r33_projection,
+        'unavailable': unavailable,
+        'modeled': modeled,
+        'feature_rows': feature_rows,
+        'outputs': outputs,
+        'allocation_model_checksum': allocation_model_checksum,
+        'policy_identity': policy_identity,
+        'envelope': envelope,
+        'hard': hard,
+        'arm_policies': resolved_arm_policies,
+        'context_id': context_id,
+        'dated_risk': dated_risk,
+        'dated_history': dated_history,
+        'horizon': horizon,
+        'current': current,
+        'gross': gross,
+        'capital': capital,
+        'base_forbidden': frozenset(base_forbidden),
+        'base_forbidden_reasons': base_forbidden_reasons,
+        'membership_groups': membership_groups,
+        'excluded_pairs': excluded_pairs,
+        'execution_config': execution_config,
+        'trade_uncertainty': trade_uncertainty,
+        'buy_extra': buy_extra,
+        'sell_extra': sell_extra,
+        'covariance': covariance,
+        'horizon_evidence': horizon_evidence,
+        'attribution': attribution,
+        'risk_groups_cache': {},
+    }
+
+
+def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_sink=None, private_research=False, r2_shadow=None, forced_arm=None, shared_day_context=None, plan_only=False):
+    runtime = policy.get('runtime') or {}
+    v2 = is_v2(policy)
+    if policy.get('policy_schema') not in (None, POLICY_SCHEMA):
+        raise ValueError('l4_distribution_policy_schema_invalid')
+    # A forced arm only replays a counterfactual; it is never a formal capture.
+    if forced_arm is not None and (not v2 or evidence_sink is not None):
+        raise ValueError('l4_distribution_forced_arm_not_admitted')
+    if shared_day_context is not None and (forced_arm is None or not v2 or evidence_sink is not None or r2_shadow is not None or private_research):
+        raise ValueError('l4_distribution_shared_context_not_admitted')
+    if plan_only and (forced_arm is None or evidence_sink is not None):
+        raise ValueError('l4_distribution_plan_only_not_admitted')
+    signal_date = runtime['signal_date']
+    identity = runtime['l3_identity']
+    from services.l3_equal_weight_bundle import UTILITY_SEMANTIC as R33_UTILITY
+    from services.l4_allocation_contract import risk_groups, full_l3_attribution
+    from services.l4_sealed_execution import execution_inputs, seal_execution_evidence, aligned_covariance
+    if shared_day_context is not None:
+        if (shared_day_context['signal_date'] != signal_date
+                or shared_day_context['l3_identity'] != identity
+                or shared_day_context['rec_count'] != len(recommendations)
+                or shared_day_context['policy_identity'] != distribution_policy_identity(policy, identity)):
+            raise ValueError('l4_distribution_shared_context_mismatch')
+        research = False
+        inputs_digest = None
+        bundle = shared_day_context['bundle']
+        r33_bundle = shared_day_context['r33_bundle']
+        account = shared_day_context['account']
+        account_checksum = shared_day_context['account_checksum']
+        nav = shared_day_context['nav']
+        by_symbol = shared_day_context['by_symbol']
+        holdings = shared_day_context['holdings']
+        halted_holdings = shared_day_context['halted_holdings']
+        halted_locked = shared_day_context['halted_locked']
+        locked = shared_day_context['locked']
+        symbols = shared_day_context['symbols']
+        r33_evidence = shared_day_context['r33_evidence']
+        r33_projection = shared_day_context['r33_projection']
+        unavailable = shared_day_context['unavailable']
+        modeled = shared_day_context['modeled']
+        outputs = shared_day_context['outputs']
+        allocation_model_checksum = shared_day_context['allocation_model_checksum']
+        policy_identity = shared_day_context['policy_identity']
+        constraints, opb = select_arm(
+            policy, shared_day_context['arm_policies'], reward_ledger,
+            identity=policy_identity, context=shared_day_context['context_id'],
+            signal_date=signal_date, envelope=shared_day_context['envelope'], forced_arm=forced_arm)
+        beta_ref = market_proxy(policy)
+        constraints, groups, pressure, horizon, risk_evidence = risk_groups(
+            symbols, return_history, by_symbol, holdings, constraints,
+            dated_covariance_packet=shared_day_context['dated_risk'], beta_reference=beta_ref,
+            shared_cache=shared_day_context['risk_groups_cache'])
+        if horizon != shared_day_context['horizon']:
+            raise ValueError('l4_distribution_shared_context_horizon_mismatch')
+        if shared_day_context['dated_history'] is not None:
+            risk_evidence['dated_history'] = dict(shared_day_context['dated_history'])
+        current = shared_day_context['current']
+        gross = shared_day_context['gross']
+        capital = shared_day_context['capital']
+        symbol_set = set(symbols)
+        forbidden = set(shared_day_context['base_forbidden'])
+        forbidden_reasons = dict(shared_day_context['base_forbidden_reasons'])
+
+        def record_forbidden_reason(symbol: str, reason: str) -> None:
+            if symbol not in symbol_set:
+                return
+            cleaned = reason.strip() if isinstance(reason, str) else ''
+            if not cleaned:
+                return
+            existing = forbidden_reasons.get(symbol)
+            if existing is None or forbidden_buy_reason_rank(cleaned) < forbidden_buy_reason_rank(existing):
+                forbidden_reasons[symbol] = cleaned
+
+        beta_ev = risk_evidence.get('beta')
+        if beta_ev:
+            if beta_ev.get('halt'):
+                forbidden.update(symbols)
+                for symbol in symbols:
+                    record_forbidden_reason(symbol, 'beta_reference_halt')
+            beta_forbidden = beta_ev.get('forbidden_due_to_beta') or ()
+            forbidden.update(beta_forbidden)
+            if not beta_ev.get('halt'):
+                for symbol in sorted(beta_forbidden):
+                    record_forbidden_reason(symbol, 'beta_unavailable')
+        membership_groups = shared_day_context['membership_groups']
+        excluded_pairs = shared_day_context['excluded_pairs']
+        execution_config = shared_day_context['execution_config']
+        trade_uncertainty = shared_day_context['trade_uncertainty']
+        buy_extra = shared_day_context['buy_extra']
+        sell_extra = shared_day_context['sell_extra']
+        covariance = shared_day_context['covariance']
+        horizon_evidence = shared_day_context['horizon_evidence']
+        objective = objective_costs(
+            constraints['buy_cost'] + buy_extra, constraints['sell_cost'] + sell_extra,
+            policy['constraints']['cost_objective'])
+        if horizon_evidence is not None:
+            horizon_forbidden = set(horizon_evidence.get('forbidden_buys', []))
+            forbidden.update(horizon_forbidden)
+            for symbol in sorted(horizon_forbidden):
+                record_forbidden_reason(symbol, 'risk_history_insufficient')
+            risk_evidence['measured_covariance_horizon'] = horizon_evidence
+        for symbol in sorted(halted_locked & forbidden):
+            record_forbidden_reason(symbol, 'halted_holding')
+        for symbol in sorted(forbidden - set(forbidden_reasons)):
+            record_forbidden_reason(symbol, 'unknown_source')
+        result = allocate(symbols=symbols, expected_gross=gross, covariance=covariance,
+                          membership_groups=membership_groups, excluded_pairs=excluded_pairs,
+                          trade_uncertainty=trade_uncertainty,
+                          buy_cost_adjustments=buy_extra, sell_cost_adjustments=sell_extra,
+                          current_weights=current, capital_available=capital,
+                          name_caps={s: min(v, constraints['name_cap']) for s, v in (account.get('name_caps') or {}).items()},
+                          locked_symbols=locked, forbidden_buys=forbidden, exposure_groups=groups, turnover_pressure=pressure,
+                          objective_costs=objective, **constraints)
+        for i, symbol in enumerate(symbols):
+            if symbol in forbidden and result['weights'][symbol] > current[i] + WEIGHT_SUPPORT:
+                raise ValueError('l4_plan_selected_non_executable:' + symbol)
+        attribution = shared_day_context['attribution']
+        rows = None if plan_only else deepcopy(recommendations)
+    else:
+        # v3: the replay verifies the frozen snapshot against this, whatever was deployed since.
+        inputs_digest = (decision_inputs_digest(recommendations, policy, return_history, reward_ledger)
+                         if is_v3(policy) and forced_arm is None else None)
+        bundle = policy['artifact']
+        from services.l3_equal_weight_bundle import is_r33_bundle
+        r33_bundle = is_r33_bundle(bundle)
+        if r33_bundle and r2_shadow is not None:
+            raise ValueError('r33_multiple_model_owners')
+        research = private_research and policy.get('scope') == 'private_research'
+        if r2_shadow is not None and not research:
+            raise ValueError('l4_r2_formal_promotion_not_admitted')
+        if policy.get('scope') != 'paper' and not research:
+            raise ValueError('l4_distribution_scope_invalid')
+        validate_bundle(bundle,l3_identity=identity,signal_date=signal_date,require_paper_release=not research)
+        account = runtime['account']
+        if account.get('schema_version') != 'l4-account-context-v1' or account.get('account_id') != 1:
+            raise ValueError('l4_distribution_account_contract_invalid')
+        if account.get('signal_date') != signal_date or account.get('complete') is not True:
+            raise ValueError('l4_distribution_account_stale_or_incomplete')
+        nav = finite(account['nav'], 'nav')
+        available_cash = finite(account['available_cash'], 'available_cash')
+        if nav <= 0 or available_cash < 0:
+            raise ValueError('l4_distribution_account_value_invalid')
+        rows = deepcopy(recommendations)
+        by_symbol = {row['symbol']:row for row in rows}
+        if len(by_symbol) != len(rows):
+            raise ValueError('l4_distribution_duplicate_candidate')
+        holdings = {position['symbol']:position for position in account['holdings']}
+        if len(holdings) != len(account['holdings']):
+            raise ValueError('l4_distribution_duplicate_holding')
+        # Held names outside the routed pool have no alpha on the legacy path, so they
+        # stay locked there. Missing alpha is never fake zero.
+        held_outside = set(holdings)-set(by_symbol)
+        halted_holdings = account.get('halted_holdings') or []
+        halted_locked = {str(item['symbol']) for item in halted_holdings if isinstance(item, dict) and item.get('symbol') in holdings}
+        locked = set(account.get('locked_symbols') or []) | halted_locked | (set() if r33_bundle else held_outside)
+        symbols = sorted(set(by_symbol)|set(holdings))
+        predictions = runtime['predictions']
+        r33_evidence = r33_projection = None
+        held_outside_projected = set()
+        if r33_bundle:
+            # R33: the attested rank pool owns z/score/E-hat. A name it did not score
+            # is unavailable today with its reason; a missing model is z=0, not a drop.
+            from services.l3_equal_weight_bundle import project
+            feature_rows, outputs, r33_unscored, r33_evidence, r33_projection = project(
+                runtime.get('r33_rank_pool') or {}, bundle=bundle, identity=identity, signal_date=signal_date,
+                candidates=by_symbol, holdings=holdings, predictions=predictions)
+            unavailable = {s: reasons for s, reasons in r33_unscored.items() if s in by_symbol}
+            # The pool projects E-hat for held names outside it (role holding_outside_pool):
+            # those enter the optimizer and may be trimmed or exited, never added. A held
+            # name without E-hat, or one the pool scored under another role, stays locked
+            # at its current weight (the Worker receipt admits only this role unserved).
+            held_outside_projected = {s for s in held_outside & set(outputs)
+                                      if outputs[s].get('role') == 'holding_outside_pool'}
+            locked.update(held_outside - held_outside_projected)
+        else:
+            unavailable = {s: reasons for s in sorted(by_symbol)
+                if (reasons := missing_l3_evidence(predictions[s], identity, signal_date))}
+        # Missing evidence never authorizes liquidation or new buying. Its utility
+        # coefficient is inert because zero/new or existing/held weights are fixed.
+        locked.update(set(unavailable) & set(holdings))
+        modeled = sorted(set(by_symbol) - set(unavailable))
+        if r33_bundle:
+            pass
+        elif r2_shadow is None:
+            feature_rows = [{'symbol':s,'features':native_features(by_symbol[s],predictions[s],identity),
+                             'l3_baseline':native_baseline(predictions[s],identity)} for s in modeled]
+            outputs = dict(zip(modeled,
+                [attach_baseline(output,row['l3_baseline']) for row,output in
+                 zip(feature_rows,predict(feature_rows,bundle['model']) if feature_rows else [],strict=True)],strict=True))
+        else:
+            from services.l4_r2_allocation import inputs
+            feature_rows,outputs=inputs(r2_shadow,identity=identity,day=signal_date,baseline=bundle,policy=policy,symbols=modeled)
+        allocation_model_checksum=bundle['model_checksum'] if r2_shadow is None else r2_shadow['forecast']['model_checksum']
+        if r2_shadow is not None and r2_shadow.get('comparison_arm')=='baseline':
+            allocation_model_checksum=r2_shadow['forecast']['baseline_model_checksum']
+        policy_identity = distribution_policy_identity(policy,identity)
+        if r2_shadow is not None:
+            policy_identity=digest(dict(base_policy_identity=policy_identity,r2_model=allocation_model_checksum,
+                evaluation_policy=r2_shadow['forecast']['policy_checksum'],comparison_arm=r2_shadow.get('comparison_arm','candidate')))
+            # The explicit private packet grants this isolated policy identity only;
+            # existing formal rewards do not acquire a new-model identity.
+            policy={**policy,'opb':{**(policy.get('opb') or {}),'approved_policy_identity':policy_identity}}
+        if v2:
+            # Risk owns the envelope; the arm only scales it. No clip, no fallback.
+            validate_constraints(policy['constraints'])
+            envelope=risk_envelope(account,nav)
+            hard=account['risk_limits']
+            constraints, opb = select_arm(policy,arm_policies(policy,envelope),reward_ledger,
+                identity=policy_identity,context=context_identity(policy,identity),
+                signal_date=signal_date,envelope=envelope,forced_arm=forced_arm)
+        else:
+            constraints, opb = choose_opb(policy,reward_ledger,policy_identity,signal_date)
+            # v1 is reachable from frozen v1 contexts only; it keeps the knob defaults it was solved with.
+            from services.l4_allocation_contract import V1_ALLOCATOR_DEFAULTS
+            constraints={**V1_ALLOCATOR_DEFAULTS,**constraints}
+            hard=account.get('risk_limits') or {}
+            if hard:
+                constraints['exposure_cap']=min(constraints['exposure_cap'],finite(hard['exposure_cap'],'risk_exposure'))
+                constraints['name_cap']=min(constraints['name_cap'],finite(hard['name_cap'],'risk_name'))
+                constraints['max_positions']=min(constraints['max_positions'] or len(symbols),int(hard['max_positions']))
+                constraints['min_weight']=max(constraints['min_weight'],min_weight_for_value(hard['min_trade_value'],nav))
+                constraints.update(account['fees'])
+        from services.l4_dated_risk import is_dated_risk,estimate_risk
+        dated_risk=None
+        if is_dated_risk(return_history):
+            if return_history['signal_date']!=signal_date:raise ValueError('l4_risk_packet_date_mismatch')
+            if return_history.get('checksum') != digest({k:v for k,v in return_history.items() if k!='checksum'}):
+                raise ValueError('l4_risk_packet_checksum_invalid')
+            dated_risk=estimate_risk(return_history,symbols) if symbols else None
+            if any(dated_risk['coverage'][s]['observations']<MIN_RETURN_OBSERVATIONS for s in holdings if s not in halted_locked):
+                raise ValueError('l4_risk_held_observations_insufficient')
+        else:
+            for symbol in symbols:
+                history = return_history.get(symbol) or []
+                if len(history)<MIN_RETURN_OBSERVATIONS or any(not math.isfinite(float(v)) for v in history):
+                    raise ValueError('l4_distribution_risk_history_missing:'+symbol)
+        beta_ref = market_proxy(policy) if (v2 or isinstance(policy.get('opb'), dict)) else None
+        constraints,groups,pressure,horizon,risk_evidence = risk_groups(
+            symbols,return_history,by_symbol,holdings,constraints,
+            dated_covariance_packet=dated_risk,beta_reference=beta_ref)
+        covariance = np.asarray((dated_risk or ledoit_wolf_covariance(symbols,return_history,daily_vol_floor=DAILY_VOL_FLOOR))['covariance']).reshape(len(symbols),len(symbols))*horizon
+        if dated_risk is not None:
+            risk_evidence['dated_history']={k:v for k,v in dated_risk.items() if k not in ('covariance','graph_correlation')}
+
+        current = [finite(holdings[s]['market_value'],'holding_value')/nav if s in holdings else 0. for s in symbols]
+        # A locked holding's utility is constant, so its alpha coefficient is inert.
+        gross = [outputs[s]['expected_return_gross'] if s in outputs else 0. for s in symbols]
+        capital = min(1.,sum(current)+available_cash/nav)
+        symbol_set = set(symbols)
+        forbidden, forbidden_reasons = _build_base_forbidden(
+            symbols, account, by_symbol, holdings, unavailable, held_outside_projected, halted_locked, dated_risk, hard)
+
+        def record_forbidden_reason(symbol: str, reason: str) -> None:
+            if symbol not in symbol_set:
+                return
+            cleaned = reason.strip() if isinstance(reason, str) else ''
+            if not cleaned:
+                return
+            existing = forbidden_reasons.get(symbol)
+            if existing is None or forbidden_buy_reason_rank(cleaned) < forbidden_buy_reason_rank(existing):
+                forbidden_reasons[symbol] = cleaned
+
+        beta_ev = risk_evidence.get('beta')
+        if beta_ev:
+            if beta_ev.get('halt'):
+                forbidden.update(symbols)
+                for symbol in symbols:
+                    record_forbidden_reason(symbol, 'beta_reference_halt')
+            beta_forbidden = beta_ev.get('forbidden_due_to_beta') or ()
+            forbidden.update(beta_forbidden)
+            if not beta_ev.get('halt'):
+                for symbol in sorted(beta_forbidden):
+                    record_forbidden_reason(symbol, 'beta_unavailable')
+        from services.l4_position_constraints import position_constraints
+        membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,hard)
+        execution_config,trade_uncertainty,buy_extra,sell_extra=execution_inputs(policy,runtime,symbols,allocation_model_checksum,signal_date,horizon)
+        if execution_config and execution_config.get('require_matched_risk_horizon') and 'five_session_risk_evidence' not in runtime:
+            from services.l4_execution_evidence import measured_five_session_covariance, policy_covariance_estimator
+            runtime={**runtime,'five_session_risk_evidence':measured_five_session_covariance(
+                return_history,symbols,execution_config['minimum_covariance_windows'],
+                estimator=policy_covariance_estimator(execution_config))}
+        covariance,horizon_evidence=aligned_covariance(execution_config,runtime,symbols,signal_date,horizon,covariance)
+        objective=None
+        if v2:
+            objective=objective_costs(constraints['buy_cost']+buy_extra,constraints['sell_cost']+sell_extra,
+                                      policy['constraints']['cost_objective'])
+        if horizon_evidence is not None:
+            horizon_forbidden=set(horizon_evidence.get('forbidden_buys',[]))
+            if horizon_forbidden & (set(holdings) - halted_locked):raise ValueError('l4_five_session_held_observations_insufficient')
+            forbidden.update(horizon_forbidden)
+            for symbol in sorted(horizon_forbidden):
+                record_forbidden_reason(symbol, 'risk_history_insufficient')
+            risk_evidence['measured_covariance_horizon']=horizon_evidence
+        for symbol in sorted(halted_locked & forbidden):
+            record_forbidden_reason(symbol, 'halted_holding')
+        # Fallback for any unlabelled forbidden source (legacy snapshot or newly added source):
+        # tag as unknown_source (lowest priority) instead of veto so missing reason mappings stay visible.
+        for symbol in sorted(forbidden - set(forbidden_reasons)):
+            record_forbidden_reason(symbol, 'unknown_source')
+        result = allocate(symbols=symbols,expected_gross=gross,covariance=covariance,
+                          membership_groups=membership_groups,excluded_pairs=excluded_pairs,
+                          trade_uncertainty=trade_uncertainty,
+                          buy_cost_adjustments=buy_extra,sell_cost_adjustments=sell_extra,
+                          current_weights=current,capital_available=capital,name_caps={s:min(v,constraints['name_cap']) for s,v in (account.get('name_caps') or {}).items()},
+                          locked_symbols=locked,forbidden_buys=forbidden,exposure_groups=groups,turnover_pressure=pressure,
+                          objective_costs=objective,**constraints)
+        for i,symbol in enumerate(symbols):
+            if symbol in forbidden and result['weights'][symbol]>current[i]+WEIGHT_SUPPORT:
+                raise ValueError('l4_plan_selected_non_executable:'+symbol)
+        attribution=full_l3_attribution(by_symbol,predictions,outputs,feature_rows,
+            model_feature_names=bundle['model']['feature_names'] if r33_bundle else bundle['model']['recipe']['names'],unavailable=unavailable,
+            utility_semantic=R33_UTILITY if r33_bundle else 'five_session_gross_decimal')
+        account_checksum = digest(account)
     plan = {'schema_version':PLAN_SCHEMA_V2,'owner':OWNER,'signal_date':signal_date,
             'execution_scope':'counterfactual' if forced_arm is not None else 'private_research' if research else 'paper',
-            'account_id':1,'account_anchor':account.get('account_anchor'),'parent_plan_id':account.get('active_plan_id'),'account_checksum':digest(account),'policy_identity':policy_identity,
+            'account_id':1,'account_anchor':account.get('account_anchor'),'parent_plan_id':account.get('active_plan_id'),'account_checksum':account_checksum,'policy_identity':policy_identity,
             'model_checksum':allocation_model_checksum,'l3_identity':identity,'nav_at_decision':nav,
             'opb':{**opb,'candidate_feature_summary':attribution['opb_candidate_summary'],
                    **({'decision_inputs_digest':inputs_digest} if is_v3(policy) and forced_arm is None else {})},
@@ -524,6 +820,8 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             raise ValueError('l4_distribution_strategy_mode_invalid')
         plan.update(strategy_role='B',strategy_mode=policy['operating_mode'])
         plan['plan_id']=digest({k:v for k,v in plan.items() if k!='plan_id'})
+    if plan_only:
+        return [{'_l4_portfolio_plan': plan}] if recommendations else []
     rank = {s:i+1 for i,s in enumerate(sorted(symbols,key=lambda s:(-result['weights'][s],s)))}
     for row in rows:
         symbol=row['symbol'];weight=result['weights'][symbol]
@@ -558,3 +856,6 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                        'candidate_symbols':symbols,'expected_return_owner':OWNER,
                        'inherited_state':{},'status':'allocated'})
     return rows
+
+
+run._supports_shared_day_context = True

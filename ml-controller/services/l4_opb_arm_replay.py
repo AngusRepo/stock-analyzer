@@ -254,8 +254,14 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
     from services.paired_nav_collection import allocator_source_identity
     from services.paired_nav_journal import read_snapshot
     from services.l4_numeric_contract import WEIGHT_SUPPORT
+    use_shared_ctx = False
+    prepare_shared_ctx = None
     if run is None:
-        from services.l4_distribution_runtime import run
+        from services import l4_distribution_runtime as _runtime_mod
+        run = _runtime_mod.run
+        if getattr(run, '_supports_shared_day_context', False):
+            prepare_shared_ctx = _runtime_mod.prepare_replay_day_context
+            use_shared_ctx = True
     if terminal:
         cached = _cached_verdict(learning, context, signal_date)
         if cached is not None:
@@ -315,17 +321,31 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
     kind = row_kind
     if halted and counterfactual['enabled'] and row_kind == ROW_LIVE:
         runtime, kind = _counterfactual_runtime(runtime, counterfactual), ROW_COUNTERFACTUAL_INERT
-    policy = {**deepcopy(live), 'runtime': deepcopy(runtime)}
-    if artifact is not None:
-        if frozen_override is None or artifact.get('model_checksum') != live['artifact'].get('model_checksum'):
-            raise ValueError('l4_opb_arm_replay_artifact_override_invalid')
-        policy['artifact'] = deepcopy(artifact)
+    if use_shared_ctx:
+        # Shared read-only replay path never mutates live/runtime/recommendations; avoid giant deep copies.
+        policy = {**live, 'runtime': runtime}
+        if artifact is not None:
+            if frozen_override is None or artifact.get('model_checksum') != live['artifact'].get('model_checksum'):
+                raise ValueError('l4_opb_arm_replay_artifact_override_invalid')
+            policy['artifact'] = artifact
+        shared_ctx = prepare_shared_ctx(recommendations, policy, return_history=history) if arms else None
+    else:
+        policy = {**deepcopy(live), 'runtime': deepcopy(runtime)}
+        if artifact is not None:
+            if frozen_override is None or artifact.get('model_checksum') != live['artifact'].get('model_checksum'):
+                raise ValueError('l4_opb_arm_replay_artifact_override_invalid')
+            policy['artifact'] = deepcopy(artifact)
+        shared_ctx = None
     chosen = (stored.get('opb') or {}).get('arm_id')
     # Every arm is solved: the chosen arm's solve is what verifies tonight's verdict.
     solved, failed = {}, {}
     for arm_id, arm_digest in arms:
         try:
-            output = run(deepcopy(recommendations), deepcopy(policy), return_history=history, forced_arm=arm_id)
+            if use_shared_ctx:
+                output = run(recommendations, policy, return_history=history, forced_arm=arm_id,
+                             shared_day_context=shared_ctx, plan_only=True)
+            else:
+                output = run(deepcopy(recommendations), deepcopy(policy), return_history=history, forced_arm=arm_id)
         except ValueError as exc:
             # A challenger the allocator cannot certify on this day is booked as a terminal
             # solve_failed outcome (never selection evidence) so the other arms still book and

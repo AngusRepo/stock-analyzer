@@ -90,14 +90,16 @@ def test_finlab_backfill_uses_controller_d1_proxy_before_cloudflare_rest() -> No
     assert "ML_CONTROLLER_PUBLIC_URL" in deploy
 
 
-def test_finlab_external_evidence_writeback_failure_marks_backfill_error_and_alerts() -> None:
+def test_finlab_external_evidence_failure_alerts_on_its_own_task_without_blocking_evening_chain() -> None:
     modal_app = (ROOT / "ml-service" / "modal_app.py").read_text(encoding="utf-8")
     start = modal_app.index("macro_error =")
-    end = modal_app.index('result["callback"] = callback', start)
+    end = modal_app.index("stage_progress.finish('completed' if status", start)
     status_block = modal_app[start:end]
 
     assert "external_error =" in status_block
-    assert "and not macro_error and not external_error else" in status_block
+    assert "and not macro_error else" in status_block
+    assert "and not external_error" not in status_block
+    assert '"callback_task": "external-evidence", "continue_evening_chain": False' in status_block
     assert "error=writeback_error" in status_block
 
 

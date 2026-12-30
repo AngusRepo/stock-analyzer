@@ -5984,16 +5984,13 @@ def finlab_v4_backfill(payload: dict) -> dict:
         duration_ms = int((time.time() - started) * 1000)
         macro_error = isinstance(result.get("macro_context_writeback"), dict) and result["macro_context_writeback"].get("status") == "error"
         external_error = isinstance(result.get("external_evidence_writeback"), dict) and result["external_evidence_writeback"].get("status") == "error"
-        # Card #1027 SA #2: evening external-evidence failure must turn finlab-v4-backfill red
-        # and trigger operator alerting via Worker scheduler-callback, never silently succeed.
+        # External evidence is supplemental: its failure must not stop the evening chain (the Worker stops
+        # the chain on any finlab-v4-backfill error). It turns its own `external-evidence` row red instead.
         backfill_ready = str(result.get("backfill_status") or "").strip().lower() == "ready"
-        status = "success" if int(exit_code or 0) == 0 and backfill_ready and not macro_error and not external_error else "error"
-        writeback_errors: list[str] = []
-        if macro_error:
-            writeback_errors.append(f"macro_context_writeback: {result['macro_context_writeback'].get('error', 'error')}")
-        if external_error:
-            writeback_errors.append(f"external_evidence_writeback: {result['external_evidence_writeback'].get('error', 'error')}")
-        writeback_error = "; ".join(writeback_errors) or None
+        status = "success" if int(exit_code or 0) == 0 and backfill_ready and not macro_error else "error"
+        writeback_error = (
+            f"macro_context_writeback: {result['macro_context_writeback'].get('error', 'error')}" if macro_error else None
+        )
         if writeback_error:
             result["error"] = writeback_error
         stock_id_alerts = result.get("stock_id_validation_alerts") or []
@@ -6009,6 +6006,18 @@ def finlab_v4_backfill(payload: dict) -> dict:
         )
         callback = _post_worker_scheduler_callback(payload, result, status, summary, duration_ms, error=writeback_error)
         result["callback"] = callback
+        if external_error:
+            external_message = f"external_evidence_writeback: {result['external_evidence_writeback'].get('error', 'error')}"
+            # Own task, never continues the chain; the 23:15 external-evidence run replaces this row.
+            result["external_evidence_callback"] = _post_worker_scheduler_callback(
+                {**payload, "callback_task": "external-evidence", "continue_evening_chain": False,
+                 "daily_source_refresh": False, "callback_mode": None},
+                {"run_id": run_id},
+                "error",
+                f"evening external evidence writeback failed run_id={run_id}; evening chain not blocked",
+                duration_ms,
+                error=external_message,
+            )
         stage_progress.finish('completed' if status == 'success' and callback.get('status') == 'ok'
                               else 'failed' if status == 'error' else 'waiting')
         result['stage_progress'] = stage_progress.snapshot()

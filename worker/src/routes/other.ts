@@ -2516,10 +2516,9 @@ alerts.post('/', async (c) => {
 })
 
 alerts.delete('/:id', async (c) => {
-  const userId = c.get('userId')
-  await databaseForDataDomain(c.env, 'core').prepare(
-    'UPDATE alert_rules SET is_active=0 WHERE id=? AND user_id=?'
-  ).bind(parseInt(c.req.param('id')), userId).run()
+  const userId = c.get('userId'), id = parseInt(c.req.param('id'))
+  await withDomainTransaction(c.env, 'core', [advisoryLock('core', `core:alert_rules:user:${userId}`)], () =>
+    databaseForDataDomain(c.env, 'core').prepare('UPDATE alert_rules SET is_active=0 WHERE id=? AND user_id=?').bind(id, userId).run())
   return c.json({ success: true })
 })
 

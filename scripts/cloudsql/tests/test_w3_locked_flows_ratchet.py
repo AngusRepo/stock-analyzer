@@ -209,7 +209,7 @@ class TestW3LockedFlowsRatchet(unittest.TestCase):
             [],
             f"W3 check-then-write manifest ratchet failed ({len(errors)} violations): {errors[:10]}",
         )
-        self.assertEqual(self.manifest["summary"]["wired_flows_count"], 81)
+        self.assertEqual(self.manifest["summary"]["wired_flows_count"], 87)
 
     def test_mutation_red_unregistered_check_then_write_sql_fails(self) -> None:
         # Simulate adding a new production file with an INSERT ... SELECT ... WHERE NOT EXISTS statement

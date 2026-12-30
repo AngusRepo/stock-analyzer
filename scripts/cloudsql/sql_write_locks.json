@@ -4741,6 +4741,18 @@
         "FOR SHARE"
       ],
       "rationale": "Atomic retention delete + release receipt in ONE statement (WITH del AS (DELETE ... RETURNING 1) INSERT INTO <domain>.<domain>_retention_releases_v1 (...) SELECT ..., CASE WHEN (SELECT COUNT(*) FROM del) = $6::bigint THEN $6::bigint ELSE -1 END); serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout, aligned byte-for-byte with PR #927 retentionExactRows.ts) + static fixed-allowlist ascending <key> FOR UPDATE row lock (43 PG retention-eligible tables; execution.broker_execution_*, research.strategy_mining_runs, core.* excluded fail-closed) + static FOR SHARE floor guard + column-by-column compare before delete."
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "sql_contains": "INSERT OR REPLACE INTO pbo_results",
+      "lock": "single_row",
+      "rationale": "Card #1034: persist_pbo_audit executes a single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "sql_contains": "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (run_date, source) DO UPDATE SET n_partitions = EXCLUDED.n_partitions",
+      "lock": "single_row",
+      "rationale": "Card #1034: PG-native DualSql counterpart of persist_pbo_audit; single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
     }
   ]
 }

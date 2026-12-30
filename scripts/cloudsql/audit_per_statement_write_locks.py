@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import hashlib
 import json
 import re
@@ -195,6 +196,7 @@ SCOPED_LOCK_TABLE_HINTS: dict[str, frozenset[str]] = {
     "learning:selection_evidence_run:": frozenset({"selection_reference_snapshots_v1"}),
     "learning:paired_nav_frozen_parts:": frozenset({"paired_nav_cold_objects_v1", "paired_nav_frozen_manifests_v1"}),
     "learning:paired_nav_daily_journal:": frozenset({"paired_nav_daily_journal_v1"}),
+    "research:backtest_results:": frozenset({"backtest_results"}),
 }
 
 # Files that only run on non-daily schedules / manual admin / offline scripts / research
@@ -236,6 +238,21 @@ NON_DAILY_FUNCTIONS: frozenset[tuple[str, str]] = frozenset(
         ("worker/src/lib/strategyLearning.ts", "repairStrategyDecisionGridRows"),
     }
 )
+
+# Card #1034: reviewed statements that never write PG. Keyed by statement id (hash of the SQL), never by
+# file or function: any other write added next to them still has to prove its own lock.
+NON_DAILY_STATEMENT_IDS: dict[str, str] = {
+    # No production caller (only screenerSeedQuality.test.ts); superseded by the locked pruneScreenerSeedRows.
+    "core:write:930b9046e7a07090": "no_production_caller",
+    "core:write:3a11cf991e375c5d": "no_production_caller",
+    # `delete_sql` is a display string in a dry-run GET response.
+    "multi_domain:write:4f1e2a0a844f3048": "display_string_never_executed",
+    # SQLite-only sqlite_sequence step; scrubArchivedRows throws on PgD1Adapter.
+    "multi_domain:write:ee7ea6e0343c5085": "sqlite_only_fail_closed_on_pg",
+    # Manual admin tool bound to the legacy D1 database (`env.DB`), never a routed domain database.
+    "multi_domain:write:1e1eacbc3ff314e8": "legacy_d1_binding_only",
+    "multi_domain:write:a6b46f103198bc2d": "legacy_d1_binding_only",
+}
 
 DAILY_WIRED_FILES: frozenset[str] = frozenset(
     {
@@ -489,6 +506,17 @@ def _flow_matches_statement(
 
     # 3. Scoped flow tables: applies if statement itself is check-then-write (`inv_requires_lock`)
     #    OR directly holds that flow's lock in code (verifies lock consistency).
+    if fam_key == "ops:pipeline_execution_stage:" and "pipeline_stage_runs" in stmt_tables:
+        if "pipeline_execution" not in norm_sql.lower():
+            lock_expr = normalize_lock_expr(flow.get("lock_expression") or "")
+            key_lit = str(flow.get("lock_key_literal") or "")
+            return bool(direct_held_locks and lock_satisfies_requirement(direct_held_locks, lock_expr, key_lit))
+    if fam_key == "ops:strategy_learning_stage:" and "pipeline_stage_runs" in stmt_tables:
+        if "pipeline_execution" in norm_sql.lower() and "strategy_learning" not in norm_sql.lower():
+            lock_expr = normalize_lock_expr(flow.get("lock_expression") or "")
+            key_lit = str(flow.get("lock_key_literal") or "")
+            return bool(direct_held_locks and lock_satisfies_requirement(direct_held_locks, lock_expr, key_lit))
+
     scoped_tables: set[str] = set()
     if fam_key in SCOPED_LOCK_TABLE_HINTS:
         scoped_tables.update(SCOPED_LOCK_TABLE_HINTS[fam_key])
@@ -628,6 +656,10 @@ _PY_EXEC_FUNC_NAMES = frozenset(
         "d1_batch_exec",
         "d1_batch",
         "p_writer",
+        "routed_execute",
+        "routed_batch_execute",
+        "routed_atomic_batch_execute",
+        "routed_async_execute_bool",
         "writer",
         "learning_writer",
         "paper_writer",
@@ -667,6 +699,7 @@ class PyFileAnalyzer:
         self.func_calls: dict[str, list[tuple[str, list[HeldLockSpec], int]]] = defaultdict(list)
         self.func_executes_sql: dict[str, bool] = {}
         self.const_refs: dict[str, list[tuple[str, list[HeldLockSpec], int]]] = defaultdict(list)
+        self.const_aliases: dict[str, set[str]] = defaultdict(set)
         self.sql_occurrences: list[PySqlOccurrence] = []
         self.occ_direct_locks: dict[int, list[HeldLockSpec]] = {}
         self._analyze()
@@ -855,6 +888,11 @@ class PyFileAnalyzer:
 
         for st in self.tree.body:
             index_var_targets(st, top_level=True)
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                wrapper_name = st.targets[0].id
+                for sub in ast.walk(st.value):
+                    if isinstance(sub, ast.Name) and sub.id in self.str_consts and sub.id != wrapper_name:
+                        self.const_aliases[wrapper_name].add(sub.id)
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr)):
                 index_var_targets(node, top_level=False)
@@ -907,7 +945,13 @@ class PyFileAnalyzer:
                 return
 
             if isinstance(node, ast.keyword) and node.arg == "pg_sql":
+                true_fn_kw = scope[-1] if scope else "<module>"
                 for sub in ast.walk(node.value):
+                    if true_fn_kw != "<module>" and isinstance(sub, ast.Name):
+                        if sub.id in self.str_consts:
+                            self.const_refs[sub.id].append((true_fn_kw, list(held_locks), getattr(sub, "lineno", 0)))
+                        for aliased in self.const_aliases.get(sub.id, ()):
+                            self.const_refs[aliased].append((true_fn_kw, list(held_locks), getattr(sub, "lineno", 0)))
                     visited_ids.add(id(sub))
                 return
 
@@ -949,6 +993,8 @@ class PyFileAnalyzer:
             if isinstance(node, ast.Name) and true_fn != "<module>":
                 if node.id in self.str_consts:
                     self.const_refs[node.id].append((true_fn, list(held_locks), getattr(node, "lineno", 0)))
+                for aliased in self.const_aliases.get(node.id, ()):
+                    self.const_refs[aliased].append((true_fn, list(held_locks), getattr(node, "lineno", 0)))
 
             if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
                 flat = inv_mod._flatten_py_expr(node)
@@ -1262,6 +1308,10 @@ class PyFileAnalyzer:
                     for t in sub.targets:
                         if isinstance(t, ast.Name):
                             stmt_vars.add(t.id)
+                        elif isinstance(t, (ast.Tuple, ast.List)):
+                            for elt in t.elts:
+                                if isinstance(elt, ast.Name):
+                                    stmt_vars.add(elt.id)
             elif isinstance(sub, ast.AnnAssign) and isinstance(sub.value, ast.Call):
                 if isinstance(sub.value.func, ast.Name) and sub.value.func.id == builder_fn:
                     if isinstance(sub.target, ast.Name):
@@ -2364,7 +2414,10 @@ def _determine_runs_daily(
     rel_path: str,
     true_fn: str,
     matched_flows: list[dict[str, Any]],
+    statement_id: str = "",
 ) -> tuple[bool, str]:
+    if statement_id in NON_DAILY_STATEMENT_IDS:
+        return False, f"non_daily_statement:{NON_DAILY_STATEMENT_IDS[statement_id]}"
     if (rel_path, true_fn) in NON_DAILY_FUNCTIONS:
         return False, f"non_daily_function:{true_fn}"
 
@@ -2385,6 +2438,20 @@ def _determine_runs_daily(
     if rel_path.startswith(("worker/src/", "ml-controller/services/", "ml-controller/routers/")):
         return True, "production_runtime_path"
     return False, "non_daily_auxiliary_path"
+
+
+@functools.lru_cache(maxsize=1)
+def _load_item_b_pg_symbol_to_d1_keys() -> dict[tuple[str, str], tuple[str, ...]]:
+    """Map (rel_file, pg_symbol) -> tuple of paired D1 inventory keys from Card #955 Item B catalog."""
+    mapping: dict[tuple[str, str], list[str]] = defaultdict(list)
+    import p2_market_core_item_b_sql_catalog as item_b_cat  # noqa: E402
+
+    raw = item_b_cat.load_all_item_b_sql_pairs()
+    pairs = raw.values() if isinstance(raw, dict) else raw
+    for pair in pairs:
+        if pair.direction == "write" and pair.pg_symbol:
+            mapping[(pair.file, pair.pg_symbol)].append(pair.inventory_key)
+    return {k: tuple(sorted(set(v))) for k, v in mapping.items()}
 
 
 def audit_repository(
@@ -2411,8 +2478,16 @@ def audit_repository(
     overrides = file_overrides or {}
     audited_statements: list[dict[str, Any]] = []
     invisible_writes: list[str] = []
+    pg_native_candidates: list[dict[str, Any]] = []
+    pg_symbol_ref_files: dict[str, set[str]] = defaultdict(set)
+    item_b_symbols = {sym for _, sym in _load_item_b_pg_symbol_to_d1_keys()}
     pg_native_writes: list[dict[str, Any]] = []
+    pg_native_writes_audited: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
+
+    # Load Card #955 Item B catalog mapping (file, pg_symbol) -> tuple[d1 inventory_key]
+    # so catalog-only non-executed PG constants are proven ONLY when their paired D1 statement is verified.
+    item_b_pg_symbol_to_d1_keys = _load_item_b_pg_symbol_to_d1_keys()
 
     for sr in inv_mod.SCAN_ROOTS:
         root_dir = repo_root / sr
@@ -2428,6 +2503,10 @@ def audit_repository(
                 continue
 
             txt = overrides[rel] if rel in overrides else fpath.read_text(encoding="utf-8-sig")
+            # Item B constants are exported: a use in any other runtime file means the constant is executed.
+            if not rel.startswith("scripts/cloudsql/") and "_PG_SQL" in txt:
+                for word in item_b_symbols.intersection(re.findall(r"\b\w+_PG_SQL\b", txt)):
+                    pg_symbol_ref_files[word].add(rel)
             invisible_writes.extend(
                 f"{rel}: {' '.join(m.group(0).split())[:80]}" for m in _INVISIBLE_WRITE_RE.finditer(txt)
             )
@@ -2446,10 +2525,25 @@ def audit_repository(
 
             for occ in occurrences:
                 if inv_mod._is_pg_native_sql(occ.raw_sql):
-                    # Runs without the registry, so neither this audit nor `pg_lock_required` checks its lock.
                     if inv_mod._determine_direction_and_verb(occ.norm_sql)[0] == "write":
-                        pg_native_writes.append(
-                            {"file": rel, "function": occ.true_function, "sql_preview": occ.norm_sql[:120]}
+                        pg_native_candidates.append(
+                            {
+                                "file": rel,
+                                "function": occ.true_function,
+                                "const_name": (
+                                    getattr(occ, "const_name", None)
+                                    or (getattr(occ, "local_var", None) if occ.true_function == "<module>" else None)
+                                    or (occ.true_function if not is_py else None)
+                                ),
+                                "line": occ.line,
+                                "raw_sql": occ.raw_sql,
+                                "norm_sql": occ.norm_sql,
+                                "sql_preview": occ.norm_sql[:120],
+                                "is_py": is_py,
+                                "occ": occ,
+                                "analyzer": analyzer,
+                                "txt": txt,
+                            }
                         )
                     continue
                 norm_sql = occ.norm_sql
@@ -2514,16 +2608,29 @@ def audit_repository(
                             candidate_flows.append(fl)
 
                 stmt_table_set = set(tables)
+                exact_sample_flows: list[dict[str, Any]] = []
+                other_matched_flows: list[dict[str, Any]] = []
                 for fl in candidate_flows:
                     if fl.get("binding_status") == "daily_single_statement_no_lock":
                         # Reviewed per statement: the exemption covers only the statement keys its rationale names.
                         if stmt_key in str(fl.get("rationale") or ""):
-                            matched_flows.append(fl)
+                            exact_sample_flows.append(fl)
                         continue
-                    if _flow_matches_statement(
+                    sample_s = inv_mod._normalize_sql_whitespace(str(fl.get("sample_sql_contains") or ""))
+                    if sample_s and sample_s.lower() in norm_sql.lower():
+                        exact_sample_flows.append(fl)
+                    elif _flow_matches_statement(
                         fl, norm_sql, stmt_table_set, inv_requires_lock, all_known_tables, direct_held
                     ):
-                        matched_flows.append(fl)
+                        other_matched_flows.append(fl)
+                if exact_sample_flows:
+                    matched_flows.extend(exact_sample_flows)
+                    for fl in other_matched_flows:
+                        fam_k = _flow_lock_family_key(fl)
+                        if fam_k in WHOLE_TABLE_LOCK_FAMILIES and (stmt_table_set & WHOLE_TABLE_LOCK_FAMILIES[fam_k]):
+                            matched_flows.append(fl)
+                else:
+                    matched_flows.extend(other_matched_flows)
 
                 # A file without its own flow still races with the lock owners of the same table.
                 if not matched_flows and explicit_rule is None and not is_comment_prefixed_read:
@@ -2647,7 +2754,7 @@ def audit_repository(
                         status = "unproven"
                         proof_source = "none"
 
-                runs_daily, daily_reason = _determine_runs_daily(rel, occ.true_function, matched_flows)
+                runs_daily, daily_reason = _determine_runs_daily(rel, occ.true_function, matched_flows, stmt_key)
                 deferral_categories = sorted(
                     {str(fl.get("deferral_category")) for fl in matched_flows if fl.get("deferral_category")}
                 )
@@ -2687,6 +2794,115 @@ def audit_repository(
                 )
 
     audited_statements.sort(key=lambda s: (s["domain"], s["file"], s["line"], s["statement_id"]))
+
+    # ─── Audit PG-native writes (Card #1034: never silently skip!) ────────────
+    # A PG-native write is proven safe ONLY when one of 3 strict checks holds:
+    #   1. Non-executed Card #955 Item B catalog constant whose paired D1 statement(s)
+    #      are ALL `verified` in this audit run (and symbol has 0 runtime exec refs in file).
+    #   2. Non-daily offline SQL-file generator with explicit `single_row` rule in `sql_write_locks.json`.
+    #   3. Runtime-executed PG-native write matching an explicit `single_row` rule in
+    #      `sql_write_locks.json` OR statically proven locked on ALL call paths via
+    #      `w3_locked_flows_manifest.json` + `analyzer.prove_statement_locks(...)`.
+    # Anything else stays in `pg_native_writes_not_audited` and FAILS CI RED.
+    audited_by_id = {s["statement_id"]: s for s in audited_statements}
+    for cand in pg_native_candidates:
+        rel = cand["file"]
+        sym = cand["const_name"]
+        norm_sql = cand["norm_sql"]
+        analyzer = cand["analyzer"]
+        occ = cand["occ"]
+        txt = cand["txt"]
+
+        # Check 1: Non-executed Item B catalog constant paired with verified D1 counterpart(s)
+        paired_d1_keys = item_b_pg_symbol_to_d1_keys.get((rel, sym), []) if sym else []
+        if paired_d1_keys:
+            if cand["is_py"]:
+                has_local_exec_ref = bool(analyzer.const_refs.get(sym))
+            else:
+                # In TS, the export const definition itself is 1 occurrence; any additional reference in code fails.
+                non_comment_txt = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", txt)
+                has_local_exec_ref = len(re.findall(rf"\b{re.escape(sym)}\b", non_comment_txt)) > 1
+            has_local_exec_ref = has_local_exec_ref or bool(pg_symbol_ref_files.get(sym, set()) - {rel})
+            paired_statuses = [audited_by_id.get(k, {}).get("status") for k in paired_d1_keys]
+            if not has_local_exec_ref and paired_statuses and all(st == "verified" for st in paired_statuses):
+                pg_native_writes_audited.append(
+                    {
+                        "file": rel,
+                        "function": cand["function"],
+                        "symbol": sym,
+                        "line": cand["line"],
+                        "sql_preview": cand["sql_preview"],
+                        "proof": "catalog_constant_paired_with_verified_d1",
+                        "paired_d1_keys": sorted(paired_d1_keys),
+                        "status": "verified",
+                    }
+                )
+                continue
+
+        # Check 2: Offline SQL-file generator / explicit single_row PG-native rule in sql_write_locks.json
+        explicit_pg_rule = None
+        for rule in lock_rules:
+            if rule.get("file") == rel:
+                needle = inv_mod._normalize_sql_whitespace(rule.get("sql_contains", ""))
+                if needle and needle.lower() in norm_sql.lower():
+                    explicit_pg_rule = rule
+                    break
+        if explicit_pg_rule is not None and str(explicit_pg_rule.get("lock") or "").strip() == "single_row":
+            pg_native_writes_audited.append(
+                {
+                    "file": rel,
+                    "function": cand["function"],
+                    "symbol": sym or "",
+                    "line": cand["line"],
+                    "sql_preview": cand["sql_preview"],
+                    "proof": "sql_write_locks.json:single_row",
+                    "status": "verified",
+                }
+            )
+            continue
+
+        # Check 3: Runtime-executed PG-native write proven locked via manifest + AST call-graph
+        pg_dom, pg_doms, pg_tables, _ = inv_mod._extract_tables_and_domains(
+            rel, norm_sql, tables_by_domain, domains_by_table
+        )
+        pg_table_set = set(pg_tables)
+        file_flows = [
+            fl for fl in flows_by_file.get(rel, [])
+            if fl.get("wired_in_w3")
+            and (
+                pg_table_set & SCOPED_LOCK_TABLE_HINTS.get(_flow_lock_family_key(fl), frozenset())
+                or pg_table_set & WHOLE_TABLE_LOCK_FAMILIES.get(_flow_lock_family_key(fl), frozenset())
+            )
+        ]
+        if file_flows:
+            req_locks = [normalize_lock_expr(fl.get("lock_expression") or "") for fl in file_flows if fl.get("lock_expression")]
+            req_lits = {
+                normalize_lock_expr(fl["lock_expression"]): str(fl["lock_key_literal"])
+                for fl in file_flows
+                if fl.get("lock_expression") and fl.get("lock_key_literal")
+            }
+            if req_locks:
+                pg_static_status, _, pg_detail = analyzer.prove_statement_locks(
+                    occ, req_locks, req_lits, is_dynamic_table=False
+                )
+                if pg_static_status == "proven":
+                    pg_native_writes_audited.append(
+                        {
+                            "file": rel,
+                            "function": cand["function"],
+                            "symbol": sym or "",
+                            "line": cand["line"],
+                            "sql_preview": cand["sql_preview"],
+                            "proof": f"pg_native_ast_locked:{pg_detail}",
+                            "required_locks": req_locks,
+                            "status": "verified",
+                        }
+                    )
+                    continue
+
+        pg_native_writes.append(
+            {"file": rel, "function": cand["function"], "sql_preview": cand["sql_preview"]}
+        )
 
     status_counts = Counter(s["status"] for s in audited_statements)
     daily_stmts = [s for s in audited_statements if s["runs_daily"]]
@@ -2747,6 +2963,7 @@ def audit_repository(
             "by_domain": by_domain,
         },
         "invisible_writes": sorted(invisible_writes),
+        "pg_native_writes_audited": pg_native_writes_audited,
         "pg_native_writes_not_audited": pg_native_writes,
         "statements": audited_statements,
     }

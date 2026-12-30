@@ -1569,6 +1569,49 @@ export function selectScreenerFunnelItemsForPersistence(items: ScreenerFunnelIte
       return persistedItems
 }
 
+export async function persistScreenerFunnelItems(
+  opsDb: D1Database,
+  input: { runId: string; date: string },
+  persistedItems: ScreenerFunnelItemInput[],
+): Promise<void> {
+  const itemsByStage = new Map<string, ScreenerFunnelItemInput[]>()
+  for (const item of persistedItems) {
+    const list = itemsByStage.get(item.stage)
+    if (list) list.push(item)
+    else itemsByStage.set(item.stage, [item])
+  }
+  for (const stage of [...itemsByStage.keys()].sort()) {
+    const stageItems = itemsByStage.get(stage) ?? []
+    for (let i = 0; i < stageItems.length; i += 50) {
+      const slice = stageItems.slice(i, i + 50)
+      await withDomainTransaction(
+        opsDb,
+        'ops',
+        [advisoryLock('ops', `ops:screener_funnel_items:${input.runId}:${stage}`)],
+        () => opsDb.batch(slice.map((item) =>
+          opsDb.prepare(`
+                INSERT INTO screener_funnel_items
+                  (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `).bind(
+            input.runId,
+            input.date,
+            item.symbol,
+            item.name ?? null,
+            item.stage,
+            item.decision,
+            item.reasonCode,
+            item.scoreBefore ?? null,
+            item.scoreAfter ?? null,
+            item.rank ?? null,
+            JSON.stringify(item.evidence ?? {}),
+          ),
+        )),
+      )
+    }
+  }
+}
+
 async function writeScreenerFunnel(
   env: Bindings,
   input: {
@@ -1720,28 +1763,7 @@ async function writeScreenerFunnel(
 
     if (input.items.length) {
       const persistedItems = selectScreenerFunnelItemsForPersistence(input.items)
-      const batch = persistedItems.map((item) =>
-        opsDb.prepare(`
-          INSERT INTO screener_funnel_items
-            (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).bind(
-          input.runId,
-          input.date,
-          item.symbol,
-          item.name ?? null,
-          item.stage,
-          item.decision,
-          item.reasonCode,
-          item.scoreBefore ?? null,
-          item.scoreAfter ?? null,
-          item.rank ?? null,
-          JSON.stringify(item.evidence ?? {}),
-        )
-      )
-      for (let i = 0; i < batch.length; i += 50) {
-        await opsDb.batch(batch.slice(i, i + 50))
-      }
+      await persistScreenerFunnelItems(opsDb, input, persistedItems)
     }
 
     await persistSelectionEvidenceV4(learningDb, {

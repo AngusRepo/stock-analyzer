@@ -534,26 +534,33 @@ export async function admitSchedulerChildTicket(
     task: input.task,
     business_date: input.businessDate,
   }))}`
-  await db.prepare(`
-    INSERT OR IGNORE INTO scheduler_execution_tickets_v1 (
-      ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
-      scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
-      ticket_kind, status, status_authority, attempt_count, payload_checksum,
-      metadata_json
-    ) VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, 'logical_child', 'accepted', 'logical_child', 1, ?, ?)
-  `).bind(
-    ticketId,
-    dedupeKey,
-    input.rootTicketId,
-    input.parentTicketId,
-    input.task,
-    input.businessDate,
-    input.runId,
-    ticketAttemptId(ticketId, 1),
-    payloadChecksum,
-    JSON.stringify(input.metadata ?? {}),
-  ).run()
-  const child = await readTicket(db, ticketId)
+  const child = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:scheduler_ticket:${ticketId}`)],
+    async () => {
+      await db.prepare(`
+        INSERT OR IGNORE INTO scheduler_execution_tickets_v1 (
+          ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+          scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+          ticket_kind, status, status_authority, attempt_count, payload_checksum,
+          metadata_json
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, 'logical_child', 'accepted', 'logical_child', 1, ?, ?)
+      `).bind(
+        ticketId,
+        dedupeKey,
+        input.rootTicketId,
+        input.parentTicketId,
+        input.task,
+        input.businessDate,
+        input.runId,
+        ticketAttemptId(ticketId, 1),
+        payloadChecksum,
+        JSON.stringify(input.metadata ?? {}),
+      ).run()
+      return readTicket(db, ticketId)
+    },
+  )
   if (child.payload_checksum !== payloadChecksum) {
     throw new Error(`scheduler child ticket immutable identity conflict: ${ticketId}`)
   }

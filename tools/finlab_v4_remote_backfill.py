@@ -4550,8 +4550,12 @@ def insert_finlab_cnyes_evidence(manifest: dict[str, Any], *, max_rows: int = 80
         if not title or not url:
             continue
         symbols_json = json.dumps([symbol], ensure_ascii=False) if symbol else json.dumps([], ensure_ascii=False)
-        d1_exec(
-            """
+        with _optional_market_domain_tx(
+            lock_key=FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_KEY,
+            hash_fn="hashtext",
+        ):
+            d1_exec(
+                """
             INSERT INTO external_evidence_items (
               source_id, source_kind, title, published_at, source_url, symbols_json, themes_json,
               allowed_use, decision_effect, source_quality_score, entity_linking_confidence,
@@ -4564,18 +4568,18 @@ def insert_finlab_cnyes_evidence(manifest: dict[str, Any], *, max_rows: int = 80
                WHERE source_id='anue' AND source_url=? AND published_at=?
             )
             """,
-            [
-                title[:240],
-                published_at,
-                url,
-                symbols_json,
-                0.9 if symbol else 0.35,
-                f"finlab_tw_news_cnyes:{manifest['run_id']}:{url}:{published_at}",
-                json.dumps({"schema_version": "finlab-cnyes-news-v1", "run_id": manifest["run_id"], "raw": row}, ensure_ascii=False, default=str),
-                url,
-                published_at,
-            ],
-        )
+                [
+                    title[:240],
+                    published_at,
+                    url,
+                    symbols_json,
+                    0.9 if symbol else 0.35,
+                    f"finlab_tw_news_cnyes:{manifest['run_id']}:{url}:{published_at}",
+                    json.dumps({"schema_version": "finlab-cnyes-news-v1", "run_id": manifest["run_id"], "raw": row}, ensure_ascii=False, default=str),
+                    url,
+                    published_at,
+                ],
+            )
         inserted += 1
     return inserted
 

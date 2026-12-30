@@ -44,7 +44,7 @@
       "where_evidence": [
         "worker/src/lib/strategyLearning.ts:1941,3012 (INSERT daily decisions)",
         "worker/src/lib/strategyLearning.ts:5438 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
-        "worker/src/lib/strategyNeutralRelabel.ts:2319,2847 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyNeutralRelabel.ts:2520,3059 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/legacyStrategyEvidenceMigration.ts:222 (UPDATE WHERE decision_id=? ...)",
         "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (UPDATE JSON blob scrub WHERE decision_id IN ... AND date < ?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:102-108 (45d hot-window retention DELETE by date)"

@@ -565,6 +565,18 @@ def _seed_fixtures(scon: sqlite3.Connection, pg_conn: Any) -> None:
     _seed_rows(scon, pg_conn, "learning", "strategy_spec_registry", [
         {"strategy_id": "strat_alpha", "version": "v1", "name": "Alpha", "status": "active", "owner": "core", "alpha_bucket": "momentum", "family_id": "fam1", "variant_id": "var1", "owner_type": "production", "promotion_status": "promoted", "supported_regimes_json": '["bull"]', "thesis": "t", "target_horizon_days": 5, "spec_json": '{"k":1}'},
     ])
+    _seed_rows(scon, pg_conn, "learning", "strategy_learning_daily_stats", [
+        {
+            "date": "2026-12-18",
+            "strategy_id": "strat_alpha",
+            "strategy_version": "v1",
+            "decisions": 2,
+            "evaluable_decisions": 2,
+            "unavailable_decisions": 0,
+            "matched": 1,
+            "decision_contract_version": "strategy-evaluation-v2",
+        },
+    ])
     _seed_rows(scon, pg_conn, "learning", "strategy_evidence_rebuild_runs_v5", [
         {
             "signal_date": "2026-12-18", "status": "success", "producer_run_id": "run-20261218",
@@ -1201,7 +1213,8 @@ class TestP1LearningB3ParityLive(unittest.TestCase):
         self._run("market:read:400cb9b9ea416754", ("2026-12-18", 3))
         self._run("market:read:4ee26aee060a6ea5", ("2026-12-15", "2026-12-18"))
 
-        # 26. strategyNeutralRelabel.ts (13 — including RFC 7396 recursive json_patch!)
+        # 26. strategyNeutralRelabel.ts (14 — including floor buffer trading days + RFC 7396 recursive json_patch!)
+        self._run("market:read:21e8e2abf4486d14", ("2026-12-15", "2026-12-19"))
         self._run("ops:read:108811ebddbecae1", ("screener:2026-12-18:TW:production:market_screener",))
         self._run("learning:read:1ecfde0ba61f33ac", ("2026-12-18", "run-20261218"))
         self._run("learning:read:e3003f47631b98d8", ("2026-12-18", "run-20261218", ""))
@@ -1261,7 +1274,16 @@ class TestP1LearningB3ParityLive(unittest.TestCase):
             json_columns=("evidence_json",),
         )
 
-        # 27. strategyPortfolioMetrics.ts (2 pending; 1 P0 research excluded)
+        # 27. strategyEvidenceReleasedPendingRecovery.ts (7 read-only proposal verifier queries)
+        self._run("learning:read:f0242a197d43ea3d", ("2026-12-18",))
+        self._run("ops:read:fcc94e7b367f84a2", ("screener:2026-12-18:TW:production:market_screener",))
+        self._run("learning:read:e951b9a2b4ee813a", ("2026-12-18", "run-20261218"))
+        self._run("learning:read:ee6c4022abe2158b", ("2026-12-18", "run-20261218"))
+        self._run("learning:read:89a0ccbf3591171a", ("2026-12-18", "run-20261218", 2000, 0))
+        self._run("learning:read:47bd5b0e03387b64", ("2026-12-18",))
+        self._run("learning:read:f6bf32186b47652f", ("pol-1", "2026-12-18", _h64("p")))
+
+        # 28. strategyPortfolioMetrics.ts (2 pending; 1 P0 research excluded)
         self._run("learning:read:8802a8fde590bdc1", ("2026-12-18", "TWSE", "TWSE", "bull", "bull", 20))
         self._run("learning:read:b3b9e8271da44f94", ("2026-12-18", "2026-12-18", 30, 5))
 

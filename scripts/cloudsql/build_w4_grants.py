@@ -476,6 +476,13 @@ NODE_RUNNER_PROXY_ENTRYPOINTS: tuple[str, ...] = (
     "worker/src/node-runner/s12StructureBatchJobMain.ts",
 )
 
+# worker/src/lib files imported only by operator CLIs under worker/scripts/ (never bundled into a Worker)
+WORKER_SCRIPT_ONLY_LIB_FILES: frozenset[str] = frozenset(
+    {
+        "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+    }
+)
+
 # Sealed offline simulation files (SPEC §2.5 #10: run on local SQLite, never connect to prod PG)
 SEALED_OFFLINE_FILES: frozenset[str] = frozenset(
     {
@@ -1107,7 +1114,7 @@ def build_role_grants_matrix(
         if rt == "monitoring_worker":
             return ["sv_readonly"]
         if rt == "worker":
-            if rel_file.startswith("worker/scripts/"):
+            if rel_file.startswith("worker/scripts/") or rel_file in WORKER_SCRIPT_ONLY_LIB_FILES:
                 return ["sv_m1c_ops"]
             return [
                 role
@@ -1176,7 +1183,7 @@ def build_role_grants_matrix(
                 )
             target_roles.append("sv_readonly")
         elif rt == "worker":
-            if rel_file.startswith("worker/scripts/"):
+            if rel_file.startswith("worker/scripts/") or rel_file in WORKER_SCRIPT_ONLY_LIB_FILES:
                 target_roles.append("sv_m1c_ops")
             else:
                 matched_worker = False

@@ -1,7 +1,7 @@
 -- ============================================================================
 -- Card #990 (W4): Cloud SQL PostgreSQL 16 Least-Privilege Runtime Roles
 -- Source SPEC: output/cloudsql-wiring-20261227/SPEC.md §5 & §5.1 (Card #990)
--- Inventory SHA-256: 5d5f487322423570db17c69505480f7db37044fe32651abc2d85e29d92d20527
+-- Inventory SHA-256: 29c11d65b12992331ff0424a9fa0402976f7ad4d68775765fb53d19b4a1baaa6
 --
 -- Execution policy (#972 / #978 / SPEC §5.1 compatible):
 --   - Canonical rollout order (SPEC §5.1 #4):

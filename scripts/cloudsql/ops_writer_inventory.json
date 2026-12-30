@@ -7860,7 +7860,7 @@
     },
     {
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "line": 1509,
+      "line": 1599,
       "verb": "INSERT OR IGNORE INTO",
       "table": "artifact_expected_digests_v1",
       "context": "W1",
@@ -8795,7 +8795,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 446,
+      "line": 474,
       "verb": "INSERT INTO",
       "expr": "{TABLE}",
       "context": "C1/C2",

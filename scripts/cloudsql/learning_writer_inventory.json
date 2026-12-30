@@ -882,7 +882,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 149,
+      "line": 150,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_v1",
       "context": "C1/C2",
@@ -899,7 +899,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 560,
+      "line": 614,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_verdicts_v1",
       "context": "C1/C2",
@@ -916,7 +916,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 575,
+      "line": 629,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_v2",
       "context": "C1/C2",
@@ -933,7 +933,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 743,
+      "line": 800,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -950,7 +950,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 749,
+      "line": 806,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -965,7 +965,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 752,
+      "line": 809,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -980,7 +980,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 757,
+      "line": 814,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -995,7 +995,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1027,
+      "line": 1036,
       "verb": "UPDATE",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1004,24 +1004,6 @@
       "is_retention": false,
       "retention_reason": null,
       "sql_features": [
-        "scalar_max_min_ifnull"
-      ],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1030,
-      "verb": "UPDATE",
-      "table": "l4_opb_arm_replay_retry_v1",
-      "context": "C1/C2",
-      "writes_learning_db": true,
-      "non_learning_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "on_conflict",
         "scalar_max_min_ifnull"
       ],
       "insert_shape": "non_insert",
@@ -1031,6 +1013,24 @@
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
       "line": 1039,
+      "verb": "UPDATE",
+      "table": "l4_opb_arm_replay_retry_v1",
+      "context": "C1/C2",
+      "writes_learning_db": true,
+      "non_learning_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "scalar_max_min_ifnull"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
+      "line": 1048,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1048,7 +1048,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1044,
+      "line": 1053,
       "verb": "INSERT INTO",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1066,7 +1066,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1206,
+      "line": 1215,
       "verb": "DELETE FROM",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1081,7 +1081,7 @@
     },
     {
       "file": "ml-controller/services/l4_opb_cutover_warm_start.py",
-      "line": 1394,
+      "line": 1403,
       "verb": "UPDATE",
       "table": "l4_opb_arm_replay_retry_v1",
       "context": "C1/C2",
@@ -1550,7 +1550,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 435,
+      "line": 463,
       "verb": "INSERT INTO",
       "table": "paired_nav_cold_views_v1",
       "context": "C1/C2",
@@ -1568,7 +1568,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 538,
+      "line": 566,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paired_nav_hot_releases_v1",
       "context": "C1/C2",
@@ -1586,7 +1586,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 548,
+      "line": 576,
       "verb": "DELETE FROM",
       "table": "paired_nav_frozen_parts_v1",
       "context": "C1/C2",
@@ -1603,7 +1603,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_journal.py",
-      "line": 481,
+      "line": 490,
       "verb": "INSERT INTO",
       "table": "paired_nav_frozen_manifests_v1",
       "context": "C1/C2",
@@ -1620,7 +1620,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_journal.py",
-      "line": 578,
+      "line": 587,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paired_nav_frozen_manifests_v1",
       "context": "C1/C2",
@@ -1637,7 +1637,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_journal.py",
-      "line": 588,
+      "line": 597,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paired_nav_frozen_parts_v1",
       "context": "C1/C2",
@@ -1655,7 +1655,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_journal.py",
-      "line": 593,
+      "line": 602,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paired_nav_frozen_manifests_v1",
       "context": "C1/C2",
@@ -1672,7 +1672,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_journal.py",
-      "line": 1115,
+      "line": 1124,
       "verb": "INSERT OR IGNORE INTO",
       "table": "paired_nav_daily_journal_v1",
       "context": "C1/C2",
@@ -4831,7 +4831,7 @@
     },
     {
       "file": "worker/src/lib/strategyNeutralRelabel.ts",
-      "line": 1678,
+      "line": 1858,
       "verb": "UPDATE",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1",
@@ -4848,7 +4848,7 @@
     },
     {
       "file": "worker/src/lib/strategyNeutralRelabel.ts",
-      "line": 2319,
+      "line": 2520,
       "verb": "UPDATE",
       "table": "strategy_decision_log",
       "context": "W1",
@@ -4865,7 +4865,7 @@
     },
     {
       "file": "worker/src/lib/strategyNeutralRelabel.ts",
-      "line": 2848,
+      "line": 3059,
       "verb": "UPDATE",
       "table": "strategy_decision_log",
       "context": "W1",
@@ -5746,7 +5746,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 446,
+      "line": 474,
       "verb": "INSERT INTO",
       "expr": "{TABLE}",
       "context": "C1/C2",
@@ -6310,7 +6310,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 749,
+      "line": 806,
       "verb": "DELETE FROM",
       "tables": [
         "l4_opb_arm_replay_retry_v1"
@@ -6320,7 +6320,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 752,
+      "line": 809,
       "verb": "DELETE FROM",
       "tables": [
         "l4_opb_arm_replay_retry_v1"
@@ -6330,7 +6330,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/l4_opb_arm_replay.py",
-      "line": 757,
+      "line": 814,
       "verb": "DELETE FROM",
       "tables": [
         "l4_opb_arm_replay_retry_v1"
@@ -6370,7 +6370,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 435,
+      "line": 463,
       "verb": "INSERT INTO",
       "tables": [
         "paired_nav_cold_views_v1"
@@ -6380,7 +6380,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 538,
+      "line": 566,
       "verb": "INSERT OR IGNORE INTO",
       "tables": [
         "paired_nav_hot_releases_v1"
@@ -6390,7 +6390,7 @@
     {
       "kind": "static",
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 548,
+      "line": 576,
       "verb": "DELETE FROM",
       "tables": [
         "paired_nav_frozen_parts_v1"
@@ -6483,7 +6483,7 @@
     {
       "kind": "dynamic",
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 446,
+      "line": 474,
       "verb": "INSERT INTO",
       "expr": "{TABLE}",
       "tables": [
@@ -7637,7 +7637,7 @@
       },
       {
         "file": "ml-controller/services/paired_nav_cold.py",
-        "line": 446,
+        "line": 474,
         "verb": "INSERT INTO",
         "expr": "{TABLE}",
         "resolved_learning_tables": [

@@ -173,7 +173,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_journal.py",
-      "line": 440,
+      "line": 449,
       "verb": "INSERT INTO",
       "table": "allocation_context_manifests_v1",
       "context": "C1/C2",
@@ -4201,7 +4201,7 @@
     },
     {
       "file": "ml-controller/services/paired_nav_cold.py",
-      "line": 446,
+      "line": 474,
       "verb": "INSERT INTO",
       "expr": "{TABLE}",
       "context": "C1/C2",

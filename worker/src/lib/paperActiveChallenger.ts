@@ -1,5 +1,6 @@
 import { paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
+import { isMissingTableError } from './d1ErrorClassification'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { databaseForTable } from './dataDomainRegistry'
 
@@ -138,10 +139,6 @@ function nullableNumber(value: number | null | undefined): number | null {
 
 function encodeJson(value: unknown): string {
   return JSON.stringify(value ?? null)
-}
-
-function isMissingTableError(error: unknown): boolean {
-  return /no such table/i.test(String(error))
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

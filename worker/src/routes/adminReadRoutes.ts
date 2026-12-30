@@ -2,7 +2,7 @@ import { Hono } from 'hono'
 import { twToday } from '../lib/dateUtils'
 import { requireAdminOrServiceToken } from '../lib/auth'
 import { DATASET_SNAPSHOT_COLD_READ_ERROR } from '../lib/retentionDatasetSnapshotCold'
-import { activeDataDomains, databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { activeDataDomains, databaseForDataDomain, shadowDatabaseForDataDomain } from '../lib/dataDomainRegistry'
 import { verifiedDataDomainControlPlaneDatabase } from '../lib/legacyDatabase'
 import type { Bindings, Variables } from '../types'
 
@@ -1098,7 +1098,7 @@ adminReadRoutes.get('/api/admin/data-domains/cutover-readiness', async (c) => {
   const readinessContext = {
     upstreamTerminalReady: latestEveningChain.terminalSuccess,
     parityNotBefore: latestEveningChain.timestamp,
-    learningTargetDb: c.env.LEARNING_DB,
+    learningTargetDb: shadowDatabaseForDataDomain(c.env, 'learning') ?? undefined,
   }
   const controlPlaneDb = await verifiedDataDomainControlPlaneDatabase(c.env)
   const report = await inspectDataDomainCutoverReadiness(controlPlaneDb, requestedDomain, readinessContext)

@@ -308,12 +308,17 @@ def _log_job_resource(started_at: float) -> None:
 
 
 def main() -> None:
+    from pg_mirror import connect as _pg_connect
+    from services.pg_d1_adapter import controller_db_routing_scope, register_default_pg_connect_fn
+
     install_pg_mirror_hook(source="controller:screener-v2")
+    register_default_pg_connect_fn(_pg_connect.connect)
     started_at = time.monotonic()
     _last_node_metrics.clear()
     try:
-        exit_code = asyncio.run(_run())
-        raise SystemExit(exit_code)
+        with controller_db_routing_scope("job:screener-v2"):
+            exit_code = asyncio.run(_run())
+            raise SystemExit(exit_code)
     finally:
         _log_job_resource(started_at)
 

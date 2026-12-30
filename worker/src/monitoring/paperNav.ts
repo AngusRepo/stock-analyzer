@@ -2,7 +2,7 @@
  * and today's orders (p4_sources.md §1). Account 1, as paperAccountId() outside an execution scope.
  * The index is CORE_DB market_risk.twii_close (paper_daily_snapshots.twii_value was NULL 10/30 until the session-close fix);
  * benchmark_value is the 0050 close, not the index. No ORDER BY: every read is an index range, sorted in JS. */
-import { addDays, twDate, type MonitoringEnv } from './env'
+import { addDays, monitoringDomainDb, optionalMonitoringDomainDb, twDate, type MonitoringEnv } from './env'
 
 export const PAPER_ACCOUNT_ID = 1
 
@@ -43,12 +43,14 @@ export async function paperNavReport(env: MonitoringEnv, nowMs: number, days: nu
   // TW calendar day today = [today−1 16:00, today 16:00) UTC.
   const ordersFrom = `${addDays(today, -1)} 16:00:00`
   const ordersTo = `${today} 16:00:00`
+  const paperDb = monitoringDomainDb(env, 'paper')
+  const coreDb = optionalMonitoringDomainDb(env, 'core')
   const [snapshots, twii, positions, orders, intents] = await Promise.all([
-    env.PAPER_DB.prepare(SNAPSHOTS_SQL).bind(PAPER_ACCOUNT_ID, since).all<SnapshotRow>(),
-    env.CORE_DB ? env.CORE_DB.prepare(TWII_SQL).bind(since).all<{ date: string; twii_close: number | null }>() : null,
-    env.PAPER_DB.prepare(POSITIONS_SQL).bind(PAPER_ACCOUNT_ID).all<Record<string, unknown>>(),
-    env.PAPER_DB.prepare(ORDERS_SQL).bind(PAPER_ACCOUNT_ID, ordersFrom, ordersTo).all<Record<string, unknown>>(),
-    env.PAPER_DB.prepare(INTENTS_SQL).bind(today, PAPER_ACCOUNT_ID).all<Record<string, unknown>>(),
+    paperDb.prepare(SNAPSHOTS_SQL).bind(PAPER_ACCOUNT_ID, since).all<SnapshotRow>(),
+    coreDb ? coreDb.prepare(TWII_SQL).bind(since).all<{ date: string; twii_close: number | null }>() : null,
+    paperDb.prepare(POSITIONS_SQL).bind(PAPER_ACCOUNT_ID).all<Record<string, unknown>>(),
+    paperDb.prepare(ORDERS_SQL).bind(PAPER_ACCOUNT_ID, ordersFrom, ordersTo).all<Record<string, unknown>>(),
+    paperDb.prepare(INTENTS_SQL).bind(today, PAPER_ACCOUNT_ID).all<Record<string, unknown>>(),
   ])
   const twiiByDate = new Map((twii?.results ?? []).map((row) => [row.date, row.twii_close != null && row.twii_close > 0 ? row.twii_close : null]))
   const ordered = (snapshots.results ?? []).sort((a, b) => a.date.localeCompare(b.date))
@@ -78,7 +80,7 @@ export async function paperNavReport(env: MonitoringEnv, nowMs: number, days: nu
   const orderRows = (orders.results ?? []).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
   return {
     account_id: PAPER_ACCOUNT_ID, today, since, days,
-    index_source: env.CORE_DB ? 'core.market_risk.twii_close' : 'unavailable_no_core_db',
+    index_source: coreDb ? 'core.market_risk.twii_close' : 'unavailable_no_core_db',
     summary: {
       latest_date: last?.date ?? null, nav: last?.nav ?? null, nav_return_pct: last?.nav_return_pct ?? null,
       twii_as_of: lastIndexed?.date ?? null, twii_return_pct: lastIndexed?.twii_return_pct ?? null, excess_return_pct: lastIndexed?.excess_return_pct ?? null,

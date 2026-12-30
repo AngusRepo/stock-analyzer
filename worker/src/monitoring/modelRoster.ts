@@ -7,7 +7,7 @@
  * candidate's per-gate evidence including the ones the gate kept out (they never get a registry row). */
 import schedulerManifest from '../../../infra/gcp-scheduler-jobs.json'
 import { publishedAlphaModelOrderProjected } from '../lib/alphaModelRoster'
-import { addDays, TW_OFFSET_MS, twDate, type MonitoringEnv } from './env'
+import { addDays, monitoringDomainDb, TW_OFFSET_MS, twDate, type MonitoringEnv } from './env'
 
 export const MONTHLY_JOB_ID = 'active8-oof-monthly'
 /** Two monthly cycles: the latest run is still found after one skipped (or paused) month. */
@@ -166,7 +166,7 @@ export function nextFirstWeekdayRun(schedule: string, timeZone: string | undefin
 }
 
 export async function modelRosterReport(env: MonitoringEnv, nowMs: number) {
-  const db = env.LEARNING_DB
+  const db = monitoringDomainDb(env, 'learning')
   const since = addDays(new Date(nowMs).toISOString().slice(0, 10), -REGISTRY_WINDOW_DAYS)
   const [order, pointer, runs, selection] = await Promise.all([
     publishedAlphaModelOrderProjected(db).then((models) => ({ models, error: null as string | null }),

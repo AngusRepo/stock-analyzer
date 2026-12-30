@@ -2555,13 +2555,11 @@ ml.post('/predict/:stockId', async (c) => {
   const stock = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(stockId).first<any>()
   if (!stock) return c.json({ error: 'Stock not found' }, 404)
 
-  const [prices, indicators, chips, news, modelAccRows, marketRiskRow] = await Promise.all([
+  const [prices, indicators, chips, news, marketRiskRow] = await Promise.all([
     databaseForDataDomain(c.env, 'market').prepare('SELECT date, close, high, low, open, volume FROM stock_prices WHERE stock_id=? ORDER BY date DESC LIMIT 500').bind(stockId).all<any>(),
     databaseForDataDomain(c.env, 'market').prepare('SELECT date, ma5, ma10, ma20, ma60, rsi14, macd_hist as macdHist, bb_upper, bb_lower, atr14, plus_di14 as plusDi14, minus_di14 as minusDi14, adx14, parabolic_sar as parabolicSar, cci20, volume_weighted_rsi14 as volumeWeightedRsi14, volume_momentum_divergence_13_27_10 as volumeMomentumDivergence132710 FROM technical_indicators WHERE stock_id=? ORDER BY date DESC LIMIT 500').bind(stockId).all<any>(),
     databaseForDataDomain(c.env, 'market').prepare('SELECT date, foreign_net, trust_net, dealer_net FROM chip_data WHERE symbol=? ORDER BY date DESC LIMIT 200').bind(stock.symbol).all<any>(),
     databaseForDataDomain(c.env, 'market').prepare('SELECT date(published_at) as date, AVG(CASE sentiment WHEN \'positive\' THEN 1 WHEN \'negative\' THEN -1 ELSE 0 END) as score FROM news WHERE stock_id=? GROUP BY date(published_at) ORDER BY date DESC LIMIT 90').bind(stockId).all<any>(),
-    // 各模型 30d 準確率（供 weighted_vote 動態加權）
-    databaseForDataDomain(c.env, 'learning').prepare("SELECT model_name, accuracy FROM model_accuracy WHERE stock_id=? AND period='30d'").bind(stockId).all<any>(),
     // 當前市場風險環境（供 HMM Regime / LinUCB bandit context）
     databaseForDataDomain(c.env, 'core').prepare('SELECT risk_level, risk_score, twii_bias AS twii_bias_20d, twii_close FROM market_risk ORDER BY date DESC LIMIT 1').first<any>(),
   ])
@@ -2603,15 +2601,7 @@ ml.post('/predict/:stockId', async (c) => {
     console.log(`[ML predict] ${stock.symbol} 初始化完成（${priceRows.length} 筆），繼續 ML 預測...`)
   }
 
-  // ── Step 3：組裝完整 payload（含動態加權欄位）───────────────────────────────
-
-  // real_accuracies: { "KalmanFilter": 0.65, ... }
-  const realAccuracies: Record<string, number> = {}
-  for (const row of (modelAccRows.results ?? []) as any[]) {
-    if (row.model_name && row.accuracy != null) {
-      realAccuracies[row.model_name] = parseFloat(row.accuracy)
-    }
-  }
+  // ── Step 3：組裝完整 payload ────────────────────────────────────────────────
 
   // market_env: 傳入最新市場風險指標，供 HMM Regime 偵測 + LinUCB context
   const marketEnv = marketRiskRow ? {
@@ -2634,7 +2624,6 @@ ml.post('/predict/:stockId', async (c) => {
     horizon:          14,
     trading_config:   tradingConfig,
     adaptive_params:  adaptiveParams,
-    real_accuracies:  realAccuracies,   // ✅ 動態準確率加權
     market_env:       marketEnv,        // ✅ HMM Regime + LinUCB context
     // model_stats（profit_factor / expectancy）目前 D1 無此欄位，保留空物件
   }
@@ -3171,11 +3160,8 @@ ml.get('/trade-performance/:stockId', async (c) => {
   const stockId = parseId(c.req.param('stockId'))
   if (!stockId) return c.json({ error: '無效 ID' }, 400)
   const { results } = await databaseForDataDomain(c.env, 'learning').prepare(`
-    SELECT tp.*,
-           ma.accuracy, ma.profit_factor as acc_profit_factor
+    SELECT tp.*
     FROM trade_performance tp
-    LEFT JOIN model_accuracy ma
-      ON tp.stock_id = ma.stock_id AND tp.model_name = ma.model_name AND ma.period = tp.period
     WHERE tp.stock_id=?
     ORDER BY tp.period, tp.profit_factor DESC NULLS LAST
   `).bind(stockId).all<any>()
@@ -3207,33 +3193,6 @@ ml.get('/trade-history/:stockId', async (c) => {
   if (!stockId) return c.json({ error: '無效 ID' }, 400)
   const limit   = parsePosInt(c.req.query('limit'), 50)
   return c.json(await readPredictionTradeHistory(c.env, stockId, limit))
-})
-
-// ─── ML 準確率查詢 ────────────────────────────────────────────────────────────
-ml.get('/accuracy/:stockId', async (c) => {
-  const stockId = parseId(c.req.param('stockId'))
-  if (!stockId) return c.json({ error: '無效 ID' }, 400)
-  const { results } = await databaseForDataDomain(c.env, 'learning').prepare(`
-    SELECT model_name, accuracy, total_count, correct_count, avg_price_error, period, last_updated
-    FROM model_accuracy
-    WHERE stock_id=?
-    ORDER BY period, accuracy DESC
-  `).bind(stockId).all<any>()
-  return c.json(results ?? [])
-})
-
-ml.get('/accuracy/global', async (c) => {
-  // 跨所有股票的準確率統計
-  const { results } = await databaseForDataDomain(c.env, 'learning').prepare(`
-    SELECT model_name, period,
-           SUM(total_count) as total, SUM(correct_count) as correct,
-           ROUND(CAST(SUM(correct_count) AS REAL) / SUM(total_count), 3) as accuracy
-    FROM model_accuracy
-    WHERE total_count >= 5
-    GROUP BY model_name, period
-    ORDER BY period, accuracy DESC
-  `).all<any>()
-  return c.json(results ?? [])
 })
 
 // ════════════════════════════════════════════════════════════════════════════

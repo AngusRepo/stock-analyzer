@@ -89,9 +89,19 @@ async function thresholds(label: string, computedAt: string) {
   try {
     seed(f, label, computedAt)
     assert.equal(adaptiveParamsFreshness({ computed_at: computedAt }, 7, f.ports.nowMs).as_of_date, FIXTURE_TODAY)
+    const learningSql: string[] = []
+    const origPrepare = f.env.LEARNING_DB.prepare.bind(f.env.LEARNING_DB)
+    const trackedLearningDb = {
+      ...f.env.LEARNING_DB,
+      prepare(sql: string) {
+        learningSql.push(sql)
+        return origPrepare(sql)
+      },
+    } as unknown as D1Database
     const state = await withPaperExecutionScope(f.ports, () => checkCircuitBreakers({
-      paper: f.env.PAPER_DB, core: f.env.CORE_DB, market: f.env.MARKET_DB, learning: f.env.LEARNING_DB,
+      paper: f.env.PAPER_DB, core: f.env.CORE_DB, market: f.env.MARKET_DB, learning: trackedLearningDb,
     }, f.cfg, f.env.KV))
+    assert.ok(!learningSql.some((sql) => /model_accuracy/i.test(sql)), `circuit breaker must never read model_accuracy: ${learningSql.join('\n')}`)
     return state.result
   } finally {
     f.close()

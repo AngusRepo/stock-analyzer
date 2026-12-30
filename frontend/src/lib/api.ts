@@ -92,11 +92,6 @@ export const systemApi = {
   status: () => get<any>('/system/status'),
 }
 
-export const accuracyApi = {
-  byStock: (stockId: number) => get<any[]>(`/ml/accuracy/${stockId}`),
-  global: () => get<any>('/ml/accuracy/global'),
-}
-
 export const tradeApi = {
   performance: (stockId: number) => get<any[]>(`/ml/trade-performance/${stockId}`),
   globalPerf:  () => get<any[]>('/ml/trade-performance/global'),

@@ -9,11 +9,15 @@ import math
 import time
 import numpy as np
 from scipy.linalg import solve_triangular
-from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import csc_matrix, eye, hstack, vstack
 from services.l4_quadratic_refinement import refine
 from services.l4_numeric_contract import WEIGHT_SUPPORT
 from services.l4_excluded_pairs import encode_excluded_pairs_v2
+
+# Capability marker checked via AST by tools/activate_l4_policy.py (PR #1012 / Card #1031)
+# before permitting forward activation of R1 (`constant_correlation_lw_v1`).
+L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True
 
 # Outer-approximation engineering constants (solver numerics, not trading parameters):
 # static perspective cuts per name, leading eigen-directions lifted, static tangents
@@ -29,6 +33,57 @@ DIAGONAL_PEEL_STEP_ETA = 0.85
 DIAGONAL_RESIDUAL_PSD_TOL = -1e-10
 DOMINANCE_PRUNE_MIN_ACTIVE = 64
 DOMINANCE_PRUNE_MARGIN = 1e-10
+LP_DUAL_FIX_MIN_ACTIVE = 64
+LP_DUAL_FIX_ROUND = 5
+LP_DUAL_FIX_MIN_PRUNED = 8
+LP_DUAL_FIX_MARGIN = 1e-6
+
+
+def _knapsack_linear_upper_bound(coeffs, du, must_mask, cap_e, k_add):
+    """Exact provably valid upper bound on sum(coeffs * delta) subject to:
+    0 <= delta <= du, sum(delta) <= cap_e, |{i not in must_mask : delta[i] > 0}| <= k_add.
+
+    Computes two provably valid relaxations and returns the tighter (smaller) one:
+      1. Cardinality-only bound: each candidate contributes at most coeffs[i] * min(du[i], cap_e);
+         include all positive must_mask candidates plus the top k_add free candidates.
+      2. Exposure-only bound: fractional knapsack over eligible positive candidates filling cap_e
+         in descending order of coeffs[i] without cardinality limit.
+    When all caps du[i] are equal, min(card_bound, exp_bound) matches the exact greedy bound.
+    """
+    if cap_e <= 0.0:
+        return 0.0
+    pos_mask = (coeffs > 0.0) & (du > 0.0)
+    if k_add <= 0:
+        pos_mask &= must_mask
+    pos_idx = np.flatnonzero(pos_mask)
+    if not len(pos_idx):
+        return 0.0
+
+    # 1. Cardinality-only valid upper bound.
+    eff_du = np.minimum(du[pos_idx], cap_e)
+    contrib = coeffs[pos_idx] * eff_du
+    pos_must = must_mask[pos_idx]
+    card_bound = float(contrib[pos_must].sum()) if np.any(pos_must) else 0.0
+    if k_add > 0:
+        free_contrib = contrib[~pos_must]
+        if len(free_contrib) <= k_add:
+            card_bound += float(free_contrib.sum())
+        else:
+            part = np.partition(free_contrib, len(free_contrib) - k_add)
+            card_bound += float(part[-k_add:].sum())
+
+    # 2. Exposure-only valid upper bound (continuous fractional knapsack).
+    order = pos_idx[np.argsort(-coeffs[pos_idx])]
+    rem_e = float(cap_e)
+    exp_bound = 0.0
+    for idx in order:
+        if rem_e <= 0.0:
+            break
+        take = min(float(du[idx]), rem_e)
+        exp_bound += float(coeffs[idx]) * take
+        rem_e -= take
+
+    return min(card_bound, exp_bound)
 
 
 def _prune_dominated_active_candidates(
@@ -45,10 +100,11 @@ def _prune_dominated_active_candidates(
     The exact objective increase of holding j is:
       f(w) - f(w') = w_j * (Q_{AA,jj} w_j + 2 * sum_{i != j} Q_{AA,ji} w_i - mu_a[j] + entry_a[j]).
     Lower-bounding Q_{AA,jj} w_j via minima_a[j] (or upper_a[j] if Q_{AA,jj} < 0)
-    and 2 * sum_{i != j} Q_{AA,ji} w_i via the exact cardinality/exposure knapsack
-    over surviving active candidates proves f(w) > f(w') strictly whenever the
-    lower bound exceeds DOMINANCE_PRUNE_MARGIN > 0, certifying w_j = z_j = 0 in
-    every optimal portfolio without relaxation gap or preselection.
+    and 2 * sum_{i != j} Q_{AA,ji} w_i via the tighter of the provably valid
+    cardinality-only and exposure-only bounds over surviving active candidates
+    proves f(w) > f(w') strictly whenever the lower bound exceeds
+    DOMINANCE_PRUNE_MARGIN > 0, certifying w_j = z_j = 0 in every optimal
+    portfolio without relaxation gap or preselection.
     """
     m = len(mu_a)
     if m == 0:
@@ -65,29 +121,24 @@ def _prune_dominated_active_candidates(
         ua_s = upper_a[alive_idx]
         du_s = np.maximum(0.0, ua_s - la_s)
         base_e = float(la_s.sum())
-        must_k = int((la_s > WEIGHT_SUPPORT).sum())
+        must_mask = la_s > WEIGHT_SUPPORT
+        must_k = int(must_mask.sum())
         k_add = max(0, rem_k - 1 - must_k)
         pruned_any = False
-        idx_range = np.arange(k_alive)
         for loc, j in enumerate(alive_idx):
             if lower_a[j] > 0.0 or current_a[j] > 0.0 or neg_group_a[j]:
                 continue
-            cap_e = max(0.0, float(rem_exposure) - float(minima_a[j]) - base_e + float(tolerance))
+            cap_e = max(0.0, float(rem_exposure) - float(minima_a[j]) - base_e + 2.0 * float(tolerance))
             row = 2.0 * q_sub[loc]
             g_lo = float(row @ la_s) - float(row[loc] * la_s[loc])
-            neg_locs = np.flatnonzero((row < 0.0) & (idx_range != loc))
-            if len(neg_locs) and k_add > 0 and cap_e > 0.0:
-                rem_e, taken = cap_e, 0
-                for idx in neg_locs[np.argsort(row[neg_locs])]:
-                    if taken >= k_add or rem_e <= 0.0:
-                        break
-                    take = min(float(du_s[idx]), rem_e)
-                    g_lo += float(row[idx]) * take
-                    rem_e -= take
-                    if la_s[idx] <= WEIGHT_SUPPORT:
-                        taken += 1
+            neg_coeffs = -row
+            neg_coeffs[loc] = 0.0
+            g_lo -= _knapsack_linear_upper_bound(neg_coeffs, du_s, must_mask, cap_e, k_add)
             q_jj = float(q_sub[loc, loc])
-            diag_term = q_jj * (float(minima_a[j]) if q_jj >= 0.0 else float(upper_a[j]))
+            diag_term = q_jj * (
+                max(0.0, float(minima_a[j]) - float(tolerance))
+                if q_jj >= 0.0 else float(upper_a[j])
+            )
             marg_lb = diag_term + g_lo - float(mu_a[j]) + float(entry_a[j])
             if math.isfinite(marg_lb) and marg_lb > DOMINANCE_PRUNE_MARGIN:
                 alive[j] = False
@@ -155,6 +206,129 @@ def _extract_active_diagonal(q_active, *, max_iters=DIAGONAL_PEEL_MAX_ITERS, ste
     return np.maximum(0.0, d * (1.0 - 1e-9))
 
 
+def _dual_verified_lp_fix(
+    model, m, lower_a, minima_a, current_a, fixed_objective, best_value,
+    *, tolerance=1e-8, margin=LP_DUAL_FIX_MARGIN,
+):
+    """Exact zero-trust LP-duality reduced-cost fixing on the current outer approximation.
+
+    Solves the continuous LP relaxation (presolve=False) of the current valid outer
+    approximation, independently repairs any IEEE-754 rounding on unbounded-above
+    epigraph dual rows so strict dual feasibility holds (y_ub <= 0 and r_k >= 0 for
+    every column with ub_k = +inf), and directly evaluates the exact Lagrangian dual
+    lower bound D without trusting solver objective values. For any candidate j with
+    lower_a[j] == 0 and current_a[j] == 0, activating z_j = 1 enforces z_j >= 1,
+    w_j >= max(0, minima_a[j] - tolerance), and pos_j >= max(0, minima_a[j] - tolerance),
+    yielding the provably valid lower bound:
+      lb_on[j] = (D + max(0, r_{z_j}) + (max(0, r_{w_j}) + max(0, r_{pos_j})) * m_safe[j]) / 10000 + fixed_objective.
+    Any candidate with lb_on[j] > best_value + margin is mathematically certified to
+    have z_j = w_j = 0 in every optimal portfolio (within margin). Fail-closed: any
+    numerical or dual-feasibility anomaly returns all-True (zero candidates pruned).
+    """
+    keep = np.ones(m, dtype=bool)
+    if not math.isfinite(best_value) or m == 0:
+        return keep, math.inf
+    A = model['matrix'].tocsc()
+    lb_c, ub_c = model['lhs'], model['rhs']
+    eq_mask = np.isfinite(lb_c) & np.isfinite(ub_c) & (np.abs(ub_c - lb_c) <= 1e-12)
+    ub_mask = (~eq_mask) & np.isfinite(ub_c)
+    lb_mask = (~eq_mask) & np.isfinite(lb_c)
+    A_eq = A[eq_mask] if eq_mask.any() else None
+    b_eq = ub_c[eq_mask] if eq_mask.any() else None
+    A_ub_list, b_ub_list = [], []
+    if ub_mask.any():
+        A_ub_list.append(A[ub_mask])
+        b_ub_list.append(ub_c[ub_mask])
+    if lb_mask.any():
+        A_ub_list.append(-A[lb_mask])
+        b_ub_list.append(-lb_c[lb_mask])
+    A_ub = vstack(A_ub_list, format='csc') if A_ub_list else None
+    b_ub = np.concatenate(b_ub_list) if b_ub_list else None
+
+    c = np.asarray(model['objective'], float) * 10000.0
+    lb = np.asarray(model['bounds'].lb, float)
+    ub = np.asarray(model['bounds'].ub, float)
+    try:
+        lp = linprog(
+            c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
+            bounds=list(zip(lb, ub)), method='highs', options={'presolve': False},
+        )
+    except Exception:
+        return keep, math.inf
+    if not lp.success:
+        return keep, math.inf
+    y_ub = None
+    if A_ub is not None:
+        if lp.ineqlin is None or lp.ineqlin.marginals is None:
+            return keep, math.inf
+        y_ub = np.minimum(0.0, np.asarray(lp.ineqlin.marginals, float)).copy()
+        if not np.isfinite(y_ub).all():
+            return keep, math.inf
+    y_eq = None
+    if A_eq is not None:
+        if lp.eqlin is None or lp.eqlin.marginals is None:
+            return keep, math.inf
+        y_eq = np.asarray(lp.eqlin.marginals, float).copy()
+        if not np.isfinite(y_eq).all():
+            return keep, math.inf
+
+    # Repair tiny floating-point overshoot on disjoint epigraph cut rows (ub = +inf)
+    # so strict dual feasibility r_k >= 0 holds in IEEE-754 arithmetic.
+    if A_ub is not None:
+        r_chk = c - A_ub.T @ y_ub - (A_eq.T @ y_eq if A_eq is not None else 0.0)
+        inf_ub_cols = np.flatnonzero(~np.isfinite(ub) & (r_chk < 0.0))
+        if len(inf_ub_cols):
+            A_ub_csc = A_ub.tocsc()
+            for col in inf_ub_cols:
+                if c[col] <= 0.0:
+                    return keep, math.inf
+                start, end = A_ub_csc.indptr[col], A_ub_csc.indptr[col + 1]
+                rows = A_ub_csc.indices[start:end]
+                vals = A_ub_csc.data[start:end]
+                neg_m = vals < 0.0
+                if not np.any(neg_m):
+                    return keep, math.inf
+                pos_sum = float(np.dot(vals[neg_m], y_ub[rows[neg_m]]))
+                if pos_sum > c[col]:
+                    y_ub[rows[neg_m]] *= (c[col] / pos_sum) * (1.0 - 1e-10)
+
+    r = c.copy()
+    dual_const = 0.0
+    if A_ub is not None:
+        r = r - A_ub.T @ y_ub
+        dual_const += float(b_ub @ y_ub)
+    if A_eq is not None:
+        r = r - A_eq.T @ y_eq
+        dual_const += float(b_eq @ y_eq)
+
+    pos_r = r > 0.0
+    neg_r = r < 0.0
+    if np.any(pos_r & ~np.isfinite(lb)) or np.any(neg_r & ~np.isfinite(ub)):
+        return keep, math.inf
+
+    dual_obj = dual_const
+    if pos_r.any():
+        dual_obj += float(r[pos_r] @ lb[pos_r])
+    if neg_r.any():
+        dual_obj += float(r[neg_r] @ ub[neg_r])
+    if not math.isfinite(dual_obj):
+        return keep, math.inf
+
+    rc_w = np.maximum(0.0, r[:m])
+    rc_z = np.maximum(0.0, r[m:2 * m])
+    rc_pos = np.maximum(0.0, r[2 * m:3 * m])
+    m_safe = np.maximum(0.0, minima_a - float(tolerance))
+    lb_on = (dual_obj + rc_z + (rc_w + rc_pos) * m_safe) / 10000.0 + fixed_objective
+
+    eligible = (lower_a <= 0.0) & (current_a <= 0.0)
+    eff_margin = max(float(margin), 100.0 * float(tolerance))
+    prune = eligible & np.isfinite(lb_on) & (lb_on > best_value + eff_margin)
+    if not prune.any():
+        return keep, math.inf
+    keep = ~prune
+    return keep, float(np.min(lb_on[prune]))
+
+
 def _verify_diagonal_residual_psd(residual_eigenvalues):
     """Fail-closed PSD verification on Q_A - diag(d_A). Never fall back on violation."""
     if len(residual_eigenvalues):
@@ -171,34 +345,14 @@ def _tight_factor_bounds(factor, lower_a, upper_a, rem_exposure, rem_count_cap):
     base_e = float(lower_a.sum())
     cap_e = max(0.0, float(rem_exposure) - base_e)
     du = np.maximum(0.0, upper_a - lower_a)
-    k_add = max(0, int(rem_count_cap) - int((lower_a > WEIGHT_SUPPORT).sum()))
+    must_mask = lower_a > WEIGHT_SUPPORT
+    rem_k = int(math.ceil(float(rem_count_cap) - 1e-9))
+    k_add = max(0, rem_k - int(must_mask.sum()))
     for j in range(k):
         row = factor[j]
         base_val = float(row @ lower_a)
-        hi = base_val
-        pos_idx = np.flatnonzero(row > 0.0)
-        if len(pos_idx) and k_add > 0 and cap_e > 0.0:
-            rem_e, taken = cap_e, 0
-            for idx in pos_idx[np.argsort(-row[pos_idx])]:
-                if taken >= k_add or rem_e <= 0.0:
-                    break
-                take = min(float(du[idx]), rem_e)
-                hi += float(row[idx]) * take
-                rem_e -= take
-                if lower_a[idx] <= WEIGHT_SUPPORT:
-                    taken += 1
-        lo = base_val
-        neg_idx = np.flatnonzero(row < 0.0)
-        if len(neg_idx) and k_add > 0 and cap_e > 0.0:
-            rem_e, taken = cap_e, 0
-            for idx in neg_idx[np.argsort(row[neg_idx])]:
-                if taken >= k_add or rem_e <= 0.0:
-                    break
-                take = min(float(du[idx]), rem_e)
-                lo += float(row[idx]) * take
-                rem_e -= take
-                if lower_a[idx] <= WEIGHT_SUPPORT:
-                    taken += 1
+        hi = base_val + _knapsack_linear_upper_bound(row, du, must_mask, cap_e, k_add)
+        lo = base_val - _knapsack_linear_upper_bound(-row, du, must_mask, cap_e, k_add)
         pad = 1e-6 * max(1.0, hi - lo)
         y_low[j] = lo - pad
         y_high[j] = hi + pad
@@ -502,84 +656,101 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
     #   F'F:       leading eigen-directions of Q_AA - diag(d_A), lifted as y = F w_A with
     #              u_j >= y_j^2 bounded on the exact knapsack box [y_low, y_high].
     #   E:         PSD remainder, epigraph t >= w_A' E w_A by Kelley tangents.
-    d_active = _extract_active_diagonal(q_aa) if m else np.zeros(0, dtype=float)
-    residual = (0.5 * ((q_aa - np.diag(d_active)) + (q_aa - np.diag(d_active)).T)) if m else np.zeros((0, 0), dtype=float)
-    values, vectors = np.linalg.eigh(residual) if m else (np.zeros(0, dtype=float), np.zeros((0, 0), dtype=float))
-    _verify_diagonal_residual_psd(values)
-    by_size = np.argsort(-values)
-
-    # Reduced linear constraints on active variables [w_A, z_A, pos_A, neg_A, t].
     fixed_infeasible = (
         rem_exposure < -tolerance
         or rem_count_cap < -tolerance
         or rem_capital < -tolerance
     )
-    if m:
-        lower_a, upper_a, minima_a = lower[active_idx], upper[active_idx], minima[active_idx]
-        current_a = current[active_idx]
-        mu_a = mu[active_idx] - 2.0 * q_af_wf
-        entry_a = entry_costs[active_idx] + uncertainty[active_idx]
-        reduce_a = reduce_costs[active_idx] + uncertainty[active_idx]
-        buy_a, sell_a = buy_costs[active_idx], sell_costs[active_idx]
-        ident_a = eye(m, format='csc')
-        zero_a = csc_matrix((m, m))
-        col_a = csc_matrix((m, 1))
-        red_blocks = [
-            hstack([ident_a, -csc_matrix(np.diag(np.maximum(upper_a, 0.))), zero_a, zero_a, col_a]),
-            hstack([-ident_a, csc_matrix(np.diag(minima_a)), zero_a, zero_a, col_a]),
-            hstack([ident_a, zero_a, -ident_a, ident_a, col_a]),
-            csc_matrix(np.r_[np.ones(m), np.zeros(3*m+1)][None, :]),
-            csc_matrix(np.r_[np.zeros(m), np.ones(m), np.zeros(2*m+1)][None, :]),
-            csc_matrix(np.r_[np.ones(m), np.zeros(m), buy_a, sell_a, 0.][None, :]),
-        ]
-        red_lhs = np.r_[np.full(2*m, -np.inf), current_a, -np.inf, -np.inf, -np.inf]
-        red_rhs = np.r_[np.zeros(2*m), current_a, rem_exposure, rem_count_cap, rem_capital]
-        if membership_rows:
-            fixed_mem = selection[:, fixed_idx] @ fixed_z if len(fixed_idx) else np.zeros(len(membership_rows))
-            rem_mem = np.asarray(membership_limits, dtype=float) - fixed_mem
-            if (rem_mem < -tolerance).any():
-                fixed_infeasible = True
-            sel_a = selection[:, active_idx]
-            row_nnz = np.asarray(sel_a.sum(axis=1)).ravel()
-            keep_mem = np.flatnonzero(row_nnz > rem_mem + 1e-9)
-            if len(keep_mem):
-                red_blocks.append(hstack([csc_matrix((len(keep_mem), m)), sel_a[keep_mem],
-                                          csc_matrix((len(keep_mem), 2*m+1))]))
-                red_lhs = np.r_[red_lhs, np.full(len(keep_mem), -np.inf)]
-                red_rhs = np.r_[red_rhs, rem_mem[keep_mem]]
-        if group_rows:
-            g_vecs = []
-            g_caps = []
-            for vec, cap in group_rows:
-                rem_cap = float(cap) - (float(vec[fixed_idx] @ fixed_w) if len(fixed_idx) else 0.)
-                va = vec[active_idx]
-                if np.any(va != 0.):
-                    max_lhs = float(np.maximum(va, 0.) @ upper_a + np.minimum(va, 0.) @ lower_a)
-                    if max_lhs > rem_cap - 1e-12:
-                        g_vecs.append(va)
-                        g_caps.append(rem_cap)
-                elif rem_cap < -tolerance:
+    sub = {}
+
+    def prepare_active_subspace():
+        nonlocal fixed_infeasible
+        d_act = _extract_active_diagonal(q_aa) if m else np.zeros(0, dtype=float)
+        res_mat = (0.5 * ((q_aa - np.diag(d_act)) + (q_aa - np.diag(d_act)).T)) if m else np.zeros((0, 0), dtype=float)
+        vals, vecs = np.linalg.eigh(res_mat) if m else (np.zeros(0, dtype=float), np.zeros((0, 0), dtype=float))
+        _verify_diagonal_residual_psd(vals)
+        order = np.argsort(-vals)
+        if m:
+            la, ua, ma = lower[active_idx], upper[active_idx], minima[active_idx]
+            ca = current[active_idx]
+            mua = mu[active_idx] - 2.0 * q_af_wf
+            enta = entry_costs[active_idx] + uncertainty[active_idx]
+            reda = reduce_costs[active_idx] + uncertainty[active_idx]
+            buya, sella = buy_costs[active_idx], sell_costs[active_idx]
+            ident_a = eye(m, format='csc')
+            zero_a = csc_matrix((m, m))
+            col_a = csc_matrix((m, 1))
+            red_blocks = [
+                hstack([ident_a, -csc_matrix(np.diag(np.maximum(ua, 0.))), zero_a, zero_a, col_a]),
+                hstack([-ident_a, csc_matrix(np.diag(ma)), zero_a, zero_a, col_a]),
+                hstack([ident_a, zero_a, -ident_a, ident_a, col_a]),
+                csc_matrix(np.r_[np.ones(m), np.zeros(3*m+1)][None, :]),
+                csc_matrix(np.r_[np.zeros(m), np.ones(m), np.zeros(2*m+1)][None, :]),
+                csc_matrix(np.r_[np.ones(m), np.zeros(m), buya, sella, 0.][None, :]),
+            ]
+            rlhs = np.r_[np.full(2*m, -np.inf), ca, -np.inf, -np.inf, -np.inf]
+            rrhs = np.r_[np.zeros(2*m), ca, rem_exposure, rem_count_cap, rem_capital]
+            if membership_rows:
+                fixed_mem = selection[:, fixed_idx] @ fixed_z if len(fixed_idx) else np.zeros(len(membership_rows))
+                rem_mem = np.asarray(membership_limits, dtype=float) - fixed_mem
+                if (rem_mem < -tolerance).any():
                     fixed_infeasible = True
-            if g_vecs:
-                g_mat = csc_matrix(np.asarray(g_vecs, dtype=float))
-                red_blocks.append(hstack([g_mat, csc_matrix((len(g_vecs), 3*m+1))]))
-                red_lhs = np.r_[red_lhs, np.full(len(g_vecs), -np.inf)]
-                red_rhs = np.r_[red_rhs, np.asarray(g_caps, dtype=float)]
-        red_matrix = vstack(red_blocks, format='csc')
-    else:
-        if membership_rows and (selection[:, fixed_idx] @ fixed_z > np.asarray(membership_limits, dtype=float) + tolerance).any():
-            fixed_infeasible = True
-        if any(float(vec @ fixed_full) > float(cap) + tolerance for vec, cap in group_rows):
-            fixed_infeasible = True
-        lower_a = upper_a = minima_a = current_a = mu_a = entry_a = reduce_a = np.zeros(0, dtype=float)
-        red_matrix = csc_matrix([[1.0]])
-        red_lhs = np.array([0.0])
-        red_rhs = np.array([np.inf])
+                sel_a = selection[:, active_idx]
+                row_nnz = np.asarray(sel_a.sum(axis=1)).ravel()
+                keep_mem = np.flatnonzero(row_nnz > rem_mem + 1e-9)
+                if len(keep_mem):
+                    red_blocks.append(hstack([csc_matrix((len(keep_mem), m)), sel_a[keep_mem],
+                                              csc_matrix((len(keep_mem), 2*m+1))]))
+                    rlhs = np.r_[rlhs, np.full(len(keep_mem), -np.inf)]
+                    rrhs = np.r_[rrhs, rem_mem[keep_mem]]
+            if group_rows:
+                g_vecs = []
+                g_caps = []
+                for vec, cap in group_rows:
+                    rem_cap = float(cap) - (float(vec[fixed_idx] @ fixed_w) if len(fixed_idx) else 0.)
+                    va = vec[active_idx]
+                    if np.any(va != 0.):
+                        max_lhs = float(np.maximum(va, 0.) @ ua + np.minimum(va, 0.) @ la)
+                        if max_lhs > rem_cap - 1e-12:
+                            g_vecs.append(va)
+                            g_caps.append(rem_cap)
+                    elif rem_cap < -tolerance:
+                        fixed_infeasible = True
+                if g_vecs:
+                    g_mat = csc_matrix(np.asarray(g_vecs, dtype=float))
+                    red_blocks.append(hstack([g_mat, csc_matrix((len(g_vecs), 3*m+1))]))
+                    rlhs = np.r_[rlhs, np.full(len(g_vecs), -np.inf)]
+                    rrhs = np.r_[rrhs, np.asarray(g_caps, dtype=float)]
+            rmat = vstack(red_blocks, format='csc')
+        else:
+            if membership_rows and (selection[:, fixed_idx] @ fixed_z > np.asarray(membership_limits, dtype=float) + tolerance).any():
+                fixed_infeasible = True
+            if any(float(vec @ fixed_full) > float(cap) + tolerance for vec, cap in group_rows):
+                fixed_infeasible = True
+            la = ua = ma = ca = mua = enta = reda = np.zeros(0, dtype=float)
+            rmat = csc_matrix([[1.0]])
+            rlhs = np.array([0.0])
+            rrhs = np.array([np.inf])
+        sub.update(
+            d_active=d_act, residual=res_mat, values=vals, vectors=vecs, by_size=order,
+            lower_a=la, upper_a=ua, minima_a=ma, current_a=ca, mu_a=mua,
+            entry_a=enta, reduce_a=reda, red_matrix=rmat, red_lhs=rlhs, red_rhs=rrhs,
+        )
+
+    prepare_active_subspace()
 
     deadline = time.monotonic() + time_limit
     model = {}
 
     def build(rank, *, min_eig=0.):
+        d_active = sub['d_active']
+        residual = sub['residual']
+        values = sub['values']
+        vectors = sub['vectors']
+        by_size = sub['by_size']
+        lower_a, upper_a, minima_a = sub['lower_a'], sub['upper_a'], sub['minima_a']
+        mu_a, entry_a, reduce_a = sub['mu_a'], sub['entry_a'], sub['reduce_a']
+        red_matrix, red_lhs, red_rhs = sub['red_matrix'], sub['red_lhs'], sub['red_rhs']
         leading = by_size[:rank]
         leading = leading[values[leading] > min_eig] if len(leading) else leading
         factor = (vectors[:, leading]*np.sqrt(values[leading])).T if len(leading) else np.zeros((0, m), dtype=float)
@@ -627,6 +798,7 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
 
     def perspective_cuts(points):
         # d_i*(2a*w_i - a^2*z_i) - s_i <= 0
+        d_active = sub['d_active']
         rr, cc, vv = [], [], []
         row = 0
         for i, a in points:
@@ -648,6 +820,7 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
     def cuts_at(points):
         if not m:
             return
+        d_active = sub['d_active']
         rest = model['rest']
         for point in points:
             # 2(E c)'w_A - t <= c'Ec
@@ -673,6 +846,38 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
     build(0)
     seen = []
     best, best_value, global_lower, rounds, verifications, lift_stage = None, math.inf, -math.inf, 0, 0, 0
+    fix_bound = math.inf
+    lp_fixed_pre_lift = False
+
+    def try_lp_dual_fix():
+        nonlocal active_idx, fixed_idx, m, fixed_w, fixed_z, fixed_pos, fixed_neg
+        nonlocal q_aa, q_af_wf, seen, fix_bound
+        if best is None or m < LP_DUAL_FIX_MIN_ACTIVE:
+            return False
+        keep, min_pruned_lb = _dual_verified_lp_fix(
+            model, m, sub['lower_a'], sub['minima_a'], sub['current_a'],
+            fixed_objective, best_value, tolerance=tolerance,
+        )
+        n_pruned = int((~keep).sum())
+        if n_pruned < LP_DUAL_FIX_MIN_PRUNED or int(keep.sum()) < 1:
+            return False
+        if np.any(~keep & (best[active_idx] > WEIGHT_SUPPORT)):
+            raise ValueError('l4_portfolio_invalid_bound')
+        pruned_idx = active_idx[~keep]
+        active_idx = active_idx[keep]
+        fixed_idx = np.sort(np.r_[fixed_idx, pruned_idx])
+        m = len(active_idx)
+        fixed_w = lower[fixed_idx]
+        fixed_z = (fixed_w > WEIGHT_SUPPORT).astype(float)
+        fixed_pos = np.maximum(fixed_w - current[fixed_idx], 0.)
+        fixed_neg = np.maximum(current[fixed_idx] - fixed_w, 0.)
+        q_aa = q_aa[np.ix_(keep, keep)]
+        q_af_wf = q_af_wf[keep]
+        seen = [p[keep] for p in seen]
+        fix_bound = min(fix_bound, min_pruned_lb)
+        prepare_active_subspace()
+        return True
+
     if not m and not fixed_infeasible:
         candidate = fixed_full.copy()
         active = candidate > WEIGHT_SUPPORT
@@ -688,16 +893,28 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
             value = float(candidate @ q @ candidate - mu @ candidate + entry_costs@positive + reduce_costs@negative+uncertainty@(positive+negative))
             best, best_value, global_lower = candidate, value, value
     while m and not fixed_infeasible and time.monotonic() < deadline:
+        if lift_stage == 0 and not lp_fixed_pre_lift and rounds >= LP_DUAL_FIX_ROUND and rounds < LIFT_AFTER_ROUNDS:
+            lp_fixed_pre_lift = True
+            if try_lp_dual_fix():
+                build(0)
+                cuts_at(seen)
         if lift_stage == 0 and rounds >= LIFT_AFTER_ROUNDS and FACTOR_RANK > 0 and m:
+            try_lp_dual_fix()
             lift_stage = 1
             build(FACTOR_RANK)
             cuts_at(seen)
         elif (lift_stage == 1 and rounds >= SECOND_LIFT_AFTER_ROUNDS and FACTOR_RANK > 0
               and SECOND_FACTOR_RANK > FACTOR_RANK and m > FACTOR_RANK
-              and float(values[by_size[FACTOR_RANK]]) > 1e-9 * max(1.0, float(values[by_size[0]]))):
-            lift_stage = 2
-            build(SECOND_FACTOR_RANK, min_eig=1e-9 * max(1.0, float(values[by_size[0]])))
-            cuts_at(seen)
+              and float(sub['values'][sub['by_size'][FACTOR_RANK]]) > 1e-9 * max(1.0, float(sub['values'][sub['by_size'][0]]))):
+            try_lp_dual_fix()
+            if m > FACTOR_RANK and float(sub['values'][sub['by_size'][FACTOR_RANK]]) > 1e-9 * max(1.0, float(sub['values'][sub['by_size'][0]])):
+                lift_stage = 2
+                build(SECOND_FACTOR_RANK, min_eig=1e-9 * max(1.0, float(sub['values'][sub['by_size'][0]])))
+                cuts_at(seen)
+            else:
+                lift_stage = 2
+                build(FACTOR_RANK)
+                cuts_at(seen)
         result = solve(True)
         rounds += 1
         if result.x is None:
@@ -735,7 +952,8 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
             # smaller of the two is kept, so one wrong solve cannot.
             verifications += 1
             bound = min(bound, dual_bound(solve(False)))
-            global_lower = max(global_lower, bound)
+            eff_bound = min(bound, fix_bound) if bound <= best_value + tolerance else bound
+            global_lower = max(global_lower, eff_bound)
             if best_value - global_lower <= tolerance:
                 break
         cand_a = candidate[active_idx] if m else np.zeros(0, dtype=float)

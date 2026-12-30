@@ -4,7 +4,9 @@ fail-closed PSD verification, and edge-case parity tests for l4_portfolio.alloca
 Synthetic instances only (zero production tickers or sealed-period returns).
 """
 from itertools import combinations
+import ast
 import inspect
+from pathlib import Path
 import numpy as np
 import pytest
 from scipy.optimize import Bounds, LinearConstraint, minimize
@@ -529,3 +531,290 @@ def test_dominance_pruning_and_redundant_rows_on_large_pool_with_locked_holdings
     assert pruned['proof']['within_tolerance']
     assert pruned['proof']['objective_utility'] == pytest.approx(unpruned['proof']['objective_utility'], abs=1e-8)
     assert pruned['weights'] == pytest.approx(unpruned['weights'], abs=1e-5)
+
+
+def _heterogeneous_cap_repro_case(held: bool):
+    """Exact CR r2 repro: heterogeneous per-stock caps where unit-cost greedy overestimates bound."""
+    n = 65
+    symbols = ['J', 'A', 'B'] + [f'P{i}' for i in range(62)]
+    cov = np.eye(n) * 0.0025
+    cov[0, 1] = cov[1, 0] = -0.00165
+    cov[0, 2] = cov[2, 0] = -0.00160
+    cov[1, 2] = cov[2, 1] = 0.00110
+    mu = np.full(n, -0.01)
+    mu[:3] = (0.0010, 0.0005, 0.010)
+    cur = np.zeros(n)
+    kw = dict(
+        symbols=symbols, expected_gross=mu, covariance=cov, current_weights=cur,
+        exposure_cap=0.45, name_cap=0.15, min_weight=0.03, max_positions=2,
+        buy_cost=0.0014, sell_cost=0.0044, risk_aversion=2.0,
+    )
+    if held:
+        cur[1] = 0.04
+        mu[1] = -0.02
+        kw['forbidden_buys'] = ['A']
+    else:
+        kw['name_caps'] = {'A': 0.03}
+    return kw
+
+
+@pytest.mark.parametrize('held', [False, True])
+def test_heterogeneous_caps_pruned_equals_unpruned(monkeypatch, held):
+    """CR r2 repro #1/#2: heterogeneous name caps and held forbidden_buys never mis-prune optimal J."""
+    pruned = l4_portfolio.allocate(**_heterogeneous_cap_repro_case(held))
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 10**9)
+    unpruned = l4_portfolio.allocate(**_heterogeneous_cap_repro_case(held))
+    assert abs(pruned['proof']['objective_utility'] - unpruned['proof']['objective_utility']) <= 2e-8
+    assert unpruned['weights']['J'] > 0.03 and pruned['weights']['J'] > 0.03
+
+
+def test_factor_box_contains_every_feasible_point():
+    """CR r2 repro #3: _tight_factor_bounds must enclose all feasible points under unequal caps."""
+    f = np.array([[1.0, 0.9], [-1.0, -0.9]])
+    u = np.array([0.03, 0.15])
+    lo, hi = l4_portfolio._tight_factor_bounds(f, np.zeros(2), u, 0.45, 1)
+    y = f @ np.array([0.0, 0.15])
+    assert (y <= hi).all() and (y >= lo).all()
+    assert hi[0] == pytest.approx(0.135, abs=1e-4)
+    assert lo[1] == pytest.approx(-0.135, abs=1e-4)
+
+
+def test_randomized_heterogeneous_caps_pruned_lifted_fixed_matches_exact_reference(monkeypatch):
+    """CR r2 Required #3: 120 seeded small-scale cases with unequal caps, pruning threshold=1,
+    lifting on round 1, and LP dual fixing active, vs unpruned + unlifted + unfixed exact reference."""
+    rng = np.random.default_rng(20261230)
+    for case_id in range(120):
+        n = int(rng.integers(5, 9))
+        k_fac = int(rng.integers(2, 5))
+        loadings = rng.normal(0.0, 0.045, (k_fac, n))
+        idio = rng.uniform(0.001, 0.006, n)
+        cov = loadings.T @ loadings + np.diag(idio)
+        cov = 0.5 * (cov + cov.T)
+        mu = rng.normal(0.002, 0.015, n)
+        syms = [f'R{i}' for i in range(n)]
+        name_cap = float(rng.choice([0.15, 0.20, 0.25]))
+        min_weight = 0.03
+        exposure_cap = float(rng.choice([0.30, 0.45, 0.60]))
+        max_positions = int(rng.integers(2, min(n, 5) + 1))
+        risk_aversion = float(rng.choice([2.0, 8.0, 32.0, 75.0]))
+
+        # Heterogeneous per-stock caps via name_caps and held forbidden_buys / locked_symbols
+        cur = np.zeros(n)
+        name_caps = {}
+        forbidden = []
+        locked = []
+        n_capped = int(rng.integers(1, max(2, n // 2)))
+        for idx in rng.choice(n, n_capped, replace=False):
+            name_caps[syms[idx]] = float(rng.uniform(min_weight, name_cap))
+        if case_id % 3 == 0:
+            held_idx = int(rng.integers(0, n))
+            cur[held_idx] = float(rng.uniform(min_weight, name_caps.get(syms[held_idx], name_cap)))
+            forbidden.append(syms[held_idx])
+        elif case_id % 5 == 0:
+            lk_idx = int(rng.integers(0, n))
+            cur[lk_idx] = float(rng.uniform(min_weight, min(0.10, name_caps.get(syms[lk_idx], name_cap))))
+            locked.append(syms[lk_idx])
+
+        kw = dict(
+            symbols=syms, expected_gross=mu.tolist(), covariance=cov,
+            current_weights=cur.tolist(), exposure_cap=exposure_cap,
+            name_cap=name_cap, min_weight=min_weight, max_positions=max_positions,
+            buy_cost=0.0014, sell_cost=0.0044, risk_aversion=risk_aversion,
+            name_caps=name_caps, forbidden_buys=forbidden, locked_symbols=locked,
+        )
+
+        # Full optimization stack active immediately
+        monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 1)
+        monkeypatch.setattr(l4_portfolio, 'LIFT_AFTER_ROUNDS', 1)
+        monkeypatch.setattr(l4_portfolio, 'LP_DUAL_FIX_MIN_ACTIVE', 4)
+        monkeypatch.setattr(l4_portfolio, 'LP_DUAL_FIX_ROUND', 1)
+        monkeypatch.setattr(l4_portfolio, 'LP_DUAL_FIX_MIN_PRUNED', 1)
+        got = l4_portfolio.allocate(**kw)
+
+        # Unpruned + unlifted + unfixed exact reference
+        monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 10**9)
+        monkeypatch.setattr(l4_portfolio, 'LIFT_AFTER_ROUNDS', 10**9)
+        monkeypatch.setattr(l4_portfolio, 'LP_DUAL_FIX_MIN_ACTIVE', 10**9)
+        ref = l4_portfolio.allocate(**kw)
+
+        assert got['proof']['within_tolerance'], f'case {case_id} not certified'
+        assert abs(got['proof']['objective_utility'] - ref['proof']['objective_utility']) <= 2e-8, (
+            f'case {case_id} objective mismatch: {got["proof"]["objective_utility"]} vs {ref["proof"]["objective_utility"]}'
+        )
+
+
+def test_dominance_pruning_mutation_guards_margin_companions_diag_and_exposure(monkeypatch):
+    """CR r2 Required #3: directly guard against mutations p1 (negative margin),
+    p6 (missing 1 companion), p7 (diagonal using upper_a), and p10 (exposure slack halved)."""
+    # p1 guard: margin must be strictly positive, and a slightly negative marg_lb (-5e-4) must survive.
+    assert l4_portfolio.DOMINANCE_PRUNE_MARGIN > 0.0
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 1)
+
+    cov_p1 = np.eye(3) * 0.001
+    # For J0 at w=0.03, Q_00*0.03 = 2*0.001*0.03 = 6e-5; entry=0.0014; mu=0.00196 => marg_lb = -5e-4 < 0
+    kw_p1 = dict(
+        symbols=['J0', 'P1', 'P2'],
+        expected_gross=[0.00196, -0.02, -0.02],
+        covariance=cov_p1, current_weights=[0.0, 0.0, 0.0],
+        exposure_cap=0.45, name_cap=0.15, min_weight=0.03, max_positions=2,
+        buy_cost=0.0014, sell_cost=0.0044, risk_aversion=2.0,
+    )
+    res_p1 = l4_portfolio.allocate(**kw_p1)
+    assert res_p1['weights']['J0'] >= 0.03 - 1e-6
+
+    # p6 guard (missing 1 companion): max_positions=3 so J needs BOTH A and B (2 companions!)
+    cov_p6 = np.eye(5) * 0.01
+    cov_p6[0, 1] = cov_p6[1, 0] = -0.0065
+    cov_p6[0, 2] = cov_p6[2, 0] = -0.0065
+    cov_p6[1, 2] = cov_p6[2, 1] = 0.0020
+    assert float(np.linalg.eigvalsh(cov_p6)[0]) > 0.0
+    # At ra=10, Q=10*cov: Q_00*0.03=0.003, entry=0.0014, mu_0=-0.015 => diag+entry-mu = +0.0194.
+    # Each companion gives 2*(-0.065)*0.15 = -0.0195? Wait: tune so 1 companion gives -0.013 (>0 -> pruned if p6!)
+    # while 2 companions give -0.026 (<0 -> survives!).
+    # 2 * Q_01 * 0.10 = 2 * (-0.065) * 0.10 = -0.0130. With mu_0 = -0.014, diag+entry-mu = 0.003+0.0014+0.014 = +0.0184.
+    # 1 companion: +0.0184 - 0.0130 = +0.0054 > 0 (pruned under p6!). 2 companions: +0.0184 - 0.0260 = -0.0076 < 0 (survives!).
+    kw_p6 = dict(
+        symbols=['J', 'A', 'B', 'P1', 'P2'],
+        expected_gross=[-0.014, 0.20, 0.20, -0.05, -0.05],
+        covariance=cov_p6, current_weights=[0.0] * 5,
+        exposure_cap=0.50, name_cap=0.10, min_weight=0.03, max_positions=3,
+        buy_cost=0.0014, sell_cost=0.0044, risk_aversion=10.0,
+    )
+    alive_p6 = l4_portfolio._prune_dominated_active_candidates(
+        cov_p6 * 10.0, np.asarray(kw_p6['expected_gross'], float), np.full(5, 0.0014),
+        np.zeros(5), np.full(5, 0.10), np.full(5, 0.03), np.zeros(5),
+        0.50, 3, np.zeros(5, dtype=bool),
+    )
+    assert alive_p6[0], 'p6 guard: J needing 2 companions must survive pruning'
+    res_p6 = l4_portfolio.allocate(**kw_p6)
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 10**9)
+    ref_p6 = l4_portfolio.allocate(**kw_p6)
+    assert ref_p6['weights']['J'] >= 0.03 - 1e-6
+    assert abs(res_p6['proof']['objective_utility'] - ref_p6['proof']['objective_utility']) <= 2e-8
+
+    # p7 guard (diagonal using upper_a instead of minima_a):
+    # At ra=50, Q_00 = 50*0.02 = 1.0. minima=0.03 => Q_00*0.03 = 0.030; upper=0.20 => Q_00*0.20 = 0.200.
+    # With mu_0 = 0.05, entry = 0.0014: true marg_lb = 0.030 + 0.0014 - 0.05 = -0.0186 < 0 (optimal at w~0.03!),
+    # whereas buggy upper_a gives 0.200 + 0.0014 - 0.05 = +0.1514 > 0 (falsely prunes J!).
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 1)
+    cov_p7 = np.eye(4) * 0.02
+    kw_p7 = dict(
+        symbols=['J', 'P1', 'P2', 'P3'],
+        expected_gross=[0.05, -0.02, -0.02, -0.02],
+        covariance=cov_p7, current_weights=[0.0] * 4,
+        exposure_cap=0.50, name_cap=0.20, min_weight=0.03, max_positions=2,
+        buy_cost=0.0014, sell_cost=0.0044, risk_aversion=50.0,
+    )
+    res_p7 = l4_portfolio.allocate(**kw_p7)
+    assert res_p7['weights']['J'] >= 0.03 - 1e-6
+
+    # p10 guard (exposure slack halved):
+    # exposure_cap=0.60, name_cap=0.55, minima=0.03, max_positions=2.
+    # Companion A can take up to min(0.55, 0.60 - 0.03) = 0.55 (true cap_e=0.57),
+    # whereas halved slack gives 0.5*0.60 - 0.03 = 0.27.
+    # At ra=10, Q_00=0.10, Q_01=-0.08 => diag+entry-mu = 0.003 + 0.0014 + 0.06 = 0.0644.
+    # True 1 companion: 2*(-0.08)*0.55 = -0.088 => marg_lb = -0.0236 < 0 (survives and wins!).
+    # Halved slack: 2*(-0.08)*0.27 = -0.0432 => marg_lb = +0.0212 > 0 (falsely prunes J!).
+    cov_p10 = np.eye(4) * 0.01
+    cov_p10[0, 1] = cov_p10[1, 0] = -0.008
+    assert float(np.linalg.eigvalsh(cov_p10)[0]) > 0.0
+    kw_p10 = dict(
+        symbols=['J', 'A', 'P1', 'P2'],
+        expected_gross=[-0.06, 0.25, -0.05, -0.05],
+        covariance=cov_p10, current_weights=[0.0] * 4,
+        exposure_cap=0.60, name_cap=0.55, min_weight=0.03, max_positions=2,
+        buy_cost=0.0014, sell_cost=0.0044, risk_aversion=10.0,
+    )
+    res_p10 = l4_portfolio.allocate(**kw_p10)
+    monkeypatch.setattr(l4_portfolio, 'DOMINANCE_PRUNE_MIN_ACTIVE', 10**9)
+    ref_p10 = l4_portfolio.allocate(**kw_p10)
+    assert ref_p10['weights']['J'] >= 0.03 - 1e-6
+    assert abs(res_p10['proof']['objective_utility'] - ref_p10['proof']['objective_utility']) <= 2e-8
+
+
+def test_large_pool_pruning_reduces_active_candidate_count_deterministically(monkeypatch):
+    """CR r2 Required #3 (p11 guard): verify large-pool dominance pruning genuinely shrinks
+    active candidate count before diagonal extraction (asserts count, NOT wall-clock seconds)."""
+    rng = np.random.default_rng(10373)
+    n = 120
+    loadings = rng.uniform(0.015, 0.035, (2, n))
+    cov = loadings.T @ loadings + np.diag(rng.uniform(0.003, 0.006, n))
+    cov = 0.5 * (cov + cov.T)
+    mu = np.concatenate([rng.uniform(0.010, 0.025, 15), rng.uniform(-0.015, -0.003, n - 15)])
+    syms = [f'M{i:03d}' for i in range(n)]
+    kw = dict(
+        symbols=syms, expected_gross=mu.tolist(), covariance=cov,
+        current_weights=[0.0] * n, exposure_cap=0.50, name_cap=0.15,
+        min_weight=0.03, max_positions=5, buy_cost=0.001425, sell_cost=0.004425,
+        risk_aversion=8.0,
+    )
+
+    seen_active_sizes = []
+    orig_extract = l4_portfolio._extract_active_diagonal
+
+    def spy_extract(q_active, *args, **kwargs):
+        seen_active_sizes.append(int(q_active.shape[0]))
+        return orig_extract(q_active, *args, **kwargs)
+
+    monkeypatch.setattr(l4_portfolio, '_extract_active_diagonal', spy_extract)
+    res = l4_portfolio.allocate(**kw)
+    assert res['proof']['within_tolerance']
+    assert len(seen_active_sizes) >= 1
+    assert seen_active_sizes[0] < 30, (
+        f'Expected dominance pruning to shrink active candidates from {n} to <30, got {seen_active_sizes[0]}'
+    )
+
+
+def test_lp_dual_fixing_shrinks_positive_alpha_pool_with_exact_parity(monkeypatch):
+    """Verify zero-trust LP dual fixing shrinks active candidates on a positive-mu pool
+    while matching the unfixed exact reference within tolerance."""
+    rng = np.random.default_rng(10374)
+    n = 75
+    f = rng.normal(0.0, 0.025, (4, n))
+    cov = f.T @ f + np.diag(rng.uniform(0.003, 0.007, n))
+    cov = 0.5 * (cov + cov.T)
+    mu = rng.normal(0.005, 0.009, n)
+    kw = dict(
+        symbols=[f'D{i:03d}' for i in range(n)], expected_gross=mu.tolist(), covariance=cov,
+        current_weights=[0.0] * n, exposure_cap=0.60, name_cap=0.15,
+        min_weight=0.03, max_positions=6, buy_cost=0.001425, sell_cost=0.004425,
+        risk_aversion=75.0,
+    )
+
+    sizes = []
+    orig_extract = l4_portfolio._extract_active_diagonal
+
+    def spy_extract(q_active, *args, **kwargs):
+        sizes.append(int(q_active.shape[0]))
+        return orig_extract(q_active, *args, **kwargs)
+
+    monkeypatch.setattr(l4_portfolio, '_extract_active_diagonal', spy_extract)
+    got = l4_portfolio.allocate(**kw)
+    assert got['proof']['within_tolerance']
+    assert len(sizes) >= 2 and sizes[-1] < sizes[0], (
+        f'Expected LP dual fixing to shrink active pool after initial peel, got {sizes}'
+    )
+
+    monkeypatch.setattr(l4_portfolio, '_extract_active_diagonal', orig_extract)
+    monkeypatch.setattr(l4_portfolio, 'LP_DUAL_FIX_MIN_ACTIVE', 10**9)
+    ref = l4_portfolio.allocate(**kw)
+    assert abs(got['proof']['objective_utility'] - ref['proof']['objective_utility']) <= 2e-8
+
+
+def test_r1_solve_time_certified_capability_marker_contract():
+    """CR r2 Required #5 & SA Ruling #1: verify top-level bool True marker matching PR #1012 r4."""
+    assert getattr(l4_portfolio, 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1', None) is True
+
+    # Mirror tools/activate_l4_policy.py:controller_portfolio_has_r1_solver_fix AST contract.
+    src_path = Path(l4_portfolio.__file__)
+    tree = ast.parse(src_path.read_text(encoding='utf-8'))
+    marker_value = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1':
+                    marker_value = node.value.value if isinstance(node.value, ast.Constant) else None
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1':
+                marker_value = node.value.value if isinstance(node.value, ast.Constant) else None
+    assert marker_value is True

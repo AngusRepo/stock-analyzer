@@ -54,8 +54,25 @@ PR996_AND_PR1003_TRADING_CONFIG_TS = PR1003_TRADING_CONFIG_TS.replace(
 )
 
 
-def _enable_worker_health(monkeypatch, tool, *, live_sha='a' * 40, ts_text=PR1003_TRADING_CONFIG_TS):
-    """Wrap mocked runtime_context.request to serve /api/health and stub git show for the mocked live SHA."""
+_BASE_PORTFOLIO_PY = (REPO / 'ml-controller/services/l4_portfolio.py').read_text(encoding='utf-8')
+UNFIXED_PORTFOLIO_PY = re.sub(
+    r'^\s*L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1\b.*$',
+    '',
+    _BASE_PORTFOLIO_PY,
+    flags=re.M,
+)
+PR1016_CERTIFIED_PORTFOLIO_PY = UNFIXED_PORTFOLIO_PY + '\nL4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n'
+
+
+def _enable_worker_health(
+    monkeypatch,
+    tool,
+    *,
+    live_sha='a' * 40,
+    ts_text=PR1003_TRADING_CONFIG_TS,
+    portfolio_py=PR1016_CERTIFIED_PORTFOLIO_PY,
+):
+    """Wrap mocked runtime_context.request to serve /api/health and stub git show for mocked Worker & controller SHAs."""
     orig_request = sys.modules['runtime_context'].request
 
     def wrapped_request(url, *, method='GET', body=None, headers=None, timeout=120):
@@ -65,6 +82,7 @@ def _enable_worker_health(monkeypatch, tool, *, live_sha='a' * 40, ts_text=PR100
 
     sys.modules['runtime_context'].request = wrapped_request
     monkeypatch.setattr(tool, 'read_worker_trading_config_at_sha', lambda sha, repo=REPO: ts_text)
+    monkeypatch.setattr(tool, 'read_controller_portfolio_at_sha', lambda sha, repo=REPO: portfolio_py)
 
 from services.l4_distribution_runtime import distribution_policy_identity
 from services.l4_policy_activation import (
@@ -830,7 +848,7 @@ def test_sa1_activate_chain_rollback_failure_exits_nonzero_and_reports_exact_sto
     from urllib.parse import unquote
 
     auth = 'Wei 1/11 cutover chain'
-    world, _ = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
     orig_request = sys.modules['runtime_context'].request
     p1_cfg = world.states[1]['trading:config']
     p2_cfg = world.states[2]['trading:config']
@@ -840,11 +858,11 @@ def test_sa1_activate_chain_rollback_failure_exits_nonzero_and_reports_exact_sto
     def failing_request(url, *, method='GET', body=None, headers=None, timeout=120):
         if method == 'PUT' and '/values/' in url:
             key = unquote(url.split('/values/')[1].split('?')[0])
-            # Step 3 write fails; rollback P3->P2 succeeds (still at P2); rollback P2->P1 fails -> stopped_at=P2!
+            # Step 3 write fails; rollback P3->P2 succeeds (still at P2); KV PUT stays down from P2->P1 onwards -> stopped_at=P2!
             if key == 'trading:config' and body == p3_cfg and not failed_p3_once['done']:
                 failed_p3_once['done'] = True
                 return {'http_status': 500, 'body': {'success': False}}
-            if key == 'trading:config' and body == p1_cfg and failed_p3_once['done']:
+            if key == 'trading:config' and body in (p1_cfg, raw) and failed_p3_once['done']:
                 return {'http_status': 500, 'body': {'success': False}}
         return orig_request(url, method=method, body=body, headers=headers, timeout=timeout)
 
@@ -949,6 +967,10 @@ def test_sa1_and_sa3_command_help_documents_fixed_111_order_and_115_delisting_pl
     assert '--remove-covariance-estimator' in help_text
     assert 'activate-chain' in help_text
     assert '--authorization' in help_text
+    assert 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1' in help_text
+    assert 'PR #1016' in help_text
+    assert 'already_at_target' in help_text
+    assert help_text.index('0. Precondition') < help_text.index('1. Run monthly model cutover')
 
 
 # --- SA #4: Live Worker config validator guardrail (covariance_estimator) --------------------------
@@ -1112,3 +1134,556 @@ def test_sa3_post_111_three_step_chain_with_delisting_off_validates_on_real_gran
     assert 'delistingAutoSell' not in p2['configuration']['trading_config']
     assert p3['configuration']['trading_config']['delistingAutoSell'] == {'enabled': False}
     assert p3['configuration']['trading_config']['l4Distribution']['sealedExecution']['covariance_estimator'] == 'constant_correlation_lw_v1'
+
+
+# --- CR r3 SA #1: Live controller R1 solver-fix gate (PR #1016 marker) ----------------------------
+
+def test_cr_r3_r1_solver_fix_marker_ast_parser_and_default_absent():
+    """CR r3 SA #1: default repo l4_portfolio.py has NO R1 marker; only exact top-level bool True passes."""
+    import sys as _sys
+    tools_dir = str(REPO / 'tools')
+    if tools_dir not in _sys.path:
+        _sys.path.insert(0, tools_dir)
+    import activate_l4_policy as tool
+
+    assert tool.R1_SOLVER_FIX_MARKER == 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1'
+    assert tool.R1_SOLVER_FIX_CONTROLLER_FILE == 'ml-controller/services/l4_portfolio.py'
+    # Current real file MUST evaluate False until PR #1016 passes CR and adds the marker.
+    assert tool.controller_portfolio_has_r1_solver_fix(_BASE_PORTFOLIO_PY) is False
+    head_sha = subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip()
+    assert tool.controller_portfolio_has_r1_solver_fix(tool.read_controller_portfolio_at_sha(head_sha, repo=REPO)) is False
+
+    # Comments, strings, False, non-bool 1, nested defs, or overridden False MUST fail.
+    for negative in (
+        '',
+        '# L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n',
+        'DOC = "L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True"\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = False\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = 1\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = "true"\n',
+        'def f():\n    L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\nL4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = False\n',
+        'def broken(:\n',
+    ):
+        assert tool.controller_portfolio_has_r1_solver_fix(negative) is False, negative
+
+    # Exact top-level bool True (plain or type-annotated) MUST pass.
+    for positive in (
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1: bool = True\n',
+        PR1016_CERTIFIED_PORTFOLIO_PY,
+    ):
+        assert tool.controller_portfolio_has_r1_solver_fix(positive) is True
+
+    # Unknown or malformed controller SHA fails closed.
+    with pytest.raises(RuntimeError, match='live_controller_provenance_unavailable'):
+        tool.require_live_controller_r1_solver_fix(None, repo=REPO)
+    with pytest.raises(RuntimeError, match='live_controller_provenance_unavailable'):
+        tool.require_live_controller_r1_solver_fix('not-a-sha', repo=REPO)
+    with pytest.raises(RuntimeError, match='live_controller_portfolio_source_unavailable'):
+        tool.require_live_controller_r1_solver_fix('f' * 40, repo=REPO)
+
+
+def test_cr_r3_r1_solver_fix_gate_blocks_prepare_activate_chain_and_exempts_remove_rollback_and_r0(
+    tmp_path, monkeypatch, capsys
+):
+    """CR r3 SA #1: when live controller lacks L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True,
+    prepare-covariance-estimator, activate, and activate-chain MUST refuse constant_correlation_lw_v1
+    with 0 writes; pairwise_fallback_v1, --remove-covariance-estimator, rollback, P1-only, and P2->P3 are exempt."""
+    from services import worker_config_client
+
+    # 1. prepare-covariance-estimator --covariance-estimator constant_correlation_lw_v1 blocked (0 files written).
+    raw, merged, risk = _sealed_v2_world()
+    prep_dir = tmp_path / 'prep'
+    prep_dir.mkdir()
+    tool, _clock, out, _calls = _prepare(prep_dir, monkeypatch, [{'http_status': 200, 'body': {}}])
+    kv = {'trading:config': raw, 'trading:risk_config': risk}
+    sys.modules['runtime_context'].kv_get = lambda key: {'http_status': 200, 'body': json.loads(json.dumps(kv[key]))}
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: json.loads(json.dumps(merged)))
+    _enable_worker_health(monkeypatch, tool, ts_text=PR1003_TRADING_CONFIG_TS, portfolio_py=UNFIXED_PORTFOLIO_PY)
+    base = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
+
+    monkeypatch.setattr(sys, 'argv', [
+        'activate_l4_policy.py', 'prepare-covariance-estimator', *base,
+        '--covariance-estimator', 'constant_correlation_lw_v1',
+    ])
+    with pytest.raises(RuntimeError, match=r'live_controller_r1_solver_fix_missing:marker=L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1'):
+        tool.main()
+    assert not (out / 'policy-chain.json').exists()
+
+    # 2. prepare-covariance-estimator --covariance-estimator pairwise_fallback_v1 is EXEMPT.
+    monkeypatch.setattr(sys, 'argv', [
+        'activate_l4_policy.py', 'prepare-covariance-estimator', *base,
+        '--covariance-estimator', 'pairwise_fallback_v1',
+    ])
+    tool.main()
+    out_r0 = json.loads(capsys.readouterr().out)
+    assert out_r0['covariance_estimator'] == 'pairwise_fallback_v1'
+    assert (out / 'policy-chain.json').is_file()
+
+    # 3. prepare-covariance-estimator --remove-covariance-estimator is EXEMPT even without marker.
+    raw_r1, merged_r1, risk_r1 = _sealed_v2_world(covariance_estimator='constant_correlation_lw_v1', include_key=True)
+    prep_rm_dir = tmp_path / 'prep_rm'
+    prep_rm_dir.mkdir()
+    tool_rm, _, out_rm, _ = _prepare(prep_rm_dir, monkeypatch, [{'http_status': 200, 'body': {}}])
+    kv_rm = {'trading:config': raw_r1, 'trading:risk_config': risk_r1}
+    sys.modules['runtime_context'].kv_get = lambda key: {'http_status': 200, 'body': json.loads(json.dumps(kv_rm[key]))}
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: json.loads(json.dumps(merged_r1)))
+    _enable_worker_health(monkeypatch, tool_rm, ts_text=UNSUPPORTED_TRADING_CONFIG_TS, portfolio_py=UNFIXED_PORTFOLIO_PY)
+    base_rm = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
+    monkeypatch.setattr(sys, 'argv', [
+        'activate_l4_policy.py', 'prepare-covariance-estimator', *base_rm, '--remove-covariance-estimator',
+    ])
+    tool_rm.main()
+    assert json.loads(capsys.readouterr().out)['action'] == 'remove'
+
+    # 4. activate --to 1 (enabling R1) blocked on BOTH dry-run and --execute with 0 KV writes.
+    auth = 'Wei 1/11 cutover chain'
+    act_dir = tmp_path / 'act'
+    act_dir.mkdir()
+    world_act, _, raw_act = _cov_activate_world(act_dir, monkeypatch, at=0, authorization=auth)
+    _enable_worker_health(monkeypatch, world_act.tool, ts_text=PR1003_TRADING_CONFIG_TS, portfolio_py=UNFIXED_PORTFOLIO_PY)
+    world_act.sync_admission()
+    for extra in ([], ['--execute']):
+        sys.argv = ['activate_l4_policy.py', 'activate', '--workspace-root', str(act_dir),
+                    '--out', str(world_act.out), '--controller', str(world_act.controller),
+                    '--admission-dir', str(world_act.admission), '--authorization', auth, '--to', '1', *extra]
+        with pytest.raises(RuntimeError, match='live_controller_r1_solver_fix_missing'):
+            world_act.tool.main()
+        assert world_act.kv['trading:config'] == raw_act
+
+    # 5. activate-chain --to 2 (OPB + R1) blocked in preflight (both dry-run & --execute) with 0 KV writes (Step 1 OPB NOT written!).
+    ch_dir = tmp_path / 'ch'
+    ch_dir.mkdir()
+    world_ch, raw_ch = _post_111_three_step_world(ch_dir, monkeypatch, authorization=auth)
+    _enable_worker_health(monkeypatch, world_ch.tool, ts_text=PR996_AND_PR1003_TRADING_CONFIG_TS, portfolio_py=UNFIXED_PORTFOLIO_PY)
+    for extra in ([], ['--execute']):
+        sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(ch_dir),
+                    '--out', str(world_ch.out), '--controller', str(world_ch.controller),
+                    '--admission-dir', str(world_ch.admission), '--authorization', auth, '--to', '2', *extra]
+        with pytest.raises(RuntimeError, match='live_controller_r1_solver_fix_missing'):
+            world_ch.tool.main()
+        assert world_ch.kv['trading:config'] == raw_ch
+
+    # 6. activate-chain --to 1 (OPB only, not enabling R1) is ALLOWED without marker!
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(ch_dir),
+                '--out', str(world_ch.out), '--controller', str(world_ch.controller),
+                '--admission-dir', str(world_ch.admission), '--authorization', auth, '--to', '1', '--execute']
+    world_ch.tool.main()
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])['to'] == 'P1'
+
+    # 7. Already at P2 (R1 on): P2->P3 (delisting disable) and P3->source rollback are EXEMPT without marker!
+    world_ch.kv['trading:config'] = deepcopy(world_ch.states[2]['trading:config'])
+    sys.argv = ['activate_l4_policy.py', 'activate', '--workspace-root', str(ch_dir),
+                '--out', str(world_ch.out), '--controller', str(world_ch.controller),
+                '--admission-dir', str(world_ch.admission), '--authorization', auth, '--to', '3', '--execute']
+    world_ch.tool.main()
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])['to'] == 'P3'
+
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(ch_dir),
+                '--out', str(world_ch.out), '--controller', str(world_ch.controller),
+                '--admission-dir', str(world_ch.admission), '--authorization', auth, '--to', 'source', '--execute']
+    world_ch.tool.main()
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])['to'] == 'source'
+    assert world_ch.kv['trading:config'] == raw_ch
+
+
+# --- CR r3 SA #2: All 3 rollback holes + multi-key continue-on-failure + Ctrl-C reason ------------
+
+def test_cr_r3_rollback_hole_a_snapshot_index_broken_still_restores_source(tmp_path, monkeypatch, capsys):
+    """CR r3 #3 Repro A: snapshot index unreadable from step 2 onwards MUST NOT abort rollback;
+    KV is restored back to source, snapshot failure is logged as warning, exits non-zero."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    orig_req = sys.modules['runtime_context'].request
+    orig_kv_get = sys.modules['runtime_context'].kv_get
+    tc_puts = {'n': 0}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            if unquote(url.split('/values/')[1].split('?')[0]) == 'trading:config':
+                tc_puts['n'] += 1
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    def wrapped_kv_get(key):
+        if key == 'trading:config:snapshot_index' and tc_puts['n'] >= 1:
+            return {'http_status': 500, 'body': None}
+        return orig_kv_get(key)
+
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.modules['runtime_context'].kv_get = wrapped_kv_get
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_step_failed_and_rolled_back:failed_step=P1->P2:rolled_back_to=source'):
+        world.tool.main()
+
+    assert world.kv['trading:config'] == raw  # Step 1 NOT stranded!
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err['stopped_at'] == 'source'
+    assert err['not_rolled_back'] == []
+    assert any('rollback_snapshot_failed' in w for w in err['rollback_warnings'])
+    receipt = world.receipt('activation-chain-source-P2-receipt.json')
+    assert receipt['status'] == 'rolled_back_after_step_failure'
+    assert any('rollback_snapshot_failed' in w for w in receipt['rollback_warnings'])
+
+
+def test_cr_r3_rollback_hole_b_receipt_disk_gone_still_restores_source_and_prints_stopped_at(
+    tmp_path, monkeypatch, capsys
+):
+    """CR r3 #3 Repro B: local receipt OSError (disk full / drive gone) after step 2 MUST NOT abort rollback;
+    KV is restored back to source, stderr prints stopped_at + receipt warning, exits non-zero."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    orig_req = sys.modules['runtime_context'].request
+    orig_save = world.tool.save
+    tc_puts = {'n': 0}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            if unquote(url.split('/values/')[1].split('?')[0]) == 'trading:config':
+                tc_puts['n'] += 1
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    def failing_save(out_dir, name, value):
+        if tc_puts['n'] >= 2:
+            raise OSError('disk gone')
+        return orig_save(out_dir, name, value)
+
+    sys.modules['runtime_context'].request = wrapped_req
+    monkeypatch.setattr(world.tool, 'save', failing_save)
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_step_failed_and_rolled_back:failed_step=P1->P2:rolled_back_to=source'):
+        world.tool.main()
+
+    assert world.kv['trading:config'] == raw  # Restored all the way to source!
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err['stopped_at'] == 'source'
+    assert err['not_rolled_back'] == []
+    assert any('receipt_save_failed:disk gone' in w for w in err['rollback_warnings'])
+
+
+def test_cr_r3_rollback_hole_c_transient_read_disconnect_retried_3x_but_foreign_never_overwritten(
+    tmp_path, monkeypatch, capsys
+):
+    """CR r3 #3 Repro C + SA #2: transient read disconnects during rollback are retried up to 3 times
+    and restore source cleanly; a foreign write is NEVER retried or overwritten."""
+    from urllib.parse import unquote
+    from services import active8_paper_admission
+
+    class TransientDisconnect(Exception):
+        pass
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    orig_req = sys.modules['runtime_context'].request
+    orig_kv_get = sys.modules['runtime_context'].kv_get
+    orig_verify = active8_paper_admission.verify_active_approval
+    tc_puts = {'n': 0}
+    verify_calls = {'n': 0}
+    blip_reads = {'n': 0}
+
+    def fail_step2(adm):
+        verify_calls['n'] += 1
+        if verify_calls['n'] == 2:
+            raise RuntimeError('step2_verify_failed')
+        return orig_verify(adm)
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            if unquote(url.split('/values/')[1].split('?')[0]) == 'trading:config':
+                tc_puts['n'] += 1
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    def flaky_kv_get(key):
+        # After rollback step 1 (P2->P1, 3rd trading:config PUT), fail the pre-write read for P1->source 3 times!
+        if key == 'trading:config' and tc_puts['n'] == 3:
+            blip_reads['n'] += 1
+            if blip_reads['n'] in (2, 3, 4):  # 1st read is readback of P1; next 3 reads fail -> 4th succeeds!
+                raise TransientDisconnect('blip')
+        return orig_kv_get(key)
+
+    monkeypatch.setattr(active8_paper_admission, 'verify_active_approval', fail_step2)
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.modules['runtime_context'].kv_get = flaky_kv_get
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_step_failed_and_rolled_back:failed_step=P1->P2:rolled_back_to=source'):
+        world.tool.main()
+
+    assert world.kv['trading:config'] == raw
+    assert blip_reads['n'] >= 5
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err['stopped_at'] == 'source'
+
+
+def test_cr_r3_sa2_rollback_continues_remaining_keys_on_single_key_failure_and_lists_all(
+    tmp_path, monkeypatch, capsys
+):
+    """CR r3 SA #2: in a multi-key chain (P1: trading:risk_config, P2: trading:config), when rolling back
+    trading:config fails (foreign write), rollback MUST continue restoring trading:risk_config to source,
+    report both rolled_back and not_rolled_back + stopped_at, and exit non-zero."""
+    from services import active8_nav_adoption, active8_paper_admission
+    from services.l4_release_packet import prepare_policy_risk_value_packet
+    from test_l4_policy_activation import _owned_portfolio
+
+    auth = 'Wei multi-key chain'
+    world = _ActivateWorld(tmp_path, monkeypatch, at=0)
+    raw, merged, risk = _sealed_v2_world()
+    risk = {
+        **risk,
+        'portfolio': {
+            **risk.get('portfolio', {}),
+            **_owned_portfolio(),
+            'greenTargetExposure': 0.90,
+            'yellowTargetExposure': 0.75,
+            'orangeTargetExposure': 0.45,
+            'redTargetExposure': 0.20,
+            'blackTargetExposure': 0.0,
+        },
+        'position': {
+            **risk['position'],
+            'minCorrelationOverlap': 20,
+            'maxPerSector': 2,
+            'maxSectorExposurePct': 0.5,
+            'correlationThreshold': 0.7,
+            'correlationWindow': 60,
+        },
+    }
+    p1_risk = prepare_policy_risk_value_packet(
+        raw_config=raw, merged_config=merged, risk_config=risk,
+        risk_changes={'portfolio.orangeTargetExposure': {'from': 0.45, 'to': 0.68}},
+        engineering_receipt={'step': 1}, source_reference=auth,
+    )
+    p2_cov = prepare_policy_covariance_estimator_packet(
+        raw_config=p1_risk['next_config'],
+        merged_config=p1_risk['next_merged_config'],
+        risk_config=p1_risk['next_risk_config'],
+        covariance_estimator='constant_correlation_lw_v1',
+        engineering_receipt={'step': 2}, source_reference=auth,
+    )
+    world.chain = [p1_risk, p2_cov]
+    world.states = chain_states(world.chain)
+    source = {
+        'admission': {'a': 1}, 'source_reference': auth, 'approval_checksum': '0' * 64,
+        'configuration': {'trading_config': merged, 'risk_config': risk},
+    }
+    g1 = {
+        'admission': {'a': 1}, 'source_reference': auth, 'approval_checksum': '1' * 64,
+        'configuration': {'trading_config': p1_risk['next_merged_config'], 'risk_config': p1_risk['next_risk_config']},
+        'approved_l4_execution_policy_change': {'activation_checksums': [digest(p1_risk['activation'])]},
+    }
+    g2 = {
+        'admission': {'a': 1}, 'source_reference': auth, 'approval_checksum': '2' * 64,
+        'configuration': {'trading_config': p2_cov['next_merged_config'], 'risk_config': p2_cov['next_risk_config']},
+        'approved_l4_execution_policy_change': {'activation_checksums': [digest(p1_risk['activation']), digest(p2_cov['activation'])]},
+    }
+    world.grants = [source, g1, g2]
+    (world.controller / 'services/native_execution_behavior_release.json').write_text(
+        json.dumps({'runtime_admission': 'grant:s', 'policy_runtime_admissions': ['grant:p1', 'grant:p2'], 'authorization': auth}),
+        encoding='utf-8',
+    )
+    world.kv = {'grant:s': source, 'grant:p1': g1, 'grant:p2': g2, **deepcopy(world.states[0])}
+    (world.out / 'policy-chain.json').write_text(json.dumps(world.chain), encoding='utf-8')
+    (world.out / 'policy-grants.json').write_text(json.dumps([g1, g2]), encoding='utf-8')
+
+    def live():
+        for idx, state in enumerate(world.states):
+            if world.kv['trading:config'] == state['trading:config'] and world.kv['trading:risk_config'] == state['trading:risk_config']:
+                return world.grants[idx]
+        raise AssertionError('unexpected KV state')
+
+    foreign_tc = {**deepcopy(world.states[2]['trading:config']), 'otherWriter': {'v': 99}}
+    verify_calls = {'n': 0}
+
+    def fail_step2_with_foreign_tc(adm):
+        verify_calls['n'] += 1
+        if verify_calls['n'] == 2:
+            world.kv['trading:config'] = deepcopy(foreign_tc)
+            raise RuntimeError('step2_verify_failed')
+        return live()
+
+    monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration', lambda: live()['configuration'])
+    monkeypatch.setattr(active8_paper_admission, 'verify_active_approval', fail_step2_with_foreign_tc)
+    _enable_worker_health(monkeypatch, world.tool, ts_text=PR1003_TRADING_CONFIG_TS)
+    world.sync_admission()
+
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_rollback_failed:failed_step=P1->P2:rollback_failed_at=P2->P1'):
+        world.tool.main()
+
+    # trading:config foreign value preserved, AND trading:risk_config STILL rolled back to source!
+    assert world.kv['trading:config'] == foreign_tc
+    assert world.kv['trading:risk_config'] == risk
+    err = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert err['status'] == 'rollback_failed'
+    assert any(item['key'] == 'trading:risk_config' and item['status'] == 'kv_restored' for item in err['rolled_back'])
+    assert any(item['key'] == 'trading:config' and 'production_config_changed_before_rollback_write' in item['reason']
+               for item in err['not_rolled_back'])
+    assert 'unknown' in err['stopped_at'] and 'source' in err['stopped_at']
+
+
+def test_cr_r3_ctrlc_records_exception_type_and_post_step_save_does_not_duplicate_rollback(tmp_path, monkeypatch):
+    """CR r3 suggestions: KeyboardInterrupt records 'KeyboardInterrupt' (not blank ''), and Ctrl-C right
+    after step 2 completion save does not duplicate P2->P1 in rollback_steps."""
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    orig_save = world.tool.save
+
+    def interrupt_after_step2_complete(out_dir, name, value):
+        orig_save(out_dir, name, value)
+        if len(value.get('completed_steps', [])) == 2 and value.get('status') == 'writing':
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(world.tool, 'save', interrupt_after_step2_complete)
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='reason=KeyboardInterrupt'):
+        world.tool.main()
+
+    assert world.kv['trading:config'] == raw
+    receipt = world.receipt('activation-chain-source-P2-receipt.json')
+    assert receipt['failure_reason'] == 'KeyboardInterrupt'
+    assert [(r['from'], r['to']) for r in receipt['rollback_steps']] == [('P2', 'P1'), ('P1', 'source')]
+
+
+# --- CR r3 SA #3: activate-chain --execute requires --to ------------------------------------------
+
+def test_cr_r3_sa3_activate_chain_execute_requires_explicit_to(tmp_path, monkeypatch, capsys):
+    """CR r3 SA #3: omitting --to on `activate-chain --execute` MUST fail closed with 0 KV writes
+    (prevents accidentally walking to P3 and disabling delistingAutoSell on 1/11); dry-run still works."""
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    base_cmd = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth]
+
+    # --execute without --to -> immediate SystemExit, 0 KV writes!
+    sys.argv = [*base_cmd, '--execute']
+    with pytest.raises(SystemExit, match='activate-chain --execute needs explicit --to'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw
+
+    # Dry-run without --to still works and previews full chain without writing KV.
+    sys.argv = base_cmd
+    world.tool.main()
+    dry = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert dry['mode'] == 'dry_run' and dry['to'] == 'P3'
+    assert world.kv['trading:config'] == raw
+
+
+# --- CR r3 suggestion: emergency rollback from P3 when Worker is old or /api/health is down -------
+
+@pytest.mark.parametrize('worker_mode', ['old_worker', 'health_down'])
+def test_cr_r3_rollback_from_p3_allowed_when_worker_old_or_health_down(tmp_path, monkeypatch, worker_mode):
+    """CR r3 suggestion: rolling back from P3 -> P2 (activate) or P3 -> source (activate-chain)
+    MUST NOT be blocked when live Worker was reverted or /api/health is unreachable."""
+    auth = 'Wei 1/11 cutover chain'
+    for target_cmd, target_to, expected_idx in (
+        ('activate', '2', 2),
+        ('activate-chain', 'source', 0),
+    ):
+        sub = tmp_path / f'{worker_mode}_{target_cmd}'
+        sub.mkdir()
+        world, _ = _post_111_three_step_world(sub, monkeypatch, authorization=auth)
+        world.kv['trading:config'] = deepcopy(world.states[3]['trading:config'])
+        if worker_mode == 'old_worker':
+            monkeypatch.setattr(world.tool, 'read_worker_trading_config_at_sha',
+                                lambda sha, repo=REPO: UNSUPPORTED_TRADING_CONFIG_TS)
+        else:
+            monkeypatch.setattr(world.tool, 'fetch_live_worker_source_sha',
+                                lambda req: (_ for _ in ()).throw(RuntimeError('live_worker_provenance_unavailable')))
+        sys.argv = ['activate_l4_policy.py', target_cmd, '--workspace-root', str(sub),
+                    '--out', str(world.out), '--controller', str(world.controller),
+                    '--admission-dir', str(world.admission), '--authorization', auth,
+                    '--to', target_to, '--execute']
+        world.tool.main()
+        assert world.kv['trading:config'] == world.states[expected_idx]['trading:config']
+
+
+# --- CR r3 SA #5: 2 Mutation-killing tests --------------------------------------------------------
+
+@pytest.mark.parametrize('fail_step_put', [1, 2])
+def test_cr_r3_sa5_mutation_kill_register_before_put_rolls_back_when_write_lands_then_disconnects(
+    tmp_path, monkeypatch, fail_step_put
+):
+    """CR r3 SA #5 mutation #1 ('先寫後登記'): if PUT succeeds on KV server and THEN drops the connection,
+    registering `current_step_written` BEFORE `put()` ensures auto-rollback restores KV to source!
+    Mutating `current_step_written.append(...)` to after `put()` causes this test to FAIL RED."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    orig_req = sys.modules['runtime_context'].request
+    tc_puts = {'n': 0}
+
+    def land_then_disconnect(url, *, method='GET', body=None, headers=None, timeout=120):
+        reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+        if method == 'PUT' and '/values/' in url:
+            if unquote(url.split('/values/')[1].split('?')[0]) == 'trading:config':
+                tc_puts['n'] += 1
+                if tc_puts['n'] == fail_step_put:
+                    raise ConnectionError('connection_reset_after_kv_write_landed')
+        return reply
+
+    sys.modules['runtime_context'].request = land_then_disconnect
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    expected_step = 'source->P1' if fail_step_put == 1 else 'P1->P2'
+    with pytest.raises(RuntimeError, match=f'chain_step_failed_and_rolled_back:failed_step={expected_step}:rolled_back_to=source'):
+        world.tool.main()
+
+    assert world.kv['trading:config'] == raw
+    receipt = world.receipt('activation-chain-source-P2-receipt.json')
+    assert receipt['status'] == 'rolled_back_after_step_failure'
+    assert receipt['stopped_at'] == 'source'
+
+
+def test_cr_r3_sa5_mutation_kill_activate_chain_enforces_authorization_and_admission(tmp_path, monkeypatch):
+    """CR r3 SA #5 mutation #2 ('activate-chain 不核對授權'): `activate-chain` MUST enforce verbatim
+    `--authorization` and `--admission-dir` before any cloud read or KV write (both dry-run and --execute).
+    Skipping authorization verification on `activate-chain` causes this test to FAIL RED."""
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+
+    # 1. Wrong --authorization rejected on BOTH dry-run and --execute with 0 KV writes.
+    for extra in ([], ['--execute']):
+        sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                    '--out', str(world.out), '--controller', str(world.controller),
+                    '--admission-dir', str(world.admission), '--authorization', 'WRONG AUTHORIZATION',
+                    '--to', '2', *extra]
+        with pytest.raises(RuntimeError, match='activation_authorization_mismatch'):
+            world.tool.main()
+        assert world.kv['trading:config'] == raw
+
+    # 2. Missing --admission-dir rejected with 0 KV writes.
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(SystemExit, match='activate-chain needs --admission-dir'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw
+
+    # 3. Manifest missing authorization phrase rejected when --authorization is passed.
+    beh_path = world.controller / 'services/native_execution_behavior_release.json'
+    beh = json.loads(beh_path.read_text(encoding='utf-8'))
+    beh.pop('authorization', None)
+    beh_path.write_text(json.dumps(beh), encoding='utf-8')
+    world.sync_admission()
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='activation_authorization_missing'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw

@@ -64,8 +64,10 @@
                   and recomputes approved_policy_identity. Same-chain rollback restores the prior policy;
                   post-model-cutover rollback MUST use --remove-covariance-estimator so the resulting
                   policy identity equals the pre-enable policy identity (NEVER rewrite to
-                  pairwise_fallback_v1). Refuses if live Worker does not yet recognize the field.
-                  Prints the manifest fields to update (never raw values).
+                  pairwise_fallback_v1). Refuses if live Worker does not yet recognize the field;
+                  setting constant_correlation_lw_v1 ALSO refuses unless live ml-controller carries
+                  L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True in ml-controller/services/l4_portfolio.py
+                  (PR #1016 / Card #1037). Prints the manifest fields to update (never raw values).
   prepare-delisting-auto-sell   link (board#1032) that toggles ONLY
                   trading:config.delistingAutoSell.enabled (true | false); policy and risk_config
                   stay unchanged. Refuses if live Worker does not yet recognize delistingAutoSell.
@@ -74,21 +76,31 @@
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
   activate-chain  dry-run unless --execute (SA #1): pre-flight simulate EVERY step from the live
-                  state to --to (default: end of chain) before writing anything; if any step fails
-                  mid-chain, automatically roll back all written steps in reverse order with full
-                  readback. If rollback also fails, exits non-zero and prints the exact stopped step.
-                  Rollback restores every KV value first and verifies afterwards; it never overwrites
+                  state to --to (REQUIRED with --execute; dry-run defaults to end of chain) before
+                  writing anything; if any step fails mid-chain, automatically roll back all written
+                  steps in reverse order with full readback. Rollback restores every KV value first
+                  (retrying transient read/write errors up to 3 times; snapshot/receipt write errors
+                  are logged as warnings without aborting rollback; any single-key failure continues
+                  rolling back remaining keys and prints exact rolled_back / not_rolled_back /
+                  stopped_at before exiting non-zero) and verifies afterwards; it never overwrites
                   a value another writer put there meanwhile (rollback_failed: resolve by hand). A
-                  killed process rolls nothing back: re-run with --to source (or activate --to for a
-                  half-written step).
+                  killed process rolls nothing back: re-run with --to source (or if already at target
+                  without post-write verification, run `activate --to <step> --execute` to verify).
 
-Operational Runbook & Fixed Ordering (SA 12/28):
+Operational Runbook & Fixed Ordering (SA 12/28 + 12/29):
   - Always pass --authorization "<verbatim Wei authorization>" to grant / activate / activate-chain.
-  - Run `git fetch` first so the local repo contains the live Worker's provenance sourceSha, and
-    avoid overlapping config writers during execution (KV reads have ~1 min cache, so pre-write
-    re-read cannot catch a concurrent write still hidden behind cache).
+  - Run `git fetch` first so the local repo contains BOTH the live Worker's provenance sourceSha
+    AND the live ml-controller's STOCKVISION_SOURCE_SHA, and avoid overlapping config writers during
+    execution (KV reads have ~1 min cache, so pre-write re-read cannot catch a concurrent write
+    still hidden behind cache).
   - 1/11 Cutover Fixed Order (SA #1): monthly model cutover (tools/r33_cutover_switch.py) is a
     separate tool and MUST NOT be merged into this chain. On 1/11, the order is strictly fixed:
+      0. Precondition (REQUIRED before enabling P2 / R1): live ml-controller MUST already be
+         deployed with the certified R1 solve-time fix (PR #1016 / Card #1037:
+         L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True in ml-controller/services/l4_portfolio.py),
+         and live Worker MUST carry PR #1003 (and PR #996 if staging P3), all readback-verified.
+         Without the controller R1 marker, prepare-covariance-estimator / activate / activate-chain
+         refuse constant_correlation_lw_v1 with 0 writes.
       1. Run monthly model cutover (tools/r33_cutover_switch.py) and verify full readback first.
       2. Then build & stage the policy switch chain from the post-cutover live state:
          P1: prepare-opb ...
@@ -97,15 +109,21 @@ Operational Runbook & Fixed Ordering (SA 12/28):
              post-1/11 chain so it is ready before the 1/15 live trial; DO NOT place before 1/11)
       3. Deploy a new release carrying this prepared policy chain (with its admission receipt and
          S grant) before running grant / activation.
-      4. Run grant, then activate-chain --authorization "<Wei>" --to 2 --execute (atomically
-         activates P1 -> P2 while leaving P3 staged for immediate emergency disable on 1/15).
+      4. Run grant, then activate-chain --authorization "<Wei>" --to 2 --execute (--to is REQUIRED
+         with --execute; atomically activates P1 -> P2 while leaving P3 staged for immediate
+         emergency disable on 1/15). If killed after writing P2 before verification completes,
+         `activate-chain --to 2` returns already_at_target without re-verifying: run
+         `activate --to 2 --execute` to perform full post-write verification.
   - Post-Model-Cutover Rollback of covariance_estimator (SA #2): start a fresh chain from live with
     `prepare-covariance-estimator --remove-covariance-estimator` (removes the field so
-    approved_policy_identity equals the pre-enable identity; NEVER rewrite to pairwise_fallback_v1).
-  - Live Worker Guardrail (SA #4): run `git fetch` before running; prepare-covariance-estimator
-    (set), prepare-delisting-auto-sell, activate, and activate-chain verify live Worker /api/health
-    provenance sourceSha's worker/src/lib/tradingConfig.ts recognizes each written switch field,
-    and fail closed if unrecognized or if the live SHA is missing locally.
+    approved_policy_identity equals the pre-enable identity; NEVER rewrite to pairwise_fallback_v1;
+    exempt from the R1 solver-fix gate).
+  - Live Worker & Controller Guardrails (SA #4 + 12/29 R1 Gate): run `git fetch` before running;
+    prepare-covariance-estimator (set), prepare-delisting-auto-sell, activate, and activate-chain
+    verify live Worker /api/health provenance sourceSha's worker/src/lib/tradingConfig.ts recognizes
+    each newly written switch field, and enabling constant_correlation_lw_v1 verifies live
+    ml-controller's ml-controller/services/l4_portfolio.py defines
+    L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True. Rollbacks and field removal are exempt.
 
 grant and activate validate grants against the release's native Paper bundle: --admission-dir
 (the new-grant admission output of tools/release/release.py) sets NATIVE_PAPER_RUNNER to its
@@ -123,6 +141,7 @@ sealed plan, dispatches a job, stages or deletes a grant, or enables Live.
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -598,6 +617,18 @@ GUARDED_WORKER_FIELDS = (
     'l4Distribution.sealedExecution.covariance_estimator',
     'delistingAutoSell.enabled',
 )
+R1_COVARIANCE_ESTIMATOR = 'constant_correlation_lw_v1'
+R1_SOLVER_FIX_MARKER = 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1'
+R1_SOLVER_FIX_CONTROLLER_FILE = 'ml-controller/services/l4_portfolio.py'
+ROLLBACK_IO_RETRIES = 3
+ROLLBACK_IO_RETRY_DELAY_S = 1.0
+
+
+def _trading_config_covariance_estimator(trading_config):
+    if not isinstance(trading_config, dict):
+        return None
+    sealed = (trading_config.get('l4Distribution') or {}).get('sealedExecution')
+    return sealed.get('covariance_estimator') if isinstance(sealed, dict) else None
 
 
 def required_worker_fields_for_trading_config(trading_config) -> tuple[str, ...]:
@@ -611,6 +642,84 @@ def required_worker_fields_for_trading_config(trading_config) -> tuple[str, ...]
     if 'delistingAutoSell' in trading_config:
         fields.append('delistingAutoSell.enabled')
     return tuple(fields)
+
+
+def required_worker_fields_for_transition(frm, to_val, *, forward: bool) -> tuple[str, ...]:
+    """Worker fields to verify for one trading:config transition.
+
+    Forward writes verify every guarded switch field present in `to_val`. Backward rollbacks
+    exempt guarded fields that are already present in `frm` so an operator can always roll back
+    (e.g. P3 -> P2 -> source) even if live Worker was reverted or /api/health is unreachable.
+    """
+    target_fields = required_worker_fields_for_trading_config(to_val)
+    if forward:
+        return target_fields
+    existing_fields = set(required_worker_fields_for_trading_config(frm))
+    return tuple(field for field in target_fields if field not in existing_fields)
+
+
+def transition_enables_r1(frm, to_val, *, forward: bool) -> bool:
+    """True iff a forward trading:config transition enables constant_correlation_lw_v1."""
+    return (
+        forward
+        and _trading_config_covariance_estimator(to_val) == R1_COVARIANCE_ESTIMATOR
+        and _trading_config_covariance_estimator(frm) != R1_COVARIANCE_ESTIMATOR
+    )
+
+
+def controller_portfolio_has_r1_solver_fix(py_text: str) -> bool:
+    """True iff `ml-controller/services/l4_portfolio.py` declares top-level
+    `L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True` (exact Python bool `True`, via AST)."""
+    try:
+        tree = ast.parse(py_text)
+    except SyntaxError:
+        return False
+    marker_value = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == R1_SOLVER_FIX_MARKER:
+                    marker_value = node.value.value if isinstance(node.value, ast.Constant) else None
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == R1_SOLVER_FIX_MARKER:
+                marker_value = node.value.value if isinstance(node.value, ast.Constant) else None
+    return marker_value is True
+
+
+def read_controller_portfolio_at_sha(source_sha: str, *, repo: Path = REPO) -> str:
+    """Read ml-controller/services/l4_portfolio.py at the exact commit the live controller serves."""
+    if not isinstance(source_sha, str) or not _GIT_SHA_RE.match(source_sha):
+        raise RuntimeError('live_controller_provenance_unavailable')
+    proc = subprocess.run(
+        ['git', '-C', str(repo), 'show', f'{source_sha}:{R1_SOLVER_FIX_CONTROLLER_FILE}'],
+        capture_output=True, text=True, timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError('live_controller_portfolio_source_unavailable:' + source_sha)
+    return proc.stdout
+
+
+def require_live_controller_r1_solver_fix(controller_sha: str | None, *, repo: Path = REPO) -> dict:
+    """CR r3 SA #1 gate: refuse enabling constant_correlation_lw_v1 unless the live controller
+    carries the certified R1 solve-time fix marker (PR #1016 / Card #1037)."""
+    if not isinstance(controller_sha, str) or not _GIT_SHA_RE.match(controller_sha):
+        raise RuntimeError('live_controller_provenance_unavailable')
+    py_text = read_controller_portfolio_at_sha(controller_sha, repo=repo)
+    if not controller_portfolio_has_r1_solver_fix(py_text):
+        raise RuntimeError(
+            'live_controller_r1_solver_fix_missing:'
+            f'marker={R1_SOLVER_FIX_MARKER}:file={R1_SOLVER_FIX_CONTROLLER_FILE}:controller_sha={controller_sha}'
+        )
+    return {
+        'marker': R1_SOLVER_FIX_MARKER,
+        'file': R1_SOLVER_FIX_CONTROLLER_FILE,
+        'live_controller_sha': controller_sha,
+    }
+
+
+def _format_exc_reason(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    return msg if msg else type(exc).__name__
 
 
 def worker_trading_config_recognizes_field(ts_text: str, field_path: str) -> bool:
@@ -731,6 +840,8 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
     start_idx = _detect_chain_state_index(states, current, active_keys)
     if start_idx is None:
         raise ValueError('l4_policy_activation_invalid:production_config_drift_or_step_not_adjacent')
+    if args.execute and args.to is None:
+        raise SystemExit('activate-chain --execute needs explicit --to source|1..' + str(len(grants)))
     target_idx = len(grants) if args.to is None else (0 if args.to == 'source' else int(args.to))
     if not 0 <= target_idx <= len(grants):
         raise ValueError('l4_policy_activation_invalid:step_target')
@@ -747,8 +858,10 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
     # Pre-flight simulation of EVERY step BEFORE any KV write begins.
     planned_steps = []
     required_worker_fields = []
+    enables_r1 = False
     manifest_notices = []
     for s, t in transitions:
+        is_forward = t > s
         sim_s, fwd_writes = step_writes(chain, states[s], t)
         if sim_s != s or not fwd_writes:
             raise RuntimeError('chain_preflight_step_invalid:' + chain_label(s, t))
@@ -757,9 +870,13 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
         refuse_incomplete_risk_writes(rb_writes, chain_label(t, s))
         risk_view_expectation(chain, s, t)
         pinned_before_write(grant_for(t)['configuration'], include_adaptive=('ml:adaptive_params' in active_keys))
-        for key, _, to_val in fwd_writes:
+        for key, frm, to_val in fwd_writes:
             if key == 'trading:config':
-                required_worker_fields.extend(required_worker_fields_for_trading_config(to_val))
+                required_worker_fields.extend(
+                    required_worker_fields_for_transition(frm, to_val, forward=is_forward)
+                )
+                if transition_enables_r1(frm, to_val, forward=is_forward):
+                    enables_r1 = True
         step_plan = {
             'from': label(s),
             'to': label(t),
@@ -776,6 +893,9 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
         planned_steps.append((s, t, fwd_writes, rb_writes, step_plan))
 
     worker_schema_check = require_live_worker_recognizes_config_fields(required_worker_fields, request_fn=request)
+    controller_r1_solver_check = (
+        require_live_controller_r1_solver_fix(release.get('source_sha')) if enables_r1 else None
+    )
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
 
@@ -788,6 +908,8 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
         'controller_source': release['source_sha'],
         'worker_schema_check': worker_schema_check,
     }
+    if controller_r1_solver_check is not None:
+        plan['controller_r1_solver_check'] = controller_r1_solver_check
     if args.authorization is not None:
         plan['authorization_sha256'] = hashlib.sha256(args.authorization.encode('utf-8')).hexdigest()
     if manifest_notices:
@@ -808,6 +930,44 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
             raise RuntimeError('kv_write_failed:' + name)
         if not kv_readback_eventually(kv_get, name, value):
             raise RuntimeError('kv_readback_failed:' + name)
+
+    def _rollback_read(key):
+        last_exc = None
+        for attempt in range(ROLLBACK_IO_RETRIES + 1):
+            try:
+                return read(key)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < ROLLBACK_IO_RETRIES:
+                    time.sleep(ROLLBACK_IO_RETRY_DELAY_S)
+        raise last_exc
+
+    def _rollback_put(key, value):
+        last_exc = None
+        for attempt in range(ROLLBACK_IO_RETRIES + 1):
+            try:
+                result = request(
+                    endpoint + quote(key, safe=''),
+                    method='PUT', body=value,
+                    headers={'Authorization': 'Bearer ' + os.environ['CF_API_TOKEN']},
+                )
+                if result['http_status'] != 200 or not result['body'].get('success'):
+                    raise RuntimeError('kv_write_failed:' + key)
+
+                def _safe_kv_get(name):
+                    try:
+                        return kv_get(name)
+                    except Exception:
+                        return {'http_status': 503, 'body': None}
+
+                if not kv_readback_eventually(_safe_kv_get, key, value):
+                    raise RuntimeError('kv_readback_failed:' + key)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt < ROLLBACK_IO_RETRIES:
+                    time.sleep(ROLLBACK_IO_RETRY_DELAY_S)
+        raise last_exc
 
     def make_post_risk_view(require_no_repair: bool):
         return worker_risk_view_reader(lambda timeout: request(
@@ -858,10 +1018,20 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                 raise RuntimeError('production_bundle_grant_not_switched')
 
             step_risk_before = worker_after
+            current_step_written = []
             completed_steps.append((s, t, rb_writes))
             receipt['completed_steps'].append({'from': label(s), 'to': label(t), 'grant_checksum': selected['approval_checksum']})
             save(out, stem + '-receipt.json', receipt)
         except BaseException as step_exc:   # Ctrl-C too: a completed step never stays behind on its own
+            step_reason = _format_exc_reason(step_exc)
+            rollback_warnings = []
+
+            def _try_save_receipt():
+                try:
+                    save(out, stem + '-receipt.json', receipt)
+                except Exception as save_exc:
+                    rollback_warnings.append(f'receipt_save_failed:{_format_exc_reason(save_exc)}')
+
             # Build reverse rollback sequence: partial current step first, then completed steps in reverse order.
             rollback_plan = []
             if current_step_written:
@@ -871,42 +1041,104 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                 rollback_plan.append((prev_t, prev_s, prev_rb_writes))
 
             if not rollback_plan:
-                stopped_at = _detect_stopped_state(states, active_keys, read, label, fallback=label(start_idx))
+                stopped_at = _detect_stopped_state(states, active_keys, _rollback_read, label, fallback=label(start_idx))
                 receipt.update(status='failed_before_write', failed_step=chain_label(s, t),
-                               failure_reason=str(step_exc), stopped_at=stopped_at,
+                               failure_reason=step_reason, stopped_at=stopped_at,
                                completed_at=datetime.now(timezone.utc).isoformat())
-                save(out, stem + '-receipt.json', receipt)
+                _try_save_receipt()
+                if rollback_warnings:
+                    receipt['rollback_warnings'] = rollback_warnings
+                stderr_summary = {
+                    'status': 'failed_before_write',
+                    'failed_step': chain_label(s, t),
+                    'rolled_back': [],
+                    'not_rolled_back': [],
+                    'stopped_at': stopped_at,
+                }
+                if rollback_warnings:
+                    stderr_summary['rollback_warnings'] = rollback_warnings
+                print(json.dumps(stderr_summary), file=sys.stderr)
                 raise RuntimeError(
-                    f'chain_step_failed_before_write:failed_step={chain_label(s, t)}:stopped_at={stopped_at}:reason={step_exc}'
+                    f'chain_step_failed_before_write:failed_step={chain_label(s, t)}:stopped_at={stopped_at}:reason={step_reason}'
                 ) from step_exc
 
-            # Undo every KV write first, verify afterwards: a verification that is down for the failed
-            # step is usually down for the rollback too, and must not leave a completed step behind.
+            # Undo every KV write first, verify afterwards:
+            # - Retry transient KV read/write errors (up to ROLLBACK_IO_RETRIES); NEVER retry or overwrite a foreign value.
+            # - Best-effort snapshot & receipt writes NEVER interrupt rollback (logged to rollback_warnings).
+            # - Any single-key failure continues restoring remaining keys; reports exact rolled_back / not_rolled_back / stopped_at.
+            receipt['status'] = 'rolling_back'
             kv_restored = False
+            rolled_back_entries = []
+            failed_rollback_entries = []
+            first_rb_failure = None
+            unreverted_own_val = {}
             rb_from, rb_to = rollback_plan[0][:2]
             try:
                 for rb_from, rb_to, rb_list in rollback_plan:
+                    step_had_failure = False
                     for key, cur_val, restore_val in rb_list:
-                        if key == 'trading:config':
-                            rb_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-                            snap_id = _write_trading_config_snapshot(
-                                cur_val, restore_val, at=rb_at,
-                                source_tag='operator_verified_l4_policy_auto_rollback_' + label(rb_from) + '_to_' + label(rb_to),
-                                push_id=grant_for(rb_to)['approval_checksum'], kv_get=kv_get, put=put,
-                            )
-                            receipt['snapshot_ids'].append(snap_id)
-                        # Only this run's own value (or the one it replaced) may be overwritten.
-                        if read(key) not in (cur_val, restore_val):
-                            raise RuntimeError('production_config_changed_before_rollback_write:' + key)
-                        put(key, restore_val)
+                        try:
+                            live_val = _rollback_read(key)
+                            allowed_vals = [cur_val, restore_val]
+                            if key in unreverted_own_val:
+                                allowed_vals.append(unreverted_own_val[key])
+                            if live_val not in allowed_vals:
+                                unreverted_own_val.pop(key, None)
+                                raise RuntimeError('production_config_changed_before_rollback_write:' + key)
+                            try:
+                                _rollback_put(key, restore_val)
+                            except Exception:
+                                unreverted_own_val[key] = live_val
+                                raise
+                            unreverted_own_val.pop(key, None)
+                            rolled_back_entries.append({
+                                'step': chain_label(rb_from, rb_to),
+                                'key': key,
+                                'status': 'kv_restored',
+                            })
+                            if key == 'trading:config':
+                                try:
+                                    rb_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+                                    snap_id = _write_trading_config_snapshot(
+                                        cur_val, restore_val, at=rb_at,
+                                        source_tag='operator_verified_l4_policy_auto_rollback_' + label(rb_from) + '_to_' + label(rb_to),
+                                        push_id=grant_for(rb_to)['approval_checksum'], kv_get=kv_get, put=put,
+                                    )
+                                    receipt['snapshot_ids'].append(snap_id)
+                                except Exception as snap_exc:
+                                    rollback_warnings.append(
+                                        f'rollback_snapshot_failed:{chain_label(rb_from, rb_to)}:{_format_exc_reason(snap_exc)}'
+                                    )
+                        except Exception as key_exc:
+                            step_had_failure = True
+                            failed_rollback_entries.append({
+                                'step': chain_label(rb_from, rb_to),
+                                'key': key,
+                                'reason': _format_exc_reason(key_exc),
+                            })
+                            if first_rb_failure is None:
+                                first_rb_failure = (rb_from, rb_to, key_exc)
                     receipt['rollback_steps'].append({
-                        'from': label(rb_from), 'to': label(rb_to), 'status': 'kv_restored',
+                        'from': label(rb_from), 'to': label(rb_to),
+                        'status': 'rollback_step_failed' if step_had_failure else 'kv_restored',
                         'grant_checksum': grant_for(rb_to)['approval_checksum'],
                     })
-                    save(out, stem + '-receipt.json', receipt)
+                    _try_save_receipt()
+
+                if failed_rollback_entries:
+                    live_now = {}
+                    for k in active_keys:
+                        try:
+                            live_now[k] = _rollback_read(k)
+                        except Exception:
+                            live_now[k] = None
+                    if not all(live_now[k] == states[start_idx][k] for k in active_keys):
+                        rb_from, rb_to, fail_exc = first_rb_failure
+                        raise fail_exc
+
                 kv_restored = True
                 rb_from, rb_to = rollback_plan[0][0], start_idx
-                if any(read(k) != states[start_idx][k] for k in active_keys):
+                if any(_rollback_read(k) != states[start_idx][k] for k in active_keys):
                     raise RuntimeError('rollback_kv_readback_mismatch:' + label(start_idx))
                 _poll_worker_risk_view(make_post_risk_view(require_no_repair=False), lambda view: view == risk_before)
                 rb_expected = grant_for(start_idx)
@@ -916,55 +1148,73 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                 if verify_active_approval(grants[0]['admission'])['approval_checksum'] != rb_expected['approval_checksum']:
                     raise RuntimeError('rollback_grant_mismatch:' + label(start_idx))
                 for row in receipt['rollback_steps']:
-                    row['status'] = 'rolled_back_readback_verified'
-                save(out, stem + '-receipt.json', receipt)
+                    if row['status'] == 'kv_restored':
+                        row['status'] = 'rolled_back_readback_verified'
+                _try_save_receipt()
             except BaseException as rb_exc:
+                rb_reason = _format_exc_reason(rb_exc)
                 stopped_at = _detect_stopped_state(
-                    states, active_keys, read, label,
+                    states, active_keys, _rollback_read, label,
                     fallback='during_rollback_' + chain_label(rb_from, rb_to),
                 )
                 receipt.update(
                     status='rollback_unverified' if kv_restored else 'rollback_failed',
                     failed_step=chain_label(s, t),
-                    failure_reason=str(step_exc),
+                    failure_reason=step_reason,
                     rollback_failed_step=chain_label(rb_from, rb_to),
-                    rollback_failure_reason=str(rb_exc),
+                    rollback_failure_reason=rb_reason,
+                    rolled_back_keys=rolled_back_entries,
+                    failed_rollback_keys=failed_rollback_entries,
+                    rollback_warnings=rollback_warnings,
                     stopped_at=stopped_at,
                     completed_at=datetime.now(timezone.utc).isoformat(),
                 )
-                save(out, stem + '-receipt.json', receipt)
-                print(json.dumps({
+                _try_save_receipt()
+                stderr_summary = {
                     'status': receipt['status'],
                     'failed_step': chain_label(s, t),
                     'rollback_failed_step': chain_label(rb_from, rb_to),
+                    'rolled_back': rolled_back_entries,
+                    'not_rolled_back': failed_rollback_entries,
                     'stopped_at': stopped_at,
-                }), file=sys.stderr)
+                }
+                if rollback_warnings:
+                    stderr_summary['rollback_warnings'] = rollback_warnings
+                print(json.dumps(stderr_summary), file=sys.stderr)
                 raise RuntimeError(
                     f'chain_{receipt["status"]}:failed_step={chain_label(s, t)}'
                     f':rollback_failed_at={chain_label(rb_from, rb_to)}'
-                    f':stopped_at={stopped_at}:reason={rb_exc}'
+                    f':stopped_at={stopped_at}:reason={rb_reason}'
                 ) from rb_exc
 
-            raw_final_rb = {k: read(k) for k in active_keys}
+            raw_final_rb = {k: _rollback_read(k) for k in active_keys}
             receipt.update(
                 status='rolled_back_after_step_failure',
                 failed_step=chain_label(s, t),
-                failure_reason=str(step_exc),
+                failure_reason=step_reason,
                 rolled_back_to=label(start_idx),
+                rolled_back_keys=rolled_back_entries,
+                failed_rollback_keys=failed_rollback_entries,
+                rollback_warnings=rollback_warnings,
                 stopped_at=label(start_idx),
                 raw_values_after=raw_final_rb,
                 completed_at=datetime.now(timezone.utc).isoformat(),
             )
-            save(out, stem + '-receipt.json', receipt)
-            print(json.dumps({
+            _try_save_receipt()
+            stderr_summary = {
                 'status': 'rolled_back_after_step_failure',
                 'failed_step': chain_label(s, t),
                 'rolled_back_to': label(start_idx),
+                'rolled_back': rolled_back_entries,
+                'not_rolled_back': failed_rollback_entries,
                 'stopped_at': label(start_idx),
-            }), file=sys.stderr)
+            }
+            if rollback_warnings:
+                stderr_summary['rollback_warnings'] = rollback_warnings
+            print(json.dumps(stderr_summary), file=sys.stderr)
             raise RuntimeError(
                 f'chain_step_failed_and_rolled_back:failed_step={chain_label(s, t)}'
-                f':rolled_back_to={label(start_idx)}:reason={step_exc}'
+                f':rolled_back_to={label(start_idx)}:reason={step_reason}'
             ) from step_exc
 
     raw_after_final = {k: read(k) for k in active_keys}
@@ -1069,6 +1319,8 @@ def main():
         raise SystemExit('--delisting-auto-sell goes with prepare-delisting-auto-sell, and prepare-delisting-auto-sell needs it')
     if args.authorization is not None and args.command not in ('grant', 'activate', 'activate-chain'):
         raise SystemExit('--authorization goes with grant / activate / activate-chain only')
+    if args.command == 'activate-chain' and args.execute and args.to is None:
+        raise SystemExit('activate-chain --execute needs explicit --to source|1..n')
     if args.command in ('grant', 'activate', 'activate-chain'):
         if not args.admission_dir:
             raise SystemExit(args.command + ' needs --admission-dir (sets NATIVE_PAPER_RUNNER to the release bundle)')
@@ -1557,6 +1809,11 @@ def main():
                 ('l4Distribution.sealedExecution.covariance_estimator',), request_fn=request,
             )
         )
+        controller_r1_solver_check = (
+            require_live_controller_r1_solver_fix(release.get('source_sha'))
+            if (not args.remove_covariance_estimator and args.covariance_estimator == R1_COVARIANCE_ESTIMATOR)
+            else None
+        )
         if previous is None:
             from services.worker_config_client import load_active_trading_config
             raw, risk = read('trading:config'), read('trading:risk_config')
@@ -1576,7 +1833,7 @@ def main():
             packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
                 'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
         save(out, 'policy-chain.json', [*chain, packet])
-        print(json.dumps({
+        payload = {
             'status': 'prepared_locally',
             'cloud_writes': 0,
             'chain_length': len(chain) + 1,
@@ -1586,7 +1843,10 @@ def main():
             'next_policy_identity': packet['approved_policy_identity'],
             'worker_schema_check': worker_schema_check,
             'manifest_update_required': manifest_update_notice('l4Distribution.sealedExecution.covariance_estimator'),
-        }))
+        }
+        if controller_r1_solver_check is not None:
+            payload['controller_r1_solver_check'] = controller_r1_solver_check
+        print(json.dumps(payload))
         return
     if args.command == 'prepare-delisting-auto-sell':
         from services.l4_release_packet import prepare_policy_delisting_auto_sell_packet
@@ -1716,11 +1976,19 @@ def main():
     # One adjacent step; a run resumes only after its own first write landed. Anything else is drift.
     start, pending = step_writes(chain, current, target)
     refuse_incomplete_risk_writes(pending, chain_label(start, target))
+    is_forward = target > start
     step_worker_fields = [
-        f for key, _, to_val in pending if key == 'trading:config'
-        for f in required_worker_fields_for_trading_config(to_val)
+        f for key, frm, to_val in pending if key == 'trading:config'
+        for f in required_worker_fields_for_transition(frm, to_val, forward=is_forward)
     ]
     worker_schema_check = require_live_worker_recognizes_config_fields(step_worker_fields, request_fn=request)
+    enables_r1 = any(
+        transition_enables_r1(frm, to_val, forward=is_forward)
+        for key, frm, to_val in pending if key == 'trading:config'
+    )
+    controller_r1_solver_check = (
+        require_live_controller_r1_solver_fix(release.get('source_sha')) if enables_r1 else None
+    )
     label = lambda i: 'source' if i == 0 else 'P' + str(i)
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
@@ -1737,6 +2005,8 @@ def main():
             'grant_checksum': (grants[target - 1] if target else source_grant)['approval_checksum']}
     if worker_schema_check['checked_fields']:
         plan['worker_schema_check'] = worker_schema_check
+    if controller_r1_solver_check is not None:
+        plan['controller_r1_solver_check'] = controller_r1_solver_check
     if args.authorization is not None:
         plan['authorization_sha256'] = hashlib.sha256(args.authorization.encode('utf-8')).hexdigest()
     if any(key == 'trading:config' for key, _, _ in pending):

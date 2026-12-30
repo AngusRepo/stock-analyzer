@@ -243,7 +243,7 @@ ALLOWED_MUTATED_SETTINGS_PATHS: frozenset[str] = frozenset(
     {
         "ipConfiguration.sslMode",
         "ipConfiguration.authorizedNetworks",
-        "ipConfiguration.connectorEnforcement",
+        "connectorEnforcement",
     }
 )
 
@@ -812,6 +812,20 @@ def fetch_cloudflare_ipv4_cidrs(
         raw_list = [ln.strip() for ln in body.splitlines() if ln.strip()]
 
     return parse_and_validate_cf_ipv4_cidrs(raw_list, forbidden_ips=forbidden_ips)
+
+
+def extract_connector_enforcement(settings: Mapping[str, Any]) -> str | None:
+    """Read Cloud SQL `settings.connectorEnforcement` (sibling of `ipConfiguration`).
+
+    Strictly reads ONLY `settings.connectorEnforcement` — never falls back to
+    `settings.ipConfiguration.connectorEnforcement`, which does not exist in
+    Cloud SQL Admin API v1 `DatabaseInstance.settings`.
+    """
+    val = settings.get("connectorEnforcement")
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return cleaned or None
+    return None
 
 
 def extract_authorized_network_cidrs(settings: Mapping[str, Any]) -> list[str]:
@@ -3098,7 +3112,7 @@ def cmd_plan(
                 "ipv4Enabled": ip_cfg.get("ipv4Enabled"),
                 "requireSsl": ip_cfg.get("requireSsl"),
                 "sslMode": ip_cfg.get("sslMode"),
-                "connectorEnforcement": ip_cfg.get("connectorEnforcement"),
+                "connectorEnforcement": extract_connector_enforcement(settings),
                 "authorizedNetworks_count": len(current_cidrs),
                 "authorizedNetworks_sha256": cidrs_digest(current_cidrs),
             },
@@ -3112,8 +3126,8 @@ def cmd_plan(
                         "to_sha256": cidrs_digest(target_cf_cidrs),
                         "source_url": cf_ips_url,
                     },
-                    "settings.ipConfiguration.connectorEnforcement": {
-                        "from": ip_cfg.get("connectorEnforcement"),
+                    "settings.connectorEnforcement": {
+                        "from": extract_connector_enforcement(settings),
                         "to": OPEN_CONNECTOR_ENFORCEMENT,
                     },
                 },
@@ -3432,9 +3446,10 @@ def cmd_close(
                 pub_ip = None
 
         verify_authorized_networks_readback(after_settings, ())
-        if after_ip_cfg.get("connectorEnforcement") != CLOSED_CONNECTOR_ENFORCEMENT:
+        after_conn_enf = extract_connector_enforcement(after_settings)
+        if after_conn_enf != CLOSED_CONNECTOR_ENFORCEMENT:
             raise WorkerPathError(
-                f"CLOSE_READBACK_FAIL: connectorEnforcement={after_ip_cfg.get('connectorEnforcement')!r} != {CLOSED_CONNECTOR_ENFORCEMENT!r}",
+                f"CLOSE_READBACK_FAIL: connectorEnforcement={after_conn_enf!r} != {CLOSED_CONNECTOR_ENFORCEMENT!r}",
                 exit_code=EXIT_CLOSE_FAILED,
             )
         if after_ip_cfg.get("sslMode") != TARGET_SSL_MODE:
@@ -3560,7 +3575,7 @@ def cmd_close(
         "instance": inst,
         "readback": {
             "sslMode": after_ip_cfg.get("sslMode"),
-            "connectorEnforcement": after_ip_cfg.get("connectorEnforcement"),
+            "connectorEnforcement": extract_connector_enforcement(after_settings),
             "authorizedNetworks_count": 0,
             "settings_drift_count": 0 if before_settings is not None else None,
         },
@@ -3686,12 +3701,12 @@ def cmd_open(
     if pending_ops:
         raise WorkerPathError(f"REFUSED: {len(pending_ops)} Cloud SQL operation(s) already in progress; wait before running open", exit_code=EXIT_REFUSED)
     before_settings = before_desc["settings"]
-    before_ip_cfg = before_settings.get("ipConfiguration") or {}
     before_nets = extract_authorized_network_cidrs(before_settings)
-    if before_ip_cfg.get("connectorEnforcement") != CLOSED_CONNECTOR_ENFORCEMENT or len(before_nets) != 0:
+    before_conn_enf = extract_connector_enforcement(before_settings)
+    if before_conn_enf != CLOSED_CONNECTOR_ENFORCEMENT or len(before_nets) != 0:
         raise WorkerPathError(
             f"REFUSED: instance is not in clean closed baseline "
-            f"(connectorEnforcement={before_ip_cfg.get('connectorEnforcement')!r}, authorizedNetworks_count={len(before_nets)})",
+            f"(connectorEnforcement={before_conn_enf!r}, authorizedNetworks_count={len(before_nets)})",
             exit_code=EXIT_REFUSED,
         )
     pub_ip = extract_public_ip(before_desc, v)
@@ -3728,8 +3743,9 @@ def cmd_open(
 
         if after_ip_cfg.get("sslMode") != TARGET_SSL_MODE:
             raise WorkerPathError(f"READBACK_FAIL: sslMode={after_ip_cfg.get('sslMode')!r} != {TARGET_SSL_MODE!r}", exit_code=EXIT_OPEN_ROLLED_BACK)
-        if after_ip_cfg.get("connectorEnforcement") != OPEN_CONNECTOR_ENFORCEMENT:
-            raise WorkerPathError(f"READBACK_FAIL: connectorEnforcement={after_ip_cfg.get('connectorEnforcement')!r} != {OPEN_CONNECTOR_ENFORCEMENT!r}", exit_code=EXIT_OPEN_ROLLED_BACK)
+        after_conn_enf = extract_connector_enforcement(after_settings)
+        if after_conn_enf != OPEN_CONNECTOR_ENFORCEMENT:
+            raise WorkerPathError(f"READBACK_FAIL: connectorEnforcement={after_conn_enf!r} != {OPEN_CONNECTOR_ENFORCEMENT!r}", exit_code=EXIT_OPEN_ROLLED_BACK)
         verify_authorized_networks_readback(after_settings, cf_cidrs)
         assert_only_allowed_settings_changed(before_settings, after_settings)
 
@@ -3759,7 +3775,7 @@ def cmd_open(
             "atomic_single_patch": patch_calls == 1,
             "readback": {
                 "sslMode": after_ip_cfg.get("sslMode"),
-                "connectorEnforcement": after_ip_cfg.get("connectorEnforcement"),
+                "connectorEnforcement": extract_connector_enforcement(after_settings),
                 "authorizedNetworks_count": len(cf_cidrs),
                 "authorizedNetworks_sha256": cidrs_digest(cf_cidrs),
                 "pending_operations_count": 0,

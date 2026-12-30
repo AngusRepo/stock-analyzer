@@ -651,8 +651,22 @@ test('L4-FILL-WINDOW-EXTEND counter: an invalid KV deadline fails the trading co
     await firstFill(x)
     setDeadline(x, '13:30')
     x.at('10:30:00')
-    await assert.rejects(x.run(), /l4EntryContinuationDeadline/)
+    let caught: unknown = null
+    const out = await withPaperExecutionScope(x.f.ports, async () => {
+      try {
+        await runIntradayCheck(x.f.env)
+      } catch (err) {
+        caught = err
+      }
+    })
+    assert.ok(caught instanceof Error, 'invalid KV deadline must fail closed')
+    assert.match(caught.message, /kv_outage_snapshot_unavailable/)
+    assert.match(caught.message, /l4EntryContinuationDeadline/)
     assert.equal(x.buys().length, 1)
+    assert.ok(
+      out.notifications.some((n) => n.message.includes('l4EntryContinuationDeadline')),
+      `expected alert to identify invalid config field l4EntryContinuationDeadline; got: ${JSON.stringify(out.notifications)}`,
+    )
   } finally { x.f.close() }
 })
 

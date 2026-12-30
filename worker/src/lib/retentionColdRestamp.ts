@@ -440,3 +440,190 @@ export function summarizeRetentionColdRestamp(result: Awaited<ReturnType<typeof 
     `chunks=${JSON.stringify(result.chunks)}`,
   ].join(' ')
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL & concurrency lock contracts (D1 runtime untouched).
+//
+// Cross-Batch Lock Alignment (CRITICAL — byte-for-byte match with PR #930 / 954-b2):
+// 1. `learning:decision_log_released_floor`: shared 64-bit advisory lock across ALL writers/guards
+//    to `learning.learning_retention_releases_v1` and `learning.prediction_cold_stats_v1`:
+//      - worker/src/lib/strategyLearning.ts (954-b2, PR #930): STRATEGY_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL
+//      - worker/src/lib/learningReleasedDateFloor.ts (954-b6): released-date floor writer/reader
+//      - worker/src/lib/retentionColdRestamp.ts (956-b3): updatePredictionColdStats + insertLearningRetentionRelease
+//      - worker/src/lib/retentionPredictionColdStats.ts (954-b3): prediction_cold_stats_v1 writer
+//      - worker/src/lib/retentionSourceRelease.ts (954-wait): learning_retention_releases_v1 writer
+//    Every PG transaction executing `releaseLearning` MUST run BEFORE writes:
+//      a. `RETENTION_COLD_RESTAMP_LEARNING_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5s'`)
+//      b. `RETENTION_COLD_RESTAMP_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL`
+//      c. `RETENTION_COLD_RESTAMP_COLD_STATS_ROW_LOCK_PG_SQL` (`FOR UPDATE` in deterministic PK order)
+//
+// 2. `ops:retention_cold_restamp:<old_artifact_id>`: serializes the 4-statement ops chunk-supersede
+//    transaction (`retireOldColdArchiveManifest` + `insertRestampedColdArchiveManifest` +
+//    `insertColdRestampRun` + `insertColdRestampRunItem`) with standalone `FOR UPDATE` on the old manifest.
+//    PG replaces SQLite's `changes()=1` check with a single-parse JSONB containment check verifying
+//    the exact superseded manifest retired to `$1` (`new_artifact_id`) in the same transaction.
+export const RETENTION_COLD_RESTAMP_LEARNING_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const RETENTION_COLD_RESTAMP_LEARNING_LOCK_RELEASED_FLOOR_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))"
+export const RETENTION_COLD_RESTAMP_COLD_STATS_ROW_LOCK_PG_SQL = `SELECT s.stock_id, s.model_name
+  FROM learning.prediction_cold_stats_v1 AS s
+  JOIN jsonb_array_elements($1::text::jsonb) AS k(value)
+    ON s.stock_id = (k.value ->> 0)::bigint
+   AND s.model_name = (k.value ->> 1)
+ ORDER BY s.stock_id ASC, s.model_name ASC
+ FOR UPDATE`
+
+export const RETENTION_COLD_RESTAMP_OPS_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const RETENTION_COLD_RESTAMP_OPS_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:retention_cold_restamp:' || $1::text, 0))"
+export const RETENTION_COLD_RESTAMP_OPS_MANIFEST_ROW_LOCK_PG_SQL = `SELECT artifact_id
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1
+ FOR UPDATE`
+
+const RELEASE_VERIFIED_AT_PG = `(
+  SELECT MAX(i.completed_at)
+    FROM ops.data_retention_run_items AS i
+   WHERE i.status = 'success'
+     AND i.deleted_rows = a.row_count
+     AND CASE
+           WHEN sv_compat.json_valid(i.evidence_json)
+           THEN i.evidence_json::jsonb @> jsonb_build_object('artifact_id', a.artifact_id, 'checksum', a.checksum)
+           ELSE FALSE
+         END
+)`
+const MANIFEST_COLUMNS_PG = `a.artifact_id, a.domain, a.business_date, a.producer_run_id, a.canonical_run_id, a.r2_key, a.checksum,
+       a.schema_version, a.row_count, a.byte_size, a.retain_until, a.metadata_json, ${RELEASE_VERIFIED_AT_PG} AS release_verified_at`
+
+export const RETENTION_COLD_RESTAMP_PG_SQL = {
+  loadMarketRiskAsOf: {
+    statementKey: 'core:read:afd2b35600b8e879',
+    pgSql: `SELECT date, risk_level, risk_score
+  FROM core.market_risk
+ WHERE date <= $1
+   AND date >= COALESCE((SELECT MAX(date) FROM core.market_risk WHERE date <= $2), $3)
+ ORDER BY date ASC`,
+  },
+  readLearningRetentionReceipt: {
+    statementKey: 'learning:read:5b40beb1975778a2',
+    pgSql: `SELECT checksum, dataset_id, row_count
+  FROM learning.learning_retention_releases_v1
+ WHERE artifact_id = $1`,
+  },
+  countPresentColdStatsRows: {
+    statementKey: 'learning:read:d3a473f8ed2f622a',
+    pgSql: `SELECT COUNT(*) AS n
+  FROM learning.prediction_cold_stats_v1 AS s
+  JOIN jsonb_array_elements($1::text::jsonb) AS k(value)
+    ON s.stock_id = (k.value ->> 0)::bigint
+   AND s.model_name = (k.value ->> 1)`,
+  },
+  updatePredictionColdStats: {
+    statementKey: 'learning:write:61efc774415171ad',
+    pgSql: `UPDATE learning.prediction_cold_stats_v1
+   SET d_low_total = d_low_total + $1,
+       d_low_correct = d_low_correct + $2,
+       d_high_total = d_high_total + $3,
+       d_high_correct = d_high_correct + $4,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE stock_id = $5
+   AND model_name = $6`,
+  },
+  insertLearningRetentionRelease: {
+    statementKey: 'learning:write:bad6eb1a464ac18a',
+    pgSql: `INSERT INTO learning.learning_retention_releases_v1 (artifact_id, checksum, dataset_id, row_count)
+VALUES (
+  $1,
+  $2,
+  'predictions',
+  CASE WHEN (
+    SELECT COUNT(*)
+      FROM learning.prediction_cold_stats_v1 AS s
+      JOIN jsonb_array_elements($3::text::jsonb) AS k(value)
+        ON s.stock_id = (k.value ->> 0)::bigint
+       AND s.model_name = (k.value ->> 1)
+     WHERE s.d_low_correct BETWEEN 0 AND s.d_low_total
+       AND s.d_high_correct BETWEEN 0 AND s.d_high_total
+  ) = $4 THEN $5 ELSE -1 END
+)`,
+  },
+  readReleaseProofManifest: {
+    statementKey: 'ops:read:be55619b15e97572',
+    pgSql: `SELECT ${MANIFEST_COLUMNS_PG}
+  FROM ops.run_artifacts AS a
+ WHERE a.artifact_id = $1`,
+  },
+  readArtifactDeletionClaim: {
+    statementKey: 'ops:read:41935295434be524',
+    pgSql: `SELECT status
+  FROM ops.artifact_deletion_claims_v1
+ WHERE artifact_id = $1 OR r2_key = $2`,
+  },
+  retireOldColdArchiveManifest: {
+    statementKey: 'ops:write:def788a461e0dda9',
+    pgSql: `UPDATE ops.run_artifacts
+   SET retention_class = 'superseded_run',
+       metadata_json = ((CASE WHEN sv_compat.json_valid(metadata_json) THEN metadata_json::jsonb ELSE '{}'::jsonb END)
+         || jsonb_build_object('superseded_by', to_jsonb($1::text), 'superseded_reason', to_jsonb($2::text)))::text,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $3
+   AND checksum = $4
+   AND retention_class = 'ten_year_cold_archive'
+   AND status = 'ready'
+   AND payload_deleted_at IS NULL`,
+  },
+  insertRestampedColdArchiveManifest: {
+    statementKey: 'ops:write:41003c103c681fc8',
+    pgSql: `INSERT INTO ops.run_artifacts (
+  artifact_id, retention_class, status, domain, business_date, producer_run_id, canonical_run_id, r2_key,
+  checksum, schema_version, row_count, byte_size, created_at, retain_until, pinned, legal_hold,
+  hard_ref_count, checksum_verified_at, metadata_json, updated_at
+) VALUES (
+  $1,
+  'ten_year_cold_archive',
+  CASE WHEN (
+    SELECT COUNT(*)
+      FROM ops.run_artifacts AS prev
+     WHERE prev.retention_class = 'superseded_run'
+       AND prev.status = 'ready'
+       AND prev.payload_deleted_at IS NULL
+       AND CASE
+             WHEN sv_compat.json_valid(prev.metadata_json)
+             THEN prev.metadata_json::jsonb @> jsonb_build_object(
+               'superseded_by', $1::text,
+               'superseded_reason', '${RETENTION_COLD_RESTAMP_SCHEMA}'
+             )
+             ELSE FALSE
+           END
+  ) = 1 THEN 'ready' ELSE 'superseded_chunk_not_retired' END,
+  $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, 0, 0, $13, $14,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)`,
+  },
+  insertColdRestampRun: {
+    statementKey: 'ops:write:9f895a4612a909bf',
+    pgSql: `INSERT INTO ops.data_retention_runs (run_id, policy_id, business_date, status, completed_at)
+VALUES ($1, $2, $3, 'success', to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (run_id) DO NOTHING`,
+  },
+  insertColdRestampRunItem: {
+    statementKey: 'ops:write:8010437b648e73fd',
+    pgSql: `INSERT INTO ops.data_retention_run_items (
+  run_id, dataset_id, status, archived_rows, deleted_rows, archived_bytes, backlog_remaining, evidence_json
+)
+VALUES ($1, $2, 'success', $3, $4, $5, 0, $6)
+ON CONFLICT (run_id, dataset_id) DO NOTHING`,
+  },
+  listColdArchiveManifests: {
+    statementKey: 'ops:read:c614bfc5b0b38672',
+    pgSql: `SELECT ${MANIFEST_COLUMNS_PG}
+  FROM ops.run_artifacts AS a
+ WHERE a.domain = $1
+   AND a.schema_version = $2
+   AND a.retention_class = 'ten_year_cold_archive'
+   AND a.status = 'ready'
+   AND a.payload_deleted_at IS NULL
+   AND a.artifact_id > $3
+ ORDER BY a.artifact_id ASC
+ LIMIT $4`,
+  },
+} as const

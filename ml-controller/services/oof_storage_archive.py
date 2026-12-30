@@ -163,3 +163,175 @@ def archive_storage_step(*, query, ops, store, table, cohort_id, cutoff_date,
     if any(recorded.get(k) != receipt.get(k) for k in fields):
         raise RuntimeError('oof_storage_receipt_conflict')
     return {**recorded, 'backlog_remaining': receipt['backlog_remaining'], 'receipt_persisted': True}
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants, builders & catalog checks (additive; D1 unchanged) ──
+
+_OOF_STORAGE_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+_OOF_STORAGE_PG_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "active8_oof_predictions": (
+        "cohort_id", "fold_id", "prediction_date", "stock_id", "symbol",
+        "market_segment", "model_name", "raw_score", "rank_score",
+        "target_return", "label_known_date", "artifact_version",
+        "artifact_checksum", "train_start", "train_end", "test_start",
+        "test_end", "target_semantic_version", "score_semantic_version",
+        "generated_at",
+    ),
+    "allocator_ev_oof_snapshots": (
+        "cohort_id", "fold_id", "snapshot_date", "stock_id", "symbol",
+        "market_segment", "forecast_data", "score", "score_components",
+        "alpha_context", "alpha_allocation", "market_heat_expected_return",
+        "recommendation_lane", "l4_model_version", "s12_source",
+        "s12_asof_date", "label_known_date", "model_set_signature",
+        "target_semantic_version", "generation_mode",
+        "source_manifest_checksum", "generated_at",
+    ),
+    "l4_oof_predictions": (
+        "cohort_id", "fold_id", "prediction_date", "symbol",
+        "market_segment", "expected_return", "prediction_json",
+        "trained_until", "model_version", "eligible_for_efficacy",
+        "generated_at",
+    ),
+}
+
+# PG16 catalog counterparts for `SELECT sql FROM sqlite_master` and `SELECT name FROM pragma_table_info(?)`
+# (zero SQLite system-table dependencies on PG; excludes PG-only `legacy_rowid` column).
+OOF_STORAGE_TABLE_DDL_PG_SQL = """
+SELECT 'CREATE TABLE ' || n.nspname || '.' || c.relname || ' ('
+       || string_agg(a.attname || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum)
+       || ')' AS sql
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+ WHERE n.nspname = 'learning'
+   AND c.relname = $1
+   AND c.relkind = 'r'
+   AND a.attnum > 0
+   AND NOT a.attisdropped
+   AND a.attname <> 'legacy_rowid'
+ GROUP BY n.nspname, c.relname
+""".strip()
+
+OOF_STORAGE_TABLE_COLUMNS_PG_SQL = """
+SELECT a.attname AS name
+  FROM pg_catalog.pg_attribute a
+  JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'learning'
+   AND c.relname = $1
+   AND c.relkind = 'r'
+   AND a.attnum > 0
+   AND NOT a.attisdropped
+   AND a.attname <> 'legacy_rowid'
+ ORDER BY a.attnum ASC
+""".strip()
+
+
+def inspect_oof_storage_table_ddl_pg(query_fn, table: str) -> str:
+    if table not in TABLES:
+        raise ValueError("oof_storage_request_invalid")
+    rows = query_fn(OOF_STORAGE_TABLE_DDL_PG_SQL, [table])
+    if len(rows) != 1 or not rows[0].get("sql"):
+        raise ValueError("oof_storage_schema_missing")
+    return str(rows[0]["sql"])
+
+
+def list_oof_storage_table_columns_pg(query_fn, table: str) -> list[str]:
+    if table not in TABLES:
+        raise ValueError("oof_storage_request_invalid")
+    rows = query_fn(OOF_STORAGE_TABLE_COLUMNS_PG_SQL, [table])
+    names = [str(r["name"]) for r in rows if r.get("name")]
+    if not names:
+        raise ValueError("oof_storage_columns_missing")
+    for name in names:
+        _identifier(name)
+    return names
+
+
+def build_oof_storage_chunk_select_pg_sql(table: str, columns: tuple[str, ...] | list[str] | None = None) -> str:
+    if table not in TABLES:
+        raise ValueError(f"oof_storage_invalid_table:{table}")
+    day = TABLES[table]
+    cols = tuple(columns) if columns is not None else _OOF_STORAGE_PG_TABLE_COLUMNS[table]
+    if not cols:
+        raise ValueError("oof_storage_columns_missing")
+    quoted = [_identifier(c) for c in cols]
+    cost = "+".join(
+        f"(octet_length(COALESCE(to_json({q})::TEXT, 'null'))+{len(c.encode())+4})"
+        for c, q in zip(cols, quoted)
+    )
+    p_cols = ", ".join(f"p.{q}" for q in quoted)
+    return f"""
+WITH candidates AS MATERIALIZED (
+  SELECT legacy_rowid AS row_key, ({cost}) + 256 AS row_bytes
+    FROM learning.{table}
+   WHERE cohort_id = $1 AND {day} < $2 AND legacy_rowid > $3
+   ORDER BY legacy_rowid ASC
+   LIMIT $4
+), budgeted AS MATERIALIZED (
+  SELECT row_key, row_bytes, SUM(row_bytes) OVER (ORDER BY row_key ASC)::BIGINT AS total_bytes
+    FROM candidates
+)
+SELECT p.legacy_rowid AS __archive_rowid, {p_cols}
+  FROM learning.{table} p
+  JOIN budgeted b ON b.row_key = p.legacy_rowid
+ WHERE b.total_bytes <= $5
+ ORDER BY p.legacy_rowid ASC
+""".strip()
+
+
+def build_oof_storage_pending_check_pg_sql(table: str) -> str:
+    if table not in TABLES:
+        raise ValueError(f"oof_storage_invalid_table:{table}")
+    day = TABLES[table]
+    return (
+        f"SELECT 1 AS pending FROM learning.{table} "
+        f"WHERE cohort_id = $1 AND {day} < $2 AND legacy_rowid > $3 LIMIT 1"
+    )
+
+
+def build_oof_storage_fresh_readback_pg_sql(table: str, columns: tuple[str, ...] | list[str] | None = None) -> str:
+    if table not in TABLES:
+        raise ValueError(f"oof_storage_invalid_table:{table}")
+    cols = tuple(columns) if columns is not None else _OOF_STORAGE_PG_TABLE_COLUMNS[table]
+    if not cols:
+        raise ValueError("oof_storage_columns_missing")
+    cols_csv = ", ".join(_identifier(c) for c in cols)
+    return (
+        f"SELECT legacy_rowid AS __archive_rowid, {cols_csv} "
+        f"FROM learning.{table} "
+        "WHERE legacy_rowid IN ("
+        "SELECT (elem.value)::BIGINT FROM jsonb_array_elements_text($1::text::jsonb) AS elem(value)"
+        ") ORDER BY legacy_rowid ASC"
+    )
+
+
+OOF_STORAGE_POLICY_READ_PG_SQL = """
+SELECT archive_store, cold_retention_days, status
+  FROM ops.data_retention_policies
+ WHERE policy_id = $1
+""".strip()
+
+OOF_STORAGE_RUN_INSERT_PG_SQL = f"""
+INSERT INTO ops.data_retention_runs (
+  run_id, policy_id, business_date, status, scanned_rows,
+  archived_rows, deleted_rows, archived_bytes, completed_at
+) VALUES ($1, $2, $3, 'success', $4, $5, 0, $6, {_OOF_STORAGE_PG_NOW_UTC_EXPR})
+ON CONFLICT (run_id) DO NOTHING
+""".strip()
+
+OOF_STORAGE_RUN_ITEM_INSERT_PG_SQL = """
+INSERT INTO ops.data_retention_run_items (
+  run_id, dataset_id, status, scanned_rows, archived_rows,
+  deleted_rows, archived_bytes, cursor_date, cursor_key,
+  backlog_remaining, evidence_json
+) VALUES ($1, $2, 'success', $3, $4, 0, $5, $6, $7, $8, $9)
+ON CONFLICT (run_id, dataset_id) DO NOTHING
+""".strip()
+
+OOF_STORAGE_RUN_ITEM_READ_PG_SQL = """
+SELECT evidence_json
+  FROM ops.data_retention_run_items
+ WHERE run_id = $1 AND dataset_id = $2
+""".strip()

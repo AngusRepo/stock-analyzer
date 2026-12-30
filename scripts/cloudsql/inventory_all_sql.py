@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
+import functools
 import hashlib
 import json
 import re
@@ -73,6 +75,7 @@ EXCLUDED_PATH_RE = re.compile(
     r"|\.testSupport\.ts$"
     r"|(?:^|/)test_[^/]+\.py$"
     r"|^scripts/cloudsql/"
+    r"|^tools/cloudsql/"
     r"|^ml-controller/pg_mirror/"
 )
 
@@ -191,6 +194,12 @@ DYNAMIC_READ_TABLE_RESOLUTIONS: dict[tuple[str, str], dict[str, list[str]]] = {
         dom: list(tbls)
         for dom, tbls in sdw.RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN.items()
         if tbls
+    },
+    ("worker/src/lib/retentionSourceProtection.ts", "${table}"): {
+        "market": ["stock_prices", "technical_indicators", "chip_data", "margin_data"]
+    },
+    ("worker/src/lib/retentionMarketScan.ts", "${table}"): {
+        "market": ["stock_prices", "technical_indicators", "chip_data", "margin_data"]
     },
     ("worker/src/lib/retentionArchiveOnly.ts", "${source.fromSql}"): {
         dom: list(tbls)
@@ -389,6 +398,7 @@ FILE_LEVEL_DYNAMIC_GUARD_RESOLUTIONS: list[tuple[str, str, dict[str, list[str]]]
     ("worker/src/routes/other.ts", "FROM finlab_tw_stock_market_ind", {"market": ["canonical_market_summary_daily"]}),
     ("worker/src/routes/other.ts", "FROM finlab_futures_price", {"market": ["canonical_futures_daily"]}),
     ("worker/src/routes/other.ts", "FROM futures_price", {"market": ["canonical_futures_daily"]}),
+    ("worker/src/lib/retentionMarketScan.ts", "retentionMarketDates(", {"market": ["stock_prices", "technical_indicators", "chip_data", "margin_data"]}),
 ]
 
 # F3 Supplement (Card #953 16:37 TW): Explicit per-entry allowlist for genuinely non-domain
@@ -564,11 +574,16 @@ def _normalize_sql_whitespace(sql: str) -> str:
 
 
 def _is_pg_native_sql(sql: str) -> bool:
-    """Return True if SQL already uses PG-native schema qualification (`<domain>.<table>`) or `$1`."""
+    """Return True if SQL already uses PG-native schema qualification (`<domain>.<table>`), `$1`,
+    PG system catalogs (`pg_catalog.` / `information_schema.`), or PG-only lock clauses."""
     if re.search(r"\$\d+", sql):
         return True
     dom_alt = "|".join(SUPPORTED_DOMAINS)
-    if re.search(rf"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:{dom_alt})\.(?:[a-z_][a-z0-9_]*|\{{[^}}]+\}})", sql, re.IGNORECASE):
+    if re.search(rf"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:(?:{dom_alt})|\{{domain\}})\.(?:[a-z_][a-z0-9_]*|\$?\{{[^}}]+\}})", sql, re.IGNORECASE):
+        return True
+    if re.search(r"\b(?:pg_catalog|information_schema)\.", sql, re.IGNORECASE):
+        return True
+    if re.search(r"\bpg_advisory_xact_lock\s*\(|\bFOR\s+(?:UPDATE|SHARE)\b", sql, re.IGNORECASE):
         return True
     return False
 
@@ -691,19 +706,53 @@ _TS_FUNC_RE = re.compile(
 )
 
 
-def _find_ts_enclosing_function(txt: str, offset: int) -> str:
+_TS_NON_FUNC_NAMES = frozenset({"if", "for", "while", "switch", "catch", "return", "new"})
+
+
+def _ts_func_name(m: re.Match[str]) -> str | None:
+    name = m.group(1) or m.group(2) or m.group(3)
+    return name if name and name not in _TS_NON_FUNC_NAMES else None
+
+
+@functools.lru_cache(maxsize=4)
+def _ts_function_index(txt: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """One scan per file: the end offset of every match, and the last function name seen up to it."""
+    ends: list[int] = []
+    names: list[str] = []
     best = "<module>"
-    best_pos = -1
-    for m in _TS_FUNC_RE.finditer(txt, 0, offset):
-        name = m.group(1) or m.group(2) or m.group(3)
-        if name and name not in ("if", "for", "while", "switch", "catch", "return", "new"):
-            if m.start() >= best_pos:
-                best = name
-                best_pos = m.start()
+    for m in _TS_FUNC_RE.finditer(txt):
+        best = _ts_func_name(m) or best
+        ends.append(m.end())
+        names.append(best)
+    return tuple(ends), tuple(names)
+
+
+def _find_ts_enclosing_function(txt: str, offset: int) -> str:
+    """Same answer as scanning `txt[0:offset]` from the start, without rescanning it for every statement.
+
+    Matches that end at or before `offset` are the same in both scans; only the tail after the last one can
+    differ (a match cut off by `offset`), so that tail is scanned again with the original bound.
+    """
+    ends, names = _ts_function_index(txt)
+    k = bisect.bisect_right(ends, offset)
+    best, pos = (names[k - 1], ends[k - 1]) if k else ("<module>", 0)
+    for m in _TS_FUNC_RE.finditer(txt, pos, offset):
+        best = _ts_func_name(m) or best
     return best
 
 
 def _extract_ts_sql_literals(txt: str, rel_path: str = "<unknown>") -> list[tuple[str, str]]:
+    """See `_extract_ts_sql_literals_uncached`. The result depends only on the text and path, and every batch
+    catalog asks for the same files again, so one process parses each file version once."""
+    return list(_extract_ts_sql_literals_cached(txt, rel_path))
+
+
+@functools.lru_cache(maxsize=4096)
+def _extract_ts_sql_literals_cached(txt: str, rel_path: str) -> tuple[tuple[str, str], ...]:
+    return tuple(_extract_ts_sql_literals_uncached(txt, rel_path))
+
+
+def _extract_ts_sql_literals_uncached(txt: str, rel_path: str) -> list[tuple[str, str]]:
     """Fail-closed ECMAScript/TS lexer extracting SQL strings, template literals,
     `+` string concatenations, and `['...', '...'].join(...)` SQL arrays.
     Properly handles regex literals (`/"/g`), postfix non-null `!`, comments, and nested `${...}`.
@@ -1056,8 +1105,23 @@ def _extract_ts_sql_literals(txt: str, rel_path: str = "<unknown>") -> list[tupl
         i += 1
 
     out: list[tuple[str, str]] = []
+    is_fragment_module = rel_path in (
+        "worker/src/lib/retentionSourceProtection.ts",
+        "worker/src/lib/retentionMarketScan.ts",
+    )
     for start_off, _end_off, s, is_pg_prop in raw_strings:
-        if not is_pg_prop and _looks_like_sql(s):
+        if is_pg_prop:
+            continue
+        if _looks_like_sql(s):
+            fn = _find_ts_enclosing_function(txt, start_off)
+            out.append((fn, s))
+        elif is_fragment_module and re.search(r"\b(?:SELECT|EXISTS)\b[\s\S]*\bFROM\b", s, re.IGNORECASE):
+            fn = _find_ts_enclosing_function(txt, start_off)
+            out.append((fn, s))
+        elif (
+            rel_path == "worker/src/lib/retentionArchiveOnly.ts"
+            and re.match(r"^\s*EXISTS\s*\(\s*SELECT\b[\s\S]*\bFROM\b", s, re.IGNORECASE)
+        ):
             fn = _find_ts_enclosing_function(txt, start_off)
             out.append((fn, s))
     return out
@@ -1086,6 +1150,8 @@ def _determine_direction_and_verb(sql: str) -> tuple[str, str]:
     )
     if m:
         return "write", " ".join(m.group(1).split())
+    if re.search(r"\b(?:SELECT|EXISTS)\b[\s\S]*\bFROM\b", upper):
+        return "read", "SQL_FRAGMENT"
     first = upper.split(None, 1)[0] if upper else "UNKNOWN"
     return "write", first
 
@@ -1111,6 +1177,20 @@ def _load_write_lock_rules(lock_path: Path = WRITE_LOCKS_PATH) -> list[dict[str,
     data = json.loads(lock_path.read_text(encoding="utf-8-sig"))
     rules = data.get("rules", []) if isinstance(data, dict) else []
     return [r for r in rules if isinstance(r, dict)]
+
+
+def _conflicting_write_locks(
+    rel_path: str,
+    norm_sql: str,
+    lock_rules: list[dict[str, str]],
+) -> list[str]:
+    """Distinct locks of all rules matching one statement; >1 means first-match-wins would hide a rule."""
+    locks = {
+        str(rule.get("lock") or "").strip()
+        for rule in lock_rules
+        if rule.get("file") == rel_path and rule.get("sql_contains", "") in norm_sql
+    }
+    return sorted(locks) if len(locks) > 1 else []
 
 
 def _resolve_write_lock(
@@ -1257,6 +1337,9 @@ def _test_translatability(
     if cleaned.endswith(";"):
         cleaned = cleaned[:-1].rstrip()
 
+    if not cleaned.upper().startswith(("SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "PRAGMA")):
+        return "no", "sql_predicate_fragment"
+
     if direction == "read":
         res = rdg.generate_read_pg_draft(cleaned, domain=domain)
         if res.status == "ok":
@@ -1370,7 +1453,6 @@ ZERO_ROW_RATCHET_EXEMPT_FILES: frozenset[str] = frozenset(
         "worker/src/lib/dataDomainCutover.ts",
         "worker/src/lib/retentionSources.ts",
         "worker/src/lib/retentionCatalog.ts",
-        "worker/src/lib/retentionSourceProtection.ts",  # SQL WHERE/EXISTS predicate fragment builder consumed by retentionExactRows/retentionHotWindowDrain
         "worker/src/lib/pgNativeRouting.ts",
         "ml-controller/services/pg_native_routing.py",
         "ml-controller/services/d1_domain_client.py",
@@ -1415,6 +1497,7 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
     allowlisted_non_domain_count = 0
     zero_row_ratchet_failures: list[str] = []
     missing_lock_failures: list[str] = []
+    lock_rule_conflicts: list[str] = []
 
     for sr in SCAN_ROOTS:
         root_dir = repo_root / sr
@@ -1461,6 +1544,36 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                 # CR r2 F3: Catalog-driven `pg_native_status` (NEVER blanket-mark by domain name!)
                 if rel == "ml-controller/scripts/backfill_research_trial_ledger.py" and domain == "research":
                     pg_native_status = "offline_tool_exempt"
+                elif rel == "ml-controller/services/retention_archive.py":
+                    # CR r2 F2: 6 statements operate on local sqlite3 archive/temp DBs (not D1);
+                    # sqlite_master schema lookup requires design change to read worker/domain-schemas/market.sql.
+                    if "sqlite_master" in norm_sql.lower():
+                        pg_native_status = "design_change_required"
+                    else:
+                        pg_native_status = "local_sqlite_exempt"
+                elif (
+                    rel == "worker/src/lib/retentionSourceProtection.ts"
+                    and domain == "execution"
+                    and all(
+                        sym in txt
+                        for sym in (
+                            "EXECUTION_EVENT_ELIGIBILITY_PG",
+                            "EXECUTION_LEG_ELIGIBILITY_PG",
+                            "EXECUTION_INTENT_ELIGIBILITY_PG",
+                        )
+                    )
+                ):
+                    pg_native_status = "migrated_verified"
+                elif rel in (
+                    "ml-controller/services/l4_private_execution.py",
+                    "ml-controller/services/paired_native_sources.py",
+                ) or (
+                    rel == "ml-controller/services/paired_native_registration.py"
+                    and domain in ("paper", "core")
+                ):
+                    # Card #957 (957-ng): These 10 statements execute exclusively against the
+                    # local in-memory SQLite `PrivatePaperStore` sandbox (never D1/Cloud SQL).
+                    pg_native_status = "local_sqlite_exempt"
                 elif _is_in_verified_catalog(rel, norm_sql, exact_catalog_pairs, catalog_by_file):
                     pg_native_status = "migrated_verified"
                 else:
@@ -1480,6 +1593,10 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                     continue
                 seen_keys.add(stmt_key)
                 file_emitted_count += 1
+
+                conflicting = _conflicting_write_locks(rel, norm_sql, lock_rules)
+                if conflicting:
+                    lock_rule_conflicts.append(f"{stmt_key} ({rel}::{fn_name}): {conflicting}")
 
                 if pg_native_status == "migrated_verified" and requires_lock and not lock_val:
                     missing_lock_failures.append(f"{stmt_key} ({rel}::{fn_name})")
@@ -1534,6 +1651,8 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
             "writes_translatable_yes": sum(1 for s in writes if s["machine_translatable"] == "yes"),
             "pg_native_migrated_verified": sum(1 for s in subset if s["pg_native_status"] == "migrated_verified"),
             "pg_native_offline_tool_exempt": sum(1 for s in subset if s["pg_native_status"] == "offline_tool_exempt"),
+            "pg_native_local_sqlite_exempt": sum(1 for s in subset if s["pg_native_status"] == "local_sqlite_exempt"),
+            "pg_native_design_change_required": sum(1 for s in subset if s["pg_native_status"] == "design_change_required"),
             "pg_native_pending": sum(1 for s in subset if s["pg_native_status"] == "pending"),
             "writes_requiring_lock": sum(1 for s in writes if s["requires_lock"]),
             "writes_missing_lock": sum(1 for s in writes if s["requires_lock"] and not s["lock"]),
@@ -1556,12 +1675,15 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
             "machine_translatable_no": sum(1 for s in statements if s["machine_translatable"] == "no"),
             "pg_native_migrated_verified": sum(1 for s in statements if s["pg_native_status"] == "migrated_verified"),
             "pg_native_offline_tool_exempt": sum(1 for s in statements if s["pg_native_status"] == "offline_tool_exempt"),
+            "pg_native_local_sqlite_exempt": sum(1 for s in statements if s["pg_native_status"] == "local_sqlite_exempt"),
+            "pg_native_design_change_required": sum(1 for s in statements if s["pg_native_status"] == "design_change_required"),
             "pg_native_pending": sum(1 for s in statements if s["pg_native_status"] == "pending"),
             "unclassified_count": unclassified_count,
             "unclassified_examples": unclassified_examples[:20],
             "allowlisted_non_domain_count": allowlisted_non_domain_count,
             "zero_row_ratchet_failures": zero_row_ratchet_failures,
             "migrated_missing_lock_failures": missing_lock_failures,
+            "write_lock_rule_conflicts": lock_rule_conflicts,
             "by_domain": by_domain,
             "top_untranslatable_reasons": dict(reason_counts.most_common(25)),
         },
@@ -1582,7 +1704,7 @@ def render_summary_markdown(inv: dict[str, Any]) -> str:
         f"({(100.0 * s['machine_translatable_yes'] / max(1, s['total_statements'])):.1f}%)",
         f"- Manual PG rewrite (`no`): **{s['machine_translatable_no']}**",
         f"- PG-native migrated & parity-verified (catalog-matched): **{s['pg_native_migrated_verified']}** "
-        f"(offline tool exempt: **{s['pg_native_offline_tool_exempt']}**, pending: **{s['pg_native_pending']}**)",
+        f"(offline tool exempt: **{s['pg_native_offline_tool_exempt']}**, local sqlite exempt: **{s['pg_native_local_sqlite_exempt']}**, design change required: **{s['pg_native_design_change_required']}**, pending: **{s['pg_native_pending']}**)",
         f"- Allowlisted non-domain SQL (explicit rationale): **{s['allowlisted_non_domain_count']}**",
         f"- Unclassified: **{s['unclassified_count']}**",
         "",
@@ -1658,6 +1780,11 @@ def check_inventory_ratchet(repo_root: Path, committed_path: Path) -> dict[str, 
         errors.append(
             f"migrated_missing_lock_failures({len(live['summary']['migrated_missing_lock_failures'])}): "
             f"{live['summary']['migrated_missing_lock_failures'][:10]}"
+        )
+    if live["summary"]["write_lock_rule_conflicts"]:
+        errors.append(
+            f"write_lock_rule_conflicts({len(live['summary']['write_lock_rule_conflicts'])}): "
+            f"{live['summary']['write_lock_rule_conflicts']}"
         )
     if not committed_path.is_file():
         errors.append(f"committed_inventory_missing:{committed_path}")

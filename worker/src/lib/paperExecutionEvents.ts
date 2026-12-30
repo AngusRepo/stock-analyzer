@@ -127,3 +127,9 @@ export async function recordPaperExecutionEvents(
     await recordPaperExecutionEvent(env, event)
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constant (additive only; D1 runtime untouched).
+export const PAPER_EXECUTION_EVENT_INSERT_PG_SQL = `INSERT INTO paper.paper_execution_events
+  (account_id, trade_date, symbol, side, event_type, status, reason, detail_json, order_id, pending_run_id, source, created_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`

@@ -488,3 +488,196 @@ async function projectionPointerUnchanged(env: Bindings, evidence: unknown): Pro
   const run=entry && await loadProjectionRun(ops,runId,startDate,date)
   return Boolean(run && await digest(run)===entry!.checksum)
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+const POST_VERIFY_LABEL_PG_TABLE_DOMAINS: Readonly<Record<string, 'learning' | 'ops'>> = {
+  price_horizon_labels_v1: 'learning',
+  price_horizon_label_rejections_v1: 'learning',
+  price_horizon_labels_v2: 'learning',
+  price_horizon_label_rejections_v2: 'learning',
+  selection_reference_snapshots_v1: 'learning',
+  canonical_selection_outcomes_v1: 'learning',
+  price_horizon_projection_status: 'ops',
+  price_horizon_projection_status_v2: 'ops',
+  canonical_run_heads: 'ops',
+}
+
+const POST_VERIFY_IDENT_RE = /^[a-z_][a-z0-9_]*$/
+
+function postVerifyPgTableDomain(table: string): 'learning' | 'ops' {
+  const domain = POST_VERIFY_LABEL_PG_TABLE_DOMAINS[table]
+  if (!domain) throw new Error(`post_verify_evidence_unsupported_pg_table:${table}`)
+  return domain
+}
+
+function postVerifyValidateIdentifiers(names: readonly string[], label: string): string[] {
+  if (!names.length) throw new Error(`post_verify_evidence_empty_${label}`)
+  return names.map((name) => {
+    if (!POST_VERIFY_IDENT_RE.test(name)) throw new Error(`post_verify_evidence_invalid_${label}:${name}`)
+    return name
+  })
+}
+
+function postVerifyTranslateWhereToPg(whereD1: string, startParamIndex: number): string {
+  let idx = startParamIndex
+  // Translate SQLite unary `+horizon_days`, bare LIKE -> ILIKE, and `?` -> `$N`.
+  const normalized = whereD1
+    .replace(/\+horizon_days/g, 'horizon_days')
+    .replace(/\bLIKE\b/gi, 'ILIKE')
+  return normalized.replace(/\?/g, () => `$${idx++}`)
+}
+
+export function buildPostVerifyTableProofPgSql(options: {
+  table: string
+  columns: readonly string[]
+  keys: readonly string[]
+  whereD1: string
+  hasCursor?: boolean
+}): string {
+  const domain = postVerifyPgTableDomain(options.table)
+  const cols = postVerifyValidateIdentifiers(options.columns, 'columns')
+  const keys = postVerifyValidateIdentifiers(options.keys, 'keys')
+  const hasCursor = options.hasCursor === true
+  let seek = ''
+  let nextIdx = 1
+  if (hasCursor) {
+    const tupleParams = keys.map((_, i) => `$${i + 2}`).join(',')
+    seek = `${keys[0]} >= $1 AND (${keys.join(',')}) > (${tupleParams}) AND `
+    nextIdx = keys.length + 2
+  }
+  const wherePg = postVerifyTranslateWhereToPg(options.whereD1, nextIdx)
+  return domain === 'ops'
+    ? `SELECT ${cols.join(',')} FROM ops.${options.table} WHERE ${seek}(${wherePg}) ORDER BY ${keys.join(',')} LIMIT ${PAGE_SIZE}`
+    : `SELECT ${cols.join(',')} FROM learning.${options.table} WHERE ${seek}(${wherePg}) ORDER BY ${keys.join(',')} LIMIT ${PAGE_SIZE}`
+}
+
+export function buildPostVerifyTableCountPgSql(table: string, whereD1: string): string {
+  const domain = postVerifyPgTableDomain(table)
+  const wherePg = postVerifyTranslateWhereToPg(whereD1, 1)
+  return domain === 'ops'
+    ? `SELECT COUNT(*) AS n FROM ops.${table} WHERE ${wherePg}`
+    : `SELECT COUNT(*) AS n FROM learning.${table} WHERE ${wherePg}`
+}
+
+export const POST_VERIFY_LOAD_PROJECTION_RUN_PG_SQL = `
+SELECT run_id, start_date, end_date, outcome_as_of_date,
+       eligible_signal_dates, processed_signal_dates, skipped_complete_dates,
+       candidate_count, materialized_count, rejected_count,
+       status, last_error, started_at, completed_at
+  FROM ops.price_horizon_projection_runs
+ WHERE run_id = $1 AND start_date = $2 AND end_date = $3 AND outcome_as_of_date = $4
+`.trim()
+
+export const POST_VERIFY_LOAD_STAGE_PG_SQL = `
+SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'post_verify_chain'
+   AND canonical_run_id = $2
+`.trim()
+
+export function buildPostVerifyGroupCountPgSql(
+  table: string,
+  groupBy: readonly string[],
+  whereD1: string,
+): string {
+  const domain = postVerifyPgTableDomain(table)
+  const cols = postVerifyValidateIdentifiers(groupBy, 'group_by')
+  const wherePg = postVerifyTranslateWhereToPg(whereD1, 1)
+  return domain === 'ops'
+    ? `SELECT ${cols.join(',')},COUNT(*) AS n FROM ops.${table} WHERE ${wherePg} GROUP BY ${cols.join(',')} ORDER BY ${cols.join(',')}`
+    : `SELECT ${cols.join(',')},COUNT(*) AS n FROM learning.${table} WHERE ${wherePg} GROUP BY ${cols.join(',')} ORDER BY ${cols.join(',')}`
+}
+
+export function buildPostVerifyReferenceGroupsPgSql(
+  versionCount = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.length,
+): string {
+  if (!Number.isInteger(versionCount) || versionCount < 1) {
+    throw new Error(`post_verify_evidence_invalid_version_count:${versionCount}`)
+  }
+  const vParams = Array.from({ length: versionCount }, (_, i) => `$${i + 3}`).join(',')
+  return `
+SELECT signal_date, producer_run_id, COUNT(*) AS n
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date >= $1
+   AND signal_date <= $2
+   AND hard_gate_passed = 1
+   AND feature_contract_version IN (${vParams})
+ GROUP BY signal_date, producer_run_id
+ ORDER BY signal_date ASC, producer_run_id ASC
+`.trim()
+}
+
+export function buildPostVerifyLabelGroupsPgSql(
+  versionCount = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.length,
+): string {
+  if (!Number.isInteger(versionCount) || versionCount < 1) {
+    throw new Error(`post_verify_evidence_invalid_version_count:${versionCount}`)
+  }
+  const vParams = Array.from({ length: versionCount }, (_, i) => `$${i + 5}`).join(',')
+  const projParam = `$${5 + versionCount}`
+  return `
+SELECT r.signal_date AS signal_date,
+       r.producer_run_id AS producer_run_id,
+       l.horizon_days AS horizon_days,
+       SUM(CASE WHEN l.outcome_known_date > $1 THEN 1 ELSE 0 END) AS pending,
+       SUM(CASE WHEN l.outcome_known_date <= $2
+                 AND l.entry_raw_open > 0 AND l.entry_adjustment_factor > 0
+                 AND l.exit_raw_close > 0 AND l.exit_adjustment_factor > 0
+                THEN 1 ELSE 0 END) AS mature
+  FROM learning.selection_reference_snapshots_v1 r
+  JOIN learning.price_horizon_labels_v2 l
+    ON l.stock_id = r.stock_id AND l.price_date = r.signal_date
+ WHERE r.signal_date >= $3
+   AND r.signal_date <= $4
+   AND r.hard_gate_passed = 1
+   AND r.feature_contract_version IN (${vParams})
+   AND l.projection_version = ${projParam}
+ GROUP BY r.signal_date, r.producer_run_id, l.horizon_days
+ ORDER BY 1, 2, 3
+`.trim()
+}
+
+export function buildPostVerifyOutcomeGroupsPgSql(
+  versionCount = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.length,
+): string {
+  if (!Number.isInteger(versionCount) || versionCount < 1) {
+    throw new Error(`post_verify_evidence_invalid_version_count:${versionCount}`)
+  }
+  const vParams = Array.from({ length: versionCount }, (_, i) => `$${i + 1}`).join(',')
+  const projParam = `$${versionCount + 1}`
+  const matureDateParam = `$${versionCount + 2}`
+  const startParam = `$${versionCount + 3}`
+  const endParam = `$${versionCount + 4}`
+  const knownParam = `$${versionCount + 5}`
+  const schemaParam = `$${versionCount + 6}`
+  return `
+SELECT o.signal_date AS signal_date,
+       o.producer_run_id AS producer_run_id,
+       o.horizon_days AS horizon_days,
+       COUNT(*) AS n_all,
+       SUM(CASE WHEN r.signal_date IS NOT NULL AND l.stock_id IS NOT NULL THEN 1 ELSE 0 END) AS n
+  FROM learning.canonical_selection_outcomes_v1 o
+  LEFT JOIN learning.selection_reference_snapshots_v1 r
+    ON r.signal_date = o.signal_date
+   AND r.symbol = o.symbol
+   AND r.producer_run_id = o.producer_run_id
+   AND r.hard_gate_passed = 1
+   AND r.feature_contract_version IN (${vParams})
+  LEFT JOIN learning.price_horizon_labels_v2 l
+    ON l.stock_id = r.stock_id
+   AND l.price_date = r.signal_date
+   AND l.horizon_days = o.horizon_days
+   AND l.projection_version = ${projParam}
+   AND l.outcome_known_date <= ${matureDateParam}
+   AND l.entry_raw_open > 0 AND l.entry_adjustment_factor > 0
+   AND l.exit_raw_close > 0 AND l.exit_adjustment_factor > 0
+ WHERE o.signal_date >= ${startParam}
+   AND o.signal_date <= ${endParam}
+   AND o.outcome_known_date <= ${knownParam}
+   AND o.label_schema_version = ${schemaParam}
+ GROUP BY o.signal_date, o.producer_run_id, o.horizon_days
+ ORDER BY 1, 2, 3
+`.trim()
+}

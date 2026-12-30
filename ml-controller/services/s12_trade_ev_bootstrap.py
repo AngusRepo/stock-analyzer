@@ -1550,3 +1550,155 @@ class S12TradeEvBootstrapProvider:
             "market_segment_alpha_buckets": len(self.by_market_bucket),
             "replay_cohorts": {key: len(value) for key, value in sorted(self.by_cohort.items())},
         }
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (4 SELECT statements, 0 writes).
+# - `S12_REPLAY_TRADE_PREDICTIONS_PG_SQL`: uses `ILIKE` matching SQLite ASCII
+#   case-insensitive `LIKE` and `NULLS LAST` on nullable `prediction_date`.
+# - `S12_DEDICATED_REPLAY_TRADE_OUTCOMES_PG_SQL`: parses `r.detail_json` ONCE in
+#   a `MATERIALIZED` CTE (Card #979 / duplicate JSON parsing rule) and adds
+#   deterministic tie-breakers matching SQLite `idx_s12_replay_trade_outcomes_signal_date`.
+
+S12_REPLAY_TRADE_PREDICTIONS_PG_SQL = """
+SELECT p.stock_id,
+       NULL::text AS symbol,
+       NULL::text AS market,
+       p.prediction_date,
+       p.trade_signal,
+       p.trade_outcome,
+       p.trade_pnl_pct,
+       p.trade_pnl_r,
+       p.max_favorable_pct,
+       p.max_adverse_pct,
+       p.entry_price,
+       p.stop_loss,
+       p.forecast_data
+  FROM learning.predictions p
+ WHERE p.model_name = 'ensemble'
+   AND p.prediction_date IS NOT NULL
+   AND sv_compat.sqlite_date(p.prediction_date) < sv_compat.sqlite_date($1::text)
+   AND sv_compat.sqlite_date(p.prediction_date) >= sv_compat.sqlite_date($2::text)
+   AND lower(COALESCE(p.trade_signal, '')) IN ('buy', 'strong_buy')
+   AND p.forecast_data ILIKE '%"s12_trade_ev"%'
+   AND (p.trade_pnl_pct IS NOT NULL OR p.trade_pnl_r IS NOT NULL)
+ ORDER BY sv_compat.sqlite_date(p.prediction_date) DESC NULLS LAST, p.id DESC
+ LIMIT $3
+""".strip()
+
+
+def build_s12_replay_stock_identities_pg_sql(stock_count: int) -> str:
+    if not isinstance(stock_count, int) or stock_count < 1:
+        raise ValueError(f"s12_replay_invalid_stock_count:{stock_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, stock_count + 1))
+    return f"SELECT id, symbol, market FROM core.stocks WHERE CAST(id AS TEXT) IN ({placeholders})"
+
+
+S12_DEDICATED_REPLAY_TRADE_OUTCOMES_PG_SQL = """
+WITH parsed AS MATERIALIZED (
+  SELECT r.id,
+         r.symbol,
+         r.market,
+         r.signal_date,
+         r.trade_date,
+         CASE WHEN sv_compat.json_valid(r.detail_json)
+              THEN r.detail_json::jsonb #>> '{replay_diagnostics,outcome_known_date}'
+         END AS outcome_known_date,
+         r.assessment_state,
+         r.setup_id,
+         r.entry_price,
+         r.stop_price,
+         r.target1_price,
+         r.target2_price,
+         r.target3_price,
+         r.exit_price,
+         r.pnl_pct,
+         r.trade_pnl_r,
+         r.max_favorable_pct,
+         r.max_adverse_pct,
+         r.bars_to_exit,
+         r.exit_reason,
+         r.sample_eligible,
+         r.source,
+         r.detail_json
+    FROM learning.s12_replay_trade_outcomes r
+   WHERE r.signal_date IS NOT NULL
+     AND r.source = 's12_multisession_structure_replay_v3'
+     AND COALESCE(r.sample_eligible, 0) = 1
+     AND r.pnl_pct IS NOT NULL
+)
+SELECT symbol,
+       market,
+       signal_date,
+       trade_date,
+       outcome_known_date,
+       assessment_state,
+       setup_id,
+       entry_price,
+       stop_price,
+       target1_price,
+       target2_price,
+       target3_price,
+       exit_price,
+       pnl_pct,
+       trade_pnl_r,
+       max_favorable_pct,
+       max_adverse_pct,
+       bars_to_exit,
+       exit_reason,
+       sample_eligible,
+       source,
+       detail_json
+  FROM parsed
+ WHERE outcome_known_date IS NOT NULL
+   AND sv_compat.sqlite_date(outcome_known_date) < sv_compat.sqlite_date($1::text)
+   AND sv_compat.sqlite_date(outcome_known_date) >= sv_compat.sqlite_date($2::text)
+ ORDER BY sv_compat.sqlite_date(trade_date) DESC NULLS LAST,
+          symbol ASC,
+          signal_date DESC NULLS LAST,
+          id ASC
+ LIMIT $3
+""".strip()
+
+S12_STRUCTURE_SNAPSHOTS_PG_SQL = """
+SELECT trade_date,
+       symbol,
+       source,
+       side,
+       state,
+       ready,
+       invalidated,
+       setup_id,
+       entry_price,
+       chase_ceiling,
+       structure_stop,
+       target1_price,
+       target2_price,
+       target3_price,
+       target4_price,
+       demand_zone_low,
+       demand_zone_high,
+       supply_zone_low,
+       supply_zone_high,
+       detail,
+       entry_context_json,
+       exit_plan_json,
+       raw_json,
+       updated_at,
+       id
+  FROM learning.s12_structure_snapshots
+ WHERE sv_compat.sqlite_date(trade_date) = sv_compat.sqlite_date($1::text)
+ ORDER BY symbol ASC,
+          CASE WHEN state = 'data_unavailable' THEN 1 ELSE 0 END,
+          CASE source
+            WHEN 's12_research_structure_snapshot' THEN 0
+            WHEN 's12_research_structure_reconstruction' THEN 1
+            WHEN 's12_candidate_snapshot' THEN 2
+            WHEN 's12_candidate_snapshot_reconstruction' THEN 3
+            WHEN 's12_intraday_structure' THEN 4
+            WHEN 's12_holding_defense' THEN 5
+            ELSE 6
+          END,
+          sv_compat.sqlite_datetime(updated_at) DESC NULLS LAST,
+          id DESC
+""".strip()

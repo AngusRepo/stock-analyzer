@@ -53,6 +53,27 @@ class TestP0AllSqlInventoryRatchet(unittest.TestCase):
             self.assertNotIn("line", rec)
             self.assertNotIn("lineno", rec)
 
+    def test_ts_enclosing_function_matches_a_full_rescan_at_every_offset(self) -> None:
+        def rescan(txt: str, offset: int) -> str:
+            best = "<module>"
+            for m in inv_mod._TS_FUNC_RE.finditer(txt, 0, offset):
+                name = m.group(1) or m.group(2) or m.group(3)
+                if name and name not in ("if", "for", "while", "switch", "catch", "return", "new"):
+                    best = name
+            return best
+
+        txt = (
+            "const top = 1\n"
+            "export async function first(a: string) { if (a) { return a } }\n"
+            "const second = async (b: number) => { for (const x of []) {} }\n"
+            "class C { private async third(c: number): Promise<{ v: number }> { while (c) {} }\n"
+            "  static fourth(d = (1)) { return d } }\n"
+            "function fifth(\n  e: string,\n) { switch (e) {} }\n"
+        )
+        for offset in range(len(txt) + 1):
+            self.assertEqual(inv_mod._find_ts_enclosing_function(txt, offset), rescan(txt, offset), offset)
+        self.assertEqual(inv_mod._find_ts_enclosing_function(txt, len(txt)), "fifth")
+
     def test_f3_previously_missed_files_fail_closed_parsing_unclassified_and_locks(self) -> None:
         inv_path = SCRIPT_DIR / "all_sql_inventory.json"
         data = json.loads(inv_path.read_text(encoding="utf-8"))

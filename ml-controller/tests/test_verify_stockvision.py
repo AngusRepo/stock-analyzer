@@ -209,11 +209,15 @@ def test_3_6_verdict_rules_fail_partial_pass():
     r_skip = checks.CheckResult(5, "d1", "D1 readback", "skipped", "skipped(window)", "SEARCH", "已證實")
     r_fail = checks.CheckResult(2, "controller", "controller", "FAIL", "bad", "ok", "已證實")
     r_scan = checks.CheckResult(5, "d1", "D1 readback", "FAIL(scan)", "SCAN", "SEARCH", "已證實")
+    r_wait = checks.CheckResult(9, "ensemble_coverage", "ensemble coverage", "等待中", "date=2026-12-24 pipeline=waiting（預計完成：2026-12-28 08:45 TW）", "ok", "已證實")
 
     assert checks.compute_verdict([r_pass]) == "PASS"
     assert checks.compute_verdict([r_pass, r_unavail]) == "PARTIAL"
     assert checks.compute_verdict([r_pass, r_skip]) == "PARTIAL"
+    assert checks.compute_verdict([r_pass, r_wait]) == "PARTIAL"
+    assert checks.compute_verdict([r_wait]) == "PARTIAL"
     assert checks.compute_verdict([r_pass, r_unavail, r_fail]) == "FAIL"
+    assert checks.compute_verdict([r_pass, r_wait, r_fail]) == "FAIL"
     assert checks.compute_verdict([r_pass, r_scan]) == "FAIL"
 
     md = checks.format_markdown_report(
@@ -223,6 +227,14 @@ def test_3_6_verdict_rules_fail_partial_pass():
     )
     assert "| # | 檢查 | 結果 | 觀察值 | 預期 | 證據 |" in md
     assert "結論：PARTIAL（7 unavailable）" in md
+
+    md_wait = checks.format_markdown_report(
+        [r_pass, r_wait],
+        expected_sha=SHA_A,
+        at_tw=datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ),
+    )
+    assert "| 9 | ensemble coverage | 等待中 |" in md_wait
+    assert "結論：PARTIAL（9 等待中）" in md_wait
 
 
 # ── 3.7 D1 EXPLAIN SCAN guard + evening window + real schema EXPLAIN ──────────
@@ -1144,11 +1156,25 @@ def test_card_659_kebab_scheduler_and_revision_names_preserved_while_secrets_red
 
 
 # ── Card #206: Check #9 ensemble_coverage ────────────────────────────────────
+def _twse_schedule_json(year: int, extra_dates: set[str] | list[str] = ()) -> str:
+    dates = sorted({f"{year}-01-01", *(d for d in extra_dates if d.startswith(f"{year}-"))})
+    return json.dumps({
+        "schemaVersion": "twse-holiday-schedule-v2",
+        "dates": dates,
+        "loadedAt": f"{year}-12-24T03:00:00Z",
+        "source": "twse.rwd.holidaySchedule",
+    })
+
+
 def _make_ensemble_runner(
     *,
     ops_rows: list[dict] | None = None,
     pred_rows: list[dict] | None = None,
     holidays: set[str] | None = None,
+    schedule_dates: set[str] | None = None,
+    schedule_raw_by_year: dict[int, str | Exception | tuple[int, str]] | None = None,
+    holiday_error: Exception | tuple[int, str] | None = None,
+    holiday_error_keys: set[str] | None = None,
     ops_explain: str = "SEARCH pipeline_stage_runs USING INDEX sqlite_autoindex_pipeline_stage_runs_1 (business_date=? AND stage=?)",
     pred_explain: str = "SEARCH predictions USING COVERING INDEX idx_pred_date_model_stock (prediction_date=?)",
     ops_error: Exception | tuple[int, str] | None = None,
@@ -1156,12 +1182,30 @@ def _make_ensemble_runner(
     executed_sqls: list[tuple[str, str]] | None = None,
 ):
     hol_set = set(holidays or ())
+    sched_set = set(schedule_dates if schedule_dates is not None else hol_set)
+    raw_by_year = dict(schedule_raw_by_year or {})
+    err_keys = set(holiday_error_keys or ())
 
     def _runner(argv, **kwargs):
         if "kv" in argv and "get" in argv:
             key = argv[-1]
-            if key.startswith("holiday:") and key.split(":", 1)[1] in hol_set:
-                return _cp(argv, stdout="national-holiday")
+            if key.startswith("market:twse_holiday_schedule:v2:"):
+                year = int(key.rsplit(":", 1)[1])
+                if year in raw_by_year:
+                    val = raw_by_year[year]
+                    if isinstance(val, Exception):
+                        raise val
+                    if isinstance(val, tuple):
+                        return _cp(argv, rc=val[0], stderr=val[1])
+                    return _cp(argv, stdout=val)
+                return _cp(argv, stdout=_twse_schedule_json(year, sched_set))
+            if key.startswith("holiday:"):
+                if holiday_error is not None and (not err_keys or key in err_keys):
+                    if isinstance(holiday_error, Exception):
+                        raise holiday_error
+                    return _cp(argv, rc=holiday_error[0], stderr=holiday_error[1])
+                if key.split(":", 1)[1] in hol_set:
+                    return _cp(argv, stdout="national-holiday")
             return _cp(argv, rc=1, stderr="404: key not found")
         if "d1" in argv and "--command" in argv:
             db = argv[argv.index("execute") + 1]
@@ -1452,6 +1496,8 @@ def test_card_206_ensemble_coverage_scan_blocks_execution_and_reports_fail_scan(
 
     def lrn_scan_runner(argv, **kwargs):
         if "kv" in argv:
+            if argv[-1].startswith("market:twse_holiday_schedule:v2:"):
+                return _cp(argv, stdout=_twse_schedule_json(int(argv[-1].rsplit(":", 1)[1])))
             return _cp(argv, rc=1, stderr="404: key not found")
         db = argv[argv.index("execute") + 1]
         sql = argv[argv.index("--command") + 1]
@@ -1479,6 +1525,8 @@ def test_card_206_ensemble_coverage_scan_blocks_execution_and_reports_fail_scan(
 
     def ops_scan_runner(argv, **kwargs):
         if "kv" in argv:
+            if argv[-1].startswith("market:twse_holiday_schedule:v2:"):
+                return _cp(argv, stdout=_twse_schedule_json(int(argv[-1].rsplit(":", 1)[1])))
             return _cp(argv, rc=1, stderr="404: key not found")
         db = argv[argv.index("execute") + 1]
         sql = argv[argv.index("--command") + 1]
@@ -1499,3 +1547,561 @@ def test_card_206_ensemble_coverage_scan_blocks_execution_and_reports_fail_scan(
     assert res_ops_scan.status == "FAIL(scan)"
     assert checks.ENSEMBLE_PIPELINE_QUERY_NAME in res_ops_scan.observed
     assert not any(db == "stockvision-ops-db" and not sql.startswith("EXPLAIN") for db, sql in seen_ops)
+
+
+# ── Card #206 (12/28 AQ): waiting status, official calendar & fail-closed ────
+@pytest.mark.parametrize(
+    ("now_tw", "explicit_target"),
+    [
+        (datetime(2026, 12, 24, 14, 0, tzinfo=checks.TW_TZ), date(2026, 12, 24)),   # 12/24 post-close
+        (datetime(2026, 12, 24, 21, 44, tzinfo=checks.TW_TZ), date(2026, 12, 24)),  # 12/24 evening pre-chain
+        (datetime(2026, 12, 25, 11, 27, tzinfo=checks.TW_TZ), None),                # 12/25 Constitution Day holiday
+        (datetime(2026, 12, 25, 22, 0, tzinfo=checks.TW_TZ), None),                 # 12/25 holiday evening (does not skip)
+        (datetime(2026, 12, 26, 14, 0, tzinfo=checks.TW_TZ), None),                 # 12/26 Saturday
+        (datetime(2026, 12, 27, 14, 17, tzinfo=checks.TW_TZ), None),                # 12/27 Sunday
+        (datetime(2026, 12, 28, 7, 0, tzinfo=checks.TW_TZ), None),                  # 12/28 Mon premarket start
+        (datetime(2026, 12, 28, 7, 35, tzinfo=checks.TW_TZ), None),                 # 12/28 Mon premarket
+        (datetime(2026, 12, 28, 8, 44, tzinfo=checks.TW_TZ), None),                 # 12/28 Mon 1 min before 08:45 cutoff
+    ],
+)
+def test_card_206_waiting_1224_postclose_through_1228_premarket(now_tw, explicit_target, capsys):
+    # Scenario (a): 2026-12-25 is holiday (Constitution Day), 12/26-12/27 weekend -> next trading day is 2026-12-28 08:45 TW.
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        holidays={"2026-12-25"},
+    )
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=now_tw,
+        target_date=explicit_target,
+        runner=runner,
+    )
+    assert res.status == "等待中", (now_tw, res.status, res.observed)
+    assert res.status not in ("PASS", "FAIL")
+    assert res.evidence == "已證實"
+    assert "date=2026-12-24" in res.observed
+    assert "pipeline=waiting" in res.observed
+    assert "2026-12-28 08:45 TW" in res.observed
+    assert res.meta and res.meta["expected_completion_tw"] == "2026-12-28 08:45 TW"
+
+    # Verdict for 等待中 is PARTIAL (neither FAIL nor PASS) and CLI exits 0.
+    if explicit_target is None and now_tw == datetime(2026, 12, 25, 11, 27, tzinfo=checks.TW_TZ):
+        rc = readback.main(
+            ["--expect-sha", SHA_A, "--checks", "ensemble_coverage"],
+            repo_root=REPO_ROOT,
+            runner=runner,
+            now_tw=now_tw,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "| 9 | ensemble coverage | 等待中 |" in out
+        assert "2026-12-28 08:45 TW" in out
+        assert "結論：PARTIAL（9 等待中）" in out
+
+
+@pytest.mark.parametrize(
+    "now_tw",
+    [
+        datetime(2026, 12, 28, 8, 45, tzinfo=checks.TW_TZ),  # exact 08:45 cutoff -> overdue FAIL
+        datetime(2026, 12, 28, 8, 46, tzinfo=checks.TW_TZ),  # 1 min past cutoff -> FAIL
+        datetime(2026, 12, 28, 12, 0, tzinfo=checks.TW_TZ),  # midday still waiting -> FAIL
+    ],
+)
+def test_card_206_waiting_past_1228_expected_completion_fails(now_tw, capsys):
+    # Scenario (b): After 2026-12-28 08:45 TW, still pipeline=waiting -> FAIL (exit code 1).
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        holidays={"2026-12-25"},
+    )
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=now_tw,
+        runner=runner,
+    )
+    assert res.status == "FAIL"
+    assert res.evidence == "已證實"
+    assert "date=2026-12-24" in res.observed
+    assert "已逾時" in res.observed
+    assert "2026-12-28 08:45 TW" in res.observed
+    assert res.meta and res.meta["reason"] == "overdue"
+
+    if now_tw == datetime(2026, 12, 28, 8, 45, tzinfo=checks.TW_TZ):
+        rc = readback.main(
+            ["--expect-sha", SHA_A, "--checks", "ensemble_coverage"],
+            repo_root=REPO_ROOT,
+            runner=runner,
+            now_tw=now_tw,
+        )
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "| 9 | ensemble coverage | FAIL |" in out
+        assert "結論：FAIL（9 FAIL）" in out
+
+
+def test_card_206_waiting_normal_trading_day_evening_and_next_morning():
+    # Scenario (c): Normal trading day Wed 2026-12-23 evening (Thu 2026-12-24 is a normal trading day).
+    pred_ok = [{"model_name": f"m{i}", "row_count": 391} for i in range(9)] + [
+        {"model_name": "ensemble", "row_count": 391}
+    ]
+
+    # (c1) Wed 12/23 20:00 checking 12/23 explicitly while waiting -> 等待中 (expected 2026-12-24 08:45 TW)
+    res_eve_same = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 23, 20, 0, tzinfo=checks.TW_TZ),
+        target_date=date(2026, 12, 23),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=[],
+        ),
+    )
+    assert res_eve_same.status == "等待中"
+    assert "date=2026-12-23" in res_eve_same.observed
+    assert "2026-12-24 08:45 TW" in res_eve_same.observed
+
+    # (c2) Wed 12/23 20:00 default target resolves to Tue 12/22 (expected 12/23 08:45 already past):
+    #      if 12/22 is still waiting -> FAIL; if 12/22 succeeded -> PASS.
+    res_eve_prev_wait = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 23, 20, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=[],
+        ),
+    )
+    assert res_eve_prev_wait.status == "FAIL"
+    assert "date=2026-12-22" in res_eve_prev_wait.observed
+    assert "2026-12-23 08:45 TW" in res_eve_prev_wait.observed
+
+    res_eve_prev_ok = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 23, 20, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": None}],
+            pred_rows=pred_ok,
+        ),
+    )
+    assert res_eve_prev_ok.status == "PASS"
+    assert "date=2026-12-22" in res_eve_prev_ok.observed
+
+    # (c3) Wed 12/23 22:00 (>= 21:45 evening chain window) -> skipped(window), 0 D1 queries
+    seen_sql: list[tuple[str, str]] = []
+    res_eve_window = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 23, 22, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=[],
+            executed_sqls=seen_sql,
+        ),
+    )
+    assert res_eve_window.status == "skipped"
+    assert not seen_sql
+
+    # (c4) Next morning Thu 12/24 08:00 (before 08:45) -> waiting is 等待中; Thu 12/24 08:45 -> FAIL;
+    #      early completion (success + matching counts at 08:00) -> PASS immediately.
+    res_next_am_wait = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 8, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=[],
+        ),
+    )
+    assert res_next_am_wait.status == "等待中"
+    assert "date=2026-12-23" in res_next_am_wait.observed
+    assert "2026-12-24 08:45 TW" in res_next_am_wait.observed
+
+    res_next_am_pass = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 8, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": None}],
+            pred_rows=pred_ok,
+        ),
+    )
+    assert res_next_am_pass.status == "PASS"
+
+    res_next_am_late = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 8, 45, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=[],
+        ),
+    )
+    assert res_next_am_late.status == "FAIL"
+    assert "已逾時" in res_next_am_late.observed
+
+
+@pytest.mark.parametrize(
+    ("label", "runner_kwargs", "explicit_target"),
+    [
+        ("schedule_404_missing", {"schedule_raw_by_year": {2026: (1, "404: key not found")}}, date(2026, 12, 24)),
+        ("schedule_503_unavailable", {"schedule_raw_by_year": {2026: (1, "503 Service Unavailable")}}, date(2026, 12, 24)),
+        ("schedule_wrangler_timeout", {"schedule_raw_by_year": {2026: subprocess.TimeoutExpired(["wrangler"], 30)}}, date(2026, 12, 24)),
+        ("schedule_invalid_json", {"schedule_raw_by_year": {2026: "{not-json"}}, date(2026, 12, 24)),
+        ("schedule_empty_dates", {"schedule_raw_by_year": {2026: json.dumps({"schemaVersion": "twse-holiday-schedule-v2", "source": "twse.rwd.holidaySchedule", "dates": []})}}, date(2026, 12, 24)),
+        ("schedule_wrong_source", {"schedule_raw_by_year": {2026: json.dumps({"schemaVersion": "twse-holiday-schedule-v2", "source": "untrusted", "dates": ["2026-01-01"]})}}, date(2026, 12, 24)),
+        ("holiday_kv_503_on_next_trading_day", {"holidays": {"2026-12-25"}, "holiday_error": (1, "503 Service Unavailable"), "holiday_error_keys": {"holiday:2026-12-28"}}, date(2026, 12, 24)),
+        ("holiday_kv_timeout_on_next_trading_day", {"holidays": {"2026-12-25"}, "holiday_error": subprocess.TimeoutExpired(["wrangler"], 30), "holiday_error_keys": {"holiday:2026-12-28"}}, date(2026, 12, 24)),
+        ("schedule_404_during_prev_day_resolution", {"schedule_raw_by_year": {2026: (1, "404: key not found")}}, None),
+        ("schedule_invalid_json_during_prev_day_resolution", {"schedule_raw_by_year": {2026: "{bad-json"}}, None),
+        ("schedule_unreadable_during_prev_day_resolution", {"schedule_raw_by_year": {2026: (1, "503 Service Unavailable")}}, None),
+        ("holiday_kv_503_during_prev_day_resolution", {"holiday_error": (1, "503 Service Unavailable")}, None),
+    ],
+)
+def test_card_206_calendar_unreadable_fails_closed(label, runner_kwargs, explicit_target):
+    # Scenario (d): Any unreadable/missing/invalid official trading calendar -> FAIL (fail-closed, never 等待中 or PASS).
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        **runner_kwargs,
+    )
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ),
+        target_date=explicit_target,
+        runner=runner,
+    )
+    assert res.status == "FAIL", (label, res.status, res.observed)
+    assert res.evidence == "已證實"
+    assert "calendar_unreadable" in res.observed, (label, res.observed)
+
+
+def test_card_206_waiting_only_applies_to_waiting_status_data_defects_always_fail():
+    # Requirement 3: Even BEFORE expected completion time (2026-12-28 08:45 TW), missing data /
+    # count mismatch / non-waiting pipeline errors MUST ALWAYS be FAIL.
+    before_deadline = datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ)
+    hol = {"2026-12-25"}
+
+    # (1) pipeline row missing before deadline -> FAIL
+    res_missing = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=before_deadline,
+        runner=_make_ensemble_runner(ops_rows=[], pred_rows=[], holidays=hol),
+    )
+    assert res_missing.status == "FAIL"
+    assert "pipeline=missing" in res_missing.observed
+
+    # (2) pipeline error before deadline -> FAIL
+    res_err = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=before_deadline,
+        runner=_make_ensemble_runner(ops_rows=[{"status": "error", "last_error": "oom"}], pred_rows=[], holidays=hol),
+    )
+    assert res_err.status == "FAIL"
+
+    # (3) pipeline running (not waiting) before deadline -> FAIL
+    res_running = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=before_deadline,
+        runner=_make_ensemble_runner(ops_rows=[{"status": "running", "last_error": None}], pred_rows=[], holidays=hol),
+    )
+    assert res_running.status == "FAIL"
+
+    # (4) pipeline success with missing ensemble or count mismatch BEFORE deadline (e.g. 12/28 08:18) -> FAIL
+    pred_mismatch = [{"model_name": f"m{i}", "row_count": 596} for i in range(9)] + [
+        {"model_name": "ensemble", "row_count": 595}
+    ]
+    res_mismatch = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 28, 8, 18, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": None}],
+            pred_rows=pred_mismatch,
+            holidays=hol,
+        ),
+    )
+    assert res_mismatch.status == "FAIL"
+    assert "ensemble_count_mismatch" in res_mismatch.observed
+
+    # (5) pipeline waiting BUT partial predictions exist (base models present, ensemble=0) -> FAIL
+    pred_no_ens = [{"model_name": f"m{i}", "row_count": 596} for i in range(9)]
+    res_wait_partial = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=before_deadline,
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=pred_no_ens,
+            holidays=hol,
+        ),
+    )
+    assert res_wait_partial.status == "FAIL"
+    assert "ensemble_missing" in res_wait_partial.observed
+
+    # (6) pipeline waiting BUT last_error has ensemble error code -> FAIL
+    res_wait_code = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=before_deadline,
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "formal_layer3_active8_ensemble_incomplete:595/596"}],
+            pred_rows=[],
+            holidays=hol,
+        ),
+    )
+    assert res_wait_code.status == "FAIL"
+    assert "formal_layer3_active8_ensemble_incomplete" in res_wait_code.observed
+
+
+def test_card_206_official_calendar_makeup_workday_bridge_holiday_and_year_boundary():
+    # (1) Bridge holiday Fri 2026-02-20 + Saturday government makeup workday 2026-02-21 (TWSE does NOT trade on Saturdays!)
+    #     + Sun 2026-02-22 -> session 2026-02-19 expected completion is Mon 2026-02-23 08:45 TW.
+    runner_makeup = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        holidays={"2026-02-20"},
+    )
+    res_sat_makeup = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 2, 21, 10, 0, tzinfo=checks.TW_TZ),  # Saturday makeup workday 10:00 TW
+        runner=runner_makeup,
+    )
+    assert res_sat_makeup.status == "等待中"
+    assert "date=2026-02-19" in res_sat_makeup.observed
+    assert "2026-02-23 08:45 TW" in res_sat_makeup.observed
+
+    # (2) Year boundary: Thu 2026-12-31 -> Fri 2027-01-01 holiday -> Sat/Sun -> Mon 2027-01-04 08:45 TW.
+    runner_year = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        holidays={"2027-01-01"},
+    )
+    res_ny = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2027, 1, 2, 12, 0, tzinfo=checks.TW_TZ),
+        runner=runner_year,
+    )
+    assert res_ny.status == "等待中"
+    assert "date=2026-12-31" in res_ny.observed
+    assert "2027-01-04 08:45 TW" in res_ny.observed
+
+    # (3) Year boundary fail-closed: 2026 schedule OK, 2027 schedule missing -> FAIL!
+    runner_year_missing = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        schedule_raw_by_year={2027: (1, "404: key not found")},
+    )
+    res_ny_fail = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 31, 18, 0, tzinfo=checks.TW_TZ),
+        target_date=date(2026, 12, 31),
+        runner=runner_year_missing,
+    )
+    assert res_ny_fail.status == "FAIL"
+    assert "calendar_unreadable" in res_ny_fail.observed
+    assert "2027" in res_ny_fail.observed
+
+
+@pytest.mark.parametrize("last_error", [None, "", "pipeline_modal_recovery_source_changed"])
+def test_card_206_waiting_without_l3_seal_is_a_failure_not_waiting(last_error):
+    # commitPipelineExecutionDispatch also writes status=waiting (last_error NULL) while the evening job runs.
+    # If that job dies without a callback the row stays there: it must not read as "waiting for premarket".
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": last_error}],
+            pred_rows=[],
+            holidays={"2026-12-25"},
+        ),
+    )
+    assert res.status == "FAIL", res.observed
+    assert res.meta and res.meta["reason"] == "evening_run_not_sealed"
+
+
+@pytest.mark.parametrize(
+    ("pred_rows", "error"),
+    [
+        ([{"model_name": "m0", "row_count": 596}, {"model_name": "ensemble", "row_count": 595}], "ensemble_count_mismatch"),
+        ([{"model_name": "ensemble", "row_count": 596}], "base_models_missing"),
+    ],
+)
+def test_card_206_waiting_with_bad_counts_fails_before_deadline(pred_rows, error):
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=pred_rows,
+            holidays={"2026-12-25"},
+        ),
+    )
+    assert res.status == "FAIL"
+    assert error in res.observed
+
+
+@pytest.mark.parametrize(
+    ("holidays", "schedule_dates"),
+    [
+        ({"2026-12-25", "2026-12-28"}, {"2026-12-25"}),  # ad-hoc closure: only holiday:<date> knows
+        ({"2026-12-25"}, {"2026-12-25", "2026-12-28"}),  # annual schedule only: holiday:<date> not filled
+    ],
+)
+def test_card_206_either_calendar_source_alone_moves_the_deadline(holidays, schedule_dates):
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 28, 9, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+            pred_rows=[],
+            holidays=holidays,
+            schedule_dates=schedule_dates,
+        ),
+    )
+    assert res.status == "等待中", res.observed
+    assert "2026-12-29 08:45 TW" in res.observed
+
+
+# ── Card #206 SA ruling (12/29): missing Cloudflare credentials -> unavailable ──
+_REAL_WRANGLER_NO_AUTH_STDERR = (
+    "\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m "
+    "\x1b[1mIn a non-interactive environment, it's necessary to set a "
+    "CLOUDFLARE_API_TOKEN environment variable for wrangler to work.\x1b[0m\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("label", "runner_kwargs", "explicit_target"),
+    [
+        (
+            "non_interactive_no_api_token_prev_day",
+            {"schedule_raw_by_year": {2026: (1, _REAL_WRANGLER_NO_AUTH_STDERR)}},
+            None,
+        ),
+        (
+            "wrangler_not_logged_in_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "You are not logged in. Please run `wrangler login`.")}},
+            None,
+        ),
+        (
+            "wrangler_expired_oauth_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "Your auth token has expired and we cannot interactively log you in.")}},
+            None,
+        ),
+        (
+            "cloudflare_api_10000_auth_error_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "Authentication error [code: 10000]")}},
+            None,
+        ),
+        (
+            "http_401_unauthorized_prev_day",
+            {"schedule_raw_by_year": {2026: (1, "401 Unauthorized")}},
+            None,
+        ),
+        (
+            "wrangler_binary_missing_prev_day",
+            {"schedule_raw_by_year": {2026: FileNotFoundError(2, "No such file", "wrangler")}},
+            None,
+        ),
+        (
+            "holiday_kv_no_credentials_prev_day",
+            {"holiday_error": (1, _REAL_WRANGLER_NO_AUTH_STDERR)},
+            None,
+        ),
+        (
+            "non_interactive_no_api_token_next_day",
+            {"schedule_raw_by_year": {2026: (1, _REAL_WRANGLER_NO_AUTH_STDERR)}},
+            date(2026, 12, 24),
+        ),
+        (
+            "holiday_kv_no_credentials_next_day",
+            {
+                "holidays": {"2026-12-25"},
+                "holiday_error": (1, "You are not logged in. Please run `wrangler login`."),
+                "holiday_error_keys": {"holiday:2026-12-28"},
+            },
+            date(2026, 12, 24),
+        ),
+        (
+            "wrangler_binary_missing_next_day",
+            {"schedule_raw_by_year": {2026: FileNotFoundError(2, "No such file", "wrangler")}},
+            date(2026, 12, 24),
+        ),
+    ],
+)
+def test_card_206_missing_cloudflare_credentials_returns_unavailable_not_fail(
+    label, runner_kwargs, explicit_target, capsys
+):
+    # SA ruling (12/29): without Cloudflare credentials we cannot query KV/D1 -> unavailable (evidence '—'), never FAIL.
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "waiting", "last_error": "awaiting_premarket"}],
+        pred_rows=[],
+        **runner_kwargs,
+    )
+    now_tw = datetime(2026, 12, 26, 12, 0, tzinfo=checks.TW_TZ)
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=now_tw,
+        target_date=explicit_target,
+        runner=runner,
+    )
+    assert res.status == "unavailable", (label, res.status, res.observed)
+    assert res.evidence == "—"
+    assert res.meta and res.meta["reason"] == "cloudflare_auth_unavailable"
+
+    if label == "non_interactive_no_api_token_prev_day":
+        rc = readback.main(
+            ["--expect-sha", SHA_A, "--checks", "ensemble_coverage"],
+            repo_root=REPO_ROOT,
+            runner=runner,
+            now_tw=now_tw,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "| 9 | ensemble coverage | unavailable |" in out
+        assert "結論：PARTIAL（9 unavailable）" in out
+
+
+def test_card_206_authenticated_calendar_error_still_fails_even_when_pipeline_succeeded():
+    # SA ruling (12/29): with Cloudflare credentials, bad/missing/unreadable calendar is FAIL even if D1 would say success.
+    pred_ok = [{"model_name": "m0", "row_count": 391}, {"model_name": "ensemble", "row_count": 391}]
+    for bad_sched in (
+        (1, "404: key not found"),
+        (1, "503 Service Unavailable"),
+        "{corrupt-json",
+    ):
+        res = checks.check_ensemble_coverage(
+            repo_root=REPO_ROOT,
+            now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+            runner=_make_ensemble_runner(
+                ops_rows=[{"status": "success", "last_error": None}],
+                pred_rows=pred_ok,
+                schedule_raw_by_year={2026: bad_sched},
+            ),
+        )
+        assert res.status == "FAIL", (bad_sched, res.status, res.observed)
+        assert res.evidence == "已證實"
+        assert "calendar_unreadable" in res.observed
+
+
+def test_card_206_shared_cache_from_check_kv_preserves_auth_unavailable_for_ensemble_coverage():
+    # When check_kv (#6) runs before check_ensemble_coverage (#9) on a shared cache without CF credentials,
+    # both checks must report unavailable (check_kv must not break, and #9 must not turn into FAIL).
+    shared_cache: dict = {}
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "success", "last_error": None}],
+        pred_rows=[],
+        holiday_error=(1, _REAL_WRANGLER_NO_AUTH_STDERR),
+    )
+    kv_res = checks.check_kv(
+        check_date=date(2026, 12, 23),
+        repo_root=REPO_ROOT,
+        runner=runner,
+        http_get=None,
+        env={},
+        cached=shared_cache,
+    )
+    assert kv_res.status == "unavailable"
+    assert "holiday:2026-12-23=unavailable" in kv_res.observed
+
+    ens_res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=runner,
+        cached=shared_cache,
+    )
+    assert ens_res.status == "unavailable", (ens_res.status, ens_res.observed)
+    assert ens_res.evidence == "—"
+    assert ens_res.meta and ens_res.meta["reason"] == "cloudflare_auth_unavailable"

@@ -34,7 +34,11 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import test, { mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
+import { hmmLineage } from './hmmLifecycle'
+import { storeL4PortfolioPlan } from './l4PortfolioPlan'
+import { L4_ACCEPTANCE_CHECKS, L4_FEATURE_SCHEMA } from './l4ReleaseEvidence'
+import { persistDailyReview, sealDailyReview } from './paperDailyPlan'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { fixtureStoredRiskV2 } from './riskProtocol.testSupport'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
@@ -53,6 +57,7 @@ import {
   attachKvOutageLeaseOwner,
   canExecuteNewBuys,
   capturePaperKvOutageSnapshotIfEligible,
+  clearPaperKvOutageSnapshotPause,
   emitSnapshotDedupedAlert,
   enqueuePendingCooldownBackfill,
   flushPendingCooldownBackfills,
@@ -61,6 +66,7 @@ import {
   loadValidatedPaperKvOutageSnapshot,
   PAPER_KV_OUTAGE_LEASE_TTL_SECONDS,
   PAPER_KV_OUTAGE_SNAPSHOT_SCHEMA_VERSION,
+  recordPaperKvOutageSnapshotPause,
   releasePaperKvOutageLease,
   resetPaperKvOutageSnapshotStateForTests,
   resolvePaperExitRuntime,
@@ -174,7 +180,7 @@ class InMemoryPaperSnapshotPg implements PgQueryExecutor {
     if (this.customWriteError) throw this.customWriteError
     if (this.failAllWrites) throw new Error('pg_snapshot_write_failed')
 
-    // 1. Upsert snapshot (only updates when sha differs AND invalidated_at IS NULL)
+    // 1. Upsert snapshot (updates when sha differs OR paused_at IS NOT NULL, AND invalidated_at IS NULL)
     if (/INSERT\s+INTO\s+paper\.paper_kv_outage_snapshots_v1/i.test(sql)) {
       const [trade_date, payload_json, payload_sha256, nowIso] = params as [string, string, string, string]
       const existing = this.rows.get(trade_date)
@@ -188,6 +194,8 @@ class InMemoryPaperSnapshotPg implements PgQueryExecutor {
           updated_at: nowIso,
           invalidated_at: null,
           invalidated_reason: null,
+          paused_at: null,
+          paused_reason: null,
           outage_alerted_at: null,
           stale_alerted_at: null,
           recovered_alerted_at: null,
@@ -197,15 +205,39 @@ class InMemoryPaperSnapshotPg implements PgQueryExecutor {
         })
         return { rowCount: 1, rows: [{ trade_date, payload_sha256 }] }
       }
-      if (existing.payload_sha256 !== payload_sha256 && existing.invalidated_at === null) {
+      if ((existing.payload_sha256 !== payload_sha256 || existing.paused_at != null) && existing.invalidated_at === null) {
         this.upsertCount += 1
         existing.payload_json = payload_json
         existing.payload_sha256 = payload_sha256
         existing.captured_at = nowIso
         existing.updated_at = nowIso
+        existing.paused_at = null
+        existing.paused_reason = null
         return { rowCount: 1, rows: [{ trade_date, payload_sha256 }] }
       }
       return { rowCount: 0, rows: [] }
+    }
+
+    // 1b. Mark reversible global pause on today's snapshot
+    if (/SET\s+paused_at\s*=\s*\$1/i.test(sql)) {
+      const [nowIso, reason, tradeDate] = params as [string, string, string]
+      const row = this.rows.get(tradeDate)
+      if (!row || row.invalidated_at !== null) return { rowCount: 0, rows: [] }
+      row.paused_at = nowIso
+      row.paused_reason = reason
+      row.updated_at = nowIso
+      return { rowCount: 1, rows: [{ trade_date: tradeDate }] }
+    }
+
+    // 1c. Clear reversible global pause on today's snapshot
+    if (/SET\s+paused_at\s*=\s*NULL/i.test(sql)) {
+      const [nowIso, tradeDate] = params as [string, string]
+      const row = this.rows.get(tradeDate)
+      if (!row || row.paused_at == null) return { rowCount: 0, rows: [] }
+      row.paused_at = null
+      row.paused_reason = null
+      row.updated_at = nowIso
+      return { rowCount: 1, rows: [{ trade_date: tradeDate }] }
     }
 
     // 2. Invalidate snapshot
@@ -2599,6 +2631,542 @@ test('29. SPEC 更正 #2 (corrupt trading:config) + CR r2 Suggestion 1 (AND shar
       assert.equal(flushRes.flushedEntries[0]!.symbol, '2330')
       const orchSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'pendingBuyOrchestrator.ts'), 'utf-8')
       assert.ok(orchSrc.includes('...flushRes.flushedEntries'), 'pendingBuyOrchestrator.ts MUST merge flushRes.flushedEntries into cooldown exclusion')
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+// ─── CR r3 Required #1-#3 + Additional Planned-Exit & Cron Mutation Tests ───
+
+test('30. CR r3 Required #1: Global pause persisted onto today snapshot survives KV outage & pause-key failure (intraday + EOD), recovers cleanly when unpaused, alerts on PG failure, and mutation-kills paused_at guard', async () => {
+  // 30A + 30B: Today snapshot exists -> pause set -> intraday-check skips & records pause ->
+  // then (a) KV full outage and (b) ONLY scheduler:pause:global fails -> BOTH intraday-check and eod-exit MUST do 0 sell, 0 buy + alert!
+  for (const faultMode of ['kv_full_outage', 'only_pause_key_fails'] as const) {
+    for (const task of ['intraday-check', 'eod-exit'] as const) {
+      const fx = buildKvOutageFixture({
+        quoteMode: 'stop_loss_and_buy',
+        nowIso: task === 'eod-exit' ? '2026-09-14T05:22:00Z' : '2026-09-14T02:00:00Z',
+      })
+      fx.enableClock()
+      try {
+        await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+        const cap = await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+        assert.equal(cap.status, 'captured')
+        assert.equal(fx.pg.rows.get(fx.tradeDate)?.paused_at, null)
+
+        // Operator enables scheduler:pause:global AFTER today's snapshot was captured
+        fx.f.kvs.set('scheduler:pause:global', 'operator_emergency_pause')
+        const pausedRes = await app.fetch(makeTriggerRequest(task), fx.f.env as any, dummyExecCtx)
+        assert.equal(pausedRes.status, 200)
+        assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+        const pausedRow = fx.pg.rows.get(fx.tradeDate)!
+        assert.ok(pausedRow.paused_at != null, `${task}: paused_at MUST be recorded on today snapshot row`)
+        assert.match(String(pausedRow.paused_reason), /global_pause:operator_emergency_pause/)
+        assert.equal(pausedRow.invalidated_at, null, 'MUST use reversible paused_at, NOT invalidated_at')
+
+        // Now simulate cold start + fault (KV full outage OR only pause key fails)
+        fx.simulateColdStart()
+        if (faultMode === 'kv_full_outage') {
+          fx.setKvOutage(true)
+        } else {
+          fx.setKvKeyFailCount('scheduler:pause:global', Number.POSITIVE_INFINITY)
+        }
+        const outageRes = await app.fetch(makeTriggerRequest(task), fx.f.env as any, dummyExecCtx)
+        assert.equal(outageRes.status, 500, `${task} (${faultMode}): MUST fail closed when paused_at is set on today snapshot`)
+        assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 }, `${task} (${faultMode}): MUST do 0 sell, 0 buy while paused`)
+        assert.ok(
+          fx.discordMessages.some((m) => m.includes('snapshot_paused')),
+          `${task} (${faultMode}): MUST emit alert mentioning snapshot_paused`,
+        )
+      } finally {
+        fx.cleanup()
+      }
+    }
+  }
+
+  // 30C: After operator clears global pause and a healthy round runs, paused_at is cleared and subsequent KV outage CAN sell again!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.f.kvs.set('scheduler:pause:global', 'temp_pause')
+      const r1 = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(r1.status, 200)
+      assert.ok(fx.pg.rows.get(fx.tradeDate)!.paused_at != null)
+
+      // Operator removes pause; healthy round runs with no open-position sell yet (check eod-exit outside window or clear pause)
+      fx.f.kvs.delete('scheduler:pause:global')
+      // Simulate a healthy intraday-check when 2330 hasn't hit stop yet by calling clear directly via healthy eod-exit outside window OR intraday-check with healthy KV:
+      const clearRes = await app.fetch(makeTriggerRequest('eod-exit'), fx.f.env as any, dummyExecCtx)
+      assert.equal(clearRes.status, 200) // skipped outside EOD window, AFTER shouldRunScheduledTask confirmed not paused
+      assert.equal(fx.pg.rows.get(fx.tradeDate)!.paused_at, null, 'paused_at MUST be cleared once KV confirms not paused')
+      assert.equal(fx.pg.rows.get(fx.tradeDate)!.paused_reason, null)
+
+      // Now KV fails completely -> system MUST sell normally (1 sell, 0 buy) because pause was cleared!
+      fx.simulateColdStart()
+      fx.setKvOutage(true)
+      const r2 = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(r2.status, 200, 'After pause cleared, subsequent KV outage MUST resume selling')
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 })
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 30D: Cloud SQL write failure when persisting global pause MUST emit alert
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.pg.failAllWrites = true
+      const rec = await recordPaperKvOutageSnapshotPause(fx.f.env, fx.tradeDate, 'global_pause:op')
+      assert.equal(rec.recorded, false)
+      assert.equal(rec.reason, 'error')
+      assert.ok(
+        fx.discordMessages.some((m) => m.includes('[KvOutage/PauseSyncFailed]')),
+        'Cloud SQL pause sync failure MUST emit [KvOutage/PauseSyncFailed] alert',
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 30E: Dynamic source-mutation kill verifying removing the paused_at check turns RED!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy' })
+    fx.enableClock()
+    try {
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      await recordPaperKvOutageSnapshotPause(fx.f.env, fx.tradeDate, 'global_pause:mutation_test')
+      const pausedRow = fx.pg.rows.get(fx.tradeDate)!
+      assert.ok(pausedRow.paused_at != null)
+
+      // Unmutated code MUST reject paused snapshot row
+      await assert.rejects(
+        validatePaperKvOutageSnapshotRow(pausedRow, fx.tradeDate),
+        /snapshot_paused/,
+      )
+
+      // Mutated code with paused_at check removed MUST accept paused row (proving mutation turns test RED!)
+      const srcPath = fileURLToPath(new URL('./paperKvOutageSnapshot.ts', import.meta.url))
+      const workerLibDir = path.dirname(srcPath)
+      const origSrc = fs.readFileSync(srcPath, 'utf-8')
+      const target = "if (row.paused_at != null && String(row.paused_at).trim() !== '') {"
+      assert.ok(origSrc.includes(target), 'paused_at guard MUST exist in paperKvOutageSnapshot.ts')
+      const mutatedSrc = origSrc
+        .replace(target, 'if (false) {')
+        .replace(/from '\.\/([^']+)'/g, (_m, rel) => `from '${path.join(workerLibDir, rel)}'`)
+        .replace(/from '\.\.\/([^']+)'/g, (_m, rel) => `from '${path.join(path.dirname(workerLibDir), rel)}'`)
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'card965-mut-paused-'))
+      try {
+        const mutFile = path.join(tmpDir, 'remove_paused_check.ts')
+        fs.writeFileSync(mutFile, mutatedSrc, 'utf-8')
+        const probeFile = path.join(tmpDir, 'remove_paused_check.probe.ts')
+        fs.writeFileSync(
+          probeFile,
+          `import { validatePaperKvOutageSnapshotRow } from '${mutFile}';\n` +
+          `const row = ${JSON.stringify(pausedRow)};\n` +
+          `(async () => {\n` +
+          `  await validatePaperKvOutageSnapshotRow(row, ${JSON.stringify(fx.tradeDate)});\n` +
+          `})().catch((e) => { console.error(e); process.exit(1); });\n`,
+          'utf-8',
+        )
+        const tsxBin = path.resolve(workerLibDir, '../../node_modules/.bin/tsx')
+        execFileSync(tsxBin, [probeFile], { stdio: 'pipe', cwd: path.resolve(workerLibDir, '../..') })
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+      }
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('31. CR r3 Required #2: Breaking ONLY rate-limit KV read OR ONLY rate-limit KV write forces sell-only (1 sell, 0 buy + alert) with snapshot and fail-closed without snapshot', async () => {
+  // 31A: ONLY rate-limit key READ fails (all other KV healthy) + valid today snapshot -> 1 sell, 0 buy + alert!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      const rlKey = `ratelimit:admin-minute:intraday-check:${new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 13)}`
+      fx.setKvKeyFailCount(rlKey, Number.POSITIVE_INFINITY)
+
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200)
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, 'Rate-limit READ failure MUST sell 1 and buy 0')
+      assert.ok(
+        fx.discordMessages.some((m) => m.includes('rate_limit_kv_read_unreadable_bypassed')),
+        `Expected fallback alert with rate_limit_kv_read_unreadable_bypassed; got: ${JSON.stringify(fx.discordMessages)}`,
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 31B: ONLY rate-limit key WRITE fails (read succeeds, all other KV healthy) + valid today snapshot -> 1 sell, 0 buy + alert!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      const rlKey = `ratelimit:admin-minute:intraday-check:${new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 13)}`
+      fx.setKvFailPutKey(rlKey, true)
+
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200)
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, 'Rate-limit WRITE failure MUST sell 1 and buy 0')
+      assert.ok(
+        fx.discordMessages.some((m) => m.includes('rate_limit_kv_write_unreadable_bypassed')),
+        `Expected fallback alert with rate_limit_kv_write_unreadable_bypassed; got: ${JSON.stringify(fx.discordMessages)}`,
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 31C: Without today's snapshot (e.g. paper on D1), ONLY rate-limit key READ fails -> 500, 0 sell, 0 buy (no regression vs main)
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', paperRoutingMode: 'd1_only', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      const rlKey = `ratelimit:admin-minute:intraday-check:${new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 13)}`
+      fx.setKvKeyFailCount(rlKey, Number.POSITIVE_INFINITY)
+
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 500)
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('32. CR r3 Required #3: Breaking each snapshot-covered holiday key one by one (prev trading day, today, T+1, T+2, T+3) still sells normally with 0 buys and 0 duplicate sells in both intraday-check and eod-exit', async () => {
+  // Trade date 2026-09-14 (Mon): prev trading day = 2026-09-11 (Fri), T+1 = 2026-09-15 (Tue),
+  // 2026-09-16 (Wed) is a holiday so T+2 shifts to 2026-09-17 (Thu)!
+  const brokenHolidayKeys = [
+    'holiday:2026-09-11', // prev trading day
+    'holiday:2026-09-14', // today
+    'holiday:2026-09-15', // T+1
+    'holiday:2026-09-16', // T+2 (holiday -> pushes settlement to 2026-09-17)
+    'holiday:2026-09-17', // T+3 (actual T+2 settlement day)
+  ]
+
+  for (const brokenKey of brokenHolidayKeys) {
+    for (const task of ['intraday-check', 'eod-exit'] as const) {
+      const fx = buildKvOutageFixture({
+        quoteMode: 'stop_loss_and_buy',
+        nowIso: task === 'eod-exit' ? '2026-09-14T05:22:00Z' : '2026-09-14T02:00:00Z',
+        holidays: { '2026-09-16': 'Mid-Autumn Festival' },
+      })
+      fx.enableClock()
+      try {
+        await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+        await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+        fx.setKvKeyFailCount(brokenKey, Number.POSITIVE_INFINITY)
+
+        const res = await app.fetch(makeTriggerRequest(task), fx.f.env as any, dummyExecCtx)
+        assert.equal(res.status, 200, `${task} with broken ${brokenKey} MUST succeed via snapshot holiday fallback`)
+        assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, `${task} with broken ${brokenKey} MUST sell 1 and buy 0`)
+        const settlements = fx.getSellSettlements()
+        assert.equal(settlements.length, 1, `${task} with broken ${brokenKey} MUST create exactly 1 settlement (0 duplicates)`)
+        assert.equal(
+          settlements[0]!.settlement_date,
+          '2026-09-17',
+          `${task} with broken ${brokenKey} MUST preserve exact T+2 holiday-adjusted settlement date`,
+        )
+        assert.ok(
+          fx.discordMessages.some((m) => m.includes('[KvOutage/Fallback]')),
+          `${task} with broken ${brokenKey} MUST emit fallback alert`,
+        )
+      } finally {
+        fx.cleanup()
+      }
+    }
+  }
+
+  // Multi-holding idempotency: 2 positions held; holiday:<T+2> breaks only AFTER the 1st sell completes ->
+  // 2nd sell falls back in-place to snapshot, total sells = 2 (0 duplicates!), buys = 0.
+  {
+    const fx = buildKvOutageFixture({
+      quoteMode: 'stop_loss_and_buy',
+      nowIso: '2026-09-14T02:00:00Z',
+      addSameDayPosition: true,
+    })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      // Allow first 2 reads of holiday:2026-09-16 (position 1 settlement), then fail permanently on position 2!
+      const origGet = fx.f.env.KV.get
+      let t2Reads = 0
+      fx.f.env.KV.get = async (key: string, type?: any) => {
+        if (key === 'holiday:2026-09-16') {
+          t2Reads += 1
+          if (t2Reads >= 2) throw new Error('CF_KV_MID_EXIT_HOLIDAY_503')
+        }
+        return origGet(key, type)
+      }
+
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200)
+      assert.deepEqual(fx.orderCounts(), { sells: 2, buys: 0 }, 'Mid-exit holiday failure MUST sell each holding exactly ONCE (0 duplicates) and buy 0')
+      const soldSymbols = fx.getSellOrders().map((o) => o.symbol).sort()
+      assert.deepEqual(soldSymbols, ['2330', '2454'])
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('33. CR r3 Additional Planned-Exit Tests: 無條件減碼 (unconditional L4 trim) and 換出 (L4 rotation swap-out) both sell during KV full outage with 0 buys and no replacement fill', async () => {
+  const buildSealedL4Plan = async (
+    fx: ReturnType<typeof buildKvOutageFixture>,
+    mode: 'unconditional' | 'rotation_swap_out',
+  ) => {
+    fx.f.sqls.paper.exec(fs.readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    fx.f.sqls.learning.exec(`DROP TABLE IF EXISTS active8_ensemble_pointer_v1; CREATE TABLE active8_ensemble_pointer_v1 (
+      singleton_id INTEGER PRIMARY KEY, artifact_id TEXT, cohort_id TEXT, payload_checksum TEXT, base_artifact_set_checksum TEXT, promoted_at TEXT, updated_at TEXT
+    )`)
+    const modelChecksum = 'c'.repeat(64)
+    const l3 = {
+      artifact_id: 'a8-card965',
+      cohort_id: 'cohort-card965',
+      payload_checksum: 'a'.repeat(64),
+      base_artifact_set_checksum: 'b'.repeat(64),
+    }
+    fx.f.sqls.learning.prepare(`
+      INSERT INTO active8_ensemble_pointer_v1(singleton_id, artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum, promoted_at, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?, ?)
+    `).run(l3.artifact_id, l3.cohort_id, l3.payload_checksum, l3.base_artifact_set_checksum, `${fx.prevDate}T14:00:00Z`, `${fx.prevDate}T14:00:00Z`)
+    const releaseReceipt = {
+      schema_version: 'l4-paper-acceptance-v1',
+      feature_schema: L4_FEATURE_SCHEMA,
+      checks: Object.fromEntries(L4_ACCEPTANCE_CHECKS.map((k) => [k, true])),
+      model_checksum: modelChecksum,
+      acceptance_mode: 'paper_experiment',
+      efficacy_status: 'unproven',
+      experiment_authorization: { approved: true, scope: 'paper', model_checksum: modelChecksum, source_reference: 'card965-test' },
+    }
+    const rawCfg = JSON.parse(fx.f.kvs.get('trading:config')!)
+    useV2PrivatePolicy(rawCfg, {
+      schema_version: 'l4-distribution-v1',
+      feature_schema: L4_FEATURE_SCHEMA,
+      model_checksum: modelChecksum,
+      l3_identity: l3,
+      release: {
+        scope: 'paper',
+        decision: 'PASS',
+        model_checksum: modelChecksum,
+        acceptance_mode: 'paper_experiment',
+        efficacy_status: 'unproven',
+        validation_receipt: releaseReceipt,
+        validation_receipt_checksum: 'f'.repeat(64),
+      },
+    })
+    rawCfg.l4Distribution.scope = 'paper'
+    rawCfg.position.minPositionValue = 1_000
+    fx.f.kvs.set('trading:config', JSON.stringify(rawCfg))
+    const policyIdentity = 'e'.repeat(64)
+    const seededRegimeState = JSON.parse(fx.f.kvs.get('market_regime_state')!)
+    const nav = 1_100_000
+    const curW2330 = 100_000 / nav
+
+    const targets: Record<string, any> = mode === 'unconditional'
+      ? {
+          '2330': { weight: 0, current_weight: curW2330, locked: false, expected_return_gross: -0.02 },
+          '2317': { weight: 0.08, current_weight: 0, locked: false, expected_return_gross: 0.05 },
+        }
+      : {
+          '2330': { weight: 0, current_weight: curW2330, locked: false, expected_return_gross: -0.01 },
+          '2317': { weight: 0.08, current_weight: 0, locked: false, expected_return_gross: 0.05 },
+          '2454': { weight: 0.08, current_weight: 0, locked: false, expected_return_gross: 0.04 },
+        }
+    const weights = Object.fromEntries(Object.entries(targets).map(([s, t]) => [s, t.weight]))
+    const exitRules: Record<string, any> = mode === 'unconditional'
+      ? {
+          '2330': { mode: 'unconditional', reason: 'constraint_excess' },
+        }
+      : {
+          '2330': {
+            mode: 'selected_ready_or_filled',
+            reason: 'rotation',
+            expiry: 'retain_until_next_seal',
+            credits: [{ symbol: '2317', credit_start: 0, credit_end: 50_000 }],
+          },
+        }
+    const unsignedPlan: Record<string, unknown> = {
+      schema_version: 'l4-portfolio-plan-v1',
+      owner: 'l4_distribution',
+      account_id: 1,
+      signal_date: fx.prevDate,
+      parent_plan_id: null,
+      policy_identity: policyIdentity,
+      model_checksum: modelChecksum,
+      l3_identity: l3,
+      hmm_lineage: hmmLineage(seededRegimeState),
+      nav_at_decision: nav,
+      account_anchor: {
+        order_watermark: 0,
+        cash: 1_000_000,
+        positions: [{ symbol: '2330', shares: 1000 }],
+        settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+      },
+      weights,
+      targets,
+      constraints: { exposure_cap: 0.8, name_cap: 0.25, min_weight: 0.03, max_positions: 5 },
+      proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: Object.keys(targets).length, preselection: false },
+      opb: { enabled: false, status: 'disabled', arm_id: 'base' },
+      sealed_execution: {
+        schema_version: 'l4-sealed-execution-v1',
+        rotation_mode: 'selected_ready_or_filled',
+        expiry: 'retain_until_next_seal',
+        exit_rules: exitRules,
+      },
+    }
+    const canonicalPayload = JSON.stringify(unsignedPlan)
+    const planId = createHash('sha256').update(canonicalPayload).digest('hex')
+    const plan = { ...unsignedPlan, plan_id: planId }
+    await storeL4PortfolioPlan(fx.f.env, {
+      plan: plan as any,
+      canonical_payload: canonicalPayload,
+      allocation_snapshot_id: 'd'.repeat(64),
+    })
+    fx.f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    const review = await sealDailyReview({
+      plan: plan as any,
+      tradeDate: fx.tradeDate,
+      contextHash: 'f'.repeat(64),
+      nowMs: Date.parse(`${fx.tradeDate}T00:30:00Z`),
+      restrictions: [],
+    })
+    await persistDailyReview(fx.f.env.PAPER_DB, plan as any, review, Date.parse(`${fx.tradeDate}T00:30:00Z`))
+    return planId
+  }
+
+  // 33A: 無條件減碼 (unconditional trim) during KV full outage -> sells 2330 (price=98 above stop=93!), 0 buys!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'derisk_only_above_stop', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await buildSealedL4Plan(fx, 'unconditional')
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.simulateColdStart()
+      fx.setKvOutage(true)
+
+      await runIntradayCheck(fx.f.env, { tradingDayConfirmed: false })
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, '無條件減碼 MUST sell during KV full outage with 0 buys')
+      const sells = fx.getSellOrders()
+      assert.equal(sells[0]!.symbol, '2330')
+      assert.match(String(sells[0]!.note), /L4Target/)
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 33B: 換出 (L4 rotation swap-out) during KV full outage -> sells 2330 (price=98 above stop=93!),
+  // 0 new buys during outage (unfilled replacement buy leg 2454 does NOT fill; cash stays unspent until KV recovers)!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'derisk_only_above_stop', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      const planId = await buildSealedL4Plan(fx, 'rotation_swap_out')
+      // Seed earlier pre-outage confirmed replacement fill for 2317 (50,000 credit) + queued pending buy for 2454
+      fx.f.sqls.paper.prepare(`
+        INSERT INTO paper_positions(account_id, symbol, name, shares, avg_cost, entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares)
+        VALUES (1, '2317', 'HonHai', 1000, 50, 50, ?, 45, 45, 50, 2.0, 55, 60, 0, 1000)
+      `).run(fx.tradeDate)
+      fx.f.sqls.paper.prepare(`
+        INSERT INTO paper_orders(account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note, created_at)
+        VALUES (1, '2317', 'HonHai', 'buy', 1000, 50, 71, 0, 50071, 'intraday_l4', 'BUY', 0.85, ?, ?)
+      `).run(JSON.stringify({ l4_plan_id: planId }), `${fx.tradeDate} 09:10:00`)
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      const buysBeforeOutage = fx.orderCounts().buys
+      assert.equal(buysBeforeOutage, 1)
+
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.simulateColdStart()
+      fx.setKvOutage(true)
+
+      await runIntradayCheck(fx.f.env, { tradingDayConfirmed: false })
+      const countsAfter = fx.orderCounts()
+      assert.equal(countsAfter.sells, 1, '換出 MUST execute planned swap-out sell on 2330 during KV full outage')
+      assert.equal(countsAfter.buys, buysBeforeOutage, '換出 MUST NOT execute any new replacement buy legs during KV full outage (0 new buys)')
+      const sells = fx.getSellOrders()
+      assert.equal(sells[0]!.symbol, '2330')
+      assert.match(String(sells[0]!.note), /L4Target/)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('34. CR r3 Additional Cron Entry Flag Mutation Test: handleScheduledCron with only holiday:<today> failing enters snapshot mode (1 sell, 0 buy) and catches entryCheckKvDegraded mutation', async () => {
+  // 34A: Live execution through handleScheduledCron when ONLY holiday:<today> fails (trading:config readable)
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.simulateColdStart()
+      // Break ONLY today's holiday key while keeping trading:config completely readable!
+      fx.setKvKeyFailCount(`holiday:${fx.tradeDate}`, Number.POSITIVE_INFINITY)
+
+      const pendingPromises: Promise<unknown>[] = []
+      const ctx = { waitUntil: (p: Promise<unknown>) => { pendingPromises.push(p) } } as unknown as ExecutionContext
+      await handleScheduledCron({ cron: '* 1-4 * * 1-5' } as ScheduledEvent, fx.f.env, ctx)
+      await Promise.all(pendingPromises)
+
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, 'handleScheduledCron MUST enter sell-only snapshot mode (1 sell, 0 buy) when holiday:<today> fails')
+      assert.ok(
+        fx.discordMessages.some((m) => m.includes('cron_trading_session_kv_unreadable')),
+        `Expected cron fallback alert with cron_trading_session_kv_unreadable; got: ${JSON.stringify(fx.discordMessages)}`,
+      )
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 34B: Dynamic source-mutation kill on cronOrchestrator.ts: mutating `entryCheckKvDegraded: true` -> `false` turns RED!
+  {
+    const cronSrcPath = fileURLToPath(new URL('./cronOrchestrator.ts', import.meta.url))
+    const origSrc = fs.readFileSync(cronSrcPath, 'utf-8')
+    const target = 'entryCheckKvDegraded: true,'
+    assert.ok(origSrc.includes(target), 'cronOrchestrator.ts MUST pass entryCheckKvDegraded: true on session check KV failure')
+
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.setKvKeyFailCount(`holiday:${fx.tradeDate}`, Number.POSITIVE_INFINITY)
+      // With flag=true (unmutated): MUST enter snapshot mode (canExecuteNewBuys === false)
+      const guarded = await resolvePaperExitRuntime(fx.f.env, {
+        today: fx.tradeDate,
+        caller: 'cron:* 1-4 * * 1-5',
+        entryCheckKvDegraded: true,
+        entryCheckKvDegradedReasons: ['cron_trading_session_kv_unreadable'],
+      })
+      assert.equal(guarded.mode, 'kv_outage_snapshot')
+      assert.equal(guarded.canExecuteNewBuys, false)
+
+      // With flag=false (mutated): returns mode:'normal', canExecuteNewBuys === true -> proves mutation turns RED!
+      const unguarded = await resolvePaperExitRuntime(fx.f.env, {
+        today: fx.tradeDate,
+        caller: 'cron:* 1-4 * * 1-5',
+        entryCheckKvDegraded: false,
+      })
+      assert.equal(unguarded.mode, 'normal')
+      assert.equal(unguarded.canExecuteNewBuys, true)
     } finally {
       fx.cleanup()
     }

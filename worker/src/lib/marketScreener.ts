@@ -922,6 +922,460 @@ export function buildMatureStrategyOofReturnsSql(formalMatureCompatibility: { sq
   `
 }
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared writers across tables written by marketScreener.ts:
+//   - core.daily_recommendations: marketScreener.ts, screenerSeedQuality.ts, auditJsonArchive.ts,
+//     ml-controller/services/recommendation_service.py, ml-controller/services/native_paper_state.py,
+//     ml-controller/services/screener_core_replay.py
+//     [Phase 2 cutover precondition (CR r1 S4): ALL shared writers above MUST also acquire
+//      `pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))`
+//      with `SET LOCAL lock_timeout = '5s'` before live PG cutover; currently only marketScreener.ts holds it.]
+//   - core.stocks: marketScreener.ts, screenerSeedQuality.ts, finlabTaxonomy.ts, worker/src/routes/stocks.ts,
+//     ml-controller/services/finlab_canonical_materializer.py, ml-controller/services/native_paper_state.py,
+//     ml-controller/services/screener_core_replay.py, tools/finlab_paper_benchmark_backfill.py,
+//     tools/finlab_v4_remote_backfill.py, tools/repair_finlab_taxonomy_owner.py
+//     [Phase 2 cutover precondition (CR r1 S4): ALL shared watchlist/stocks writers above MUST also acquire
+//      `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))`
+//      with `SET LOCAL lock_timeout = '5s'` before live PG cutover; currently only marketScreener.ts holds it.]
+//   - ops.pipeline_runs & ops.screener_funnel_runs: marketScreener.ts, artifactLifecycle.ts
+//   - ops.screener_funnel_items: marketScreener.ts, artifactLifecycle.ts, auditJsonArchive.ts,
+//     pitResidualFunnelEnrichment.ts, datasetSnapshots.ts, legacyHotDataRetirement.ts,
+//     retentionExactRows.ts, ml-controller/services/retention_archive.py,
+//     ml-controller/services/recommendation_service.py
+//   - learning.strategy_redundancy_artifacts_v1: marketScreener.ts (sole writer)
+//   - market.sector_heat: marketScreener.ts (sole writer)
+//   - market.screener_selection_history: marketScreener.ts (sole writer)
+export const MARKET_SCREENER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PRUNE_SCREENER_SEED_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))"
+
+export const SCREENER_WATCHLIST_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))"
+
+export const PERSIST_STRATEGY_REDUNDANCY_ARTIFACT_PG_SQL = `INSERT INTO learning.strategy_redundancy_artifacts_v1 (
+  artifact_id, as_of_date, status, source_contract, strategy_count,
+  paired_date_count, oof_max_date, edge_count, effective_strategy_count,
+  graph_json, evidence_artifact_id, created_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+  to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (artifact_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  source_contract = EXCLUDED.source_contract,
+  strategy_count = EXCLUDED.strategy_count,
+  paired_date_count = EXCLUDED.paired_date_count,
+  oof_max_date = EXCLUDED.oof_max_date,
+  edge_count = EXCLUDED.edge_count,
+  effective_strategy_count = EXCLUDED.effective_strategy_count,
+  graph_json = EXCLUDED.graph_json,
+  evidence_artifact_id = EXCLUDED.evidence_artifact_id,
+  created_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
+
+export const STRATEGY_REDUNDANCY_CANONICAL_HEAD_PG_SQL =
+  'SELECT run_id FROM ops.canonical_run_heads WHERE logical_run_key = $1 LIMIT 1'
+
+export const STRATEGY_REDUNDANCY_MATRIX_RUN_PG_SQL = `SELECT mr.producer_run_id, mr.status, mr.strategy_count, mr.expected_cell_count,
+       mr.persisted_cell_count, mr.strategy_registry_checksum, mr.labeler_version,
+       mr.reference_contract_version
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE mr.signal_date = $1 AND mr.producer_run_id = $2
+ ORDER BY sv_compat.sqlite_datetime(mr.updated_at) DESC NULLS LAST, mr.producer_run_id ASC
+ LIMIT 1`
+
+export const STRATEGY_REDUNDANCY_MATRIX_CELLS_PG_SQL = `SELECT strategy_id, strategy_version, strategy_status, family_id, symbol,
+       evaluable, strategy_hit, affinity, strategy_registry_checksum,
+       labeler_version, reference_contract_version
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1 AND producer_run_id = $2
+ ORDER BY strategy_id ASC, symbol ASC`
+
+export function buildSelectionHistoryFlagsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`selection_history_flags_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${4 + i}`).join(', ')
+  return `SELECT symbol,
+       SUM(CASE WHEN date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($1, '-20 days')) THEN 1 ELSE 0 END)::bigint AS freq20d,
+       COUNT(*) AS freq30d
+  FROM market.screener_selection_history
+ WHERE date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($2, '-30 days'))
+   AND date < $3
+   AND symbol IN (${placeholders})
+ GROUP BY symbol`
+}
+
+export const PREVIOUS_CANONICAL_L15_SLATE_PG_SQL = `WITH previous_run AS (
+  SELECT r.run_id, r.date
+    FROM ops.screener_funnel_runs r
+   WHERE r.date < $1
+     AND r.status = 'success'
+     AND EXISTS (SELECT 1 FROM ops.canonical_run_heads h WHERE h.run_id = r.run_id)
+   ORDER BY r.date DESC, r.created_at DESC, r.legacy_rowid ASC
+   LIMIT 1
+)
+SELECT p.date, p.run_id, i.symbol
+  FROM previous_run p
+  JOIN ops.screener_funnel_items i ON i.run_id = p.run_id
+ WHERE i.stage = 'l1_candidate_seed_after_overlay'
+   AND i.decision IN ('selected', 'pass')
+ GROUP BY p.date, p.run_id, i.symbol
+ ORDER BY i.symbol ASC`
+
+/** Convert a real production formal-mature compatibility fragment from `?` to numbered `$N` binds. */
+export function convertFormalMatureCompatibilityToPg(
+  fragment: { sql: string; binds?: readonly unknown[] },
+  startParamIndex: number,
+): { sql: string; paramCount: number } {
+  const rawSql = String(fragment?.sql ?? '').trim()
+  if (!rawSql) throw new Error('mature_strategy_oof_pg_fragment_missing')
+  let idx = startParamIndex
+  const pgSql = rawSql.replace(/\?/g, () => `$${idx++}`)
+  const paramCount = idx - startParamIndex
+  if (paramCount < 1) throw new Error('mature_strategy_oof_pg_fragment_has_no_binds')
+  return { sql: pgSql, paramCount }
+}
+
+/** PG-native OOF return query; fails closed if the real production PG compatibility fragment is missing. */
+export function buildMatureStrategyOofReturnsPgSql(
+  formalMatureCompatibilityPg: { sql: string; paramCount: number },
+): string {
+  const fragSql = String(formalMatureCompatibilityPg?.sql ?? '').trim()
+  const paramCount = Number(formalMatureCompatibilityPg?.paramCount ?? 0)
+  if (!fragSql || !Number.isInteger(paramCount) || paramCount < 1 || fragSql.includes('?')) {
+    throw new Error('mature_strategy_oof_pg_compatibility_fragment_invalid')
+  }
+  const adjSourceParam = 5 + paramCount
+  return `
+    WITH RECURSIVE mature_dates(signal_date, n) AS (
+      SELECT (SELECT MAX(signal_date)
+                FROM learning.canonical_selection_labels_v4
+               WHERE outcome_known_date <= $1
+                 AND signal_date < $2
+                 AND label_schema_version = 'canonical-strategy-selection-label-v4'), 1
+      UNION ALL
+      SELECT (SELECT MAX(l.signal_date)
+                FROM learning.canonical_selection_labels_v4 l
+               WHERE l.outcome_known_date <= $3
+                 AND l.signal_date < d.signal_date
+                 AND l.label_schema_version = 'canonical-strategy-selection-label-v4'), d.n + 1
+        FROM mature_dates d
+       WHERE d.signal_date IS NOT NULL AND d.n < 60
+    ),
+    canonical_runs(signal_date, producer_run_id, reference_contract_version, labeler_version) AS MATERIALIZED (
+      SELECT DISTINCT d.signal_date, mr.producer_run_id, mr.reference_contract_version, mr.labeler_version
+        FROM mature_dates d
+        JOIN jsonb_each_text($4::text::jsonb) AS h(key, value) ON h.key = d.signal_date
+        JOIN learning.strategy_label_matrix_runs_v4 mr ON mr.producer_run_id = h.value
+       WHERE d.signal_date IS NOT NULL
+         AND mr.status = 'ready'
+         AND ${fragSql}
+    ),
+    strategies(signal_date, producer_run_id, reference_contract_version, labeler_version, strategy_id) AS (
+      SELECT c.signal_date, c.producer_run_id, c.reference_contract_version, c.labeler_version,
+             (SELECT MIN(m.strategy_id) FROM learning.strategy_label_matrix_v4 m
+               WHERE m.signal_date = c.signal_date)
+        FROM canonical_runs c
+      UNION ALL
+      SELECT s.signal_date, s.producer_run_id, s.reference_contract_version, s.labeler_version,
+             (SELECT MIN(m.strategy_id) FROM learning.strategy_label_matrix_v4 m
+               WHERE m.signal_date = s.signal_date AND m.strategy_id > s.strategy_id)
+        FROM strategies s
+       WHERE s.strategy_id IS NOT NULL
+    )
+    SELECT m.strategy_id, m.signal_date,
+           AVG(l.residual_return_net) AS residual_return,
+           COUNT(*) AS sample_count
+      FROM strategies s
+      INNER JOIN learning.strategy_label_matrix_v4 m
+        ON m.signal_date = s.signal_date
+       AND m.strategy_id = s.strategy_id
+       AND m.evaluable = 1
+       AND m.strategy_hit = 1
+       AND m.producer_run_id = s.producer_run_id
+       AND m.reference_contract_version = s.reference_contract_version
+       AND m.labeler_version = s.labeler_version
+       AND m.counterfactual_production_effect = 0
+      INNER JOIN learning.canonical_selection_labels_v4 l
+        ON l.signal_date = m.signal_date
+       AND l.symbol = m.symbol
+       AND l.producer_run_id = m.producer_run_id
+       AND l.label_schema_version = 'canonical-strategy-selection-label-v4'
+       AND l.adjustment_source = $${adjSourceParam}
+       AND l.reference_contract_version = m.reference_contract_version
+     WHERE s.strategy_id IS NOT NULL
+     GROUP BY m.strategy_id, m.signal_date
+    HAVING COUNT(*) >= 3
+     ORDER BY m.strategy_id ASC, m.signal_date ASC
+  `
+}
+
+export function buildTopTaxonomyTagsForSymbolsPgSql(symbolCount: number, hasAsOfDate: boolean): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`top_taxonomy_tags_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  const finlabAsOfClause = hasAsOfDate
+    ? ` AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date($${symbolCount + 1})`
+    : ''
+  return `SELECT symbol, tag, tag_type
+         FROM (
+           SELECT symbol, tag, tag_type, weight, 1 AS priority
+             FROM market.finlab_taxonomy_tags
+            WHERE ((tag_type = 'industry' AND source = 'finlab.security_categories')
+                OR (tag_type IN ('industry_theme', 'subindustry')
+                    AND source = 'finlab.security_industry_themes'))
+              AND symbol IN (${placeholders})${finlabAsOfClause}
+         ) AS tagged
+        ORDER BY symbol ASC, priority ASC, weight DESC, tag ASC, tag_type ASC`
+}
+
+export const SCREENER_FUNNEL_RUNS_UPSERT_PG_SQL = `INSERT INTO ops.screener_funnel_runs
+  (run_id, date, status, universe_count, candidate_count, final_count, emerging_count, metadata, debug_log)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (run_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  universe_count = EXCLUDED.universe_count,
+  candidate_count = EXCLUDED.candidate_count,
+  final_count = EXCLUDED.final_count,
+  emerging_count = EXCLUDED.emerging_count,
+  metadata = EXCLUDED.metadata,
+  debug_log = EXCLUDED.debug_log`
+
+export const SCREENER_FUNNEL_ITEMS_INSERT_PG_SQL = `INSERT INTO ops.screener_funnel_items
+  (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+
+export const SCREENER_FUNNEL_RUNS_UPSERT_ERROR_PG_SQL = `INSERT INTO ops.screener_funnel_runs
+  (run_id, date, status, universe_count, candidate_count, final_count, emerging_count, metadata, debug_log)
+VALUES ($1, $2, 'error', $3, $4, $5, $6, $7, $8)
+ON CONFLICT (run_id) DO UPDATE SET
+  status = 'error',
+  universe_count = EXCLUDED.universe_count,
+  candidate_count = EXCLUDED.candidate_count,
+  final_count = EXCLUDED.final_count,
+  emerging_count = EXCLUDED.emerging_count,
+  metadata = EXCLUDED.metadata,
+  debug_log = EXCLUDED.debug_log`
+
+export const SCREENER_PIPELINE_RUNS_MARK_READY_PG_SQL = `UPDATE ops.pipeline_runs
+   SET status = 'ready',
+       artifact_id = $1,
+       updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE run_id = $2 AND status = 'writing'`
+
+export const SCREENER_PIPELINE_RUNS_MARK_FAILED_PG_SQL = `UPDATE ops.pipeline_runs
+   SET status = 'failed',
+       error_code = $1,
+       updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE run_id = $2`
+
+/** Standalone row-level FOR UPDATE locks between advisory lock and daily_recommendations DELETE (Rule #2). */
+export const PRUNE_SCREENER_SEED_ALL_ROW_LOCK_PG_SQL =
+  'SELECT id FROM core.daily_recommendations WHERE date = $1 ORDER BY id ASC FOR UPDATE'
+
+export const PRUNE_SCREENER_SEED_DELETE_ALL_PG_SQL =
+  'DELETE FROM core.daily_recommendations WHERE date = $1'
+
+export const PRUNE_SCREENER_SEED_SELECT_SYMBOLS_PG_SQL =
+  'SELECT symbol FROM core.daily_recommendations WHERE date = $1'
+
+export const PRUNE_SCREENER_SEED_SYMBOL_ROW_LOCK_PG_SQL =
+  'SELECT id FROM core.daily_recommendations WHERE date = $1 AND symbol = $2 ORDER BY id ASC FOR UPDATE'
+
+export const PRUNE_SCREENER_SEED_DELETE_SYMBOL_PG_SQL =
+  'DELETE FROM core.daily_recommendations WHERE date = $1 AND symbol = $2'
+
+export const SCREENER_SECTOR_MAPPING_PG_SQL =
+  "SELECT symbol, name, sector, market FROM core.stocks WHERE sector IS NOT NULL AND sector <> ''"
+
+export function buildStrategyRawFundamentalFeaturesPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`strategy_raw_fundamentals_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  const pAvail = symbolCount + 1
+  const pAsOf = symbolCount + 2
+  const pDaily = symbolCount + 3
+  const canonicalColumns = RAW_FUNDAMENTAL_FIELDS.map(([, column]) => column).join(', ')
+  const nonNullPredicate = RAW_FUNDAMENTAL_FIELDS.map(([, column]) => `${column} IS NOT NULL`).join(' OR ')
+  return `SELECT stock_id AS symbol,
+         available_date,
+         period,
+         source,
+         ${canonicalColumns}
+    FROM market.canonical_fundamental_features
+   WHERE stock_id IN (${placeholders})
+     AND available_date <= $${pAvail}
+     AND as_of_date <= $${pAsOf}
+     AND source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation')
+     AND (
+       source = 'finlab.fundamental_factor_diversity'
+       OR (source = 'finlab.daily_valuation' AND available_date = $${pDaily})
+     )
+     AND (${nonNullPredicate})
+   ORDER BY stock_id ASC, available_date DESC, period DESC, source ASC`
+}
+
+export function buildStrategyRawRevenueMonthlyPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`strategy_raw_revenue_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  const pEnd1 = symbolCount + 1
+  const pEnd2 = symbolCount + 2
+  return `SELECT r.stock_id AS symbol, r.yoy, r.mom
+    FROM market.canonical_revenue_monthly r
+   WHERE r.stock_id IN (${placeholders})
+     AND r.revenue_month <= $${pEnd1}
+     AND r.revenue_month = (
+       SELECT MAX(r2.revenue_month)
+         FROM market.canonical_revenue_monthly r2
+        WHERE r2.stock_id = r.stock_id
+          AND r2.revenue_month <= $${pEnd2}
+     )
+   ORDER BY r.stock_id ASC, r.revenue_month ASC, r.source ASC`
+}
+
+export const SCREENER_LATEST_MARKET_BREADTH_PG_SQL =
+  'SELECT advance_ratio FROM market.market_breadth WHERE date <= $1 ORDER BY date DESC LIMIT 1'
+
+export const SCREENER_LATEST_US_SENTIMENT_PG_SQL =
+  'SELECT sentiment FROM market.us_market_signals WHERE date <= $1 ORDER BY date DESC LIMIT 1'
+
+export function buildStrategyRawSectorFlowPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`strategy_raw_sector_flow_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  const pDate = symbolCount + 1
+  return `SELECT s.symbol,
+         MAX(s.net_amount) AS sector_net_amount,
+         MAX(CASE WHEN s.classification IS NULL THEN NULL WHEN s.classification = 'top' THEN 1 ELSE 0 END) AS sector_flow_core,
+         MAX(s.volume_ratio) AS sector_volume_ratio,
+         MAX(f.rs_ratio) AS sector_rs_ratio,
+         MAX(f.rs_momentum) AS sector_rs_momentum,
+         MAX(f.turnover_share_delta) AS sector_turnover_share_delta
+    FROM market.sector_flow_stocks s
+    LEFT JOIN market.sector_flow f
+      ON f.date = s.date
+     AND f.sector = s.theme
+     AND f.classification IN ('theme', 'industry_theme', 'industry', 'subindustry')
+   WHERE s.symbol IN (${placeholders})
+     AND s.date = $${pDate}
+   GROUP BY s.symbol`
+}
+
+/** Standalone row-level FOR UPDATE locks between advisory lock and watchlist updates (Rule #2). */
+export const SCREENER_WATCHLIST_ALL_ROW_LOCK_PG_SQL =
+  "SELECT id FROM core.stocks WHERE source = 'screener' AND COALESCE(pinned, 0) = 0 ORDER BY id ASC FOR UPDATE"
+
+export const SCREENER_WATCHLIST_DEACTIVATE_ALL_PG_SQL =
+  "UPDATE core.stocks SET in_current_watchlist = 0 WHERE source = 'screener' AND COALESCE(pinned, 0) = 0"
+
+export const SCREENER_WATCHLIST_SELECT_ACTIVE_PG_SQL =
+  "SELECT symbol FROM core.stocks WHERE source = 'screener' AND COALESCE(pinned, 0) = 0 AND in_current_watchlist = 1"
+
+export const SCREENER_WATCHLIST_SYMBOL_ROW_LOCK_PG_SQL =
+  "SELECT id FROM core.stocks WHERE source = 'screener' AND COALESCE(pinned, 0) = 0 AND symbol = $1 ORDER BY id ASC FOR UPDATE"
+
+export const SCREENER_WATCHLIST_DEACTIVATE_SYMBOL_PG_SQL =
+  "UPDATE core.stocks SET in_current_watchlist = 0 WHERE source = 'screener' AND COALESCE(pinned, 0) = 0 AND symbol = $1"
+
+export const SCREENER_WATCHLIST_UPSERT_STOCK_PG_SQL = `INSERT INTO core.stocks (symbol, name, market, sector, in_current_watchlist, source)
+VALUES ($1, $2, $3, $4, 1, 'screener')
+ON CONFLICT (symbol) DO UPDATE SET
+  in_current_watchlist = 1,
+  market = EXCLUDED.market,
+  source = CASE WHEN COALESCE(core.stocks.pinned, 0) = 1 THEN core.stocks.source ELSE 'screener' END,
+  sector = COALESCE(EXCLUDED.sector, core.stocks.sector),
+  updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
+
+export const SCREENER_STORE_SECTOR_HEAT_PG_SQL = `INSERT INTO market.sector_heat
+  (date, sector, score, chip_flow, relative_strength, volume_expansion, momentum, top_stocks)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (date, sector) DO UPDATE SET
+  score = EXCLUDED.score,
+  chip_flow = EXCLUDED.chip_flow,
+  relative_strength = EXCLUDED.relative_strength,
+  volume_expansion = EXCLUDED.volume_expansion,
+  momentum = EXCLUDED.momentum,
+  top_stocks = EXCLUDED.top_stocks`
+
+export const SCREENER_INDUSTRY_MAPPING_PG_SQL = `SELECT symbol, tag
+  FROM (
+    SELECT symbol, tag,
+           ROW_NUMBER() OVER (
+             PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC
+           ) AS rn
+      FROM market.finlab_taxonomy_tags
+     WHERE tag_type = 'industry' AND source = 'finlab.security_categories'
+  ) AS ranked
+ WHERE rn = 1
+ ORDER BY symbol ASC`
+
+export const SCREENER_MARKET_LATEST_PRICE_DATE_PG_SQL =
+  'SELECT MAX(date) AS d FROM market.stock_prices WHERE date <= $1'
+
+export const SCREENER_MARKET_SIXTH_PRICE_DATE_PG_SQL =
+  'SELECT date FROM (SELECT DISTINCT date FROM market.stock_prices WHERE date <= $1 ORDER BY date DESC LIMIT 6) AS recent ORDER BY date ASC LIMIT 1'
+
+export const SCREENER_BENCHMARK_CLOSE_PAIR_PG_SQL =
+  'SELECT MAX(CASE WHEN date = $1 THEN close END) AS latest, MAX(CASE WHEN date = $2 THEN close END) AS old FROM market.stock_prices WHERE stock_id = $3 AND date IN ($4, $5)'
+
+export const SCREENER_MARKET_PAIR_RETURNS_PG_SQL =
+  'SELECT (sp1.close - sp2.close) / sp2.close AS ret FROM market.stock_prices sp1 JOIN market.stock_prices sp2 ON sp1.stock_id = sp2.stock_id WHERE sp1.date = $1 AND sp2.date = $2 AND sp2.close > 0'
+
+export function buildScreenerRecentPriceDaysCountPgSql(stockIdCount: number): string {
+  if (!Number.isInteger(stockIdCount) || stockIdCount < 1) {
+    throw new Error(`screener_recent_price_days_invalid_count:${stockIdCount}`)
+  }
+  const ph = Array.from({ length: stockIdCount }, (_, i) => `$${i + 1}`).join(', ')
+  const pEnd1 = stockIdCount + 1
+  const pEnd2 = stockIdCount + 2
+  return `SELECT stock_id, COUNT(date) AS days_count
+    FROM market.stock_prices
+   WHERE stock_id IN (${ph})
+     AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($${pEnd1}, '-7 days'))
+     AND date <= $${pEnd2}
+   GROUP BY stock_id`
+}
+
+export function buildScreenerWatchlistEnsureActivePgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`screener_watchlist_ensure_active_invalid_count:${symbolCount}`)
+  }
+  const ph = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `UPDATE core.stocks SET in_current_watchlist = 1 WHERE symbol IN (${ph})`
+}
+
+export const SCREENER_SELECTION_HISTORY_INSERT_IGNORE_PG_SQL = `INSERT INTO market.screener_selection_history (date, stock_id, symbol, score, industry)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (date, symbol) DO NOTHING`
+
+export function buildScreenerMissingTechnicalIndicatorsPgSql(stockIdCount: number): string {
+  if (!Number.isInteger(stockIdCount) || stockIdCount < 1) {
+    throw new Error(`screener_missing_ti_invalid_count:${stockIdCount}`)
+  }
+  const ph = Array.from({ length: stockIdCount }, (_, i) => `$${i + 1}`).join(', ')
+  const pEnd1 = stockIdCount + 1
+  const pEnd2 = stockIdCount + 2
+  return `SELECT prices.stock_id
+    FROM (SELECT DISTINCT stock_id FROM market.stock_prices WHERE stock_id IN (${ph})) AS prices
+   WHERE NOT EXISTS (
+     SELECT 1 FROM market.technical_indicators ti
+      WHERE ti.stock_id = prices.stock_id
+        AND ti.date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime($${pEnd1}, '-3 days'))
+        AND ti.date <= $${pEnd2}
+   )`
+}
+
+export const SCREENER_FACTOR_IC_RECS_PG_SQL = `SELECT r.symbol, r.date, r.score_components
+  FROM core.daily_recommendations r
+ WHERE r.date >= to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - INTERVAL '30 days', 'YYYY-MM-DD')
+ ORDER BY r.date ASC, r.symbol ASC`
+
 export async function loadMatureStrategyOofReturns(
   db: D1Database,
   asOfDate: string,

@@ -92,3 +92,16 @@ export async function capacityReport(env: MonitoringEnv, nowMs: number) {
     }),
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// Uses `substr(sv_compat.sqlite_datetime(observed_at, '+8 hours'), 1, 10)` for exact SQLite
+// `date(observed_at, '+8 hours')` TW-midnight parity (Card #962 exact timestamp arithmetic).
+export const MONITORING_CAPACITY_PG_SQL = {
+  capacityHistory: {
+    statementKey: 'ops:read:0d33d9389bc5c787',
+    pgSql: `SELECT binding_name, used_bytes, max_bytes, observed_date, observed_at
+  FROM ops.storage_capacity_daily
+ WHERE observed_date >= $1
+   AND substr(sv_compat.sqlite_datetime(observed_at, '+8 hours'), 1, 10) = observed_date`,
+  },
+} as const

@@ -51,3 +51,76 @@ export function navJournalFrontierStatement(db: D1Database, rows: NavJournalFron
     ) THEN 1 ELSE json('nav_promotion_journal_frontier_changed') END AS nav_journal_stable`)
     .bind(JSON.stringify(rows))
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL & guard row locks (additive; D1 unchanged) ──
+//
+// F4a (SPEC concurrency rule #3 & #6): `NAV_JOURNAL_FRONTIER_GUARD_PG_SQL` is a
+// transaction-aborting CAS guard invoked inside promotion batches by:
+//   - worker/src/lib/opbNavPublication.ts (954 Batch 1)
+//   - worker/src/lib/strategyAtomicNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/strategyRouteNavAdoption.ts (954 Batch 1)
+//   - worker/src/lib/expectedReturnServingRegistry.ts (954-b6)
+// Shared writers on `learning.paired_nav_daily_journal_v1`:
+//   - ml-controller/services/paired_nav_journal.py (954-ng / PR #935)
+//   - ml-controller/services/learning_write_outbox.py (replays daily journal appends)
+//
+// Under PG READ COMMITTED (aligned byte-for-byte with PR #935 `paired_nav_journal.py`),
+// callers MUST execute in this order inside the promotion transaction BEFORE
+// `NAV_JOURNAL_FRONTIER_GUARD_PG_SQL`:
+//   1. PAIRED_NAV_JOURNAL_FRONTIER_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>`,
+//      acquired per pair_id in ascending order; blocks concurrent `paired_nav_journal.py` /
+//      `learning_write_outbox.py` INSERT of a new session for a guarded pair)
+//   3. PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL (`FOR SHARE` on existing journal rows)
+//   4. NAV_JOURNAL_FRONTIER_GUARD_PG_SQL
+
+export const PAIRED_NAV_JOURNAL_FRONTIER_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAIRED_NAV_JOURNAL_FRONTIER_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+
+export const PAIRED_NAV_JOURNAL_FRONTIER_LOCK_FOR_SHARE_PG_SQL = `
+SELECT pair_id, session_date
+  FROM learning.paired_nav_daily_journal_v1
+ WHERE pair_id IN (
+   SELECT f.value ->> 'pair_id'
+     FROM jsonb_array_elements($1::text::jsonb) AS f(value)
+ )
+ ORDER BY pair_id ASC, session_date ASC
+   FOR SHARE
+`.trim()
+
+export const VERIFY_NAV_JOURNAL_FRONTIER_PG_SQL = `
+SELECT COUNT(*) AS accounted_sessions,
+       MAX(session_date) AS last_session_date,
+       (SELECT payload_checksum
+          FROM learning.paired_nav_daily_journal_v1
+         WHERE pair_id = $1
+         ORDER BY session_date DESC
+         LIMIT 1) AS last_journal_checksum
+  FROM learning.paired_nav_daily_journal_v1
+ WHERE pair_id = $2
+`.trim()
+
+export const NAV_JOURNAL_FRONTIER_GUARD_PG_SQL = `
+SELECT CASE WHEN NOT EXISTS (
+  SELECT 1
+    FROM jsonb_array_elements($1::text::jsonb) AS f(value)
+   WHERE (SELECT COUNT(*)
+            FROM learning.paired_nav_daily_journal_v1 j
+           WHERE j.pair_id = (f.value ->> 'pair_id'))
+           <> (f.value ->> 'accounted_sessions')::bigint
+      OR (SELECT session_date
+            FROM learning.paired_nav_daily_journal_v1 j
+           WHERE j.pair_id = (f.value ->> 'pair_id')
+           ORDER BY session_date DESC
+           LIMIT 1) IS DISTINCT FROM (f.value ->> 'last_session_date')
+      OR (SELECT payload_checksum
+            FROM learning.paired_nav_daily_journal_v1 j
+           WHERE j.pair_id = (f.value ->> 'pair_id')
+           ORDER BY session_date DESC
+           LIMIT 1) IS DISTINCT FROM (f.value ->> 'last_journal_checksum')
+) THEN 1
+  ELSE CAST(('nav_promotion_journal_frontier_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER)
+END AS nav_journal_stable
+`.trim()

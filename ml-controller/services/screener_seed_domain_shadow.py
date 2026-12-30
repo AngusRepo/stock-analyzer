@@ -208,3 +208,117 @@ def run_screener_seed_domain_shadow_comparison(
         "core_stock_count": len(stock_rows),
         "authoritative_output": "legacy_unchanged",
     }
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+OPS_SCREENER_SEED_ROWS_PG_SQL = """
+WITH latest_screener_run AS (
+    SELECT run_id, created_at
+      FROM ops.screener_funnel_runs
+     WHERE date = $1 AND status = 'success'
+     ORDER BY created_at DESC NULLS LAST, run_id ASC
+     LIMIT 1
+),
+candidate_seed AS (
+    SELECT sfi.*,
+           ROW_NUMBER() OVER (
+               PARTITION BY sfi.symbol
+               ORDER BY CASE sfi.stage
+                   WHEN 'l1_candidate_seed_after_overlay' THEN 0
+                   WHEN 'final_selection' THEN 1
+                   ELSE 3 END ASC,
+                   COALESCE(sfi.rank, 999999) ASC,
+                   sfi.id ASC
+           ) AS stage_preference_rank
+      FROM ops.screener_funnel_items sfi
+     WHERE sfi.run_id = (SELECT run_id FROM latest_screener_run)
+       AND (
+            sfi.stage = 'l1_candidate_seed_after_overlay' AND sfi.decision = 'selected'
+         OR sfi.stage = 'final_selection' AND sfi.decision = 'selected'
+       )
+),
+scoring_seed AS (
+    SELECT * FROM (
+        SELECT sfi.*,
+               ROW_NUMBER() OVER (
+                   PARTITION BY sfi.symbol
+                   ORDER BY COALESCE(sfi.rank, 999999) ASC,
+                            sfi.created_at DESC NULLS LAST,
+                            sfi.id ASC
+               ) AS scoring_rank
+          FROM ops.screener_funnel_items sfi
+         WHERE sfi.run_id = (SELECT run_id FROM latest_screener_run)
+           AND sfi.stage = 'scoring' AND sfi.decision = 'pass'
+    ) AS scoring_ranked WHERE scoring_rank = 1
+),
+l1_seed AS (
+    SELECT * FROM (
+        SELECT sfi.*,
+               ROW_NUMBER() OVER (
+                   PARTITION BY sfi.symbol
+                   ORDER BY COALESCE(sfi.rank, 999999) ASC,
+                            sfi.created_at DESC NULLS LAST,
+                            sfi.id ASC
+               ) AS l1_rank
+          FROM ops.screener_funnel_items sfi
+         WHERE sfi.run_id = (SELECT run_id FROM latest_screener_run)
+           AND sfi.stage = 'l1_candidate_seed_after_overlay'
+           AND sfi.decision = 'selected'
+    ) AS l1_ranked WHERE l1_rank = 1
+)
+SELECT sfi.run_id AS screener_run_id,
+       (SELECT created_at FROM latest_screener_run) AS decision_universe_frozen_at,
+       sfi.symbol,
+       sfi.name AS seed_name,
+       sfi.stage AS seed_stage,
+       sfi.reason_code AS seed_reason_code,
+       sfi.rank AS seed_rank,
+       sfi.score_after AS seed_score,
+       sfi.evidence AS seed_evidence,
+       scoring.score_after AS scoring_score,
+       scoring.evidence AS scoring_evidence,
+       l1.evidence AS l1_evidence
+  FROM candidate_seed sfi
+  LEFT JOIN scoring_seed scoring ON scoring.symbol = sfi.symbol
+  LEFT JOIN l1_seed l1 ON l1.symbol = sfi.symbol
+ WHERE sfi.stage_preference_rank = 1
+ ORDER BY COALESCE(sfi.rank, 999999) ASC,
+          COALESCE(sfi.score_after, scoring.score_after, 0) DESC,
+          sfi.symbol ASC,
+          sfi.id ASC
+""".strip()
+
+
+def build_core_daily_recommendations_rows_pg_sql(symbol_count: int) -> str:
+    """Build PG-native core.daily_recommendations lookup for `_core_rows`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(2, n + 2))
+    return (
+        "SELECT id, stock_id, symbol, name, sector, industry, rank, score, "
+        "signal, confidence, reason, watch_points, has_buy_signal, "
+        "current_price, foreign_net_5d, trust_net_5d, rsi14, macd_hist, "
+        "sector_rank, market_segment, recommendation_lane, eligible_for_ml, "
+        "eligible_for_pending_buy, alpha_context, alpha_allocation, "
+        "ml_vote_summary, score_components "
+        "FROM core.daily_recommendations "
+        f"WHERE date = $1 AND symbol IN ({placeholders}) "
+        "ORDER BY id ASC"
+    )
+
+
+def build_core_stocks_rows_pg_sql(symbol_count: int) -> str:
+    """Build PG-native core.stocks lookup for `_core_rows`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, n + 1))
+    return (
+        "SELECT id AS stock_id, symbol, name, sector, "
+        "COALESCE(listing_market, market) AS market "
+        "FROM core.stocks "
+        f"WHERE symbol IN ({placeholders}) "
+        "ORDER BY id ASC"
+    )

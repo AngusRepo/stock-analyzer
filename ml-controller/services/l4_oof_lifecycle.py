@@ -294,3 +294,143 @@ def verified_paper_closure_with_incomplete_comparison(nav, closure, clients):
         [closure['signal_date'], 'pipeline_execution'])
     return (len(stages) == 1 and stages[0]['status'] == 'success'
         and stages[0]['canonical_run_id'] == manifests[0]['source_run_id'])
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
+#
+# Shared writers on `learning.active8_oof_cohorts` and `learning.active8_oof_fold_artifacts`:
+#   - ml-controller/services/l4_oof_lifecycle.py (954-b3):
+#     L4_OOF_COHORT_INSERT_PG_SQL, L4_OOF_FOLD_ARTIFACTS_INSERT_PG_SQL,
+#     L4_OOF_COHORT_MARK_READY_PG_SQL
+#   - ml-controller/services/active8_oof_cohort_materializer.py (954-b5)
+#
+# Transaction lock sequence (READ COMMITTED):
+#   1. L4_OOF_LIFECYCLE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. L4_OOF_LIFECYCLE_ADVISORY_LOCK_PG_SQL (`learning:active8_oof_cohort:<cohort_id>`)
+#   3. L4_OOF_LIFECYCLE_ROW_LOCK_COHORT_PG_SQL (`SELECT cohort_id ... FOR UPDATE`)
+#      before `L4_OOF_COHORT_MARK_READY_PG_SQL`
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+L4_OOF_LIFECYCLE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+L4_OOF_LIFECYCLE_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))"
+)
+
+L4_OOF_LIFECYCLE_ROW_LOCK_COHORT_PG_SQL = """
+SELECT cohort_id
+  FROM learning.active8_oof_cohorts
+ WHERE cohort_id = $1
+ ORDER BY cohort_id ASC
+   FOR UPDATE
+""".strip()
+
+L4_OOF_FOLD_ARTIFACT_INSERT_COLUMNS_PG: tuple[str, ...] = (
+    "cohort_id",
+    "fold_id",
+    "source_cohort_id",
+    "source_manifest_checksum",
+    "model_name",
+    "artifact_path",
+    "artifact_checksum",
+    "artifact_rows",
+    "prediction_dates",
+    "train_start",
+    "train_end",
+    "test_start",
+    "test_end",
+    "target_semantic_version",
+    "score_semantic_version",
+)
+
+L4_OOF_FOLD_ARTIFACT_SELECT_COLUMNS_PG = (
+    "cohort_id, fold_id, source_cohort_id, source_manifest_checksum, model_name, "
+    "artifact_path, artifact_checksum, artifact_rows, prediction_dates, "
+    "train_start, train_end, test_start, test_end, "
+    "target_semantic_version, score_semantic_version, created_at"
+)
+
+L4_OOF_COHORT_EXISTING_PG_SQL = """
+SELECT status, artifact_manifest_checksum
+  FROM learning.active8_oof_cohorts
+ WHERE cohort_id = $1
+""".strip()
+
+L4_OOF_COHORT_INSERT_PG_SQL = """
+INSERT INTO learning.active8_oof_cohorts (
+  cohort_id, generation_mode, status, target_semantic_version,
+  score_semantic_version, model_set_signature, expected_models, expected_folds,
+  artifact_manifest_path, artifact_manifest_checksum, prediction_storage_mode
+) VALUES (
+  $1, 'purged_oof', 'building', $2, $3, $4, $5, $6, $7, $8, 'gcs_indexed_v1'
+)
+""".strip()
+
+L4_OOF_FOLD_ARTIFACTS_INSERT_PG_SQL = (
+    f"INSERT INTO learning.active8_oof_fold_artifacts ({', '.join(L4_OOF_FOLD_ARTIFACT_INSERT_COLUMNS_PG)})\n"
+    f"VALUES ({', '.join(f'${i}' for i in range(1, len(L4_OOF_FOLD_ARTIFACT_INSERT_COLUMNS_PG) + 1))})\n"
+    "ON CONFLICT (cohort_id, fold_id, model_name) DO NOTHING"
+)
+
+L4_OOF_FOLD_ARTIFACTS_SELECT_PG_SQL = (
+    f"SELECT {L4_OOF_FOLD_ARTIFACT_SELECT_COLUMNS_PG}\n"
+    "  FROM learning.active8_oof_fold_artifacts\n"
+    " WHERE cohort_id = $1"
+)
+
+L4_OOF_COHORT_MARK_READY_PG_SQL = f"""
+UPDATE learning.active8_oof_cohorts
+   SET status = 'ready',
+       completed_folds = expected_folds,
+       prediction_rows = $1,
+       prediction_dates = $2,
+       ready_at = COALESCE(ready_at, {_PG_NOW_UTC_EXPR}),
+       updated_at = {_PG_NOW_UTC_EXPR}
+ WHERE cohort_id = $3
+""".strip()
+
+L4_DAILY_PLAN_HEAD_PG_SQL = """
+SELECT p.payload_json
+  FROM paper.l4_portfolio_head_v1 h
+  JOIN paper.l4_portfolio_plans_v1 p ON h.plan_id = p.plan_id
+ WHERE h.account_id = 1
+   AND p.activated = 1
+""".strip()
+
+L4_SUPERSEDED_SIGNAL_PLAN_BY_DATE_PG_SQL = """
+SELECT plan_id, payload_json
+  FROM paper.l4_portfolio_plans_v1
+ WHERE account_id = 1
+   AND signal_date = $1
+   AND activated = 1
+""".strip()
+
+L4_SUPERSEDED_SIGNAL_PLAN_BY_ID_PG_SQL = """
+SELECT payload_json
+  FROM paper.l4_portfolio_plans_v1
+ WHERE plan_id = $1
+   AND account_id = 1
+   AND activated = 1
+""".strip()
+
+L4_VERIFIED_PLAN_BY_ID_PG_SQL = """
+SELECT allocation_snapshot_id, payload_json
+  FROM paper.l4_portfolio_plans_v1
+ WHERE plan_id = $1
+   AND activated = 1
+""".strip()
+
+L4_VERIFIED_MANIFEST_BY_ID_PG_SQL = """
+SELECT signal_date, source_run_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_id = $1
+   AND snapshot_kind = $2
+""".strip()
+
+L4_VERIFIED_PIPELINE_STAGE_RUN_PG_SQL = """
+SELECT canonical_run_id, status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+""".strip()

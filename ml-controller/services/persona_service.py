@@ -440,3 +440,24 @@ def write_opinions(
             f"first_error={(result or {}).get('first_error')}"
         )
     return success_count
+
+
+# ── Card #954 (P1 learning Batch 954-ng-2): PG-native SQL (additive; D1 unchanged) ──
+# Single-row PK (date, symbol) upsert; does not inspect other rows or tables (single_row lock).
+# Does not touch legacy_rowid on conflict (A10 safe).
+
+PERSONA_OPINIONS_UPSERT_PG_SQL = """
+INSERT INTO learning.persona_opinions
+  (date, symbol,
+   trust_signal, trust_strength, trust_reason, trust_is_window_dress,
+   retail_signal, retail_strength, retail_reason)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (date, symbol) DO UPDATE SET
+  trust_signal          = EXCLUDED.trust_signal,
+  trust_strength        = EXCLUDED.trust_strength,
+  trust_reason          = EXCLUDED.trust_reason,
+  trust_is_window_dress = EXCLUDED.trust_is_window_dress,
+  retail_signal         = EXCLUDED.retail_signal,
+  retail_strength       = EXCLUDED.retail_strength,
+  retail_reason         = EXCLUDED.retail_reason
+""".strip()

@@ -38,6 +38,27 @@ LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
 CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# Shared table: market.stock_prices (read-only).
+
+
+def build_opb_counterfactual_prices_pg_sql(stock_id_count: int) -> str:
+    """PG-native SQL for load_opb_counterfactual_inputs stock_prices chunk read."""
+    if stock_id_count < 1:
+        raise ValueError(f"invalid_stock_id_count:{stock_id_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, stock_id_count + 1))
+    end1 = stock_id_count + 1
+    end2 = stock_id_count + 2
+    mod = stock_id_count + 3
+    return (
+        "SELECT stock_id, sv_compat.sqlite_date(date) AS price_date, close "
+        "FROM market.stock_prices "
+        f"WHERE stock_id IN ({placeholders}) "
+        f"AND sv_compat.sqlite_date(date) <= sv_compat.sqlite_date(${end1}) "
+        f"AND sv_compat.sqlite_date(date) >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(${end2}, ${mod})) "
+        "ORDER BY stock_id ASC, sv_compat.sqlite_date(date) ASC NULLS FIRST"
+    )
+
 
 
 def _loads(value: Any) -> dict[str, Any]:

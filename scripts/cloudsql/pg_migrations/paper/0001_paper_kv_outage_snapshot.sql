@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS paper.paper_kv_outage_snapshots_v1 (
   updated_at TEXT NOT NULL,
   invalidated_at TEXT,
   invalidated_reason TEXT,
+  paused_at TEXT,
+  paused_reason TEXT,
   outage_alerted_at TEXT,
   stale_alerted_at TEXT,
   recovered_alerted_at TEXT,

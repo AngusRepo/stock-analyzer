@@ -383,3 +383,99 @@ export async function settleActive8SnapshotContinuationTicket(
   }
   return true
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants & builder (D1 runtime untouched).
+// Explicit 24-column projection (zero SELECT *) + deterministic tie-breakers matching SQLite
+// idx_scheduler_execution_tickets_business_date (legacy_rowid ASC) and
+// idx_scheduler_execution_tickets_status (updated_at DESC NULLS LAST, legacy_rowid ASC).
+const SCHEDULER_EXECUTION_TICKET_PG_COLUMNS =
+  'ticket_id, dedupe_key, root_ticket_id, parent_ticket_id, scheduler_job_id, task, ' +
+  'business_date, scheduled_at, run_id, attempt_id, ticket_kind, status, status_authority, ' +
+  'attempt_count, payload_checksum, last_summary, last_error, metadata_json, accepted_at, ' +
+  'started_at, completed_at, expires_at, created_at, updated_at'
+
+export function buildFindActive8SnapshotChildTicketsPgSql(hasTicketIdentity: boolean): string {
+  const identityClause = hasTicketIdentity ? '\n   AND ticket_id = $4\n   AND run_id = $5' : ''
+  return `SELECT ${SCHEDULER_EXECUTION_TICKET_PG_COLUMNS}
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE task = 'active8-oof-daily'
+   AND business_date = $1
+   AND ticket_kind = 'logical_child'
+   AND CASE
+         WHEN sv_compat.json_valid(metadata_json)
+         THEN metadata_json::jsonb @> jsonb_build_object('origin', $2::text, 'active8_callback_run_id', $3::text)
+         ELSE FALSE
+       END${identityClause}
+ ORDER BY legacy_rowid ASC
+ LIMIT 2`
+}
+
+export const ACTIVE8_SNAPSHOT_READY_CONTINUATION_PG_SQL = {
+  requireReadyBacktestSnapshot: {
+    statementKey: 'learning:read:e24fc48a8903e75b',
+    pgSql: `SELECT snapshot_id, business_date, kind, access_tier, status
+  FROM learning.dataset_snapshots
+ WHERE snapshot_id = $1
+   AND business_date = $2
+   AND kind = 'backtest_dataset'
+   AND access_tier = 'compute'
+   AND status = 'ready'
+ LIMIT 1`,
+  },
+  readChildTicketPipelineStage: {
+    statementKey: 'ops:read:9c731e4f42ad90c8',
+    pgSql: `SELECT root.scheduler_job_id, stage.status AS pipeline_status, stage.last_error AS pipeline_reason
+  FROM ops.scheduler_execution_tickets_v1 AS child
+  JOIN ops.scheduler_execution_tickets_v1 AS root
+    ON root.ticket_id = child.root_ticket_id
+  LEFT JOIN ops.pipeline_stage_runs AS stage
+    ON stage.business_date = child.business_date
+   AND stage.stage = 'pipeline_execution'
+ WHERE child.ticket_id = $1
+   AND child.run_id = $2
+   AND child.business_date = $3
+ LIMIT 1`,
+  },
+  findVerifiedNativeL4PhysicalRoot: {
+    statementKey: 'ops:read:03588f290e1d52f7',
+    pgSql: `SELECT ${SCHEDULER_EXECUTION_TICKET_PG_COLUMNS}
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1
+   AND run_id = $2
+   AND business_date = $3
+   AND task = 'active8-oof-daily'
+   AND ticket_kind = 'physical_root'
+   AND status = 'success'
+   AND status_authority = 'scheduler_http'
+   AND last_summary ILIKE '%status=native_l4_daily_accounted%'
+   AND last_summary ILIKE '%completion_scope=verified_formal_paper_plan%'
+ LIMIT 1`,
+  },
+  findTriggeredSnapshotChildForRecovery: {
+    statementKey: 'ops:read:683e32b75e4e7e75',
+    pgSql: `SELECT ${SCHEDULER_EXECUTION_TICKET_PG_COLUMNS}
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE task = 'active8-oof-daily'
+   AND business_date = $1
+   AND ticket_kind = 'logical_child'
+   AND status = 'triggered'
+   AND CASE
+         WHEN sv_compat.json_valid(metadata_json)
+         THEN metadata_json::jsonb @> jsonb_build_object('origin', $2::text, 'active8_callback_run_id', $3::text)
+         ELSE FALSE
+       END
+ ORDER BY updated_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 2`,
+  },
+  findCompletedDatasetSnapshotParent: {
+    statementKey: 'ops:read:9279d18fd1102d64',
+    pgSql: `SELECT ${SCHEDULER_EXECUTION_TICKET_PG_COLUMNS}
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1
+   AND root_ticket_id = $2
+   AND task = 'dataset-snapshot-export'
+   AND status = 'success'
+   AND run_id = $3
+ LIMIT 1`,
+  },
+} as const

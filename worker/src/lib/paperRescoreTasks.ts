@@ -121,6 +121,11 @@ function summarizeItems(items: IntradayExitAlertItem[]): IntradayExitAlertSummar
   return summary
 }
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+export const PAPER_RESCORE_OPEN_POSITIONS_PG_SQL = `SELECT symbol, name, shares, avg_cost, entry_price, entry_date,
+       initial_stop, trailing_stop, tp1_price, tp1_hit, trade_lifecycle_json
+  FROM paper.paper_positions WHERE account_id = $1 AND shares > 0`
+
 /** Pure read-only evaluation of held positions against actual swing exit rules (observe-only). */
 export async function evaluateIntradayExitAlerts(
   env: Bindings,

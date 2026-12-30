@@ -594,6 +594,16 @@ MC_INSERT_IGNORE_SQL = DualSql(
     ),
 )
 
+# Card #957 (P4 paper Batch 2): PG-native SQL constant (additive only; D1 runtime untouched).
+PG_MC_PAPER_SNAPSHOTS_SQL = (
+    "SELECT id, date, total_value, pnl, created_at "
+    "FROM paper.paper_daily_snapshots "
+    "WHERE account_id = 1 "
+    "AND total_value > 0 "
+    "AND ($1::text IS NULL OR date <= $2::text) "
+    "ORDER BY date ASC, created_at ASC, id ASC"
+)
+
 
 async def run_monte_carlo_mdd(
     n_simulations: int = DEFAULT_N_SIMULATIONS,

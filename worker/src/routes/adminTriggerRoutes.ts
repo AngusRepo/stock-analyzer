@@ -32,16 +32,6 @@ const SCHEDULER_TASK_ALIASES: Record<string, string> = {
   'model-ic-tracker': 'model-ic-full-check',
 }
 
-// Card #965 (CR r1 #1): Exit-capable tasks MUST NOT fail 500 at the HTTP admin trigger
-// entry when Cloudflare KV is unreadable; rate-limit and scheduler:pause:global KV failures
-// degrade explicitly (with operator alert) and delegate fail-closed verification to the
-// Cloud SQL outage snapshot. All non-exit tasks preserve exact existing fail-closed behavior.
-const KV_OUTAGE_EXIT_CAPABLE_TASKS = new Set([
-  'intraday-check',
-  'eod-exit',
-  'intraday-rescore',
-])
-
 export function resolveSchedulerTaskAlias(task: string): string {
   return SCHEDULER_TASK_ALIASES[task] ?? task
 }
@@ -102,6 +92,17 @@ const SYNC_REQUIRED_TASKS = new Set([
   'data-domain-cutover-probe',
   'strategy-evidence-metrics',
   'strategy-evidence-owner-calibration',
+])
+
+// Card #965 (CR r1 #1): Exit-capable tasks MUST NOT fail 500 at the HTTP admin trigger
+// entry when Cloudflare KV is unreadable; rate-limit and scheduler:pause:global KV failures
+// degrade explicitly (with operator alert) and delegate fail-closed verification to the
+// Cloud SQL outage snapshot. All non-exit tasks preserve exact existing fail-closed behavior.
+// Keep AFTER SYNC_REQUIRED_TASKS (governance tests inspect the first Set in this file).
+const KV_OUTAGE_EXIT_CAPABLE_TASKS = new Set([
+  'intraday-check',
+  'eod-exit',
+  'intraday-rescore',
 ])
 
 function isDurableQueueTask(task: string): task is 'external-evidence' | 'weekly-cleanup' {
@@ -333,6 +334,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         rlReadOk = true
       } catch {
         degradedKvGateReasons.push('rate_limit_kv_read_unreadable_bypassed')
+        schedulerContext.entryCheckKvDegraded = true
       }
       if (rlReadOk) {
         if (rlCount >= rateLimit) {
@@ -344,6 +346,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           await c.env.KV.put(rlKey, String(rlCount + 1), { expirationTtl: 3600 })
         } catch {
           degradedKvGateReasons.push('rate_limit_kv_write_unreadable_bypassed')
+          schedulerContext.entryCheckKvDegraded = true
         }
       }
     } else {
@@ -384,6 +387,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     )
     const nowTw = new Date(paperExecutionNow() + 8 * 3600_000)
     const twDateForEntry = nowTw.toISOString().slice(0, 10)
+    let clearSnapshotPauseAfterRunDate: string | null = null
     if (!c.req.query('force')) {
       let decision: Awaited<ReturnType<typeof shouldRunScheduledTask>> | null = null
       try {
@@ -418,6 +422,12 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       if (decision) {
         schedulerContext.policyReason = decision.reason
         if (!decision.shouldRun) {
+          // CR r3 Required #1: Record global pause onto today's Cloud SQL snapshot row (reversible columns)
+          // so a subsequent KV outage or pause-key failure cannot forget the pause and execute sells.
+          if (isExitCapableTask && decision.reason.startsWith('global_pause:')) {
+            const { recordPaperKvOutageSnapshotPause } = await import('../lib/paperKvOutageSnapshot')
+            await recordPaperKvOutageSnapshotPause(c.env, decision.twDate, decision.reason)
+          }
           const summary = `skipped by scheduler policy: ${decision.reason}`
           await updateTicket('skipped', 'scheduler_http', summary)
           await logSchedulerResult(c.env.KV, task, { status: 'skipped', summary, duration_ms: 0, run_date: receiptRunDate() })
@@ -431,6 +441,9 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
             message: `${task} ${summary}`,
           })
         }
+        if (isExitCapableTask) {
+          clearSnapshotPauseAfterRunDate = decision.twDate
+        }
         if (decision.policy.holidayGated) {
           schedulerContext.tradingDayConfirmed = true
         }
@@ -443,6 +456,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       }
     }
     if (degradedKvGateReasons.length > 0) {
+      schedulerContext.entryCheckKvDegraded = true
       schedulerContext.entryCheckKvDegradedReasons = [...degradedKvGateReasons]
       console.warn(
         `[admin-trigger] ${task} KV gate degraded (${degradedKvGateReasons.join(',')}); delegating fail-closed verification and deduped alerting to Cloud SQL snapshot runtime.`,
@@ -689,6 +703,20 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     await updateTicket('running', 'scheduler_http', SYNC_EXECUTION_STARTED_SUMMARY)
     try {
       const result = await fn()
+      // CR r3 Required #1: After entry confirmed KV is healthy and NOT paused, clear any prior
+      // paused_at/paused_reason on today's Cloud SQL snapshot row post-exit (zero foreground delay
+      // when executionCtx.waitUntil is present; awaited in standalone/test contexts).
+      if (clearSnapshotPauseAfterRunDate) {
+        const { clearPaperKvOutageSnapshotPause } = await import('../lib/paperKvOutageSnapshot')
+        let executionCtx: { waitUntil: (promise: Promise<unknown>) => void } | null = null
+        try { executionCtx = c.executionCtx } catch { executionCtx = null }
+        const clearTask = clearPaperKvOutageSnapshotPause(c.env, clearSnapshotPauseAfterRunDate)
+        if (executionCtx && typeof executionCtx.waitUntil === 'function') {
+          executionCtx.waitUntil(clearTask)
+        } else {
+          await clearTask
+        }
+      }
       const summary = typeof result === 'string' ? result : JSON.stringify(result)?.slice(0, 200) ?? ''
       const logSummary = schedulerRunLogSummary(result, c.env)
       const status = classifySchedulerSummary(summary)

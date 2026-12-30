@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "statements": {
+    "halted.active_halt_lookup.hist_2sym": "259498631a07c624d89d2ed27c561e2e8c2eb8292e43e2d8772db652ead6a710",
+    "halted.active_halt_lookup.live_2sym": "a7e199877b82339a170c9350eaefc3774452f7aca043defe2b53457f125e49ee",
+    "halted.any_session_close": "61ad49ebf3b03f1993364310e6d05580d2dac4a82b9ee7b93da0e96e19281acc",
+    "halted.corporate_entitlements": "fae4fa77f543f45290999ea5b65e4f0e182ab3715dcc6246703d8455f9e20d1f",
+    "halted.market_close_count_3ids": "430f4558331e26d3d28c5b713fd734b3cf986b53a25747b4d33e7f367e8b4820",
+    "halted.market_close_sample_core": "44d975390d31ca8e1059f84039bc2cc10c83351fe56e886c181c3c0cbf66965d",
+    "halted.market_close_sample_core_legacy": "f7aef21db0bf3a09accbcc749865e6b914a8012c608cf5529fdd19560dfbc7f8",
+    "halted.market_close_sample_core_universe": "b738efeac0918675b5d738a5d58340d84a66f42e1e8605cbf9afc76c1341fb43",
+    "halted.no_order_dedup_lookup": "7318d16648081eb21bb51c9ed31db16941532262cd92bdb671347f4f8e5d8e80",
+    "halted.opening_basis": "b7d2c02e62b2a3ea515811dd182669622d39e11f8cd51533593bdcdcf4f77f40",
+    "halted.prior_last_close": "118e5fbbdc16e2138f98e77d59f09be00563e98c3b7240caa621781988a839ea",
+    "halted.session_canonical_price": "2e6f909828ee681c743aa2ed1f34eee8d39f6cf1a05d88d8100ebbc9ba23b9e2",
+    "halted.session_stock_price": "cb4facc6cf6c9f08299b80d646f9fe70c9015a486d6059addb8f87ab03c387db",
+    "halted.share_conversions_2sym": "85716520d64f4f9bdaf5865ea8b866225a35639b0df244d00137f9fbb9400e81",
+    "halted.suspension_conversions": "dc56ed3200449ce618424c3da48e0f2865931f99ec5a132a3be5c6993fc7b6b9",
+    "news_sentiment.group_all": "06b9bfd0a34b461b0dd4a6624b84fefbb6dba44b332c156c42c0d4fd3968d863",
+    "news_sentiment.group_scoped_2": "3403bd1185c00943406afa0caf514310871849ae5772d8575d7d4dcb49744d58",
+    "rotc_audit.active_symbols": "45bc2e319cfaa8cbb2dc7441ac670e0235f571291f3dfb7f513b3725d286008c",
+    "rotc_audit.recent_sessions": "cea2c83c85f15babe4408081aca249322b720b5896280de214c49d3cbdf647fe",
+    "rotc_audit.traded_symbols_2sym": "cfbba2b0c06641d38ee55460c82521da9cd871604e58b124ddd63b9b5b204035",
+    "tw_news.insert": "83efd453afb3f2aff43416685bfca40df2dae762b744106a7de2522706dd312d"
+  }
+}

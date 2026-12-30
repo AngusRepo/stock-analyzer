@@ -11,6 +11,7 @@ import { formatPendingBuyCronSummary } from './pendingBuyCronSummary'
 import { buildPendingBuyStateSummary } from './pendingBuyStateSummary'
 import { isTwIntradayTradingMinute } from './twMarketSession'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperExecutionUUID } from './paperExecutionScope'
 import { settlePaperT2 } from './paperSettlementTasks'
 import { runIntradayRescore } from './paperRescoreTasks'
 import { maybeKeepWarmExecutionGateway } from './executionGatewayKeepWarm'
@@ -143,6 +144,10 @@ export async function runPreMarketWarmup(env: Bindings, phase: 'all' | 'setup' |
   return hasDrift ? `ERROR: control-plane drift ${summary}` : summary
 }
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+export const PAPER_CRON_INTRADAY_BUY_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS cnt FROM paper.paper_orders WHERE created_at >= $1 AND side = 'buy'"
+
 async function runIntradayHeartbeat(
   env: Bindings,
   ctx: ExecutionContext,
@@ -230,7 +235,7 @@ async function runIntradayHeartbeat(
 
     let checkEnv: Bindings = env
     if (kvOutageMode) {
-      const leaseOwner = `cron-intraday:${twTodayStr}:${crypto.randomUUID()}`
+      const leaseOwner = `cron-intraday:${twTodayStr}:${paperExecutionUUID()}`
       const lease = await acquirePaperKvOutageLease(twTodayStr, leaseOwner, { ttlSec: 120 })
       if (!lease.acquired) {
         if (lease.reason === 'busy') {

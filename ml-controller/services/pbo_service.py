@@ -245,6 +245,15 @@ PBO_READBACK_INSERTED_SQL = DualSql(
     ),
 )
 
+# Card #957 (P4 paper Batch 2): PG-native SQL constant (additive only; D1 runtime untouched).
+PG_PBO_PAPER_ORDERS_SQL = (
+    "SELECT symbol, side, shares, price, note, created_at "
+    "FROM paper.paper_orders "
+    "WHERE account_id = 1 "
+    "AND ($1::text IS NULL OR substr(created_at, 1, 10) <= $2::text) "
+    "ORDER BY created_at ASC, id DESC"
+)
+
 
 async def persist_pbo_attempt_receipt(
     client: httpx.AsyncClient,

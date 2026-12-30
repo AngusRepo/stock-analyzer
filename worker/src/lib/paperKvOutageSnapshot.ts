@@ -89,14 +89,19 @@ const SQL_SET_LOCAL_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '5200ms'"
 
 const SQL_UPSERT_SNAPSHOT = `
 INSERT INTO paper.paper_kv_outage_snapshots_v1
-  (trade_date, payload_json, payload_sha256, captured_at, updated_at)
-VALUES ($1, $2, $3, $4, $4)
+  (trade_date, payload_json, payload_sha256, captured_at, updated_at, paused_at, paused_reason)
+VALUES ($1, $2, $3, $4, $4, NULL, NULL)
 ON CONFLICT (trade_date) DO UPDATE SET
   payload_json = EXCLUDED.payload_json,
   payload_sha256 = EXCLUDED.payload_sha256,
   captured_at = EXCLUDED.captured_at,
-  updated_at = EXCLUDED.updated_at
-WHERE paper.paper_kv_outage_snapshots_v1.payload_sha256 IS DISTINCT FROM EXCLUDED.payload_sha256
+  updated_at = EXCLUDED.updated_at,
+  paused_at = NULL,
+  paused_reason = NULL
+WHERE (
+  paper.paper_kv_outage_snapshots_v1.payload_sha256 IS DISTINCT FROM EXCLUDED.payload_sha256
+  OR paper.paper_kv_outage_snapshots_v1.paused_at IS NOT NULL
+)
   AND paper.paper_kv_outage_snapshots_v1.invalidated_at IS NULL
 RETURNING trade_date, payload_sha256
 `
@@ -104,10 +109,31 @@ RETURNING trade_date, payload_sha256
 const SQL_SELECT_SNAPSHOT_BY_DATE = `
 SELECT trade_date, payload_json, payload_sha256, captured_at, updated_at,
        invalidated_at, invalidated_reason,
+       paused_at, paused_reason,
        outage_alerted_at, stale_alerted_at, recovered_alerted_at,
        lease_owner, lease_expires_at, pending_cooldowns_json
   FROM paper.paper_kv_outage_snapshots_v1
  WHERE trade_date = $1
+`
+
+const SQL_MARK_SNAPSHOT_PAUSED = `
+UPDATE paper.paper_kv_outage_snapshots_v1
+   SET paused_at = $1,
+       paused_reason = $2,
+       updated_at = $1
+ WHERE trade_date = $3
+   AND invalidated_at IS NULL
+RETURNING trade_date
+`
+
+const SQL_CLEAR_SNAPSHOT_PAUSED = `
+UPDATE paper.paper_kv_outage_snapshots_v1
+   SET paused_at = NULL,
+       paused_reason = NULL,
+       updated_at = $1
+ WHERE trade_date = $2
+   AND paused_at IS NOT NULL
+RETURNING trade_date
 `
 
 const SQL_SELECT_LATEST_SNAPSHOT_DATE = `
@@ -308,6 +334,8 @@ export interface PaperKvOutageSnapshotRow {
   updated_at: string
   invalidated_at: string | null
   invalidated_reason: string | null
+  paused_at?: string | null
+  paused_reason?: string | null
   outage_alerted_at: string | null
   stale_alerted_at: string | null
   recovered_alerted_at: string | null
@@ -343,6 +371,7 @@ export type KvOutageSnapshotUnavailableReason =
   | 'snapshot_missing'
   | 'snapshot_stale'
   | 'snapshot_invalidated'
+  | 'snapshot_paused'
   | 'snapshot_sha_mismatch'
   | 'snapshot_invalid_payload'
   | 'snapshot_paper_not_pg'
@@ -499,6 +528,34 @@ async function runSnapshotPgTransaction<T>(
 const KV_OUTAGE_SNAPSHOT_SYMBOL = Symbol.for('stockvision.paper.kv_outage_snapshot.v1')
 const KV_OUTAGE_LEASE_OWNER_SYMBOL = Symbol.for('stockvision.paper.kv_outage_lease_owner.v1')
 const KV_OUTAGE_DAYTRADE_ALERT_SYMBOL = Symbol.for('stockvision.paper.kv_outage_daytrade_alert.v1')
+const KV_OUTAGE_DAYTRADE_CORRUPT_ALERT_FN_SYMBOL = Symbol.for('stockvision.paper.kv_outage_daytrade_corrupt_alert_fn.v1')
+const KV_OUTAGE_ROUND_DEGRADATION_SYMBOL = Symbol.for('stockvision.paper.kv_outage_round_degradation.v1')
+
+interface RoundKvDegradationState {
+  degraded: boolean
+  reasons: string[]
+}
+
+export function getRoundKvDegradationState(target: unknown): RoundKvDegradationState | null {
+  if (!target || typeof target !== 'object') return null
+  const direct = (target as Record<PropertyKey, unknown>)[KV_OUTAGE_ROUND_DEGRADATION_SYMBOL] as RoundKvDegradationState | undefined
+  if (direct) return direct
+  const viaExitEnv = (target as { exitEnv?: unknown }).exitEnv
+  if (viaExitEnv && typeof viaExitEnv === 'object') {
+    const found = (viaExitEnv as Record<PropertyKey, unknown>)[KV_OUTAGE_ROUND_DEGRADATION_SYMBOL] as RoundKvDegradationState | undefined
+    if (found) return found
+  }
+  const maybeKv = (target as { KV?: unknown }).KV
+  if (maybeKv && typeof maybeKv === 'object') {
+    const viaKv = (maybeKv as Record<PropertyKey, unknown>)[KV_OUTAGE_ROUND_DEGRADATION_SYMBOL] as RoundKvDegradationState | undefined
+    if (viaKv) return viaKv
+  }
+  return null
+}
+
+export function isRoundKvDegraded(target: unknown): boolean {
+  return getRoundKvDegradationState(target)?.degraded === true
+}
 
 export function getActiveKvOutageSnapshot(target: unknown): ValidatedPaperKvOutageSnapshot | null {
   if (!target || typeof target !== 'object') return null
@@ -523,6 +580,7 @@ export function isKvOutageSnapshotActive(target: unknown): boolean {
  */
 export function canExecuteNewBuys(target: unknown): boolean {
   if (!target) return false
+  if (isRoundKvDegraded(target)) return false
   if (typeof target === 'object' && 'mode' in (target as Record<string, unknown>)) {
     const rt = target as PaperKvOutageRuntime
     if (rt.mode === 'kv_outage_snapshot' || rt.snapshot !== null || rt.canExecuteNewBuys === false) {
@@ -1002,6 +1060,22 @@ export async function capturePaperKvOutageSnapshotIfEligible(
     return { status: 'skipped_not_trading_day', tradeDate: today, reason: 'market_closed' }
   }
 
+  // CR r3 Required #1: Check global pause BEFORE capturing or clearing `paused_at`.
+  // If `scheduler:pause:global` is set, persist pause on today's snapshot row and never clear it.
+  const globalPauseRes = await kvGetTextWithRetry(env.KV, 'scheduler:pause:global', { attempts: 1, delayMs: 0 })
+  if (!globalPauseRes.ok) {
+    return { status: 'skipped_incomplete_kv', tradeDate: today, reason: 'global_pause_read_failed' }
+  }
+  if (globalPauseRes.value !== null) {
+    await recordPaperKvOutageSnapshotPause(
+      env,
+      today,
+      `global_pause:${String(globalPauseRes.value || 'paused').slice(0, 120)}`,
+      { pgExecutor: pg },
+    )
+    return { status: 'skipped_not_trading_day', tradeDate: today, reason: 'global_paused' }
+  }
+
   // Step 1: Read the remaining 6 domain routings from KV (paper already read & validated above).
   const routingRaw: Partial<Record<DataDomain, string>> = { paper: paperRoutingRes.value }
   for (const domain of DATA_DOMAINS) {
@@ -1165,6 +1239,15 @@ export async function validatePaperKvOutageSnapshotRow(
     )
   }
 
+  // Gate 2b (CR r3 Required #1: Reversible global pause check — MUST fail closed if paused!)
+  if (row.paused_at != null && String(row.paused_at).trim() !== '') {
+    throw new KvOutageSnapshotUnavailableError(
+      'snapshot_paused',
+      today,
+      `paused_at=${String(row.paused_at)}${row.paused_reason ? `:${row.paused_reason}` : ''}`,
+    )
+  }
+
   // Gate 3 (SHA-256 integrity check — MUST fail closed on any tampering/corruption!)
   if (typeof row.payload_json !== 'string' || typeof row.payload_sha256 !== 'string') {
     throw new KvOutageSnapshotUnavailableError('snapshot_invalid_payload', today, 'payload_or_sha_missing')
@@ -1296,12 +1379,20 @@ export async function loadValidatedPaperKvOutageSnapshot(
     caller: string
     pgExecutor?: PgQueryExecutor | null
     entryCheckKvDegradedReasons?: readonly string[]
+    triggerReason?: string
+    triggerDetail?: string | null
     deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
   },
 ): Promise<ValidatedPaperKvOutageSnapshot> {
   const degradedSuffix = options.entryCheckKvDegradedReasons && options.entryCheckKvDegradedReasons.length > 0
     ? ` [entry_gates=${options.entryCheckKvDegradedReasons.join(',')}]`
     : ''
+  const triggerSuffix = options.triggerDetail
+    ? ` [trigger=${options.triggerReason ?? 'kv_degraded'}:${options.triggerDetail}]`
+    : ''
+  const triggerErrDetail = options.triggerDetail
+    ? `${options.triggerReason ?? 'kv_degraded'}:${options.triggerDetail}`
+    : undefined
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   if (!pg) {
     await emitSnapshotDedupedAlert({
@@ -1310,10 +1401,10 @@ export async function loadValidatedPaperKvOutageSnapshot(
       tradeDate: today,
       kind: 'stale',
       reasonBucket: 'pg_unavailable',
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and Cloud SQL paper executor is not configured (paper may still be on D1): sells and buys HALTED (0 sells, 0 buys).`,
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix}${triggerSuffix} and Cloud SQL paper executor is not configured (paper may still be on D1): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
-    throw new KvOutageSnapshotUnavailableError('pg_unavailable', today)
+    throw new KvOutageSnapshotUnavailableError('pg_unavailable', today, triggerErrDetail)
   }
 
   let row: PaperKvOutageSnapshotRow | null = null
@@ -1330,13 +1421,13 @@ export async function loadValidatedPaperKvOutageSnapshot(
       tradeDate: today,
       kind: 'stale',
       reasonBucket: 'snapshot_table_unreadable',
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and Cloud SQL snapshot table is unreadable (code=${code}): sells and buys HALTED (0 sells, 0 buys).`,
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix}${triggerSuffix} and Cloud SQL snapshot table is unreadable (code=${code}): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
     throw new KvOutageSnapshotUnavailableError(
       'snapshot_table_unreadable',
       today,
-      code,
+      triggerErrDetail ? `${code};${triggerErrDetail}` : code,
     )
   }
 
@@ -1352,7 +1443,8 @@ export async function loadValidatedPaperKvOutageSnapshot(
       latestDate = null
     }
     const reason: KvOutageSnapshotUnavailableReason = latestDate && latestDate !== today ? 'snapshot_stale' : 'snapshot_missing'
-    const detail = latestDate ? `latest_snapshot=${latestDate}` : 'no_snapshot_found'
+    const baseDetail = latestDate ? `latest_snapshot=${latestDate}` : 'no_snapshot_found'
+    const detail = triggerErrDetail ? `${baseDetail};${triggerErrDetail}` : baseDetail
     await emitSnapshotDedupedAlert({
       env,
       pg,
@@ -1360,7 +1452,7 @@ export async function loadValidatedPaperKvOutageSnapshot(
       kind: 'stale',
       reasonBucket: reason,
       hasTodayRow: false,
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and no valid today Cloud SQL snapshot (${reason}, ${detail}): sells and buys HALTED (0 sells, 0 buys).`,
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix}${triggerSuffix} and no valid today Cloud SQL snapshot (${reason}, ${baseDetail}): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
     throw new KvOutageSnapshotUnavailableError(reason, today, detail)
@@ -1372,6 +1464,9 @@ export async function loadValidatedPaperKvOutageSnapshot(
     })
   } catch (err) {
     const reason = err instanceof KvOutageSnapshotUnavailableError ? err.reason : 'snapshot_invalid_payload'
+    const pauseInfo = reason === 'snapshot_paused'
+      ? ` (global pause recorded at ${row.paused_at ?? 'unknown'}${row.paused_reason ? ` reason=${row.paused_reason}` : ''})`
+      : ''
     await emitSnapshotDedupedAlert({
       env,
       pg,
@@ -1379,9 +1474,12 @@ export async function loadValidatedPaperKvOutageSnapshot(
       kind: 'stale',
       reasonBucket: reason,
       hasTodayRow: true,
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix} and today's Cloud SQL snapshot failed validation (${reason}): sells and buys HALTED (0 sells, 0 buys).`,
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today})${degradedSuffix}${triggerSuffix} and today's Cloud SQL snapshot failed validation (${reason})${pauseInfo}: sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
+    if (err instanceof KvOutageSnapshotUnavailableError && triggerErrDetail && !err.message.includes(triggerErrDetail)) {
+      throw new KvOutageSnapshotUnavailableError(err.reason, err.tradeDate, `${err.message};${triggerErrDetail}`)
+    }
     throw err
   }
 }
@@ -1394,6 +1492,199 @@ function coerceKvReturnType(raw: string | null, type?: unknown): unknown {
     return JSON.parse(raw)
   }
   return raw
+}
+
+function resolveHolidayKeyFromSnapshot(
+  snapshot: ValidatedPaperKvOutageSnapshot,
+  key: string,
+  type?: unknown,
+): unknown {
+  if (key.startsWith('holiday:')) {
+    const dateStr = key.slice('holiday:'.length)
+    if (Object.prototype.hasOwnProperty.call(snapshot.payload.holidays, dateStr)) {
+      return coerceKvReturnType(snapshot.payload.holidays[dateStr] ?? null, type)
+    }
+    // For historical lookback dates older than today-14d (e.g. P5 20-session window or swing 20-session hold),
+    // derive closure from the snapshotted annual TWSE holiday schedule for that year (both years stored on year-crossing).
+    // Future dates beyond today+14d remain fail-closed!
+    if (dateStr < snapshot.tradeDate) {
+      const yr = dateStr.slice(0, 4)
+      if (Object.prototype.hasOwnProperty.call(snapshot.payload.twse_holiday_schedules, yr)) {
+        const schedRaw = snapshot.payload.twse_holiday_schedules[yr]
+        if (schedRaw) {
+          try {
+            const sched = JSON.parse(schedRaw) as { dates?: unknown }
+            if (Array.isArray(sched?.dates) && sched.dates.includes(dateStr)) {
+              return coerceKvReturnType('twse_schedule', type)
+            }
+          } catch {
+            // invalid schedule falls through to null for historical lookback
+          }
+        }
+        return null
+      }
+    }
+    throw new Error(`kv_outage_snapshot_holiday_out_of_window:${dateStr}`)
+  }
+  if (key.startsWith('market:twse_holiday_schedule:v2:')) {
+    const year = key.slice('market:twse_holiday_schedule:v2:'.length)
+    if (!Object.prototype.hasOwnProperty.call(snapshot.payload.twse_holiday_schedules, year)) {
+      throw new Error(`kv_outage_snapshot_schedule_out_of_window:${year}`)
+    }
+    return coerceKvReturnType(snapshot.payload.twse_holiday_schedules[year] ?? null, type)
+  }
+  throw new Error(`kv_outage_snapshot_unsupported_holiday_key:${key}`)
+}
+
+/**
+ * CR r3 Required #3 (Option b):
+ * Lightweight normal-mode KV wrapper for exit paths.
+ * - Healthy KV: passes straight through with ZERO extra KV reads and ZERO PG calls.
+ * - Partial holiday KV read failure (`holiday:*` or `market:twse_holiday_schedule:v2:*`):
+ *   short retry -> lazy-load & validate today's Cloud SQL snapshot ONCE per round ->
+ *   return the covered holiday value, mark the round sell-only (`degraded = true`, 0 new buys),
+ *   and emit a deduped fallback alert. Already-submitted sells are NEVER retried/duplicated.
+ */
+function createLazyHolidayFallbackExitEnv(
+  env: Bindings,
+  today: string,
+  options: {
+    caller: string
+    pgExecutor?: PgQueryExecutor | null
+    deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
+    tracker: RoundKvDegradationState
+  },
+): Bindings {
+  const underlyingKv = env.KV
+  let snapshotPromise: Promise<ValidatedPaperKvOutageSnapshot> | null = null
+  let fallbackAlertSent = false
+
+  const loadSnapshotOnce = (): Promise<ValidatedPaperKvOutageSnapshot> => {
+    if (!snapshotPromise) {
+      snapshotPromise = loadValidatedPaperKvOutageSnapshot(env, today, {
+        caller: options.caller,
+        pgExecutor: options.pgExecutor,
+        triggerReason: 'partial_holiday_kv_unreadable',
+        deliverAlert: options.deliverAlert,
+      })
+    }
+    return snapshotPromise
+  }
+
+  const get = async (key: string, type?: unknown): Promise<unknown> => {
+    const isHolidayKey = key.startsWith('holiday:') || key.startsWith('market:twse_holiday_schedule:v2:')
+    if (!isHolidayKey) {
+      if (underlyingKv && typeof underlyingKv.get === 'function') {
+        return await (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type)
+      }
+      throw new Error(`kv_binding_missing:${key}`)
+    }
+
+    const attempts = Math.max(1, _kvRetryConfig.attempts)
+    const delayMs = Math.max(0, _kvRetryConfig.delayMs)
+    let lastError: unknown = null
+    for (let i = 0; i < attempts; i += 1) {
+      try {
+        if (!underlyingKv || typeof underlyingKv.get !== 'function') {
+          throw new Error('kv_binding_missing')
+        }
+        return await (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type)
+      } catch (err) {
+        lastError = err
+        if (i + 1 < attempts) await sleepMs(delayMs)
+      }
+    }
+
+    // All retry attempts failed -> fall back to validated today Cloud SQL snapshot (fail-closed if unavailable/paused/stale/out-of-window).
+    let snapshot: ValidatedPaperKvOutageSnapshot
+    try {
+      snapshot = await loadSnapshotOnce()
+    } catch (snapErr) {
+      throw snapErr ?? lastError
+    }
+    const value = resolveHolidayKeyFromSnapshot(snapshot, key, type)
+    options.tracker.degraded = true
+    const reasonTag = `holiday_kv_unreadable:${key}`
+    if (!options.tracker.reasons.includes(reasonTag)) {
+      options.tracker.reasons.push(reasonTag)
+    }
+    if (!fallbackAlertSent) {
+      fallbackAlertSent = true
+      const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
+      await emitSnapshotDedupedAlert({
+        env,
+        pg,
+        tradeDate: today,
+        kind: 'outage',
+        reasonBucket: 'partial_holiday_kv_fallback',
+        hasTodayRow: true,
+        message: `[KvOutage/Fallback] KV degraded (partial_holiday_kv_fallback key=${key}) in ${options.caller} (${today}): serving holiday from Cloud SQL snapshot captured_at=${snapshot.capturedAt} sha=${snapshot.payloadSha256.slice(0, 12)}. Exits remain active; ALL new buys HALTED.`,
+        deliver: options.deliverAlert,
+      }).catch(() => {})
+    }
+    return value
+  }
+
+  const wrappedKv = {
+    get,
+    put: async (key: string, value: string | ArrayBuffer | ArrayBufferView | ReadableStream, opts?: Parameters<KVNamespace['put']>[2]) => {
+      if (underlyingKv && typeof underlyingKv.put === 'function') {
+        return await underlyingKv.put(key, value as any, opts)
+      }
+      throw new Error(`kv_binding_missing:${key}`)
+    },
+    delete: async (key: string) => {
+      if (underlyingKv && typeof underlyingKv.delete === 'function') {
+        return await underlyingKv.delete(key)
+      }
+      throw new Error(`kv_binding_missing:${key}`)
+    },
+    list: async (opts?: Parameters<KVNamespace['list']>[0]) => {
+      if (underlyingKv && typeof underlyingKv.list === 'function') {
+        return await underlyingKv.list(opts)
+      }
+      throw new Error('kv_binding_missing:list')
+    },
+    getWithMetadata: async (key: string, type?: unknown) => {
+      if (key.startsWith('holiday:') || key.startsWith('market:twse_holiday_schedule:v2:')) {
+        return { value: await get(key, type), metadata: null, cacheStatus: null }
+      }
+      const rawWithMeta = underlyingKv as unknown as { getWithMetadata?: (k: string, t?: unknown) => Promise<unknown> } | undefined
+      if (rawWithMeta && typeof rawWithMeta.getWithMetadata === 'function') {
+        return await rawWithMeta.getWithMetadata(key, type)
+      }
+      return { value: await get(key, type), metadata: null, cacheStatus: null }
+    },
+  } as unknown as KVNamespace
+
+  Object.defineProperty(wrappedKv, KV_OUTAGE_ROUND_DEGRADATION_SYMBOL, {
+    value: options.tracker,
+    enumerable: false,
+    configurable: true,
+  })
+  Object.defineProperty(wrappedKv, KV_OUTAGE_DAYTRADE_ALERT_SYMBOL, {
+    value: env,
+    enumerable: false,
+    configurable: true,
+  })
+
+  const exitEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
+    KV: wrappedKv,
+  }) as Bindings
+  Object.defineProperty(exitEnv, KV_OUTAGE_ROUND_DEGRADATION_SYMBOL, {
+    value: options.tracker,
+    enumerable: false,
+    configurable: true,
+  })
+  const leaseOwner = getActiveKvOutageLeaseOwner(env)
+  if (leaseOwner) {
+    Object.defineProperty(exitEnv, KV_OUTAGE_LEASE_OWNER_SYMBOL, {
+      value: leaseOwner,
+      enumerable: false,
+      configurable: true,
+    })
+  }
+  return exitEnv
 }
 
 export function createSnapshotExitKvAdapter(
@@ -1417,39 +1708,8 @@ export function createSnapshotExitKvAdapter(
     if (key === LEGACY_REGIME_KEY) {
       return coerceKvReturnType(snapshot.payload.regime.ml_regime_raw, type)
     }
-    if (key.startsWith('holiday:')) {
-      const dateStr = key.slice('holiday:'.length)
-      if (Object.prototype.hasOwnProperty.call(snapshot.payload.holidays, dateStr)) {
-        return coerceKvReturnType(snapshot.payload.holidays[dateStr] ?? null, type)
-      }
-      // For historical lookback dates older than today-14d (e.g. P5 20-session window or swing 20-session hold),
-      // derive closure from the snapshotted annual TWSE holiday schedule for that year (both years stored on year-crossing).
-      // Future dates beyond today+14d remain fail-closed!
-      if (dateStr < snapshot.tradeDate) {
-        const yr = dateStr.slice(0, 4)
-        if (Object.prototype.hasOwnProperty.call(snapshot.payload.twse_holiday_schedules, yr)) {
-          const schedRaw = snapshot.payload.twse_holiday_schedules[yr]
-          if (schedRaw) {
-            try {
-              const sched = JSON.parse(schedRaw) as { dates?: unknown }
-              if (Array.isArray(sched?.dates) && sched.dates.includes(dateStr)) {
-                return coerceKvReturnType('twse_schedule', type)
-              }
-            } catch {
-              // invalid schedule falls through to null for historical lookback
-            }
-          }
-          return null
-        }
-      }
-      throw new Error(`kv_outage_snapshot_holiday_out_of_window:${dateStr}`)
-    }
-    if (key.startsWith('market:twse_holiday_schedule:v2:')) {
-      const year = key.slice('market:twse_holiday_schedule:v2:'.length)
-      if (!Object.prototype.hasOwnProperty.call(snapshot.payload.twse_holiday_schedules, year)) {
-        throw new Error(`kv_outage_snapshot_schedule_out_of_window:${year}`)
-      }
-      return coerceKvReturnType(snapshot.payload.twse_holiday_schedules[year] ?? null, type)
+    if (key.startsWith('holiday:') || key.startsWith('market:twse_holiday_schedule:v2:')) {
+      return resolveHolidayKeyFromSnapshot(snapshot, key, type)
     }
     if (key === `market:twse_adhoc_closure_check:v1:${snapshot.tradeDate}`) {
       return coerceKvReturnType('open', type)
@@ -1508,6 +1768,11 @@ export function createSnapshotExitKvAdapter(
 
   Object.defineProperty(adapter, KV_OUTAGE_SNAPSHOT_SYMBOL, {
     value: snapshot,
+    enumerable: false,
+    configurable: true,
+  })
+  Object.defineProperty(adapter, KV_OUTAGE_DAYTRADE_CORRUPT_ALERT_FN_SYMBOL, {
+    value: (tradeDate: string, symbol: string) => emitDaytradeEligibleCorruptAlert(envForAlerts, tradeDate, symbol),
     enumerable: false,
     configurable: true,
   })
@@ -1591,6 +1856,7 @@ export async function resolvePaperExitRuntime(
   // no valid today snapshot (e.g. holiday, paused before open, paper still on D1) -> halt & throw!
   const entryCheckDegraded = options.entryCheckKvDegraded === true
   let fallbackTriggerReason = entryCheckDegraded ? 'entry_check_kv_unreadable' : 'trading_config_unreadable'
+  let fallbackTriggerDetail: string | null = null
 
   if (!entryCheckDegraded) {
     // Step 1: Probe `trading:config` from live KV with short retry.
@@ -1613,10 +1879,12 @@ export async function resolvePaperExitRuntime(
         tradingConfig = parseAndValidateTradingConfigObject(cfgProbe.value, {
           privateResearch: privateL4ResearchAllowed(env.KV),
         })
-      } catch {
+      } catch (err) {
         // SPEC 2026-12-26 更正 #2: `trading:config` present but content corrupt/invalid -> treat same as unreadable!
+        // Preserve the exact validation error message so alerts and fail-closed errors show which field was invalid.
         tradingConfig = null
         fallbackTriggerReason = 'trading_config_corrupt'
+        fallbackTriggerDetail = err instanceof Error ? err.message : String(err)
       }
 
       if (tradingConfig !== null) {
@@ -1633,18 +1901,39 @@ export async function resolvePaperExitRuntime(
         // Recovery alert for no-PG/D1 path (zero KV/PG calls when no prior incident).
         await emitNoPgRecoveryAlertIfNeeded(env, today, options.deliverAlert).catch(() => {})
 
-        return {
+        const roundTracker: RoundKvDegradationState = getRoundKvDegradationState(env) ?? {
+          degraded: false,
+          reasons: [],
+        }
+        const normalExitEnv = (scopedPaperAccountId() !== null || getRoundKvDegradationState(env))
+          ? env
+          : createLazyHolidayFallbackExitEnv(env, today, {
+            caller: options.caller,
+            pgExecutor: options.pgExecutor,
+            deliverAlert: options.deliverAlert,
+            tracker: roundTracker,
+          })
+
+        const normalRuntime: PaperKvOutageRuntime = {
           mode: 'normal',
           snapshot: null,
-          exitEnv: env,
+          exitEnv: normalExitEnv,
           tradingConfig,
           riskConfig,
           executionRouting,
           executionRoutingError,
-          canExecuteNewBuys: true,
+          get canExecuteNewBuys() {
+            return !roundTracker.degraded
+          },
           // CR r2 必修 3: Snapshot capture is deferred until AFTER exits complete, at most once per cycle!
           shouldCaptureSnapshot: options.skipSnapshotCapture !== true,
         }
+        Object.defineProperty(normalRuntime, KV_OUTAGE_ROUND_DEGRADATION_SYMBOL, {
+          value: roundTracker,
+          enumerable: false,
+          configurable: true,
+        })
+        return normalRuntime
       }
     }
   }
@@ -1655,12 +1944,15 @@ export async function resolvePaperExitRuntime(
     caller: options.caller,
     pgExecutor: pg,
     entryCheckKvDegradedReasons: options.entryCheckKvDegradedReasons,
+    triggerReason: fallbackTriggerReason,
+    triggerDetail: fallbackTriggerDetail,
     deliverAlert: options.deliverAlert,
   })
 
   const degradedSuffix = options.entryCheckKvDegradedReasons && options.entryCheckKvDegradedReasons.length > 0
     ? ` entry_gates=${options.entryCheckKvDegradedReasons.join(',')}`
     : ''
+  const triggerDetailSuffix = fallbackTriggerDetail ? ` detail=${fallbackTriggerDetail}` : ''
   await emitSnapshotDedupedAlert({
     env,
     pg,
@@ -1668,7 +1960,7 @@ export async function resolvePaperExitRuntime(
     kind: 'outage',
     reasonBucket: fallbackTriggerReason,
     hasTodayRow: true,
-    message: `[KvOutage/Fallback] KV degraded (${fallbackTriggerReason}${degradedSuffix}) in ${options.caller} (${today}): switched to Cloud SQL snapshot captured_at=${snapshot.capturedAt} sha=${snapshot.payloadSha256.slice(0, 12)}. Exits remain active; ALL new buys HALTED.`,
+    message: `[KvOutage/Fallback] KV degraded (${fallbackTriggerReason}${degradedSuffix}${triggerDetailSuffix}) in ${options.caller} (${today}): switched to Cloud SQL snapshot captured_at=${snapshot.capturedAt} sha=${snapshot.payloadSha256.slice(0, 12)}. Exits remain active; ALL new buys HALTED.`,
     deliver: options.deliverAlert,
   })
 
@@ -1702,7 +1994,7 @@ export async function schedulePostExitSnapshotCapture(
     executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
   } = {},
 ): Promise<void> {
-  if (!runtime.shouldCaptureSnapshot || runtime.mode !== 'normal') return
+  if (!runtime.shouldCaptureSnapshot || runtime.mode !== 'normal' || isRoundKvDegraded(runtime)) return
   const today = options.today ?? twTodayString()
   const task = capturePaperKvOutageSnapshotIfEligible(env, {
     today,
@@ -1887,7 +2179,77 @@ export async function executePaperOutageLeaseGuardedSellPg(
   }
 }
 
-// ─── Rollback Snapshot Invalidation Helper ──────────────────────────────────
+// ─── Rollback Snapshot Invalidation & Reversible Global Pause Helpers ───────
+
+export async function recordPaperKvOutageSnapshotPause(
+  env: { DISCORD_WEBHOOK_URL?: string } | null | undefined,
+  today: string,
+  reason = 'global_pause',
+  options: {
+    pgExecutor?: PgQueryExecutor | null
+    deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
+  } = {},
+): Promise<{ recorded: boolean; reason: 'recorded' | 'no_snapshot_row' | 'pg_unavailable' | 'error'; errorCode?: string }> {
+  const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
+  if (!pg) return { recorded: false, reason: 'pg_unavailable' }
+  const nowIso = paperExecutionDate().toISOString()
+  const safeReason = String(reason || 'global_pause').slice(0, 200)
+  try {
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.execute(SQL_MARK_SNAPSHOT_PAUSED, [nowIso, safeReason, today]),
+    )
+    const updated = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
+    return { recorded: updated, reason: updated ? 'recorded' : 'no_snapshot_row' }
+  } catch (err) {
+    const code = classifyPgErrorCode(err)
+    console.error(`[KvOutageSnapshot] recordPaperKvOutageSnapshotPause failed (code=${code})`)
+    await emitSnapshotDedupedAlert({
+      env,
+      pg: null,
+      tradeDate: today,
+      kind: 'stale',
+      reasonBucket: 'pause_sync_failed',
+      hasTodayRow: false,
+      message: `[KvOutage/PauseSyncFailed] Failed to record global pause onto Cloud SQL snapshot (${today}, reason=${safeReason}, code=${code}): if KV later fails, outage snapshot may not know trading is paused.`,
+      deliver: options.deliverAlert,
+    }).catch(() => {})
+    return { recorded: false, reason: 'error', errorCode: code }
+  }
+}
+
+export async function clearPaperKvOutageSnapshotPause(
+  env: { DISCORD_WEBHOOK_URL?: string } | null | undefined,
+  today: string,
+  options: {
+    pgExecutor?: PgQueryExecutor | null
+    deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
+  } = {},
+): Promise<{ cleared: boolean; reason: 'cleared' | 'not_paused' | 'pg_unavailable' | 'error'; errorCode?: string }> {
+  const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
+  if (!pg) return { cleared: false, reason: 'pg_unavailable' }
+  const nowIso = paperExecutionDate().toISOString()
+  try {
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.execute(SQL_CLEAR_SNAPSHOT_PAUSED, [nowIso, today]),
+    )
+    const cleared = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
+    return { cleared, reason: cleared ? 'cleared' : 'not_paused' }
+  } catch (err) {
+    const code = classifyPgErrorCode(err)
+    console.warn(`[KvOutageSnapshot] clearPaperKvOutageSnapshotPause failed (code=${code})`)
+    await emitSnapshotDedupedAlert({
+      env,
+      pg: null,
+      tradeDate: today,
+      kind: 'stale',
+      reasonBucket: 'pause_clear_failed',
+      hasTodayRow: false,
+      message: `[KvOutage/PauseSyncFailed] Failed to clear global pause on Cloud SQL snapshot (${today}, code=${code}): exits during a subsequent KV outage may remain halted until cleared.`,
+      deliver: options.deliverAlert,
+    }).catch(() => {})
+    return { cleared: false, reason: 'error', errorCode: code }
+  }
+}
 
 export async function invalidatePaperKvOutageSnapshot(
   today: string,

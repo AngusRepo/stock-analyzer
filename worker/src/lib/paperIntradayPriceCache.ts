@@ -343,3 +343,15 @@ export async function clearOpenPositionIntradayPriceCache(
   const failed = deletes.length - cleared
   return `intraday_price_cache_cleared=${cleared}/${symbols.length}${failed ? ` failed=${failed}` : ''}`
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & builder (additive only; D1 runtime untouched).
+export function buildPaperIntradaySymbolMarketsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, COALESCE(listing_market, market) AS market FROM core.stocks WHERE symbol IN (${params})`
+}
+
+export const PAPER_INTRADAY_CACHE_OPEN_POSITIONS_PG_SQL =
+  'SELECT symbol FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'

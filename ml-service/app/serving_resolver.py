@@ -1300,3 +1300,27 @@ def resolve_serving_pool() -> dict[str, Any]:
         _RESOLVED_POOL_CACHE = copy.deepcopy(resolved)
         _RESOLVED_POOL_CACHE_LOADED_AT = time.monotonic()
         return resolved
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL builder (additive; D1 unchanged) ──
+
+def build_serving_resolver_champion_pool_pg_sql(model_count: int) -> str:
+    if not isinstance(model_count, int) or model_count < 1:
+        raise ValueError(f"serving_resolver_invalid_model_count:{model_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, model_count + 1))
+    return f"""
+SELECT p.model_name AS pointer_model_name,
+       p.champion_version, p.champion_artifact_id,
+       p.promotion_reason, p.promotion_evidence_json,
+       p.updated_at AS pointer_updated_at,
+       a.artifact_id, a.model_name AS artifact_model_name,
+       a.version AS artifact_version, a.candidate_type, a.state,
+       a.artifact_path, a.metadata_path, a.checksum,
+       a.offline_gate_decision, a.live_gate_status,
+       a.live_evidence_json, a.offline_evidence_json,
+       a.updated_at AS artifact_updated_at, a.created_at AS artifact_created_at
+  FROM learning.model_champion_pointers AS p
+  LEFT JOIN learning.model_artifact_registry AS a
+    ON a.artifact_id = p.champion_artifact_id
+ WHERE p.model_name IN ({placeholders})
+""".strip()

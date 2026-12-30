@@ -511,3 +511,19 @@ def sequences_from_daily_capture(payloads, *, packet, decision_date, target_poin
         "source_packet_checksum":packet["source_checksum"],"knowledge_scope":"observed_at_capture_not_historical_asof",
         "adj_open_null_count":adj_open_null_count,"adj_open_null_symbol_count":len(adj_open_null_symbols),
         "adj_open_null_symbols_sample":adj_open_null_symbols[:10]}
+
+
+# Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+# PK `id` makes `ORDER BY id DESC LIMIT 20` uniquely deterministic without additional tie-breakers.
+PG_DAILY_CAPTURE_SOURCES_SQL = {
+    "fetch_ops_chip_reconcile_rows": {
+        "statement_key": "ops:read:e457524874c4d133",
+        "pg_sql": (
+            "SELECT date, status, evidence "
+            "FROM ops.observability_events "
+            "WHERE domain = $1 AND date = $2 "
+            "ORDER BY id DESC "
+            "LIMIT 20"
+        ),
+    },
+}

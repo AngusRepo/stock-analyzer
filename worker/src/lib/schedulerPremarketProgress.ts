@@ -94,3 +94,34 @@ export function premarketWatchdogDisplay(jobId: string, log?: { status: string; 
     lastError: undefined,
   }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const SCHEDULER_PREMARKET_PROGRESS_PG_SQL = {
+  loadPremarketProgress: {
+    statementKey: 'ops:read:2ae5b17a0a82067a',
+    pgSql: `SELECT business_date, stage, canonical_run_id, status, last_error, queued_at, updated_at,
+       CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON
+            THEN COALESCE(cursor_key::jsonb #>> '{input,signal_date}', cursor_key::jsonb #>> '{signal_date}')
+            ELSE NULL END AS signal_date,
+       CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON
+            THEN COALESCE(cursor_key::jsonb #>> '{input,l3_receipt,run_id}', cursor_key::jsonb #>> '{l3_receipt,run_id}')
+            ELSE NULL END AS l3_run_id,
+       CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON
+            THEN COALESCE(cursor_key::jsonb #>> '{input,l3_receipt,checksum}', cursor_key::jsonb #>> '{l3_receipt,checksum}')
+            ELSE NULL END AS l3_checksum,
+       CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON THEN
+         CASE jsonb_typeof(cursor_key::jsonb #> '{output,ready}')
+           WHEN 'boolean' THEN CASE WHEN (cursor_key::jsonb #>> '{output,ready}') = 'true' THEN 1::bigint ELSE 0::bigint END
+           WHEN 'number' THEN ((cursor_key::jsonb #>> '{output,ready}')::double precision)::bigint
+           ELSE NULL
+         END
+       ELSE NULL END AS publication_ready,
+       CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON
+            THEN (cursor_key::jsonb #>> '{output,pending_status}')
+            ELSE NULL END AS pending_status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage IN ('premarket_v3:allocate', 'premarket_v3:publish:0', 'premarket_v3:market-health')`,
+  },
+} as const

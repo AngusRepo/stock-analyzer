@@ -322,3 +322,16 @@ def reconcile_allocator_forecast_date(snapshot_date: str, source: str, query, *,
         if checked:
             break
     return {'status': 'bounded_pass_complete', 'checked': checked, 'natural_recovery_owner': 'artifact-reconcile'}
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+RECONCILE_ALLOCATOR_FORECAST_RUNS_PG_SQL = """
+SELECT run_id
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE snapshot_date = $1
+   AND snapshot_source = $2
+   AND status IN ('ready', 'failed')
+ ORDER BY run_id ASC
+ LIMIT 2
+""".strip()

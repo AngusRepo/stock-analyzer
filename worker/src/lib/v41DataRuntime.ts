@@ -472,3 +472,57 @@ export async function readV41DataRuntimeStatus(db: D1Database, opsDb: D1Database
     }),
   }
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+//
+// Shared writers across batches:
+//   - `market.theme_signals`, `market.stock_theme_features`: single-row PK/UNIQUE
+//     upserts shared with `tools/materialize_external_evidence_once.py` (PR #902),
+//     `ml-controller/services/retention_archive.py`, `worker/src/lib/retentionExactRows.ts`.
+// ---------------------------------------------------------------------------
+
+export const UPSERT_THEME_SIGNAL_PG_SQL =
+  `INSERT INTO market.theme_signals (date, concept, source, score, sentiment_avg, evidence_count, symbols_json, top_titles, allowed_use, decision_effect, generated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (date, concept, source) DO UPDATE SET score = EXCLUDED.score, sentiment_avg = EXCLUDED.sentiment_avg, evidence_count = EXCLUDED.evidence_count, symbols_json = EXCLUDED.symbols_json, top_titles = EXCLUDED.top_titles, allowed_use = EXCLUDED.allowed_use, decision_effect = EXCLUDED.decision_effect, generated_at = EXCLUDED.generated_at`
+
+export const UPSERT_STOCK_THEME_FEATURE_PG_SQL =
+  `INSERT INTO market.stock_theme_features (date, symbol, concept, score, evidence_count, source_breakdown_json, top_titles, generated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (date, symbol, concept) DO UPDATE SET score = EXCLUDED.score, evidence_count = EXCLUDED.evidence_count, source_breakdown_json = EXCLUDED.source_breakdown_json, top_titles = EXCLUDED.top_titles, generated_at = EXCLUDED.generated_at`
+
+export const REFRESH_THEME_SIGNALS_BY_DATE_PG_SQL =
+  `SELECT date, concept, source, score, sentiment_avg, evidence_count, symbols_json, top_titles, allowed_use, decision_effect, generated_at FROM market.theme_signals WHERE date = $1 ORDER BY id ASC`
+
+export const REFRESH_FINLAB_TAXONOMY_TAGS_PG_SQL =
+  `SELECT symbol, tag, weight FROM market.finlab_taxonomy_tags WHERE (tag_type = 'industry' AND source = 'finlab.security_categories') OR (tag_type IN ('industry_theme', 'subindustry') AND source = 'finlab.security_industry_themes') ORDER BY legacy_rowid ASC`
+
+export const STATUS_THEME_SIGNALS_SUMMARY_PG_SQL =
+  `SELECT COUNT(*) AS total, COUNT(DISTINCT source) AS sources, MAX(generated_at) AS latest_generated_at FROM market.theme_signals WHERE date = $1`
+
+export const STATUS_STOCK_THEME_FEATURES_SUMMARY_PG_SQL =
+  `SELECT COUNT(*) AS total, COUNT(DISTINCT symbol) AS symbols, MAX(generated_at) AS latest_generated_at FROM market.stock_theme_features WHERE date = $1`
+
+export const STATUS_EXTERNAL_EVIDENCE_SUMMARY_PG_SQL =
+  `SELECT COUNT(*) AS total, SUM(CASE WHEN accepted = 1 THEN 1 ELSE 0 END) AS accepted, SUM(CASE WHEN accepted = 0 THEN 1 ELSE 0 END) AS rejected, MAX(published_at) AS latest_published_at FROM market.external_evidence_items`
+
+// Deterministic tie-breaker `legacy_rowid ASC` matches SQLite table scan + temp B-tree order.
+export const STATUS_FINLAB_BACKFILL_LATEST_PG_SQL =
+  `SELECT run_id, generated_at, lookback_years, dataset_count, finlab_rows, gap_fill_rows, value_conflicts, status FROM ops.finlab_backfill_runs ORDER BY generated_at DESC NULLS LAST, legacy_rowid ASC LIMIT 1`
+
+// Cast SUM(bigint) -> bigint so PG does not widen to NUMERIC/Decimal.
+export const STATUS_SOURCE_DIFF_SUMMARY_PG_SQL =
+  `SELECT COUNT(*) AS total, SUM(missing_in_stockvision)::bigint AS missing_in_stockvision, SUM(value_conflicts)::bigint AS value_conflicts, MAX(generated_at) AS latest_generated_at FROM ops.source_diff_report`
+
+export const STATUS_SOURCE_QUALITY_METRICS_PG_SQL =
+  `SELECT source, dataset, freshness_status, missing_rate, duplicate_rate, schema_drift_status, entity_link_confidence, latest_materialization FROM market.source_quality_metrics ORDER BY as_of_date DESC, source ASC, dataset ASC LIMIT 50`
+
+export const STATUS_THEME_SIGNALS_BY_SOURCE_PG_SQL =
+  `SELECT source, COUNT(*) AS rows, MAX(generated_at) AS latest_generated_at FROM market.theme_signals WHERE date = $1 GROUP BY source ORDER BY source ASC`
+
+export const STATUS_EXTERNAL_EVIDENCE_BY_SOURCE_PG_SQL =
+  `SELECT source_id AS source, COUNT(*) AS rows, MAX(published_at) AS latest_published_at, AVG(entity_linking_confidence) AS entity_link_confidence FROM market.external_evidence_items WHERE accepted = 1 GROUP BY source_id ORDER BY source_id ASC`
+
+export const STATUS_GAP_FILL_CANDIDATES_SUMMARY_PG_SQL =
+  `SELECT COUNT(*) AS total, SUM(CASE WHEN decision = 'candidate' THEN 1 ELSE 0 END) AS candidates, SUM(CASE WHEN decision = 'quarantine' THEN 1 ELSE 0 END) AS quarantined, MAX(generated_at) AS latest_generated_at FROM ops.gap_fill_candidates`
+
+export const STATUS_CANONICAL_ROW_COUNTS_PG_SQL =
+  `SELECT (SELECT COUNT(*) FROM market.canonical_market_daily) AS market_daily_rows, (SELECT COUNT(*) FROM market.canonical_chip_daily) AS chip_daily_rows, (SELECT COUNT(*) FROM market.canonical_revenue_monthly) AS revenue_monthly_rows`

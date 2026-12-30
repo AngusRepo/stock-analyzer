@@ -154,3 +154,32 @@ export async function loadRecordedStrategyDecisionEvidenceHealth(
     reason: `strategy_learning_run_not_verified:${run?.status ?? 'none'}`,
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// `loadLatestReadyStrategyMatrixRun` tie-breaker (`mr.legacy_rowid DESC`) matches SQLite reverse
+// scan of `idx_strategy_label_matrix_runs_v4_date (signal_date, status, updated_at DESC)` + stable
+// temp B-tree sort on `updated_at DESC`.
+export const STRATEGY_DECISION_EVIDENCE_RECORDED_HEALTH_PG_SQL = {
+  loadLatestReadyStrategyMatrixRun: {
+    statementKey: 'learning:read:0d6c07643dcd87c4',
+    pgSql: `SELECT mr.producer_run_id, mr.signal_date, mr.expected_cell_count, mr.summary_evaluable_rows
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE mr.status = 'ready' AND mr.signal_date <= $1
+ ORDER BY mr.signal_date DESC NULLS LAST, mr.updated_at DESC NULLS LAST, mr.legacy_rowid DESC
+ LIMIT 1`,
+  },
+  loadOpsStrategyLearningRunByDate: {
+    statementKey: 'ops:read:6acf512d93b94160',
+    pgSql: `SELECT status, producer_run_id, expected_decision_rows, persisted_decision_rows, last_error
+  FROM ops.strategy_learning_runs
+ WHERE business_date = $1`,
+  },
+  loadPriorSuccessfulStrategyLearningDate: {
+    statementKey: 'ops:read:86d274f89869792b',
+    pgSql: `SELECT business_date
+  FROM ops.strategy_learning_runs
+ WHERE status = 'success' AND business_date <= $1
+ ORDER BY business_date DESC NULLS LAST
+ LIMIT 1`,
+  },
+} as const

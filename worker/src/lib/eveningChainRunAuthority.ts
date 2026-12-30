@@ -158,3 +158,24 @@ export async function resolveEveningChainClosureDurationMs(
   if (!Number.isFinite(startedMs)) return 0
   return Math.max(0, Date.now() - startedMs)
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const EVENING_CHAIN_RUN_AUTHORITY_PG_SQL = {
+  readAuthorityStage: {
+    statementKey: 'ops:read:c056b1bf6df784dd',
+    pgSql: `SELECT queued_at,
+       sv_compat.sqlite_date(sv_compat.sqlite_datetime(queued_at, '+8 hours')) AS queued_taipei_date
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+ LIMIT 1`,
+  },
+  readClosureStart: {
+    statementKey: 'ops:read:d2f2a825edb8e1f3',
+    pgSql: `SELECT MIN(COALESCE(queued_at, started_at, created_at)) AS started_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage IN ('post_pipeline_chain', 'verify_v2', 'post_verify_chain')`,
+  },
+} as const

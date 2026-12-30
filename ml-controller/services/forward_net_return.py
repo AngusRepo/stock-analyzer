@@ -73,3 +73,32 @@ def net_return(weights, current, *, prices, buy_cost, sell_cost):
     cost = sum(buy_cost * max(weights.get(s, 0.) - current.get(s, 0.), 0.)
                + sell_cost * max(current.get(s, 0.) - weights.get(s, 0.), 0.) for s in symbols)
     return gross - cost
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+FORWARD_SESSIONS_PG_SQL = """
+SELECT date
+  FROM market.canonical_market_daily
+ WHERE stock_id = '0050'
+   AND source = 'finlab.price'
+   AND date > $1
+ ORDER BY date ASC
+ LIMIT $2
+""".strip()
+
+
+def build_load_forward_net_return_prices_pg_sql(symbol_count: int) -> str:
+    """Build PG-native market.canonical_market_daily price lookup for `load_prices`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    marks = ",".join(f"${i}" for i in range(1, n + 1))
+    return (
+        "SELECT stock_id, date, source, adj_open, adj_close "
+        "FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({marks}) "
+        f"AND date IN (${n + 1}, ${n + 2}) "
+        "AND source IN ('finlab.price', 'finlab.rotc_price') "
+        "ORDER BY stock_id ASC, date ASC, source ASC"
+    )

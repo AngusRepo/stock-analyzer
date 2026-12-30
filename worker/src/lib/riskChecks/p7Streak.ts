@@ -105,6 +105,297 @@ export const P7_VERIFIED_PROBE_SQL =
 export const P7_VERIFIED_AS_OF_SQL =
   "SELECT MAX(verified_at) AS verified_at FROM predictions INDEXED BY idx_pred_model_verified_date WHERE model_name='ensemble' AND verified_at>=? AND datetime(verified_at)<=datetime(?)"
 
+// ---- Cloud SQL PostgreSQL 16 PG-native SQL constants & Option (a)+(b) evaluator (Card #979 + #954-ng, Phase 1 unwired) ----
+// D1 SQL constants above remain 100% untouched per Card #979 SPEC.
+// Fast C-level UTC ISO-8601 normalization with exact sv_compat.sqlite_datetime fallback for
+// timezone offsets, leap day (Feb 29), or non-canonical dates (100% SQLite datetime() parity).
+const PG_FAST_UTC_RE =
+  `'^[0-9]{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))[ T](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]+)?[Zz]?$'`
+const pgFastUtcDatetime = (col: string) =>
+  `(CASE WHEN ${col} ~ ${PG_FAST_UTC_RE} THEN left(${col}, 10) || ' ' || substr(${col}, 12, 8) ELSE sv_compat.sqlite_datetime(${col}) END)`
+// Exact SQLite CAST(json_extract(...) AS REAL) parity: JSON null/absent -> NULL, numeric prefix -> float8, non-numeric/empty string -> 0.0.
+const pgSqliteCastRealFromJsonb = (expr: string, textExpr: string) =>
+  `CASE WHEN (${expr}) IS NULL OR jsonb_typeof(${expr}) = 'null' THEN NULL ` +
+  `WHEN (${textExpr}) ~ '^\\s*[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?' ` +
+  `THEN (substring((${textExpr}) FROM '^\\s*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)'))::double precision ` +
+  `ELSE 0.0::double precision END`
+
+export const P7_POINTER_PG_SQL =
+  'SELECT artifact_id FROM learning.active8_ensemble_pointer_v1 WHERE singleton_id = 1'
+
+export const P7_VERIFIED_PROBE_PG_SQL =
+  "SELECT MAX(verified_at) AS verified_at FROM learning.predictions WHERE model_name = 'ensemble'"
+
+export const P7_VERIFIED_AS_OF_PG_SQL =
+  "SELECT MAX(verified_at) AS verified_at FROM learning.predictions " +
+  "WHERE model_name = 'ensemble' AND verified_at >= $1 " +
+  'AND sv_compat.sqlite_datetime(verified_at) <= sv_compat.sqlite_datetime($2)'
+
+/**
+ * COMPARISON / PARITY-ONLY full-range PG-native counterpart of `P7_R33_COHORT_SQL` (Card #979):
+ *   - WARNING (Card #979 CR r1): DO NOT wire this full-window query into the production P7 path!
+ *     In steady-state 75d all-R33 windows it scans ~32k rows (~4.5s local PG16). Production Phase 2
+ *     wiring MUST use `computeP7CohortsPg` (`P7_R33_COHORT_DATES_PG_SQL` + `P7_R33_COHORT_BY_DATE_PG_SQL`),
+ *     which skips overlapping dates via Index-Only Scan without JSON parsing (~0.07-0.13s current /
+ *     ~0.35-0.42s steady-state local PG16).
+ *   - Retained strictly for 1:1 SQL parity verification against D1 `P7_R33_COHORT_SQL`.
+ *   - Pre-filters via `idx_pred_p7_r33_valid_pg` partial index (`position('r33-roster-isotonic-v1' in forecast_data) > 0`
+ *     AND `forecast_data IS JSON OBJECT`, intentionally omitting `role = 'pool'` so dedup order is preserved).
+ *   - Parses `forecast_data` EXACTLY ONCE via two-CTE MATERIALIZED barrier (`valid_rows` -> `src`),
+ *     preventing malformed JSON errors and eliminating 8x repeated parsing of 23 KB JSON blobs.
+ *   - Params: [$1=since, $2=asOfIso, $3=asOfIso, $4=asOfDate, $5=asOfDate] (1:1 with D1).
+ */
+export const P7_R33_COHORT_PG_SQL = `
+WITH bounds AS MATERIALIZED (
+  SELECT sv_compat.sqlite_datetime($2) AS cutoff_v,
+         sv_compat.sqlite_datetime($3) AS cutoff_g
+), valid_rows AS MATERIALIZED (
+  SELECT p.id, p.stock_id, p.generated_at, p.prediction_date, p.verification_label_end_date,
+         p.actual_return_pct, p.forecast_data
+  FROM learning.predictions p
+  CROSS JOIN bounds b
+  WHERE p.model_name = 'ensemble'
+    AND position('r33-roster-isotonic-v1' in p.forecast_data) > 0
+    AND p.forecast_data IS JSON OBJECT
+    AND p.verified_at >= $1
+    AND ${pgFastUtcDatetime('p.verified_at')} <= b.cutoff_v
+    AND ${pgFastUtcDatetime('p.generated_at')} <= b.cutoff_g
+    AND p.actual_return_pct IS NOT NULL
+    AND p.verification_label_known_date <= $4
+    AND p.verification_label_end_date <= $5
+    AND p.prediction_date < p.verification_label_end_date
+    AND p.verification_label_schema_version = '${LABEL_SCHEMA}'
+), src AS MATERIALIZED (
+  SELECT id, stock_id, generated_at, prediction_date, verification_label_end_date, actual_return_pct,
+         ((forecast_data::json) -> 'ensemble_v2')::jsonb AS v
+  FROM valid_rows
+), e AS (
+  SELECT prediction_date AS date, verification_label_end_date AS end_date, actual_return_pct AS r,
+    CASE WHEN jsonb_typeof(v #> '{r33,role}') = 'string' THEN v #>> '{r33,role}' END AS role,
+    ${pgSqliteCastRealFromJsonb("v -> 'forecast_return_5bar'", "v ->> 'forecast_return_5bar'")} AS eh,
+    ${pgSqliteCastRealFromJsonb("v #> '{signal_policy,round_trip_cost}'", "v #>> '{signal_policy,round_trip_cost}'")} AS cost,
+    CASE WHEN jsonb_typeof(v -> 'artifact_id') = 'string' THEN v ->> 'artifact_id' END AS artifact_id,
+    ROW_NUMBER() OVER (PARTITION BY prediction_date, stock_id ORDER BY generated_at DESC NULLS LAST, id DESC) AS n
+  FROM src
+  WHERE v IS NOT NULL AND jsonb_typeof(v) = 'object'
+    AND (v -> 'semantic_version') = '"r33-roster-isotonic-v1"'::jsonb
+    AND (v -> 'target_semantic_version') = '"five_session_relative_pool_decimal"'::jsonb
+    AND (v #> '{signal_policy,schema_version}') = '"r33-ehat-round-trip-cost-signal-v1"'::jsonb
+    AND jsonb_typeof(v -> 'forecast_horizon_bars') = 'number'
+    AND ((v ->> 'forecast_horizon_bars')::double precision = 5)
+)
+SELECT date, MAX(end_date) AS end_date, COUNT(*) AS pool_n,
+  COUNT(*) FILTER (WHERE eh > cost) AS picks,
+  AVG(CASE WHEN eh > cost THEN r END) - AVG(r) AS excess,
+  STRING_AGG(DISTINCT artifact_id, ',' ORDER BY artifact_id) AS artifacts
+FROM e
+WHERE n = 1 AND role = 'pool' AND eh IS NOT NULL AND cost > 0
+GROUP BY date
+ORDER BY date DESC
+LIMIT 100`
+
+/**
+ * Card #979 Option (a)+(b) Step 1 — Index-Only Scan candidate date discovery (zero TOAST / JSON parse).
+ * Uses `idx_pred_p7_r33_valid_pg` covering index to return descending R33 candidate dates +
+ * `min_end_date` so overlapping dates (`min_end_date >= lastChosen.date`) are skipped with zero JSON parsing.
+ * Params: [$1=since, $2=asOfIso, $3=asOfIso, $4=asOfDate, $5=asOfDate].
+ */
+export const P7_R33_COHORT_DATES_PG_SQL = `
+WITH bounds AS MATERIALIZED (
+  SELECT sv_compat.sqlite_datetime($2) AS cutoff_v,
+         sv_compat.sqlite_datetime($3) AS cutoff_g
+)
+SELECT p.prediction_date AS date, MIN(p.verification_label_end_date) AS min_end_date
+FROM learning.predictions p
+CROSS JOIN bounds b
+WHERE p.model_name = 'ensemble'
+  AND position('r33-roster-isotonic-v1' in p.forecast_data) > 0
+  AND p.forecast_data IS JSON OBJECT
+  AND p.verified_at >= $1
+  AND ${pgFastUtcDatetime('p.verified_at')} <= b.cutoff_v
+  AND ${pgFastUtcDatetime('p.generated_at')} <= b.cutoff_g
+  AND p.actual_return_pct IS NOT NULL
+  AND p.verification_label_known_date <= $4
+  AND p.verification_label_end_date <= $5
+  AND p.prediction_date < p.verification_label_end_date
+  AND p.verification_label_schema_version = '${LABEL_SCHEMA}'
+GROUP BY p.prediction_date
+ORDER BY p.prediction_date DESC
+LIMIT 100`
+
+/**
+ * Card #979 Option (a)+(b) Step 2 — Single-date combined cohort + pool coverage query.
+ * Parses `forecast_data` ONCE per row for ONE non-overlapping date via `idx_pred_p7_r33_valid_pg`,
+ * computing both verified cohort metrics (separate verified dedup window) and coverage denominator
+ * `pool_total` (separate all-rows dedup window) in a single ~48-58 ms pass on local PG16.
+ * Params: [$1=predictionDate, $2=since, $3=asOfIso, $4=asOfIso, $5=asOfDate, $6=asOfDate].
+ */
+export const P7_R33_COHORT_BY_DATE_PG_SQL = `
+WITH bounds AS MATERIALIZED (
+  SELECT sv_compat.sqlite_datetime($3) AS cutoff_v,
+         sv_compat.sqlite_datetime($4) AS cutoff_g
+), valid_rows AS MATERIALIZED (
+  SELECT p.id, p.stock_id, p.generated_at, p.prediction_date, p.verified_at, p.actual_return_pct,
+         p.verification_label_known_date, p.verification_label_end_date, p.verification_label_schema_version,
+         p.forecast_data
+  FROM learning.predictions p
+  CROSS JOIN bounds b
+  WHERE p.prediction_date = $1
+    AND p.model_name = 'ensemble'
+    AND position('r33-roster-isotonic-v1' in p.forecast_data) > 0
+    AND p.forecast_data IS JSON OBJECT
+    AND ${pgFastUtcDatetime('p.generated_at')} <= b.cutoff_g
+), src AS MATERIALIZED (
+  SELECT id, stock_id, generated_at, prediction_date, verified_at, actual_return_pct,
+         verification_label_known_date, verification_label_end_date, verification_label_schema_version,
+         ((forecast_data::json) -> 'ensemble_v2')::jsonb AS v
+  FROM valid_rows
+), r33 AS MATERIALIZED (
+  SELECT id, stock_id, generated_at, prediction_date AS date, verified_at, actual_return_pct AS r,
+    verification_label_known_date, verification_label_end_date AS end_date, verification_label_schema_version,
+    CASE WHEN jsonb_typeof(v #> '{r33,role}') = 'string' THEN v #>> '{r33,role}' END AS role,
+    v -> 'forecast_return_5bar' AS eh_json,
+    ${pgSqliteCastRealFromJsonb("v -> 'forecast_return_5bar'", "v ->> 'forecast_return_5bar'")} AS eh,
+    ${pgSqliteCastRealFromJsonb("v #> '{signal_policy,round_trip_cost}'", "v #>> '{signal_policy,round_trip_cost}'")} AS cost,
+    CASE WHEN jsonb_typeof(v -> 'artifact_id') = 'string' THEN v ->> 'artifact_id' END AS artifact_id
+  FROM src
+  WHERE v IS NOT NULL AND jsonb_typeof(v) = 'object'
+    AND (v -> 'semantic_version') = '"r33-roster-isotonic-v1"'::jsonb
+    AND (v -> 'target_semantic_version') = '"five_session_relative_pool_decimal"'::jsonb
+    AND (v #> '{signal_policy,schema_version}') = '"r33-ehat-round-trip-cost-signal-v1"'::jsonb
+    AND jsonb_typeof(v -> 'forecast_horizon_bars') = 'number'
+    AND ((v ->> 'forecast_horizon_bars')::double precision = 5)
+), verified_e AS (
+  SELECT r33.date, r33.end_date, r33.r, r33.role, r33.eh, r33.cost, r33.artifact_id,
+    ROW_NUMBER() OVER (PARTITION BY r33.stock_id ORDER BY r33.generated_at DESC NULLS LAST, r33.id DESC) AS n
+  FROM r33
+  CROSS JOIN bounds b
+  WHERE r33.verified_at >= $2
+    AND ${pgFastUtcDatetime('r33.verified_at')} <= b.cutoff_v
+    AND r33.r IS NOT NULL
+    AND r33.verification_label_known_date <= $5
+    AND r33.end_date <= $6
+    AND r33.date < r33.end_date
+    AND r33.verification_label_schema_version = '${LABEL_SCHEMA}'
+), coverage_e AS (
+  SELECT role, eh_json,
+    ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY generated_at DESC NULLS LAST, id DESC) AS n
+  FROM r33
+), cov AS MATERIALIZED (
+  SELECT COUNT(*) AS pool_total
+  FROM coverage_e
+  WHERE n = 1 AND role = 'pool' AND eh_json IS NOT NULL AND jsonb_typeof(eh_json) <> 'null'
+)
+SELECT v.date, MAX(v.end_date) AS end_date, COUNT(*) AS pool_n,
+  COUNT(*) FILTER (WHERE v.eh > v.cost) AS picks,
+  AVG(CASE WHEN v.eh > v.cost THEN v.r END) - AVG(v.r) AS excess,
+  STRING_AGG(DISTINCT v.artifact_id, ',' ORDER BY v.artifact_id) AS artifacts,
+  MAX(cov.pool_total) AS pool_total
+FROM verified_e v
+CROSS JOIN cov
+WHERE v.n = 1 AND v.role = 'pool' AND v.eh IS NOT NULL AND v.cost > 0
+GROUP BY v.date`
+
+/**
+ * Standalone PG-native counterpart of `P7_POOL_COVERAGE_SQL` (Card #979):
+ * uses `idx_pred_p7_r33_valid_pg` + single-parse two-CTE MATERIALIZED barrier.
+ * Params: [$1=predictionDate, $2=asOfIso] (1:1 with D1).
+ */
+export const P7_POOL_COVERAGE_PG_SQL = `
+WITH bounds AS MATERIALIZED (
+  SELECT sv_compat.sqlite_datetime($2) AS cutoff_g
+), valid_rows AS MATERIALIZED (
+  SELECT p.id, p.stock_id, p.generated_at, p.forecast_data
+  FROM learning.predictions p
+  CROSS JOIN bounds b
+  WHERE p.prediction_date = $1
+    AND p.model_name = 'ensemble'
+    AND position('r33-roster-isotonic-v1' in p.forecast_data) > 0
+    AND p.forecast_data IS JSON OBJECT
+    AND ${pgFastUtcDatetime('p.generated_at')} <= b.cutoff_g
+), src AS MATERIALIZED (
+  SELECT id, stock_id, generated_at,
+         ((forecast_data::json) -> 'ensemble_v2')::jsonb AS v
+  FROM valid_rows
+), e AS (
+  SELECT
+    CASE WHEN jsonb_typeof(v #> '{r33,role}') = 'string' THEN v #>> '{r33,role}' END AS role,
+    v -> 'forecast_return_5bar' AS eh_json,
+    ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY generated_at DESC NULLS LAST, id DESC) AS n
+  FROM src
+  WHERE v IS NOT NULL AND jsonb_typeof(v) = 'object'
+    AND (v -> 'semantic_version') = '"r33-roster-isotonic-v1"'::jsonb
+    AND (v -> 'target_semantic_version') = '"five_session_relative_pool_decimal"'::jsonb
+    AND (v #> '{signal_policy,schema_version}') = '"r33-ehat-round-trip-cost-signal-v1"'::jsonb
+    AND jsonb_typeof(v -> 'forecast_horizon_bars') = 'number'
+    AND ((v ->> 'forecast_horizon_bars')::double precision = 5)
+)
+SELECT COUNT(*) AS total
+FROM e
+WHERE n = 1 AND role = 'pool' AND eh_json IS NOT NULL AND jsonb_typeof(eh_json) <> 'null'`
+
+export interface P7CandidateDateRow {
+  date: string
+  min_end_date: string
+}
+
+export interface P7CohortWithCoverage extends P7Cohort {
+  pool_total: number
+}
+
+export type P7PgQueryFn = <T = Record<string, unknown>>(sql: string, params: unknown[]) => Promise<T[]>
+
+/**
+ * Pure PG Option (a)+(b) cohort selector (Phase 1 unwired, ready for Phase 2 Cloud SQL wiring).
+ * Steps backwards from newest R33 candidate date until `policy.cohorts` non-overlapping qualifying
+ * dates are collected (max 75d lookback). Skips provably overlapping dates (`min_end_date >= lastChosen.date`)
+ * without querying or parsing their JSON; preserves 100% identical skip reasons, notes, and verdict.
+ */
+export async function computeP7CohortsPg(
+  queryPg: P7PgQueryFn,
+  policy: P7CohortPolicy,
+  asOfIso: string,
+  asOfDate: string,
+  sinceBaseMs = Date.parse(asOfIso),
+): Promise<P7Evaluation> {
+  const since = new Date(sinceBaseMs - policy.lookbackCalendarDays * 86400000).toISOString().slice(0, 10)
+  const candidateDates = await queryPg<P7CandidateDateRow>(P7_R33_COHORT_DATES_PG_SQL, [
+    since, asOfIso, asOfIso, asOfDate, asOfDate,
+  ])
+  const chosen: P7Cohort[] = []
+  const skipped: string[] = []
+  for (const cand of [...candidateDates].sort((a, b) => b.date.localeCompare(a.date))) {
+    if (chosen.length && cand.min_end_date >= chosen[chosen.length - 1].date) continue
+    const rows = await queryPg<P7CohortWithCoverage>(P7_R33_COHORT_BY_DATE_PG_SQL, [
+      cand.date, since, asOfIso, asOfIso, asOfDate, asOfDate,
+    ])
+    if (!rows.length) continue
+    const row = rows[0]
+    if (chosen.length && row.end_date >= chosen[chosen.length - 1].date) continue
+    const skip = (reason: string) => skipped.push(`p7_cohort_skipped date=${row.date} reason=${reason} picks=${row.picks} pool=${row.pool_n}`)
+    if (!(Number(row.picks) >= policy.minPicksPerCohort) || row.excess == null || !Number.isFinite(Number(row.excess))) { skip('min_picks'); continue }
+    if (!(Number(row.pool_n) >= policy.minPoolRowsPerCohort)) { skip('min_pool'); continue }
+    const total = Number(row.pool_total ?? 0)
+    if (!(total > 0) || Number(row.pool_n) / total < policy.minVerifiedCoverage) { skip(`coverage total=${total}`); continue }
+    chosen.push(row)
+    if (chosen.length === policy.cohorts) break
+  }
+  const notes = skipped.length > MAX_SKIP_NOTES
+    ? [...skipped.slice(0, MAX_SKIP_NOTES), `p7_cohort_skipped_more n=${skipped.length - MAX_SKIP_NOTES}`] : [...skipped]
+  const artifacts = [...new Set(chosen.flatMap(c => String(c.artifacts ?? '').split(',').filter(Boolean)))].map(shortArtifact).join(',') || 'none'
+  const excesses = chosen.map(c => Number(c.excess))
+  const latest = chosen[0]
+  if (chosen.length < policy.cohorts) {
+    notes.unshift(`p7_cohorts_insufficient n=${chosen.length}/${policy.cohorts} latest=${latest?.date ?? 'none'} excess=${fmt(latest?.excess ?? null)} artifacts=${artifacts}`)
+    return { fired: false, notes, excesses }
+  }
+  const negative = excesses.filter(x => x < policy.excessThreshold).length
+  const fired = negative >= policy.minNegativeCohorts
+  notes.unshift(`p7_cohorts negative=${negative}/${policy.cohorts} min=${policy.minNegativeCohorts} dates=${chosen.map(c => c.date).join(',')} `
+    + `excess=${excesses.map(fmt).join(',')} artifacts=${artifacts}`)
+  return { fired, notes, negative, excesses }
+}
+
 export interface P7Cohort { date: string; end_date: string; pool_n: number; picks: number; excess: number | null; artifacts: string | null }
 
 /** Equal date weights and disjoint label windows, newest first: an older cohort's label ends before the newer date. */

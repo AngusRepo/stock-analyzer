@@ -109,7 +109,7 @@
   "static_writers": [
     {
       "file": "ml-controller/graphs/weekly_audit_graph.py",
-      "line": 366,
+      "line": 403,
       "verb": "INSERT OR REPLACE INTO",
       "table": "weekly_audit_reports",
       "context": "OTHER",
@@ -1614,7 +1614,7 @@
     },
     {
       "file": "worker/src/lib/allocatorEvFeatureArchive.ts",
-      "line": 235,
+      "line": 268,
       "verb": "UPDATE",
       "table": "artifact_hard_references",
       "context": "W1",
@@ -1637,7 +1637,7 @@
     },
     {
       "file": "worker/src/lib/allocatorEvFeatureArchive.ts",
-      "line": 237,
+      "line": 270,
       "verb": "UPDATE",
       "table": "run_artifacts",
       "context": "W1",
@@ -2315,7 +2315,7 @@
     },
     {
       "file": "worker/src/lib/chipInstitutionalReconcile.ts",
-      "line": 337,
+      "line": 359,
       "verb": "INSERT INTO",
       "table": "observability_events",
       "context": "W1+S",
@@ -4357,7 +4357,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 172,
+      "line": 343,
       "verb": "DELETE FROM",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1",
@@ -4381,7 +4381,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 258,
+      "line": 429,
       "verb": "DELETE FROM",
       "table": "data_retention_run_items",
       "context": "W1",
@@ -4402,7 +4402,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 283,
+      "line": 454,
       "verb": "DELETE FROM",
       "table": "data_retention_runs",
       "context": "W1",
@@ -4423,7 +4423,7 @@
     },
     {
       "file": "worker/src/lib/localMaintenance.ts",
-      "line": 342,
+      "line": 513,
       "verb": "DELETE FROM",
       "table": "scheduler_execution_tickets_v1",
       "context": "W1",
@@ -4653,7 +4653,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1248,
+      "line": 1702,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4678,7 +4678,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1275,
+      "line": 1729,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "W1+S",
@@ -4701,7 +4701,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1309,
+      "line": 1763,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4726,7 +4726,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1333,
+      "line": 1787,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4751,7 +4751,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1341,
+      "line": 1795,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4776,7 +4776,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1366,
+      "line": 1820,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -6043,7 +6043,7 @@
     },
     {
       "file": "worker/src/lib/premarketInfraHaltRebuild.ts",
-      "line": 658,
+      "line": 837,
       "verb": "INSERT INTO",
       "table": "system_logs",
       "context": "W1",
@@ -8975,7 +8975,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 88,
+      "line": 109,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -8998,7 +8998,7 @@
     },
     {
       "file": "ml-controller/services/retention_archive.py",
-      "line": 256,
+      "line": 297,
       "verb": "INSERT INTO",
       "expr": "{_ident(table)}",
       "context": "C1/C2",
@@ -9641,7 +9641,7 @@
     },
     {
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "context": "W1",
@@ -9851,7 +9851,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionExactRows.ts",
-      "line": 47,
+      "line": 70,
       "verb": "DELETE FROM",
       "expr": "${table}",
       "tables": [

@@ -97,6 +97,9 @@ test('AUD-4: the Worker EOD run holds the intraday execution lease, waits for a 
   assert.equal(ran, 1)
   locks.clear()
   // Both Worker call sites use it.
-  assert.ok(readFileSync('src/lib/cronWorkerDomainTasks.ts', 'utf8').includes('await runEodExitUnderIntradayLease(env, () => runEODExit(env))'))
+  assert.match(
+    readFileSync('src/lib/cronWorkerDomainTasks.ts', 'utf8'),
+    /await runEodExitUnderIntradayLease\(env,\s*\(\)\s*=>\s*runEODExit\(env\b/,
+  )
   assert.ok(readFileSync('src/lib/adminTriggerWorkerDomainTasks.ts', 'utf8').includes('return runEodExitUnderIntradayLease(c.env, () => deps.runEODExit())'))
 })

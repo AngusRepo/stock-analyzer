@@ -136,7 +136,6 @@ def _base_instance_doc(
     ip_cfg: dict[str, Any] = {
         "ipv4Enabled": True,
         "sslMode": ssl_mode,
-        "connectorEnforcement": connector_enforcement,
         "authorizedNetworks": list(authorized_networks or []),
     }
     if require_ssl is not None:
@@ -163,6 +162,7 @@ def _base_instance_doc(
             "storageAutoResize": True,
             "storageAutoResizeLimit": "100",
             "deletionProtectionEnabled": True,
+            "connectorEnforcement": connector_enforcement,
             "backupConfiguration": {
                 "enabled": True,
                 "startTime": "19:00",
@@ -220,12 +220,13 @@ class _FakeCloudSqlEnv:
         self.operations: dict[str, dict[str, Any]] = {}
 
     def _apply_patch_args(self, args: list[str], is_close: bool) -> None:
-        ip_cfg = self.instance["settings"]["ipConfiguration"]
+        settings = self.instance["settings"]
+        ip_cfg = settings["ipConfiguration"]
         for tok in args:
             if tok.startswith("--ssl-mode="):
                 ip_cfg["sslMode"] = tok.split("=", 1)[1]
             elif tok.startswith("--connector-enforcement="):
-                ip_cfg["connectorEnforcement"] = tok.split("=", 1)[1]
+                settings["connectorEnforcement"] = tok.split("=", 1)[1]
             elif tok == "--clear-authorized-networks":
                 ip_cfg["authorizedNetworks"] = []
             elif tok.startswith("--authorized-networks="):
@@ -254,9 +255,10 @@ class _FakeCloudSqlEnv:
         """F1 realistic Cloud SQL network gate: checks source_ip in authorizedNetworks!"""
         import ipaddress as _ip
 
-        ip_cfg = self.instance["settings"]["ipConfiguration"]
+        settings = self.instance["settings"]
+        ip_cfg = settings["ipConfiguration"]
         nets = ip_cfg.get("authorizedNetworks") or []
-        conn_enf = ip_cfg.get("connectorEnforcement")
+        conn_enf = settings.get("connectorEnforcement")
         ssl_mode = ip_cfg.get("sslMode")
 
         # 1. Connector enforcement or source IP not in authorizedNetworks -> timeout/refused!
@@ -1219,7 +1221,7 @@ class TestOpenSubcommand(_OfflineTestCase):
         self.assertEqual(cloudsql.close_patch_attempts, 1)
         self.assertFalse(cloudsql.has_running_operation())
         self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
-        self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["connectorEnforcement"], "REQUIRED")
+        self.assertEqual(cloudsql.instance["settings"]["connectorEnforcement"], "REQUIRED")
         self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["sslMode"], wp.TARGET_SSL_MODE)
 
     def test_f8_require_ssl_narrow_allowance_and_strict_cert_rejection_regex(self) -> None:
@@ -1695,7 +1697,7 @@ class TestR1ToR7AndS1ToS3(_OfflineTestCase):
 
                 self.assertGreaterEqual(cs.close_patch_attempts, 1, f"R1 failed for {case}: close patch MUST be sent!")
                 self.assertEqual(cs.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
-                self.assertEqual(cs.instance["settings"]["ipConfiguration"]["connectorEnforcement"], "REQUIRED")
+                self.assertEqual(cs.instance["settings"]["connectorEnforcement"], "REQUIRED")
                 if case == "ops_list_fail":
                     self.assertEqual(rc, wp.EXIT_OK, se.getvalue())
                 else:
@@ -2491,6 +2493,88 @@ class TestCrR3Regressions(_OfflineTestCase):
             self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
             self.assertEqual(cs.calls, [])
             self.assertEqual(cf.requests, [])
+
+    def test_connector_enforcement_strictly_reads_settings_not_ip_configuration(self) -> None:
+        """Card #978 follow-up: connectorEnforcement lives under settings, NOT settings.ipConfiguration.
+
+        If a describe payload places connectorEnforcement ONLY under settings.ipConfiguration,
+        worker_path MUST treat it as unreadable (None) and refuse to proceed (no dual-path fallback).
+        """
+        bad_doc = _base_instance_doc()
+        bad_doc["settings"].pop("connectorEnforcement")
+        bad_doc["settings"]["ipConfiguration"]["connectorEnforcement"] = "REQUIRED"
+
+        # 1. Shared helper returns None (never reads ipConfiguration.connectorEnforcement)
+        self.assertIsNone(wp.extract_connector_enforcement(bad_doc["settings"]))
+
+        # 2. `plan` reports settings.connectorEnforcement from=None (and uses real path key)
+        cs_plan = _FakeCloudSqlEnv(bad_doc)
+        rt_plan = _make_runtime(cs_plan, _FakeCloudflareApi(cs_plan))
+        plan = wp.cmd_plan(rt_plan)
+        self.assertIsNone(plan["current_settings"]["connectorEnforcement"])
+        self.assertIn("settings.connectorEnforcement", plan["planned_changes"]["fields"])
+        self.assertNotIn("settings.ipConfiguration.connectorEnforcement", plan["planned_changes"]["fields"])
+        self.assertIsNone(plan["planned_changes"]["fields"]["settings.connectorEnforcement"]["from"])
+
+        # 3. `open` refuses with EXIT_REFUSED and performs 0 patch calls when connectorEnforcement is only in ipConfiguration
+        cs_open = _FakeCloudSqlEnv(bad_doc)
+        cf_open = _FakeCloudflareApi(cs_open)
+        rt_open = _make_runtime(cs_open, cf_open, _FakePgConnection())
+        cli_open = wp.CloudflareApiClient(
+            account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf_open.http_request
+        )
+        pg_spec_open = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
+        with tempfile.TemporaryDirectory() as td:
+            rcpt_open = Path(td) / "prep.json"
+            wp.cmd_prepare(
+                rt_open,
+                cf_client=cli_open,
+                pg_spec=pg_spec_open,
+                wei_go=WEI_GO_TEXT,
+                worker_role="sv_trade",
+                receipt_path=rcpt_open,
+            )
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                wp.cmd_open(
+                    rt_open,
+                    cf_client=cli_open,
+                    pg_spec=pg_spec_open,
+                    prepare_receipt_path=rcpt_open,
+                    wei_go=WEI_GO_TEXT,
+                    worker_role="sv_trade",
+                    worker_password=CANARY_WORKER_PASS,
+                    controller_proxy_port=5432,
+                )
+        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+        self.assertIn("connectorEnforcement=None", str(ctx.exception))
+        self.assertEqual(cs_open.patch_calls, [])
+
+        # 4. `close` readback fails when describe puts connectorEnforcement only under ipConfiguration
+        cs_close = _FakeCloudSqlEnv(bad_doc)
+
+        def _put_wrong_place(env: _FakeCloudSqlEnv, _args: list[str], _is_close: bool) -> None:
+            env.instance["settings"].pop("connectorEnforcement", None)
+            env.instance["settings"]["ipConfiguration"]["connectorEnforcement"] = "REQUIRED"
+
+        cs_close.on_patch_hook = _put_wrong_place
+        rt_close = _make_runtime(cs_close, _FakeCloudflareApi(cs_close))
+        with self.assertRaises(wp.WorkerPathError) as close_ctx:
+            wp.cmd_close(rt_close, print_recovery_on_failure=False)
+        self.assertEqual(close_ctx.exception.exit_code, wp.EXIT_CLOSE_FAILED)
+        self.assertIn("CLOSE_READBACK_FAIL: connectorEnforcement=None", str(close_ctx.exception))
+
+        # 5. Settings diff allowlist permits settings.connectorEnforcement and rejects ipConfiguration.connectorEnforcement
+        before = _base_instance_doc()["settings"]
+        after_ok = copy.deepcopy(before)
+        after_ok["connectorEnforcement"] = "NOT_REQUIRED"
+        after_ok["ipConfiguration"]["sslMode"] = wp.TARGET_SSL_MODE
+        after_ok["ipConfiguration"]["authorizedNetworks"] = [{"value": "173.245.48.0/20", "kind": "sql#aclEntry"}]
+        self.assertEqual(wp.diff_instance_settings(before, after_ok), [])
+
+        after_wrong = copy.deepcopy(before)
+        after_wrong["ipConfiguration"]["connectorEnforcement"] = "NOT_REQUIRED"
+        drift_paths = [entry["path"] for entry in wp.diff_instance_settings(before, after_wrong)]
+        self.assertIn("ipConfiguration.connectorEnforcement", drift_paths)
 
 
 # ---------------------------------------------------------------------------

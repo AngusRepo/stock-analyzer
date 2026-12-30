@@ -326,7 +326,8 @@ POLICY_PACKET_SCHEMAS=('l4-policy-v2-packet-v1','l4-policy-change-packet-v1','l4
     'l4-policy-circuit-dead-fields-packet-v1','l4-policy-intraday-dead-fields-packet-v1',
     'l4-policy-adaptive-meta-packet-v1',
     'l4-policy-drawdown-halt-packet-v1','l4-policy-position-packet-v1',
-    'l4-policy-swing-entry-packet-v1','l4-policy-swing-entry-value-packet-v1')
+    'l4-policy-swing-entry-packet-v1','l4-policy-swing-entry-value-packet-v1',
+    'l4-policy-covariance-estimator-packet-v1','l4-policy-delisting-auto-sell-packet-v1')
 
 
 def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_reference):
@@ -576,5 +577,71 @@ def prepare_policy_adaptive_meta_packet(*,raw_config,merged_config,risk_config,a
         'next_adaptive_params_checksum':activation['next_adaptive_params_checksum'],
         'approved_policy_identity':activation['next_policy_identity'],
         'write_order':['ml:adaptive_params'],'rollback_order':['ml:adaptive_params'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
+def prepare_policy_covariance_estimator_packet(*,raw_config,merged_config,risk_config,covariance_estimator=None,remove=False,engineering_receipt,source_reference):
+    """Card #1031 (+ SA #2): set or remove ONLY l4Distribution.sealedExecution.covariance_estimator
+    (and recomputed policy identity).
+
+    Only trading:config is written; risk_config and every other field stay byte-identical.
+    Same-chain rollback restores the exact prior raw trading:config; post-model-cutover rollback
+    uses `remove=True` to delete `covariance_estimator` so `approved_policy_identity` matches the
+    pre-enable policy identity (never rewriting to `pairwise_fallback_v1`).
+    """
+    from services.l4_policy_activation import covariance_estimator_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    if approval_digest(raw_config.get('l4Distribution'))!=approval_digest(merged_config.get('l4Distribution')):
+        raise ValueError('l4_policy_covariance_estimator_raw_policy_not_merged_policy')
+    activation,next_merged=covariance_estimator_change_document(merged_config,
+        covariance_estimator=covariance_estimator,remove=remove,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_raw={**deepcopy(raw_config),'l4Distribution':deepcopy(next_merged['l4Distribution'])}
+    return {'schema_version':'l4-policy-covariance-estimator-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'previous_policy_identity':activation['previous_policy_identity'],
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'manifest_update_required':{
+            'file':'config/kv/manifest.json',
+            'kv_key':'trading:config',
+            'update_fields':['keys.trading:config.digest'],
+            'changed_config_path':'l4Distribution.sealedExecution.covariance_estimator',
+        },
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
+def prepare_policy_delisting_auto_sell_packet(*,raw_config,merged_config,risk_config,enabled,engineering_receipt,source_reference):
+    """Card #1032: toggle ONLY trading:config.delistingAutoSell.enabled (true/false).
+
+    Only trading:config is written; l4Distribution, risk_config, and every other field stay byte-identical.
+    """
+    from services.l4_policy_activation import apply_delisting_auto_sell,delisting_auto_sell_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    if approval_digest(raw_config.get('l4Distribution'))!=approval_digest(merged_config.get('l4Distribution')):
+        raise ValueError('l4_policy_delisting_auto_sell_raw_policy_not_merged_policy')
+    if raw_config.get('delistingAutoSell')!=merged_config.get('delistingAutoSell'):
+        raise ValueError('l4_policy_delisting_auto_sell_raw_not_merged')
+    activation,next_merged=delisting_auto_sell_change_document(merged_config,enabled=enabled,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_raw=apply_delisting_auto_sell(raw_config,enabled)
+    return {'schema_version':'l4-policy-delisting-auto-sell-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'manifest_update_required':{
+            'file':'config/kv/manifest.json',
+            'kv_key':'trading:config',
+            'update_fields':['keys.trading:config.digest'],
+            'changed_config_path':'delistingAutoSell.enabled',
+        },
         'engineering_receipt':deepcopy(engineering_receipt),
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}

@@ -58,9 +58,72 @@
                   maxRescoreExitsPerDay) left unread after board#821 (board#903). Only
                   trading:config is written; policy and risk_config stay unchanged. Starts /
                   appends / continues like prepare-circuit-dead-fields
+  prepare-covariance-estimator  link (board#1031 + SA #2) that sets (--covariance-estimator
+                  pairwise_fallback_v1 | constant_correlation_lw_v1) OR removes
+                  (--remove-covariance-estimator) ONLY l4Distribution.sealedExecution.covariance_estimator
+                  and recomputes approved_policy_identity. Same-chain rollback restores the prior policy;
+                  post-model-cutover rollback MUST use --remove-covariance-estimator so the resulting
+                  policy identity equals the pre-enable policy identity (NEVER rewrite to
+                  pairwise_fallback_v1). Refuses if live Worker does not yet recognize the field;
+                  setting constant_correlation_lw_v1 ALSO refuses unless live ml-controller carries
+                  L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True in ml-controller/services/l4_portfolio.py
+                  (PR #1016 / Card #1037). Prints the manifest fields to update (never raw values).
+  prepare-delisting-auto-sell   link (board#1032) that toggles ONLY
+                  trading:config.delistingAutoSell.enabled (true | false); policy and risk_config
+                  stay unchanged. Refuses if live Worker does not yet recognize delistingAutoSell.
+                  Prints the manifest fields to update (never raw values).
   grant           local: derive P1..Pn from the release's S grant and validate every grant
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
+  activate-chain  dry-run unless --execute (SA #1): pre-flight simulate EVERY step from the live
+                  state to --to (REQUIRED with --execute; dry-run defaults to end of chain) before
+                  writing anything; if any step fails mid-chain, automatically roll back all written
+                  steps in reverse order with full readback. Rollback restores every KV value first
+                  (retrying transient read/write errors up to 3 times; snapshot/receipt write errors
+                  are logged as warnings without aborting rollback; any single-key failure continues
+                  rolling back remaining keys and prints exact rolled_back / not_rolled_back /
+                  stopped_at before exiting non-zero) and verifies afterwards; it never overwrites
+                  a value another writer put there meanwhile (rollback_failed: resolve by hand). A
+                  killed process rolls nothing back: re-run with --to source (or if already at target
+                  without post-write verification, run `activate --to <step> --execute` to verify).
+
+Operational Runbook & Fixed Ordering (SA 12/28 + 12/29):
+  - Always pass --authorization "<verbatim Wei authorization>" to grant / activate / activate-chain.
+  - Run `git fetch` first so the local repo contains BOTH the live Worker's provenance sourceSha
+    AND the live ml-controller's STOCKVISION_SOURCE_SHA, and avoid overlapping config writers during
+    execution (KV reads have ~1 min cache, so pre-write re-read cannot catch a concurrent write
+    still hidden behind cache).
+  - 1/11 Cutover Fixed Order (SA #1): monthly model cutover (tools/r33_cutover_switch.py) is a
+    separate tool and MUST NOT be merged into this chain. On 1/11, the order is strictly fixed:
+      0. Precondition (REQUIRED before enabling P2 / R1): live ml-controller MUST already be
+         deployed with the certified R1 solve-time fix (PR #1016 / Card #1037:
+         L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True in ml-controller/services/l4_portfolio.py),
+         and live Worker MUST carry PR #1003 (and PR #996 if staging P3), all readback-verified.
+         Without the controller R1 marker, prepare-covariance-estimator / activate / activate-chain
+         refuse constant_correlation_lw_v1 with 0 writes.
+      1. Run monthly model cutover (tools/r33_cutover_switch.py) and verify full readback first.
+      2. Then build & stage the policy switch chain from the post-cutover live state:
+         P1: prepare-opb ...
+         P2: prepare-covariance-estimator --covariance-estimator constant_correlation_lw_v1 ...
+         P3: prepare-delisting-auto-sell --delisting-auto-sell false ...   (SA #3: staged in the
+             post-1/11 chain so it is ready before the 1/15 live trial; DO NOT place before 1/11)
+      3. Deploy a new release carrying this prepared policy chain (with its admission receipt and
+         S grant) before running grant / activation.
+      4. Run grant, then activate-chain --authorization "<Wei>" --to 2 --execute (--to is REQUIRED
+         with --execute; atomically activates P1 -> P2 while leaving P3 staged for immediate
+         emergency disable on 1/15). If killed after writing P2 before verification completes,
+         `activate-chain --to 2` returns already_at_target without re-verifying: run
+         `activate --to 2 --execute` to perform full post-write verification.
+  - Post-Model-Cutover Rollback of covariance_estimator (SA #2): start a fresh chain from live with
+    `prepare-covariance-estimator --remove-covariance-estimator` (removes the field so
+    approved_policy_identity equals the pre-enable identity; NEVER rewrite to pairwise_fallback_v1;
+    exempt from the R1 solver-fix gate).
+  - Live Worker & Controller Guardrails (SA #4 + 12/29 R1 Gate): run `git fetch` before running;
+    prepare-covariance-estimator (set), prepare-delisting-auto-sell, activate, and activate-chain
+    verify live Worker /api/health provenance sourceSha's worker/src/lib/tradingConfig.ts recognizes
+    each newly written switch field, and enabling constant_correlation_lw_v1 verifies live
+    ml-controller's ml-controller/services/l4_portfolio.py defines
+    L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True. Rollbacks and field removal are exempt.
 
 grant and activate validate grants against the release's native Paper bundle: --admission-dir
 (the new-grant admission output of tools/release/release.py) sets NATIVE_PAPER_RUNNER to its
@@ -78,11 +141,13 @@ sealed plan, dispatches a job, stages or deletes a grant, or enables Live.
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -143,14 +208,16 @@ POLICY_CONFIG_FIELDS = ('trading_config', 'risk_config')
 ADMITTED_MANIFESTS = ('native_execution_behavior_release.json', 'strategy_nav_source_release.json')
 
 
-def bind_admission(admission: Path, command: str, *, source_grant: Path | None, controller: Path, out: Path):
+def bind_admission(admission: Path, command: str, *, source_grant: Path | None, controller: Path, out: Path,
+                   authorization: str | None = None):
     """Fail closed unless --admission-dir belongs to the grants this run validates or activates.
 
     Local files only: it runs before load_environment(), so a wrong directory never reaches a
     credential, KV or Cloud Run read. Both commands: the controller's release manifests are the
     bytes the admission wrote (runtime_admission == the receipt's new_key) and --out's policy chain
     is the one it admitted. grant: --source-grant is the admission's S grant. activate: every local
-    P grant is derived from that S grant.
+    P grant is derived from that S grant. When --authorization is supplied (or when the manifest
+    declares an authorization string), verbatim consistency is enforced before any cloud read.
     """
     sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
     receipt = load(admission / 'admission-receipt.json')
@@ -163,6 +230,18 @@ def bind_admission(admission: Path, command: str, *, source_grant: Path | None, 
     if behavior.get('runtime_admission') != receipt['new_key'] or any(
             sha(controller / 'services' / name) != recorded.get(name) for name in ADMITTED_MANIFESTS):
         raise RuntimeError('admission_not_for_this_release:' + str(behavior.get('runtime_admission')))
+    if 'authorization' in behavior:
+        manifest_auth = behavior.get('authorization')
+        if not isinstance(manifest_auth, str) or not manifest_auth.strip():
+            raise RuntimeError('admission_authorization_missing')
+        if s_grant.get('source_reference') is not None and s_grant.get('source_reference') != manifest_auth:
+            raise RuntimeError('admission_authorization_mismatch')
+    if authorization is not None:
+        manifest_auth = behavior.get('authorization')
+        if not isinstance(manifest_auth, str) or not manifest_auth.strip():
+            raise RuntimeError('activation_authorization_missing')
+        if authorization != manifest_auth:
+            raise RuntimeError('activation_authorization_mismatch')
     chain_sha = receipt.get('policy_chain_sha256')
     if chain_sha is None:
         raise RuntimeError('admission_has_no_policy_chain')
@@ -378,6 +457,10 @@ WORKER_RISK_VIEW_REQUEST_TIMEOUT_S = 15.0
 
 KV_READBACK_WINDOW_SECONDS = 90
 KV_READBACK_INTERVAL_SECONDS = 5
+# Cloudflare KV REST reads are edge-cached for ~60s and PUT does not purge the edge cache.
+# Wait >60s before re-reading during rollback or final rollback confirmation so a stale
+# pre-PUT cached read can never masquerade as "already restored" or hide a foreign write.
+KV_EDGE_CACHE_SETTLE_SECONDS = 65.0
 
 
 def kv_readback_eventually(get, name, value, *, window=KV_READBACK_WINDOW_SECONDS,
@@ -517,19 +600,763 @@ LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-risk-nested-add', 'p
                  'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value',
                  'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields',
                  'prepare-intraday-dead-fields',
-                 'prepare-adaptive-meta', 'prepare-drawdown-halt')
+                 'prepare-adaptive-meta', 'prepare-drawdown-halt',
+                 'prepare-covariance-estimator', 'prepare-delisting-auto-sell')
+
+
+def manifest_update_notice(changed_config_path: str) -> dict:
+    """Metadata-only notice of config/kv/manifest.json fields to update; never includes raw KV values."""
+    return {
+        'file': 'config/kv/manifest.json',
+        'kv_key': 'trading:config',
+        'update_fields': ['keys.trading:config.digest'],
+        'changed_config_path': changed_config_path,
+        'digest_command': 'cd worker && npx tsx scripts/kvConfigDigest.ts trading:config <raw-value-file> <digest-key-file>',
+    }
+
+
+WORKER_HEALTH_TIMEOUT_S = 15.0
+_GIT_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+GUARDED_WORKER_FIELDS = (
+    'l4Distribution.sealedExecution.covariance_estimator',
+    'delistingAutoSell.enabled',
+)
+R1_COVARIANCE_ESTIMATOR = 'constant_correlation_lw_v1'
+R1_SOLVER_FIX_MARKER = 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1'
+R1_SOLVER_FIX_CONTROLLER_FILE = 'ml-controller/services/l4_portfolio.py'
+ROLLBACK_IO_RETRIES = 3
+ROLLBACK_IO_RETRY_DELAY_S = 1.0
+
+
+def _trading_config_covariance_estimator(trading_config):
+    if not isinstance(trading_config, dict):
+        return None
+    sealed = (trading_config.get('l4Distribution') or {}).get('sealedExecution')
+    return sealed.get('covariance_estimator') if isinstance(sealed, dict) else None
+
+
+def required_worker_fields_for_trading_config(trading_config) -> tuple[str, ...]:
+    """Switch fields present in a target trading:config that the live Worker validator/merger must recognize."""
+    if not isinstance(trading_config, dict):
+        return ()
+    fields = []
+    sealed = (trading_config.get('l4Distribution') or {}).get('sealedExecution')
+    if isinstance(sealed, dict) and 'covariance_estimator' in sealed:
+        fields.append('l4Distribution.sealedExecution.covariance_estimator')
+    if 'delistingAutoSell' in trading_config:
+        fields.append('delistingAutoSell.enabled')
+    return tuple(fields)
+
+
+def required_worker_fields_for_transition(frm, to_val, *, forward: bool) -> tuple[str, ...]:
+    """Worker fields to verify for one trading:config transition.
+
+    Forward writes verify every guarded switch field present in `to_val`. Backward rollbacks
+    exempt guarded fields that are already present in `frm` so an operator can always roll back
+    (e.g. P3 -> P2 -> source) even if live Worker was reverted or /api/health is unreachable.
+    """
+    target_fields = required_worker_fields_for_trading_config(to_val)
+    if forward:
+        return target_fields
+    existing_fields = set(required_worker_fields_for_trading_config(frm))
+    return tuple(field for field in target_fields if field not in existing_fields)
+
+
+def transition_enables_r1(frm, to_val, *, forward: bool = True) -> bool:
+    """True iff a trading:config transition (forward OR backward) turns constant_correlation_lw_v1 ON.
+    Emergency rollbacks OFF R1 (to_val != R1) remain exempt so operators can always disable R1."""
+    del forward
+    return (
+        _trading_config_covariance_estimator(to_val) == R1_COVARIANCE_ESTIMATOR
+        and _trading_config_covariance_estimator(frm) != R1_COVARIANCE_ESTIMATOR
+    )
+
+
+def _target_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in node.elts:
+            out.extend(_target_names(elt))
+        return out
+    if isinstance(node, ast.Starred):
+        return _target_names(node.value)
+    return []
+
+
+def controller_portfolio_has_r1_solver_fix(py_text: str) -> bool:
+    """True iff `ml-controller/services/l4_portfolio.py` declares top-level
+    `L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True` (exact Python bool `True`, via AST)
+    with ZERO re-assignments, deletions, augmented assignments, multi-target assignments,
+    or nested modifications anywhere in the file."""
+    try:
+        tree = ast.parse(py_text)
+    except SyntaxError:
+        return False
+    marker_events = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                marker_events += _target_names(target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.AnnAssign):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.AugAssign):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                marker_events += _target_names(target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.NamedExpr):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    marker_events += _target_names(item.optional_vars).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name == R1_SOLVER_FIX_MARKER:
+                marker_events += 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split('.')[0]
+                if bound == R1_SOLVER_FIX_MARKER:
+                    marker_events += 1
+    if marker_events != 1:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if (len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == R1_SOLVER_FIX_MARKER):
+                return isinstance(node.value, ast.Constant) and node.value.value is True
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == R1_SOLVER_FIX_MARKER:
+                return isinstance(node.value, ast.Constant) and node.value.value is True
+    return False
+
+
+def read_controller_portfolio_at_sha(source_sha: str, *, repo: Path = REPO) -> str:
+    """Read ml-controller/services/l4_portfolio.py at the exact commit the live controller serves."""
+    if not isinstance(source_sha, str) or not _GIT_SHA_RE.match(source_sha):
+        raise RuntimeError('live_controller_provenance_unavailable')
+    proc = subprocess.run(
+        ['git', '-C', str(repo), 'show', f'{source_sha}:{R1_SOLVER_FIX_CONTROLLER_FILE}'],
+        capture_output=True, text=True, timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError('live_controller_portfolio_source_unavailable:' + source_sha)
+    return proc.stdout
+
+
+def require_live_controller_r1_solver_fix(
+    controller_sha: str | None,
+    *,
+    repo: Path = REPO,
+    release: dict | None = None,
+) -> dict:
+    """CR r3 SA #1 gate: refuse enabling constant_correlation_lw_v1 unless the live controller
+    carries the certified R1 solve-time fix marker (PR #1016 / Card #1037) and (when Cloud Run
+    traffic info is present) latest_ready_revision serves 100% of live traffic."""
+    if not isinstance(controller_sha, str) or not _GIT_SHA_RE.match(controller_sha):
+        raise RuntimeError('live_controller_provenance_unavailable')
+    if isinstance(release, dict) and ('traffic' in release or 'latest_ready_revision' in release):
+        latest_rev = release.get('latest_ready_revision')
+        traffic = release.get('traffic')
+        if not isinstance(latest_rev, str) or not latest_rev.strip() or not isinstance(traffic, list):
+            raise RuntimeError('live_controller_latest_revision_not_serving_100pct')
+        total_pct = sum(int(r.get('percent') or 0) for r in traffic if isinstance(r, dict))
+        latest_pct = sum(
+            int(r.get('percent') or 0)
+            for r in traffic
+            if isinstance(r, dict) and (r.get('revisionName') == latest_rev or r.get('latestRevision') is True)
+        )
+        if total_pct != 100 or latest_pct != 100:
+            raise RuntimeError(
+                f'live_controller_latest_revision_not_serving_100pct:latest={latest_rev}:latest_pct={latest_pct}:total_pct={total_pct}'
+            )
+    py_text = read_controller_portfolio_at_sha(controller_sha, repo=repo)
+    if not controller_portfolio_has_r1_solver_fix(py_text):
+        raise RuntimeError(
+            'live_controller_r1_solver_fix_missing:'
+            f'marker={R1_SOLVER_FIX_MARKER}:file={R1_SOLVER_FIX_CONTROLLER_FILE}:controller_sha={controller_sha}'
+        )
+    return {
+        'marker': R1_SOLVER_FIX_MARKER,
+        'file': R1_SOLVER_FIX_CONTROLLER_FILE,
+        'live_controller_sha': controller_sha,
+    }
+
+
+def _format_exc_reason(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    return msg if msg else type(exc).__name__
+
+
+def worker_trading_config_recognizes_field(ts_text: str, field_path: str) -> bool:
+    """True iff `worker/src/lib/tradingConfig.ts` source recognizes and handles `field_path`."""
+    if str(REPO / 'tools') not in sys.path:
+        sys.path.insert(0, str(REPO / 'tools'))
+    from check_trading_config_writers import extract_ts_leaf_paths, extract_ts_optional_trading_config_fields
+    if field_path == 'l4Distribution.sealedExecution.covariance_estimator':
+        _, sealed_keys = extract_ts_optional_trading_config_fields(ts_text)
+        return field_path in sealed_keys
+    if field_path == 'delistingAutoSell.enabled':
+        leaves = extract_ts_leaf_paths(ts_text)
+        has_resolver = bool(re.search(r'\bfunction\s+resolveDelistingAutoSellConfig\b', ts_text))
+        wired_in_merge = bool(re.search(
+            r'\bfunction\s+mergeConfig\b[\s\S]*?resolveDelistingAutoSellConfig\s*\(\s*partial\.delistingAutoSell\s*\)',
+            ts_text,
+        ))
+        return 'delistingAutoSell.enabled' in leaves and has_resolver and wired_in_merge
+    raise ValueError('unknown_worker_guard_field:' + field_path)
+
+
+def fetch_live_worker_source_sha(request_fn) -> str:
+    """Read live Worker /api/health provenance.sourceSha; fail closed if unavailable or malformed."""
+    url = os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + '/api/health'
+    try:
+        reply = request_fn(url, headers={'Cache-Control': 'no-cache'}, timeout=WORKER_HEALTH_TIMEOUT_S)
+    except Exception as exc:
+        raise RuntimeError('live_worker_provenance_unavailable:' + type(exc).__name__) from exc
+    body = reply.get('body') if isinstance(reply, dict) else None
+    source_sha = (body.get('provenance') or {}).get('sourceSha') if isinstance(body, dict) else None
+    if (not isinstance(reply, dict) or reply.get('http_status') != 200
+            or not isinstance(source_sha, str) or not _GIT_SHA_RE.match(source_sha)):
+        raise RuntimeError('live_worker_provenance_unavailable')
+    return source_sha
+
+
+def read_worker_trading_config_at_sha(source_sha: str, *, repo: Path = REPO) -> str:
+    """Read worker/src/lib/tradingConfig.ts at the exact commit the live Worker serves."""
+    if not isinstance(source_sha, str) or not _GIT_SHA_RE.match(source_sha):
+        raise RuntimeError('live_worker_provenance_unavailable')
+    proc = subprocess.run(
+        ['git', '-C', str(repo), 'show', f'{source_sha}:worker/src/lib/tradingConfig.ts'],
+        capture_output=True, text=True, timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError('live_worker_trading_config_source_unavailable:' + source_sha)
+    return proc.stdout
+
+
+def require_live_worker_recognizes_config_fields(fields, *, request_fn, repo: Path = REPO) -> dict:
+    """SA #4 guardrail: fail closed before preparing or writing any switch field the live Worker does not recognize."""
+    ordered = tuple(dict.fromkeys(fields))
+    if not ordered:
+        return {'checked_fields': [], 'live_worker_sha': None}
+    live_sha = fetch_live_worker_source_sha(request_fn)
+    ts_text = read_worker_trading_config_at_sha(live_sha, repo=repo)
+    unsupported = [field for field in ordered if not worker_trading_config_recognizes_field(ts_text, field)]
+    if unsupported:
+        raise RuntimeError(
+            'live_worker_config_validator_unrecognized_field:' + ','.join(unsupported) + ':worker_sha=' + live_sha
+        )
+    return {'checked_fields': list(ordered), 'live_worker_sha': live_sha}
+
+
+def _write_trading_config_snapshot(frm, to, *, at, source_tag, push_id, kv_get, put) -> str:
+    """Write Worker-compatible trading:config snapshot + index entry before updating trading:config."""
+    old_hash, new_hash = subprocess.run(
+        ['node', '-e', SNAPSHOT_HASH_JS], input=json.dumps([frm, to]),
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    snapshot_id = 'trading:config:snapshot:' + at + ':' + new_hash
+    meta = {'source': source_tag, 'push_id': push_id, 'prev_hash': old_hash, 'new_hash': new_hash}
+    snapshot = {'config': to, 'meta': meta, 'pushed_at': at}
+    index = kv_get('trading:config:snapshot_index')
+    if index['http_status'] not in (200, 404):
+        raise RuntimeError('snapshot_index_unreadable')
+    entries = index['body'] if index['http_status'] == 200 else []
+    put(snapshot_id, snapshot, 90 * 86400)
+    put('trading:config:snapshot_index', [{'id': snapshot_id, 'pushed_at': at, 'source': meta['source'],
+        'push_id': meta['push_id'], 'hash': new_hash, 'prev_hash': old_hash,
+        'bytes': len(json.dumps(snapshot, ensure_ascii=False).encode('utf8'))}, *entries][:100])
+    return snapshot_id
+
+
+def _detect_chain_state_index(states, current, active_keys) -> int | None:
+    for idx, state in enumerate(states):
+        if all(current[key] == state[key] for key in active_keys):
+            return idx
+    return None
+
+
+def _detect_stopped_state(states, active_keys, read, label, *, fallback: str) -> str:
+    try:
+        live = {key: read(key) for key in active_keys}
+    except Exception:
+        return fallback + ':kv_unreadable'
+    idx = _detect_chain_state_index(states, live, active_keys)
+    if idx is not None:
+        return label(idx)
+    matched = {}
+    for key in active_keys:
+        matching_states = [label(i) for i, state in enumerate(states) if live[key] == state[key]]
+        matched[key] = matching_states or ['unknown']
+    return fallback + ':' + json.dumps(matched, sort_keys=True)
+
+
+def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_get, read, request, risk_view, paper):
+    """SA #1: pre-flight simulate EVERY step of the chain before writing; auto reverse rollback on mid-chain failure."""
+    from services.active8_nav_adoption import current_execution_configuration
+    from services.active8_paper_admission import runtime_configuration_identity, verify_active_approval
+    from services.l4_policy_activation import chain_states, step_writes
+    from services.paired_nav_journal import digest
+
+    label = lambda i: 'source' if i == 0 else 'P' + str(i)
+    states = chain_states(chain)
+    active_keys = tuple(states[0].keys())
+    current = {key: read(key) for key in active_keys}
+    start_idx = _detect_chain_state_index(states, current, active_keys)
+    if start_idx is None:
+        raise ValueError('l4_policy_activation_invalid:production_config_drift_or_step_not_adjacent')
+    if args.execute and args.to is None:
+        raise SystemExit('activate-chain --execute needs explicit --to source|1..' + str(len(grants)))
+    target_idx = len(grants) if args.to is None else (0 if args.to == 'source' else int(args.to))
+    if not 0 <= target_idx <= len(grants):
+        raise ValueError('l4_policy_activation_invalid:step_target')
+    if target_idx == start_idx:
+        summary = {'mode': 'execute' if args.execute else 'dry_run', 'status': 'already_at_target',
+                   'from': label(start_idx), 'to': label(target_idx), 'cloud_writes': 0}
+        print(json.dumps(summary))
+        return
+
+    step_dir = 1 if target_idx > start_idx else -1
+    transitions = [(i, i + step_dir) for i in range(start_idx, target_idx, step_dir)]
+    grant_for = lambda idx: (grants[idx - 1] if idx else source_grant)
+
+    # Pre-flight simulation of EVERY step BEFORE any KV write begins.
+    planned_steps = []
+    required_worker_fields = []
+    enables_r1 = False
+    manifest_notices = []
+    for s, t in transitions:
+        is_forward = t > s
+        sim_s, fwd_writes = step_writes(chain, states[s], t)
+        if sim_s != s or not fwd_writes:
+            raise RuntimeError('chain_preflight_step_invalid:' + chain_label(s, t))
+        refuse_incomplete_risk_writes(fwd_writes, chain_label(s, t))
+        _, rb_writes = step_writes(chain, states[t], s)
+        refuse_incomplete_risk_writes(rb_writes, chain_label(t, s))
+        risk_view_expectation(chain, s, t)
+        pinned_before_write(grant_for(t)['configuration'], include_adaptive=('ml:adaptive_params' in active_keys))
+        for key, frm, to_val in fwd_writes:
+            if key == 'trading:config':
+                required_worker_fields.extend(
+                    required_worker_fields_for_transition(frm, to_val, forward=is_forward)
+                )
+                if transition_enables_r1(frm, to_val, forward=is_forward):
+                    enables_r1 = True
+        step_plan = {
+            'from': label(s),
+            'to': label(t),
+            'writes': [{'key': k, 'from_checksum': digest(frm), 'to_checksum': digest(to_val)}
+                       for k, frm, to_val in fwd_writes],
+            'grant_checksum': grant_for(t)['approval_checksum'],
+        }
+        step_packet = chain[max(s, t) - 1] if max(s, t) > 0 else None
+        changed_path = ((step_packet or {}).get('manifest_update_required') or {}).get('changed_config_path')
+        if changed_path and any(k == 'trading:config' for k, _, _ in fwd_writes):
+            notice = manifest_update_notice(changed_path)
+            step_plan['manifest_update_required'] = notice
+            manifest_notices.append(notice)
+        planned_steps.append((s, t, fwd_writes, rb_writes, step_plan))
+
+    worker_schema_check = require_live_worker_recognizes_config_fields(required_worker_fields, request_fn=request)
+    controller_r1_solver_check = (
+        require_live_controller_r1_solver_fix(release.get('source_sha'), release=release) if enables_r1 else None
+    )
+    sealed_before = sealed_plans(paper)
+    risk_before = read_worker_risk_view(risk_view)
+
+    plan = {
+        'mode': 'execute' if args.execute else 'dry_run',
+        'from': label(start_idx),
+        'to': label(target_idx),
+        'preflight_passed': True,
+        'steps': [sp for _, _, _, _, sp in planned_steps],
+        'controller_source': release['source_sha'],
+        'worker_schema_check': worker_schema_check,
+    }
+    if controller_r1_solver_check is not None:
+        plan['controller_r1_solver_check'] = controller_r1_solver_check
+    if args.authorization is not None:
+        plan['authorization_sha256'] = hashlib.sha256(args.authorization.encode('utf-8')).hexdigest()
+    if manifest_notices:
+        plan['manifest_update_required'] = manifest_notices
+    stem = 'activation-chain-' + plan['from'] + '-' + plan['to']
+    if not args.execute:
+        save(out, stem + '-dry-run.json', plan)
+        print(json.dumps(plan))
+        return
+
+    endpoint = ('https://api.cloudflare.com/client/v4/accounts/' + os.environ['CF_ACCOUNT_ID']
+                + '/storage/kv/namespaces/' + os.environ['CF_KV_NAMESPACE_ID'] + '/values/')
+
+    def put(name, value, ttl=None):
+        result = request(endpoint + quote(name, safe='') + ('?expiration_ttl=' + str(ttl) if ttl else ''),
+                         method='PUT', body=value, headers={'Authorization': 'Bearer ' + os.environ['CF_API_TOKEN']})
+        if result['http_status'] != 200 or not result['body'].get('success'):
+            raise RuntimeError('kv_write_failed:' + name)
+        if not kv_readback_eventually(kv_get, name, value):
+            raise RuntimeError('kv_readback_failed:' + name)
+
+    def _rollback_read(key):
+        last_exc = None
+        for attempt in range(ROLLBACK_IO_RETRIES + 1):
+            try:
+                return read(key)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < ROLLBACK_IO_RETRIES:
+                    time.sleep(ROLLBACK_IO_RETRY_DELAY_S)
+        raise last_exc
+
+    def _rollback_readback_eventually(key, expected_value, own_vals):
+        deadline = time.monotonic() + KV_READBACK_WINDOW_SECONDS
+        while True:
+            try:
+                reply = kv_get(key)
+            except Exception:
+                reply = {'http_status': 503, 'body': None}
+            if reply.get('http_status') == 200:
+                body = reply.get('body')
+                if body == expected_value:
+                    return True
+                if body not in own_vals:
+                    raise RuntimeError('production_config_changed_before_rollback_write:' + key)
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(KV_READBACK_INTERVAL_SECONDS)
+
+    def _rollback_put(key, value, own_vals):
+        """Write rollback `value` for `key`, waiting past KV's ~60s edge cache and re-reading
+        BEFORE every PUT attempt so a stale cached read can never skip a needed rollback AND
+        a retry can NEVER overwrite a foreign writer's value (CR r4 Must-Fix #1 + CR r5 Must-Fix #1)."""
+        last_exc = None
+        for attempt in range(ROLLBACK_IO_RETRIES + 1):
+            # Wait past KV's ~60s edge cache before reading live state (first attempt & every retry).
+            time.sleep(KV_EDGE_CACHE_SETTLE_SECONDS)
+            # Re-read BEFORE every attempt; if unreadable, refuse to blind-PUT.
+            live_val = _rollback_read(key)
+            if live_val == value:
+                return
+            if live_val not in own_vals:
+                raise RuntimeError('production_config_changed_before_rollback_write:' + key)
+            try:
+                result = request(
+                    endpoint + quote(key, safe=''),
+                    method='PUT', body=value,
+                    headers={'Authorization': 'Bearer ' + os.environ['CF_API_TOKEN']},
+                )
+                if result['http_status'] != 200 or not result['body'].get('success'):
+                    raise RuntimeError('kv_write_failed:' + key)
+                if _rollback_readback_eventually(key, value, own_vals):
+                    return
+                raise RuntimeError('kv_readback_failed:' + key)
+            except RuntimeError as exc:
+                if str(exc).startswith('production_config_changed_before_rollback_write:'):
+                    raise
+                last_exc = exc
+            except Exception as exc:
+                last_exc = exc
+            if attempt < ROLLBACK_IO_RETRIES:
+                time.sleep(ROLLBACK_IO_RETRY_DELAY_S)
+        raise last_exc
+
+    def make_post_risk_view(require_no_repair: bool):
+        return worker_risk_view_reader(lambda timeout: request(
+            os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + '/api/admin/risk-config',
+            headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']}, timeout=timeout),
+            require_no_repair=require_no_repair)
+
+    at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+    receipt = {'status': 'writing', 'started_at': at, **plan, 'raw_values_before': current,
+               'completed_steps': [], 'rollback_steps': [], 'snapshot_ids': []}
+    save(out, stem + '-receipt.json', receipt)
+
+    completed_steps = []
+    own_vals_by_key = {k: [current[k]] for k in active_keys}
+    step_risk_before = risk_before
+    for s, t, fwd_writes, rb_writes, step_plan in planned_steps:
+        current_step_written = []
+        try:
+            for key, frm, to_val in fwd_writes:
+                if key == 'trading:config':
+                    step_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+                    snap_id = _write_trading_config_snapshot(
+                        frm, to_val, at=step_at,
+                        source_tag='operator_verified_l4_policy_' + label(s) + '_to_' + label(t),
+                        push_id=step_plan['grant_checksum'], kv_get=kv_get, put=put,
+                    )
+                    receipt['snapshot_ids'].append(snap_id)
+                if read(key) != frm:
+                    raise RuntimeError('production_config_changed_before_write:' + key)
+                if frm not in own_vals_by_key.setdefault(key, []):
+                    own_vals_by_key[key].append(frm)
+                if to_val not in own_vals_by_key[key]:
+                    own_vals_by_key[key].append(to_val)
+                current_step_written.append((key, frm, to_val))
+                put(key, to_val)
+                save(out, stem + '-receipt.json', receipt)
+
+            sealed_after = sealed_plans(paper)
+            if digest(sealed_before) != digest(sealed_after):
+                raise RuntimeError('sealed_plans_changed_during_activation')
+            worker_after = verify_worker_risk_step(
+                make_post_risk_view(require_no_repair=(t > s or s == t)), step_risk_before, chain, s, t)
+            raw_after_map = {k: read(k) for k in active_keys}
+            if any(raw_after_map[k] != states[t][k] for k in active_keys):
+                raise RuntimeError('kv_readback_failed:' + chain_label(s, t))
+            verify_risk_step_readbacks(chain, s, t, raw_after=raw_after_map['trading:risk_config'], worker_after=worker_after)
+            expected = grant_for(t)['configuration']
+            actual = current_execution_configuration()
+            if digest(runtime_configuration_identity(actual)) != digest(runtime_configuration_identity(expected)):
+                raise RuntimeError('runtime_configuration_not_expected_grant')
+            selected = verify_active_approval(grants[0]['admission'])
+            if selected['approval_checksum'] != step_plan['grant_checksum']:
+                raise RuntimeError('production_bundle_grant_not_switched')
+
+            step_risk_before = worker_after
+            current_step_written = []
+            completed_steps.append((s, t, rb_writes))
+            receipt['completed_steps'].append({'from': label(s), 'to': label(t), 'grant_checksum': selected['approval_checksum']})
+            save(out, stem + '-receipt.json', receipt)
+        except BaseException as step_exc:   # Ctrl-C too: a completed step never stays behind on its own
+            step_reason = _format_exc_reason(step_exc)
+            rollback_warnings = []
+
+            def _try_save_receipt():
+                try:
+                    save(out, stem + '-receipt.json', receipt)
+                except Exception as save_exc:
+                    rollback_warnings.append(f'receipt_save_failed:{_format_exc_reason(save_exc)}')
+
+            # Build reverse rollback sequence: partial current step first, then completed steps in reverse order.
+            rollback_plan = []
+            if current_step_written:
+                partial_rb = [(k, to_v, frm_v) for k, frm_v, to_v in reversed(current_step_written)]
+                rollback_plan.append((t, s, partial_rb))
+            for prev_s, prev_t, prev_rb_writes in reversed(completed_steps):
+                rollback_plan.append((prev_t, prev_s, prev_rb_writes))
+
+            if not rollback_plan:
+                stopped_at = _detect_stopped_state(states, active_keys, _rollback_read, label, fallback=label(start_idx))
+                receipt.update(status='failed_before_write', failed_step=chain_label(s, t),
+                               failure_reason=step_reason, stopped_at=stopped_at,
+                               completed_at=datetime.now(timezone.utc).isoformat())
+                _try_save_receipt()
+                if rollback_warnings:
+                    receipt['rollback_warnings'] = rollback_warnings
+                stderr_summary = {
+                    'status': 'failed_before_write',
+                    'failed_step': chain_label(s, t),
+                    'rolled_back': [],
+                    'not_rolled_back': [],
+                    'stopped_at': stopped_at,
+                }
+                if rollback_warnings:
+                    stderr_summary['rollback_warnings'] = rollback_warnings
+                print(json.dumps(stderr_summary), file=sys.stderr)
+                raise RuntimeError(
+                    f'chain_step_failed_before_write:failed_step={chain_label(s, t)}:stopped_at={stopped_at}:reason={step_reason}'
+                ) from step_exc
+
+            # Undo every KV write first, verify afterwards:
+            # - Retry transient KV read/write errors (up to ROLLBACK_IO_RETRIES); NEVER retry or overwrite a foreign value.
+            # - Best-effort snapshot & receipt writes NEVER interrupt rollback (logged to rollback_warnings).
+            # - Any single-key failure continues restoring remaining keys; reports exact rolled_back / not_rolled_back / stopped_at.
+            receipt['status'] = 'rolling_back'
+            kv_restored = False
+            rolled_back_entries = []
+            failed_rollback_entries = []
+            first_rb_failure = None
+            rb_from, rb_to = rollback_plan[0][:2]
+            try:
+                for rb_from, rb_to, rb_list in rollback_plan:
+                    step_had_failure = False
+                    for key, cur_val, restore_val in rb_list:
+                        try:
+                            key_own_vals = list(own_vals_by_key.get(key, ()))
+                            for candidate in (cur_val, restore_val):
+                                if candidate not in key_own_vals:
+                                    key_own_vals.append(candidate)
+                            _rollback_put(key, restore_val, key_own_vals)
+                            rolled_back_entries.append({
+                                'step': chain_label(rb_from, rb_to),
+                                'key': key,
+                                'status': 'kv_restored',
+                            })
+                            if key == 'trading:config':
+                                try:
+                                    rb_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+                                    snap_id = _write_trading_config_snapshot(
+                                        cur_val, restore_val, at=rb_at,
+                                        source_tag='operator_verified_l4_policy_auto_rollback_' + label(rb_from) + '_to_' + label(rb_to),
+                                        push_id=grant_for(rb_to)['approval_checksum'], kv_get=kv_get, put=put,
+                                    )
+                                    receipt['snapshot_ids'].append(snap_id)
+                                except Exception as snap_exc:
+                                    rollback_warnings.append(
+                                        f'rollback_snapshot_failed:{chain_label(rb_from, rb_to)}:{_format_exc_reason(snap_exc)}'
+                                    )
+                        except Exception as key_exc:
+                            step_had_failure = True
+                            failed_rollback_entries.append({
+                                'step': chain_label(rb_from, rb_to),
+                                'key': key,
+                                'reason': _format_exc_reason(key_exc),
+                            })
+                            if first_rb_failure is None:
+                                first_rb_failure = (rb_from, rb_to, key_exc)
+                    receipt['rollback_steps'].append({
+                        'from': label(rb_from), 'to': label(rb_to),
+                        'status': 'rollback_step_failed' if step_had_failure else 'kv_restored',
+                        'grant_checksum': grant_for(rb_to)['approval_checksum'],
+                    })
+                    _try_save_receipt()
+
+                if failed_rollback_entries:
+                    time.sleep(KV_EDGE_CACHE_SETTLE_SECONDS)
+                    live_now = {}
+                    for k in active_keys:
+                        try:
+                            live_now[k] = _rollback_read(k)
+                        except Exception:
+                            live_now[k] = None
+                    if not all(live_now[k] == states[start_idx][k] for k in active_keys):
+                        rb_from, rb_to, fail_exc = first_rb_failure
+                        raise fail_exc
+
+                kv_restored = True
+                rb_from, rb_to = rollback_plan[0][0], start_idx
+                # Wait past KV's ~60s edge cache before final readback confirmation so stale cached
+                # values can never report an un-rolled-back key as cleanly restored (CR r5 Must-Fix #1).
+                time.sleep(KV_EDGE_CACHE_SETTLE_SECONDS)
+                if any(_rollback_read(k) != states[start_idx][k] for k in active_keys):
+                    raise RuntimeError('rollback_kv_readback_mismatch:' + label(start_idx))
+                _poll_worker_risk_view(make_post_risk_view(require_no_repair=False), lambda view: view == risk_before)
+                rb_expected = grant_for(start_idx)
+                if (digest(runtime_configuration_identity(current_execution_configuration()))
+                        != digest(runtime_configuration_identity(rb_expected['configuration']))):
+                    raise RuntimeError('rollback_runtime_configuration_mismatch:' + label(start_idx))
+                if verify_active_approval(grants[0]['admission'])['approval_checksum'] != rb_expected['approval_checksum']:
+                    raise RuntimeError('rollback_grant_mismatch:' + label(start_idx))
+                for row in receipt['rollback_steps']:
+                    if row['status'] == 'kv_restored':
+                        row['status'] = 'rolled_back_readback_verified'
+                _try_save_receipt()
+            except BaseException as rb_exc:
+                rb_reason = _format_exc_reason(rb_exc)
+                stopped_at = _detect_stopped_state(
+                    states, active_keys, _rollback_read, label,
+                    fallback='during_rollback_' + chain_label(rb_from, rb_to),
+                )
+                receipt.update(
+                    status='rollback_unverified' if kv_restored else 'rollback_failed',
+                    failed_step=chain_label(s, t),
+                    failure_reason=step_reason,
+                    rollback_failed_step=chain_label(rb_from, rb_to),
+                    rollback_failure_reason=rb_reason,
+                    rolled_back_keys=rolled_back_entries,
+                    failed_rollback_keys=failed_rollback_entries,
+                    rollback_warnings=rollback_warnings,
+                    stopped_at=stopped_at,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                )
+                _try_save_receipt()
+                stderr_summary = {
+                    'status': receipt['status'],
+                    'failed_step': chain_label(s, t),
+                    'rollback_failed_step': chain_label(rb_from, rb_to),
+                    'rolled_back': rolled_back_entries,
+                    'not_rolled_back': failed_rollback_entries,
+                    'stopped_at': stopped_at,
+                }
+                if rollback_warnings:
+                    stderr_summary['rollback_warnings'] = rollback_warnings
+                print(json.dumps(stderr_summary), file=sys.stderr)
+                raise RuntimeError(
+                    f'chain_{receipt["status"]}:failed_step={chain_label(s, t)}'
+                    f':rollback_failed_at={chain_label(rb_from, rb_to)}'
+                    f':stopped_at={stopped_at}:reason={rb_reason}'
+                ) from rb_exc
+
+            raw_final_rb = {k: _rollback_read(k) for k in active_keys}
+            receipt.update(
+                status='rolled_back_after_step_failure',
+                failed_step=chain_label(s, t),
+                failure_reason=step_reason,
+                rolled_back_to=label(start_idx),
+                rolled_back_keys=rolled_back_entries,
+                failed_rollback_keys=failed_rollback_entries,
+                rollback_warnings=rollback_warnings,
+                stopped_at=label(start_idx),
+                raw_values_after=raw_final_rb,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+            )
+            _try_save_receipt()
+            stderr_summary = {
+                'status': 'rolled_back_after_step_failure',
+                'failed_step': chain_label(s, t),
+                'rolled_back_to': label(start_idx),
+                'rolled_back': rolled_back_entries,
+                'not_rolled_back': failed_rollback_entries,
+                'stopped_at': label(start_idx),
+            }
+            if rollback_warnings:
+                stderr_summary['rollback_warnings'] = rollback_warnings
+            print(json.dumps(stderr_summary), file=sys.stderr)
+            raise RuntimeError(
+                f'chain_step_failed_and_rolled_back:failed_step={chain_label(s, t)}'
+                f':rolled_back_to={label(start_idx)}:reason={step_reason}'
+            ) from step_exc
+
+    raw_after_final = {k: read(k) for k in active_keys}
+    final_grant = grant_for(target_idx)
+    receipt.update(
+        status='config_written_readback_verified',
+        completed_at=datetime.now(timezone.utc).isoformat(),
+        selected_grant_checksum=final_grant['approval_checksum'],
+        raw_values_after=raw_after_final,
+        sealed_plans_written=0,
+        sealed_plans_checksum_before_after=digest(sealed_before),
+        worker_effective_risk_config_unchanged=True,
+        real_order_writes=0,
+        scope='paper',
+    )
+    try:
+        save(out, stem + '-receipt.json', receipt)
+    except Exception as save_exc:
+        print(
+            json.dumps({
+                'status': 'config_written_readback_verified',
+                'notice': '設定已完成並驗證，但最後一份收據寫入磁碟失敗',
+                'from': receipt['from'],
+                'to': receipt['to'],
+                'selected_grant_checksum': receipt['selected_grant_checksum'],
+                'receipt_save_error': _format_exc_reason(save_exc),
+            }, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        raise
+    summary = {
+        'status': receipt['status'],
+        'from': receipt['from'],
+        'to': receipt['to'],
+        'completed_steps': receipt['completed_steps'],
+        'snapshot_ids': receipt['snapshot_ids'],
+        'selected_grant_checksum': receipt['selected_grant_checksum'],
+    }
+    if 'manifest_update_required' in receipt:
+        summary['manifest_update_required'] = receipt['manifest_update_required']
+    print(json.dumps(summary))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk',
-                                            'prepare-risk-nested-add', 'prepare-risk-retired-remove',
-                                            'prepare-risk-value',
-                                            'prepare-opb', 'prepare-fees', 'prepare-position',
-                                            'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation',
-                                            'prepare-circuit-scales', 'prepare-circuit-dead-fields',
-                                            'prepare-intraday-dead-fields',
-                                            'prepare-adaptive-meta', 'prepare-drawdown-halt', 'grant', 'activate'))
+    parser.add_argument('command', choices=('prepare', *LINK_COMMANDS, 'grant', 'activate', 'activate-chain'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
@@ -537,8 +1364,16 @@ def main():
     parser.add_argument('--source-reference')
     parser.add_argument('--source-grant', type=Path)
     parser.add_argument('--admission-dir', type=Path,
-                        help='grant/activate: new-grant admission dir; its native-paper.cjs becomes NATIVE_PAPER_RUNNER')
+                        help='grant/activate/activate-chain: new-grant admission dir; its native-paper.cjs becomes NATIVE_PAPER_RUNNER')
+    parser.add_argument('--authorization',
+                        help='grant/activate/activate-chain: verbatim Wei authorization text (required in runbook operations)')
     parser.add_argument('--cost-objective', choices=('single_side_v1', 'entry_round_trip_v1'))
+    parser.add_argument('--covariance-estimator', choices=('pairwise_fallback_v1', 'constant_correlation_lw_v1'),
+                        help='prepare-covariance-estimator: target l4Distribution.sealedExecution.covariance_estimator value')
+    parser.add_argument('--remove-covariance-estimator', action='store_true',
+                        help='prepare-covariance-estimator (SA #2): remove covariance_estimator so identity equals pre-enable policy')
+    parser.add_argument('--delisting-auto-sell', choices=('true', 'false'),
+                        help='prepare-delisting-auto-sell: target trading:config.delistingAutoSell.enabled boolean')
     parser.add_argument('--set', action='append', default=[], metavar='KEY=JSON')
     parser.add_argument('--risk-set', action='append', default=[], metavar='SECTION.KEY=JSON',
                         help='prepare-risk: an absent trading:risk_config field and its value')
@@ -585,12 +1420,24 @@ def main():
         raise SystemExit('--risk-remove goes with prepare-risk-retired-remove, and prepare-risk-retired-remove needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
-    if args.command in ('grant', 'activate'):
+    if args.command == 'prepare-covariance-estimator':
+        if (args.covariance_estimator is not None) == args.remove_covariance_estimator:
+            raise SystemExit('prepare-covariance-estimator needs exactly one of --covariance-estimator or --remove-covariance-estimator')
+    elif args.covariance_estimator is not None or args.remove_covariance_estimator:
+        raise SystemExit('--covariance-estimator / --remove-covariance-estimator go with prepare-covariance-estimator only')
+    if (args.delisting_auto_sell is None) != (args.command != 'prepare-delisting-auto-sell'):
+        raise SystemExit('--delisting-auto-sell goes with prepare-delisting-auto-sell, and prepare-delisting-auto-sell needs it')
+    if args.authorization is not None and args.command not in ('grant', 'activate', 'activate-chain'):
+        raise SystemExit('--authorization goes with grant / activate / activate-chain only')
+    if args.command == 'activate-chain' and args.execute and args.to is None:
+        raise SystemExit('activate-chain --execute needs explicit --to source|1..n')
+    if args.command in ('grant', 'activate', 'activate-chain'):
         if not args.admission_dir:
             raise SystemExit(args.command + ' needs --admission-dir (sets NATIVE_PAPER_RUNNER to the release bundle)')
         use_admission_bundle(args.admission_dir)
-        bind_admission(args.admission_dir, args.command, source_grant=args.source_grant,
-                       controller=args.controller, out=args.out.resolve())
+        bind_admission(args.admission_dir, 'activate' if args.command == 'activate-chain' else args.command,
+                       source_grant=args.source_grant, controller=args.controller,
+                       out=args.out.resolve(), authorization=args.authorization)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     sys.path[:0] = [str(args.workspace_root / 'audits/pipeline-nightly-20261013'), str(args.controller)]
@@ -611,7 +1458,8 @@ def main():
         os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + '/api/admin/risk-config',
         headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']}, timeout=timeout))
 
-    if args.command in ('prepare', *LINK_COMMANDS) and (not args.engineering_receipt or not args.source_reference):
+    if args.command in ('prepare', *LINK_COMMANDS) and (
+            not args.engineering_receipt or not (args.source_reference or '').strip()):
         raise SystemExit(args.command + ' needs --engineering-receipt and --source-reference')
     if args.command == 'prepare':
         if not args.cost_objective:
@@ -651,7 +1499,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-risk-nested-add', 'prepare-risk-retired-remove', 'prepare-risk-value', 'prepare-opb', 'prepare-fees', 'prepare-position', 'prepare-swing-entry', 'prepare-swing-entry-value', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-circuit-dead-fields', 'prepare-intraday-dead-fields', 'prepare-adaptive-meta', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
+    elif args.command in LINK_COMMANDS and args.command != 'prepare-change' and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -1062,6 +1910,89 @@ def main():
                           'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return
+    if args.command == 'prepare-covariance-estimator':
+        from services.l4_release_packet import prepare_policy_covariance_estimator_packet
+        worker_schema_check = (
+            {'checked_fields': [], 'live_worker_sha': None}
+            if args.remove_covariance_estimator
+            else require_live_worker_recognizes_config_fields(
+                ('l4Distribution.sealedExecution.covariance_estimator',), request_fn=request,
+            )
+        )
+        controller_r1_solver_check = (
+            require_live_controller_r1_solver_fix(release.get('source_sha'), release=release)
+            if (not args.remove_covariance_estimator and args.covariance_estimator == R1_COVARIANCE_ESTIMATOR)
+            else None
+        )
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_covariance_estimator_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                covariance_estimator=args.covariance_estimator, remove=args.remove_covariance_estimator,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_covariance_estimator_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                covariance_estimator=args.covariance_estimator, remove=args.remove_covariance_estimator,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        payload = {
+            'status': 'prepared_locally',
+            'cloud_writes': 0,
+            'chain_length': len(chain) + 1,
+            'action': 'remove' if args.remove_covariance_estimator else 'set',
+            'covariance_estimator': None if args.remove_covariance_estimator else args.covariance_estimator,
+            'previous_policy_identity': packet['previous_policy_identity'],
+            'next_policy_identity': packet['approved_policy_identity'],
+            'worker_schema_check': worker_schema_check,
+            'manifest_update_required': manifest_update_notice('l4Distribution.sealedExecution.covariance_estimator'),
+        }
+        if controller_r1_solver_check is not None:
+            payload['controller_r1_solver_check'] = controller_r1_solver_check
+        print(json.dumps(payload))
+        return
+    if args.command == 'prepare-delisting-auto-sell':
+        from services.l4_release_packet import prepare_policy_delisting_auto_sell_packet
+        worker_schema_check = require_live_worker_recognizes_config_fields(
+            ('delistingAutoSell.enabled',), request_fn=request,
+        )
+        enabled = args.delisting_auto_sell == 'true'
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_delisting_auto_sell_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                enabled=enabled,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_delisting_auto_sell_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                enabled=enabled,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({
+            'status': 'prepared_locally',
+            'cloud_writes': 0,
+            'chain_length': len(chain) + 1,
+            'delisting_auto_sell_enabled': enabled,
+            'next_policy_identity': packet['approved_policy_identity'],
+            'worker_schema_check': worker_schema_check,
+            'manifest_update_required': manifest_update_notice('delistingAutoSell.enabled'),
+        }))
+        return
     if args.command == 'prepare-change':
         from services.l4_release_packet import prepare_policy_change_packet
         changes = {}
@@ -1126,9 +2057,8 @@ def main():
     source_config = source_grant['configuration']
     if source_config['risk_config'] != chain[0]['rollback_risk_config']:
         raise RuntimeError('source_grant_not_bound_to_rollback_risk_config')
-    if args.to is None:
+    if args.command == 'activate' and args.to is None:
         raise SystemExit('activate needs --to source|1..' + str(len(grants)))
-    target = 0 if args.to == 'source' else int(args.to)
 
     running = []
     for job in json.loads(gc('run', 'jobs', 'list', '--region=' + REGION, '--format=json')):
@@ -1141,14 +2071,35 @@ def main():
     if running:
         raise RuntimeError('wait_for_inflight_jobs:' + ','.join(running))
 
+    from services.d1_domain_client import client_for_domain
+    paper = client_for_domain('paper')
+    if args.command == 'activate-chain':
+        _run_activate_chain(
+            args=args, out=out, chain=chain, grants=grants, source_grant=source_grant,
+            release=release, kv_get=kv_get, read=read, request=request, risk_view=risk_view, paper=paper,
+        )
+        return
+
+    target = 0 if args.to == 'source' else int(args.to)
     active_keys = tuple(chain_states(chain)[0].keys())
     current = {key: read(key) for key in active_keys}
     # One adjacent step; a run resumes only after its own first write landed. Anything else is drift.
     start, pending = step_writes(chain, current, target)
     refuse_incomplete_risk_writes(pending, chain_label(start, target))
+    is_forward = target > start
+    step_worker_fields = [
+        f for key, frm, to_val in pending if key == 'trading:config'
+        for f in required_worker_fields_for_transition(frm, to_val, forward=is_forward)
+    ]
+    worker_schema_check = require_live_worker_recognizes_config_fields(step_worker_fields, request_fn=request)
+    enables_r1 = any(
+        transition_enables_r1(frm, to_val, forward=is_forward)
+        for key, frm, to_val in pending if key == 'trading:config'
+    )
+    controller_r1_solver_check = (
+        require_live_controller_r1_solver_fix(release.get('source_sha'), release=release) if enables_r1 else None
+    )
     label = lambda i: 'source' if i == 0 else 'P' + str(i)
-    from services.d1_domain_client import client_for_domain
-    paper = client_for_domain('paper')
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
     # A step writes only trading/risk config (or ml:adaptive_params for adaptive-meta links); everything else the target grant pins (sources, native
@@ -1162,6 +2113,17 @@ def main():
             'writes': [{'key': key, 'from_checksum': digest(frm), 'to_checksum': digest(to)} for key, frm, to in pending],
             'controller_source': release['source_sha'],
             'grant_checksum': (grants[target - 1] if target else source_grant)['approval_checksum']}
+    if worker_schema_check['checked_fields']:
+        plan['worker_schema_check'] = worker_schema_check
+    if controller_r1_solver_check is not None:
+        plan['controller_r1_solver_check'] = controller_r1_solver_check
+    if args.authorization is not None:
+        plan['authorization_sha256'] = hashlib.sha256(args.authorization.encode('utf-8')).hexdigest()
+    if any(key == 'trading:config' for key, _, _ in pending):
+        step_packet = chain[max(start, target) - 1] if max(start, target) > 0 else None
+        changed_path = ((step_packet or {}).get('manifest_update_required') or {}).get('changed_config_path')
+        if changed_path:
+            plan['manifest_update_required'] = manifest_update_notice(changed_path)
     stem = 'activation-' + plan['from'] + '-' + plan['to']
     if not args.execute:
         save(out, stem + '-dry-run.json', plan)
@@ -1234,7 +2196,10 @@ def main():
         sealed_plans_written=0, sealed_plans_checksum_before_after=digest(sealed_before),
         worker_effective_risk_config_unchanged=True, real_order_writes=0, scope='paper')
     save(out, stem + '-receipt.json', receipt)
-    print(json.dumps({k: receipt[k] for k in ('status', 'from', 'to', 'snapshot_id', 'selected_grant_checksum')}))
+    summary = {k: receipt[k] for k in ('status', 'from', 'to', 'snapshot_id', 'selected_grant_checksum')}
+    if 'manifest_update_required' in receipt:
+        summary['manifest_update_required'] = receipt['manifest_update_required']
+    print(json.dumps(summary))
 
 
 if __name__ == '__main__':

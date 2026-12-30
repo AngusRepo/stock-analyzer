@@ -209,7 +209,9 @@ def test_modal_bundle_runs_the_feature_and_gnn_stages_inside_the_prep_views():
     source = inspect.getsource(modal_app._compute_pipeline_prediction_bundle)
     assert "_with_r33_prep = stage_runner(frozen_pool, payload, payloads, bucket_factory=_get_bucket)" in source
     assert "return _with_r33_prep(_feature_rows)" in source
-    assert "return _with_r33_prep(lambda: predict_gnn_graphsage_batch(payloads, pool_snapshot=frozen_pool))" in source
+    assert "lambda: predict_gnn_graphsage_batch(" in source
+    assert "pool_snapshot=frozen_pool," in source
+    assert "require_full_market_graph=True," in source
     assert "feature_models=feature_models, require_rank=require_rank, r33=r33_bundle" in source
     assert 'r33_bundle = (frozen_pool.get("active8_ensemble") or {}).get("kind") == R33_KIND' in source
     from app.active8_ensemble_runtime import R33_KIND

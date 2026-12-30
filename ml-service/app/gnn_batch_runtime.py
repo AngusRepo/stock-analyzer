@@ -8,11 +8,12 @@ runtime, build a cross-stock graph, and score all nodes in one forward pass.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import io
 import json
 import logging
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 
@@ -37,6 +38,9 @@ DEFAULT_MULTI_SIMILARITY_SOURCE_WEIGHTS = {
 }
 
 _ARTIFACT_CACHE: dict[tuple[str, ...], "GraphSAGEArtifact"] = {}
+_FULL_MARKET_UNIVERSE_CACHE: dict[tuple[str, str, str, int], "FullMarketGnnUniverse"] = {}
+_FULL_MARKET_SCORES_CACHE: dict[tuple[str, ...], tuple[dict[str, float], dict[str, Any]]] = {}
+_MAX_FULL_MARKET_CACHE_ENTRIES = 4
 
 
 @dataclass(frozen=True)
@@ -47,8 +51,25 @@ class GraphSAGEArtifact:
     version: str
 
 
+@dataclass(frozen=True)
+class FullMarketGnnUniverse:
+    """Verified full-market same-date feature slice from immutable prep shards."""
+
+    symbols: tuple[str, ...]
+    node_features: np.ndarray
+    feature_names: tuple[str, ...]
+    sectors: np.ndarray
+    signal_date: str
+    source_gcs_prefix: str
+    source_receipt_checksum: str
+    batch_count: int
+    feature_semantic_version: str
+
+
 def clear_graphsage_artifact_cache() -> None:
     _ARTIFACT_CACHE.clear()
+    _FULL_MARKET_UNIVERSE_CACHE.clear()
+    _FULL_MARKET_SCORES_CACHE.clear()
 
 
 def _get_bucket():
@@ -734,4 +755,338 @@ def predict_graphsage_scores(
         "runtime": "graphsage_batch_context",
         "edge_source": "same_date_feature_cosine_plus_sector",
         "graph_semantic_version": GNN_GRAPH_SEMANTIC_VERSION,
+        "graph_scope": "candidate_batch_only",
+    }
+
+
+def _unwrap_gnn_feature_source(
+    feature_source: dict[str, Any] | None,
+    *,
+    preferred_semantic: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Resolve any sealed daily prep source wrapper to its underlying `timexer-feature-source-v1`."""
+    from .formal_feature_contract import FEATURE131_SEMANTIC, LEGACY_SEMANTIC
+
+    if not isinstance(feature_source, dict):
+        raise ValueError("gnn_full_market_feature_source_invalid")
+    current = feature_source
+    schema = str(current.get("schema_version") or "").strip()
+    if schema == "timexer-feature-source-set-v1":
+        sources = current.get("sources")
+        if not isinstance(sources, dict) or not sources:
+            raise ValueError("gnn_full_market_feature_source_set_empty")
+        order: list[str] = []
+        if preferred_semantic and preferred_semantic in sources:
+            order.append(preferred_semantic)
+        for fallback_key in (LEGACY_SEMANTIC, FEATURE131_SEMANTIC):
+            if fallback_key in sources and fallback_key not in order:
+                order.append(fallback_key)
+        for key in sources:
+            if key not in order:
+                order.append(key)
+        chosen = sources.get(order[0])
+        if not isinstance(chosen, dict):
+            raise ValueError("gnn_full_market_feature_source_invalid")
+        current = chosen
+        schema = str(current.get("schema_version") or "").strip()
+    if schema == "timexer-feature-projection-v1":
+        inner = current.get("source")
+        if not isinstance(inner, dict):
+            raise ValueError("gnn_full_market_feature_projection_invalid")
+        current = inner
+        schema = str(current.get("schema_version") or "").strip()
+    if schema != "timexer-feature-source-v1":
+        raise ValueError(f"gnn_full_market_feature_source_schema_unsupported:{schema or 'missing'}")
+    expected_semantic = str(current.get("feature_semantic_version") or LEGACY_SEMANTIC).strip() or LEGACY_SEMANTIC
+    return current, expected_semantic
+
+
+def load_full_market_gnn_universe(
+    *,
+    feature_source: dict[str, Any],
+    signal_date: str,
+    preferred_semantic: str | None = None,
+    bucket: Any = None,
+) -> FullMarketGnnUniverse:
+    """Load the verified full-market (~2,040 stock) same-date node matrix from prep shards.
+
+    Preserves exact `batch_0..batch_{k-1}` row ordering so `build_feature_sector_edge_index`
+    and `np.lexsort` tie-breaking match full-market training/evaluation bit-for-bit.
+    """
+    from .timexer_inference import feature_receipt
+
+    target_date = str(signal_date or "").strip()[:10]
+    if not target_date:
+        raise ValueError("gnn_full_market_signal_date_missing")
+    raw_source, expected_semantic = _unwrap_gnn_feature_source(
+        feature_source,
+        preferred_semantic=preferred_semantic,
+    )
+    resolved_bucket = bucket if bucket is not None else _get_bucket()
+    receipt = feature_receipt(
+        resolved_bucket,
+        raw_source,
+        target_date,
+        expected_semantic=expected_semantic,
+    )
+    prefix = str(raw_source["source_gcs_prefix"]).rstrip("/")
+    receipt_checksum = str(receipt.get("receipt_checksum") or raw_source.get("source_receipt_checksum") or "")
+    cache_key = (prefix, receipt_checksum, target_date, id(resolved_bucket))
+    cached = _FULL_MARKET_UNIVERSE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    names_path = str(receipt["feature_names_path"])
+    feature_names = tuple(str(name) for name in json.loads(resolved_bucket.blob(names_path).download_as_bytes()))
+    batch_count = int(receipt["batch_count"])
+    checksums = receipt["output_checksums"]
+
+    all_x: list[np.ndarray] = []
+    all_symbols: list[str] = []
+    all_sectors: list[str] = []
+    seen_symbols: set[str] = set()
+
+    for index in range(batch_count):
+        shard_path = f"{prefix}/prep/batch_{index}.npz"
+        expected_sha = checksums[shard_path]
+        raw_bytes = resolved_bucket.blob(shard_path).download_as_bytes()
+        if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
+            raise ValueError(f"gnn_full_market_shard_checksum_mismatch:{shard_path}")
+        with np.load(io.BytesIO(raw_bytes), allow_pickle=True) as shard:
+            dates = np.asarray(shard["dates"]).astype(str).reshape(-1)
+            mask = dates == target_date
+            if not np.any(mask):
+                continue
+            x_slice = np.asarray(shard["X"], dtype=np.float32)[mask]
+            if x_slice.ndim != 2 or x_slice.shape[1] != len(feature_names):
+                raise ValueError(
+                    f"gnn_full_market_feature_width_mismatch:shard={x_slice.shape}:names={len(feature_names)}"
+                )
+            sym_slice = np.asarray(shard["symbols"]).astype(str).reshape(-1)[mask]
+            if "sectors" in shard.files:
+                sec_slice = np.asarray(shard["sectors"]).astype(str).reshape(-1)[mask]
+            else:
+                sec_slice = np.full(len(sym_slice), "unknown", dtype=object)
+            for sym in sym_slice.tolist():
+                sym_str = str(sym).strip()
+                if not sym_str:
+                    raise ValueError("gnn_full_market_empty_symbol")
+                if sym_str in seen_symbols:
+                    raise ValueError(f"gnn_full_market_duplicate_symbol:{sym_str}")
+                seen_symbols.add(sym_str)
+                all_symbols.append(sym_str)
+            all_x.append(x_slice)
+            all_sectors.extend(str(s) for s in sec_slice.tolist())
+
+    if not all_x:
+        raise ValueError(f"gnn_full_market_signal_date_empty:{target_date}")
+
+    universe = FullMarketGnnUniverse(
+        symbols=tuple(all_symbols),
+        node_features=np.concatenate(all_x, axis=0).astype(np.float32),
+        feature_names=feature_names,
+        sectors=np.asarray(all_sectors, dtype=object),
+        signal_date=target_date,
+        source_gcs_prefix=prefix,
+        source_receipt_checksum=receipt_checksum,
+        batch_count=batch_count,
+        feature_semantic_version=expected_semantic,
+    )
+    if len(_FULL_MARKET_UNIVERSE_CACHE) >= _MAX_FULL_MARKET_CACHE_ENTRIES:
+        _FULL_MARKET_UNIVERSE_CACHE.clear()
+    _FULL_MARKET_UNIVERSE_CACHE[cache_key] = universe
+    return universe
+
+
+def full_market_gnn_universe_from_prep_view(view: dict[str, Any]) -> FullMarketGnnUniverse:
+    """Build a `FullMarketGnnUniverse` directly from an already-loaded R33 `PREP_VIEWS` entry (0 GCS I/O)."""
+    if not isinstance(view, dict):
+        raise ValueError("gnn_full_market_prep_view_invalid")
+    raw_syms = view.get("day_universe_symbols")
+    day_matrix = view.get("day_matrix")
+    names = view.get("names")
+    if not isinstance(raw_syms, list) or not raw_syms or day_matrix is None or not isinstance(names, list) or not names:
+        raise ValueError("gnn_full_market_prep_view_incomplete")
+    symbols = tuple(str(s).strip() for s in raw_syms)
+    if any(not s for s in symbols) or len(set(symbols)) != len(symbols):
+        raise ValueError("gnn_full_market_prep_view_symbols_invalid")
+    mat = np.asarray(day_matrix, dtype=np.float32)
+    if mat.ndim != 2 or mat.shape != (len(symbols), len(names)):
+        raise ValueError("gnn_full_market_prep_view_matrix_invalid")
+    raw_sectors = view.get("day_universe_sectors")
+    if isinstance(raw_sectors, (list, tuple, np.ndarray)) and len(raw_sectors) == len(symbols):
+        sectors = np.asarray([str(s) for s in raw_sectors], dtype=object)
+    else:
+        sectors = np.full(len(symbols), "unknown", dtype=object)
+    return FullMarketGnnUniverse(
+        symbols=symbols,
+        node_features=mat,
+        feature_names=tuple(str(n) for n in names),
+        sectors=sectors,
+        signal_date=str(view.get("signal_date") or ""),
+        source_gcs_prefix=str(view.get("source_gcs_prefix") or "r33_prep_view"),
+        source_receipt_checksum=str(view.get("receipt_checksum") or ""),
+        batch_count=int(view.get("batch_count") or 0),
+        feature_semantic_version=str(view.get("feature_semantic_version") or ""),
+    )
+
+
+def _expected_gnn_feature_names(metadata: dict[str, Any] | None) -> list[str] | None:
+    meta = metadata or {}
+    for key in ("feature_names", "selected_features", "features"):
+        raw = meta.get(key)
+        if isinstance(raw, list) and raw:
+            return [str(name) for name in raw]
+    return None
+
+
+def _align_full_market_features(
+    universe: FullMarketGnnUniverse,
+    metadata: dict[str, Any] | None,
+) -> np.ndarray:
+    expected = _expected_gnn_feature_names(metadata)
+    if expected is None:
+        return np.asarray(universe.node_features, dtype=np.float32)
+    index_by_name = {name: idx for idx, name in enumerate(universe.feature_names)}
+    missing = [name for name in expected if name not in index_by_name]
+    if missing:
+        raise ArtifactValidationError(
+            f"gnn_full_market_missing_features:{len(missing)}:first={missing[0]}"
+        )
+    col_indices = [index_by_name[name] for name in expected]
+    return np.asarray(universe.node_features[:, col_indices], dtype=np.float32)
+
+
+def predict_graphsage_full_market_scores(
+    artifact: GraphSAGEArtifact,
+    *,
+    candidate_symbols: Sequence[str],
+    candidate_features: np.ndarray,
+    candidate_sectors: Sequence[str] | None = None,
+    full_market_universe: FullMarketGnnUniverse,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Build the full-market graph (~2,040 stocks), run GraphSAGE, and return only candidate scores."""
+    t0 = time.perf_counter()
+    cand_syms = [str(s or "").strip() for s in candidate_symbols]
+    cand_x = np.asarray(candidate_features, dtype=np.float32)
+    if len(cand_syms) != len(cand_x):
+        raise ValueError("gnn_full_market_candidate_length_mismatch")
+    if not cand_syms:
+        return np.zeros((0,), dtype=np.float32), {
+            "graph_scope": "full_market_prep_universe",
+            "n_nodes": len(full_market_universe.symbols),
+            "n_full_market_nodes": len(full_market_universe.symbols),
+            "n_candidate_nodes": 0,
+            "n_background_nodes": len(full_market_universe.symbols),
+            "appended_missing_candidates": 0,
+            "signal_date": full_market_universe.signal_date,
+        }
+
+    full_idx_by_sym = {sym: idx for idx, sym in enumerate(full_market_universe.symbols)}
+    missing_positions: list[int] = [
+        pos for pos, sym in enumerate(cand_syms) if sym not in full_idx_by_sym
+    ]
+
+    meta = artifact.metadata or {}
+    artifact_checksum = str(meta.get("checksum") or meta.get("artifact_checksum") or "")
+    score_cache_key = (
+        artifact.source_path,
+        artifact.version,
+        artifact_checksum,
+        full_market_universe.source_gcs_prefix,
+        full_market_universe.source_receipt_checksum,
+        full_market_universe.signal_date,
+    )
+
+    if not missing_positions and score_cache_key in _FULL_MARKET_SCORES_CACHE:
+        cached_map, cached_report = _FULL_MARKET_SCORES_CACHE[score_cache_key]
+        out_scores = np.asarray([cached_map[sym] for sym in cand_syms], dtype=np.float32)
+        return out_scores, {
+            **cached_report,
+            "n_candidate_nodes": len(cand_syms),
+            "n_background_nodes": max(0, int(cached_report["n_nodes"]) - len(cand_syms)),
+            "appended_missing_candidates": 0,
+            "score_cache_hit": True,
+            "runtime_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    full_x = _align_full_market_features(full_market_universe, meta)
+    full_records: list[dict[str, Any]] = [
+        {"sector_factor": {"sector_key": str(sec)}}
+        for sec in full_market_universe.sectors.tolist()
+    ]
+
+    appended_idx_by_pos: dict[int, int] = {}
+    if missing_positions:
+        cand_sec_list = list(candidate_sectors or [""] * len(cand_syms))
+        extra_x_rows: list[np.ndarray] = []
+        extra_records: list[dict[str, Any]] = []
+        base_len = len(full_x)
+        for offset, pos in enumerate(missing_positions):
+            appended_idx_by_pos[pos] = base_len + offset
+            extra_x_rows.append(cand_x[pos : pos + 1])
+            sec_val = str(cand_sec_list[pos]) if pos < len(cand_sec_list) else ""
+            extra_records.append({"sector_factor": {"sector_key": sec_val}})
+        graph_x = np.vstack([full_x, *extra_x_rows]).astype(np.float32)
+        graph_records = full_records + extra_records
+    else:
+        graph_x = full_x
+        graph_records = full_records
+
+    full_scores, base_report = predict_graphsage_scores(
+        artifact,
+        node_features=graph_x,
+        price_series=[],
+        context_records=graph_records,
+    )
+
+    if not missing_positions:
+        score_map = {
+            sym: float(full_scores[idx])
+            for idx, sym in enumerate(full_market_universe.symbols)
+        }
+        full_report = {
+            **base_report,
+            "graph_scope": "full_market_prep_universe",
+            "n_nodes": int(len(graph_x)),
+            "n_full_market_nodes": int(len(full_x)),
+            "n_candidate_nodes": len(cand_syms),
+            "n_background_nodes": max(0, int(len(graph_x)) - len(cand_syms)),
+            "appended_missing_candidates": 0,
+            "signal_date": full_market_universe.signal_date,
+            "feature_source_prefix": full_market_universe.source_gcs_prefix,
+            "feature_receipt_checksum": full_market_universe.source_receipt_checksum,
+            "score_cache_hit": False,
+            "runtime_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+        if len(_FULL_MARKET_SCORES_CACHE) >= _MAX_FULL_MARKET_CACHE_ENTRIES:
+            _FULL_MARKET_SCORES_CACHE.clear()
+        _FULL_MARKET_SCORES_CACHE[score_cache_key] = (score_map, full_report)
+        out_scores = np.asarray([score_map[sym] for sym in cand_syms], dtype=np.float32)
+        return out_scores, full_report
+
+    out_scores = np.asarray(
+        [
+            float(
+                full_scores[full_idx_by_sym[sym]]
+                if sym in full_idx_by_sym
+                else full_scores[appended_idx_by_pos[pos]]
+            )
+            for pos, sym in enumerate(cand_syms)
+        ],
+        dtype=np.float32,
+    )
+    return out_scores, {
+        **base_report,
+        "graph_scope": "full_market_prep_universe",
+        "n_nodes": int(len(graph_x)),
+        "n_full_market_nodes": int(len(full_x)),
+        "n_candidate_nodes": len(cand_syms),
+        "n_background_nodes": max(0, int(len(graph_x)) - len(cand_syms)),
+        "appended_missing_candidates": len(missing_positions),
+        "signal_date": full_market_universe.signal_date,
+        "feature_source_prefix": full_market_universe.source_gcs_prefix,
+        "feature_receipt_checksum": full_market_universe.source_receipt_checksum,
+        "score_cache_hit": False,
+        "runtime_ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }

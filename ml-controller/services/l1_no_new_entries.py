@@ -62,3 +62,20 @@ def load_l1_no_new_entries(*, run_date: str, ops_client=None) -> dict[str, Any] 
         timeout=60,
     )
     return no_new_entries_evidence(rows[0] if rows else None)
+
+
+# Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+# Matches SQLite `idx_screener_funnel_runs_date (date DESC, created_at DESC)` + implicit `rowid ASC`
+# tie-break (`legacy_rowid ASC`) for deterministic latest-row selection.
+PG_L1_NO_NEW_ENTRIES_SQL = {
+    "load_l1_no_new_entries": {
+        "statement_key": "ops:read:47b9d791acec396f",
+        "pg_sql": (
+            "SELECT run_id, status, created_at, metadata "
+            "FROM ops.screener_funnel_runs "
+            "WHERE date = $1 AND status = 'success' "
+            "ORDER BY created_at DESC NULLS LAST, legacy_rowid ASC "
+            "LIMIT 1"
+        ),
+    },
+}

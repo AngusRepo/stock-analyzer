@@ -134,3 +134,31 @@ async function logDecayCheck(env:Bindings,symbol:string,date:string,state:{pendi
       JSON.stringify({signal_date:shadow.signalDate,ehat:'ehat' in shadow.evidence ? shadow.evidence.ehat : null}))
     .run().catch((error:unknown)=>console.warn('[SwingExit] exit_shadow_log insert failed: '+String(error)))
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG transaction updating `paper.paper_positions.trade_lifecycle_json` MUST acquire
+// `PAPER_SWING_LOCK_TIMEOUT_PG_SQL` and `PAPER_SWING_HEAD_FOR_UPDATE_PG_SQL` as standalone first
+// statements (fail closed if 0 rows) and re-read position state inside the lock before CAS update.
+export const PAPER_SWING_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_SWING_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const PAPER_SWING_ACTIVATED_PLAN_PG_SQL =
+  'SELECT payload_json FROM paper.l4_portfolio_plans_v1 WHERE account_id = 1 AND activated = 1 AND signal_date = $1'
+
+export const PAPER_SWING_UPDATE_POSITION_LIFECYCLE_CAS_PG_SQL =
+  'UPDATE paper.paper_positions SET trade_lifecycle_json = $1 ' +
+  'WHERE account_id = $2 AND symbol = $3 AND trade_lifecycle_json = $4 AND shares > 0'
+
+export const PAPER_SWING_INSERT_EXIT_SHADOW_LOG_PG_SQL =
+  'INSERT INTO paper.exit_shadow_log ' +
+  '(ts, date, caller, symbol, regime, actual_action, actual_reason, hypothetical_order, hypothetical_mult) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)'

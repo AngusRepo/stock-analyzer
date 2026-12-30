@@ -448,8 +448,9 @@ test('a failed learning half whose new generation sorts before the cursor is rev
   const [stale] = f.ready().filter((m) => JSON.parse(m.metadata_json).coverage_start === '2026-04-30')
   // Pick a red score whose new content address sorts before the cursor this pass starts from.
   const cursor = stale.artifact_id.slice(0, -1)
+  // Every payload field moves both addresses, so search widely: 40 scores missed when `source_table` was added.
   let planned: string | undefined
-  for (let score = 60; score < 100 && !planned; score++) {
+  for (let score = 60; score < 1000 && !planned; score++) {
     f.sql.prepare(`UPDATE market_risk SET risk_level='red', risk_score=? WHERE date='2026-04-30'`).run(score)
     const plan = await runRetentionColdRestamp(f.env, { cursor, limit: 1, now: NOW })
     const id = plan.chunks[0].new_artifact_id!
@@ -479,8 +480,9 @@ test('an ops batch that fails before its commit keeps the cursor below the old c
   const f = await fixture()
   const [stale] = f.ready().filter((m) => JSON.parse(m.metadata_json).coverage_start === '2026-04-30')
   const cursor = stale.artifact_id.slice(0, -1)
+  // Every payload field moves both addresses, so search widely: 40 scores missed when `source_table` was added.
   let planned: string | undefined
-  for (let score = 60; score < 100 && !planned; score++) {
+  for (let score = 60; score < 1000 && !planned; score++) {
     f.sql.prepare(`UPDATE market_risk SET risk_level='red', risk_score=? WHERE date='2026-04-30'`).run(score)
     const id = (await runRetentionColdRestamp(f.env, { cursor, limit: 1, now: NOW })).chunks[0].new_artifact_id!
     if (id > stale.artifact_id) planned = id

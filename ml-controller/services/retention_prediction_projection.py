@@ -53,3 +53,42 @@ def read_latest_prediction_projection(sql, params, *, query_hot, cold_reader=Non
             if count:
                 flush()
     return result
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native schema reflection (additive; D1 unchanged) ──
+# Note: the scratch table DELETE/INSERT in `read_latest_prediction_projection` (lines 42, 50)
+# execute against the ephemeral local `sqlite3.connect(':memory:')` engine, NOT D1 — exempt from
+# PG translation. On PG16, `PREDICTIONS_SCHEMA_COLUMNS_PG_SQL` replaces `SELECT sql FROM sqlite_master`
+# to reconstruct the local `:memory:` SQLite table definition from `information_schema.columns`.
+
+PREDICTIONS_SCHEMA_COLUMNS_PG_SQL = """
+SELECT column_name, data_type, is_nullable
+  FROM information_schema.columns
+ WHERE table_schema = 'learning'
+   AND table_name = 'predictions'
+   AND column_name <> 'legacy_rowid'
+ ORDER BY ordinal_position ASC
+""".strip()
+
+
+def build_sqlite_create_table_from_pg_columns(
+    columns: list[dict],
+    table_name: str = 'predictions',
+) -> str:
+    """Build a local `:memory:` SQLite table DDL from PG16 `information_schema.columns` rows."""
+    if not columns:
+        raise RuntimeError('retention_prediction_schema_missing')
+    defs: list[str] = []
+    for col in columns:
+        name = _ident(str(col['column_name']))
+        pg_type = str(col.get('data_type') or '').lower()
+        if 'int' in pg_type:
+            sql_type = 'INTEGER'
+        elif any(tok in pg_type for tok in ('double', 'real', 'numeric', 'float')):
+            sql_type = 'REAL'
+        elif 'bytea' in pg_type:
+            sql_type = 'BLOB'
+        else:
+            sql_type = 'TEXT'
+        defs.append(f'{name} {sql_type}')
+    return 'CREATE TABLE ' + _ident(table_name) + ' (' + ', '.join(defs) + ')'

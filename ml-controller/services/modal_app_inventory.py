@@ -158,3 +158,15 @@ def start_background() -> asyncio.Task | None:
     _BACKGROUND.add(task)
     task.add_done_callback(_BACKGROUND.discard)
     return task
+
+
+# Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+PG_MODAL_APP_INVENTORY_SQL = {
+    "insert_system_log": {
+        "statement_key": "ops:write:cd42c4d1112d41d5",
+        "pg_sql": (
+            "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) "
+            "VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+        ),
+    },
+}

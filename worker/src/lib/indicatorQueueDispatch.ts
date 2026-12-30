@@ -53,3 +53,42 @@ export async function closeHandedOffIndicatorRun(
     {expirationTtl:7*86400})
   return true
 }
+
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// Both writes are single-row atomic CAS operations on PK `lock_key` of `ops.scheduler_locks`.
+export const INDICATOR_QUEUE_DISPATCH_PG_SQL = {
+  loadIndicatorDispatchLock: {
+    statementKey: 'ops:read:3e3e73a193fe8aed',
+    pgSql: `SELECT run_id, expires_at
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1`,
+  },
+  resumeExpiredIndicatorDispatchLock: {
+    statementKey: 'ops:write:64145389b7b81eae',
+    pgSql: `UPDATE ops.scheduler_locks
+   SET expires_at = $1
+ WHERE lock_key = $2 AND run_id = $3 AND expires_at = $4`,
+  },
+  claimIndicatorDispatchLock: {
+    statementKey: 'ops:write:c12c667cf9360334',
+    pgSql: `INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (lock_key) DO UPDATE SET
+  owner = EXCLUDED.owner,
+  run_id = EXCLUDED.run_id,
+  created_at = EXCLUDED.created_at,
+  expires_at = EXCLUDED.expires_at
+WHERE ops.scheduler_locks.run_id = $7 AND $8 = 1`,
+  },
+  readHandedOffScreenerStage: {
+    statementKey: 'ops:read:195f9b8bfb96ea5d',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'screener_v2'
+   AND cursor_key IS NOT NULL
+   AND cursor_key <> ''
+   AND status IN ('running', 'success', 'waiting')`,
+  },
+} as const

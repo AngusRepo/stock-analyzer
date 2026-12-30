@@ -412,3 +412,28 @@ def build_alpha_policy_candidate(
             "direction_correct_fallback_r": direction_correct_fallback_r,
         },
     }
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+# SQLite EXPLAIN QUERY PLAN scans `idx_pred_model_verified_date (model_name, verified_at, prediction_date)`
+# followed by TEMP B-TREE on `generated_at DESC`, breaking ties by index order `(verified_at ASC, prediction_date ASC, id ASC)`.
+ALPHA_POLICY_LOAD_OUTCOME_ROWS_PG_SQL = """
+SELECT generated_at, forecast_data, actual_return_pct, trade_pnl_pct,
+       trade_pnl_r, direction_correct
+  FROM learning.predictions
+ WHERE model_name = 'ensemble'
+   AND forecast_data IS NOT NULL
+   AND forecast_data ILIKE '%alpha_context%'
+   AND (
+     trade_pnl_r IS NOT NULL
+     OR trade_pnl_pct IS NOT NULL
+     OR actual_return_pct IS NOT NULL
+     OR direction_correct IN (0, 1)
+   )
+ ORDER BY generated_at DESC NULLS LAST,
+          verified_at ASC NULLS FIRST,
+          prediction_date ASC NULLS FIRST,
+          id ASC
+ LIMIT $1
+""".strip()

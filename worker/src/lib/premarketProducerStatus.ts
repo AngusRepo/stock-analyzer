@@ -53,3 +53,16 @@ export function premarketProducerDisplay(jobId: string, date: string, rows: Prem
     attemptCount: row.attempt_count,
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+export const PREMARKET_PRODUCER_STATUS_PG_SQL = {
+  loadPremarketProducerStates: {
+    statementKey: 'ops:read:34c69a8608ccae3d',
+    pgSql: `SELECT business_date, stage, canonical_run_id, status, persisted_count,
+       attempt_count, lease_expires_at, last_error, updated_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage IN ('premarket_v2:news-analyst', 'premarket_v2:us-leading')
+   AND canonical_run_id = business_date || ':' || stage`,
+  },
+} as const

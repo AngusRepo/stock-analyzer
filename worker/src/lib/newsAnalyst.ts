@@ -403,3 +403,29 @@ export async function readCurrentNewsReport(
     return null
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const GATHER_CONTEXT_MARKET_RISK_PG_SQL = `
+SELECT risk_level, date
+  FROM core.market_risk
+ WHERE date <= $1
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()
+
+export const GATHER_CONTEXT_MARKET_BREADTH_PG_SQL = `
+SELECT bull_alignment_pct, advance_ratio, date
+  FROM market.market_breadth
+ WHERE date <= $1
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()
+
+export const GATHER_CONTEXT_CONCEPT_BUZZ_PG_SQL = `
+SELECT concept, mention_count, sentiment_avg
+  FROM market.concept_buzz
+ WHERE date = $1
+ ORDER BY mention_count DESC NULLS LAST, id ASC
+ LIMIT 5
+`.trim()

@@ -74,3 +74,26 @@ export async function resolveSessionTwiiClose(
   if (official != null) return { value: official, source: 'twse.mi_5mins_hist.official' }
   return { value: null, source: null }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const RESOLVE_SESSION_TWII_MARKET_RISK_PG_SQL = `
+SELECT twii_close
+  FROM core.market_risk
+ WHERE date = $1
+   AND twii_close > 0
+`.trim()
+
+export const CANONICAL_TWII_SESSION_PG_SQL = `
+SELECT close, source
+  FROM market.canonical_market_index_daily
+ WHERE symbol IN ('TWII', 'TAIEX')
+   AND date = $1
+   AND close > 1000
+   AND close < 100000
+   AND source != 'finlab.benchmark_return'
+ ORDER BY CASE source WHEN 'finlab.taiex_total_index' THEN 0 WHEN 'twse.mi_5mins_hist.official' THEN 1 ELSE 2 END ASC,
+          symbol ASC,
+          source ASC
+ LIMIT 1
+`.trim()

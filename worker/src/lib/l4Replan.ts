@@ -102,3 +102,49 @@ async function flushL4ReplansOwned(env: Bindings, signalDate: string): Promise<b
     .bind(signalDate).first<{ n: number }>()
   return Number(remaining?.n ?? 0) === 0
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG transaction writing `paper.l4_replan_outbox_v1` MUST execute `L4_REPLAN_LOCK_TIMEOUT_PG_SQL`
+// and `L4_REPLAN_HEAD_FOR_UPDATE_PG_SQL` as standalone first statements (fail closed if 0 rows) so
+// outbox transitions serialize with `premarketInfraHaltRebuild.ts` and plan swaps.
+export const L4_REPLAN_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const L4_REPLAN_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const L4_REPLAN_INSERT_OUTBOX_PG_SQL =
+  'INSERT INTO paper.l4_replan_outbox_v1 (request_id, source_plan_id, request_json) ' +
+  'VALUES ($1, $2, $3) ON CONFLICT (request_id) DO NOTHING'
+
+export const L4_REPLAN_EXPIRE_STALE_OUTBOX_PG_SQL =
+  "UPDATE paper.l4_replan_outbox_v1 SET status = 'expired' " +
+  "WHERE status = 'pending' AND source_plan_id IN (SELECT plan_id FROM paper.l4_portfolio_plans_v1 WHERE signal_date < $1)"
+
+export const L4_REPLAN_EXPIRE_DEBATE_OUTBOX_PG_SQL =
+  "UPDATE paper.l4_replan_outbox_v1 SET status = 'expired' " +
+  "WHERE status = 'pending' AND substr(sv_compat.json_extract(request_json, '$.reason'), 1, 7) = 'debate_'"
+
+export const L4_REPLAN_PENDING_OUTBOX_FOR_DATE_PG_SQL =
+  'SELECT o.request_id, o.request_json FROM paper.l4_replan_outbox_v1 o ' +
+  'JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = o.source_plan_id ' +
+  "WHERE o.status = 'pending' AND p.signal_date = $1 ORDER BY o.created_at ASC, o.request_id ASC"
+
+export const L4_REPLAN_COMPLETE_OUTBOX_PG_SQL =
+  "UPDATE paper.l4_replan_outbox_v1 SET status = 'completed', result_plan_id = $1, attempts = attempts + 1, last_error = NULL " +
+  "WHERE request_id = $2 AND status = 'pending'"
+
+export const L4_REPLAN_FAIL_OUTBOX_ATTEMPT_PG_SQL =
+  "UPDATE paper.l4_replan_outbox_v1 SET attempts = attempts + 1, last_error = 'delivery_failed' " +
+  "WHERE request_id = $1 AND status = 'pending'"
+
+export const L4_REPLAN_PENDING_OUTBOX_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS n FROM paper.l4_replan_outbox_v1 o ' +
+  'JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = o.source_plan_id ' +
+  "WHERE o.status = 'pending' AND p.signal_date = $1"

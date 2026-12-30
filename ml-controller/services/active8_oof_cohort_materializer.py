@@ -2631,3 +2631,549 @@ def persist_oof_cohort(
         "counts": counts,
         "eligibility_result": eligibility_result,
     }
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL & locks (additive; D1 unchanged) ──
+#
+# Shared writers on `learning.active8_oof_cohorts` and `learning.active8_oof_fold_artifacts`:
+#   - ml-controller/services/active8_oof_cohort_materializer.py (954-b5):
+#     ACTIVE8_OOF_COHORT_INSERT_PG_SQL, ACTIVE8_OOF_FOLD_ARTIFACTS_UPSERT_PG_SQL,
+#     ACTIVE8_OOF_COHORT_UPDATE_REFRESH_PG_SQL, ACTIVE8_OOF_COHORT_MARK_READY_PG_SQL
+#   - ml-controller/services/l4_oof_lifecycle.py (954-b3):
+#     L4_OOF_COHORT_INSERT_PG_SQL, L4_OOF_FOLD_ARTIFACTS_INSERT_PG_SQL,
+#     L4_OOF_COHORT_MARK_READY_PG_SQL
+#
+# Transaction lock sequence (READ COMMITTED; aligned byte-for-byte with PR #937 `l4_oof_lifecycle.py`):
+#   1. ACTIVE8_OOF_COHORT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. ACTIVE8_OOF_COHORT_ADVISORY_LOCK_PG_SQL (`learning:active8_oof_cohort:<cohort_id>`)
+#   3. ACTIVE8_OOF_COHORT_ROW_LOCK_PG_SQL (`SELECT cohort_id ... FOR UPDATE`)
+#      before `ACTIVE8_OOF_COHORT_UPDATE_REFRESH_PG_SQL` / `ACTIVE8_OOF_COHORT_MARK_READY_PG_SQL`
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+ACTIVE8_OOF_COHORT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+ACTIVE8_OOF_COHORT_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))"
+)
+
+ACTIVE8_OOF_COHORT_ROW_LOCK_PG_SQL = """
+SELECT cohort_id
+  FROM learning.active8_oof_cohorts
+ WHERE cohort_id = $1
+ ORDER BY cohort_id ASC
+   FOR UPDATE
+""".strip()
+
+
+def _pg_in_placeholders(count: int, start: int = 1) -> str:
+    n = int(count)
+    if n <= 0:
+        raise ValueError("pg_in_placeholders_empty")
+    return ", ".join(f"${i}" for i in range(start, start + n))
+
+
+def build_active8_oof_split_daily_recs_pg_sql(date_count: int) -> str:
+    n = int(date_count)
+    ph = _pg_in_placeholders(n, 1)
+    sem_p = f"${n + 1}"
+    return f"""
+WITH parsed AS MATERIALIZED (
+  SELECT dr.stock_id, s.symbol, dr.date AS prediction_date, dr.score,
+         dr.score_components, dr.alpha_context, dr.alpha_allocation,
+         dr.market_segment, dr.recommendation_lane, dr.created_at AS native_created_at,
+         CASE WHEN sv_compat.json_valid(dr.score_components) THEN dr.score_components::jsonb END AS sc_j,
+         CASE WHEN sv_compat.json_valid(dr.alpha_context) THEN dr.alpha_context::jsonb END AS ac_j
+    FROM core.daily_recommendations dr
+    JOIN core.stocks s ON s.id = dr.stock_id
+   WHERE dr.date IN ({ph})
+)
+SELECT stock_id, symbol, prediction_date, score,
+       score_components, alpha_context, alpha_allocation,
+       market_segment, recommendation_lane,
+       NULL::text AS forecast_data,
+       (ac_j ->> 'market_heat_expected_return')::double precision AS market_heat_expected_return,
+       'daily_recommendations_score_v2_v3'::text AS native_component_source,
+       NULL::text AS native_run_id, native_created_at
+  FROM parsed
+ WHERE (sc_j ->> 'version') = 'score_v2'
+   AND (sc_j ->> 'semanticVersion') = {sem_p}
+""".strip()
+
+
+def build_active8_oof_split_predictions_pg_sql(date_count: int) -> str:
+    ph = _pg_in_placeholders(date_count, 1)
+    return f"""
+SELECT stock_id, substr(prediction_date, 1, 10) AS prediction_date,
+       forecast_data, generated_at, id
+  FROM learning.predictions
+ WHERE substr(prediction_date, 1, 10) IN ({ph})
+   AND model_name = 'ensemble'
+ ORDER BY stock_id ASC NULLS FIRST,
+          substr(prediction_date, 1, 10) ASC NULLS FIRST,
+          sv_compat.sqlite_datetime(generated_at) DESC NULLS LAST,
+          id DESC
+""".strip()
+
+
+def build_active8_oof_split_stocks_by_symbol_pg_sql(symbol_count: int) -> str:
+    ph = _pg_in_placeholders(symbol_count, 1)
+    return f"SELECT id, symbol, market FROM core.stocks WHERE symbol IN ({ph})"
+
+
+ACTIVE8_OOF_LOAD_MATERIALIZED_INDEX_PG_SQL = """
+SELECT artifact_path, artifact_checksum, format_version, row_count,
+       date_count, min_date, max_date, source_manifest_checksum,
+       eligibility_policy_version, date_set_checksum
+  FROM learning.active8_oof_materialized_artifacts
+ WHERE cohort_id = $1
+   AND artifact_kind = $2
+""".strip()
+
+
+def build_active8_oof_existing_materialized_indexes_pg_sql(cohort_count: int) -> str:
+    ph = _pg_in_placeholders(cohort_count, 1)
+    return f"""
+SELECT cohort_id, artifact_kind, artifact_path, artifact_checksum,
+       format_version, row_count, date_count, min_date, max_date,
+       compressed_bytes, uncompressed_bytes, source_manifest_checksum,
+       eligibility_policy_version, date_set_checksum
+  FROM learning.active8_oof_materialized_artifacts
+ WHERE cohort_id IN ({ph})
+""".strip()
+
+
+ACTIVE8_OOF_MATERIALIZED_HISTORY_INSERT_PG_SQL = """
+INSERT INTO learning.active8_oof_materialized_artifact_history (
+  cohort_id, artifact_kind, artifact_path, artifact_checksum,
+  format_version, row_count, date_count, min_date, max_date,
+  compressed_bytes, uncompressed_bytes, source_manifest_checksum,
+  eligibility_policy_version, date_set_checksum,
+  replaced_by_checksum, replacement_reason
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+ON CONFLICT DO NOTHING
+""".strip()
+
+ACTIVE8_OOF_MATERIALIZED_INDEX_UPSERT_PG_SQL = f"""
+INSERT INTO learning.active8_oof_materialized_artifacts (
+  cohort_id, artifact_kind, artifact_path, artifact_checksum,
+  format_version, row_count, date_count, min_date, max_date,
+  compressed_bytes, uncompressed_bytes, source_manifest_checksum,
+  eligibility_policy_version, date_set_checksum, replacement_reason
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+ON CONFLICT (cohort_id, artifact_kind) DO UPDATE SET
+  artifact_path = EXCLUDED.artifact_path,
+  artifact_checksum = EXCLUDED.artifact_checksum,
+  format_version = EXCLUDED.format_version,
+  row_count = EXCLUDED.row_count,
+  date_count = EXCLUDED.date_count,
+  min_date = EXCLUDED.min_date,
+  max_date = EXCLUDED.max_date,
+  compressed_bytes = EXCLUDED.compressed_bytes,
+  uncompressed_bytes = EXCLUDED.uncompressed_bytes,
+  source_manifest_checksum = EXCLUDED.source_manifest_checksum,
+  eligibility_policy_version = EXCLUDED.eligibility_policy_version,
+  date_set_checksum = EXCLUDED.date_set_checksum,
+  replacement_reason = EXCLUDED.replacement_reason,
+  updated_at = {_PG_NOW_UTC_EXPR}
+WHERE learning.active8_oof_materialized_artifacts.source_manifest_checksum = EXCLUDED.source_manifest_checksum
+  AND (
+    learning.active8_oof_materialized_artifacts.artifact_checksum = EXCLUDED.artifact_checksum
+    OR EXCLUDED.replacement_reason IN (
+      'strict-forward-extension',
+      'remove-post-next-open-native-pit-rows',
+      'restore-checksum-verified-recorded-pit-evidence',
+      'add-recorded-decision-cutoff-sector-pit-evidence',
+      'rebuild-active8-nonnegative-ridge-semantic-v5'
+    )
+  )
+""".strip()
+
+
+def build_active8_oof_fundamental_pit_pg_sql(symbol_count: int) -> str:
+    n = int(symbol_count)
+    ph = _pg_in_placeholders(n, 1)
+    p_avail = f"${n + 1}"
+    p_asof = f"${n + 2}"
+    return f"""
+SELECT stock_id, period, market_segment, report_date, available_date,
+       revenue_growth_yoy, gross_margin, operating_margin, roe, eps,
+       pe, pb, dividend_yield, debt_ratio, current_ratio,
+       operating_cash_flow, industry_quality_percentile,
+       roa, roa_comprehensive, roe_comprehensive, free_cash_flow,
+       net_margin, quick_ratio, cash_flow_ratio, equity_to_assets,
+       liabilities_to_equity, gross_margin_growth,
+       operating_income_growth, net_income_growth,
+       recurring_income_growth, total_asset_turnover,
+       receivables_turnover, inventory_turnover,
+       interest_expense_ratio, source, as_of_date
+  FROM market.canonical_fundamental_features
+ WHERE stock_id IN ({ph})
+   AND sv_compat.sqlite_date(available_date) <= sv_compat.sqlite_date({p_avail})
+   AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date({p_asof})
+   AND source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation')
+ ORDER BY stock_id ASC NULLS FIRST,
+          available_date ASC NULLS FIRST,
+          period ASC NULLS FIRST
+""".strip()
+
+
+def build_active8_oof_native_pit_recs_pg_sql(date_count: int) -> str:
+    n = int(date_count)
+    ph = _pg_in_placeholders(n, 1)
+    sem_p = f"${n + 1}"
+    return f"""
+WITH parsed AS MATERIALIZED (
+  SELECT dr.stock_id, s.symbol, dr.date AS prediction_date, dr.score,
+         dr.score_components, dr.alpha_context, dr.alpha_allocation,
+         dr.market_segment, dr.recommendation_lane, dr.created_at AS native_created_at,
+         CASE WHEN sv_compat.json_valid(dr.score_components) THEN dr.score_components::jsonb END AS sc_j,
+         CASE WHEN sv_compat.json_valid(dr.alpha_context) THEN dr.alpha_context::jsonb END AS ac_j
+    FROM core.daily_recommendations dr
+    JOIN core.stocks s ON s.id = dr.stock_id
+   WHERE dr.date IN ({ph})
+)
+SELECT d.stock_id,
+       d.symbol,
+       d.prediction_date,
+       d.score,
+       d.score_components,
+       d.alpha_context,
+       d.alpha_allocation,
+       d.market_segment,
+       d.recommendation_lane,
+       p.forecast_data,
+       (d.ac_j ->> 'market_heat_expected_return')::double precision AS market_heat_expected_return,
+       'daily_recommendations_score_v2_v3'::text AS native_component_source,
+       NULL::text AS native_run_id,
+       d.native_created_at
+  FROM parsed d
+  LEFT JOIN learning.predictions p
+    ON p.stock_id = d.stock_id
+   AND p.prediction_date = d.prediction_date
+   AND p.model_name = 'ensemble'
+   AND p.generated_at = (
+     SELECT MAX(p2.generated_at)
+       FROM learning.predictions p2
+      WHERE p2.stock_id = d.stock_id
+        AND p2.prediction_date = d.prediction_date
+        AND p2.model_name = 'ensemble'
+   )
+ WHERE (d.sc_j ->> 'version') = 'score_v2'
+   AND (d.sc_j ->> 'semanticVersion') = {sem_p}
+""".strip()
+
+
+ACTIVE8_OOF_CALENDAR_SESSIONS_PG_SQL = """
+SELECT session_date AS trading_date, MAX(positive_close_count)::bigint AS price_rows
+  FROM market.finlab_source_sessions_v1
+ WHERE session_date BETWEEN sv_compat.sqlite_date(sv_compat.sqlite_datetime($1::text, '-30 days'))
+                        AND sv_compat.sqlite_date(sv_compat.sqlite_datetime($2::text, '+14 days'))
+ GROUP BY session_date
+ ORDER BY trading_date ASC NULLS FIRST
+""".strip()
+
+
+_PG_EVIDENCE_VALID_PREDICATE = """
+  ev_j IS NOT NULL
+  AND (
+    (ev_j -> 'score_components') IS NOT NULL
+    AND jsonb_typeof(ev_j -> 'score_components') <> 'null'
+    OR (
+      (ev_j ->> 'schema_version') = 'legacy-screener-evidence-pointer-v1'
+      AND (ev_j ->> 'artifact_id') ILIKE 'artifact:legacy_screener_funnel_evidence:%'
+      AND substr(ev_j ->> 'r2_key', 1, 69) = 'evidence/class=superseded_run/domain=legacy_screener_funnel_evidence/'
+      AND (ev_j ->> 'checksum') ILIKE 'sha256:%'
+      AND (
+        CASE
+          WHEN (ev_j ->> 'row_id') ~ '^\\s*[+-]?[0-9]+' THEN substring(ev_j ->> 'row_id' FROM '^\\s*([+-]?[0-9]+)')::bigint
+          ELSE 0
+        END
+      ) = item_id
+    )
+    OR (
+      (ev_j ->> 'schema_version') = 'd1-audit-json-pointer-v1'
+      AND (ev_j ->> 'table') = 'screener_funnel_items'
+      AND (ev_j ->> 'key_column') = 'id'
+      AND (ev_j ->> 'blob_column') = 'evidence'
+      AND (
+        CASE
+          WHEN (ev_j ->> 'key_value') ~ '^\\s*[+-]?[0-9]+' THEN substring(ev_j ->> 'key_value' FROM '^\\s*([+-]?[0-9]+)')::bigint
+          ELSE 0
+        END
+      ) = item_id
+    )
+  )
+""".strip()
+
+
+def build_active8_oof_screener_runs_pg_sql(date_count: int) -> str:
+    ph = _pg_in_placeholders(date_count, 1)
+    return f"""
+WITH parsed AS MATERIALIZED (
+  SELECT r.date, r.run_id, r.created_at, i.id AS item_id,
+         CASE WHEN sv_compat.json_valid(i.evidence) THEN i.evidence::jsonb END AS ev_j
+    FROM ops.screener_funnel_runs r
+    JOIN ops.screener_funnel_items i
+      ON i.run_id = r.run_id
+     AND i.stage = 'scoring'
+   WHERE r.date IN ({ph})
+     AND r.status = 'success'
+)
+SELECT date, run_id, created_at, COUNT(item_id)::bigint AS component_rows
+  FROM parsed
+ WHERE {_PG_EVIDENCE_VALID_PREDICATE}
+ GROUP BY date, run_id, created_at
+ ORDER BY date ASC NULLS FIRST, created_at ASC NULLS FIRST, run_id ASC NULLS FIRST
+""".strip()
+
+
+def build_active8_oof_screener_evidence_rows_pg_sql(run_count: int) -> str:
+    ph = _pg_in_placeholders(run_count, 1)
+    return f"""
+WITH parsed AS MATERIALIZED (
+  SELECT i.id AS item_id, s.id AS stock_id, i.symbol, r.date AS prediction_date,
+         i.score_after AS score, i.evidence, s.market AS market_segment,
+         r.run_id AS native_run_id, r.created_at AS native_created_at,
+         CASE WHEN sv_compat.json_valid(i.evidence) THEN i.evidence::jsonb END AS ev_j
+    FROM ops.screener_funnel_items i
+    JOIN ops.screener_funnel_runs r ON r.run_id = i.run_id
+    JOIN core.stocks s ON s.symbol = i.symbol
+   WHERE i.run_id IN ({ph})
+     AND i.stage = 'scoring'
+)
+SELECT item_id AS evidence_row_id, stock_id, symbol, prediction_date,
+       score, evidence, market_segment, native_run_id, native_created_at
+  FROM parsed
+ WHERE {_PG_EVIDENCE_VALID_PREDICATE}
+""".strip()
+
+
+ACTIVE8_OOF_PERSIST_L4_PREDICTIONS_PG_SQL = """
+INSERT INTO learning.l4_oof_predictions (
+  cohort_id, fold_id, prediction_date, symbol, market_segment,
+  expected_return, prediction_json, trained_until, model_version,
+  eligible_for_efficacy
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (cohort_id, fold_id, prediction_date, symbol, market_segment)
+DO UPDATE SET
+  expected_return = EXCLUDED.expected_return,
+  prediction_json = EXCLUDED.prediction_json,
+  trained_until = EXCLUDED.trained_until,
+  model_version = EXCLUDED.model_version,
+  eligible_for_efficacy = EXCLUDED.eligible_for_efficacy
+""".strip()
+
+ACTIVE8_OOF_LOAD_FORWARD_COVERAGE_PG_SQL = """
+SELECT extension_manifest_checksum, artifact_kind,
+       extension_manifest_path, knowledge_cutoff_date,
+       min_date, max_date, date_count, row_count,
+       expected_date_count, not_evaluable_date_count,
+       coverage_status, promotion_eligible, training_dispatched,
+       policy_version, verified_at, updated_at
+  FROM learning.active8_oof_forward_extension_coverage
+ WHERE cohort_id = $1
+   AND base_manifest_checksum = $2
+   AND coverage_status = 'verified'
+   AND promotion_eligible = 0
+   AND training_dispatched = 0
+   AND policy_version = $3
+   AND knowledge_cutoff_date <= $4
+   AND max_date <= $5
+ ORDER BY knowledge_cutoff_date DESC NULLS LAST,
+          verified_at DESC NULLS LAST,
+          extension_manifest_checksum DESC NULLS LAST,
+          artifact_kind ASC NULLS FIRST
+""".strip()
+
+ACTIVE8_OOF_PERSIST_FORWARD_COVERAGE_PG_SQL = f"""
+INSERT INTO learning.active8_oof_forward_extension_coverage (
+  cohort_id, extension_manifest_checksum, artifact_kind,
+  base_manifest_checksum, extension_manifest_path, knowledge_cutoff_date,
+  min_date, max_date, date_count, row_count, date_checksum,
+  expected_date_count, not_evaluable_date_count, date_eligibility_json,
+  coverage_status, promotion_eligible, training_dispatched, policy_version,
+  verified_at, updated_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 0, 0, $16,
+  CASE WHEN $17 = 'verified' THEN {_PG_NOW_UTC_EXPR} ELSE NULL END,
+  {_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (cohort_id, extension_manifest_checksum, artifact_kind)
+DO UPDATE SET
+  base_manifest_checksum = EXCLUDED.base_manifest_checksum,
+  extension_manifest_path = EXCLUDED.extension_manifest_path,
+  knowledge_cutoff_date = EXCLUDED.knowledge_cutoff_date,
+  min_date = EXCLUDED.min_date,
+  max_date = EXCLUDED.max_date,
+  date_count = EXCLUDED.date_count,
+  row_count = EXCLUDED.row_count,
+  date_checksum = EXCLUDED.date_checksum,
+  expected_date_count = EXCLUDED.expected_date_count,
+  not_evaluable_date_count = EXCLUDED.not_evaluable_date_count,
+  date_eligibility_json = EXCLUDED.date_eligibility_json,
+  coverage_status = EXCLUDED.coverage_status,
+  promotion_eligible = 0,
+  training_dispatched = 0,
+  policy_version = EXCLUDED.policy_version,
+  verified_at = EXCLUDED.verified_at,
+  updated_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+ACTIVE8_OOF_ARCHIVE_SHADOW_EVAL_PACKET_PG_SQL = f"""
+INSERT INTO learning.expected_return_shadow_evaluation_packets (
+  evaluation_id, identity_schema_version, subject_artifact_checksum,
+  evaluator_contract_checksum, business_date, cohort_id, base_manifest_checksum,
+  extension_manifest_checksum, model_name, model_version,
+  oof_min_date, oof_max_date, oof_date_count, oof_row_count,
+  quality_decision, policy_decision, validation_packet_json,
+  artifact_path, artifact_checksum, updated_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+  $11, $12, $13, $14, $15, 'shadow_only', $16, $17, $18, {_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (evaluation_id) DO UPDATE SET evaluation_id = NULL
+WHERE NOT (
+  learning.expected_return_shadow_evaluation_packets.identity_schema_version
+    IS NOT DISTINCT FROM EXCLUDED.identity_schema_version
+  AND learning.expected_return_shadow_evaluation_packets.subject_artifact_checksum
+    IS NOT DISTINCT FROM EXCLUDED.subject_artifact_checksum
+  AND learning.expected_return_shadow_evaluation_packets.evaluator_contract_checksum
+    IS NOT DISTINCT FROM EXCLUDED.evaluator_contract_checksum
+  AND learning.expected_return_shadow_evaluation_packets.artifact_checksum
+    IS NOT DISTINCT FROM EXCLUDED.artifact_checksum
+  AND learning.expected_return_shadow_evaluation_packets.artifact_path
+    IS NOT DISTINCT FROM EXCLUDED.artifact_path
+)
+""".strip()
+
+ACTIVE8_OOF_COHORT_EXISTING_PG_SQL = """
+SELECT status, artifact_manifest_checksum, prediction_storage_mode
+  FROM learning.active8_oof_cohorts
+ WHERE cohort_id = $1
+""".strip()
+
+ACTIVE8_OOF_COHORT_INSERT_PG_SQL = """
+INSERT INTO learning.active8_oof_cohorts (
+  cohort_id, generation_mode, status, target_semantic_version,
+  score_semantic_version, model_set_signature, expected_models,
+  expected_folds, artifact_manifest_path, artifact_manifest_checksum,
+  prediction_storage_mode, parent_cohort_id, parent_manifest_checksum
+) VALUES ($1, 'purged_oof', 'building', $2, $3, $4, 8, $5, $6, $7, $8, $9, $10)
+""".strip()
+
+ACTIVE8_OOF_PREDICTIONS_UPSERT_PG_SQL = """
+INSERT INTO learning.active8_oof_predictions (
+  cohort_id, fold_id, prediction_date, stock_id, symbol, market_segment,
+  model_name, raw_score, rank_score, target_return, label_known_date,
+  artifact_version, artifact_checksum, train_start, train_end, test_start,
+  test_end, target_semantic_version, score_semantic_version
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+ON CONFLICT (cohort_id, fold_id, prediction_date, symbol, market_segment, model_name)
+DO UPDATE SET
+  stock_id = EXCLUDED.stock_id,
+  raw_score = EXCLUDED.raw_score,
+  rank_score = EXCLUDED.rank_score,
+  target_return = EXCLUDED.target_return,
+  label_known_date = EXCLUDED.label_known_date,
+  artifact_version = EXCLUDED.artifact_version,
+  artifact_checksum = EXCLUDED.artifact_checksum,
+  train_start = EXCLUDED.train_start,
+  train_end = EXCLUDED.train_end,
+  test_start = EXCLUDED.test_start,
+  test_end = EXCLUDED.test_end,
+  target_semantic_version = EXCLUDED.target_semantic_version,
+  score_semantic_version = EXCLUDED.score_semantic_version
+""".strip()
+
+ACTIVE8_OOF_FOLD_ARTIFACTS_UPSERT_PG_SQL = """
+INSERT INTO learning.active8_oof_fold_artifacts (
+  cohort_id, fold_id, source_cohort_id, source_manifest_checksum,
+  model_name, artifact_path, artifact_checksum, artifact_rows,
+  prediction_dates, train_start, train_end, test_start, test_end,
+  target_semantic_version, score_semantic_version
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+ON CONFLICT (cohort_id, fold_id, model_name)
+DO UPDATE SET
+  source_cohort_id = EXCLUDED.source_cohort_id,
+  source_manifest_checksum = EXCLUDED.source_manifest_checksum,
+  artifact_path = EXCLUDED.artifact_path,
+  artifact_checksum = EXCLUDED.artifact_checksum,
+  artifact_rows = EXCLUDED.artifact_rows,
+  prediction_dates = EXCLUDED.prediction_dates,
+  train_start = EXCLUDED.train_start,
+  train_end = EXCLUDED.train_end,
+  test_start = EXCLUDED.test_start,
+  test_end = EXCLUDED.test_end,
+  target_semantic_version = EXCLUDED.target_semantic_version,
+  score_semantic_version = EXCLUDED.score_semantic_version
+""".strip()
+
+ACTIVE8_OOF_SNAPSHOTS_UPSERT_PG_SQL = """
+INSERT INTO learning.allocator_ev_oof_snapshots (
+  cohort_id, fold_id, snapshot_date, stock_id, symbol, market_segment,
+  forecast_data, score, score_components, alpha_context, alpha_allocation,
+  market_heat_expected_return, recommendation_lane, l4_model_version,
+  s12_source, s12_asof_date, label_known_date, model_set_signature,
+  target_semantic_version, generation_mode, source_manifest_checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'purged_oof', $20)
+ON CONFLICT (cohort_id, fold_id, snapshot_date, symbol, market_segment)
+DO UPDATE SET
+  stock_id = EXCLUDED.stock_id,
+  forecast_data = EXCLUDED.forecast_data,
+  score = EXCLUDED.score,
+  score_components = EXCLUDED.score_components,
+  alpha_context = EXCLUDED.alpha_context,
+  alpha_allocation = EXCLUDED.alpha_allocation,
+  market_heat_expected_return = EXCLUDED.market_heat_expected_return,
+  recommendation_lane = EXCLUDED.recommendation_lane,
+  l4_model_version = EXCLUDED.l4_model_version,
+  s12_source = EXCLUDED.s12_source,
+  s12_asof_date = EXCLUDED.s12_asof_date,
+  label_known_date = EXCLUDED.label_known_date,
+  model_set_signature = EXCLUDED.model_set_signature,
+  target_semantic_version = EXCLUDED.target_semantic_version,
+  generation_mode = EXCLUDED.generation_mode,
+  source_manifest_checksum = EXCLUDED.source_manifest_checksum
+""".strip()
+
+ACTIVE8_OOF_PERSISTED_INDEXES_READBACK_PG_SQL = """
+SELECT artifact_kind, artifact_path, artifact_checksum, row_count,
+       source_manifest_checksum
+  FROM learning.active8_oof_materialized_artifacts
+ WHERE cohort_id = $1
+""".strip()
+
+ACTIVE8_OOF_COHORT_COUNTS_PG_SQL = """
+SELECT
+  (SELECT COUNT(*)::bigint FROM learning.active8_oof_predictions WHERE cohort_id = $1) AS prediction_rows,
+  (SELECT COUNT(*)::bigint FROM learning.active8_oof_fold_artifacts WHERE cohort_id = $2) AS fold_artifact_rows,
+  (SELECT COUNT(*)::bigint FROM learning.allocator_ev_oof_snapshots WHERE cohort_id = $3) AS snapshot_rows,
+  (SELECT COUNT(*)::bigint FROM learning.l4_oof_predictions WHERE cohort_id = $4) AS l4_prediction_rows,
+  (SELECT COUNT(*)::bigint FROM learning.active8_oof_materialized_artifacts WHERE cohort_id = $5) AS materialized_artifact_rows,
+  (SELECT COALESCE(SUM(row_count), 0)::bigint FROM learning.active8_oof_materialized_artifacts
+    WHERE cohort_id = $6 AND artifact_kind = 'allocator_ev_snapshots') AS indexed_snapshot_rows,
+  (SELECT COALESCE(SUM(row_count), 0)::bigint FROM learning.active8_oof_materialized_artifacts
+    WHERE cohort_id = $7 AND artifact_kind = 'l4_predictions') AS indexed_l4_prediction_rows
+""".strip()
+
+ACTIVE8_OOF_COHORT_UPDATE_REFRESH_PG_SQL = f"""
+UPDATE learning.active8_oof_cohorts
+   SET prediction_rows = $1,
+       prediction_dates = $2,
+       updated_at = {_PG_NOW_UTC_EXPR}
+ WHERE cohort_id = $3
+   AND status = 'ready'
+""".strip()
+
+ACTIVE8_OOF_COHORT_MARK_READY_PG_SQL = f"""
+UPDATE learning.active8_oof_cohorts
+   SET status = 'ready',
+       completed_folds = expected_folds,
+       prediction_rows = $1,
+       prediction_dates = $2,
+       ready_at = {_PG_NOW_UTC_EXPR},
+       updated_at = {_PG_NOW_UTC_EXPR}
+ WHERE cohort_id = $3
+   AND status = 'building'
+""".strip()

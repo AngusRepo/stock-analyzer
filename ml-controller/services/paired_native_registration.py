@@ -284,3 +284,18 @@ def register_allocation_pair(*, snapshot_id: str, query, writer, domain_queries:
         packet['commission_contract'] = runtime['commission_contract']
     return freeze_snapshot(signal_date=signal_date, source_run_id=source_run_id, snapshot_kind='execution_pair',
                            content=packet, query=query, writer=writer, now=clock)
+
+
+# Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants for the 2 real
+# D1/Cloud SQL queries in `register_allocation_pair` (`query(...)` on learning domain and
+# `domain_queries['market'](...)` on market domain; additive only, D1 runtime untouched).
+# NOTE: The 5 `store.db.execute(...)` queries inside `register_allocation_pair` operate
+# exclusively on the local in-memory SQLite `PrivatePaperStore` sandbox and are therefore
+# `local_sqlite_exempt` (SPEC Rule #3 / PG010: never translated to PG SQL).
+PG_PAIRED_NATIVE_REGISTRATION_EXISTS_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+
+PG_PAIRED_NATIVE_INITIAL_MARK_SQL = (
+    "SELECT close FROM market.stock_prices WHERE stock_id = $1 AND date = $2"
+)

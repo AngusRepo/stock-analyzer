@@ -366,3 +366,17 @@ def callback_summary(result):
         # R33 coverage gaps (unscored pool names) sit beside its evaluation-only blocker.
         'coverage_blocker_counts':dict(Counter(r['coverage_blocker'] for r in result.get('items',[])
             if r.get('coverage_blocker')))}
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+# Explicit column list avoids PG legacy_rowid mismatch against SQLite SELECT *.
+L4_FORWARD_REFRESH_MANIFESTS_PG_SQL = """
+SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+       part_count, prospective, snapshot_kind, parent_snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_kind = $1
+   AND signal_date >= $2
+   AND signal_date <= $3
+ ORDER BY signal_date ASC, snapshot_id ASC
+""".strip()

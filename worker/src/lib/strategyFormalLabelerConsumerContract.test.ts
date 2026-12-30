@@ -159,7 +159,12 @@ assert.equal(
   'route eligibility must bind every matrix count to the same immutable reference contract as its run',
 )
 assert.equal(sources.eligibility.match(/(?:FROM|JOIN) strategy_label_matrix_v4\b/g)?.length, 1)
-assert.equal(sources.eligibility.match(/COALESCE\(MAX\(c\.\w+\), 0\)/g)?.length, 4)
+// The file also holds the PG-native counterpart (Card #954): each dialect keeps its own four counts.
+const eligibilityDialects = sources.eligibility.split('Card #954')
+assert.equal(eligibilityDialects.length, 2)
+for (const dialect of eligibilityDialects) {
+  assert.equal(dialect.match(/COALESCE\(MAX\(c\.\w+\), 0\)/g)?.length, 4)
+}
 
 const maturityConsumer = sources.maturity.slice(sources.maturity.indexOf('export async function buildPipelineDecisionMaturityPacket'))
 assert(

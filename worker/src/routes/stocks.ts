@@ -405,4 +405,83 @@ async function fetchAndStoreYahoo(db: D1Database, stock: any): Promise<number> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// PG-native SQL constants & builders (Card #955 Batch `955-b4`, Phase 1 —
+// additive only; NOT wired into live execution).
+//
+// Shared writers across batches (Phase 2 cutover preconditions):
+//   - `core.stocks` watchlist writes (`POST /`, `DELETE /:id`): share
+//     `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))`
+//     under `SET LOCAL lock_timeout = '5s'` with `worker/src/lib/marketScreener.ts`
+//     (PR #936 CR r1 S4), plus standalone `ORDER BY id ASC FOR UPDATE` row locks.
+//     Other shared `core.stocks` writers: `ml-controller/services/finlab_canonical_materializer.py`
+//     (Batch `955-b4`), `worker/src/lib/finlabTaxonomy.ts`, `worker/src/lib/screenerSeedQuality.ts`
+//     (PR #902), `tools/repair_finlab_taxonomy_owner.py` (PR #902).
+// ---------------------------------------------------------------------------
+
+export const STOCKS_ROUTE_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+export const STOCKS_ROUTE_WATCHLIST_ADVISORY_LOCK_PG_SQL =
+  `SELECT pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))`
+export const STOCKS_ROUTE_LOCK_BY_SYMBOL_PG_SQL =
+  `SELECT id, in_current_watchlist FROM core.stocks WHERE symbol = $1 ORDER BY id ASC FOR UPDATE`
+export const STOCKS_ROUTE_LOCK_BY_ID_PG_SQL =
+  `SELECT id FROM core.stocks WHERE id = $1 ORDER BY id ASC FOR UPDATE`
+
+export const STOCKS_SEARCH_PG_SQL =
+  `SELECT * FROM core.stocks WHERE (symbol ILIKE $1 OR name ILIKE $2) ORDER BY in_current_watchlist DESC NULLS LAST, symbol ASC LIMIT $3`
+
+export function buildStocksBySymbolsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const ph = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
+  return `SELECT id, symbol FROM core.stocks WHERE symbol IN (${ph}) ORDER BY symbol ASC`
+}
+
+export function buildDailyBarsPricesPgSql(stockCount: number): string {
+  if (!Number.isInteger(stockCount) || stockCount <= 0) {
+    throw new Error('stockCount must be a positive integer')
+  }
+  const ph = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(',')
+  return `SELECT stock_id, date, open, high, low, close FROM market.stock_prices WHERE stock_id IN (${ph}) AND date >= $${stockCount + 1} ORDER BY stock_id ASC, date ASC`
+}
+
+export const STOCKS_FIND_BY_SYMBOL_PG_SQL =
+  `SELECT id, in_current_watchlist FROM core.stocks WHERE symbol = $1`
+
+export const STOCKS_ACTIVATE_WATCHLIST_PG_SQL =
+  `UPDATE core.stocks SET in_current_watchlist = 1, name = $1, sector = $2 WHERE id = $3`
+
+export const STOCKS_BY_ID_PG_SQL =
+  `SELECT * FROM core.stocks WHERE id = $1`
+
+export const STOCKS_INSERT_RETURNING_ID_PG_SQL =
+  `INSERT INTO core.stocks (symbol, name, market, sector) VALUES ($1, $2, $3, $4) RETURNING id`
+
+export const STOCKS_DEACTIVATE_WATCHLIST_PG_SQL =
+  `UPDATE core.stocks SET in_current_watchlist = 0 WHERE id = $1`
+
+export const STOCK_PRICES_SINCE_PG_SQL =
+  `SELECT * FROM market.stock_prices WHERE stock_id = $1 AND date >= $2 ORDER BY date ASC`
+
+export const STOCK_IDENTITY_BY_ID_PG_SQL =
+  `SELECT id, symbol FROM core.stocks WHERE id = $1`
+
+export const CARD_CHIP_LATEST_PG_SQL =
+  `SELECT symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell, trust_net, dealer_buy, dealer_sell, dealer_net FROM market.chip_data WHERE symbol = $1 AND date <= $2 ORDER BY date DESC LIMIT 1`
+
+export const CARD_BROKER_RANK_TABLE_EXISTS_PG_SQL =
+  `SELECT tablename AS name FROM pg_catalog.pg_tables WHERE schemaname = 'market' AND tablename = 'canonical_broker_rank_daily' LIMIT 1`
+
+// Deterministic tie-breaker `legacy_rowid ASC` matches SQLite `idx_canonical_broker_flow_symbol(stock_id, date DESC)`.
+export const CARD_BROKER_FLOW_LATEST_PG_SQL =
+  `SELECT stock_id, date, market_segment, buy_shares, sell_shares, net_shares, dominant_net_shares, gross_imbalance_shares, estimated_amount, broker_count, concentration, source FROM market.canonical_broker_flow_daily WHERE stock_id = $1 AND date <= $2 ORDER BY date DESC, legacy_rowid ASC LIMIT 1`
+
+// Deterministic tie-breaker `legacy_rowid ASC` matches SQLite `idx_canonical_broker_rank_symbol(stock_id, date DESC)` + temp B-tree order.
+export const CARD_BROKER_RANK_DAY_PG_SQL =
+  `SELECT stock_id, date, market_segment, rank_side, rank_no, broker_code, broker_name, buy_lots, sell_lots, net_lots, source FROM market.canonical_broker_rank_daily WHERE stock_id = $1 AND date = $2 AND rank_side IN ('buy', 'sell') ORDER BY rank_side ASC, rank_no ASC, legacy_rowid ASC`
+
+export const YAHOO_STOCK_PRICES_INSERT_PG_SQL =
+  `INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, volume) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (stock_id, date) DO NOTHING`
+
 export { stocks }

@@ -722,3 +722,143 @@ export async function recordProductionOverride(
   })
   return { audit_id: auditId }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL, schema verification & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.parameter_candidate_registry`,
+// `learning.parameter_candidate_evidence`, and `learning.parameter_candidate_events`:
+//   - worker/src/lib/parameterCandidateRegistry.ts (954-b5):
+//     PARAMETER_CANDIDATE_REGISTRY_UPSERT_PG_SQL, PARAMETER_CANDIDATE_EVIDENCE_INSERT_PG_SQL,
+//     PARAMETER_CANDIDATE_REGISTRY_UPDATE_EVIDENCE_PG_SQL, PARAMETER_CANDIDATE_MARK_PROMOTED_PG_SQL,
+//     PARAMETER_CANDIDATE_EVENT_INSERT_PG_SQL
+//   - ml-controller/routers/config_pool.py (954-b6)
+//   - worker/src/lib/gaProductionShadow.ts (954-b6)
+//
+// Transaction lock sequence for `recordParameterCandidateEvidence` / state mutations (READ COMMITTED):
+//   1. PARAMETER_CANDIDATE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. PARAMETER_CANDIDATE_ADVISORY_LOCK_PG_SQL (`learning:parameter_candidate:<candidate_id>`)
+//   3. PARAMETER_CANDIDATE_ROW_LOCK_REGISTRY_PG_SQL (`SELECT candidate_id ... FOR UPDATE`)
+//   4. PARAMETER_CANDIDATE_EVIDENCE_INSERT_PG_SQL,
+//      PARAMETER_CANDIDATE_REGISTRY_UPDATE_EVIDENCE_PG_SQL,
+//      PARAMETER_CANDIDATE_EVENT_INSERT_PG_SQL
+//
+// On PostgreSQL, `learning` domain DDL (`build_pg_ddl.py`) owns all 3 parameter_candidate_*
+// tables; runtime code NEVER executes `CREATE TABLE IF NOT EXISTS`.
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const PARAMETER_CANDIDATE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PARAMETER_CANDIDATE_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))"
+
+export const PARAMETER_CANDIDATE_ROW_LOCK_REGISTRY_PG_SQL = `
+SELECT candidate_id
+  FROM learning.parameter_candidate_registry
+ WHERE candidate_id = $1
+ ORDER BY candidate_id ASC
+   FOR UPDATE
+`.trim()
+
+export const PARAMETER_CANDIDATE_VERIFY_PG_SCHEMA_SQL = `
+SELECT c.relname AS table_name
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'learning'
+   AND c.relkind IN ('r', 'p')
+   AND c.relname IN (
+     'parameter_candidate_registry',
+     'parameter_candidate_evidence',
+     'parameter_candidate_events'
+   )
+ ORDER BY c.relname ASC
+`.trim()
+
+export async function ensureParameterCandidateTablesPg(
+  queryPg: <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>,
+): Promise<string[]> {
+  const expected = [
+    'parameter_candidate_events',
+    'parameter_candidate_evidence',
+    'parameter_candidate_registry',
+  ]
+  const rows = await queryPg<{ table_name?: string }>(PARAMETER_CANDIDATE_VERIFY_PG_SCHEMA_SQL, [])
+  const found = rows.map((row) => String(row.table_name ?? '')).sort()
+  if (JSON.stringify(found) !== JSON.stringify(expected)) {
+    throw new Error(`parameter_candidate_pg_schema_missing:${found.join(',')}`)
+  }
+  return found
+}
+
+export const PARAMETER_CANDIDATE_EVENT_INSERT_PG_SQL = `
+INSERT INTO learning.parameter_candidate_events (candidate_id, event_type, detail_json)
+VALUES ($1, $2, $3)
+`.trim()
+
+export const PARAMETER_CANDIDATE_REGISTRY_UPSERT_PG_SQL = `
+INSERT INTO learning.parameter_candidate_registry
+  (candidate_id, source, config_hash, sandbox_id, cadence, run_id, status, metadata_json, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ${PG_NOW_UTC_EXPR})
+ON CONFLICT (candidate_id) DO UPDATE SET
+  source = EXCLUDED.source,
+  config_hash = COALESCE(EXCLUDED.config_hash, learning.parameter_candidate_registry.config_hash),
+  sandbox_id = COALESCE(EXCLUDED.sandbox_id, learning.parameter_candidate_registry.sandbox_id),
+  cadence = COALESCE(EXCLUDED.cadence, learning.parameter_candidate_registry.cadence),
+  run_id = COALESCE(EXCLUDED.run_id, learning.parameter_candidate_registry.run_id),
+  status = CASE
+    WHEN learning.parameter_candidate_registry.sandbox_id = EXCLUDED.sandbox_id
+     AND learning.parameter_candidate_registry.config_hash = EXCLUDED.config_hash
+    THEN learning.parameter_candidate_registry.status ELSE EXCLUDED.status END,
+  metadata_json = EXCLUDED.metadata_json,
+  updated_at = ${PG_NOW_UTC_EXPR}
+`.trim()
+
+export const PARAMETER_CANDIDATE_STATUS_BY_ID_PG_SQL = `
+SELECT status
+  FROM learning.parameter_candidate_registry
+ WHERE candidate_id = $1
+`.trim()
+
+export const PARAMETER_CANDIDATE_EVIDENCE_INSERT_PG_SQL = `
+INSERT INTO learning.parameter_candidate_evidence
+  (candidate_id, evidence_type, decision, evidence_json, promotion_packet_id)
+VALUES (
+  (SELECT candidate_id
+     FROM learning.parameter_candidate_registry
+    WHERE candidate_id = $1
+      AND status = $2
+      AND latest_evidence_json IS NOT DISTINCT FROM $3
+      AND promotion_packet_id IS NOT DISTINCT FROM $4),
+  $5, $6, $7, $8
+)
+`.trim()
+
+export const PARAMETER_CANDIDATE_REGISTRY_UPDATE_EVIDENCE_PG_SQL = `
+UPDATE learning.parameter_candidate_registry
+   SET status = $1,
+       latest_evidence_json = $2,
+       promotion_packet_id = $3,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE candidate_id = $4
+`.trim()
+
+export const PARAMETER_CANDIDATE_LATEST_ROW_PG_SQL = `
+SELECT candidate_id, status, latest_evidence_json, promotion_packet_id
+  FROM learning.parameter_candidate_registry
+ WHERE candidate_id = $1
+`.trim()
+
+export const PARAMETER_CANDIDATE_BY_PROMOTION_PACKET_PG_SQL = `
+SELECT candidate_id, status, latest_evidence_json, promotion_packet_id
+  FROM learning.parameter_candidate_registry
+ WHERE promotion_packet_id = $1
+`.trim()
+
+export const PARAMETER_CANDIDATE_MARK_PROMOTED_PG_SQL = `
+UPDATE learning.parameter_candidate_registry
+   SET status = 'PROD_ACTIVE',
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE candidate_id = $1
+   AND promotion_packet_id = $2
+   AND status = 'PROMOTION_READY'
+`.trim()

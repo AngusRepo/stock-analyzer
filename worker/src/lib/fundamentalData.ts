@@ -319,3 +319,55 @@ export function toLlmFinancialContext(row: FundamentalSnapshot | null | undefine
     revenueGrowth: revenueGrowthPct == null ? null : revenueGrowthPct / 100,
   }
 }
+
+// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+const FUNDAMENTAL_CANONICAL_FEATURES_BASE_PG_SQL =
+  'SELECT period, gross_margin, operating_margin, roe, eps, pe, pb, ' +
+  'dividend_yield, debt_ratio, current_ratio, operating_cash_flow, ' +
+  'roa, free_cash_flow, capital_amount, common_stock_capital, ' +
+  'preferred_stock_capital, total_assets, total_liabilities, ' +
+  'equity_parent, source, available_date, as_of_date ' +
+  'FROM market.canonical_fundamental_features ' +
+  'WHERE stock_id = $1'
+
+export const FUNDAMENTAL_CANONICAL_FEATURES_PG_SQL =
+  FUNDAMENTAL_CANONICAL_FEATURES_BASE_PG_SQL +
+  ' ORDER BY available_date DESC, period DESC, as_of_date DESC LIMIT 180'
+
+export const FUNDAMENTAL_CANONICAL_FEATURES_AS_OF_PG_SQL =
+  FUNDAMENTAL_CANONICAL_FEATURES_BASE_PG_SQL +
+  ' AND available_date <= $2 AND as_of_date <= $3 ' +
+  'ORDER BY available_date DESC, period DESC, as_of_date DESC LIMIT 180'
+
+export const FUNDAMENTAL_LOAD_STOCK_SYMBOL_PG_SQL =
+  'SELECT id, symbol FROM core.stocks WHERE id = $1'
+
+const FUNDAMENTAL_CANONICAL_REVENUE_BASE_PG_SQL =
+  'SELECT revenue_month AS date, revenue, mom AS revenue_mom, yoy AS revenue_yoy, ' +
+  'source, as_of_date ' +
+  'FROM market.canonical_revenue_monthly ' +
+  'WHERE stock_id = $1'
+
+export const FUNDAMENTAL_CANONICAL_REVENUE_PG_SQL =
+  FUNDAMENTAL_CANONICAL_REVENUE_BASE_PG_SQL +
+  ' ORDER BY revenue_month DESC, as_of_date DESC LIMIT $2'
+
+export const FUNDAMENTAL_CANONICAL_REVENUE_AS_OF_PG_SQL =
+  FUNDAMENTAL_CANONICAL_REVENUE_BASE_PG_SQL +
+  ' AND revenue_month <= $2 ' +
+  'ORDER BY revenue_month DESC, as_of_date DESC LIMIT $3'
+
+export const FUNDAMENTAL_FINANCIALS_ROWS_PG_SQL =
+  'SELECT id, stock_id, period, period_type, revenue, revenue_growth_yoy, eps, roe, pe, pb, ' +
+  'dividend_yield, dividend_per_share, book_value_per_share, price_at_record, created_at, ' +
+  'operating_income, net_income, total_assets, total_liabilities ' +
+  'FROM market.financials WHERE stock_id = $1 ORDER BY period DESC LIMIT $2'
+
+export const FUNDAMENTAL_EPS_TREND_PG_SQL =
+  "SELECT period, eps FROM market.financials " +
+  "WHERE stock_id = $1 AND eps IS NOT NULL AND period LIKE '%Q%' " +
+  'ORDER BY period DESC LIMIT 4'
+
+export const FUNDAMENTAL_STOCK_PROFILE_SUMMARY_PG_SQL =
+  'SELECT financials_summary FROM market.stock_profiles WHERE symbol = $1 LIMIT 1'

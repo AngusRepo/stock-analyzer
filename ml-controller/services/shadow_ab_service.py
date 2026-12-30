@@ -162,3 +162,32 @@ def load_shadow_ab_by_model(lookback_days: int = 90) -> dict[str, dict[str, Any]
         min_ic_lift=_env_float("PROMOTION_MIN_SHADOW_IC_LIFT", 0.0),
         min_challenger_ic=_env_float("PROMOTION_MIN_SHADOW_CHALLENGER_IC", 0.0),
     )
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+def build_shadow_ab_predictions_pg_sql(shadow_models: tuple[str, ...] | list[str]) -> str:
+    models = tuple(str(m).strip() for m in shadow_models if str(m).strip())
+    if not models:
+        raise ValueError("shadow_ab_models_empty")
+    for m in models:
+        if "'" in m or ";" in m or "--" in m:
+            raise ValueError(f"shadow_ab_model_name_invalid:{m}")
+    alpha_csv = ",".join(f"'{m}'" for m in models)
+    challenger_csv = ",".join(f"'{m}::challenger'" for m in models)
+    return (
+        "SELECT stock_id,\n"
+        "       prediction_date AS sample_date,\n"
+        "       model_name,\n"
+        "       direction_accuracy,\n"
+        "       actual_return_pct\n"
+        "  FROM learning.predictions\n"
+        " WHERE verified_at IS NOT NULL\n"
+        "   AND actual_return_pct IS NOT NULL\n"
+        "   AND direction_accuracy IS NOT NULL\n"
+        "   AND prediction_date >= substr(sv_compat.sqlite_datetime(to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $1), 1, 10)\n"
+        "   AND (\n"
+        f"     model_name IN ({challenger_csv})\n"
+        f"     OR model_name IN ({alpha_csv})\n"
+        "   )"
+    )

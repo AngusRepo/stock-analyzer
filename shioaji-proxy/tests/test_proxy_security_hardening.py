@@ -251,10 +251,11 @@ def test_structural_router_auth_guard_covers_every_route_except_health(
         "/orderbook/{symbol}",
         "/orderbooks",
         "/orderbook/watchlist",
+        "/orderbook/unwatch",
         "/twse-chips",
         "/tpex-chips",
     }
-    assert len(protected_routes) == 15
+    assert len(protected_routes) == 16
     assert {route.path for route in protected_routes} == expected_protected_paths
 
     for route in protected_routes:
@@ -279,6 +280,7 @@ def test_structural_router_auth_guard_covers_every_route_except_health(
         ("GET", "/orderbook/2330", None),
         ("POST", "/orderbooks", {"symbols": ["2330"]}),
         ("POST", "/orderbook/watchlist", {"symbols": ["2330"]}),
+        ("POST", "/orderbook/unwatch", {"symbols": ["2330"]}),
         ("POST", "/twse-chips", {"date": "2026-12-11"}),
         ("POST", "/tpex-chips", {"date": "2026-12-11"}),
     ]

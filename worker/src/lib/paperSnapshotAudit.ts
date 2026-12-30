@@ -284,3 +284,38 @@ export async function reconcilePaperNavCashFlow(
     return null
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_SNAPSHOT_AUDIT_NEGATIVE_SELLS_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS cnt FROM paper.paper_orders WHERE account_id = $1 AND side = 'sell' AND total_cost < 0"
+
+export const PAPER_SNAPSHOT_AUDIT_INVALID_SETTLEMENT_ORDER_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS cnt FROM paper.paper_settlements WHERE account_id = $1 AND (order_id IS NULL OR order_id <= 0)'
+
+export const PAPER_SNAPSHOT_AUDIT_NONPOSITIVE_SETTLEMENT_AMOUNT_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS cnt FROM paper.paper_settlements WHERE account_id = $1 AND amount <= 0'
+
+export const PAPER_SNAPSHOT_AUDIT_INVALID_POSITIONS_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS cnt FROM paper.paper_positions WHERE account_id = $1 AND (shares <= 0 OR avg_cost <= 0)'
+
+export const PAPER_SNAPSHOT_AUDIT_NAV_SETTLEMENT_FLOWS_PG_SQL =
+  'SELECT s.side AS side, s.amount AS amount, s.symbol AS symbol, o.shares AS shares ' +
+  'FROM paper.paper_settlements s ' +
+  'LEFT JOIN paper.paper_orders o ON o.id = s.order_id AND o.account_id = s.account_id ' +
+  'WHERE s.account_id = $1 AND s.trade_date > $2 AND s.trade_date <= $3'
+
+export const PAPER_SNAPSHOT_AUDIT_NAV_CORPORATE_FLOWS_PG_SQL =
+  'SELECT symbol, kind, cash_due, whole_shares_due ' +
+  'FROM paper.paper_corporate_entitlements_v1 ' +
+  "WHERE account_id = $1 AND settled = 1 AND kind IN ('cash', 'stock') " +
+  "AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(settled_at, '+8 hours')) > $2 " +
+  "AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(settled_at, '+8 hours')) <= $3"
+
+export const PAPER_SNAPSHOT_AUDIT_NAV_CONVERSION_EVENTS_PG_SQL =
+  'SELECT symbol, detail_json FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'corporate_share_conversion' AND trade_date > $2 AND trade_date <= $3"
+
+export const PAPER_SNAPSHOT_AUDIT_PREV_VERIFIED_MARK_PG_SQL =
+  'SELECT trade_date, detail_json FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'snapshot_audit' AND status = 'verified' " +
+  "AND reason = 'dated_marks_complete' AND trade_date < $2 ORDER BY trade_date DESC, id DESC LIMIT 1"

@@ -2072,3 +2072,14 @@ def receipt_inputs(*, manifest: dict, oof: pl.DataFrame, attestations: dict, poo
                 oof_rows=oof.height, oof_sha256=sha.hexdigest(), attestations_sha256=checksum(attestations),
                 challenger_rows_read=challenger_rows_read, challenger_rows_dropped=challenger_rows_dropped,
                 pool=pool_receipt, gate_cost=gate_cost)
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+R33_SERVING_SNAPSHOT_PG_SQL = """
+SELECT p.artifact_id, a.cohort_id, a.training_run_id, a.state,
+       sv_compat.json_extract(a.payload_json, '$.model_order') AS model_order
+  FROM learning.active8_ensemble_pointer_v1 p
+  JOIN learning.active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id
+ WHERE p.singleton_id = 1
+""".strip()

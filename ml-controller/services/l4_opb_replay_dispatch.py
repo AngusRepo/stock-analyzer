@@ -509,3 +509,37 @@ def write_run_receipt(learning, *, business_date, execution_id, result, warm=Non
         else:
             raise
     return record
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Single-row idempotent PK insert (`ON CONFLICT (business_date, execution_id) DO NOTHING`);
+# sole writer to `learning.l4_opb_arm_replay_runs_v1`.
+
+L4_OPB_REPLAY_ALLOWED_RECEIPT_COLUMNS_PG: frozenset[str] = frozenset(
+    RUN_COLUMNS + ("warm_start_json", "context_identity")
+)
+
+L4_OPB_REPLAY_PRIOR_EXECUTIONS_BY_CONTEXT_PG_SQL = """
+SELECT COUNT(*) AS n
+  FROM learning.l4_opb_arm_replay_runs_v1
+ WHERE business_date = $1
+   AND context_identity = $2
+""".strip()
+
+L4_OPB_REPLAY_PRIOR_EXECUTIONS_BY_DATE_PG_SQL = """
+SELECT COUNT(*) AS n
+  FROM learning.l4_opb_arm_replay_runs_v1
+ WHERE business_date = $1
+""".strip()
+
+
+def build_opb_replay_run_receipt_insert_pg_sql(columns: tuple[str, ...] | list[str]) -> str:
+    cols = tuple(columns)
+    if not cols or set(cols) - L4_OPB_REPLAY_ALLOWED_RECEIPT_COLUMNS_PG:
+        raise ValueError(f"opb_replay_receipt_invalid_columns:{cols}")
+    placeholders = ", ".join(f"${i}" for i in range(1, len(cols) + 1))
+    return (
+        f"INSERT INTO learning.l4_opb_arm_replay_runs_v1 ({', '.join(cols)}) "
+        f"VALUES ({placeholders}) "
+        "ON CONFLICT (business_date, execution_id) DO NOTHING"
+    )

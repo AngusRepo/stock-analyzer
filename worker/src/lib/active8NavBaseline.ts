@@ -77,3 +77,106 @@ export async function readCommittedNavBaseline(db: D1Database, env: Bindings | u
     .bind(...params).first()
   return fence
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+const PG_AUTHORITY_TABLE_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  active8_ensemble_pointer_v1: [
+    'singleton_id', 'artifact_id', 'cohort_id', 'payload_checksum',
+    'base_artifact_set_checksum', 'promoted_at', 'promotion_reason', 'promotion_evidence_json',
+  ],
+  active8_ensemble_artifacts_v1: [
+    'artifact_id', 'cohort_id', 'training_run_id', 'knowledge_cutoff_date', 'schema_version',
+    'payload_json', 'payload_checksum', 'base_artifact_set_checksum', 'validation_decision',
+    'validation_json', 'archive_uri', 'state', 'production_effect', 'created_at', 'updated_at',
+  ],
+  model_artifact_registry: [
+    'artifact_id', 'model_name', 'version', 'candidate_type', 'state', 'artifact_path',
+    'metadata_path', 'training_run_id', 'training_manifest_path', 'trained_from_snapshot',
+    'evaluation_baseline_version', 'final_compared_to', 'feature_policy_version', 'checksum',
+    'source_run_date', 'is_monthly', 'offline_gate_status', 'offline_gate_decision',
+    'offline_gate_failed_gates', 'offline_evidence_json', 'live_gate_status', 'live_evidence_json',
+    'promotion_decision', 'approval_state', 'created_at', 'updated_at',
+  ],
+  model_champion_pointers: [
+    'model_name', 'champion_version', 'champion_artifact_id', 'rollback_version',
+    'rollback_artifact_id', 'promoted_at', 'promotion_reason', 'promotion_evidence_json', 'updated_at',
+  ],
+  model_champion_history: [
+    'event_id', 'model_name', 'version', 'artifact_id', 'effective_at', 'retired_at',
+    'source', 'evidence_grade', 'evidence_json', 'created_at',
+  ],
+  paired_nav_review_records_v1: [
+    'record_id', 'record_kind', 'protocol_id', 'family_id', 'review_id',
+    'as_of_date', 'payload_checksum', 'part_count', 'created_at',
+  ],
+  paired_nav_review_parts_v1: ['record_id', 'part_no', 'payload_text'],
+  paired_nav_frozen_manifests_v1: [
+    'snapshot_id', 'signal_date', 'source_run_id', 'frozen_at', 'payload_checksum',
+    'part_count', 'prospective', 'snapshot_kind', 'parent_snapshot_id',
+  ],
+  paired_nav_frozen_parts_v1: ['snapshot_id', 'part_no', 'payload_text'],
+  paired_nav_cold_objects_v1: [
+    'snapshot_id', 'payload_checksum', 'object_key', 'payload_bytes', 'original_part_count',
+    'view_kind', 'view_checksum', 'view_part_count', 'verified_at', 'retain_until',
+  ],
+}
+
+export const ACTIVE8_NAV_BASELINE_FROZEN_MANIFESTS_PG_SQL =
+  `SELECT ${PG_AUTHORITY_TABLE_COLUMNS.paired_nav_frozen_manifests_v1.join(', ')} FROM learning.paired_nav_frozen_manifests_v1`
+
+export function buildCommittedNavBaselineAnchorPgSql(
+  d1AnchorSql: string,
+  paramOffset = 0,
+): { pgSql: string; paramCount: number } {
+  const match = /^SELECT (\*|part_no,payload_text) FROM ([a-z0-9_]+)(.*)$/.exec(d1AnchorSql)
+  const predicate = /^(?: WHERE (?:singleton_id=1|(?:artifact_id|record_id|snapshot_id)=\?|(?:retired_at IS NULL AND )?(?:artifact_id|model_name) IN \(\?(?:,\?)*\)))?(?: ORDER BY part_no)?$/
+  if (!match || !PG_AUTHORITY_TABLE_COLUMNS[match[2]] || !predicate.test(match[3])) {
+    throw new Error('nav_promotion_committed_ml_source_unverified')
+  }
+  const cols = match[1] === '*'
+    ? PG_AUTHORITY_TABLE_COLUMNS[match[2]].join(', ')
+    : 'part_no, payload_text'
+  let idx = paramOffset
+  const pgTail = match[3].replace(/\?/g, () => `$${++idx}`)
+  return {
+    pgSql: `SELECT ${cols} FROM learning.${match[2]}${pgTail}`,
+    paramCount: idx - paramOffset,
+  }
+}
+
+export function buildCommittedNavBaselineFenceGuardPgSql(
+  anchors: ReadonlyArray<{ sql: string; rowCount: number; columns?: readonly string[] }>,
+): { pgSql: string; totalParams: number } {
+  if (!anchors.length) throw new Error('nav_promotion_committed_ml_source_unverified')
+  const conditions: string[] = []
+  let idx = 0
+  for (const anchor of anchors) {
+    const countAnchor = buildCommittedNavBaselineAnchorPgSql(anchor.sql, idx)
+    idx += countAnchor.paramCount
+    conditions.push(`(SELECT COUNT(*) FROM (${countAnchor.pgSql}) AS _cnt) = ${anchor.rowCount}`)
+    if (anchor.rowCount > 0) {
+      const cols = [...(anchor.columns ?? [])].sort()
+      if (!cols.length || cols.some((k) => !/^[a-z][a-z0-9_]*$/.test(k))) {
+        throw new Error('nav_promotion_committed_ml_source_unverified')
+      }
+      const jsonParam = `$${++idx}`
+      const memberAnchor = buildCommittedNavBaselineAnchorPgSql(anchor.sql, idx)
+      idx += memberAnchor.paramCount
+      const cmp = cols
+        .map((k) => `(to_jsonb(s) -> '${k}') IS NOT DISTINCT FROM COALESCE(e.value -> '${k}', 'null'::jsonb)`)
+        .join(' AND ')
+      conditions.push(
+        `NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${jsonParam}::text::jsonb) AS e(value) ` +
+        `WHERE NOT EXISTS (SELECT 1 FROM (${memberAnchor.pgSql}) AS s WHERE ${cmp}))`,
+      )
+    }
+  }
+  return {
+    pgSql:
+      `SELECT CASE WHEN ${conditions.join(' AND ')} THEN 1 ` +
+      `ELSE CAST(('nav_promotion_committed_ml_source_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) ` +
+      'END AS baseline_stable',
+    totalParams: idx,
+  }
+}

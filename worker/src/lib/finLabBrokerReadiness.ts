@@ -1,4 +1,22 @@
 /** Require complete target-session broker data before the evening selection chain. */
+
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared tables: market.canonical_broker_flow_daily, market.canonical_broker_rank_daily (read-only).
+export const BROKER_DAILY_READINESS_PG_SQL_BY_TABLE = {
+  canonical_broker_flow_daily:
+    `SELECT COUNT(DISTINCT stock_id) AS count FROM market.canonical_broker_flow_daily WHERE date = $1 AND as_of_date BETWEEN $2 AND $3 AND source = 'finlab.broker_transactions' AND market_segment = 'LISTED_OTC'`,
+  canonical_broker_rank_daily:
+    `SELECT COUNT(DISTINCT stock_id) AS count FROM market.canonical_broker_rank_daily WHERE date = $1 AND as_of_date BETWEEN $2 AND $3 AND source = 'finlab.broker_transactions' AND market_segment = 'LISTED_OTC'`,
+} as const
+
+export function buildBrokerDailyReadinessPgSql(
+  table: 'canonical_broker_flow_daily' | 'canonical_broker_rank_daily',
+): string {
+  const sql = BROKER_DAILY_READINESS_PG_SQL_BY_TABLE[table]
+  if (!sql) throw new Error(`broker_readiness_pg_table_not_allowed:${table}`)
+  return sql
+}
+
 export async function brokerDailyReadiness(
   market: D1Database,
   targetDate: string,

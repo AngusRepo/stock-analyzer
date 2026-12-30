@@ -8,7 +8,7 @@
       "writes_learning_at_runtime_confidence": "inferred_static_only",
       "confidence_label_zh": "【推論】靜態 AST 與掛載範圍 import/call-graph closure 顯示 0 條可達 learning D1 寫入路徑；非執行期強制權限隔離。",
       "ml_service_direct_sql_dml_hits": [],
-      "mounted_scope_closure_files_count": 555,
+      "mounted_scope_closure_files_count": 556,
       "mounted_scope_reachable_writer_files_count": 23,
       "mounted_scope_reachable_writer_files": [
         "ml-controller/services/_predictions_schema.py",
@@ -950,7 +950,7 @@
         },
         {
           "file": "ml-controller/services/r33_monthly_lifecycle.py",
-          "line": 633,
+          "line": 638,
           "verb": "INSERT INTO",
           "expr": "{SELECTION_TABLE}",
           "resolved_learning_tables": [

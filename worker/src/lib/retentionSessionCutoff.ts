@@ -41,3 +41,11 @@ export async function resolveSessionCutoffDate(
   }
   return cutoff
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+export const SESSION_CUTOFF_PG_SQL =
+  `SELECT session_date FROM market.market_trading_sessions WHERE session_date <= $1 ORDER BY session_date DESC LIMIT 1 OFFSET $2`

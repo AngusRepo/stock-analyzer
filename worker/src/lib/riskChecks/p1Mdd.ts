@@ -113,3 +113,10 @@ export async function checkP1Mdd(
 
   return null
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_P1_MDD_RECENT_SNAPSHOTS_PG_SQL =
+  'SELECT total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 ORDER BY date DESC LIMIT 30'
+
+export const PAPER_P1_MDD_SNAPSHOTS_BEFORE_PG_SQL =
+  'SELECT total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date < $2 ORDER BY date DESC LIMIT 30'

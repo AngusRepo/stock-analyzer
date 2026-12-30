@@ -11,6 +11,13 @@ import { screenerOverlayCutoff } from './screenerOverlayReads'
 type Member = { symbol: string; sector: string | null }
 type CachedLeader = { sector: string; symbol: string; rank: number; computed_at: string }
 
+// Card #955 Batch 955-b2: Additive PG-native SQL builder (Phase 1 — not wired at runtime).
+export function buildReadSectorLeaderBonusSnapshotPgSql(sectorCount: number): string {
+  if (sectorCount < 1) throw new Error('sectorCount must be >= 1')
+  const marks = Array.from({ length: sectorCount }, (_, idx) => `$${idx + 1}`).join(',')
+  return `SELECT sector, symbol, rank, computed_at FROM market.sector_leaders WHERE sector IN (${marks}) ORDER BY sector ASC, rank ASC, symbol ASC`
+}
+
 function cacheTime(value: string): number {
   const utc = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? value.replace(' ', 'T') + 'Z' : value
   return /(Z|[+-]\d{2}:\d{2})$/.test(utc) ? Date.parse(utc) : NaN

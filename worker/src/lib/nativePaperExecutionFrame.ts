@@ -64,3 +64,14 @@ export async function runNativePaperExecutionFrame(ports: NativePaperFramePorts,
       orders: orders ?? [], valuation, session_complete: false, nav_maturity_credit: 0 }
   }))
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const NATIVE_PAPER_FRAME_ACCOUNT_EXISTS_PG_SQL =
+  'SELECT id FROM paper.paper_accounts WHERE id = $1'
+
+export const NATIVE_PAPER_FRAME_ORDER_WATERMARK_PG_SQL =
+  'SELECT COALESCE(MAX(id), 0) AS id FROM paper.paper_orders WHERE account_id = $1'
+
+export const NATIVE_PAPER_FRAME_NEW_ORDERS_PG_SQL =
+  'SELECT id, symbol, side, shares, price, commission, tax, note, created_at ' +
+  'FROM paper.paper_orders WHERE account_id = $1 AND id > $2 ORDER BY id ASC'

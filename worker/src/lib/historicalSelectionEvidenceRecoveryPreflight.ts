@@ -187,3 +187,40 @@ export function referenceLineageRecoveryRetryAllowed(
     && preflight.retrySelector === true
     && preflight.writeCanonical === false
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+export const AUDIT_HISTORICAL_SELECTION_EVIDENCE_RECOVERY_PREFLIGHT_PG_SQL = `
+WITH pit_decisions AS MATERIALIZED (
+  SELECT CASE WHEN sv_compat.json_valid(d.evidence_json) THEN d.evidence_json::jsonb END AS ev
+    FROM learning.strategy_decision_log d
+   WHERE d.date = $5
+)
+SELECT
+  (SELECT COUNT(*) FROM learning.strategy_decision_log d WHERE d.date = $1) AS decision_rows,
+  (SELECT COUNT(DISTINCT symbol) FROM learning.strategy_decision_log d WHERE d.date = $2) AS decision_symbols,
+  (SELECT COUNT(DISTINCT strategy_id || '|' || strategy_version)
+     FROM learning.strategy_decision_log d WHERE d.date = $3) AS decision_strategies,
+  (SELECT COUNT(*) FROM learning.strategy_decision_log d
+    WHERE d.date = $4 AND d.evaluation_contract_version = 'strategy-evaluation-v2') AS evaluation_contract_rows,
+  (SELECT COUNT(*) FROM pit_decisions p
+    WHERE p.ev IS NOT NULL
+      AND p.ev -> 'pit_reconstruction' ->> 'schema_version' = 'strategy-decision-pit-reconstruction-v5'
+      AND (p.ev -> 'pit_reconstruction' -> 'no_lookahead') IN ('true'::jsonb, '1'::jsonb)
+      AND p.ev -> 'pit_reconstruction' ->> 'knowledge_cutoff' = $6) AS pit_packet_rows,
+  (SELECT COUNT(*) FROM learning.canonical_selection_labels_v4 l
+    WHERE l.signal_date = $7 AND l.producer_run_id = $8 AND l.outcome_known_date <= $9) AS mature_label_rows,
+  (SELECT COUNT(*) FROM learning.canonical_selection_label_rejections_v4 q
+    WHERE q.signal_date = $10 AND q.producer_run_id = $11) AS rejected_label_rows,
+  (SELECT COUNT(*) FROM learning.selection_reference_snapshots_v1 r
+    WHERE r.signal_date = $12 AND r.producer_run_id = $13 AND r.hard_gate_passed = 1) AS reference_rows,
+  COALESCE(
+    (SELECT mr.summary_matrix_rows FROM learning.strategy_label_matrix_runs_v4 mr
+      WHERE mr.signal_date = $14 AND mr.producer_run_id = $15 AND ${PREFLIGHT_SUMMARY_USABLE}),
+    (SELECT COUNT(*) FROM learning.strategy_label_matrix_v4 m
+      WHERE m.signal_date = $16 AND m.producer_run_id = $17)) AS matrix_rows,
+  (SELECT status FROM learning.strategy_label_matrix_runs_v4 mr
+    WHERE mr.signal_date = $18 AND mr.producer_run_id = $19) AS matrix_run_status,
+  (SELECT expected_cell_count FROM learning.strategy_label_matrix_runs_v4 mr
+    WHERE mr.signal_date = $20 AND mr.producer_run_id = $21) AS matrix_run_expected_rows
+`.trim()

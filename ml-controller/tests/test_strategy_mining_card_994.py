@@ -27,7 +27,9 @@ for p in (str(REPO_ROOT), str(CONTROLLER_DIR), str(SERVICE_DIR)):
 
 import strategy_mining_job_main as job
 from routers import strategy_mining as sm_router
-from services import modal_client
+from services import kv_client, modal_client
+
+D1_ROUTING = '{"mode":"d1_only"}'
 
 
 def _load_modal_app_with_recorder(monkeypatch):
@@ -203,6 +205,8 @@ def test_modal_startup_import_error_fails_controller_non_200(monkeypatch):
 
     monkeypatch.setattr(modal_client, "_USE_MODAL", True)
     monkeypatch.setattr(modal_client, "_lookup_in_app", lambda _app, _fn: _FakeFn())
+    # Card #953: the dispatcher reads research routing from KV before it spawns the Modal job.
+    monkeypatch.setattr(kv_client, "get", lambda key, **_k: D1_ROUTING if key == "db:routing:v1:research" else None)
 
     req = sm_router.MonthlyPymooRunReq(
         run_id="strategy-mining-2026-12-05-import-boom",
@@ -275,7 +279,7 @@ def test_modal_startup_failure_before_insert_run_records_error_row_and_callback(
     monkeypatch.setattr(job.d1_client, "execute", lambda sql, params=None, **_k: executes.append((sql, list(params or []))) or {"ok": True})
     monkeypatch.setattr(job, "_callback_worker_scheduler", lambda payload: callbacks.append(payload) or {"ok": True})
 
-    exit_code = job.main()
+    exit_code = job.main(research_routing_raw=D1_ROUTING)
     assert exit_code == 1
     assert len(executes) == 1, "startup failure before _insert_run MUST write an error row to strategy_mining_runs"
     sql, params = executes[0]
@@ -297,7 +301,7 @@ def test_modal_startup_failure_before_insert_run_records_error_row_and_callback(
     executes.clear()
     callbacks.clear()
     monkeypatch.setenv("STRATEGY_MINING_CANARY", "1")
-    canary_exit = job.main()
+    canary_exit = job.main(research_routing_raw=D1_ROUTING)
     assert canary_exit == 1
     assert executes == []
     assert callbacks == []

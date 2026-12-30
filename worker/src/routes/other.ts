@@ -5481,7 +5481,7 @@ export const OTHER_TRADE_PERFORMANCE_BY_STOCK_PG_SQL = `
   SELECT tp.*
     FROM learning.trade_performance tp
    WHERE tp.stock_id = $1
-   ORDER BY tp.period ASC, tp.profit_factor DESC NULLS LAST
+   ORDER BY tp.period ASC, tp.profit_factor DESC NULLS LAST, tp.model_name ASC
 `
 
 export const OTHER_TRADE_PERFORMANCE_SUMMARY_PG_SQL = `

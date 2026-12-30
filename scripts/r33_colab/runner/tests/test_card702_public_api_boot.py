@@ -2859,8 +2859,12 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
     assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
     assert exc_info.value.__cause__.status_code == op_status
     assert exc_info.value.__cause__.post_rejected is False
-    # Reconcile/settle ran full 5-min window (300s) and issued defensive DELETE -> 0 VMs left alive!
-    assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
+    # Reconcile/settle: non-403 runs full 5-min window (300s); 403 breaks IMMEDIATELY after 1 lookup (Card #1040 CR r4 Must-Fix 1)!
+    if op_status == 403:
+        assert sum(s for s in clock.sleeps if s == 10.0) == 0.0
+        assert len(api_state.get_calls) == 1
+    else:
+        assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
     rt_id = api_state.post_calls[0]["runtimeId"]
     assert api_state.delete_calls == [rt_id]
     assert not api_state.runtimes
@@ -2920,7 +2924,12 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
     assert exc_info.value.__cause__.status_code == get_status
     assert exc_info.value.__cause__.post_rejected is False
-    assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
+    if get_status == 403:
+        assert sum(s for s in clock.sleeps if s == 10.0) == 0.0
+        # 1 inside `_try_get_same_runtime` + at most 1 in post-boot settle -> stops immediately!
+        assert len(api_state.get_calls) <= 2
+    else:
+        assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
     rt_id = api_state.post_calls[0]["runtimeId"]
     assert api_state.delete_calls == [rt_id]
     assert not api_state.runtimes

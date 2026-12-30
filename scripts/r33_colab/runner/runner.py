@@ -183,6 +183,7 @@ DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S = 90.0
 DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S = 20.0
 DEFAULT_PUBLIC_API_BOOT_SETTLE_WINDOW_S = 300.0
 DEFAULT_PUBLIC_API_BOOT_SETTLE_INTERVAL_S = 10.0
+UNPACK_WAIT_POLL_INTERVAL_S = 5.0
 DEFAULT_PUBLIC_API_WATCHDOG_POLL_INTERVAL_S = 15.0
 DEFAULT_PUBLIC_API_WATCHDOG_READY_TIMEOUT_S = 60.0
 DEFAULT_PUBLIC_API_WATCHDOG_READY_POLL_INTERVAL_S = 0.25
@@ -3141,6 +3142,8 @@ class R33ColabRunner:
     ) -> None:
         self.config = config
         self._global_block_outcome_this_run: tuple[bool, str | None] | None = None
+        self._boot_abuse_alert_emitted_this_run: bool = False
+        self._last_boot_abuse_alert: AlertEvent | None = None
         self._in_colab_teardown_depth: int = 0
         self._in_colab_boot_managed_depth: int = 0
         self.transport: Any = (
@@ -3797,6 +3800,9 @@ class R33ColabRunner:
         details: Mapping[str, Any] | None = None,
         write_ledger: bool = True,
     ) -> AlertEvent:
+        if str(code) == "boot_abuse_blocked":
+            if self._boot_abuse_alert_emitted_this_run and self._last_boot_abuse_alert is not None:
+                return self._last_boot_abuse_alert
         event = AlertEvent(
             code=str(code),
             message=_redact_secrets(message, extra_secrets=self._extra_secrets),
@@ -3815,6 +3821,9 @@ class R33ColabRunner:
             )
         if self.on_alert is not None:
             self.on_alert(event)
+        if str(code) == "boot_abuse_blocked":
+            self._boot_abuse_alert_emitted_this_run = True
+            self._last_boot_abuse_alert = event
         return event
 
     @contextmanager
@@ -6342,7 +6351,9 @@ class R33ColabRunner:
         monotonic_floor: bool = True,
     ) -> float:
         """Persist run cumulative CU and per-calendar-month CU into `state` (F2/F3)."""
-        target_total = round(float(check_result.total_effective_cu), 6)
+        # SA Ruling #4: Even when `monotonic_floor=False` (post-vanish settlement of current unclosed
+        # session or confirmed foreign VM), NEVER reduce already-closed / prior sessions' recorded CU!
+        target_total = round(max(float(prior_run_cu), float(check_result.total_effective_cu)), 6)
         if monotonic_floor:
             target_total = round(max(float(state.get("cumulative_cu") or 0.0), target_total), 6)
         session_eff = round(max(0.0, target_total - float(prior_run_cu)), 6)
@@ -6350,7 +6361,7 @@ class R33ColabRunner:
 
         monthly_cu = dict(state.get("monthly_cu") or {})
         if session_month:
-            target_month_val = round(float(prior_month_cu) + session_eff, 6)
+            target_month_val = round(max(float(prior_month_cu), float(prior_month_cu) + session_eff), 6)
             if monotonic_floor:
                 target_month_val = round(max(float(monthly_cu.get(session_month) or 0.0), target_month_val), 6)
             monthly_cu[session_month] = target_month_val
@@ -7507,6 +7518,7 @@ class R33ColabRunner:
                                     "write_error": block_persist_err,
                                 },
                             )
+                            self._global_block_outcome_this_run = (False, block_persist_err)
                         else:
                             self._log(
                                 f"boot_result_record_warning:{type(ledger_write_exc).__name__}:{ledger_write_exc}"
@@ -7586,38 +7598,52 @@ class R33ColabRunner:
                     last_get_err: str | None = None
                     found_rt: Any = None
 
-                    while True:
+                    boot_exc_already_failed_runtime_get = (
+                        abuse_signal is not None
+                        and str(getattr(boot_exc, "http_method", "") or "").upper() == "GET"
+                        and f"/runtimes/{runtime_id}" in str(boot_exc)
+                    )
+                    while not boot_exc_already_failed_runtime_get:
                         settle_polls += 1
                         try:
-                            with self._colab_boot_managed_guard():
-                                cand_rt = client.get_runtime(runtime_id, allow_404=False)
+                            # CR r4 Must-Fix 1 + SA Ruling #2: Route through unified 403 gateway
+                            # (NO `_colab_boot_managed_guard()` bypass!) so 403 breaks on attempt 1.
+                            cand_rt = client.get_runtime(runtime_id, allow_404=False)
                             if cand_rt is not None:
                                 found_rt = cand_rt
                                 break
                         except pub.PublicApiRuntimeGoneError:
                             # 404 during settle window -> VM may still be materializing asynchronously; keep polling!
                             pass
+                        except BootAbuseBlockedError as get_abuse_exc:
+                            # 403/abuse intercepted by unified lowest-layer gateway: stop immediately
+                            # (1 call receiving 403, 0 extra polls after global_block is written!).
+                            saw_get_error = True
+                            last_get_err = _redact_secrets(
+                                f"{type(get_abuse_exc).__name__}:{get_abuse_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                            if abuse_signal is None:
+                                abuse_signal = (
+                                    get_abuse_exc.abuse_signal
+                                    or extract_abuse_signal(get_abuse_exc)
+                                    or "http_403"
+                                )
+                            if self._global_block_outcome_this_run is not None:
+                                block_persisted_ok, block_persist_err = self._global_block_outcome_this_run
+                            break
                         except Exception as get_exc:
-                            # Non-404 error (5xx, timeout, 401/403/429): NEVER treat as 404!
+                            # Non-404 non-abuse error (5xx, timeout, 401/429): NEVER treat as 404; keep waiting!
                             saw_get_error = True
                             last_get_err = _redact_secrets(
                                 f"{type(get_exc).__name__}:{get_exc}",
                                 extra_secrets=self._extra_secrets,
                             )
-                            get_abuse = detect_boot_abuse_signal(get_exc)
-                            if get_abuse is not None and abuse_signal is None:
-                                abuse_signal = get_abuse
-                                ok_p, p_err = self._record_global_block_or_alert(
-                                    abuse_signal=get_abuse,
-                                    reason=f"settle_get:{last_get_err}",
-                                    session_name=session_name,
-                                    backend="public_api",
-                                    attempt_id=reserved_boot.attempt_id,
-                                    phase="settle_poll_get",
-                                )
-                                if not ok_p:
-                                    block_persisted_ok = False
-                                    block_persist_err = p_err
+
+                        if abuse_signal is not None:
+                            # Boot itself already returned 403/abuse: allow at most 1 lookup to find own runtime,
+                            # then stop immediately instead of polling for 5 minutes.
+                            break
 
                         elapsed_settle = max(0.0, self.monotonic_fn() - settle_start_mono)
                         remaining_settle = settle_window_s - elapsed_settle
@@ -7665,6 +7691,21 @@ class R33ColabRunner:
                                     endpoint=found_rt.endpoint,
                                     own_targets_stopped=[found_rt.endpoint],
                                 ) from boot_exc
+                            if abuse_signal is not None:
+                                self._emit_alert(
+                                    code="boot_abuse_blocked",
+                                    message=_redact_secrets(
+                                        f"BLOCKED:public_api_post_boot_abuse_stop_unverified:signal={abuse_signal}"
+                                        f":runtime_id={found_rt.endpoint}:{vstop.failure_reason}",
+                                        extra_secrets=self._extra_secrets,
+                                    ),
+                                    session_name=session_name,
+                                    details={
+                                        "runtime_id": found_rt.endpoint,
+                                        "abuse_signal": abuse_signal,
+                                        "ledger_path": str(boot_ledger_path),
+                                    },
+                                )
                             self._record_unconfirmed_vm_and_raise(
                                 state=state,
                                 session_name=session_name,
@@ -7725,27 +7766,27 @@ class R33ColabRunner:
 
                             if abuse_signal is None:
                                 try:
-                                    with self._colab_boot_managed_guard():
-                                        listed_runtimes_after_503 = client.list_runtimes()
+                                    # CR r4 Must-Fix 1 + SA Ruling #2: Route through unified 403 gateway
+                                    # (NO `_colab_boot_managed_guard()` bypass!).
+                                    listed_runtimes_after_503 = client.list_runtimes()
+                                except BootAbuseBlockedError as list_abuse_exc:
+                                    list_after_503_err = _redact_secrets(
+                                        f"{type(list_abuse_exc).__name__}:{list_abuse_exc}",
+                                        extra_secrets=self._extra_secrets,
+                                    )
+                                    if abuse_signal is None:
+                                        abuse_signal = (
+                                            list_abuse_exc.abuse_signal
+                                            or extract_abuse_signal(list_abuse_exc)
+                                            or "http_403"
+                                        )
+                                    if self._global_block_outcome_this_run is not None:
+                                        block_persisted_ok, block_persist_err = self._global_block_outcome_this_run
                                 except Exception as list_exc:
                                     list_after_503_err = _redact_secrets(
                                         f"{type(list_exc).__name__}:{list_exc}",
                                         extra_secrets=self._extra_secrets,
                                     )
-                                    list_abuse = detect_boot_abuse_signal(list_exc)
-                                    if list_abuse is not None and abuse_signal is None:
-                                        abuse_signal = list_abuse
-                                        ok_p, p_err = self._record_global_block_or_alert(
-                                            abuse_signal=list_abuse,
-                                            reason=f"settle_503_list_runtimes:{list_after_503_err}",
-                                            session_name=session_name,
-                                            backend="public_api",
-                                            attempt_id=reserved_boot.attempt_id,
-                                            phase="settle_503_list_runtimes",
-                                        )
-                                        if not ok_p:
-                                            block_persisted_ok = False
-                                            block_persist_err = p_err
                                 else:
                                     for item in listed_runtimes_after_503:
                                         ep = (
@@ -8134,8 +8175,15 @@ class R33ColabRunner:
         expected_code_sha: str,
         expected_shim_sha: str,
         expected_inputs_sha: str,
-    ) -> tuple[bool, bool]:
-        """SA Ruling #3: Return `(is_done, is_locked)` by checking `extract.done` / `stage_unpack_done.json` and `extract.lock`."""
+    ) -> tuple[bool, bool, bool]:
+        """SA Ruling #3 (CR r4 Must-Fix 2): Return `(is_done, is_locked, query_ok)`.
+
+        - `(True, False, True)`: `extract.done` / `stage_unpack_done.json` verified with matching SHAs.
+        - `(False, True, True)`: `extract.lock` present -> extract process still running.
+        - `(False, False, True)`: status query SUCCEEDED and CONFIRMED both `extract.done` and `extract.lock` absent.
+        - `(False, False, False)`: status query failed transiently (disconnect/timeout) -> keep waiting!
+        Raises `BootAbuseBlockedError` immediately on 403/abuse.
+        """
         if self._check_remote_unpack_done(
             session_name=session_name,
             remote_root=remote_root,
@@ -8143,26 +8191,50 @@ class R33ColabRunner:
             expected_shim_sha=expected_shim_sha,
             expected_inputs_sha=expected_inputs_sha,
         ):
-            return True, False
+            return True, False, True
         root_clean = remote_root.rstrip("/")
         try:
             work_files = self.transport.list_remote(session_name, f"{root_clean}/work")
         except BootAbuseBlockedError:
             raise
         except Exception:
-            return False, False
+            return False, False, False
         if "extract.done" in work_files or "stage_unpack_done.json" in work_files:
-            if self._check_remote_unpack_done(
-                session_name=session_name,
-                remote_root=remote_root,
-                expected_code_sha=expected_code_sha,
-                expected_shim_sha=expected_shim_sha,
-                expected_inputs_sha=expected_inputs_sha,
+            download_had_transient_err = False
+            for rel, local_name, fname in (
+                (STAGE_UNPACK_DONE_REL, "extract_done_check.json", "extract.done"),
+                (STAGE_UNPACK_LEGACY_DONE_REL, "stage_unpack_done_check.json", "stage_unpack_done.json"),
             ):
-                return True, False
+                if fname not in work_files:
+                    continue
+                local_marker = self.config.run_dir / local_name
+                try:
+                    self.transport.download_file(session_name, f"{root_clean}/{rel}", local_marker)
+                except BootAbuseBlockedError:
+                    raise
+                except Exception:
+                    download_had_transient_err = True
+                    continue
+                try:
+                    doc = json.loads(local_marker.read_text(encoding="utf-8"))
+                except Exception:
+                    download_had_transient_err = True
+                    continue
+                if (
+                    isinstance(doc, Mapping)
+                    and doc.get("ok") is True
+                    and str(doc.get("code_tar_sha256") or "") == expected_code_sha
+                    and str(doc.get("shim_tar_sha256") or "") == expected_shim_sha
+                    and str(doc.get("inputs_tar_sha256") or "") == expected_inputs_sha
+                ):
+                    return True, False, True
+            if "extract.lock" in work_files:
+                return False, True, True
+            if download_had_transient_err:
+                return False, False, False
         if "extract.lock" in work_files:
-            return False, True
-        return False, False
+            return False, True, True
+        return False, False, True
 
     def _check_remote_detached_job_started(
         self,
@@ -11496,6 +11568,8 @@ class R33ColabRunner:
         shim_tar_override: ShimTarResult | None = None,
     ) -> RunResult:
         self._global_block_outcome_this_run = None
+        self._boot_abuse_alert_emitted_this_run = False
+        self._last_boot_abuse_alert = None
         # 0. Pre-VM F2 pinned venv validation (fail closed before touching VM if system python configured).
         resolved_venv_python = self.config.resolved_venv_python
         resolved_entrypoint = self.config.resolved_vm_entrypoint
@@ -11929,11 +12003,22 @@ class R33ColabRunner:
                 err = ""
                 sentinel: dict[str, Any] | None = None
 
-                def _wait_if_unpack_done_or_locked() -> bool:
-                    """SA Ruling #3: Check `extract.done` / `stage_unpack_done.json` and wait while `extract.lock` is held."""
-                    wait_polls = max(3, max_pc_attempts)
-                    for w_idx in range(wait_polls):
-                        is_done, is_locked = self._check_remote_unpack_state(
+                def _wait_if_unpack_done_or_locked() -> str:
+                    """SA Ruling #3 (CR r4 Must-Fix 2): Poll every 5s up to `cli_timeout_s` (600s) while
+                    `extract.lock` exists OR status query fails transiently.
+
+                    Returns `"done"`, `"absent"`, or `"timeout"`; propagates `BootAbuseBlockedError` immediately.
+                    """
+                    wait_timeout_s = max(0.0, float(self.transport.cli_timeout_s))
+                    poll_interval_s = float(
+                        getattr(self.config, "unpack_wait_poll_interval_s", UNPACK_WAIT_POLL_INTERVAL_S)
+                    )
+                    if poll_interval_s <= 0.0:
+                        poll_interval_s = UNPACK_WAIT_POLL_INTERVAL_S
+                    wait_start_mono = self.monotonic_fn()
+                    virtual_elapsed_s = 0.0
+                    while True:
+                        is_done, is_locked, query_ok = self._check_remote_unpack_state(
                             session_name=session_name,
                             remote_root=remote_root,
                             expected_code_sha=code_tar.tar_sha256,
@@ -11941,18 +12026,17 @@ class R33ColabRunner:
                             expected_inputs_sha=inputs_tar_sha,
                         )
                         if is_done:
-                            return True
-                        if not is_locked:
-                            return False
-                        if w_idx + 1 < wait_polls and pc_retry_delay_s > 0.0:
-                            self.sleep_fn(pc_retry_delay_s)
-                    return self._check_remote_unpack_done(
-                        session_name=session_name,
-                        remote_root=remote_root,
-                        expected_code_sha=code_tar.tar_sha256,
-                        expected_shim_sha=shim_tar.tar_sha256,
-                        expected_inputs_sha=inputs_tar_sha,
-                    )
+                            return "done"
+                        if query_ok and not is_locked:
+                            return "absent"
+                        mono_elapsed = max(0.0, self.monotonic_fn() - wait_start_mono)
+                        elapsed_s = max(mono_elapsed, virtual_elapsed_s)
+                        remaining_s = wait_timeout_s - elapsed_s
+                        if remaining_s <= 1e-6:
+                            return "timeout"
+                        step_s = min(poll_interval_s, remaining_s)
+                        self.sleep_fn(step_s)
+                        virtual_elapsed_s += step_s
 
                 for unpack_attempt in range(1, unpack_max_attempts + 1):
                     unpack_started_mono = self._transport_monotonic()
@@ -11964,11 +12048,20 @@ class R33ColabRunner:
                     except BootAbuseBlockedError:
                         raise
                     except Exception as unpack_exc:
-                        if _wait_if_unpack_done_or_locked():
+                        wait_status = _wait_if_unpack_done_or_locked()
+                        if wait_status == "done":
                             sentinel = {"ok": True, "recovered_after_hang": True}
                             timed_out = False
                             rc = 0
                             break
+                        if wait_status == "timeout":
+                            raise StagingVerificationError(
+                                _redact_secrets(
+                                    f"vm_stage_unpack_wait_timeout:timeout_s={self.transport.cli_timeout_s}"
+                                    f":{type(unpack_exc).__name__}:{unpack_exc}",
+                                    extra_secrets=self._extra_secrets,
+                                )
+                            ) from unpack_exc
                         within_pc = self._is_within_post_connect_window(
                             session_name, at_mono=unpack_started_mono
                         )
@@ -12003,7 +12096,8 @@ class R33ColabRunner:
                     # SA Ruling #3: ALWAYS check `extract.done` / `extract.lock` on failure (including
                     # when a retry fails because the 1st invocation already consumed `/content/code.tar`,
                     # or after 60s when the 1st invocation actually finished!).
-                    unpack_already_done = _wait_if_unpack_done_or_locked()
+                    unpack_wait_status = _wait_if_unpack_done_or_locked()
+                    unpack_already_done = unpack_wait_status == "done"
                     if public_api_hang:
                         self._record_public_api_exec_hang(
                             step="stage_unpack",
@@ -12019,6 +12113,10 @@ class R33ColabRunner:
                         sentinel = {"ok": True, "recovered_after_hang": True}
                         timed_out = False
                         rc = 0
+                        break
+                    if unpack_wait_status == "timeout":
+                        timed_out = True
+                        err = f"vm_stage_unpack_wait_timeout:timeout_s={self.transport.cli_timeout_s}:{err}"
                         break
                     if is_transient_unpack and (within_pc or public_api_hang):
                         retry_cap = max_pc_attempts if within_pc else 2
@@ -12423,6 +12521,8 @@ class R33ColabRunner:
         shim_tar_sha256: str | None = None,
     ) -> RunResult:
         self._global_block_outcome_this_run = None
+        self._boot_abuse_alert_emitted_this_run = False
+        self._last_boot_abuse_alert = None
         resolved_image_id = image_id or load_lock_receipt_image_id(self.config.lock_receipt_path)
         existing_run_path = self.config.run_dir / "run.json"
         existing_raw: Mapping[str, Any] = {}

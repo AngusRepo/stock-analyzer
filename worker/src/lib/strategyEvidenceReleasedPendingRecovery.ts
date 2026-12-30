@@ -761,6 +761,7 @@ export const RELEASED_PENDING_RECOVERY_CANONICAL_HEAD_PG_SQL = `
 SELECT run_id
   FROM ops.canonical_run_heads
  WHERE logical_run_key = $1
+ ORDER BY logical_run_key ASC
  LIMIT 1
 `.trim()
 

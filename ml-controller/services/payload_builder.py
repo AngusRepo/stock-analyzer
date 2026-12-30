@@ -1204,19 +1204,11 @@ PAYLOAD_MARKET_BREADTH_PG_SQL = (
 )
 
 PAYLOAD_FINLAB_TAXONOMY_INDUSTRY_TAGS_PG_SQL = """
-SELECT symbol, tag
-  FROM (
-    SELECT symbol, tag,
-           ROW_NUMBER() OVER (
-             PARTITION BY symbol
-             ORDER BY sv_compat.sqlite_date(as_of_date) DESC, tag ASC, tag_type ASC, source ASC
-           ) AS rn
-      FROM market.finlab_taxonomy_tags
-     WHERE tag_type = 'industry'
-       AND source = 'finlab.security_categories'
-       AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date($1)
-  ) AS sub
- WHERE rn = 1
+SELECT symbol, tag FROM (SELECT symbol, tag, ROW_NUMBER() OVER (PARTITION BY symbol
+  ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC) AS rn
+  FROM market.finlab_taxonomy_tags WHERE tag_type = 'industry' AND source = 'finlab.security_categories'
+  AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date($1)) AS ranked
+  WHERE rn = 1 ORDER BY symbol ASC, tag ASC
 """.strip()
 
 

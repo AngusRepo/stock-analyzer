@@ -5929,14 +5929,14 @@ INSERT INTO market.source_quality_metrics (
   source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,
   schema_drift_status, entity_link_confidence, latest_materialization, metrics_json
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT(source, dataset, as_of_date) DO UPDATE SET
-  freshness_status=EXCLUDED.freshness_status,
-  missing_rate=EXCLUDED.missing_rate,
-  duplicate_rate=EXCLUDED.duplicate_rate,
-  schema_drift_status=EXCLUDED.schema_drift_status,
-  entity_link_confidence=EXCLUDED.entity_link_confidence,
-  latest_materialization=EXCLUDED.latest_materialization,
-  metrics_json=EXCLUDED.metrics_json
+ON CONFLICT (source, dataset, as_of_date) DO UPDATE SET
+  freshness_status = EXCLUDED.freshness_status,
+  missing_rate = EXCLUDED.missing_rate,
+  duplicate_rate = EXCLUDED.duplicate_rate,
+  schema_drift_status = EXCLUDED.schema_drift_status,
+  entity_link_confidence = EXCLUDED.entity_link_confidence,
+  latest_materialization = EXCLUDED.latest_materialization,
+  metrics_json = EXCLUDED.metrics_json
 """.strip()
 
 FINLAB_SOURCE_KEY_ATTEMPTS_INSERT_PG_SQL = """
@@ -6114,7 +6114,7 @@ def build_rebase_kbreak_rows_pg_sql(symbol_count: int) -> str:
 
 def build_rebase_core_identities_pg_sql(symbol_count: int) -> str:
     ph = _finlab_pg_placeholders(symbol_count, start=1)
-    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({ph})"
+    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({ph}) ORDER BY id ASC"
 
 
 REBASE_STOCK_PRICES_MIRROR_UPDATE_PG_SQL = (
@@ -6123,7 +6123,7 @@ REBASE_STOCK_PRICES_MIRROR_UPDATE_PG_SQL = (
 
 REPORT_ADJUSTED_REBASE_SYSTEM_LOG_INSERT_PG_SQL = (
     "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) "
-    "VALUES ($1, $2, $3, $4, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+    "VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
 )
 
 LOAD_REGIME_CONTEXT_RELEASED_FLOORS_PG_SQL = (

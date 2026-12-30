@@ -395,3 +395,89 @@ def test_gateway_background_event_and_reconcile_loops_log_allowlisted_summaries(
         [rec for rec in caplog.records if rec.levelno >= logging.ERROR],
         expected_count=1,
     )
+
+
+def test_cr_r2_broken_exception_str_and_response_keep_event_loop_alive_and_finish_recover_close(
+    caplog, monkeypatch
+) -> None:
+    """CR r2 Must-Fix #1: an exception whose `__str__` or `.response` property raises
+    MUST NOT kill `_event_loop`, abort `_recover_connection`, or leave `_account` set in `close()`."""
+    from contextlib import nullcontext
+    from services import finlab_execution_gateway as gw_mod
+    from services.broker_execution_contract import format_safe_exception_summary
+
+    class BrokenStrExc(RuntimeError):
+        def __str__(self) -> str:
+            raise RuntimeError("boom_in_str")
+
+    class BrokenResponseExc(RuntimeError):
+        @property
+        def response(self):
+            raise RuntimeError("boom_in_response")
+
+    for bad_exc in (BrokenStrExc("x"), BrokenResponseExc("y")):
+        assert format_safe_exception_summary(bad_exc) == "diagnostic_unavailable"
+
+        # 1. _event_loop survives broken exception on event #1 and processes event #2
+        processed: list[str] = []
+
+        class FirstFailsRepo(Repository):
+            def record_broker_event(self, event_type, payload, *, source):
+                if payload.get("broker_order_id") == "ord-1":
+                    raise bad_exc
+                processed.append(str(payload.get("broker_order_id")))
+
+        gateway = PersistentFinlabExecutionGateway(FirstFailsRepo(), env=_env())  # type: ignore[arg-type]
+        monkeypatch.setattr(gateway, "_freeze_flow_routing_with_retry", lambda **kwargs: object())
+        monkeypatch.setattr(gw_mod, "flow_routing_scope", lambda routing: nullcontext())
+        gateway._connected = True
+        gateway._enqueue("ORDER_CALLBACK", {"broker_order_id": "ord-1"}, "shioaji_order_callback")
+        gateway._enqueue("ORDER_CALLBACK", {"broker_order_id": "ord-2"}, "shioaji_order_callback")
+
+        orig_get = gateway._events.get
+        seen_count = {"n": 0}
+
+        def get_two(*args, **kwargs):
+            item = orig_get(*args, **kwargs)
+            seen_count["n"] += 1
+            if seen_count["n"] >= 2:
+                gateway._stop.set()
+            return item
+
+        monkeypatch.setattr(gateway._events, "get", get_two)
+        with caplog.at_level(logging.ERROR, logger="services.finlab_execution_gateway"):
+            gateway._event_loop()
+        assert processed == ["ord-2"]
+        assert any("diagnostic_unavailable" in rec.getMessage() for rec in caplog.records)
+
+        # 2. _recover_connection still reconnects even when disconnect & logout raise broken exceptions
+        reconnected = {"called": False}
+
+        class BrokenApi:
+            def logout(self):
+                raise bad_exc
+
+        class BrokenAccount:
+            def __init__(self) -> None:
+                self.api = BrokenApi()
+
+            def disconnect_realtime(self):
+                raise bad_exc
+
+        fresh_account = object()
+        gateway._account = BrokenAccount()
+        monkeypatch.setattr(gateway, "_connect_account", lambda: (reconnected.__setitem__("called", True), fresh_account)[1])
+        monkeypatch.setattr(gateway, "reconcile_once", lambda: None)
+        gateway._recover_connection()
+        assert reconnected["called"] is True
+        assert gateway._account is fresh_account
+        assert gateway._connected is True
+
+        # 3. close() still clears _account even when disconnect & logout raise broken exceptions
+        gateway._account = BrokenAccount()
+        gateway._started = True
+        gateway._connected = True
+        gateway.close()
+        assert gateway._account is None
+        assert gateway._connected is False
+

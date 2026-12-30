@@ -611,33 +611,31 @@ def reduce_leg_state(
     return status
 
 
-_INTERNAL_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*)*$")
-_INTERNAL_CODE_THREE_DIGITS_RE = re.compile(r"\d{3,}")
 _SINGLE_LINE_TOKEN_RE = re.compile(r"[\r\n\t\s]+")
-_SENSITIVE_CODE_PREFIX_MARKERS = (
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "key",
-    "auth",
-    "bearer",
-    "jwt",
-    "hmac",
-    "signature",
-    "symbol",
-    "ticker",
-    "stock",
-    "price",
-    "amount",
-    "balance",
-    "cash",
-    "qty",
-    "quantity",
-    "shares",
-    "account",
-    "person",
-    "cert",
+
+# Card #1048 CR r2: strict fixed allowlist of static internal error codes (exact equality only).
+# Any exception message outside this exact set is NEVER emitted verbatim — only msg_len + msg_sha256.
+ALLOWED_SAFE_INTERNAL_CODES: frozenset[str] = frozenset(
+    {
+        "persistent_execution_gateway_mode_required",
+        "single_instance_execution_runtime_not_confirmed",
+        "continuous_cpu_execution_runtime_not_confirmed",
+        "execution_gateway_not_started",
+        "execution_gateway_unhealthy",
+        "broker_client_tag_invalid",
+        "broker_order_id_empty",
+        "broker_callback_queue_overflow",
+        "broker_fill_lot_type_unrecognized",
+        "broker_event_persistence_failed",
+        "broker_reconciliation_failed",
+        "broker_trade_cache_degraded",
+        "execution_domain_routing_unavailable",
+        "control_plane_read_failed",
+        "pre_submit_revalidation_failed",
+        "live_submit_reservation_failed",
+        "live_leg_market_revalidation_failed",
+        "submit_outcome_unknown",
+    }
 )
 
 
@@ -660,25 +658,19 @@ def _extract_safe_frames(tb: Any, *, max_frames: int = 5) -> str:
 
 
 def is_safe_internal_error_code(message: str) -> bool:
-    """Allowlist strictly static internal snake_case error codes (<=80 chars, no secrets/tickers/amounts)."""
-    if not message or len(message) > 80:
-        return False
-    if "_" not in message:
-        return False
-    if not _INTERNAL_ERROR_CODE_RE.fullmatch(message):
-        return False
-    if _INTERNAL_CODE_THREE_DIGITS_RE.search(message):
-        return False
-    if ":" in message:
-        prefix = message.split(":", 1)[0]
-        if any(marker in prefix for marker in _SENSITIVE_CODE_PREFIX_MARKERS):
-            return False
-    return True
+    """Allowlist strictly exact static internal error codes from ALLOWED_SAFE_INTERNAL_CODES."""
+    return isinstance(message, str) and message in ALLOWED_SAFE_INTERNAL_CODES
+
+
+def _valid_http_status_code(candidate: Any) -> int | None:
+    if isinstance(candidate, int) and not isinstance(candidate, bool) and 100 <= candidate <= 599:
+        return candidate
+    return None
 
 
 def safe_exception_diagnostic(exc: BaseException, *, max_frames: int = 5) -> dict[str, Any]:
     """Extract strictly allowlisted, single-line exception fields (never raw broker text)."""
-    error_type = _safe_single_line_token(exc.__class__.__name__)
+    error_type = _safe_single_line_token(type(exc).__name__)
     cause_types: list[str] = []
     cause_frames = "none"
     status_code: int | None = None
@@ -689,7 +681,7 @@ def safe_exception_diagnostic(exc: BaseException, *, max_frames: int = 5) -> dic
     while current is not None and id(current) not in seen and depth < 6:
         seen.add(id(current))
         if depth > 0:
-            cause_types.append(_safe_single_line_token(current.__class__.__name__))
+            cause_types.append(_safe_single_line_token(type(current).__name__))
             if current.__traceback__ is not None:
                 cause_frames = _extract_safe_frames(current.__traceback__, max_frames=max_frames)
         if status_code is None:
@@ -697,15 +689,12 @@ def safe_exception_diagnostic(exc: BaseException, *, max_frames: int = 5) -> dic
                 getattr(current, "status_code", None),
                 getattr(current, "http_status", None),
                 getattr(getattr(current, "response", None), "status_code", None),
-                getattr(current, "errno", None),
+                getattr(current, "code", None),
             ):
-                if isinstance(candidate, int) and not isinstance(candidate, bool):
-                    status_code = candidate
+                valid = _valid_http_status_code(candidate)
+                if valid is not None:
+                    status_code = valid
                     break
-            if status_code is None:
-                code_attr = getattr(current, "code", None)
-                if isinstance(code_attr, int) and not isinstance(code_attr, bool) and 100 <= code_attr <= 599:
-                    status_code = code_attr
         next_exc = current.__cause__
         if next_exc is None and not current.__suppress_context__:
             next_exc = current.__context__
@@ -731,20 +720,27 @@ def safe_exception_diagnostic(exc: BaseException, *, max_frames: int = 5) -> dic
 
 
 def format_safe_exception_summary(exc: BaseException, *, max_frames: int = 5) -> str:
-    """Format allowlisted exception diagnostics as a single log line."""
-    diag = safe_exception_diagnostic(exc, max_frames=max_frames)
-    parts = [
-        f"error_type={diag['error_type']}",
-        f"cause_types={diag['cause_types']}",
-    ]
-    if diag["status_code"] is not None:
-        parts.append(f"status_code={diag['status_code']}")
-    if diag["internal_code"] is not None:
-        parts.append(f"internal_code={diag['internal_code']}")
-    else:
-        parts.append(f"msg_len={diag['msg_len']}")
-        parts.append(f"msg_sha256={diag['msg_sha256']}")
-    parts.append(f"frames={diag['frames']}")
-    if diag["cause_frames"] != "none":
-        parts.append(f"cause_frames={diag['cause_frames']}")
-    return " ".join(parts)
+    """Format allowlisted exception diagnostics as a single log line.
+
+    Guaranteed NEVER to raise: if inspecting `exc` (e.g., broken `__str__` or `.response`
+    property) fails for any reason, returns the fixed string `"diagnostic_unavailable"`.
+    """
+    try:
+        diag = safe_exception_diagnostic(exc, max_frames=max_frames)
+        parts = [
+            f"error_type={diag['error_type']}",
+            f"cause_types={diag['cause_types']}",
+        ]
+        if diag["status_code"] is not None:
+            parts.append(f"status_code={diag['status_code']}")
+        if diag["internal_code"] is not None:
+            parts.append(f"internal_code={diag['internal_code']}")
+        else:
+            parts.append(f"msg_len={diag['msg_len']}")
+            parts.append(f"msg_sha256={diag['msg_sha256']}")
+        parts.append(f"frames={diag['frames']}")
+        if diag["cause_frames"] != "none":
+            parts.append(f"cause_frames={diag['cause_frames']}")
+        return " ".join(parts)
+    except Exception:
+        return "diagnostic_unavailable"

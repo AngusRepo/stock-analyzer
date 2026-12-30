@@ -240,6 +240,7 @@ class DomainD1Client:
         statements: list[tuple[str, list[Any]]],
         timeout: float = 30.0,
         chunk_size: int = 250,
+        max_attempts: int | None = None,
     ) -> dict:
         if self._uses_mining_gateway():
             return d1_client.batch_execute(statements, timeout=timeout, chunk_size=chunk_size)
@@ -257,6 +258,7 @@ class DomainD1Client:
             timeout=timeout,
             chunk_size=chunk_size,
             database_id=self.database_id,
+            **({} if max_attempts is None else {"max_attempts": max_attempts}),
         )
 
     def atomic_batch_execute(

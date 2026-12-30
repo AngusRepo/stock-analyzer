@@ -418,6 +418,55 @@ function v6Responses({ now, today, date, weekday, head }) {
     '/v1/models/serving': { ...head(900), today, since: date(-13), days: 14, models: ['LightGBM', 'ExtraTrees', 'TabM', 'GNN'], definitions: {},
       summary: { model_count: 4, trading_days: tradingDays.length, latest_finished_date: tradingDays.at(-2), missing_cells: 1, latest_missing_models: [] },
       rows: servingRows },
+    '/v1/models/rolling-ic?days=60': (() => {
+      const icDays = Array.from({ length: 60 }, (_, i) => date(i - 59)).filter(weekday)
+      const icModels = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN']
+      const switchDate = tradingDays[5] ?? icDays.at(-10)
+      const icRows = []
+      const baseIc = { LightGBM: 0.042, ExtraTrees: 0.036, TabM: 0.025, GNN: 0.018 }
+      for (const model of icModels) {
+        const win = []
+        icDays.forEach((d, idx) => {
+          // Leave a null gap on `gap` for TabM so spanNulls:false is visibly exercised.
+          const isGap = model === 'TabM' && d === gap
+          const dailyIc = isGap ? null : Math.round((baseIc[model] + Math.sin((idx + icModels.indexOf(model) * 2) * 0.35) * 0.032) * 1e6) / 1e6
+          if (dailyIc !== null) {
+            win.push(dailyIc)
+            if (win.length > 20) win.shift()
+          }
+          const rolling = dailyIc !== null && win.length >= 10
+            ? Math.round((win.reduce((s, v) => s + v, 0) / win.length) * 1e6) / 1e6
+            : null
+          icRows.push({ date: d, model_name: model, daily_ic: dailyIc, rolling_ic_20d: rolling, valid_days: win.length })
+        })
+      }
+      icRows.sort((a, b) => a.date.localeCompare(b.date) || icModels.indexOf(a.model_name) - icModels.indexOf(b.model_name))
+      return {
+        ...head(900),
+        today,
+        since: date(-59),
+        days: 60,
+        window_days: 20,
+        min_days: 10,
+        models: icModels,
+        definitions: {},
+        summary: {
+          model_count: icModels.length,
+          models_with_rolling_ic: icModels.length,
+          row_count: icRows.length,
+          latest_date: icRows.at(-1)?.date ?? null,
+          switch_count: switchDate ? 1 : 0,
+        },
+        version_switches: switchDate
+          ? [{
+            date: switchDate,
+            models: icModels,
+            versions: Object.fromEntries(icModels.map((m) => [m, { from: 'v20260921071259', to: 'v20261109102955' }])),
+          }]
+          : [],
+        rows: icRows,
+      }
+    })(),
     '/v1/models/signal-buckets': (() => {
       // 17 R33 trading days modeled on prod 11/20..12/14 (SPEC §0: ~600 rows/day, ~88% k<=0, 21-31 BUY/day, 1 low-count day).
       const r33Days = Array.from({ length: 25 }, (_, i) => date(i - 24)).filter(weekday).slice(-17)

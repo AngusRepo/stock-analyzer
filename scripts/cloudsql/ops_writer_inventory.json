@@ -443,7 +443,7 @@
     },
     {
       "file": "ml-controller/routers/walk_forward.py",
-      "line": 5401,
+      "line": 5480,
       "verb": "INSERT INTO",
       "table": "data_retention_runs",
       "context": "C1/C2",
@@ -464,7 +464,7 @@
     },
     {
       "file": "ml-controller/routers/walk_forward.py",
-      "line": 5420,
+      "line": 5499,
       "verb": "UPDATE",
       "table": "data_retention_runs",
       "context": "C1/C2",
@@ -487,7 +487,7 @@
     },
     {
       "file": "ml-controller/routers/walk_forward.py",
-      "line": 5447,
+      "line": 5526,
       "verb": "UPDATE",
       "table": "data_retention_runs",
       "context": "C1/C2",
@@ -5638,7 +5638,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 191,
+      "line": 193,
       "verb": "UPDATE",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5662,7 +5662,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 235,
+      "line": 237,
       "verb": "INSERT OR IGNORE INTO",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5686,7 +5686,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 237,
+      "line": 239,
       "verb": "UPDATE",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5709,7 +5709,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 251,
+      "line": 253,
       "verb": "INSERT INTO",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",
@@ -5735,7 +5735,7 @@
     },
     {
       "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
-      "line": 284,
+      "line": 286,
       "verb": "UPDATE",
       "table": "post_verify_task_receipts_v1",
       "context": "W1",

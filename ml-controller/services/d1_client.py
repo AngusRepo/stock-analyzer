@@ -635,7 +635,9 @@ def _raw_batch_execute(
     timeout: float = 30.0,
     chunk_size: int = 250,
     database_id: str | None = None,
+    max_attempts: int | None = None,
 ) -> dict:
+    """`max_attempts` (default: the retry budget) caps each chunk's attempts, as in _post_raw."""
     if not statements:
         return {"total": 0, "success_count": 0, "error_count": 0, "changes_total": 0, "mode": "d1_raw_batch"}
 
@@ -660,6 +662,7 @@ def _raw_batch_execute(
             },
             timeout=timeout,
             database_id=database_id,
+            **({} if max_attempts is None else {"max_attempts": max_attempts}),
         )
         results = data.get("result") or []
         total += len(part)

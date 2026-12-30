@@ -11,17 +11,17 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3374,
-    "total_reads": 2407,
-    "total_writes": 967,
+    "total_statements": 3376,
+    "total_reads": 2408,
+    "total_writes": 968,
     "total_files": 559,
-    "machine_translatable_yes": 2377,
-    "machine_translatable_no": 997,
+    "machine_translatable_yes": 2378,
+    "machine_translatable_no": 998,
     "pg_native_migrated_verified": 84,
     "pg_native_offline_tool_exempt": 1,
     "pg_native_local_sqlite_exempt": 17,
     "pg_native_design_change_required": 1,
-    "pg_native_pending": 3271,
+    "pg_native_pending": 3273,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -30,19 +30,19 @@
     "write_lock_rule_conflicts": [],
     "by_domain": {
       "learning": {
-        "total": 1106,
-        "reads": 810,
-        "writes": 296,
+        "total": 1108,
+        "reads": 811,
+        "writes": 297,
         "files": 250,
-        "machine_translatable_yes": 798,
-        "machine_translatable_no": 308,
-        "reads_translatable_yes": 569,
+        "machine_translatable_yes": 799,
+        "machine_translatable_no": 309,
+        "reads_translatable_yes": 570,
         "writes_translatable_yes": 229,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 1106,
+        "pg_native_pending": 1108,
         "writes_requiring_lock": 54,
         "writes_missing_lock": 3
       },
@@ -214,9 +214,9 @@
       "forbidden_identifier": 8,
       "insert_select_missing_identity": 7,
       "json_type_manual_rewrite": 5,
+      "column_not_whitelisted": 4,
       "sum_non_bigint_unsupported": 4,
       "unexpected_expression_token": 4,
-      "column_not_whitelisted": 3,
       "unsupported_function:json_group_array": 3,
       "forbidden_identifier_prefix:pg_": 3,
       "unsupported_insert_source": 2,
@@ -6519,6 +6519,28 @@
       "dynamic": false,
       "machine_translatable": "yes",
       "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "learning:write:3f326aab6167689b",
+      "file": "ml-controller/routers/model_pool.py",
+      "function": "<module>",
+      "runtime": "controller",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "model_health_daily"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "column_not_whitelisted",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
@@ -29791,6 +29813,50 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "learning:read:a58e37409adf7e9a",
+      "file": "worker/src/monitoring/modelOps.ts",
+      "function": "modelRollingIcReport",
+      "runtime": "monitoring_worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "expected_return_forward_guard_state"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:d1fe0260e0895445",
+      "file": "worker/src/monitoring/modelOps.ts",
+      "function": "modelRollingIcReport",
+      "runtime": "monitoring_worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "expected_return_serving_forward_evaluations"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "learning:read:31cca15ef5621416",
       "file": "worker/src/monitoring/modelOps.ts",
       "function": "opbLedgerReport",
@@ -29835,7 +29901,7 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "learning:read:49f16071c22444d1",
+      "statement_key": "learning:read:787be100d473dd30",
       "file": "worker/src/monitoring/modelOps.ts",
       "function": "pending",
       "runtime": "monitoring_worker",
@@ -29846,29 +29912,7 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "expected_return_serving_forward_evaluations"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "learning:read:d429b3224110fdc8",
-      "file": "worker/src/monitoring/modelOps.ts",
-      "function": "pending",
-      "runtime": "monitoring_worker",
-      "domain": "learning",
-      "domains": [
-        "learning"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "expected_return_forward_guard_state"
+        "model_health_daily"
       ],
       "dynamic": false,
       "machine_translatable": "yes",

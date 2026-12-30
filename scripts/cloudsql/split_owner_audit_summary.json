@@ -25,19 +25,27 @@
   },
   "totals": {
     "domains": 7,
+<<<<<<< HEAD
     "total_tables": 359,
     "single_writer_tables": 179,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
     "unwritten_tables": 54
+=======
+    "total_tables": 361,
+    "single_writer_tables": 180,
+    "multi_writer_tables": 125,
+    "trigger_only_tables": 1,
+    "unwritten_tables": 55
+>>>>>>> refs/ng1231/pr967
   },
   "domains": {
     "learning": {
       "total_tables": 145,
-      "single_writer_tables": 71,
+      "single_writer_tables": 72,
       "multi_writer_tables": 54,
       "trigger_only_tables": 1,
-      "unwritten_tables": 19,
+      "unwritten_tables": 18,
       "multi_writer_pattern_counts": {
         "business(controller_client)+retention_only(worker_binding)": 2,
         "business(worker_binding)+retention_only(node_runner)": 1,

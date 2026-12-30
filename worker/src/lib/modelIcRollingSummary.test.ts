@@ -1,4 +1,4 @@
-import { rollingIcAlert, rollingIcMaturity, summarizeRollingIc } from './controllerDailyWorkflows'
+import { rollingIcAlert, rollingIcMaturity, runModelIcRollingRefresh, summarizeRollingIc } from './controllerDailyWorkflows'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
 import { classifySchedulerSummary, SCHEDULER_RUN_SUMMARY_MAX_CHARS } from './schedulerRunLogger'
 
@@ -350,6 +350,53 @@ void (async () => {
   }, '2026-12-10')
   assert(JSON.stringify(bothSamples.ExtraTrees) === JSON.stringify({ elapsed: 3, limit: 14 }),
     `own label_lag_sample must take precedence over peer: ${JSON.stringify(bothSamples.ExtraTrees)}`)
+
+  // Card #219 T2: daily_ic_persist summary token (`daily_ic=<n>` / `daily_ic=not_saved`), still classified as success
+  // and cleanly rendered by schedulerSummaryZh.
+  const persistedOk = summarizeRollingIc({
+    ...dec1,
+    daily_ic_persist: { status: 'ok', rows: 19, error: null },
+  }, '2026-12-23', inBound)
+  assert(classifySchedulerSummary(persistedOk) === 'success', `daily_ic=<n> keeps success: ${persistedOk}`)
+  assert(persistedOk.includes('daily_ic=19'), `summary includes daily_ic=<n>: ${persistedOk}`)
+  const persistedOkZh = schedulerSummaryZh('model-ic-rolling', persistedOk)
+  assert(persistedOkZh !== undefined && persistedOkZh.includes('每日 IC 寫入 19 列'),
+    `zh summary renders daily_ic=<n>: ${persistedOkZh}`)
+
+  const persistedZero = summarizeRollingIc({
+    ...dec1,
+    daily_ic_persist: { status: 'ok', rows: 0, error: null },
+  }, '2026-12-23', inBound)
+  assert(classifySchedulerSummary(persistedZero) === 'success' && persistedZero.includes('daily_ic=0'),
+    `daily_ic=0 keeps success: ${persistedZero}`)
+
+  const persistedFailed = summarizeRollingIc({
+    ...dec1,
+    daily_ic_persist: { status: 'failed', rows: 0, error: 'RuntimeError: D1 DB is overloaded' },
+  }, '2026-12-23', inBound)
+  assert(classifySchedulerSummary(persistedFailed) === 'success',
+    `daily_ic=not_saved MUST still classify as success: ${persistedFailed}`)
+  assert(persistedFailed.includes('daily_ic=not_saved'),
+    `summary flags failed persist as daily_ic=not_saved: ${persistedFailed}`)
+  const persistedFailedZh = schedulerSummaryZh('model-ic-rolling', persistedFailed)
+  assert(persistedFailedZh !== undefined && persistedFailedZh.includes('每日 IC 未寫入'),
+    `zh summary renders daily_ic=not_saved: ${persistedFailedZh}`)
+
+  // The nightly step is the only caller that asks the controller to store daily IC; without the flag nothing is written.
+  const originalFetch = globalThis.fetch
+  let sent: any = null
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    sent = JSON.parse(String(init?.body))
+    return new Response(JSON.stringify({ n_rows_total: 3, daily_ic_persist: { status: 'ok', rows: 3, error: null },
+      per_model_ic: { LightGBM: { status: 'computed', ic: 0.05, n_samples: 3 } } }), { status: 200 })
+  }) as typeof fetch
+  try {
+    const refreshed = await runModelIcRollingRefresh({ ML_CONTROLLER_URL: 'https://controller.test', KV: noHolidayKv } as any, '2026-12-23')
+    assert(sent?.persist_daily_ic === true && sent?.append_history === false, `nightly request stores daily IC: ${JSON.stringify(sent)}`)
+    assert(String(refreshed).includes('daily_ic=3'), `nightly summary carries the stored count: ${refreshed}`)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 
   console.log('modelIcRollingSummary serving-scope tests passed')
 })().catch((error) => {

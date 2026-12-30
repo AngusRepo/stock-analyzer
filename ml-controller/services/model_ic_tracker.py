@@ -10,6 +10,7 @@ import json
 import math
 import statistics
 from collections.abc import Mapping, Sequence
+from datetime import date as _date
 from typing import Any
 
 from services.evidence_contracts import LABEL_SCHEMA_VERSION
@@ -941,3 +942,90 @@ def apply_weekly_ic_to_pool(
         changed = True
 
     return pool_changes, changed
+
+
+def _valid_iso_date(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if len(text) != 10:
+        return None
+    try:
+        _date.fromisoformat(text)
+    except ValueError:
+        return None
+    return text
+
+
+def _finite_ic(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    return _as_float(value)
+
+
+def extract_daily_ic_rows(
+    per_model_ic: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[tuple[str, str, float]], list[dict[str, Any]]]:
+    """Select one cross-sectional daily IC per (prediction_date, model_name) for model_health_daily (#219).
+
+    Precedence per (model_name, date):
+      1. Serving version's daily_ic (gate track `daily_ic`, or `ic_by_version` entry with `serving_version=True`).
+      2. If absent on the serving version, fall back to a non-serving `ic_by_version` entry with a value on that date.
+      3. If 2+ non-serving versions both have values on that date (and serving has none), do NOT write; record
+         `ambiguous_version` so callers log and report it without polluting the series.
+    Challenger shadow slots (`::challenger`) are excluded.
+    """
+    rows: list[tuple[str, str, float]] = []
+    ambiguous: list[dict[str, Any]] = []
+
+    for model_name in sorted(per_model_ic):
+        info = per_model_ic[model_name]
+        if not model_name or model_name.endswith(CHALLENGER_SUFFIX) or not isinstance(info, Mapping):
+            continue
+
+        serving_daily: dict[str, float] = {}
+        raw_serving = info.get("daily_ic")
+        if isinstance(raw_serving, Mapping):
+            for raw_date, raw_val in raw_serving.items():
+                iso = _valid_iso_date(raw_date)
+                ic_val = _finite_ic(raw_val)
+                if iso is not None and ic_val is not None:
+                    serving_daily[iso] = ic_val
+
+        fallback_by_date: dict[str, dict[str, float]] = {}
+        raw_by_version = info.get("ic_by_version")
+        if isinstance(raw_by_version, Mapping):
+            for version in sorted(raw_by_version):
+                track = raw_by_version[version]
+                if not isinstance(track, Mapping):
+                    continue
+                track_daily = track.get("daily_ic")
+                if not isinstance(track_daily, Mapping):
+                    continue
+                is_serving = track.get("serving_version") is True
+                for raw_date, raw_val in track_daily.items():
+                    iso = _valid_iso_date(raw_date)
+                    ic_val = _finite_ic(raw_val)
+                    if iso is None or ic_val is None:
+                        continue
+                    if is_serving:
+                        serving_daily.setdefault(iso, ic_val)
+                    else:
+                        fallback_by_date.setdefault(iso, {})[str(version)] = ic_val
+
+        for iso in sorted(set(serving_daily) | set(fallback_by_date)):
+            if iso in serving_daily:
+                rows.append((iso, model_name, serving_daily[iso]))
+                continue
+            candidates = fallback_by_date[iso]
+            if len(candidates) == 1:
+                rows.append((iso, model_name, next(iter(candidates.values()))))
+            else:
+                ambiguous.append({
+                    "date": iso,
+                    "model_name": model_name,
+                    "versions": sorted(candidates),
+                })
+
+    rows.sort(key=lambda item: (item[0], item[1]))
+    return rows, ambiguous

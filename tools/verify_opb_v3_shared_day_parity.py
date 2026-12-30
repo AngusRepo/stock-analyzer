@@ -18,6 +18,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from functools import lru_cache
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -225,7 +226,7 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
             recommendations, policy, return_history=return_history, forced_arm=forced_arm
         )
 
-    def _run_pass(use_shared: bool, market: _MarketStub, paper: _PaperStub, live: dict):
+    def _run_pass(use_shared: bool, market: _MarketStub, paper: _PaperStub, live_by_date: dict[str, dict]):
         counts: dict[str, int] = {}
         originals = []
 
@@ -253,7 +254,7 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
             t0 = time.perf_counter()
             for dt in dates:
                 receipt = l4_opb_arm_replay.replay_day_v3(
-                    live=live,
+                    live=live_by_date[dt],
                     signal_date=dt,
                     business_date=business_date,
                     paper=paper,
@@ -269,17 +270,47 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
                 setattr(mod, attr, orig)
         return results, wall_s, counts
 
+    def _verify_formal_daily_parity() -> dict:
+        mismatches = 0
+        for dt in dates:
+            doc = json.loads(gzip.decompress((cache_dir / f'{dt}.json.gz').read_bytes()))
+            inp = doc['inputs']
+            recs = inp['recommendations']
+            frozen_policy = inp['l4Distribution']
+            history = inp['return_history']
+            ledger = inp.get('opb_reward_ledger') or []
+            out_a = l4_distribution_runtime.run(
+                deepcopy(recs), deepcopy(frozen_policy), return_history=history, reward_ledger=ledger, forced_arm=None
+            )
+            out_b = l4_distribution_runtime.run(
+                deepcopy(recs), deepcopy(frozen_policy), return_history=history, reward_ledger=ledger, forced_arm=None
+            )
+            digest_a = hashlib.sha256(
+                json.dumps(out_a, sort_keys=True, separators=(',', ':')).encode('utf-8')
+            ).hexdigest()
+            digest_b = hashlib.sha256(
+                json.dumps(out_b, sort_keys=True, separators=(',', ':')).encode('utf-8')
+            ).hexdigest()
+            if not out_a or digest_a != digest_b:
+                mismatches += 1
+        return {
+            'days_checked': len(dates),
+            'bit_identical': mismatches == 0 and len(dates) > 0,
+            'mismatches': mismatches,
+        }
+
     official_tp._load = _local_tp
     paired_nav_journal.read_snapshot = _local_read_snapshot
     try:
         market = _MarketStub(cache_dir / 'prices.json.gz')
         paper = _PaperStub(cache_dir, dates)
-        live = _load_live_policy(cache_dir, release_json, template_date=dates[-1])
-        n_arms = len(live['opb']['arms'])
+        live_by_date = {dt: _load_live_policy(cache_dir, release_json, template_date=dt) for dt in dates}
+        n_arms = len(live_by_date[dates[0]]['opb']['arms'])
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', message='Unrecognized options detected.*mip_feasibility_tolerance')
-            res_old, old_wall_s, counts_old = _run_pass(False, market, paper, live)
-            res_new, new_wall_s, counts_new = _run_pass(True, market, paper, live)
+            res_old, old_wall_s, counts_old = _run_pass(False, market, paper, live_by_date)
+            res_new, new_wall_s, counts_new = _run_pass(True, market, paper, live_by_date)
+            formal_daily_parity = _verify_formal_daily_parity()
     finally:
         official_tp._load = orig_tp_load
         paired_nav_journal.read_snapshot = orig_read_snapshot
@@ -304,15 +335,23 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
             receipt_mismatches += 1
         total_rows += len(r1)
         total_mismatches += day_mismatches
+        day_ok = day_mismatches == 0 and rec_match and len(r1) > 0
         per_day.append({
             'signal_date': dt,
+            'status': res_new[dt]['receipt'].get('status'),
             'rows': len(r1),
-            'bit_identical': day_mismatches == 0 and rec_match,
+            'bit_identical': day_ok,
             'mismatches': day_mismatches,
             'receipt_match': rec_match,
         })
 
-    bit_identical = total_mismatches == 0 and receipt_mismatches == 0 and total_rows > 0
+    bit_identical = (
+        all(d['bit_identical'] for d in per_day)
+        and total_mismatches == 0
+        and receipt_mismatches == 0
+        and total_rows > 0
+        and formal_daily_parity['bit_identical']
+    )
     speedup_x = round(old_wall_s / new_wall_s, 2) if new_wall_s > 0 else 0.0
     pct_faster = round((1.0 - new_wall_s / old_wall_s) * 100.0, 1) if old_wall_s > 0 else 0.0
     return {
@@ -324,6 +363,7 @@ def verify_parity(*, cache_dir: Path, release_json: Path, dates: list[str], busi
         'mismatches': total_mismatches,
         'receipt_mismatches': receipt_mismatches,
         'per_day': per_day,
+        'formal_daily_parity': formal_daily_parity,
         'old_wall_s': old_wall_s,
         'new_wall_s': new_wall_s,
         'speedup_x': speedup_x,
@@ -345,7 +385,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Verify bit-for-bit parity of Card #1038 OPB v3 shared day context.')
     parser.add_argument('--cache-dir', type=Path, required=True, help='Read-only snapshot cache directory.')
     parser.add_argument('--release-json', type=Path, required=True, help='Path to opb-v3-release.json.')
-    parser.add_argument('--dates', default='2026-11-05,2026-11-10,2026-11-16', help='Comma-separated signal dates.')
+    parser.add_argument(
+        '--dates',
+        default='2026-11-05,2026-11-10,2026-11-16,2026-11-24,2026-11-26',
+        help='Comma-separated signal dates.',
+    )
     parser.add_argument('--business-date', default='2026-12-29', help='Business date after hold windows.')
     args = parser.parse_args(argv)
     dates = [d.strip() for d in args.dates.split(',') if d.strip()]

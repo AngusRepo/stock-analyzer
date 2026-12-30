@@ -76,6 +76,7 @@ class DayTiming:
 class RunTiming:
     days_solved: int = 0
     days_cached: int = 0
+    days_failed: int = 0
     days_total: int = 0
     _wall_start: float = field(default_factory=time.perf_counter)
 
@@ -84,6 +85,7 @@ class RunTiming:
             'run_wall_ms': round((time.perf_counter() - self._wall_start) * 1000.0, 1),
             'days_solved': int(self.days_solved),
             'days_cached': int(self.days_cached),
+            'days_failed': int(self.days_failed),
             'days_total': int(self.days_total),
             'openblas_num_threads': openblas_num_threads(),
             'peak_rss_mb': peak_rss_mb(),
@@ -125,14 +127,22 @@ def peak_rss_mb() -> float:
 def day_timing_scope(*, signal_date: str, n_arms: int) -> Iterator[DayTiming]:
     timing = DayTiming(signal_date=signal_date, n_arms=n_arms)
     token = _ACTIVE_DAY.set(timing)
+    failed = False
     try:
         yield timing
+    except BaseException:
+        failed = True
+        if timing.status == 'unknown':
+            timing.status = 'failed'
+        raise
     finally:
         _ACTIVE_DAY.reset(token)
         run_timing = _ACTIVE_RUN.get()
         if run_timing is not None:
             run_timing.days_total += 1
-            if timing.solved:
+            if failed or timing.status == 'failed':
+                run_timing.days_failed += 1
+            elif timing.solved:
                 run_timing.days_solved += 1
             else:
                 run_timing.days_cached += 1

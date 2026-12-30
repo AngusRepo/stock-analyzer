@@ -2534,6 +2534,29 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         from services.l4_oof_lifecycle import materialize_native_base
         from services.walk_forward_retrain import _get_bucket
         native_bucket = await asyncio.to_thread(_get_bucket)
+        if str(req.lifecycle_cadence or "").strip().lower() == "monthly":
+            try:
+                native_dispatch = (
+                    await asyncio.to_thread(load_cohort_dispatch, native_bucket, req.cohort_id)
+                    if native_bucket is not None
+                    else None
+                )
+                _n_oof, _n_ff, _n_p_oof, _n_p_ff = resolve_persisted_producers(
+                    native_dispatch,
+                    req_oof_producer="modal",
+                    req_full_fit_producer=req_ff_producer,
+                    oof_producer_explicit=False,
+                    full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _require_explicit_or_persisted_monthly_producers(
+                cadence=req.lifecycle_cadence,
+                oof_producer_explicit=True,
+                full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+                persisted_oof_producer=None,
+                persisted_full_fit_producer=_n_p_ff,
+            )
         return await materialize_native_base(manifest_path=req.manifest_path or f'walk_forward/oof_cohorts/{req.cohort_id}/manifest.json',
             cohort_id=req.cohort_id,as_of=req.knowledge_cutoff_date,cadence=req.lifecycle_cadence,dry_run=req.dry_run,
             dispatch_full_fit=req.dispatch_full_fit,poll_only=req.full_fit_poll_only,bucket=native_bucket,client=LEARNING_D1_CLIENT,model_family=refresh_family(native_config))
@@ -2587,6 +2610,13 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _require_explicit_or_persisted_monthly_producers(
+        cadence=req.lifecycle_cadence,
+        oof_producer_explicit=True,
+        full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+        persisted_oof_producer=None,
+        persisted_full_fit_producer=_mat_p_ff,
+    )
     if effective_full_fit_producer != "modal" and str(req.lifecycle_cadence or "").strip().lower() != "monthly":
         raise HTTPException(
             status_code=422,

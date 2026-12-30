@@ -286,3 +286,145 @@ def test_non_monthly_cadences_unchanged_when_producers_omitted(
         )
     )
     assert res["status"] == "spawned"
+
+
+def test_monthly_in_job_new_cohort_without_ready_manifest_omitting_producers_blocks_422(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SA Ruling #3 (建議 7 #1): Removing the new-cohort guard (`walk_forward.py:4848`,
+    in-job execution when `selected is None` and `continuation_only=False`) MUST fail this test."""
+    _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
+    monkeypatch.setattr(
+        trading_config_loader,
+        "load_merged_trading_config_with_contract",
+        lambda: types.SimpleNamespace(config={}),
+    )
+    days = _trading_days_260()
+    bucket = _FakeBucket()
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket)
+    monkeypatch.setattr(wf, "_latest_canonical_prep_prefix", lambda *a, **k: "universal/canonical_adjusted_v6/p")
+    if hasattr(wf, "_latest_sequence_prep_prefix"):
+        monkeypatch.setattr(wf, "_latest_sequence_prep_prefix", lambda *a, **k: "universal/sequence_v1/p")
+    monkeypatch.setattr(wf, "_oof_lifecycle_calendar", lambda *a, **k: (days, {"cutoff": days[-1]}))
+    monkeypatch.setattr(wf, "_exact_ready_oof_manifest", lambda *a, **k: None)
+    monkeypatch.setattr(wf, "_latest_ready_oof_manifest", lambda *a, **k: None)
+
+    dry_run_called: list[Any] = []
+
+    async def _boom_dry_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        dry_run_called.append((args, kwargs))
+        return {"status": "should_never_reach"}
+
+    monkeypatch.setattr(wf, "walk_forward_dry_run", _boom_dry_run)
+
+    req = wf.OofLifecycleRequest(
+        cadence="monthly",
+        model_profile_schema_version=R33_PROFILE,
+        end_date=days[-1],
+        dry_run=True,
+        promote=False,
+        dispatch_full_fit=True,
+        continuation_only=False,
+    )
+    with pytest.raises(wf.HTTPException) as exc_info:
+        asyncio.run(wf.run_walk_forward_oof_lifecycle(req))
+
+    assert exc_info.value.status_code == 422
+    assert "monthly_oof_lifecycle_requires_explicit_producers" in str(exc_info.value.detail)
+    assert dry_run_called == []
+
+
+def test_materialize_monthly_missing_producer_blocks_422_and_explicit_or_persisted_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SA Ruling #2b: Direct `/walk_forward/oof/materialize` with `lifecycle_cadence='monthly'`
+    and omitted `full_fit_producer` MUST return HTTP 422 when no persisted producer exists,
+    allow persisted/explicit producers, and leave daily/weekly unchanged."""
+    _install_modal_poison_pill(monkeypatch)
+    monkeypatch.setattr(
+        trading_config_loader,
+        "load_merged_trading_config_with_contract",
+        lambda: types.SimpleNamespace(config={}),
+    )
+    cohort_id = "active8-oof-v5-2027-01-r33-mat-test"
+
+    # (a) Monthly omitting full_fit_producer without persisted dispatch.json -> HTTP 422
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: _FakeBucket())
+    req_missing = wf.OofMaterializeRequest(
+        cohort_id=cohort_id,
+        knowledge_cutoff_date="2027-01-15",
+        dry_run=True,
+        lifecycle_cadence="monthly",
+    )
+    with pytest.raises(wf.HTTPException) as exc_missing:
+        asyncio.run(wf.materialize_walk_forward_oof(req_missing))
+    assert exc_missing.value.status_code == 422
+    assert "monthly_oof_lifecycle_requires_explicit_producers:missing=full_fit_producer" in str(
+        exc_missing.value.detail
+    )
+
+    # (b) Native l4Distribution branch also enforces HTTP 422 on monthly missing producer
+    monkeypatch.setattr(
+        trading_config_loader,
+        "load_merged_trading_config_with_contract",
+        lambda: types.SimpleNamespace(config={"l4Distribution": {"mode": "native"}}),
+    )
+    monkeypatch.setattr("services.paper_strategy_mode.r33_native_refresh_skip", lambda *a, **k: None)
+    with pytest.raises(wf.HTTPException) as exc_native:
+        asyncio.run(wf.materialize_walk_forward_oof(req_missing))
+    assert exc_native.value.status_code == 422
+    assert "monthly_oof_lifecycle_requires_explicit_producers:missing=full_fit_producer" in str(
+        exc_native.value.detail
+    )
+
+    # Restore non-native config for (c), (d), (e)
+    monkeypatch.setattr(
+        trading_config_loader,
+        "load_merged_trading_config_with_contract",
+        lambda: types.SimpleNamespace(config={}),
+    )
+
+    def _sentinel_load_manifest(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("PASSED_MONTHLY_PRODUCER_GUARD")
+
+    monkeypatch.setattr(
+        "services.active8_oof_cohort_materializer.load_verified_oof_manifest",
+        _sentinel_load_manifest,
+    )
+
+    # (c) Monthly with explicit full_fit_producer='colab' -> passes guard
+    req_explicit = wf.OofMaterializeRequest(
+        cohort_id=cohort_id,
+        knowledge_cutoff_date="2027-01-15",
+        dry_run=True,
+        lifecycle_cadence="monthly",
+        full_fit_producer="colab",
+    )
+    with pytest.raises(RuntimeError, match="PASSED_MONTHLY_PRODUCER_GUARD"):
+        asyncio.run(wf.materialize_walk_forward_oof(req_explicit))
+
+    # (d) Monthly omitting full_fit_producer WITH persisted dispatch.json='colab' -> passes guard
+    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+    bucket_with_dispatch = _FakeBucket(
+        {
+            dispatch_path: json.dumps(
+                {"cohort_id": cohort_id, "oof_producer": "colab", "full_fit_producer": "colab"}
+            ).encode("utf-8")
+        }
+    )
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: bucket_with_dispatch)
+    with pytest.raises(RuntimeError, match="PASSED_MONTHLY_PRODUCER_GUARD"):
+        asyncio.run(wf.materialize_walk_forward_oof(req_missing))
+
+    # (e) Daily & weekly omitting full_fit_producer -> unchanged (passes guard without 422)
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: _FakeBucket())
+    for non_monthly in ("daily", "weekly"):
+        req_nm = wf.OofMaterializeRequest(
+            cohort_id=cohort_id,
+            knowledge_cutoff_date="2027-01-15",
+            dry_run=True,
+            lifecycle_cadence=non_monthly,
+        )
+        with pytest.raises(RuntimeError, match="PASSED_MONTHLY_PRODUCER_GUARD"):
+            asyncio.run(wf.materialize_walk_forward_oof(req_nm))

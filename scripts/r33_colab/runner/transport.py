@@ -44,6 +44,12 @@ UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB raw (~44.7 MB base64, < 100 MB p
 UPLOAD_KEEPALIVE_INTERVAL_S = 180.0  # Periodic kernel ping during multi-chunk upload to prevent >20m idle recycle
 UPLOAD_KEEPALIVE_TIMEOUT_S = 30.0
 UPLOAD_KEEPALIVE_SCRIPT_FILENAME = "_upload_keepalive.py"
+REQUEST_TIMEOUT_ENV = "REQUEST_TIMEOUT"
+DEFAULT_REQUEST_TIMEOUT_S = 60
+DEFAULT_REQUEST_TIMEOUT_S_STR = "60"
+POST_CONNECT_RETRY_WINDOW_S = 60.0
+POST_CONNECT_RETRY_DELAY_S = 2.0
+POST_CONNECT_MAX_RETRIES = 3
 FOLD_HEARTBEAT_INTERVAL_S = 30.0
 FOLD_START_DEADLINE_S = 180.0
 FOLD_EXEC_IDLE_TIMEOUT_S = 180
@@ -137,8 +143,43 @@ _RAW_CLI_ABUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("suspected_abusive_activity", re.compile(r"suspected\s+abusive\s+activity", re.IGNORECASE)),
     ("INELIGIBLE_RUNTIME_SPEC", re.compile(r"INELIGIBLE_RUNTIME_SPEC", re.IGNORECASE)),
     ("outcome_5", re.compile(r"""(?:['"]outcome['"]|\boutcome)\s*[:=]\s*5\b""", re.IGNORECASE)),
+    ("http_403_client_error", re.compile(r"403\s+Client\s+Error\s*:\s*Forbidden\s+for\s+url", re.IGNORECASE)),
     ("http_403", re.compile(r"(?:\bhttp\s*403\b|\bstatus(?:_code)?\s*[:=]\s*403\b|\b403\s+forbidden\b)", re.IGNORECASE)),
 )
+_TRANSIENT_CONNECT_TIMEOUT_RE = re.compile(
+    r"(?i)(?:read\s+timed\s+out|connecttimeout|readtimeout|connectionerror|"
+    r"connectionreseterror|remotedisconnected|websockettimeoutexception|"
+    r"connection\s+refused|connection\s+aborted|brokenpipeerror|"
+    r"temporary\s+failure\s+in\s+name\s+resolution|\btimed\s+out\b)"
+)
+
+
+def _resolve_request_timeout_env_value(
+    environ: Mapping[str, str] | None = None,
+    *,
+    default_s: int = DEFAULT_REQUEST_TIMEOUT_S,
+) -> str:
+    """Resolve `REQUEST_TIMEOUT` as a strict positive integer string (defaults to `"60"` when unset/invalid)."""
+    src = os.environ if environ is None else environ
+    raw = str(src.get(REQUEST_TIMEOUT_ENV) or "").strip()
+    if re.fullmatch(r"[0-9]+", raw):
+        val = int(raw)
+        if val > 0:
+            return str(val)
+    fallback = int(default_s)
+    return str(fallback if fallback > 0 else DEFAULT_REQUEST_TIMEOUT_S)
+
+
+def _is_transient_connect_or_timeout_error(raw_text: Any) -> bool:
+    """True for transient remote connection/timeout errors when NO 403/abuse signal is present."""
+    if raw_text is None:
+        return False
+    text = str(raw_text)
+    if not text.strip():
+        return False
+    if detect_raw_cli_abuse_signal(text) is not None:
+        return False
+    return bool(_TRANSIENT_CONNECT_TIMEOUT_RE.search(text))
 
 
 def detect_raw_cli_abuse_signal(raw_text: Any) -> str | None:
@@ -307,6 +348,10 @@ class SessionCreationInterruptedError(TransportError):
 
 class SessionCleanupError(TransportError):
     """Raised when `colab stop` or post-stop `colab sessions` verification fails."""
+
+
+class BulkUploadDuringActiveJobError(TransportError):
+    """Raised when a bulk upload over the command channel is attempted while a VM job is actively running."""
 
 
 class ZeroCredentialViolationError(ValueError):
@@ -903,6 +948,10 @@ class ColabTransport:
 
     colab_bin: str = "colab"
     cli_timeout_s: float = 600.0
+    request_timeout_s: int = DEFAULT_REQUEST_TIMEOUT_S
+    post_connect_retry_window_s: float = POST_CONNECT_RETRY_WINDOW_S
+    post_connect_retry_delay_s: float = POST_CONNECT_RETRY_DELAY_S
+    post_connect_max_retries: int = POST_CONNECT_MAX_RETRIES
     upload_chunk_bytes: int = UPLOAD_CHUNK_BYTES
     upload_keepalive_interval_s: float | None = UPLOAD_KEEPALIVE_INTERVAL_S
     upload_keepalive_timeout_s: float = UPLOAD_KEEPALIVE_TIMEOUT_S
@@ -910,6 +959,7 @@ class ColabTransport:
     fold_idle_timeout_s: float = float(FOLD_EXEC_IDLE_TIMEOUT_S)
     extra_secrets_to_redact: tuple[str, ...] = ()
     monotonic_fn: Callable[[], float] = time.monotonic
+    sleep_fn: Callable[[float], None] = time.sleep
     use_public_api: bool = False
     assign_retries: int = 0
     before_cli_hook: Callable[..., None] | None = None
@@ -920,6 +970,14 @@ class ColabTransport:
             raise ValueError(
                 f"invalid_assign_retries:{self.assign_retries!r}:wei_1226_aq_requires_0"
             )
+        if isinstance(self.request_timeout_s, bool) or int(self.request_timeout_s) <= 0:
+            raise ValueError(f"invalid_request_timeout_s:{self.request_timeout_s!r}")
+        if float(self.post_connect_retry_window_s) < 0.0 or not math.isfinite(float(self.post_connect_retry_window_s)):
+            raise ValueError(f"invalid_post_connect_retry_window_s:{self.post_connect_retry_window_s!r}")
+        if float(self.post_connect_retry_delay_s) < 0.0 or not math.isfinite(float(self.post_connect_retry_delay_s)):
+            raise ValueError(f"invalid_post_connect_retry_delay_s:{self.post_connect_retry_delay_s!r}")
+        if isinstance(self.post_connect_max_retries, bool) or int(self.post_connect_max_retries) < 1:
+            raise ValueError(f"invalid_post_connect_max_retries:{self.post_connect_max_retries!r}")
         if self.upload_chunk_bytes <= 0:
             raise ValueError(f"invalid_upload_chunk_bytes:{self.upload_chunk_bytes}")
         if self.upload_keepalive_interval_s is not None:
@@ -938,6 +996,62 @@ class ColabTransport:
             raise ValueError(f"invalid_fold_start_deadline_s:{self.fold_start_deadline_s!r}")
         if self.fold_idle_timeout_s <= 0.0 or not math.isfinite(float(self.fold_idle_timeout_s)):
             raise ValueError(f"invalid_fold_idle_timeout_s:{self.fold_idle_timeout_s!r}")
+        self._session_connected_mono: dict[str, float] = {}
+        self._active_job_sessions: set[str] = set()
+
+    def mark_session_connected(self, session_name: str, *, connected_mono: float | None = None) -> None:
+        """Record when a session finished connecting so transient errors in the first 60s can retry."""
+        key = str(session_name or "").strip()
+        if not key:
+            return
+        self._session_connected_mono[key] = (
+            float(self.monotonic_fn()) if connected_mono is None else float(connected_mono)
+        )
+
+    def is_within_post_connect_window(self, session_name: str | None) -> bool:
+        """True iff `session_name` is within `post_connect_retry_window_s` (default 60s) of connecting."""
+        if not session_name or float(self.post_connect_retry_window_s) <= 0.0:
+            return False
+        key = str(session_name).strip()
+        t_conn = self._session_connected_mono.get(key)
+        if t_conn is None:
+            return False
+        elapsed = float(self.monotonic_fn()) - t_conn
+        return 0.0 <= elapsed <= float(self.post_connect_retry_window_s) + 1e-6
+
+    def mark_job_running(self, session_name: str, running: bool = True) -> None:
+        """Track whether a remote job is actively running on `session_name` (blocks bulk command-channel uploads)."""
+        key = str(session_name or "").strip()
+        if not key:
+            return
+        if running:
+            self._active_job_sessions.add(key)
+        else:
+            self._active_job_sessions.discard(key)
+
+    def is_job_running(self, session_name: str) -> bool:
+        return str(session_name or "").strip() in self._active_job_sessions
+
+    def clear_session_state(self, session_name: str) -> None:
+        key = str(session_name or "").strip()
+        if not key:
+            return
+        self._session_connected_mono.pop(key, None)
+        self._active_job_sessions.discard(key)
+
+    def _assert_no_bulk_upload_while_job_running(
+        self,
+        session_name: str,
+        *,
+        op: str,
+        remote_path: str = "",
+    ) -> None:
+        if self.is_job_running(session_name):
+            raise BulkUploadDuringActiveJobError(
+                self.redact(
+                    f"bulk_upload_forbidden_while_job_running:op={op}:session={session_name}:remote={remote_path}"
+                )
+            )
 
     def redact(self, text: Any) -> str:
         return _redact_secrets(text, extra_secrets=self.extra_secrets_to_redact)
@@ -982,9 +1096,12 @@ class ColabTransport:
         hook(op)
 
     def _build_cli_env(self) -> dict[str, str]:
-        """Force `COLAB_CLI_ASSIGN_RETRIES=0` on every `colab` CLI subprocess call (Wei 12/26 AQ)."""
+        """Force `COLAB_CLI_ASSIGN_RETRIES=0` and `REQUEST_TIMEOUT` (default `"60"`) on every `colab` CLI subprocess call."""
         env = dict(os.environ)
         env[COLAB_CLI_ASSIGN_RETRIES_ENV] = FORCED_COLAB_CLI_ASSIGN_RETRIES
+        env[REQUEST_TIMEOUT_ENV] = _resolve_request_timeout_env_value(
+            env, default_s=int(self.request_timeout_s)
+        )
         return env
 
     def _cli(
@@ -1011,10 +1128,24 @@ class ColabTransport:
         session_name: str | None = None,
     ) -> str:
         eff_timeout = self.cli_timeout_s if timeout is None else timeout
-        if op in ("sessions", "upload", "download", "ls", "exec"):
-            self._run_before_cli_hook(op, eff_timeout)
-        proc = self._cli(cli_args, timeout=eff_timeout)
-        if proc.returncode != 0:
+        max_attempts = max(1, int(self.post_connect_max_retries))
+        for attempt in range(1, max_attempts + 1):
+            if op in ("sessions", "upload", "download", "ls", "exec"):
+                self._run_before_cli_hook(op, eff_timeout)
+            try:
+                proc = self._cli(cli_args, timeout=eff_timeout)
+            except (subprocess.TimeoutExpired, TimeoutError):
+                if (
+                    session_name
+                    and attempt < max_attempts
+                    and self.is_within_post_connect_window(session_name)
+                ):
+                    if float(self.post_connect_retry_delay_s) > 0.0:
+                        self.sleep_fn(float(self.post_connect_retry_delay_s))
+                    continue
+                raise
+            if proc.returncode == 0:
+                return proc.stdout
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
             # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction so redacted URLs never hide 403!
             abuse_sig = detect_raw_cli_abuse_signal(raw_err)
@@ -1030,12 +1161,22 @@ class ColabTransport:
                         return proc.stdout
                     raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
                     abuse_sig = detect_raw_cli_abuse_signal(raw_err)
+            if (
+                session_name
+                and abuse_sig is None
+                and attempt < max_attempts
+                and self.is_within_post_connect_window(session_name)
+                and _is_transient_connect_or_timeout_error(raw_err)
+            ):
+                if float(self.post_connect_retry_delay_s) > 0.0:
+                    self.sleep_fn(float(self.post_connect_retry_delay_s))
+                continue
             detail = self.redact(proc.stderr or proc.stdout or "")[-1000:]
             raise TransportError(
                 f"colab_{op}_failed:{proc.returncode}:{detail}",
                 abuse_signal=abuse_sig,
             )
-        return proc.stdout
+        raise TransportError(f"colab_{op}_failed:exhausted_retries")
 
     def _run_colab_new_isolated(
         self,
@@ -1435,6 +1576,9 @@ class ColabTransport:
         return parse_colab_usage_output(stdout)
 
     def upload_file(self, session_name: str, local_path: Path, remote_path: str) -> None:
+        self._assert_no_bulk_upload_while_job_running(
+            session_name, op="upload_file", remote_path=remote_path
+        )
         self._cli_ok(
             "upload",
             [*self._public_api_prefix(), "upload", "-s", session_name, str(local_path), remote_path],
@@ -1473,6 +1617,9 @@ class ColabTransport:
 
         Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._upload_tar`.
         """
+        self._assert_no_bulk_upload_while_job_running(
+            session_name, op="upload_chunked", remote_path=f"{remote_dir.rstrip('/')}/{tar_path.name}"
+        )
         limit = self.upload_chunk_bytes if chunk_bytes is None else int(chunk_bytes)
         eff_keepalive_s: float | None = (
             self.upload_keepalive_interval_s
@@ -1542,12 +1689,12 @@ class ColabTransport:
         script_path: Path,
         *,
         timeout: float,
+        retry_within_post_connect_window: bool = False,
     ) -> tuple[int | None, bool, str, str]:
         """Execute a script on the VM with process-group SIGKILL on timeout.
 
         Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._exec_script`.
         """
-        self._run_before_cli_hook("exec", timeout)
         cmd = [
             self.colab_bin,
             *self._public_api_prefix(),
@@ -1561,6 +1708,7 @@ class ColabTransport:
         ]
 
         def _run_once() -> tuple[int | None, bool, str, str]:
+            self._run_before_cli_hook("exec", timeout)
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -1586,16 +1734,43 @@ class ColabTransport:
                     stdout, stderr = "", ""
                 return None, True, self.redact(stdout or ""), self.redact(stderr or "")
 
-        rc, timed_out, out, err = _run_once()
-        if (
-            not timed_out
-            and rc is not None
-            and rc != 0
-            and self.on_session_not_found_hook is not None
-            and _is_session_not_found_detail(f"{err}\n{out}")
-        ):
-            if self.on_session_not_found_hook("exec", session_name):
-                return _run_once()
+        max_attempts = max(1, int(self.post_connect_max_retries)) if retry_within_post_connect_window else 1
+        rc: int | None = None
+        timed_out = False
+        out = ""
+        err = ""
+        for attempt in range(1, max_attempts + 1):
+            rc, timed_out, out, err = _run_once()
+            if not timed_out and rc == 0:
+                return rc, timed_out, out, err
+            combined = f"{err}\n{out}"
+            abuse_sig = detect_raw_cli_abuse_signal(combined)
+            if abuse_sig is not None:
+                return rc, timed_out, out, err
+            if (
+                not timed_out
+                and rc is not None
+                and rc != 0
+                and self.on_session_not_found_hook is not None
+                and _is_session_not_found_detail(combined)
+            ):
+                if self.on_session_not_found_hook("exec", session_name):
+                    rc, timed_out, out, err = _run_once()
+                    if not timed_out and rc == 0:
+                        return rc, timed_out, out, err
+                    combined = f"{err}\n{out}"
+                    if detect_raw_cli_abuse_signal(combined) is not None:
+                        return rc, timed_out, out, err
+            if (
+                retry_within_post_connect_window
+                and attempt < max_attempts
+                and self.is_within_post_connect_window(session_name)
+                and (timed_out or _is_transient_connect_or_timeout_error(combined))
+            ):
+                if float(self.post_connect_retry_delay_s) > 0.0:
+                    self.sleep_fn(float(self.post_connect_retry_delay_s))
+                continue
+            return rc, timed_out, out, err
         return rc, timed_out, out, err
 
     def exec_with_heartbeat_watchdog(

@@ -1068,3 +1068,72 @@ test('Card #1023 SA #4 (Mutation #4): post-exchange resume day (exchange_ratio !
     assert.deepEqual(detail.uncomputable_symbols, ['2454'])
   } finally { s.f.close() }
 })
+
+test('Card #1023 SA #3: with an entry quote >90s old, P9 still triggers when even limit-up proves the drawdown, and is deferred when the quote carries no reference price', async () => {
+  // Apparent NAV with 2330@60, 2206@40, 2454@72 (120s old): 50k + 120k + 80k + 144k = 394,000.
+  // 2454 at limit-up 88 -> 426,000. Peak 460,000 -> proof drawdown 7.4% >= 5% -> P9 must trigger.
+  // Without a reference price the band is unknown -> no proof -> deferred.
+  for (const { referencePrice, halted } of [{ referencePrice: 80, halted: 1 }, { referencePrice: null, halted: 0 }]) {
+    const s = await setupCard1023Fixture({
+      withPendingBuy: true,
+      prevClose: { '2330': 62, '2206': 40, '2454': 72 },
+      p9Row: { peakNav: 460_000, lastNav: 460_000, halted: 0 },
+    })
+    try {
+      let inEntryPhase = false
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const req: string[] = (init?.body ? JSON.parse(String(init.body)) : {}).symbols ?? []
+        if (!/\/(orderbooks|snapshots|quotes)$/.test(url)) return new Response('not_found', { status: 404 })
+        const now = s.f.ports.nowMs
+        if (req.includes('2317')) {
+          inEntryPhase = true
+          return Response.json({ data: { '2317': makeBrokerQuote(now, '2317', 100, 'board_lot', 0) } })
+        }
+        if (!inEntryPhase) return Response.json({ data: {} })
+        return Response.json({ data: {
+          '2330': makeBrokerQuote(now, '2330', 60, 'board_lot', 0),
+          '2206': makeBrokerQuote(now, '2206', 40, 'board_lot', 0),
+          '2454': makeBrokerQuote(now, '2454', 72, 'board_lot', 120_000, { referencePrice }),
+        } })
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      const label = `referencePrice=${referencePrice}`
+      assert.equal(s.p9Rows()[0].halted, halted, label)
+      assert.equal(s.p9Rows()[0].peak_nav, 460_000, label)
+      const deferred = s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close')
+      assert.equal(deferred.length, halted ? 0 : 1, label)
+      if (!halted) {
+        const detail = JSON.parse(deferred[0].detail_json!)
+        assert.deepEqual(detail.stale_intraday_quote_symbols, ['2454'], label)
+        assert.equal(detail.upper_bound_nav, null, label)
+      }
+    } finally { s.f.close() }
+  }
+})
+
+test('Card #1023 SA #3: a book updated today whose last trade is from a prior session is not today\'s price', async () => {
+  const s = await setupCard1023Fixture()
+  try {
+    const resolve = (quote: Record<string, unknown>) => withPaperExecutionScope(s.f.ports, () => resolveHoldingValuations(s.f.env, {
+      sessionDate: TRADE_DATE,
+      positions: [{ symbol: '2330' }, { symbol: '2454' }],
+      quoteMap: new Map([
+        ['2330', { last: 100, quoteTime: `${TRADE_DATE}T10:00:00+08:00` }],
+        ['2454', quote as any],
+      ]) as any,
+      liveQuotePrices: new Map([['2330', 100]]),
+      requireExecutableLiveQuoteForSubstitutes: false,
+      prevTradingDay: PREV_TRADE_DATE,
+    })).then((r: any) => r.result)
+    const book = { last: 95, quoteTime: `${TRADE_DATE}T09:55:00+08:00`, lastTradeTime: `${PREV_TRADE_DATE}T13:25:00+08:00` }
+    for (const quote of [book, { ...book, confirmationMode: 'quote_session_static_book', confirmationTime: `${TRADE_DATE}T09:55:00+08:00` }]) {
+      const prior = await resolve(quote)
+      assert.equal(prior.effectivePriceMap.get('2454'), 80)
+      assert.deepEqual(prior.prevCloseSymbols, ['2454'])
+    }
+    const today = await resolve({ last: 95, quoteTime: `${TRADE_DATE}T09:55:00+08:00`, lastTradeTime: `${TRADE_DATE}T09:50:00+08:00` })
+    assert.equal(today.effectivePriceMap.get('2454'), 95)
+    assert.deepEqual(today.staleIntradayQuoteSymbols, ['2454'])
+  } finally { s.f.close() }
+})

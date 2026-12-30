@@ -59,3 +59,15 @@ def test_persist_pbo_audit_uses_research_domain_client(monkeypatch):
 
     assert out["status"] == "success"
     assert calls[0][1][1] == "optuna_l2"
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

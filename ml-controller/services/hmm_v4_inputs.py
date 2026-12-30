@@ -176,3 +176,19 @@ def load_v4_env(
         train_start=start,
         min_sessions=min_sessions,
     )
+
+
+# PG-native SQL (Card #955; not wired into live execution yet).
+HMM_V4_PRICES_PG_SQL = (
+    "SELECT date, close, source FROM market.canonical_market_index_daily "
+    "WHERE symbol IN ('TWII', 'TAIEX') AND source = $1 AND date BETWEEN $2 AND $3 "
+    # D1 reads the symbols in primary-key order, so a shared date keeps TAIEX before TWII.
+    "ORDER BY date ASC, symbol ASC"
+)
+HMM_V4_SESSIONS_PG_SQL = (
+    "SELECT session_date FROM market.market_trading_sessions "
+    "WHERE session_date BETWEEN $1 AND $2 ORDER BY session_date ASC"
+)
+HMM_V4_TRADING_DAY_PG_SQL = (
+    "SELECT session_date FROM market.market_trading_sessions WHERE session_date = $1 LIMIT 1"
+)

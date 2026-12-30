@@ -30,6 +30,7 @@ FORBIDDEN_BUY_REASON_PRIORITY = (
     'beta_reference_halt',
     'halted_holding',
     'held_no_add',
+    'trading_restriction',
     'disposition_precursor',
     'post_exit_cooldown',
     'unfillable',

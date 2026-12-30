@@ -219,3 +219,42 @@ def capture_candidate_selection(*, state, predictions):
         maps[key] = arm
     selection['predictions_by_bundle'] = maps
     return selection
+
+
+# ── Card #954 (P1 learning Batch 954-ng-2): PG-native SQL (additive; D1 unchanged) ──
+
+_PAIRED_NAV_L3_ENSEMBLE_ARTIFACT_COLS = (
+    "artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, "
+    "payload_json, payload_checksum, base_artifact_set_checksum, validation_decision, "
+    "validation_json, archive_uri, state, production_effect, created_at, updated_at"
+)
+
+_PAIRED_NAV_L3_MODEL_REGISTRY_COLS = (
+    "artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path, "
+    "training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, "
+    "final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly, "
+    "offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, "
+    "live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at"
+)
+
+PAIRED_NAV_L3_DISPATCH_CANDIDATE_ENSEMBLES_PG_SQL = f"""
+SELECT {_PAIRED_NAV_L3_ENSEMBLE_ARTIFACT_COLS}
+  FROM learning.active8_ensemble_artifacts_v1
+ WHERE state = 'candidate'
+   AND production_effect = 0
+   AND sv_compat.julianday(created_at) <= sv_compat.julianday($1::text)
+   AND knowledge_cutoff_date <= $2
+ ORDER BY created_at ASC, artifact_id ASC
+""".strip()
+
+
+def build_paired_nav_l3_dispatch_base_registry_pg_sql(count: int) -> str:
+    if not isinstance(count, int) or count < 1:
+        raise ValueError("paired_nav_l3_dispatch_base_registry_count_invalid")
+    slots = ", ".join(f"${idx}" for idx in range(1, count + 1))
+    return (
+        f"SELECT {_PAIRED_NAV_L3_MODEL_REGISTRY_COLS} "
+        f"FROM learning.model_artifact_registry "
+        f"WHERE artifact_id IN ({slots}) "
+        f"ORDER BY artifact_id ASC"
+    )

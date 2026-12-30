@@ -11,7 +11,13 @@ import { isReadyUSSignal } from './usLeading'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import type { PremarketPayload } from './premarketEventChain'
 import { verifyStoredPublication,type ServingPublication } from './premarketPublicationReceipt'
-import { loadTradingRestrictionBuckets, refreshPremarketOfficialRestrictions } from './tradingRestrictions'
+import {
+  loadTradingRestrictionBuckets,
+  PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
+  PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS,
+  refreshPremarketOfficialRestrictions,
+} from './tradingRestrictions'
+import { recordPaperExecutionEvent } from './paperExecutionEvents'
 function stable(value:any):string {
   if(Array.isArray(value))return '['+value.map(stable).join(',')+']'
   if(value&&typeof value==='object')return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+stable(value[k])).join(',')+'}'
@@ -79,7 +85,12 @@ export async function dispatchSinglePlan(env:Bindings,input:PremarketPayload) {
  return plan.plan_id
 }
 /** The daily head admits the sealed L4 plan and deterministic pending-buy checks. */
-export async function finalizeSinglePlan(env:Bindings,date:string,input:PremarketPayload) {
+export async function finalizeSinglePlan(
+  env:Bindings,
+  date:string,
+  input:PremarketPayload,
+  options?: { restrictionRefreshTimeoutMs?: number; restrictionRefreshTtlMs?: number },
+) {
  const plan=await readL4PortfolioPlan(env)
  if(!plan||plan.plan_id!==input.plan_id||plan.signal_date!==input.signal_date)throw new Error('daily_plan_source_changed')
  const state=await loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})
@@ -97,27 +108,65 @@ export async function finalizeSinglePlan(env:Bindings,date:string,input:Premarke
  // A complete halted publication is a veto of new allocations, not a fabricated liquidation of missing holdings.
  if(state.meta?.status==='halted')for(const [symbol,t]of Object.entries(plan.targets))
    if(!t.locked&&t.current_weight===0)restrictions.push({symbol,maxWeight:0,reason:'premarket_halted'})
- // board#802 + Card #208 (r1 F1): refresh live TPEX disposition + TWSE/TPEX halts before 08:45 publication (fail-open) and
- // strip effective disposition new-buy targets from today's review weights so A2 pooled legs take over.
- // Skip live external HTTP fetches inside sealed private-research replay (offline preopen contract).
- if (!privateL4ResearchAllowed(env.KV)) {
-   await refreshPremarketOfficialRestrictions(env,date).catch(()=>{})
- }
- const restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false}).catch(()=>null)
- if(restrictionPolicy?.hardBlockedSymbols.size) {
-   for(const [symbol,t]of Object.entries(plan.targets)) {
-     if(!t.locked&&t.current_weight===0&&restrictionPolicy.hardBlockedSymbols.has(symbol)) {
-       restrictions.push({symbol,maxWeight:0,reason:'premarket_disposition_restricted'})
-     }
-   }
- }
+ // Card #973 (CR r1 F2): check for an already-finalized daily plan review FIRST so a retry
+ // after finalization returns the existing finalized result immediately without re-fetching
+ // official restrictions or throwing non-retryable daily_plan_unpublished_cap on late arrivals.
  let review
- try {review=(await readL4ExecutionPlan(env))?.execution_review} catch(error) {
+ try {review=(await readL4ExecutionPlan(env, undefined, date))?.execution_review} catch(error) {
    if(!String(error).includes('daily_plan_not_finalized'))throw error
  }
  if(!review) {
+   // board#802 + Card #208 (r1 F1) + Card #973 (SPEC Part A #3): keep a post-L4 safety-net check (bounded, fail-open).
+   // Skip live external HTTP fetches inside sealed private-research replay (offline preopen contract).
+   // Any non-held symbol with positive L4 target weight that first appears restricted here is zeroed and logged with its late source(s).
+   if (!privateL4ResearchAllowed(env.KV)) {
+     await refreshPremarketOfficialRestrictions(env,date,{
+       timeoutMs: options?.restrictionRefreshTimeoutMs ?? PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
+       refreshTtlMs: options?.restrictionRefreshTtlMs ?? PREMARKET_POST_L4_RESTRICTION_REFRESH_TTL_MS,
+     }).catch(()=>{})
+   }
+   const lateRestrictions: Array<{ symbol: string; previous_weight: number; late_sources: string[] }> = []
+   const restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false}).catch(()=>null)
+   if(restrictionPolicy?.hardBlockedSymbols.size) {
+     for(const [symbol,t]of Object.entries(plan.targets)) {
+       if(!t.locked&&t.current_weight===0&&restrictionPolicy.hardBlockedSymbols.has(symbol)) {
+         restrictions.push({symbol,maxWeight:0,reason:'premarket_disposition_restricted'})
+         if (t.weight > 0) {
+           lateRestrictions.push({
+             symbol,
+             previous_weight: t.weight,
+             late_sources: restrictionPolicy.hardSourcesBySymbol[symbol] ?? ['unknown'],
+           })
+         }
+       }
+     }
+   }
    review=await sealDailyReview({plan,tradeDate:date,contextHash:String(input.context_hash),nowMs:paperExecutionNow(),restrictions})
    await persistDailyReview(db,plan,review)
+   if (lateRestrictions.length > 0) {
+     const lateSources = [...new Set(lateRestrictions.flatMap((row) => row.late_sources))].sort()
+     const totalZeroedWeight = lateRestrictions.reduce((sum, row) => sum + row.previous_weight, 0)
+     console.warn(
+       `[PremarketSinglePlan] post-L4 late restriction arrival on ${date}: symbols=${lateRestrictions.map((row) => row.symbol).join(',')} sources=${lateSources.join(',')} zeroed_weight=${totalZeroedWeight.toFixed(4)}`,
+     )
+     await recordPaperExecutionEvent(env, {
+       tradeDate: date,
+       symbol: lateRestrictions.length === 1 ? lateRestrictions[0].symbol : null,
+       side: 'buy',
+       eventType: 'paper_order',
+       status: 'warning',
+       reason: 'premarket_post_l4_restriction_late_arrival',
+       source: 'premarket_single_plan_v1',
+       detail: {
+         trade_date: date,
+         signal_date: plan.signal_date,
+         plan_id: plan.plan_id,
+         late_symbols: lateRestrictions,
+         late_sources: lateSources,
+         total_zeroed_weight: totalZeroedWeight,
+       },
+     }).catch(() => {})
+   }
  } else if(review.planId!==plan.plan_id||review.contextHash!==input.context_hash)throw new Error('daily_plan_publication_conflict')
  // A retry after the atomic head commit only acknowledges already-delivered caps.
  for(const r of restrictions)if(review.weights[r.symbol]>r.maxWeight)throw new Error('daily_plan_unpublished_cap')
@@ -125,3 +174,39 @@ export async function finalizeSinglePlan(env:Bindings,date:string,input:Premarke
  return {...input,ready:true,plan_id:plan.plan_id,review_checksum:review.checksum,pending_run_id:state.meta?.run_id,
    pending_status:state.meta?.status,symbols:state.pendingBuys.map(p=>p.symbol)}
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+export const PREMARKET_SINGLE_PLAN_PG_SQL = {
+  readPipelineExecutionRunId: {
+    statementKey: 'ops:read:c6516c3c64d1d596',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'`,
+  },
+  readPipelineExecutionStatus: {
+    statementKey: 'ops:read:5eca53b78b05bb25',
+    pgSql: `SELECT status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'
+   AND canonical_run_id = $2`,
+  },
+  listPendingNonDebateReplanOutbox: {
+    statementKey: 'paper:read:0efbd04ab269145d',
+    pgSql: `SELECT request_id, request_json
+  FROM paper.l4_replan_outbox_v1
+ WHERE source_plan_id = $1
+   AND status = 'pending'
+   AND substr(sv_compat.json_extract(request_json, '$.reason'), 1, 7) <> 'debate_'
+ ORDER BY request_id ASC`,
+  },
+  completeReplanOutboxRequest: {
+    statementKey: 'paper:write:04fc4017e3aabc73',
+    pgSql: `UPDATE paper.l4_replan_outbox_v1
+   SET status = 'completed',
+       result_plan_id = $1
+ WHERE request_id = $2
+   AND status = 'pending'`,
+  },
+} as const

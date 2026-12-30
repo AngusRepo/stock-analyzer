@@ -11,7 +11,10 @@ from pydantic import BaseModel, Field
 from services.finlab_execution_smoke import run_finlab_execution_smoke
 from services.finlab_execution_preview_service import run_finlab_execution_preview
 from services.finlab_live_submit_service import run_finlab_live_submit
-from services.execution_gateway_shadow_relay import relay_execution_shadow
+from services.execution_gateway_shadow_relay import (
+    relay_execution_gateway_health,
+    relay_execution_shadow,
+)
 from services.execution_gateway_live_relay import relay_execution_live_submit, relay_execution_live_status
 from services.finlab_production_simulated_loop import (
     build_execution_loop_plan as build_production_simulated_loop_plan,
@@ -1132,6 +1135,12 @@ def relay_finlab_execution_shadow_route(
 ) -> dict:
     """Relay a signed non-mutating shadow packet to the IAM-private gateway."""
     return relay_execution_shadow(packet=req.packet, signature=x_execution_signature)
+
+
+@router.get("/execution/gateway-health")
+def relay_finlab_execution_gateway_health_route() -> dict:
+    """Read-only IAM-authenticated /health ping for pre-open wakeup and intraday keep-warm (board#236)."""
+    return relay_execution_gateway_health()
 
 
 @router.post("/execution/live-relay")

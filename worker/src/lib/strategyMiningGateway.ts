@@ -247,3 +247,32 @@ export async function handleStrategyMiningCallback(c: any) {
   return c.json({ ok: true, task: body.task, status: body.status, run_id: body.run_id,
     ...(duplicate ? { ignored: true, reason: 'duplicate_terminal_callback' } : {}) })
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// Expands `SELECT *` to the explicit 23-column `ops.scheduler_execution_tickets_v1` projection
+// and matches SQLite `idx_scheduler_execution_tickets_business_date (business_date)` + `rowid ASC`
+// scan order (`legacy_rowid ASC`) with `strpos(...) > 0` for `instr(...) > 0`.
+const STRATEGY_MINING_TICKET_PG_COLUMNS = `ticket_id, dedupe_key, root_ticket_id, parent_ticket_id, scheduler_job_id,
+  task, business_date, scheduled_at, run_id, attempt_id, ticket_kind,
+  status, status_authority, attempt_count, payload_checksum, last_summary,
+  last_error, metadata_json, accepted_at, started_at, completed_at,
+  expires_at, created_at, updated_at`
+
+export const STRATEGY_MINING_GATEWAY_PG_SQL = {
+  findLegacyStrategyMiningTicketsBySummary: {
+    statementKey: 'ops:read:f3be41442e993582',
+    pgSql: `SELECT ${STRATEGY_MINING_TICKET_PG_COLUMNS}
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE task = $1
+   AND business_date = $2
+   AND strpos(COALESCE(last_summary, ''), $3) > 0
+ ORDER BY legacy_rowid ASC
+ LIMIT 2`,
+  },
+  loadParentStrategyMiningTicket: {
+    statementKey: 'ops:read:d194a3672406ffcb',
+    pgSql: `SELECT ${STRATEGY_MINING_TICKET_PG_COLUMNS}
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1 AND run_id = $2`,
+  },
+} as const

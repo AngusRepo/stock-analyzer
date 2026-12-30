@@ -830,17 +830,21 @@ def test_node_recommend_kv_off_gate_and_arm_only_beta_v4(monkeypatch):
                 'fundamental_quality_by_symbol': {},
             },
         })
-        monkeypatch.setattr(paired_nav_recommendation_path, 'run_and_capture_recommendation_path', lambda **kw: (
-            {
-                'recommendations': deepcopy(recs),
-                'sell_count': 0,
-                'filter_stage_diagnostics': {},
-                'layer2_symbols': [],
-                'layer2_count': 0,
-                'core_family_target_size': len(recs),
-            },
-            {'status': 'recommendation_context_captured'},
-        ))
+        def _fake_rec_path(**kw):
+            captured['payloads'] = deepcopy(kw['inputs']['payloads'])
+            return (
+                {
+                    'recommendations': deepcopy(recs),
+                    'sell_count': 0,
+                    'filter_stage_diagnostics': {},
+                    'layer2_symbols': [],
+                    'layer2_count': 0,
+                    'core_family_target_size': len(recs),
+                },
+                {'status': 'recommendation_context_captured'},
+            )
+
+        monkeypatch.setattr(paired_nav_recommendation_path, 'run_and_capture_recommendation_path', _fake_rec_path)
         monkeypatch.setattr(l4_opb_arm_replay, 'refresh_before_plan', lambda *a, **kw: {'status': 'skipped'})
         monkeypatch.setattr(l4_distribution_context, 'prepare_runtime_policy', lambda **kw: {
             **deepcopy(policy),
@@ -881,24 +885,24 @@ def test_node_recommend_kv_off_gate_and_arm_only_beta_v4(monkeypatch):
         monkeypatch.setattr(paired_nav_collection, 'run_and_capture_allocation', _fake_run_and_capture)
 
         asyncio.run(graph.node_recommend(state))
-        return beta_ref_calls, canonical_beta_refs, captured['allocator_history_context']
+        return beta_ref_calls, canonical_beta_refs, captured['allocator_history_context'], captured['payloads']
 
     # Case 1: KV omits beta keys -> must NOT load 0050; context stays v3 without beta_reference_payload
-    calls_off, canon_off, hist_off = _run_node_recommend(None, None)
+    calls_off, canon_off, hist_off, _ = _run_node_recommend(None, None)
     assert calls_off == []
     assert canon_off == [None]
     assert hist_off['schema_version'] == 'allocator-return-history-context-v3'
     assert 'beta_reference_payload' not in hist_off
 
     # Case 2: Base sets beta_window_sessions only (no beta_exposure_floor anywhere) -> still v3, no 0050 load
-    calls_win, canon_win, hist_win = _run_node_recommend({'beta_window_sessions': 60}, None)
+    calls_win, canon_win, hist_win, _ = _run_node_recommend({'beta_window_sessions': 60}, None)
     assert calls_win == []
     assert canon_win == [None]
     assert hist_win['schema_version'] == 'allocator-return-history-context-v3'
     assert 'beta_reference_payload' not in hist_win
 
     # Case 3: Only OPB v3 arm carries beta_exposure_floor -> loads 0050, upgrades to v4 with beta_reference_payload
-    calls_arm, canon_arm, hist_arm = _run_node_recommend(
+    calls_arm, canon_arm, hist_arm, arm_payloads = _run_node_recommend(
         {'beta_window_sessions': 60},
         [{'id': 'beta60', 'beta_exposure_floor': 0.6}],
     )
@@ -906,4 +910,4 @@ def test_node_recommend_kv_off_gate_and_arm_only_beta_v4(monkeypatch):
     assert len(canon_arm) == 1 and canon_arm[0] is not None and canon_arm[0]['symbol'] == '0050'
     assert hist_arm['schema_version'] == 'allocator-return-history-context-v4'
     assert hist_arm['beta_reference_payload']['symbol'] == '0050'
-    assert replay_allocator_return_history(hist_arm, payloads=payloads, signal_date=dt, beta_reference_symbol='0050') == hist_arm['return_history']
+    assert replay_allocator_return_history(hist_arm, payloads=arm_payloads, signal_date=dt, beta_reference_symbol='0050') == hist_arm['return_history']

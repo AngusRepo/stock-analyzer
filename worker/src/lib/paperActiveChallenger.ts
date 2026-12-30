@@ -447,3 +447,44 @@ export async function recordPaperActivePostmarketReport(
     auditEvents: persistedAuditEvents,
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_CHALLENGER_UPSERT_CANDIDATE_PG_SQL = `INSERT INTO paper.paper_challenger_candidates
+  (candidate_id, candidate_type, current_state, source, feature_set_version, promotion_packet_json, notes, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+  ON CONFLICT (candidate_id) DO UPDATE SET
+    candidate_type = EXCLUDED.candidate_type,
+    current_state = EXCLUDED.current_state,
+    source = EXCLUDED.source,
+    feature_set_version = EXCLUDED.feature_set_version,
+    promotion_packet_json = EXCLUDED.promotion_packet_json,
+    notes = EXCLUDED.notes,
+    updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
+
+export const PAPER_CHALLENGER_INSERT_ATTRIBUTION_PG_SQL = `INSERT INTO paper.paper_decision_attribution
+  (trade_date, symbol, decision, paper_lane, candidate_source, baseline_score, challenger_score,
+   decision_delta, feature_set_version, regime_version, evidence_sources_json, created_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PAPER_CHALLENGER_UPSERT_DAILY_METRICS_PG_SQL = `INSERT INTO paper.paper_challenger_daily_metrics
+  (trade_date, candidate_id, paper_decision_count, precision_at_k, hit_rate, avg_return_pct,
+   max_drawdown_pct, turnover_ratio, topk_overlap, regime_split_passed, runtime_speedup_pct, metrics_json, created_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+  ON CONFLICT (trade_date, candidate_id) DO UPDATE SET
+    paper_decision_count = EXCLUDED.paper_decision_count,
+    precision_at_k = EXCLUDED.precision_at_k,
+    hit_rate = EXCLUDED.hit_rate,
+    avg_return_pct = EXCLUDED.avg_return_pct,
+    max_drawdown_pct = EXCLUDED.max_drawdown_pct,
+    turnover_ratio = EXCLUDED.turnover_ratio,
+    topk_overlap = EXCLUDED.topk_overlap,
+    regime_split_passed = EXCLUDED.regime_split_passed,
+    runtime_speedup_pct = EXCLUDED.runtime_speedup_pct,
+    metrics_json = EXCLUDED.metrics_json`
+
+export const PAPER_CHALLENGER_INSERT_PROMOTION_AUDIT_PG_SQL = `INSERT INTO paper.promotion_audit_events
+  (candidate_id, from_state, to_state, decision, failed_gates_json, packet_json, real_trading_effect, created_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`

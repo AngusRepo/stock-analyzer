@@ -126,3 +126,45 @@ export async function releaseS12ResearchLease(db: D1Database, runId: string): Pr
   `).bind(S12_RESEARCH_LOCK_KEY, S12_RESEARCH_LOCK_OWNER, runId).run()
   return Number(result.meta?.changes ?? 0) > 0
 }
+
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// All 3 writes are single-row atomic PK (`lock_key`) operations on `ops.scheduler_locks`.
+export const S12_RESEARCH_LEASE_PG_SQL = {
+  acquireS12ResearchLease: {
+    statementKey: 'ops:write:af7c1e0807235721',
+    pgSql: `INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (lock_key) DO UPDATE SET
+  owner = EXCLUDED.owner,
+  run_date = EXCLUDED.run_date,
+  run_id = EXCLUDED.run_id,
+  created_at = EXCLUDED.created_at,
+  expires_at = EXCLUDED.expires_at
+WHERE ops.scheduler_locks.expires_at IS NOT NULL
+  AND ops.scheduler_locks.expires_at <= EXCLUDED.created_at`,
+  },
+  readS12ResearchLeaseHolder: {
+    statementKey: 'ops:read:292dd2bb87ebd339',
+    pgSql: `SELECT owner, run_id, expires_at
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1`,
+  },
+  renewS12ResearchLease: {
+    statementKey: 'ops:write:9c6f1135f3551eb8',
+    pgSql: `UPDATE ops.scheduler_locks
+   SET expires_at = $1
+ WHERE lock_key = $2
+   AND owner = $3
+   AND run_id = $4
+   AND expires_at IS NOT NULL
+   AND expires_at > $5`,
+  },
+  releaseS12ResearchLease: {
+    statementKey: 'ops:write:89fc275a60c14792',
+    pgSql: `DELETE FROM ops.scheduler_locks
+ WHERE lock_key = $1
+   AND owner = $2
+   AND run_id = $3`,
+  },
+} as const

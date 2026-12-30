@@ -299,6 +299,7 @@ class ShimRuntimeConfig:
     bucket_name: str = DEFAULT_MIRROR_BUCKET_NAME
     bucket_source: BucketSource = "sentinel"
     producer_runtime: str = DEFAULT_PRODUCER_RUNTIME
+    gpu_type: str | None = None
     enable_net_guard: bool = True
     check_default_vm_credential_paths: bool = False
     credential_paths_to_check: tuple[Path, ...] = ()
@@ -492,6 +493,8 @@ class ShimRuntime:
             receipt["run_key"] = str(run_key)
         if run_id:
             receipt["run_id"] = str(run_id)
+        if self.config.gpu_type:
+            receipt["gpu_type"] = str(self.config.gpu_type)
         if self.scheduler is not None:
             receipt["scheduler"] = {
                 "gpu_tokens_total": self.scheduler.gpu_tokens_total,

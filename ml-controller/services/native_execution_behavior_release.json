@@ -1,14 +1,14 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:13aa40305d5ff16158331d9c1f705cd10d882d327a86b8242b8a0899ffad7e8c",
+  "execution_owner_version": "native-paper-v1:f852d7afa890ed4bb1e302aaae46f8def201cf5a2b491f001d4477732c2e4a76",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/26 AQ「11 支都上 (Recommended)」、「同意，600 秒／60 秒／5 檔 (Recommended)」；風控三欄先寫 KV「可以，明天一起寫 (Recommended)」(new-grant train-20261227)",
+  "authorization": "Wei 12/28「反正就是如果ＡＧＹ都能提早交，我們把一些項目往前拉提早上優點大於缺點吧？」、12/29「你在動態彈性的分配一下上線時程吧，進度提早推進應該是好事」：commit、push、跑測試；merge 與部署前另行取得同意 (new-grant train-20261229)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261227-ng",
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261229-ng",
   "policy_runtime_admissions": [
-    "ml:active8:paper_runtime_approval:v1:train-20261227-ng-p1"
+    "ml:active8:paper_runtime_approval:v1:train-20261229-ng-p1"
   ]
 }

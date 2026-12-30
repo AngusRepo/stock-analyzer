@@ -28,6 +28,16 @@ router = APIRouter()
 
 _USER_AGENT = "StockVision/12.3 (sector-flow)"
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# Shared table: market.market_trading_sessions (read-only).
+SECTOR_FLOW_PREVIOUS_SESSION_PG_SQL = (
+    "SELECT session_date "
+    "FROM market.market_trading_sessions "
+    "WHERE session_date < $1 "
+    "ORDER BY session_date DESC "
+    "LIMIT 1"
+)
+
 
 def _twse_float(value):
     text = str(value or "").replace(",", "").strip()

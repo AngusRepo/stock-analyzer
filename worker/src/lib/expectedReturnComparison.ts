@@ -79,3 +79,21 @@ export async function inspectExpectedReturnComparison(db: D1Database,
     promotion_allowed: false, nav_maturity_credit: 0 }
   return { ...body, observation_checksum: await hash(body) }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+export const EXPECTED_RETURN_COMPARISON_FORMAL_POINTER_PG_SQL = `
+SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+`.trim()
+
+export const EXPECTED_RETURN_COMPARISON_L4_DEPENDENCY_PG_SQL = `
+SELECT r.artifact_id, r.checksum
+  FROM learning.model_champion_pointers p
+  JOIN learning.model_artifact_registry r
+    ON r.artifact_id = p.champion_artifact_id
+ WHERE p.model_name = 'l4_alpha_ev'
+   AND r.model_name = p.model_name
+   AND r.state = 'production'
+`.trim()

@@ -267,3 +267,72 @@ export async function matureStateSpaceV2Evidence(
   }
   return { evaluated: statements.length, pending_dates: byDate.size }
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+export const STATE_SPACE_V2_INSERT_RUN_PG_SQL = `
+INSERT INTO learning.state_space_v2_runs (
+  run_id, schema_version, contract_version, as_of_date, horizon_sessions,
+  observation_count, error_count, input_evidence_json, errors_json,
+  payload_checksum, production_effect, status
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 'complete')
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const STATE_SPACE_V2_INSERT_OBSERVATION_PG_SQL = `
+INSERT INTO learning.state_space_v2_observations (
+  observation_id, run_id, as_of_date, symbol, stock_id, horizon_sessions,
+  n_used, observed_price, latent_level, latent_slope_1d, forecast_return,
+  forecast_variance, up_probability, innovation_z, level_uncertainty,
+  slope_uncertainty, input_checksum, observation_checksum, sequence_source,
+  parameters_json, production_effect
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 0)
+ON CONFLICT DO NOTHING
+`.trim()
+
+export const STATE_SPACE_V2_READBACK_RUN_PG_SQL = `
+SELECT payload_checksum, observation_count
+  FROM learning.state_space_v2_runs
+ WHERE run_id = $1
+`.trim()
+
+export const STATE_SPACE_V2_COUNT_OBSERVATIONS_PG_SQL = `
+SELECT COUNT(*)::bigint AS count
+  FROM learning.state_space_v2_observations
+ WHERE run_id = $1
+`.trim()
+
+export const STATE_SPACE_V2_PENDING_OBSERVATIONS_PG_SQL = `
+SELECT o.observation_id, o.as_of_date, o.symbol, o.horizon_sessions,
+       o.observed_price, o.forecast_return
+  FROM learning.state_space_v2_observations o
+  LEFT JOIN learning.state_space_v2_evaluations e ON e.observation_id = o.observation_id
+ WHERE e.observation_id IS NULL
+   AND o.as_of_date < $1
+ ORDER BY o.as_of_date ASC, o.symbol ASC, o.horizon_sessions ASC, o.legacy_rowid ASC
+ LIMIT 5000
+`.trim()
+
+export const STATE_SPACE_V2_MARKET_SESSIONS_PG_SQL = `
+SELECT date
+  FROM market.stock_prices
+ WHERE date > $1
+   AND date <= $2
+ GROUP BY date
+ ORDER BY date ASC
+ LIMIT $3
+`.trim()
+
+// NOTE (`market:read:444abd26c5d55bbe` — tracked in DESIGN_CHANGE_REQUIRED_STATEMENTS):
+// `matureStateSpaceV2Evidence` queries `SELECT symbol, close FROM stock_prices WHERE date = ? AND symbol IN (...)`,
+// but `worker/domain-schemas/market.sql::stock_prices` has `stock_id INTEGER` and NO `symbol` column.
+// Left untouched for D1; requires upstream schema/query fix (e.g. `canonical_market_daily` or `core.stocks` join)
+// before Phase 2 wiring.
+
+export const STATE_SPACE_V2_INSERT_EVALUATION_PG_SQL = `
+INSERT INTO learning.state_space_v2_evaluations (
+  evaluation_id, observation_id, outcome_date, outcome_price, realized_return,
+  direction_correct, squared_error, absolute_error, production_effect
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
+ON CONFLICT DO NOTHING
+`.trim()

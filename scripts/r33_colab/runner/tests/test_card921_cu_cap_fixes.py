@@ -106,6 +106,7 @@ class TestCard921Item1ReconnectSiblingMaxCu:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,
@@ -251,6 +252,7 @@ class TestCard921Item1ReconnectSiblingMaxCu:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,
@@ -826,6 +828,7 @@ class TestCard921Item3PendingOnlyDeadRunMessage:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,
@@ -1171,6 +1174,7 @@ class TestCard921Item5OwnVmCuAccounting:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,
@@ -1290,7 +1294,7 @@ class TestCard921Item6NamedNonL4WaitGrantNotConsumed:
             stage_items=stage_items,
             session_name="sv-921-item6",
         )
-        assert res.status == "l4_unavailable_6h"
+        assert res.status == "gpu_unavailable"
         assert len(transport.new_calls) == 3
         assert transport.stop_calls == []
         assert grant.consumed is False
@@ -1579,6 +1583,7 @@ class TestCard921CrR1S3MutationGaps:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,
@@ -1875,6 +1880,7 @@ class TestCard921CrR1S4PerSiblingReconnectMerge:
                 cohort_id=cfg.cohort_id,
                 run_mode=cfg.run_mode,
                 stage=cfg.stage,
+                gpu_type=cfg.gpu_type,
                 producer_source_sha=sha,
                 request_sha256=cfg.request_sha256,
                 lock_sha256=cfg.lock_sha256,

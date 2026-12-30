@@ -1659,3 +1659,43 @@ def execute_reverse_cutover(
         'packet_checksum': packet_checksum,
         'receipts': receipts,
     }
+
+
+# PG-native SQL (Card #954; not wired into live execution yet).
+_R33_SWITCH_ENSEMBLE_ARTIFACT_COLS = (
+    'artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, payload_json, '
+    'payload_checksum, base_artifact_set_checksum, validation_decision, validation_json, '
+    'archive_uri, state, production_effect, created_at, updated_at'
+)
+
+R33_SWITCH_ENSEMBLE_ARTIFACT_BY_ID_PG_SQL = (
+    f'SELECT {_R33_SWITCH_ENSEMBLE_ARTIFACT_COLS} '
+    'FROM learning.active8_ensemble_artifacts_v1 WHERE artifact_id = $1'
+)
+
+R33_SWITCH_ENSEMBLE_POINTER_PG_SQL = (
+    'SELECT singleton_id, artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum, '
+    'promoted_at, promotion_reason, promotion_evidence_json '
+    'FROM learning.active8_ensemble_pointer_v1 WHERE singleton_id = 1'
+)
+
+R33_SWITCH_RELEASE_REGISTRY_PG_SQL = (
+    'SELECT artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path, '
+    'training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, '
+    'final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly, '
+    'offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, '
+    'live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at '
+    "FROM learning.model_artifact_registry WHERE training_run_id = $1 AND candidate_type = 'oof_full_fit_release' "
+    'ORDER BY legacy_rowid ASC'
+)
+
+R33_SWITCH_CHAMPION_POINTERS_PG_SQL = (
+    'SELECT model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id, '
+    'promoted_at, promotion_reason, promotion_evidence_json, updated_at '
+    'FROM learning.model_champion_pointers ORDER BY legacy_rowid ASC'
+)
+
+R33_SWITCH_DELETE_CANDIDATE_PG_SQL = (
+    'DELETE FROM learning.active8_ensemble_artifacts_v1 '
+    "WHERE artifact_id = $1 AND state = 'candidate' AND production_effect = 0"
+)

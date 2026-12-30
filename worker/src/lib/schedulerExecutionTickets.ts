@@ -709,3 +709,357 @@ export function schedulerHttpResultTicketStatus(
 }
 
 export const SCHEDULER_TICKET_CONTRACT_ROOTS = MANIFEST_JOBS.length
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants & builders.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ * Explicit 24-column projections prevent A10 `legacy_rowid` column leakage.
+ */
+export function buildUpdateSchedulerExecutionTicketPgSql(
+  allowedCount: number,
+  hasCanonicalGuard: boolean,
+): string {
+  const n = Math.max(1, Math.floor(allowedCount))
+  const inMarks = Array.from({ length: n }, (_, i) => `$${11 + i}`).join(', ')
+  const pTerm1 = 11 + n
+  const pAband1 = 12 + n
+  const pTerm2 = 13 + n
+  const pStatus2 = 14 + n
+  const pAband2 = 15 + n
+  const pCanonical = 16 + n
+  const canonicalGuard = hasCanonicalGuard
+    ? ` AND EXISTS (SELECT 1 FROM ops.pipeline_stage_runs stage
+          WHERE stage.business_date = scheduler_execution_tickets_v1.business_date
+            AND stage.stage = 'pipeline_execution' AND stage.canonical_run_id = $${pCanonical})`
+    : ''
+  return `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = $1,
+       status_authority = $2,
+       last_summary = $3,
+       last_error = $4,
+       started_at = CASE
+         WHEN $5::text IN ('queued', 'running', 'triggered', 'success', 'error')
+         THEN COALESCE(started_at, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+         ELSE started_at
+       END,
+       completed_at = CASE
+         WHEN $6::integer = 1 AND ($7::integer = 1 OR last_error = 'abandoned_while_running')
+         THEN to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+         WHEN $8::integer = 1
+         THEN COALESCE(completed_at, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+         ELSE NULL
+       END,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $9
+   AND run_id = $10
+   AND (status IN (${inMarks}) OR ($${pTerm1}::integer = 1 AND status = 'error' AND last_error = $${pAband1}::text))
+   AND ($${pTerm2}::integer = 0 OR status <> $${pStatus2}::text OR last_error = $${pAband2}::text)${canonicalGuard}`
+}
+
+export function buildLoadSchedulerExecutionTicketsPgSql(dateCount: number): string {
+  const n = Math.max(1, Math.floor(dateCount))
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+       scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+       ticket_kind, status, status_authority, attempt_count, payload_checksum,
+       last_summary, last_error, metadata_json, accepted_at, started_at,
+       completed_at, expires_at, created_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE business_date IN (${marks})
+ ORDER BY updated_at DESC NULLS LAST, ticket_id DESC`
+}
+
+export function buildLoadLatestSchedulerRootTicketsPgSql(dateCount: number): string {
+  const n = Math.max(1, Math.floor(dateCount))
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+       scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+       ticket_kind, status, status_authority, attempt_count, payload_checksum,
+       last_summary, last_error, metadata_json, accepted_at, started_at,
+       completed_at, expires_at, created_at, updated_at, ticket_rank
+  FROM (
+    SELECT tickets.ticket_id, tickets.dedupe_key, tickets.root_ticket_id, tickets.parent_ticket_id,
+           tickets.scheduler_job_id, tickets.task, tickets.business_date, tickets.scheduled_at,
+           tickets.run_id, tickets.attempt_id, tickets.ticket_kind, tickets.status,
+           tickets.status_authority, tickets.attempt_count, tickets.payload_checksum,
+           tickets.last_summary, tickets.last_error, tickets.metadata_json,
+           tickets.accepted_at, tickets.started_at, tickets.completed_at, tickets.expires_at,
+           tickets.created_at, tickets.updated_at,
+           ROW_NUMBER() OVER (
+             PARTITION BY scheduler_job_id, business_date
+             ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+           ) AS ticket_rank
+      FROM ops.scheduler_execution_tickets_v1 tickets
+     WHERE scheduler_job_id IS NOT NULL
+       AND business_date IN (${marks})
+  ) ranked
+ WHERE ticket_rank = 1
+ ORDER BY updated_at DESC NULLS LAST, ticket_id DESC`
+}
+
+export const SCHEDULER_EXECUTION_TICKETS_PG_SQL = {
+  failAccepted: {
+    statementKey: 'ops:write:94243f178521ff58',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'error',
+       status_authority = 'scheduler_http',
+       last_summary = $1,
+       last_error = $2,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3 AND run_id = $4 AND status = 'accepted' AND started_at IS NULL`,
+  },
+  failStarted: {
+    statementKey: 'ops:write:454ed3ca32a6ff13',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'error',
+       last_summary = $1,
+       last_error = $2,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND status = 'running'
+   AND status_authority = 'scheduler_http'
+   AND last_summary = $5`,
+  },
+  settleAbandonedRunning: {
+    statementKey: 'ops:write:729abcb2852c0469',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'error',
+       last_summary = $1,
+       last_error = $2,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE status = 'running'
+   AND business_date BETWEEN to_char(($3::date + ($4::text)::interval), 'YYYY-MM-DD') AND $5
+   AND task = $6
+   AND ticket_kind = 'physical_root'
+   AND status_authority = 'scheduler_http'
+   AND last_summary = $7
+   AND started_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($8::text)::interval, 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  settleAbandonedAccepted: {
+    statementKey: 'ops:write:46670ff297e706ec',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'error',
+       last_summary = $1,
+       last_error = $2,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE task = $3
+   AND ticket_id <> $4
+   AND ticket_kind IN ('physical_root', 'manual')
+   AND status_authority = 'scheduler_http'
+   AND status = 'accepted'
+   AND started_at IS NULL
+   AND accepted_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($5::text)::interval, 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  readTicket: {
+    statementKey: 'ops:read:f6fa7a0b1d618cc9',
+    pgSql: `SELECT ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+       scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+       ticket_kind, status, status_authority, attempt_count, payload_checksum,
+       last_summary, last_error, metadata_json, accepted_at, started_at,
+       completed_at, expires_at, created_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1`,
+  },
+  admitInsert: {
+    statementKey: 'ops:write:a91be1277ece2cb2',
+    pgSql: `INSERT INTO ops.scheduler_execution_tickets_v1 (
+  ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+  scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+  ticket_kind, status, status_authority, attempt_count, payload_checksum,
+  metadata_json
+) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10, 'accepted', 'scheduler_http', 1, $11, $12)
+ON CONFLICT DO NOTHING`,
+  },
+  admitRetryAbandonedAccepted: {
+    statementKey: 'ops:write:7f6b0622ae744fa8',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET attempt_count = $1,
+       attempt_id = $2,
+       last_summary = NULL,
+       last_error = NULL,
+       accepted_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND payload_checksum = $5
+   AND status = 'accepted'
+   AND started_at IS NULL
+   AND attempt_count = $6
+   AND attempt_count < $7
+   AND accepted_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($8::text)::interval, 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  admitSettleAbandonedAccepted: {
+    statementKey: 'ops:write:9e5277ec46a32f57',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'error',
+       last_summary = $1,
+       last_error = $2,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND status = 'accepted'
+   AND started_at IS NULL
+   AND attempt_count >= $5
+   AND accepted_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($6::text)::interval, 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  admitRetryAbandonedRunning: {
+    statementKey: 'ops:write:e892f1b22bdb9c84',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'accepted',
+       attempt_count = $1,
+       attempt_id = $2,
+       last_summary = NULL,
+       last_error = NULL,
+       accepted_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND payload_checksum = $5
+   AND status = 'running'
+   AND status_authority = 'scheduler_http'
+   AND last_summary = $6
+   AND attempt_count = $7
+   AND attempt_count < $8
+   AND started_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($9::text)::interval, 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  admitSettleAbandonedRunning: {
+    statementKey: 'ops:write:6f38fff75d235f6d',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'error',
+       last_summary = $1,
+       last_error = $2,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND status = 'running'
+   AND status_authority = 'scheduler_http'
+   AND last_summary = $5
+   AND attempt_count >= $6
+   AND started_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($7::text)::interval, 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  admitRetryTerminalErrorOrBlocked: {
+    statementKey: 'ops:write:45238f8a36890f21',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'accepted',
+       status_authority = 'scheduler_http',
+       attempt_count = $1,
+       attempt_id = $2,
+       last_summary = NULL,
+       last_error = NULL,
+       accepted_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND payload_checksum = $5
+   AND status IN ('error', 'blocked')
+   AND attempt_count = $6`,
+  },
+  // `ops:write:3c75db42995d4ff1` (`updateSchedulerExecutionTicket`) is built dynamically by
+  // `buildUpdateSchedulerExecutionTicketPgSql(allowedCount, hasCanonicalGuard)` above.
+  verifyPipelineCanonicalForTicket: {
+    statementKey: 'ops:read:0f5045433b65a324',
+    pgSql: `SELECT 1 AS "1"
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution' AND canonical_run_id = $2`,
+  },
+  admitChildInsert: {
+    statementKey: 'ops:write:12b6390a1dc9d941',
+    pgSql: `INSERT INTO ops.scheduler_execution_tickets_v1 (
+  ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+  scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+  ticket_kind, status, status_authority, attempt_count, payload_checksum,
+  metadata_json
+) VALUES ($1, $2, $3, $4, NULL, $5, $6, NULL, $7, $8, 'logical_child', 'accepted', 'logical_child', 1, $9, $10)
+ON CONFLICT DO NOTHING`,
+  },
+  claimInitial: {
+    statementKey: 'ops:write:c8b7eb153eec1532',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'running',
+       status_authority = 'durable_queue',
+       started_at = COALESCE(started_at, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+       completed_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $1 AND run_id = $2 AND status IN ('accepted', 'queued')`,
+  },
+  claimRetry: {
+    statementKey: 'ops:write:47704b7380fb7463',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'running',
+       status_authority = 'durable_queue',
+       attempt_count = $1,
+       attempt_id = $2,
+       last_summary = NULL,
+       last_error = NULL,
+       started_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       completed_at = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $3
+   AND run_id = $4
+   AND status IN ('error', 'blocked')
+   AND attempt_count = $5`,
+  },
+  markQueued: {
+    statementKey: 'ops:write:b3acaec7df6de78e',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET status = 'queued',
+       status_authority = 'durable_queue',
+       last_summary = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE ticket_id = $2 AND run_id = $3 AND status = 'accepted'`,
+  },
+  loadLatestRoot: {
+    statementKey: 'ops:read:8aeb1678238913f3',
+    pgSql: `SELECT ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+       scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+       ticket_kind, status, status_authority, attempt_count, payload_checksum,
+       last_summary, last_error, metadata_json, accepted_at, started_at,
+       completed_at, expires_at, created_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE scheduler_job_id = $1 AND business_date = $2 AND ticket_kind = 'physical_root'
+ ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+ LIMIT 1`,
+  },
+  loadLatestChild: {
+    statementKey: 'ops:read:b9be00552f28c72f',
+    variant: 'without_origin',
+    pgSql: `SELECT ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+       scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+       ticket_kind, status, status_authority, attempt_count, payload_checksum,
+       last_summary, last_error, metadata_json, accepted_at, started_at,
+       completed_at, expires_at, created_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE task = $1 AND business_date = $2 AND ticket_kind = 'logical_child'
+ ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+ LIMIT 1`,
+  },
+  loadLatestChildWithOrigin: {
+    statementKey: 'ops:read:b9be00552f28c72f',
+    variant: 'with_origin',
+    pgSql: `SELECT ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,
+       scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,
+       ticket_kind, status, status_authority, attempt_count, payload_checksum,
+       last_summary, last_error, metadata_json, accepted_at, started_at,
+       completed_at, expires_at, created_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE task = $1
+   AND business_date = $2
+   AND ticket_kind = 'logical_child'
+   AND sv_compat.json_extract(metadata_json, '$.origin') = $3
+ ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+ LIMIT 1`,
+  },
+  // `ops:read:883713bab3db9be4` (`loadSchedulerExecutionTickets`) and
+  // `ops:read:f91aa1b1cf846722` (`loadLatestSchedulerRootTickets`) are built dynamically by
+  // `buildLoadSchedulerExecutionTicketsPgSql(dateCount)` and
+  // `buildLoadLatestSchedulerRootTicketsPgSql(dateCount)` above.
+} as const

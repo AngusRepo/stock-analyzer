@@ -208,3 +208,85 @@ def upsert_dataset_snapshot_manifest(manifest: dict[str, Any]) -> dict:
             manifest.get("created_at"),
         ],
     )
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+_DATASET_SNAPSHOTS_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+_DATASET_SNAPSHOTS_PG_COLUMNS = (
+    "snapshot_id, kind, business_date, market_segment, schema_version, "
+    "row_count, checksum, primary_store, access_tier, gcs_uri, r2_key, "
+    "producer_run_id, status, metadata_json, created_at, updated_at"
+)
+
+
+def build_latest_dataset_snapshot_pg_sql(
+    *,
+    has_business_date: bool = False,
+    has_as_of_business_date: bool = False,
+    has_market_segment: bool = False,
+    has_available_before: bool = False,
+    required_component_count: int = 0,
+) -> str:
+    if has_business_date and has_as_of_business_date:
+        raise ValueError("dataset_snapshot_date_filter_conflict")
+    if not isinstance(required_component_count, int) or required_component_count < 0:
+        raise ValueError(f"dataset_snapshot_invalid_component_count:{required_component_count}")
+    where = ["kind = $1", "access_tier = $2", "status = 'ready'"]
+    idx = 3
+    if has_business_date:
+        where.append(f"business_date = ${idx}")
+        idx += 1
+    if has_as_of_business_date:
+        where.append(f"business_date <= ${idx}")
+        idx += 1
+    if has_market_segment:
+        where.append(f"(market_segment = ${idx} OR market_segment IS NULL)")
+        idx += 1
+    if has_available_before:
+        where.append(f"sv_compat.sqlite_datetime(created_at) < sv_compat.sqlite_datetime(${idx})")
+        idx += 1
+    for _ in range(required_component_count):
+        where.append(
+            f"sv_compat.json_extract(CASE WHEN sv_compat.json_valid(metadata_json) THEN metadata_json ELSE '{{}}' END, ${idx}) IS NOT NULL"
+        )
+        idx += 1
+    # D1 tie order: an exact date reads idx_dataset_snapshots_kind_date (rowid order); every other shape reads
+    # idx_dataset_snapshots_access_date (primary_store, then rowid).
+    tie = "" if has_business_date else "primary_store ASC, "
+    return f"""
+SELECT {_DATASET_SNAPSHOTS_PG_COLUMNS}
+  FROM learning.dataset_snapshots
+ WHERE {' AND '.join(where)}
+ ORDER BY business_date DESC, created_at DESC, {tie}legacy_rowid ASC
+ LIMIT 1
+""".strip()
+
+
+UPSERT_DATASET_SNAPSHOT_MANIFEST_PG_SQL = f"""
+INSERT INTO learning.dataset_snapshots (
+  snapshot_id, kind, business_date, market_segment, schema_version,
+  row_count, checksum, primary_store, access_tier, gcs_uri, r2_key,
+  producer_run_id, status, metadata_json, created_at, updated_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+  COALESCE($15, {_DATASET_SNAPSHOTS_PG_NOW_UTC_EXPR}),
+  {_DATASET_SNAPSHOTS_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (snapshot_id) DO UPDATE SET
+  kind = EXCLUDED.kind,
+  business_date = EXCLUDED.business_date,
+  market_segment = EXCLUDED.market_segment,
+  schema_version = EXCLUDED.schema_version,
+  row_count = EXCLUDED.row_count,
+  checksum = EXCLUDED.checksum,
+  primary_store = EXCLUDED.primary_store,
+  access_tier = EXCLUDED.access_tier,
+  gcs_uri = EXCLUDED.gcs_uri,
+  r2_key = EXCLUDED.r2_key,
+  producer_run_id = EXCLUDED.producer_run_id,
+  status = EXCLUDED.status,
+  metadata_json = EXCLUDED.metadata_json,
+  created_at = EXCLUDED.created_at,
+  updated_at = EXCLUDED.updated_at
+""".strip()

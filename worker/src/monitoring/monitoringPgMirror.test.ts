@@ -139,6 +139,7 @@ test('env.ts KV allowlist permits only least-privilege monitoring keys and rejec
     PG_MIRROR_PARITY_WEEKLY_KEY,
     'trading:config',
     'expected-return:serving-state:v1',
+    'db:routing:v1:execution',
     'holiday:2026-12-30',
     'market:twse_adhoc_closure_check:v1:2026-12-30',
     'market:twse_holiday_schedule:v2:2026',
@@ -146,6 +147,7 @@ test('env.ts KV allowlist permits only least-privilege monitoring keys and rejec
     assert.equal(isAllowedMonitoringKvKey(key), true, `expected allowlisted: ${key}`)
   }
   assert.ok(ALLOWED_MONITORING_KV_KEYS.has(PG_MIRROR_ROUTING_LEARNING_KEY))
+  assert.ok(ALLOWED_MONITORING_KV_KEYS.has('db:routing:v1:execution'))
   assert.ok(ALLOWED_MONITORING_KV_KEYS.has(PG_MIRROR_PARITY_DAILY_KEY))
   assert.ok(ALLOWED_MONITORING_KV_KEYS.has(PG_MIRROR_PARITY_WEEKLY_KEY))
 
@@ -166,6 +168,7 @@ test('env.ts KV allowlist permits only least-privilege monitoring keys and rejec
     new ReadLedger(),
   )
   assert.equal(await ro.KV.get(PG_MIRROR_ROUTING_LEARNING_KEY), `val:${PG_MIRROR_ROUTING_LEARNING_KEY}`)
+  assert.equal(await ro.KV.get('db:routing:v1:execution'), 'val:db:routing:v1:execution')
   assert.equal(await ro.KV.get(PG_MIRROR_PARITY_DAILY_KEY), `val:${PG_MIRROR_PARITY_DAILY_KEY}`)
   assert.equal(await ro.KV.get(PG_MIRROR_PARITY_WEEKLY_KEY), `val:${PG_MIRROR_PARITY_WEEKLY_KEY}`)
   assert.equal('put' in ro.KV, false, 'readOnlyEnv must not expose KV.put')

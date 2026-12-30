@@ -384,3 +384,40 @@ export function aggregateFromPrices(
     candidate_count: contributed,
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const LOAD_OVERSOLD_HISTORY_PG_SQL = `
+SELECT pct_oversold
+  FROM market.screener_momentum_snapshots
+ WHERE pool_definition = $1
+   AND date < $2
+   AND date >= left(sv_compat.sqlite_datetime($3, '-${HISTORY_MONTHS} months'), 10)
+   AND pct_oversold IS NOT NULL
+ ORDER BY date DESC
+`.trim()
+
+export const WRITE_MOMENTUM_SNAPSHOT_PG_SQL = `
+INSERT INTO market.screener_momentum_snapshots (
+  date, candidate_count, avg_5d_return, pct_oversold, pct_overbought,
+  avg_dist_from_high, breadth_score, percentile_rank, zone, pool_definition
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (date) DO UPDATE SET
+  pool_definition    = EXCLUDED.pool_definition,
+  candidate_count    = EXCLUDED.candidate_count,
+  avg_5d_return      = EXCLUDED.avg_5d_return,
+  pct_oversold       = EXCLUDED.pct_oversold,
+  pct_overbought     = EXCLUDED.pct_overbought,
+  avg_dist_from_high = EXCLUDED.avg_dist_from_high,
+  breadth_score      = EXCLUDED.breadth_score,
+  percentile_rank    = EXCLUDED.percentile_rank,
+  zone               = EXCLUDED.zone
+`.trim()
+
+export const READ_CURRENT_ZONE_PG_SQL = `
+SELECT date, zone, percentile_rank
+  FROM market.screener_momentum_snapshots
+ WHERE pool_definition = $1
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()

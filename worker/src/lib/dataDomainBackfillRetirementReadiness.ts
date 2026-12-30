@@ -288,3 +288,54 @@ export async function inspectDataDomainBackfillRetirementReadiness(
     jobs,
   }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const DATA_DOMAIN_BACKFILL_RETIREMENT_READINESS_PG_SQL = {
+  listActiveBackfillLeases: {
+    statementKey: 'ops:read:204b18e2fb909ff3',
+    pgSql: `SELECT lease_group, task_name, owner_id, lease_expires_at
+  FROM ops.maintenance_task_leases
+ WHERE lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND task_name LIKE 'data-domain-shadow-backfill:%'
+ ORDER BY lease_expires_at ASC, task_name ASC`,
+  },
+  listBackfillCursorsByDomain: {
+    statementKey: 'ops:read:0f61ec372be85e59',
+    pgSql: `SELECT table_name, status, last_batch_rows, updated_at
+  FROM ops.data_domain_backfill_cursors
+ WHERE domain = $1`,
+  },
+  listFullTableParityChecksByDomain: {
+    statementKey: 'ops:read:4da9eff309d66ef9',
+    pgSql: `SELECT table_name, status, source_count, target_count,
+       source_checksum, target_checksum, checked_at, evidence_json
+  FROM ops.data_domain_parity_checks
+ WHERE domain = $1 AND check_kind = 'full_table'
+ ORDER BY checked_at DESC`,
+  },
+  countUnpublishedProjectionOutbox: {
+    statementKey: 'ops:read:6647aebd8a150da0',
+    pgSql: `SELECT COUNT(*)::bigint AS count
+  FROM ops.domain_projection_outbox
+ WHERE (source_domain = $1 OR target_domain = $2) AND status <> 'published'`,
+  },
+  countErrorProjectionOutbox: {
+    statementKey: 'ops:read:d53957116b89fcf9',
+    pgSql: `SELECT COUNT(*)::bigint AS count
+  FROM ops.domain_projection_outbox
+ WHERE (source_domain = $1 OR target_domain = $2) AND status = 'error'`,
+  },
+  loadDataDomainCutover: {
+    statementKey: 'ops:read:df5c2d26d4db117c',
+    pgSql: `SELECT status, source_row_count, target_row_count,
+       source_checksum, target_checksum, parity_checked_at
+  FROM ops.data_domain_cutovers
+ WHERE domain = $1`,
+  },
+  loadDataDomainWriterEpoch: {
+    statementKey: 'ops:read:a26ee362661eb80b',
+    pgSql: `SELECT epoch, writer_state
+  FROM ops.data_domain_writer_epochs
+ WHERE domain = $1`,
+  },
+} as const

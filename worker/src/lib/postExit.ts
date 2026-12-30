@@ -318,3 +318,46 @@ export async function onPostExit(
 
   return outcome
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+// `POST_EXIT_CANDIDATE_RECOMMENDATIONS_PG_SQL` parses `dr.alpha_allocation` and `dr.score_components`
+// at most once per filtered row inside a `MATERIALIZED` CTE (SPEC PG001) and appends `p.id ASC`
+// tie-breaker matching SQLite `idx_rec_date_signal_score` order (SPEC PG006).
+export const POST_EXIT_POSITIONS_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS n FROM paper.paper_positions WHERE account_id = $1'
+
+export const POST_EXIT_CANDIDATE_RECOMMENDATIONS_PG_SQL = `WITH parsed AS MATERIALIZED (
+    SELECT
+      dr.id, dr.symbol, dr.name, dr.signal, dr.confidence, dr.current_price, dr.reason,
+      dr.score_components, dr.has_buy_signal, dr.eligible_for_ml, dr.eligible_for_pending_buy,
+      dr.alpha_allocation,
+      CASE WHEN sv_compat.json_valid(dr.alpha_allocation) THEN dr.alpha_allocation::jsonb END AS alloc_j,
+      CASE WHEN sv_compat.json_valid(dr.score_components) THEN dr.score_components::jsonb END AS sc_j
+    FROM core.daily_recommendations dr
+    WHERE dr.date = $1
+      AND dr.eligible_for_pending_buy = 1
+      AND COALESCE(dr.has_buy_signal, 0) = 1
+  )
+  SELECT
+    p.symbol, p.name, p.signal, p.confidence, p.current_price, p.reason,
+    p.score_components, p.has_buy_signal, p.eligible_for_ml, p.eligible_for_pending_buy,
+    p.alpha_allocation
+  FROM parsed p
+  WHERE p.alloc_j IS NOT NULL
+    AND (p.alloc_j -> 'selected' IN ('true'::jsonb, '1'::jsonb))
+    AND (p.alloc_j ->> 'engine') = 'sparse_tangent_inverse_risk'
+  ORDER BY
+    CASE
+      WHEN p.sc_j IS NOT NULL THEN COALESCE(
+        CAST(p.sc_j ->> 'finalScore' AS DOUBLE PRECISION),
+        CAST(p.sc_j ->> 'total' AS DOUBLE PRECISION),
+        0.0
+      )
+      ELSE 0.0
+    END DESC,
+    p.confidence DESC NULLS LAST,
+    p.id ASC
+  LIMIT 20`
+
+export const POST_EXIT_HELD_SYMBOLS_PG_SQL =
+  'SELECT symbol FROM paper.paper_positions WHERE account_id = $1'

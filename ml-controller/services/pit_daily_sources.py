@@ -185,3 +185,27 @@ def variant_sources(bucket, legacy_source: dict, versions) -> dict:
             failures[version] = f"{type(exc).__name__}: {exc}"[:300]
     return {"schema_version": STATE_SCHEMA, "required_versions": sorted(versions),
             "sources": sources, "failures": failures}
+
+
+# ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+# Read-only module (2 SELECT statements, 0 writes).
+
+PIT_DAILY_CANDIDATE_ENSEMBLES_PG_SQL = """
+SELECT payload_json
+  FROM learning.active8_ensemble_artifacts_v1
+ WHERE state = 'candidate'
+   AND production_effect = 0
+   AND sv_compat.julianday(created_at) <= sv_compat.julianday($1::text)
+   AND knowledge_cutoff_date <= $2
+""".strip()
+
+
+def build_pit_daily_registry_metadata_pg_sql(artifact_count: int) -> str:
+    if not isinstance(artifact_count, int) or artifact_count < 1:
+        raise ValueError(f"pit_daily_invalid_artifact_count:{artifact_count}")
+    placeholders = ", ".join(f"${i}" for i in range(1, artifact_count + 1))
+    return (
+        "SELECT artifact_id, metadata_path\n"
+        "  FROM learning.model_artifact_registry\n"
+        f" WHERE artifact_id IN ({placeholders})"
+    )

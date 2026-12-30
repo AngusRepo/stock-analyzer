@@ -1295,13 +1295,30 @@ async def strategy_mining_research(payload: dict | None = None, fire_and_forget:
             raise RuntimeError("strategy_mining_modal_dispatch_missing_function_call_id")
 
         ack_timeout = min(
-            max(float(os.environ.get("STRATEGY_MINING_DISPATCH_ACK_TIMEOUT_SECONDS", "5") or 5), 0.5),
-            15.0,
+            max(float(os.environ.get("STRATEGY_MINING_DISPATCH_ACK_TIMEOUT_SECONDS", "20") or 20), 0.5),
+            30.0,
         )
+        try:
+            from modal import exception as modal_exception
+            fn_timeout_exc: tuple[type[BaseException], ...] = (modal_exception.FunctionTimeoutError,)
+            poll_timeout_exc: tuple[type[BaseException], ...] = (TimeoutError, modal_exception.TimeoutError)
+        except Exception:
+            fn_timeout_exc = ()
+            poll_timeout_exc = (TimeoutError,)
         dispatch_ack = "accepted_running"
         try:
             immediate_result = await call.get.aio(timeout=ack_timeout)
-        except TimeoutError:
+        except fn_timeout_exc as exc:
+            # FunctionTimeoutError subclasses TimeoutError in Modal SDK: the remote
+            # function itself timed out, which is a terminal failure, never "running".
+            raise RuntimeError(
+                f"strategy_mining_modal_dispatch_rejected:{type(exc).__name__}:{exc}"
+            ) from exc
+        except poll_timeout_exc as exc:
+            if type(exc).__name__ == "FunctionTimeoutError":
+                raise RuntimeError(
+                    f"strategy_mining_modal_dispatch_rejected:{type(exc).__name__}:{exc}"
+                ) from exc
             # No terminal output within the bounded window means Modal accepted
             # the call and it is still queued/running. This is the expected path.
             immediate_result = None
@@ -1311,14 +1328,24 @@ async def strategy_mining_research(payload: dict | None = None, fire_and_forget:
             ) from exc
         else:
             dispatch_ack = "completed_during_ack"
-            if isinstance(immediate_result, dict) and str(immediate_result.get("status", "")).lower() in {
-                "error",
-                "failed",
-            }:
-                raise RuntimeError(
-                    "strategy_mining_modal_immediate_failure:"
-                    f"{immediate_result.get('error') or immediate_result.get('status')}"
+            status_val = (
+                str(immediate_result.get("status", "")).strip().lower()
+                if isinstance(immediate_result, dict)
+                else ""
+            )
+            exit_code_val = (
+                immediate_result.get("exit_code")
+                if isinstance(immediate_result, dict)
+                else None
+            )
+            nonzero_exit = exit_code_val is not None and int(exit_code_val) != 0
+            if not isinstance(immediate_result, dict) or status_val not in {"completed", "success"} or nonzero_exit:
+                detail = (
+                    immediate_result.get("error") or immediate_result.get("status") or f"exit_code={exit_code_val}"
+                    if isinstance(immediate_result, dict)
+                    else f"unexpected_result={type(immediate_result).__name__}"
                 )
+                raise RuntimeError(f"strategy_mining_modal_immediate_failure:{detail}")
         await _record_modal_observation(
             "strategy_mining_research",
             wall_sec=time.time() - t0,
@@ -1410,3 +1437,25 @@ async def batch_update_arf(payloads: list[dict]) -> list[dict]:
         logger.info(f"[ml_client] HTTP parallel ARF × {len(payloads)}")
         return await _http_batch("/arf/update", payloads, concurrency=4)
     raise RuntimeError("Neither MODAL_TOKEN_ID nor ML_SERVICE_URL is set")
+
+
+# Card #956 (P3 ops 956-b3): Additive PG-native SQL constants (D1 runtime untouched).
+# Tie-breaker matches SQLite idx_compute_profile_events_provider_date (provider, event_date DESC)
+# fed into temp B-tree ORDER BY created_at DESC -> deterministic (created_at DESC NULLS LAST,
+# event_date DESC NULLS LAST, id ASC).
+PG_MODAL_CLIENT_SQL = {
+    "fetch_chunk_observations": {
+        "statement_key": "ops:read:d8ced3cb1adab2bf",
+        "pg_sql": (
+            "SELECT wall_sec, symbols, profile_json "
+            "FROM ops.compute_profile_events "
+            "WHERE provider = 'modal' "
+            "AND job_name = $1 "
+            "AND event_date >= sv_compat.sqlite_date("
+            "sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $2)"
+            ") "
+            "ORDER BY created_at DESC NULLS LAST, event_date DESC NULLS LAST, id ASC "
+            "LIMIT $3"
+        ),
+    },
+}

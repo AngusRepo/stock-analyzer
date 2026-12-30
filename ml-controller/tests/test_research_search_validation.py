@@ -70,3 +70,15 @@ def test_unrelated_current_snapshot_cost_and_observed_candidate_returns_fail():
     assert verify_search_binding(**args)['reason']=='search_current_replay_scope_mismatch'
     args=fixture();args['runtime_evaluation']['candidate_daily_returns']=[.1]*100
     assert verify_search_binding(**args)['reason']=='search_selected_configuration_mismatch'
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

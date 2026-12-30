@@ -65,3 +65,13 @@ class StrategyAccountingScope:
                 if statement == sql:
                     raise RuntimeError('strategy_nav_accounting_pagination_contract_changed')
                 values = [*params, last['signal_date'], last['signal_date'], last['snapshot_id']]
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+STRATEGY_NAV_ACCOUNTING_MANIFEST_PG_SQL = """
+SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+       part_count, prospective, snapshot_kind, parent_snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_id = $1
+""".strip()

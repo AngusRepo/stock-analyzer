@@ -38,11 +38,8 @@ const migrationTransientTables = new Set([
   'chip_data_new',
   'd1_migrations',
   'data_domain_control_revisions',
-  'debate_ab_log',
-  'debate_memory',
   'model_artifact_registry_new',
   'model_artifact_registry_oof_release_new',
-  'pending_buy_debate_turns',
   'sector_flow_new',
 ])
 const domainMigrationTransientTables = new Set([

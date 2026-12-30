@@ -215,3 +215,65 @@ export async function persistS12UnavailableStructureSnapshot(
     return false
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+const S12_STRUCTURE_SNAPSHOTS_PG_NOW_UTC_EXPR =
+  "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const PERSIST_S12_STRUCTURE_SNAPSHOT_PG_SQL = `
+INSERT INTO learning.s12_structure_snapshots (
+  trade_date, symbol, source, side, state, ready, invalidated, setup_id,
+  entry_price, chase_ceiling, structure_stop,
+  target1_price, target2_price, target3_price, target4_price,
+  demand_zone_low, demand_zone_high, supply_zone_low, supply_zone_high,
+  detail, entry_context_json, exit_plan_json, raw_json, pending_run_id,
+  updated_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+  $16, $17, $18, $19, $20, $21, $22, $23, $24, ${S12_STRUCTURE_SNAPSHOTS_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (trade_date, symbol, source) DO UPDATE SET
+  side = EXCLUDED.side,
+  state = EXCLUDED.state,
+  ready = EXCLUDED.ready,
+  invalidated = EXCLUDED.invalidated,
+  setup_id = EXCLUDED.setup_id,
+  entry_price = EXCLUDED.entry_price,
+  chase_ceiling = EXCLUDED.chase_ceiling,
+  structure_stop = EXCLUDED.structure_stop,
+  target1_price = EXCLUDED.target1_price,
+  target2_price = EXCLUDED.target2_price,
+  target3_price = EXCLUDED.target3_price,
+  target4_price = EXCLUDED.target4_price,
+  demand_zone_low = EXCLUDED.demand_zone_low,
+  demand_zone_high = EXCLUDED.demand_zone_high,
+  supply_zone_low = EXCLUDED.supply_zone_low,
+  supply_zone_high = EXCLUDED.supply_zone_high,
+  detail = EXCLUDED.detail,
+  entry_context_json = EXCLUDED.entry_context_json,
+  exit_plan_json = EXCLUDED.exit_plan_json,
+  raw_json = EXCLUDED.raw_json,
+  pending_run_id = EXCLUDED.pending_run_id,
+  updated_at = ${S12_STRUCTURE_SNAPSHOTS_PG_NOW_UTC_EXPR}
+`.trim()
+
+export const PERSIST_S12_UNAVAILABLE_STRUCTURE_SNAPSHOT_PG_SQL = `
+INSERT INTO learning.s12_structure_snapshots (
+  trade_date, symbol, source, side, state, ready, invalidated,
+  detail, entry_context_json, raw_json, pending_run_id, updated_at
+) VALUES (
+  $1, $2, $3, $4, 'data_unavailable', 0, 0, $5, $6, $7, $8,
+  ${S12_STRUCTURE_SNAPSHOTS_PG_NOW_UTC_EXPR}
+)
+ON CONFLICT (trade_date, symbol, source) DO UPDATE SET
+  side = EXCLUDED.side,
+  state = 'data_unavailable',
+  ready = 0,
+  invalidated = 0,
+  detail = EXCLUDED.detail,
+  entry_context_json = EXCLUDED.entry_context_json,
+  raw_json = EXCLUDED.raw_json,
+  pending_run_id = EXCLUDED.pending_run_id,
+  updated_at = ${S12_STRUCTURE_SNAPSHOTS_PG_NOW_UTC_EXPR}
+`.trim()

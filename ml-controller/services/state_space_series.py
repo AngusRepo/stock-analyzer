@@ -666,3 +666,37 @@ def load_daily_state_space_series_export(
     export["n_payloads"] = len(payloads)
     export["n_screener_recs"] = len(screener_recs)
     return export
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants & builder (Card #955 Batch `955-b4`, Phase 1 —
+# additive only; NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+def build_daily_canonical_sequences_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, symbol_count + 1))
+    date_p = symbol_count + 1
+    asof_p = symbol_count + 2
+    limit_p = symbol_count + 3
+    return (
+        "SELECT symbol, date, adj_close, as_of_date, source FROM ("
+        "SELECT stock_id AS symbol, date, adj_close, as_of_date, source, "
+        "ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn "
+        "FROM market.canonical_market_daily "
+        f"WHERE stock_id IN ({placeholders}) AND source = 'finlab.price' "
+        f"AND date <= ${date_p} AND as_of_date <= ${asof_p}"
+        ") AS ranked "
+        f"WHERE rn <= ${limit_p} "
+        "ORDER BY symbol ASC, date ASC"
+    )
+
+
+# Deterministic tie-breakers `score DESC NULLS LAST, id ASC` match SQLite
+# `idx_rec_date_rank_score(date, rank, score DESC)`.
+DAILY_RECOMMENDATIONS_BY_DATE_PG_SQL = (
+    "SELECT * FROM core.daily_recommendations "
+    "WHERE date = $1 "
+    "ORDER BY rank ASC NULLS FIRST, score DESC NULLS LAST, id ASC"
+)

@@ -125,6 +125,25 @@ cancels an order. With broker-read disabled, a valid result is deliberately
 `partial / broker_truth_shadow_disabled`. Enabling broker-read is a separate
 explicit approval because it starts a broker session, but still cannot submit.
 
+### Shadow cold-start retry & intraday keep-warm (board#236 PR-B)
+
+- **Shadow-only cold-start retry**: When `stockvision-execution-gateway` scales
+  to zero (`min=0` while broker read and live submit are disabled), the first
+  shadow request can time out (`status=unknown`), return a 5xx relay error, or
+  arrive after the 3-second packet TTL (`execution_packet_expired`). Worker's
+  shadow client (`submitSignedExecutionShadowWithColdStartRetry`) rebuilds a
+  fresh packet (`generated_at` / `expires_at` + fresh HMAC signature) and
+  retries **at most once**. **Live order submission (`submitSignedLiveExecutionPacket`
+  / `/finlab/execution/live-relay`) never retries.**
+- **Pre-open wake-up & intraday keep-warm**: While `LIVE_EXECUTION_SHADOW_CLIENT_ENABLED=1`,
+  Worker triggers a read-only `GET /finlab/execution/gateway-health` ->
+  ml-controller IAM -> gateway `GET /health` ping once in the pre-open window
+  (`08:45–08:59` TW via `premarket-evidence-watchdog`, after `ml-controller`
+  warms at `08:40` TW) and every `9` minutes (`< 15` min scale-to-zero window,
+  KV-throttled via `cron:execution-gateway-keepwarm`) during `09:00–13:30` TW
+  via `intraday-check`. Outside trading hours and on holidays, pings skip so
+  the gateway naturally scales back to zero.
+
 ## Required secrets
 
 - Shioaji API key, secret, account id, certificate PFX file, certificate password and certificate person id

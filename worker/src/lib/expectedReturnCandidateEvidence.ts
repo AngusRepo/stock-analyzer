@@ -155,3 +155,19 @@ export async function inspectExpectedReturnCandidateEvidence(
     },
   }
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+export const LATEST_EXPECTED_RETURN_CANDIDATE_PG_SQL = `
+SELECT artifact_id, version, candidate_type, state, source_run_date,
+       offline_gate_decision, offline_gate_failed_gates, offline_evidence_json,
+       live_gate_status, live_evidence_json, updated_at
+  FROM learning.model_artifact_registry
+ WHERE model_name = $1
+   AND candidate_type IN ($2, 'model_family_shadow')
+ ORDER BY CASE WHEN candidate_type = $3 THEN 0 ELSE 1 END ASC,
+          updated_at DESC NULLS LAST,
+          COALESCE(source_run_date, '') DESC,
+          artifact_id DESC
+ LIMIT 1
+`.trim()

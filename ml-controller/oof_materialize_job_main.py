@@ -428,6 +428,9 @@ async def _execute_oof_lifecycle(
         lifecycle_req_kwargs["oof_producer"] = validated_oof_producer
     if validated_full_fit_producer is not None:
         lifecycle_req_kwargs["full_fit_producer"] = validated_full_fit_producer
+    full_fit_gpu_type = os.environ.get("OOF_MATERIALIZE_FULL_FIT_GPU_TYPE", "").strip()
+    if full_fit_gpu_type:
+        lifecycle_req_kwargs["full_fit_gpu_type"] = full_fit_gpu_type  # Literal["A100", "L4"]; else 422.
     result = await run_walk_forward_oof_lifecycle(OofLifecycleRequest(**lifecycle_req_kwargs))
     result["prep_lifecycle"] = prep
     return result

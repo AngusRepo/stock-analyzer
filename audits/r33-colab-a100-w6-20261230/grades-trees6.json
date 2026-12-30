@@ -1,0 +1,15 @@
+{
+ "fold": "w6",
+ "gpu_type": "A100",
+ "grades": {
+  "ExtraTrees_MKT0": "N",
+  "ExtraTrees_MKT16": "N",
+  "ExtraTrees_MKT18": "N",
+  "ExtraTrees_MKT9": "N",
+  "LightGBM_MKT0": "E",
+  "LightGBM_NOETF": "E"
+ },
+ "lock_sha256": "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628",
+ "schema": "card726-a100-grades-v1",
+ "source_equivalence_sha256": "caca3d8e9a7aaee533e5a1ccd0b4b068b1b116edcf81a0867711ac8eabd1dce2"
+}

@@ -62583,7 +62583,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Card #1045: Single-row PK(ticket_id) metadata_json update on ops.scheduler_execution_tickets_v1 in handleSchedulerCallback; inspects no other rows."
     },
     {
       "statement_key": "ops:write:45a2959ff2f6fb8c",
@@ -62605,7 +62605,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Card #1045: Single-row PK(ticket_id) metadata_json update on ops.scheduler_execution_tickets_v1 in handleSchedulerCallback; inspects no other rows."
     },
     {
       "statement_key": "ops:read:165194c55fc1e2bc",
@@ -62959,7 +62959,7 @@
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock_rationale": "Card #1045: Single-row PK(artifact_path, generation) idempotent INSERT ON CONFLICT DO NOTHING on ops.artifact_expected_digests_v1."
     },
     {
       "statement_key": "ops:read:68a80bbb49419752",

@@ -150,3 +150,16 @@ def fit_calibration(*, oof: pl.DataFrame, pool_by_date, round_trip_cost: float, 
         payload_inputs["pava_tie_rule"] = effective_tie_rule
     return build_payload(blocks=blocks, variant=variant, horizon_sessions=table["horizon"], model_order=table["models"],
                          inputs=payload_inputs, diagnostics=diagnostics)
+
+
+# ---------------------------------------------------------------------------
+# Card #1045 (cloudsql-migration): PG-native SQL equivalent (additive only).
+# ---------------------------------------------------------------------------
+PG_R33_LOAD_L2_POOL_SQL = (
+    "SELECT i.date, i.run_id, i.symbol, i.decision, r.created_at "
+    "FROM ops.screener_funnel_items i "
+    "JOIN ops.screener_funnel_runs r ON r.run_id = i.run_id "
+    "WHERE i.stage = 'final_selection' AND i.date BETWEEN $1 AND $2 "
+    "ORDER BY i.date ASC, r.created_at ASC, i.symbol ASC, i.id ASC"
+)
+

@@ -1162,3 +1162,43 @@ adminReadRoutes.get('/api/admin/data-domains/backfill-retirement-readiness', asy
   )
   return c.json(await inspectDataDomainBackfillRetirementReadiness(await verifiedDataDomainControlPlaneDatabase(c.env), c.env.KV, databaseForDataDomain(c.env, 'ops')))
 })
+
+/** Card #1045 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
+export const ADMIN_READ_STORAGE_CAPACITY_45D_PG_SQL = `SELECT domain, binding_name, used_bytes, observed_date
+  FROM ops.storage_capacity_daily
+ WHERE observed_date >= substr(sv_compat.sqlite_datetime($1, '-45 days'), 1, 10)
+   AND substr(sv_compat.sqlite_datetime(observed_at, '+8 hours'), 1, 10) = observed_date
+ ORDER BY observed_date ASC, observed_at ASC, domain ASC, binding_name ASC`
+
+export const ADMIN_READ_R2_MANIFEST_SUMMARY_PG_SQL = `SELECT COUNT(*)::bigint AS object_count,
+       COALESCE(SUM(byte_size), 0)::bigint AS tracked_bytes
+  FROM ops.run_artifacts
+ WHERE r2_key IS NOT NULL
+   AND status NOT IN ('deleted', 'purged')`
+
+export const ADMIN_READ_COSTS_TODAY_PG_SQL = `SELECT source, provider, model, calls::bigint AS calls,
+       tokens_in_total::bigint AS tokens_in_total,
+       tokens_out_total::bigint AS tokens_out_total,
+       compute_sec_total::double precision AS compute_sec_total,
+       est_usd_total::double precision AS est_usd_total
+  FROM ops.cost_daily
+ WHERE date = $1
+ ORDER BY est_usd_total DESC NULLS LAST, source ASC, provider ASC NULLS FIRST, model ASC NULLS FIRST`
+
+export const ADMIN_READ_COSTS_MONTH_BY_SOURCE_PG_SQL = `SELECT source, provider, model,
+       SUM(est_usd)::double precision AS total_usd,
+       COUNT(*)::bigint AS calls,
+       SUM(COALESCE(tokens_in, 0))::bigint AS tokens_in,
+       SUM(COALESCE(tokens_out, 0))::bigint AS tokens_out
+  FROM ops.cost_events
+ WHERE date >= to_char(((statement_timestamp() AT TIME ZONE 'UTC')::date - interval '30 days')::date, 'YYYY-MM-DD')
+ GROUP BY source, provider, model
+ ORDER BY total_usd DESC NULLS LAST, source ASC, provider ASC NULLS FIRST, model ASC NULLS FIRST`
+
+export const ADMIN_READ_COSTS_MONTH_BY_DAY_PG_SQL = `SELECT date,
+       ROUND(SUM(est_usd)::numeric, 4)::double precision AS total_usd
+  FROM ops.cost_events
+ WHERE date >= to_char(((statement_timestamp() AT TIME ZONE 'UTC')::date - interval '30 days')::date, 'YYYY-MM-DD')
+ GROUP BY date
+ ORDER BY date ASC`
+

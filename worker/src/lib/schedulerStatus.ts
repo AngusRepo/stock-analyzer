@@ -1692,3 +1692,52 @@ export async function getSchedulerStatus(env: Bindings, anchorDate?: string, now
     dates: displayDates.reverse(),
   }
 }
+
+/** Card #1045 (cloudsql-migration): PG-native SQL builders (additive only; D1 execution paths stay untouched). */
+export function buildLoadDurablePipelineStageStatesPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount <= 0) {
+    throw new RangeError(`dateCount must be positive integer, got ${dateCount}`)
+  }
+  const marks = Array.from({ length: dateCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `SELECT business_date, stage, canonical_run_id, status, attempt_count,
+       queued_at, started_at, completed_at, updated_at, last_error
+  FROM ops.pipeline_stage_runs
+ WHERE business_date IN (${marks})
+   AND stage IN ('pipeline_execution', 'post_pipeline_chain', 'verify_v2', 'post_verify_chain')
+ ORDER BY business_date ASC, stage ASC`
+}
+
+export function buildSchedulerFinlabProgressPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount <= 0) {
+    throw new RangeError(`dateCount must be positive integer, got ${dateCount}`)
+  }
+  const marks = Array.from({ length: dateCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `SELECT business_date, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE stage = 'finlab_progress' AND business_date IN (${marks})
+ ORDER BY business_date ASC`
+}
+
+export function buildSchedulerBatchProgressPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount <= 0) {
+    throw new RangeError(`dateCount must be positive integer, got ${dateCount}`)
+  }
+  const marks = Array.from({ length: dateCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `SELECT business_date, canonical_run_id, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE stage IN ('pipeline_batches:input_prep', 'pipeline_batches:prepare_prediction_request')
+   AND business_date IN (${marks})
+ ORDER BY business_date ASC, stage ASC`
+}
+
+export function buildSchedulerPipelineProgressPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount <= 0) {
+    throw new RangeError(`dateCount must be positive integer, got ${dateCount}`)
+  }
+  const marks = Array.from({ length: dateCount }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `SELECT business_date, canonical_run_id, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE stage = 'pipeline_progress' AND business_date IN (${marks})
+ ORDER BY business_date ASC`
+}
+

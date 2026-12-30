@@ -2305,3 +2305,81 @@ async function handleSchedulerCallback(c: any) {
 
 adminControlRoutes.post('/api/admin/scheduler-callback', handleSchedulerCallback)
 adminControlRoutes.post('/api/admin/cron-callback', handleSchedulerCallback)
+
+/** Card #1045 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
+export const ADMIN_CONTROL_RETENTION_ARTIFACT_MANIFEST_PG_SQL = `SELECT artifact_id, r2_key, checksum, byte_size
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1
+   AND schema_version = 'd1-retention-hot-window-drain-v1'
+   AND retention_class = 'ten_year_cold_archive'
+   AND status = 'ready'
+   AND checksum_verified_at IS NOT NULL
+   AND payload_deleted_at IS NULL
+ ORDER BY artifact_id ASC
+ LIMIT 1`
+
+export const ADMIN_CONTROL_S12_RESEARCH_ARTIFACT_MANIFEST_PG_SQL = `SELECT artifact_id
+  FROM ops.run_artifacts
+ WHERE r2_key = $1
+   AND domain = 's12_research_minute_bars'
+   AND schema_version IN ('s12-research-minute-bars-v2', 's12-research-minute-bars-v3')
+   AND retention_class = 'raw_market_unreferenced'
+   AND status = 'ready'
+ ORDER BY artifact_id ASC
+ LIMIT 1`
+
+export const ADMIN_CONTROL_LOAD_SCHEDULER_TICKET_METADATA_PG_SQL = `SELECT metadata_json, accepted_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1 AND run_id = $2
+ ORDER BY ticket_id ASC
+ LIMIT 1`
+
+/** Matches existing `card-1044` static registry entry byte-for-byte. */
+export const ADMIN_CONTROL_UPDATE_TICKET_AUTH_REMINDER_PG_SQL = `UPDATE ops.scheduler_execution_tickets_v1
+   SET metadata_json = jsonb_set(
+         COALESCE(NULLIF(metadata_json, ''), '{}')::jsonb,
+         '{last_auth_reminder_at}',
+         to_jsonb($1::text),
+         true
+       )::text
+ WHERE ticket_id = $2 AND run_id = $3`
+
+export function buildAdminControlUpdateTicketMetadataPgSql(fields: {
+  oofProducer: boolean
+  fullFitProducer: boolean
+  authorizedAt: boolean
+  reauthorizedCount: boolean
+}): string {
+  const ordered: Array<[string, 'text' | 'bigint']> = []
+  if (fields.oofProducer) ordered.push(['oof_producer', 'text'])
+  if (fields.fullFitProducer) ordered.push(['full_fit_producer', 'text'])
+  if (fields.authorizedAt) ordered.push(['authorized_at', 'text'])
+  if (fields.reauthorizedCount) ordered.push(['reauthorized_count', 'bigint'])
+  if (ordered.length === 0) {
+    throw new RangeError('At least one metadata field must be selected')
+  }
+  let expr = "COALESCE(NULLIF(metadata_json, ''), '{}')::jsonb"
+  ordered.forEach(([key, castType], idx) => {
+    expr = `jsonb_set(${expr}, '{${key}}', to_jsonb($${idx + 1}::${castType}), true)`
+  })
+  const ticketIdx = ordered.length + 1
+  const runIdx = ordered.length + 2
+  return `UPDATE ops.scheduler_execution_tickets_v1
+   SET metadata_json = (${expr})::text
+ WHERE ticket_id = $${ticketIdx} AND run_id = $${runIdx}`
+}
+
+/** Matches existing `card-1044` static registry entry byte-for-byte. */
+export const ADMIN_CONTROL_PIPELINE_EXECUTION_CANONICAL_RUN_PG_SQL = `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'`
+
+export const ADMIN_CONTROL_STAGE_CALLBACK_IDENTITY_PG_SQL = `SELECT canonical_run_id, cursor_key, status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = $2`
+
+export const ADMIN_CONTROL_POST_PIPELINE_ATTEMPT_COUNT_PG_SQL = `SELECT attempt_count
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'post_pipeline_chain' AND canonical_run_id = $2`
+

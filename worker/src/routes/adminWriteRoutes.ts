@@ -1645,3 +1645,14 @@ adminWriteRoutes.post('/api/admin/artifact-digests', async (c) => {
     generation,
   }, 409)
 })
+
+/** Card #1045 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
+export const ADMIN_WRITE_GET_ARTIFACT_DIGEST_PG_SQL = `SELECT sha256, artifact_kind, source_ref, registered_by, created_at
+  FROM ops.artifact_expected_digests_v1
+ WHERE artifact_path = $1 AND generation = $2`
+
+export const ADMIN_WRITE_INSERT_ARTIFACT_DIGEST_PG_SQL = `INSERT INTO ops.artifact_expected_digests_v1
+  (artifact_path, generation, sha256, artifact_kind, source_ref, registered_by)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (artifact_path, generation) DO NOTHING`
+

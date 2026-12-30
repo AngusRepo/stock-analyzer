@@ -1888,6 +1888,8 @@ def run_unfreeze_writes(
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     queue_replay_timeout_sec: float = EMERGENCY_ROLLBACK_QUEUE_DRAIN_TIMEOUT_SEC,
+    pg_dsn: str | None = None,
+    verify_cutover_migrations_fn: Callable[[], Mapping[str, Any]] | None = None,
     now_utc: dt.datetime | None = None,
     deadline_tw: str = common.SCHEDULER_RESTORE_DEADLINE_TW,
     out_path: Path | None = None,
@@ -1987,6 +1989,30 @@ def run_unfreeze_writes(
         if out_path is not None:
             common.atomic_write_json(out_path, doc)
         return doc
+
+    # SA #3 (12/28): Post-cutover unfreeze MUST verify BOTH sv_compat/0004 and sv_compat/0005 are applied
+    # in PG migration ledger BEFORE unfreezing any writer or queue.
+    cutover_migrations_check: dict[str, Any] | None = None
+    if apply and after_cutover:
+        if verify_cutover_migrations_fn is not None:
+            cutover_migrations_check = dict(verify_cutover_migrations_fn())
+        else:
+            eff_dsn = (pg_dsn or os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_PG_DSN") or "").strip()
+            if eff_dsn:
+                import p5_prior_day_health_check as health_mod
+
+                cutover_migrations_check = health_mod.verify_pre_unfreeze_required_migrations(eff_dsn)
+        if cutover_migrations_check is not None and cutover_migrations_check.get("ok") is not True:
+            mig_err = (
+                f"UNFREEZE_REQUIRED_MIGRATIONS_MISSING: missing={cutover_migrations_check.get('missing')} "
+                f"mismatched={cutover_migrations_check.get('mismatched')}"
+            )
+            _write_unfreeze_incomplete(
+                mig_err,
+                status_label="UNFREEZE_REQUIRED_MIGRATIONS_MISSING",
+                extra={"cutover_migrations_check": cutover_migrations_check},
+            )
+            raise UnfreezeError(mig_err)
 
     if apply:
         try:
@@ -2219,6 +2245,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional PG DSN for ops.scheduler_execution_tickets_v1 check (used during rollback freeze when ops is on PG; omit on cutover freeze to check ops D1)",
     )
+    p.add_argument(
+        "--pg-dsn",
+        default=None,
+        help="SA #3: Optional PG DSN for pre-unfreeze verification that both sv_compat/0004 and sv_compat/0005 are applied.",
+    )
     p.add_argument("--out", type=Path, default=None, help="Output redacted receipt JSON path")
     return p
 
@@ -2247,6 +2278,7 @@ def main(argv: list[str] | None = None) -> int:
                 alert_fn=alert_fn,
                 kv_put=kv_put,
                 kv_get=kv_get,
+                pg_dsn=args.pg_dsn,
                 out_path=args.out,
             )
         else:

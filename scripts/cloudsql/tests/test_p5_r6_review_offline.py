@@ -230,3 +230,201 @@ def test_failed_login_never_echoes_the_dsn() -> None:
     pytest.importorskip("psycopg")
     ok, detail = health_chk._default_role_login_test("sv_trade", {"sv_trade": "postgres//sv_trade:hunter2pw@db/x"})
     assert ok is False and "hunter2pw" not in detail
+
+
+def test_sa2_r4_receipt_requires_per_day_table_integer_counts_and_rejects_read_failures(tmp_path: Path) -> None:
+    """SA #2 (12/28): R4 receipt must carry per-trading-day objects with every required table (from shared
+    docs/live/r4_required_tables.json) and non-negative integer counts; date-only lists, missing tables,
+    non-int counts, or read failures are refused fail-closed."""
+    import hashlib
+    import pg_native_routing_switch as switch_mod
+
+    req = common.load_r4_required_tables()
+    assert set(req.keys()) == {"paper", "ops", "execution"}
+    window = ("2026-12-24", "2026-12-28")
+    expected_days = common.trading_days_in_window(*window)
+    assert expected_days == ["2026-12-24", "2026-12-28"]
+
+    def _valid_tables() -> dict[str, int]:
+        return {f"{dom}.{tbl}": 3 for dom, tbls in req.items() for tbl in tbls}
+
+    def _check(doc: dict[str, Any]) -> str:
+        p = tmp_path / "r4.json"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        return switch_mod.check_r4_d1_receipt(p, hashlib.sha256(p.read_bytes()).hexdigest(), window)
+
+    # 1. Valid per-day objects pass (both qualified `dom.tbl` and nested `{dom: {tbl: int}}`)
+    assert _check({"days": {d: {"status": "ok", "tables": _valid_tables()} for d in expected_days}})
+    nested = {dom: {tbl: 0 for tbl in tbls} for dom, tbls in req.items()}
+    assert _check({"days": {d: {"status": "ok", "tables": nested} for d in expected_days}})
+
+    # 2. Date-only list MUST fail ("只出現日期不算")
+    with pytest.raises(switch_mod.CutoverGateNotGoError, match="missing_days"):
+        _check({"trading_days": expected_days})
+
+    # 3. Missing ANY 1 required table on 1 day MUST fail
+    missing_one = _valid_tables()
+    dropped = next(iter(missing_one))
+    del missing_one[dropped]
+    with pytest.raises(switch_mod.CutoverGateNotGoError, match=f"missing_table:{dropped}"):
+        _check({"days": {"2026-12-24": {"tables": _valid_tables()}, "2026-12-28": {"tables": missing_one}}})
+
+    # 4. Non-integer counts (str, float, bool, None, negative) MUST fail
+    for bad_val in ("3", 3.0, True, None, -1):
+        bad_tbls = _valid_tables()
+        bad_tbls[dropped] = bad_val  # type: ignore[assignment]
+        with pytest.raises(switch_mod.CutoverGateNotGoError, match=f"non_int_count:{dropped}"):
+            _check({"days": {"2026-12-24": {"tables": _valid_tables()}, "2026-12-28": {"tables": bad_tbls}}})
+
+    # 5. Read failure flags MUST fail even if table counts are present
+    for fail_patch in (
+        {"read_ok": False},
+        {"status": "not_received"},
+        {"data_source": "not_received"},
+        {"error": "pg_timeout"},
+        {"domain_sources": {"paper": "not_received", "ops": "d1", "execution": "d1"}},
+    ):
+        with pytest.raises(switch_mod.CutoverGateNotGoError, match="invalid_days"):
+            _check({"days": {"2026-12-24": {"tables": _valid_tables()}, "2026-12-28": {"tables": _valid_tables(), **fail_patch}}})
+
+
+def test_sa3_unfreeze_refuses_when_0004_or_0005_missing_after_cutover(tmp_path: Path) -> None:
+    """SA #3 (12/28): Prior-day check allows 0004/0005 absent; post-cutover unfreeze MUST require BOTH applied."""
+    fr = _receipt()
+    q = _Queue(held=0)
+    kv: dict[str, str] = {f"db:routing:v1:{d}": '{"mode":"pg_only"}' for d in common.CUTOVER_DOMAIN_ORDER}
+
+    # Missing 0004 -> refused before unfreezing!
+    with pytest.raises(fz.UnfreezeError, match="UNFREEZE_REQUIRED_MIGRATIONS_MISSING"):
+        _unfreeze(
+            tmp_path,
+            fr,
+            q,
+            alert_fn=lambda *a, **k: {"delivered": True},
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+            verify_cutover_migrations_fn=lambda: {
+                "ok": False,
+                "missing": ["sv_compat/0004_retention_autovacuum_tuning.sql"],
+                "mismatched": [],
+            },
+        )
+    assert json.loads((tmp_path / "u.json").read_text())["status"] == "UNFREEZE_REQUIRED_MIGRATIONS_MISSING"
+
+    # Missing 0005 -> refused before unfreezing!
+    with pytest.raises(fz.UnfreezeError, match="UNFREEZE_REQUIRED_MIGRATIONS_MISSING"):
+        _unfreeze(
+            tmp_path,
+            fr,
+            q,
+            alert_fn=lambda *a, **k: {"delivered": True},
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+            verify_cutover_migrations_fn=lambda: {
+                "ok": False,
+                "missing": ["sv_compat/0005_p5_cutover_changelog_triggers.sql"],
+                "mismatched": [],
+            },
+        )
+    assert json.loads((tmp_path / "u.json").read_text())["status"] == "UNFREEZE_REQUIRED_MIGRATIONS_MISSING"
+
+    # Both 0004 and 0005 present -> unfreeze proceeds and succeeds!
+    res = _unfreeze(
+        tmp_path,
+        fr,
+        q,
+        alert_fn=lambda *a, **k: {"delivered": True},
+        kv_get=kv.get,
+        kv_put=kv.__setitem__,
+        verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
+    )
+    assert res["status"] == "UNFROZEN_OK"
+
+
+def test_sa4_unfreeze_idempotent_rerun_stays_pending_until_queue_backlog_drains(tmp_path: Path) -> None:
+    """SA #4 (12/28): Re-running the exact same unfreeze command while backlog > 0 is idempotent
+    and MUST keep reporting UNFREEZE_QUEUE_BACKLOG_PENDING (never UNFROZEN_OK) until drained."""
+    class _StickyQ(r4._FakeQCtrl):
+        def __init__(self, held: int) -> None:
+            super().__init__(backlog=held)
+
+        def read_delivery_status(self, q: str) -> dict[str, Any]:
+            st = super().read_delivery_status(q)
+            if q == UPDATE_Q:
+                st["dlq_backlog_count"] = 4
+            else:
+                st["backlog_count"] = 0
+                st["dlq_backlog_count"] = 0
+            return st
+
+    states = {"evening-chain": "PAUSED"}
+    kv: dict[str, str] = {f"db:routing:v1:{d}": '{"mode":"pg_only"}' for d in common.CUTOVER_DOMAIN_ORDER}
+    q = _StickyQ(held=5)
+    fr = _receipt()
+    out_p = tmp_path / "unfreeze_rerun.json"
+
+    def _run_once() -> dict[str, Any]:
+        t = [0.0]
+
+        def _tick(sec: float) -> None:
+            t[0] += sec
+
+        return fz.run_unfreeze_writes(
+            freeze_receipt=fr,
+            target="prod",
+            apply=True,
+            go=True,
+            list_scheduler_states_fn=lambda: dict(states),
+            resume_fn=lambda j: states.__setitem__(j, "ENABLED"),
+            queue_delivery_controller=q,
+            alert_fn=lambda *a, **k: {"delivered": True},
+            kv_get=kv.get,
+            kv_put=kv.__setitem__,
+            verify_cutover_migrations_fn=lambda: {"ok": True, "missing": [], "mismatched": []},
+            sleeper=_tick,
+            clock=lambda: t[0],
+            now_utc=NOW,
+            queue_replay_timeout_sec=10.0,
+            out_path=out_p,
+        )
+
+    # Attempt 1: backlog still 5 -> UNFREEZE_QUEUE_BACKLOG_PENDING (NOT UNFROZEN_OK!)
+    with pytest.raises(fz.UnfreezeError, match="UNFREEZE_QUEUE_BACKLOG_PENDING"):
+        _run_once()
+    assert json.loads(out_p.read_text())["status"] == "UNFREEZE_QUEUE_BACKLOG_PENDING"
+
+    # Attempt 2 (idempotent rerun with jobs & queues already resumed, backlog still 2): STILL UNFREEZE_QUEUE_BACKLOG_PENDING!
+    q.backlog = 2
+    with pytest.raises(fz.UnfreezeError, match="UNFREEZE_QUEUE_BACKLOG_PENDING"):
+        _run_once()
+    assert json.loads(out_p.read_text())["status"] == "UNFREEZE_QUEUE_BACKLOG_PENDING"
+
+    # Attempt 3 (once backlog drains to 0): exact same command completes cleanly with UNFROZEN_OK!
+    q.backlog = 0
+    done = _run_once()
+    assert done["status"] == "UNFROZEN_OK"
+    assert done["queue_delivery_resume"]["held_messages_processed"] is True
+    assert done["queue_delivery_resume"]["dlq_delta_zero"] is True
+
+
+def test_sa_1229_paper_cutover_readiness_checks_missing_pg_zero_and_w5_only() -> None:
+    """SA supplement (12/29): paper cutover gate checks missing_pg == 0 + W5 GO, NOT pending rewrite count."""
+    import p5_verify_cutover as vc
+
+    w5_go = {
+        "cutover_verdict": "GO",
+        "domain_verdicts": {"paper": "GO"},
+        "unexplained_diffs_by_domain": {"paper": 0},
+        "pending_rewrites": 451,  # Explicitly must NOT block!
+    }
+    ok = vc.evaluate_paper_cutover_readiness(registry_missing_by_domain={"paper": 0}, w5_receipt=w5_go)
+    assert ok["ready"] is True and ok["verdict"] == "GO"
+
+    bad_missing = vc.evaluate_paper_cutover_readiness(registry_missing_by_domain={"paper": 1}, w5_receipt=w5_go)
+    assert bad_missing["ready"] is False and bad_missing["verdict"] == "NO_GO"
+
+    bad_w5 = vc.evaluate_paper_cutover_readiness(
+        registry_missing_by_domain={"paper": 0},
+        w5_receipt={**w5_go, "domain_verdicts": {"paper": "NO_GO"}},
+    )
+    assert bad_w5["ready"] is False and bad_w5["verdict"] == "NO_GO"

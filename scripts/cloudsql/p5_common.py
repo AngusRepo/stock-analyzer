@@ -56,6 +56,10 @@ TRIAL_FORMAL_DB_NAME = "sv_trial_20270102"
 CHANGELOG_MIGRATION_PATH: Path = (
     SCRIPT_DIR / "pg_migrations" / "sv_compat" / "0005_p5_cutover_changelog_triggers.sql"
 )
+RETENTION_AUTOVACUUM_MIGRATION_PATH: Path = (
+    SCRIPT_DIR / "pg_migrations" / "sv_compat" / "0004_retention_autovacuum_tuning.sql"
+)
+R4_REQUIRED_TABLES_PATH: Path = REPO_ROOT / "docs" / "live" / "r4_required_tables.json"
 CHANGELOG_TABLE_FQN = "sv_compat.p5_cutover_changelog_v1"
 CHANGELOG_TRIGGER_PREFIX = "p5_chg_trg_"
 
@@ -722,6 +726,26 @@ def trading_days_in_window(
                         continue
                 out.append(iso)
         cur += dt.timedelta(days=1)
+    return out
+
+
+def load_r4_required_tables(path: Path | None = None) -> dict[str, tuple[str, ...]]:
+    """SA #2 (12/28): Load the single shared required-tables list for R4 receipts (owned by PR #1000 / Card #1021)."""
+    src = path or R4_REQUIRED_TABLES_PATH
+    if not src.is_file():
+        raise FileNotFoundError(f"R4 required tables manifest missing: {src}")
+    raw = json.loads(src.read_text(encoding="utf-8"))
+    domains_raw = raw.get("domains") if isinstance(raw, Mapping) else None
+    if not isinstance(domains_raw, Mapping) or not domains_raw:
+        raise ValueError(f"Invalid R4 required tables manifest: {src}")
+    out: dict[str, tuple[str, ...]] = {}
+    for dom, tables in domains_raw.items():
+        if not isinstance(tables, list) or not tables:
+            raise ValueError(f"Invalid table list for domain {dom!r} in {src}")
+        clean = tuple(str(t).strip() for t in tables if str(t).strip())
+        if len(clean) != len(tables):
+            raise ValueError(f"Empty table name for domain {dom!r} in {src}")
+        out[str(dom).strip().lower()] = clean
     return out
 
 

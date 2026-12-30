@@ -230,3 +230,53 @@ def test_spec85_pg_watermark_ignores_analyze_and_sees_writes() -> None:
         assert fz.probe_recent_write_watermark_pg(pg_dsn=dsn) != first
     finally:
         _drop_temp_db(pg_dsn, db_name)
+
+
+def test_sa3_live_pre_unfreeze_requires_both_0004_and_0005() -> None:
+    """SA #3 (12/28): verify_pre_unfreeze_required_migrations requires BOTH 0004 (ledger SHA) and 0005 (ledger or live objects)."""
+    pg_dsn = _live_pg_dsn()
+    db_name = "sv_test_r6_sa3_pre_unfreeze"
+    dsn = _ensure_temp_db(pg_dsn, db_name)
+    try:
+        _, files = health_chk.compute_migration_manifest_sha256()
+        sha_by_file = {m["file"]: m["sha256"] for m in files}
+        f0004 = "sv_compat/0004_retention_autovacuum_tuning.sql"
+        f0005 = "sv_compat/0005_p5_cutover_changelog_triggers.sql"
+        sha_0004 = sha_by_file.get(f0004) or ("a" * 64)
+
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE SCHEMA IF NOT EXISTS sv_mirror")
+            conn.execute("CREATE SCHEMA IF NOT EXISTS sv_compat")
+            conn.execute("CREATE SCHEMA IF NOT EXISTS execution")
+            conn.execute("CREATE TABLE execution.sample_t (id BIGINT PRIMARY KEY, v TEXT)")
+            conn.execute("CREATE TABLE sv_mirror.applied_sql_v1 (filename TEXT PRIMARY KEY, sha256 TEXT NOT NULL, status TEXT NOT NULL)")
+
+        # Neither 0004 nor 0005 -> FAIL (both missing)
+        res_empty = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        assert res_empty["ok"] is False
+        assert set(res_empty["missing"]) == {f0004, f0005}
+
+        # Only 0004 in ledger, 0005 absent -> FAIL (0005 missing)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO sv_mirror.applied_sql_v1 VALUES (%s, %s, 'applied')",
+                (f"pg_migrations/{f0004}", sha_0004),
+            )
+        res_only_0004 = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        assert res_only_0004["ok"] is False
+        assert res_only_0004["missing"] == [f0005]
+
+        # Install 0005 via real install_cutover_changelog_triggers (no ledger row) -> PASS!
+        export_import.install_cutover_changelog_triggers(pg_dsn=dsn, domains=("execution",), allow_formal=True)
+        res_both = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        assert res_both["ok"] is True, res_both
+        assert res_both["changelog_0005_live_objects"] is True
+
+        # Remove 0004 from ledger (0005 still live) -> FAIL (0004 missing)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("DELETE FROM sv_mirror.applied_sql_v1 WHERE filename = %s", (f"pg_migrations/{f0004}",))
+        res_only_0005 = health_chk.verify_pre_unfreeze_required_migrations(dsn)
+        assert res_only_0005["ok"] is False
+        assert res_only_0005["missing"] == [f0004]
+    finally:
+        _drop_temp_db(pg_dsn, db_name)

@@ -476,6 +476,48 @@ def check_live_table_parity(
     }
 
 
+def evaluate_paper_cutover_readiness(
+    *,
+    registry_missing_by_domain: Mapping[str, Any],
+    w5_receipt: Mapping[str, Any],
+) -> dict[str, Any]:
+    """SA supplement (12/29): Shared paper cutover gate (single standard shared with PR #919 / Card #965).
+
+    Paper cutover readiness depends ONLY on:
+      1. `registry_missing_by_domain["paper"] == 0` (zero SQL statements lacking PG equivalents), AND
+      2. `w5_receipt` `cutover_verdict == "GO"`, `domain_verdicts["paper"] == "GO"`, and
+         `unexplained_diffs_by_domain["paper"] == 0`.
+    Pending SQL rewrite counts are explicitly NOT gated here.
+    """
+    paper_missing = registry_missing_by_domain.get("paper")
+    missing_zero = _is_int_zero(paper_missing)
+    w5_verdict = w5_receipt.get("cutover_verdict")
+    dom_verdicts = w5_receipt.get("domain_verdicts") if isinstance(w5_receipt.get("domain_verdicts"), Mapping) else {}
+    paper_dom_verdict = dom_verdicts.get("paper")
+    dom_diffs = (
+        w5_receipt.get("unexplained_diffs_by_domain")
+        if isinstance(w5_receipt.get("unexplained_diffs_by_domain"), Mapping)
+        else {}
+    )
+    paper_diffs = dom_diffs.get("paper")
+    w5_ok = w5_verdict == "GO" and paper_dom_verdict == "GO" and _is_int_zero(paper_diffs)
+    reasons: list[str] = []
+    if not missing_zero:
+        reasons.append(f"paper_missing_pg_sql:{paper_missing!r}")
+    if not w5_ok:
+        reasons.append(
+            f"paper_w5_not_go:verdict={w5_verdict!r}:paper_verdict={paper_dom_verdict!r}:paper_diffs={paper_diffs!r}"
+        )
+    return {
+        "domain": "paper",
+        "ready": not reasons,
+        "verdict": "GO" if not reasons else "NO_GO",
+        "missing_pg_sql": paper_missing,
+        "w5_paper_go": w5_ok,
+        "reasons": reasons,
+    }
+
+
 def evaluate_cutover_gates(
     *,
     domains: Sequence[str] = common.CUTOVER_DOMAIN_ORDER,

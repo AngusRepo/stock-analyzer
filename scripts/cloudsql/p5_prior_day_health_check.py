@@ -57,11 +57,111 @@ LOGIN_ACTS_AS_ROLE_SQL = (
 )
 MIGRATIONS_DIR: Path = SCRIPT_DIR / "pg_migrations"
 GRANTS_MATRIX_PATH: Path = SCRIPT_DIR / "w4_role_grants_matrix.json"
-# Migration files that have no ledger row when this check runs (runbook Phase 3), and why.
+# Migration files that have no ledger row when prior-day check runs (runbook Phase 3), and why.
+# SA #3 (12/28): Prior-day check allows these absent; pre-unfreeze check MUST require BOTH 0004 and 0005 applied!
 MIGRATIONS_WITHOUT_LEDGER_ROW: dict[str, str] = {
     "sv_compat/0005_p5_cutover_changelog_triggers.sql": "installed by p5_export_import; check 5 proves the triggers",
     "sv_compat/0004_retention_autovacuum_tuning.sql": "applied in runbook Phase 5",
 }
+PRE_UNFREEZE_REQUIRED_MIGRATIONS: tuple[str, ...] = (
+    "sv_compat/0004_retention_autovacuum_tuning.sql",
+    "sv_compat/0005_p5_cutover_changelog_triggers.sql",
+)
+
+
+def verify_pre_unfreeze_required_migrations(
+    pg_dsn: str,
+    *,
+    migrations_dir: Path | None = None,
+) -> dict[str, Any]:
+    """SA #3 (12/28): Pre-unfreeze gate requiring BOTH 0004 and 0005 to be applied in sv_mirror.applied_sql_v1.
+
+    Unlike the prior-day health check (Phase 3), unfreeze MUST refuse if either migration is missing or mismatched.
+    Runs inside a strictly read-only PG session.
+    """
+    if psycopg is None:
+        raise RuntimeError("psycopg is required for pre-unfreeze migration verification")
+    root = migrations_dir or MIGRATIONS_DIR
+    expected_shas: dict[str, str | None] = {}
+    for rel in PRE_UNFREEZE_REQUIRED_MIGRATIONS:
+        p = root / rel
+        expected_shas[rel] = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+
+    ledger_name = ".".join(infra_probe.MIGRATION_LEDGER)
+    with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (ledger_name,))
+            if not bool(cur.fetchone()[0]):
+                return {
+                    "ok": False,
+                    "missing": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
+                    "mismatched": [],
+                    "error": f"migration_ledger_missing:{ledger_name}",
+                }
+            cur.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s",
+                infra_probe.MIGRATION_LEDGER,
+            )
+            cols = {str(r[0]) for r in cur.fetchall()}
+            sha_col = next((c for c in ("sha256", "file_sha256", "checksum") if c in cols), None)
+            name_col = next((c for c in ("sql_path", "filename", "migration_file", "file_name", "name") if c in cols), None)
+            if "status" not in cols or not sha_col or not name_col:
+                return {
+                    "ok": False,
+                    "missing": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
+                    "mismatched": [],
+                    "error": "migration_ledger_schema_incomplete",
+                }
+            cur.execute(
+                f"SELECT {common.qident(name_col)}::text, {common.qident(sha_col)}::text "
+                f"FROM {ledger_name} WHERE COALESCE(status, '') IN ('applied', 'baseline')"
+            )
+            applied_rows = [(str(n), str(s).lower().removeprefix("sha256:")) for n, s in cur.fetchall()]
+            # 0005 may be installed directly by p5_export_import.install_cutover_changelog_triggers
+            # without a ledger row; verify the actual PG table + trigger function exist in sv_compat.
+            cur.execute(
+                """
+                SELECT to_regclass('sv_compat.p5_cutover_changelog_v1') IS NOT NULL
+                   AND EXISTS (
+                     SELECT 1
+                       FROM pg_proc p
+                       JOIN pg_namespace n ON n.oid = p.pronamespace
+                      WHERE n.nspname = 'sv_compat'
+                        AND p.proname = 'p5_install_cutover_changelog_triggers'
+                   )
+                   AND EXISTS (
+                     SELECT 1
+                       FROM pg_proc p
+                       JOIN pg_namespace n ON n.oid = p.pronamespace
+                      WHERE n.nspname = 'sv_compat'
+                        AND p.proname = 'p5_reject_truncate'
+                   )
+                """
+            )
+            changelog_0005_installed = bool(cur.fetchone()[0])
+
+    missing: list[str] = []
+    mismatched: list[str] = []
+    for rel, exp_sha in expected_shas.items():
+        base = Path(rel).name
+        matches = [s for n, s in applied_rows if n == rel or n.endswith("/" + rel) or Path(n).name == base]
+        if matches:
+            if exp_sha is not None and exp_sha not in matches:
+                mismatched.append(rel)
+            elif exp_sha is None and not any(len(s) == 64 for s in matches):
+                mismatched.append(rel)
+        elif rel == "sv_compat/0005_p5_cutover_changelog_triggers.sql" and changelog_0005_installed:
+            continue
+        else:
+            missing.append(rel)
+    return {
+        "ok": not missing and not mismatched,
+        "required": list(PRE_UNFREEZE_REQUIRED_MIGRATIONS),
+        "missing": missing,
+        "mismatched": mismatched,
+        "changelog_0005_live_objects": changelog_0005_installed,
+    }
 REQUIRED_HEALTH_CHECKS: tuple[str, ...] = (
     "pg_server_settings",
     "role_logins",
@@ -168,6 +268,7 @@ def _check_pg_read_only(
     role_dsns: Mapping[str, str] | None = None,
     role_login_fn: Callable[[str], tuple[bool, str]] | None = None,
     catalog_compare_fn: Callable[[str, Sequence[str], Path | None], dict[str, Any]] | None = None,
+    require_cutover_migrations: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Run all 8 PG-side read-only health checks inside a strictly read-only PG session."""
     if psycopg is None:
@@ -285,7 +386,7 @@ def _check_pg_read_only(
                                 rel = mf["file"]
                                 base = Path(rel).name
                                 matches = [s for n, s in applied_rows if n == rel or n.endswith("/" + rel) or Path(n).name == base]
-                                if not matches and rel in MIGRATIONS_WITHOUT_LEDGER_ROW:
+                                if not matches and not require_cutover_migrations and rel in MIGRATIONS_WITHOUT_LEDGER_ROW:
                                     without_ledger_row[rel] = MIGRATIONS_WITHOUT_LEDGER_ROW[rel]
                                 elif not matches:
                                     missing_files.append(rel)

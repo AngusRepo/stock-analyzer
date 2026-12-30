@@ -1,0 +1,23 @@
+{
+  "schema_version": "stockvision-r4-required-tables-v1",
+  "owner": "tools/live/r4_gate_collect.py",
+  "description": "Single source of truth for per-trading-day tables required in the R4 D1 evidence receipt (shared between PR #1000 Card #1021 and PR #981 Card #958).",
+  "domains": {
+    "paper": [
+      "l4_portfolio_plans_v1",
+      "pending_buy_runs",
+      "pending_buy_items",
+      "paper_execution_events",
+      "paper_daily_snapshots",
+      "paper_orders"
+    ],
+    "ops": [
+      "pipeline_stage_runs",
+      "scheduler_execution_tickets_v1",
+      "ops_chain_stage_state_v1"
+    ],
+    "execution": [
+      "live_account_observations_v1"
+    ]
+  }
+}

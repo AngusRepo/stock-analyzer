@@ -330,6 +330,86 @@ def _extract_r4_covered_dates(doc: Any) -> set[str]:
     return found
 
 
+_R4_FAILED_STATUSES = frozenset({"not_received", "failed", "error", "unreadable", "missing", "incomplete"})
+
+
+def _extract_r4_day_objects(doc: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """SA #2 (12/28): Extract per-trading-day objects from an R4 receipt.
+
+    Date-only arrays (e.g. `{"trading_days": ["2026-12-24"]}`) are explicitly NOT accepted;
+    each trading day must be represented by a JSON object listing required tables and integer counts.
+    """
+    out: dict[str, Mapping[str, Any]] = {}
+    for key in ("days", "daily_receipts", "daily_records", "by_date", "per_day", "records", "sessions", "entries"):
+        val = doc.get(key)
+        if isinstance(val, Mapping):
+            for k, entry in val.items():
+                ks = str(k).strip()
+                if _ISO_DAY_RE.fullmatch(ks) and isinstance(entry, Mapping):
+                    out[ks] = entry
+        elif isinstance(val, list):
+            for item in val:
+                if not isinstance(item, Mapping):
+                    continue
+                for dkey in ("trading_date", "trade_date", "date", "day", "business_date"):
+                    dv = item.get(dkey)
+                    if isinstance(dv, str) and _ISO_DAY_RE.fullmatch(dv.strip()):
+                        out[dv.strip()] = item
+                        break
+    for k, v in doc.items():
+        ks = str(k).strip()
+        if _ISO_DAY_RE.fullmatch(ks) and isinstance(v, Mapping):
+            out[ks] = v
+    return out
+
+
+def _validate_r4_day_entry(
+    day: str,
+    entry: Mapping[str, Any],
+    required_by_domain: Mapping[str, Sequence[str]],
+) -> list[str]:
+    """Return list of failure reasons for one trading day's R4 receipt entry (empty == valid)."""
+    reasons: list[str] = []
+    if entry.get("read_ok") is False or entry.get("ok") is False:
+        reasons.append("read_failed")
+    status = str(entry.get("status") or "").strip().lower()
+    if status in _R4_FAILED_STATUSES:
+        reasons.append(f"status:{status}")
+    data_source = str(entry.get("data_source") or "").strip().lower()
+    if data_source in _R4_FAILED_STATUSES:
+        reasons.append(f"data_source:{data_source}")
+    if entry.get("error"):
+        reasons.append("error_present")
+    domain_sources = entry.get("domain_sources")
+    if isinstance(domain_sources, Mapping):
+        for dom in required_by_domain:
+            ds = str(domain_sources.get(dom) or "").strip().lower()
+            if ds in _R4_FAILED_STATUSES:
+                reasons.append(f"domain_source_failed:{dom}:{ds}")
+
+    tables_raw = entry.get("tables")
+    if not isinstance(tables_raw, Mapping):
+        reasons.append("missing_tables_object")
+        return reasons
+
+    for dom, tbl_names in required_by_domain.items():
+        dom_sub = tables_raw.get(dom) if isinstance(tables_raw.get(dom), Mapping) else None
+        for tbl in tbl_names:
+            fqn = f"{dom}.{tbl}"
+            if fqn in tables_raw:
+                cnt = tables_raw[fqn]
+            elif dom_sub is not None and tbl in dom_sub:
+                cnt = dom_sub[tbl]
+            elif tbl in tables_raw:
+                cnt = tables_raw[tbl]
+            else:
+                reasons.append(f"missing_table:{fqn}")
+                continue
+            if type(cnt) is not int or cnt < 0:
+                reasons.append(f"non_int_count:{fqn}")
+    return reasons
+
+
 def check_r4_d1_receipt(
     path: Path,
     expected_sha256: str | None,
@@ -337,8 +417,11 @@ def check_r4_d1_receipt(
     *,
     read_holiday: Callable[[str], str | None] | None = None,
     official_closures: Sequence[str] | frozenset[str] | None = None,
+    required_tables_path: Path | None = None,
 ) -> str:
-    """Card #958 (SA #4): verify exact sha256 AND day-by-day Taiwan trading calendar coverage across the window."""
+    """Card #958 (SA #2 & #4): verify exact sha256 AND day-by-day Taiwan trading calendar coverage,
+    requiring a per-day object with every required table (from shared `docs/live/r4_required_tables.json`)
+    and non-negative integer row counts (date-only lists or read failures are refused)."""
     body = path.read_bytes()
     sha = hashlib.sha256(body).hexdigest()
     if sha != str(expected_sha256 or "").strip().lower().removeprefix("sha256:"):
@@ -360,12 +443,27 @@ def check_r4_d1_receipt(
     )
     if not expected_days:
         raise CutoverGateNotGoError(f"REFUSED: R4 window {clean_window[0]}..{clean_window[-1]} has 0 trading days")
-    covered = _extract_r4_covered_dates(parsed)
-    missing = [d for d in expected_days if d not in covered]
-    if missing:
+    required_by_domain = common.load_r4_required_tables(required_tables_path)
+    day_objects = _extract_r4_day_objects(parsed)
+    missing: list[str] = []
+    invalid_days: dict[str, list[str]] = {}
+    for d in expected_days:
+        entry = day_objects.get(d)
+        if entry is None:
+            missing.append(d)
+            continue
+        problems = _validate_r4_day_entry(d, entry, required_by_domain)
+        if problems:
+            invalid_days[d] = problems
+    if missing or invalid_days:
+        detail_parts: list[str] = []
+        if missing:
+            detail_parts.append(f"missing_days={missing}")
+        if invalid_days:
+            detail_parts.append(f"invalid_days={invalid_days}")
         raise CutoverGateNotGoError(
-            f"REFUSED: R4 receipt does not cover trading day(s) {missing} "
-            f"(expected {len(expected_days)} trading days in {clean_window[0]}..{clean_window[-1]})"
+            f"REFUSED: R4 receipt incomplete/not_received ({'; '.join(detail_parts)}; "
+            f"expected {len(expected_days)} trading days in {clean_window[0]}..{clean_window[-1]})"
         )
     return sha
 

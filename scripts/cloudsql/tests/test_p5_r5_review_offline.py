@@ -86,18 +86,33 @@ def test_paper_and_ops_need_the_r4_receipt(monkeypatch: pytest.MonkeyPatch, doma
     assert switch_mod.run_switch_routing(**kw, r4_d1_receipt_sha256="a" * 64)["r4_d1_receipt_sha256"] == "a" * 64
 
 
+def _make_r4_day_obj(day: str) -> dict[str, Any]:
+    req = common.load_r4_required_tables()
+    return {
+        "trading_date": day,
+        "read_ok": True,
+        "status": "ok",
+        "data_source": "d1",
+        "tables": {f"{dom}.{tbl}": 1 for dom, tbls in req.items() for tbl in tbls},
+    }
+
+
 def test_r4_receipt_is_checked_against_the_recorded_sha_and_window(tmp_path: Path) -> None:
     f, window = tmp_path / "r4.json", ("2026-12-24", "2027-01-08")
     all_trading_days = common.trading_days_in_window(window[0], window[1])
-    f.write_text(json.dumps({"days": all_trading_days}), encoding="utf-8")
+    f.write_text(json.dumps({"days": {d: _make_r4_day_obj(d) for d in all_trading_days}}), encoding="utf-8")
     sha = hashlib.sha256(f.read_bytes()).hexdigest()
     assert switch_mod.check_r4_d1_receipt(f, sha, window) == sha
     for bad in (None, "", "0" * 64):
         with pytest.raises(switch_mod.CutoverGateNotGoError, match="sha256"):
             switch_mod.check_r4_d1_receipt(f, bad, window)
+    # Date-only list (without per-day required table counts) MUST be rejected under SA #2!
+    f.write_text(json.dumps({"days": all_trading_days}), encoding="utf-8")
+    with pytest.raises(switch_mod.CutoverGateNotGoError, match="incomplete|missing_days"):
+        switch_mod.check_r4_d1_receipt(f, hashlib.sha256(f.read_bytes()).hexdigest(), window)
     # Endpoints alone (missing middle trading days) MUST be rejected under SA #4!
-    f.write_text(json.dumps({"days": list(window)}), encoding="utf-8")
-    with pytest.raises(switch_mod.CutoverGateNotGoError, match="cover"):
+    f.write_text(json.dumps({"days": {d: _make_r4_day_obj(d) for d in window}}), encoding="utf-8")
+    with pytest.raises(switch_mod.CutoverGateNotGoError, match="missing_days"):
         switch_mod.check_r4_d1_receipt(f, hashlib.sha256(f.read_bytes()).hexdigest(), window)
 
 

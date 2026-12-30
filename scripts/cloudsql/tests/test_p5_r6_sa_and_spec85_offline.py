@@ -343,22 +343,27 @@ def test_sa4_r4_receipt_enforces_every_taiwan_trading_day_in_window(tmp_path: Pa
         "2027-01-07",
         "2027-01-08",
     ]
+    req = common.load_r4_required_tables()
+    full_tables = {f"{dom}.{tbl}": 1 for dom, tbls in req.items() for tbl in tbls}
     f = tmp_path / "r4.json"
-    # Structured list-of-dicts format passes when all 10 trading days are present.
-    f.write_text(json.dumps({"daily_receipts": [{"trading_date": d, "ok": True} for d in expected]}), encoding="utf-8")
+    # Structured list-of-dicts format with required tables & integer counts passes when all 10 trading days are present.
+    f.write_text(
+        json.dumps({"daily_receipts": [{"trading_date": d, "ok": True, "tables": dict(full_tables)} for d in expected]}),
+        encoding="utf-8",
+    )
     sha = hashlib.sha256(f.read_bytes()).hexdigest()
     assert switch_mod.check_r4_d1_receipt(f, sha, ("2026-12-24", "2027-01-08")) == sha
 
     # Missing ANY single trading day MUST fail closed and name the missing day!
     for drop_day in expected:
-        partial = [d for d in expected if d != drop_day]
+        partial = {d: {"trading_date": d, "ok": True, "tables": dict(full_tables)} for d in expected if d != drop_day}
         f.write_text(json.dumps({"days": partial}), encoding="utf-8")
         psha = hashlib.sha256(f.read_bytes()).hexdigest()
         with pytest.raises(switch_mod.CutoverGateNotGoError, match=drop_day):
             switch_mod.check_r4_d1_receipt(f, psha, ("2026-12-24", "2027-01-08"))
 
     # Ad-hoc KV holiday closure (`holiday:2026-12-30`) is respected cleanly!
-    partial_no_30 = [d for d in expected if d != "2026-12-30"]
+    partial_no_30 = {d: {"trading_date": d, "ok": True, "tables": dict(full_tables)} for d in expected if d != "2026-12-30"}
     f.write_text(json.dumps({"days": partial_no_30}), encoding="utf-8")
     psha30 = hashlib.sha256(f.read_bytes()).hexdigest()
     assert (

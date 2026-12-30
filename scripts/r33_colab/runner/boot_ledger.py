@@ -136,6 +136,27 @@ _CPU_ACCELERATOR_TOKENS: frozenset[str] = frozenset({
 
 _BOX_DRAWING_RE = re.compile(r"[│─╭╮╰╯┌┐└┘├┤┬┴┼┃━╔╗╚╝║═]")
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
+# Suggestion 1 (Card #1040 CR r3): Strip filesystem paths / data filenames (e.g. `/tmp/http_403_model.npz`,
+# `/content/403_forbidden.parquet`) BEFORE matching 403/abuse patterns, while keeping HTTP(S) URLs
+# (`https://...`) and Google API paths (`/v1beta/...`, `/tun/...`) completely intact.
+_FS_PATH_OR_URL_RE = re.compile(
+    r"(https?://[^\s'\"<>)\]]+)"
+    r"|"
+    r"(?:(?<=^)|(?<=[\s'\"(=,\[{:]))(?:"
+    r"/(?!v1beta/|tun/)[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]*)*"
+    r"|[A-Za-z]:\\[^\s'\"<>)\]]+"
+    r"|[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)+"
+    r"|[A-Za-z0-9._-]+\.(?:npz|parquet|json|jsonl|tar|tgz|gz|zip|pkl|pickle|csv|tsv|txt|log|py|sh|pt|pth|ckpt|bin|whl|lock|yaml|yml|md)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def strip_filesystem_paths_for_abuse_match(text: str) -> str:
+    """Replace filesystem paths/filenames with `<PATH>` while preserving HTTP(S) URLs and API paths."""
+    if not text:
+        return ""
+    return _FS_PATH_OR_URL_RE.sub(lambda m: m.group(1) if m.group(1) is not None else "<PATH>", text)
 
 _ABUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("suspected_abusive_activity", re.compile(r"suspected\s+abusive\s+activity", re.IGNORECASE)),
@@ -535,14 +556,16 @@ def normalize_transport(transport: str) -> str:
 
 
 def _normalize_text_for_abuse_match(text: str) -> str:
-    """Strip rich/box-drawing borders and collapse multiline wrapping before regex matching."""
-    cleaned = _BOX_DRAWING_RE.sub(" ", text)
+    """Strip filesystem paths and rich/box-drawing borders, then collapse whitespace before regex matching."""
+    path_scrubbed = strip_filesystem_paths_for_abuse_match(text)
+    cleaned = _BOX_DRAWING_RE.sub(" ", path_scrubbed)
     return _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
 
 
 def _normalize_text_for_stem_match(text: str) -> str:
-    """Card #1049 r2: Normalize box chars and replace underscores `_` with spaces for root-stem matching."""
-    cleaned = _BOX_DRAWING_RE.sub(" ", text).replace("_", " ")
+    """Card #1049 r2: Strip filesystem paths, box chars, and replace underscores `_` with spaces for root-stem matching."""
+    path_scrubbed = strip_filesystem_paths_for_abuse_match(text)
+    cleaned = _BOX_DRAWING_RE.sub(" ", path_scrubbed).replace("_", " ")
     return _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
 
 

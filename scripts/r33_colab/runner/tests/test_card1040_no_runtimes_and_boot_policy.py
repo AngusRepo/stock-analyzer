@@ -1967,7 +1967,7 @@ def test_1040_r3_sa1_unified_403_gate_matrix_every_colab_step_stops_attempt_1_an
 
     assert exc_info.value.abuse_signal == "http_403_client_error"
     assert transport.step_attempts.get(step) == 1, f"step={step} attempts={transport.step_attempts}"
-    # Exactly 1 global_block row persisted in shared boot_attempts.jsonl
+    # Exactly 1 global_block row persisted in shared boot_attempts.jsonl AND exactly 1 alert!
     snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
     assert snap.unresolved_block is not None
     rows = [
@@ -1976,6 +1976,7 @@ def test_1040_r3_sa1_unified_403_gate_matrix_every_colab_step_stops_attempt_1_an
         if ln.strip()
     ]
     assert sum(1 for r in rows if r.get("event") == "global_block") == 1
+    assert sum(1 for a in runner.alerts if a.code == "boot_abuse_blocked") == 1
     # VM torn down cleanly!
     assert len(api_state.runtimes) == 0
 
@@ -2233,15 +2234,22 @@ def test_1040_r3_sa3_zero_balance_drop_after_10m_records_time_cu_alerts_and_late
     assert state2["pending_cu_reconciliation"] is not None
     assert any(a.code == "cu_reconciliation_required" for a in r2.alerts)
 
-    # (b) Later balance updates to 2000 -> 1990 (drop 10 CU, previously recorded 50 CU) => MUST be 10.0!
-    # KILLS CR r2 missed mutation #3 (keeping previously recorded larger CU 50.0 when balance dropped 10.0).
+    # (b) Later balance updates to 2000 -> 1990 (drop 10 CU, previously recorded 50 CU):
+    # SA Ruling #4 (Card #1040 CR r3, BINDING): CU ONLY increases, NEVER decreases (50 stays 50)
+    # AND emits manual reconciliation notice explicitly stating 「可能多算，請人工對帳」 (SA Ruling #5)!
     chk2b = r2._reconcile_unclosed_session_cu(
         state=state2, session_doc=session_doc2, stage_cu_cap=600.0, reason="test_followup_drop_10"
     )
-    assert chk2b.total_effective_cu == pytest.approx(10.0, abs=1e-4)
-    assert state2["cumulative_cu"] == pytest.approx(10.0, abs=1e-4)
-    assert state2["monthly_cu"]["2027-01"] == pytest.approx(10.0, abs=1e-4)
-    assert state2["pending_cu_reconciliation"] is None
+    assert chk2b.total_effective_cu == pytest.approx(50.0, abs=1e-4)
+    assert state2["cumulative_cu"] == pytest.approx(50.0, abs=1e-4)
+    assert state2["monthly_cu"]["2027-01"] == pytest.approx(50.0, abs=1e-4)
+    assert state2["pending_cu_reconciliation"] is not None
+    assert "可能多算，請人工對帳" in str(state2["pending_cu_reconciliation"].get("reconciliation_notice") or "")
+    assert "再以兩者取小校正" not in str(state2["pending_cu_reconciliation"].get("reconciliation_notice") or "")
+    assert any(
+        a.code == "cu_reconciliation_required" and "可能多算，請人工對帳" in a.message
+        for a in r2.alerts
+    )
 
 
 def test_1040_r3_sa4_mutation_m2_bulk_upload_blocked_during_active_job_in_run_and_reconnect(
@@ -2433,3 +2441,987 @@ def test_1040_r3_suggestion3_unclosed_html_script_style_comment_falls_back_prese
     )
     assert "suspended" not in vis_closed.lower()
     assert vis_closed == "temporarily unavailable"
+
+
+# ---------------------------------------------------------------------------
+# Card #1040 CR r3 + SA Rulings #1-#5 + Suggestions #1-#2 + 7 Missed Mutations
+# ---------------------------------------------------------------------------
+
+
+def _count_global_blocks(ledger_path: Path) -> int:
+    if not ledger_path.is_file():
+        return 0
+    rows = [json.loads(ln) for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    return sum(1 for r in rows if r.get("event") == "global_block")
+
+
+def _count_abuse_alerts(runner: R33ColabRunner) -> int:
+    return sum(1 for a in runner.alerts if a.code == "boot_abuse_blocked")
+
+
+def _setup_reconnect_state(
+    tmp_path: Path,
+    *,
+    boot_backend: str,
+    session_name: str,
+    runtime_id: str | None = None,
+) -> tuple[FakeClock, RunnerConfig, Path, str, str, str, str]:
+    from scripts.r33_colab.runner.ledger import ImmutableRunRecord, write_or_verify_run_json
+    from scripts.r33_colab.runner.runner import build_frozen_shim_tar, build_producer_code_tar
+
+    repo, sha = _make_mini_git_repo(tmp_path / "repo")
+    ledger = tmp_path / "boot_attempts.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg, _ = _make_config_and_inputs(
+        tmp_path / "run",
+        repo=repo,
+        producer_sha=sha,
+        stage="monthly_oof",
+        gpu_type="L4",
+    )
+    store = tmp_path / "sessions.json"
+    cfg = replace(
+        cfg,
+        boot_backend=boot_backend,
+        boot_attempts_ledger=ledger,
+        public_api_sessions_store_path=store,
+        liveness_recheck_polls=3,
+        liveness_recheck_interval_s=0.0,
+        status_error_session_check_threshold=1,
+    )
+    clk = FakeClock(datetime(2027, 1, 16, 4, 0, 0, tzinfo=timezone.utc))
+    code_tar = build_producer_code_tar(repo, sha, cfg.stage_dir / "code.tar")
+    shim_src = cfg.shim_source_root or Path(__file__).resolve().parents[1]
+    shim_tar = build_frozen_shim_tar(
+        shim_src,
+        cfg.stage_dir / "shim.tar",
+        expected_shim_sha256=cfg.shim_sha256,
+        expected_env_sha256=cfg.env_sha256,
+    )
+    rec = ImmutableRunRecord(
+        run_key=cfg.run_key,
+        cohort_id=cfg.cohort_id,
+        run_mode=cfg.run_mode,
+        stage=cfg.stage,
+        gpu_type=cfg.gpu_type,
+        producer_source_sha=sha,
+        request_sha256=cfg.request_sha256,
+        lock_sha256=cfg.lock_sha256,
+        code_tar_sha256=code_tar.tar_sha256,
+        shim_sha256=shim_tar.shim_tree_sha256,
+        env_tree_sha256=shim_tar.env_tree_sha256,
+        shim_tar_sha256=shim_tar.tar_sha256,
+        image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+        stage_cu_cap=cfg.stage_cu_cap,
+        max_vm_wall_s=cfg.max_vm_wall_s,
+        idle_alert_seconds=cfg.idle_alert_seconds,
+        created_at=clk.now().isoformat(),
+    )
+    write_or_verify_run_json(cfg.run_dir, rec)
+    active_doc: dict[str, Any] = {
+        "session_name": session_name,
+        "gpu_type": "L4",
+        "remote_status_path": f"{cfg.remote_root}/work/status.json",
+        "remote_outbox_dir": f"{cfg.remote_root}/outbox",
+        "remote_receipt_path": f"{cfg.remote_root}/work/execution_receipt.json",
+        "authorized_at": clk.now().isoformat(),
+        "started_at_iso": clk.now().isoformat(),
+        "session_month": "2027-01",
+        "prior_cumulative_cu": 0.0,
+        "prior_month_cu": 0.0,
+    }
+    if boot_backend == "public_api" and runtime_id:
+        active_doc.update({
+            "boot_backend": "public_api",
+            "runtime_id": runtime_id,
+            "endpoint": runtime_id,
+            "own_endpoints": [runtime_id],
+        })
+    (cfg.run_dir / "session_state.json").write_text(
+        json.dumps(
+            {
+                "cumulative_cu": 0.0,
+                "monthly_cu": {"2027-01": 0.0},
+                "active_session": active_doc,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return (
+        clk,
+        cfg,
+        ledger,
+        code_tar.tar_sha256,
+        shim_tar.shim_tree_sha256,
+        shim_tar.env_tree_sha256,
+        shim_tar.tar_sha256,
+    )
+
+
+@pytest.mark.parametrize(
+    "call_type",
+    [
+        "get_runtime_training_poll",
+        "get_runtime_venv_poll",
+        "get_runtime_reconnect",
+        "cli_reconnect_list_sessions",
+        "cli_settle_uncertain_list_sessions",
+        "cli_settle_uncertain_query_usage",
+        "reconcile_unclosed_query_usage",
+        "extract_check_403",
+        "launch_check_403",
+        "receipt_download_403",
+        "upload_keepalive_403",
+    ],
+)
+def test_1040_r4_sa2_lowest_layer_403_exhaustive_call_types_stop_attempt_1_single_block_and_single_alert(
+    tmp_path: Path,
+    call_type: str,
+) -> None:
+    """CR r3 Must-Fix 1 + SA Ruling #2 + CR r3 Missed Mutations #1-#4:
+    Injecting 403 into EVERY Colab call type (liveness get_runtime in training/venv/reconnect,
+    cli reconnect list_session_entries, cli _settle_uncertain_create_session,
+    _reconcile_unclosed_session_cu query_usage, extract check, launch check, receipt download,
+    upload keepalive) MUST stop on attempt 1, write EXACTLY 1 `global_block`, and emit EXACTLY 1 alert!"""
+    from scripts.r33_colab.runner.public_api import PublicApiHttpError
+    from scripts.r33_colab.runner.transport import TransportError
+
+    sub_dir = tmp_path / call_type
+
+    if call_type == "get_runtime_training_poll":
+        clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+            sub_dir, with_venv_setup=False
+        )
+        cfg = replace(cfg, status_error_session_check_threshold=1)
+        runner.config = cfg
+        orig_dl = transport.download_file
+        def _dl_transient_status(sess: str, rpath: str, lpath: Path) -> Path:
+            if rpath.endswith("/work/status.json"):
+                raise TransportError("transient_read_timeout: Read timed out")
+            return orig_dl(sess, rpath, lpath)
+        transport.download_file = _dl_transient_status  # type: ignore[method-assign]
+        orig_get = runner._public_api_client.get_runtime
+        get_calls = {"n": 0}
+        def _get_403(*a: Any, **k: Any) -> Any:
+            if runner._in_colab_teardown_depth > 0:
+                return orig_get(*a, **k)
+            get_calls["n"] += 1
+            raise PublicApiHttpError("public_api_http_403:GET /v1beta/runtimes/rt-1:Forbidden", status_code=403)
+        runner._public_api_client.get_runtime = _get_403  # type: ignore[method-assign]
+        with pytest.raises(BootAbuseBlockedError):
+            runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-poll-get403")
+        assert get_calls["n"] == 1
+        assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        assert len(api_state.runtimes) == 0
+        return
+
+    if call_type == "get_runtime_venv_poll":
+        clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+            sub_dir, with_venv_setup=True
+        )
+        cfg = replace(cfg, status_error_session_check_threshold=1)
+        runner.config = cfg
+        transport.venv_setup_poll_statuses = [
+            {"state": "running", "pid": 9001, "rc": None, "timed_out": False, "elapsed_s": 5.0},
+        ]
+        orig_dl = transport.download_file
+        def _dl_venv_transient(sess: str, rpath: str, lpath: Path) -> Path:
+            if rpath.endswith("/work/setup_venv_status.json"):
+                raise TransportError("transient_read_timeout: Read timed out")
+            return orig_dl(sess, rpath, lpath)
+        transport.download_file = _dl_venv_transient  # type: ignore[method-assign]
+        orig_get = runner._public_api_client.get_runtime
+        get_calls = {"n": 0}
+        def _get_403(*a: Any, **k: Any) -> Any:
+            if runner._in_colab_teardown_depth > 0:
+                return orig_get(*a, **k)
+            get_calls["n"] += 1
+            raise PublicApiHttpError("public_api_http_403:GET /v1beta/runtimes/rt-1:Forbidden", status_code=403)
+        runner._public_api_client.get_runtime = _get_403  # type: ignore[method-assign]
+        with pytest.raises(BootAbuseBlockedError):
+            runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-venv-get403")
+        assert get_calls["n"] == 1
+        assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        assert len(api_state.runtimes) == 0
+        return
+
+    if call_type == "get_runtime_reconnect":
+        from scripts.r33_colab.runner.tests.test_card702_public_api_boot import _make_api_client
+
+        clk, cfg, ledger, code_sha, shim_sha, env_sha, shim_tar_sha = _setup_reconnect_state(
+            sub_dir, boot_backend="public_api", session_name="sv-r4-rec-pub", runtime_id="rt-rec-403"
+        )
+        api_state = FakePublicApiState(clk, token_ttl_s=10**7)
+        client = _make_api_client(api_state, clk)
+        tr = FakeColabTransport(clock=clk)
+        runner = R33ColabRunner(
+            cfg, tr, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, now_fn=clk.now, public_api_client=client
+        )
+        liveness_get_calls = {"n": 0}
+        def _get_403(*_a: Any, **_k: Any) -> Any:
+            if runner._in_colab_teardown_depth == 0:
+                liveness_get_calls["n"] += 1
+            raise PublicApiHttpError("public_api_http_403:GET /v1beta/runtimes/rt-rec-403:Forbidden", status_code=403)
+        runner._public_api_client.get_runtime = _get_403  # type: ignore[method-assign]
+        # Teardown also cannot confirm -> active_session MUST stay intact & unconfirmed_vm marked!
+        def _del_403(*_a: Any, **_k: Any) -> Any:
+            raise PublicApiHttpError("public_api_http_403:DELETE /v1beta/runtimes/rt-rec-403:Forbidden", status_code=403)
+        runner._public_api_client.delete_runtime = _del_403  # type: ignore[method-assign]
+        with pytest.raises(BootAbuseBlockedError):
+            runner.reconnect(
+                code_tar_sha256=code_sha,
+                image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+                env_tree_sha256=env_sha,
+                shim_tar_sha256=shim_tar_sha,
+            )
+        assert liveness_get_calls["n"] == 1
+        assert _count_global_blocks(ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        saved = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert saved["active_session"] is not None  # NEVER cleared when shutdown unconfirmed!
+        assert saved["vm_verification_status"] == "unconfirmed"
+        assert saved["unconfirmed_vm"]["label_zh"] == "未確認"
+        return
+
+    if call_type == "cli_reconnect_list_sessions":
+        clk, cfg, ledger, code_sha, shim_sha, env_sha, shim_tar_sha = _setup_reconnect_state(
+            sub_dir, boot_backend="cli", session_name="sv-r4-rec-cli"
+        )
+        list_calls = {"n": 0}
+        class _Cli403ReconnectTransport(FakeColabTransport):
+            def list_session_entries(self) -> list[Any]:
+                list_calls["n"] += 1
+                raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+            def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
+                raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+        tr = _Cli403ReconnectTransport(clock=clk)
+        runner = R33ColabRunner(cfg, tr, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, now_fn=clk.now)
+        with pytest.raises(BootAbuseBlockedError):
+            runner.reconnect(
+                code_tar_sha256=code_sha,
+                image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+                env_tree_sha256=env_sha,
+                shim_tar_sha256=shim_tar_sha,
+            )
+        # 1 call during liveness (stops immediately, NOT 3 polls!), plus teardown attempts
+        assert _count_global_blocks(ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        saved = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert saved["active_session"] is not None
+        assert saved["vm_verification_status"] == "unconfirmed"
+        return
+
+    if call_type in ("cli_settle_uncertain_list_sessions", "cli_settle_uncertain_query_usage"):
+        repo, sha = _make_mini_git_repo(sub_dir / "repo")
+        ledger = sub_dir / "boot_attempts.jsonl"
+        ledger.write_text("", encoding="utf-8")
+        cfg, _ = _make_config_and_inputs(sub_dir / "run", repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="L4")
+        cfg = replace(
+            cfg,
+            boot_backend="cli",
+            boot_attempts_ledger=ledger,
+            create_uncertain_settle_polls=12,
+            create_uncertain_settle_interval_s=0.0,
+        )
+        clk = FakeClock(datetime(2027, 1, 16, 4, 0, 0, tzinfo=timezone.utc))
+        calls = {"list": 0, "usage": 0}
+        class _Settle403Transport(FakeColabTransport):
+            def list_session_entries(self) -> list[Any]:
+                calls["list"] += 1
+                if call_type == "cli_settle_uncertain_list_sessions":
+                    raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+                return []
+            def query_usage(self) -> Any:
+                calls["usage"] += 1
+                if call_type == "cli_settle_uncertain_query_usage":
+                    raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+                from scripts.r33_colab.runner.transport import ColabUsageSnapshot
+                return ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0)
+        tr = _Settle403Transport(clock=clk)
+        runner = R33ColabRunner(cfg, tr, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, now_fn=clk.now)
+        with pytest.raises(BootAbuseBlockedError):
+            runner._settle_uncertain_create_session(
+                session_name="sv-r4-settle-403",
+                own_endpoints=(),
+                pre_create_snapshot=frozenset(),
+            )
+        if call_type == "cli_settle_uncertain_list_sessions":
+            assert calls["list"] == 1
+        else:
+            assert calls["usage"] == 1
+        assert _count_global_blocks(ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        return
+
+    if call_type == "reconcile_unclosed_query_usage":
+        repo, sha = _make_mini_git_repo(sub_dir / "repo")
+        ledger = sub_dir / "boot_attempts.jsonl"
+        ledger.write_text("", encoding="utf-8")
+        cfg, _ = _make_config_and_inputs(sub_dir / "run", repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="A100")
+        cfg = replace(cfg, boot_attempts_ledger=ledger)
+        clk = FakeClock(datetime(2027, 1, 16, 4, 0, 0, tzinfo=timezone.utc))
+        started_iso = clk.now().isoformat()
+        clk.advance(3600.0)
+        usage_calls = {"n": 0}
+        class _Usage403Transport(FakeColabTransport):
+            def query_usage(self) -> Any:
+                usage_calls["n"] += 1
+                raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+        tr = _Usage403Transport(clock=clk)
+        runner = R33ColabRunner(cfg, tr, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, now_fn=clk.now)
+        state: dict[str, Any] = {"cumulative_cu": 0.0, "monthly_cu": {"2027-01": 0.0}}
+        with pytest.raises(BootAbuseBlockedError):
+            runner._reconcile_unclosed_session_cu(
+                state=state,
+                session_doc={
+                    "session_name": "sv-r4-reconcile-403",
+                    "gpu_type": "A100",
+                    "started_at_iso": started_iso,
+                    "session_month": "2027-01",
+                    "prior_cumulative_cu": 0.0,
+                    "prior_month_cu": 0.0,
+                    "usage_start": {"remaining_cu": 2000.0, "used_cu": None},
+                },
+                stage_cu_cap=600.0,
+                reason="test_reconcile_403",
+            )
+        assert usage_calls["n"] == 1
+        assert _count_global_blocks(ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        return
+
+    if call_type == "extract_check_403":
+        clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+            sub_dir, with_venv_setup=False
+        )
+        transport.unpack_disconnect_once = True
+        transport.unpack_disconnect_writes_done_marker = False
+        orig_dl = transport.download_file
+        check_calls = {"n": 0}
+        def _dl_extract_check_403(sess: str, rpath: str, lpath: Path) -> Path:
+            if rpath.endswith("extract.done") or rpath.endswith("stage_unpack_done.json"):
+                check_calls["n"] += 1
+                raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+            return orig_dl(sess, rpath, lpath)
+        transport.download_file = _dl_extract_check_403  # type: ignore[method-assign]
+        with pytest.raises(BootAbuseBlockedError):
+            runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-extract-chk-403")
+        assert check_calls["n"] == 1
+        assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        assert len(api_state.runtimes) == 0
+        return
+
+    if call_type == "launch_check_403":
+        clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+            sub_dir, with_venv_setup=False
+        )
+        transport.launch_disconnect_once = True
+        transport.launch_disconnect_writes_lock = False
+        orig_dl = transport.download_file
+        check_calls = {"n": 0}
+        def _dl_launch_check_403(sess: str, rpath: str, lpath: Path) -> Path:
+            if rpath.endswith("/work/status.json") or rpath.endswith("/work/launch_lock.json"):
+                check_calls["n"] += 1
+                raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+            return orig_dl(sess, rpath, lpath)
+        transport.download_file = _dl_launch_check_403  # type: ignore[method-assign]
+        with pytest.raises(BootAbuseBlockedError):
+            runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-launch-chk-403")
+        assert check_calls["n"] == 1
+        assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        assert len(api_state.runtimes) == 0
+        return
+
+    if call_type == "receipt_download_403":
+        clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+            sub_dir, with_venv_setup=False
+        )
+        orig_dl = transport.download_file
+        receipt_calls = {"n": 0}
+        def _dl_receipt_403(sess: str, rpath: str, lpath: Path) -> Path:
+            if rpath.endswith("/work/execution_receipt.json"):
+                receipt_calls["n"] += 1
+                raise TransportError(_SAMPLE_COLAB_403_ERR, abuse_signal="http_403_client_error")
+            return orig_dl(sess, rpath, lpath)
+        transport.download_file = _dl_receipt_403  # type: ignore[method-assign]
+        with pytest.raises(BootAbuseBlockedError):
+            runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-receipt-403")
+        assert receipt_calls["n"] == 1
+        assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        assert len(api_state.runtimes) == 0
+        return
+
+    if call_type == "upload_keepalive_403":
+        clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+            sub_dir, with_venv_setup=False
+        )
+        # Force multi-chunk upload & immediate upload keepalive trigger!
+        transport.upload_chunk_bytes = 256
+        transport.upload_keepalive_interval_s = 1.0
+        orig_upload = transport.upload_file
+        def _slow_upload(sess: str, lpath: Path, rpath: str) -> None:
+            clock.advance(2.0)
+            return orig_upload(sess, lpath, rpath)
+        transport.upload_file = _slow_upload  # type: ignore[method-assign]
+        orig_exec = transport.exec_script
+        ka_calls = {"n": 0}
+        def _ka_403_exec(sess: str, spath: Path, *, timeout: float, retry_within_post_connect_window: bool = False) -> Any:
+            if Path(spath).name == "_upload_keepalive.py":
+                ka_calls["n"] += 1
+                return 1, False, "", _SAMPLE_COLAB_403_ERR
+            return orig_exec(sess, spath, timeout=timeout, retry_within_post_connect_window=retry_within_post_connect_window)
+        transport.exec_script = _ka_403_exec  # type: ignore[method-assign]
+        with pytest.raises(BootAbuseBlockedError):
+            runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-upka-403")
+        assert ka_calls["n"] == 1
+        assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+        assert _count_abuse_alerts(runner) == 1
+        assert len(api_state.runtimes) == 0
+        return
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "warmup",
+        "extract",
+        "venv_setup_launch",
+        "detached_launch",
+        "poll_job_keepalive",
+        "upload_keepalive",
+    ],
+)
+def test_1040_r4_timeout_with_403_in_error_stops_attempt_1_and_writes_single_global_block(
+    tmp_path: Path,
+    step: str,
+) -> None:
+    """CR r3 Must-Fix 1: Even when a Colab call reports `timed_out=True` (or raises `TimeoutExpired`),
+    if stderr/error text ALREADY contains 403 -> MUST stop on attempt 1, write 1 `global_block`,
+    and emit 1 alert (NEVER retry 3 times or swallow!)."""
+    clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path / step,
+        with_venv_setup=(step == "venv_setup_launch"),
+    )
+    if step == "poll_job_keepalive":
+        transport.status_poll_sequence = [
+            {"state": "running", "completed_tasks": [], "outbox_files": []},
+            {"state": "completed", "completed_tasks": ["w01"], "outbox_files": []},
+        ]
+    elif step == "upload_keepalive":
+        transport.upload_chunk_bytes = 256
+        transport.upload_keepalive_interval_s = 1.0
+        orig_upload = transport.upload_file
+        def _slow_upload(sess: str, lpath: Path, rpath: str) -> None:
+            clock.advance(2.0)
+            return orig_upload(sess, lpath, rpath)
+        transport.upload_file = _slow_upload  # type: ignore[method-assign]
+
+    target_names = {
+        "warmup": ("public_api_warmup_nvidia_smi.py",),
+        "extract": ("prepare_vm.py",),
+        "venv_setup_launch": ("setup_venv_launch.py",),
+        "detached_launch": ("launch_",),
+        "poll_job_keepalive": ("keepalive.py",),
+        "upload_keepalive": ("_upload_keepalive.py",),
+    }[step]
+    orig_exec = transport.exec_script
+    hit_count = {"n": 0}
+
+    def _timeout_403_exec(
+        sess: str,
+        spath: Path,
+        *,
+        timeout: float,
+        retry_within_post_connect_window: bool = False,
+    ) -> tuple[int | None, bool, str, str]:
+        fname = Path(spath).name
+        if any(fname == t or (t.endswith("_") and fname.startswith(t)) for t in target_names):
+            hit_count["n"] += 1
+            return None, True, "", _SAMPLE_COLAB_403_ERR
+        return orig_exec(
+            sess,
+            spath,
+            timeout=timeout,
+            retry_within_post_connect_window=retry_within_post_connect_window,
+        )
+
+    transport.exec_script = _timeout_403_exec  # type: ignore[method-assign]
+    with pytest.raises(BootAbuseBlockedError):
+        runner.run(auth_grant=grant, stage_items=items, session_name=f"sv-r4-to403-{step}")
+    assert hit_count["n"] == 1
+    assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(runner) == 1
+    assert len(api_state.runtimes) == 0
+
+
+def test_1040_r4_transport_cli_ok_timeout_expired_with_403_raises_abuse_immediately_no_retry() -> None:
+    """Transport layer (`ColabTransport._cli_ok`): `subprocess.TimeoutExpired` carrying 403 in
+    stderr MUST raise `TransportError(abuse_signal=...)` on attempt 1 even inside the 60s window!"""
+    import subprocess
+    from scripts.r33_colab.runner.transport import ColabTransport, TransportError
+
+    clk = FakeClock(datetime(2027, 1, 16, 4, 0, 0, tzinfo=timezone.utc))
+    tr = ColabTransport(
+        monotonic_fn=clk.monotonic,
+        sleep_fn=clk.sleep,
+        post_connect_retry_window_s=60.0,
+        post_connect_max_retries=3,
+    )
+    tr.mark_session_connected("sv-to-403")
+    calls = {"n": 0}
+
+    def _timeout_with_403(_args: list[str], *, timeout: float | None = None) -> Any:
+        calls["n"] += 1
+        raise subprocess.TimeoutExpired(
+            cmd=["colab", "upload"],
+            timeout=60,
+            stderr=_SAMPLE_COLAB_403_ERR,
+        )
+
+    tr._cli = _timeout_with_403  # type: ignore[method-assign]
+    with pytest.raises(TransportError) as exc_info:
+        tr._cli_ok("upload", ["upload"], session_name="sv-to-403")
+    assert calls["n"] == 1
+    assert exc_info.value.abuse_signal == "http_403_client_error"
+
+
+@pytest.mark.parametrize("transient_kind", ["http_500", "timeout"])
+def test_1040_r4_counterexample_get_runtime_500_or_timeout_continues_training_no_shutdown_no_second_vm(
+    tmp_path: Path,
+    transient_kind: str,
+) -> None:
+    """CR r3 Must-Fix 1 Counterexample: `get_runtime` returning HTTP 500 or TimeoutError during
+    training poll error streak MUST treat it as transient — training continues to completion,
+    NO premature shutdown, NO `global_block`, and ONLY 1 VM booted!"""
+    from scripts.r33_colab.runner.public_api import PublicApiHttpError
+    from scripts.r33_colab.runner.transport import TransportError
+
+    clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path / transient_kind, with_venv_setup=False
+    )
+    cfg = replace(cfg, status_error_session_check_threshold=1)
+    runner.config = cfg
+    transport.status_poll_sequence = [
+        {"state": "completed", "completed_tasks": ["w01"], "outbox_files": []},
+    ]
+    status_fails_left = {"n": 1}
+    orig_dl = transport.download_file
+    def _dl_once_fail(sess: str, rpath: str, lpath: Path) -> Path:
+        if rpath.endswith("/work/status.json") and status_fails_left["n"] > 0:
+            status_fails_left["n"] -= 1
+            raise TransportError("transient_read_timeout: Read timed out")
+        return orig_dl(sess, rpath, lpath)
+    transport.download_file = _dl_once_fail  # type: ignore[method-assign]
+
+    orig_get = runner._public_api_client.get_runtime
+    get_fail_once = {"n": 1}
+    def _get_transient(*a: Any, **k: Any) -> Any:
+        if get_fail_once["n"] > 0:
+            get_fail_once["n"] -= 1
+            if transient_kind == "http_500":
+                raise PublicApiHttpError("public_api_http_500:GET /v1beta/runtimes/rt-1:Internal", status_code=500)
+            raise TimeoutError("public_api_timeout:GET /v1beta/runtimes/rt-1:Read timed out")
+        return orig_get(*a, **k)
+    runner._public_api_client.get_runtime = _get_transient  # type: ignore[method-assign]
+
+    res = runner.run(auth_grant=grant, stage_items=items, session_name=f"sv-r4-transient-{transient_kind}")
+    assert res.status == "completed"
+    assert len(api_state.post_calls) == 1  # NO 2nd VM!
+    assert _count_global_blocks(cfg.boot_attempts_ledger) == 0
+    assert _count_abuse_alerts(runner) == 0
+
+
+def test_1040_r4_config_403_exemption_and_suggestion1_filepath_403_never_false_block(
+    tmp_path: Path,
+) -> None:
+    """CR r3 Missed Mutation #7 (config-403 non-abuse exemption) + Suggestion 1 (filepath scrubbing):
+    1. GCP config 403 (`SERVICE_DISABLED` / `USER_PROJECT_DENIED` / `requires a quota project`)
+       through the lowest common interceptor MUST NOT write `global_block` or raise `BootAbuseBlockedError`.
+    2. Filenames `/tmp/http_403_model.npz`, `/content/403_forbidden.parquet`, `work/http_403/a.json`,
+       `403_forbidden.parquet` MUST NOT trigger `global_block`, while real 403 HTTP/URL errors DO!"""
+    from scripts.r33_colab.runner.boot_ledger import detect_boot_abuse_signal
+    from scripts.r33_colab.runner.public_api import PublicApiHttpError
+    from scripts.r33_colab.runner.transport import TransportError, detect_raw_cli_abuse_signal
+
+    # Suggestion 1 unit checks: file paths stripped, real HTTP 403 URLs preserved
+    for safe_msg in (
+        "FileNotFoundError: '/tmp/http_403_model.npz'",
+        "colab_download_failed:1:Error reading /content/403_forbidden.parquet",
+        "missing artifact work/http_403/pred.json",
+        "checksum failed for 403_forbidden.parquet",
+        "path=/content/r33_colab/outbox/http_403_oof.npz missing",
+    ):
+        assert detect_boot_abuse_signal(safe_msg) is None, f"false positive on {safe_msg!r}"
+        assert detect_raw_cli_abuse_signal(safe_msg) is None, f"false positive on {safe_msg!r}"
+
+    for real_403 in (
+        "403 Client Error: Forbidden for url: https://colab.research.google.com/tun/m/ccu-info",
+        "public_api_http_403:GET /v1beta/runtimes/rt-1:code=PERMISSION_DENIED",
+        "Failed to issue request GET https://abc.colab.dev/tun/m/ccu-info: Forbidden",
+        "HTTP 403 Forbidden",
+    ):
+        assert detect_raw_cli_abuse_signal(real_403) is not None, f"missed real 403: {real_403!r}"
+
+    # CR r3 Missed Mutation #7: Config-403 on lowest-layer Colab call MUST NOT write global_block!
+    clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path / "cfg403", with_venv_setup=False
+    )
+    def _cfg_403_list() -> list[dict[str, Any]]:
+        raise PublicApiHttpError(
+            "public_api_http_403:GET /v1beta/runtimes:SERVICE_DISABLED: requires a quota project",
+            status_code=403,
+            error_code="PERMISSION_DENIED",
+            error_reason="SERVICE_DISABLED",
+        )
+    runner._public_api_client.list_runtimes = _cfg_403_list  # type: ignore[method-assign]
+    with pytest.raises(PublicApiHttpError):
+        runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-cfg403")
+    assert _count_global_blocks(cfg.boot_attempts_ledger) == 0
+    assert _count_abuse_alerts(runner) == 0
+
+    # End-to-end Suggestion 1: Transport error mentioning `/tmp/http_403_model.npz` & `/content/403_forbidden.parquet`
+    # does NOT write `global_block` or raise `BootAbuseBlockedError`!
+    clock2, api_state2, cfg2, items2, grant2, transport2, runner2 = _make_cr2_runner(
+        tmp_path / "path403", with_venv_setup=False
+    )
+    def _path_err_upload(*_a: Any, **_k: Any) -> None:
+        raise TransportError(
+            "colab_upload_failed:1:No such file: '/tmp/http_403_model.npz' or '/content/403_forbidden.parquet'"
+        )
+    transport2.upload_file = _path_err_upload  # type: ignore[method-assign]
+    with pytest.raises(TransportError):
+        runner2.run(auth_grant=grant2, stage_items=items2, session_name="sv-r4-path403")
+    assert _count_global_blocks(cfg2.boot_attempts_ledger) == 0
+    assert _count_abuse_alerts(runner2) == 0
+
+
+def test_1040_r4_sa3_real_venv_setup_script_atomic_lock_and_done_marker_zero_overlapping_installs(
+    tmp_path: Path,
+) -> None:
+    """CR r3 Must-Fix 2 + SA Ruling #3: Execute the REAL `_render_detached_venv_setup_script`
+    in subprocesses simulating delayed 1st invocation + concurrent 2nd retry ->
+    MUST execute the install command EXACTLY ONCE (0 overlapping starts!), NEVER delete status file
+    when `venv_setup.lock` exists, create `venv_setup.done` on completion, and reuse it on 3rd call!"""
+    import subprocess
+    import sys
+    from scripts.r33_colab.runner.runner import _render_detached_venv_setup_script
+
+    remote_root = tmp_path / "remote"
+    (remote_root / "code").mkdir(parents=True, exist_ok=True)
+    (remote_root / "work").mkdir(parents=True, exist_ok=True)
+    events_log = tmp_path / "install_events.log"
+    install_script = tmp_path / "fake_install.py"
+    install_script.write_text(
+        "import os, sys, time\n"
+        f"log_path = {str(events_log)!r}\n"
+        "with open(log_path, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(f'start:{os.getpid()}\\n')\n"
+        "time.sleep(0.4)\n"
+        "with open(log_path, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(f'end:{os.getpid()}\\n')\n",
+        encoding="utf-8",
+    )
+    launch_py = tmp_path / "setup_venv_launch.py"
+    launch_py.write_text(
+        _render_detached_venv_setup_script(
+            remote_root=str(remote_root),
+            cmd=[sys.executable, str(install_script)],
+            max_wall_s=30.0,
+            startup_wait_s=5.0,
+        ),
+        encoding="utf-8",
+    )
+
+    # Start 1st invocation (acquires venv_setup.lock & launches supervisor)
+    p1 = subprocess.run([sys.executable, str(launch_py)], capture_output=True, text=True, timeout=15)
+    assert p1.returncode == 0, p1.stderr
+    out1 = json.loads(p1.stdout.strip().splitlines()[-1])
+    assert out1["ok"] is True
+    assert (remote_root / "work" / "venv_setup.lock").is_file()
+    assert (remote_root / "work" / "setup_venv_status.json").is_file()
+
+    # Immediately fire 2nd invocation while 1st install is STILL running (0.4s sleep)!
+    p2 = subprocess.run([sys.executable, str(launch_py)], capture_output=True, text=True, timeout=15)
+    assert p2.returncode == 0, p2.stderr
+    out2 = json.loads(p2.stdout.strip().splitlines()[-1])
+    assert out2["ok"] is True
+    assert out2.get("already_started") is True
+    # Status file MUST NOT have been deleted by 2nd invocation!
+    assert (remote_root / "work" / "setup_venv_status.json").is_file()
+
+    # Wait for 1st install to complete and write `venv_setup.done`
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if (remote_root / "work" / "venv_setup.done").is_file():
+            st = json.loads((remote_root / "work" / "setup_venv_status.json").read_text(encoding="utf-8"))
+            if st.get("state") == "completed":
+                break
+        time.sleep(0.05)
+    assert (remote_root / "work" / "venv_setup.done").is_file()
+
+    # 3rd invocation after completion MUST reuse `venv_setup.done` with 0 extra installs!
+    p3 = subprocess.run([sys.executable, str(launch_py)], capture_output=True, text=True, timeout=15)
+    assert p3.returncode == 0, p3.stderr
+    out3 = json.loads(p3.stdout.strip().splitlines()[-1])
+    assert out3["ok"] is True
+    assert out3.get("already_done") is True
+
+    # Verify EXACTLY 1 install execution (`start` then `end`, ZERO overlapping starts!)
+    lines = [ln.strip() for ln in events_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    starts = [ln for ln in lines if ln.startswith("start:")]
+    ends = [ln for ln in lines if ln.startswith("end:")]
+    assert len(starts) == 1, f"expected 1 install start, got {lines}"
+    assert len(ends) == 1, f"expected 1 install end, got {lines}"
+
+    # Also verify Mac-side `_check_remote_venv_setup_started` recognizes `venv_setup.lock` & `venv_setup.done`!
+    for marker_name in ("venv_setup.lock", "venv_setup.done"):
+        _clk, _api, _cfg, items, grant, tr, runner = _make_cr2_runner(
+            tmp_path / f"mac_check_{marker_name}", with_venv_setup=True
+        )
+        tr.venv_launch_disconnect_once = True
+        tr.venv_launch_disconnect_writes_status = False
+        orig_exec = tr.exec_script
+        def _write_marker_and_disconnect(
+            sess: str, spath: Path, *, timeout: float, retry_within_post_connect_window: bool = False, _m: str = marker_name, _tr: Any = tr, _orig: Any = orig_exec
+        ) -> Any:
+            if Path(spath).name == "setup_venv_launch.py" and _tr.venv_launch_disconnect_once:
+                _tr.venv_launch_disconnect_once = False
+                _tr.venv_setup_launch_count += 1
+                _tr.remote_fs[f"{_tr.remote_root}/work/{_m}"] = b'{"ok": true}'
+                _tr.remote_fs[f"{_tr.remote_root}/work/setup_venv_status.json"] = json.dumps(
+                    {"state": "completed", "rc": 0, "ok": True, "pid": 9001}
+                ).encode("utf-8")
+                return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+            return _orig(sess, spath, timeout=timeout, retry_within_post_connect_window=retry_within_post_connect_window)
+        tr.exec_script = _write_marker_and_disconnect  # type: ignore[method-assign]
+        res = runner.run(auth_grant=grant, stage_items=items, session_name=f"sv-r4-{marker_name}")
+        assert res.status == "completed"
+        assert tr.venv_setup_launch_count == 1  # Recognized lock/done marker -> 0 resends!
+
+
+def test_1040_r4_sa3_delayed_extract_completion_succeeds_without_vm_shutdown(
+    tmp_path: Path,
+) -> None:
+    """CR r3 Must-Fix 2 + SA Ruling #3:
+    1st extract disconnects while still running; 2nd retry fails because 1st invocation already
+    consumed `/content/code.tar` and finished writing `extract.done` -> runner re-checks
+    `extract.done`, treats extract as SUCCESS without shutting down the VM, and completes!"""
+    from scripts.r33_colab.runner.tests.test_card702_public_api_boot import _extract_py_assign
+
+    clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path / "delayed_extract", with_venv_setup=False
+    )
+    orig_exec = transport.exec_script
+    unpack_calls = {"n": 0}
+
+    def _delayed_extract_exec(
+        sess: str,
+        spath: Path,
+        *,
+        timeout: float,
+        retry_within_post_connect_window: bool = False,
+    ) -> tuple[int | None, bool, str, str]:
+        if Path(spath).name == "prepare_vm.py":
+            unpack_calls["n"] += 1
+            src = Path(spath).read_text(encoding="utf-8")
+            if unpack_calls["n"] == 1:
+                # 1st call disconnects BEFORE done marker exists, tars still look present in /content
+                return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+            # By the time 2nd retry runs, 1st invocation moved /content/code.tar and wrote extract.done!
+            marker = {
+                "ok": True,
+                "code_tar_sha256": _extract_py_assign(src, "CODE_SHA"),
+                "shim_tar_sha256": _extract_py_assign(src, "SHIM_SHA"),
+                "inputs_tar_sha256": _extract_py_assign(src, "INPUTS_SHA"),
+            }
+            transport.remote_fs[f"{transport.remote_root}/work/extract.done"] = json.dumps(marker).encode("utf-8")
+            return 1, False, "", "FileNotFoundError: [Errno 2] No such file or directory: '/content/code.tar'"
+        return orig_exec(
+            sess,
+            spath,
+            timeout=timeout,
+            retry_within_post_connect_window=retry_within_post_connect_window,
+        )
+
+    transport.exec_script = _delayed_extract_exec  # type: ignore[method-assign]
+    res = runner.run(auth_grant=grant, stage_items=items, session_name="sv-r4-delayed-extract")
+    assert res.status == "completed"
+    assert unpack_calls["n"] == 2
+    assert len(api_state.post_calls) == 1
+    assert len(api_state.runtimes) == 0
+
+
+def test_1040_r4_launch_check_mutations_5_6_and_suggestion2_post_60s_attach(
+    tmp_path: Path,
+) -> None:
+    """CR r3 Missed Mutations #5 & #6 + Suggestion 2:
+    1. (Kills Mutation #5): Launch raises transient exception within 60s AND remote check is
+       inconclusive (`confirmed_absent=False`, `list_remote` fails) -> MUST NOT resend (`launch_exec_count == 1`)!
+    2. (Kills Mutation #6): Launch returns `(rc=1, ReadTimeout)` within 60s AND remote check is
+       inconclusive (`confirmed_absent=False`, `list_remote` fails) -> MUST NOT resend (`launch_exec_count == 1`)!
+    3. (Suggestion 2a): After 60s (e.g. 10-min venv setup -> `connected + 600s`), launch disconnects
+       when remote ALREADY started (`launch_lock.json` present) -> checks remote FIRST, attaches &
+       waits, training COMPLETES (`launch_exec_count == 1`, NO premature VM shutdown!).
+    4. (Suggestion 2b): After 60s (`connected + 600s`), launch disconnects when remote has NOT
+       started (`confirmed_absent=True`) -> stops cleanly WITHOUT resending (`launch_exec_count == 1`)!"""
+    from scripts.r33_colab.runner.runner import RunnerError
+    from scripts.r33_colab.runner.transport import TransportError
+
+    # 1. Kills Missed Mutation #5 (exception path + confirmed_absent=False -> NO resend!)
+    _c1, _s1, _cfg1, items1, grant1, tr1, r1 = _make_cr2_runner(tmp_path / "mut5_exc", with_venv_setup=False)
+    orig_exec1 = tr1.exec_script
+    def _launch_exc_exec(sess: str, spath: Path, *, timeout: float, retry_within_post_connect_window: bool = False) -> Any:
+        if Path(spath).name.startswith("launch_"):
+            tr1.launch_exec_count += 1
+            raise TransportError("requests.exceptions.ReadTimeout: Read timed out.")
+        return orig_exec1(sess, spath, timeout=timeout, retry_within_post_connect_window=retry_within_post_connect_window)
+    tr1.exec_script = _launch_exc_exec  # type: ignore[method-assign]
+    def _fail_list1(sess: str, rdir: str) -> list[str]:
+        if rdir.endswith("/work"):
+            raise TransportError("list_remote_unavailable")
+        return ["code.tar", "shim.tar", "staged_inputs.tar"]
+    tr1.list_remote = _fail_list1  # type: ignore[method-assign]
+    with pytest.raises(TransportError):
+        r1.run(auth_grant=grant1, stage_items=items1, session_name="sv-r4-mut5")
+    assert tr1.launch_exec_count == 1
+
+    # 2. Kills Missed Mutation #6 (return-tuple path + confirmed_absent=False -> NO resend!)
+    _c2, _s2, _cfg2, items2, grant2, tr2, r2 = _make_cr2_runner(tmp_path / "mut6_ret", with_venv_setup=False)
+    tr2.launch_disconnect_once = True
+    tr2.launch_disconnect_writes_lock = False
+    def _fail_list2(sess: str, rdir: str) -> list[str]:
+        if rdir.endswith("/work"):
+            raise TransportError("list_remote_unavailable")
+        return ["code.tar", "shim.tar", "staged_inputs.tar"]
+    tr2.list_remote = _fail_list2  # type: ignore[method-assign]
+    with pytest.raises(RunnerError, match="vm_detached_launch_failed"):
+        r2.run(auth_grant=grant2, stage_items=items2, session_name="sv-r4-mut6")
+    assert tr2.launch_exec_count == 1
+
+    # 3. Suggestion 2a: 10 minutes after warmup (`> 60s`), launch disconnects AFTER remote started -> attaches & succeeds!
+    c3, s3, _cfg3, items3, grant3, tr3, r3 = _make_cr2_runner(tmp_path / "sug2_started", with_venv_setup=False)
+    orig_exec3 = tr3.exec_script
+    def _post60s_started_exec(sess: str, spath: Path, *, timeout: float, retry_within_post_connect_window: bool = False) -> Any:
+        if Path(spath).name == "run_probe.py":
+            c3.advance(600.0)  # Simulate 10-min setup/probe BEFORE launch command starts -> launch starts at connected+600s (> 60s)!
+        if Path(spath).name.startswith("launch_"):
+            tr3.launch_exec_count += 1
+            run_key = Path(spath).name.removeprefix("launch_").removesuffix(".py")
+            tr3.remote_fs[f"{tr3.remote_root}/work/launch_lock.json"] = json.dumps(
+                {"run_key": run_key, "launched_at_epoch": c3.epoch()}
+            ).encode("utf-8")
+            return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+        return orig_exec3(sess, spath, timeout=timeout, retry_within_post_connect_window=retry_within_post_connect_window)
+    tr3.exec_script = _post60s_started_exec  # type: ignore[method-assign]
+    res3 = r3.run(auth_grant=grant3, stage_items=items3, session_name="sv-r4-sug2-attach")
+    assert res3.status == "completed"
+    assert tr3.launch_exec_count == 1
+    assert len(s3.runtimes) == 0
+
+    # 4. Suggestion 2b: 10 minutes after warmup (`> 60s`), launch disconnects and remote NOT started -> stops, 0 resends!
+    c4, s4, _cfg4, items4, grant4, tr4, r4 = _make_cr2_runner(tmp_path / "sug2_not_started", with_venv_setup=False)
+    orig_exec4 = tr4.exec_script
+    def _post60s_absent_exec(sess: str, spath: Path, *, timeout: float, retry_within_post_connect_window: bool = False) -> Any:
+        if Path(spath).name == "run_probe.py":
+            c4.advance(600.0)  # Simulate 10-min setup/probe BEFORE launch command starts -> launch starts at connected+600s (> 60s)!
+        if Path(spath).name.startswith("launch_"):
+            tr4.launch_exec_count += 1
+            return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+        return orig_exec4(sess, spath, timeout=timeout, retry_within_post_connect_window=retry_within_post_connect_window)
+    tr4.exec_script = _post60s_absent_exec  # type: ignore[method-assign]
+    with pytest.raises(RunnerError, match="vm_detached_launch_failed"):
+        r4.run(auth_grant=grant4, stage_items=items4, session_name="sv-r4-sug2-stop")
+    assert tr4.launch_exec_count == 1
+    assert len(s4.runtimes) == 0
+
+
+def test_1040_r4_sa4_sa5_monotonic_cu_never_decreases_and_manual_reconcile_notice(
+    tmp_path: Path,
+) -> None:
+    """CR r3 Must-Fix 3 + SA Rulings #4 & #5 (BINDING):
+    1. 8 min run, `prev_recorded=1.5`, balance `2000 -> 2000` -> stays `1.5` (NOT `0.0`, NOT `1.5 + time_cu`!).
+    2. 1h run, `prev_recorded=50.0`, balance `2000 -> 1990` -> stays `50.0` (NEVER decreases!) AND emits
+       notice containing `「可能多算，請人工對帳」` (and NOT `「再以兩者取小校正」`).
+    3. 1h run, `prev_recorded=0.0`, balance `2000 -> 1990` (`time_cu=11.77`) -> records `10.0`.
+    4. 1h run, `prev_recorded=0.0`, balance `2000 -> 2000` (`time_cu=11.77`) -> records `11.77` AND emits
+       notice containing `「可能多算，請人工對帳」` (and NOT `「再以兩者取小校正」`)."""
+    from scripts.r33_colab.runner.transport import ColabUsageSnapshot
+
+    repo, sha = _make_mini_git_repo(tmp_path / "repo")
+
+    def _run_reconcile(
+        tag: str,
+        *,
+        wall_s: float,
+        prev_cu: float,
+        cur_balance: float,
+    ) -> tuple[Any, dict[str, Any], list[Any]]:
+        cfg, _ = _make_config_and_inputs(
+            tmp_path / tag, repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="A100"
+        )
+        clk = FakeClock(datetime(2027, 1, 16, 0, 0, 0, tzinfo=timezone.utc))
+        started_iso = clk.now().isoformat()
+        clk.advance(wall_s)
+        alerts: list[Any] = []
+        tr = FakeColabTransport(
+            usage_seq=[ColabUsageSnapshot(remaining_cu=cur_balance, active_assignments=0)],
+            clock=clk,
+        )
+        runner = R33ColabRunner(
+            cfg, tr, on_alert=alerts.append, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, now_fn=clk.now
+        )
+        state: dict[str, Any] = {"cumulative_cu": prev_cu, "monthly_cu": {"2027-01": prev_cu}}
+        chk = runner._reconcile_unclosed_session_cu(
+            state=state,
+            session_doc={
+                "session_name": f"sv-{tag}",
+                "gpu_type": "A100",
+                "started_at_iso": started_iso,
+                "session_month": "2027-01",
+                "prior_cumulative_cu": 0.0,
+                "prior_month_cu": 0.0,
+                "usage_start": {"remaining_cu": 2000.0, "used_cu": None},
+            },
+            stage_cu_cap=600.0,
+            reason=f"test_{tag}",
+        )
+        return chk, state, alerts
+
+    # Case 1: 8 min (480s), prev=1.5, balance 2000 -> 2000 => stays 1.5 (NOT 0, NOT 1.5 + time_cu!)
+    chk1, st1, _al1 = _run_reconcile("8m_prev1_5", wall_s=480.0, prev_cu=1.5, cur_balance=2000.0)
+    assert chk1.total_effective_cu == pytest.approx(1.5, abs=1e-6)
+    assert st1["cumulative_cu"] == pytest.approx(1.5, abs=1e-6)
+    assert st1["monthly_cu"]["2027-01"] == pytest.approx(1.5, abs=1e-6)
+
+    # Case 2: 1h (3600s), prev=50.0, balance 2000 -> 1990 => stays 50.0 + "可能多算，請人工對帳"!
+    chk2, st2, al2 = _run_reconcile("1h_prev50_drop10", wall_s=3600.0, prev_cu=50.0, cur_balance=1990.0)
+    assert chk2.total_effective_cu == pytest.approx(50.0, abs=1e-6)
+    assert st2["cumulative_cu"] == pytest.approx(50.0, abs=1e-6)
+    assert st2["monthly_cu"]["2027-01"] == pytest.approx(50.0, abs=1e-6)
+    assert st2["pending_cu_reconciliation"] is not None
+    notice2 = str(st2["pending_cu_reconciliation"].get("reconciliation_notice") or "")
+    assert "可能多算，請人工對帳" in notice2
+    assert "再以兩者取小校正" not in notice2
+    assert any(a.code == "cu_reconciliation_required" and "可能多算，請人工對帳" in a.message for a in al2)
+
+    # Case 3: 1h (3600s), prev=0.0, balance 2000 -> 1990 => records 10.0!
+    chk3, st3, _al3 = _run_reconcile("1h_prev0_drop10", wall_s=3600.0, prev_cu=0.0, cur_balance=1990.0)
+    assert chk3.total_effective_cu == pytest.approx(10.0, abs=1e-6)
+    assert st3["cumulative_cu"] == pytest.approx(10.0, abs=1e-6)
+    assert st3["monthly_cu"]["2027-01"] == pytest.approx(10.0, abs=1e-6)
+
+    # Case 4: 1h (3600s), prev=0.0, balance 2000 -> 2000 => records 11.77 + "可能多算，請人工對帳"!
+    chk4, st4, al4 = _run_reconcile("1h_prev0_drop0", wall_s=3600.0, prev_cu=0.0, cur_balance=2000.0)
+    assert chk4.total_effective_cu == pytest.approx(11.77, abs=1e-4)
+    assert st4["cumulative_cu"] == pytest.approx(11.77, abs=1e-4)
+    assert st4["monthly_cu"]["2027-01"] == pytest.approx(11.77, abs=1e-4)
+    assert st4["pending_cu_reconciliation"] is not None
+    notice4 = str(st4["pending_cu_reconciliation"].get("reconciliation_notice") or "")
+    assert "可能多算，請人工對帳" in notice4
+    assert "再以兩者取小校正" not in notice4
+    assert any(a.code == "cu_reconciliation_required" and "可能多算，請人工對帳" in a.message for a in al4)

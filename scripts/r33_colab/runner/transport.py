@@ -38,6 +38,7 @@ from .boot_ledger import (
     COLAB_CLI_ASSIGN_RETRIES_ENV,
     FORCED_COLAB_CLI_ASSIGN_RETRIES,
     detect_boot_abuse_signal,
+    strip_filesystem_paths_for_abuse_match,
 )
 
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB raw (~44.7 MB base64, < 100 MB proxy cap)
@@ -182,20 +183,38 @@ def _is_transient_connect_or_timeout_error(raw_text: Any) -> bool:
     return bool(_TRANSIENT_CONNECT_TIMEOUT_RE.search(text))
 
 
+def _timeout_exc_raw_output(exc: BaseException) -> str:
+    """Extract raw text (including any partial stdout/stderr on `TimeoutExpired`) for 403 detection."""
+    parts: list[str] = [str(exc)]
+    for attr in ("stderr", "stdout"):
+        val = getattr(exc, attr, None)
+        if val:
+            if isinstance(val, bytes):
+                parts.append(val.decode("utf-8", errors="replace"))
+            else:
+                parts.append(str(val))
+    return "\n".join(p for p in parts if p)
+
+
 def detect_raw_cli_abuse_signal(raw_text: Any) -> str | None:
-    """Detect 403 / Forbidden / outcome:5 / abuse signals on RAW CLI output BEFORE URL redaction (CR r4.1 F2)."""
+    """Detect 403 / Forbidden / outcome:5 / abuse signals on RAW CLI output BEFORE URL redaction (CR r4.1 F2).
+
+    Strips filesystem paths/filenames first (Card #1040 CR r3 Suggestion 1) so filenames like
+    `/tmp/http_403_model.npz` or `/content/403_forbidden.parquet` NEVER falsely trigger `global_block`.
+    """
     if raw_text is None:
         return None
     text = str(raw_text)
     if not text.strip():
         return None
-    sig = detect_boot_abuse_signal(text)
+    path_scrubbed = strip_filesystem_paths_for_abuse_match(text)
+    sig = detect_boot_abuse_signal(path_scrubbed)
     if sig is not None:
         return sig
-    cleaned = _RAW_CLI_BOX_DRAWING_RE.sub(" ", text)
+    cleaned = _RAW_CLI_BOX_DRAWING_RE.sub(" ", path_scrubbed)
     collapsed = _RAW_CLI_WHITESPACE_RE.sub(" ", cleaned)
     for label, pattern in _RAW_CLI_ABUSE_PATTERNS:
-        if pattern.search(text) or pattern.search(collapsed):
+        if pattern.search(path_scrubbed) or pattern.search(collapsed):
             return label
     return None
 
@@ -211,7 +230,7 @@ def extract_abuse_signal(exc: BaseException | None) -> str | None:
             return attached.strip()
         if getattr(cur, "status_code", None) == 403:
             return "http_403"
-        sig = detect_raw_cli_abuse_signal(str(cur))
+        sig = detect_raw_cli_abuse_signal(_timeout_exc_raw_output(cur))
         if sig is not None:
             return sig
         cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
@@ -1141,7 +1160,16 @@ class ColabTransport:
             attempt_started_mono = float(self.monotonic_fn())
             try:
                 proc = self._cli(cli_args, timeout=eff_timeout)
-            except (subprocess.TimeoutExpired, TimeoutError):
+            except (subprocess.TimeoutExpired, TimeoutError) as to_exc:
+                # Card #1040 CR r3 Must-Fix 1: Inspect timeout output/error for 403 BEFORE retrying or raising timeout!
+                raw_to = _timeout_exc_raw_output(to_exc)
+                to_abuse_sig = detect_raw_cli_abuse_signal(raw_to)
+                if to_abuse_sig is not None:
+                    detail = self.redact(raw_to)[-1000:]
+                    raise TransportError(
+                        f"colab_{op}_timeout_abuse:{detail}",
+                        abuse_signal=to_abuse_sig,
+                    ) from to_exc
                 if (
                     session_name
                     and attempt < max_attempts
@@ -1405,10 +1433,14 @@ class ColabTransport:
                 try:
                     proc = self._cli(cli_args, timeout=self.cli_timeout_s)
                 except subprocess.TimeoutExpired as exc:
+                    raw_to = _timeout_exc_raw_output(exc)
                     detail = self.redact(
                         f"colab_new_timeout:{clean_name}:timeout_s={self.cli_timeout_s}:{exc}"
                     )
-                    raise SessionCreationTimeoutError(detail) from exc
+                    raise SessionCreationTimeoutError(
+                        detail,
+                        abuse_signal=detect_raw_cli_abuse_signal(raw_to),
+                    ) from exc
                 except KeyboardInterrupt as intr_exc:
                     with shield_termination_signals():
                         stopped, stop_err = self._stop_own_on_create_interrupt(
@@ -1496,7 +1528,10 @@ class ColabTransport:
             try:
                 proc = self._cli(["stop", "-s", session_name], timeout=min(120.0, self.cli_timeout_s))
             except Exception as exc:
-                raise SessionCleanupError(self.redact(f"colab_stop_failed:{session_name}:{exc}")) from exc
+                raise SessionCleanupError(
+                    self.redact(f"colab_stop_failed:{session_name}:{exc}"),
+                    abuse_signal=extract_abuse_signal(exc),
+                ) from exc
             if proc.returncode != 0:
                 raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
                 # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction!
@@ -1608,12 +1643,13 @@ class ColabTransport:
                 ping_script,
                 timeout=min(float(self.upload_keepalive_timeout_s), float(self.cli_timeout_s)),
             )
-            if not timed_out and rc != 0:
+            # Card #1040 CR r3 Must-Fix 1: Check 403/abuse REGARDLESS of `timed_out`!
+            if timed_out or rc != 0:
                 abuse_sig = detect_raw_cli_abuse_signal(f"{_err}\n{_out}")
                 if abuse_sig is not None:
                     detail = self.redact(_err or _out)[-300:]
                     raise TransportError(
-                        f"colab_upload_keepalive_abuse:rc={rc}:{detail}",
+                        f"colab_upload_keepalive_abuse:rc={rc}:timed_out={timed_out}:{detail}",
                         abuse_signal=abuse_sig,
                     )
             return (not timed_out) and rc == 0
@@ -1752,7 +1788,7 @@ class ColabTransport:
             try:
                 stdout, stderr = proc.communicate(timeout=timeout)
                 return proc.returncode, False, self.redact(stdout or ""), self.redact(stderr or "")
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as to_exc:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -1764,6 +1800,12 @@ class ColabTransport:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     stdout, stderr = "", ""
+                if not stdout and getattr(to_exc, "stdout", None):
+                    raw_s = to_exc.stdout
+                    stdout = raw_s.decode("utf-8", errors="replace") if isinstance(raw_s, bytes) else str(raw_s)
+                if not stderr and getattr(to_exc, "stderr", None):
+                    raw_e = to_exc.stderr
+                    stderr = raw_e.decode("utf-8", errors="replace") if isinstance(raw_e, bytes) else str(raw_e)
                 return None, True, self.redact(stdout or ""), self.redact(stderr or "")
 
         max_attempts = max(1, int(self.post_connect_max_retries)) if retry_within_post_connect_window else 1

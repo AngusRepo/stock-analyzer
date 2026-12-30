@@ -379,6 +379,28 @@
           "optuna": false,
           "note": "board#802 (Wei 12/21 AQ, B): enables EOD unfillable-buy feedback in captureL4AccountContext -> forbidden_buys after consecutiveSessions market-structure-unfillable trading days for blockSessions trading days (currently held symbols excluded; D1 read errors fail-open). Default OFF in code and deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to conservative defaults (enabled=false, consecutiveSessions=2, blockSessions=3) with warning without failing validateTradingConfig. Not in any Optuna search space."
         },
+        "premarket.optionalSourcesDeadlineTw": {
+          "owner": "trading:config",
+          "type": "string",
+          "pattern": "^(0[6-8]:[0-5][0-9])$",
+          "range": "[06:45, 08:15] TW",
+          "default": "08:00",
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:PREMARKET_CONFIG_DEFAULTS",
+          "optuna": false,
+          "note": "Card #1018 SPEC §G.2 (Wei 12/27 AQ): Taiwan time HH:MM deadline after which missing/stale/malformed optional premarket sources (us-leading, taifex-night, news-headlines) degrade with alerts so the daily plan still publishes. Deliberately omitted from DEFAULT_TRADING_CONFIG so absent KV leaves the merged config (Paper grant identity) unchanged; resolves to 08:00 via resolvePremarketConfig. L3 seal, screener completion, market risk, and controller availability are never relaxed. Not in any Optuna search space."
+        },
+        "premarket.restrictionsDeadlineTw": {
+          "owner": "trading:config",
+          "type": "string",
+          "pattern": "^(0[6-8]:[0-5][0-9])$",
+          "range": "[06:45, 08:35] TW",
+          "default": "08:30",
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:PREMARKET_CONFIG_DEFAULTS",
+          "optuna": false,
+          "note": "Card #1018 SA 12/29 ruling: Taiwan time HH:MM deadline after which unreadable/incomplete D1 trading restrictions on a normal non-halt day stop waiting and treat today only as buys-halted so the daily plan still seals with zero new buys and intact plan-driven sells (alerted once; homepage displays '停牌名單讀不到，今天停買'; never mutates account halt state or affects next day). Deliberately omitted from DEFAULT_TRADING_CONFIG so absent KV leaves Paper grant identity unchanged; resolves to 08:30 via resolvePremarketRestrictionsConfig. Not in any Optuna search space."
+        },
         "mlTraining.priceLookbackSessions": {
           "owner": "trading:config",
           "type": "integer",

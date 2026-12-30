@@ -6,6 +6,15 @@ import {
   sanitizeDailyRecommendationAuditFields,
 } from '../lib/retentionArchivedDisplay'
 import { Hono } from 'hono'
+import {
+  formatPremarketMissingSourcesLabel,
+  readPremarketMissingSourcesRecord,
+} from '../lib/premarketOptionalSources'
+import {
+  readPremarketRestrictionsDeadlineState,
+  readPremarketRestrictionsHaltRun,
+} from '../lib/tradingRestrictions'
+import { paperExecutionNow } from '../lib/paperExecutionScope'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
 import { loadCoreStockIdentitiesByIds, loadMarketPriceHistoryBySymbols } from '../lib/stockIdentityMarketBridge'
@@ -2723,6 +2732,40 @@ ml.get('/predict/:stockId', async (c) => {
 // Market Risk routes
 // ════════════════════════════════════════════════════════════════════════════
 
+export async function attachPremarketStatusIfDegraded(env: Bindings, packet: Record<string, any>): Promise<Record<string, any>> {
+  const twToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const [record, restrictionsHalt] = await Promise.all([
+    readPremarketMissingSourcesRecord(env.KV, twToday),
+    readPremarketRestrictionsHaltRun(env, twToday).catch(() => null),
+  ])
+  const label = record ? formatPremarketMissingSourcesLabel(record.missing_sources) : null
+  if (!label && !restrictionsHalt) return packet
+  const deadlineTw = restrictionsHalt
+    ? (await readPremarketRestrictionsDeadlineState(env.KV, twToday, paperExecutionNow()).catch(() => null))?.deadlineTw ?? '08:30'
+    : undefined
+  return {
+    ...packet,
+    premarketStatus: {
+      date: twToday,
+      status: 'degraded',
+      ...(record && label
+        ? {
+            missing_sources: record.missing_sources,
+            label,
+            deadline_tw: record.deadline_tw,
+          }
+        : {}),
+      ...(restrictionsHalt
+        ? {
+            restrictions_buy_halted: true,
+            restrictions_halt_label: restrictionsHalt.label,
+            restrictions_deadline_tw: deadlineTw,
+          }
+        : {}),
+    },
+  }
+}
+
 // GET /api/market/risk — 取最新大盤風險（快取30分鐘）
 // Public: the market fields only (publicMarketRisk). The trading level, regime monitors and outlook are admin-only.
 market.get('/risk', async (c) => {
@@ -2737,7 +2780,12 @@ market.get('/risk/runtime', authMiddleware, adminMiddleware, async (c) => {
 })
 
 // KV holds the full packet (invalidated by marketRiskMaterialization on a new row); both routes read it.
+// Live premarket degraded status (SPEC §G.7) is attached after cache read so cached packets never hide today's missing sources.
 async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string, any>> {
+  return attachPremarketStatusIfDegraded(c.env, await loadCachedOrBuiltMarketRiskPacket(c))
+}
+
+async function loadCachedOrBuiltMarketRiskPacket(c: { env: Bindings }): Promise<Record<string, any>> {
   const cacheKey = 'market:risk:latest:v21-runtime-level'
   const cached = await c.env.KV.get(cacheKey)
   if (cached) return JSON.parse(cached)

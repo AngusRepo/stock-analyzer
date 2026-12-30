@@ -233,45 +233,45 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "PAPER_P9_INTRADAY_NAV_CHECK_UPSERT_PG_SQL",
     ),
     # 5. worker/src/lib/l4AccountContext.ts (12)
-    "paper:read:bd1650a2c186734e": (
+    "paper:read:792c9f45b12abcc2": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_HEAD_PLAN_PG_SQL",
     ),
-    "paper:read:3862f2ccc3853ef9": (
+    "paper:read:bf834d417881cf2a": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_MAX_ORDER_ID_PG_SQL",
     ),
-    "paper:read:8a042547b5070b7f": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
-    "paper:read:25d9f88a9d14a2e5": (
+    "paper:read:28ea99270b2b3a82": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
+    "paper:read:a2994b5f16fd1e0d": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_POSITIONS_PG_SQL",
     ),
-    "paper:read:d0aa619acb9a3cc1": (
+    "paper:read:58a6e6874c08bae4": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_RUNNING_BUY_INTENTS_COUNT_PG_SQL",
     ),
-    "paper:read:f6e6d26f4f1d55cf": (
+    "paper:read:af8c3b40b67d7072": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_SUBMITTING_EXIT_INTENTS_COUNT_PG_SQL",
     ),
-    "paper:read:4a26fc7d523ea956": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
-    "paper:read:e2941459616905a2": (
+    "paper:read:d44e5ad70ac794ac": ("worker/src/lib/l4AccountContext.ts", "L4_ACCOUNT_CONTEXT_CASH_PG_SQL"),
+    "paper:read:fcd450fa5215c016": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_POSITIONS_ORDERED_PG_SQL",
     ),
-    "paper:read:81b809c496f22d27": (
+    "paper:read:35f231f5a90d72b0": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_HEAD_PLAN_PG_SQL",
     ),
-    "paper:read:0b186182207f0164": (
+    "paper:read:9893ae8d1baa24a4": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_MAX_ORDER_ID_PG_SQL",
     ),
-    "paper:read:b16d58dbb54e91f0": (
+    "paper:read:c56e8d97340797f3": (
         "worker/src/lib/l4AccountContext.ts",
         "L4_ACCOUNT_CONTEXT_ACTIVE_REPLAN_REQUESTS_PG_SQL",
     ),
-    "core:read:200bfca638bd02f0": (
+    "core:read:aabf7cab263b9293": (
         "worker/src/lib/l4AccountContext.ts",
         "buildL4AccountContextStockSectorsPgSql(2)",
     ),
@@ -568,10 +568,14 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperDailyPlan.ts",
         "PAPER_DAILY_PLAN_REVIEW_PAYLOAD_BY_CHECKSUM_PG_SQL",
     ),
-    # 20. worker/src/lib/paperDailyPlanRuntime.ts (1)
+    # 20. worker/src/lib/paperDailyPlanRuntime.ts (2)
     "paper:read:de602f93974db33c": (
         "worker/src/lib/paperDailyPlanRuntime.ts",
         "PAPER_DAILY_PLAN_RUNTIME_READ_REVIEW_PG_SQL",
+    ),
+    "paper:read:088b8eb385fb07d2": (
+        "worker/src/lib/paperDailyPlanRuntime.ts",
+        "PAPER_DAILY_PLAN_RUNTIME_HAS_FINALIZED_PG_SQL",
     ),
     # 21. worker/src/lib/paperEntryTasks.ts (22)
     "market:read:437f921d4a7aa302": (
@@ -1045,7 +1049,7 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/pendingBuyStore.ts",
         "PENDING_BUY_STORE_CURRENT_RUN_SUMMARY_PG_SQL",
     ),
-    "paper:write:2784f18490021cd2": (
+    "paper:write:a6d54eeaf8c15f4c": (
         "worker/src/lib/pendingBuyStore.ts",
         "buildPendingBuySupersedeRunsPgSql(4)",
     ),
@@ -1372,7 +1376,7 @@ def _extract_ts_without_node_modules(repo_root: Path, arity: int = 2) -> dict[st
     pg_builders[rel]["buildPendingBuyAllItemsPgSql(false)"] = all_tmpl.replace("${cols}", base_cols)
     sup_tmpl = _extract_ts_return_template(_extract_ts_function_body(file_srcs[rel], "buildPendingBuySupersedeRunsPgSql"))
     pg_builders[rel]["buildPendingBuySupersedeRunsPgSql(4)"] = sup_tmpl.replace(
-        "${params}", ", ".join(f"${i + 2}" for i in range(4))
+        "${params}", ", ".join(f"${i + 3}" for i in range(4))
     )
 
     # 9. riskChecks/p5Losses.ts

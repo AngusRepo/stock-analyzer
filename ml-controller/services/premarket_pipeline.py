@@ -300,12 +300,46 @@ def recommend_progress(stage):
     """'pre_seal' until the first allocation-context write may start, then 'seal'."""
     progress=_recommend_progress.get()
     if progress is not None:progress['stage']=stage
+_RETRYABLE_WORKER_ACCOUNT_HTTP = re.compile(r'^l4_distribution_worker_http_failed:(?:408|429|5\d\d)$')
+
+
+def extract_premarket_account_read_retryable_reason(error: BaseException | None) -> str | None:
+    """Return the retryable pre-seal risk/account read reason, or None.
+
+    Card #1018 SA #2: when the Worker's L4 account read reports unreadable risk data
+    or suffers a transient transport/408/429/5xx failure while node_recommend is still
+    in pre_seal, fail retryably instead of sealing buys_halted or parking ambiguous.
+    """
+    seen = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, RuntimeError):
+            msg = str(error)
+            if (
+                msg.startswith('premarket_risk_data_unavailable:')
+                or msg == 'l4_distribution_worker_transport_failed'
+                or bool(_RETRYABLE_WORKER_ACCOUNT_HTTP.match(msg))
+            ):
+                return msg[:240]
+        seen.add(id(error))
+        error = error.__cause__
+    return None
+
+
+def is_premarket_account_read_retryable_error(error: BaseException | None) -> bool:
+    return extract_premarket_account_read_retryable_reason(error) is not None
+
+
 def failed_phase_status(name,progress,exc):
     # Before the seal, node_recommend only reads (plus content-addressed slate
-    # objects), so a transient D1 read failure may be redispatched before cutoff.
+    # objects), so a transient D1 read failure or unreadable risk/account read
+    # may be redispatched before cutoff without sealing buys_halted for the day.
     if name!='node_recommend':return 'failed'
     from services.d1_client import is_transient_d1_error
-    return 'failed' if progress.get('stage')=='pre_seal' and is_transient_d1_error(exc) else 'ambiguous'
+    if progress.get('stage')=='pre_seal' and (
+        is_transient_d1_error(exc) or is_premarket_account_read_retryable_error(exc)
+    ):
+        return 'failed'
+    return 'ambiguous'
 def enabled():
     return os.environ.get('PIPELINE_DAILY_PLAN_OWNER') == OWNER
 def digest(value):
@@ -356,23 +390,42 @@ def immutable(blob,raw,content_type='application/json'):
 def json_bytes(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False,ensure_ascii=False).encode()
 
-def source_records(us, news, *, captured_at):
+# Card #1018 SPEC §G: ONLY these 3 sources are relaxed to optional past the configured
+# premarket deadline because they do not alter L3 scores or L4 portfolio weights.
+# See premarket_information.py §G.10 warning before ever coupling them to scoring/weights.
+OPTIONAL_PREMARKET_SOURCES = ('us-leading', 'news', 'taifex-night')
+
+
+def source_records(us, news, *, captured_at, taifex_night=None):
     """Global economic sources, not per-symbol duplicated macro features."""
     records=[]
-    if us:
-        available=us.get('fetched_at') or captured_at
-        payload={k:v for k,v in us.items() if k not in ('date','fetched_at','source_times')}
-        times=[v for v in (us.get('source_times') or {}).values() if v and 'T' in v]
-        records.append(dict(source_key='us-leading',version='us-leading-v1',session=us.get('date'),
-            observed_at=max(times) if times else available,available_at=available,payload=payload))
-    if news and news.get('evidence_receipt'):
-        cutoff=news.get('cutoff') or captured_at
-        # Macro prices are independently keyed above; news evidence IDs are not repeated price features.
-        records.append(dict(source_key='news',version='news-evidence-v2',session=news.get('date'),
-            observed_at=cutoff,available_at=captured_at,payload={k:news.get(k) for k in
-                ('evidence','assessments','sector_evidence','sector_bias','risk_factors','bias')}))
-        night=(news.get('macro_evidence') or {}).get('taifex_night')
-        if night:
+    if us is not None:
+        if not isinstance(us, dict) or (us.get('source_times') is not None and not isinstance(us.get('source_times'), dict)):
+            records.append(dict(source_key='us-leading', version=None, payload=None))
+        else:
+            available=us.get('fetched_at') or captured_at
+            payload={k:v for k,v in us.items() if k not in ('date','fetched_at','source_times')}
+            times=[v for v in (us.get('source_times') or {}).values() if isinstance(v, str) and 'T' in v]
+            records.append(dict(source_key='us-leading',version='us-leading-v1',session=us.get('date'),
+                observed_at=max(times) if times else available,available_at=available,payload=payload))
+    night=None
+    if news is not None:
+        if not isinstance(news, dict):
+            records.append(dict(source_key='news', version=None, payload=None))
+        elif news.get('evidence_receipt'):
+            cutoff=news.get('cutoff') or captured_at
+            # Macro prices are independently keyed above; news evidence IDs are not repeated price features.
+            records.append(dict(source_key='news',version='news-evidence-v2',session=news.get('date'),
+                observed_at=cutoff,available_at=captured_at,payload={k:news.get(k) for k in
+                    ('evidence','assessments','sector_evidence','sector_bias','risk_factors','bias')}))
+            macro=news.get('macro_evidence')
+            night=macro.get('taifex_night') if isinstance(macro, dict) else None
+    if night is None and taifex_night is not None:
+        night=taifex_night
+    if night is not None:
+        try:
+            if not isinstance(night, dict):
+                raise ValueError('taifex_night_not_dict')
             d=str(night['date']);t=str(night['time'])
             if len(d)==8:d=d[:4]+'-'+d[4:6]+'-'+d[6:]
             if len(t)==6:t=t[:2]+':'+t[2:4]+':'+t[4:]
@@ -384,15 +437,19 @@ def source_records(us, news, *, captured_at):
             records.append(dict(source_key='taifex-night',version='taifex-night-v1',session=d,
                 observed_at=observed.isoformat(),available_at=captured_at,
                 payload={k:night[k] for k in ('lastPrice','changePct','changePoints')}))
+        except Exception:
+            records.append(dict(source_key='taifex-night', version=None, payload=None))
     return records
 
 def taifex_night_max_age(news,trade_date):
     """96h, or no age limit when the news report recorded a session floor (Worker newsAnalyst
     validSessionFloor: 1-14 days before trade_date) and the night session opened on or after it.
     After a long closure the last trading day's session is older than 96h."""
-    macro=(news or {}).get('macro_evidence') or {}
+    macro=(news or {}).get('macro_evidence') if isinstance(news, dict) else None
+    macro=macro if isinstance(macro, dict) else {}
     floor=macro.get('taifex_session_floor')
-    opened=str((macro.get('taifex_night') or {}).get('date',''))
+    night=macro.get('taifex_night')
+    opened=str((night or {}).get('date','')) if isinstance(night, dict) else ''
     if re.fullmatch(r'\d{8}',opened):opened=opened[:4]+'-'+opened[4:6]+'-'+opened[6:]
     iso=re.compile(r'\d{4}-\d{2}-\d{2}')
     if not (isinstance(floor,str) and iso.fullmatch(floor) and iso.fullmatch(opened)):
@@ -559,7 +616,14 @@ def dispatch(receipt,context,*,jobs_client,client=None):
                 if reason=='premarket_phase_identity_changed':
                     raise ValueError('premarket_phase_identity_changed')
                 if reason=='redispatch_limit_exhausted':
-                    raise ValueError(f"premarket_redispatch_limit_exhausted:{decision['count']}")
+                    failure_reason=''
+                    try:
+                        rec_claim=json.loads(b.blob(p+'/phases/node_recommend.claim.json').download_as_bytes())
+                        if isinstance(rec_claim.get('failure_reason'),str) and rec_claim['failure_reason'].strip():
+                            failure_reason=':'+rec_claim['failure_reason'].strip()[:180]
+                    except NotFound:
+                        pass
+                    raise ValueError(f"premarket_redispatch_limit_exhausted:{decision['count']}{failure_reason}")
                 if reason.startswith('premarket_phase_outcome_requires_reconciliation:') or reason=='premarket_completed_phases_require_terminal_reconciliation':
                     return {**old,'status':'reconciliation_required','reason':reason}
                 raise ValueError(reason)
@@ -721,10 +785,25 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
         state=load_state(receipt,client=client)
     if not completed:
         baseline={**state['premarket_baseline'],'l3_snapshot_id':receipt['checksum']}
-        delta=build_information_delta(baseline=baseline,current_records=source_records(context['us'],context['news'],captured_at=context['cutoff']),cutoff=context['cutoff'],
-            trade_date=context['trade_date'],required_sources=('us-leading','news','taifex-night'),
+        news_for_night_age=context.get('news')
+        if news_for_night_age is None and context.get('taifex_night') is not None:
+            news_for_night_age={'macro_evidence':{'taifex_night':context.get('taifex_night'),
+                'taifex_session_floor':context.get('taifex_session_floor')}}
+        delta=build_information_delta(
+            baseline=baseline,
+            current_records=source_records(
+                context.get('us'),
+                context.get('news'),
+                captured_at=context['cutoff'],
+                taifex_night=context.get('taifex_night'),
+            ),
+            cutoff=context['cutoff'],
+            trade_date=context['trade_date'],
+            required_sources=(),
+            optional_sources=OPTIONAL_PREMARKET_SOURCES,
             max_age_seconds={'us-leading':96*3600,'news':24*3600,
-                'taifex-night':taifex_night_max_age(context['news'],context['trade_date'])})
+                'taifex-night':taifex_night_max_age(news_for_night_age,context['trade_date'])},
+        )
         state['premarket_information']=delta
         state['premarket_context']=context
         state.setdefault('metrics',{})['premarket_information']={k:v for k,v in delta.items() if k!='changes'}
@@ -795,8 +874,12 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
                     record(state,client=client,paper_query=_resolve_publication_paper_query(client,paper_query))
         except Exception as exc:
             claim.reload()
-            claim.upload_from_string(json_bytes({**identity,'status':failed_phase_status(node.__name__,progress,exc)}),
-                if_generation_match=claim.generation)
+            phase_status=failed_phase_status(node.__name__,progress,exc)
+            claim_payload={**identity,'status':phase_status}
+            retryable_reason=extract_premarket_account_read_retryable_reason(exc)
+            if phase_status=='failed' and retryable_reason:
+                claim_payload['failure_reason']=retryable_reason
+            claim.upload_from_string(json_bytes(claim_payload),if_generation_match=claim.generation)
             raise
         finally:
             _recommend_progress.reset(token)

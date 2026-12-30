@@ -1,3 +1,9 @@
+import {
+  formatPremarketMissingSourcesLabel,
+  normalizePremarketMissingSources,
+  type PremarketOptionalSource,
+} from './premarketOptionalSources'
+
 /** Read-only display of the current trading day's durable premarket handoff. */
 export interface PremarketProgressRow {
   business_date: string
@@ -12,6 +18,7 @@ export interface PremarketProgressRow {
   l3_checksum: string | null
   publication_ready?: number | null
   pending_status?: string | null
+  missing_sources_json?: string | null
 }
 
 export async function loadPremarketProgress(db: D1Database, date: string): Promise<PremarketProgressRow[]> {
@@ -20,7 +27,11 @@ export async function loadPremarketProgress(db: D1Database, date: string): Promi
     COALESCE(json_extract(cursor_key,'$.input.l3_receipt.run_id'),json_extract(cursor_key,'$.l3_receipt.run_id')) AS l3_run_id,
     COALESCE(json_extract(cursor_key,'$.input.l3_receipt.checksum'),json_extract(cursor_key,'$.l3_receipt.checksum')) AS l3_checksum,
     json_extract(cursor_key,'$.output.ready') AS publication_ready,
-    json_extract(cursor_key,'$.output.pending_status') AS pending_status
+    json_extract(cursor_key,'$.output.pending_status') AS pending_status,
+    COALESCE(
+      json_extract(cursor_key,'$.output.missing_sources'),
+      json_extract(cursor_key,'$.output.morning_context.missing_sources')
+    ) AS missing_sources_json
     FROM pipeline_stage_runs WHERE business_date=? AND canonical_run_id=?
       AND stage IN ('premarket_v3:allocate','premarket_v3:publish:0','premarket_v3:market-health')`)
     .bind(date,`${date}:premarket-v3`).all<PremarketProgressRow>()
@@ -45,12 +56,22 @@ export function premarketReadinessDisplay(jobId: string, date: string, rows: Pre
   const completedMs = Math.max(times[1], times[2])
   if (dispatchUpdatedAt && Date.parse(utc(dispatchUpdatedAt)) > completedMs) return null
   const completedAt = new Date(completedMs).toISOString()
+  let missingSources: PremarketOptionalSource[] = []
+  if (published.missing_sources_json) {
+    try {
+      missingSources = normalizePremarketMissingSources(JSON.parse(published.missing_sources_json))
+    } catch { /* ignore malformed display metadata */ }
+  }
+  const missingLabel = formatPremarketMissingSourcesLabel(missingSources)
   return {
     lastStatus: 'success' as const, lastRunAt: completedAt, lastError: undefined,
-    summary: `盤前發布與健康檢查已完成；pending=${published.pending_status}`,
+    summary: missingLabel
+      ? `盤前發布與健康檢查已完成（${missingLabel}）；pending=${published.pending_status}`
+      : `盤前發布與健康檢查已完成；pending=${published.pending_status}`,
     lastDuration: 'N/A', nextRun: '下一交易日盤前', statusScope: 'today' as const,
     statusRunDate: date, statusAuthority: 'durable_pipeline_stage' as const,
     runId: `${date}:premarket-v3`, recoveredFromStatus: null,
+    ...(missingSources.length ? { premarketMissingSources: missingSources } : {}),
   }
 }
 
@@ -98,7 +119,7 @@ export function premarketWatchdogDisplay(jobId: string, log?: { status: string; 
 // Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
 export const SCHEDULER_PREMARKET_PROGRESS_PG_SQL = {
   loadPremarketProgress: {
-    statementKey: 'ops:read:2ae5b17a0a82067a',
+    statementKey: 'ops:read:3d5d872692658a27',
     pgSql: `SELECT business_date, stage, canonical_run_id, status, last_error, queued_at, updated_at,
        CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON
             THEN COALESCE(cursor_key::jsonb #>> '{input,signal_date}', cursor_key::jsonb #>> '{signal_date}')
@@ -118,7 +139,13 @@ export const SCHEDULER_PREMARKET_PROGRESS_PG_SQL = {
        ELSE NULL END AS publication_ready,
        CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON
             THEN (cursor_key::jsonb #>> '{output,pending_status}')
-            ELSE NULL END AS pending_status
+            ELSE NULL END AS pending_status,
+       CASE WHEN cursor_key IS NOT NULL AND cursor_key IS JSON
+            THEN COALESCE(
+              sv_compat.json_extract(cursor_key, '$.output.missing_sources'),
+              sv_compat.json_extract(cursor_key, '$.output.morning_context.missing_sources')
+            )
+            ELSE NULL END AS missing_sources_json
   FROM ops.pipeline_stage_runs
  WHERE business_date = $1
    AND canonical_run_id = $2

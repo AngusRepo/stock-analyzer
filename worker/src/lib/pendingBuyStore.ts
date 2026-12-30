@@ -823,12 +823,7 @@ export async function replacePendingBuyState(
         return current.id
       }
     }
-    await pendingBuyDatabase(env).prepare(
-      `UPDATE pending_buy_runs
-          SET status='superseded', updated_at=datetime('now')
-        WHERE trade_date=? AND status IN (${ACTIVE_RUN_STATUSES.map(() => '?').join(',')})`
-    ).bind(params.tradeDate, ...ACTIVE_RUN_STATUSES).run()
-
+    // Insert the new run first so a failed D1 insert never leaves today's prior active run superseded.
     const runRow = await pendingBuyDatabase(env).prepare(
       `INSERT INTO pending_buy_runs
         (trade_date, source_reco_date, status, debate_status, candidate_count, error_message, created_at, updated_at)
@@ -919,6 +914,11 @@ export async function replacePendingBuyState(
         )
       }
     }
+    await pendingBuyDatabase(env).prepare(
+      `UPDATE pending_buy_runs
+          SET status='superseded', updated_at=datetime('now')
+        WHERE trade_date=? AND id < ? AND status IN (${ACTIVE_RUN_STATUSES.map(() => '?').join(',')})`
+    ).bind(params.tradeDate, runId, ...ACTIVE_RUN_STATUSES).run()
   } catch (error) {
     throw error
   }
@@ -1179,11 +1179,11 @@ export function buildPendingBuySupersedeRunsPgSql(statusCount = ACTIVE_RUN_STATU
   if (!Number.isInteger(statusCount) || statusCount <= 0) {
     throw new Error('statusCount must be a positive integer')
   }
-  const params = Array.from({ length: statusCount }, (_, i) => `$${i + 2}`).join(', ')
+  const params = Array.from({ length: statusCount }, (_, i) => `$${i + 3}`).join(', ')
   return `UPDATE paper.pending_buy_runs
     SET status = 'superseded',
         updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-    WHERE trade_date = $1 AND status IN (${params})`
+    WHERE trade_date = $1 AND id < $2 AND status IN (${params})`
 }
 
 export const PENDING_BUY_STORE_INSERT_RUN_PG_SQL = `INSERT INTO paper.pending_buy_runs

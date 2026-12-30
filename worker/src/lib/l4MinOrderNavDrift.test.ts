@@ -603,6 +603,8 @@ test('SPEC §4-3 wiring: setupMorningPendingBuys passes trading:config minPositi
     )
     f.sqls.market.exec(`
       INSERT INTO market_breadth(date,advance_ratio,bull_alignment_pct) VALUES('${S}',0.35,30);
+      INSERT INTO screener_momentum_snapshots(date,candidate_count,pct_oversold,percentile_rank,zone,pool_definition)
+        VALUES('${S}',600,0.1,0.5,'GREEN','screener-v2.final-candidates.v1');
       INSERT INTO market_regime_factor_packets(date,schema_version,score,level,factor_json,contribution_json,source_json,freshness_json,missing_reason_json,lineage_json,generated_at)
         VALUES('${S}','market-regime-factor-packet-v1',72,'red','[]','{}','{}','{}','{}','{}','${S}T14:00:00Z');
       INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume)
@@ -724,6 +726,8 @@ test('SPEC §5-3 + T2: real runIntradayCheck replay of 12/18 10:16 tick clears b
       `)
       f.sqls.market.exec(`
         INSERT INTO market_breadth(date,advance_ratio,bull_alignment_pct) VALUES('${S}',0.35,30);
+        INSERT INTO screener_momentum_snapshots(date,candidate_count,pct_oversold,percentile_rank,zone,pool_definition)
+          VALUES('${S}',600,0.1,0.5,'GREEN','screener-v2.final-candidates.v1');
         INSERT INTO market_regime_factor_packets(date,schema_version,score,level,factor_json,contribution_json,source_json,freshness_json,missing_reason_json,lineage_json,generated_at)
           VALUES('${S}','market-regime-factor-packet-v1',72,'red','[]','{}','{}','{}','{}','{}','${S}T14:00:00Z');
         INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume)

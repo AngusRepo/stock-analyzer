@@ -43,12 +43,15 @@ export function l4NativeFixture() {
   sqls.ops.exec("INSERT INTO pipeline_stage_runs(business_date,stage,canonical_run_id,status) VALUES('2026-09-11','pipeline_execution','fixture-2026-09-11','success'),('2026-09-14','pipeline_execution','fixture-2026-09-14','success')")
   sqls.paper.exec("INSERT INTO paper_accounts(id,cash,initial_cash) VALUES(1,1000000,1000000)")
   const ports:any={environment:env,accountId:1,nowMs:Date.parse('2026-09-14T00:00:00Z'),databases:dbs,
+    sleep:async()=>{},
     fetchFrozen:async()=>{throw new Error('unexpected_network_in_account_capture')},transaction:async(fn:()=>Promise<any>)=>fn()}
   clockPorts=ports
   const seedRiskQuality=(date:string,score=10)=>{
     const q=fixtureQuality(date,score)
     sqls.core.prepare('INSERT OR REPLACE INTO market_risk_quality_v1(date,schema_version,status,known_score,upper_score,json,checksum,updated_at) VALUES(?,?,?,?,?,?,?,?)')
       .run(date,q.schema_version,q.status,score,score,q.json,q.checksum,date+'T14:00:00Z')
+    sqls.market.prepare(`INSERT OR IGNORE INTO screener_momentum_snapshots(date,candidate_count,pct_oversold,percentile_rank,zone,pool_definition) VALUES(?,600,0.1,0.5,'GREEN','screener-v2.final-candidates.v1')`)
+      .run(date)
     const state=JSON.parse(kvs.get('market_regime_state')!)
     state.regime_evidence.hmm_provenance=fixtureProvenance(date)
     kvs.set('market_regime_state',JSON.stringify(state))

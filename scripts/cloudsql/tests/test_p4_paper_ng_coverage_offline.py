@@ -165,12 +165,12 @@ class TestP4PaperNgCoverageAndGuardsOffline(unittest.TestCase):
         inv_doc = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8-sig"))
         ng_set = set(BATCH_NG_FILES)
         ng_inv = [s for s in inv_doc["statements"] if s["file"] in ng_set]
-        self.assertEqual(len(ng_inv), 260)
+        self.assertEqual(len(ng_inv), 261)
 
         pending_keys = {s["statement_key"] for s in ng_inv if s["pg_native_status"] == "pending"}
         exempt_keys = {s["statement_key"] for s in ng_inv if s["pg_native_status"] == "local_sqlite_exempt"}
         p0_keys = {s["statement_key"] for s in ng_inv if s["pg_native_status"] == "migrated_verified"}
-        self.assertEqual(len(pending_keys), 248)
+        self.assertEqual(len(pending_keys), 249)
         self.assertEqual(exempt_keys, LOCAL_SQLITE_EXEMPT_KEYS)
         self.assertEqual(p0_keys, P0_ALREADY_MIGRATED_KEYS)
 
@@ -179,7 +179,7 @@ class TestP4PaperNgCoverageAndGuardsOffline(unittest.TestCase):
 
         # 100% of 262 concrete catalog entries MUST be covered in live parity suite
         self.assertEqual(set(self.catalog.keys()), live_mod.COVERED_STATEMENT_KEYS)
-        self.assertEqual(len(self.catalog), 262)
+        self.assertEqual(len(self.catalog), 263)
 
         live_src = (TESTS_DIR / "test_p4_paper_ng_parity_live.py").read_text(encoding="utf-8-sig")
         symbolic_families = {
@@ -301,7 +301,7 @@ class TestP4PaperNgCoverageAndGuardsOffline(unittest.TestCase):
         is present, both paths MUST produce 100% byte-for-byte identical SQL.
         """
         cat_py = load_ng_dual_sql(REPO_ROOT, force_pure_python=True)
-        self.assertEqual(len(cat_py), 262)
+        self.assertEqual(len(cat_py), 263)
         if _find_tsx_bin(REPO_ROOT) is not None:
             cat_tsx = load_ng_dual_sql(REPO_ROOT, force_pure_python=False)
             self.assertEqual(cat_py, cat_tsx)

@@ -127,7 +127,6 @@ COVERED_CASE_KEYS: frozenset[str] = frozenset(
         "ops:write:b11419d55b66b962",
         "ops:write:b3029d4383a247f3",
         "ops:write:b4f0af9053fa8972",
-        "ops:write:bd2bcae411d311eb",
         "ops:write:c2c11f38b36dad3e",
         "ops:write:cedd9e1888b04ae4",
         "ops:write:d931917eb0802b4f",
@@ -136,6 +135,7 @@ COVERED_CASE_KEYS: frozenset[str] = frozenset(
         "ops:write:f1db77a0171f388a",
         "ops:write:f43e61de116ba227",
         "ops:write:f45ad0a0cfab99b3",
+        "ops:write:f4bfa9c2e0e84bcb",
         "ops:write:f6800edb28a74d1d",
         "ops:write:ffa005fad73082e1",
         "system_meta:read:414ca9f0db21e58d::execution",
@@ -548,8 +548,8 @@ class TestP3OpsNgParityLive(unittest.TestCase):
 
         # --- premarketEvidenceStage.ts (6 stmts) ---
         self._run_write_parity(
-            "ops:write:bd2bcae411d311eb",
-            ["2026-12-27", "premarket_v2:news", "2026-12-27:premarket_v2:news", "own-1"],
+            "ops:write:f4bfa9c2e0e84bcb",
+            ["2026-12-27", "premarket_v2:news", "2026-12-27:premarket_v2:news", "own-1", 3, 0],
             verify_d1_sql="SELECT business_date, stage, status, attempt_count, lease_owner, lease_expires_at, started_at, updated_at FROM pipeline_stage_runs WHERE business_date='2026-12-27'",
             verify_pg_sql="SELECT business_date, stage, status, attempt_count, lease_owner, lease_expires_at, started_at, updated_at FROM ops.pipeline_stage_runs WHERE business_date='2026-12-27'",
             clock_columns=frozenset({"lease_expires_at", "started_at", "updated_at"}),

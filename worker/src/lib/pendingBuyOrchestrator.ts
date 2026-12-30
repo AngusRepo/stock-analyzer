@@ -32,7 +32,15 @@ import type { CircuitBreakerState as _CBState, LegacyLayerDeps } from './riskTyp
 import type { PortfolioCheckOptions, PortfolioRiskDatabases } from './riskChain'
 import { recordPendingBuyPaperAttribution } from './paperActiveAttributionWiring'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
-import { loadTradingRestrictionBuckets, refreshPremarketOfficialRestrictions } from './tradingRestrictions'
+import { hasFinalizedDailyPlanForDate } from './paperDailyPlanRuntime'
+import {
+  loadTradingRestrictionBucketsWithDeadlineRetry,
+  notifyPremarketRestrictionsDeadlineHalt,
+  notifyTradingRestrictionEvidenceIncomplete,
+  PREMARKET_RESTRICTIONS_HALT_REASON,
+  readPremarketRestrictionsHaltRun,
+  refreshPremarketOfficialRestrictions,
+} from './tradingRestrictions'
 import { readScoreV2Snapshot, serializeScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   batchLoadOhlcvTradePlanLevels,
@@ -318,10 +326,16 @@ async function loadMacroContext(env: Bindings, tradeDate: string): Promise<{
   }
 
   const { fetchTaifexNightClose } = await import('./twseApi')
-  taifex ??= await fetchTaifexNightClose(env.ML_CONTROLLER_URL, env.ML_CONTROLLER_SECRET).catch((error) => {
-    console.warn('[PendingBuyOrchestrator] TAIFEX fetch failed:', error)
-    return null
-  })
+  if (!taifex) {
+    const night = await fetchTaifexNightClose(env.ML_CONTROLLER_URL, env.ML_CONTROLLER_SECRET).catch((error) => {
+      console.warn('[PendingBuyOrchestrator] TAIFEX fetch failed:', error)
+      return null
+    })
+    // SPEC §G.3: a stale session is absent, never today's night move.
+    const { isReadyNight, validSessionFloor } = await import('./newsAnalyst')
+    if (night && (isReadyNight(night) || isReadyNight(night, undefined, validSessionFloor(
+      await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, tradeDate).catch(() => null), tradeDate)))) taifex = night
+  }
   const taifexContextStr = taifex
     ? `TAIFEX ${taifex.lastPrice.toLocaleString()} ${taifex.changePct >= 0 ? '+' : ''}${taifex.changePct.toFixed(2)}% ${taifex.changePoints >= 0 ? '+' : ''}${taifex.changePoints.toFixed(0)}pt`
     : undefined
@@ -329,23 +343,52 @@ async function loadMacroContext(env: Bindings, tradeDate: string): Promise<{
   return { usContextStr, newsContextStr, taifexContextStr, taifex }
 }
 
-async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string): Promise<{
+async function loadPendingBuyRestrictionPolicy(
+  env: Bindings,
+  tradeDate: string,
+  options?: { allowDeadlineRetry?: boolean; suppressIncompleteAlert?: boolean },
+): Promise<{
+  ok: boolean
   hardBlockedSymbols: Set<string>
   riskEvidenceSymbols: Set<string>
+  reason: string | null
+  completeness: string
+  deadlinePast: boolean
+  deadlineTw: string
 }> {
-  // board#802 + Card #208 (r1 F1): live premarket refresh for TPEX disposition + TWSE/TPEX halts (fail-open).
-  // Skip live external HTTP fetches inside sealed private-research replay (no look-ahead / offline preopen).
+  // board#802 + Card #208 (r1 F1): live premarket refresh for TPEX disposition + TWSE/TPEX halts (alert-only on refresh fail
+  // when a valid prior D1 snapshot exists). Skip live external HTTP fetches inside sealed private-research replay.
   if (!privateL4ResearchAllowed(env.KV)) {
     await refreshPremarketOfficialRestrictions(env, tradeDate).catch(() => {})
   }
-  try {
-    const policy = await loadTradingRestrictionBuckets(env, tradeDate, { refreshOfficialIfStale: false })
+  const result = await loadTradingRestrictionBucketsWithDeadlineRetry(env, tradeDate, {
+    allowDeadlineRetry: options?.allowDeadlineRetry ?? false,
+  })
+  if (result.ok && result.policy) {
     return {
-      hardBlockedSymbols: policy.hardBlockedSymbols,
-      riskEvidenceSymbols: policy.riskEvidenceSymbols,
+      ok: true,
+      hardBlockedSymbols: result.policy.hardBlockedSymbols,
+      riskEvidenceSymbols: result.policy.riskEvidenceSymbols,
+      reason: null,
+      completeness: result.policy.evidenceStatus.completeness,
+      deadlinePast: result.deadlinePast,
+      deadlineTw: result.deadlineTw,
     }
-  } catch {
-    return { hardBlockedSymbols: new Set(), riskEvidenceSymbols: new Set() }
+  }
+  const failure = result.failure ?? { reason: 'incomplete', completeness: 'READ_ERROR' }
+  if (!options?.suppressIncompleteAlert && !result.deadlinePast) {
+    await notifyTradingRestrictionEvidenceIncomplete(
+      env, tradeDate, 'pending_buy_orchestrator', failure.reason, failure.completeness,
+    )
+  }
+  return {
+    ok: false,
+    hardBlockedSymbols: new Set(),
+    riskEvidenceSymbols: new Set(),
+    reason: failure.reason,
+    completeness: failure.completeness,
+    deadlinePast: result.deadlinePast,
+    deadlineTw: result.deadlineTw,
   }
 }
 
@@ -486,7 +529,10 @@ export async function checkCircuitBreakersForDomains(
     core: databaseForDataDomain(env, 'core'),
     market: databaseForDataDomain(env, 'market'),
     learning: databaseForDataDomain(env, 'learning'),
-  }, cfg, kv, options)
+  }, cfg, kv, {
+    ...options,
+    discordWebhookUrl: options?.discordWebhookUrl ?? env.DISCORD_WEBHOOK_URL,
+  })
 }
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
@@ -563,6 +609,16 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   }
 
   if (cb.halt) {
+    if (cb.dataUnavailable) {
+      // SA #1 (Card #1018): Premarket P1–P8 data-unreadable failure must NOT write a permanent day-long
+      // `halted` decision (which materializePaperPendingDecision keeps for the whole day). Retry next
+      // round via premarket_wait; write `halted` ONLY when risk control genuinely triggers. If still
+      // unreadable at the publication deadline, premarketEventChain records no-decision (no buys,
+      // sells unaffected) and emits a Discord alert.
+      const layers = (cb.unavailableLayers ?? []).join(',') || 'risk'
+      const reasonText = (cb.reason ?? 'risk_data_unavailable').slice(0, 180)
+      throw new Error(`premarket_wait:risk_data_unavailable:${layers}:${reasonText}`)
+    }
     await persistPendingBuys(env, pendingDate, [], {
       status: 'halted',
       reason: cb.reason ?? 'circuit_breaker',
@@ -698,7 +754,21 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       })
       .filter((row) => activeL4Plan || row.latest_open != null) as BuyRecommendationRow[]
     const filterAudit = newFilterAuditSummary(buyRecs.length)
+    const isPrivateResearch = privateL4ResearchAllowed(env.KV)
+    const priorRestrictionsDeadlineHalt = !isPrivateResearch
+      ? await readPremarketRestrictionsHaltRun(env, pendingDate)
+      : null
     if (buyRecs.length === 0) {
+      if (priorRestrictionsDeadlineHalt) {
+        await persistPendingBuys(env, pendingDate, [], {
+          status: 'halted',
+          reason: PREMARKET_RESTRICTIONS_HALT_REASON,
+          prev_day: sourceRecoDate,
+          filter_audit: filterAudit,
+          ...(activeL4Plan ? { l4_plan_id: activeL4Plan.plan_id } : {}),
+        })
+        return
+      }
       await persistPendingBuys(env, pendingDate, [], {
         status: 'empty',
         reason: 'no_buy_recommendations',
@@ -795,7 +865,47 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       }
     }
 
-    const restrictionPolicy = await loadPendingBuyRestrictionPolicy(env, pendingDate)
+    if (priorRestrictionsDeadlineHalt) {
+      await persistPendingBuys(env, pendingDate, [], {
+        status: 'halted',
+        reason: PREMARKET_RESTRICTIONS_HALT_REASON,
+        prev_day: sourceRecoDate,
+        filter_audit: filterAudit,
+        ...(activeL4Plan ? { l4_plan_id: activeL4Plan.plan_id } : {}),
+      })
+      return
+    }
+    const alreadyFinalizedToday = !isPrivateResearch
+      ? await hasFinalizedDailyPlanForDate(env, pendingDate)
+      : false
+    const restrictionPolicy = await loadPendingBuyRestrictionPolicy(env, pendingDate, {
+      allowDeadlineRetry: !isPrivateResearch && !alreadyFinalizedToday,
+      suppressIncompleteAlert: alreadyFinalizedToday,
+    })
+    if (!restrictionPolicy.ok) {
+      if (restrictionPolicy.deadlinePast && !isPrivateResearch && !alreadyFinalizedToday) {
+        // Card #1018 SA 12/29 #1/#2: persist D1 `halted` row FIRST, then alert once so today only
+        // is treated as buys-halted while sells continue normally.
+        await persistPendingBuys(env, pendingDate, [], {
+          status: 'halted',
+          reason: PREMARKET_RESTRICTIONS_HALT_REASON,
+          prev_day: sourceRecoDate,
+          filter_audit: filterAudit,
+          ...(activeL4Plan ? { l4_plan_id: activeL4Plan.plan_id } : {}),
+        })
+        await notifyPremarketRestrictionsDeadlineHalt(env, {
+          date: pendingDate,
+          deadlineTw: restrictionPolicy.deadlineTw,
+          caller: 'pending_buy_orchestrator',
+          reason: restrictionPolicy.reason ?? 'incomplete',
+          completeness: restrictionPolicy.completeness,
+        })
+        return
+      }
+      // A 'halted' run is a day-long decision (materializePaperPendingDecision keeps it, finalizeSinglePlan zeroes the
+      // weights), so an unreadable list before the deadline must stay a wait: this round has no buys, the next round reads again.
+      throw new Error(`premarket_wait:trading_restrictions_unavailable:${(restrictionPolicy.reason ?? 'incomplete').slice(0, 160)}`)
+    }
     const { cooldownSet, stopDayFrozen } = await collectCooldownSet(env.KV, pendingDate, buyRecs)
     if (stopDayFrozen) {
       await persistPendingBuys(env, pendingDate, [], {

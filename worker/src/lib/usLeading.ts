@@ -1,3 +1,4 @@
+import { premarketOptionalSourcesLastChance } from './tradingConfig'
 import { paperExecutionFetch, paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 /**
@@ -364,7 +365,7 @@ export async function fetchAndStoreUSLeading(env: Bindings, options?: USLeadingR
   return runPremarketEvidenceStage(env, date, 'us-leading', async () => {
     const cached = await env.KV.get(`us:leading:${date}`, 'json')
     return isReadyUSSignal(cached, date) ? cached : null
-  }, assertOwner => produceUSLeading(env, assertOwner, options))
+  }, assertOwner => produceUSLeading(env, assertOwner, options), await premarketOptionalSourcesLastChance(env.KV, date))
 }
 
 async function produceUSLeading(

@@ -994,7 +994,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
     d1, pgc = add_static_ts(rel, [
         ("market.trading_restrictions.historical_canonical_set", "market:read:2e0ebd504428c330", "market", ("market",), "HISTORICAL_CANONICAL_RESTRICTION_SET_PG_SQL", "read"),
         ("market.trading_restrictions.historical_canonical_detail", "market:read:d8c6190366f0bfc9", "market", ("market",), "HISTORICAL_CANONICAL_RESTRICTION_DETAIL_PG_SQL", "read"),
-        ("market.trading_restrictions.existing_attention_snapshot", "market:read:4cb4805fe3879a4c", "market", ("market",), "EXISTING_ATTENTION_SNAPSHOT_PG_SQL", "read"),
+        ("market.trading_restrictions.existing_attention_snapshot", "market:read:06e52330c51e2c0c", "market", ("market",), "EXISTING_ATTENTION_SNAPSHOT_PG_SQL", "read"),
         ("market.trading_restrictions.reconcile_close_attention", "market:write:e24fe5aec3dd4713", "market", ("market",), "RECONCILE_CLOSE_ATTENTION_PG_SQL", "write"),
         ("market.trading_restrictions.reconcile_close_period", "market:write:1e80b1548af9ddd5", "market", ("market",), "RECONCILE_CLOSE_PERIOD_PG_SQL", "write"),
         ("market.trading_restrictions.reconcile_upsert", "market:write:93f8cf86f3d33736", "market", ("market",), "RECONCILE_UPSERT_CANONICAL_RESTRICTION_PG_SQL", "write"),
@@ -1003,6 +1003,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         ("market.trading_restrictions.open_official_halts", "market:read:f1ecc2d3d0a13625", "market", ("market",), "OPEN_OFFICIAL_HALTS_PG_SQL", "read"),
         ("market.trading_restrictions.consecutive_attention_by_source", "market:read:bb39b3d414c494f2", "market", ("market",), "CONSECUTIVE_ATTENTION_BY_SOURCE_PG_SQL", "read"),
         ("paper.trading_restrictions.held_paper_positions", "paper:read:c51ebe8363dbddee", "paper", ("paper",), "HELD_PAPER_POSITIONS_PG_SQL", "read"),
+        ("paper.trading_restrictions.premarket_restrictions_halt_run", "paper:read:b1a46f218b6cc81f", "paper", ("paper",), "PREMARKET_RESTRICTIONS_HALT_RUN_PG_SQL", "read"),
     ])
     # Live canonical CTE -> both SET and DETAIL queries (same inventory key b3ad5e0c157f0afb)
     tr_env = _ts_file_env(rel, repo_root)

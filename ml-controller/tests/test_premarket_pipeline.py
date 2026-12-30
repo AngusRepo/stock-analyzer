@@ -610,13 +610,21 @@ def test_long_closure_session_floor_lifts_only_the_night_age_limit(monkeypatch):
         r=m.seal_l3(state,client=s);j=Jobs();m.dispatch(r,c,jobs_client=j,client=s)
         uri=j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI'];seen=[]
         async def l4(value):
-            seen.append(value['premarket_information']['source_age_seconds']['taifex-night']);return {}
+            seen.append(value['premarket_information']);return {}
         asyncio.run(m.resume(uri,nodes=[l4],merge=lambda st,up:st.update(up),client=s))
         return seen[0]
-    assert run('2026-10-22')>96*3600
+    ok=run('2026-10-22')
+    assert ok['source_age_seconds']['taifex-night']>96*3600
+    assert 'degraded_sources' not in ok
+    # Card #1018 SPEC §G: without a valid session floor, a >96h night session is rejected as stale
+    # (never substituted into source_age_seconds/changes) and degrades to missing rather than halting the plan.
     for floor,opened in [(None,'20261022'),('2026-10-12','20261022'),('2026-10-27','20261022'),
                          ('2026-10-23','20261022'),('20261022','20261022')]:
-        with pytest.raises(ValueError,match='premarket_source_stale:taifex-night'):run(floor,opened)
+        degraded=run(floor,opened)
+        assert 'taifex-night' not in degraded['source_age_seconds']
+        assert all(ch['source_key']!='taifex-night' for ch in degraded['changes'])
+        assert 'taifex-night' in degraded['missing']
+        assert degraded['degraded_sources']=={'taifex-night':'stale'}
     for opened in ('2026/10/22','2026-10-22X'):
         assert m.taifex_night_max_age({'macro_evidence':{'taifex_session_floor':'2026-10-22',
             'taifex_night':{**night,'date':opened}}},'2026-10-27')==96*3600
@@ -867,3 +875,218 @@ def test_resume_reads_each_calendar_key_once(monkeypatch):
     asyncio.run(m.resume(j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI'],
         nodes=[a,b],merge=lambda st,up:st.update(up),client=s))
     assert sorted(reads)==['holiday:2026-11-27','holiday:2026-11-30']
+
+
+@pytest.mark.parametrize('drop_mode,expected_degraded', [
+    ('us', {'us-leading': 'missing'}),
+    ('news', {'news': 'missing'}),
+    ('night', {'taifex-night': 'missing'}),
+    ('all', {'news': 'missing', 'taifex-night': 'missing', 'us-leading': 'missing'}),
+    ('malformed_night', {'taifex-night': 'malformed'}),
+])
+def test_resume_succeeds_with_missing_or_malformed_optional_sources(f, drop_mode, expected_degraded):
+    """SPEC §G.3/G.4/G.9: Controller resume proceeds when 1 or all 3 optional sources are missing or malformed."""
+    s, state, c = f
+    ctx = {k: v for k, v in c.items() if k != 'checksum'}
+    if drop_mode == 'us':
+        ctx['us'] = None
+        ctx['missing_sources'] = ['us-leading']
+    elif drop_mode == 'news':
+        ctx['taifex_night'] = ctx['news']['macro_evidence']['taifex_night']
+        ctx['news'] = None
+        ctx['missing_sources'] = ['news-headlines']
+    elif drop_mode == 'night':
+        ctx['news'] = {**ctx['news'], 'macro_evidence': {}}
+        ctx['missing_sources'] = ['taifex-night']
+    elif drop_mode == 'all':
+        ctx['us'] = None
+        ctx['news'] = None
+        ctx['missing_sources'] = ['news-headlines', 'taifex-night', 'us-leading']
+    elif drop_mode == 'malformed_night':
+        ctx['news'] = {**ctx['news'], 'macro_evidence': {'taifex_night': {'date': 'bad-date', 'time': 'bad'}}}
+        ctx['missing_sources'] = ['taifex-night']
+    ctx['checksum'] = m.worker_digest(ctx)
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    m.dispatch(r, ctx, jobs_client=j, client=s)
+    uri = j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI']
+    captured = []
+    async def l4(value):
+        captured.append(value['premarket_information'])
+        return {'final_recommendations': [{'symbol': '2330'}]}
+    res = asyncio.run(m.resume(uri, nodes=[l4], merge=lambda st, up: st.update(up), client=s))
+    assert res['final_recommendations'] == [{'symbol': '2330'}]
+    info = captured[0]
+    assert info['degraded_sources'] == expected_degraded
+    assert sorted(info['missing']) == sorted(expected_degraded.keys())
+    assert info['scores_modified'] is False
+    # Retry with same context_hash yields identical result without re-running L4 (SPEC §G.6).
+    res_retry = asyncio.run(m.resume(uri, nodes=[l4], merge=lambda st, up: st.update(up), client=s))
+    assert len(captured) == 1
+    assert res_retry['final_recommendations'] == res['final_recommendations']
+    # Late arrival after plan emitted cannot dispatch a second plan (SPEC §G.6).
+    ctx_late = {**c}
+    with pytest.raises(ValueError, match='immutable'):
+        m.dispatch(r, ctx_late, jobs_client=j, client=s)
+
+
+def test_resume_all_optional_sources_present_matches_baseline_without_degraded_key(f):
+    """SPEC §G.9: when all 3 optional sources are present, premarket_information omits degraded_sources."""
+    s, state, c = f
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    m.dispatch(r, c, jobs_client=j, client=s)
+    uri = j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI']
+    captured = []
+    async def l4(value):
+        captured.append(value['premarket_information'])
+        return {'ok': True}
+    asyncio.run(m.resume(uri, nodes=[l4], merge=lambda st, up: st.update(up), client=s))
+    info = captured[0]
+    assert 'degraded_sources' not in info
+    assert info['missing'] == []
+    assert sorted(info['source_age_seconds'].keys()) == ['news', 'taifex-night', 'us-leading']
+
+
+@pytest.mark.parametrize('exc_msg', [
+    'premarket_risk_data_unavailable:P6:P6 risk check unavailable',
+    'premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK',
+    'l4_distribution_worker_transport_failed',
+    'l4_distribution_worker_http_failed:503',
+    'l4_distribution_worker_http_failed:429',
+    'l4_distribution_worker_http_failed:408',
+])
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_sa2_pre_seal_account_risk_unreadable_is_redispatched_without_sealing_halt(f, exc_msg, wrapped):
+    """Card #1018 SA #2: unreadable risk/account read in pre_seal marks failed (retryable), never ambiguous or halted."""
+    calls = []
+    fail = [True]
+
+    async def node_recommend(value):
+        m.recommend_progress('pre_seal')
+        calls.append(1)
+        if fail[0]:
+            fail[0] = False
+            if not wrapped:
+                raise RuntimeError(exc_msg)
+            try:
+                raise RuntimeError(exc_msg)
+            except RuntimeError as exc:
+                raise RuntimeError('account_read_wrapper') from exc
+        m.recommend_progress('seal')
+        return {'final_recommendations': [{'symbol': '2330'}]}
+
+    s, r, c, j, run, claim = _recommend_after_personas(f, node_recommend)
+    with pytest.raises(RuntimeError):
+        run()
+    claim_doc = json.loads(claim.raw)
+    assert claim_doc['status'] == 'failed'
+    assert claim_doc['failure_reason'] == exc_msg
+    assert not s.blob(m.prefix(r['run_date'], r['run_id']) + '/phases/node_recommend.json.gz').exists()
+    assert m.resume_redispatch_decision(r, c, client=s) == {
+        'redispatchable': True,
+        'reason': 'phase_failed:node_recommend',
+        'count': 0,
+    }
+    j.state = 'failed'
+    dispatched = m.dispatch(r, c, jobs_client=j, client=s)
+    assert dispatched['status'] == 'dispatched' and len(j.calls) == 2
+    res = run()
+    assert res['final_recommendations'] == [{'symbol': '2330'}]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('stage', ['unreported', 'seal'])
+def test_sa2_account_risk_unreadable_after_seal_or_unreported_stays_ambiguous(f, stage):
+    async def node_recommend(value):
+        if stage != 'unreported':
+            m.recommend_progress('pre_seal')
+        if stage == 'seal':
+            m.recommend_progress('seal')
+        raise RuntimeError('premarket_risk_data_unavailable:P6:late')
+
+    s, r, c, j, run, claim = _recommend_after_personas(f, node_recommend)
+    with pytest.raises(RuntimeError):
+        run()
+    assert json.loads(claim.raw)['status'] == 'ambiguous'
+    j.state = 'failed'
+    assert m.dispatch(r, c, jobs_client=j, client=s)['status'] == 'reconciliation_required'
+
+
+def test_sa2_non_retryable_worker_account_http_400_stays_ambiguous(f):
+    async def node_recommend(value):
+        m.recommend_progress('pre_seal')
+        raise RuntimeError('l4_distribution_worker_http_failed:400')
+
+    s, r, c, j, run, claim = _recommend_after_personas(f, node_recommend)
+    with pytest.raises(RuntimeError):
+        run()
+    assert json.loads(claim.raw)['status'] == 'ambiguous'
+
+
+def test_sa2_redispatch_limit_exhausted_preserves_risk_unavailable_reason(f):
+    s, state, c = f
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    root = m.prefix(r['run_date'], r['run_id'])
+    m.dispatch(r, c, jobs_client=j, client=s)
+    j.state = 'failed'
+    for _ in range(m.PREMARKET_RESUME_REDISPATCH_LIMIT):
+        m.dispatch(r, c, jobs_client=j, client=s)
+    s.blob(root + '/phases/node_recommend.claim.json').upload_from_string(
+        m.json_bytes({
+            'input_checksum': c['checksum'],
+            'phase': 'node_recommend',
+            'status': 'failed',
+            'failure_reason': 'premarket_risk_data_unavailable:P6:missing',
+        })
+    )
+    with pytest.raises(ValueError, match=r'^premarket_redispatch_limit_exhausted:3:premarket_risk_data_unavailable:P6:missing$'):
+        m.dispatch(r, c, jobs_client=j, client=s)
+
+
+def test_sa_1228_trading_restrictions_unreadable_respects_redispatch_cap_and_0845_cutoff(f, monkeypatch):
+    """Card #1018 SA 12/28 ruling: trading_restrictions retries have a hard cap (3) and never drag past 08:45 TW."""
+    s, state, c = f
+    r = m.seal_l3(state, client=s)
+    j = Jobs()
+    root = m.prefix(r['run_date'], r['run_id'])
+    m.dispatch(r, c, jobs_client=j, client=s)
+    j.state = 'failed'
+    s.blob(root + '/phases/node_recommend.claim.json').upload_from_string(
+        m.json_bytes({
+            'input_checksum': c['checksum'],
+            'phase': 'node_recommend',
+            'status': 'failed',
+            'failure_reason': 'premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK',
+        })
+    )
+    # At 08:45 TW cutoff, even with 0 prior redispatches, redispatch is forbidden (must never drag past 08:45).
+    at_0845_utc = datetime(2026, 10, 2, 0, 45, tzinfo=timezone.utc)
+    decision_0845 = m.resume_redispatch_decision(r, c, client=s, now=at_0845_utc)
+    assert decision_0845['redispatchable'] is False
+    assert decision_0845['reason'] == 'cutoff_or_context:premarket_allocation_cutoff'
+
+    # Also verify dispatch() itself blocks at 08:45 TW without launching a new job:
+    orig_clock = m.datetime
+    class Clock0845(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at_0845_utc
+    monkeypatch.setattr(m, 'datetime', Clock0845)
+    with pytest.raises(ValueError, match='premarket_allocation_cutoff'):
+        m.dispatch(r, c, jobs_client=j, client=s)
+    assert len(j.calls) == 1
+    monkeypatch.setattr(m, 'datetime', orig_clock)
+
+    # Before 08:45 TW, redispatch is allowed up to PREMARKET_RESUME_REDISPATCH_LIMIT (3), then stops with exact reason.
+    for expected_count in range(1, m.PREMARKET_RESUME_REDISPATCH_LIMIT + 1):
+        res = m.dispatch(r, c, jobs_client=j, client=s)
+        assert res['redispatch_count'] == expected_count
+    with pytest.raises(
+        ValueError,
+        match=r'^premarket_redispatch_limit_exhausted:3:premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK$',
+    ):
+        m.dispatch(r, c, jobs_client=j, client=s)
+
+

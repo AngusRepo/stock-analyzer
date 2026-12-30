@@ -213,6 +213,9 @@ export type SwingPositionState = {
   /** R33: the plan signal date whose E-hat was last checked for the decay exit. */
   decayCheckedSignalDate?: string;
   priceAdjustments?: {effectiveDate:string;factor:number}[];
+  // SPEC §F.3: 歷史理由代碼保留不改名（避免破壞既有出場歸因與歷史訂單相容性）：
+  // - 'swing_20_sessions'：實際持有上限由 trading:config.exit.swingMaxHoldSessions 決定（現行 10 個交易日，非 20 天）
+  // - 'swing_hard_stop_8'：實際硬停損門檻由 trading:config.exit.swingHardStopPct 決定（現行 -10%，非 -8%）
   pendingExit?: {reason:'swing_daily_orl'|'swing_20_sessions'|'swing_hard_stop_8'|'swing_ehat_decay';notBeforeMs:number};
 }
 /** Exit rules. In every mode the stop and holding limit come from trading:config.exit.swingHardStopPct
@@ -266,6 +269,7 @@ export function closeSwingSession(state:SwingPositionState,input:{date:string;cl
   const age=sessionAge(state,input.date,input.calendar)
   if(age<0) throw new Error('swing_close_before_entry')
   if(state.pendingExit) return state
+  // Legacy reason code 'swing_20_sessions' kept unchanged; actual limit is rules.maxHoldSessions (currently 10 sessions).
   if(age>=rules.maxHoldSessions) return {...state,pendingExit:{reason:'swing_20_sessions',notBeforeMs:time(input.date,'13:24')}}
   if(!rules.decay && input.close<state.entryOrLow) return {...state,pendingExit:{reason:'swing_daily_orl',notBeforeMs:time(input.nextSession,'09:05')}}
   return state
@@ -276,6 +280,7 @@ export function assessSwingExit(state:SwingPositionState,input:{date:string;nowM
   if(state.policy!==SWING_POLICY_VERSION || !positive(state.entryPrice) || !positive(state.entryOrLow) || !positive(input.price))
     throw new Error('swing_position_invalid')
   // Hard protection never waits for calendar or daily-close evidence.
+  // Legacy reason code 'swing_hard_stop_8' kept unchanged; actual threshold is rules.hardStopPct (currently -10%).
   if(input.price<=state.entryPrice*rules.hardStopMultiplier) return {action:'full_sell' as const,reason:'swing_hard_stop_8',exitIntentKind:'risk_stop' as const}
   // Scheduled expiry never submits during the closing auction. Keep its intent for the next session.
   const expiryWindow=input.nowMs>=time(input.date,'09:05') && input.nowMs<time(input.date,'13:25')
@@ -287,6 +292,7 @@ export function assessSwingExit(state:SwingPositionState,input:{date:string;nowM
   const age=sessionAge(state,input.date,input.calendar)
   if(age<0) throw new Error('swing_exit_before_entry')
   const max=rules.maxHoldSessions
+  // Legacy reason code 'swing_20_sessions' kept unchanged; actual limit is rules.maxHoldSessions (currently 10 sessions).
   if(age>=max && expiryWindow && (age>max || input.nowMs>=time(input.date,'13:24'))) return {action:'full_sell' as const,reason:'swing_20_sessions',exitIntentKind:'time_stop' as const}
   return {action:'hold' as const,reason:'swing_hold'}
 }

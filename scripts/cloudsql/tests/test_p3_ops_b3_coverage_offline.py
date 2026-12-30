@@ -187,8 +187,8 @@ class TestP3OpsB3CoverageOffline(unittest.TestCase):
         cat_keys = {spec.statement_key for spec in self.catalog.values()}
         non_pg_keys = set(self.non_pg.keys())
         self.assertEqual(cat_keys & non_pg_keys, set(), f"Overlap between PG and non-PG keys: {cat_keys & non_pg_keys}")
-        self.assertEqual(len(inv_keys), 96, f"Expected 96 inventory keys across 26 reuse files, got {len(inv_keys)}")
-        self.assertEqual(len(cat_keys), 93, f"Expected 93 PG-translated inventory keys, got {len(cat_keys)}")
+        self.assertEqual(len(inv_keys), 97, f"Expected 97 inventory keys across 26 reuse files, got {len(inv_keys)}")
+        self.assertEqual(len(cat_keys), 94, f"Expected 94 PG-translated inventory keys, got {len(cat_keys)}")
         self.assertEqual(
             {k: v.status for k, v in self.non_pg.items()},
             {

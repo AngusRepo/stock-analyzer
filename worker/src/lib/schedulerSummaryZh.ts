@@ -167,6 +167,19 @@ const PREMARKET_STAGE_ZH: Record<string, string> = {
   setup: '盤前設定', 'market-health': '市場健康檢查', not_started: '尚未開始', context: '盤前脈絡', allocate: 'L4 配置',
   complete: '完成',
 }
+const PREMARKET_MISSING_SOURCE_ZH: Record<string, string> = {
+  'us-leading': '美股',
+  'taifex-night': '夜盤',
+  'news-headlines': '新聞',
+}
+function formatPremarketMissingSourcesZh(raw: unknown): string | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const labels = [...new Set(raw.map(String))]
+    .filter((key) => key in PREMARKET_MISSING_SOURCE_ZH)
+    .sort()
+    .map((key) => PREMARKET_MISSING_SOURCE_ZH[key])
+  return labels.length ? `資料缺：${labels.join('、')}` : undefined
+}
 function premarketStage(stage: string | undefined): string {
   if (!stage) return '未知'
   const short = stage.replace(/^premarket_v3:/, '')
@@ -336,8 +349,12 @@ function twNewsZh(p: Parsed): string | undefined {
 const FORMATTERS: Record<string, Formatter> = {
   'pre-market-warmup': (p) => {
     const raw = p.raw
-    const published = /^盤前發布與健康檢查已完成；pending=(\w+)$/.exec(raw)
-    if (published) return PENDING_PLAN_ZH[published[1]] ? `盤前發布與健康檢查已完成：${PENDING_PLAN_ZH[published[1]]}` : undefined
+    const published = /^盤前發布與健康檢查已完成(?:（(資料缺：[^）]+)）)?；pending=(\w+)$/.exec(raw)
+    if (published) {
+      return PENDING_PLAN_ZH[published[2]]
+        ? `盤前發布與健康檢查已完成${published[1] ? `（${published[1]}）` : ''}：${PENDING_PLAN_ZH[published[2]]}`
+        : undefined
+    }
     if (/^status=skipped premarket_outside_window/.test(raw)) return '不在盤前時段，略過'
     if (/^status=skipped premarket_non_trading_day/.test(raw)) return '非交易日，略過盤前準備'
     if (/^status=error event_stage=market-health/.test(raw)) {
@@ -352,6 +369,7 @@ const FORMATTERS: Record<string, Formatter> = {
     const cursor = firstJsonObject(raw)
     const out = cursor?.output ?? {}
     const ctx = out.morning_context ?? cursor?.input?.morning_context ?? {}
+    const missingZh = formatPremarketMissingSourcesZh(out.missing_sources ?? ctx.missing_sources)
     const symbols: string[] = Array.isArray(out.symbols) ? out.symbols.map(String) : []
     const plan = out.pending_status === 'empty' ? '今日無待買標的'
       : out.pending_status === 'halted' ? '交易計畫已暫停'
@@ -370,6 +388,7 @@ const FORMATTERS: Record<string, Formatter> = {
         `交易計畫已發布${out.signal_date || ctx.trade_date ? `（訊號日 ${out.signal_date ?? '未知'} → 交易日 ${ctx.trade_date ?? '未知'}）` : ''}`,
       ),
       plan,
+      missingZh,
       clause(
         riskZh && `市場風險燈號${riskZh}${marketRisk?.date ? `（${marketRisk.date}）` : ''}`,
         bias && BIAS_ZH[bias] && `新聞情緒${BIAS_ZH[bias]}`,
@@ -657,7 +676,13 @@ const FORMATTERS: Record<string, Formatter> = {
     if (wait) return wait
     const bias = p.map.get('bias')
     if (!bias) return undefined
-    const warned = /\bwarnings=\S*us_macro_feed_failed/.test(p.raw) ? '；警告：美股總經新聞來源抓取失敗，只用已存的台股新聞' : ''
+    const warns: string[] = []
+    if (/\bwarnings=\S*us_macro_feed_failed/.test(p.raw)) warns.push('美股總經新聞來源抓取失敗，只用已存的台股新聞')
+    const missingLabels: string[] = []
+    if (/\bwarnings=\S*us_leading_missing/.test(p.raw)) missingLabels.push('美股')
+    if (/\bwarnings=\S*taifex_night_missing/.test(p.raw)) missingLabels.push('夜盤')
+    if (missingLabels.length) warns.push(`資料缺：${missingLabels.join('、')}`)
+    const warned = warns.length ? `；警告：${warns.join('；')}` : ''
     return `新聞分析：市場情緒${BIAS_ZH[bias] ?? '見明細'}（信心 ${p.map.get('conf') ?? '?'}），${n(p.map.get('factors')) ?? 0} 個關鍵因素${warned}`
   },
 

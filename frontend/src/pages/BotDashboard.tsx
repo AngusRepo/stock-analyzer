@@ -399,6 +399,8 @@ function PendingBuyStateBadges({ state, stale, meta, policy }: { state?: any; st
       <span aria-hidden="true">·</span>
       <span title={`${executionPolicy}${watchFallbackOff ? ' · watch fallback off' : ''}：只有 L4 終選的買進列進入待買清單，每日推薦在 L4 選中前只是證據`}>L4 終選清單</span>
       {sourceRecoDate && <><span aria-hidden="true">·</span><span>依 {formatDateShort(sourceRecoDate)} 推薦</span></>}
+      {meta?.premarket_restrictions_halt_label && <><span aria-hidden="true">·</span><StatusText tone="warn">{meta.premarket_restrictions_halt_label}</StatusText></>}
+      {meta?.premarket_missing_label && <><span aria-hidden="true">·</span><StatusText tone="warn">{meta.premarket_missing_label}</StatusText></>}
       {stale && <><span aria-hidden="true">·</span><StatusText tone="warn">資料過期</StatusText></>}
       {eventText && <><span aria-hidden="true">·</span><span className="underline decoration-dotted" title={eventText}>最近事件 {events.length}</span></>}
     </div>

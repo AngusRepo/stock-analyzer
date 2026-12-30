@@ -891,6 +891,9 @@ test('SA 12/28 entry-side P9 peak guard: prev_close fallback on entry never seed
       .run('2317', '2317', 'TWSE', 'TWSE')
     s.f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,volume) VALUES(99,?,?,?,?,?,?)')
       .run(PREV_TRADE_DATE, 100, 100, 100, 100, 50_000)
+    // Card #1018: P6 fails closed without a momentum-zone snapshot, so seed a GREEN one for the signal day.
+    s.f.sqls.market.prepare(`INSERT OR IGNORE INTO screener_momentum_snapshots(date,candidate_count,pct_oversold,percentile_rank,zone,pool_definition)
+      VALUES(?,600,0.1,0.5,'GREEN','screener-v2.final-candidates.v1')`).run(PREV_TRADE_DATE)
     const checkedAt = `${TRADE_DATE}T00:30:00Z`
     s.f.kvs.set(OFFICIAL_RESTRICTION_CHECKED_AT_KEY, checkedAt)
     s.f.kvs.set(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY, JSON.stringify({

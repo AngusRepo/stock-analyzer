@@ -57,10 +57,11 @@ export interface FactorPacketPolicy {
 export interface RiskConfig {
   system: {
     killSwitch: boolean                     // emergency stop (manual)
-    quoteStalenessTolerance: number         // seconds, S2 intraday quote
-    dailyDataStalenessTolerance: number     // seconds, S2 daily OHLCV
-    haltOnProxyFailure: boolean             // S3 block when Shioaji proxy down
-    clockSkewTolerance: number              // seconds, S4 TW time drift
+    // SPEC §F.3: 以下 4 個欄位目前無 runtime 讀取端；保留於 schema 避免改動 trading:risk_config digest，不改名、不刪除。
+    quoteStalenessTolerance: number         // [unused] 保留欄位；實際盤中報價逾期由 trading:config.position.maxQuoteAgeMs 等控制
+    dailyDataStalenessTolerance: number     // [unused] 保留欄位；實際日線新鮮度由各資料管線與品質檢查各自驗證
+    haltOnProxyFailure: boolean             // [unused] 保留欄位；實際 Shioaji proxy 失敗處理由各報價／下單路徑各自 fail-closed
+    clockSkewTolerance: number              // [unused] 保留欄位；目前無 runtime 讀取端
   }
   portfolio: {
     dailyPnlLossLimit: number               // NT$ absolute, P8
@@ -149,10 +150,11 @@ export type RiskConfigDefaults = Omit<RiskConfig, 'position' | 'portfolio'> & {
 export const DEFAULT_RISK_CONFIG: RiskConfigDefaults = {
   system: {
     killSwitch: false,
-    quoteStalenessTolerance: 120,
-    dailyDataStalenessTolerance: 86400,
-    haltOnProxyFailure: true,
-    clockSkewTolerance: 30,
+    // SPEC §F.3: 以下 4 個預設值目前無任何 runtime 讀取端；保留欄位與預設值避免破壞既有 KV config digest，不改名、不刪除。
+    quoteStalenessTolerance: 120,           // [unused] 目前未讀取
+    dailyDataStalenessTolerance: 86400,     // [unused] 目前未讀取
+    haltOnProxyFailure: true,               // [unused] 目前未讀取
+    clockSkewTolerance: 30,                 // [unused] 目前未讀取
   },
   portfolio: {
     dailyPnlLossLimit: -30000,
@@ -655,13 +657,18 @@ export async function getRiskConfig(kv: KVNamespace | undefined): Promise<RiskCo
 
 /** Kill switch fast-path: read ONLY the kill switch boolean without full merge. */
 export async function isKillSwitchActive(kv: KVNamespace | undefined): Promise<boolean> {
-  if (!kv) return true
+  return (await readKillSwitchState(kv)) !== 'inactive'
+}
+
+/** 'unavailable' (missing or unreadable config) still halts; it is kept apart from a switch that was turned on. */
+export async function readKillSwitchState(kv: KVNamespace | undefined): Promise<'active' | 'inactive' | 'unavailable'> {
+  if (!kv) return 'unavailable'
   try {
     const raw = (await kv.get(RISK_CONFIG_KV_KEY, 'json')) as any
-    if (!raw || typeof raw !== 'object') return true
-    return typeof raw.system?.killSwitch === 'boolean' ? raw.system.killSwitch : true
+    if (typeof raw?.system?.killSwitch !== 'boolean') return 'unavailable'
+    return raw.system.killSwitch ? 'active' : 'inactive'
   } catch {
-    return true
+    return 'unavailable'
   }
 }
 

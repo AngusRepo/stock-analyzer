@@ -139,6 +139,16 @@ export interface TradingConfig {
   l4R2Learning?: import('./l4R2LearningConfig').L4R2LearningConfig
   /** Regime-conditional knobs (regimePolicyConfig.ts). Optional: absent = program defaults (pre-move values). */
   regimePolicy?: RegimePolicyConfig
+  /**
+   * Card #1018 SPEC §G.2 + SA 12/29: Premarket wait deadlines (optional sources default '08:00' TW;
+   * trading-restriction list wait deadline default '08:30' TW before today-only buy-halt fallback).
+   * Deliberately omitted from DEFAULT_TRADING_CONFIG so absent KV leaves Paper grant identity unchanged;
+   * resolves to PREMARKET_CONFIG_DEFAULTS via resolvePremarketConfig() / resolvePremarketRestrictionsConfig().
+   */
+  premarket?: {
+    optionalSourcesDeadlineTw?: string
+    restrictionsDeadlineTw?: string
+  }
   l4Distribution?: { policy_schema?: typeof import('./l4PolicySchema').L4_POLICY_V2; scope: 'paper' | 'private_research'; artifact: Record<string, unknown>; constraints: Record<string, unknown>; opb?: Record<string, unknown>; operating_mode?: import('./paperStrategyMode').SingleBMode; strategy_role?: 'B';sealedExecution?:Record<string,unknown>;sealedExecutionCalibration?:Record<string,unknown> }
 
   fees: {
@@ -2675,11 +2685,169 @@ export function resolveDispositionPrecursorConfig(
   return { values, warnings }
 }
 
+export const PREMARKET_CONFIG_DEFAULTS = Object.freeze({
+  optionalSourcesDeadlineTw: '08:00',
+  restrictionsDeadlineTw: '08:30',
+})
+export const PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS = Object.freeze({
+  minTw: '06:45',
+  maxTw: '08:15',
+  minMinutes: 6 * 60 + 45,
+  maxMinutes: 8 * 60 + 15,
+})
+export const PREMARKET_RESTRICTIONS_DEADLINE_BOUNDS = Object.freeze({
+  minTw: '06:45',
+  maxTw: '08:35',
+  minMinutes: 6 * 60 + 45,
+  maxMinutes: 8 * 60 + 35,
+})
+
+export function parsePremarketOptionalSourcesDeadlineTw(raw: unknown): {
+  valid: boolean
+  deadlineTw: string
+  minutes: number
+} {
+  if (typeof raw !== 'string') {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw, minutes: 8 * 60 }
+  }
+  const trimmed = raw.trim()
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(trimmed)
+  if (!match) {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw, minutes: 8 * 60 }
+  }
+  const minutes = Number(match[1]) * 60 + Number(match[2])
+  if (
+    minutes < PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.minMinutes
+    || minutes > PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.maxMinutes
+  ) {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw, minutes: 8 * 60 }
+  }
+  return { valid: true, deadlineTw: trimmed, minutes }
+}
+
+export function parsePremarketRestrictionsDeadlineTw(raw: unknown): {
+  valid: boolean
+  deadlineTw: string
+  minutes: number
+} {
+  const defaultMinutes = 8 * 60 + 30
+  if (typeof raw !== 'string') {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.restrictionsDeadlineTw, minutes: defaultMinutes }
+  }
+  const trimmed = raw.trim()
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(trimmed)
+  if (!match) {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.restrictionsDeadlineTw, minutes: defaultMinutes }
+  }
+  const minutes = Number(match[1]) * 60 + Number(match[2])
+  if (
+    minutes < PREMARKET_RESTRICTIONS_DEADLINE_BOUNDS.minMinutes
+    || minutes > PREMARKET_RESTRICTIONS_DEADLINE_BOUNDS.maxMinutes
+  ) {
+    return { valid: false, deadlineTw: PREMARKET_CONFIG_DEFAULTS.restrictionsDeadlineTw, minutes: defaultMinutes }
+  }
+  return { valid: true, deadlineTw: trimmed, minutes }
+}
+
+export function resolvePremarketConfig(
+  cfg?: Pick<TradingConfig, 'premarket'> | null,
+): { optionalSourcesDeadlineTw: string; deadlineMinutes: number; fromKv: boolean } {
+  const raw = cfg?.premarket?.optionalSourcesDeadlineTw
+  if (raw === undefined || raw === null) {
+    return {
+      optionalSourcesDeadlineTw: PREMARKET_CONFIG_DEFAULTS.optionalSourcesDeadlineTw,
+      deadlineMinutes: 8 * 60,
+      fromKv: false,
+    }
+  }
+  const parsed = parsePremarketOptionalSourcesDeadlineTw(raw)
+  return {
+    optionalSourcesDeadlineTw: parsed.deadlineTw,
+    deadlineMinutes: parsed.minutes,
+    fromKv: parsed.valid,
+  }
+}
+
+export function resolvePremarketRestrictionsConfig(
+  cfg?: Pick<TradingConfig, 'premarket'> | null,
+): { restrictionsDeadlineTw: string; deadlineMinutes: number; fromKv: boolean } {
+  const raw = cfg?.premarket?.restrictionsDeadlineTw
+  if (raw === undefined || raw === null) {
+    return {
+      restrictionsDeadlineTw: PREMARKET_CONFIG_DEFAULTS.restrictionsDeadlineTw,
+      deadlineMinutes: 8 * 60 + 30,
+      fromKv: false,
+    }
+  }
+  const parsed = parsePremarketRestrictionsDeadlineTw(raw)
+  return {
+    restrictionsDeadlineTw: parsed.deadlineTw,
+    deadlineMinutes: parsed.minutes,
+    fromKv: parsed.valid,
+  }
+}
+
+export function isPastPremarketOptionalSourcesDeadline(
+  tradeDate: string,
+  nowMs: number,
+  cfg?: Pick<TradingConfig, 'premarket'> | null,
+): { past: boolean; deadlineTw: string; deadlineMs: number } {
+  const { optionalSourcesDeadlineTw } = resolvePremarketConfig(cfg)
+  const deadlineMs = Date.parse(`${tradeDate}T${optionalSourcesDeadlineTw}:00+08:00`)
+  return {
+    past: Number.isFinite(deadlineMs) && nowMs >= deadlineMs,
+    deadlineTw: optionalSourcesDeadlineTw,
+    deadlineMs,
+  }
+}
+
+export function isPastPremarketRestrictionsDeadline(
+  tradeDate: string,
+  nowMs: number,
+  cfg?: Pick<TradingConfig, 'premarket'> | null,
+): { past: boolean; deadlineTw: string; deadlineMs: number } {
+  const { restrictionsDeadlineTw } = resolvePremarketRestrictionsConfig(cfg)
+  const deadlineMs = Date.parse(`${tradeDate}T${restrictionsDeadlineTw}:00+08:00`)
+  return {
+    past: Number.isFinite(deadlineMs) && nowMs >= deadlineMs,
+    deadlineTw: restrictionsDeadlineTw,
+    deadlineMs,
+  }
+}
+
+/** Past the deadline each optional-source producer gets one last attempt: its three regular attempts end by ~07:10. */
+export async function premarketOptionalSourcesLastChance(kv: KVNamespace, tradeDate: string): Promise<boolean> {
+  const cfg = await kv.get('trading:config', 'json').catch(() => null) as TradingConfig | null
+  return isPastPremarketOptionalSourcesDeadline(tradeDate, paperExecutionNow(), cfg).past
+}
+
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
   errors.push(...validateR2Learning(config.l4R2Learning))
   errors.push(...validateRegimePolicy(config.regimePolicy))
+  if (config.premarket !== undefined) {
+    if (!config.premarket || typeof config.premarket !== 'object' || Array.isArray(config.premarket)) {
+      errors.push('premarket must be an object')
+    } else {
+      if (
+        config.premarket.optionalSourcesDeadlineTw !== undefined
+        && !parsePremarketOptionalSourcesDeadlineTw(config.premarket.optionalSourcesDeadlineTw).valid
+      ) {
+        errors.push(
+          `premarket.optionalSourcesDeadlineTw must be HH:MM within [${PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.minTw}, ${PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS.maxTw}]`,
+        )
+      }
+      if (
+        config.premarket.restrictionsDeadlineTw !== undefined
+        && !parsePremarketRestrictionsDeadlineTw(config.premarket.restrictionsDeadlineTw).valid
+      ) {
+        errors.push(
+          `premarket.restrictionsDeadlineTw must be HH:MM within [${PREMARKET_RESTRICTIONS_DEADLINE_BOUNDS.minTw}, ${PREMARKET_RESTRICTIONS_DEADLINE_BOUNDS.maxTw}]`,
+        )
+      }
+    }
+  }
   const isFiniteNumber = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value)
   if (config.fees.commissionDiscountFactor != null && !commissionDiscountFactorValid(config.fees.commissionDiscountFactor))

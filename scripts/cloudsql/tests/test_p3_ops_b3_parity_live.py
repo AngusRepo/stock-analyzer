@@ -142,6 +142,7 @@ COVERED_CASE_KEYS: frozenset[str] = frozenset(
         # 18. worker/src/lib/premarketSinglePlan.ts (4)
         "ops:read:c6516c3c64d1d596",
         "ops:read:5eca53b78b05bb25",
+        "ops:read:bc16c56cf0c8ca44",
         "paper:read:0efbd04ab269145d",
         "paper:write:04fc4017e3aabc73",
         # 19. worker/src/lib/recommendationFunnelRun.ts (1)
@@ -878,9 +879,15 @@ class TestP3OpsB3ParityLive(unittest.TestCase):
             verify_full_row_order_by="id",
             clock_columns=("created_at", "updated_at"),
         )
-        # premarketSinglePlan.ts (4 stmts)
+        # premarketSinglePlan.ts (5 stmts)
         self._run_parity("ops:read:c6516c3c64d1d596", params=("2026-12-26",))
         self._run_parity("ops:read:5eca53b78b05bb25", params=("2026-12-26", "run-26"))
+        _seed_both(
+            self.scons["ops"], self.pconn, "ops", "pipeline_stage_runs",
+            ["business_date", "stage", "canonical_run_id", "status", "cursor_key"],
+            [("2026-12-27", "premarket_v3:context", "run-27", "success", '{"missing_sources":["us_leading"]}')],
+        )
+        self._run_parity("ops:read:bc16c56cf0c8ca44", params=("2026-12-27", "run-27"))
         _seed_both(
             self.scons["paper"], self.pconn, "paper", "l4_portfolio_plans_v1",
             ["plan_id", "account_id", "signal_date", "policy_identity", "allocation_snapshot_id", "payload_json"],

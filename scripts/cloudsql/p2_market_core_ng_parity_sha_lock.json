@@ -186,6 +186,7 @@
     "paper.reco.upsert_serving_prediction": "fd8704c99680584bcccccf1de54981e4a54673330f57c81eaccc167c08c836f7",
     "paper.s12_bars.intraday_rolling": "12cbd627f42d3fa36cd72b26920672c3184d209d0acee02d6a1e223d723195d5",
     "paper.trading_restrictions.held_paper_positions": "760fff97a17009a6d20ac6a6e6169501db84252721034d02eb53f7ced14d221a",
+    "paper.trading_restrictions.premarket_restrictions_halt_run": "66806632a020c0dffe5bc823cef217236dce119754eb77fc4ae668c980d16015",
     "system_meta.dq.daily_recs_columns": "1b2a7f79c097e6df529f6ce1575004c549d88192605420314d8897ccf426708a",
     "system_meta.native_bootstrap.list_auxiliary": "569d58abcf09aa5eac12cc051bd95a2ef895275146fdfde0248434596594d9e3",
     "system_meta.native_bootstrap.list_tables": "b2e2fff0dd679b202d6ca67852e0720a0858a7cf5fe073ee4130847fd4f46c06",

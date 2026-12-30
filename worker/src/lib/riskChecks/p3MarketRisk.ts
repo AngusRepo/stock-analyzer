@@ -20,6 +20,7 @@ export async function checkP3MarketRisk(
     return {
       ...defaults,
       halt: true,
+      dataUnavailable: true,
       reason: `P3 risk check unavailable: ${marketRisk.blockers.join(',') || 'canonical_market_risk_blocked'}`,
       maxPositionPct: 0,
       buyConfThreshold: 1,

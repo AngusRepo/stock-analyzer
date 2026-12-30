@@ -73,6 +73,12 @@ export interface CircuitBreakerState {
   marketRiskHmmLineage?: import('./hmmLifecycle').HmmLineage | null
   triggeredLayers?: string[]
   haltReasons?: string[]
+  /** True when halt came solely from unreadable/stale/unavailable risk data (never a genuine risk breach). */
+  dataUnavailable?: boolean
+  /** Layers that halted due to unreadable/unavailable risk data (SA #1). */
+  unavailableLayers?: string[]
+  /** Layers that genuinely triggered a risk halt (S1 kill switch, P1 MDD breach, P3 black, P8 loss breach). */
+  genuineHaltLayers?: string[]
   /** Annotation-only evidence (e.g. P7 p7_cohorts_insufficient); never changes thresholds. */
   evidenceNotes?: string[]
   /** Annotation-only substitute price evidence when unquoted holdings were valued via intraday_last / prev_close (Card #1017). */

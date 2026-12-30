@@ -735,18 +735,18 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         self._run_catalog_case("paper:read:ead76cc1a7ebb0c8", ("2026-12-21", "2026-12-21", 1))
 
         # 4. l4AccountContext.ts (12)
-        self._run_catalog_case("paper:read:bd1650a2c186734e", ())
-        self._run_catalog_case("paper:read:3862f2ccc3853ef9", ())
-        self._run_catalog_case("paper:read:8a042547b5070b7f", ())
-        self._run_catalog_case("paper:read:25d9f88a9d14a2e5", (), ordered=False)
-        self._run_catalog_case("paper:read:d0aa619acb9a3cc1", ())
-        self._run_catalog_case("paper:read:f6e6d26f4f1d55cf", ())
-        self._run_catalog_case("paper:read:4a26fc7d523ea956", ())
-        self._run_catalog_case("paper:read:e2941459616905a2", ())
-        self._run_catalog_case("paper:read:81b809c496f22d27", ())
-        self._run_catalog_case("paper:read:0b186182207f0164", ())
-        self._run_catalog_case("paper:read:b16d58dbb54e91f0", ("2026-12-19",), ordered=False)
-        self._run_catalog_case("core:read:200bfca638bd02f0", ("2330", "2317"), ordered=False)
+        self._run_catalog_case("paper:read:792c9f45b12abcc2", ())
+        self._run_catalog_case("paper:read:bf834d417881cf2a", ())
+        self._run_catalog_case("paper:read:28ea99270b2b3a82", ())
+        self._run_catalog_case("paper:read:a2994b5f16fd1e0d", (), ordered=False)
+        self._run_catalog_case("paper:read:58a6e6874c08bae4", ())
+        self._run_catalog_case("paper:read:af8c3b40b67d7072", ())
+        self._run_catalog_case("paper:read:d44e5ad70ac794ac", ())
+        self._run_catalog_case("paper:read:fcd450fa5215c016", ())
+        self._run_catalog_case("paper:read:35f231f5a90d72b0", ())
+        self._run_catalog_case("paper:read:9893ae8d1baa24a4", ())
+        self._run_catalog_case("paper:read:c56e8d97340797f3", ("2026-12-19",), ordered=False)
+        self._run_catalog_case("core:read:aabf7cab263b9293", ("2330", "2317"), ordered=False)
 
         # 5. l4AccountReward.ts (7)
         self._run_catalog_case("paper:read:ddbf41ca2a185f4e", (1, "2026-12-19"))
@@ -803,6 +803,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
 
         # 12. paperDailyPlanRuntime.ts (1) & paperExecutionEvents.ts (1) & paperIntradayPriceCache.ts (3)
         self._run_catalog_case("paper:read:de602f93974db33c", (1, "2026-12-20"))
+        self._run_catalog_case("paper:read:088b8eb385fb07d2", (1, "2026-12-20"))
         self._run_catalog_case(
             "paper:write:c580b7a7f9ac7e2a",
             (1, "2026-12-20", "2330", "buy", "paper_order", "filled", "auto", '{"ok":1}', 10, 1, "test"),
@@ -1267,8 +1268,8 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         self._run_catalog_case("paper:read:ba5a36ef6ed2e6d5", (1,), ordered=False)
         self._run_catalog_case("paper:read:68cd5f1d77dd981c", ("2026-12-20",))
         self._run_catalog_case(
-            "paper:write:2784f18490021cd2",
-            ("2026-12-20", "ready", "empty", "halted", "error"),
+            "paper:write:a6d54eeaf8c15f4c",
+            ("2026-12-20", 999, "ready", "empty", "halted", "error"),
             verify_table="pending_buy_runs",
             verify_order_by="id ASC",
             clock_columns=("created_at", "updated_at"),

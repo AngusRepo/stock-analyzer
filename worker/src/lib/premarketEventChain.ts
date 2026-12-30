@@ -8,6 +8,7 @@ import { premarketPublicationCutoff, premarketPublicationMinutes, premarketPubli
 import { paperAccountId } from './paperExecutionScope'
 import { recordChainStage } from './opsChainStageState'
 import { isD1CapacityError } from './d1CapacityErrors'
+import { sendDiscordNotification } from './discordWebhook'
 
 export type PremarketStage = 'context' | 'setup' | 'allocate' | 'market-health' | `debate:${number}` | `replan:${number}` | `publish:${number}`
 export interface PremarketPayload { [key: string]: unknown }
@@ -139,6 +140,28 @@ export function projectExpiredRunHistory<H>(history: H, runId: unknown, displayM
  * "no decision today" is visible. An existing decision (any non-superseded run) is never replaced.
  * source_reco_date stays NULL: no recommendation date was consumed, and the data-quality date
  * check fails an error run on its status before it looks at the source date. */
+async function notifyPremarketRiskWaitExpired(env: Bindings, date: string, cause: string): Promise<void> {
+  const dedupKey = `alert:premarket_risk_wait_expired:${date}`
+  let shouldSend = true
+  if (env.KV) {
+    try {
+      shouldSend = !(await env.KV.get(dedupKey))
+    } catch {
+      // KV unavailable: best-effort send alert anyway.
+    }
+  }
+  if (!shouldSend) return
+  const target = premarketPublicationTarget(date)
+  const sent = await sendDiscordNotification(
+    env.DISCORD_WEBHOOK_URL,
+    `⚠️ [盤前停買] ${date} 盤前風控／名單資料重試至期限（${target}）仍無法讀取，今日沒有正式計畫（停損、到期、風控減碼與賣出照常）：${premarketCauseText(cause, 240)}`,
+  )
+  // Dedup only a delivered alert, so a failed webhook is retried by the overdue sweep.
+  if (sent && env.KV) {
+    await env.KV.put(dedupKey, premarketCauseText(cause, 240), { expirationTtl: 86400 }).catch(() => {})
+  }
+}
+
 async function recordPremarketNoDecision(env: Bindings, date: string, rows: ChainRow[]): Promise<string> {
   if (rows.some(isReadyRow)) return 'published'
   const blocker = blockingStage(rows)
@@ -149,6 +172,9 @@ async function recordPremarketNoDecision(env: Bindings, date: string, rows: Chai
     SELECT ?,NULL,'error','skipped',0,?,datetime('now'),datetime('now')
     WHERE NOT EXISTS (SELECT 1 FROM pending_buy_runs WHERE trade_date=? AND status!='superseded')`)
     .bind(date, message, date).run()
+  if (/risk_data_unavailable|trading_restrictions_(?:unavailable|halt_persist_failed)|l4_distribution_worker_/.test(cause)) {
+    await notifyPremarketRiskWaitExpired(env, date, cause).catch(() => {})
+  }
   return Number(result.meta?.changes ?? 0) > 0 ? 'recorded' : 'existing_decision'
 }
 

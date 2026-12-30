@@ -151,7 +151,7 @@ COVERED_CASE_KEYS: frozenset[str] = frozenset(
         "ops:write:494a2018db7f8286",
         "ops:write:358fe38e602c7af3",
         # 23. worker/src/lib/schedulerPremarketProgress.ts (1)
-        "ops:read:2ae5b17a0a82067a",
+        "ops:read:3d5d872692658a27",
         # 24. worker/src/lib/strategyLearningRunState.ts (24 inventory + 1 extra = 25)
         "ops:write:f1714bdf0ba51206",
         "ops:read:1f7277cef402583f",
@@ -1434,7 +1434,7 @@ class TestP3OpsB2ParityAndConcurrencyLive(unittest.TestCase):
                  None, "2026-12-26 00:16:00", "2026-12-26 00:18:00"),
             ],
         )
-        self._run_catalog_case("ops:read:2ae5b17a0a82067a", ("2026-12-26", "2026-12-26:premarket-v3"), ordered=False)
+        self._run_catalog_case("ops:read:3d5d872692658a27", ("2026-12-26", "2026-12-26:premarket-v3"), ordered=False)
 
     # ── 24. strategyLearningRunState.ts (24 inventory + 1 extra = 25) ────────
     def test_24_strategy_learning_run_state(self) -> None:

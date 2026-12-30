@@ -11,17 +11,17 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3363,
-    "total_reads": 2397,
+    "total_statements": 3366,
+    "total_reads": 2400,
     "total_writes": 966,
     "total_files": 558,
-    "machine_translatable_yes": 2365,
+    "machine_translatable_yes": 2368,
     "machine_translatable_no": 998,
     "pg_native_migrated_verified": 84,
     "pg_native_offline_tool_exempt": 1,
     "pg_native_local_sqlite_exempt": 17,
     "pg_native_design_change_required": 1,
-    "pg_native_pending": 3260,
+    "pg_native_pending": 3263,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -64,19 +64,19 @@
         "writes_missing_lock": 5
       },
       "ops": {
-        "total": 735,
-        "reads": 409,
+        "total": 736,
+        "reads": 410,
         "writes": 326,
         "files": 181,
-        "machine_translatable_yes": 570,
+        "machine_translatable_yes": 571,
         "machine_translatable_no": 165,
-        "reads_translatable_yes": 315,
+        "reads_translatable_yes": 316,
         "writes_translatable_yes": 255,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 735,
+        "pg_native_pending": 736,
         "writes_requiring_lock": 48,
         "writes_missing_lock": 4
       },
@@ -98,19 +98,19 @@
         "writes_missing_lock": 1
       },
       "paper": {
-        "total": 451,
-        "reads": 319,
+        "total": 453,
+        "reads": 321,
         "writes": 132,
         "files": 115,
-        "machine_translatable_yes": 388,
+        "machine_translatable_yes": 390,
         "machine_translatable_no": 63,
-        "reads_translatable_yes": 285,
+        "reads_translatable_yes": 287,
         "writes_translatable_yes": 103,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 9,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 442,
+        "pg_native_pending": 444,
         "writes_requiring_lock": 25,
         "writes_missing_lock": 0
       },
@@ -2460,9 +2460,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "core:read:200bfca638bd02f0",
+      "statement_key": "core:read:aabf7cab263b9293",
       "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
+      "function": "captureL4AccountContext",
       "runtime": "worker",
       "domain": "core",
       "domains": [
@@ -4778,6 +4778,28 @@
       "lock_rationale": "Single-row delete scoped to PRIMARY KEY id (cascades to own chat_messages via FK)."
     },
     {
+      "statement_key": "core:read:cdee203e4c96d7dc",
+      "file": "worker/src/routes/other.ts",
+      "function": "loadCachedOrBuiltMarketRiskPacket",
+      "runtime": "worker",
+      "domain": "core",
+      "domains": [
+        "core"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "market_risk"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "core:read:40f2d17f5df47464",
       "file": "worker/src/routes/other.ts",
       "function": "loadCanonicalRegimeRiskDetail",
@@ -5042,28 +5064,6 @@
       "requires_lock": false,
       "lock": "single_row",
       "lock_rationale": "Single-row upsert keyed on UNIQUE(user_id, stock_id) via ON CONFLICT (user_id, stock_id) DO UPDATE."
-    },
-    {
-      "statement_key": "core:read:313b001f7af3502c",
-      "file": "worker/src/routes/other.ts",
-      "function": "loadMarketRiskPacket",
-      "runtime": "worker",
-      "domain": "core",
-      "domains": [
-        "core"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "market_risk"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
     },
     {
       "statement_key": "core:read:da61ebd554e28112",
@@ -40463,28 +40463,6 @@
       "lock_rationale": "Single-row upsert keyed on UNIQUE(symbol) via ON CONFLICT (symbol) DO UPDATE."
     },
     {
-      "statement_key": "market:read:4cb4805fe3879a4c",
-      "file": "worker/src/lib/tradingRestrictions.ts",
-      "function": "assertTradingRestrictionPromotionAuthority",
-      "runtime": "worker",
-      "domain": "market",
-      "domains": [
-        "market"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "canonical_trading_restrictions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
       "statement_key": "market:read:4cf56d23020a9037",
       "file": "worker/src/lib/tradingRestrictions.ts",
       "function": "buildConsecutiveAttentionBySymbolsSql",
@@ -40611,6 +40589,28 @@
       "dynamic": true,
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:06e52330c51e2c0c",
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "function": "notifyScreenerRestrictionKvFallback",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_trading_restrictions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,
@@ -58165,7 +58165,7 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "ops:write:bd2bcae411d311eb",
+      "statement_key": "ops:write:f4bfa9c2e0e84bcb",
       "file": "worker/src/lib/premarketEvidenceStage.ts",
       "function": "<module>",
       "runtime": "worker",
@@ -58323,6 +58323,28 @@
       "statement_key": "ops:read:5eca53b78b05bb25",
       "file": "worker/src/lib/premarketSinglePlan.ts",
       "function": "dispatchSinglePlan",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "pipeline_stage_runs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:bc16c56cf0c8ca44",
+      "file": "worker/src/lib/premarketSinglePlan.ts",
+      "function": "singlePlanContext",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -60084,7 +60106,7 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "ops:read:2ae5b17a0a82067a",
+      "statement_key": "ops:read:3d5d872692658a27",
       "file": "worker/src/lib/schedulerPremarketProgress.ts",
       "function": "loadPremarketProgress",
       "runtime": "worker",
@@ -65215,75 +65237,9 @@
       "lock_rationale": "Single writer file (`intradayPortfolioRisk.ts`) executing atomic single-row ON CONFLICT (account_id, trade_date) DO UPDATE with scalar MAX(a, b); does not inspect other rows or tables."
     },
     {
-      "statement_key": "paper:read:0b186182207f0164",
+      "statement_key": "paper:read:28ea99270b2b3a82",
       "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:read:25d9f88a9d14a2e5",
-      "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:read:3862f2ccc3853ef9",
-      "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:read:4a26fc7d523ea956",
-      "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
+      "function": "captureL4AccountContext",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -65303,9 +65259,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:81b809c496f22d27",
+      "statement_key": "paper:read:35f231f5a90d72b0",
       "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
+      "function": "captureL4AccountContext",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -65325,9 +65281,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:8a042547b5070b7f",
+      "statement_key": "paper:read:58a6e6874c08bae4",
       "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
+      "function": "captureL4AccountContext",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -65336,7 +65292,7 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "paper_accounts"
+        "paper_order_intents"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -65347,9 +65303,119 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:b16d58dbb54e91f0",
+      "statement_key": "paper:read:792c9f45b12abcc2",
       "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
+      "function": "captureL4AccountContext",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "l4_portfolio_head_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:9893ae8d1baa24a4",
+      "file": "worker/src/lib/l4AccountContext.ts",
+      "function": "captureL4AccountContext",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:a2994b5f16fd1e0d",
+      "file": "worker/src/lib/l4AccountContext.ts",
+      "function": "captureL4AccountContext",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:af8c3b40b67d7072",
+      "file": "worker/src/lib/l4AccountContext.ts",
+      "function": "captureL4AccountContext",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_exit_intents"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:bf834d417881cf2a",
+      "file": "worker/src/lib/l4AccountContext.ts",
+      "function": "captureL4AccountContext",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:c56e8d97340797f3",
+      "file": "worker/src/lib/l4AccountContext.ts",
+      "function": "captureL4AccountContext",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -65370,9 +65436,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:bd1650a2c186734e",
+      "statement_key": "paper:read:d44e5ad70ac794ac",
       "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
+      "function": "captureL4AccountContext",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -65381,7 +65447,7 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "l4_portfolio_head_v1"
+        "paper_accounts"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -65392,31 +65458,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:read:d0aa619acb9a3cc1",
+      "statement_key": "paper:read:fcd450fa5215c016",
       "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "paper_order_intents"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:read:e2941459616905a2",
-      "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
+      "function": "captureL4AccountContext",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -65426,28 +65470,6 @@
       "verb": "SELECT",
       "tables": [
         "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:read:f6e6d26f4f1d55cf",
-      "file": "worker/src/lib/l4AccountContext.ts",
-      "function": "failed",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "paper_exit_intents"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -67525,6 +67547,28 @@
       "requires_lock": true,
       "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
       "lock_rationale": "Daily plan head insert/CAS advance inspect paper_order_intents and paper_daily_plan_reviews_v1; serialized with buy/rebuild writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:read:088b8eb385fb07d2",
+      "file": "worker/src/lib/paperDailyPlanRuntime.ts",
+      "function": "hasFinalizedDailyPlanForDate",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_daily_plan_heads_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
     },
     {
       "statement_key": "paper:read:de602f93974db33c",
@@ -70312,28 +70356,6 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "paper:write:2784f18490021cd2",
-      "file": "worker/src/lib/pendingBuyStore.ts",
-      "function": "toDebateTurnsJson",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "pending_buy_runs"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_rationale": "replacePendingBuyState supersedes and inserts pending_buy_runs shared with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
-    },
-    {
       "statement_key": "paper:write:4458fe8c8c56592f",
       "file": "worker/src/lib/pendingBuyStore.ts",
       "function": "toDebateTurnsJson",
@@ -70354,6 +70376,28 @@
       "requires_lock": false,
       "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
       "lock_rationale": "Pending buy items are inserted atomically under the same paper.l4_portfolio_head_v1 FOR UPDATE lock as pending_buy_runs replacement (5s lock_timeout)."
+    },
+    {
+      "statement_key": "paper:write:a6d54eeaf8c15f4c",
+      "file": "worker/src/lib/pendingBuyStore.ts",
+      "function": "toDebateTurnsJson",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "pending_buy_runs"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "replacePendingBuyState supersedes and inserts pending_buy_runs shared with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:a719ca5e76f8adea",
@@ -71913,6 +71957,28 @@
       "verb": "SELECT",
       "tables": [
         "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:b1a46f218b6cc81f",
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "function": "readPremarketRestrictionsHaltRun",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "pending_buy_runs"
       ],
       "dynamic": false,
       "machine_translatable": "yes",

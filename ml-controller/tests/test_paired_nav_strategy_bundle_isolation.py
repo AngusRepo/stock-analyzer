@@ -676,3 +676,233 @@ def test_formal_account_read_failure_still_stops_node_recommend(monkeypatch):
     with pytest.raises(RuntimeError, match='l4_distribution_worker_transport_failed'):
         asyncio.run(graph.node_recommend(state))
     assert db.query('SELECT * FROM paired_nav_frozen_manifests_v1', []) == []
+
+
+def test_sa2_node_recommend_refuses_to_seal_buys_halted_when_account_reports_risk_data_unavailable(monkeypatch):
+    """Card #1018 SA #2: when Worker account context flags risk_data_unavailable, node_recommend
+    raises retryable premarket_risk_data_unavailable BEFORE recommend_progress('seal') and writes nothing."""
+    from services import premarket_pipeline
+
+    def unavailable_prepare_policy(**kw):
+        policy = dict(kw['policy'])
+        policy['runtime'] = {
+            'signal_date': kw['signal_date'],
+            'l3_identity': {'ensemble': 'test'},
+            'account': {
+                'schema_version': 'l4-account-context-v1',
+                'account_id': 1,
+                'signal_date': kw['signal_date'],
+                'complete': True,
+                'nav': 1_000_000.0,
+                'available_cash': 1_000_000.0,
+                'holdings': [],
+                'risk_data_unavailable': True,
+                'risk_unavailable_layers': ['P6'],
+                'risk_unavailable_reason': '[P6] P6 risk check unavailable: snapshot missing',
+                'risk_limits': {
+                    'exposure_cap': 0.8,
+                    'name_cap': 0.25,
+                    'max_positions': 10,
+                    'min_trade_value': 30000,
+                    'buys_halted': True,
+                    'max_per_sector': 3,
+                    'correlation_threshold': 0.7,
+                    'correlation_window': 60,
+                    'min_correlation_overlap': 30,
+                },
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+            'predictions': kw['predictions'],
+        }
+        policy['_account_rewards'] = []
+        return policy
+
+    state, db, *_ = _setup_node_recommend_env(
+        monkeypatch,
+        with_bundle=True,
+        prepare_policy_stub=unavailable_prepare_policy,
+    )
+    progress = {'stage': None}
+    token = premarket_pipeline._recommend_progress.set(progress)
+    try:
+        with pytest.raises(RuntimeError, match=r'^premarket_risk_data_unavailable:P6:'):
+            asyncio.run(graph.node_recommend(state))
+        assert progress['stage'] == 'pre_seal', f'must fail before seal, got {progress}'
+        assert premarket_pipeline.failed_phase_status(
+            'node_recommend',
+            progress,
+            RuntimeError('premarket_risk_data_unavailable:P6:snapshot missing'),
+        ) == 'failed'
+    finally:
+        premarket_pipeline._recommend_progress.reset(token)
+    assert db.query('SELECT * FROM paired_nav_frozen_manifests_v1', []) == []
+
+
+def test_sa2_node_recommend_genuine_buys_halted_without_risk_data_unavailable_reaches_seal(monkeypatch):
+    """Genuine halt (e.g. kill switch or black market) has no risk_data_unavailable flag and proceeds past pre_seal."""
+    from services import premarket_pipeline
+
+    def genuine_halt_prepare_policy(**kw):
+        policy = dict(kw['policy'])
+        policy['runtime'] = {
+            'signal_date': kw['signal_date'],
+            'l3_identity': {'ensemble': 'test'},
+            'account': {
+                'schema_version': 'l4-account-context-v1',
+                'account_id': 1,
+                'signal_date': kw['signal_date'],
+                'complete': True,
+                'nav': 1_000_000.0,
+                'available_cash': 1_000_000.0,
+                'holdings': [],
+                'risk_limits': {
+                    'exposure_cap': 0.0,
+                    'name_cap': 0.0,
+                    'max_positions': 10,
+                    'min_trade_value': 30000,
+                    'buys_halted': True,
+                    'max_per_sector': 3,
+                    'correlation_threshold': 0.7,
+                    'correlation_window': 60,
+                    'min_correlation_overlap': 30,
+                },
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+            'predictions': kw['predictions'],
+        }
+        policy['_account_rewards'] = []
+        return policy
+
+    state, _db, *_ = _setup_node_recommend_env(
+        monkeypatch,
+        with_bundle=True,
+        prepare_policy_stub=genuine_halt_prepare_policy,
+    )
+    # Stop right after our guard (at load_canonical_risk_payloads) to prove the guard did NOT block a genuine halt.
+    import services.l4_risk_history as l4_rh
+    monkeypatch.setattr(l4_rh, 'load_canonical_risk_payloads', lambda **kw: (_ for _ in ()).throw(RuntimeError('reached_after_sa2_guard')))
+    progress = {'stage': None}
+    token = premarket_pipeline._recommend_progress.set(progress)
+    try:
+        with pytest.raises(RuntimeError, match='reached_after_sa2_guard'):
+            asyncio.run(graph.node_recommend(state))
+    finally:
+        premarket_pipeline._recommend_progress.reset(token)
+
+
+def test_sa_1228_node_recommend_retries_when_l4_account_reports_trading_restrictions_unavailable(monkeypatch):
+    """Card #1018 SA 12/28 ruling: when Worker L4 account read flags unreadable trading restrictions,
+    node_recommend raises retryable premarket_risk_data_unavailable:trading_restrictions:... in pre_seal
+    and writes nothing so capital is never allocated blind into restricted names."""
+    from services import premarket_pipeline
+
+    def restrictions_unavailable_prepare_policy(**kw):
+        policy = dict(kw['policy'])
+        policy['runtime'] = {
+            'signal_date': kw['signal_date'],
+            'l3_identity': {'ensemble': 'test'},
+            'account': {
+                'schema_version': 'l4-account-context-v1',
+                'account_id': 1,
+                'signal_date': kw['signal_date'],
+                'complete': True,
+                'nav': 1_000_000.0,
+                'available_cash': 1_000_000.0,
+                'holdings': [],
+                'risk_data_unavailable': True,
+                'risk_unavailable_layers': ['trading_restrictions'],
+                'risk_unavailable_reason': 'trading_restrictions_unavailable:live_restriction_d1_incomplete_using_current_kv_safety_fallback',
+                'risk_limits': {
+                    'exposure_cap': 0.85,
+                    'name_cap': 0.25,
+                    'max_positions': 10,
+                    'min_trade_value': 30000,
+                    'buys_halted': True,
+                    'max_per_sector': 3,
+                    'correlation_threshold': 0.7,
+                    'correlation_window': 60,
+                    'min_correlation_overlap': 30,
+                },
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+            'predictions': kw['predictions'],
+        }
+        policy['_account_rewards'] = []
+        return policy
+
+    state, db, *_ = _setup_node_recommend_env(
+        monkeypatch,
+        with_bundle=True,
+        prepare_policy_stub=restrictions_unavailable_prepare_policy,
+    )
+    progress = {'stage': None}
+    token = premarket_pipeline._recommend_progress.set(progress)
+    try:
+        with pytest.raises(RuntimeError, match=r'^premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:'):
+            asyncio.run(graph.node_recommend(state))
+        assert progress['stage'] == 'pre_seal', f'must fail before seal, got {progress}'
+        assert premarket_pipeline.failed_phase_status(
+            'node_recommend',
+            progress,
+            RuntimeError('premarket_risk_data_unavailable:trading_restrictions:trading_restrictions_unavailable:DEGRADED_KV_FALLBACK'),
+        ) == 'failed'
+    finally:
+        premarket_pipeline._recommend_progress.reset(token)
+    assert db.query('SELECT * FROM paired_nav_frozen_manifests_v1', []) == []
+
+
+def test_sa_1229_node_recommend_proceeds_when_restriction_deadline_sets_buys_halted_without_risk_data_unavailable(monkeypatch):
+    """Card #1018 SA 12/29 ruling: past the restriction wait deadline (default 08:30 TW), Worker L4
+    account context sets buys_halted=True WITHOUT risk_data_unavailable so node_recommend proceeds
+    past the SA #2 retry guard and produces a formal plan with zero new buys and intact sells."""
+    from services import premarket_pipeline
+
+    def deadline_halted_prepare_policy(**kw):
+        policy = dict(kw['policy'])
+        policy['runtime'] = {
+            'signal_date': kw['signal_date'],
+            'l3_identity': {'ensemble': 'test'},
+            'account': {
+                'schema_version': 'l4-account-context-v1',
+                'account_id': 1,
+                'signal_date': kw['signal_date'],
+                'complete': True,
+                'nav': 1_000_000.0,
+                'available_cash': 1_000_000.0,
+                'holdings': [],
+                'risk_limits': {
+                    'exposure_cap': 0.85,
+                    'name_cap': 0.25,
+                    'max_positions': 10,
+                    'min_trade_value': 30000,
+                    'buys_halted': True,
+                    'max_per_sector': 3,
+                    'correlation_threshold': 0.7,
+                    'correlation_window': 60,
+                    'min_correlation_overlap': 30,
+                },
+                'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+            },
+            'predictions': kw['predictions'],
+        }
+        policy['_account_rewards'] = []
+        return policy
+
+    state, *_ = _setup_node_recommend_env(
+        monkeypatch,
+        with_bundle=True,
+        prepare_policy_stub=deadline_halted_prepare_policy,
+    )
+    import services.l4_risk_history as l4_rh
+    monkeypatch.setattr(
+        l4_rh,
+        'load_canonical_risk_payloads',
+        lambda **kw: (_ for _ in ()).throw(RuntimeError('reached_allocator_with_deadline_buys_halted')),
+    )
+    progress = {'stage': None}
+    token = premarket_pipeline._recommend_progress.set(progress)
+    try:
+        with pytest.raises(RuntimeError, match='reached_allocator_with_deadline_buys_halted'):
+            asyncio.run(graph.node_recommend(state))
+    finally:
+        premarket_pipeline._recommend_progress.reset(token)

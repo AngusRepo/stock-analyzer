@@ -150,6 +150,7 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "market.trading_restrictions.open_official_halts",
         "market.trading_restrictions.consecutive_attention_by_source",
         "paper.trading_restrictions.held_paper_positions",
+        "paper.trading_restrictions.premarket_restrictions_halt_run",
         "market.trading_restrictions.live_canonical_set",
         "market.trading_restrictions.live_canonical_detail",
         "market.trading_restrictions.governance_set_live_current",
@@ -1233,6 +1234,7 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
         self._run_catalog_case("market.trading_restrictions.open_official_halts")
         self._run_catalog_case("market.trading_restrictions.consecutive_attention_by_source", ["official.tpex_notice", "2026-05-25", "2026-06-05"])
         self._run_catalog_case("paper.trading_restrictions.held_paper_positions", [1])
+        self._run_catalog_case("paper.trading_restrictions.premarket_restrictions_halt_run", ["2026-06-01"])
         self._run_catalog_case("market.trading_restrictions.live_canonical_set", ["2026-06-01", "2026-05-25"])
         self._run_catalog_case("market.trading_restrictions.live_canonical_detail", ["2026-06-01", "2026-05-25"], ordered=False)
         self._run_catalog_case("market.trading_restrictions.governance_set_live_current", ["2026-06-01", "2026-06-01"])

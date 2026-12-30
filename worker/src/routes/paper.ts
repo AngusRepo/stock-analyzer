@@ -21,6 +21,15 @@ import { closureMemo, swingExitView } from '../lib/paperSwingExitView'
 import { costHurdle, decayState, entryEhat, entryPlanRefs, ehatFromPlanRow, nextDecayCheck, readDecayChecks, readEntryPlanTargets,
   readHeadPlanTargets, type DecayCheckRecord, type PlanTargetRow } from '../lib/positionEhat'
 import { requirePaperOwner } from '../lib/auth'
+import {
+  formatPremarketMissingSourcesLabel,
+  readPremarketMissingSourcesRecord,
+} from '../lib/premarketOptionalSources'
+import {
+  PREMARKET_RESTRICTIONS_HALT_LABEL,
+  PREMARKET_RESTRICTIONS_HALT_REASON,
+  readPremarketRestrictionsHaltRun,
+} from '../lib/tradingRestrictions'
 import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from '../lib/tradingConfig'
 import { getStockName } from '../lib/paperMarketData'
 import { batchGetAtrByDomain, getLatestPriceByDomain } from '../lib/paperMarketDomainData'
@@ -1639,6 +1648,38 @@ paper.get('/pending-buys', async (c) => {
   // A run that never became today's finalized daily plan by 08:45 is shown as a failed flow, not ready.
   displayMeta = await premarketPublicationDisplayMeta(c.env, snapshot.date, displayMeta)
   const state = buildPendingBuyStateSummary(snapshot.pendingBuys, displayMeta)
+  // SPEC §G.7 + SA 12/29 #1: surface degraded premarket status on today's pending-buy display meta
+  // (reading restriction-deadline halt strictly from D1 pending_buy_runs, never KV).
+  if (snapshot.date === twToday) {
+    const [missingPremarket, restrictionsHalt] = await Promise.all([
+      readPremarketMissingSourcesRecord(c.env.KV, twToday),
+      snapshot.source === 'd1'
+        ? Promise.resolve(
+            snapshot.meta?.status === 'halted' && snapshot.meta?.error_message === PREMARKET_RESTRICTIONS_HALT_REASON
+              ? { label: PREMARKET_RESTRICTIONS_HALT_LABEL }
+              : null,
+          )
+        : readPremarketRestrictionsHaltRun(c.env, twToday).catch(() => null),
+    ])
+    const missingLabel = missingPremarket ? formatPremarketMissingSourcesLabel(missingPremarket.missing_sources) : null
+    if ((missingPremarket && missingLabel) || restrictionsHalt) {
+      displayMeta = {
+        ...(displayMeta ?? {}),
+        ...(missingPremarket && missingLabel
+          ? {
+              premarket_missing_sources: missingPremarket.missing_sources,
+              premarket_missing_label: missingLabel,
+            }
+          : {}),
+        ...(restrictionsHalt
+          ? {
+              premarket_restrictions_buy_halted: true,
+              premarket_restrictions_halt_label: restrictionsHalt.label,
+            }
+          : {}),
+      }
+    }
+  }
   const sourceRecoDate = await resolvePendingBuySourceRecoDate(
     c.env,
     snapshot.date,

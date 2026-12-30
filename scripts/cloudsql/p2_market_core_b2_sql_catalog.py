@@ -982,7 +982,7 @@ def load_all_batch2_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch2Sq
         ("market.other.ml_tech_indicators_500_b", "market:read:374a2514cbb551c1", "OTHER_ML_TECH_INDICATORS_500_PG_SQL"),
         ("learning.other.ml_insert_manual_prediction", "learning:write:8c08320ccec49e88", "OTHER_ML_INSERT_MANUAL_PREDICTION_PG_SQL"),
         ("learning.other.ml_latest_ensemble_prediction", "learning:read:557061e33b7e6724", "OTHER_ML_LATEST_ENSEMBLE_PREDICTION_PG_SQL"),
-        ("core.other.market_risk_latest_full", "core:read:313b001f7af3502c", "OTHER_MARKET_RISK_LATEST_FULL_PG_SQL"),
+        ("core.other.market_risk_latest_full", "core:read:cdee203e4c96d7dc", "OTHER_MARKET_RISK_LATEST_FULL_PG_SQL"),
         ("core.other.market_risk_history", "core:read:e3c8e7637a540c28", "OTHER_MARKET_RISK_HISTORY_PG_SQL"),
         ("market.other.regime_factor_packets", "market:read:70a80b464c2d93ec", "OTHER_MARKET_REGIME_FACTOR_PACKETS_PG_SQL"),
         ("core.other.chat_session_owner_msgs", "core:read:651a88dd41d3c048", "OTHER_CHAT_SESSION_OWNER_PG_SQL"),

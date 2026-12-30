@@ -1,7 +1,7 @@
 import { getPrevTradingDay } from './paperMarketData'
 import { getAvailableCash, getSettlementDate, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { paperExecutionDate, privateL4ResearchAllowed, scopedPaperAccountId } from './paperExecutionScope'
+import { paperExecutionDate, paperExecutionNow, privateL4ResearchAllowed, scopedPaperAccountId } from './paperExecutionScope'
 import {
   decisionFees,
   getTradingConfig,
@@ -18,15 +18,20 @@ import { paperDomainDatabase } from './paperDomainDatabase'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
-import { dailyPlanOwner } from './paperDailyPlanRuntime'
+import { dailyPlanOwner, hasFinalizedDailyPlanForDate } from './paperDailyPlanRuntime'
 import { listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
 import {
+  isTradingRestrictionEvidenceComplete,
   loadDispositionPrecursorHits,
   loadTradingRestrictionBuckets,
+  notifyTradingRestrictionEvidenceIncomplete,
   PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
   PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
+  readPremarketRestrictionsDeadlineState,
+  readPremarketRestrictionsHaltRun,
   refreshPremarketOfficialRestrictions,
+  retryTradingRestrictionBucketsPastDeadline,
   type TradingRestrictionBuckets,
 } from './tradingRestrictions'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
@@ -53,17 +58,23 @@ export async function captureL4AccountContext(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) throw new Error('l4_account_date_invalid')
   const todayTw = twToday()
   if (![todayTw,await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV)].includes(signalDate)) throw new Error('l4_account_signal_expired')
-  // Card #973 (SPEC Part A + Claude 12/26 rulings):
+  // Card #973 (SPEC Part A + Claude 12/26 rulings) + Card #1018 (SA 12/28 ruling):
   // - Skip restriction refresh & load on evening calls (`signalDate === todayTw`, used by
   //   `node_load_market_env` only for current holdings; avoids adding latency to the evening 45s budget).
   // - On morning premarket calls (`signalDate !== todayTw`), refresh official disposition/halt feeds
   //   with a 30-minute staleness interval (so a post-midnight 00:30 fetch does not mask 07:20 premarket),
-  //   bounded (8s per source / 12s wall-clock cap), fail-open, never in sealed replay, BEFORE reading account state.
+  //   bounded (8s per source / 12s wall-clock cap), never in sealed replay, BEFORE reading account state.
+  // - If official refresh times out / fails while D1 remains readable (`COMPLETE`), keep using D1.
+  // - If D1 restriction evidence itself is unreadable or incomplete, mark `risk_data_unavailable` so
+  //   premarket L4 retries (capped, <= 08:45) instead of allocating capital into restricted symbols.
   const isPremarketAllocationRead = signalDate !== todayTw
   const refreshTimeoutMs = options?.restrictionRefreshTimeoutMs ?? PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS
   let preL4RefreshTimedOut = false
   let preL4RefreshElapsedMs = 0
   let restrictionPolicy: TradingRestrictionBuckets | null = null
+  let restrictionsUnavailable = false
+  let restrictionsUnavailableReason: string | null = null
+  let restrictionsUnavailableCompleteness = 'READ_ERROR'
   if (isPremarketAllocationRead) {
     const allowOfficialRestrictionRefresh = !privateL4ResearchAllowed(env.KV)
       && (options?.refreshOfficialRestrictions ?? scopedPaperAccountId() === null)
@@ -76,13 +87,23 @@ export async function captureL4AccountContext(
       preL4RefreshElapsedMs = Math.ceil(performance.now() - refreshStartedAt)
       preL4RefreshTimedOut = Boolean(refreshRes.timedOut)
     }
-    restrictionPolicy = await loadTradingRestrictionBuckets(env, todayTw, {
-      refreshOfficialIfStale: false,
-    }).catch((error) => {
+    try {
+      restrictionPolicy = await loadTradingRestrictionBuckets(env, todayTw, {
+        refreshOfficialIfStale: false,
+      })
+      if (!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
+        restrictionsUnavailable = true
+        restrictionsUnavailableReason = restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness
+        restrictionsUnavailableCompleteness = restrictionPolicy.evidenceStatus.completeness
+      }
+    } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[L4AccountContext] trading restriction load failed (fail-open): ${message}`)
-      return null
-    })
+      restrictionsUnavailable = true
+      restrictionsUnavailableReason = message
+      restrictionsUnavailableCompleteness = 'READ_ERROR'
+      console.warn(`[L4AccountContext] trading restriction load failed: ${message}`)
+      restrictionPolicy = null
+    }
   }
   const cfg=await getTradingConfig(env.KV)
   const risk=await getRiskConfig(env.KV)
@@ -223,8 +244,82 @@ export async function captureL4AccountContext(
   // so black E=0 still liquidates and orange/red still de-risks; name_cap is max(maxHeldWeight, maxSingleNamePct),
   // and buys_halted stays true.
   const unknownEHalt = cb.targetExposurePct == null && cb.halt
-  const riskConfigOutageHoldOnly = riskConfigUnavailable(risk) && cb.targetExposurePct !== 0
+  const riskConfigOutage = riskConfigUnavailable(risk)
+  const riskConfigOutageHoldOnly = riskConfigOutage && cb.targetExposurePct !== 0
   const holdOnly = unknownEHalt || riskConfigOutageHoldOnly
+  // SA #2 + SA 12/28 + SA 12/29 #1/#3/#4 rulings:
+  // - Distinguish unreadable risk/restriction inputs from a genuine halt (black market or killSwitch).
+  // - `l4AccountContext` is strictly READ-ONLY for restriction-deadline halts: it reads today's
+  //   `pending_buy_runs` `halted` row from D1, NEVER writes halt state, and NEVER sends the
+  //   "今天停買" deadline alert (so strategy candidates or post-seal reads cannot mutate live state).
+  // - Before the configured deadline (default 08:30 TW), unreadable restrictions mark
+  //   `risk_data_unavailable` so premarket controller retries instead of sealing `buys_halted`.
+  // - At/after that deadline on a live normal non-finalized day (never in privateL4ResearchAllowed
+  //   paired eval, never after today's plan is already finalized), retry up to 3 reads (5s apart);
+  //   if any read succeeds, proceed normally; if all 3 fail, return `buys_halted: true` without
+  //   `risk_data_unavailable` so L4 publishes a formal zero-buy plan (finalize backfills D1 `halted` + alert).
+  const hasGenuineHalt = Boolean(cb.halt && !cb.dataUnavailable)
+  const isPrivateResearch = privateL4ResearchAllowed(env.KV)
+  const priorRestrictionsDeadlineHalt = isPremarketAllocationRead && !isPrivateResearch && !hasGenuineHalt
+    ? await readPremarketRestrictionsHaltRun(env, todayTw)
+    : null
+  const alreadyFinalizedToday = isPremarketAllocationRead && !isPrivateResearch && !hasGenuineHalt && !priorRestrictionsDeadlineHalt
+    ? await hasFinalizedDailyPlanForDate(env, todayTw)
+    : false
+  let restrictionsDeadlineHalted = Boolean(priorRestrictionsDeadlineHalt)
+  let restrictionsDataUnavailable = false
+  if (restrictionsUnavailable && !priorRestrictionsDeadlineHalt) {
+    if (hasGenuineHalt) {
+      await notifyTradingRestrictionEvidenceIncomplete(
+        env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
+      )
+    } else if (isPremarketAllocationRead && !isPrivateResearch && !alreadyFinalizedToday) {
+      const deadlineState = await readPremarketRestrictionsDeadlineState(env.KV, todayTw, paperExecutionNow())
+      if (deadlineState.past) {
+        const retried = await retryTradingRestrictionBucketsPastDeadline(env, todayTw, {
+          reason: restrictionsUnavailableReason ?? 'incomplete',
+          completeness: restrictionsUnavailableCompleteness,
+        })
+        if (retried.ok) {
+          restrictionPolicy = retried.policy
+          restrictionsUnavailable = false
+        } else {
+          // Read-only deadline halt: return buys_halted=true without D1/KV writes or Discord alerts.
+          restrictionsDeadlineHalted = true
+        }
+      } else {
+        restrictionsDataUnavailable = true
+        await notifyTradingRestrictionEvidenceIncomplete(
+          env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
+        )
+      }
+    } else {
+      restrictionsDataUnavailable = true
+      if (!alreadyFinalizedToday) {
+        await notifyTradingRestrictionEvidenceIncomplete(
+          env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
+        )
+      }
+    }
+  }
+  const riskDataUnavailable = Boolean(cb.halt && cb.dataUnavailable)
+    || (riskConfigOutage && !hasGenuineHalt)
+    || restrictionsDataUnavailable
+  const riskUnavailableLayers = riskDataUnavailable
+    ? [...new Set([
+        ...(cb.unavailableLayers ?? []),
+        ...(riskConfigOutage ? ['risk_config'] : []),
+        ...(restrictionsDataUnavailable ? ['trading_restrictions'] : []),
+      ])]
+    : []
+  const riskUnavailableReason = (
+    (cb.halt && cb.dataUnavailable ? cb.reason : null)
+    ?? (riskConfigOutage ? 'risk_config_unavailable' : null)
+    ?? (restrictionsDataUnavailable
+      ? `trading_restrictions_unavailable:${restrictionsUnavailableReason ?? 'incomplete'}`
+      : null)
+    ?? 'risk_config_unavailable'
+  ).slice(0, 180)
   const p1Scale = typeof cb.exposureInputs?.P1 === 'number' && Number.isFinite(cb.exposureInputs.P1)
     ? Math.min(1, Math.max(0, cb.exposureInputs.P1))
     : 1
@@ -246,7 +341,7 @@ export async function captureL4AccountContext(
     name_cap: nameCap,
     max_positions: cfg.position.maxPositions,
     min_trade_value: cfg.position.minPositionValue,
-    buys_halted: cb.halt || risk.system.killSwitch || holdOnly,
+    buys_halted: cb.halt || risk.system.killSwitch || holdOnly || restrictionsDataUnavailable || restrictionsDeadlineHalted,
     max_per_sector: risk.position.maxPerSector,
     correlation_threshold: risk.position.correlationThreshold,
     correlation_window: risk.position.correlationWindow,
@@ -316,6 +411,13 @@ export async function captureL4AccountContext(
     holdings,
     locked_symbols: lockedSymbols, forbidden_buys: forbiddenBuys, forbidden_buy_reasons: forbiddenBuyReasons, name_caps:nameCaps,
     ...(haltedHoldings.length > 0 ? { halted_holdings: haltedHoldings } : {}),
+    ...(riskDataUnavailable
+      ? {
+          risk_data_unavailable: true as const,
+          risk_unavailable_layers: riskUnavailableLayers,
+          risk_unavailable_reason: riskUnavailableReason,
+        }
+      : {}),
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',

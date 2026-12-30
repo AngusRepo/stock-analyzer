@@ -11,9 +11,13 @@ Subcommands (shared formal login via `formal_pg_conn.py`; M1-c executes):
                      existing monitoring KV key (`cloudsql:worker_path:cert_expiry:v1`, 0 new
                      D1 tables).
   - `prepare`      : Requires `--formal-target` + `--execute` + `--go "<Wei approval>"` (issuing certs
-                     may trigger Cloud SQL auto-restart). Refuses overwriting an existing
-                     receipt with active certs unless `--replace-existing-certs` is passed (R6).
-                     Order: read-only & secret checks -> PG role LOGIN + local SCRAM-SHA-256
+                     may trigger Cloud SQL auto-restart). Fail-closed W4 guard (Card #990): refuses
+                     with `EXIT_REFUSED` (2) before ANY PG/cert/receipt mutation if W4 is active
+                     (`sv_mirror.applied_sql_v1` contains `roles_w4.sql`/`grants_w4.sql` OR `pg_roles`
+                     contains `sv_gateway`/`sv_m1c_ops` OR W4 check errors), and embeds a SQL-level
+                     `DO $$` W4 guard before `ALTER ROLE`/`REVOKE`/`GRANT`. Refuses overwriting an
+                     existing receipt with active certs unless `--replace-existing-certs` is passed (R6).
+                     Order: read-only & secret checks -> W4 guard + PG role LOGIN + local SCRAM-SHA-256
                      (F3) + minimal DML grants -> issue client cert -> upload CA + client cert
                      -> best-effort Hyperdrive mTLS bind enable (S1). Zero network patches.
   - `open`         : Requires `--formal-target` + `--execute` + `--go "<Wei approval>"`.
@@ -202,6 +206,13 @@ ALLOWED_DOMAIN_SCHEMAS: tuple[str, ...] = (
     "execution",
 )
 DEFAULT_WORKER_GRANT_SCHEMAS: tuple[str, ...] = ("learning",)
+
+# Card #990 (W4 fail-closed guard): Exact W4 detection markers aligned with
+# PR #976 (`apply_formal_sql.py` / `grants_stage1.sql` / `roles_w4.sql` / `grants_w4.sql`).
+W4_LEDGER_SCHEMA = "sv_mirror"
+W4_LEDGER_TABLE = "applied_sql_v1"
+W4_LEDGER_FILENAMES: tuple[str, ...] = ("roles_w4.sql", "grants_w4.sql")
+W4_EXCLUSIVE_ROLES: tuple[str, ...] = ("sv_gateway", "sv_m1c_ops")
 
 DEFAULT_HYPERDRIVE_POOL = 40  # sv_trade (25) + sv_worker_bg (15)
 DEFAULT_CONTROLLER_CONNS = 20  # sv_controller (20)
@@ -1129,6 +1140,201 @@ def _q_ident(ident: str) -> str:
     return f'"{ident}"'
 
 
+def build_w4_guard_sql() -> str:
+    """Return a fail-closed PostgreSQL `DO $$ ... END $$;` W4 guard block (Card #990).
+
+    Mirrors PR #976 (`grants_stage1.sql` / `apply_formal_sql.py`): aborts with
+    `RAISE EXCEPTION` if `sv_mirror.applied_sql_v1` records `roles_w4.sql` or
+    `grants_w4.sql`, OR if `pg_roles` contains W4-exclusive roles (`sv_gateway`
+    or `sv_m1c_ops`). Safe to run before Stage 1 `prepare` SQL or manually piped SQL.
+    """
+    return (
+        "DO $$\n"
+        "DECLARE\n"
+        "  v_ledger_hits text;\n"
+        "  v_w4_roles text;\n"
+        "BEGIN\n"
+        "  IF to_regclass('sv_mirror.applied_sql_v1') IS NOT NULL THEN\n"
+        "    SELECT string_agg(filename, ', ' ORDER BY filename)\n"
+        "      INTO v_ledger_hits\n"
+        "      FROM sv_mirror.applied_sql_v1\n"
+        "     WHERE filename IN ('roles_w4.sql', 'grants_w4.sql');\n"
+        "    IF v_ledger_hits IS NOT NULL THEN\n"
+        "      RAISE EXCEPTION 'REFUSED (W4 guard): % already recorded in sv_mirror.applied_sql_v1; "
+        "worker_path.py prepare is forbidden after W4', v_ledger_hits;\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        "  SELECT string_agg(rolname, ', ' ORDER BY rolname)\n"
+        "    INTO v_w4_roles\n"
+        "    FROM pg_roles\n"
+        "   WHERE rolname IN ('sv_gateway', 'sv_m1c_ops');\n"
+        "  IF v_w4_roles IS NOT NULL THEN\n"
+        "    RAISE EXCEPTION 'REFUSED (W4 guard): W4 role(s) (%) present in pg_roles; "
+        "worker_path.py prepare is forbidden after W4', v_w4_roles;\n"
+        "  END IF;\n"
+        "END\n"
+        "$$;"
+    )
+
+
+def detect_w4_active(cur: Any) -> dict[str, Any]:
+    """Fail-closed W4 detection aligned with PR #976 (`apply_formal_sql.py` / `grants_stage1.sql`).
+
+    Checks BOTH independent W4 markers:
+      1. `sv_mirror.applied_sql_v1` (when present) contains `roles_w4.sql` or `grants_w4.sql`.
+      2. `pg_roles` contains W4-exclusive roles (`sv_gateway`, `sv_m1c_ops`).
+
+    Fail-closed: ANY SQL/cursor error or malformed result raises `WorkerPathError`
+    (`exit_code=EXIT_REFUSED`, `error_class='w4_guard_check_failed'`) so `prepare`
+    can never fall through to `ALTER ROLE` / `REVOKE` / `GRANT` on an uncertain database.
+    """
+    try:
+        cur.execute(
+            "SELECT EXISTS ("
+            "  SELECT 1 FROM information_schema.tables "
+            "  WHERE table_schema = %s AND table_name = %s"
+            ")",
+            (W4_LEDGER_SCHEMA, W4_LEDGER_TABLE),
+        )
+        tbl_row = cur.fetchone()
+        if tbl_row is None or len(tbl_row) < 1:
+            raise WorkerPathError(
+                "REFUSED (W4 guard): malformed response checking sv_mirror.applied_sql_v1 existence; failing closed",
+                exit_code=EXIT_REFUSED,
+                error_class="w4_guard_check_failed",
+            )
+        ledger_markers: list[str] = []
+        if bool(tbl_row[0]):
+            cur.execute(
+                f"SELECT filename FROM {_q_ident(W4_LEDGER_SCHEMA)}.{_q_ident(W4_LEDGER_TABLE)} "
+                "WHERE filename IN (%s, %s) ORDER BY filename",
+                W4_LEDGER_FILENAMES,
+            )
+            lrows = cur.fetchall()
+            if lrows is None:
+                raise WorkerPathError(
+                    "REFUSED (W4 guard): malformed response reading sv_mirror.applied_sql_v1; failing closed",
+                    exit_code=EXIT_REFUSED,
+                    error_class="w4_guard_check_failed",
+                )
+            ledger_markers = [str(r[0]) for r in lrows]
+
+        cur.execute(
+            "SELECT rolname FROM pg_roles WHERE rolname IN (%s, %s) ORDER BY rolname",
+            W4_EXCLUSIVE_ROLES,
+        )
+        rrows = cur.fetchall()
+        if rrows is None:
+            raise WorkerPathError(
+                "REFUSED (W4 guard): malformed response reading W4 roles from pg_roles; failing closed",
+                exit_code=EXIT_REFUSED,
+                error_class="w4_guard_check_failed",
+            )
+        w4_roles = [str(r[0]) for r in rrows]
+    except WorkerPathError:
+        raise
+    except Exception as exc:
+        sqlstate = getattr(exc, "sqlstate", None)
+        diag = f"error_class={type(exc).__name__}" + (f" sqlstate={sqlstate}" if sqlstate else "")
+        raise WorkerPathError(
+            f"REFUSED (W4 guard): failed to verify W4 state ({diag}); "
+            "failing closed to protect W4 grants and connection limits",
+            exit_code=EXIT_REFUSED,
+            error_class="w4_guard_check_failed",
+            sqlstate=sqlstate,
+        ) from None
+
+    return {
+        "w4_active": bool(ledger_markers or w4_roles),
+        "ledger_markers": ledger_markers,
+        "w4_roles": w4_roles,
+    }
+
+
+def assert_w4_not_active(cur: Any) -> dict[str, Any]:
+    """Fail-closed guard refusing Stage 1 `worker_path.py prepare` whenever W4 is active."""
+    detection = detect_w4_active(cur)
+    if detection["w4_active"]:
+        reasons: list[str] = []
+        if detection["ledger_markers"]:
+            reasons.append(f"sv_mirror.applied_sql_v1 contains {detection['ledger_markers']}")
+        if detection["w4_roles"]:
+            reasons.append(f"pg_roles contains W4 roles {detection['w4_roles']}")
+        detail = "; ".join(reasons)
+        raise WorkerPathError(
+            f"REFUSED (W4 guard): W4 least-privilege roles/grants are active ({detail}); "
+            "`worker_path.py prepare` must NEVER run after W4 because it would overwrite `sv_trade` "
+            "CONNECTION LIMIT to 25, revoke `paper`/`market`/`ops`/`core`/`research`/`execution` grants, "
+            "and grant whole-schema `learning` writes. If W4 grants need reapplying, use "
+            "`apply_formal_sql.py apply --stage w4 --reapply grants_w4.sql --execute` followed by "
+            "`apply_formal_sql.py readback --stage w4`.",
+            exit_code=EXIT_REFUSED,
+            error_class="w4_active_prepare_refused",
+        )
+    return detection
+
+
+def build_prepare_role_sql_statements(
+    *,
+    worker_role: str,
+    conn_limit: int,
+    scram_verifier: str,
+    cur_db: str,
+    cur_owner: str,
+    grant_schemas: Sequence[str],
+    has_sv_compat: bool = True,
+    existing_other_schemas: Sequence[str] = (),
+) -> list[Any]:
+    """Build ordered SQL statements for Stage 1 `prepare`, prefixed with the SQL-level W4 guard."""
+    q_role = _q_ident(worker_role)
+    q_db = _q_ident(cur_db)
+    q_owner = _q_ident(cur_owner)
+    stmts: list[Any] = [
+        build_w4_guard_sql(),
+        build_alter_role_login_sql(worker_role, int(conn_limit), scram_verifier),
+        f"REVOKE ALL ON DATABASE {q_db} FROM PUBLIC",
+        f"REVOKE ALL ON DATABASE {q_db} FROM {q_role}",
+        f"GRANT CONNECT ON DATABASE {q_db} TO {q_role}",
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+    ]
+    for sc in grant_schemas:
+        q_sc = _q_ident(sc)
+        stmts.extend(
+            [
+                f"REVOKE ALL ON SCHEMA {q_sc} FROM PUBLIC",
+                f"REVOKE ALL ON SCHEMA {q_sc} FROM {q_role}",
+                f"GRANT USAGE ON SCHEMA {q_sc} TO {q_role}",
+                f"REVOKE ALL ON ALL TABLES IN SCHEMA {q_sc} FROM {q_role}",
+                f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {q_sc} TO {q_role}",
+                f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA {q_sc} FROM {q_role}",
+                f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {q_sc} TO {q_role}",
+                f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} REVOKE ALL ON TABLES FROM {q_role}",
+                f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {q_role}",
+                f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} GRANT USAGE, SELECT ON SEQUENCES TO {q_role}",
+            ]
+        )
+    if has_sv_compat:
+        stmts.extend(
+            [
+                f"REVOKE ALL ON SCHEMA sv_compat FROM {q_role}",
+                f"GRANT USAGE ON SCHEMA sv_compat TO {q_role}",
+                f"GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA sv_compat TO {q_role}",
+            ]
+        )
+    for other_sc in existing_other_schemas:
+        if other_sc in grant_schemas:
+            continue
+        q_other = _q_ident(other_sc)
+        stmts.extend(
+            [
+                f"REVOKE ALL ON ALL TABLES IN SCHEMA {q_other} FROM {q_role}",
+                f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA {q_other} FROM {q_role}",
+                f"REVOKE ALL ON SCHEMA {q_other} FROM {q_role}",
+            ]
+        )
+    return stmts
+
+
 def apply_worker_role_login_and_grants(
     conn: Any,
     *,
@@ -1150,6 +1356,9 @@ def apply_worker_role_login_and_grants(
     vault.add(scram_verifier)
 
     with conn.cursor() as cur:
+        # Card #990: Fail-closed W4 check MUST run before ANY role/grant/connection-limit mutation.
+        assert_w4_not_active(cur)
+
         cur.execute("SELECT current_database(), current_user, current_setting('max_connections')::int")
         row = cur.fetchone()
         if not row:
@@ -1211,48 +1420,44 @@ def apply_worker_role_login_and_grants(
                 exit_code=EXIT_REFUSED,
             )
 
-        q_role = _q_ident(worker_role)
-        q_db = _q_ident(cur_db)
-        q_owner = _q_ident(cur_owner)
-
-        cur.execute(build_alter_role_login_sql(worker_role, int(role_spec["conn_limit"]), scram_verifier))
-
-        cur.execute(f"REVOKE ALL ON DATABASE {q_db} FROM PUBLIC")
-        cur.execute(f"REVOKE ALL ON DATABASE {q_db} FROM {q_role}")
-        cur.execute(f"GRANT CONNECT ON DATABASE {q_db} TO {q_role}")
-        cur.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
-
         for sc in schemas:
-            q_sc = _q_ident(sc)
             cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (sc,))
             if cur.fetchone() is None:
                 raise WorkerPathError(f"REFUSED: target grant schema {sc!r} does not exist in database", exit_code=EXIT_REFUSED)
-            cur.execute(f"REVOKE ALL ON SCHEMA {q_sc} FROM PUBLIC")
-            cur.execute(f"REVOKE ALL ON SCHEMA {q_sc} FROM {q_role}")
-            cur.execute(f"GRANT USAGE ON SCHEMA {q_sc} TO {q_role}")
-            cur.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA {q_sc} FROM {q_role}")
-            cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {q_sc} TO {q_role}")
-            cur.execute(f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA {q_sc} FROM {q_role}")
-            cur.execute(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {q_sc} TO {q_role}")
-            cur.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} REVOKE ALL ON TABLES FROM {q_role}")
-            cur.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {q_role}")
-            cur.execute(f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_owner} IN SCHEMA {q_sc} GRANT USAGE, SELECT ON SEQUENCES TO {q_role}")
 
         cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'sv_compat'")
-        if cur.fetchone() is not None:
-            cur.execute(f"REVOKE ALL ON SCHEMA sv_compat FROM {q_role}")
-            cur.execute(f"GRANT USAGE ON SCHEMA sv_compat TO {q_role}")
-            cur.execute(f"GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA sv_compat TO {q_role}")
+        has_sv_compat = cur.fetchone() is not None
 
+        existing_other_schemas: list[str] = []
         for other_sc in ALLOWED_DOMAIN_SCHEMAS:
             if other_sc in schemas:
                 continue
             cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (other_sc,))
             if cur.fetchone() is not None:
-                q_other = _q_ident(other_sc)
-                cur.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA {q_other} FROM {q_role}")
-                cur.execute(f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA {q_other} FROM {q_role}")
-                cur.execute(f"REVOKE ALL ON SCHEMA {q_other} FROM {q_role}")
+                existing_other_schemas.append(other_sc)
+
+        stmts = build_prepare_role_sql_statements(
+            worker_role=worker_role,
+            conn_limit=int(role_spec["conn_limit"]),
+            scram_verifier=scram_verifier,
+            cur_db=cur_db,
+            cur_owner=cur_owner,
+            grant_schemas=schemas,
+            has_sv_compat=has_sv_compat,
+            existing_other_schemas=existing_other_schemas,
+        )
+        for idx, stmt in enumerate(stmts):
+            try:
+                cur.execute(stmt)
+            except Exception as exc:
+                if idx == 0 and "REFUSED (W4 guard)" in str(exc):
+                    raise WorkerPathError(
+                        sanitize_output_text(str(exc), vault.values()),
+                        exit_code=EXIT_REFUSED,
+                        error_class="w4_active_prepare_refused",
+                        sqlstate=getattr(exc, "sqlstate", None),
+                    ) from None
+                raise
 
         cur.execute(
             "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolconnlimit FROM pg_roles WHERE rolname = %s",
@@ -3050,7 +3255,6 @@ def cmd_prepare(
         "pending_cf_cert_deletions": carried_pending,
         "pending_cloudsql_cert_revocations": carried_revocations,
     }
-    _save_receipt_if_path(receipt_path, state_receipt, v)
 
     conn_cm = rt.pg_connect_fn(pg_spec) if rt.pg_connect_fn is not None else pg_spec.open_connection(autocommit=False)
     with conn_cm as conn:

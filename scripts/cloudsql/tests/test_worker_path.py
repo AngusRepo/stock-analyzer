@@ -669,7 +669,38 @@ class _FakePgCursor:
         sql = str(sql_obj)
         self._conn.executed_sql.append((sql, params))
         s = sql.strip()
-        if "SHOW max_connections" in s or "current_setting('max_connections')" in s:
+        if s.startswith("DO $$") and "REFUSED (W4 guard)" in s:
+            self._conn.w4_guard_sql_executed = True
+            ledger_hits = sorted(self._conn.applied_sql_v1 & set(wp.W4_LEDGER_FILENAMES)) if self._conn.applied_sql_v1_exists else []
+            if ledger_hits:
+                raise RuntimeError(
+                    f"REFUSED (W4 guard): {', '.join(ledger_hits)} already recorded in sv_mirror.applied_sql_v1; "
+                    "worker_path.py prepare is forbidden after W4"
+                )
+            role_hits = sorted(set(self._conn.roles.keys()) & set(wp.W4_EXCLUSIVE_ROLES))
+            if role_hits:
+                raise RuntimeError(
+                    f"REFUSED (W4 guard): W4 role(s) ({', '.join(role_hits)}) present in pg_roles; "
+                    "worker_path.py prepare is forbidden after W4"
+                )
+        elif "FROM information_schema.tables" in s and "table_schema" in s:
+            if self._conn.w4_check_error is not None:
+                raise self._conn.w4_check_error
+            if self._conn.w4_check_malformed:
+                self._next_row = None
+            else:
+                self._next_row = (bool(self._conn.applied_sql_v1_exists),)
+        elif "applied_sql_v1" in s and "WHERE filename IN" in s:
+            if self._conn.w4_check_error is not None:
+                raise self._conn.w4_check_error
+            wanted = set(params or ())
+            self._next_rows = [(f,) for f in sorted(self._conn.applied_sql_v1 & wanted)]
+        elif "SELECT rolname FROM pg_roles WHERE rolname IN" in s:
+            if self._conn.w4_check_error is not None:
+                raise self._conn.w4_check_error
+            wanted = set(params or ())
+            self._next_rows = [(r,) for r in sorted(set(self._conn.roles.keys()) & wanted)]
+        elif "SHOW max_connections" in s or "current_setting('max_connections')" in s:
             self._next_row = (wp.FORMAL_DB, "postgres", self._conn.max_connections)
         elif "FROM pg_roles WHERE rolname" in s and "rolcanlogin" not in s:
             role = str(params[0])
@@ -729,6 +760,11 @@ class _FakePgConnection:
         self.executed_sql: list[tuple[str, Any]] = []
         self.current_role = "postgres"
         self.committed = False
+        self.applied_sql_v1_exists: bool = False
+        self.applied_sql_v1: set[str] = set()
+        self.w4_check_error: Exception | None = None
+        self.w4_check_malformed: bool = False
+        self.w4_guard_sql_executed: bool = False
 
     def __enter__(self) -> _FakePgConnection:
         return self
@@ -2455,6 +2491,207 @@ class TestCrR3Regressions(_OfflineTestCase):
             self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
             self.assertEqual(cs.calls, [])
             self.assertEqual(cf.requests, [])
+
+
+# ---------------------------------------------------------------------------
+# 10. Card #990: Fail-Closed W4 Guard for `worker_path.py prepare`
+# ---------------------------------------------------------------------------
+class TestCard990W4FailClosedGuard(_OfflineTestCase):
+    def _run_prepare_cli(
+        self,
+        pg_conn: _FakePgConnection,
+        *,
+        worker_role: str = "sv_trade",
+        receipt_path: Path | None = None,
+    ) -> tuple[int, str, str, _FakeCloudSqlEnv, _FakeCloudflareApi]:
+        cs = _FakeCloudSqlEnv()
+        cf = _FakeCloudflareApi(cs)
+        rt = _make_runtime(cs, cf, pg_conn)
+        env = _clean_env(CLOUDFLARE_ACCOUNT_ID=CANARY_CF_ACCOUNT, CLOUDFLARE_API_TOKEN=CANARY_CF_TOKEN)
+        argv = ["prepare", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--worker-role", worker_role]
+        if receipt_path is not None:
+            argv.extend(["--receipt", str(receipt_path)])
+        so, se = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+            rc = wp.main(argv, runtime=rt, env=env)
+        return rc, so.getvalue(), se.getvalue(), cs, cf
+
+    def test_pre_w4_stage1_ledger_only_allows_prepare_and_executes_sql_guard_before_alter_role(self) -> None:
+        pg_conn = _FakePgConnection(max_connections=200)
+        pg_conn.applied_sql_v1_exists = True
+        pg_conn.applied_sql_v1 = {"roles.sql", "pg_mirror_schema.sql", "grants_stage1.sql"}
+        with tempfile.TemporaryDirectory() as td:
+            rcpt = Path(td) / "prep.json"
+            rc, out, err, cs, cf = self._run_prepare_cli(pg_conn, receipt_path=rcpt)
+            self.assertEqual(rc, wp.EXIT_OK, err)
+            self.assertTrue(pg_conn.committed)
+            self.assertTrue(pg_conn.w4_guard_sql_executed)
+            self.assertEqual(len(cs.certs), 1)
+            self.assertEqual(len(cf.mtls_certs), 2)
+            self.assertTrue(rcpt.is_file())
+            sql_texts = [sql for sql, _ in pg_conn.executed_sql]
+            guard_idx = next(i for i, s in enumerate(sql_texts) if s.strip().startswith("DO $$") and "REFUSED (W4 guard)" in s)
+            alter_idx = next(i for i, s in enumerate(sql_texts) if "ALTER ROLE" in s and "WITH LOGIN" in s)
+            self.assertLess(guard_idx, alter_idx, "SQL-level DO $$ W4 guard MUST execute before ALTER ROLE")
+            _assert_no_canary_leaks(self, [out, err, rcpt.read_text(encoding="utf-8")])
+
+    def test_w4_ledger_trigger_refuses_prepare_independently_for_roles_w4_and_grants_w4(self) -> None:
+        for fname in ("roles_w4.sql", "grants_w4.sql"):
+            for role in ("sv_trade", "sv_worker_bg"):
+                with self.subTest(ledger_file=fname, worker_role=role):
+                    pg_conn = _FakePgConnection(max_connections=200)
+                    pg_conn.applied_sql_v1_exists = True
+                    pg_conn.applied_sql_v1 = {"grants_stage1.sql", fname}
+                    with tempfile.TemporaryDirectory() as td:
+                        rcpt = Path(td) / "prep.json"
+                        rc, out, err, cs, cf = self._run_prepare_cli(pg_conn, worker_role=role, receipt_path=rcpt)
+                        self.assertEqual(rc, wp.EXIT_REFUSED, f"expected EXIT_REFUSED for {fname}: {err}")
+                        self.assertIn("REFUSED (W4 guard)", err)
+                        self.assertIn(fname, err)
+                        self.assertIn("grants_w4.sql", err)
+                        self.assertIn("readback", err)
+                        self.assertFalse(pg_conn.committed)
+                        self.assertFalse(any("ALTER ROLE" in s or "REVOKE " in s or "GRANT " in s for s, _ in pg_conn.executed_sql))
+                        self.assertEqual(cs.certs, {}, "0 Cloud SQL certs must be issued when W4 guard refuses")
+                        self.assertEqual(cf.mtls_certs, {}, "0 Cloudflare certs must be uploaded when W4 guard refuses")
+                        self.assertFalse(rcpt.exists(), "0 receipt file must be written when W4 guard refuses")
+                        _assert_no_canary_leaks(self, [out, err])
+
+    def test_w4_role_trigger_refuses_prepare_independently_without_ledger(self) -> None:
+        for w4_role in ("sv_gateway", "sv_m1c_ops"):
+            with self.subTest(w4_role=w4_role):
+                pg_conn = _FakePgConnection(max_connections=200)
+                pg_conn.applied_sql_v1_exists = False
+                pg_conn.roles[w4_role] = (w4_role, False, False, False, False)
+                with tempfile.TemporaryDirectory() as td:
+                    rcpt = Path(td) / "prep.json"
+                    rc, out, err, cs, cf = self._run_prepare_cli(pg_conn, receipt_path=rcpt)
+                    self.assertEqual(rc, wp.EXIT_REFUSED, f"expected EXIT_REFUSED for role {w4_role}: {err}")
+                    self.assertIn("REFUSED (W4 guard)", err)
+                    self.assertIn(w4_role, err)
+                    self.assertFalse(pg_conn.committed)
+                    self.assertFalse(any("ALTER ROLE" in s or "REVOKE " in s or "GRANT " in s for s, _ in pg_conn.executed_sql))
+                    self.assertEqual(cs.certs, {})
+                    self.assertEqual(cf.mtls_certs, {})
+                    self.assertFalse(rcpt.exists())
+                    _assert_no_canary_leaks(self, [out, err])
+
+    def test_w4_guard_fails_closed_on_query_error_or_malformed_row_and_redacts_secrets(self) -> None:
+        # Case 1: query raises exception containing a canary password -> refused, zero mutations, zero leaks
+        pg_err = _FakePgConnection(max_connections=200)
+        pg_err.w4_check_error = RuntimeError(f"permission denied for table applied_sql_v1 secret={CANARY_WORKER_PASS}")
+        with tempfile.TemporaryDirectory() as td:
+            rcpt = Path(td) / "prep.json"
+            rc, out, err, cs, cf = self._run_prepare_cli(pg_err, receipt_path=rcpt)
+            self.assertEqual(rc, wp.EXIT_REFUSED)
+            self.assertIn("REFUSED (W4 guard)", err)
+            self.assertIn("failing closed", err)
+            self.assertFalse(pg_err.committed)
+            self.assertFalse(any("ALTER ROLE" in s or "REVOKE " in s or "GRANT " in s for s, _ in pg_err.executed_sql))
+            self.assertEqual(cs.certs, {})
+            self.assertEqual(cf.mtls_certs, {})
+            self.assertFalse(rcpt.exists())
+            _assert_no_canary_leaks(self, [out, err])
+
+        # Case 2: malformed (None) row -> fails closed
+        pg_none = _FakePgConnection(max_connections=200)
+        pg_none.w4_check_malformed = True
+        with self.assertRaises(wp.WorkerPathError) as ctx:
+            wp.apply_worker_role_login_and_grants(
+                pg_none,
+                worker_role="sv_trade",
+                worker_password=CANARY_WORKER_PASS,
+                vault=wp.SecretVault([CANARY_WORKER_PASS]),
+            )
+        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+        self.assertEqual(ctx.exception.error_class, "w4_guard_check_failed")
+        self.assertFalse(pg_none.committed)
+
+    def test_generated_prepare_sql_begins_with_do_w4_guard_and_aborts_even_if_python_check_bypassed(self) -> None:
+        scram = wp.compute_scram_sha256_verifier(CANARY_WORKER_PASS, "sv_trade")
+        stmts = wp.build_prepare_role_sql_statements(
+            worker_role="sv_trade",
+            conn_limit=25,
+            scram_verifier=scram,
+            cur_db=wp.FORMAL_DB,
+            cur_owner="postgres",
+            grant_schemas=("learning",),
+            has_sv_compat=True,
+            existing_other_schemas=("market", "paper", "ops", "core"),
+        )
+        self.assertGreater(len(stmts), 5)
+        self.assertTrue(str(stmts[0]).startswith("DO $$"))
+        for token in ("sv_mirror.applied_sql_v1", "roles_w4.sql", "grants_w4.sql", "sv_gateway", "sv_m1c_ops", "RAISE EXCEPTION"):
+            self.assertIn(token, str(stmts[0]))
+        self.assertIn("ALTER ROLE", str(stmts[1]))
+        self.assertNotIn("DO $$", str(stmts[1]))
+
+        # Defense-in-depth: even if Python assert_w4_not_active is bypassed (e.g. race condition),
+        # SQL-level DO $$ guard STILL refuses BEFORE ALTER ROLE executes!
+        pg_race = _FakePgConnection(max_connections=200)
+        pg_race.roles["sv_gateway"] = ("sv_gateway", False, False, False, False)
+        with mock.patch.object(wp, "assert_w4_not_active", return_value={"w4_active": False}):
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                wp.apply_worker_role_login_and_grants(
+                    pg_race,
+                    worker_role="sv_trade",
+                    worker_password=CANARY_WORKER_PASS,
+                    vault=wp.SecretVault([CANARY_WORKER_PASS]),
+                )
+        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+        self.assertEqual(ctx.exception.error_class, "w4_active_prepare_refused")
+        self.assertTrue(pg_race.w4_guard_sql_executed)
+        self.assertFalse(any("ALTER ROLE" in s for s, _ in pg_race.executed_sql))
+        self.assertFalse(pg_race.committed)
+
+    def test_mutation_m20_w4_query_error_fail_closed_turns_red(self) -> None:
+        """Mutation proof: if detect_w4_active swallowed query errors and returned w4_active=False, test turns RED!"""
+        def _assert_fails_closed() -> None:
+            pg = _FakePgConnection(max_connections=200)
+            pg.w4_check_error = RuntimeError("simulated transient DB error during W4 check")
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                wp.apply_worker_role_login_and_grants(
+                    pg,
+                    worker_role="sv_trade",
+                    worker_password=CANARY_WORKER_PASS,
+                    vault=wp.SecretVault([CANARY_WORKER_PASS]),
+                )
+            self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+            self.assertEqual(ctx.exception.error_class, "w4_guard_check_failed")
+            self.assertFalse(pg.committed)
+
+        _assert_fails_closed()
+
+        # Mutated fail-open detector that swallows query errors -> assertion MUST turn RED!
+        def _mutated_fail_open_detect(_cur: Any) -> dict[str, Any]:
+            return {"w4_active": False, "ledger_markers": [], "w4_roles": []}
+
+        with mock.patch.object(wp, "detect_w4_active", _mutated_fail_open_detect):
+            with self.assertRaises(AssertionError):
+                _assert_fails_closed()
+
+    def test_mutation_m21_w4_active_prepare_refusal_turns_red(self) -> None:
+        """Mutation proof: weakening both Python + SQL W4 guards allows prepare on W4 DB -> turns RED!"""
+        def _assert_refuses_w4() -> None:
+            pg = _FakePgConnection(max_connections=200)
+            pg.applied_sql_v1_exists = True
+            pg.applied_sql_v1 = {"grants_w4.sql"}
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                wp.apply_worker_role_login_and_grants(
+                    pg,
+                    worker_role="sv_trade",
+                    worker_password=CANARY_WORKER_PASS,
+                    vault=wp.SecretVault([CANARY_WORKER_PASS]),
+                )
+            self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+            self.assertFalse(pg.committed)
+
+        _assert_refuses_w4()
+
+        with mock.patch.object(wp, "assert_w4_not_active", return_value={"w4_active": False}), \
+             mock.patch.object(wp, "build_w4_guard_sql", return_value="SELECT 1"):
+            with self.assertRaises(AssertionError):
+                _assert_refuses_w4()
 
 
 if __name__ == "__main__":

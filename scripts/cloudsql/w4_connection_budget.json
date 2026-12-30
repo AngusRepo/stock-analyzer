@@ -1,0 +1,340 @@
+{
+  "cloud_run_jobs": [
+    {
+      "entrypoint": "ml-controller/pipeline_job_main.py",
+      "job_name": "pipeline-v2",
+      "peak_overlap_group": "evening_chain",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/verify_job_main.py",
+      "job_name": "verify-v2",
+      "peak_overlap_group": "postclose_verify",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/screener_job_main.py -> worker/src/node-runner/screenerJobMain.ts (localhost Python proxy)",
+      "job_name": "screener-v2",
+      "peak_overlap_group": "evening_chain",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/s12_structure_job_main.py -> worker/src/node-runner/s12StructureBatchJobMain.ts (localhost Python proxy)",
+      "job_name": "s12-structure-batch",
+      "peak_overlap_group": "evening_chain",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/optuna_job_main.py",
+      "job_name": "optuna-research-sweep",
+      "peak_overlap_group": "weekend_research",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/routers/backtest.py (Cloud Run Job mode)",
+      "job_name": "weekly-backtest-research",
+      "peak_overlap_group": "weekend_research",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/strategy_mining_job_main.py",
+      "job_name": "strategy-mining-research",
+      "peak_overlap_group": "monthly_saturday",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/oof_materialize_job_main.py",
+      "job_name": "active8-oof-materialize",
+      "peak_overlap_group": "monthly_sunday",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/scripts/l4_distribution_refresh_job.py",
+      "job_name": "l4-distribution-refresh",
+      "peak_overlap_group": "weekly_calibration",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    },
+    {
+      "entrypoint": "ml-controller/dataset_snapshot_job_main.py",
+      "job_name": "dataset-snapshot-export",
+      "peak_overlap_group": "postclose_verify",
+      "pg_role": "sv_controller",
+      "pool_max_per_process": 4
+    }
+  ],
+  "instance": {
+    "cloudsql_system_reserved_connections": 15,
+    "db_max_connections": 200,
+    "effective_usable_max_connections": 185,
+    "engine": "Cloud SQL for PostgreSQL 16 Enterprise",
+    "max_connections_formula": "Cloud SQL for PostgreSQL memory-tiered default: <1.8 GiB => 25, 1.8-3.7 GiB => 50, 3.75 GiB => 100, 7.5-8 GiB (db-custom-2-8192 = 8,192 MiB) => 200, 15-16 GiB => 400, 30-32 GiB => 500.",
+    "memory_mib": 8192,
+    "region": "asia-east1",
+    "tier": "db-custom-2-8192",
+    "vcpu": 2
+  },
+  "login_role_profiles": [
+    {
+      "auth_mode": "hyperdrive_direct_or_member",
+      "connection_limit": 40,
+      "default_transaction_read_only": "off",
+      "group_role": "sv_trade",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "5s",
+      "notes": "stockvision-worker single Hyperdrive login (sv_trade directly via worker_path.py, or dedicated member login).",
+      "placeholder_var": "trade_login",
+      "profile": "trade",
+      "sa_prefix": null,
+      "search_path": "sv_compat, pg_catalog",
+      "statement_timeout": "60s"
+    },
+    {
+      "auth_mode": "hyperdrive_direct_or_member",
+      "connection_limit": 5,
+      "default_transaction_read_only": "on",
+      "group_role": "sv_readonly",
+      "idle_in_transaction_session_timeout": "30s",
+      "lock_timeout": "2s",
+      "notes": "stockvision-monitoring Worker read-only Hyperdrive login (default_transaction_read_only=on).",
+      "placeholder_var": "readonly_login",
+      "profile": "monitoring_readonly",
+      "sa_prefix": null,
+      "search_path": "sv_compat, pg_catalog",
+      "statement_timeout": "10s"
+    },
+    {
+      "auth_mode": "cloud_sql_iam",
+      "connection_limit": 22,
+      "default_transaction_read_only": "off",
+      "group_role": "sv_controller",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "10s",
+      "notes": "ml-controller Cloud Run service IAM login (max 5 instances x 4 = 20 + 2 headroom; controller 22 + pipeline 18 = 40).",
+      "placeholder_var": "controller_login",
+      "profile": "controller",
+      "sa_prefix": "stockvision-ml-controller",
+      "search_path": "sv_compat, pg_catalog",
+      "statement_timeout": "120s"
+    },
+    {
+      "auth_mode": "cloud_sql_iam",
+      "connection_limit": 18,
+      "default_transaction_read_only": "off",
+      "group_role": "sv_controller",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "10s",
+      "notes": "10 Cloud Run Jobs IAM login (max 4 overlapping Jobs x 4 = 16 + 2 headroom; controller 22 + pipeline 18 = 40).",
+      "placeholder_var": "pipeline_login",
+      "profile": "pipeline",
+      "sa_prefix": "stockvision-pipeline",
+      "search_path": "sv_compat, pg_catalog",
+      "statement_timeout": "120s"
+    },
+    {
+      "auth_mode": "cloud_sql_iam",
+      "connection_limit": 4,
+      "default_transaction_read_only": "off",
+      "group_role": "sv_gateway",
+      "idle_in_transaction_session_timeout": "15s",
+      "lock_timeout": "2s",
+      "notes": "stockvision-execution-gateway Cloud Run singleton IAM login (strictly 3 execution.broker_execution_* tables).",
+      "placeholder_var": "gateway_login",
+      "profile": "gateway",
+      "sa_prefix": "stockvision-execution-gateway",
+      "search_path": "execution, sv_compat, pg_catalog",
+      "statement_timeout": "5s"
+    },
+    {
+      "auth_mode": "operator_login",
+      "connection_limit": 6,
+      "default_transaction_read_only": "off",
+      "group_role": "sv_m1c_ops",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "10s",
+      "notes": "M1-c operational backfill/parity/repair login (keeps routine scripts off postgres admin login).",
+      "placeholder_var": "m1c_ops_login",
+      "profile": "m1c_ops",
+      "sa_prefix": null,
+      "search_path": "sv_compat, pg_catalog",
+      "statement_timeout": "300s"
+    }
+  ],
+  "policy": {
+    "ceiling_pct": 70.0,
+    "ceiling_ratio": 0.7,
+    "max_allowed_connections_strict_lt": 140
+  },
+  "roles": [
+    {
+      "callers": [
+        "stockvision-worker (Single HYPERDRIVE binding per SPEC \u00a75.1 #1: union of foreground premarket/intraday trading, paper execution, risk audit, API/dashboard/auth routes + background evening chain, cron orchestrator, queue consumers, strategy-learning, admin config/write routes)"
+      ],
+      "category": "runtime_app",
+      "connection_limit": 40,
+      "default_transaction_read_only": "off",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "5s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 20.0,
+      "role": "sv_trade",
+      "sizing_rationale": "Unified stockvision-worker single-Hyperdrive budget (SPEC \u00a75.1 #1): foreground trading (25) + background evening chain/cron/queue fanout (15) merged into sv_trade = 40; statement_timeout=60s & lock_timeout=5s accommodate both cron/evening chain and withDomainTransaction (SPEC \u00a74 #2).",
+      "statement_timeout": "60s",
+      "status": "active"
+    },
+    {
+      "callers": [
+        "DORMANT (SPEC \u00a75.1 #1): privileges and 15-connection Worker budget folded into sv_trade; login disabled (NOLOGIN, CONNECTION LIMIT 0, 0 grants) until a future split card."
+      ],
+      "category": "runtime_dormant",
+      "connection_limit": 0,
+      "default_transaction_read_only": "off",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "5s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 0.0,
+      "role": "sv_worker_bg",
+      "sizing_rationale": "Dormant placeholder retained as NOLOGIN with CONNECTION LIMIT 0 and 0 grants so Stage 1 / Card #74 references do not break while preventing any login or double-counted connection allocation.",
+      "statement_timeout": "60s",
+      "status": "dormant"
+    },
+    {
+      "callers": [
+        "ml-controller Cloud Run service (controller IAM identity, psycopg_pool max_size=4/process)",
+        "10 Cloud Run Jobs (pipeline IAM identity: pipeline-v2, verify-v2, screener-v2, s12-structure-batch, optuna-research-sweep, weekly-backtest-research, strategy-mining-research, active8-oof-materialize, l4-distribution-refresh, dataset-snapshot-export; each max_size=4/process)"
+      ],
+      "category": "runtime_app",
+      "connection_limit": 40,
+      "default_transaction_read_only": "off",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "10s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 20.0,
+      "role": "sv_controller",
+      "sizing_rationale": "ml-controller max 5 instances (infra/gcp-runtime-scaling.json) x 4 = 20 + max 4 overlapping Cloud Run Jobs x 4 = 16 -> worst case 36, plus 4 headroom = 40.",
+      "statement_timeout": "120s",
+      "status": "active"
+    },
+    {
+      "callers": [
+        "stockvision-monitoring Worker (dedicated read-only Hyperdrive binding: worker/src/monitoring/*, strictly SELECT-only)",
+        "Grafana dashboards & ad-hoc read-only diagnostics"
+      ],
+      "category": "runtime_readonly",
+      "connection_limit": 5,
+      "default_transaction_read_only": "on",
+      "idle_in_transaction_session_timeout": "30s",
+      "lock_timeout": "2s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 2.5,
+      "role": "sv_readonly",
+      "sizing_rationale": "Low-concurrency monitoring health probes and dashboards; default_transaction_read_only=on + SELECT-only table grants enforce defense-in-depth B2 isolation.",
+      "statement_timeout": "10s",
+      "status": "active"
+    },
+    {
+      "callers": [
+        "stockvision-execution-gateway Cloud Run service (execution_gateway IAM identity, max=1, concurrency=1, workers=1)"
+      ],
+      "category": "runtime_execution",
+      "connection_limit": 4,
+      "default_transaction_read_only": "off",
+      "idle_in_transaction_session_timeout": "15s",
+      "lock_timeout": "2s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 2.0,
+      "role": "sv_gateway",
+      "sizing_rationale": "Singleton persistent gateway (max_instances=1, concurrency=1, 1 uvicorn worker): 1 HTTP submit/shadow + 1 broker event loop + 1 reconcile loop + 1 burst headroom = 4.",
+      "statement_timeout": "5s",
+      "status": "active"
+    },
+    {
+      "callers": [
+        "M1-c operational backfill, parity verification, R4 gate / trial preflight read-only collection (tools/live/*), and repair scripts (tools/*, scripts/backfill.ts, ml-controller/scripts/*, worker/scripts/*)"
+      ],
+      "category": "ops_tools",
+      "connection_limit": 6,
+      "default_transaction_read_only": "off",
+      "idle_in_transaction_session_timeout": "60s",
+      "lock_timeout": "10s",
+      "managed_by": "card-990",
+      "pct_of_db_max": 3.0,
+      "role": "sv_m1c_ops",
+      "sizing_rationale": "Up to 1-2 concurrent M1-c maintenance runs x 2-3 connections; keeps routine data tools off the postgres superuser/admin login.",
+      "statement_timeout": "300s",
+      "status": "active"
+    },
+    {
+      "callers": [
+        "GitHub Actions pg-migrate.yml (IAM login, SET ROLE sv_owner; Card #74 \u00a74)"
+      ],
+      "category": "cd_migrations",
+      "connection_limit": 2,
+      "default_transaction_read_only": null,
+      "idle_in_transaction_session_timeout": null,
+      "lock_timeout": null,
+      "managed_by": "card-74",
+      "pct_of_db_max": 1.0,
+      "role": "sv_cd_migrate",
+      "sizing_rationale": "Card #74 \u00a74 fixed cap = 2 (1 advisory-lock migration runner + 1 readback/retry slot). Not created by Card #990.",
+      "statement_timeout": null,
+      "status": "reserved"
+    },
+    {
+      "callers": [
+        "GitHub Actions pg-migrate.yml plan/check (IAM login, SELECT sv_mirror.applied_sql_v1 only; Card #74 \u00a74)"
+      ],
+      "category": "cd_migrations",
+      "connection_limit": 2,
+      "default_transaction_read_only": null,
+      "idle_in_transaction_session_timeout": null,
+      "lock_timeout": null,
+      "managed_by": "card-74",
+      "pct_of_db_max": 1.0,
+      "role": "sv_cd_check",
+      "sizing_rationale": "Card #74 \u00a74 fixed cap = 2 for read-only migration ledger verification. Not created by Card #990.",
+      "statement_timeout": null,
+      "status": "reserved"
+    },
+    {
+      "callers": [
+        "M1-c admin login (DDL bootstrap, role creation, incident break-glass; never used by CD or apps)"
+      ],
+      "category": "admin_reserve",
+      "connection_limit": 6,
+      "default_transaction_read_only": null,
+      "idle_in_transaction_session_timeout": null,
+      "lock_timeout": null,
+      "managed_by": "cloudsql-admin",
+      "pct_of_db_max": 3.0,
+      "role": "admin_emergency_reserve",
+      "sizing_rationale": "Explicit operator reserve for role/grant application, incident triage, and backup verification (in addition to PG superuser_reserved_connections).",
+      "statement_timeout": null,
+      "status": "reserved"
+    }
+  ],
+  "schema_version": "stockvision-cloudsql-w4-connection-budget-v2",
+  "spec_ref": "output/cloudsql-wiring-20261227/SPEC.md \u00a75 & \u00a75.1 (Card #990)",
+  "totals": {
+    "admin_emergency_reserved_connections": 6,
+    "card_74_cd_reserved_connections": 4,
+    "headroom_below_70pct_ceiling": 35,
+    "headroom_below_db_max_connections": 95,
+    "passes_70pct_ceiling": true,
+    "pct_of_db_max_connections": 52.5,
+    "pct_of_effective_usable_connections": 56.76,
+    "ratio_of_db_max_connections": 0.525,
+    "ratio_of_effective_usable_connections": 0.567568,
+    "runtime_app_roles_connections": 89,
+    "total_budgeted_connections": 105,
+    "w4_managed_roles_connections": 95
+  }
+}

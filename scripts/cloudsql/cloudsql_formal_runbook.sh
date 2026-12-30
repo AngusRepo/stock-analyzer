@@ -936,10 +936,10 @@ if len(auth_nets) != 0:
         "(W-2/S-C requires authorizedNetworks=[]; /32 and all public CIDRs are forbidden)"
     )
 
-conn_enf = str(ip_cfg.get("connectorEnforcement") or "").strip().upper()
+conn_enf = str(settings.get("connectorEnforcement") or "").strip().upper()
 if conn_enf != exp_connector_enforcement.upper():
     errors.append(
-        f"ipConfiguration.connectorEnforcement={conn_enf or 'UNSET'!r} != {exp_connector_enforcement!r} "
+        f"settings.connectorEnforcement={conn_enf or 'UNSET'!r} != {exp_connector_enforcement!r} "
         "(W-2/S-C requires connectorEnforcement=REQUIRED)"
     )
 
@@ -1119,7 +1119,7 @@ PY
     run_gcloud "${PATCH_ARGS[@]}"
 
     echo "[2/2] Reading back authorizedNetworks and connectorEnforcement..."
-    IP_CFG_JSON="$(run_gcloud sql instances describe "$INSTANCE" --format='json(settings.ipConfiguration)' --verbosity=error)"
+    IP_CFG_JSON="$(run_gcloud sql instances describe "$INSTANCE" --format='json(settings.ipConfiguration,settings.connectorEnforcement)' --verbosity=error)"
     IP_CFG_JSON="$IP_CFG_JSON" \
     REQUIRE_CONN_ENF="$ENFORCE_CONN_MODE" \
     EXP_CONN_ENF="$CONNECTOR_ENFORCEMENT" \
@@ -1131,7 +1131,8 @@ import sys
 require_conn_enf = os.environ.get("REQUIRE_CONN_ENF", "0") == "1"
 exp_conn_enf = os.environ.get("EXP_CONN_ENF", "REQUIRED").strip().upper()
 data = json.loads(os.environ.get("IP_CFG_JSON") or "{}")
-ip_cfg = (data.get("settings") or {}).get("ipConfiguration") or {}
+settings = data.get("settings") or {}
+ip_cfg = settings.get("ipConfiguration") or {}
 
 raw_nets = ip_cfg.get("authorizedNetworks")
 if raw_nets is None:
@@ -1142,7 +1143,7 @@ else:
     sys.stderr.write(f"AUTH_IP_READBACK_FAIL: unexpected authorizedNetworks type {type(raw_nets).__name__}\n")
     sys.exit(1)
 
-conn_enf = str(ip_cfg.get("connectorEnforcement") or "").strip().upper()
+conn_enf = str(settings.get("connectorEnforcement") or "").strip().upper()
 errors = []
 if len(nets) != 0:
     errors.append(f"expected authorizedNetworks=[], got count={len(nets)}")

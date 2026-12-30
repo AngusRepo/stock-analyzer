@@ -170,7 +170,6 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "market.other.ml_stock_prices_500_a",
         "market.other.ml_tech_indicators_500_a",
         "market.other.ml_chip_data_200",
-        "learning.other.ml_model_accuracy_30d",
         "core.other.ml_latest_market_risk_summary",
         "market.other.ml_stock_prices_500_b",
         "market.other.ml_tech_indicators_500_b",
@@ -194,8 +193,6 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "ops.other.system_logs_by_level",
         "learning.other.trade_perf_by_stock",
         "learning.other.trade_perf_summary",
-        "learning.other.model_accuracy_by_stock",
-        "learning.other.model_accuracy_summary",
         "core.other.notifications_unread_list",
         "core.other.notifications_unread_count",
         "core.other.notifications_mark_all_read",
@@ -1126,7 +1123,6 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
 
         self._run_case("learning.backtest.bulk_load_ensemble_signals", (10, 20))
         self._run_case("learning.l4_alpha_ev.oof_training_rows", ("coh_1", "coh_1", d0, d0, 100))
-        self._run_case("learning.other.ml_model_accuracy_30d", (10,), ordered=False)
         self._run_case(
             "learning.other.ml_insert_manual_prediction",
             (10, 0.71, '{"manual":true}', "buy", 1020.0, 970.0, 1090.0, 1140.0),
@@ -1137,8 +1133,6 @@ class TestP2MarketCoreBatch2ParityLive(unittest.TestCase):
         self._run_case("learning.other.ml_latest_ensemble_prediction", (10,))
         self._run_case("learning.other.trade_perf_by_stock", (10,))
         self._run_case("learning.other.trade_perf_summary")
-        self._run_case("learning.other.model_accuracy_by_stock", (10,))
-        self._run_case("learning.other.model_accuracy_summary")
         self._run_case("learning.other.system_latest_prediction_date")
         self._run_case("learning.other.strategy_matrix_hits", ("run_mat_1", "run_mat_1", "v4.2", "v4.3"))
         self._run_case("learning.other.selection_ref_candidate_count", ("run_mat_1", "v4.2", "v4.3"))

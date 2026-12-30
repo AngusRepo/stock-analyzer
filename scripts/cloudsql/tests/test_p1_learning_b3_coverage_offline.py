@@ -339,9 +339,9 @@ class TestP1LearningB3CoverageOffline(unittest.TestCase):
             for s in inv["statements"]
             if s["file"] in b3_set and s["statement_key"] not in B3_PRE_MIGRATED_P0_KEYS
         }
-        self.assertEqual(len(B3_ALL_FILES), 27)
+        self.assertEqual(len(B3_ALL_FILES), 28)
         self.assertEqual(len(EXCLUDED_NEW_GRANT_FILES), 0)
-        self.assertEqual(len(expected_keys), 167)
+        self.assertEqual(len(expected_keys), 175)
         self.assertEqual(set(self.catalog.keys()), expected_keys)
         self.assertEqual(DESIGN_CHANGE_REQUIRED_STATEMENTS, {})
 

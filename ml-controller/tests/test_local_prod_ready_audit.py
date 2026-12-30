@@ -706,24 +706,6 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
         'router = APIRouter(prefix="/l125")\n"/strategy_similarity_evidence"\nmodal_client.strategy_similarity_evidence\n"/hdbscan_research_audit"\nmutation_allowed\nproduction_decision_path\nresearch_shadow_only\n# fail closed\n',
     )
     _write(
-        tmp_path / "ml-controller/main.py",
-        "\n".join([
-            "_strategy_similarity_warmup_payload",
-            '"strategy_similarity_evidence": modal_client.strategy_similarity_evidence',
-            "kmedoids_pam_preflight_status",
-            "ml-service-modal-python",
-        ]),
-    )
-    _write(
-        tmp_path / "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
-        "\n".join([
-            "summarizeMlControllerWarmupTargets",
-            "strategy_similarity_evidence",
-            "kmedoids_pam_preflight_status",
-            "ML Controller warmup ${targets.ok ? 'ok' : 'degraded'}",
-        ]),
-    )
-    _write(
         tmp_path / "worker/src/lib/marketScreener.ts",
         "\n".join([
             "stage: 'l15_ml_slate_queue'",

@@ -760,7 +760,8 @@ test('E.9 parity: all holdings with live quotes produce bit-for-bit identical pl
     assert.deepEqual(evalEod.substituteValuations, [])
     assert.deepEqual(evalEod.missingValuationSymbols, [])
     assert.equal(evalEod.effectivePortfolioRisk.valuationSubstitutes, undefined)
-    assert.equal(evalEod.effectivePortfolioRisk.evidenceNotes, undefined)
+    // No active L4 plan in this fixture: Card #1013 A.3 records that the weakness order was used.
+    assert.deepEqual(evalEod.effectivePortfolioRisk.evidenceNotes, ['derisk_ordering:weakness_fallback'])
 
     // Full pollIntradayStopLoss parity check
     const res = (await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, RED_RISK))).result
@@ -779,7 +780,7 @@ test('E.9 parity: all holdings with live quotes produce bit-for-bit identical pl
     const intradayAudit = s.audits().find((a) => a.trigger_event === 'intraday_exit')!
     const parsedState = JSON.parse(intradayAudit.risk_state_json)
     assert.equal(parsedState.valuationSubstitutes, undefined)
-    assert.equal(parsedState.evidenceNotes, undefined)
+    assert.deepEqual(parsedState.evidenceNotes, ['derisk_ordering:weakness_fallback'])
   } finally { s.f.close() }
 })
 
@@ -990,10 +991,10 @@ test('SA 12/28 entry-side P9 peak guard: prev_close fallback on entry never seed
     } finally { s.f.close() }
   }
 
-  // (a2) Entry-side line 1184 with prev_close fallback CAN still compare against an existing committed peak and trigger P9!
-  //      Earlier today peak reached 520k (yesterday close 490k). During pollIntradayStopLoss, 2330=105 (NAV=500k, dd=3.85% < 5%,
-  //      exit does NOT trigger P9); during entry's holding quote fetch, 2330 drops to 97.5 (NAV=485k: only -1.02% vs yesterday 490k
-  //      so P8 passes, while drawdown vs 520k peak is 6.73% >= 5%) -> ENTRY line 1184 itself triggers P9!
+  // (a2-1) Card #1023: when prev_close fallback makes apparent drawdown >= 5% (485k vs 520k peak = 6.73%),
+  //        but missing holdings' daily upper-bound (2206 limitUp=44 -> 88k, 2454 limitUp=88 -> 176k -> proofNav=509k,
+  //        dd=2.12% < 5%) does NOT prove drawdown >= 5%, entry MUST defer P9 new trigger (halted stays 0, last_nav
+  //        not polluted) and emit `p9_new_trigger_deferred_prev_close` audit!
   {
     const s = await setupEntryScenario({
       missing: ['2206', '2454'],
@@ -1017,8 +1018,47 @@ test('SA 12/28 entry-side P9 peak guard: prev_close fallback on entry never seed
       await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
       assert.ok(holdingFetchCount >= 2, 'must have executed both exit and entry holding quote fetches')
       assert.equal(s.p9Rows()[0].peak_nav, 520_000, 'peak must stay at 520k')
-      assert.equal(s.p9Rows()[0].last_nav, 485_000, 'entry must evaluate NAV=485k with 2330=97.5 + prev_close fallbacks')
-      assert.equal(s.p9Rows()[0].halted, 1, 'entry P9 must trigger against existing committed peak even with prev_close fallback')
+      assert.equal(s.p9Rows()[0].last_nav, 500_000, 'deferred entry must NOT overwrite last_nav with unconfirmed prev_close breach')
+      assert.equal(s.p9Rows()[0].halted, 0, 'Card #1023: entry P9 must NOT newly trigger when upper-bound NAV (509k) is within 5% of peak')
+      const deferredEvents = s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close')
+      assert.equal(deferredEvents.length, 1, 'deferred entry P9 must emit snapshot_audit record')
+    } finally { s.f.close() }
+  }
+
+  // (a2-2) Card #1023 counter: when ONLY 2206 is missing (prev_close=40, limitUp=44 -> 88k) and remaining live
+  //        holdings ALONE prove drawdown >= 5% even at 2206 limitUp (2330=98 -> 196k, 2454=77 -> 154k, cash=50k:
+  //        currentNav=480k [-2.04% vs yday 490k so P8 passes], proofNav=488k vs peak 520k -> dd=6.15% >= 5%),
+  //        entry P9 STILL triggers immediately!
+  {
+    const s = await setupEntryScenario({
+      missing: ['2206'],
+      p9Row: { peakNav: 520_000, lastNav: 520_000, halted: 0 },
+    })
+    try {
+      let holdingFetchCount = 0
+      const baseFetch = s.f.ports.fetchFrozen
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const req: string[] = body.symbols ?? []
+        const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url) && req.includes('2330')) {
+          holdingFetchCount++
+          const livePx: Record<string, number> = holdingFetchCount >= 2
+            ? { '2330': 98, '2454': 77 }
+            : { '2330': 103, '2454': 82 }
+          return Response.json({
+            data: Object.fromEntries(req.filter((sym) => livePx[sym] != null)
+              .map((sym) => [sym, makeBrokerQuote(s.f.ports.nowMs, sym, livePx[sym], lot)])),
+          })
+        }
+        return baseFetch(input, init)
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.ok(holdingFetchCount >= 2, 'must have executed both exit and entry holding quote fetches')
+      assert.equal(s.p9Rows()[0].peak_nav, 520_000, 'peak must stay at 520k')
+      assert.equal(s.p9Rows()[0].last_nav, 480_000, 'entry must evaluate NAV=480k with 2330=98, 2454=77, 2206=prev_close@40')
+      assert.equal(s.p9Rows()[0].halted, 1, 'entry P9 must trigger when upper-bound NAV (488k) still proves drawdown >= 5%')
       assert.ok(
         s.events().some((e) => e.side === 'buy' && e.reason === 'p9_intraday_drawdown_halt'),
         'pending buy must be halted with p9_intraday_drawdown_halt by entry-side checkP9IntradayDrawdown',
@@ -1105,5 +1145,172 @@ test('SA 12/28 substitute-price snapshot_audit dedup: 3 rounds with same missing
       JSON.parse(auditEventsAfter4[1].detail_json!).substitute_prices.map((v: any) => v.symbol).sort(),
       ['2206', '2454'],
     )
+  } finally { s.f.close() }
+})
+
+function seedUnsettledSubscriptionRight(
+  paperSql: ReturnType<typeof l4NativeFixture>['sqls']['paper'],
+  opts: { symbol: string; eligibleShares: number; ratio: number; exDate?: string },
+) {
+  const exDate = opts.exDate ?? PREV_TRADE_DATE
+  const quantity = Math.round(opts.eligibleShares * opts.ratio)
+  const rights = {
+    ratio: opts.ratio,
+    issued_ratio: opts.ratio,
+    subscription_price: 50,
+    policy: 'do_not_subscribe',
+    payment_start: exDate,
+    payment_deadline: '2026-09-25',
+    expiry_policy: 'unexercised_original_holder_rights_expire',
+    fractional_policy: 'retain_no_automatic_pooling',
+    fair_value_per_right: null,
+    valuation_status: 'unobservable',
+    promotion_eligible: false,
+    evidence_checksums: ['a'.repeat(64)],
+    quantity,
+    whole_quantity: quantity,
+  }
+  paperSql.prepare(
+    `INSERT INTO paper_corporate_entitlements_v1(
+      account_id, action_id, symbol, kind, ex_date, rights_json,
+      eligible_shares, cash_due, shares_due, whole_shares_due,
+      terms_json, source_checksum, recognized_at, settled
+    ) VALUES(1, ?, ?, 'subscription', ?, ?, ?, 0, 0, 0, '{}', ?, ?, 0)`,
+  ).run(
+    `sub-${opts.symbol}-${exDate}`,
+    opts.symbol,
+    exDate,
+    JSON.stringify(rights),
+    opts.eligibleShares,
+    'b'.repeat(64),
+    `${exDate}T00:00:00Z`,
+  )
+}
+
+test('Card #1043 exit-side currentNavUpperBound: unsettled subscription right upper bound commits peak and triggers P9 on evaluatePortfolioExitRisk', async () => {
+  // Holdings: 2330 (2000 @ 120 = 240k), 2206 (2000 @ 35 = 70k), 2454 (2000 @ 80 = 160k) + cash 50k => lower NAV = 520,000.
+  // Unsettled subscription right on 2330: 2000 * 0.12 = 240 rights @ 120 => upper bound +28,800 => currentNavUpperBound = 548,800.
+  // Conservative interval drawdown = 28,800 / 548,800 = 5.248% >= 5% -> MUST commit peak_nav=548,800 and latch P9 halt.
+  // Removing currentNavUpperBound in paperExitTasks.ts drops peak_nav to 520,000 and drawdown to 0% (halted=0), turning this test RED.
+  const px = { '2330': 120, '2206': 35, '2454': 80 }
+  const s = setupScenario({
+    px,
+    cash: 50_000,
+    prevClose: { '2330': 100, '2206': 40, '2454': 80 },
+  })
+  try {
+    seedUnsettledSubscriptionRight(s.f.sqls.paper, { symbol: '2330', eligibleShares: 2000, ratio: 0.12 })
+    const positions = s.f.sqls.paper.prepare('SELECT * FROM paper_positions WHERE account_id=1').all() as any[]
+    const quoteMap = new Map(Object.entries(px).map(([sym, price]) => [sym, { last: price, source: 'shioaji' as const }]))
+    const res = (await withPaperExecutionScope(s.f.ports, () => evaluatePortfolioExitRisk(s.f.env, {
+      mode: 'intraday',
+      sessionDate: TRADE_DATE,
+      positions,
+      quoteMap,
+      cfg: s.f.cfg,
+      baseRisk: BASE_RISK,
+      prevTradingDay: PREV_TRADE_DATE,
+      executionRouting: EXECUTION_ROUTING,
+    }))).result
+
+    assert.equal(s.p9Rows().length, 1, 'exit-side P9 check must commit a row')
+    assert.equal(s.p9Rows()[0].peak_nav, 548_800, 'exit-side P9 peak must incorporate currentNavUpperBound (520,000 + 28,800)')
+    assert.equal(s.p9Rows()[0].last_nav, 520_000, 'exit-side P9 last_nav must remain lower bound (520,000)')
+    assert.equal(s.p9Rows()[0].halted, 1, 'exit-side P9 must halt when upper-to-lower uncertainty band breaches 5% threshold')
+    assert.equal(res.p9Triggered, true)
+    assert.equal(res.p9NewlyTriggered, true)
+    assert.equal(res.effectivePortfolioRisk.halt, true)
+    assert.equal(res.deRiskPlan?.required, true)
+  } finally { s.f.close() }
+})
+
+test('Card #1043 entry-side currentNavUpperBound: unsettled subscription right upper bound commits peak and halts buy in runIntradayCheck', async () => {
+  // Fetch #1 (exit poll inside runIntradayCheck): 2330=100, 2206=40, 2454=80 => lower=490,000, rights=24,000, upper=514,000.
+  //   Drawdown = 24,000 / 514,000 = 4.669% < 5% -> exit does NOT halt, commits peak_nav = 514,000.
+  // Fetch #2 (entry check in paperEntryTasks.ts): 2330=120, 2206=35, 2454=80 => lower=520,000 (> prev close 490k so P8 passes),
+  //   rights = 240 * 120 = 28,800, upper = 548,800. Drawdown = 28,800 / 548,800 = 5.248% >= 5% -> entry MUST commit peak_nav=548,800
+  //   and block pending buy with p9_intraday_drawdown_halt.
+  // Removing currentNavUpperBound in paperEntryTasks.ts keeps upper=lower=520,000 (peak_nav=520,000, drawdown=0%, halted=0), turning this test RED.
+  const s = setupScenario({
+    px: { '2330': 100, '2206': 40, '2454': 80 },
+    cash: 50_000,
+    nowIso: `${TRADE_DATE}T09:05:00+08:00`,
+    prevClose: { '2330': 100, '2206': 40, '2454': 80 },
+    eodMarketRiskLevel: 'green',
+  })
+  try {
+    seedUnsettledSubscriptionRight(s.f.sqls.paper, { symbol: '2330', eligibleShares: 2000, ratio: 0.12 })
+    s.f.sqls.core.prepare('INSERT INTO stocks(id,symbol,name,market,listing_market) VALUES(99,?,?,?,?)')
+      .run('2317', '2317', 'TWSE', 'TWSE')
+    s.f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,volume) VALUES(99,?,?,?,?,?,?)')
+      .run(PREV_TRADE_DATE, 100, 100, 100, 100, 50_000)
+    const checkedAt = `${TRADE_DATE}T00:30:00Z`
+    s.f.kvs.set(OFFICIAL_RESTRICTION_CHECKED_AT_KEY, checkedAt)
+    s.f.kvs.set(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY, JSON.stringify({
+      trade_date: TRADE_DATE,
+      status: 'success',
+      checked_at: checkedAt,
+      source_dates: { 'official.twse_halt': TRADE_DATE, 'official.tpex_halt': TRADE_DATE },
+      source_failed_at: {},
+    }))
+    s.f.kvs.set(`market:corporate_actions:v1:${TRADE_DATE}`, JSON.stringify({
+      schema_version: 'paper-corporate-source-v1',
+      session_date: TRADE_DATE,
+      observed_at: checkedAt,
+      source_checksum: '0'.repeat(64),
+      covered_symbols: ['2330', '2206', '2454', '2317'],
+      actions: [],
+      suspensions: [],
+      blockers: {},
+      tax_basis: 'gross_before_personal_tax',
+    }))
+    await withPaperExecutionScope(s.f.ports, () => persistPendingBuyActiveState(s.f.env, TRADE_DATE, [{
+      symbol: '2317',
+      name: '2317',
+      signal: 'BUY',
+      confidence: 0.85,
+      score: 80,
+      ml_entry_price: 100,
+      ml_stop_loss: 92,
+      ml_target1: 115,
+      ml_target2: 125,
+      atr14: 2,
+      reason: 'fixture',
+      watch_points: JSON.stringify({ entry_low: 99, entry_high: 101 }),
+    } as any]))
+
+    let holdingFetchCount = 0
+    const baseFetch = s.f.ports.fetchFrozen
+    s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      const req: string[] = body.symbols ?? []
+      const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+      if (/\/(orderbooks|snapshots|quotes)$/.test(url)) {
+        if (req.includes('2330')) holdingFetchCount++
+        const livePx: Record<string, number> = holdingFetchCount >= 2
+          ? { '2330': 120, '2206': 35, '2454': 80, '2317': 100 }
+          : { '2330': 100, '2206': 40, '2454': 80, '2317': 100 }
+        return Response.json({
+          data: Object.fromEntries(req.filter((sym) => livePx[sym] != null)
+            .map((sym) => [sym, makeBrokerQuote(s.f.ports.nowMs, sym, livePx[sym], lot)])),
+        })
+      }
+      const m = /\/(orderbook|snapshot)\/(\w+)/.exec(url)
+      if (m && m[2] === '2317') {
+        return Response.json({ data: makeBrokerQuote(s.f.ports.nowMs, '2317', 100, lot) })
+      }
+      return baseFetch(input, init)
+    }
+
+    await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+
+    assert.ok(holdingFetchCount >= 2, 'must have executed both exit poll and entry holding quote fetches')
+    assert.equal(s.p9Rows().length, 1, 'entry-side P9 check must commit a row')
+    assert.equal(s.p9Rows()[0].peak_nav, 548_800, 'entry-side P9 peak must incorporate currentNavUpperBound (520,000 + 28,800)')
+    assert.equal(s.p9Rows()[0].last_nav, 520_000, 'entry-side P9 last_nav must remain lower bound (520,000)')
+    assert.equal(s.p9Rows()[0].halted, 1, 'entry-side P9 must halt when upper-to-lower uncertainty band breaches 5% threshold')
+    const buyHalt = s.events().find((e) => e.side === 'buy' && e.reason === 'p9_intraday_drawdown_halt')
+    assert.ok(buyHalt, 'pending buy must be blocked with p9_intraday_drawdown_halt by entry-side checkP9IntradayDrawdown')
   } finally { s.f.close() }
 })

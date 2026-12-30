@@ -200,6 +200,14 @@ export interface TradingConfig {
     // config digest and hide a missing KV value), required in every mode.
     swingHardStopPct?: number
     swingMaxHoldSessions?: number
+    // Card #1013 (12/28 SA): opening grace window (minutes from 09:00 TW) for lamp/exposure de-risk
+    // when any non-halted holding lacks today's live traded price. Default 0 when omitted.
+    // Omitted from DEFAULT_TRADING_CONFIG to preserve Paper grant config identity.
+    deRiskOpeningGraceMinutes?: number
+    // Card #1013 (§H): earliest TW clock (HH:MM in 13:00..13:24) for max-hold (swing_20_sessions) exit.
+    // Default '13:15' when omitted; out-of-range falls back to '13:15' + alert (never fails validateTradingConfig).
+    // Omitted from DEFAULT_TRADING_CONFIG to preserve Paper grant config identity.
+    swingMaxHoldExitClock?: string
   }
   position: {
     dailyBuyLimit: number        // 每日自動買入上限 NT$
@@ -2695,6 +2703,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   // without them is never runnable and is rejected at write and load time instead of at the first exit.
   if (swingExitConfigError(config.exit))
     errors.push('exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1) are required: the swing exit owner')
+  if (config.exit.deRiskOpeningGraceMinutes !== undefined) {
+    const grace = resolveDeRiskOpeningGraceMinutes(config.exit)
+    if (grace.warning) errors.push(grace.warning)
+  }
   if (config.circuit.layer7 !== undefined) errors.push(...resolveP7CohortPolicy(config.circuit).errors)
   if (!(typeof config.circuit.layer7ScaleRatio === 'number' && config.circuit.layer7ScaleRatio >= 0 && config.circuit.layer7ScaleRatio <= 1))
     errors.push('circuit.layer7ScaleRatio must be in [0, 1]')
@@ -2705,11 +2717,17 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     const execution=policy.sealedExecution
     if(execution) {
       const keys=new Set(['schema_version','rotation_mode','expiry','require_matched_risk_horizon','uncertainty_calibration_checksum',
-        'minimum_calibration_dates','execution_cost_calibration_checksum','minimum_cost_observations','minimum_covariance_windows'])
+        'minimum_calibration_dates','execution_cost_calibration_checksum','minimum_cost_observations','minimum_covariance_windows',
+        'covariance_estimator'])
+      const validCovarianceEstimators=new Set(['pairwise_fallback_v1','constant_correlation_lw_v1'])
       if(execution.schema_version!=='l4-sealed-execution-v1' || execution.rotation_mode!=='selected_ready_or_filled'
         || execution.expiry!=='retain_until_next_seal' || Object.keys(execution).some(k=>!keys.has(k))
         || execution.require_matched_risk_horizon!=null && typeof execution.require_matched_risk_horizon!=='boolean')
         errors.push('l4Distribution.sealedExecution must preserve immutable selected legs and next-seal expiry')
+      if(Object.hasOwn(execution,'covariance_estimator') && (typeof execution.covariance_estimator!=='string' || !validCovarianceEstimators.has(execution.covariance_estimator)))
+        errors.push('l4Distribution.sealedExecution.covariance_estimator must be pairwise_fallback_v1 or constant_correlation_lw_v1')
+      if(execution.covariance_estimator==='constant_correlation_lw_v1' && execution.require_matched_risk_horizon!==true)
+        errors.push('l4Distribution.sealedExecution.covariance_estimator constant_correlation_lw_v1 requires require_matched_risk_horizon=true')
       if(execution.require_matched_risk_horizon===true && (!Number.isSafeInteger(execution.minimum_covariance_windows) || Number(execution.minimum_covariance_windows)<2 || c?.covariance_horizon_sessions!==5))
         errors.push('l4Distribution.sealedExecution requires an explicit measured covariance window minimum')
       for(const [checksum,minimum] of [['uncertainty_calibration_checksum','minimum_calibration_dates'],['execution_cost_calibration_checksum','minimum_cost_observations']])
@@ -3106,4 +3124,29 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   if (delistingMax != null && (!Number.isInteger(delistingMax) || delistingMax < 0))
     errors.push('screener.delistingMonitorMaxRecentSessions must be an integer >= 0')
   return errors
+}
+
+export const DEFAULT_DERISK_OPENING_GRACE_MINUTES = 0
+export const MAX_DERISK_OPENING_GRACE_MINUTES = 60
+
+/**
+ * Card #1013 (12/28 SA): resolve configurable opening grace window (minutes from 09:00 TW)
+ * during which lamp/exposure de-risk waits when any non-halted holding lacks today's live traded price.
+ * Default 0 (disabled). Never applies to P9 or individual hard stops.
+ */
+export function resolveDeRiskOpeningGraceMinutes(
+  exit?: Partial<TradingConfig['exit']> | null,
+): { minutes: number; fallback: boolean; warning: string | null } {
+  const raw = exit?.deRiskOpeningGraceMinutes
+  if (raw === undefined) {
+    return { minutes: DEFAULT_DERISK_OPENING_GRACE_MINUTES, fallback: false, warning: null }
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= MAX_DERISK_OPENING_GRACE_MINUTES) {
+    return { minutes: raw, fallback: false, warning: null }
+  }
+  return {
+    minutes: DEFAULT_DERISK_OPENING_GRACE_MINUTES,
+    fallback: true,
+    warning: `exit.deRiskOpeningGraceMinutes must be an integer in [0, ${MAX_DERISK_OPENING_GRACE_MINUTES}] (got ${JSON.stringify(raw)}); falling back to ${DEFAULT_DERISK_OPENING_GRACE_MINUTES}`,
+  }
 }

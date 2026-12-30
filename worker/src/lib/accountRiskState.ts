@@ -22,6 +22,7 @@ import { checkP8DailyPnl, type DailyPnlContext } from './riskChecks/p8DailyPnl'
 import { getRiskConfig, riskConfigUnavailable, type RiskConfig } from './riskConfig'
 import { getTradingConfig, type TradingConfig } from './tradingConfig'
 import { getPrevTradingDay } from './paperMarketData'
+import { evaluateCooldownRecord } from './postExit'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
 import type { LegacyLayerDeps } from './riskTypes'
 
@@ -124,21 +125,13 @@ export interface AccountRiskCooldownItem {
   set_at: string | null
   expires_at: string | null
   expires_date_tw: string | null
+  blocked_until_trading_date?: string | null
 }
 
 export interface AccountRiskCooldownsState {
   status: 'ok' | 'error'
   error: string | null
   items: AccountRiskCooldownItem[]
-}
-
-export interface AccountRiskStopDayFreezeState {
-  status: 'ok' | 'error'
-  error: string | null
-  active: boolean
-  trigger_symbol: string | null
-  category: string | null
-  set_at: string | null
 }
 
 export interface AccountRiskStateResponse {
@@ -152,7 +145,6 @@ export interface AccountRiskStateResponse {
   p8: AccountRiskP8State
   p9: AccountRiskP9State
   cooldowns_state: AccountRiskCooldownsState
-  stop_day_freeze: AccountRiskStopDayFreezeState
 }
 
 export interface LoadAccountRiskStateParams {
@@ -1097,14 +1089,20 @@ async function readCooldownsState(
       return { status: 'ok', error: null, items: [] }
     }
 
+    const todayTw = new Date(nowMs + TW_OFFSET_MS).toISOString().slice(0, 10)
     const payloads = await Promise.all(
       activeKeys.map(async (entry) => {
-        const raw = await kv.get(entry.name, 'json') as Record<string, unknown> | null
-        return { entry, raw }
+        const raw = await kv.get(entry.name)
+        const evaluated = evaluateCooldownRecord(raw, {
+          today: todayTw,
+          nowMs,
+          kvExpirationSec: entry.expiration,
+        })
+        return { entry, raw, evaluated }
       }),
     )
 
-    const liveEntries = payloads.filter(({ raw }) => raw !== null)
+    const liveEntries = payloads.filter(({ raw, evaluated }) => raw !== null && evaluated.active)
     const symbols = [...new Set(liveEntries.map(({ entry }) => entry.symbol))]
     const nameMap = new Map<string, string>()
     if (symbols.length > 0) {
@@ -1121,20 +1119,30 @@ async function readCooldownsState(
       }
     }
 
-    const items: AccountRiskCooldownItem[] = liveEntries.map(({ entry, raw }) => {
-      const obj = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {}
+    const items: AccountRiskCooldownItem[] = liveEntries.map(({ entry, evaluated }) => {
+      const obj = evaluated.payload ?? {}
       const days = finiteNumber(obj.days)
       const setAt = typeof obj.set_at === 'string' && obj.set_at.trim() ? obj.set_at.trim() : null
       const category = typeof obj.category === 'string' && obj.category.trim() ? obj.category.trim() : 'Unknown'
+      const blockedUntil = evaluated.blockedUntilTradingDate
 
       let expiresAt: string | null = null
-      if (entry.expiration != null) {
-        expiresAt = new Date(entry.expiration * 1000).toISOString()
-      } else if (setAt && days != null && days > 0) {
-        const setMs = Date.parse(setAt)
-        if (Number.isFinite(setMs)) {
-          expiresAt = new Date(setMs + days * TRADING_DAY_SECONDS * 1000).toISOString()
+      let expiresDateTw: string | null = null
+      if (blockedUntil) {
+        expiresAt = `${blockedUntil}T13:30:00+08:00`
+        expiresDateTw = `${blockedUntil.slice(5, 7)}/${blockedUntil.slice(8, 10)}`
+      } else {
+        if (evaluated.legacyExpiresAtMs != null) {
+          expiresAt = new Date(evaluated.legacyExpiresAtMs).toISOString()
+        } else if (entry.expiration != null) {
+          expiresAt = new Date(entry.expiration * 1000).toISOString()
+        } else if (setAt && days != null && days > 0) {
+          const setMs = Date.parse(setAt)
+          if (Number.isFinite(setMs)) {
+            expiresAt = new Date(setMs + days * TRADING_DAY_SECONDS * 1000).toISOString()
+          }
         }
+        expiresDateTw = formatTwMonthDay(expiresAt)
       }
 
       return {
@@ -1144,7 +1152,8 @@ async function readCooldownsState(
         days,
         set_at: setAt,
         expires_at: expiresAt,
-        expires_date_tw: formatTwMonthDay(expiresAt),
+        expires_date_tw: expiresDateTw,
+        ...(blockedUntil ? { blocked_until_trading_date: blockedUntil } : {}),
       }
     })
 
@@ -1165,52 +1174,6 @@ async function readCooldownsState(
   }
 }
 
-async function readStopDayFreezeState(
-  kv: KVNamespace | undefined,
-  tradeDate: string,
-): Promise<AccountRiskStopDayFreezeState> {
-  if (!kv) {
-    return {
-      status: 'error',
-      error: 'kv_stop_day_freeze_unavailable',
-      active: false,
-      trigger_symbol: null,
-      category: null,
-      set_at: null,
-    }
-  }
-  try {
-    const raw = await kv.get(`paper:stop_day_freeze:${tradeDate}`, 'json') as Record<string, unknown> | null
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      return {
-        status: 'ok',
-        error: null,
-        active: false,
-        trigger_symbol: null,
-        category: null,
-        set_at: null,
-      }
-    }
-    return {
-      status: 'ok',
-      error: null,
-      active: true,
-      trigger_symbol: typeof raw.trigger_symbol === 'string' ? raw.trigger_symbol : null,
-      category: typeof raw.category === 'string' ? raw.category : null,
-      set_at: typeof raw.set_at === 'string' ? raw.set_at : null,
-    }
-  } catch (error) {
-    return {
-      status: 'error',
-      error: `kv_stop_day_freeze_read_failed:${errorMessage(error)}`,
-      active: false,
-      trigger_symbol: null,
-      category: null,
-      set_at: null,
-    }
-  }
-}
-
 export function isAccountRiskStateCacheable(state: AccountRiskStateResponse): boolean {
   return (
     state.p1.trigger_kind !== 'fail_closed'
@@ -1218,7 +1181,6 @@ export function isAccountRiskStateCacheable(state: AccountRiskStateResponse): bo
     && state.p8.trigger_kind !== 'fail_closed'
     && state.p9.trigger_kind !== 'fail_closed'
     && state.cooldowns_state.status === 'ok'
-    && state.stop_day_freeze.status === 'ok'
   )
 }
 
@@ -1252,12 +1214,11 @@ export async function loadAccountRiskState(params: LoadAccountRiskStateParams): 
   const riskCfgUnavailable = riskConfigUnavailable(riskCfg)
   const deps = buildDeps(tradingCfg)
 
-  const [p1Res, p5Res, p9Res, cooldownsState, stopDayFreeze] = await Promise.all([
+  const [p1Res, p5Res, p9Res, cooldownsState] = await Promise.all([
     readP1State(paperDb, tradingCfg, tradingCfgError, riskCfg, riskCfgUnavailable, deps, accountId, cutoff.snapshotsBefore),
     readP5State(paperDb, coreDb, kv, tradingCfg, tradingCfgError, accountId, cutoff.sellsBefore, nowMs),
     readP9State(paperDb, riskCfg, riskCfgUnavailable, accountId, tradeDate, nowMs),
     readCooldownsState(kv, coreDb, nowMs),
-    readStopDayFreezeState(kv, tradeDate),
   ])
 
   const p8 = await readP8State(
@@ -1343,7 +1304,6 @@ export async function loadAccountRiskState(params: LoadAccountRiskStateParams): 
     p8,
     p9,
     cooldowns_state: cooldownsState,
-    stop_day_freeze: stopDayFreeze,
   })
 
   // CR r2 F1 #5: if any layer is `na` (missing snapshot/P9 row or stale valuation), overall MUST NOT be 'ok'.
@@ -1375,6 +1335,5 @@ export async function loadAccountRiskState(params: LoadAccountRiskStateParams): 
     p8,
     p9,
     cooldowns_state: cooldownsState,
-    stop_day_freeze: stopDayFreeze,
   }
 }

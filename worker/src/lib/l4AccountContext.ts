@@ -19,7 +19,7 @@ import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { dailyPlanOwner } from './paperDailyPlanRuntime'
-import { listActiveCooldownSymbols } from './postExit'
+import { createEnvCooldownAlertHandler, listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
 import {
   loadDispositionPrecursorHits,
@@ -254,7 +254,10 @@ export async function captureL4AccountContext(
   }
   if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value,riskLimits.min_correlation_overlap].every(v=>typeof v==='number' && Number.isFinite(v)))
     throw new Error('l4_account_risk_limits_incomplete')
-  const cooldownSymbols = await listActiveCooldownSymbols(env.KV)
+  const cooldownSymbols = await listActiveCooldownSymbols(env.KV, {
+    today: twToday(),
+    onAlert: createEnvCooldownAlertHandler(env, 'l4_account_context_v1', twToday()),
+  })
   const unfillableCfg = resolveL4UnfillableFeedbackConfig(cfg)
   if (unfillableCfg.warnings.length > 0) {
     console.warn('[L4AccountContext] invalid position.l4UnfillableFeedback fields degraded:', unfillableCfg.warnings)

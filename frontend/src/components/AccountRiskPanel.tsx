@@ -124,7 +124,7 @@ function buildNaLayersSummary(data: AccountRiskStateResponse): string {
 }
 
 function overallBadgeLabel(data: AccountRiskStateResponse): string {
-  const { overall, p1, p5, p8, p9, cooldowns_state, stop_day_freeze } = data
+  const { overall, p1, p5, p8, p9, cooldowns_state } = data
   const failClosedLayers = [
     p1.trigger_kind === 'fail_closed' ? 'P1' : null,
     p5.trigger_kind === 'fail_closed' ? 'P5' : null,
@@ -143,8 +143,8 @@ function overallBadgeLabel(data: AccountRiskStateResponse): string {
     }
     return `停新買 · ${overall.halt_layers.join(' / ')}`
   }
-  if (cooldowns_state.status === 'error' || stop_day_freeze.status === 'error') {
-    return '讀取失敗 · 冷卻／凍結異常'
+  if (cooldowns_state.status === 'error') {
+    return '讀取失敗 · 冷卻異常'
   }
   const naSummary = buildNaLayersSummary(data)
   if (overall.status === 'warn') {
@@ -168,7 +168,7 @@ function overallBadgeLabel(data: AccountRiskStateResponse): string {
 }
 
 export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
-  const { overall, p1, p5, p8, p9, cooldowns_state, stop_day_freeze } = data
+  const { overall, p1, p5, p8, p9, cooldowns_state } = data
   const cutoffDesc = data.cutoff_mode === 'intraday_before_open'
     ? '盤中 P1／P5 依 accountRiskCutoff 截斷於今日 09:00 開盤前（P1 看截至昨收快照）。'
     : '非盤中時段（盤後／休市）：P1／P5 讀至最新快照與成交。'
@@ -300,29 +300,22 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
     `錯誤：${cooldowns_state.error ?? 'unknown'}`,
   ].join('\n')
 
-  const freezeTip = stop_day_freeze.status === 'error'
-    ? [
-      `KV key：paper:stop_day_freeze:${data.trade_date}`,
-      `讀取失敗：${stop_day_freeze.error ?? 'unknown'}`,
-    ].join('\n')
-    : [
-      `KV key：paper:stop_day_freeze:${data.trade_date}`,
-      `由 ${stop_day_freeze.trigger_symbol ?? '—'} (${stop_day_freeze.category ?? '—'}) 於 ${formatTwDateTimeShort(stop_day_freeze.set_at)} TW 觸發`,
-      '效果：1) 本日暫停出場後自動補位（re-rank）；2) 當天重跑盤前選股時也會清空待買單（pendingBuyOrchestrator.ts，reason: stop_day_freeze）。',
-    ].join('\n')
-
-  return { overallTip, scaleTip, p1Tip, p5Tip, p8Tip, p9Tip, cooldownErrorTip, freezeTip }
+  return { overallTip, scaleTip, p1Tip, p5Tip, p8Tip, p9Tip, cooldownErrorTip }
 }
 
 function cooldownItemTip(item: AccountRiskStateResponse['cooldowns_state']['items'][number]): string {
-  const ttlText = item.days != null
-    ? `設定天數 ${item.days} × 1.5 個日曆天 ＝ TTL ${(item.days * 1.5).toFixed(1)} 天`
-    : '依 KV expiration 判定'
+  const durationText = item.blocked_until_trading_date
+    ? `設定 ${item.days ?? '—'} 個交易日（最後禁買日 ${item.blocked_until_trading_date}）`
+    : item.days != null
+      ? `舊版 TTL ${item.days} × 1.5 日曆天 ＝ ${(item.days * 1.5).toFixed(1)} 天`
+      : '依 KV expiration 判定'
   return [
     `KV key：paper:cooldown:${item.symbol}（postExit.ts）`,
-    `出場類別：${item.category}（${ttlText}）`,
+    `出場類別：${item.category}（${durationText}）`,
     `設定時間：${formatTwDateTimeShort(item.set_at)} TW`,
-    `KV 到期時間：${formatTwDateTimeShort(item.expires_at)} TW（直讀 KV expiration，到期前禁止 L4 回買）`,
+    item.blocked_until_trading_date
+      ? `禁買期限：至 ${item.blocked_until_trading_date} 收盤（含當日，下個交易日起解除）`
+      : `KV 到期時間：${formatTwDateTimeShort(item.expires_at)} TW（到期前禁止 L4 回買）`,
   ].join('\n')
 }
 
@@ -374,7 +367,7 @@ function readTooltipRect(el: HTMLElement): TooltipState['rect'] {
 }
 
 export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse }) {
-  const { overall, p1, p5, p8, p9, cooldowns_state: cooldownsState, stop_day_freeze: stopDayFreeze } = data
+  const { overall, p1, p5, p8, p9, cooldowns_state: cooldownsState } = data
   const rootRef = useRef<HTMLElement | null>(null)
   const [tooltip, setTooltip] = useState<TooltipState | null>(null)
   const tips = buildAccountRiskTooltips(data)
@@ -962,26 +955,6 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
             </span>
           ))
         )}
-
-        {stopDayFreeze.status === 'error' ? (
-          <span
-            {...interactiveProps('stop-day-freeze', tips.freezeTip)}
-            data-testid="stop-day-freeze-error"
-            className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--fail-border)] bg-[var(--fail-soft)] px-2 py-px text-[0.6875rem] font-semibold text-fail sm:ml-auto"
-          >
-            <StatusIcon tone="fail" size={9} />
-            停損凍結狀態讀取失敗
-          </span>
-        ) : stopDayFreeze.active ? (
-          <span
-            {...interactiveProps('stop-day-freeze', tips.freezeTip)}
-            data-testid="stop-day-freeze-chip"
-            className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--fail-border)] bg-[var(--fail-soft)] px-2 py-px text-[0.6875rem] font-semibold text-fail sm:ml-auto"
-          >
-            <StatusIcon tone="fail" size={9} />
-            停損當日凍結{stopDayFreeze.trigger_symbol ? ` · ${stopDayFreeze.trigger_symbol}` : ''}
-          </span>
-        ) : null}
       </div>
 
       {/* Interactive Tooltip Popover (hover on desktop fine pointer, tap/click toggle on mobile & desktop) */}

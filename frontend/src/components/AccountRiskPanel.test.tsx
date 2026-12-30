@@ -96,7 +96,6 @@ function makeBaseState(overrides: Partial<AccountRiskStateResponse> = {}): Accou
       reason_detail: null,
     },
     cooldowns_state: { status: 'ok', error: null, items: [] },
-    stop_day_freeze: { status: 'ok', error: null, active: false, trigger_symbol: null, category: null, set_at: null },
     ...overrides,
   }
 }
@@ -145,7 +144,6 @@ test('AccountRiskPanel: fail_closed layers display 讀取失敗（停新買）, 
     p8: { ...base.p8, status: 'fail', trigger_kind: 'fail_closed', new_buy_halt: true, read_error: 'p8_db_down', basis: 'error', pnl: null, pnl_pct: null },
     p9: { ...base.p9, status: 'fail', trigger_kind: 'fail_closed', new_buy_halt: true, read_error: 'p9_db_down', drawdown: null },
     cooldowns_state: { status: 'error', error: 'kv_cooldown_read_failed:outage', items: [] },
-    stop_day_freeze: { status: 'ok', error: null, active: true, trigger_symbol: '3017', category: 'HardStop', set_at: '2026-12-22T02:52:00.000Z' },
   })
   const html = renderToStaticMarkup(<AccountRiskPanelBody data={broken} />)
 
@@ -153,10 +151,7 @@ test('AccountRiskPanel: fail_closed layers display 讀取失敗（停新買）, 
   assert.ok(html.includes('×1.00'), 'exposure scale must remain unchanged on fail_closed')
   assert.ok(html.includes('冷卻清單讀取失敗'), 'must show cooldown read error')
   assert.ok(!html.includes('目前無冷卻標的'), 'must NEVER show empty cooldown label on KV read error')
-  assert.ok(html.includes('停損當日凍結 · 3017'), 'must show stop_day_freeze chip when active')
-
-  const tips = buildAccountRiskTooltips(broken)
-  assert.ok(tips.freezeTip.includes('pendingBuyOrchestrator.ts'), 'freeze tooltip must mention premarket pending-buy clear')
+  assert.ok(!html.includes('停損當日凍結'), 'must NOT render retired stop_day_freeze hint (Card #1013 A.1)')
 })
 
 function extractCellHtml(html: string, cellId: string, nextCellId?: string): string {

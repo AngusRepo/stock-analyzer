@@ -7,50 +7,12 @@ import {
   classifyManualFinalizeFailure,
   normalizeAndValidateAuditJsonTargets,
   resumeStrategyLearningRepairRetry,
-  summarizeMlControllerWarmupTargets,
 } from './adminTriggerWorkerDomainTasks'
 import {
   isTransientD1Overload,
   STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
 } from './strategyLearningRecoveryWatchdog'
 import { STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX } from './strategyLearningRunState'
-
-const healthy = summarizeMlControllerWarmupTargets({
-  targets: {
-    predict_batch_v2: { status: 'ok' },
-    gnn_graphsage_universal_predict: { status: 'ok' },
-    timesfm_universal_predict: { status: 'ok' },
-    strategy_similarity_evidence: {
-      status: 'ok',
-      algorithm_owner: 'ml-service-modal-python',
-      kmedoids_pam_preflight_status: 'pass',
-    },
-  },
-})
-
-assert.equal(healthy.ok, true)
-assert.match(healthy.summary, /strategy_similarity_evidence=ok/)
-assert.match(healthy.summary, /pam=pass/)
-assert.match(healthy.summary, /owner=ml-service-modal-python/)
-
-const degraded = summarizeMlControllerWarmupTargets({
-  targets: {
-    predict_batch_v2: { status: 'ok' },
-    strategy_similarity_evidence: {
-      status: 'degraded',
-      algorithm_owner: 'ml-service-modal-python',
-      kmedoids_pam_preflight_status: 'blocked',
-    },
-  },
-})
-
-assert.equal(degraded.ok, false)
-assert.match(degraded.summary, /strategy_similarity_evidence=degraded/)
-assert.match(degraded.summary, /pam=blocked/)
-
-const malformed = summarizeMlControllerWarmupTargets({ targets: null })
-assert.equal(malformed.ok, false)
-assert.equal(malformed.summary, 'targets=unknown')
 
 assert.deepEqual(normalizeAndValidateAuditJsonTargets(
   ['strategy_decision_log', 'screener_funnel_items,canonical_screener_funnel_items'],
@@ -117,13 +79,21 @@ assert.match(source, /target === 'superseded_pending_events'[\s\S]*paper_shadow_
 assert.match(source, /CUTOVER_PROBE_DOMAINS = new Set<DataDomain>\(DATA_DOMAINS\)/)
 assert.match(source, /shadowDatabaseForDataDomain\(c\.env, requestedDomain\)/)
 assert.match(source, /installDataDomainWriterEpochTriggers\(requireLegacyShadowSource\(c\.env, 'data_domain_writer_epoch_trigger_install'\), requestedDomain\)/)
-for (const retired of ['s12-smcvwap-calibration', 's12-research-recovery', 's12-replay-backfill']) {
-  assert.doesNotMatch(source, new RegExp(`'${retired}': async`), `${retired} is retired and has no task handler`)
+for (const retired of ['s12-smcvwap-calibration', 's12-research-recovery', 's12-replay-backfill', 'ml-warmup']) {
+  assert.doesNotMatch(source, new RegExp(`'${retired}':`), `${retired} is retired and has no task handler`)
 }
+assert.doesNotMatch(source, /\/warmup\b/, 'Worker admin trigger tasks must not call retired controller /warmup')
 
 const triggerRoutes = fs.readFileSync('src/routes/adminTriggerRoutes.ts', 'utf8')
 assert.match(triggerRoutes, /'audit-json-retention'/)
 assert.match(triggerRoutes, /'strategy-learning-finalize'/)
+assert.doesNotMatch(triggerRoutes, /'ml-warmup'/, 'ml-warmup is retired (Card #1022) and must not remain in admin trigger routes')
+
+const cronOrchestrator = fs.readFileSync('src/lib/cronOrchestrator.ts', 'utf8')
+assert.doesNotMatch(cronOrchestrator, /\/warmup\b/, 'cronOrchestrator must probe /health only, never /warmup')
+
+const schedulerRunLoggerSrc = fs.readFileSync('src/lib/schedulerRunLogger.ts', 'utf8')
+assert.doesNotMatch(schedulerRunLoggerSrc, /'ml-warmup'/, 'ml-warmup is retired (Card #1022)')
 
 const updateOrchestrator = fs.readFileSync('src/lib/updateOrchestrator.ts', 'utf8')
 assert.match(updateOrchestrator, /msg\.type === 's12_research_recovery' \|\| msg\.type === 's12_replay_backfill_chunk'/)
@@ -136,6 +106,7 @@ assert.match(replayDateMigration, /symbol, signal_date, setup_id/)
 
 const schedulerPolicy = fs.readFileSync('src/lib/schedulerPolicy.ts', 'utf8')
 assert.match(schedulerPolicy, /'audit-json-retention'/)
+assert.doesNotMatch(schedulerPolicy, /'ml-warmup'/, 'ml-warmup is retired (Card #1022)')
 
 const schedulerManifest = fs.readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8')
 assert.match(schedulerManifest, /"id": "audit-json-retention"/)

@@ -15,7 +15,7 @@
  *   4. `ops:write:b0b9a4d49c226866` — `worker/src/lib/pipelineStageLease.ts:170` (`closePipelineExecutionChildRows`
  *      via all 3 callers: `acceptPipelineExecutionCallback`, `failPipelineExecutionDispatch`, `expirePremarketWaitingExecution`)
  *   5. `ops:write:ad61cd6536ca67f3` — `worker/src/lib/marketScreener.ts:1275` (`writeScreenerFunnel`)
- *   6. `ops:write:8ef28618be5e87a3` — `worker/src/lib/strategyMarginalEdgeV4.ts:1762` (`persistStrategyMarginalEdgeV4`)
+ *   6. `ops:write:8671d6e2b7e9674f` — `worker/src/lib/strategyMarginalEdgeV4.ts` (`persistStrategyPromotionCutoverBatch`)
  *   7. `paper:write:fd9aef86710c9f27` — `worker/src/lib/premarketSinglePlan.ts:124` (`finalizeSinglePlan`)
  *   8. `multi_domain:write:ee7ea6e0343c5085` — `worker/src/lib/auditJsonArchive.ts:809` (`rewrite_move_seq` fail-closed on PG)
  */

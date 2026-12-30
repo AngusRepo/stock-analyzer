@@ -208,7 +208,7 @@ export const PREMARKET_SINGLE_PLAN_PG_SQL = {
  ORDER BY request_id ASC`,
   },
   completeReplanOutboxRequest: {
-    statementKey: 'paper:write:04fc4017e3aabc73',
+    statementKey: 'paper:write:fd9aef86710c9f27',
     pgSql: `UPDATE paper.l4_replan_outbox_v1
    SET status = 'completed',
        result_plan_id = $1

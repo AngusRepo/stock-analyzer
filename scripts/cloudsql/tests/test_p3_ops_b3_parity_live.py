@@ -143,7 +143,7 @@ COVERED_CASE_KEYS: frozenset[str] = frozenset(
         "ops:read:c6516c3c64d1d596",
         "ops:read:5eca53b78b05bb25",
         "paper:read:0efbd04ab269145d",
-        "paper:write:04fc4017e3aabc73",
+        "paper:write:fd9aef86710c9f27",
         # 19. worker/src/lib/recommendationFunnelRun.ts (1)
         "ops:read:093cfaa5c8572269",
         # 20. worker/src/lib/retentionArchiveOnly.ts (4 keys -> 19 cases)
@@ -902,7 +902,7 @@ class TestP3OpsB3ParityLive(unittest.TestCase):
         )
         self._run_parity("paper:read:0efbd04ab269145d", params=("plan-1",), ordered=True, json_columns=("request_json",))
         self._run_parity(
-            "paper:write:04fc4017e3aabc73",
+            "paper:write:fd9aef86710c9f27",
             params=("plan-1", "req-1"),
             verify_full_row_table="l4_replan_outbox_v1",
             verify_full_row_order_by="request_id",

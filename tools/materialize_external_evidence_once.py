@@ -1168,18 +1168,18 @@ def build_upsert_features_pg_sql(row_count: int) -> str:
 
 
 UPSERT_QUALITY_PG_SQL = (
-    "INSERT INTO market.source_quality_metrics (\n"
-    "  source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,\n"
-    "  schema_drift_status, entity_link_confidence, latest_materialization, metrics_json\n"
-    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\n"
-    "ON CONFLICT (source, dataset, as_of_date) DO UPDATE SET\n"
-    "  freshness_status = EXCLUDED.freshness_status,\n"
-    "  missing_rate = EXCLUDED.missing_rate,\n"
-    "  duplicate_rate = EXCLUDED.duplicate_rate,\n"
-    "  schema_drift_status = EXCLUDED.schema_drift_status,\n"
-    "  entity_link_confidence = EXCLUDED.entity_link_confidence,\n"
-    "  latest_materialization = EXCLUDED.latest_materialization,\n"
-    "  metrics_json = EXCLUDED.metrics_json"
+    "INSERT INTO market.source_quality_metrics ("
+    "source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, "
+    "schema_drift_status, entity_link_confidence, latest_materialization, metrics_json"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
+    "ON CONFLICT (source, dataset, as_of_date) DO UPDATE SET "
+    "freshness_status = EXCLUDED.freshness_status, "
+    "missing_rate = EXCLUDED.missing_rate, "
+    "duplicate_rate = EXCLUDED.duplicate_rate, "
+    "schema_drift_status = EXCLUDED.schema_drift_status, "
+    "entity_link_confidence = EXCLUDED.entity_link_confidence, "
+    "latest_materialization = EXCLUDED.latest_materialization, "
+    "metrics_json = EXCLUDED.metrics_json"
 )
 
 

@@ -1436,7 +1436,7 @@ class TestP1LearningB5ParityLive(unittest.TestCase):
         )
         self._run_write_parity("learning:write:60e630fbe4e5598d", ["me-run-1", "me-run-0"], "strategy_marginal_edge_head_v4", "owner_key")
         self._run_write_parity(
-            "ops:write:8ef28618be5e87a3",
+            "ops:write:8671d6e2b7e9674f",
             ["strategy-edge-v7-promotion:me-run-1", "2026-12-10", "replacements=strat-b|v1->strat-a|v1", "{}", "strategy-edge-v7-promotion:me-run-1", "2026-12-10"],
             "observability_events", "event_id",
             domain="ops",

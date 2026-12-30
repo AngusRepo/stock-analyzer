@@ -1,3 +1,6 @@
+-- pg-migrate: kind=additive
+-- pg-migrate: tx=off
+-- pg-migrate: runner=manual_psql
 -- ============================================================================
 -- Card #979 (cloudsql-migration): P7 R33 Cohort & Pool Coverage Partial Index
 --

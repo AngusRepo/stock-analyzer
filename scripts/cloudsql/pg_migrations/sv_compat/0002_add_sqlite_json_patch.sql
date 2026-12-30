@@ -1,3 +1,5 @@
+-- pg-migrate: kind=additive
+-- pg-migrate: tx=on
 -- Card #954 (PR #930 r2, F1): True RFC 7396 recursive JSON Merge Patch compatible with SQLite `json_patch(target, patch)`.
 --
 -- Why: PostgreSQL's `jsonb || jsonb` is a SHALLOW top-level merge that replaces nested objects whole

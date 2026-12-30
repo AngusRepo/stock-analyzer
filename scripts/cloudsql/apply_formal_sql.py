@@ -65,12 +65,16 @@ REPEATABLE_FILES: frozenset[str] = frozenset(
     {"roles.sql", "roles_w4.sql", "roles_cd_74.sql", "grants_stage1.sql", "grants_w4.sql"}
 )
 
-# Card #74 added two `-- pg-migrate:` header lines to three files that production had already applied on
-# 2026-12-26. Pin the exact (recorded, current) SHA pair so the ledger keeps matching; any other edit still drifts.
+# Card #74 added two `-- pg-migrate:` header lines to files that already existed on main / production.
+# Pin the exact (recorded, current) SHA pair so the ledger keeps matching; any other edit still drifts.
 HEADER_ONLY_SHA_ALIASES: dict[str, tuple[str, str]] = {
     "pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql": (
         "4d3448088f3a826aadb27d56dcfba12d040f4075c2a2fedf5e8b1e48dddea8eb",
         "73544d73e1f3390c90e6c7cdd12f5a4bf582a32793faceed64e6f31db5d01e10",
+    ),
+    "pg_migrations/sv_compat/0002_add_sqlite_json_patch.sql": (
+        "4b80956a2519a1067780face0534ae8c6137f0308b28e022813558eb08905cd3",
+        "c44a8d1e1b3bf3b4d7b3926333dcf33f292c7b4c5d09d974ce2d3897ca81cb13",
     ),
     "pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql": (
         "962ef8288f56115c62cee33286896165ee6166524fe727b9f81902e09044c6fa",
@@ -79,6 +83,14 @@ HEADER_ONLY_SHA_ALIASES: dict[str, tuple[str, str]] = {
     "pg_migrations/learning/0088_l4_opb_arm_replay_runs_context_identity.sql": (
         "d5c4577b1f305e8936547073b6e2028241335d5eaa6a36bd01cd069de409e9e5",
         "dea7de2de718b36a94ec1f6ca325bfcaa33fc5b09e27d86110fce499f5c1e68c",
+    ),
+    "pg_migrations/research/0007_drop_debate_ab_log.sql": (
+        "68c185dacfc66e7b518b9ad0c6ef8237346679e01a6ff05bbc78275e7a208b77",
+        "a70be97cbcb32f1eec895134c363295654212af749087ab395f289779707ee73",
+    ),
+    "pg_migrations/paper/0018_drop_debate_memory.sql": (
+        "f489f03da0341c211681a33d8427c1795b72752c2125e39a56ea261511c23dc3",
+        "15472500a4c89c8069829cb46c6f5235a13dd9936141767538515565219da8a1",
     ),
 }
 

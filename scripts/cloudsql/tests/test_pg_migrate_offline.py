@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -177,9 +178,9 @@ class TestStaticClassifierAndHeaders(unittest.TestCase):
                 self.assertEqual((res.kind, res.errors), ("additive", ()), res)
 
     def test_cr_r1_header_only_sha_alias_is_pinned(self) -> None:
-        """The three files applied on 2026-12-26 match their pre-header SHA; any further edit must drift."""
+        """Header-only annotated main files match their pre-header SHA; any further edit must drift."""
         cs = CLOUDSQL_DIR
-        self.assertEqual(len(afs.HEADER_ONLY_SHA_ALIASES), 3)
+        self.assertEqual(len(afs.HEADER_ONLY_SHA_ALIASES), 6)
         for name, (old, new) in afs.HEADER_ONLY_SHA_ALIASES.items():
             with self.subTest(name=name):
                 raw = (cs / name).read_bytes()
@@ -922,6 +923,7 @@ class TestWindowGuardAndOfflineRedaction(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            mroot.mkdir(parents=True, exist_ok=True)
             _write_mig(mroot, "learning", "0001_a.sql", "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\nCREATE TABLE learning.a (id INT);\n")
             _write_mig(mroot, "learning", "0002_d.sql", "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\nDROP TABLE learning.a;\n")
             for dom in pm.D1_PAIRED_DOMAINS:
@@ -943,6 +945,87 @@ class TestWindowGuardAndOfflineRedaction(unittest.TestCase):
             with mock.patch.object(pm, "check_pr_no_mixed_kinds", return_value=[]):
                 res_mutated = pm.cmd_check_ci(repo_root=root, changed_files=changed)
                 self.assertEqual(res_mutated["status"], "CHECK_CI_OK")
+
+    def test_pg_only_dir_and_header_only_mixed_pr_rules(self) -> None:
+        """PR #990 CR (12/30): pg_only/ recognition + required headers + header-only annotation exception
+        with negative proof that real SQL edits still fail mixed-PR check."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mroot = root / "scripts" / "cloudsql" / "pg_migrations"
+            mroot.mkdir(parents=True, exist_ok=True)
+            for dom in pm.D1_PAIRED_DOMAINS:
+                (root / "worker" / "domain-migrations" / dom).mkdir(parents=True, exist_ok=True)
+            (root / "scripts" / "d1").mkdir(parents=True, exist_ok=True)
+            (root / "scripts" / "d1" / "retired_domains.json").write_text("[]\n", encoding="utf-8")
+            (mroot / "exempt.json").write_text(
+                json.dumps({"schema_version": pm.EXEMPT_SCHEMA_VERSION, "entries": {}}),
+                encoding="utf-8",
+            )
+
+            # Initialize a real local git repo so base_ref diff & header-only body SHA check execute verbatim
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+
+            # Base commit: existing headerless destructive file on main + existing additive file
+            _write_mig(mroot, "paper", "0018_drop_old.sql", "DROP TABLE IF EXISTS paper.old_tbl;\n")
+            (root / "worker" / "domain-migrations" / "paper" / "0018_drop_old.sql").write_text("DROP TABLE IF EXISTS old_tbl;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+            # 1. pg_only/ without headers -> RED
+            _write_mig(mroot, "pg_only", "0001_idx.sql", "CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON learning.t(a);\n")
+            res_no_hdr = pm.cmd_check_ci(repo_root=root, base_ref=base_sha)
+            self.assertEqual(res_no_hdr["status"], "CHECK_CI_FAIL")
+            self.assertTrue(any("missing required header" in e for e in res_no_hdr["errors"]))
+
+            # 2. pg_only/ without runner=manual_psql -> RED
+            _write_mig(
+                mroot, "pg_only", "0001_idx.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON learning.t(a);\n",
+            )
+            res_no_runner = pm.cmd_check_ci(repo_root=root, base_ref=base_sha)
+            self.assertTrue(any("pg_only_requires_runner_manual_psql" in e for e in res_no_runner["errors"]))
+
+            # 3. runner=manual_psql in normal domain -> RED
+            _write_mig(
+                mroot, "sv_compat", "0002_bad_runner.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\n-- pg-migrate: runner=manual_psql\nCREATE SCHEMA IF NOT EXISTS sv_compat;\n",
+            )
+            res_bad_runner = pm.cmd_check_ci(repo_root=root, base_ref=base_sha)
+            self.assertTrue(any("runner_manual_psql_only_allowed_in_pg_only" in e for e in res_bad_runner["errors"]))
+
+            # 4. Valid pg_only + valid new additive sv_compat + header-only annotation on existing destructive paper/0018 -> PASS!
+            _write_mig(
+                mroot, "pg_only", "0001_idx.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=off\n-- pg-migrate: runner=manual_psql\n"
+                "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON learning.t(a);\n",
+            )
+            _write_mig(
+                mroot, "sv_compat", "0002_bad_runner.sql",
+                "-- pg-migrate: kind=additive\n-- pg-migrate: tx=on\nCREATE SCHEMA IF NOT EXISTS sv_compat;\n",
+            )
+            _write_mig(
+                mroot, "paper", "0018_drop_old.sql",
+                "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\nDROP TABLE IF EXISTS paper.old_tbl;\n",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "annotate-only"], check=True)
+            res_ok = pm.cmd_check_ci(repo_root=root, base_ref=base_sha)
+            self.assertEqual(res_ok["errors"], [])
+            self.assertEqual(res_ok["status"], "CHECK_CI_OK")
+
+            # 5. NEGATIVE PROOF: actually modify SQL in paper/0018_drop_old.sql alongside additive file -> MUST FAIL RED!
+            _write_mig(
+                mroot, "paper", "0018_drop_old.sql",
+                "-- pg-migrate: kind=destructive\n-- pg-migrate: tx=on\nDROP TABLE IF EXISTS paper.old_tbl;\nDROP TABLE IF EXISTS paper.other_tbl;\n",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "real-sql-edit"], check=True)
+            res_mixed = pm.cmd_check_ci(repo_root=root, base_ref=base_sha)
+            self.assertEqual(res_mixed["status"], "CHECK_CI_FAIL")
+            self.assertTrue(any("mixed_additive_and_destructive_pr" in e for e in res_mixed["mixed_pr_errors"]))
 
 
 if __name__ == "__main__":

@@ -85,9 +85,14 @@ D1_PAIRED_DOMAINS: tuple[str, ...] = (
     "learning",
 )
 DOMAIN_ORDER_INDEX: dict[str, int] = {d: i for i, d in enumerate(MIGRATION_DOMAINS)}
+# Manual psql-only PG directory (multi-step CONCURRENTLY scripts run via `psql -v ON_ERROR_STOP=1 -f`,
+# e.g. Card #979 `pg_only/0001_learning_p7_r33_partial_index.sql`). Still validated for filename,
+# required `-- pg-migrate:` headers (`kind=`, `tx=`, `runner=manual_psql`), and mixed-PR rules.
+MANUAL_PG_ONLY_DIR = "pg_only"
 
 VALID_KINDS: frozenset[str] = frozenset({"additive", "destructive"})
 VALID_TX_MODES: frozenset[str] = frozenset({"on", "off"})
+VALID_RUNNERS: frozenset[str] = frozenset({"pg_migrate", "manual_psql"})
 
 MIGRATION_FILENAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
 HEADER_DIRECTIVE_RE = re.compile(r"^--\s*pg-migrate\s*:\s*(.+?)\s*$", re.IGNORECASE)
@@ -168,6 +173,7 @@ class MigrationHeader:
     tx: str
     after: tuple[str, ...] = ()
     baseline_run: bool = False  # `baseline=run`: still executed after a baseline
+    runner: str = "pg_migrate"  # "pg_migrate" | "manual_psql" (allowed ONLY under `pg_only/`)
 
 
 @dataclass(frozen=True)
@@ -287,6 +293,8 @@ def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tup
     tx: str | None = None
     after_list: list[str] = []
     baseline_run = False
+    runner = "pg_migrate"
+    runner_seen = False
     in_header = True
 
     for lineno, raw_line in enumerate(sql_text.splitlines(), 1):
@@ -349,6 +357,14 @@ def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tup
                 errors.append(f"{context_name}:L{lineno}: invalid baseline={val!r} (only `run` is allowed)")
             else:
                 baseline_run = True
+        elif key == "runner":
+            if runner_seen:
+                errors.append(f"{context_name}:L{lineno}: duplicate pg-migrate runner directive")
+            elif val not in VALID_RUNNERS:
+                errors.append(f"{context_name}:L{lineno}: invalid runner={val!r} (expected pg_migrate|manual_psql)")
+            else:
+                runner = val
+                runner_seen = True
         else:
             errors.append(f"{context_name}:L{lineno}: unknown pg-migrate directive key {key!r}")
 
@@ -358,7 +374,7 @@ def parse_migration_header(sql_text: str, *, context_name: str = "<sql>") -> tup
         errors.append(f"{context_name}: missing required header `-- pg-migrate: tx=on|off`")
     if errors or kind is None or tx is None:
         return None, errors
-    return MigrationHeader(kind=kind, tx=tx, after=tuple(after_list), baseline_run=baseline_run), []
+    return MigrationHeader(kind=kind, tx=tx, after=tuple(after_list), baseline_run=baseline_run, runner=runner), []
 
 
 # ---------------------------------------------------------------------------
@@ -1866,7 +1882,7 @@ def discover_migrations(
                 continue
             errors.append(f"unexpected_file_in_pg_migrations_root:{child.name}")
         elif child.is_dir():
-            if child.name not in DOMAIN_ORDER_INDEX:
+            if child.name not in DOMAIN_ORDER_INDEX and child.name != MANUAL_PG_ONLY_DIR:
                 errors.append(f"unknown_pg_migrations_domain_dir:{child.name}")
 
     discovered: dict[str, MigrationFile] = {}
@@ -1895,6 +1911,9 @@ def discover_migrations(
             if h_errs or header is None:
                 errors.extend(h_errs)
                 continue
+            if header.runner != "pg_migrate":
+                errors.append(f"{short_key}:runner_manual_psql_only_allowed_in_pg_only")
+                continue
             cls_res = classify_migration_sql(sql_text, tx_mode=header.tx)
             for cerr in cls_res.errors:
                 errors.append(f"{short_key}:{cerr}")
@@ -1913,6 +1932,35 @@ def discover_migrations(
                 header=header,
                 classification=cls_res,
             )
+
+    # Validate manual-psql-only files under `pg_only/` (required headers + filename + SQLite ban;
+    # not added to auto-apply `discovered` DAG because they are multi-statement `psql -f` scripts).
+    pg_only_dir = base_dir / MANUAL_PG_ONLY_DIR
+    if pg_only_dir.is_dir():
+        for child in sorted(pg_only_dir.iterdir()):
+            if child.is_dir():
+                errors.append(f"unexpected_subdir_in_domain:{MANUAL_PG_ONLY_DIR}/{child.name}")
+                continue
+            if child.name == "README.md":
+                continue
+            if not child.name.endswith(".sql"):
+                errors.append(f"unexpected_non_sql_file:{MANUAL_PG_ONLY_DIR}/{child.name}")
+                continue
+            if not MIGRATION_FILENAME_RE.match(child.name):
+                errors.append(f"invalid_migration_filename:{MANUAL_PG_ONLY_DIR}/{child.name}")
+                continue
+            short_key = f"{MANUAL_PG_ONLY_DIR}/{child.name}"
+            sql_text = child.read_text(encoding="utf-8")
+            header, h_errs = parse_migration_header(sql_text, context_name=short_key)
+            if h_errs or header is None:
+                errors.extend(h_errs)
+                continue
+            if header.runner != "manual_psql":
+                errors.append(f"{short_key}:pg_only_requires_runner_manual_psql")
+                continue
+            for err_code, pat in _SQLITE_FORBIDDEN_PATTERNS:
+                if pat.search(sql_text):
+                    errors.append(f"{short_key}:{err_code}")
 
     by_number: dict[tuple[str, int], list[str]] = {}
     for mf in discovered.values():
@@ -2074,22 +2122,92 @@ def check_d1_pg_pairing(
     }
 
 
+def _strip_pg_migrate_headers(sql_text: str) -> str:
+    """Return SQL text with leading `-- pg-migrate:` header lines removed (preserving all SQL & other comments)."""
+    out: list[str] = []
+    in_header = True
+    for raw_line in sql_text.splitlines(keepends=True):
+        stripped = raw_line.strip()
+        if in_header and stripped and not stripped.startswith("--"):
+            in_header = False
+        if in_header and HEADER_DIRECTIVE_RE.match(stripped):
+            continue
+        out.append(raw_line)
+    return "".join(out)
+
+
+def _body_sha256_without_headers(sql_text: str) -> str:
+    return hashlib.sha256(_strip_pg_migrate_headers(sql_text).encode("utf-8")).hexdigest()
+
+
+def _is_header_only_annotation_change(repo_root: Path, base_ref: str, repo_rel: str, head_path: Path) -> bool:
+    """True iff `repo_rel` already existed on `base_ref` AND its SQL body (excluding `-- pg-migrate:` headers)
+    has the exact same SHA-256 on `base_ref` and in the working tree."""
+    if not head_path.is_file():
+        return False
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{base_ref}:{repo_rel}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    base_body_sha = _body_sha256_without_headers(proc.stdout)
+    head_body_sha = _body_sha256_without_headers(head_path.read_text(encoding="utf-8"))
+    return base_body_sha == head_body_sha
+
+
 def check_pr_no_mixed_kinds(
     ordered_migrations: Sequence[MigrationFile],
     changed_paths: Sequence[str],
+    *,
+    repo_root: Path | None = None,
+    base_ref: str | None = None,
+    migrations_dir: Path | None = None,
 ) -> list[str]:
-    """SPEC §7: A single PR MUST NOT mix additive and destructive PG migration files."""
-    by_repo_rel = {f"scripts/cloudsql/{mf.ledger_key}": mf for mf in ordered_migrations}
-    by_ledger_key = {mf.ledger_key: mf for mf in ordered_migrations}
-    by_short_key = {mf.short_key: mf for mf in ordered_migrations}
+    """SPEC §7: A single PR MUST NOT mix additive and destructive PG migration files.
+
+    Header-only annotation updates on files that already exist on `base_ref` with identical
+    header-stripped SQL body SHA-256 are NOT counted as mixed SQL changes; any real SQL edit
+    or newly added migration file is strictly checked.
+    """
+    by_repo_rel: dict[str, tuple[str, str, Path]] = {
+        f"scripts/cloudsql/{mf.ledger_key}": (mf.classification.kind, mf.short_key, mf.abs_path)
+        for mf in ordered_migrations
+    }
+    by_ledger_key = {mf.ledger_key: (mf.classification.kind, mf.short_key, mf.abs_path) for mf in ordered_migrations}
+    by_short_key = {mf.short_key: (mf.classification.kind, mf.short_key, mf.abs_path) for mf in ordered_migrations}
+
+    # Also include validated `pg_only/` files so a destructive `pg_only/` file cannot mix with additive PRs
+    base_dir = (
+        (repo_root / "scripts" / "cloudsql" / "pg_migrations")
+        if (migrations_dir is None and repo_root is not None)
+        else migrations_dir
+    )
+    if base_dir is not None and (base_dir / MANUAL_PG_ONLY_DIR).is_dir():
+        for child in sorted((base_dir / MANUAL_PG_ONLY_DIR).glob("*.sql")):
+            short_key = f"{MANUAL_PG_ONLY_DIR}/{child.name}"
+            hdr, h_errs = parse_migration_header(child.read_text(encoding="utf-8"), context_name=short_key)
+            if hdr is not None and not h_errs:
+                entry = (hdr.kind, short_key, child.resolve())
+                by_repo_rel[f"scripts/cloudsql/pg_migrations/{short_key}"] = entry
+                by_ledger_key[f"pg_migrations/{short_key}"] = entry
+                by_short_key[short_key] = entry
 
     kinds_seen: dict[str, list[str]] = {"additive": [], "destructive": []}
     for raw in changed_paths:
         norm = raw.strip().replace("\\", "/")
-        mf = by_repo_rel.get(norm) or by_ledger_key.get(norm) or by_short_key.get(norm)
-        if mf is None:
+        found = by_repo_rel.get(norm) or by_ledger_key.get(norm) or by_short_key.get(norm)
+        if found is None:
             continue
-        kinds_seen[mf.classification.kind].append(mf.short_key)
+        kind, short_key, abs_path = found
+        if repo_root is not None and base_ref:
+            repo_rel = f"scripts/cloudsql/pg_migrations/{short_key}"
+            if _is_header_only_annotation_change(repo_root, base_ref, repo_rel, abs_path):
+                continue
+        kinds_seen[kind].append(short_key)
 
     if kinds_seen["additive"] and kinds_seen["destructive"]:
         return [
@@ -2131,7 +2249,17 @@ def cmd_check_ci(
             mig_errors = [*mig_errors, f"base_ref_diff_failed:{base_ref}"]
         pr_files = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
 
-    mix_errors = check_pr_no_mixed_kinds(ordered, pr_files) if pr_files else []
+    mix_errors = (
+        check_pr_no_mixed_kinds(
+            ordered,
+            pr_files,
+            repo_root=repo_root,
+            base_ref=base_ref,
+            migrations_dir=migrations_dir,
+        )
+        if pr_files
+        else []
+    )
     all_errors = [*mig_errors, *pairing["errors"], *mix_errors]
     return {
         "command": "check-ci",

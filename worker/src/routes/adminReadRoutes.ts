@@ -3,6 +3,8 @@ import { twToday } from '../lib/dateUtils'
 import { requireAdminOrServiceToken } from '../lib/auth'
 import { DATASET_SNAPSHOT_COLD_READ_ERROR } from '../lib/retentionDatasetSnapshotCold'
 import { activeDataDomains, databaseForDataDomain, shadowDatabaseForDataDomain } from '../lib/dataDomainRegistry'
+import { buildShadowManifestDisabledPayload } from '../lib/dataDomainShadowManifest'
+import { listActivePgRoutedDomains } from '../lib/pgD1Adapter'
 import { verifiedDataDomainControlPlaneDatabase } from '../lib/legacyDatabase'
 import type { Bindings, Variables } from '../types'
 
@@ -1018,6 +1020,19 @@ adminReadRoutes.get('/api/admin/cron-logs', async (c) => {
 adminReadRoutes.get('/api/admin/data-domains/cutover-readiness', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
+
+  // Card #1010 / PR #985 SA #5: after PG cutover, shadow-manifest readiness admin endpoint
+  // returns disabled (HTTP 410) without touching D1.
+  const pgCutoverDomains = listActivePgRoutedDomains(c.req.query('domain') ?? null)
+  if (pgCutoverDomains.length > 0) {
+    return c.json(
+      buildShadowManifestDisabledPayload({
+        cutoverDomains: pgCutoverDomains,
+        endpoint: '/api/admin/data-domains/cutover-readiness',
+      }),
+      410,
+    )
+  }
 
   const [
     { inspectDataDomainCutoverReadiness },

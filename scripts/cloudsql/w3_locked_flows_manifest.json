@@ -47,22 +47,34 @@
     }
   },
   "summary": {
-    "total_locked_flows_audited": 138,
-    "total_raw_non_single_row_rules_audited": 295,
-    "wired_flows_count": 42,
-    "wired_files_count": 35,
+    "total_locked_flows_audited": 141,
+    "total_raw_non_single_row_rules_audited": 302,
+    "wired_flows_count": 81,
+    "wired_files_count": 62,
     "wired_files": [
+      "ml-controller/routers/finlab.py",
+      "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "ml-controller/services/finlab_canonical_materializer.py",
       "ml-controller/services/learning_write_outbox.py",
       "ml-controller/services/model_artifact_registry.py",
       "ml-controller/services/recommendation_service.py",
+      "ml-controller/services/sector_flow_pit_history.py",
+      "ml-controller/services/sector_flow_service.py",
       "ml-controller/services/verify_service.py",
+      "ml-controller/services/workers_ai_debate_budget.py",
+      "tools/finlab_v4_remote_backfill.py",
+      "worker/src/lib/allocatorEvFeatureArchive.ts",
       "worker/src/lib/artifactExpiry.ts",
       "worker/src/lib/artifactLifecycle.ts",
       "worker/src/lib/expectedReturnServingRegistry.ts",
       "worker/src/lib/intradayExecutionLease.ts",
       "worker/src/lib/l4PortfolioPlan.ts",
       "worker/src/lib/l4Replan.ts",
+      "worker/src/lib/localMaintenance.ts",
       "worker/src/lib/maintenanceLease.ts",
+      "worker/src/lib/marketRegimeState.ts",
+      "worker/src/lib/marketScreener.ts",
+      "worker/src/lib/observabilityEvents.ts",
       "worker/src/lib/opbNavPublication.ts",
       "worker/src/lib/opbNavRetirement.ts",
       "worker/src/lib/p5Recovery.ts",
@@ -78,40 +90,55 @@
       "worker/src/lib/paperSwingRuntime.ts",
       "worker/src/lib/paperWorkerTasks.ts",
       "worker/src/lib/pendingBuyStore.ts",
+      "worker/src/lib/pipelineBatchProgress.ts",
+      "worker/src/lib/pipelineL3SealAcceptance.ts",
+      "worker/src/lib/pipelineProgress.ts",
+      "worker/src/lib/pipelineStageLease.ts",
+      "worker/src/lib/pitResidualFunnelEnrichment.ts",
+      "worker/src/lib/postVerifyTaskCheckpoint.ts",
+      "worker/src/lib/premarketEventChain.ts",
       "worker/src/lib/premarketEvidenceStage.ts",
       "worker/src/lib/premarketInfraHaltRebuild.ts",
+      "worker/src/lib/premarketReadinessTickets.ts",
       "worker/src/lib/retentionRunLedger.ts",
       "worker/src/lib/riskAudit.ts",
       "worker/src/lib/schedulerExecutionTickets.ts",
+      "worker/src/lib/sectorCorrelation.ts",
       "worker/src/lib/strategyAtomicNavAdoption.ts",
       "worker/src/lib/strategyLearning.ts",
+      "worker/src/lib/strategyLearningRunState.ts",
       "worker/src/lib/strategyRouteNavAdoption.ts",
-      "worker/src/routes/paper.ts"
+      "worker/src/lib/tradingRestrictions.ts",
+      "worker/src/lib/updateOrchestrator.ts",
+      "worker/src/routes/auth.ts",
+      "worker/src/routes/other.ts",
+      "worker/src/routes/paper.ts",
+      "worker/src/routes/stocks.ts"
     ],
     "by_domain": {
       "ops": {
         "total": 35,
-        "wired_in_w3": 8
+        "wired_in_w3": 22
       },
       "paper": {
         "total": 20,
-        "wired_in_w3": 17
+        "wired_in_w3": 19
       },
       "learning": {
-        "total": 63,
-        "wired_in_w3": 16
+        "total": 62,
+        "wired_in_w3": 21
       },
       "execution": {
         "total": 1,
         "wired_in_w3": 1
       },
       "market": {
-        "total": 8,
-        "wired_in_w3": 0
+        "total": 12,
+        "wired_in_w3": 10
       },
       "core": {
         "total": 11,
-        "wired_in_w3": 0
+        "wired_in_w3": 8
       }
     }
   },
@@ -127,11 +154,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-ng",
       "sample_sql_contains": "DELETE FROM screener_funnel_items WHERE run_id",
-      "rationale": "Multi-row delete-then-insert replacement of ops.screener_funnel_items for (run_id, date, stage); serialized per (run_id, stage) advisory lock + ORDER BY id ASC FOR UPDATE."
+      "rationale": "Multi-row delete-then-insert replacement of ops.screener_funnel_items for (run_id, date, stage); serialized per (run_id, stage) advisory lock + ORDER BY id ASC FOR UPDATE.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "daily screener slate (~25-100 symbols)",
+        "note": "Per-date serving predictions, funnel audit items, and daily_recommendations prune/re-rank each touch <= 150 symbols/day."
+      }
     },
     {
       "flow_id": "ops:sector_flow_service:028",
@@ -144,11 +177,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b4",
       "sample_sql_contains": "WHERE NOT EXISTS ( SELECT 1 FROM sector_flow_pit_rebuild_runs_v1",
-      "rationale": "Concurrent READ COMMITTED callers claiming daily sector_flow closure via INSERT ... SELECT WHERE NOT EXISTS could both insert running rows; serialized per signal_date via advisory xact lock + FOR SHARE guard under 5s lock_timeout."
+      "rationale": "Concurrent READ COMMITTED callers claiming daily sector_flow closure via INSERT ... SELECT WHERE NOT EXISTS could both insert running rows; serialized per signal_date via advisory xact lock + FOR SHARE guard under 5s lock_timeout.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "write_sector_flow per-classification slice (~30-150 tags)",
+        "note": "One classification slice (industry / industry_theme / subindustry, ~30-150 tags) per PG tx; closure claim is 1 row/tx."
+      }
     },
     {
       "flow_id": "ops:workers_ai_debate_budget:030",
@@ -161,8 +200,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b2",
       "sample_sql_contains": "INSERT INTO workers_ai_debate_calls_v2 (request_id,account_id,utc_day,bound_neurons,created_at) SELECT ?,account_id,utc_day,?,? FROM workers",
       "rationale": "Card #956 956-b2 (SPEC #2-#4): RESERVE_SQL aggregates conservative_neurons across workers_ai_debate_days_v2 + workers_ai_debate_calls_v2; without standalone per-(account_id, utc_day) pg_advisory_xact_lock, concurrent distinct request_ids both pass STOP_NEURONS under PG READ COMMITTED."
@@ -178,8 +217,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b2",
       "sample_sql_contains": "UPDATE artifact_hard_references SET active=0,released_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP",
       "rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 S2): paired in the same transaction with recomputeArtifactHardRefCount under standalone per-artifact_id pg_advisory_xact_lock (`ops:artifact_hard_ref:<artifact_id>`) so concurrent reference release/retain operations cannot drift run_artifacts.hard_ref_count. Share"
@@ -250,7 +289,12 @@
       "wired_in_w3": false,
       "source_batch": "card-956-p3-ops-b4",
       "sample_sql_contains": "SET status='complete', updated_at=CURRENT_TIMESTAMP",
-      "rationale": "Card #956 956-b4 (SPEC #2-#4 locking symmetry): paired in same PG transaction with markLearningWriterEpochCutover under shared ops:data_domain_formal_cutover:<domain> advisory lock + FOR UPDATE/FOR SHARE row locks."
+      "rationale": "Card #956 956-b4 (SPEC #2-#4 locking symmetry): paired in same PG transaction with markLearningWriterEpochCutover under shared ops:data_domain_formal_cutover:<domain> advisory lock + FOR UPDATE/FOR SHARE row locks.",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：手動管理員路由 worker/src/routes/adminWriteRoutes.ts:13（D1 分域切轉完成工具，無 Cloud Scheduler 排程）。1/11（一）不會跑：僅手動呼叫的歷史 D1 分域切轉端點，無排程觸發。",
+      "caller_or_schedule": "手動管理員路由 worker/src/routes/adminWriteRoutes.ts:13（D1 分域切轉完成工具，無 Cloud Scheduler 排程）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅手動呼叫的歷史 D1 分域切轉端點，無排程觸發。"
     },
     {
       "flow_id": "ops:dataDomainFormalCutover:040",
@@ -267,7 +311,12 @@
       "wired_in_w3": false,
       "source_batch": "card-956-p3-ops-b2",
       "sample_sql_contains": "UPDATE data_domain_cutovers SET status='complete', updated_at=CURRENT_TIMESTAMP WHERE domain=? AND status=? AND parity_checked_at=?",
-      "rationale": "Card #956 956-b2 (SPEC #2-#4): paired with 3-table EXISTS guard and markWriterEpochCutover in one PG transaction serialized by per-domain pg_advisory_xact_lock."
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): paired with 3-table EXISTS guard and markWriterEpochCutover in one PG transaction serialized by per-domain pg_advisory_xact_lock.",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：手動管理員路由 worker/src/routes/adminWriteRoutes.ts:19（D1 分域正式切轉工具，無 Cloud Scheduler 排程）。1/11（一）不會跑：僅手動呼叫的歷史 D1 分域切轉端點，無排程觸發。",
+      "caller_or_schedule": "手動管理員路由 worker/src/routes/adminWriteRoutes.ts:19（D1 分域正式切轉工具，無 Cloud Scheduler 排程）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅手動呼叫的歷史 D1 分域切轉端點，無排程觸發。"
     },
     {
       "flow_id": "ops:intradayExecutionLease:044",
@@ -301,7 +350,12 @@
       "wired_in_w3": false,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?",
-      "rationale": "Select-then-delete noop cleanup of ops.data_retention_run_items; advisory xact lock with 5s lock_timeout + standalone FOR UPDATE row lock prevent concurrent delete/update races."
+      "rationale": "Select-then-delete noop cleanup of ops.data_retention_run_items; advisory xact lock with 5s lock_timeout + standalone FOR UPDATE row lock prevent concurrent delete/update races.",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup，且受 isOpsMaintenanceGateActive(data_retention_run_items_noop, 30d) 閘控。1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。",
+      "caller_or_schedule": "Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup，且受 isOpsMaintenanceGateActive(data_retention_run_items_noop, 30d) 閘控",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。"
     },
     {
       "flow_id": "ops:localMaintenance:051",
@@ -318,7 +372,12 @@
       "wired_in_w3": false,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "DELETE FROM scheduler_execution_tickets_v1 WHERE expires_at < CURRENT_TIMESTAMP",
-      "rationale": "400d fallback content-checked DELETE on ops.scheduler_execution_tickets_v1; shares ops:scheduler_execution_tickets_cleanup advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock with the 45d path."
+      "rationale": "400d fallback content-checked DELETE on ops.scheduler_execution_tickets_v1; shares ops:scheduler_execution_tickets_cleanup advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock with the 45d path.",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup。1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。",
+      "caller_or_schedule": "Cloud Scheduler weekly-cleanup（0 20 * * 6 UTC = 週日 TW 04:00，目前 ENABLED）-> durableSchedulerTask.ts:53 runWeeklyCleanup",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑（僅週日 TW 04:00 排程）；另注意 weekly-cleanup 在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前須依 SPEC §8 #4 暫停 30 天 append-only（否則週日 1/10 會觸發）。"
     },
     {
       "flow_id": "ops:maintenanceLease:053",
@@ -348,11 +407,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "INSERT INTO observability_events",
-      "rationale": "Deduplicated select-then-insert on ops.observability_events shared with strategyMarginalEdgeV4.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock."
+      "rationale": "Deduplicated select-then-insert on ops.observability_events shared with strategyMarginalEdgeV4.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 1,
+        "max_tx_duration_ms": 5000,
+        "constant": "persistObservabilitySnapshot 1-event-per-tx loop",
+        "note": "Each observability event acquires its own per-(event_id, date) tx (max 1 row/tx); loop never holds one tx across all events."
+      }
     },
     {
       "flow_id": "ops:pipelineBatchProgress:078",
@@ -365,8 +430,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b3",
       "sample_sql_contains": "INSERT INTO pipeline_stage_runs (business_date,stage,canonical_run_id,status,cursor_key,updated_at) SELECT business_date,?,canonical_run_id,",
       "rationale": "Card #956 956-b3 (SPEC #2-#4): recordPipelineBatchProgress inspects parent (business_date, 'pipeline_execution') row before upserting batch progress; shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) + FOR SHARE guard with pipelineL3SealAcceptance.ts ("
@@ -382,8 +447,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b3",
       "sample_sql_contains": "UPDATE pipeline_stage_runs SET status='waiting',last_error='awaiting_premarket',updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage",
       "rationale": "Card #956 956-b3 (SPEC #2-#4 locking symmetry): acceptPipelineL3Seal mutates (business_date, 'pipeline_execution'); shares per-business_date pg_advisory_xact_lock ('ops:pipeline_execution_stage:' || business_date) with acceptEveningRootL3Wait and recordPipelineBatchProgress."
@@ -399,8 +464,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b4",
       "sample_sql_contains": "SELECT business_date,'pipeline_progress',canonical_run_id,'running',?,?,?",
       "rationale": "Card #956 956-b4 (SPEC #2-#4 cross-batch lock alignment with 956-b3 pipelineBatchProgress.ts & pipelineL3SealAcceptance.ts): INSERT ... SELECT inspects parent (business_date, 'pipeline_execution') row before upserting (business_date, 'pipeline_progress') with RFC 7396 sv_compat.json_patch_jsonb merg"
@@ -416,8 +481,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-batch1",
       "sample_sql_contains": "AND canonical_run_id<>? ${liveStrategyLearningGuardSql} AND ( status IN ('waiting', 'error')",
       "rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAdoptPostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before replacing post_verify_chain owner; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
@@ -433,8 +498,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b4",
       "sample_sql_contains": "DELETE FROM screener_funnel_items WHERE run_id=? AND stage=?",
       "rationale": "Card #956 956-b4 (SPEC #2-#4): DELETE + multi-row INSERT batch on ops.screener_funnel_items would insert duplicate residual rows under concurrent PG READ COMMITTED enrichment of the same screener run_id; serialized via ops:pit_residual_funnel_enrichment:<run_id> advisory lock + ORDER BY id ASC FOR U"
@@ -450,8 +515,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5000ms'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-batch1",
       "sample_sql_contains": "AND NOT EXISTS(SELECT 1 FROM post_verify_task_receipts_v1 WHERE state IN (?,?) AND business_date=?)",
       "rationale": "CR r1 F1 + SPEC concurrency rule #2/#3: cross-row NOT EXISTS across distinct receipt_key PKs on the same business_date; MUST run standalone SET LOCAL lock_timeout='5000ms' + SELECT pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0)) as first statements in the transacti"
@@ -467,8 +532,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b3",
       "sample_sql_contains": "INSERT INTO pipeline_stage_runs (business_date,stage,canonical_run_id,status,cursor_key,queued_at) SELECT ?,?,?,'queued',?,CURRENT_TIMESTAMP",
       "rationale": "Card #956 956-b3 (SPEC #2-#4): enqueuePremarketSuccessorStage inspects parent premarket_v3:* stage status='success' and lease_owner before enqueuing successor; serialized per business_date with completePremarketStage and reclaimExpiredPremarketLeases via ops:premarket_event_chain:<business_date> + F"
@@ -501,8 +566,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b2",
       "sample_sql_contains": "UPDATE scheduler_execution_tickets_v1 AS ticket SET status='success',status_authority='durable_queue'",
       "rationale": "Card #956 956-b2 (SPEC #2-#4): inspects 3 pipeline_stage_runs rows (publish:0, market-health, allocate) in an EXISTS join before settling scheduler_execution_tickets_v1; serialized via standalone per-business_date pg_advisory_xact_lock with 5s lock_timeout."
@@ -522,7 +587,12 @@
       "wired_in_w3": false,
       "source_batch": "card-956-p3-ops-b3",
       "sample_sql_contains": "CASE WHEN changes()=1 THEN 'ready' ELSE 'superseded_chunk_not_retired' END",
-      "rationale": "Card #956 956-b3 (SPEC #2-#4): PG replaces SQLite changes()=1 with single-parse JSONB containment check on retired ops.run_artifacts row; runs in same locked PG transaction under ops:retention_cold_restamp:<old_artifact_id> + FOR UPDATE."
+      "rationale": "Card #956 956-b3 (SPEC #2-#4): PG replaces SQLite changes()=1 with single-parse JSONB containment check on retired ops.run_artifacts row; runs in same locked PG transaction under ops:retention_cold_restamp:<old_artifact_id> + FOR UPDATE.",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：手動管理員任務 worker/src/lib/adminTriggerWorkerDomainTasks.ts:1909（無 Cloud Scheduler 排程）。1/11（一）不會跑：僅手動觸發的冷檔重蓋戳工具。",
+      "caller_or_schedule": "手動管理員任務 worker/src/lib/adminTriggerWorkerDomainTasks.ts:1909（無 Cloud Scheduler 排程）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅手動觸發的冷檔重蓋戳工具。"
     },
     {
       "flow_id": "ops:retentionRunLedger:093",
@@ -569,8 +639,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b2",
       "sample_sql_contains": "UPDATE pipeline_stage_runs SET status='error', completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP, last_error=(SELECT last_error F",
       "rationale": "Card #956 956-b2 (SPEC #2-#4, CR r1 F2): cross-table EXISTS/subquery across strategy_learning_runs and pipeline_stage_runs; shares per-business_date pg_advisory_xact_lock (`ops:strategy_learning_stage:<business_date>`) across all 8 strategyLearningRunState.ts writes AND pipelineStageLease.ts's 5 pos"
@@ -590,7 +660,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "INSERT INTO observability_events",
-      "rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard. Runs inside the promotion cutover transaction, so this ops lock is taken"
+      "rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard. Runs inside the promotion cutover transaction, so this ops lock is taken",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "排程／呼叫來源：每日 post-verify 鏈 strategyLearning.ts:6018 refreshStrategyMarginalEdgeV4（傳入 databaseForDataDomain(env, 'learning')）與 adminWriteRoutes.ts:1076；僅 status==='promoted' 時執行。1/11（一）會跑（每日 post-verify），但實際寫入的是 learning DB（strategyLearning.ts:6018），learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不會走 PgD1Adapter 直接寫 PG。",
+      "caller_or_schedule": "每日 post-verify 鏈 strategyLearning.ts:6018 refreshStrategyMarginalEdgeV4（傳入 databaseForDataDomain(env, 'learning')）與 adminWriteRoutes.ts:1076；僅 status==='promoted' 時執行",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日 post-verify），但實際寫入的是 learning DB（strategyLearning.ts:6018），learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不會走 PgD1Adapter 直接寫 PG。"
     },
     {
       "flow_id": "paper:recommendation_service:025",
@@ -603,11 +678,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-ng",
       "sample_sql_contains": "premarket_serving_predictions_v1",
-      "rationale": "Coordinated read-stale-delete-upsert-expire-readback replacement and cutoff prune on paper.premarket_serving_predictions_v1; serialized via paper:premarket_serving_predictions advisory lock + ORDER BY prediction_date ASC, stock_id ASC FOR UPDATE."
+      "rationale": "Coordinated read-stale-delete-upsert-expire-readback replacement and cutoff prune on paper.premarket_serving_predictions_v1; serialized via paper:premarket_serving_predictions advisory lock + ORDER BY prediction_date ASC, stock_id ASC FOR UPDATE.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "daily screener slate (~25-100 symbols)",
+        "note": "Per-date serving predictions, funnel audit items, and daily_recommendations prune/re-rank each touch <= 150 symbols/day."
+      }
     },
     {
       "flow_id": "paper:l4PortfolioPlan:045",
@@ -641,7 +722,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "INTO l4_replan_outbox_v1(",
-      "rationale": "Shared writer on l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+      "rationale": "Shared writer on l4_replan_outbox_v1 with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤中 intraday-check / 盤前 morning-setup -> paper 交易鏈（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:p5Recovery:062",
@@ -658,7 +744,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-batch1",
       "sample_sql_contains": "INSERT INTO paper_p5_rearms_v1",
-      "rationale": "Inspects MAX(id) on paper_orders and paper_p5_rearms_v1 before CAS insert; acquires shared Paper account head FOR UPDATE lock (5s lock_timeout) as standalone first statement."
+      "rationale": "Inspects MAX(id) on paper_orders and paper_p5_rearms_v1 before CAS insert; acquires shared Paper account head FOR UPDATE lock (5s lock_timeout) as standalone first statement.",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤中 intraday-check / eod-exit 持倉恢復路徑（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:paperCorporateActions:065",
@@ -675,7 +766,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "INSERT INTO paper_corporate_sessions_v1(",
-      "rationale": "Corporate session ledger marker commits atomically inside same FOR UPDATE transaction on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+      "rationale": "Corporate session ledger marker commits atomically inside same FOR UPDATE transaction on paper.l4_portfolio_head_v1 (5s lock_timeout).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤前 morning-setup 除權息調整路徑（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:paperDailyPlan:066",
@@ -692,7 +788,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "INSERT INTO paper_daily_plan_reviews_v1(",
-      "rationale": "Daily plan review inserts inspect paper_daily_plan_heads_v1 and share table with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+      "rationale": "Daily plan review inserts inspect paper_daily_plan_heads_v1 and share table with premarketInfraHaltRebuild.ts; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤前 morning-setup / premarket-evidence-watchdog（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:paperEntryTasks:067",
@@ -760,7 +861,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "INSERT INTO paper_settlements (account_id,order_id,symbol,side,amount,trade_date,settlement_date)",
-      "rationale": "L4 buy settlement selects latest order_id from paper_orders and writes paper_settlements; serialized with plan swaps/buys/settlements via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+      "rationale": "L4 buy settlement selects latest order_id from paper_orders and writes paper_settlements; serialized with plan swaps/buys/settlements via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤中 intraday-check / eod-exit 下單意圖路徑（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:paperSecondBreakoutState:071",
@@ -811,7 +917,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "UPDATE paper_accounts SET cash=cash+(",
-      "rationale": "T+2 settlement aggregates unsettled paper_settlements into paper_accounts.cash; serialized with buys/sells/resets/plan swaps via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, ascending account_id when all accounts)."
+      "rationale": "T+2 settlement aggregates unsettled paper_settlements into paper_accounts.cash; serialized with buys/sells/resets/plan swaps via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout, ascending account_id when all accounts).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤前／盤後 T+2 交割路徑（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:paperSwingRuntime:074",
@@ -828,7 +939,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "UPDATE paper_positions SET trade_lifecycle_json=?",
-      "rationale": "Swing lifecycle CAS updates share paper_positions with buys/exits/corporate actions/manual routes; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+      "rationale": "Swing lifecycle CAS updates share paper_positions with buys/exits/corporate actions/manual routes; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤中 intraday-check / eod-exit 波段持倉狀態更新（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:paperWorkerTasks:075",
@@ -845,7 +961,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "INSERT INTO paper_daily_snapshots (",
-      "rationale": "Daily snapshot upsert shares paper_daily_snapshots with routes/paper.ts reset; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+      "rationale": "Daily snapshot upsert shares paper_daily_snapshots with routes/paper.ts reset; serialized via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "Cloud Scheduler daily-snapshot（20 6 * * 1-5 UTC）與 intraday-check（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:pendingBuyStore:077",
@@ -862,7 +983,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-ng",
       "sample_sql_contains": "INSERT INTO pending_buy_items (",
-      "rationale": "Pending buy items are inserted atomically under the same paper.l4_portfolio_head_v1 FOR UPDATE lock as pending_buy_runs replacement (5s lock_timeout)."
+      "rationale": "Pending buy items are inserted atomically under the same paper.l4_portfolio_head_v1 FOR UPDATE lock as pending_buy_runs replacement (5s lock_timeout).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤前 morning-setup 與盤中 intraday-check 買單佇列（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:premarketEventChain:084",
@@ -875,8 +1001,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-956-p3-ops-b3",
       "sample_sql_contains": "INSERT INTO pending_buy_runs (trade_date,source_reco_date,status,debate_status,candidate_count,error_message,created_at,updated_at) SELECT ?",
       "rationale": "Card #956 956-b3 (SPEC #2-#4): recordPremarketNoDecision guards INSERT with cross-row WHERE NOT EXISTS on paper.pending_buy_runs for trade_date; without per-trade_date advisory lock, two concurrent overdue sweeps insert duplicate non-superseded error runs under PG READ COMMITTED."
@@ -896,7 +1022,12 @@
       "wired_in_w3": true,
       "source_batch": "card-957-p4-paper-batch1",
       "sample_sql_contains": "${restoredDailyHeadExistsSql}",
-      "rationale": "Rollback statements gated on EXISTS(paper_daily_plan_heads_v1); execute inside same rollback transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
+      "rationale": "Rollback statements gated on EXISTS(paper_daily_plan_heads_v1); execute inside same rollback transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1.",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤前 premarket-evidence-watchdog 停牌重建路徑（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "paper:paper:123",
@@ -930,7 +1061,12 @@
       "wired_in_w3": false,
       "source_batch": "card-955-p2-market-core-closure-acd",
       "sample_sql_contains": "INSERT INTO predictions (",
-      "rationale": "Card #955 Item D: INSERT_PREDICTIONS_SQL is sent by recommendation_service.write_predictions_to_d1 in the same batch as its DELETE, so it runs under the lock that batch already holds (PR #952)."
+      "rationale": "Card #955 Item D: INSERT_PREDICTIONS_SQL is sent by recommendation_service.write_predictions_to_d1 in the same batch as its DELETE, so it runs under the lock that batch already holds (PR #952).",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 evening-chain -> ml-controller 預測寫入（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:active8_nav_adoption:002",
@@ -947,7 +1083,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-ng-2",
       "sample_sql_contains": "active8_nav_population_changed",
-      "rationale": "954-ng-2: prepare_nav_adoption population CAS guards run inside the atomic active8 bundle promotion transaction under the unified ascending learning:* lock order (active8_bundle_promotion -> model_champion_pointer:<name> -> paired_nav_daily_journal:<pair_id> -> FOR SHARE)."
+      "rationale": "954-ng-2: prepare_nav_adoption population CAS guards run inside the atomic active8 bundle promotion transaction under the unified ascending learning:* lock order (active8_bundle_promotion -> model_champion_pointer:<name> -> paired_nav_daily_journal:<pair_id> -> FOR SHARE).",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 active8-oof-daily（55 17 * * * UTC）-> active8_nav_adoption（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:active8_oof_cohort_materializer:003",
@@ -964,7 +1105,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "INSERT INTO active8_oof_cohorts",
-      "rationale": "Cross-batch shared cohort lifecycle writer on active8_oof_cohorts and active8_oof_fold_artifacts; serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
+      "rationale": "Cross-batch shared cohort lifecycle writer on active8_oof_cohorts and active8_oof_fold_artifacts; serialized per cohort_id with l4_oof_lifecycle.py (954-b3, PR #937) via shared 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 active8-oof-daily（55 17 * * * UTC）-> active8_oof_cohort_materializer（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:allocator_ev_feature_snapshot_backfill:004",
@@ -977,11 +1123,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "DELETE FROM allocator_ev_feature_snapshot_staging",
-      "rationale": "Post-publish staging cleanup DELETE on allocator_ev_feature_snapshot_staging gated by EXISTS (own_run.status='ready'); serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock."
+      "rationale": "Post-publish staging cleanup DELETE on allocator_ev_feature_snapshot_staging gated by EXISTS (own_run.status='ready'); serialized per (snapshot_date, snapshot_source) via 64-bit advisory lock + standalone FOR UPDATE row lock.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "daily score_v2 candidates (~25-100 symbols)",
+        "note": "R2/GCS archive_allocator_forecasts runs outside tx; staging + count verify + publish run in one bounded per-date tx."
+      }
     },
     {
       "flow_id": "learning:expected_return_candidate_forward_evaluator:005",
@@ -998,7 +1150,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b2",
       "sample_sql_contains": "UPDATE model_artifact_registry SET state=?, live_gate_status=?, live_evidence_json=?, promotion_decision=?",
-      "rationale": "F6/F4b unified pointer lock: candidate forward-gate state transition mutates model_artifact_registry with CAS predicates on state/checksum/version; serialized with model_artifact_registry.py (954 Batch 1), opbNavPublication.ts (954 Batch 1), opbNavRetirement.ts (954 Batch 1), and expectedReturnServi"
+      "rationale": "F6/F4b unified pointer lock: candidate forward-gate state transition mutates model_artifact_registry with CAS predicates on state/checksum/version; serialized with model_artifact_registry.py (954 Batch 1), opbNavPublication.ts (954 Batch 1), opbNavRetirement.ts (954 Batch 1), and expectedReturnServi",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "研究／月週期前向評估器（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:ga_production_shadow_service:007",
@@ -1015,7 +1172,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b3",
       "sample_sql_contains": "UPDATE ga_optimizer_shadow_candidates_v1 SET last_evidence_business_date=?",
-      "rationale": "Content-checked UPDATE on ga_optimizer_shadow_candidates_v1 WHERE shadow_id=? AND status='ACTIVE' executed atomically with daily evidence insert and run receipt upsert; serialized with worker/src/lib/gaProductionShadow.ts (954-b4) via shared 64-bit learning:ga_production_shadow advisory lock + stand"
+      "rationale": "Content-checked UPDATE on ga_optimizer_shadow_candidates_v1 WHERE shadow_id=? AND status='ACTIVE' executed atomically with daily evidence insert and run receipt upsert; serialized with worker/src/lib/gaProductionShadow.ts (954-b4) via shared 64-bit learning:ga_production_shadow advisory lock + stand",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "排程／呼叫來源：每日 post-verify 鏈 postMarketChain.ts:1084 ga-shadow-daily -> updateOrchestrator.ts:5125 -> ml-controller/routers/optuna.py:1579 -> optuna_job_main.py:519。1/11（一）會跑（每日 post-verify），寫入 learning 域；learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不走 PgD1Adapter 直接寫 PG。",
+      "caller_or_schedule": "每日 post-verify 鏈 postMarketChain.ts:1084 ga-shadow-daily -> updateOrchestrator.ts:5125 -> ml-controller/routers/optuna.py:1579 -> optuna_job_main.py:519",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日 post-verify），寫入 learning 域；learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不走 PgD1Adapter 直接寫 PG。"
     },
     {
       "flow_id": "learning:l4_oof_lifecycle:008",
@@ -1032,7 +1194,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b3",
       "sample_sql_contains": "UPDATE active8_oof_cohorts SET status='ready'",
-      "rationale": "Cohort lifecycle writes across active8_oof_cohorts and active8_oof_fold_artifacts shared with active8_oof_cohort_materializer.py (954-b5); serialized per cohort_id via 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock."
+      "rationale": "Cohort lifecycle writes across active8_oof_cohorts and active8_oof_fold_artifacts shared with active8_oof_cohort_materializer.py (954-b5); serialized per cohort_id via 64-bit learning:active8_oof_cohort:<cohort_id> advisory lock + standalone SELECT cohort_id ... FOR UPDATE row lock.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 active8-oof-daily / 週／月 OOF 生命週期（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:learning_write_outbox:009",
@@ -1049,7 +1216,13 @@
       "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b4",
       "sample_sql_contains": "DELETE FROM predictions WHERE",
-      "rationale": "Delete-then-insert replacement of one prediction_date; the stale stock_id list is read first, so the read, deletes and inserts run under retention_exact_delete:'learning':'predictions' plus SELECT id ... ORDER BY id ASC FOR UPDATE, shared with retentionExactRows.ts (957-b2) and retentionPredictionCo"
+      "rationale": "Delete-then-insert replacement of one prediction_date; the stale stock_id list is read first, so the read, deletes and inserts run under retention_exact_delete:'learning':'predictions' plus SELECT id ... ORDER BY id ASC FOR UPDATE, shared with retentionExactRows.ts (957-b2) and retentionPredictionCo",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 10,
+        "max_tx_duration_ms": 5000,
+        "constant": "_replay_allocation_context_projection cold-view chunks (step=10)",
+        "note": "Replays single snapshot_id manifest + cold views (typically 1-10 chunks) per tx."
+      }
     },
     {
       "flow_id": "learning:learning_write_outbox:010",
@@ -1062,11 +1235,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b4",
       "sample_sql_contains": "INSERT INTO paired_nav_cold_objects_v1",
-      "rationale": "Cold receipt replay; same per-snapshot_id transaction and lock as the manifest replay, paired_nav_cold.py and paired_nav_journal.py (PR #935)."
+      "rationale": "Cold receipt replay; same per-snapshot_id transaction and lock as the manifest replay, paired_nav_cold.py and paired_nav_journal.py (PR #935).",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 10,
+        "max_tx_duration_ms": 5000,
+        "constant": "_replay_allocation_context_projection cold-view chunks (step=10)",
+        "note": "Replays single snapshot_id manifest + cold views (typically 1-10 chunks) per tx."
+      }
     },
     {
       "flow_id": "learning:learning_write_outbox:011",
@@ -1083,7 +1262,13 @@
       "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b4",
       "sample_sql_contains": "INSERT INTO paired_nav_daily_journal_v1",
-      "rationale": "Chain-append INSERT ... SELECT WHERE NOT EXISTS (session_date > ?) AND COALESCE(prev_checksum) = ? on learning.paired_nav_daily_journal_v1; aligned byte-for-byte with paired_nav_journal.py (954-ng / PR #935) and pairedNavJournalFrontier.ts (954-b3 / PR #937) per pair_id via 64-bit learning:paired_na"
+      "rationale": "Chain-append INSERT ... SELECT WHERE NOT EXISTS (session_date > ?) AND COALESCE(prev_checksum) = ? on learning.paired_nav_daily_journal_v1; aligned byte-for-byte with paired_nav_journal.py (954-ng / PR #935) and pairedNavJournalFrontier.ts (954-b3 / PR #937) per pair_id via 64-bit learning:paired_na",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 10,
+        "max_tx_duration_ms": 5000,
+        "constant": "_replay_allocation_context_projection cold-view chunks (step=10)",
+        "note": "Replays single snapshot_id manifest + cold views (typically 1-10 chunks) per tx."
+      }
     },
     {
       "flow_id": "learning:model_artifact_registry:012",
@@ -1134,7 +1319,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b4",
       "sample_sql_contains": "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE cohort_id=? ORDER BY rowid LIMIT ?)",
-      "rationale": "Content-checked bounded DELETE on learning.{active8_oof_predictions,allocator_ev_oof_snapshots,l4_oof_predictions} after verifying retention ledger and hard references; serialized per cohort_id with l4_oof_lifecycle.py (954-b3 / PR #937), oof_retention_policy.py (954-b3), and active8_oof_cohort_mate"
+      "rationale": "Content-checked bounded DELETE on learning.{active8_oof_predictions,allocator_ev_oof_snapshots,l4_oof_predictions} after verifying retention ledger and hard references; serialized per cohort_id with l4_oof_lifecycle.py (954-b3 / PR #937), oof_retention_policy.py (954-b3), and active8_oof_cohort_mate",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：手動管理員路由 ml-controller/routers/walk_forward.py:5248（無每日排程；learning 域保留歸檔）。1/11（一）不會跑：僅手動呼叫，且屬 learning 域（in_2027_01_09_cutover=false）＋ 保留歸檔於 1/9 切轉期間暫停（SPEC §8 #4）。",
+      "caller_or_schedule": "手動管理員路由 ml-controller/routers/walk_forward.py:5248（無每日排程；learning 域保留歸檔）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅手動呼叫，且屬 learning 域（in_2027_01_09_cutover=false）＋ 保留歸檔於 1/9 切轉期間暫停（SPEC §8 #4）。"
     },
     {
       "flow_id": "learning:paired_nav_cold:015",
@@ -1151,7 +1341,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-ng-p7-perf",
       "sample_sql_contains": "DELETE FROM paired_nav_frozen_parts_v1 WHERE snapshot_id=? AND part_no IN (SELECT value FROM json_each(?))",
-      "rationale": "954-ng hot-copy retirement deletes selected part_no rows from learning.paired_nav_frozen_parts_v1 (guarded by BEFORE DELETE trigger checking paired_nav_hot_releases_v1); serialized per snapshot_id via 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout plus stand"
+      "rationale": "954-ng hot-copy retirement deletes selected part_no rows from learning.paired_nav_frozen_parts_v1 (guarded by BEFORE DELETE trigger checking paired_nav_hot_releases_v1); serialized per snapshot_id via 64-bit advisory lock learning:paired_nav_frozen_parts:<snapshot_id> with 5s lock_timeout plus stand",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：手動 CLI 腳本 ml-controller/scripts/nav_cold_storage.py:7（release_hot_copy，無每日排程；每日僅唯讀 load）。1/11（一）不會跑：寫入／刪除路徑僅由手動 CLI 呼叫，且屬 learning 域（in_2027_01_09_cutover=false）。",
+      "caller_or_schedule": "手動 CLI 腳本 ml-controller/scripts/nav_cold_storage.py:7（release_hot_copy，無每日排程；每日僅唯讀 load）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：寫入／刪除路徑僅由手動 CLI 呼叫，且屬 learning 域（in_2027_01_09_cutover=false）。"
     },
     {
       "flow_id": "learning:paired_nav_journal:016",
@@ -1168,7 +1363,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-ng-p7-perf",
       "sample_sql_contains": "INSERT OR IGNORE INTO paired_nav_daily_journal_v1",
-      "rationale": "954-ng daily journal hash-chain append inspects NOT EXISTS(session_date > $8) and predecessor payload_checksum (ORDER BY session_date DESC LIMIT 1) on learning.paired_nav_daily_journal_v1; serialized per pair_id via 64-bit advisory lock learning:paired_nav_daily_journal:<pair_id> with 5s lock_timeou"
+      "rationale": "954-ng daily journal hash-chain append inspects NOT EXISTS(session_date > $8) and predecessor payload_checksum (ORDER BY session_date DESC LIMIT 1) on learning.paired_nav_daily_journal_v1; serialized per pair_id via 64-bit advisory lock learning:paired_nav_daily_journal:<pair_id> with 5s lock_timeou",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 paired-native-execution / strategy-nav-execution（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:paired_nav_journal:017",
@@ -1185,7 +1385,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-ng-p7-perf",
       "sample_sql_contains": "INSERT OR IGNORE INTO paired_nav_frozen_parts_v1",
-      "rationale": "954-ng symmetric lock on learning.paired_nav_frozen_parts_v1 hot-part insertion; serialized per snapshot_id with paired_nav_cold.py::release_hot_copy (954-ng), paired_nav_journal.py::freeze_snapshot manifests (954-ng), paired_nav_orphan_archive.py (954-b3), and learning_write_outbox.py::_replay_allo"
+      "rationale": "954-ng symmetric lock on learning.paired_nav_frozen_parts_v1 hot-part insertion; serialized per snapshot_id with paired_nav_cold.py::release_hot_copy (954-ng), paired_nav_journal.py::freeze_snapshot manifests (954-ng), paired_nav_orphan_archive.py (954-b3), and learning_write_outbox.py::_replay_allo",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 paired-native-execution / strategy-nav-execution（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:paired_nav_journal_frontier:018",
@@ -1202,7 +1407,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "active8_nav_journal_frontier_changed",
-      "rationale": "Cross-batch shared CAS guard (aligned byte-for-byte with PR #937 pairedNavJournalFrontier.ts and PR #935 paired_nav_journal.py): acquires per-pair_id 64-bit learning:paired_nav_daily_journal:<pair_id> advisory lock + FOR SHARE row locks in ascending (pair_id, session_date) order before running JOURN"
+      "rationale": "Cross-batch shared CAS guard (aligned byte-for-byte with PR #937 pairedNavJournalFrontier.ts and PR #935 paired_nav_journal.py): acquires per-pair_id 64-bit learning:paired_nav_daily_journal:<pair_id> advisory lock + FOR SHARE row locks in ascending (pair_id, session_date) order before running JOURN",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 paired-native-execution / strategy-nav-execution（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:paired_nav_orphan_archive:019",
@@ -1219,7 +1429,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b3",
       "sample_sql_contains": "DELETE FROM paired_nav_frozen_parts_v1 WHERE snapshot_id=? AND part_no>=? AND part_no<?",
-      "rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng / PR #935), paired_nav_journal.py (954-ng / PR #935), and learning_write_outbox.py per snapshot_id via shared 6"
+      "rationale": "Content-checked DELETE on paired_nav_frozen_parts_v1 after verifying paired_nav_orphan_archives_v1 and absence of paired_nav_frozen_manifests_v1; serialized with paired_nav_cold.py (954-ng / PR #935), paired_nav_journal.py (954-ng / PR #935), and learning_write_outbox.py per snapshot_id via shared 6",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：離線清理模組 ml-controller/services/paired_nav_orphan_archive.py（無線上排程呼叫者）。1/11（一）不會跑：無線上排程呼叫，且屬 learning 域保留歸檔（in_2027_01_09_cutover=false）。",
+      "caller_or_schedule": "離線清理模組 ml-controller/services/paired_nav_orphan_archive.py（無線上排程呼叫者）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：無線上排程呼叫，且屬 learning 域保留歸檔（in_2027_01_09_cutover=false）。"
     },
     {
       "flow_id": "learning:paired_nav_sequential_state:020",
@@ -1236,7 +1451,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-batch1",
       "sample_sql_contains": "INSERT OR IGNORE INTO paired_nav_assessment_reservations_v1",
-      "rationale": "Inspects latest payload_checksum ORDER BY look_ordinal DESC LIMIT 1 for pair_id before inserting next look; serialized per pair_id via 64-bit advisory lock (first reservation row does not yet exist)."
+      "rationale": "Inspects latest payload_checksum ORDER BY look_ordinal DESC LIMIT 1 for pair_id before inserting next look; serialized per pair_id via 64-bit advisory lock (first reservation row does not yet exist).",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 paired-native-execution / strategy-nav-execution（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:paired_nav_sequential_state:021",
@@ -1253,7 +1473,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-batch1",
       "sample_sql_contains": "INSERT OR IGNORE INTO paired_nav_nominations_v1",
-      "rationale": "Inspects MAX(family_ordinal) and NOT EXISTS(pair_id OR hypothesis_checksum) across nominations table before inserting; serialized via 64-bit global nomination advisory lock (row may not yet exist)."
+      "rationale": "Inspects MAX(family_ordinal) and NOT EXISTS(pair_id OR hypothesis_checksum) across nominations table before inserting; serialized via 64-bit global nomination advisory lock (row may not yet exist).",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 paired-native-execution / strategy-nav-execution（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:recommendation_service:023",
@@ -1270,7 +1495,13 @@
       "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-ng",
       "sample_sql_contains": "DELETE FROM predictions WHERE {COL_PREDICTION_DATE} = ?",
-      "rationale": "Prunes learning.predictions rows for one prediction_date after reading distinct stock_ids; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id A"
+      "rationale": "Prunes learning.predictions rows for one prediction_date after reading distinct stock_ids; aligned byte-for-byte with learning_write_outbox.py (PR #946), retentionExactRows.ts (PR #927), and retentionPredictionColdStats.ts (PR #937) via retention_exact_delete:'learning':'predictions' + ORDER BY id A",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "daily screener slate (~25-100 symbols)",
+        "note": "Per-date serving predictions, funnel audit items, and daily_recommendations prune/re-rank each touch <= 150 symbols/day."
+      }
     },
     {
       "flow_id": "learning:verify_service:029",
@@ -1290,23 +1521,6 @@
       "rationale": "Card #955 Item D: clear_verification_labels batch-updates learning.predictions rows by id in prediction_date/generated_at order (non-ascending id); reproduced in 2-conn PG16 as a deadlock (40P01) against retentionExactRows.ts without the shared lock. Serialized with retentionExactRows.ts (PR #927), "
     },
     {
-      "flow_id": "learning:materialize_external_evidence_once:031",
-      "file": "tools/materialize_external_evidence_once.py",
-      "runtime": "tool",
-      "domain": "learning",
-      "global_lock_order_rank": 2,
-      "lock_kind": "advisory",
-      "lock_expression": "pg_advisory_xact_lock(hashtext($1::text))",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
-      "on_lock_timeout": "fail_fast",
-      "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
-      "source_batch": "card-955-p2-core-batch1",
-      "sample_sql_contains": "FROM external_evidence_items existing",
-      "rationale": "market.external_evidence_items has no UNIQUE(source_id, source_url, published_at); transaction must acquire UPSERT_EXTERNAL_LOCK_PG_SQL with key 'market:external_evidence_items:upsert' first under lock_timeout='5s' to prevent concurrent READ COMMITTED NOT EXISTS duplicate inserts."
-    },
-    {
       "flow_id": "learning:allocatorEvDailyLifecycle:033",
       "file": "worker/src/lib/allocatorEvDailyLifecycle.ts",
       "runtime": "worker",
@@ -1321,7 +1535,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "INSERT INTO allocator_ev_daily_lifecycle",
-      "rationale": "Cross-table EXISTS (ops.pipeline_stage_runs authority) and self-table EXISTS guarded upsert on learning.allocator_ev_daily_lifecycle; serialized per business_date via 64-bit advisory lock + FOR SHARE authority guard + FOR UPDATE row lock."
+      "rationale": "Cross-table EXISTS (ops.pipeline_stage_runs authority) and self-table EXISTS guarded upsert on learning.allocator_ev_daily_lifecycle; serialized per business_date via 64-bit advisory lock + FOR SHARE authority guard + FOR UPDATE row lock.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 evening-chain & allocator-ev-lifecycle-watchdog（*/10 13-17 * * 1-5 UTC，learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:auditJsonArchive:038",
@@ -1338,7 +1557,12 @@
       "wired_in_w3": false,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "WITH backed_up AS MATERIALIZED (SELECT value FROM json_each(?)) UPDATE ${target.table}",
-      "rationale": "Content-checked CAS scrub across 6 archived tables (plus optional ref_v2_move legacy_rowid MAX()+1+ord on learning.strategy_decision_log); per-table advisory xact lock with 5s lock_timeout + standalone ORDER BY pk ASC FOR UPDATE row lock serialize concurrent archival batches and non-archival writers"
+      "rationale": "Content-checked CAS scrub across 6 archived tables (plus optional ref_v2_move legacy_rowid MAX()+1+ord on learning.strategy_decision_log); per-table advisory xact lock with 5s lock_timeout + standalone ORDER BY pk ASC FOR UPDATE row lock serialize concurrent archival batches and non-archival writers",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：Cloud Scheduler audit-json-retention（*/15 17-22 * * * UTC，目前 ENABLED）-> maintenanceBacklogDrain.ts:461（audit-json-retention-paper-pending / core 目前 PAUSED）。1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1，且 1/9 切轉 runbook 依 SPEC §8 #4 暫停 audit-json-retention（正式清理在 Card #798）。",
+      "caller_or_schedule": "Cloud Scheduler audit-json-retention（*/15 17-22 * * * UTC，目前 ENABLED）-> maintenanceBacklogDrain.ts:461（audit-json-retention-paper-pending / core 目前 PAUSED）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1，且 1/9 切轉 runbook 依 SPEC §8 #4 暫停 audit-json-retention（正式清理在 Card #798）。"
     },
     {
       "flow_id": "learning:expectedReturnServingRegistry:041",
@@ -1389,7 +1613,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b4",
       "sample_sql_contains": "INSERT INTO ga_optimizer_shadow_candidates_v1",
-      "rationale": "Enrollment INSERT ... SELECT CASE WHEN EXISTS (SELECT 1 FROM ga_optimizer_shadow_candidates_v1 WHERE status='ACTIVE') THEN 'QUEUED' ELSE 'ACTIVE' END on learning.ga_optimizer_shadow_candidates_v1; aligned byte-for-byte with ga_production_shadow_service.py (954-b3 / PR #937) via shared 64-bit learnin"
+      "rationale": "Enrollment INSERT ... SELECT CASE WHEN EXISTS (SELECT 1 FROM ga_optimizer_shadow_candidates_v1 WHERE status='ACTIVE') THEN 'QUEUED' ELSE 'ACTIVE' END on learning.ga_optimizer_shadow_candidates_v1; aligned byte-for-byte with ga_production_shadow_service.py (954-b3 / PR #937) via shared 64-bit learnin",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "排程／呼叫來源：每日 post-verify 鏈 postMarketChain.ts:1084 ga-shadow-daily -> updateOrchestrator.ts:5145 ensureLatestGaShadowEnrolled，及 adminOptunaRoutes.ts:331。1/11（一）會跑（每日 post-verify，若已有 ACTIVE 候選則只讀），寫入 learning 域；learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不走 PgD1Adapter 直接寫 PG。",
+      "caller_or_schedule": "每日 post-verify 鏈 postMarketChain.ts:1084 ga-shadow-daily -> updateOrchestrator.ts:5145 ensureLatestGaShadowEnrolled，及 adminOptunaRoutes.ts:331",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日 post-verify，若已有 ACTIVE 候選則只讀），寫入 learning 域；learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不走 PgD1Adapter 直接寫 PG。"
     },
     {
       "flow_id": "learning:learningReleasedDateFloor:047",
@@ -1406,7 +1635,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "INSERT INTO learning_retention_releases_v1(artifact_id,checksum,dataset_id,row_count)",
-      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 strategyLearning.ts and PR #934 retentionColdRestamp.ts): NOT EXISTS monotonic floor raise on learning_retention_releases_v1 serialized via 64-bit learning:decision_log_released_floor advisory lock + FOR SHARE guard."
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 strategyLearning.ts and PR #934 retentionColdRestamp.ts): NOT EXISTS monotonic floor raise on learning_retention_releases_v1 serialized via 64-bit learning:decision_log_released_floor advisory lock + FOR SHARE guard.",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：retentionSourceRelease.ts -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-predictions / decision-log（目前 ENABLED，learning 域）。1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），且 1/9 切轉 runbook 依 SPEC §8 #4 暫停 D1 retention drain。",
+      "caller_or_schedule": "retentionSourceRelease.ts -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-predictions / decision-log（目前 ENABLED，learning 域）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），且 1/9 切轉 runbook 依 SPEC §8 #4 暫停 D1 retention drain。"
     },
     {
       "flow_id": "learning:legacyStrategyEvidenceMigration:049",
@@ -1423,7 +1657,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "INSERT OR IGNORE INTO strategy_candidate_contexts",
-      "rationale": "Paired with strategy_decision_log pointer compaction under the same per-date learning:strategy_decision_grid_repair:<date> advisory lock (shared with strategyLearning.ts)."
+      "rationale": "Paired with strategy_decision_log pointer compaction under the same per-date learning:strategy_decision_grid_repair:<date> advisory lock (shared with strategyLearning.ts).",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：maintenanceBacklogDrain.ts:504 & adminTriggerWorkerDomainTasks.ts:1187；對應排程 legacy-strategy-evidence-migration 已列入 infra/gcp-scheduler-jobs.json deleteJobIds。1/11（一）不會跑：排程已刪除（deleteJobIds），僅留手動管理端點，且屬 learning 域。",
+      "caller_or_schedule": "maintenanceBacklogDrain.ts:504 & adminTriggerWorkerDomainTasks.ts:1187；對應排程 legacy-strategy-evidence-migration 已列入 infra/gcp-scheduler-jobs.json deleteJobIds",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：排程已刪除（deleteJobIds），僅留手動管理端點，且屬 learning 域。"
     },
     {
       "flow_id": "learning:opbNavPublication:058",
@@ -1508,7 +1747,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b3",
       "sample_sql_contains": "nav_promotion_journal_frontier_changed",
-      "rationale": "F4a promotion CAS guard inspecting learning.paired_nav_daily_journal_v1; callers (opbNavPublication.ts, strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts, expectedReturnServingRegistry.ts) acquire per-pair_id learning:paired_nav_daily_journal:<pair_id> advisory lock (aligned byte-for-byte wi"
+      "rationale": "F4a promotion CAS guard inspecting learning.paired_nav_daily_journal_v1; callers (opbNavPublication.ts, strategyAtomicNavAdoption.ts, strategyRouteNavAdoption.ts, expectedReturnServingRegistry.ts) acquire per-pair_id learning:paired_nav_daily_journal:<pair_id> advisory lock (aligned byte-for-byte wi",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 strategy-nav-execution / post-verify（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:pairedNavPromotionContext:064",
@@ -1525,7 +1769,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-ng-2",
       "sample_sql_contains": "nav_promotion_serving_context_changed",
-      "rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* champion promotion lock SSOT preventing FOR SHARE + data_domain_control_revisions trigger deadlocks across all 7 callers (expectedReturnServingRegistry, opbNavPublication, opbNavRetirement, strategyAtomicNavAdoption, strategyRouteNavA"
+      "rationale": "Card #954 closure Item 2 (954-ng-2): unified ascending learning:* champion promotion lock SSOT preventing FOR SHARE + data_domain_control_revisions trigger deadlocks across all 7 callers (expectedReturnServingRegistry, opbNavPublication, opbNavRetirement, strategyAtomicNavAdoption, strategyRouteNavA",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 strategy-nav-execution / artifact-auto-promotion（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:parameterCandidateRegistry:076",
@@ -1542,7 +1791,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "INSERT INTO parameter_candidate_evidence",
-      "rationale": "CAS-guarded INSERT into parameter_candidate_evidence inspecting parameter_candidate_registry (shared with config_pool.py 954-b6 and gaProductionShadow.ts 954-b6); serialized per candidate_id via 64-bit learning:parameter_candidate:<candidate_id> advisory lock + standalone SELECT candidate_id ... FOR"
+      "rationale": "CAS-guarded INSERT into parameter_candidate_evidence inspecting parameter_candidate_registry (shared with config_pool.py 954-b6 and gaProductionShadow.ts 954-b6); serialized per candidate_id via 64-bit learning:parameter_candidate:<candidate_id> advisory lock + standalone SELECT candidate_id ... FOR",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "週／月 Optuna & artifact-auto-promotion（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:retentionColdRestamp:090",
@@ -1559,7 +1813,12 @@
       "wired_in_w3": false,
       "source_batch": "card-956-p3-ops-b3",
       "sample_sql_contains": "INSERT INTO learning_retention_releases_v1(artifact_id,checksum,dataset_id,row_count) VALUES(?,?,'predictions'",
-      "rationale": "Card #956 956-b3 (CRITICAL cross-batch lock alignment with PR #930 / 954-b2): inserts into learning_retention_releases_v1 after checking prediction_cold_stats_v1 invariants; shares exact 64-bit advisory lock ('learning:decision_log_released_floor', 5s timeout) with strategyLearning.ts (954-b2 PR #93"
+      "rationale": "Card #956 956-b3 (CRITICAL cross-batch lock alignment with PR #930 / 954-b2): inserts into learning_retention_releases_v1 after checking prediction_cold_stats_v1 invariants; shares exact 64-bit advisory lock ('learning:decision_log_released_floor', 5s timeout) with strategyLearning.ts (954-b2 PR #93",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：手動管理員任務 worker/src/lib/adminTriggerWorkerDomainTasks.ts:1909（無 Cloud Scheduler 排程）。1/11（一）不會跑：僅手動觸發的冷檔重蓋戳工具，且屬 learning 域。",
+      "caller_or_schedule": "手動管理員任務 worker/src/lib/adminTriggerWorkerDomainTasks.ts:1909（無 Cloud Scheduler 排程）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅手動觸發的冷檔重蓋戳工具，且屬 learning 域。"
     },
     {
       "flow_id": "learning:retentionExactRows:091",
@@ -1576,7 +1835,12 @@
       "wired_in_w3": false,
       "source_batch": "card-957-p4-paper-b2",
       "sample_sql_contains": "WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), matched AS MATERIALIZED (",
-      "rationale": "Multi-row CAS retention delete inspects COUNT(*) across matched/expected CTEs and cross-row eligibilitySql anchors; serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout) AND standalone row-level SELECT <id|legacy_rowid> ... ORDER BY <key> ASC FOR UPDATE (rowLockSql) b"
+      "rationale": "Multi-row CAS retention delete inspects COUNT(*) across matched/expected CTEs and cross-row eligibilitySql anchors; serialized per (domain, table) via standalone pg_advisory_xact_lock (5s lock_timeout) AND standalone row-level SELECT <id|legacy_rowid> ... ORDER BY <key> ASC FOR UPDATE (rowLockSql) b",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：retentionSourceRelease.ts:3 -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-*（learning 域目前 ENABLED；paper/ops/market-short PAUSED；market-broker-rank/theme ENABLED）。1/11（一）不會跑 PG 寫入：1/9 切轉 runbook 依 SPEC §8 #4 暫停所有 D1 retention-hot-window-drain-* 排程（PG 前 30 天 append-only，正式清理在 Card #798）；提醒：market-broker-rank / market-theme 排程 1/9 前必停。",
+      "caller_or_schedule": "retentionSourceRelease.ts:3 -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-*（learning 域目前 ENABLED；paper/ops/market-short PAUSED；market-broker-rank/theme ENABLED）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑 PG 寫入：1/9 切轉 runbook 依 SPEC §8 #4 暫停所有 D1 retention-hot-window-drain-* 排程（PG 前 30 天 append-only，正式清理在 Card #798）；提醒：market-broker-rank / market-theme 排程 1/9 前必停。"
     },
     {
       "flow_id": "learning:retentionPredictionColdStats:092",
@@ -1593,7 +1857,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b3",
       "sample_sql_contains": "INSERT INTO prediction_cold_stats_v1",
-      "rationale": "Multi-row aggregate INSERT ... SELECT FROM predictions ON CONFLICT DO UPDATE into prediction_cold_stats_v1 inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionColdRestamp.ts (956-b3) via retention_exact_delete:'learning':'predictions' advisory lock"
+      "rationale": "Multi-row aggregate INSERT ... SELECT FROM predictions ON CONFLICT DO UPDATE into prediction_cold_stats_v1 inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionColdRestamp.ts (956-b3) via retention_exact_delete:'learning':'predictions' advisory lock",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：retentionSourceRelease.ts:4 -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-predictions（0,15,30,45 8-9 * * * UTC，目前 ENABLED，learning 域）。1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1，且 1/9 切轉期間依 SPEC §8 #4 暫停 D1 retention drain。",
+      "caller_or_schedule": "retentionSourceRelease.ts:4 -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-predictions（0,15,30,45 8-9 * * * UTC，目前 ENABLED，learning 域）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1，且 1/9 切轉期間依 SPEC §8 #4 暫停 D1 retention drain。"
     },
     {
       "flow_id": "learning:retentionS12ReplayRelease:094",
@@ -1610,7 +1879,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b4",
       "sample_sql_contains": "INSERT INTO s12_replay_cold_identities_v1",
-      "rationale": "Multi-row INSERT ... SELECT FROM jsonb_array_elements into learning.s12_replay_cold_identities_v1 executed inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionPredictionColdStats.ts (954-b3 / PR #937) via retention_exact_delete:'learning':'s12_repl"
+      "rationale": "Multi-row INSERT ... SELECT FROM jsonb_array_elements into learning.s12_replay_cold_identities_v1 executed inside exact-delete transaction; aligned byte-for-byte with retentionExactRows.ts (957-b2) and retentionPredictionColdStats.ts (954-b3 / PR #937) via retention_exact_delete:'learning':'s12_repl",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：retentionSourceRelease.ts:1 -> retentionHotWindowDrain.ts（learning 域 S12 replay 釋放，無獨立啟用排程）。1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1，且 1/9 切轉期間依 SPEC §8 #4 暫停 D1 retention drain。",
+      "caller_or_schedule": "retentionSourceRelease.ts:1 -> retentionHotWindowDrain.ts（learning 域 S12 replay 釋放，無獨立啟用排程）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑 PG 寫入：learning 域於 1/11 維持 dual_write_read_d1，且 1/9 切轉期間依 SPEC §8 #4 暫停 D1 retention drain。"
     },
     {
       "flow_id": "learning:s12TwEquityCalibration:096",
@@ -1627,7 +1901,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "DELETE FROM s12_tw_calibration_artifacts WHERE run_id=?",
-      "rationale": "Atomic calibration batch deletes prior run artifacts before superseding/upserting approved scopes; serialized via 64-bit learning:s12_tw_calibration advisory lock + standalone FOR UPDATE row lock."
+      "rationale": "Atomic calibration batch deletes prior run artifacts before superseding/upserting approved scopes; serialized via 64-bit learning:s12_tw_calibration advisory lock + standalone FOR UPDATE row lock.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "手動／研究 S12 校準（weekly/monthly-s12-smcvwap-calibration 已在 deleteJobIds；learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑（週／月 S12 校準排程已刪除），且屬 learning 域（in_2027_01_09_cutover=false）。"
     },
     {
       "flow_id": "learning:selectionReferenceEvidence:099",
@@ -1644,7 +1923,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b3",
       "sample_sql_contains": "DELETE FROM selection_reference_snapshots_staging_v1",
-      "rationale": "Content-checked staging reference cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging reference rows."
+      "rationale": "Content-checked staging reference cleanup inspects selection_evidence_staging_runs_v1 owner status; serialized per producer_run_id via shared advisory lock + FOR UPDATE row locks on staging run and staging reference rows.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategyLearning.ts:5930（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:selectionReferenceRepair:100",
@@ -1661,7 +1945,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b4",
       "sample_sql_contains": "INSERT OR IGNORE INTO selection_reference_snapshots_v1",
-      "rationale": "Historical reconstruction shares selection_reference_snapshots_v1 with the formal cutover (selectionReferenceEvidence.ts, PR #937), which deletes and reinserts the whole producer_run_id; serialized per producer_run_id."
+      "rationale": "Historical reconstruction shares selection_reference_snapshots_v1 with the formal cutover (selectionReferenceEvidence.ts, PR #937), which deletes and reinserts the whole producer_run_id; serialized per producer_run_id.",
+      "deferral_category": "deferred_post_w3_one_off_repair_and_backfill",
+      "deferral_rationale": "排程／呼叫來源：手動管理員任務 worker/src/lib/adminTriggerWorkerDomainTasks.ts:881/900（無 Cloud Scheduler 排程）。1/11（一）不會跑：僅手動修復歷史選股參考，且屬 learning 域。",
+      "caller_or_schedule": "手動管理員任務 worker/src/lib/adminTriggerWorkerDomainTasks.ts:881/900（無 Cloud Scheduler 排程）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅手動修復歷史選股參考，且屬 learning 域。"
     },
     {
       "flow_id": "learning:strategyAtomicNavAdoption:101",
@@ -1712,7 +2001,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b2",
       "sample_sql_contains": "INSERT INTO strategy_evidence_metrics_v1",
-      "rationale": "Cross-table EXISTS write checks strategy_evidence_metric_snapshot_runs_v1 for matching snapshot_run_id/regime/source_checksum before upserting strategy_evidence_metrics_v1; serialized per snapshot_run_id via 64-bit advisory lock with 5s lock_timeout."
+      "rationale": "Cross-table EXISTS write checks strategy_evidence_metric_snapshot_runs_v1 for matching snapshot_run_id/regime/source_checksum before upserting strategy_evidence_metrics_v1; serialized per snapshot_run_id via 64-bit advisory lock with 5s lock_timeout.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategyLearning.ts（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyLabelMatrixRunSummary:104",
@@ -1729,7 +2023,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "SET summary_version=NULL",
-      "rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock. strategyLearning.ts (954-b2, PR #930) calls this sta"
+      "rationale": "Cross-batch shared writer clearing summary_version on strategy_label_matrix_runs_v4 before cell mutations; serialized per producer_run_id under shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE header lock. strategyLearning.ts (954-b2, PR #930) calls this sta",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategyLearning.ts（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyLearning:105",
@@ -1742,11 +2041,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b2",
       "sample_sql_contains": "DELETE FROM strategy_reward_ledger WHERE (refresh_run_id IS NULL OR refresh_run_id <> ?)",
-      "rationale": "Stale reward ledger cleanup by refresh_run_id/date_end; serialized via shared 64-bit learning:decision_log_released_floor advisory lock so concurrent reward refresh runs cannot delete each other's newly written rows."
+      "rationale": "Stale reward ledger cleanup by refresh_run_id/date_end; serialized via shared 64-bit learning:decision_log_released_floor advisory lock so concurrent reward refresh runs cannot delete each other's newly written rows.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 100,
+        "max_tx_duration_ms": 5000,
+        "constant": "STRATEGY_LEARNING_D1_BATCH_SIZE / STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT",
+        "note": "Decision log writes chunked per STRATEGY_LEARNING_D1_BATCH_SIZE (R2 writeEvidenceArtifact stays outside DB tx); grid repair chunked per symbol segment."
+      }
     },
     {
       "flow_id": "learning:strategyLearning:106",
@@ -1759,11 +2064,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b2",
       "sample_sql_contains": "INSERT INTO strategy_decision_log",
-      "rationale": "F4b shared per-date writers on strategy_decision_log: direct upsert (f9eb0c50db79dea9), cross-table INSERT ... SELECT grid repair (a7ff8d5dae93b236), V5 rebuild decision update (ffd47caf6331857a), strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) share 64-b"
+      "rationale": "F4b shared per-date writers on strategy_decision_log: direct upsert (f9eb0c50db79dea9), cross-table INSERT ... SELECT grid repair (a7ff8d5dae93b236), V5 rebuild decision update (ffd47caf6331857a), strategyNeutralRelabel.ts (954-b3, 2 stmts), and legacyStrategyEvidenceMigration.ts (954-b6) share 64-b",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 100,
+        "max_tx_duration_ms": 5000,
+        "constant": "STRATEGY_LEARNING_D1_BATCH_SIZE / STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT",
+        "note": "Decision log writes chunked per STRATEGY_LEARNING_D1_BATCH_SIZE (R2 writeEvidenceArtifact stays outside DB tx); grid repair chunked per symbol segment."
+      }
     },
     {
       "flow_id": "learning:strategyLearning:107",
@@ -1776,11 +2087,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b2",
       "sample_sql_contains": "INSERT INTO strategy_spec_registry",
-      "rationale": "F6/F4b shared lock: seeding default strategy specs updates strategy_spec_registry; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyMarginalEdgeV4.t"
+      "rationale": "F6/F4b shared lock: seeding default strategy specs updates strategy_spec_registry; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyProductionPolicyStore.ts (954-b2), and strategyMarginalEdgeV4.t",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 100,
+        "max_tx_duration_ms": 5000,
+        "constant": "STRATEGY_LEARNING_D1_BATCH_SIZE / STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT",
+        "note": "Decision log writes chunked per STRATEGY_LEARNING_D1_BATCH_SIZE (R2 writeEvidenceArtifact stays outside DB tx); grid repair chunked per symbol segment."
+      }
     },
     {
       "flow_id": "learning:strategyLearning:108",
@@ -1797,7 +2114,13 @@
       "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-ng-2",
       "sample_sql_contains": "UPDATE selection_reference_snapshots_v1 SET strategy_challenger_affinity_version=?",
-      "rationale": "Card #954 closure Item 1 (954-ng-2): loadDecisionGrid / rebuildHistoricalStrategyEvidenceV5 updates learning.selection_reference_snapshots_v1.strategy_challenger_affinity_version; serialized per producer_run_id via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR U"
+      "rationale": "Card #954 closure Item 1 (954-ng-2): loadDecisionGrid / rebuildHistoricalStrategyEvidenceV5 updates learning.selection_reference_snapshots_v1.strategy_challenger_affinity_version; serialized per producer_run_id via shared 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR U",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 100,
+        "max_tx_duration_ms": 5000,
+        "constant": "STRATEGY_LEARNING_D1_BATCH_SIZE / STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT",
+        "note": "Decision log writes chunked per STRATEGY_LEARNING_D1_BATCH_SIZE (R2 writeEvidenceArtifact stays outside DB tx); grid repair chunked per symbol segment."
+      }
     },
     {
       "flow_id": "learning:strategyLearningCutoverContinuity:109",
@@ -1814,7 +2137,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "UPDATE selection_reference_snapshots_v1 SET strategy_router_version=COALESCE",
-      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #937 selectionReferenceEvidence.ts): NULL-guarded route repair UPDATE on learning.selection_reference_snapshots_v1 serialized per producer_run_id via 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE row lock."
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #937 selectionReferenceEvidence.ts): NULL-guarded route repair UPDATE on learning.selection_reference_snapshots_v1 serialized per producer_run_id via 64-bit learning:selection_evidence_run:<producer_run_id> advisory lock + FOR UPDATE row lock.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategyLearning.ts（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyMarginalEdgeV4:112",
@@ -1831,7 +2159,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "INSERT INTO strategy_replacement_cutover_guards_v5",
-      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): pre/post/portfolio_post cutover guards inspect strategy_spec_registry inside the atomic replacement transaction; serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyR"
+      "rationale": "Cross-batch shared lock (aligned byte-for-byte with PR #930 / 954-b2 and Batch 1): pre/post/portfolio_post cutover guards inspect strategy_spec_registry inside the atomic replacement transaction; serialized with strategyAtomicNavAdoption.ts (Batch 1), strategyRouteNavAdoption.ts (Batch 1), strategyR",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategyLearning.ts:6018（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyMetricSnapshots:113",
@@ -1848,7 +2181,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "INSERT OR IGNORE INTO strategy_evidence_metric_snapshot_rows_v2",
-      "rationale": "Cross-table EXISTS write inserts snapshot rows into strategy_evidence_metric_snapshot_rows_v2 only when the winning receipt in strategy_evidence_metric_snapshot_runs_v2 matches (snapshot_run_id, payload_checksum); serialized per (date, definition, mode, scope) via 64-bit advisory lock + FOR SHARE re"
+      "rationale": "Cross-table EXISTS write inserts snapshot rows into strategy_evidence_metric_snapshot_rows_v2 only when the winning receipt in strategy_evidence_metric_snapshot_runs_v2 matches (snapshot_run_id, payload_checksum); serialized per (date, definition, mode, scope) via 64-bit advisory lock + FOR SHARE re",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategyLearning.ts（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyMultiHorizonOutcomes:114",
@@ -1865,7 +2203,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "DELETE FROM canonical_selection_outcomes_v1",
-      "rationale": "Cross-table EXISTS/NOT EXISTS/released-floor guarded DELETE on canonical_selection_outcomes_v1 serialized with persistOutcomes per (horizon_days, label_schema_version) via 64-bit advisory lock + standalone FOR UPDATE row lock before DELETE + FOR SHARE guard on price_horizon_label_rejections_v2."
+      "rationale": "Cross-table EXISTS/NOT EXISTS/released-floor guarded DELETE on canonical_selection_outcomes_v1 serialized with persistOutcomes per (horizon_days, label_schema_version) via 64-bit advisory lock + standalone FOR UPDATE row lock before DELETE + FOR SHARE guard on price_horizon_label_rejections_v2.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategyLearning.ts（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyNeutralRelabel:115",
@@ -1882,7 +2225,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b3",
       "sample_sql_contains": "UPDATE strategy_decision_log SET evaluable = ?",
-      "rationale": "F4b cross-batch shared per-date writer on strategy_decision_log (2 UPDATE stmts: relabel json_patch + restore): MUST match PR #930 (954-b2, worker/src/lib/strategyLearning.ts) byte-for-byte via 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock + standalone SELECT decision_id "
+      "rationale": "F4b cross-batch shared per-date writer on strategy_decision_log (2 UPDATE stmts: relabel json_patch + restore): MUST match PR #930 (954-b2, worker/src/lib/strategyLearning.ts) byte-for-byte via 64-bit learning:strategy_decision_grid_repair:<signal_date> advisory lock + standalone SELECT decision_id ",
+      "deferral_category": "deferred_post_w3_one_off_repair_and_backfill",
+      "deferral_rationale": "排程／呼叫來源：手動管理員路由 worker/src/routes/adminWriteRoutes.ts:1384 -> queue msg strategy_neutral_relabel（updateOrchestrator.ts:4671，無排程）。1/11（一）不會跑：僅手動管理員發起一次性重標記，且屬 learning 域。",
+      "caller_or_schedule": "手動管理員路由 worker/src/routes/adminWriteRoutes.ts:1384 -> queue msg strategy_neutral_relabel（updateOrchestrator.ts:4671，無排程）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅手動管理員發起一次性重標記，且屬 learning 域。"
     },
     {
       "flow_id": "learning:strategyProductionPolicyStore:116",
@@ -1899,7 +2247,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b2",
       "sample_sql_contains": "INSERT OR IGNORE INTO strategy_production_policy_history_v1",
-      "rationale": "F6/F4b shared lock: production policy history insert + content-match commit guard modifies strategy_production_policy_history_v1; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyLearning.ts (954"
+      "rationale": "F6/F4b shared lock: production policy history insert + content-match commit guard modifies strategy_production_policy_history_v1; serialized with strategyAtomicNavAdoption.ts (954 Batch 1), strategyRouteNavAdoption.ts (954 Batch 1), strategyRouteCalibration.ts (954 Batch 1), strategyLearning.ts (954",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify / strategy 升級（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyRouteBackfillEligibility:117",
@@ -1916,7 +2269,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "INSERT INTO strategy_route_backfill_eligibility_v1",
-      "rationale": "Canonical upsert into strategy_route_backfill_eligibility_v1 paired with range supersession UPDATE under the same 64-bit learning:strategy_route_backfill_eligibility advisory lock."
+      "rationale": "Canonical upsert into strategy_route_backfill_eligibility_v1 paired with range supersession UPDATE under the same 64-bit learning:strategy_route_backfill_eligibility advisory lock.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify / strategy 路線回補資格檢查（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyRouteCalibration:118",
@@ -1933,7 +2291,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-batch1",
       "sample_sql_contains": "INSERT INTO strategy_route_calibration_head_v1",
-      "rationale": "F6 shared lock: promotes singleton route head from strategy_route_calibration_runs_v1 after checking NOT EXISTS(NAV owner); serialized with strategyRouteNavAdoption.ts and strategyAtomicNavAdoption.ts via shared 64-bit learning:nav_adoption advisory lock."
+      "rationale": "F6 shared lock: promotes singleton route head from strategy_route_calibration_runs_v1 after checking NOT EXISTS(NAV owner); serialized with strategyRouteNavAdoption.ts and strategyAtomicNavAdoption.ts via shared 64-bit learning:nav_adoption advisory lock.",
+      "deferral_category": "learning_dual_write_1230",
+      "deferral_rationale": "Pure learning-domain flow running on 12/30 dual_write_read_d1 mirror (NOT in 1/9 6-domain cutover, SPEC §6.2 #3). Not double-wrapped per Card #1010 ('learning 已經用雙寫，不要兩套都包'); will wire if/when learning moves to pg_only.",
+      "caller_or_schedule": "每日 post-verify -> strategy 路線校準（learning 域 dual_write_read_d1）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑，但 learning 域於 12/30–1/9+ 維持 dual_write_read_d1（in_2027_01_09_cutover=false），經 outbox 鏡像而非直接 PgD1Adapter 寫入。"
     },
     {
       "flow_id": "learning:strategyRouteNavAdoption:119",
@@ -1980,11 +2343,12 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-ng",
       "sample_sql_contains": "INSERT OR IGNORE INTO sector_flow_pit_generations_v1",
-      "rationale": "Reads market.sector_flow + frozen taxonomy manifests/memberships, hashes snapshot, and publishes immutable market.sector_flow_pit_generations_v1 row; serialized with sector_flow_service.py (PR #945) & repair_finlab_taxonomy_owner.py (PR #902) via shared hashtext('market:finlab_taxonomy_owner:repair'"
+      "rationale": "Reads market.sector_flow + frozen taxonomy manifests/memberships, hashes snapshot, and publishes immutable market.sector_flow_pit_generations_v1 row; serialized with sector_flow_service.py (PR #945) & repair_finlab_taxonomy_owner.py (PR #902) via shared hashtext('market:finlab_taxonomy_owner:repair'",
+      "lock_key_literal": "market:finlab_taxonomy_owner:repair"
     },
     {
       "flow_id": "market:sector_flow_service:027",
@@ -1997,11 +2361,18 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b4",
       "sample_sql_contains": "DELETE FROM sector_flow WHERE date=? AND classification=?",
-      "rationale": "Delete-then-insert slice replacement on market.sector_flow; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY id ASC FOR UPDATE row lock."
+      "rationale": "Delete-then-insert slice replacement on market.sector_flow; shares 'market:finlab_taxonomy_owner:repair' advisory xact lock with PR #902 tools/repair_finlab_taxonomy_owner.py + standalone ORDER BY id ASC FOR UPDATE row lock.",
+      "lock_key_literal": "market:finlab_taxonomy_owner:repair",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "write_sector_flow per-classification slice (~30-150 tags)",
+        "note": "One classification slice (industry / industry_theme / subindustry, ~30-150 tags) per PG tx; closure claim is 1 row/tx."
+      }
     },
     {
       "flow_id": "market:learningReleasedDateFloor:048",
@@ -2018,7 +2389,12 @@
       "wired_in_w3": false,
       "source_batch": "card-954-p1-learning-b6",
       "sample_sql_contains": "INSERT INTO market_retention_releases_v1(artifact_id,checksum,dataset_id,row_count)",
-      "rationale": "NOT EXISTS monotonic MK-6a floor raise on market_retention_releases_v1 serialized via 64-bit market:retention_released_floor advisory lock + FOR SHARE guard."
+      "rationale": "NOT EXISTS monotonic MK-6a floor raise on market_retention_releases_v1 serialized via 64-bit market:retention_released_floor advisory lock + FOR SHARE guard.",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：retentionSourceRelease.ts -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-market-broker-rank（10 16 * * * UTC，ENABLED）與 retention-hot-window-drain-market-theme（25 16 * * * UTC，ENABLED）。1/11（一）不會跑（前提：1/9 切轉 runbook 依 SPEC §8 #4 暫停所有 D1 retention-hot-window-drain-* 排程，PG 前 30 天 append-only，正式清理在 Card #798）；提醒：該兩支排程在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前必停。",
+      "caller_or_schedule": "retentionSourceRelease.ts -> retentionHotWindowDrain.ts <- Cloud Scheduler retention-hot-window-drain-market-broker-rank（10 16 * * * UTC，ENABLED）與 retention-hot-window-drain-market-theme（25 16 * * * UTC，ENABLED）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑（前提：1/9 切轉 runbook 依 SPEC §8 #4 暫停所有 D1 retention-hot-window-drain-* 排程，PG 前 30 天 append-only，正式清理在 Card #798）；提醒：該兩支排程在 infra/gcp-scheduler-jobs.json 目前為 ENABLED，1/9 切轉前必停。"
     },
     {
       "flow_id": "market:marketRegimeState:054",
@@ -2031,8 +2407,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-ng",
       "sample_sql_contains": "INSERT OR IGNORE INTO market_regime_state_",
       "rationale": "Paired append of market.market_regime_state_history_v1 (first observation) + market.market_regime_state_revisions_v1 (append-only revision) + readback verification; serialized per run_date advisory lock."
@@ -2048,11 +2424,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b2",
       "sample_sql_contains": "DELETE FROM sector_leaders",
-      "rationale": "computeSectorLeaders performs a full-table wipe (DELETE) + batched INSERT refresh on market.sector_leaders; serialized with 64-bit advisory xact lock ('market:sector_leaders:refresh') under 5s lock_timeout."
+      "rationale": "computeSectorLeaders performs a full-table wipe (DELETE) + batched INSERT refresh on market.sector_leaders; serialized with 64-bit advisory xact lock ('market:sector_leaders:refresh') under 5s lock_timeout.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "computeSectorLeaders top-3 per sector (~<=150 rows)",
+        "note": "Atomic wipe+insert of top-3 leaders per sector (~30 sectors x 3 = ~90 rows, batched 50/chunk)."
+      }
     },
     {
       "flow_id": "market:tradingRestrictions:120",
@@ -2065,11 +2447,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-ng",
       "sample_sql_contains": "canonical_trading_restrictions",
-      "rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE."
+      "rationale": "Multi-statement read-existing-attention/open-halts -> close/untracked/closure UPDATEs -> upsert reconciliation per source on market.canonical_trading_restrictions; serialized per source advisory lock + ORDER BY symbol ASC, restriction_type ASC, source_date ASC FOR UPDATE.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 200,
+        "max_tx_duration_ms": 5000,
+        "constant": "TRADING_RESTRICTIONS_TX_MAX_STATEMENTS",
+        "note": "Chunked <= 200 statements (4 D1 batches of 50) per PG tx per official source."
+      }
     },
     {
       "flow_id": "core:finlab_canonical_materializer:006",
@@ -2082,11 +2470,18 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b4",
       "sample_sql_contains": "AND EXISTS (SELECT 1 FROM source_quality_metrics",
-      "rationale": "Cross-table EXISTS prune delete on market.finlab_taxonomy_tags guarded by market.source_quality_metrics.freshness_status='prune_applied'; acquires shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + FOR SHARE on the guard receipt + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lo"
+      "rationale": "Cross-table EXISTS prune delete on market.finlab_taxonomy_tags guarded by market.source_quality_metrics.freshness_status='prune_applied'; acquires shared 'market:finlab_taxonomy_owner:repair' advisory xact lock + FOR SHARE on the guard receipt + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lo",
+      "lock_key_literal": "market:finlab_taxonomy_owner:repair",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_CANONICAL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via execute_taxonomy_guarded_statements; taxonomy prune-guard chunks lock market:finlab_taxonomy_owner:repair."
+      }
     },
     {
       "flow_id": "core:recommendation_service:022",
@@ -2099,11 +2494,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-ng",
       "sample_sql_contains": "DELETE FROM daily_recommendations WHERE date = ? AND stock_id IN ({placeholders})",
-      "rationale": "Reads active tradable/ML daily_recommendations rows and deletes stale stock_ids outside the latest screener seed; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE."
+      "rationale": "Reads active tradable/ML daily_recommendations rows and deletes stale stock_ids outside the latest screener seed; serialized per date with marketScreener.ts (PR #936) via core:daily_recommendations:date:<date> + ORDER BY id ASC FOR UPDATE.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "daily screener slate (~25-100 symbols)",
+        "note": "Per-date serving predictions, funnel audit items, and daily_recommendations prune/re-rank each touch <= 150 symbols/day."
+      }
     },
     {
       "flow_id": "core:repair_finlab_taxonomy_owner:032",
@@ -2120,7 +2521,12 @@
       "wired_in_w3": false,
       "source_batch": "card-955-p2-core-batch1",
       "sample_sql_contains": "FROM finlab_taxonomy_tags better",
-      "rationale": "Correlated EXISTS self-dedupe on market.finlab_taxonomy_tags; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL with key 'market:finlab_taxonomy_owner:repair' first under lock_timeout='5s'."
+      "rationale": "Correlated EXISTS self-dedupe on market.finlab_taxonomy_tags; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL with key 'market:finlab_taxonomy_owner:repair' first under lock_timeout='5s'.",
+      "deferral_category": "deferred_post_w3_one_off_repair_and_backfill",
+      "deferral_rationale": "排程／呼叫來源：獨立 CLI 修復腳本 tools/repair_finlab_taxonomy_owner.py（無排程、無 Worker／Controller 呼叫者）。1/11（一）不會跑：一次性分類 owner 修復腳本，無自動排程。",
+      "caller_or_schedule": "獨立 CLI 修復腳本 tools/repair_finlab_taxonomy_owner.py（無排程、無 Worker／Controller 呼叫者）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：一次性分類 owner 修復腳本，無自動排程。"
     },
     {
       "flow_id": "core:localMaintenance:052",
@@ -2133,8 +2539,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "INSERT INTO alert_notifications (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price)",
       "rationale": "Paired with CHECK_ALERTS_DEACTIVATE_RULE_PG_SQL inside the same per-user advisory lock + FOR UPDATE transaction so overlapping checkAlerts runs never emit duplicate alert_notifications."
@@ -2150,11 +2556,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "DELETE FROM daily_recommendations WHERE date = ?",
-      "rationale": "Full-date empty-seed prune on core.daily_recommendations; shares per-date advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock with per-symbol prune."
+      "rationale": "Full-date empty-seed prune on core.daily_recommendations; shares per-date advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock with per-symbol prune.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 200,
+        "max_tx_duration_ms": 5000,
+        "constant": "SCREENER_PRUNE_TX_MAX_ROWS",
+        "note": "Daily candidate slate (~25-100 symbols) batched in 40/50 chunks under per-date / watchlist lock."
+      }
     },
     {
       "flow_id": "core:marketScreener:056",
@@ -2167,11 +2579,17 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b3",
       "sample_sql_contains": "INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source)",
-      "rationale": "Step 2 of updateScreenerWatchlist on core.stocks; shares core:stocks:screener_watchlist advisory xact lock with Step 1 deactivation so concurrent screener rotations stay atomic."
+      "rationale": "Step 2 of updateScreenerWatchlist on core.stocks; shares core:stocks:screener_watchlist advisory xact lock with Step 1 deactivation so concurrent screener rotations stay atomic.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 200,
+        "max_tx_duration_ms": 5000,
+        "constant": "SCREENER_PRUNE_TX_MAX_ROWS",
+        "note": "Daily candidate slate (~25-100 symbols) batched in 40/50 chunks under per-date / watchlist lock."
+      }
     },
     {
       "flow_id": "core:auth:121",
@@ -2184,8 +2602,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b2",
       "sample_sql_contains": "UPDATE users SET approval_status=? WHERE id=?",
       "rationale": "/admin/approve performs select-then-write checking approval_status === 'pending' before transitioning to approved/rejected; FOR UPDATE row lock on core.users(id) with 5s lock_timeout serializes concurrent admin decisions."
@@ -2201,8 +2619,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b2",
       "sample_sql_contains": "INSERT INTO alert_rules (user_id, stock_id, rule_type, threshold)",
       "rationale": "alerts.post checks SELECT COUNT(*) active alert_rules < 20 per user_id before INSERT; per-user advisory xact lock with 5s lock_timeout prevents concurrent READ COMMITTED quota overflow."
@@ -2218,8 +2636,8 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
       "source_batch": "card-955-p2-market-core-b4",
       "sample_sql_contains": "INSERT INTO stocks (symbol, name, market, sector) VALUES (?,?,?,?) RETURNING id",
       "rationale": "Select-then-insert admin stock creation on core.stocks; shares 'core:stocks:screener_watchlist' advisory xact lock with PR #936 worker/src/lib/marketScreener.ts so concurrent screener rotation and admin add do not race."
@@ -2239,7 +2657,12 @@
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "DELETE FROM data_retention_run_items",
-      "rationale": "Check-then-write statement(s) (ops:write:3bad909503e7d916, ops:write:d02307d4675dfbf7) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (ops:write:3bad909503e7d916, ops:write:d02307d4675dfbf7) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：獨立 CLI 腳本 ml-controller/scripts/ops_ledger_retention.py（無排程、無 Worker／Controller 呼叫者）。1/11（一）不會跑：僅人工執行的離線保留腳本。",
+      "caller_or_schedule": "獨立 CLI 腳本 ml-controller/scripts/ops_ledger_retention.py（無排程、無 Worker／Controller 呼叫者）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：僅人工執行的離線保留腳本。"
     },
     {
       "flow_id": "learning:l4_opb_cutover_warm_start:126",
@@ -2256,7 +2679,12 @@
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT INTO l4_opb_arm_replay_retry_v1",
-      "rationale": "Check-then-write statement(s) (learning:write:67aee5329220c2d1, learning:write:5f79ec773dd9a4d4) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (learning:write:67aee5329220c2d1, learning:write:5f79ec773dd9a4d4) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "deferred_post_w3_one_off_repair_and_backfill",
+      "deferral_rationale": "排程／呼叫來源：l4_opb_replay_dispatch.py:402 auto_warm_start（受 KV l4Distribution.opb.cutover_warm_start.enabled 閘控）及手動 CLI tools/opb_cutover_warm_start.py。1/11（一）不會跑 PG 寫入：一次性切轉暖啟回補（KV 閘控），且寫入 learning 域（in_2027_01_09_cutover=false，1/11 仍為 dual_write_read_d1）。",
+      "caller_or_schedule": "l4_opb_replay_dispatch.py:402 auto_warm_start（受 KV l4Distribution.opb.cutover_warm_start.enabled 閘控）及手動 CLI tools/opb_cutover_warm_start.py",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑 PG 寫入：一次性切轉暖啟回補（KV 閘控），且寫入 learning 域（in_2027_01_09_cutover=false，1/11 仍為 dual_write_read_d1）。"
     },
     {
       "flow_id": "core:finlab_paper_benchmark_backfill:127",
@@ -2273,7 +2701,12 @@
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT INTO stock_prices",
-      "rationale": "Check-then-write statement(s) (core:write:c2a1005421c5399b, multi_domain:write:a1aaedd184915798) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (core:write:c2a1005421c5399b, multi_domain:write:a1aaedd184915798) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "deferred_post_w3_one_off_repair_and_backfill",
+      "deferral_rationale": "排程／呼叫來源：獨立 CLI 回補腳本 tools/finlab_paper_benchmark_backfill.py（無排程、無線上呼叫者）。1/11（一）不會跑：一次性大盤基準回補 CLI 工具。",
+      "caller_or_schedule": "獨立 CLI 回補腳本 tools/finlab_paper_benchmark_backfill.py（無排程、無線上呼叫者）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：一次性大盤基準回補 CLI 工具。"
     },
     {
       "flow_id": "market:finlab_v4_remote_backfill:128",
@@ -2282,15 +2715,22 @@
       "domain": "market",
       "global_lock_order_rank": 4,
       "lock_kind": "advisory",
-      "lock_expression": "pg_advisory_xact_lock(hashtextextended('market:external_evidence_items', 0))",
+      "lock_expression": "pg_advisory_xact_lock(hashtext($1::text))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
-      "source_batch": "spec-4.1-sa7-inventory-audit",
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
+      "source_batch": "card-955-item-b-pr985+card-1010",
       "sample_sql_contains": "INSERT INTO external_evidence_items",
-      "rationale": "Check-then-write statement(s) (market:write:b4b61d51ab427520, market:write:b8ab5413c0bab446) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "PR #985 + Card #1010: insert_finlab_cnyes_evidence (2 statements) runs in bounded <=250-row PG transactions under shared hashtext('market:external_evidence_items:upsert') advisory lock.",
+      "lock_key_literal": "market:external_evidence_items:upsert",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
+      }
     },
     {
       "flow_id": "ops:screener_funnel_universe_backfill:129",
@@ -2307,7 +2747,12 @@
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT INTO screener_funnel_items",
-      "rationale": "Check-then-write statement(s) (ops:write:cff6cb8bd75eb216) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (ops:write:cff6cb8bd75eb216) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "deferred_post_w3_one_off_repair_and_backfill",
+      "deferral_rationale": "排程／呼叫來源：獨立 CLI 回補腳本 tools/screener_funnel_universe_backfill.ts（無排程、無線上呼叫者）。1/11（一）不會跑：一次性歷史漏斗回補 CLI 工具。",
+      "caller_or_schedule": "獨立 CLI 回補腳本 tools/screener_funnel_universe_backfill.ts（無排程、無線上呼叫者）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：一次性歷史漏斗回補 CLI 工具。"
     },
     {
       "flow_id": "ops:postVerifyReceiptReconcile:130",
@@ -2324,7 +2769,12 @@
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "UPDATE pipeline_stage_runs",
-      "rationale": "Check-then-write statement(s) (ops:write:3f02a028e8eb444f) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (ops:write:3f02a028e8eb444f) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "deferred_post_w3_one_off_repair_and_backfill",
+      "deferral_rationale": "排程／呼叫來源：獨立 CLI 修復腳本 worker/scripts/postVerifyReceiptReconcile.ts（無排程、無線上呼叫者）。1/11（一）不會跑：一次性收據對帳修復 CLI 工具。",
+      "caller_or_schedule": "獨立 CLI 修復腳本 worker/scripts/postVerifyReceiptReconcile.ts（無排程、無線上呼叫者）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：一次性收據對帳修復 CLI 工具。"
     },
     {
       "flow_id": "ops:finlabCompletionOutbox:131",
@@ -2337,11 +2787,16 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
+      "binding_status": "daily_single_statement_no_lock",
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "UPDATE pipeline_stage_runs",
-      "rationale": "Check-then-write statement(s) (ops:write:4d639b7088384520) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (ops:write:4d639b7088384520) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "daily_single_statement_no_lock",
+      "deferral_rationale": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。",
+      "caller_or_schedule": "evening-chain (45 13 * * 1-5 UTC / TW 21:45) -> updateOrchestrator.ts:83 (runFinLabCompletionStage/dispatchFinLabCompletion) & adminControlRoutes.ts:1814",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。"
     },
     {
       "flow_id": "paper:intradayPortfolioRisk:132",
@@ -2358,7 +2813,12 @@
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT INTO paper_intraday_nav_risk_v1",
-      "rationale": "Check-then-write statement(s) (paper:write:7749572fa0598484, paper:write:de4a89c9a15f6085) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (paper:write:7749572fa0598484, paper:write:de4a89c9a15f6085) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "card_1009_paper_trading_path",
+      "deferral_rationale": "Owned by sibling 1/9 cutover blocker Card #1009 (Paper trading path transaction pack A).",
+      "caller_or_schedule": "盤中 intraday-check 投組風險快照（由 Card #1009 負責）",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日下單／持倉路徑），由獨立卡 Card #1009 接鎖；Card #1009 合入前不得切換 paper 域。"
     },
     {
       "flow_id": "ops:opsChainStageState:133",
@@ -2371,11 +2831,16 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
+      "binding_status": "daily_single_statement_no_lock",
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT INTO ops_chain_stage_state_v1",
-      "rationale": "Check-then-write statement(s) (ops:write:752393ace7ee9f5a, ops:write:641c1f23ce4a6245, ops:write:c3ddf941cc1b0238) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (ops:write:752393ace7ee9f5a, ops:write:641c1f23ce4a6245, ops:write:c3ddf941cc1b0238) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "daily_single_statement_no_lock",
+      "deferral_rationale": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。",
+      "caller_or_schedule": "每日盤前／盤後事件鏈各階段 -> pipelineProgress.ts / premarketEventChain.ts / finlabStageProgress.ts / eveningChainRootClosure.ts / schedulerRunLogger.ts",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。"
     },
     {
       "flow_id": "ops:postScreenerContinuation:134",
@@ -2388,11 +2853,16 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
+      "binding_status": "daily_single_statement_no_lock",
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT OR IGNORE INTO pipeline_stage_runs",
-      "rationale": "Check-then-write statement(s) (ops:write:2355e9ab260db5fa, ops:write:2593b246b7c302f2) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (ops:write:2355e9ab260db5fa, ops:write:2593b246b7c302f2) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "daily_single_statement_no_lock",
+      "deferral_rationale": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。",
+      "caller_or_schedule": "evening-chain -> updateOrchestrator.ts:73 / screenerRecoveryWatchdog.ts:13 / adminControlRoutes.ts:1859 (enqueuePostScreenerPipelineContinuation)",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。"
     },
     {
       "flow_id": "learning:retentionSourceRelease:135",
@@ -2409,7 +2879,12 @@
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT INTO meta_shadow_cold_stats_v1",
-      "rationale": "Check-then-write statement(s) (learning:write:8cc713cc4e183ac9) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (learning:write:8cc713cc4e183ac9) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "deferred_post_w3_retention_archive_migration",
+      "deferral_rationale": "排程／呼叫來源：retentionHotWindowDrain.ts:6 <- Cloud Scheduler retention-hot-window-drain-learning-hot（目前 PAUSED，learning 域）。1/11（一）不會跑：對應排程 retention-hot-window-drain-learning-hot 目前 PAUSED，且屬 learning 域＋SPEC §8 #4 暫停期。",
+      "caller_or_schedule": "retentionHotWindowDrain.ts:6 <- Cloud Scheduler retention-hot-window-drain-learning-hot（目前 PAUSED，learning 域）",
+      "runs_on_2027_01_11": false,
+      "runs_on_2027_01_11_reason": "1/11（一）不會跑：對應排程 retention-hot-window-drain-learning-hot 目前 PAUSED，且屬 learning 域＋SPEC §8 #4 暫停期。"
     },
     {
       "flow_id": "ops:screenerRecoveryWatchdog:136",
@@ -2422,11 +2897,16 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
+      "binding_status": "daily_single_statement_no_lock",
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "UPDATE pipeline_stage_runs",
-      "rationale": "Check-then-write statement(s) (ops:write:8fe4859452a53bae) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (ops:write:8fe4859452a53bae) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "daily_single_statement_no_lock",
+      "deferral_rationale": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。",
+      "caller_or_schedule": "Cloud Scheduler screener-v2-watchdog (*/10 13-22 * * 1-5 UTC, ENABLED) -> adminTriggerWorkerDomainTasks.ts:447 & updateOrchestrator.ts:2503 & adminControlRoutes.ts:1409",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。"
     },
     {
       "flow_id": "core:screenerSeedQuality:137",
@@ -2439,11 +2919,16 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
+      "binding_status": "daily_single_statement_no_lock",
       "wired_in_w3": false,
       "source_batch": "spec-4.1-sa7-inventory-audit",
       "sample_sql_contains": "INSERT INTO daily_recommendations",
-      "rationale": "Check-then-write statement(s) (core:write:f74019810f8fd4f7) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "rationale": "Check-then-write statement(s) (core:write:f74019810f8fd4f7) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7).",
+      "deferral_category": "daily_single_statement_no_lock",
+      "deferral_rationale": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。",
+      "caller_or_schedule": "evening-chain -> marketScreener.ts:34 & screenerCoreSeedMaterializer.ts:4 (buildScreenerSeedUpsertSql)",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "每天跑、單句寫入、不需要鎖（SA 12/28 決定維持單句寫入，不補鎖；無鎖規則不會觸發 pg_lock_required）。"
     },
     {
       "flow_id": "market:updateOrchestrator:138",
@@ -2452,15 +2937,362 @@
       "domain": "market",
       "global_lock_order_rank": 4,
       "lock_kind": "advisory",
-      "lock_expression": "pg_advisory_xact_lock(hashtextextended('market:financials', 0))",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
+      "source_batch": "card-955-item-b-pr985+card-1010",
+      "sample_sql_contains": "UPDATE financials",
+      "rationale": "PR #985 + Card #1010: all 4 market.financials writes in updateOrchestrator.ts (FinLab valuation mirror, Wave2 valuation UPDATE + INSERT WHERE NOT EXISTS, Wave2 quarterly upsert) run via runLockedFinancialsBatches (<=50 statements/tx), acquiring per-stock_id market:financials:<stock_id> advisory locks in strict ascending order at tx start to prevent 40P01 deadlocks.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 50,
+        "max_tx_duration_ms": 5000,
+        "constant": "UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS",
+        "note": "Chunked <= 50 statements (~25-50 stocks) per PG tx via runLockedFinancialsBatches; acquires all stock_id advisory locks in strict ascending order at tx start."
+      }
+    },
+    {
+      "flow_id": "market:materialize_external_evidence_once:031",
+      "file": "tools/materialize_external_evidence_once.py",
+      "runtime": "tool",
+      "domain": "market",
+      "global_lock_order_rank": 4,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtext($1::text))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
       "binding_status": "cataloged_pending_batch_merge",
       "wired_in_w3": false,
-      "source_batch": "spec-4.1-sa7-inventory-audit",
-      "sample_sql_contains": "UPDATE financials",
-      "rationale": "Check-then-write statement(s) (market:write:aa02bdd4cc7d7785, market:write:adb211c1d18ccad0, market:write:2a91a68ecf2f9cba) detected by all_sql_inventory requires_lock audit; tracked for follow-up cutover-gate wiring card (SPEC §4.1 #1 & #7)."
+      "source_batch": "card-955-p2-core-batch1",
+      "sample_sql_contains": "FROM external_evidence_items existing",
+      "rationale": "market.external_evidence_items has no UNIQUE(source_id, source_url, published_at); transaction must acquire UPSERT_EXTERNAL_LOCK_PG_SQL with key 'market:external_evidence_items:upsert' first under lock_timeout='5s' to prevent concurrent READ COMMITTED NOT EXISTS duplicate inserts.",
+      "deferral_category": "daily_unwired_blocks_market_cutover",
+      "deferral_rationale": "排程／呼叫來源：Cloud Scheduler external-evidence（15 15 * * 1-5 UTC = 交易日 TW 23:15）-> durableSchedulerTask.ts:344 -> controllerResearchWorkflows.ts:1534 -> ml-controller/routers/external_evidence.py:88。1/11（一）TW 23:15 會跑，寫入 market 域。工具自己組 D1 REST 網址，不經 d1_client：market 切換後仍會寫到舊 D1，PG 拿不到。market 切換前必須改接。",
+      "caller_or_schedule": "Cloud Scheduler external-evidence（15 15 * * 1-5 UTC = 交易日 TW 23:15）-> durableSchedulerTask.ts:344 -> controllerResearchWorkflows.ts:1534 -> ml-controller/routers/external_evidence.py:88",
+      "runs_on_2027_01_11": true,
+      "runs_on_2027_01_11_reason": "1/11（一）TW 23:15 會跑，寫入 market 域。工具自己組 D1 REST 網址，不經 d1_client：market 切換後仍會寫到舊 D1，PG 拿不到。market 切換前必須改接。"
+    },
+    {
+      "flow_id": "market:finlab_v4_remote_backfill:139",
+      "file": "tools/finlab_v4_remote_backfill.py",
+      "runtime": "controller",
+      "domain": "market",
+      "global_lock_order_rank": 4,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
+      "source_batch": "card-955-item-b-pr985+card-1010",
+      "sample_sql_contains": "INSERT INTO canonical_trading_restrictions (",
+      "rationale": "PR #985 + Card #1010: insert_finlab_trading_restrictions (bounded <=250-row chunks) and cleanup_finlab_trading_restrictions (2 statements) acquire shared per-source market:canonical_trading_restrictions:finlab.trading_attention advisory xact lock.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
+      }
+    },
+    {
+      "flow_id": "market:finlab_proxy:140",
+      "file": "ml-controller/routers/finlab.py",
+      "runtime": "controller",
+      "domain": "market",
+      "global_lock_order_rank": 4,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtext($1::text))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
+      "source_batch": "card-955-item-b-pr985+card-1010",
+      "sample_sql_contains": "INSERT INTO external_evidence_items",
+      "rationale": "PR #985 + Card #1010: insert_finlab_cnyes_evidence (2 statements) runs in bounded <=250-row PG transactions under shared hashtext('market:external_evidence_items:upsert') advisory lock.",
+      "lock_key_literal": "market:external_evidence_items:upsert",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
+      }
+    },
+    {
+      "flow_id": "market:finlab_proxy:141",
+      "file": "ml-controller/routers/finlab.py",
+      "runtime": "controller",
+      "domain": "market",
+      "global_lock_order_rank": 4,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1010",
+      "wired_in_w3": true,
+      "source_batch": "card-955-item-b-pr985+card-1010",
+      "sample_sql_contains": "INSERT INTO canonical_trading_restrictions (",
+      "rationale": "PR #985 + Card #1010: insert_finlab_trading_restrictions (bounded <=250-row chunks) and cleanup_finlab_trading_restrictions (2 statements) acquire shared per-source market:canonical_trading_restrictions:finlab.trading_attention advisory xact lock.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
+      }
     }
-  ]
+  ],
+  "card_1010_pack_b": {
+    "card": 1010,
+    "spec_ref": "output/cloudsql-wiring-20261227/SPEC.md#4-w3",
+    "prerequisite_pr985_merged": true,
+    "wired_flows_added_in_card_1010": 39,
+    "wired_flow_ids_added_in_card_1010": [
+      "core:auth:121",
+      "core:finlab_canonical_materializer:006",
+      "core:localMaintenance:052",
+      "core:marketScreener:055",
+      "core:marketScreener:056",
+      "core:other:122",
+      "core:recommendation_service:022",
+      "core:stocks:124",
+      "learning:allocator_ev_feature_snapshot_backfill:004",
+      "learning:learning_write_outbox:010",
+      "learning:strategyLearning:105",
+      "learning:strategyLearning:106",
+      "learning:strategyLearning:107",
+      "market:finlab_proxy:140",
+      "market:finlab_proxy:141",
+      "market:finlab_v4_remote_backfill:128",
+      "market:finlab_v4_remote_backfill:139",
+      "market:marketRegimeState:054",
+      "market:sectorCorrelation:098",
+      "market:sector_flow_pit_history:026",
+      "market:sector_flow_service:027",
+      "market:tradingRestrictions:120",
+      "market:updateOrchestrator:138",
+      "ops:allocatorEvFeatureArchive:034",
+      "ops:observabilityEvents:057",
+      "ops:pipelineBatchProgress:078",
+      "ops:pipelineL3SealAcceptance:079",
+      "ops:pipelineProgress:080",
+      "ops:pipelineStageLease:081",
+      "ops:pitResidualFunnelEnrichment:082",
+      "ops:postVerifyTaskCheckpoint:083",
+      "ops:premarketEventChain:085",
+      "ops:premarketReadinessTickets:088",
+      "ops:recommendation_service:024",
+      "ops:sector_flow_service:028",
+      "ops:strategyLearningRunState:110",
+      "ops:workers_ai_debate_budget:030",
+      "paper:premarketEventChain:084",
+      "paper:recommendation_service:025"
+    ],
+    "data_domain_shadow_manifest_cutover_guard": {
+      "files": [
+        "worker/src/lib/dataDomainShadowManifest.ts",
+        "worker/src/lib/pgD1Adapter.ts",
+        "worker/src/routes/adminTriggerRoutes.ts",
+        "worker/src/routes/adminReadRoutes.ts"
+      ],
+      "behavior": "Returns HTTP 410 { success: false, disabled: true, reason: 'pg_cutover_active', cutover_domains } on shadow-backfill / cutover-readiness admin endpoints without touching D1, and fails closed inside boundedDataDomainTableManifest when given a PgD1Adapter handle."
+    },
+    "learning_dual_write_1230_audit": [
+      {
+        "file": "ml-controller/services/_predictions_schema.py",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_journal.py",
+        "write_domains": [
+          "learning",
+          "paper(single_row_only)"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_journal_frontier.py",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_cold.py",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_orphan_archive.py",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "ml-controller/services/paired_nav_sequential_state.py",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "ml-controller/services/active8_nav_adoption.py",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "worker/src/lib/selectionReferenceEvidence.ts",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "worker/src/lib/strategyLabelMatrixRunSummary.ts",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "worker/src/lib/strategyMetricSnapshots.ts",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "worker/src/lib/strategyMultiHorizonOutcomes.ts",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      },
+      {
+        "file": "worker/src/lib/strategyProductionPolicyStore.ts",
+        "write_domains": [
+          "learning"
+        ],
+        "routing_2026_12_30": "dual_write_read_d1",
+        "in_2027_01_09_cutover": false,
+        "action": "not_double_wrapped"
+      }
+    ],
+    "batch_tx_chunk_bounds": {
+      "worker/src/lib/updateOrchestrator.ts": {
+        "max_rows_per_tx": 50,
+        "max_tx_duration_ms": 5000,
+        "constant": "UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS",
+        "note": "Chunked <= 50 statements (~25-50 stocks) per PG tx via runLockedFinancialsBatches; acquires all stock_id advisory locks in strict ascending order at tx start."
+      },
+      "tools/finlab_v4_remote_backfill.py": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
+      },
+      "ml-controller/services/finlab_canonical_materializer.py": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "FINLAB_CANONICAL_TX_MAX_ROWS",
+        "note": "Chunked <= 250 statements per PG tx via execute_taxonomy_guarded_statements; taxonomy prune-guard chunks lock market:finlab_taxonomy_owner:repair."
+      },
+      "ml-controller/services/sector_flow_service.py": {
+        "max_rows_per_tx": 250,
+        "max_tx_duration_ms": 5000,
+        "constant": "write_sector_flow per-classification slice (~30-150 tags)",
+        "note": "One classification slice (industry / industry_theme / subindustry, ~30-150 tags) per PG tx; closure claim is 1 row/tx."
+      },
+      "worker/src/lib/tradingRestrictions.ts": {
+        "max_rows_per_tx": 200,
+        "max_tx_duration_ms": 5000,
+        "constant": "TRADING_RESTRICTIONS_TX_MAX_STATEMENTS",
+        "note": "Chunked <= 200 statements (4 D1 batches of 50) per PG tx per official source."
+      },
+      "worker/src/lib/sectorCorrelation.ts": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "computeSectorLeaders top-3 per sector (~<=150 rows)",
+        "note": "Atomic wipe+insert of top-3 leaders per sector (~30 sectors x 3 = ~90 rows, batched 50/chunk)."
+      },
+      "worker/src/lib/marketScreener.ts": {
+        "max_rows_per_tx": 200,
+        "max_tx_duration_ms": 5000,
+        "constant": "SCREENER_PRUNE_TX_MAX_ROWS",
+        "note": "Daily candidate slate (~25-100 symbols) batched in 40/50 chunks under per-date / watchlist lock."
+      },
+      "worker/src/lib/observabilityEvents.ts": {
+        "max_rows_per_tx": 1,
+        "max_tx_duration_ms": 5000,
+        "constant": "persistObservabilitySnapshot 1-event-per-tx loop",
+        "note": "Each observability event acquires its own per-(event_id, date) tx (max 1 row/tx); loop never holds one tx across all events."
+      },
+      "worker/src/lib/strategyLearning.ts": {
+        "max_rows_per_tx": 100,
+        "max_tx_duration_ms": 5000,
+        "constant": "STRATEGY_LEARNING_D1_BATCH_SIZE / STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT",
+        "note": "Decision log writes chunked per STRATEGY_LEARNING_D1_BATCH_SIZE (R2 writeEvidenceArtifact stays outside DB tx); grid repair chunked per symbol segment."
+      },
+      "ml-controller/services/recommendation_service.py": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "daily screener slate (~25-100 symbols)",
+        "note": "Per-date serving predictions, funnel audit items, and daily_recommendations prune/re-rank each touch <= 150 symbols/day."
+      },
+      "ml-controller/services/allocator_ev_feature_snapshot_backfill.py": {
+        "max_rows_per_tx": 150,
+        "max_tx_duration_ms": 5000,
+        "constant": "daily score_v2 candidates (~25-100 symbols)",
+        "note": "R2/GCS archive_allocator_forecasts runs outside tx; staging + count verify + publish run in one bounded per-date tx."
+      },
+      "ml-controller/services/learning_write_outbox.py": {
+        "max_rows_per_tx": 10,
+        "max_tx_duration_ms": 5000,
+        "constant": "_replay_allocation_context_projection cold-view chunks (step=10)",
+        "note": "Replays single snapshot_id manifest + cold views (typically 1-10 chunks) per tx."
+      }
+    },
+    "unwired_deferral_counts": {
+      "card_1009_paper_trading_path": 1,
+      "daily_single_statement_no_lock": 5,
+      "daily_unwired_blocks_market_cutover": 1,
+      "deferred_post_w3_one_off_repair_and_backfill": 7,
+      "deferred_post_w3_retention_archive_migration": 18,
+      "learning_dual_write_1230": 28
+    }
+  }
 }

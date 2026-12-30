@@ -511,91 +511,98 @@ def _replay_allocation_context_projection(payload: dict[str, Any], *, query: Cal
     chunks = payload["view_chunks"]
     snapshot_id = payload["snapshot_id"]
 
-    # 1. Cold views (PG-compatible ON CONFLICT DO NOTHING; no INSERT OR).
-    for start in range(0, len(chunks), 10):
-        batch = [
-            (
-                "INSERT INTO paired_nav_cold_views_v1(snapshot_id,part_no,payload_text) "
-                "VALUES(?,?,?) ON CONFLICT(snapshot_id,part_no) DO NOTHING",
-                [snapshot_id, i, chunks[i]],
-            )
-            for i in range(start, min(start + 10, len(chunks)))
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    # PR #983 CR #8: serialize cold view parts + cold receipt + frozen manifest per snapshot_id.
+    with with_domain_transaction(
+        "learning",
+        [advisory_lock("learning", f"learning:paired_nav_frozen_parts:{snapshot_id}")],
+    ):
+        # 1. Cold views (PG-compatible ON CONFLICT DO NOTHING; no INSERT OR).
+        for start in range(0, len(chunks), 10):
+            batch = [
+                (
+                    "INSERT INTO paired_nav_cold_views_v1(snapshot_id,part_no,payload_text) "
+                    "VALUES(?,?,?) ON CONFLICT(snapshot_id,part_no) DO NOTHING",
+                    [snapshot_id, i, chunks[i]],
+                )
+                for i in range(start, min(start + 10, len(chunks)))
+            ]
+            _assert_batch_ack(writer(batch), len(batch))
+        view_rows = query(
+            "SELECT part_no,payload_text FROM paired_nav_cold_views_v1 WHERE snapshot_id=? ORDER BY part_no",
+            [snapshot_id],
+        )
+        raw_view = "".join(chunks)
+        if (
+            [r["part_no"] for r in view_rows] != list(range(len(chunks)))
+            or "".join(r["payload_text"] for r in view_rows) != raw_view
+            or hashlib.sha256(raw_view.encode("utf-8")).hexdigest() != cold["view_checksum"]
+        ):
+            raise RuntimeError("learning_outbox_drain_cold_view_readback_failed")
+
+        # 2. Cold object receipt preserving original verified_at & retain_until verbatim.
+        cold_cols = (
+            "snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,"
+            "view_kind,view_checksum,view_part_count,verified_at,retain_until"
+        )
+        cold_vals = [
+            cold["snapshot_id"],
+            cold["payload_checksum"],
+            cold["object_key"],
+            int(cold["payload_bytes"]),
+            int(cold["original_part_count"]),
+            cold["view_kind"],
+            cold["view_checksum"],
+            int(cold["view_part_count"]),
+            cold["verified_at"],
+            cold["retain_until"],
         ]
-        _assert_batch_ack(writer(batch), len(batch))
-    view_rows = query(
-        "SELECT part_no,payload_text FROM paired_nav_cold_views_v1 WHERE snapshot_id=? ORDER BY part_no",
-        [snapshot_id],
-    )
-    raw_view = "".join(chunks)
-    if (
-        [r["part_no"] for r in view_rows] != list(range(len(chunks)))
-        or "".join(r["payload_text"] for r in view_rows) != raw_view
-        or hashlib.sha256(raw_view.encode("utf-8")).hexdigest() != cold["view_checksum"]
-    ):
-        raise RuntimeError("learning_outbox_drain_cold_view_readback_failed")
+        cold_stmt = [
+            (
+                f"INSERT INTO paired_nav_cold_objects_v1({cold_cols}) "
+                f"VALUES({','.join('?' for _ in cold_vals)}) ON CONFLICT(snapshot_id) DO NOTHING",
+                cold_vals,
+            )
+        ]
+        _assert_batch_ack(writer(cold_stmt), 1)
+        cold_rows = query("SELECT * FROM paired_nav_cold_objects_v1 WHERE snapshot_id=?", [snapshot_id])
+        if len(cold_rows) != 1 or any(
+            cold_rows[0].get(k) != v for k, v in zip(cold_cols.split(","), cold_vals)
+        ):
+            raise RuntimeError("learning_outbox_drain_cold_receipt_readback_failed")
 
-    # 2. Cold object receipt preserving original verified_at & retain_until verbatim.
-    cold_cols = (
-        "snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,"
-        "view_kind,view_checksum,view_part_count,verified_at,retain_until"
-    )
-    cold_vals = [
-        cold["snapshot_id"],
-        cold["payload_checksum"],
-        cold["object_key"],
-        int(cold["payload_bytes"]),
-        int(cold["original_part_count"]),
-        cold["view_kind"],
-        cold["view_checksum"],
-        int(cold["view_part_count"]),
-        cold["verified_at"],
-        cold["retain_until"],
-    ]
-    cold_stmt = [
-        (
-            f"INSERT INTO paired_nav_cold_objects_v1({cold_cols}) "
-            f"VALUES({','.join('?' for _ in cold_vals)}) ON CONFLICT(snapshot_id) DO NOTHING",
-            cold_vals,
-        )
-    ]
-    _assert_batch_ack(writer(cold_stmt), 1)
-    cold_rows = query("SELECT * FROM paired_nav_cold_objects_v1 WHERE snapshot_id=?", [snapshot_id])
-    if len(cold_rows) != 1 or any(
-        cold_rows[0].get(k) != v for k, v in zip(cold_cols.split(","), cold_vals)
-    ):
-        raise RuntimeError("learning_outbox_drain_cold_receipt_readback_failed")
-
-    # 3. Frozen manifest preserving original frozen_at & prospective verbatim.
-    manifest_vals = [
-        manifest["snapshot_id"],
-        manifest["signal_date"],
-        manifest["source_run_id"],
-        manifest["frozen_at"],
-        manifest["payload_checksum"],
-        int(manifest["part_count"]),
-        int(manifest["prospective"]),
-        manifest["snapshot_kind"],
-        manifest.get("parent_snapshot_id"),
-    ]
-    manifest_stmt = [
-        (
-            "INSERT INTO paired_nav_frozen_manifests_v1("
-            "snapshot_id,signal_date,source_run_id,frozen_at,payload_checksum,"
-            "part_count,prospective,snapshot_kind,parent_snapshot_id"
-            ") VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING",
-            manifest_vals,
-        )
-    ]
-    _assert_batch_ack(writer(manifest_stmt), 1)
-    manifest_rows = query("SELECT * FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?", [snapshot_id])
-    if (
-        len(manifest_rows) != 1
-        or manifest_rows[0].get("payload_checksum") != manifest["payload_checksum"]
-        or manifest_rows[0].get("frozen_at") != manifest["frozen_at"]
-        or int(manifest_rows[0].get("prospective")) != int(manifest["prospective"])
-        or int(manifest_rows[0].get("part_count")) != int(manifest["part_count"])
-    ):
-        raise RuntimeError("learning_outbox_drain_manifest_readback_failed")
+        # 3. Frozen manifest preserving original frozen_at & prospective verbatim.
+        manifest_vals = [
+            manifest["snapshot_id"],
+            manifest["signal_date"],
+            manifest["source_run_id"],
+            manifest["frozen_at"],
+            manifest["payload_checksum"],
+            int(manifest["part_count"]),
+            int(manifest["prospective"]),
+            manifest["snapshot_kind"],
+            manifest.get("parent_snapshot_id"),
+        ]
+        manifest_stmt = [
+            (
+                "INSERT INTO paired_nav_frozen_manifests_v1("
+                "snapshot_id,signal_date,source_run_id,frozen_at,payload_checksum,"
+                "part_count,prospective,snapshot_kind,parent_snapshot_id"
+                ") VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING",
+                manifest_vals,
+            )
+        ]
+        _assert_batch_ack(writer(manifest_stmt), 1)
+        manifest_rows = query("SELECT * FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?", [snapshot_id])
+        if (
+            len(manifest_rows) != 1
+            or manifest_rows[0].get("payload_checksum") != manifest["payload_checksum"]
+            or manifest_rows[0].get("frozen_at") != manifest["frozen_at"]
+            or int(manifest_rows[0].get("prospective")) != int(manifest["prospective"])
+            or int(manifest_rows[0].get("part_count")) != int(manifest["part_count"])
+        ):
+            raise RuntimeError("learning_outbox_drain_manifest_readback_failed")
 
     return {
         "snapshot_id": snapshot_id,

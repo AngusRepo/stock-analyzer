@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 
 export type PipelineStageStatus = 'queued' | 'running' | 'waiting' | 'success' | 'error'
 
@@ -425,6 +426,10 @@ export async function enqueuePipelineStage(
   const noForeignLiveStrategyLearningBindings = input.stage === 'post_verify_chain'
     ? [input.businessDate, input.runId]
     : []
+  const locks = input.stage === 'post_verify_chain'
+    ? [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)]
+    : []
+  return withDomainTransaction(db, 'ops', locks, async () => {
   // A callback/queue continuation with an expected owner is not authorized to
   // create a missing stage. The canonical producer must establish it first.
   if (!expectedCanonicalRunId) {
@@ -540,6 +545,7 @@ export async function enqueuePipelineStage(
   `).bind(input.businessDate, input.stage).first<PipelineStageRow>()
   if (!row) throw new Error(`pipeline_stage_state_missing:${input.businessDate}:${input.stage}`)
   return { shouldEnqueue: false, row }
+  })
 }
 
 
@@ -616,6 +622,10 @@ export async function enqueuePipelineStageAuthorized(
   const noForeignLiveStrategyLearningBindings = input.stage === 'post_verify_chain'
     ? [input.businessDate, input.runId]
     : []
+  const locks = input.stage === 'post_verify_chain'
+    ? [advisoryLock('ops', `ops:strategy_learning_stage:${input.businessDate}`)]
+    : []
+  return withDomainTransaction(db, 'ops', locks, async () => {
   const inserted = await db.prepare(`
     INSERT INTO pipeline_stage_runs (
       business_date, stage, canonical_run_id, status, queued_at, updated_at
@@ -689,6 +699,7 @@ export async function enqueuePipelineStageAuthorized(
     )
   }
   return { shouldEnqueue: false, row }
+  })
 }
 
 export async function claimPipelineStage(

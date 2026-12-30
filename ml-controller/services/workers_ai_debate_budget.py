@@ -61,13 +61,19 @@ def settle_neurons(*, account: str, utc_day: str, request_id: str, bound: int, m
     if query is None:
         from services.d1_domain_client import client_for_domain
         query = client_for_domain('ops').query
-    rows = query(SETTLE_SQL, [measured, datetime.now(timezone.utc).isoformat(), request_id, account, utc_day, bound])
-    if not rows:
-        rows = query('SELECT measured_neurons FROM workers_ai_debate_calls_v2 WHERE request_id=? AND account_id=? AND utc_day=? AND bound_neurons=?',
-                     [request_id, account, utc_day, bound])
-    if len(rows) != 1 or rows[0]['measured_neurons'] != measured:
-        raise RuntimeError('workers_ai_debate_settlement_unavailable')
-    return query('SELECT * FROM workers_ai_debate_balances_v2 WHERE account_id=? AND utc_day=?', [account, utc_day])[0]
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    with with_domain_transaction(
+        'ops',
+        [advisory_lock('ops', f'ops:workers_ai_debate_budget:{account}:{utc_day}')],
+    ):
+        rows = query(SETTLE_SQL, [measured, datetime.now(timezone.utc).isoformat(), request_id, account, utc_day, bound])
+        if not rows:
+            rows = query('SELECT measured_neurons FROM workers_ai_debate_calls_v2 WHERE request_id=? AND account_id=? AND utc_day=? AND bound_neurons=?',
+                         [request_id, account, utc_day, bound])
+        if len(rows) != 1 or rows[0]['measured_neurons'] != measured:
+            raise RuntimeError('workers_ai_debate_settlement_unavailable')
+        return query('SELECT * FROM workers_ai_debate_balances_v2 WHERE account_id=? AND utc_day=?', [account, utc_day])[0]
 
 
 async def settle_call(*, account: str, utc_day: str, request_id: str, bound: int, model: str, usage: dict) -> None:
@@ -129,13 +135,19 @@ def reserve_neurons(*, account: str, utc_day: str, observed: float, bound: int, 
         query = client_for_domain('ops').query
     now = datetime.now(timezone.utc).isoformat()
     request_id = str(uuid4())
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
     try:
         # Persist even denied high-water observations. Admission is ONE atomic
         # INSERT ... SELECT over current charges, so parallel callers cannot
         # borrow the same headroom. No timeout ever releases a reservation.
-        query(DAY_SQL, [account, utc_day, observed, observed, account, utc_day, now])
-        admitted = query(RESERVE_SQL, [request_id, bound, now, account, utc_day, bound, STOP_NEURONS])
-        row = query('SELECT * FROM workers_ai_debate_balances_v2 WHERE account_id=? AND utc_day=?', [account, utc_day])[0]
+        with with_domain_transaction(
+            'ops',
+            [advisory_lock('ops', f'ops:workers_ai_debate_budget:{account}:{utc_day}')],
+        ):
+            query(DAY_SQL, [account, utc_day, observed, observed, account, utc_day, now])
+            admitted = query(RESERVE_SQL, [request_id, bound, now, account, utc_day, bound, STOP_NEURONS])
+            row = query('SELECT * FROM workers_ai_debate_balances_v2 WHERE account_id=? AND utc_day=?', [account, utc_day])[0]
     except Exception:
         raise RuntimeError('workers_ai_debate_budget_store_unavailable') from None
     if len(admitted) != 1:

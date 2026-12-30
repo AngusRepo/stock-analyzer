@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { logSchedulerResult, type SchedulerRunLogEntry } from './schedulerRunLogger'
 import {
   buildPitResidualCounterfactuals,
@@ -277,7 +278,8 @@ export async function enrichCanonicalPitResidualFunnel(
         ) VALUES ${values}
       `).bind(...bindings))
     }
-    await opsDb.batch(statements)
+    await withDomainTransaction(opsDb, 'ops',
+      [advisoryLock('ops', `ops:pit_residual_funnel_enrichment:${canonical.run_id}`)], () => opsDb.batch(statements))
     const current = await loadCanonicalScreenerRun(opsDb, input.businessDate)
     if (current.run_id !== canonical.run_id) {
       throw new Error(`pit_residual_canonical_screener_run_changed:${canonical.run_id}:${current.run_id}`)

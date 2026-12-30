@@ -1,4 +1,5 @@
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { rowLock, withDomainTransaction } from '../lib/pgDomainTransaction'
 import { Hono } from 'hono'
 import type { Bindings, Variables } from '../types'
 import { signJWT, verifyJWT, revokeJWT, authMiddleware, adminMiddleware, isPrimaryAdmin } from '../lib/auth'
@@ -356,27 +357,48 @@ auth.post('/admin/approve', authMiddleware, adminMiddleware, async (c) => {
   const { userId } = JSON.parse(raw) as { userId: number }
   await c.env.KV.delete(`approval:token:${approvalToken}`)  // 用後即刪
 
-  const user = await databaseForDataDomain(c.env, 'core').prepare(
-    'SELECT id, email, name, approval_status FROM users WHERE id=?'
-  ).bind(userId).first<{ id: number; email: string; name: string; approval_status: string }>()
-
-  if (!user) return c.json({ error: '用戶不存在' }, 404)
-  if (user.approval_status !== 'pending') {
-    return c.json({ message: `用戶已是 ${user.approval_status} 狀態` })
-  }
-
   const newStatus = action === 'approve' ? 'approved' : 'rejected'
-  await databaseForDataDomain(c.env, 'core').prepare(
-    'UPDATE users SET approval_status=? WHERE id=?'
-  ).bind(newStatus, userId).run()
+  const outcome = await withDomainTransaction(
+    c.env,
+    'core',
+    [
+      rowLock(
+        'core',
+        `core:users:${userId}`,
+        'SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE',
+        [userId],
+        { requireRow: false },
+      ),
+    ],
+    async () => {
+      const user = await databaseForDataDomain(c.env, 'core').prepare(
+        'SELECT id, email, name, approval_status FROM users WHERE id=?'
+      ).bind(userId).first<{ id: number; email: string; name: string; approval_status: string }>()
+
+      if (!user) return { kind: 'not_found' as const }
+      if (user.approval_status !== 'pending') {
+        return { kind: 'already_decided' as const, approvalStatus: user.approval_status }
+      }
+
+      await databaseForDataDomain(c.env, 'core').prepare(
+        'UPDATE users SET approval_status=? WHERE id=?'
+      ).bind(newStatus, userId).run()
+      return { kind: 'updated' as const, user }
+    },
+  )
+
+  if (outcome.kind === 'not_found') return c.json({ error: '用戶不存在' }, 404)
+  if (outcome.kind === 'already_decided') {
+    return c.json({ message: `用戶已是 ${outcome.approvalStatus} 狀態` })
+  }
 
   if (c.env.RESEND_API_KEY) {
     c.executionCtx.waitUntil(
-      sendApprovalResultEmail(c.env.RESEND_API_KEY, user.email, user.name, action === 'approve')
+      sendApprovalResultEmail(c.env.RESEND_API_KEY, outcome.user.email, outcome.user.name, action === 'approve')
     )
   }
 
-  return c.json({ success: true, message: `已${action === 'approve' ? '核准' : '拒絕'} ${user.email}` })
+  return c.json({ success: true, message: `已${action === 'approve' ? '核准' : '拒絕'} ${outcome.user.email}` })
 })
 
 // ── 直接 approve/reject by userId（後台操作用，不需 token）────────────────────
@@ -387,14 +409,31 @@ auth.post('/admin/users/:userId/status', authMiddleware, adminMiddleware, async 
   const { status } = await c.req.json()
   if (!['approved', 'rejected'].includes(status)) return c.json({ error: '無效 status' }, 400)
 
-  const user = await databaseForDataDomain(c.env, 'core').prepare(
-    'SELECT id, email, name FROM users WHERE id=?'
-  ).bind(targetId).first<{ id: number; email: string; name: string }>()
-  if (!user) return c.json({ error: '用戶不存在' }, 404)
+  const user = await withDomainTransaction(
+    c.env,
+    'core',
+    [
+      rowLock(
+        'core',
+        `core:users:${targetId}`,
+        'SELECT id, email, name, approval_status FROM core.users WHERE id = $1 FOR UPDATE',
+        [targetId],
+        { requireRow: false },
+      ),
+    ],
+    async () => {
+      const existing = await databaseForDataDomain(c.env, 'core').prepare(
+        'SELECT id, email, name FROM users WHERE id=?'
+      ).bind(targetId).first<{ id: number; email: string; name: string }>()
+      if (!existing) return null
 
-  await databaseForDataDomain(c.env, 'core').prepare(
-    'UPDATE users SET approval_status=? WHERE id=?'
-  ).bind(status, targetId).run()
+      await databaseForDataDomain(c.env, 'core').prepare(
+        'UPDATE users SET approval_status=? WHERE id=?'
+      ).bind(status, targetId).run()
+      return existing
+    },
+  )
+  if (!user) return c.json({ error: '用戶不存在' }, 404)
 
   if (c.env.RESEND_API_KEY) {
     c.executionCtx.waitUntil(

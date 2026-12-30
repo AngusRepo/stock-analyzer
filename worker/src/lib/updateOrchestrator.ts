@@ -1,4 +1,5 @@
 import { closeHandedOffIndicatorRun } from './indicatorQueueDispatch'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { readOfficialRestrictionReadiness, type OfficialRefresh } from './tradingRestrictionReadiness'
 import { withIndicatorFinalizeLease } from './indicatorFinalizeLease'
@@ -1521,6 +1522,53 @@ function d1ChangeCount(result: unknown): number {
   return Number.isFinite(n) ? n : 0
 }
 
+// Bounded tx chunking for market.financials writes (Card #1010 + PR #985):
+// max 50 statements (~25-50 stocks) per PG transaction, <= 5s lock_timeout.
+// Acquires advisory locks `market:financials:<stock_id>` for EVERY distinct stock_id
+// in the chunk in strict ascending order at tx start (preventing 40P01 cross-connection deadlocks).
+export const UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS = 50
+export const UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_DURATION_MS = 5_000
+
+export async function runLockedFinancialsBatches(
+  marketDb: D1Database,
+  entries: ReadonlyArray<{ stockId: number; statements: readonly D1PreparedStatement[] }>,
+): Promise<number> {
+  let changes = 0
+  const chunkStatements: D1PreparedStatement[] = []
+  const chunkStockIds = new Set<number>()
+
+  const flushChunk = async () => {
+    if (!chunkStatements.length) return
+    const batch = chunkStatements.splice(0, chunkStatements.length)
+    const sortedStockIds = [...chunkStockIds].sort((a, b) => a - b)
+    chunkStockIds.clear()
+    const locks = sortedStockIds.map((stockId) =>
+      advisoryLock('market', `market:financials:${stockId}`),
+    )
+    const results = await withDomainTransaction(marketDb, 'market', locks, () =>
+      marketDb.batch(batch),
+    )
+    changes += results.reduce((sum, result) => sum + d1ChangeCount(result), 0)
+  }
+
+  for (const entry of entries) {
+    if (!entry.statements.length) continue
+    if (
+      chunkStatements.length > 0 &&
+      chunkStatements.length + entry.statements.length > UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS
+    ) {
+      await flushChunk()
+    }
+    chunkStockIds.add(entry.stockId)
+    chunkStatements.push(...entry.statements)
+    if (chunkStatements.length >= UPDATE_ORCHESTRATOR_FINANCIALS_TX_MAX_STATEMENTS) {
+      await flushChunk()
+    }
+  }
+  await flushChunk()
+  return changes
+}
+
 async function runMarketStatements(db: D1Database, statements: D1PreparedStatement[]): Promise<number> {
   let changes = 0
   for (let offset = 0; offset < statements.length; offset += 50) {
@@ -1783,7 +1831,7 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
 ): Promise<{ financialRows: number; valuationRows: number }> {
   const marketDb = databaseForDataDomain(env, 'market')
   const identities = await loadActiveCoreStockIdentities(env)
-  const valuationStatements: D1PreparedStatement[] = []
+  const valuationEntries: Array<{ stockId: number; statements: D1PreparedStatement[] }> = []
   const currentQuarter = quarterFromIsoDate(targetDate)
   // D1 enforces a hard 100 bound-parameter limit per statement: 90 symbols + 2 targetDate binds = 92 <= 100.
   for (const chunk of activeIdentityChunks(identities, LEGACY_MIRROR_SYMBOLS_PER_STATEMENT)) {
@@ -1796,7 +1844,9 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
     for (const row of valuations ?? []) {
       const identity = identities.get(String(row.stock_id))
       if (!identity) continue
-      valuationStatements.push(marketDb.prepare(`
+      valuationEntries.push({
+        stockId: identity.id,
+        statements: [marketDb.prepare(`
         INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield)
         VALUES (
           ?, COALESCE((SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%'), ?),
@@ -1805,12 +1855,13 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
         ON CONFLICT(stock_id, period) DO UPDATE SET
           pe=COALESCE(excluded.pe, financials.pe), pb=COALESCE(excluded.pb, financials.pb),
           dividend_yield=COALESCE(excluded.dividend_yield, financials.dividend_yield)
-      `).bind(identity.id, identity.id, currentQuarter, row.pe, row.pb, row.dividend_yield))
+      `).bind(identity.id, identity.id, currentQuarter, row.pe, row.pb, row.dividend_yield)],
+      })
     }
   }
   return {
     financialRows: 0,
-    valuationRows: await runMarketStatements(marketDb, valuationStatements),
+    valuationRows: await runLockedFinancialsBatches(marketDb, valuationEntries),
   }
 }
 
@@ -4086,26 +4137,29 @@ export async function fetchWave2Data(
 
       const marketDb = databaseForDataDomain(env, 'market')
       const identities = await loadCoreStockIdentitiesBySymbols(env, valRows.map((row) => row.symbol))
-      const stmts = valRows
+      const entries = valRows
         .filter((v) => v.pe !== null || v.pb !== null || v.dividend_yield !== null)
         .flatMap((v) => {
           const identity = identities.get(v.symbol)
           if (!identity) return []
-          return [
-            marketDb.prepare(`
+          return [{
+            stockId: identity.id,
+            statements: [
+              marketDb.prepare(`
               UPDATE financials SET pe=?, pb=?, dividend_yield=?
                WHERE stock_id=?
                  AND period=(SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%')
             `).bind(v.pe, v.pb, v.dividend_yield, identity.id, identity.id),
-            marketDb.prepare(`
+              marketDb.prepare(`
               INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield)
               SELECT ?, ?, 'quarterly', ?, ?, ?
                WHERE NOT EXISTS (SELECT 1 FROM financials WHERE stock_id=? AND period LIKE '%Q%')
             `).bind(identity.id, currentQ, v.pe, v.pb, v.dividend_yield, identity.id),
-          ]
+            ],
+          }]
         })
 
-      await runMarketStatements(marketDb, stmts)
+      await runLockedFinancialsBatches(marketDb, entries)
 
       console.log(
         `[Wave2] PER/PBR: ${valRows.length} stocks (TWSE ${twseVal.status === 'fulfilled' ? twseVal.value.length : 0} + TPEX ${tpexVal.status === 'fulfilled' ? tpexVal.value.length : 0})`,
@@ -4174,13 +4228,15 @@ export async function fetchWave2Data(
     if (finRows.length) {
       const marketDb = databaseForDataDomain(env, 'market')
       const identities = await loadCoreStockIdentitiesBySymbols(env, finRows.map((row) => row.symbol))
-      const stmts = finRows
+      const entries = finRows
         .filter((row) => row.eps !== null)
         .flatMap((row) => {
           const identity = identities.get(row.symbol)
           if (!identity) return []
           const period = `${row.year}Q${row.quarter}`
-          return [marketDb.prepare(`
+          return [{
+            stockId: identity.id,
+            statements: [marketDb.prepare(`
             INSERT INTO financials (
               stock_id, period, period_type, eps, revenue, roe,
               operating_income, net_income, total_assets, total_liabilities
@@ -4194,12 +4250,13 @@ export async function fetchWave2Data(
               total_assets=COALESCE(excluded.total_assets, financials.total_assets),
               total_liabilities=COALESCE(excluded.total_liabilities, financials.total_liabilities)
           `).bind(
-            identity.id, period, row.eps, row.revenue, row.roe,
-            row.operating_income, row.net_income, row.total_assets, row.total_liabilities,
-          )]
+              identity.id, period, row.eps, row.revenue, row.roe,
+              row.operating_income, row.net_income, row.total_assets, row.total_liabilities,
+            )],
+          }]
         })
 
-      await runMarketStatements(marketDb, stmts)
+      await runLockedFinancialsBatches(marketDb, entries)
 
       console.log(
         `[Wave2] Financials: ${finRows.length} entries (TWSE ${twseFin.status === 'fulfilled' ? twseFin.value.length : 0} + TPEX ${tpexFin.status === 'fulfilled' ? tpexFin.value.length : 0})`,

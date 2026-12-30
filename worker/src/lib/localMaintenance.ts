@@ -1,4 +1,6 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { PgD1AdapterError, PgSqlMissingError } from './pgD1Adapter'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { isOpsMaintenanceGateActive } from './retentionLearningDrainGates'
 import { RETENTION_ARCHIVE_ONLY_POLICY_IDS } from './retentionArchiveOnly'
 import { twToday } from './dateUtils'
@@ -560,22 +562,28 @@ export async function checkAlerts(env: Bindings) {
 
       if (!triggered) continue
 
-      await databaseForDataDomain(env, 'core').prepare(
-        "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?"
-      ).bind(alert.id).run()
+      // PG: both writes commit together, so a failed notification leaves the alert active for the next run.
+      await withDomainTransaction(env, 'core', [advisoryLock('core', `core:alert_rules:user:${alert.user_id}`)], async () => {
+        await databaseForDataDomain(env, 'core').prepare(
+          "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?"
+        ).bind(alert.id).run()
 
-      await databaseForDataDomain(env, 'core').prepare(`
+        // SQL text keeps its old indentation: the PG registry matches it byte for byte.
+        await databaseForDataDomain(env, 'core').prepare(`
         INSERT INTO alert_notifications
           (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price)
         VALUES (?,?,?,?,?,?)
       `).bind(
-        alert.user_id,
-        alert.id,
-        alert.symbol,
-        alert.rule_type,
-        alert.threshold,
-        price,
-      ).run().catch(() => {})
+          alert.user_id,
+          alert.id,
+          alert.symbol,
+          alert.rule_type,
+          alert.threshold,
+          price,
+        ).run().catch((e: unknown) => {
+          if (e instanceof PgD1AdapterError || e instanceof PgSqlMissingError) throw e
+        })
+      })
 
       console.log(`[Alert] Triggered: ${alert.symbol} ${alert.rule_type} @ ${price}`)
     } catch (e) {

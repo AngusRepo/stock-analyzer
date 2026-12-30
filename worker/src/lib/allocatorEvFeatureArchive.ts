@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { writeEvidenceArtifact, retainArtifactHardReference } from './artifactLifecycle'
 import { sha256Text } from './datasetSnapshots'
 
@@ -264,12 +265,12 @@ export async function reconcileAllocatorForecastReferences(env: Env, input: unkn
   // Release just the explicitly checked artifact edges, not the whole run.
   let released = 0
   for (const artifactId of releasable) {
-    const result = await ops.batch([
+    const result = await withDomainTransaction(ops, 'ops', [advisoryLock('ops', `ops:artifact_hard_ref:${artifactId}`)], () => ops.batch([
       ops.prepare(`UPDATE artifact_hard_references SET active=0,released_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
         WHERE owner_type=? AND owner_id=? AND artifact_id=? AND active=1`).bind(OWNER, id, artifactId),
       ops.prepare(`UPDATE run_artifacts SET hard_ref_count=(SELECT COUNT(*) FROM artifact_hard_references r
         WHERE r.artifact_id=run_artifacts.artifact_id AND r.active=1),updated_at=CURRENT_TIMESTAMP WHERE artifact_id=?`).bind(artifactId),
-    ])
+    ]))
     released += Number(result[0]?.meta?.changes ?? 0)
   }
   return { checked: references.length, released, protected: references.length - releasable.length,

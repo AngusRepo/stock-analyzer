@@ -8,6 +8,7 @@ import { premarketPublicationCutoff, premarketPublicationMinutes, premarketPubli
 import { paperAccountId } from './paperExecutionScope'
 import { recordChainStage } from './opsChainStageState'
 import { isD1CapacityError } from './d1CapacityErrors'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 
 export type PremarketStage = 'context' | 'setup' | 'allocate' | 'market-health' | `debate:${number}` | `replan:${number}` | `publish:${number}`
 export interface PremarketPayload { [key: string]: unknown }
@@ -144,11 +145,16 @@ async function recordPremarketNoDecision(env: Bindings, date: string, rows: Chai
   const blocker = blockingStage(rows)
   const cause = blocker ? `${blocker.stage.slice(PREFIX.length)}:${blocker.last_error ?? blocker.status}` : 'not_started'
   const message = 'premarket_no_decision:' + premarketCauseText(cause)
-  const result = await databaseForTable(env, 'pending_buy_runs').prepare(`INSERT INTO pending_buy_runs
+  const result = await withDomainTransaction(
+    env,
+    'paper',
+    [advisoryLock('paper', `paper:pending_buy_runs_trade_date:${date}`)],
+    () => databaseForTable(env, 'pending_buy_runs').prepare(`INSERT INTO pending_buy_runs
     (trade_date,source_reco_date,status,debate_status,candidate_count,error_message,created_at,updated_at)
     SELECT ?,NULL,'error','skipped',0,?,datetime('now'),datetime('now')
     WHERE NOT EXISTS (SELECT 1 FROM pending_buy_runs WHERE trade_date=? AND status!='superseded')`)
-    .bind(date, message, date).run()
+      .bind(date, message, date).run(),
+  )
   return Number(result.meta?.changes ?? 0) > 0 ? 'recorded' : 'existing_decision'
 }
 
@@ -224,14 +230,21 @@ export async function ensurePremarketEventChain(env: Bindings, date: string, now
   const session = await resolveTwTradingSession(env.KV, date, env)
   if (!session.trading) return `status=skipped premarket_non_trading_day reason=${session.reason}`
   const db = databaseForDataDomain(env, 'ops')
-  await db.prepare(`INSERT INTO pipeline_stage_runs (business_date,stage,canonical_run_id,status,cursor_key,queued_at)
+  await withDomainTransaction(
+    env,
+    'ops',
+    [advisoryLock('ops', `ops:premarket_event_chain:${date}`)],
+    async () => {
+      await db.prepare(`INSERT INTO pipeline_stage_runs (business_date,stage,canonical_run_id,status,cursor_key,queued_at)
     VALUES (?,? ,?,'queued','{}',CURRENT_TIMESTAMP) ON CONFLICT(business_date,stage) DO NOTHING`)
-    .bind(date, PREFIX + 'context', RUN(date)).run()
-  await db.prepare(`UPDATE pipeline_stage_runs SET status=CASE WHEN attempt_count>=? THEN 'error' ELSE 'queued' END,
+        .bind(date, PREFIX + 'context', RUN(date)).run()
+      await db.prepare(`UPDATE pipeline_stage_runs SET status=CASE WHEN attempt_count>=? THEN 'error' ELSE 'queued' END,
     lease_owner=NULL,lease_expires_at=NULL,updated_at=CURRENT_TIMESTAMP
     WHERE business_date=? AND canonical_run_id=? AND stage LIKE 'premarket_v3:%'
       AND status IN ('running','waiting') AND lease_expires_at<CURRENT_TIMESTAMP`)
-    .bind(MAX_ATTEMPTS, date, RUN(date)).run()
+        .bind(MAX_ATTEMPTS, date, RUN(date)).run()
+    },
+  )
   const sent = await dispatchPremarketEvents(env, date, now)
   const { results } = await db.prepare(`SELECT stage,status,cursor_key,attempt_count,lease_owner FROM pipeline_stage_runs
     WHERE business_date=? AND canonical_run_id=? AND stage LIKE 'premarket_v3:%' ORDER BY created_at,stage`)
@@ -316,9 +329,16 @@ export async function processPremarketEvent(env: Bindings, msg: UpdateQueueMsg, 
       ON CONFLICT(business_date,stage) DO NOTHING`)
       .bind(date,PREFIX+next,RUN(date),JSON.stringify(result.receipt),date,key,RUN(date),owner))
     // Completion and its successor intent commit together; a lost queue send is recoverable.
-    await db.batch(statements)
-    const committed = await db.prepare(`SELECT 1 AS ok FROM pipeline_stage_runs WHERE business_date=? AND stage=?
+    const committed = await withDomainTransaction(
+      env,
+      'ops',
+      [advisoryLock('ops', `ops:premarket_event_chain:${date}`)],
+      async () => {
+        await db.batch(statements)
+        return db.prepare(`SELECT 1 AS ok FROM pipeline_stage_runs WHERE business_date=? AND stage=?
       AND canonical_run_id=? AND status='success' AND lease_owner=?`).bind(date,key,RUN(date),owner).first()
+      },
+    )
     if (!committed) throw new Error('premarket_stage_lease_lost')
   } catch (error) {
     const cls = classifyPremarketFailure(error)

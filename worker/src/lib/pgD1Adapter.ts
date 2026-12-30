@@ -947,6 +947,7 @@ export interface PgD1AdapterOptions {
 }
 
 export class PgD1Adapter implements D1Database {
+  readonly isPgD1Adapter = true as const
   readonly domain: DataDomain
   private readonly connection: InvocationPgConnection
   private readonly registryOverride?: PgSqlRegistryLookup
@@ -1946,6 +1947,21 @@ export function resolvePgTransactionTarget(
     throw new PgD1AdapterError('pg_hyperdrive_binding_missing', domain, '')
   }
   return { connection, readOnly: store.readOnly }
+}
+
+/**
+ * Read-only inspection of active PG-routed domains in the current `runWithDbRouting` scope.
+ * Never reads D1, never triggers `recordScopeMissing`; returns `[]` outside a routing scope
+ * or when all checked domains remain on D1.
+ */
+export function listActivePgRoutedDomains(requestedDomain?: string | null): DataDomain[] {
+  const store = routingStorage.getStore()
+  if (!store) return []
+  const normalized = typeof requestedDomain === 'string' ? requestedDomain.trim().toLowerCase() : ''
+  const domainsToCheck: readonly DataDomain[] = normalized && (PG_ADAPTER_DOMAINS as readonly string[]).includes(normalized)
+    ? [normalized as DataDomain]
+    : PG_ADAPTER_DOMAINS
+  return domainsToCheck.filter((domain) => store.domains[domain]?.decision?.engine === 'pg')
 }
 
 /**

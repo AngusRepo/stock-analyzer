@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import { loadLatestSchedulerRootTicket } from './schedulerExecutionTickets'
 import type { SchedulerRunStatus } from './schedulerRunLogger'
 import { postVerifyDigest as digest, recordPostVerifyOwnerAck, registerPostVerifyScope, type EffectAck } from './postVerifyEffectScope'
@@ -188,12 +189,17 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
         continue
       }
       const closed = await closeExpiredPostVerifyReceipt(row.receipt_json)
-      const changed = await db.prepare(`UPDATE post_verify_task_receipts_v1 SET state=?,receipt_json=?,updated_at=CURRENT_TIMESTAMP
+      const changed = await withDomainTransaction(
+        db,
+        'ops',
+        [advisoryLock('ops', `ops:post_verify_receipt:${input.businessDate}`)],
+        () => db.prepare(`UPDATE post_verify_task_receipts_v1 SET state=?,receipt_json=?,updated_at=CURRENT_TIMESTAMP
         WHERE receipt_key=? AND state=? AND receipt_json=? AND ${authority}
           AND NOT EXISTS(SELECT 1 FROM pipeline_stage_runs WHERE business_date=? AND stage='post_verify_chain'
             AND status='running' AND lease_owner=? AND lease_expires_at>=CURRENT_TIMESTAMP)
         RETURNING receipt_key`).bind(ERROR, closed.receiptJson, row.receipt_key, RUNNING, row.receipt_json,
-          ...binds, input.businessDate, stale.leaseOwner).first()
+          ...binds, input.businessDate, stale.leaseOwner).first(),
+      )
       if (changed) reclaimed = true
     }
     return { reclaimed, requiresReconciliation }
@@ -232,11 +238,18 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
           }
           // Preserve the previous success receipt before invalidating its active
           // alias. An idempotent producer may repair changed/missing output.
-          await db.prepare(`INSERT OR IGNORE INTO post_verify_task_receipts_v1(receipt_key,state,business_date,receipt_json)
+          const changed = await withDomainTransaction(
+            db,
+            'ops',
+            [advisoryLock('ops', `ops:post_verify_receipt:${input.businessDate}`)],
+            async () => {
+              await db.prepare(`INSERT OR IGNORE INTO post_verify_task_receipts_v1(receipt_key,state,business_date,receipt_json)
             SELECT ?,?,?,? WHERE ${authority}`).bind(`${key}:invalidated:${receipt.checksum}`, ERROR, input.businessDate, old.receipt_json,...binds).run()
-          const changed=await db.prepare(`UPDATE post_verify_task_receipts_v1 SET state=?
+              return db.prepare(`UPDATE post_verify_task_receipts_v1 SET state=?
             WHERE receipt_key=? AND state=? AND receipt_json=? AND ${authority} RETURNING receipt_key`)
-            .bind(ERROR,key,SUCCESS,old.receipt_json,...binds).first()
+                .bind(ERROR,key,SUCCESS,old.receipt_json,...binds).first()
+            },
+          )
           if(!changed)throw new Error('post_verify_checkpoint_authority_lost_during_invalidation')
         } else if (old.state === SUCCESS || options.retrySafe !== true) {
           // A settled optional error remains an error, never a successful hit.
@@ -248,7 +261,11 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
         claim: crypto.randomUUID(), leaseOwner: input.leaseOwner, retrySafe: options.retrySafe === true,
         ...(options.independentEffect === true ? { independentEffect: true } : {}) }
       const serialized = JSON.stringify(receipt)
-      const claimOnce = () => db.prepare(`INSERT INTO post_verify_task_receipts_v1(receipt_key,state,business_date,receipt_json)
+      const claimOnce = () => withDomainTransaction(
+        db,
+        'ops',
+        [advisoryLock('ops', `ops:post_verify_receipt:${input.businessDate}`)],
+        () => db.prepare(`INSERT INTO post_verify_task_receipts_v1(receipt_key,state,business_date,receipt_json)
         SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM pipeline_stage_runs
           WHERE business_date=? AND stage='post_verify_chain' AND canonical_run_id=? AND status='running'
             AND lease_owner=? AND lease_expires_at>=CURRENT_TIMESTAMP)
@@ -260,7 +277,8 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
           WHERE post_verify_task_receipts_v1.state=? AND ?=1
         RETURNING receipt_key`).bind(key, RUNNING, input.businessDate, serialized, input.businessDate,
           input.canonicalRunId, input.leaseOwner, identity.rootTicketId, input.businessDate,
-          RUNNING, UNCERTAIN, input.businessDate, ERROR, options.retrySafe === true ? 1 : 0).first()
+          RUNNING, UNCERTAIN, input.businessDate, ERROR, options.retrySafe === true ? 1 : 0).first(),
+      )
       let claim = await claimOnce()
       if (!claim) {
         const blocked = await reclaimExpiredLeases(task, options.retrySafe === true)
@@ -281,15 +299,22 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
       // Only this exact original claim may publish its own terminal receipt.
       // It never mutates a newer stage/root or claims that root succeeded.
       const persist = async (state: string, encoded: string) => {
-        const saved = await db.prepare(`UPDATE post_verify_task_receipts_v1 SET state=?,receipt_json=?,updated_at=CURRENT_TIMESTAMP
+        await withDomainTransaction(
+          db,
+          'ops',
+          [advisoryLock('ops', `ops:post_verify_receipt:${input.businessDate}`)],
+          async () => {
+            const saved = await db.prepare(`UPDATE post_verify_task_receipts_v1 SET state=?,receipt_json=?,updated_at=CURRENT_TIMESTAMP
           WHERE receipt_key=? AND state=? AND receipt_json=? RETURNING receipt_key`)
-          .bind(state, encoded, key, RUNNING, serialized).first()
-        if (!saved) throw new Error(`post_verify_checkpoint_terminal_write_conflict:${task}`)
-        const readback = await db.prepare('SELECT state,receipt_json FROM post_verify_task_receipts_v1 WHERE receipt_key=?').bind(key).first<Row>()
-        if (!readback || readback.receipt_json !== encoded
-            || readback.state !== state) {
-          throw new Error(`post_verify_checkpoint_terminal_readback_mismatch:${task}`)
-        }
+              .bind(state, encoded, key, RUNNING, serialized).first()
+            if (!saved) throw new Error(`post_verify_checkpoint_terminal_write_conflict:${task}`)
+            const readback = await db.prepare('SELECT state,receipt_json FROM post_verify_task_receipts_v1 WHERE receipt_key=?').bind(key).first<Row>()
+            if (!readback || readback.receipt_json !== encoded
+                || readback.state !== state) {
+              throw new Error(`post_verify_checkpoint_terminal_readback_mismatch:${task}`)
+            }
+          },
+        )
       }
       const settle = async (result: PostVerifyTaskResult) => {
         terminal = true

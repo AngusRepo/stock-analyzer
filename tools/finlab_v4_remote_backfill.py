@@ -732,6 +732,38 @@ def report_taxonomy_prune_skips(materialization_id: str) -> list[dict[str, Any]]
         return []
 
 
+FINLAB_BACKFILL_TX_MAX_ROWS = 250
+FINLAB_BACKFILL_TX_MAX_DURATION_MS = 5_000
+
+
+def _optional_market_domain_tx(*, lock_key: str, hash_fn: str = "hashtextextended"):
+    """Enter a `market` PG domain transaction when PG routing is active; D1 mode is a no-op."""
+    import contextlib
+
+    if controller_d1_proxy_configured():
+        # The controller executes these writes and takes the lock there; holding it here would block it.
+        return contextlib.nullcontext()
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
+    return with_domain_transaction("market", [advisory_lock("market", lock_key, hash_fn=hash_fn)])
+
+
+def _run_locked_market_chunks(
+    statements: list[tuple[str, list[Any]]],
+    *,
+    lock_key: str,
+    hash_fn: str = "hashtextextended",
+    chunk_size: int = FINLAB_BACKFILL_TX_MAX_ROWS,
+    timeout: float = 120.0,
+) -> None:
+    """Execute market statements in bounded <= 250-statement PG transactions."""
+    bounded = max(1, min(int(chunk_size or FINLAB_BACKFILL_TX_MAX_ROWS), FINLAB_BACKFILL_TX_MAX_ROWS))
+    for offset in range(0, len(statements), bounded):
+        chunk = statements[offset : offset + bounded]
+        with _optional_market_domain_tx(lock_key=lock_key, hash_fn=hash_fn):
+            market_d1_batch_execute(chunk, timeout=timeout, chunk_size=bounded)
+
+
 def market_d1_batch_execute(
     statements: list[tuple[str, list[Any]]],
     *,
@@ -4382,7 +4414,14 @@ def insert_finlab_trading_restrictions(
             row["lineage_json"],
         ]))
     if batch_statements:
-        market_d1_batch_execute(batch_statements, timeout=120.0, chunk_size=250)
+        # Bounded per-chunk PG transaction (max 250 rows/tx, <= 5s lock_timeout) under shared
+        # market:canonical_trading_restrictions:<source> advisory lock (PR #985 + Card #1010).
+        _run_locked_market_chunks(
+            batch_statements,
+            lock_key="market:canonical_trading_restrictions:finlab.trading_attention",
+            chunk_size=250,
+            timeout=120.0,
+        )
     inserted = len(batch_statements)
     market_d1_exec(
         """
@@ -4430,14 +4469,17 @@ def cleanup_finlab_trading_restrictions(*, retention_days: int = TRADING_RESTRIC
     if not TRADING_RESTRICTION_CLEANUP_ENABLED:
         return 0
     cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).date().isoformat()
-    result = market_d1_exec(
-        """
+    with _optional_market_domain_tx(
+        lock_key="market:canonical_trading_restrictions:finlab.trading_attention",
+    ):
+        result = market_d1_exec(
+            """
         DELETE FROM canonical_trading_restrictions
          WHERE source = 'finlab.trading_attention'
            AND source_date < ?
         """,
-        [cutoff],
-    )
+            [cutoff],
+        )
     return int((result or {}).get("meta", {}).get("changes") or 0)
 
 
@@ -4488,7 +4530,15 @@ def insert_finlab_cnyes_evidence(manifest: dict[str, Any], *, max_rows: int = 80
             published_at,
         ]))
     if batch_statements:
-        market_d1_batch_execute(batch_statements, timeout=120.0, chunk_size=250)
+        # Bounded per-chunk PG transaction (max 250 rows/tx, <= 5s lock_timeout) under shared
+        # hashtext('market:external_evidence_items:upsert') advisory lock (PR #985 + Card #1010).
+        _run_locked_market_chunks(
+            batch_statements,
+            lock_key=FINLAB_EXTERNAL_EVIDENCE_ADVISORY_LOCK_KEY,
+            hash_fn="hashtext",
+            chunk_size=250,
+            timeout=120.0,
+        )
     return len(batch_statements)
 
     inserted = 0
@@ -5107,7 +5157,16 @@ def materialize_canonical_to_d1(
             batch, timeout=120.0, chunk_size=chunk_size, database_id=shadow_database_id_for_domain(D1DataDomain.MARKET))
 
     if not dry_run and market_statements:
-        market_result = market_batch(market_statements)
+        from services.finlab_canonical_materializer import execute_taxonomy_guarded_statements
+
+        if not controller_d1_proxy_configured() and any("finlab_taxonomy_tags" in sql for sql, _ in market_statements):
+            market_result = execute_taxonomy_guarded_statements(
+                market_statements,
+                executor=market_batch,
+                chunk_size=chunk_size,
+            )
+        else:
+            market_result = market_batch(market_statements)
         require_finlab_write_ack(market_result, len(market_statements), phase="data")
         apply_result = {
             "total": int(apply_result.get("total") or 0) + int(market_result.get("total") or 0),

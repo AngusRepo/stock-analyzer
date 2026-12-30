@@ -172,9 +172,29 @@ RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},PG_JOB_IAM_USER_PREFIX=${PG_JOB_IAM_USER_P
 if [ -n "${CF_ACCOUNT_ID:-}" ]; then
   RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},CF_ACCOUNT_ID=${CF_ACCOUNT_ID}"
 fi
+DB_ROUTING_STRICT="${DB_ROUTING_STRICT:-}"
+DB_ROUTING_KV_FALLBACK="${DB_ROUTING_KV_FALLBACK:-}"
+# --update-env-vars keeps variables it does not name, so leaving DB_ROUTING_KV_FALLBACK unset does NOT remove it.
+# Rollback to D1 must pass DB_ROUTING_KV_FALLBACK_REMOVE=1 (removed from the service, pipeline-v2 and every other job).
+DB_ROUTING_KV_FALLBACK_REMOVE="${DB_ROUTING_KV_FALLBACK_REMOVE:-}"
+KV_FALLBACK_REMOVE_ARGS=()
+if [ -n "${DB_ROUTING_KV_FALLBACK_REMOVE}" ]; then
+  if [ "${DB_ROUTING_KV_FALLBACK_REMOVE}" != "1" ] || [ -n "${DB_ROUTING_KV_FALLBACK}" ]; then
+    echo "ERROR: DB_ROUTING_KV_FALLBACK_REMOVE must be 1 and cannot be combined with DB_ROUTING_KV_FALLBACK" >&2
+    exit 7
+  fi
+  KV_FALLBACK_REMOVE_ARGS=(--remove-env-vars=DB_ROUTING_KV_FALLBACK)
+fi
+if [ -n "${DB_ROUTING_STRICT}" ]; then
+  RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},DB_ROUTING_STRICT=${DB_ROUTING_STRICT}"
+fi
+if [ -n "${DB_ROUTING_KV_FALLBACK}" ]; then
+  RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},DB_ROUTING_KV_FALLBACK=${DB_ROUTING_KV_FALLBACK}"
+fi
 
 gcloud_runtime_env_vars() {
   local comma_placeholder="__STOCKVISION_ACTIVE_DOMAIN_COMMA__"
+  local fallback_comma_placeholder="__STOCKVISION_KV_FALLBACK_COMMA__"
   local active_pair="MULTI_D1_ACTIVE_DOMAINS=${MULTI_D1_ACTIVE_DOMAINS}"
   local encoded_active="${MULTI_D1_ACTIVE_DOMAINS//,/${comma_placeholder}}"
   local encoded
@@ -183,12 +203,18 @@ gcloud_runtime_env_vars() {
     return 1
   fi
   encoded="${RUNTIME_ENV_VARS/${active_pair}/MULTI_D1_ACTIVE_DOMAINS=${encoded_active}}"
+  if [ -n "${DB_ROUTING_KV_FALLBACK}" ]; then
+    local fallback_pair="DB_ROUTING_KV_FALLBACK=${DB_ROUTING_KV_FALLBACK}"
+    local encoded_fallback="${DB_ROUTING_KV_FALLBACK//,/${fallback_comma_placeholder}}"
+    encoded="${encoded/${fallback_pair}/DB_ROUTING_KV_FALLBACK=${encoded_fallback}}"
+  fi
   if [[ "$encoded" == *"@"* ]]; then
     echo "ERROR: runtime env value contains reserved gcloud delimiter @" >&2
     return 1
   fi
   encoded="${encoded//,/@}"
   encoded="${encoded//${comma_placeholder}/,}"
+  encoded="${encoded//${fallback_comma_placeholder}/,}"
   printf '^@^%s' "$encoded"
 }
 
@@ -574,10 +600,17 @@ build_verify_job_env_file() {
   PG_DBNAME="$PG_DBNAME" \
   PG_SET_ROLE="$PG_SET_ROLE" \
   PG_JOB_IAM_USER_PREFIX="$PG_JOB_IAM_USER_PREFIX" \
+  MLC_DIR="$MLC_DIR" \
+  DB_ROUTING_KV_FALLBACK_REMOVE="${DB_ROUTING_KV_FALLBACK_REMOVE:-}" \
   VERIFY_ENV_FILE="$env_file" \
   "$PYTHON_BIN" - <<'PY' > "$meta_file"
 import json
 import os
+import sys
+
+mlc_dir = os.environ.get("MLC_DIR", "")
+if mlc_dir and mlc_dir not in sys.path:
+    sys.path.insert(0, mlc_dir)
 
 doc = json.loads(os.environ["PIPELINE_JOB_JSON"])
 spec = (
@@ -627,6 +660,12 @@ envs["PG_AUTH_MODE"] = os.environ["PG_AUTH_MODE"]
 envs["PG_DBNAME"] = os.environ["PG_DBNAME"]
 envs["PG_SET_ROLE"] = os.environ["PG_SET_ROLE"]
 envs["PG_IAM_USER_PREFIX"] = os.environ["PG_JOB_IAM_USER_PREFIX"]
+if os.environ.get("DB_ROUTING_KV_FALLBACK_REMOVE") == "1":
+    # The pipeline job is read before its own update, so its old value must not reach the other jobs.
+    envs.pop("DB_ROUTING_KV_FALLBACK", None)
+if envs.get("DB_ROUTING_KV_FALLBACK"):
+    from services.pg_d1_adapter import parse_db_routing_kv_fallback
+    parse_db_routing_kv_fallback(envs["DB_ROUTING_KV_FALLBACK"])
 
 with open(os.environ["VERIFY_ENV_FILE"], "w", encoding="utf-8") as fh:
     for key in sorted(envs):
@@ -1223,6 +1262,12 @@ run_preflight() {
   require_nonempty "PG_MIRROR_HMAC_KEY_SECRET" "Secret Manager reference for dedicated pg_mirror HMAC key, e.g. stockvision-pg-mirror-hmac-key:latest"
   require_nonempty "MONITORING_CONTROLLER_READ_TOKEN_SECRET" "Dedicated read-only Secret Manager reference for GET /deploy/consistency, e.g. stockvision-monitoring-controller-read-token:latest"
   require_nonempty "CLOUD_SQL_CONNECTION_NAME" "Cloud SQL connection name composed from GCP_PROJECT_ID:GCP_REGION:CLOUDSQL_INSTANCE_NAME"
+  if [ -n "${DB_ROUTING_KV_FALLBACK:-}" ]; then
+    if ! PYTHONPATH="$MLC_DIR${PYTHONPATH:+:$PYTHONPATH}" DB_ROUTING_KV_FALLBACK="$DB_ROUTING_KV_FALLBACK" "$PYTHON_BIN" -c 'import os; from services.pg_d1_adapter import parse_db_routing_kv_fallback; parse_db_routing_kv_fallback(os.environ["DB_ROUTING_KV_FALLBACK"])'; then
+      echo "❌ ERROR: DB_ROUTING_KV_FALLBACK failed pre-deploy validation (must be valid 7-domain routing JSON)" >&2
+      exit 7
+    fi
+  fi
 
   for var_name in "${REQUIRED_ENV_VARS[@]}"; do
     print_preflight_value "$var_name"
@@ -1380,6 +1425,7 @@ if ! gcloud run deploy "$SERVICE" \
     --update-labels="$PROVENANCE_LABELS" \
     --add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
     --update-env-vars="$GCLOUD_RUNTIME_ENV_VARS" \
+    ${KV_FALLBACK_REMOVE_ARGS[@]+"${KV_FALLBACK_REMOVE_ARGS[@]}"} \
     --set-secrets="$SERVICE_SECRET_BINDINGS" \
     --quiet; then
   echo "❌ Service deploy failed" >&2
@@ -1458,6 +1504,7 @@ if ! gcloud run jobs update "$JOB" \
     --update-labels="$PROVENANCE_LABELS" \
     --add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
     --set-secrets="$RUN_SECRET_BINDINGS" \
+    ${KV_FALLBACK_REMOVE_ARGS[@]+"${KV_FALLBACK_REMOVE_ARGS[@]}"} \
     --update-env-vars="$GCLOUD_RUNTIME_ENV_VARS"; then
   echo "❌ Job update failed" >&2
   exit 4

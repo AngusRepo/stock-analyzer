@@ -96,6 +96,18 @@ id = "bc973e5be8ca49f58efabee549acb305"
 binding = "KV"
 id = "39dcebcf5b6848c98f269ef9a48dc3f8"
 
+# ── Cloud SQL PG routing cutover stanzas (Card #1030 #5/#6) ───────────────────
+# 12/31 deploy: keep commented (behavior 100% identical to D1 mode).
+# 1/9 (before first domain cutover): uncomment [vars] + DB_ROUTING_STRICT = "true"
+#   (quoted) and the [[hyperdrive]] block below (with the provisioned read-only ID).
+# 1/10 (after 6 domains cut over & verified, before 1/11 open): uncomment
+#   DB_ROUTING_KV_FALLBACK (all 7 domains required).
+# Rollback to D1: FIRST remove DB_ROUTING_KV_FALLBACK, deploy, and confirm
+#   /v1/cicd/status reports pg_routing.kv_fallback === false before changing KV.
+# [vars]
+# DB_ROUTING_STRICT = "true"
+# DB_ROUTING_KV_FALLBACK = '{"core":"pg_only","market":"pg_only","learning":"dual_write_read_d1","ops":"pg_only","execution":"pg_only","paper":"pg_only","research":"pg_only"}'
+
 # Read-only Cloud SQL Hyperdrive binding (Card #988 W1): provisioned out-of-band before PG cutover.
 # D1 mode runs unchanged while HYPERDRIVE_MONITORING is unbound.
 # [[hyperdrive]]

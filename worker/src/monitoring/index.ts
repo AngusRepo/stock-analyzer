@@ -287,6 +287,7 @@ export function createMonitoringHandler(deps: MonitoringDeps) {
             readOnly: true,
             clientFactory: deps.pgClientFactory,
             registry: deps.pgSqlRegistry,
+            waitUntil: ctx ? (p) => ctx.waitUntil(p) : undefined,
           },
         )
       }

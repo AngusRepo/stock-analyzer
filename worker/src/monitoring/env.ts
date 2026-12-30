@@ -19,6 +19,10 @@ export type MonitoringEnv = AuthEnv & {
   HYPERDRIVE_MONITORING?: HyperdriveBinding
   /** Deploy-time cutover marker (SPEC §2.7 / §8.3 #2): when "true", PG routing is read from KV and fails closed if HYPERDRIVE_MONITORING is missing. */
   DB_ROUTING_STRICT?: string
+  /** Deploy-time KV-outage fallback routing JSON (Card #1030): all 7 domains mapped to valid modes; used ONLY on KV read failure. */
+  DB_ROUTING_KV_FALLBACK?: string
+  /** Optional Discord webhook for KV routing fallback alerts (Card #1030; max 1 per 30 min). Never returned. */
+  DISCORD_WEBHOOK_URL?: string
   /** Main Worker KV; read-only allowlisted keys only (holiday/TWSE closure, serving state, pg-mirror routing & parity summaries). */
   KV: KVNamespace
   /** Optional override of the contract's 18:30 (Taiwan): a trading day with no chain row after it is a missed chain. */

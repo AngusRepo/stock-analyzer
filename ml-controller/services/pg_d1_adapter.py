@@ -39,9 +39,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from services.pg_native_routing import (
+    _MODE_TO_ENGINE,
     DomainRoutingConfigError,
     DomainRoutingDecision,
     FlowRoutingContext,
@@ -63,6 +65,12 @@ from services.pg_sql_registry_loader import d1_sql_sha8
 logger = logging.getLogger(__name__)
 
 DB_ROUTING_STRICT_KV_KEY = "db:routing:strict"
+DB_ROUTING_KV_FALLBACK_ENV = "DB_ROUTING_KV_FALLBACK"
+DB_ROUTING_KV_FALLBACK_REF = "kv_fallback"
+DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_SECONDS = 1800.0
+_KV_FALLBACK_DISCORD_TIMEOUT_SECONDS = 3.0
+# A failed send is tried again after one minute, not after the full 30-minute window.
+_KV_FALLBACK_ALERT_RETRY_SECONDS = 60.0
 MAX_POOL_CONNECTIONS = 4
 MAX_SAFE_BIGINT = (1 << 53) - 1  # 9007199254740991
 MIN_SAFE_BIGINT = -MAX_SAFE_BIGINT
@@ -954,6 +962,152 @@ HTTP_ROUTING_CACHE_SECONDS = 30.0
 _LAST_GOOD_PG: dict[str, tuple[DomainRoutingDecision, float]] = {}
 _HTTP_KV_LOCK = threading.Lock()
 _HTTP_KV_CACHE: dict[str, Any] = {}
+_ROUTING_CLOCK: Callable[[], float] = time.monotonic
+_LAST_KV_FALLBACK_ALERT_AT: float = float("-inf")
+
+
+def set_db_routing_clock_for_testing(clock: Callable[[], float] | None) -> None:
+    """Override monotonic clock used by routing cache and KV-fallback alert dedupe in tests."""
+    global _ROUTING_CLOCK
+    with _STRICT_LOCK:
+        _ROUTING_CLOCK = time.monotonic if clock is None else clock
+
+
+def parse_db_routing_kv_fallback(
+    raw: str | None,
+) -> Mapping[str, DomainRoutingDecision] | None:
+    """Strictly parse `DB_ROUTING_KV_FALLBACK` JSON (Card #1030).
+
+    - Unset (`None` or `""`) returns `None` (100% identical to pre-Card-#1030 behavior).
+    - Non-empty value MUST be a JSON object containing ALL 7 domains, ZERO unknown domains,
+      and a valid mode string for every domain. Raises `DomainRoutingConfigError` otherwise.
+    """
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise DomainRoutingConfigError("routing_kv_fallback_invalid_shape", "all")
+    if not raw.strip():
+        raise DomainRoutingConfigError("routing_kv_fallback_invalid_json", "all")
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        raise DomainRoutingConfigError("routing_kv_fallback_invalid_json", "all") from None
+
+    if not isinstance(parsed, dict):
+        raise DomainRoutingConfigError("routing_kv_fallback_invalid_shape", "all")
+
+    for key in parsed.keys():
+        if not isinstance(key, str) or key not in VALID_DOMAINS:
+            raise DomainRoutingConfigError("routing_kv_fallback_unknown_domain", str(key)[:32])
+
+    decisions: dict[str, DomainRoutingDecision] = {}
+    for domain in sorted(VALID_DOMAINS):
+        if domain not in parsed:
+            raise DomainRoutingConfigError("routing_kv_fallback_missing_domain", domain)
+        mode_val = parsed[domain]
+        if not isinstance(mode_val, str) or mode_val != mode_val.strip():
+            raise DomainRoutingConfigError("routing_kv_fallback_invalid_mode", domain)
+        engine = _MODE_TO_ENGINE.get(mode_val)
+        if engine is None:
+            raise DomainRoutingConfigError("routing_kv_fallback_invalid_mode", domain)
+        decisions[domain] = DomainRoutingDecision(
+            domain=domain,
+            engine=engine,
+            raw_mode=mode_val,
+            updated_at=None,
+            release_ref=DB_ROUTING_KV_FALLBACK_REF,
+        )
+    return MappingProxyType(decisions)
+
+
+def build_pg_routing_status(env: Mapping[str, str] | None = None) -> dict[str, bool]:
+    """Deploy-time PG routing readiness booleans for Controller status endpoints (Card #1030).
+
+    Reports booleans only (`strict`, `kv_fallback`) — never returns fallback JSON contents or secrets.
+    """
+    source = os.environ if env is None else env
+    try:
+        raw_strict = source.get("DB_ROUTING_STRICT")
+        strict = isinstance(raw_strict, str) and parse_db_routing_strict_raw(raw_strict)
+    except Exception:
+        strict = False
+    try:
+        raw_fallback = source.get(DB_ROUTING_KV_FALLBACK_ENV)
+        kv_fallback = isinstance(raw_fallback, str) and len(raw_fallback) > 0
+    except Exception:
+        kv_fallback = False
+    return {"strict": strict, "kv_fallback": kv_fallback}
+
+
+def assert_kv_fallback_removed_for_rollback(
+    statuses: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Fail-closed rollback precondition (Card #1030 #5/#8): refuse D1 rollback while any service reports kv_fallback != False."""
+    if not statuses:
+        raise DomainRoutingConfigError("routing_kv_fallback_still_active", "none_checked")
+    for service_name, payload in statuses.items():
+        pg_routing = payload.get("pg_routing") if isinstance(payload, Mapping) else None
+        if not isinstance(pg_routing, Mapping) or pg_routing.get("kv_fallback") is not False:
+            raise DomainRoutingConfigError("routing_kv_fallback_still_active", str(service_name)[:32])
+
+
+def _post_kv_fallback_discord_alert(webhook_url: str, message: str) -> bool:
+    try:
+        import httpx
+
+        with httpx.Client(timeout=_KV_FALLBACK_DISCORD_TIMEOUT_SECONDS) as client:
+            resp = client.post(webhook_url, json={"content": message})
+        if 200 <= resp.status_code < 300:
+            return True
+        logger.warning("[pg_d1_adapter] kv_fallback_discord_alert_failed status=%s", resp.status_code)
+        return False
+    except Exception:
+        logger.warning("[pg_d1_adapter] kv_fallback_discord_alert_failed status=network_error")
+        return False
+
+
+def _emit_kv_fallback_alert_and_log(
+    entry_name: str,
+    decisions: Sequence[DomainRoutingDecision],
+) -> None:
+    global _LAST_KV_FALLBACK_ALERT_AT
+    now = _ROUTING_CLOCK()
+    webhook_url = (os.environ.get("DISCORD_WEBHOOK_URL") or "").strip() or None
+    with _STRICT_LOCK:
+        within_cooldown = (now - _LAST_KV_FALLBACK_ALERT_AT) < DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_SECONDS
+        should_alert = not within_cooldown
+        if should_alert:
+            _LAST_KV_FALLBACK_ALERT_AT = now
+
+    modes = {d.domain: d.raw_mode for d in decisions}
+    logger.warning(
+        json.dumps(
+            {
+                "event": "db_routing_kv_fallback_active",
+                "entry": entry_name,
+                "domains": [d.domain for d in decisions],
+                "modes": modes,
+                "alert_dispatched": bool(should_alert and webhook_url),
+                "alert_rate_limited": bool(within_cooldown),
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    )
+    if not should_alert or not webhook_url:
+        return
+    summary = ", ".join(f"{d.domain}={d.raw_mode}" for d in decisions)
+    message = (
+        f"[DB Routing KV Fallback] entry={entry_name} KV 讀取失敗，"
+        f"啟用 DB_ROUTING_KV_FALLBACK（{summary}）連資料庫。"
+        "這只處理資料庫連線：交易設定（trading:config）也讀不到時賣出仍會停，請盡快恢復 KV。"
+    )
+    if not _post_kv_fallback_discord_alert(webhook_url, message):
+        with _STRICT_LOCK:
+            if _LAST_KV_FALLBACK_ALERT_AT == now:
+                _LAST_KV_FALLBACK_ALERT_AT = (
+                    now - DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_SECONDS + _KV_FALLBACK_ALERT_RETRY_SECONDS
+                )
 
 
 def parse_db_routing_strict_raw(raw: str | None) -> bool:
@@ -991,23 +1145,28 @@ def get_db_routing_scope_missing_counts() -> dict[str, int]:
 
 
 def reset_db_routing_scope_missing_counts() -> None:
-    global _CACHED_STRICT_MODE, _STRICT_OVERRIDE
+    global _CACHED_STRICT_MODE, _STRICT_OVERRIDE, _LAST_KV_FALLBACK_ALERT_AT, _ROUTING_CLOCK
     with _STRICT_LOCK:
         _SCOPE_MISSING_COUNTS.clear()
         _SCOPE_MISSING_WARNED.clear()
         _CACHED_STRICT_MODE = None
         _STRICT_OVERRIDE = None
+        _LAST_KV_FALLBACK_ALERT_AT = float("-inf")
+        _ROUTING_CLOCK = time.monotonic
         _LAST_GOOD_PG.clear()
         _HTTP_KV_CACHE.clear()
 
 
 def _pg_marker_deployed() -> bool:
-    """Deploy-time marker (`DB_ROUTING_STRICT` env) that PG may be in use.
+    """Deploy-time marker (`DB_ROUTING_STRICT` or `DB_ROUTING_KV_FALLBACK` env) that PG may be in use.
 
-    Until it is deployed no domain can be on PG, so an unreadable KV keeps the D1 path unchanged.
-    Once deployed, an unreadable KV never falls back to the stale D1.
+    Until one is deployed no domain can be on PG, so an unreadable KV keeps the D1 path unchanged.
+    Once deployed, an unreadable KV never silently falls back to the stale D1.
     """
-    return parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
+    if parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT")):
+        return True
+    fallback = os.environ.get(DB_ROUTING_KV_FALLBACK_ENV)
+    return isinstance(fallback, str) and len(fallback) > 0
 
 
 def _read_with_retry(reader: Callable[[str], str | None], key: str) -> str | None:
@@ -1026,8 +1185,8 @@ def _cached_http_kv_reader() -> Callable[[str], str | None]:
 
     keys = [DB_ROUTING_STRICT_KV_KEY, *(routing_kv_key(domain) for domain in sorted(VALID_DOMAINS))]
     with _HTTP_KV_LOCK:
-        now = time.monotonic()
-        if not _HTTP_KV_CACHE or now - _HTTP_KV_CACHE["at"] > HTTP_ROUTING_CACHE_SECONDS:
+        now = _ROUTING_CLOCK()
+        if not _HTTP_KV_CACHE or now - _HTTP_KV_CACHE["at"] >= HTTP_ROUTING_CACHE_SECONDS:
             def _read(key: str) -> tuple[str, str | None, bool]:
                 try:
                     return key, _read_with_retry(lambda k: kv_client.get(k, timeout=5.0, strict=True), key), True
@@ -1054,12 +1213,12 @@ def _cached_http_kv_reader() -> Callable[[str], str | None]:
 
 
 def _is_strict_enabled() -> bool:
+    env_strict = parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
     with _STRICT_LOCK:
         if _STRICT_OVERRIDE is not None:
             return _STRICT_OVERRIDE
-        if _CACHED_STRICT_MODE is not None:
-            return _CACHED_STRICT_MODE
-    return parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
+        cached = _CACHED_STRICT_MODE
+    return bool(env_strict or cached)
 
 
 def _record_scope_missing(entry: str, domain: str) -> None:
@@ -1095,6 +1254,10 @@ def freeze_controller_db_routing(
     """
     global _CACHED_STRICT_MODE
 
+    # Card #1030 #4: Validate DB_ROUTING_KV_FALLBACK eagerly at runtime so malformed JSON,
+    # missing/unknown domains, or unrecognized modes always raise immediately (even while KV is up).
+    fallback_map = parse_db_routing_kv_fallback(os.environ.get(DB_ROUTING_KV_FALLBACK_ENV))
+
     def _default_reader(key: str) -> str | None:
         from services import kv_client
 
@@ -1104,6 +1267,9 @@ def freeze_controller_db_routing(
     if reader is None and _kv_env_configured():
         reader = _default_reader
 
+    # Card #1030 SA (12/30 23:58): strict mode is ON if EITHER env DB_ROUTING_STRICT
+    # OR KV db:routing:strict is ON (KV never weakens an enabled env strict flag).
+    env_strict = parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
     strict = False
     with _STRICT_LOCK:
         override = _STRICT_OVERRIDE
@@ -1111,15 +1277,17 @@ def freeze_controller_db_routing(
         strict = override
     elif reader is not None:
         try:
-            strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
+            kv_strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
             with _STRICT_LOCK:
-                _CACHED_STRICT_MODE = strict
+                _CACHED_STRICT_MODE = kv_strict
+            strict = env_strict or kv_strict
         except Exception:
-            strict = _is_strict_enabled()
+            strict = env_strict or _is_strict_enabled()
     else:
-        strict = _is_strict_enabled()
+        strict = env_strict or _is_strict_enabled()
 
     decisions: dict[str, DomainRoutingDecision] = {}
+    fallback_used_decisions: list[DomainRoutingDecision] = []
     for domain in sorted(VALID_DOMAINS):
         if reader is None:
             if strict:
@@ -1132,8 +1300,13 @@ def freeze_controller_db_routing(
         except DomainRoutingConfigError:
             raise
         except Exception:
+            if fallback_map is not None:
+                dec = fallback_map[domain]
+                decisions[domain] = dec
+                fallback_used_decisions.append(dec)
+                continue
             last_good = _LAST_GOOD_PG.get(domain)
-            if last_good is not None and time.monotonic() - last_good[1] <= LAST_GOOD_PG_MAX_AGE_SECONDS:
+            if last_good is not None and _ROUTING_CLOCK() - last_good[1] <= LAST_GOOD_PG_MAX_AGE_SECONDS:
                 decisions[domain] = last_good[0]
                 continue
             if strict or _pg_marker_deployed():
@@ -1151,9 +1324,12 @@ def freeze_controller_db_routing(
         # Present value MUST parse cleanly regardless of strict flag (never silently ignore corrupt JSON).
         decisions[domain] = parse_domain_routing_raw(domain, raw)
         if decisions[domain].engine == "pg":
-            _LAST_GOOD_PG[domain] = (decisions[domain], time.monotonic())
+            _LAST_GOOD_PG[domain] = (decisions[domain], _ROUTING_CLOCK())
         else:
             _LAST_GOOD_PG.pop(domain, None)
+
+    if fallback_used_decisions:
+        _emit_kv_fallback_alert_and_log(flow_id or "controller", fallback_used_decisions)
 
     return FlowRoutingContext(decisions, flow_id=flow_id)
 

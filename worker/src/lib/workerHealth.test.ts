@@ -58,22 +58,45 @@ test('board#736 /api/health adds riskConfigNeedsRepair and pg_routing booleans w
   const { time: _baseTime, ...base } = buildWorkerHealthPayload(META)
   assert.deepEqual(rest, base)
   assert.equal(typeof riskConfigNeedsRepair, 'boolean')
-  assert.deepEqual(pg_routing, { strict: false, hyperdrive_bound: false })
+  assert.deepEqual(pg_routing, { strict: false, hyperdrive_bound: false, kv_fallback: false })
   const text = JSON.stringify(health)
   assert.doesNotMatch(text, /storedRiskV2|missing_|portfolio|slotFloor|0\.75/)
 })
 
-test('Card #988 SA #2 / SPEC §8.3 #5: /api/health reports pg_routing { strict, hyperdrive_bound } and never leaks DSN', async () => {
+test('Card #988 SA #2 / SPEC §8.3 #5 / Card #1030: /api/health reports pg_routing { strict, hyperdrive_bound, kv_fallback } and never leaks DSN or fallback JSON', async () => {
   const secretToken = 'synthetic_health_pw_never_leaked'
   const secretDsn = ['postgres://sv_trade', `${secretToken}@127.0.0.1:5432/sv_test`].join(':')
+  const fallbackJson = JSON.stringify({
+    core: 'pg_only',
+    market: 'pg_only',
+    learning: 'd1_only',
+    ops: 'pg_only',
+    execution: 'pg_only',
+    paper: 'pg_only',
+    research: 'pg_only',
+  })
   const kv = kvOf(complete())
+
+  const allTrue = await buildWorkerHealthResponse({
+    KV: kv,
+    DB_ROUTING_STRICT: 'true',
+    DB_ROUTING_KV_FALLBACK: fallbackJson,
+    HYPERDRIVE: { connectionString: secretDsn },
+  })
+  assert.deepEqual(allTrue.pg_routing, { strict: true, hyperdrive_bound: true, kv_fallback: true })
+  assert.equal(typeof allTrue.pg_routing.kv_fallback, 'boolean')
+  const allTrueText = JSON.stringify(allTrue)
+  assert.ok(!allTrueText.includes(secretToken))
+  assert.ok(!allTrueText.includes('postgres://'))
+  assert.ok(!allTrueText.includes('pg_only'), 'pg_routing.kv_fallback must be boolean only, never leak fallback JSON contents')
+  assert.ok(!allTrueText.includes('d1_only'), 'pg_routing.kv_fallback must be boolean only, never leak fallback JSON contents')
 
   const bothTrue = await buildWorkerHealthResponse({
     KV: kv,
     DB_ROUTING_STRICT: 'true',
     HYPERDRIVE: { connectionString: secretDsn },
   })
-  assert.deepEqual(bothTrue.pg_routing, { strict: true, hyperdrive_bound: true })
+  assert.deepEqual(bothTrue.pg_routing, { strict: true, hyperdrive_bound: true, kv_fallback: false })
   assert.ok(!JSON.stringify(bothTrue).includes(secretToken))
   assert.ok(!JSON.stringify(bothTrue).includes('postgres://'))
 
@@ -81,27 +104,28 @@ test('Card #988 SA #2 / SPEC §8.3 #5: /api/health reports pg_routing { strict, 
     KV: kv,
     DB_ROUTING_STRICT: 'true',
   })
-  assert.deepEqual(strictOnly.pg_routing, { strict: true, hyperdrive_bound: false })
+  assert.deepEqual(strictOnly.pg_routing, { strict: true, hyperdrive_bound: false, kv_fallback: false })
 
   const hdOnly = await buildWorkerHealthResponse({
     KV: kv,
     DB_ROUTING_STRICT: 'false',
     HYPERDRIVE: { connectionString: secretDsn },
   })
-  assert.deepEqual(hdOnly.pg_routing, { strict: false, hyperdrive_bound: true })
+  assert.deepEqual(hdOnly.pg_routing, { strict: false, hyperdrive_bound: true, kv_fallback: false })
 
   const blankDsn = await buildWorkerHealthResponse({
     KV: kv,
     DB_ROUTING_STRICT: 'true',
     HYPERDRIVE: { connectionString: '   ' },
   })
-  assert.deepEqual(blankDsn.pg_routing, { strict: true, hyperdrive_bound: false })
+  assert.deepEqual(blankDsn.pg_routing, { strict: true, hyperdrive_bound: false, kv_fallback: false })
 
   const brokenEnv = {
     get KV(): KVNamespace { throw new Error('kv_boom') },
     get DB_ROUTING_STRICT(): string { throw new Error('strict_boom') },
+    get DB_ROUTING_KV_FALLBACK(): string { throw new Error('fallback_boom') },
     get HYPERDRIVE(): { connectionString: string } { throw new Error('hd_boom') },
   }
   const broken = await buildWorkerHealthResponse(brokenEnv)
-  assert.deepEqual(broken.pg_routing, { strict: false, hyperdrive_bound: false })
+  assert.deepEqual(broken.pg_routing, { strict: false, hyperdrive_bound: false, kv_fallback: false })
 })

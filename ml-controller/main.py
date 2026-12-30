@@ -24,7 +24,7 @@ from services.json_logging import RootTicketMiddleware, configure_json_logging
 configure_json_logging()
 from pg_mirror.hook import install as install_pg_mirror_hook
 from pg_mirror import connect as _pg_connect
-from services.pg_d1_adapter import DbRoutingMiddleware, register_default_pg_connect_fn
+from services.pg_d1_adapter import DbRoutingMiddleware, build_pg_routing_status, register_default_pg_connect_fn
 install_pg_mirror_hook(source="controller:ml-controller")
 register_default_pg_connect_fn(_pg_connect.connect)
 from services.modal_client import batch_predict_contract
@@ -185,6 +185,7 @@ def health():
         "optunaJobConfigured": all([optuna_job_name, gcp_project_id, gcp_region]),
         "backtestResearchJobConfigured": all([backtest_research_job_name, gcp_project_id, gcp_region]),
         "batchPredictContract": batch_predict_contract(),
+        "pg_routing": build_pg_routing_status(),
     }
 
 

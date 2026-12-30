@@ -713,7 +713,7 @@ test('CR r4 SA #2: DB_ROUTING_STRICT=true without Hyperdrive fails closed on PG-
     OPS_DB: spyD1(() => { mainOpsCalls += 1 }),
     EXECUTION_DB: spyD1(() => { mainExecCalls += 1 }),
   })
-  assert.deepEqual(buildPgRoutingStatus(mainEnv, 'HYPERDRIVE'), { strict: true, hyperdrive_bound: false })
+  assert.deepEqual(buildPgRoutingStatus(mainEnv, 'HYPERDRIVE'), { strict: true, hyperdrive_bound: false, kv_fallback: false })
 
   await runWithDbRouting(mainEnv, 'fetch', async () => {
     await assert.rejects(
@@ -747,7 +747,7 @@ test('CR r4 SA #2: DB_ROUTING_STRICT=true without Hyperdrive fails closed on PG-
     ACCESS_AUD: TEST_AUD,
     MONITORING_READ_TOKEN: TEST_TOKEN,
   } as unknown as MonitoringEnv
-  assert.deepEqual(buildPgRoutingStatus(monEnv, 'HYPERDRIVE_MONITORING'), { strict: true, hyperdrive_bound: false })
+  assert.deepEqual(buildPgRoutingStatus(monEnv, 'HYPERDRIVE_MONITORING'), { strict: true, hyperdrive_bound: false, kv_fallback: false })
 
   await runWithDbRouting(
     withAllowlistedMonitoringKv(monEnv) as unknown as Partial<Bindings>,
@@ -822,7 +822,7 @@ test('CR r4 SA #2: DB_ROUTING_STRICT=true with d1_only routing leaves D1 behavio
   )
   assert.equal(response.status, 200)
   const body = await response.json() as Record<string, unknown>
-  assert.deepEqual(body.pg_routing, { strict: true, hyperdrive_bound: false })
+  assert.deepEqual(body.pg_routing, { strict: true, hyperdrive_bound: false, kv_fallback: false })
   assert.ok(monOpsReads >= 1, 'd1_only monitoring request reads D1 normally when DB_ROUTING_STRICT=true')
   resetDbRoutingScopeMissingCounts()
 })
@@ -1359,4 +1359,53 @@ test('CR r1 glue: every generated statement resolves through the adapter default
   }, { clientFactory: countingClient(log) })
   // Unified whitespace-normalized sha8 between pgD1Adapter and pgSqlRegistry
   assert.equal(sqlSha8('  SELECT\n  1   FROM  t '), sqlSha8('SELECT 1 FROM t'))
+})
+
+test('Card #1030 #7 (PR #980 Suggestion #1): Hyperdrive binding present + blank connectionString + strict OFF MUST throw (0 D1 writes)', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let d1Touches = 0
+  const spyD1 = {
+    prepare() {
+      d1Touches += 1
+      return {
+        bind() { return this },
+        async run() { d1Touches += 1; return { results: [], success: true, meta: { changes: 1 } } },
+        async first() { d1Touches += 1; return null },
+        async all() { d1Touches += 1; return { results: [], success: true, meta: { rows_read: 0 } } },
+      }
+    },
+    async batch() { d1Touches += 1; return [] },
+  } as unknown as D1Database
+
+  // Case 1: KV says pg_only, HYPERDRIVE binding exists with blank whitespace connectionString, DB_ROUTING_STRICT is OFF
+  const kvPg = createMemoryKV()
+  await kvPg.put('db:routing:v1:ops', JSON.stringify({ mode: 'pg_only' }))
+  const envPg = makeBaseEnv(kvPg, {
+    HYPERDRIVE: { connectionString: '   \t\n  ' },
+    OPS_DB: spyD1,
+  })
+  assert.equal((envPg as Record<string, unknown>).DB_ROUTING_STRICT, undefined)
+  await runWithDbRouting(envPg, 'fetch', async () => {
+    await assert.rejects(
+      databaseForDataDomain(envPg, 'ops').prepare('INSERT INTO ops_blank_dsn VALUES (1)').run(),
+      (err: unknown) => err instanceof PgD1AdapterError && err.code === 'pg_hyperdrive_binding_missing',
+    )
+  })
+  assert.equal(d1Touches, 0, 'blank Hyperdrive connectionString with strict OFF must never silently write D1')
+
+  // Case 2: KV is unreadable, HYPERDRIVE binding exists with blank whitespace connectionString, DB_ROUTING_STRICT is OFF
+  resetDbRoutingScopeMissingCounts()
+  const kvBroken = kvFailing({}, () => true)
+  const envBroken = makeBaseEnv(kvBroken, {
+    HYPERDRIVE: { connectionString: '   ' },
+    OPS_DB: spyD1,
+  })
+  await runWithDbRouting(envBroken, 'fetch', async () => {
+    await assert.rejects(
+      databaseForDataDomain(envBroken, 'ops').prepare('INSERT INTO ops_blank_dsn VALUES (2)').run(),
+      (err: unknown) => err instanceof DomainRoutingConfigError && err.code === 'routing_config_unreadable',
+    )
+  })
+  assert.equal(d1Touches, 0, 'blank Hyperdrive binding + unreadable KV + strict OFF must throw, never silently write D1')
+  resetDbRoutingScopeMissingCounts()
 })

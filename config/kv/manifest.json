@@ -404,6 +404,15 @@
           "optuna": false,
           "note": "board#912 (Wei 12/23 AQ): L0 disposition precursor block (consecutive Clause-1 attention trading days by lineage_json.announcements / announced_date: OTC default 2, LISTED default 3; held positions preserved through L0 and added to L4 forbidden_buys) plus pre-L0 refresh TTL (default 30m) for official.{twse,tpex}_{punish,notice} (with stale-halt fallback for twse_halt/tpex_halt). enabled=false disables disposition precursor blocking only and does NOT disable pre-L0 official restriction refresh. Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to defaults with warning without failing validateTradingConfig. Not in any Optuna search space."
         },
+        "delistingAutoSell.enabled": {
+          "owner": "trading:config",
+          "type": "boolean",
+          "default": true,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DELISTING_AUTO_SELL_CONFIG_DEFAULTS",
+          "optuna": false,
+          "note": "Card #1014 (SA 12/28 r1+r2): kill switch for delisting forced auto-sell. Absent field or unreadable trading:config defaults to enabled=true (Wei approved auto-sell; buys stop, sells proceed). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Setting enabled=false skips delisting forced auto-sell only; buy-blocking (canonical_trading_restrictions) and announcement/terminated notifications remain active. Malformed values (e.g. non-boolean enabled such as string 'false', or non-object section) pause auto-sell (enabled=false) and emit a same-day operator alert (dedup-after-send) without failing validateTradingConfig while buy-blocking continues. Not in any Optuna search space."
+        },
         "strategyGovernance.minEvaluableDecisions": {
           "owner": "trading:config",
           "type": "integer",

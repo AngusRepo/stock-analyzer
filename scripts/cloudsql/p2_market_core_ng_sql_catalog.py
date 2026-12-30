@@ -1003,6 +1003,8 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
         ("market.trading_restrictions.open_official_halts", "market:read:f1ecc2d3d0a13625", "market", ("market",), "OPEN_OFFICIAL_HALTS_PG_SQL", "read"),
         ("market.trading_restrictions.consecutive_attention_by_source", "market:read:bb39b3d414c494f2", "market", ("market",), "CONSECUTIVE_ATTENTION_BY_SOURCE_PG_SQL", "read"),
         ("paper.trading_restrictions.held_paper_positions", "paper:read:c51ebe8363dbddee", "paper", ("paper",), "HELD_PAPER_POSITIONS_PG_SQL", "read"),
+        ("paper.trading_restrictions.held_paper_position_names", "paper:read:db859e95bab62bab", "paper", ("paper",), "HELD_PAPER_POSITION_NAMES_PG_SQL", "read"),
+        ("market.trading_restrictions.active_delisting_states", "market:read:23ff4ae149c2d2ef", "market", ("market",), "ACTIVE_DELISTING_RESTRICTION_STATES_PG_SQL", "read"),
     ])
     # Live canonical CTE -> both SET and DETAIL queries (same inventory key b3ad5e0c157f0afb)
     tr_env = _ts_file_env(rel, repo_root)
@@ -1091,9 +1093,31 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
             rel,
             f"buildConsecutiveAttentionBySymbolsPgSql(2, '{mkt}')",
             "read",
-_run_ts_builder(rel, "buildConsecutiveAttentionBySymbolsSql", {"symbolCount": 2, "market": mkt}, repo_root),
+            _run_ts_builder(rel, "buildConsecutiveAttentionBySymbolsSql", {"symbolCount": 2, "market": mkt}, repo_root),
             _run_ts_builder(rel, "buildConsecutiveAttentionBySymbolsPgSql", {"symbolCount": 2, "market": mkt}, repo_root),
         )
+    add(
+        "market.trading_restrictions.confirmed_delistings_all",
+        "market:read:24051b5c9e1fc84c",
+        "market",
+        ("market",),
+        rel,
+        "CONFIRMED_DELISTINGS_ALL_PG_SQL",
+        "read",
+        d1["market:read:24051b5c9e1fc84c"].replace("${symbols ? `AND symbol IN (${symbols.map(() => '?').join(',')})` : ''}", ""),
+        pgc["CONFIRMED_DELISTINGS_ALL_PG_SQL"],
+    )
+    add(
+        "market.trading_restrictions.confirmed_delistings_symbols_2",
+        "market:read:24051b5c9e1fc84c",
+        "market",
+        ("market",),
+        rel,
+        "buildConfirmedDelistingsBySymbolsPgSql(2)",
+        "read",
+        d1["market:read:24051b5c9e1fc84c"].replace("${symbols ? `AND symbol IN (${symbols.map(() => '?').join(',')})` : ''}", "AND symbol IN (?,?)"),
+        _run_ts_builder(rel, "buildConfirmedDelistingsBySymbolsPgSql", {"symbolCount": 2}, repo_root),
+    )
 
     # 19. worker/src/lib/dataQualityMonitor.ts (37 inventory keys -> 42 pairs incl. latestTableStats x4 tables)
     rel = "worker/src/lib/dataQualityMonitor.ts"

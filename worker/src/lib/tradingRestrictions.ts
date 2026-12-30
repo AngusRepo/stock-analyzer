@@ -1,10 +1,35 @@
-import { paperAccountId, paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
+import { paperAccountId, paperExecutionDate, paperExecutionNow, scopedPaperAccountId } from './paperExecutionScope'
+import {
+  classifyDelistingAnnouncement,
+  DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
+  DELISTING_LOOKBACK_DAYS,
+  DELISTING_NOTIFY_TTL_SECONDS,
+  DELISTING_REFRESH_STATUS_KEY,
+  DELISTING_RESTRICTION_SOURCE,
+  DELISTING_REVOKE_AMBIGUOUS_REASON,
+  DELISTING_SOURCE_FAILURE_BACKOFF_MS,
+  DELISTING_SOURCE_URL,
+  fetchFinLabDelistingAnnouncements,
+  formatDelistingAnnouncedMessage,
+  isTemporaryDelistingBuyBlockCandidate,
+  normalizeDelistingMarket,
+  normalizeIsoDate,
+  notifyDelistingConfigMalformedOnce,
+  notifyDelistingEventOnce,
+  notifyDelistingSourceFailureOnce,
+  resolveDelistingNoticeDuplicates,
+  resolvePlannedDelistingSellDate,
+  type ActiveDelistingRecord,
+  type ClassifiedDelistingAnnouncement,
+  type DelistingFetchOptions,
+} from './delistingEvents'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { twToday } from './dateUtils'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { listRecentTradingDays } from './l4UnfillableFeedback'
 import {
+  readDelistingAutoSellConfig,
   resolveDispositionPrecursorConfig,
   type ResolvedDispositionPrecursorConfig,
   type TradingConfig,
@@ -30,6 +55,7 @@ export { parseAttentionClauseNumbers, parseAttentionClauses }
 
 export type TradingRestrictionSource =
   | 'finlab.trading_attention'
+  | 'finlab.delisting_announcements'
   | 'official.twse_notice'
   | 'official.twse_punish'
   | 'official.tpex_notice'
@@ -484,6 +510,19 @@ export function mergeAttentionAnnouncements(
   return [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
 }
 
+interface CanonicalRestrictionUpsertParams {
+  symbol: string
+  restrictionType: string
+  marketSegment: 'LISTED' | 'OTC'
+  startDate: string
+  endDate: string | null
+  source: string
+  sourceDate: string
+  title: string
+  sourceUrl: string
+  lineageJson: string
+}
+
 /**
  * Attention lists are daily snapshots: rows are keyed by the check date and every
  * older active row of the source is closed. Disposition and halt rows carry the
@@ -495,16 +534,23 @@ export function mergeAttentionAnnouncements(
 function reconcileStatements(
   marketDb: D1Database,
   tradeDate: string,
-  snapshot: OfficialRestrictionSnapshot,
+  snapshot: OfficialRestrictionSnapshot | null,
   openSymbols: ReadonlySet<string> = new Set(),
   untrackedOpenSymbols: ReadonlySet<string> = new Set(),
   existingAttentionBySymbol: ReadonlyMap<string, OfficialAttentionAnnouncement[]> = new Map(),
   nowIso: string = paperExecutionDate().toISOString(),
+  delistingBatch?: {
+    activeRows: readonly CanonicalRestrictionUpsertParams[]
+    closeExistingBeforeDate?: string
+  },
 ): D1PreparedStatement[] {
-  const { source, type, market, sourceUrl } = snapshot
-  const snapshotModel = type === 'attention'
-  const close = snapshotModel
-    ? marketDb.prepare(`
+  const isDelisting = delistingBatch != null
+  if (!isDelisting && !snapshot) return []
+  const snapshotModel = isDelisting ? Boolean(delistingBatch.closeExistingBeforeDate) : snapshot!.type === 'attention'
+  const close: D1PreparedStatement | null = isDelisting && !delistingBatch.closeExistingBeforeDate
+    ? null
+    : snapshotModel
+      ? marketDb.prepare(`
         UPDATE canonical_trading_restrictions
            SET active = 0,
                end_date = date(?, '-1 day'),
@@ -512,8 +558,12 @@ function reconcileStatements(
          WHERE source = ?
            AND active = 1
            AND source_date < ?
-      `).bind(tradeDate, source, tradeDate)
-    : marketDb.prepare(`
+      `).bind(
+          tradeDate,
+          isDelisting ? DELISTING_RESTRICTION_SOURCE : snapshot!.source,
+          isDelisting ? delistingBatch.closeExistingBeforeDate! : tradeDate,
+        )
+      : marketDb.prepare(`
         UPDATE canonical_trading_restrictions
            SET active = 0,
                end_date = date(?, '-1 day'),
@@ -522,32 +572,48 @@ function reconcileStatements(
            AND active = 1
            AND end_date IS NULL
            AND (? IS NULL OR start_date IS NULL OR start_date >= ?)
-      `).bind(tradeDate, source, snapshot.coverageStart, snapshot.coverageStart)
-  const upserts = snapshot.rows.map((row) => {
-    const incomingAnnouncements: OfficialRestrictionAnnouncement[] = snapshotModel
-      ? (row.announcements?.length
-          ? row.announcements
+      `).bind(tradeDate, snapshot!.source, snapshot!.coverageStart, snapshot!.coverageStart)
+  const upsertParamsList: readonly CanonicalRestrictionUpsertParams[] = isDelisting
+    ? delistingBatch.activeRows
+    : snapshot!.rows.map((row) => {
+        const { source, type, market, sourceUrl } = snapshot!
+        const incomingAnnouncements: OfficialRestrictionAnnouncement[] = snapshotModel
+          ? (row.announcements?.length
+              ? row.announcements
+              : row.announcedDate
+                ? [{ date: row.announcedDate, clauses: parseAttentionClauseNumbers(row.detail) }]
+                : [])
+          : []
+        const mergedAnnouncements = snapshotModel
+          ? mergeAttentionAnnouncements(existingAttentionBySymbol.get(row.symbol) ?? [], incomingAnnouncements, nowIso)
+          : null
+        const latestAnnouncedDate = snapshotModel && mergedAnnouncements && mergedAnnouncements.length > 0
+          ? mergedAnnouncements[mergedAnnouncements.length - 1].date
           : row.announcedDate
-            ? [{ date: row.announcedDate, clauses: parseAttentionClauseNumbers(row.detail) }]
-            : [])
-      : []
-    const mergedAnnouncements = snapshotModel
-      ? mergeAttentionAnnouncements(existingAttentionBySymbol.get(row.symbol) ?? [], incomingAnnouncements, nowIso)
-      : null
-    const latestAnnouncedDate = snapshotModel && mergedAnnouncements && mergedAnnouncements.length > 0
-      ? mergedAnnouncements[mergedAnnouncements.length - 1].date
-      : row.announcedDate
-    const lineagePayload: Record<string, unknown> = {
-      schema_version: 'canonical-trading-restrictions-v2',
-      source,
-      fetch_mode: 'official_fallback',
-      checked_trade_date: tradeDate,
-      announced_date: latestAnnouncedDate,
-      ...(snapshotModel ? { announcements: mergedAnnouncements ?? [] } : {}),
-      period: snapshotModel ? null : { start: row.startDate, end: row.endDate },
-      name: row.name,
-    }
-    return marketDb.prepare(`
+        const lineagePayload: Record<string, unknown> = {
+          schema_version: 'canonical-trading-restrictions-v2',
+          source,
+          fetch_mode: 'official_fallback',
+          checked_trade_date: tradeDate,
+          announced_date: latestAnnouncedDate,
+          ...(snapshotModel ? { announcements: mergedAnnouncements ?? [] } : {}),
+          period: snapshotModel ? null : { start: row.startDate, end: row.endDate },
+          name: row.name,
+        }
+        return {
+          symbol: row.symbol,
+          restrictionType: type,
+          marketSegment: market,
+          startDate: row.startDate ?? tradeDate,
+          endDate: snapshotModel ? null : row.endDate,
+          source,
+          sourceDate: snapshotModel ? tradeDate : (row.announcedDate ?? row.startDate ?? tradeDate),
+          title: `${type}:${row.symbol}${row.detail ? `:${row.detail}` : ''}`.slice(0, 240),
+          sourceUrl,
+          lineageJson: JSON.stringify(lineagePayload),
+        }
+      })
+  const upserts = upsertParamsList.map((p) => marketDb.prepare(`
       INSERT INTO canonical_trading_restrictions (
         symbol, restriction_type, market_segment, start_date, end_date, source,
         source_date, title, source_url, lineage_json, active, updated_at
@@ -563,22 +629,25 @@ function reconcileStatements(
         active=excluded.active,
         updated_at=CURRENT_TIMESTAMP
     `).bind(
-      row.symbol,
-      type,
-      market,
-      row.startDate ?? tradeDate,
-      snapshotModel ? null : row.endDate,
-      source,
-      snapshotModel ? tradeDate : (row.announcedDate ?? row.startDate ?? tradeDate),
-      `${type}:${row.symbol}${row.detail ? `:${row.detail}` : ''}`.slice(0, 240),
-      sourceUrl,
-      JSON.stringify(lineagePayload),
-    )
-  })
+    p.symbol,
+    p.restrictionType,
+    p.marketSegment,
+    p.startDate,
+    p.endDate,
+    p.source,
+    p.sourceDate,
+    p.title,
+    p.sourceUrl,
+    p.lineageJson,
+  ))
+  if (isDelisting) {
+    return close ? [close, ...upserts] : upserts
+  }
+  const { source } = snapshot!
   // Resumptions close the matching open halt with the exchange's own end date, whatever
   // year it started in; only symbols we hold open get a statement. They run before the
   // coverage close so it does not stamp those rows with tradeDate - 1 instead.
-  const closures = snapshot.closures.filter((closure) => openSymbols.has(closure.symbol)).map((closure) => marketDb.prepare(`
+  const closures = snapshot!.closures.filter((closure) => openSymbols.has(closure.symbol)).map((closure) => marketDb.prepare(`
     UPDATE canonical_trading_restrictions
        SET end_date = ?,
            active = CASE WHEN ? < ? THEN 0 ELSE active END,
@@ -601,7 +670,7 @@ function reconcileStatements(
        AND symbol = ?
        AND end_date IS NULL
   `).bind(tradeDate, source, symbol))
-  return [...closures, ...untracked, close, ...upserts]
+  return [...closures, ...untracked, close!, ...upserts]
 }
 
 async function reconcileOfficialRestrictions(
@@ -2007,6 +2076,670 @@ export async function loadTradingRestrictionBuckets(
   }
 }
 
+// ─── Card #1014 (SPEC §B.1–§B.6): Delisting announcements refresh & reads ──────
+
+export interface DelistingRefreshStatus {
+  status: 'success' | 'error'
+  trade_date: string
+  checked_at: string
+  confirmed_count?: number
+  excluded_transfer_count?: number
+  excluded_rename_count?: number
+  ambiguous_count?: number
+  last_success_at?: string | null
+  last_success_date?: string | null
+  error?: string | null
+}
+
+export interface DelistingRefreshResult {
+  ok: boolean
+  skipped?: boolean
+  confirmedCount: number
+  excludedTransferCount: number
+  excludedRenameCount: number
+  ambiguousCount: number
+  error?: string
+}
+
+async function readHeldPositionNames(env: Bindings): Promise<Map<string, string>> {
+  const held = new Map<string, string>()
+  try {
+    const db = paperDomainDatabase(env)
+    if (!db || typeof (db as { prepare?: unknown }).prepare !== 'function') return held
+    const { results } = await db.prepare(
+      'SELECT symbol, name FROM paper_positions WHERE account_id = ? AND shares > 0',
+    ).bind(paperAccountId()).all<{ symbol: string | null; name: string | null }>()
+    for (const row of results ?? []) {
+      const sym = cleanSymbol(row.symbol)
+      if (sym) held.set(sym, String(row.name ?? sym))
+    }
+  } catch {
+    // Non-fatal: position lookup is only for held-stock notifications.
+  }
+  return held
+}
+
+/**
+ * Internal helper: load ALL active `finlab.delisting_announcements` rows (both confirmed
+ * delistings and SA #3 temporary pending OTC buy-blocks) keyed by `${symbol}:${announcementDate}`.
+ * Seeks (source, active) index. A failed read throws: without the current rows a confirmed notice could be
+ * overwritten as undecided, so the whole refresh must fail and retry.
+ */
+interface ActiveDelistingRestrictionState {
+  symbol: string
+  announcementDate: string
+  classification: string
+  classificationReason: string
+  marketSegment: 'LISTED' | 'OTC'
+  startDate: string
+  endDate: string | null
+  sourceDate: string
+  title: string
+  sourceUrl: string
+  lineageJson: string
+}
+
+async function loadActiveDelistingRestrictionStates(
+  env: Bindings,
+): Promise<Map<string, ActiveDelistingRestrictionState>> {
+  const out = new Map<string, ActiveDelistingRestrictionState>()
+  const marketDb = databaseForDataDomain(env, 'market')
+  if (!marketDb || typeof (marketDb as { prepare?: unknown }).prepare !== 'function') return out
+  const { results } = await marketDb.prepare(`
+    SELECT symbol, market_segment, start_date, end_date, source_date, title, source_url, lineage_json
+      FROM canonical_trading_restrictions
+     WHERE source = ?
+       AND active = 1
+       AND restriction_type = 'delisting'
+  `).bind(DELISTING_RESTRICTION_SOURCE).all<{
+    symbol: string | null
+    market_segment: string | null
+    start_date: string | null
+    end_date: string | null
+    source_date: string | null
+    title: string | null
+    source_url: string | null
+    lineage_json: string | null
+  }>()
+  for (const row of results ?? []) {
+    const symbol = cleanSymbol(row.symbol)
+    if (!symbol) continue
+    let lineage: Record<string, unknown> | null = null
+    if (row.lineage_json) {
+      try {
+        const parsed = JSON.parse(row.lineage_json)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          lineage = parsed as Record<string, unknown>
+        }
+      } catch {
+        lineage = null
+      }
+    }
+    const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
+    if (!announcementDate) continue
+    const classification = typeof lineage?.classification === 'string' && lineage.classification
+      ? lineage.classification
+      : 'confirmed_delisting'
+    const classificationReason = typeof lineage?.classification_reason === 'string'
+      ? lineage.classification_reason
+      : ''
+    out.set(`${symbol}:${announcementDate}`, {
+      symbol,
+      announcementDate,
+      classification,
+      classificationReason,
+      marketSegment: normalizeDelistingMarket(row.market_segment) === 'OTC' ? 'OTC' : 'LISTED',
+      startDate: normalizeIsoDate(row.start_date) ?? announcementDate,
+      endDate: normalizeIsoDate(row.end_date),
+      sourceDate: normalizeIsoDate(row.source_date) ?? announcementDate,
+      title: String(row.title ?? `delisting:${symbol}`).slice(0, 240),
+      sourceUrl: String(row.source_url ?? DELISTING_SOURCE_URL),
+      lineageJson: String(row.lineage_json ?? '{}'),
+    })
+  }
+  return out
+}
+
+/**
+ * Single writer for `source = 'finlab.delisting_announcements'` rows in
+ * `canonical_trading_restrictions` (restriction_type = 'delisting').
+ *
+ * - Writes `confirmed_delisting` records as buy-block + auto-sell eligible (SPEC §B.2/§B.3).
+ * - Writes undecided OTC `ambiguous_notify_only` records as temporary buy-block only (SA #3:
+ *   `temporary_buy_block: true`, `auto_sell_eligible: false`), automatically deactivated (`active=0`)
+ *   when a later refresh resolves them as `excluded_transfer` or `excluded_rename_or_ticker_change`.
+ * - Never writes transfers or renames/ticker changes as active delisting blocks.
+ * - On fetch/write failure: preserves existing D1 rows, alerts once per tradeDate,
+ *   and returns `{ ok: false }` without halting trading (SPEC §B.6).
+ */
+export async function refreshDelistingAnnouncements(
+  env: Bindings,
+  tradeDate: string,
+  options?: DelistingFetchOptions,
+): Promise<DelistingRefreshResult> {
+  const nowIso = paperExecutionDate().toISOString()
+  const prior = await env.KV?.get(DELISTING_REFRESH_STATUS_KEY, 'json').catch(() => null) as DelistingRefreshStatus | null
+  const fetchOpts: DelistingFetchOptions = {
+    controllerUrl: options?.controllerUrl ?? env.ML_CONTROLLER_URL,
+    controllerSecret: options?.controllerSecret ?? env.ML_CONTROLLER_SECRET,
+    sinceDate: options?.sinceDate ?? isoDateDaysAgo(tradeDate, DELISTING_LOOKBACK_DAYS),
+    timeoutMs: options?.timeoutMs,
+    fetcher: options?.fetcher,
+  }
+  try {
+    const response = await fetchFinLabDelistingAnnouncements(fetchOpts)
+    const confirmed: ClassifiedDelistingAnnouncement[] = []
+    const excludedTransfers: ClassifiedDelistingAnnouncement[] = []
+    const excludedRenames: ClassifiedDelistingAnnouncement[] = []
+    const ambiguous: ClassifiedDelistingAnnouncement[] = []
+
+    // Re-classify defensively so upstream drift can never bypass exclusion rules.
+    const notices = resolveDelistingNoticeDuplicates(
+      response.announcements.map((rawRow) => classifyDelistingAnnouncement(rawRow)).filter((row) => Boolean(row.symbol)),
+    )
+    // SA 12/29 (2-case rule) + SA 12/30 (a): ambiguous delisting+revoke notices NEVER auto-unblock or cancel earlier
+    // delistings; instead they pause auto-sell while latest, keep buy-block active (end_date = NULL), and remind every
+    // trading day while the buy-block remains active (not stopped by passed termination date or unrelated notices).
+    for (const row of notices) {
+      if (row.classification === 'confirmed_delisting' && row.announcementDate) {
+        confirmed.push(row)
+      } else if (row.classification === 'excluded_transfer') {
+        excludedTransfers.push(row)
+      } else if (row.classification === 'excluded_rename_or_ticker_change') {
+        excludedRenames.push(row)
+      } else {
+        ambiguous.push(row)
+      }
+    }
+
+    const marketDb = databaseForDataDomain(env, 'market')
+    const statements: D1PreparedStatement[] = []
+    // Load ALL existing active rows (confirmed + SA #3 temporary pending buy-blocks) so a notice
+    // resolved later as transfer/rename automatically lifts its buy-block (`active=0`).
+    // "Registry unavailable" says nothing about an already-confirmed notice, so it never downgrades it.
+    const existingActive = await loadActiveDelistingRestrictionStates(env)
+    const rowsToWrite: Array<{ row: ClassifiedDelistingAnnouncement; active: 0 | 1; temporaryBuyBlock: boolean }> = []
+    for (const row of confirmed) {
+      rowsToWrite.push({ row, active: 1, temporaryBuyBlock: false })
+    }
+    for (const row of ambiguous) {
+      if (!row.announcementDate) continue
+      const key = `${row.symbol}:${row.announcementDate}`
+      const priorState = existingActive.get(key)
+      if (row.classificationReason === 'otc_transfer_registry_unavailable' && priorState?.classification === 'confirmed_delisting') {
+        // Registry outage says nothing about an already-confirmed notice: keep earlier confirmed decision.
+        continue
+      }
+      if (isTemporaryDelistingBuyBlockCandidate(row)) {
+        // SA #3 + SA 12/29: undecided OTC or ambiguous delisting+revoke notice temporarily buy-blocks without enabling auto-sell.
+        rowsToWrite.push({ row, active: 1, temporaryBuyBlock: true })
+      } else if (priorState && row.classificationReason !== 'otc_transfer_registry_unavailable') {
+        rowsToWrite.push({ row, active: 0, temporaryBuyBlock: false })
+      }
+    }
+    for (const row of [...excludedTransfers, ...excludedRenames]) {
+      if (!row.announcementDate) continue
+      const key = `${row.symbol}:${row.announcementDate}`
+      if (existingActive.has(key)) {
+        rowsToWrite.push({ row, active: 0, temporaryBuyBlock: false })
+      }
+    }
+    const postRefreshState = new Map<string, { symbol: string; announcementDate: string; classification: string; classificationReason: string }>()
+    for (const [key, state] of existingActive) {
+      postRefreshState.set(key, {
+        symbol: state.symbol,
+        announcementDate: state.announcementDate,
+        classification: state.classification,
+        classificationReason: state.classificationReason,
+      })
+    }
+    const deactivatedKeys = new Set<string>()
+    const activeUpsertsByKey = new Map<string, CanonicalRestrictionUpsertParams>()
+    for (const { row, active, temporaryBuyBlock } of rowsToWrite) {
+      if (!row.announcementDate) continue
+      const key = `${row.symbol}:${row.announcementDate}`
+      if (active === 0) {
+        postRefreshState.delete(key)
+        deactivatedKeys.add(key)
+        activeUpsertsByKey.delete(key)
+        continue
+      }
+      postRefreshState.set(key, {
+        symbol: row.symbol,
+        announcementDate: row.announcementDate,
+        classification: row.classification,
+        classificationReason: row.classificationReason,
+      })
+      const marketSegment = row.market === 'OTC' ? 'OTC' : 'LISTED'
+      const titlePrefix = temporaryBuyBlock ? 'delisting_pending' : 'delisting'
+      const title = `${titlePrefix}:${row.symbol}:${row.subject}`.slice(0, 240)
+      const lineage = JSON.stringify({
+        schema_version: 'delisting-announcement-v1',
+        source: DELISTING_RESTRICTION_SOURCE,
+        source_dataset: row.sourceDataset,
+        announcement_date: row.announcementDate,
+        termination_date: row.terminationDate,
+        classification: row.classification,
+        classification_reason: row.classificationReason,
+        temporary_buy_block: temporaryBuyBlock,
+        auto_sell_eligible: row.classification === 'confirmed_delisting',
+        market: row.market,
+        subject: row.subject.slice(0, 400),
+      })
+      activeUpsertsByKey.set(key, {
+        symbol: row.symbol,
+        restrictionType: 'delisting',
+        marketSegment,
+        startDate: row.announcementDate,
+        // The block and the auto-sell both end with the listing, so a code that is listed again later is not affected.
+        // SA 12/29 (CR r6 必修 2): an ambiguous delisting+revoke block is NEVER lifted automatically, not even past terminationDate.
+        endDate: row.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON ? null : row.terminationDate,
+        source: DELISTING_RESTRICTION_SOURCE,
+        sourceDate: row.announcementDate,
+        title,
+        sourceUrl: DELISTING_SOURCE_URL,
+        lineageJson: lineage,
+      })
+    }
+    const latestAmbiguousRevokeDateBySymbol = new Map<string, string>()
+    const latestConfirmedDateBySymbol = new Map<string, string>()
+    const hasConfirmedBySymbol = new Set<string>()
+    for (const state of postRefreshState.values()) {
+      if (state.classification === 'confirmed_delisting') {
+        hasConfirmedBySymbol.add(state.symbol)
+        if (state.announcementDate > (latestConfirmedDateBySymbol.get(state.symbol) ?? '')) {
+          latestConfirmedDateBySymbol.set(state.symbol, state.announcementDate)
+        }
+      } else if (
+        state.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON
+        && state.announcementDate > (latestAmbiguousRevokeDateBySymbol.get(state.symbol) ?? '')
+      ) {
+        latestAmbiguousRevokeDateBySymbol.set(state.symbol, state.announcementDate)
+      }
+    }
+    // When any previously active row is deactivated (e.g. OTC transfer resolution), reuse
+    // `reconcileStatements`'s registered close+upsert SQL atomically and preserve every still-active row.
+    if (deactivatedKeys.size > 0) {
+      for (const [key, state] of existingActive) {
+        if (deactivatedKeys.has(key) || activeUpsertsByKey.has(key)) continue
+        activeUpsertsByKey.set(key, {
+          symbol: state.symbol,
+          restrictionType: 'delisting',
+          marketSegment: state.marketSegment,
+          startDate: state.startDate,
+          endDate: state.endDate,
+          source: DELISTING_RESTRICTION_SOURCE,
+          sourceDate: state.sourceDate,
+          title: state.title,
+          sourceUrl: state.sourceUrl,
+          lineageJson: state.lineageJson,
+        })
+      }
+    }
+    statements.push(...reconcileStatements(
+      marketDb,
+      tradeDate,
+      null,
+      new Set(),
+      new Set(),
+      new Map(),
+      nowIso,
+      {
+        activeRows: [...activeUpsertsByKey.values()],
+        closeExistingBeforeDate: deactivatedKeys.size > 0 ? '9999-12-31' : undefined,
+      },
+    ))
+
+    for (let i = 0; i < statements.length; i += 50) {
+      await marketDb.batch(statements.slice(i, i + 50))
+    }
+
+    const statusPayload: DelistingRefreshStatus = {
+      status: 'success',
+      trade_date: tradeDate,
+      checked_at: nowIso,
+      confirmed_count: confirmed.length,
+      excluded_transfer_count: excludedTransfers.length,
+      excluded_rename_count: excludedRenames.length,
+      ambiguous_count: ambiguous.length,
+      last_success_at: nowIso,
+      last_success_date: tradeDate,
+      error: null,
+    }
+    await env.KV.put(DELISTING_REFRESH_STATUS_KEY, JSON.stringify(statusPayload), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS })
+
+    // SA #2 (12/28): Read toggle status once; malformed format pauses auto-sell and alerts same day.
+    const delistingToggle = await readDelistingAutoSellConfig(env.KV)
+    if (delistingToggle.malformed) {
+      await notifyDelistingConfigMalformedOnce(
+        env,
+        tradeDate,
+        delistingToggle.malformedReason ?? 'delistingAutoSell malformed',
+      )
+    }
+
+    // SPEC §B.2 & §B.5 + SA #3 + SA 12/29: notify held positions on confirmed announcement OR ambiguous/rename notice.
+    const heldMap = await readHeldPositionNames(env)
+    if (heldMap.size > 0) {
+      for (const row of confirmed) {
+        if (!heldMap.has(row.symbol)) continue
+        // SA 12/29 (CR r5 必修 3): when a newer-or-same-day ambiguous delisting+revoke notice pauses auto-sell,
+        // do NOT emit a contradictory "planned auto-sell" notice for the paused earlier confirmed delisting.
+        const latestAmbiguousRevoke = latestAmbiguousRevokeDateBySymbol.get(row.symbol)
+        if (latestAmbiguousRevoke && latestAmbiguousRevoke >= row.announcementDate!) continue
+        const name = heldMap.get(row.symbol)!
+        const plannedSellDate = await resolvePlannedDelistingSellDate(env.KV, {
+          announcementDate: row.announcementDate!,
+          terminationDate: row.terminationDate,
+          currentTradeDate: tradeDate,
+        })
+        await notifyDelistingEventOnce(env, {
+          symbol: row.symbol,
+          name,
+          eventType: 'announced',
+          tradeDate: row.announcementDate!,
+          ttlSeconds: DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
+          level: 'warn',
+          message: formatDelistingAnnouncedMessage({
+            symbol: row.symbol,
+            name,
+            announcementDate: row.announcementDate!,
+            terminationDate: row.terminationDate,
+            subject: row.subject,
+            plannedSellDate,
+            autoSellEnabled: delistingToggle.values.enabled,
+            configMalformed: delistingToggle.malformed,
+          }),
+          meta: {
+            announcement_date: row.announcementDate,
+            termination_date: row.terminationDate,
+            planned_sell_date: plannedSellDate,
+            subject: row.subject.slice(0, 140),
+            classification: row.classification,
+            auto_sell_enabled: delistingToggle.values.enabled,
+            config_malformed: delistingToggle.malformed,
+          },
+        })
+      }
+      const emittedAmbiguousRevokeSymbols = new Set<string>()
+      for (const row of [...excludedRenames, ...ambiguous]) {
+        if (!heldMap.has(row.symbol)) continue
+        const isAmbiguousRevoke = row.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON
+        const latestConfirmedDate = latestConfirmedDateBySymbol.get(row.symbol)
+        const latestAmbiguousRevokeDate = latestAmbiguousRevokeDateBySymbol.get(row.symbol)
+        if (isAmbiguousRevoke) {
+          // SA 12/30 (a): remind every trading day while the buy-block remains active — NEVER stop because
+          // terminationDate passed or an unrelated later notice arrived; only stop when a newer confirmed
+          // delisting supersedes the pause and takes over auto-sell notifications.
+          if (latestConfirmedDate && row.announcementDate && latestConfirmedDate > row.announcementDate) continue
+          emittedAmbiguousRevokeSymbols.add(row.symbol)
+        }
+        const name = heldMap.get(row.symbol)!
+        const confirmedAutoSellUnpaused = hasConfirmedBySymbol.has(row.symbol)
+          && (!latestAmbiguousRevokeDate || (latestConfirmedDate != null && latestConfirmedDate > latestAmbiguousRevokeDate))
+        const label = row.classification === 'excluded_rename_or_ticker_change'
+          ? '更名／換代號（不自動賣出）'
+          : isAmbiguousRevoke
+            ? (hasConfirmedBySymbol.has(row.symbol)
+                ? '下市與撤銷字樣並存、無法判定（維持擋買、已暫停自動賣出，請人工確認）'
+                : '下市與撤銷字樣並存、無法判定（維持擋買、不自動賣出，請人工確認）')
+          : isTemporaryDelistingBuyBlockCandidate(row)
+            ? '無法確認是否真下市（已暫時擋買、不自動賣出）'
+            : '無法確認是否真下市（僅通知、不自動賣出）'
+        const autoSellClause = !isAmbiguousRevoke && confirmedAutoSellUnpaused
+          ? '此則公告不觸發賣出（既有確認下市自動賣出不受影響）'
+          : '系統不會自動賣出'
+        await notifyDelistingEventOnce(env, {
+          symbol: row.symbol,
+          name,
+          eventType: 'ambiguous_or_excluded',
+          tradeDate: isAmbiguousRevoke ? tradeDate : (row.announcementDate ?? tradeDate),
+          ttlSeconds: isAmbiguousRevoke ? DELISTING_NOTIFY_TTL_SECONDS : DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
+          level: isAmbiguousRevoke ? 'warn' : 'info',
+          message: `ℹ️ [下市相關公告提醒] ${name}(${row.symbol}) 歸類為「${label}」，${autoSellClause}，請人工確認。公告日 ${row.announcementDate ?? '未知'}，主旨：${row.subject.slice(0, 140)}`,
+          meta: {
+            announcement_date: row.announcementDate,
+            termination_date: row.terminationDate,
+            classification: row.classification,
+            classification_reason: row.classificationReason,
+          },
+        })
+      }
+      // SA 12/30 (a): also remind daily for active ambiguous delisting+revoke blocks preserved in DB
+      // even when the original notice aged out of today's upstream feed.
+      for (const [symbol, latestRevokeDate] of latestAmbiguousRevokeDateBySymbol) {
+        if (!heldMap.has(symbol) || emittedAmbiguousRevokeSymbols.has(symbol)) continue
+        const latestConfirmedDate = latestConfirmedDateBySymbol.get(symbol)
+        if (latestConfirmedDate && latestConfirmedDate > latestRevokeDate) continue
+        const activeKey = `${symbol}:${latestRevokeDate}`
+        const activeState = existingActive.get(activeKey)
+        const name = heldMap.get(symbol)!
+        const label = hasConfirmedBySymbol.has(symbol)
+          ? '下市與撤銷字樣並存、無法判定（維持擋買、已暫停自動賣出，請人工確認）'
+          : '下市與撤銷字樣並存、無法判定（維持擋買、不自動賣出，請人工確認）'
+        let subjectText = activeState?.title ?? ''
+        if (activeState?.lineageJson) {
+          try {
+            const parsed = JSON.parse(activeState.lineageJson) as { subject?: unknown }
+            if (typeof parsed?.subject === 'string' && parsed.subject) subjectText = parsed.subject
+          } catch {
+            // fallback to title
+          }
+        }
+        await notifyDelistingEventOnce(env, {
+          symbol,
+          name,
+          eventType: 'ambiguous_or_excluded',
+          tradeDate,
+          ttlSeconds: DELISTING_NOTIFY_TTL_SECONDS,
+          level: 'warn',
+          message: `ℹ️ [下市相關公告提醒] ${name}(${symbol}) 歸類為「${label}」，系統不會自動賣出，請人工確認。公告日 ${latestRevokeDate}，主旨：${subjectText.slice(0, 140)}`,
+          meta: {
+            announcement_date: latestRevokeDate,
+            termination_date: null,
+            classification: 'ambiguous_notify_only',
+            classification_reason: DELISTING_REVOKE_AMBIGUOUS_REASON,
+          },
+        })
+      }
+    }
+
+    return {
+      ok: true,
+      confirmedCount: confirmed.length,
+      excludedTransferCount: excludedTransfers.length,
+      excludedRenameCount: excludedRenames.length,
+      ambiguousCount: ambiguous.length,
+    }
+  } catch (error) {
+    const errorMsg = (error instanceof Error ? error.message : String(error)).slice(0, 240)
+    console.error(`[TradingRestrictions] delisting announcements refresh failed for ${tradeDate}: ${errorMsg}`)
+    const statusPayload: DelistingRefreshStatus = {
+      status: 'error',
+      trade_date: tradeDate,
+      checked_at: nowIso,
+      last_success_at: prior?.last_success_at ?? (prior?.status === 'success' ? prior.checked_at : null),
+      last_success_date: prior?.last_success_date ?? (prior?.status === 'success' ? prior.trade_date : null),
+      error: errorMsg,
+    }
+    await env.KV?.put(DELISTING_REFRESH_STATUS_KEY, JSON.stringify(statusPayload), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS }).catch(() => undefined)
+    await notifyDelistingSourceFailureOnce(env, tradeDate, errorMsg)
+    await recordPaperExecutionEvent(env, {
+      tradeDate,
+      eventType: 'paper_order',
+      status: 'warning',
+      reason: 'delisting_source_refresh_failed',
+      source: 'delisting_auto_sell_v1',
+      detail: { trade_date: tradeDate, error: errorMsg, fail_open: true },
+    }).catch(() => undefined)
+    return {
+      ok: false,
+      confirmedCount: 0,
+      excludedTransferCount: 0,
+      excludedRenameCount: 0,
+      ambiguousCount: 0,
+      error: errorMsg,
+    }
+  }
+}
+
+/**
+ * Refresh FinLab delisting announcements if not yet succeeded today (with 5-min failure backoff).
+ * Skips silently in private replay scopes or when controller URL is unconfigured.
+ */
+export async function refreshDelistingAnnouncementsIfStale(
+  env: Bindings,
+  tradeDate: string,
+  options?: DelistingFetchOptions,
+): Promise<DelistingRefreshResult> {
+  if (scopedPaperAccountId() !== null) {
+    return { ok: true, skipped: true, confirmedCount: 0, excludedTransferCount: 0, excludedRenameCount: 0, ambiguousCount: 0 }
+  }
+  const controllerUrl = options?.controllerUrl ?? env?.ML_CONTROLLER_URL
+  if (!controllerUrl || !env?.KV) {
+    return { ok: true, skipped: true, confirmedCount: 0, excludedTransferCount: 0, excludedRenameCount: 0, ambiguousCount: 0 }
+  }
+  const nowMs = paperExecutionNow()
+  const status = await env.KV.get(DELISTING_REFRESH_STATUS_KEY, 'json').catch(() => null) as DelistingRefreshStatus | null
+  if (status?.status === 'success' && status.trade_date === tradeDate) {
+    return {
+      ok: true,
+      skipped: true,
+      confirmedCount: Number(status.confirmed_count ?? 0),
+      excludedTransferCount: Number(status.excluded_transfer_count ?? 0),
+      excludedRenameCount: Number(status.excluded_rename_count ?? 0),
+      ambiguousCount: Number(status.ambiguous_count ?? 0),
+    }
+  }
+  if (status?.status === 'error' && status.trade_date === tradeDate && status.checked_at) {
+    const failedAtMs = Date.parse(status.checked_at)
+    if (Number.isFinite(failedAtMs) && nowMs - failedAtMs < DELISTING_SOURCE_FAILURE_BACKOFF_MS) {
+      return { ok: false, skipped: true, confirmedCount: 0, excludedTransferCount: 0, excludedRenameCount: 0, ambiguousCount: 0, error: status.error ?? 'backoff' }
+    }
+  }
+  return refreshDelistingAnnouncements(env, tradeDate, options)
+}
+
+/**
+ * Confirmed notices written by `refreshDelistingAnnouncements`, one decision per symbol. Only that source is
+ * classified, so only it may drive an auto-sell. The latest notice owns the termination date (a delisting can be
+ * postponed or brought forward); the sale stays due from the earliest notice that is still running.
+ * Seeks (source, active) or the symbol key: without the source filter this walks every active attention row each minute.
+ */
+async function readConfirmedDelistings(
+  env: Bindings,
+  tradeDate: string,
+  symbols: readonly string[] | null,
+): Promise<{ active: Map<string, ActiveDelistingRecord>; expired: Map<string, ActiveDelistingRecord> }> {
+  const active = new Map<string, ActiveDelistingRecord>()
+  const expired = new Map<string, ActiveDelistingRecord>()
+  const marketDb = databaseForDataDomain(env, 'market')
+  if (!marketDb || typeof (marketDb as { prepare?: unknown }).prepare !== 'function') return { active, expired }
+  const { results } = await marketDb.prepare(`
+    SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
+      FROM canonical_trading_restrictions
+     WHERE source = ?
+       AND active = 1
+       AND restriction_type = 'delisting'
+       AND (start_date IS NULL OR start_date <= ?)
+       ${symbols ? `AND symbol IN (${symbols.map(() => '?').join(',')})` : ''}
+  `).bind(DELISTING_RESTRICTION_SOURCE, tradeDate, ...(symbols ?? [])).all<{
+    symbol: string | null
+    market_segment: string | null
+    start_date: string | null
+    end_date: string | null
+    source: string | null
+    source_date: string | null
+    title: string | null
+    lineage_json: string | null
+  }>()
+  const notices = new Map<string, ActiveDelistingRecord[]>()
+  const latestAmbiguousRevokeBySymbol = new Map<string, string>()
+  for (const row of results ?? []) {
+    const symbol = cleanSymbol(row.symbol)
+    if (!symbol) continue
+    let lineage: Record<string, unknown> | null = null
+    if (row.lineage_json) {
+      try {
+        const parsed = JSON.parse(row.lineage_json)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          lineage = parsed as Record<string, unknown>
+        }
+      } catch {
+        lineage = null
+      }
+    }
+    const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
+    if (!announcementDate) continue
+    if (lineage?.classification_reason === DELISTING_REVOKE_AMBIGUOUS_REASON) {
+      if (announcementDate > (latestAmbiguousRevokeBySymbol.get(symbol) ?? '')) {
+        latestAmbiguousRevokeBySymbol.set(symbol, announcementDate)
+      }
+      continue
+    }
+    if (lineage?.classification && lineage.classification !== 'confirmed_delisting') continue
+    notices.set(symbol, [...(notices.get(symbol) ?? []), {
+      symbol,
+      announcementDate,
+      terminationDate: normalizeIsoDate(lineage?.termination_date ?? row.end_date),
+      market: normalizeDelistingMarket(lineage?.market ?? row.market_segment),
+      subject: String(lineage?.subject ?? row.title ?? '').trim(),
+      source: String(row.source ?? DELISTING_RESTRICTION_SOURCE),
+    }])
+  }
+  for (const [symbol, rows] of notices) {
+    rows.sort((a, b) => a.announcementDate.localeCompare(b.announcementDate))
+    const latest = rows[rows.length - 1]
+    const latestAmbiguousRevoke = latestAmbiguousRevokeBySymbol.get(symbol)
+    // SA 12/29 (CR r5 必修 3): when the latest notice is ambiguous delisting+revoke,
+    // pause auto-sell while preserving earlier confirmed rows and the buy-block;
+    // resume only once a strictly newer confirmed_delisting arrives.
+    if (latestAmbiguousRevoke && latestAmbiguousRevoke >= latest.announcementDate) continue
+    const effectiveRows = latestAmbiguousRevoke
+      ? rows.filter((row) => row.announcementDate > latestAmbiguousRevoke)
+      : rows
+    if (latest.terminationDate && latest.terminationDate < tradeDate) expired.set(symbol, latest)
+    else {
+      const running = effectiveRows.find((row) => !row.terminationDate || row.terminationDate >= tradeDate)!
+      active.set(symbol, { ...latest, announcementDate: running.announcementDate })
+    }
+  }
+  return { active, expired }
+}
+
+/** Never throws: a failed read alerts once a day and returns an empty map so other holdings still run. */
+export async function loadActiveDelistingAnnouncements(
+  env: Bindings,
+  tradeDate: string,
+): Promise<Map<string, ActiveDelistingRecord>> {
+  try {
+    return (await readConfirmedDelistings(env, tradeDate, null)).active
+  } catch (error) {
+    console.error('[TradingRestrictions] canonical delisting read failed:', error)
+    await notifyDelistingSourceFailureOnce(env, tradeDate, error instanceof Error ? error.message : String(error), 'restriction_read')
+    return new Map()
+  }
+}
+
+/**
+ * SA #2: confirmed delistings of the held symbols whose termination date has passed, so the exit path can stop
+ * daily sell retries and emit a single manual-intervention alert while keeping the holding intact. Never throws.
+ */
+export async function loadExpiredDelistingAnnouncementsForSymbols(
+  env: Bindings,
+  tradeDate: string,
+  symbols: readonly string[],
+): Promise<Map<string, ActiveDelistingRecord>> {
+  const cleanedSymbols = [...new Set(symbols.map((s) => cleanSymbol(s)).filter(Boolean))]
+  if (cleanedSymbols.length === 0) return new Map()
+  try {
+    return (await readConfirmedDelistings(env, tradeDate, cleanedSymbols)).expired
+  } catch (error) {
+    console.warn('[TradingRestrictions] expired delisting read failed:', error)
+    return new Map()
+  }
+}
+
 // ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
 // Shared writers on `market.canonical_trading_restrictions`:
 //   - `worker/src/lib/tradingRestrictions.ts` (955-ng): `reconcileOfficialRestrictions` / `reconcileStatements`
@@ -2260,3 +2993,46 @@ SELECT symbol
    AND shares > 0
  ORDER BY symbol ASC
 `.trim()
+
+export const HELD_PAPER_POSITION_NAMES_PG_SQL = `
+SELECT symbol, name
+  FROM paper.paper_positions
+ WHERE account_id = $1
+   AND shares > 0
+ ORDER BY symbol ASC
+`.trim()
+
+export const ACTIVE_DELISTING_RESTRICTION_STATES_PG_SQL = `
+SELECT symbol, market_segment, start_date, end_date, source_date, title, source_url, lineage_json
+  FROM market.canonical_trading_restrictions
+ WHERE source = $1
+   AND active = 1
+   AND restriction_type = 'delisting'
+ ORDER BY symbol ASC, source_date ASC
+`.trim()
+
+export const CONFIRMED_DELISTINGS_ALL_PG_SQL = `
+SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
+  FROM market.canonical_trading_restrictions
+ WHERE source = $1
+   AND active = 1
+   AND restriction_type = 'delisting'
+   AND (start_date IS NULL OR start_date <= $2)
+ ORDER BY symbol ASC, source_date ASC
+`.trim()
+
+export function buildConfirmedDelistingsBySymbolsPgSql(symbolCount: number): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 3}`).join(',')
+  return `
+    SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
+      FROM market.canonical_trading_restrictions
+     WHERE source = $1
+       AND active = 1
+       AND restriction_type = 'delisting'
+       AND (start_date IS NULL OR start_date <= $2)
+       AND symbol IN (${placeholders})
+     ORDER BY symbol ASC, source_date ASC
+  `.trim()
+}

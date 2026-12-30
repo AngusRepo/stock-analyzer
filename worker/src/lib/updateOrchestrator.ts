@@ -4252,6 +4252,17 @@ export async function fetchWave2Data(
         .catch(() => undefined)
       await alertOfficialRestrictionFailures(env, today, e)
     }
+
+    // Card #1014 (SPEC §B.1/§B.3/§B.6): refresh FinLab delisting announcements into
+    // canonical_trading_restrictions (restriction_type='delisting'). Failure alerts loudly
+    // and preserves existing rows without halting normal evening/trading chains.
+    try {
+      const { refreshDelistingAnnouncements } = await import('./tradingRestrictions')
+      const delistRes = await refreshDelistingAnnouncements(env, today)
+      console.log(`[Wave2] Delisting announcements: ${JSON.stringify(delistRes)}`)
+    } catch (e) {
+      console.error(`[Wave2] Delisting announcements refresh threw unexpectedly: ${e instanceof Error ? e.message : String(e)}`)
+    }
   }
 }
 

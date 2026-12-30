@@ -150,6 +150,10 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "market.trading_restrictions.open_official_halts",
         "market.trading_restrictions.consecutive_attention_by_source",
         "paper.trading_restrictions.held_paper_positions",
+        "paper.trading_restrictions.held_paper_position_names",
+        "market.trading_restrictions.active_delisting_states",
+        "market.trading_restrictions.confirmed_delistings_all",
+        "market.trading_restrictions.confirmed_delistings_symbols_2",
         "market.trading_restrictions.live_canonical_set",
         "market.trading_restrictions.live_canonical_detail",
         "market.trading_restrictions.governance_set_live_current",
@@ -666,6 +670,11 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
              "start_date": "2026-05-29", "end_date": None, "source": "official.twse_notice",
              "source_date": "2026-06-01", "title": "TWSE Notice", "source_url": "https://ex/t",
              "lineage_json": "{}", "active": 1, "created_at": "2026-06-01 08:00:00", "updated_at": "2026-06-01 08:00:00"},
+            {"symbol": "2330", "restriction_type": "delisting", "market_segment": "LISTED",
+             "start_date": "2026-05-29", "end_date": "2026-06-30", "source": "finlab.delisting_announcements",
+             "source_date": "2026-05-29", "title": "delisting:2330:test", "source_url": "https://ex/d",
+             "lineage_json": '{"classification":"confirmed_delisting","announcement_date":"2026-05-29","termination_date":"2026-06-30"}',
+             "active": 1, "created_at": "2026-05-29 08:00:00", "updated_at": "2026-05-29 08:00:00"},
         ])
         cls._seed("market", "stock_trading_restrictions", [
             {"id": 1, "symbol": "2317", "restriction_type": "Disposition", "source": "governance",
@@ -1233,6 +1242,10 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
         self._run_catalog_case("market.trading_restrictions.open_official_halts")
         self._run_catalog_case("market.trading_restrictions.consecutive_attention_by_source", ["official.tpex_notice", "2026-05-25", "2026-06-05"])
         self._run_catalog_case("paper.trading_restrictions.held_paper_positions", [1])
+        self._run_catalog_case("paper.trading_restrictions.held_paper_position_names", [1], ordered=False)
+        self._run_catalog_case("market.trading_restrictions.active_delisting_states", ["finlab.delisting_announcements"], ordered=False)
+        self._run_catalog_case("market.trading_restrictions.confirmed_delistings_all", ["finlab.delisting_announcements", "2026-06-01"], ordered=False)
+        self._run_catalog_case("market.trading_restrictions.confirmed_delistings_symbols_2", ["finlab.delisting_announcements", "2026-06-01", "2330", "2317"], ordered=False)
         self._run_catalog_case("market.trading_restrictions.live_canonical_set", ["2026-06-01", "2026-05-25"])
         self._run_catalog_case("market.trading_restrictions.live_canonical_detail", ["2026-06-01", "2026-05-25"], ordered=False)
         self._run_catalog_case("market.trading_restrictions.governance_set_live_current", ["2026-06-01", "2026-06-01"])

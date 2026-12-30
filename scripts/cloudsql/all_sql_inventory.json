@@ -11,17 +11,17 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3363,
-    "total_reads": 2397,
+    "total_statements": 3366,
+    "total_reads": 2400,
     "total_writes": 966,
     "total_files": 558,
-    "machine_translatable_yes": 2365,
-    "machine_translatable_no": 998,
+    "machine_translatable_yes": 2367,
+    "machine_translatable_no": 999,
     "pg_native_migrated_verified": 84,
     "pg_native_offline_tool_exempt": 1,
     "pg_native_local_sqlite_exempt": 17,
     "pg_native_design_change_required": 1,
-    "pg_native_pending": 3260,
+    "pg_native_pending": 3263,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -47,19 +47,19 @@
         "writes_missing_lock": 3
       },
       "market": {
-        "total": 577,
-        "reads": 471,
+        "total": 579,
+        "reads": 473,
         "writes": 106,
         "files": 149,
-        "machine_translatable_yes": 389,
-        "machine_translatable_no": 188,
-        "reads_translatable_yes": 307,
+        "machine_translatable_yes": 390,
+        "machine_translatable_no": 189,
+        "reads_translatable_yes": 308,
         "writes_translatable_yes": 82,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 577,
+        "pg_native_pending": 579,
         "writes_requiring_lock": 14,
         "writes_missing_lock": 5
       },
@@ -98,19 +98,19 @@
         "writes_missing_lock": 1
       },
       "paper": {
-        "total": 451,
-        "reads": 319,
+        "total": 452,
+        "reads": 320,
         "writes": 132,
         "files": 115,
-        "machine_translatable_yes": 388,
+        "machine_translatable_yes": 389,
         "machine_translatable_no": 63,
-        "reads_translatable_yes": 285,
+        "reads_translatable_yes": 286,
         "writes_translatable_yes": 103,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 9,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 442,
+        "pg_native_pending": 443,
         "writes_requiring_lock": 25,
         "writes_missing_lock": 0
       },
@@ -201,7 +201,7 @@
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 740,
+      "dynamic_sql_template": 741,
       "sqlite_system_meta": 65,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
@@ -40573,6 +40573,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "market:read:23ff4ae149c2d2ef",
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "function": "loadActiveDelistingRestrictionStates",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_trading_restrictions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "market:read:2e0ebd504428c330",
       "file": "worker/src/lib/tradingRestrictions.ts",
       "function": "loadCanonicalRestrictions",
@@ -40607,6 +40629,28 @@
       "verb": "SELECT",
       "tables": [
         "stock_trading_restrictions"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:24051b5c9e1fc84c",
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "function": "readConfirmedDelistings",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_trading_restrictions"
       ],
       "dynamic": true,
       "machine_translatable": "no",
@@ -71904,6 +71948,28 @@
       "statement_key": "paper:read:c51ebe8363dbddee",
       "file": "worker/src/lib/tradingRestrictions.ts",
       "function": "buildConsecutiveAttentionBySymbolsSql",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:db859e95bab62bab",
+      "file": "worker/src/lib/tradingRestrictions.ts",
+      "function": "readHeldPositionNames",
       "runtime": "worker",
       "domain": "paper",
       "domains": [

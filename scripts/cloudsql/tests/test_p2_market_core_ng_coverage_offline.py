@@ -237,10 +237,10 @@ class TestP2MarketCoreBatchNgCoverageAndGuardsOffline(unittest.TestCase):
         extra = sorted(accounted - self.inventory_ng_keys)
         self.assertEqual(missing, [], f"Unaccounted Batch 955-ng inventory keys: {missing}")
         self.assertEqual(extra, [], f"Extra/stale Batch 955-ng keys: {extra}")
-        self.assertEqual(len(self.inventory_ng_keys), 181)
-        self.assertEqual(len(cat_keys), 170)
+        self.assertEqual(len(self.inventory_ng_keys), 184)
+        self.assertEqual(len(cat_keys), 173)
         self.assertEqual(len(exempt_keys), 11)
-        self.assertEqual(len(self.catalog), 189)
+        self.assertEqual(len(self.catalog), 193)
 
     def test_02_100_percent_live_parity_coverage_declared_and_invoked(self) -> None:
         cat_ids = set(self.catalog.keys())

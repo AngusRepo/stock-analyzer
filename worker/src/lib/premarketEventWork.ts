@@ -1,6 +1,7 @@
 import { dailyPlanOwner } from './paperDailyPlanRuntime'
 import { singlePlanContext,dispatchSinglePlan,finalizeSinglePlan } from './premarketSinglePlan'
 import { ensurePaperCorporateSource } from './paperCorporateSource'
+import { refreshDelistingAnnouncementsIfStale } from './tradingRestrictions'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { fetchAndStoreUSLeading, isReadyUSSignal } from './usLeading'
@@ -39,7 +40,7 @@ async function recordNoEntryPendingRun(env: Bindings, date: string, input: Recor
 
 const defaultDependencies = {
   readPremarketNoEntryDay,recordNoEntryPendingRun,
-  singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,
+  singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,refreshDelistingAnnouncementsIfStale,
   contextIdentity, fetchAndStoreUSLeading, runDailyNewsAnalysis, getPrevTradingDay,
   recoverPaperMorningSetup, loadPendingBuySnapshot,
   setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks,
@@ -137,6 +138,9 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
     if (stage === 'setup') {
       const warmup = await deps.warmup(env)
       await guard()
+      // Card #1014 (SPEC §B.1/§B.6): best-effort premarket refresh of FinLab delisting announcements;
+      // failure alerts inside refreshDelistingAnnouncements and never blocks premarket setup.
+      await deps.refreshDelistingAnnouncementsIfStale(env, date).catch(() => undefined)
       if(dailyPlanOwner(env)) {
         await deps.ensurePaperCorporateSource(env,date); await deps.settle(env)
         return {next:'allocate',followups:['market-health'],receipt:{...input,warmup}}

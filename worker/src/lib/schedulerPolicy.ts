@@ -848,3 +848,17 @@ export async function getNextRunApproxWithPolicy(input: {
 
   return 'N/A'
 }
+
+// ============================================================================
+// Card #955 Item B (955-wait) — Additive PG-Native SQL Constants (D1 untouched)
+// ============================================================================
+
+export const SCHEDULER_POLICY_NEXT_TW_TRADING_DATE_SESSION_PG_SQL = `
+SELECT 1 AS present
+  FROM market.canonical_market_daily
+ WHERE stock_id = '0050'
+   AND source = 'finlab.price'
+   AND sv_compat.sqlite_date(date) = sv_compat.sqlite_date($1)
+ ORDER BY date ASC
+ LIMIT 1
+`.trim()

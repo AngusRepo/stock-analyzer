@@ -530,6 +530,15 @@ def set_process_pg_pool(pool: PgConnectionPool | None) -> None:
         prev.close_all()
 
 
+def close_process_pg_pool_if_initialized() -> None:
+    """Close the per-process PG pool ONLY if one was previously created (zero PG side effects in D1 mode)."""
+    pid = os.getpid()
+    with _POOL_LOCK:
+        pool = _POOLS_BY_PID.pop(pid, None)
+    if pool is not None:
+        pool.close_all()
+
+
 # ─── Type & Return Fidelity (SPEC §2 Table, All 11 Rules) ─────────────────────
 
 def _classify_pg_error_code(exc: BaseException) -> str:
@@ -980,12 +989,13 @@ def _cached_http_kv_reader() -> Callable[[str], str | None]:
 
 
 def _is_strict_enabled() -> bool:
+    env_strict = parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
     with _STRICT_LOCK:
         if _STRICT_OVERRIDE is not None:
             return _STRICT_OVERRIDE
         if _CACHED_STRICT_MODE is not None:
-            return _CACHED_STRICT_MODE
-    return parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
+            return env_strict or _CACHED_STRICT_MODE
+    return env_strict
 
 
 def _record_scope_missing(entry: str, domain: str) -> None:
@@ -1037,9 +1047,10 @@ def freeze_controller_db_routing(
         strict = override
     elif reader is not None:
         try:
-            strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
+            kv_strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
             with _STRICT_LOCK:
-                _CACHED_STRICT_MODE = strict
+                _CACHED_STRICT_MODE = kv_strict
+            strict = kv_strict or _pg_marker_deployed()
         except Exception:
             strict = _is_strict_enabled()
     else:

@@ -36,16 +36,19 @@ def _image_files() -> dict[str, str]:
     return copied
 
 
-def _imports(path: Path) -> tuple[set[str], set[str]]:
-    """Return (services modules, other top-level modules) imported anywhere in the file."""
+def _imports(path: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return (services modules, pg_mirror modules, other top-level modules) imported anywhere in the file."""
     services: set[str] = set()
+    pg_mirror: set[str] = set()
     others: set[str] = set()
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("services."):
                     services.add(alias.name.split(".")[1])
-                elif alias.name != "services":
+                elif alias.name.startswith("pg_mirror."):
+                    pg_mirror.add(alias.name.split(".")[1])
+                elif alias.name not in {"services", "pg_mirror"}:
                     others.add(alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.level:
             raise AssertionError(f"{path}: relative import is not resolved by the image closure check")
@@ -58,32 +61,46 @@ def _imports(path: Path) -> tuple[set[str], set[str]]:
                 services.update(alias.name for alias in node.names)
             elif node.module.startswith("services."):
                 services.add(node.module.split(".")[1])
+            elif node.module == "pg_mirror":
+                pg_mirror.update(alias.name for alias in node.names)
+            elif node.module.startswith("pg_mirror."):
+                pg_mirror.add(node.module.split(".")[1])
             elif node.module != "__future__":
                 others.add(node.module.split(".")[0])
-    return services, others
+    return services, pg_mirror, others
 
 
-def _closure() -> tuple[set[str], set[str]]:
-    seen: set[str] = set()
+def _closure() -> tuple[set[str], set[str], set[str]]:
+    seen_services: set[str] = set()
+    seen_pg_mirror: set[str] = set()
     third_party: set[str] = set()
     pending = [ENTRYPOINT, CONTROLLER / "services" / "__init__.py"]
     while pending:
-        services, others = _imports(pending.pop())
+        services, pg_mirror, others = _imports(pending.pop())
         third_party |= {name for name in others if name not in sys.stdlib_module_names}
-        for name in services - seen:
-            seen.add(name)
+        for name in services - seen_services:
+            seen_services.add(name)
             source = CONTROLLER / "services" / f"{name}.py"
             assert source.is_file(), f"services.{name} imported by the gateway does not exist"
             pending.append(source)
-    return seen, third_party
+        for name in pg_mirror - seen_pg_mirror:
+            seen_pg_mirror.add(name)
+            source = CONTROLLER / "pg_mirror" / f"{name}.py"
+            assert source.is_file(), f"pg_mirror.{name} imported by the gateway does not exist"
+            pending.append(source)
+    return seen_services, seen_pg_mirror, third_party
 
 
 def test_gateway_image_copies_every_reachable_services_module() -> None:
     copied = _image_files()
-    services, _ = _closure()
+    services, pg_mirror, _ = _closure()
     assert "execution_gateway_app.py" in copied
     assert "services/__init__.py" in copied
     missing = sorted(f"services/{name}.py" for name in services if f"services/{name}.py" not in copied)
+    if pg_mirror:
+        if "pg_mirror/__init__.py" not in copied:
+            missing.append("pg_mirror/__init__.py")
+        missing.extend(sorted(f"pg_mirror/{name}.py" for name in pg_mirror if f"pg_mirror/{name}.py" not in copied))
     assert missing == [], f"Dockerfile.execution-gateway must COPY {missing}"
 
 
@@ -93,7 +110,7 @@ def test_gateway_third_party_imports_are_pinned_in_gateway_requirements() -> Non
         for line in REQUIREMENTS.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
-    _, third_party = _closure()
+    _, _, third_party = _closure()
     assert sorted(third_party - pinned) == []
 
 
@@ -276,8 +293,9 @@ def test_shioaji_images_have_closed_local_files_and_no_d1_or_pg_imports(tmp_path
         # FastAPI pulls in pydantic as a core dependency in shioaji-research.
         allowed_transitive = {"pydantic"} if "fastapi" in pinned else set()
         for py_file in copied_py:
-            services, others = _imports(py_file)
+            services, pg_mirror, others = _imports(py_file)
             assert services == set(), f"{service_dir}/{py_file.name} unexpectedly imports services.*: {services}"
+            assert pg_mirror == set(), f"{service_dir}/{py_file.name} unexpectedly imports pg_mirror.*: {pg_mirror}"
             third_party = {name for name in others if name not in sys.stdlib_module_names}
             assert "psycopg" not in third_party, f"{service_dir} should not import psycopg"
             missing_reqs = sorted(third_party - pinned - allowed_transitive)

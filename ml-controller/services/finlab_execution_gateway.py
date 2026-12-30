@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
+from services.broker_execution_contract import format_safe_exception_summary
 from services.broker_execution_repository import BrokerExecutionRepository
 from services.pg_native_routing import (
     DomainRoutingConfigError,
@@ -69,10 +70,12 @@ class PersistentFinlabExecutionGateway:
         *,
         env: Mapping[str, str] | None = None,
         account_factory: Callable[[], Any] | None = None,
+        routing_freezer: Callable[[], Any] | None = None,
     ) -> None:
         self.repository = repository
         self.env = env or os.environ
         self.account_factory = account_factory
+        self._routing_freezer = routing_freezer
         self._account: Any | None = None
         self._lock = threading.RLock()
         self._started = False
@@ -194,7 +197,11 @@ class PersistentFinlabExecutionGateway:
         last_exc: DomainRoutingConfigError | None = None
         for attempt in range(max(1, attempts)):
             try:
-                routing = freeze_flow_routing(["execution"])
+                routing = (
+                    self._routing_freezer()
+                    if self._routing_freezer is not None
+                    else freeze_flow_routing(["execution"])
+                )
                 if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
                     self._unhealthy_reason = None
                 return routing
@@ -249,9 +256,12 @@ class PersistentFinlabExecutionGateway:
                     self.repository.record_broker_event(event_type, payload, source=source)
                 if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
                     self._unhealthy_reason = None
-            except Exception:
+            except Exception as exc:
                 self._unhealthy_reason = "broker_event_persistence_failed"
-                logger.exception("[ExecutionGateway] callback persistence failed")
+                logger.error(
+                    "[ExecutionGateway] callback persistence failed %s",
+                    format_safe_exception_summary(exc),
+                )
             finally:
                 self._events.task_done()
 
@@ -263,10 +273,13 @@ class PersistentFinlabExecutionGateway:
                     # F2 + F5 (Card #953 CR r2/r3): Retry transient KV reads during reconcile;
                     # use distinct auto-clearing reason instead of latching permanent failure.
                     routing = self._freeze_flow_routing_with_retry()
-                except DomainRoutingConfigError:
+                except DomainRoutingConfigError as exc:
                     if self._unhealthy_reason is None:
                         self._unhealthy_reason = TRANSIENT_ROUTING_UNAVAILABLE_REASON
-                    logger.warning("[ExecutionGateway] transient routing config read failure during reconcile; will retry")
+                    logger.warning(
+                        "[ExecutionGateway] transient routing config read failure during reconcile %s",
+                        format_safe_exception_summary(exc),
+                    )
                     continue
                 with flow_routing_scope(routing):
                     if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
@@ -276,15 +289,20 @@ class PersistentFinlabExecutionGateway:
                         or self._unhealthy_reason in {
                             "broker_fill_lot_type_unrecognized",
                             "broker_trade_cache_degraded",
+                            "broker_event_persistence_failed",
+                            "broker_reconciliation_failed",
                             TRANSIENT_ROUTING_UNAVAILABLE_REASON,
                         }
                         or self._trade_cache_degraded()
                     ):
                         # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
                         self.reconcile_once()
-            except Exception:
+            except Exception as exc:
                 self._unhealthy_reason = "broker_reconciliation_failed"
-                logger.exception("[ExecutionGateway] reconciliation failed")
+                logger.error(
+                    "[ExecutionGateway] reconciliation failed %s",
+                    format_safe_exception_summary(exc),
+                )
 
     def _connect_account(self) -> Any:
         account = self._load_account_factory()()
@@ -300,12 +318,18 @@ class PersistentFinlabExecutionGateway:
             if previous is not None:
                 try:
                     previous.disconnect_realtime()
-                except Exception:
-                    logger.warning("[ExecutionGateway] disconnect during recovery failed", exc_info=True)
+                except Exception as exc:
+                    logger.warning(
+                        "[ExecutionGateway] disconnect during recovery failed %s",
+                        format_safe_exception_summary(exc),
+                    )
                 try:
                     previous.api.logout()
-                except Exception:
-                    logger.warning("[ExecutionGateway] logout during recovery failed", exc_info=True)
+                except Exception as exc:
+                    logger.warning(
+                        "[ExecutionGateway] logout during recovery failed %s",
+                        format_safe_exception_summary(exc),
+                    )
             self._account = self._connect_account()
             self._connected = True
             self._unhealthy_reason = None
@@ -488,6 +512,7 @@ class PersistentFinlabExecutionGateway:
             elif self._unhealthy_reason and (
                 self._unhealthy_reason.startswith("broker_connection:")
                 or self._unhealthy_reason == "broker_reconciliation_failed"
+                or self._unhealthy_reason == "broker_event_persistence_failed"
                 or self._unhealthy_reason == "broker_fill_lot_type_unrecognized"
                 or self._unhealthy_reason == "broker_trade_cache_degraded"
                 or self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON
@@ -502,12 +527,18 @@ class PersistentFinlabExecutionGateway:
             if self._account is not None:
                 try:
                     self._account.disconnect_realtime()
-                except Exception:
-                    logger.exception("[ExecutionGateway] disconnect realtime failed")
+                except Exception as exc:
+                    logger.error(
+                        "[ExecutionGateway] disconnect realtime failed %s",
+                        format_safe_exception_summary(exc),
+                    )
                 try:
                     self._account.api.logout()
-                except Exception:
-                    logger.exception("[ExecutionGateway] logout failed")
+                except Exception as exc:
+                    logger.error(
+                        "[ExecutionGateway] logout failed %s",
+                        format_safe_exception_summary(exc),
+                    )
             self._account = None
             self._started = False
             self._connected = False

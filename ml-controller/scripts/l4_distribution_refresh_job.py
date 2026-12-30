@@ -167,11 +167,22 @@ def prepare_anchor(manifest, bucket, parent, identity, as_of, cadence, source, r
     stored=persist_candidate(candidate,bucket=bucket)
     return stored, candidate, receipt
 
+def _lazy_job_pg_connect():
+    from pg_mirror import connect as _pg_connect
+
+    return _pg_connect.connect()
+
+
 def main() -> None:
     from pg_mirror.hook import install as install_pg_mirror_hook
+    from services.pg_d1_adapter import controller_db_routing_scope, register_default_pg_connect_fn
 
     install_pg_mirror_hook(source="controller:l4-distribution-refresh")
-    print(json.dumps(execute(as_of=os.environ['L4_REFRESH_DATE'],cadence=os.environ['L4_REFRESH_CADENCE'],target_l3_artifact_id=os.environ.get('L4_PARENT_ARTIFACT_ID'),strategy_role=os.environ['L4_STRATEGY_ROLE'],model_family=os.environ.get('L4_MODEL_FAMILY')),sort_keys=True))
+    register_default_pg_connect_fn(_lazy_job_pg_connect)
+    # Card #1057 #3: freeze DB routing ONCE at job start so mid-run KV switches
+    # never split reads/writes across D1 and PG.
+    with controller_db_routing_scope("job:l4-distribution-refresh"):
+        print(json.dumps(execute(as_of=os.environ['L4_REFRESH_DATE'],cadence=os.environ['L4_REFRESH_CADENCE'],target_l3_artifact_id=os.environ.get('L4_PARENT_ARTIFACT_ID'),strategy_role=os.environ['L4_STRATEGY_ROLE'],model_family=os.environ.get('L4_MODEL_FAMILY')),sort_keys=True))
 
 
 if __name__=='__main__':

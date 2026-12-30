@@ -33,6 +33,139 @@ METADATA_TOKEN_URL = (
 )
 _ROLE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _IAM_USER_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,128}$")
+_PG_DURATION_RE = re.compile(r"^\s*(\d+)\s*(ms|s|min|h|d)?\s*$", re.IGNORECASE)
+_PG_DURATION_UNIT_MS: dict[str, int] = {
+    "ms": 1,
+    "s": 1_000,
+    "min": 60_000,
+    "h": 3_600_000,
+    "d": 86_400_000,
+}
+
+# Single-source role session settings applied immediately after `SET ROLE` (PR #1024 / Card #1053 + Card #1057).
+# PostgreSQL only applies `ALTER ROLE ... SET ...` for the login role at session startup,
+# NOT when switching roles via `SET ROLE`. Values match `scripts/cloudsql/roles.sql`,
+# `scripts/cloudsql/roles_w4.sql`, `scripts/cloudsql/grants_stage1.sql`, and
+# `scripts/cloudsql/grants_execution_gateway.sql`.
+ROLE_SESSION_SETTINGS: dict[str, dict[str, str]] = {
+    "sv_controller": {
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "search_path": "learning, sv_mirror",
+    },
+    "sv_gateway": {
+        "statement_timeout": "5s",
+        "lock_timeout": "2s",
+        "idle_in_transaction_session_timeout": "15s",
+        "search_path": "execution, sv_compat, pg_catalog",
+    },
+}
+
+
+def _parse_pg_duration_ms(raw: Any) -> int | None:
+    """Parse PostgreSQL canonicalized duration strings (e.g. '120s', '2min', '10000ms', '0')."""
+    if not isinstance(raw, str):
+        return None
+    m = _PG_DURATION_RE.fullmatch(raw)
+    if not m:
+        return None
+    qty = int(m.group(1))
+    unit = (m.group(2) or "ms").lower()
+    return qty * _PG_DURATION_UNIT_MS[unit]
+
+
+def _normalize_search_path(raw: Any) -> tuple[str, ...] | None:
+    if not isinstance(raw, str):
+        return None
+    parts = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+            cleaned = cleaned[1:-1]
+        if cleaned:
+            parts.append(cleaned)
+    return tuple(parts) if parts else None
+
+
+def apply_role_session_settings(
+    cur: Any,
+    role: str,
+    *,
+    settings_override: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Apply and verify session-level settings for `role` in ONE round-trip after `SET ROLE`.
+
+    Uses `SELECT set_config(..., false), ...` so applying and reading back costs at most
+    one round-trip per new connection. Raises `PgMirrorConnectError("session_settings_not_applied")`
+    if any readback value does not match the expected setting.
+    """
+    expected = settings_override if settings_override is not None else ROLE_SESSION_SETTINGS.get(role)
+    if not expected:
+        return {}
+
+    exp_st = expected["statement_timeout"]
+    exp_lt = expected["lock_timeout"]
+    exp_sp = expected["search_path"]
+    exp_idle = expected.get("idle_in_transaction_session_timeout")
+
+    if exp_idle is not None:
+        cur.execute(
+            "SELECT set_config('statement_timeout', %s, false), "
+            "set_config('lock_timeout', %s, false), "
+            "set_config('search_path', %s, false), "
+            "set_config('idle_in_transaction_session_timeout', %s, false)",
+            (exp_st, exp_lt, exp_sp, exp_idle),
+        )
+        row = cur.fetchone()
+        if not row or len(row) != 4:
+            raise PgMirrorConnectError("session_settings_not_applied")
+        act_st, act_lt, act_sp, act_idle = row[0], row[1], row[2], row[3]
+    else:
+        cur.execute(
+            "SELECT set_config('statement_timeout', %s, false), "
+            "set_config('lock_timeout', %s, false), "
+            "set_config('search_path', %s, false)",
+            (exp_st, exp_lt, exp_sp),
+        )
+        row = cur.fetchone()
+        if not row or len(row) != 3:
+            raise PgMirrorConnectError("session_settings_not_applied")
+        act_st, act_lt, act_sp, act_idle = row[0], row[1], row[2], None
+
+    exp_st_ms = _parse_pg_duration_ms(exp_st)
+    act_st_ms = _parse_pg_duration_ms(act_st)
+    exp_lt_ms = _parse_pg_duration_ms(exp_lt)
+    act_lt_ms = _parse_pg_duration_ms(act_lt)
+    exp_sp_norm = _normalize_search_path(exp_sp)
+    act_sp_norm = _normalize_search_path(act_sp)
+
+    if (
+        exp_st_ms is None
+        or act_st_ms is None
+        or exp_st_ms <= 0
+        or act_st_ms != exp_st_ms
+        or exp_lt_ms is None
+        or act_lt_ms is None
+        or exp_lt_ms <= 0
+        or act_lt_ms != exp_lt_ms
+        or exp_sp_norm is None
+        or act_sp_norm != exp_sp_norm
+    ):
+        raise PgMirrorConnectError("session_settings_not_applied")
+
+    applied: dict[str, str] = {
+        "statement_timeout": str(act_st),
+        "lock_timeout": str(act_lt),
+        "search_path": str(act_sp),
+    }
+    if exp_idle is not None:
+        exp_idle_ms = _parse_pg_duration_ms(exp_idle)
+        act_idle_ms = _parse_pg_duration_ms(act_idle)
+        if exp_idle_ms is None or act_idle_ms is None or exp_idle_ms <= 0 or act_idle_ms != exp_idle_ms:
+            raise PgMirrorConnectError("session_settings_not_applied")
+        applied["idle_in_transaction_session_timeout"] = str(act_idle)
+
+    return applied
 
 
 class PgMirrorConnectError(RuntimeError):
@@ -269,6 +402,7 @@ def connect(
                 current = row[0] if row else None
                 if current != set_role:
                     cur.execute(f'SET ROLE "{set_role}"')
+                    apply_role_session_settings(cur, set_role)
             conn.commit()
         return conn
     except PgMirrorConnectError:

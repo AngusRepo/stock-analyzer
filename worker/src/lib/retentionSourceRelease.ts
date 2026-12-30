@@ -1,15 +1,28 @@
 import { assertReplayReleaseProjection, assertSavedReplayRelease, replayReleaseStatements } from './retentionS12ReplayRelease'
 import type { ReplayReleaseProjection } from './retentionS12ReplayProjection'
-import { buildExactRetentionDelete } from './retentionExactRows'
-import { predictionColdStatsStatement } from './retentionPredictionColdStats'
+import {
+  PG_RETENTION_KEY_COLUMN_BY_TABLE,
+  buildExactRetentionDelete,
+  qualifySimplePgTableRef,
+  resolvePgEligibilityPredicate,
+} from './retentionExactRows'
+import { PREDICTION_COLD_STATS_UPSERT_PG_SQL, predictionColdStatsStatement } from './retentionPredictionColdStats'
 import type { RetentionArchiveSource } from './retentionArchiveOnly'
 import {
   isLearningReleasedFloorDataset,
   isMarketReleasedFloorDataset,
   raiseMarketReleasedDateFloorStatement,
   raiseReleasedDateFloorStatement,
+  releasedFloorMarkerDataset,
+  releasedFloorMarkerPrefix,
 } from './learningReleasedDateFloor'
 import { markRowImageStatement } from './learningMirrorRecorder'
+import { pgExecutorForDatabase } from './pgD1Adapter'
+import {
+  assertRetentionHandleAllowedForScope,
+  verifyRetentionOwnerBeforeTransaction,
+  type RetentionOwnerContext,
+} from './retentionOwnerGuard'
 
 export function sourceReleaseTable(domain: string): string {
   if (!['market', 'learning', 'execution', 'ops', 'research', 'paper', 'core'].includes(domain))
@@ -54,8 +67,26 @@ function metaShadowColdStatsStatement(db: D1Database, rows: Record<string, unkno
   })
 }
 
-export async function releaseArchivedRows(db: D1Database, source: RetentionArchiveSource,
-  cutoffDate: string, rows: Record<string, unknown>[], artifact: { artifact_id: string; checksum: string }, projection?: ReplayReleaseProjection): Promise<number> {
+export async function releaseArchivedRows(
+  db: D1Database,
+  source: RetentionArchiveSource,
+  cutoffDate: string,
+  rows: Record<string, unknown>[],
+  artifact: { artifact_id: string; checksum: string },
+  projection?: ReplayReleaseProjection,
+  ownerContext?: RetentionOwnerContext,
+): Promise<number> {
+  // G6 single-owner check — SPEC v2 §5: re-read live KV BEFORE entering the delete transaction;
+  // abort with `retention_owner_changed`, `retention_d1_owner_retired`, or `retention_pg_owner_not_active`.
+  if (ownerContext) {
+    await verifyRetentionOwnerBeforeTransaction(db, ownerContext)
+  } else {
+    assertRetentionHandleAllowedForScope(db, source.sourceDomain)
+  }
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    return releaseArchivedRowsPg(pg, source, cutoffDate, rows, artifact)
+  }
   const compact = source.sourceDomain === 'learning' && source.datasetId === 's12_replay_trade_outcomes'
     ? await assertReplayReleaseProjection(rows, artifact, projection) : null
   const table = sourceReleaseTable(source.sourceDomain)
@@ -742,4 +773,90 @@ export function buildRetentionSourceReleasePlanPg(
     floorGuardShareSql,
     raiseFloorSql,
   }
+}
+
+async function releaseArchivedRowsPg(
+  pg: NonNullable<ReturnType<typeof pgExecutorForDatabase>>,
+  source: RetentionArchiveSource,
+  cutoffDate: string,
+  rows: Record<string, unknown>[],
+  artifact: { artifact_id: string; checksum: string },
+): Promise<number> {
+  // PG mode: execute the PR-A fixed-order atomic PG transaction directly (markRowImageStatement OFF!).
+  const plan = buildRetentionSourceReleasePlanPg(source, rows, {
+    ...(source.sourceDomain === 'learning' && source.datasetId === 'predictions'
+      ? { pgColdStatsSql: PREDICTION_COLD_STATS_UPSERT_PG_SQL }
+      : {}),
+  })
+  if (typeof pg.transaction !== 'function') {
+    throw new Error('retention_source_release_pg_transaction_unavailable')
+  }
+  return pg.transaction(async (tx) => {
+    await tx.execute(plan.lockTimeoutSql, [])
+    await tx.query(plan.advisoryLockSql, plan.advisoryLockParams)
+    const existingRes = await tx.query<{ checksum: string; dataset_id: string; row_count: number }>(
+      plan.selectReceiptSql,
+      [artifact.artifact_id],
+    )
+    const saved = existingRes.rows[0] ?? null
+    if (saved) {
+      if (
+        saved.checksum !== artifact.checksum
+        || saved.dataset_id !== source.datasetId
+        || Number(saved.row_count) !== rows.length
+      ) {
+        throw new Error('retention_source_release_identity_conflict')
+      }
+      return Number(saved.row_count)
+    }
+    if (plan.tableLockSql) {
+      await tx.execute(plan.tableLockSql, [])
+    }
+    await tx.query(plan.rowLockSql, [plan.rowsJson])
+    const verifyRes = await tx.query<{ expected_count: number; matched_count: number }>(
+      plan.verifySql,
+      [plan.rowsJson, cutoffDate],
+    )
+    const verifyRow = verifyRes.rows[0]
+    if (
+      !verifyRow
+      || Number(verifyRow.expected_count) !== rows.length
+      || Number(verifyRow.matched_count) !== rows.length
+    ) {
+      throw new Error('retention_source_release_count_mismatch')
+    }
+    if (plan.coldStatsSql && plan.coldStatsRowidsJson) {
+      await tx.execute(plan.coldStatsSql, [plan.coldStatsRowidsJson])
+    }
+    const delRes = await tx.execute(plan.atomicDeleteAndReceiptSql, [
+      plan.rowsJson,
+      cutoffDate,
+      artifact.artifact_id,
+      artifact.checksum,
+      source.datasetId,
+      rows.length,
+    ])
+    const receiptRow = delRes.rows?.[0] as { row_count?: number } | undefined
+    if (!receiptRow || Number(receiptRow.row_count) !== rows.length) {
+      throw new Error('retention_source_release_count_mismatch')
+    }
+    if (plan.floorLockSql && plan.floorGuardShareSql && plan.raiseFloorSql) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate)) {
+        throw new Error('retention_date_floor_invalid')
+      }
+      const markerDataset = releasedFloorMarkerDataset(source.datasetId)
+      const markerId = releasedFloorMarkerPrefix(source.datasetId) + cutoffDate
+      await tx.query(plan.floorLockSql, [])
+      await tx.query(plan.floorGuardShareSql, [markerDataset, markerId])
+      await tx.execute(plan.raiseFloorSql, [
+        markerId,
+        artifact.checksum,
+        markerDataset,
+        rows.length,
+        markerDataset,
+        markerId,
+      ])
+    }
+    return rows.length
+  })
 }

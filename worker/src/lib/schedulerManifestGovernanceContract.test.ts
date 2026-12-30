@@ -107,7 +107,7 @@ assert(summary.physicalRoots === 74, 'summary physical root count mismatch')
 assert(summary.uniqueLogicalTasks === 57 && summary.accountedLogicalTasks === 57, 'logical task accounting must be 57/57')
 assert(summary.reviewedDependencies === 42, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, the three tw-news tasks, finlab-taxonomy-refresh, corporate-history-weekly, mops-openapi-archive, pg-mirror-catchup, pg-mirror-parity, regime-shadow-v4-daily, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
 assert(summary.unmappedDependencies === 15 && summary.unmappedTasks.length === 15, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02; meta/linucb replay retired 2026-12-17)')
-assert(summary.pausedPhysicalRoots === 15, '17 prior paused roots minus 4 retired with Wei go on 2026-12-17 (board#742: decision-log-backlog, active8-oof-weekly, adaptive-meta-policy-replay, linucb-multiplier-replay), minus the decision-log (board#496) and predictions (board#23) drains enabled 2026-12-20/21, plus the 3 pg-mirror jobs that stay paused until Cloud SQL dual-write is enabled (board#791), plus regime-shadow-v4-daily (board#733, created paused until Wei go)')
+assert(summary.pausedPhysicalRoots === 17, 'r2-retention-sweep and orphan-reachability-gc paused for Cloud SQL cutover rollback protection (Card #798 SPEC 6.8), plus 15: 17 prior paused roots minus 4 retired with Wei go on 2026-12-17 (board#742: decision-log-backlog, active8-oof-weekly, adaptive-meta-policy-replay, linucb-multiplier-replay), minus the decision-log (board#496) and predictions (board#23) drains enabled 2026-12-20/21, plus the 3 pg-mirror jobs that stay paused until Cloud SQL dual-write is enabled (board#791), plus regime-shadow-v4-daily (board#733, created paused until Wei go)')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
 
 // Board #626 (2026-12-23): active8-oof-monthly must pin oof_producer=colab and stay PAUSED.
@@ -126,9 +126,11 @@ assert(
     'audit-json-retention-core',
     'audit-json-retention-paper-pending',
     'monthly-optuna',
+    'orphan-reachability-gc',
     'pg-mirror-catchup',
     'pg-mirror-parity-daily',
     'pg-mirror-parity-weekly',
+    'r2-retention-sweep',
     'regime-shadow-v4-daily',
     'retention-hot-window-drain-learning-hot',
     'retention-hot-window-drain-market-short',

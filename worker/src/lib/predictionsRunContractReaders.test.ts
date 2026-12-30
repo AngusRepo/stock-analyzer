@@ -30,6 +30,7 @@ const READERS: Record<string, 'hydrates' | 'pinned_only' | 'not_predictions' | '
   'src/lib/allocatorEvFeatureArchive.ts': 'not_predictions', // allocator_ev_feature_snapshots.forecast_data
   'src/lib/premarketPublicationReceipt.ts': 'not_predictions', // premarket_serving_predictions_v1.forecast_data (Paper serving authority, uncompacted)
   'src/lib/retentionHotWindowDrain.ts': 'not_predictions', // only the predictions CREATE TABLE text for cold-archive restore; reads no value
+  'src/lib/retentionRestoreSchemaRegistry.ts': 'not_predictions', // checked-in SQLite restore DDL text only (no queries)
   'src/types.ts': 'not_predictions',
 }
 const read = (path: string) => readFileSync(path, 'utf8')

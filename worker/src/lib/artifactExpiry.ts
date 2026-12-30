@@ -9,6 +9,9 @@ const LEASE_MS = 120_000
 export type ArtifactExpiryOptions = {now?:string;limit?:number;budgetMs?:number;clock?:()=>number}
 export type ArtifactExpiryResult = {
   candidates:number;claimed:number;deleted:number;failed:number;skipped:number;budget_exhausted:boolean;has_more:boolean;errors:string[]
+  status?: 'skipped'
+  skip_reason?: string
+  pg_domains?: string[]
 }
 type Candidate = {artifact_id:string;r2_key:string;checksum:string;scheduled_at:string}
 

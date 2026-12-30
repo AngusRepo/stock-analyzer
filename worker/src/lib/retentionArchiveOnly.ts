@@ -495,6 +495,28 @@ async function loadRows(
   limit: number,
   cursor: ArchiveCursor | null,
 ): Promise<Record<string, unknown>[]> {
+  const pg = pgExecutorForDatabase(db)
+  if (pg) {
+    const domain = resolvePgRetentionDomain(source)
+    const tableName = resolvePgRetentionTableName(source)
+    if (!tableName) throw new Error(`retention_archive_pg_table_invalid:${source.datasetId}`)
+    const colRes = await pg.query<{ name: string }>(
+      ({
+        pgSql: `SELECT column_name AS name
+  FROM information_schema.columns
+ WHERE table_schema = $1
+   AND table_name = $2
+   AND column_name <> 'legacy_rowid'
+ ORDER BY ordinal_position ASC`,
+      }).pgSql,
+      [domain, tableName],
+    )
+    const columns = colRes.rows.map((r) => r.name)
+    const pgSql = buildRetentionArchiveOnlyQueryPg(source, cursor, columns)
+    const binds = retentionArchiveOnlyBinds(source, cutoffDate, cursor, limit)
+    const res = await pg.query<Record<string, unknown>>(pgSql, binds)
+    return res.rows
+  }
   const maxAttempts = 4
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
@@ -553,7 +575,10 @@ type PolicyRow = {
 }
 
 async function loadPolicy(opsDb: D1Database, policyId: RetentionArchiveOnlyPolicyId): Promise<PolicyRow> {
-  const row = await opsDb.prepare(`
+  const pg = pgExecutorForDatabase(opsDb)
+  const row = pg
+    ? ((await pg.query<PolicyRow>(RETENTION_ARCHIVE_ONLY_PG_SQL.loadPolicy.pgSql, [policyId])).rows[0] ?? null)
+    : await opsDb.prepare(`
     SELECT policy_id, hot_retention_days, cold_retention_days, archive_store,
            hard_reference_protected, status
       FROM data_retention_policies
@@ -642,7 +667,21 @@ async function runR2Policy(
         if (finalArchive) sourceCutoff = LEGACY_FINAL_ARCHIVE_CUTOFF
       }
       const source = retentionSourceAtCutoff(configured, sourceCutoff)
-      const rows = await loadRows(sourceDatabase(env, source.sourceDomain), source, sourceCutoff, limit, cursor)
+      const srcDb = sourceDatabase(env, source.sourceDomain)
+      if (retentionSourceRequiresGateway(source.sourceDomain, srcDb)) {
+        console.warn('retention_archive_only_skipped_gateway_required', policyId, source.datasetId, RETENTION_EXECUTION_REQUIRES_GATEWAY)
+        backlogRemaining = true
+        await checkpointRetentionItem(opsDb, {
+          runId, policyId, datasetId: source.datasetId, status: 'skipped', deletedRows: 0,
+          backlogRemaining: true, preserveCursor: true,
+          evidence: { archive_only: true, archive_store: 'r2', cutoff_date: sourceCutoff, reason: RETENTION_EXECUTION_REQUIRES_GATEWAY },
+        })
+        continue
+      }
+      const ownerFields = source.sourceDomain === 'legacy'
+        ? { source_engine: 'd1' as const, routing_revision: 'legacy:d1' }
+        : retentionReceiptOwnerFields(await readRetentionOwnerAtRoundStart(env, source.sourceDomain, srcDb))
+      const rows = await loadRows(srcDb, source, sourceCutoff, limit, cursor)
       scannedRows += rows.length
       const watermark = frozen && !finalArchive && rows.length < limit
         ? frozenSourceWatermark(cursor, cutoffDate)
@@ -656,6 +695,7 @@ async function runR2Policy(
           cycleComplete: finalArchive,
           evidence: {
             archive_only: true, archive_store: 'r2', cutoff_date: sourceCutoff, reason: 'no_new_eligible_rows',
+            ...ownerFields,
             ...(watermark ? { frozen_source_watermark: true } : {}),
             ...(finalArchive ? { legacy_final_archive: true } : {}),
           },
@@ -713,6 +753,7 @@ async function runR2Policy(
         evidence: {
           archive_only: true,
           archive_store: 'r2',
+          ...ownerFields,
           ...(watermark ? { frozen_source_watermark: true } : {}),
           artifact_id: artifact.artifact_id,
           r2_key: artifact.r2_key,
@@ -771,11 +812,18 @@ async function runGcsPreflightPolicy(
   const runId = `retention-archive-only:${policyId}:${businessDate}:${Date.now().toString(36)}`
   const cutoffDate = dateOffset(businessDate, -Number(policy.hot_retention_days))
   const learningDb = databaseForDataDomain(env, 'learning')
+  const learningPg = pgExecutorForDatabase(learningDb)
+  const ownerFields = retentionReceiptOwnerFields(await readRetentionOwnerAtRoundStart(env, 'learning', learningDb))
   const errors: string[] = []
   let scannedRows = 0
   await beginRetentionRun(opsDb, { runId, policyId, businessDate })
   for (const source of config.sources) {
-    const countRow = await learningDb.prepare(`
+    const countRow = learningPg
+      ? ((await learningPg.query<{ cold_rows?: number }>(
+        buildGcsPreflightColdRowCountPgSql(source.datasetId, source.dateColumn),
+        [cutoffDate],
+      )).rows[0] ?? null)
+      : await learningDb.prepare(`
       SELECT COUNT(*) AS cold_rows
         FROM ${source.datasetId}
        WHERE ${source.dateColumn} < ?
@@ -788,7 +836,7 @@ async function runGcsPreflightPolicy(
       await checkpointRetentionItem(opsDb, {
         runId, policyId, datasetId: source.datasetId, status: 'error', scannedRows: coldRows,
         deletedRows: 0, backlogRemaining: true, error: message,
-        evidence: { archive_only: true, archive_store: 'gcs', deleted_rows: 0, cutoff_date: cutoffDate },
+        evidence: { archive_only: true, archive_store: 'gcs', deleted_rows: 0, cutoff_date: cutoffDate, ...ownerFields },
       })
     } else {
       await checkpointRetentionItem(opsDb, {
@@ -799,6 +847,7 @@ async function runGcsPreflightPolicy(
           archive_store: 'gcs',
           deleted_rows: 0,
           cutoff_date: cutoffDate,
+          ...ownerFields,
           reason: 'no_eligible_cold_rows_no_payload_transfer',
         },
       })
@@ -878,6 +927,20 @@ export function summarizeRetentionArchiveOnly(result: Awaited<ReturnType<typeof 
   ].join(' ')
 }
 
+// Card #798 PR-B (SPEC v2 §3 G2): PG-native archive-only SQL builders reusing PR #927's
+// single canonical `PG_RETENTION_KEY_COLUMN_BY_TABLE` & `resolvePgCandidateScan` in
+// `retentionExactRows.ts` (PR #934's duplicate key map & market/fundamental builders removed).
+import { pgExecutorForDatabase } from './pgD1Adapter'
+import {
+  resolvePgRetentionDomain,
+  resolvePgRetentionTableName,
+} from './retentionExactRows'
+import {
+  readRetentionOwnerAtRoundStart,
+  RETENTION_EXECUTION_REQUIRES_GATEWAY,
+  retentionReceiptOwnerFields,
+  retentionSourceRequiresGateway,
+} from './retentionOwnerGuard'
 // Card #956 (P3 ops 956-b3): Additive PG-native SQL constants & builders (D1 runtime untouched).
 // Aligns exact row-key column (`id` vs `legacy_rowid`) with 957-b2 `PG_RETENTION_KEY_COLUMN_BY_TABLE`.
 // Translates ALL real production retention eligibility fragments (market 500-row anchors,

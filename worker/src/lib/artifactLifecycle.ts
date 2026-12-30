@@ -3,6 +3,8 @@ import { paperExecutionDate, scopedPaperDatabase } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
+import { pgExecutorForDatabase } from './pgD1Adapter'
+import { evaluateR2DeletionPauseForPgCutover } from './retentionOwnerGuard'
 import { legacyDatabaseFrozen, optionalLegacyDatabase } from './legacyDatabase'
 import { resolveExpectedCompletedDataDate } from './dataQualityMonitor'
 import { sha256Text } from './datasetSnapshots'
@@ -187,9 +189,16 @@ export async function writeEvidenceArtifact(
 
   // The sealed private host has its own artifact store and no production expiry queue.
   // This capability comes from request-local trusted ports, never from an env/request flag.
+  const opsDb = artifactOpsDb(env)
+  const opsPg = pgExecutorForDatabase(opsDb)
   if (!scopedPaperDatabase(env, 'ops')) {
-    const deletion = await artifactOpsDb(env).prepare(`SELECT status FROM artifact_deletion_claims_v1 WHERE artifact_id=? OR r2_key=?`)
-      .bind(artifactId,r2Key).first<{status:string}>()
+    const deletion = opsPg
+      ? ((await opsPg.query<{ status: string }>(
+        ({ pgSql: `SELECT status FROM ops.artifact_deletion_claims_v1 WHERE artifact_id = $1 OR r2_key = $2` }).pgSql,
+        [artifactId, r2Key],
+      )).rows[0] ?? null)
+      : await opsDb.prepare(`SELECT status FROM artifact_deletion_claims_v1 WHERE artifact_id=? OR r2_key=?`)
+        .bind(artifactId,r2Key).first<{status:string}>()
     if (deletion) throw new Error('artifact_delete_in_progress_or_done')
   }
   const immutable = input.retentionClass === 'ten_year_cold_archive'
@@ -236,7 +245,6 @@ export async function writeEvidenceArtifact(
     checksum_verified_at: verifiedAt,
     metadata_json: JSON.stringify(input.metadata ?? {}),
   }
-  const opsDb = artifactOpsDb(env)
   await withDomainTransaction(
     opsDb,
     'ops',
@@ -464,9 +472,26 @@ export async function promoteCanonicalRun(
 }
 
 export async function runR2RetentionSweep(
-  env: Pick<Bindings, 'DB' | 'ARTIFACTS'>,
+  env: Pick<Bindings, 'DB' | 'ARTIFACTS'> & Partial<Bindings>,
   options: ArtifactExpiryOptions = {},
 ): Promise<ArtifactExpiryResult> {
+  const pause = await evaluateR2DeletionPauseForPgCutover(env, [artifactOpsDb(env)])
+  if (pause.paused) {
+    console.warn('r2_retention_sweep_skipped', pause.reason, pause.pgDomains.join(','))
+    return {
+      candidates: 0,
+      claimed: 0,
+      deleted: 0,
+      failed: 0,
+      skipped: 0,
+      budget_exhausted: false,
+      has_more: false,
+      errors: [],
+      status: 'skipped',
+      skip_reason: pause.reason ?? undefined,
+      pg_domains: pause.pgDomains,
+    }
+  }
   if (!env.ARTIFACTS) throw new Error('artifact_r2_binding_missing')
   return sweepExpiredArtifacts(artifactOpsDb(env), env.ARTIFACTS, options)
 }
@@ -676,9 +701,28 @@ export async function runD1EvidenceScrub(
 }
 
 export async function runOrphanReachabilityGc(
-  env: Pick<Bindings, 'DB' | 'ARTIFACTS'>,
+  env: Pick<Bindings, 'DB' | 'ARTIFACTS'> & Partial<Bindings>,
   options: { now?: Date; limit?: number } = {},
-): Promise<{ scanned: number; deleted: number; referenced: number }> {
+): Promise<{
+  scanned: number
+  deleted: number
+  referenced: number
+  status?: 'skipped'
+  skip_reason?: string
+  pg_domains?: string[]
+}> {
+  const pause = await evaluateR2DeletionPauseForPgCutover(env, [artifactOpsDb(env)])
+  if (pause.paused) {
+    console.warn('orphan_reachability_gc_skipped', pause.reason, pause.pgDomains.join(','))
+    return {
+      scanned: 0,
+      deleted: 0,
+      referenced: 0,
+      status: 'skipped',
+      skip_reason: pause.reason ?? undefined,
+      pg_domains: pause.pgDomains,
+    }
+  }
   if (!env.ARTIFACTS) throw new Error('artifact_r2_binding_missing')
   const now = options.now ?? paperExecutionDate()
   const limit = Math.max(1, Math.min(Math.floor(options.limit ?? 500), 1000))

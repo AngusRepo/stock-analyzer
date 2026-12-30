@@ -1179,6 +1179,9 @@ export function buildAdminWorkerDomainTaskMap(
       const result = await runR2RetentionSweep(c.env, {
         limit: parseBoundedPositiveInt(c.req.query('limit'), 100, 1000),
       })
+      if (result.status === 'skipped') {
+        return `r2_retention_sweep status=skipped reason=${result.skip_reason ?? 'pg_cutover_rollback_window_open'} pg_domains=${(result.pg_domains ?? []).join(',') || 'unknown'} deleted=0`
+      }
       if (result.failed) throw new Error(`r2 retention sweep failed ${JSON.stringify(result)}`)
       return `r2_retention_sweep candidates=${result.candidates} deleted=${result.deleted} skipped=${result.skipped} backlog_remaining=${result.has_more} budget_exhausted=${result.budget_exhausted}`
     },
@@ -1187,6 +1190,9 @@ export function buildAdminWorkerDomainTaskMap(
       const result = await runOrphanReachabilityGc(c.env, {
         limit: parseBoundedPositiveInt(c.req.query('limit'), 500, 1000),
       })
+      if (result.status === 'skipped') {
+        return `orphan_reachability_gc status=skipped reason=${result.skip_reason ?? 'pg_cutover_rollback_window_open'} pg_domains=${(result.pg_domains ?? []).join(',') || 'unknown'} deleted=0`
+      }
       return `orphan_reachability_gc scanned=${result.scanned} deleted=${result.deleted} referenced=${result.referenced}`
     },
     'price-horizon-projection': async () => {

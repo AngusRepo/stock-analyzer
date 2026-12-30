@@ -1,4 +1,5 @@
 import type { RetentionArchiveSource } from './retentionArchiveOnly'
+import { isMissingColumnError, pgExecutorForDatabase } from './pgD1Adapter'
 
 // D1-M3 + Card #631 PR-1 (C-2/C-7): per-dataset hot-window drain specs & ops gate overlay.
 // retentionArchiveOnly.ts keeps gated datasets archive-only (no deleteTable) for the 15-minute
@@ -298,6 +299,31 @@ export type LearningDrainGate = {
 }
 
 export async function loadPolicyDrainGates(opsDb: D1Database, policyId: string): Promise<Map<string, LearningDrainGate>> {
+  const pg = pgExecutorForDatabase(opsDb)
+  if (pg) {
+    // PG mode: use information_schema.tables (never sqlite_master!).
+    const tblRes = await pg.query<{ name: string }>(
+      RETENTION_LEARNING_DRAIN_GATES_PG_SQL.checkDrainGatesTableExists.pgSql,
+      ['data_retention_dataset_gates'],
+    )
+    if (!tblRes.rows[0]) return new Map()
+    try {
+      const res = await pg.query<LearningDrainGate>(
+        RETENTION_LEARNING_DRAIN_GATES_PG_SQL.loadPolicyDrainGatesWithUnit.pgSql,
+        [policyId],
+      )
+      return new Map(res.rows.map((row) => [row.dataset_id, row]))
+    } catch (error) {
+      if (isMissingColumnError(error)) {
+        const res = await pg.query<LearningDrainGate>(
+          RETENTION_LEARNING_DRAIN_GATES_PG_SQL.loadPolicyDrainGatesLegacyShape.pgSql,
+          [policyId],
+        )
+        return new Map(res.rows.map((row) => [row.dataset_id, { ...row, hot_window_unit: 'days' }]))
+      }
+      throw error
+    }
+  }
   // Migration 0025 may not be applied yet: then every gated dataset stays blocked.
   const table = await opsDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
     .bind('data_retention_dataset_gates').first<{ name: string }>()

@@ -1250,6 +1250,101 @@ export class PgD1Adapter implements D1Database {
   async dump(): Promise<ArrayBuffer> {
     throw new PgD1AdapterError('pg_dump_not_supported', this.domain, '')
   }
+
+  /**
+   * Direct PG-native executor on the invocation's single `InvocationPgConnection`
+   * (used by dynamic-SQL & multi-step transaction callers such as Card #798 retention
+   * and audit-json archive). Always sends unnamed queries (no `name` field) with
+   * D1-compatible type parsers & row normalization, and enforces `readOnly`.
+   */
+  getPgExecutor(): PgQueryExecutor {
+    const domain = this.domain
+    const readOnly = this.readOnly
+    const connection = this.connection
+    const sendOnClient = async <T = Record<string, unknown>>(
+      client: PgClientLike,
+      sql: string,
+      params: readonly unknown[],
+      isWrite: boolean,
+    ): Promise<PgQueryResult<T>> => {
+      const sha8 = sqlSha8(sql)
+      if (readOnly && isWrite) {
+        throw new PgD1AdapterError('pg_readonly_write_forbidden', domain, sha8)
+      }
+      const validated = validateBindParams(params, domain, sha8)
+      const types = createPgD1TypeParsers(domain, sha8)
+      try {
+        const raw = await client.query({
+          text: sql,
+          values: validated,
+          types,
+        })
+        const rows = normalizePgRows(raw.rows ?? [], raw.fields, domain, sha8)
+        return {
+          rows: rows as T[],
+          rowCount: raw.rowCount ?? rows.length,
+        }
+      } catch (err) {
+        if (err instanceof PgD1AdapterError || err instanceof PgSqlMissingError) throw err
+        throw classifyPgDriverError(err, domain, sha8)
+      }
+    }
+    const onClient = (client: PgClientLike): PgQueryExecutor => ({
+      query: <T = Record<string, unknown>>(sql: string, params: readonly unknown[]) =>
+        sendOnClient<T>(client, sql, params, false),
+      execute: (sql: string, params: readonly unknown[]) =>
+        sendOnClient(client, sql, params, true),
+    })
+    const transaction = async <T>(fn: (tx: PgQueryExecutor) => Promise<T>): Promise<T> => {
+      if (readOnly) {
+        throw new PgD1AdapterError('pg_readonly_write_forbidden', domain, '')
+      }
+      return connection.withLock(domain, '', async (client) => {
+        let inTx = false
+        try {
+          await client.query('BEGIN')
+          inTx = true
+          const out = await fn(onClient(client))
+          await client.query('COMMIT')
+          inTx = false
+          return out
+        } catch (err) {
+          if (inTx) {
+            try {
+              await client.query('ROLLBACK')
+            } catch {
+              // preserve original error
+            }
+          }
+          throw err
+        }
+      })
+    }
+    return {
+      query: <T = Record<string, unknown>>(sql: string, params: readonly unknown[]) =>
+        connection.withLock(domain, sqlSha8(sql), (client) => sendOnClient<T>(client, sql, params, false)),
+      execute: (sql: string, params: readonly unknown[]) =>
+        connection.withLock(domain, sqlSha8(sql), (client) => sendOnClient(client, sql, params, true)),
+      transaction,
+      batch: (statements) =>
+        transaction(async (tx) => {
+          const out: PgQueryResult[] = []
+          for (const statement of statements) {
+            const res = await tx.execute(statement.sql, statement.params)
+            out.push({ rows: res.rows ?? [], rowCount: res.rowCount })
+          }
+          return out
+        }),
+    }
+  }
+}
+
+export function isPgD1Database(db: D1Database | null | undefined): db is PgD1Adapter {
+  return db instanceof PgD1Adapter
+}
+
+export function pgExecutorForDatabase(db: D1Database | null | undefined): PgQueryExecutor | null {
+  return db instanceof PgD1Adapter ? db.getPgExecutor() : null
 }
 
 // ─── AsyncLocalStorage Routing Scope (`runWithDbRouting`) ────────────────────
@@ -1752,6 +1847,7 @@ export function currentDbRoutingScope(): {
   readonly isNodeProxy: boolean
   readonly getEngine: (domain: DataDomain) => DbEngine
   readonly getRawMode: (domain: DataDomain) => string
+  readonly getDecision: (domain: DataDomain) => DomainRoutingDecision
   readonly connectionsOpened: () => number
 } | null {
   const store = routingStorage.getStore()
@@ -1771,6 +1867,12 @@ export function currentDbRoutingScope(): {
       if (slot.error) throw slot.error
       if (!slot.decision) throw new DomainRoutingConfigError('routing_config_missing', domain)
       return slot.decision.rawMode
+    },
+    getDecision(domain: DataDomain): DomainRoutingDecision {
+      const slot = store.domains[domain]
+      if (slot.error) throw slot.error
+      if (!slot.decision) throw new DomainRoutingConfigError('routing_config_missing', domain)
+      return slot.decision
     },
     connectionsOpened: () => store.connection?.connectionsOpened ?? 0,
   }

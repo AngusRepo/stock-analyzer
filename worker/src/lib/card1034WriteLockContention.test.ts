@@ -46,6 +46,7 @@ import { admitSchedulerChildTicket } from './schedulerExecutionTickets'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 import { alerts } from '../routes/other'
 import { persistScreenerFunnelItems } from './marketScreener'
+import { persistStrategyPromotionCutoverBatch } from './strategyMarginalEdgeV4'
 import { completeReplanRequests } from './premarketSinglePlan'
 import { scrubArchivedRows } from './auditJsonArchive'
 
@@ -806,18 +807,25 @@ test('Card #1034 [6] strategyMarginalEdgeV4 observability_events insert serializ
     )
 
     let settled = false
+    let beforeLockCompletedAt = 0
     const p2 = runWithDbRouting(env, 'test_obs_event_locked', () => {
       const opsDb = databaseForDataDomain(env, 'ops')
-      return withDomainTransaction(
-        opsDb,
-        'ops',
-        [advisoryLock('ops', `ops:observability_event:${eventId}:${asOfDate}`)],
-        () => opsDb.prepare(sql).bind(eventId, asOfDate, 'repl', '{}', eventId, asOfDate).run(),
-      )
+      return persistStrategyPromotionCutoverBatch(opsDb, {
+        promotionEventId: eventId,
+        asOfDate,
+        summary: 'repl',
+        evidenceJson: '{}',
+        beforeLock: async () => {
+          // Card #1034 CR r1 SA #3: pacing/lease wait MUST finish BEFORE acquiring the advisory lock.
+          await new Promise((r) => setTimeout(r, 15))
+          beforeLockCompletedAt = Date.now()
+        },
+      })
     }).then((v) => { settled = true; return v })
 
     await waitForBlockedLock(raw, 'advisory')
-    assert.equal(settled, false, 'observability_events insert must block while Conn 1 holds ops:observability_event lock')
+    assert.ok(beforeLockCompletedAt > 0, 'beforeLock wait must complete before acquiring ops:observability_event lock')
+    assert.equal(settled, false, 'persistStrategyPromotionCutoverBatch must block while Conn 1 holds ops:observability_event lock')
 
     await conn1.query('COMMIT')
     await p2

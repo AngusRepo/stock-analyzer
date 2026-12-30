@@ -13227,7 +13227,7 @@
     {
       "statement_id": "learning:write:e15c009e5b9cc2d5",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1624,
+      "line": 1625,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13263,7 +13263,7 @@
     {
       "statement_id": "learning:write:fd04235fa4a2ca54",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1690,
+      "line": 1693,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13291,7 +13291,7 @@
         "learning_dual_write_1230"
       ],
       "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "static_detail": "ts_helper_unlocked_caller:persistStrategyMarginalEdgeV4",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -13300,13 +13300,13 @@
       "runs_daily": true,
       "daily_reason": "manifest_runs_on_2027_01_11:learning_dual_write_1230",
       "missing_paths": [
-        "worker/src/lib/strategyMarginalEdgeV4.ts:L1804:persistStrategyMarginalEdgeV4 (deferred `cutoverStatements` executed without required lock)"
+        "worker/src/lib/strategyMarginalEdgeV4.ts:L1327:refreshStrategyMarginalEdgeV4 -> persistStrategyMarginalEdgeV4 (missing lock)"
       ]
     },
     {
       "statement_id": "learning:write:3e3160e74fc553cd",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1709,
+      "line": 1712,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13342,7 +13342,7 @@
     {
       "statement_id": "learning:write:f702a957a5e430e2",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1717,
+      "line": 1720,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13378,7 +13378,7 @@
     {
       "statement_id": "learning:write:605ad1a6bce9a6ba",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1725,
+      "line": 1728,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13406,7 +13406,7 @@
         "learning_dual_write_1230"
       ],
       "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "static_detail": "ts_helper_unlocked_caller:persistStrategyMarginalEdgeV4",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -13415,13 +13415,13 @@
       "runs_daily": true,
       "daily_reason": "manifest_runs_on_2027_01_11:learning_dual_write_1230",
       "missing_paths": [
-        "worker/src/lib/strategyMarginalEdgeV4.ts:L1804:persistStrategyMarginalEdgeV4 (deferred `cutoverStatements` executed without required lock)"
+        "worker/src/lib/strategyMarginalEdgeV4.ts:L1327:refreshStrategyMarginalEdgeV4 -> persistStrategyMarginalEdgeV4 (missing lock)"
       ]
     },
     {
       "statement_id": "learning:write:14d273ef0c9cac62",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1745,
+      "line": 1748,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13449,7 +13449,7 @@
         "learning_dual_write_1230"
       ],
       "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "static_detail": "ts_helper_unlocked_caller:persistStrategyMarginalEdgeV4",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -13458,13 +13458,13 @@
       "runs_daily": true,
       "daily_reason": "manifest_runs_on_2027_01_11:learning_dual_write_1230",
       "missing_paths": [
-        "worker/src/lib/strategyMarginalEdgeV4.ts:L1804:persistStrategyMarginalEdgeV4 (deferred `cutoverStatements` executed without required lock)"
+        "worker/src/lib/strategyMarginalEdgeV4.ts:L1327:refreshStrategyMarginalEdgeV4 -> persistStrategyMarginalEdgeV4 (missing lock)"
       ]
     },
     {
       "statement_id": "learning:write:60e630fbe4e5598d",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1758,
+      "line": 1761,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13500,7 +13500,7 @@
     {
       "statement_id": "learning:write:12cd5e644ed1199f",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1799,
+      "line": 1770,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13536,7 +13536,7 @@
     {
       "statement_id": "learning:write:533eefac015bbc7e",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1812,
+      "line": 1803,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -30906,10 +30906,10 @@
       "missing_paths": []
     },
     {
-      "statement_id": "ops:write:8ef28618be5e87a3",
+      "statement_id": "ops:write:8671d6e2b7e9674f",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1766,
-      "function": "persistStrategyMarginalEdgeV4",
+      "line": 1840,
+      "function": "persistStrategyPromotionCutoverBatch",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -30933,7 +30933,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "deferred_var_locked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "static_detail": "direct_withDomainTransaction:persistStrategyPromotionCutoverBatch:L1840",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],

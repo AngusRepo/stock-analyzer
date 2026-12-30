@@ -61674,9 +61674,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:write:8ef28618be5e87a3",
+      "statement_key": "ops:write:8671d6e2b7e9674f",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "function": "persistStrategyMarginalEdgeV4",
+      "function": "persistStrategyPromotionCutoverBatch",
       "runtime": "worker",
       "domain": "ops",
       "domains": [

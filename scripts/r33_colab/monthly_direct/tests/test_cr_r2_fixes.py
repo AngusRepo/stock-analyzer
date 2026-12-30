@@ -376,6 +376,19 @@ def test_m1_supervise_cli_detached_by_default(
     req_path, _, run_key = _seed_oof_gcs_request(bucket, fixture)
     rdir = run_dir_for(cfg.runs_root, run_key)
     rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_monthly_state(
+        rdir,
+        {
+            "run_key": run_key,
+            "cohort_id": cohort_id,
+            "request_kind": "oof",
+            "target": "formal",
+            "authorized_at": FIXED_NOW.isoformat(),
+            "phase": "running",
+            "active_session_id": "sess-det-active-1",
+        },
+        now_utc=FIXED_NOW,
+    )
 
     captured_popen: dict[str, Any] = {}
     held_lock = SupervisorLock(rdir)
@@ -895,7 +908,10 @@ def test_m3_supervisor_exits_immediately_triggers_failed_and_discord(
             lock_timeout_s=3.0,
         )
 
-    with pytest.raises(MonthlyDirectError, match="supervisor_start_failed"):
+    # CR r2 必修 3 / SA Ruling #4: Worker was already launched, so supervisor crash MUST NOT
+    # mark state or formal heartbeat as `failed` or say `啟動失敗`! It MUST record
+    # `running_without_supervisor` (「在跑，沒有看守」) and send Discord warning with `supervise` cmd!
+    with pytest.raises(MonthlyDirectError, match="running_without_supervisor"):
         run_start(
             cfg,
             gcs_store=gcs_store,
@@ -913,8 +929,14 @@ def test_m3_supervisor_exits_immediately_triggers_failed_and_discord(
         )
 
     st = read_monthly_state(run_dir_for(cfg.runs_root, run_key))
-    assert st is not None and st["phase"] == "failed"
-    assert any("啟動失敗" in m for m in discord.messages)
+    assert st is not None and st["phase"] == "running_without_supervisor"
+    assert st.get("status_zh") == "在跑，沒有看守"
+    assert st.get("active_session_id")
+    assert "supervise" in str(st.get("recovery_command") or "")
+    hb = gcs_store.read_json(f"walk_forward/oof_cohorts/{cohort_id}/external_heartbeat.json")
+    assert hb is not None and hb["stage"] != "oof_failed"
+    assert any("在跑，沒有看守" in m and "supervise" in m for m in discord.messages)
+    assert not any("啟動失敗" in m for m in discord.messages)
 
 
 # ---------------------------------------------------------------------------

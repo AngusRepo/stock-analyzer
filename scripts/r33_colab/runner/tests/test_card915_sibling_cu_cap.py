@@ -869,17 +869,31 @@ class TestFailClosedSiblingValidationBeforeColabNew:
                 sibling_runs_roots=(sib_missing_state,),
             )
 
-        # Subcase 4: empty sibling runs_root directory (0 session_state.json).
+        # Subcase 4: empty sibling runs_root directory (0 subdirs) is allowed as 0.0 CU
+        # (Card #1042 CR r2 必修 1 / SA Ruling #2: preflight and runner share identical scan rules),
+        # while an unrecognized/booted subdir without session_state.json still fails closed!
         sib_empty = tmp_path / "sib_empty"
         sib_empty.mkdir()
-        with pytest.raises(SiblingRunsRootError, match="sibling_runs_root_no_session_state"):
+        empty_budget = check_monthly_cu_budget(
+            cfg_base.runs_root,
+            stage="shadow_b",
+            stage_cu_cap=150.0,
+            year_month="2026-12",
+            current_run_key=cfg_base.run_key,
+            sibling_runs_roots=(sib_empty,),
+        )
+        assert empty_budget["sibling_month_used_cu"] == 0.0
+
+        sib_unrecognized_dir = tmp_path / "sib_unrecognized_dir"
+        (sib_unrecognized_dir / "r33-stray-dir").mkdir(parents=True)
+        with pytest.raises(SiblingRunsRootError, match="sibling_session_state_missing"):
             check_monthly_cu_budget(
                 cfg_base.runs_root,
                 stage="shadow_b",
                 stage_cu_cap=150.0,
                 year_month="2026-12",
                 current_run_key=cfg_base.run_key,
-                sibling_runs_roots=(sib_empty,),
+                sibling_runs_roots=(sib_unrecognized_dir,),
             )
 
         # Subcase 5: accidentally passing `<runs_root>/<run_key>` directly instead of `<runs_root>`.

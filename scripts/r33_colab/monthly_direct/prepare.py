@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any, Callable
 
 from scripts.r33_colab.poller.c3_adapter import (
@@ -95,35 +96,62 @@ def _read_gcs_bytes(gcs_store: Any, gcs_path: str) -> bytes:
     return json.dumps(doc, sort_keys=True).encode("utf-8")
 
 
-def _download_and_hash(gcs_store: Any, gcs_path: str, dest: Path) -> str:
+def _download_and_hash(
+    gcs_store: Any,
+    gcs_path: str,
+    dest: Path,
+    *,
+    max_attempts: int = 3,
+    retry_backoff_s: float = 0.05,
+) -> str:
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     download_to_path_fn = getattr(gcs_store, "download_to_path", None)
-    if callable(download_to_path_fn):
-        tmp = dest.parent / f".{dest.name}.tmp"
-        try:
-            ok = bool(download_to_path_fn(gcs_path, tmp))
-            if not ok:
-                raise MonthlyDirectError("gcs_object_missing", f"GCS object missing: {gcs_path}")
-            os.chmod(tmp, 0o600)
-            hasher = hashlib.sha256()
-            with tmp.open("rb") as fh:
-                while True:
-                    chunk = fh.read(_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                os.fsync(fh.fileno())
-            os.replace(tmp, dest)
-            os.chmod(dest, 0o600)
-            return hasher.hexdigest()
-        except Exception:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-            raise
-    raw = _read_gcs_bytes(gcs_store, gcs_path)
-    digest = sha256_bytes_hex(raw)
-    atomic_write_bytes_0600(dest, raw)
-    return digest
+    attempts_limit = max(1, int(max_attempts))
+    backoff_base = max(0.0, float(retry_backoff_s))
+    for attempt in range(1, attempts_limit + 1):
+        if callable(download_to_path_fn):
+            tmp = dest.parent / f".{dest.name}.tmp"
+            try:
+                ok = bool(download_to_path_fn(gcs_path, tmp))
+                if not ok:
+                    raise MonthlyDirectError("gcs_object_missing", f"GCS object missing: {gcs_path}")
+                os.chmod(tmp, 0o600)
+                hasher = hashlib.sha256()
+                with tmp.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                    os.fsync(fh.fileno())
+                os.replace(tmp, dest)
+                os.chmod(dest, 0o600)
+                return hasher.hexdigest()
+            except MonthlyDirectError:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+                raise
+            except Exception:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+                if attempt >= attempts_limit:
+                    raise
+                if backoff_base > 0:
+                    time.sleep(backoff_base * attempt)
+        else:
+            try:
+                raw = _read_gcs_bytes(gcs_store, gcs_path)
+                digest = sha256_bytes_hex(raw)
+                atomic_write_bytes_0600(dest, raw)
+                return digest
+            except MonthlyDirectError:
+                raise
+            except Exception:
+                if attempt >= attempts_limit:
+                    raise
+                if backoff_base > 0:
+                    time.sleep(backoff_base * attempt)
+    raise MonthlyDirectError("gcs_download_failed", f"GCS download failed: {gcs_path}")
 
 
 def run_prepare(

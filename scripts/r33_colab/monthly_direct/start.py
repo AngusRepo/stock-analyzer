@@ -23,12 +23,13 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from scripts.r33_colab.poller.c3_adapter import (
     DetachedC3RunnerAdapter,
@@ -51,6 +52,7 @@ from .config import (
     RequestKind,
     redact_monthly_structure,
     redact_monthly_text,
+    resolve_equivalence_table,
     validate_consumed_grants_dir,
     validate_secrets_config_file,
 )
@@ -61,6 +63,7 @@ from .state import (
     ensure_private_run_dir,
     has_prior_run,
     is_supervisor_lock_held,
+    merge_monthly_state,
     read_monthly_state,
     read_prepare_status,
     read_target_lock,
@@ -100,6 +103,7 @@ class StartResult:
     supervisor_pid: int | None
     stage_cu_cap_override: float
     discord_error: str | None = None
+    status: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +123,7 @@ class StartResult:
             "supervisor_pid": self.supervisor_pid,
             "stage_cu_cap_override": self.stage_cu_cap_override,
             "discord_error": self.discord_error,
+            "status": self.status,
         }
 
 
@@ -202,14 +207,115 @@ def _assert_no_active_run(
             pass
 
 
+def _read_adapter_status_dict(run_dir: Path, session_id: str | None) -> dict[str, Any] | None:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    sp = Path(run_dir) / "poller_sessions" / sid / "status.json"
+    if not sp.is_file():
+        return None
+    try:
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def _is_run_completed_cleanly(run_dir: Path, session_id: str | None = None) -> bool:
+    """Return True iff the run/worker has already reached a clean completed state."""
+    mstate = read_monthly_state(run_dir)
+    eff_sid = str(session_id or "").strip()
+    if isinstance(mstate, Mapping):
+        if str(mstate.get("phase") or "").strip().lower() in {"completed", "published"}:
+            return True
+        if not eff_sid:
+            eff_sid = str(mstate.get("active_session_id") or "").strip()
+    sdoc = _read_adapter_status_dict(run_dir, eff_sid)
+    if isinstance(sdoc, Mapping) and str(sdoc.get("status") or "").strip().lower() == "completed":
+        return True
+    return False
+
+
+def _inspect_worker_liveness_for_session(
+    run_dir: Path,
+    session_id: str | None,
+    *,
+    session_result_status: str | None = None,
+    pid_alive_fn: Callable[[int], bool] = _default_pid_alive,
+    pid_start_time_fn: Callable[[int], str | None] | None = None,
+) -> tuple[bool, int | None, str | None, str]:
+    """Determine whether the launched worker is alive (conservative True when launched without status.json)."""
+    eff_start_fn = (
+        pid_start_time_fn
+        if pid_start_time_fn is not None
+        else (default_pid_start_time if pid_alive_fn is _default_pid_alive else None)
+    )
+    sdoc = _read_adapter_status_dict(run_dir, session_id)
+    if isinstance(sdoc, Mapping):
+        wstatus = str(sdoc.get("status") or "").strip().lower()
+        wpid_raw = sdoc.get("pid")
+        wpid = int(wpid_raw) if isinstance(wpid_raw, int) and not isinstance(wpid_raw, bool) and wpid_raw > 0 else None
+        wstart = str(sdoc.get("pid_started_at") or "").strip() or None
+        if wpid is not None and pid_alive_fn(wpid):
+            if not wstart or eff_start_fn is None or eff_start_fn(wpid) == wstart:
+                return True, wpid, wstart, wstatus or "running"
+            return False, wpid, wstart, "pid_reused"
+        if wstatus in {"completed", "failed", "interrupted"}:
+            return False, wpid, wstart, wstatus
+        if wpid is not None:
+            return False, wpid, wstart, "pid_not_alive"
+        if wstatus == "running":
+            return True, None, None, "running_no_pid"
+
+    mstate = read_monthly_state(run_dir)
+    if isinstance(mstate, Mapping):
+        mpid_raw = mstate.get("worker_pid")
+        mpid = int(mpid_raw) if isinstance(mpid_raw, int) and not isinstance(mpid_raw, bool) and mpid_raw > 0 else None
+        mstart = str(mstate.get("worker_pid_started_at") or "").strip() or None
+        if mpid is not None and pid_alive_fn(mpid):
+            if not mstart or eff_start_fn is None or eff_start_fn(mpid) == mstart:
+                return True, mpid, mstart, "running"
+
+    if str(session_result_status or "").strip().lower() == "running":
+        # Worker launch succeeded without a terminal status.json -> assume Colab/worker is still running!
+        return True, None, None, "running_assumed"
+    return False, None, None, str(session_result_status or "unknown")
+
+
+def format_supervise_recovery_command(
+    config: MonthlyDirectConfig,
+    *,
+    cohort_id: str,
+    kind: RequestKind,
+    target: str,
+    request_path: str | None = None,
+) -> str:
+    """Return a copy-pasteable shell command to attach the detached reconnect-only supervisor."""
+    cmd = build_supervisor_command(
+        config,
+        cohort_id=cohort_id,
+        kind=kind,
+        target=target,
+        request_path=request_path,
+        foreground=False,
+    )
+    return shlex.join(cmd)
+
+
 def _wait_for_supervisor_lock(
     run_dir: Path,
     proc: Any,
     *,
     timeout_s: float = 10.0,
     poll_s: float = 0.02,
+    session_id: str | None = None,
 ) -> tuple[bool, str]:
-    """Wait (bounded) until spawned supervisor acquires its exclusive fcntl lock (必修 3)."""
+    """Wait (bounded) until spawned supervisor acquires its exclusive fcntl lock (必修 3).
+
+    CR r2 必修 3 / SA Ruling #4:
+    - If supervisor exits `rc == 0` because the worker already completed cleanly, return
+      `(True, "supervisor_completed_cleanly")` — NEVER treat a fast clean completion as failure!
+    """
     deadline = time.monotonic() + max(0.05, float(timeout_s))
     poll_step = min(max(0.005, float(poll_s)), 0.1)
     poll_fn = getattr(proc, "poll", None)
@@ -219,15 +325,21 @@ def _wait_for_supervisor_lock(
         if callable(poll_fn):
             rc = poll_fn()
             if rc is not None:
-                # Re-check lock once in case supervisor finished a fast terminal cycle cleanly.
+                # Re-check lock once in case supervisor acquired lock right around poll.
                 if is_supervisor_lock_held(run_dir):
                     return True, "lock_acquired"
+                if int(rc) == 0 and _is_run_completed_cleanly(run_dir, session_id=session_id):
+                    return True, "supervisor_completed_cleanly"
                 return False, f"supervisor_exited_early:rc={rc}"
         if time.monotonic() >= deadline:
             break
         time.sleep(poll_step)
     if is_supervisor_lock_held(run_dir):
         return True, "lock_acquired"
+    if callable(poll_fn):
+        rc = poll_fn()
+        if rc is not None and int(rc) == 0 and _is_run_completed_cleanly(run_dir, session_id=session_id):
+            return True, "supervisor_completed_cleanly"
     return False, "supervisor_lock_timeout"
 
 
@@ -360,6 +472,8 @@ def _default_spawn_supervisor(
                 f"Spawned supervisor failed to acquire lock for run_key={run_key}: {reason}",
                 details={"reason": reason, "run_key": run_key},
             )
+        if reason == "supervisor_completed_cleanly":
+            return None, None
     pid = getattr(proc, "pid", None)
     pid_int = int(pid) if pid is not None else None
     pid_start = default_pid_start_time(pid_int) if pid_int is not None else None
@@ -523,14 +637,15 @@ def run_start(
             stage_cu_cap_override=effective_stage_cap,
         )
 
-    # Install temporary SIGHUP/SIGTERM handlers so mid-download / mid-start interrupts are handled cleanly (必修 2).
+    # Install temporary SIGHUP/SIGTERM/SIGINT handlers so mid-download / mid-start interrupts
+    # (including Ctrl-C / KeyboardInterrupt, CR r2 Suggestion 4) are handled cleanly.
     installed_signal_handlers: dict[int, Any] = {}
     is_main_thread = threading.current_thread() is threading.main_thread()
     if is_main_thread:
         def _handle_interrupt_signal(signum: int, _frame: Any) -> None:
             raise _StartSignalInterrupt(signum)
 
-        for sig_name in ("SIGHUP", "SIGTERM"):
+        for sig_name in ("SIGHUP", "SIGTERM", "SIGINT"):
             sig_num = getattr(signal, sig_name, None)
             if sig_num is not None:
                 try:
@@ -547,14 +662,26 @@ def run_start(
                 pass
 
     grant_consumed = False
+    worker_started = False
+    launched_session_id: str | None = None
+    launched_session_status: str | None = None
+    launched_worker_pid: int | None = None
+    launched_worker_pid_start: str | None = None
     hb_client: MonthlyHeartbeatClient | None = None
     authorized_at_iso: str | None = None
     state_doc: dict[str, Any] | None = None
     bucket_names: tuple[str, ...] = ()
     extra_secrets: tuple[str, ...] = ()
     notifier: DiscordNotifier | None = discord_notifier
+    equiv_source: str | None = None
+    equiv_sha256: str | None = None
 
     try:
+        try:
+            _, equiv_source, equiv_sha256 = resolve_equivalence_table(config, target=auth.target)
+        except MonthlyDirectError:
+            equiv_source, equiv_sha256 = None, None
+
         # 8. 必修 2: Ensure prepare & ALL stage input downloads/verifications complete BEFORE consuming grant!
         pstatus = read_prepare_status(rdir) if rdir.exists() else None
         prepared_stage_manifest = rdir / "prepared_stage_items_manifest.json"
@@ -676,8 +803,12 @@ def run_start(
             "authorization_source": auth.authorization_source,
             "authorized_at": authorized_at_iso,
             "effective_stage_cu_cap": float(effective_stage_cap),
+            "equivalence_source": equiv_source,
+            "equivalence_table_sha256": equiv_sha256,
             "phase": "starting",
             "active_session_id": None,
+            "worker_pid": None,
+            "worker_pid_started_at": None,
             "supervisor_pid": None,
             "supervisor_pid_started_at": None,
             "last_heartbeat_at": hb_payload["updated_at"] if hb_payload else None,
@@ -701,7 +832,18 @@ def run_start(
             )
         else:
             session_result = adapter.start_session(request, poller_grant)
+        worker_started = True
+        launched_session_id = session_result.session_id
+        launched_session_status = session_result.status
         _emit("worker_started")
+
+        # Capture worker PID/start_time from adapter status.json if available.
+        sdoc = _read_adapter_status_dict(rdir, session_result.session_id)
+        if isinstance(sdoc, Mapping):
+            wpid_raw = sdoc.get("pid")
+            if isinstance(wpid_raw, int) and not isinstance(wpid_raw, bool) and wpid_raw > 0:
+                launched_worker_pid = wpid_raw
+            launched_worker_pid_start = str(sdoc.get("pid_started_at") or "").strip() or None
 
         sessions_history.append(
             {
@@ -713,6 +855,8 @@ def run_start(
             }
         )
         state_doc["active_session_id"] = session_result.session_id
+        state_doc["worker_pid"] = launched_worker_pid
+        state_doc["worker_pid_started_at"] = launched_worker_pid_start
         state_doc["phase"] = session_result.status
         state_doc["sessions"] = sessions_history
         write_monthly_state(rdir, state_doc, now_utc=eff_now_fn())
@@ -737,8 +881,6 @@ def run_start(
                 run_dir=rdir,
                 request_path=request_path_override or request.request_path,
             )
-        state_doc["supervisor_pid"] = sup_pid
-        state_doc["supervisor_pid_started_at"] = sup_start
         _emit("supervisor_started")
 
         # 15. Send Discord start notification (non-silent on failure).
@@ -762,8 +904,40 @@ def run_start(
                 extra_secrets=extra_secrets,
                 bucket_names=bucket_names,
             )
-            state_doc["discord_last_error"] = discord_err
-        write_monthly_state(rdir, state_doc, now_utc=eff_now_fn())
+
+        # CR r2 Suggestion 3: Re-read & merge latest on-disk monthly_direct_state.json under lock
+        # so concurrent supervisor updates (phase, cu_used, last_heartbeat_*, alerts, supervisor_pid)
+        # are NEVER clobbered by stale in-memory `state_doc`!
+        post_updates: dict[str, Any] = {
+            "discord_last_error": discord_err,
+        }
+        if sup_pid is not None:
+            post_updates["supervisor_pid"] = sup_pid
+            post_updates["supervisor_pid_started_at"] = sup_start
+        latest_state = merge_monthly_state(
+            rdir,
+            post_updates,
+            fallback_base=state_doc,
+            preserve_existing_keys=(
+                "phase",
+                "cu_used",
+                "last_heartbeat_at",
+                "last_heartbeat_stage",
+                "last_heartbeat_path",
+                "delivered_alert_seqs",
+                "terminal_notified_session_id",
+                "warned_28h",
+                "supervisor_pid",
+                "supervisor_pid_started_at",
+            ),
+            now_utc=eff_now_fn(),
+        )
+        final_status = str(latest_state.get("phase") or session_result.status)
+        if final_status not in {"completed", "published"} and _is_run_completed_cleanly(
+            rdir, session_id=session_result.session_id
+        ):
+            final_status = "completed"
+        eff_sup_pid = latest_state.get("supervisor_pid") if sup_pid is None else sup_pid
 
         return StartResult(
             ok=discord_err is None,
@@ -779,29 +953,116 @@ def run_start(
             session_id=session_result.session_id,
             authorized_at=authorized_at_iso,
             heartbeat_path=hb_path,
-            supervisor_pid=sup_pid,
+            supervisor_pid=eff_sup_pid,
             stage_cu_cap_override=effective_stage_cap,
             discord_error=discord_err,
+            status=final_status,
         )
-    except (Exception, _StartSignalInterrupt) as exc:
+    except (Exception, _StartSignalInterrupt, KeyboardInterrupt) as exc:
         if not grant_consumed:
-            if isinstance(exc, _StartSignalInterrupt):
+            if isinstance(exc, (_StartSignalInterrupt, KeyboardInterrupt)):
                 raise MonthlyDirectError(
                     "start_interrupted_before_grant",
                     f"Start interrupted before grant consumption: {exc}",
                 ) from None
             raise
 
-        # 必修 2: Failure or SIGHUP/SIGTERM AFTER grant consumption -> write failed state,
-        # update heartbeat to failed (readback verified), and send Discord alert!
         fail_now = eff_now_fn().astimezone(timezone.utc)
         safe_err = redact_monthly_text(
             f"{type(exc).__name__}:{exc}",
             extra_secrets=extra_secrets,
             bucket_names=bucket_names,
         )
+        rdir = ensure_private_run_dir(config.runs_root, request.run_key)
+
+        # CR r2 必修 3 / SA Ruling #4: Once `start_session` has launched the worker,
+        # NEVER report "啟動失敗" or mark state/heartbeat as `failed` while Colab/worker is still alive!
+        if worker_started:
+            worker_alive, wpid, wstart, _wreason = _inspect_worker_liveness_for_session(
+                rdir,
+                launched_session_id,
+                session_result_status=launched_session_status,
+                pid_alive_fn=pid_alive_fn,
+                pid_start_time_fn=pid_start_time_fn,
+            )
+            eff_wpid = wpid if wpid is not None else launched_worker_pid
+            eff_wstart = wstart if wstart is not None else launched_worker_pid_start
+            if worker_alive:
+                recovery_cmd = format_supervise_recovery_command(
+                    config,
+                    cohort_id=request.cohort_id,
+                    kind=kind,
+                    target=auth.target,
+                    request_path=request_path_override or request.request_path,
+                )
+                discord_err_warn: str | None = None
+                try:
+                    eff_notifier = notifier
+                    if eff_notifier is None:
+                        eff_notifier = FileDiscordNotifier(
+                            secrets_config_path=config.secrets_config_path,
+                            bucket_names=bucket_names,
+                        )
+                    warn_msg = redact_monthly_text(
+                        f"[R33 Monthly Direct] ⚠️ Colab 仍在執行中（在跑，沒有看守 / 沒有看守程式）"
+                        f"（{kind} / mode=`{auth.mode}` / target=`{auth.target}` / "
+                        f"cohort=`{request.cohort_id}` / run_key=`{request.run_key}` / "
+                        f"session=`{launched_session_id}` / worker_pid=`{eff_wpid}`）：{safe_err}。"
+                        f"請立即執行以下指令接上看守（不會重開 VM）：\n`{recovery_cmd}`",
+                        extra_secrets=extra_secrets,
+                        bucket_names=bucket_names,
+                    )
+                    eff_notifier.send_message(warn_msg)
+                except Exception as d_exc:
+                    discord_err_warn = redact_monthly_text(
+                        f"discord_send_failed:{type(d_exc).__name__}:{d_exc}",
+                        extra_secrets=extra_secrets,
+                        bucket_names=bucket_names,
+                    )
+
+                unsupervised_updates: dict[str, Any] = {
+                    "phase": "running_without_supervisor",
+                    "status_zh": "在跑，沒有看守",
+                    "active_session_id": launched_session_id,
+                    "worker_pid": eff_wpid,
+                    "worker_pid_started_at": eff_wstart,
+                    "supervisor_pid": None,
+                    "supervisor_pid_started_at": None,
+                    "recovery_command": recovery_cmd,
+                    "last_detail": safe_err,
+                }
+                if discord_err_warn is not None:
+                    unsupervised_updates["discord_last_error"] = discord_err_warn
+                try:
+                    merge_monthly_state(
+                        rdir,
+                        unsupervised_updates,
+                        fallback_base=state_doc,
+                        now_utc=fail_now,
+                    )
+                except Exception:
+                    pass
+
+                raise MonthlyDirectError(
+                    "running_without_supervisor",
+                    (
+                        f"Colab worker is still running without supervisor (在跑，沒有看守) "
+                        f"for run_key={request.run_key}: {safe_err}"
+                    ),
+                    details={
+                        "status": "running_without_supervisor",
+                        "status_zh": "在跑，沒有看守",
+                        "run_key": request.run_key,
+                        "active_session_id": launched_session_id,
+                        "worker_pid": eff_wpid,
+                        "recovery_command": recovery_cmd,
+                        "reason": safe_err,
+                    },
+                ) from None
+
+        # Failure or SIGHUP/SIGTERM/SIGINT/KeyboardInterrupt AFTER grant consumption and BEFORE worker running:
+        # write failed state, update heartbeat to failed (readback verified), and send Discord alert!
         if state_doc is None:
-            rdir = ensure_private_run_dir(config.runs_root, request.run_key)
             state_doc = read_monthly_state(rdir) or {
                 "run_key": request.run_key,
                 "cohort_id": request.cohort_id,
@@ -871,7 +1132,7 @@ def run_start(
         except Exception:
             pass
 
-        if isinstance(exc, _StartSignalInterrupt):
+        if isinstance(exc, (_StartSignalInterrupt, KeyboardInterrupt)):
             raise MonthlyDirectError(
                 "start_interrupted_after_grant",
                 f"Start interrupted after grant consumption: {exc}",

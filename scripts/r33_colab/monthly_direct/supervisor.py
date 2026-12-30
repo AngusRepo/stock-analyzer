@@ -44,6 +44,7 @@ from .heartbeat import MonthlyHeartbeatClient
 from .state import (
     SupervisorLock,
     is_supervisor_lock_held,
+    monthly_state_path,
     read_monthly_state,
     read_prepare_status,
     read_target_lock,
@@ -51,6 +52,25 @@ from .state import (
     utc_now_iso,
     write_monthly_state,
 )
+
+
+def has_active_session_to_supervise(run_dir: Path) -> bool:
+    """Return False when `<run_dir>` is prepare-only / has no active session yet (CR r2 Suggestion 2).
+
+    Note: If `monthly_direct_state.json` exists on disk but fails to read/parse, return True so
+    the supervisor's resilience path preserves the file and raises a visible alert rather than
+    silently exiting.
+    """
+    rdir = Path(run_dir)
+    if not rdir.is_dir():
+        return False
+    state_file = monthly_state_path(rdir)
+    if not state_file.exists():
+        return False
+    mstate = read_monthly_state(rdir)
+    if mstate is None:
+        return True
+    return bool(str(mstate.get("active_session_id") or "").strip())
 
 
 def _is_same_pid_alive(
@@ -355,9 +375,11 @@ class MonthlyDirectSupervisor:
                 f"No active_session_id recorded for run_key={self._request.run_key}",
             )
 
-        # Record live supervisor PID on every cycle.
+        # Record live supervisor PID on every cycle and clear stale running_without_supervisor markers.
         state["supervisor_pid"] = os.getpid()
         state["supervisor_pid_started_at"] = default_pid_start_time(os.getpid())
+        state.pop("status_zh", None)
+        state.pop("recovery_command", None)
 
         # B7: Strictly reconnect-only via poll_session (NEVER calls start_session!).
         runner_status = self._adapter.poll_session(session_id, self._request)
@@ -492,6 +514,11 @@ class MonthlyDirectSupervisor:
         during heartbeat) NEVER kills the supervisor. Logs/records errors and sends a Discord alert
         after `consecutive_failure_alert_threshold` consecutive failures while staying alive.
         """
+        # CR r2 Suggestion 2: If no active session exists yet (e.g. prepare-only dir), exit cleanly
+        # immediately WITHOUT acquiring/holding SupervisorLock so `start` is never blocked!
+        if not has_active_session_to_supervise(self._run_dir):
+            return []
+
         interval = float(
             poll_interval_s if poll_interval_s is not None else self._config.supervisor_poll_interval_s
         )
@@ -506,6 +533,8 @@ class MonthlyDirectSupervisor:
                 )
             cycle = 0
             while True:
+                if not has_active_session_to_supervise(self._run_dir):
+                    break
                 try:
                     res = self.run_one_cycle()
                     consecutive_failures = 0
@@ -517,24 +546,30 @@ class MonthlyDirectSupervisor:
                     session_id = ""
                     try:
                         now_utc = self._now_fn().astimezone(timezone.utc)
-                        st = read_monthly_state(self._run_dir) or {}
-                        session_id = str(st.get("active_session_id") or "")
-                        st["supervisor_pid"] = os.getpid()
-                        st["supervisor_pid_started_at"] = default_pid_start_time(os.getpid())
-                        st["supervisor_last_error"] = safe_err
-                        st["supervisor_last_error_at"] = utc_now_iso(now_utc)
-                        st["supervisor_consecutive_failures"] = consecutive_failures
-                        if consecutive_failures >= alert_threshold and (
+                        # CR r2 Suggestion 1: NEVER overwrite monthly_direct_state.json with {}
+                        # if reading it fails! Preserve the existing file on disk.
+                        st = read_monthly_state(self._run_dir)
+                        should_alert = consecutive_failures >= alert_threshold and (
                             consecutive_failures == alert_threshold
                             or consecutive_failures % alert_threshold == 0
-                        ):
-                            alert_msg = (
-                                f"[R33 Monthly Direct] Supervisor 連續失敗 {consecutive_failures} 次"
-                                f"（cohort=`{self._request.cohort_id}` / run_key=`{self._request.run_key}`）："
-                                f"{safe_err}。Supervisor 仍持續存活重試，不會自動改用 Modal。"
-                            )
-                            discord_err = self._send_discord(alert_msg, st)
-                        write_monthly_state(self._run_dir, st, now_utc=now_utc)
+                        )
+                        alert_msg = (
+                            f"[R33 Monthly Direct] Supervisor 連續失敗 {consecutive_failures} 次"
+                            f"（cohort=`{self._request.cohort_id}` / run_key=`{self._request.run_key}`）："
+                            f"{safe_err}。Supervisor 仍持續存活重試，不會自動改用 Modal。"
+                        )
+                        if st is not None:
+                            session_id = str(st.get("active_session_id") or "")
+                            st["supervisor_pid"] = os.getpid()
+                            st["supervisor_pid_started_at"] = default_pid_start_time(os.getpid())
+                            st["supervisor_last_error"] = safe_err
+                            st["supervisor_last_error_at"] = utc_now_iso(now_utc)
+                            st["supervisor_consecutive_failures"] = consecutive_failures
+                            if should_alert:
+                                discord_err = self._send_discord(alert_msg, st)
+                            write_monthly_state(self._run_dir, st, now_utc=now_utc)
+                        elif should_alert:
+                            discord_err = self._send_discord(alert_msg, {})
                     except Exception:
                         pass
                     res = SupervisorCycleResult(
@@ -651,6 +686,9 @@ def get_status(
 
     worker_pid = adapter_status.get("pid") if isinstance(adapter_status, Mapping) else None
     worker_start = str(adapter_status.get("pid_started_at") or "").strip() if isinstance(adapter_status, Mapping) else ""
+    if worker_pid is None and isinstance(mstate, Mapping):
+        worker_pid = mstate.get("worker_pid")
+        worker_start = str(mstate.get("worker_pid_started_at") or "").strip()
     worker_alive, worker_reason = _is_same_pid_alive(
         worker_pid,
         worker_start,
@@ -713,12 +751,63 @@ def get_status(
             else "not_started"
         )
     )
-    if worker_alive and stage in {"starting", "running"}:
-        stage = "running"
 
-    # 必修 1: When state is starting/running, BOTH supervisor PID and worker PID MUST be alive.
+    eff_target = (
+        str(tlock.get("target") or "").strip().lower()
+        if isinstance(tlock, Mapping) and tlock.get("target")
+        else (
+            str(mstate.get("target") or "").strip().lower()
+            if isinstance(mstate, Mapping) and mstate.get("target")
+            else "formal"
+        )
+    )
+    eff_req_path = (
+        str(tlock.get("request_path") or "").strip()
+        if isinstance(tlock, Mapping) and tlock.get("request_path")
+        else None
+    )
+
+    # CR r2 必修 3 / SA Ruling #4:
+    # Whenever worker_alive == True AND supervisor_alive == False, REGARDLESS of persisted `phase`
+    # (even "failed", "running_without_supervisor", "starting", "running", etc.), MUST return:
+    #   ok=False, status/stage="running_without_supervisor", status_zh="在跑，沒有看守",
+    #   and the exact `supervise` recovery command!
     process_errors: list[str] = []
-    if stage in {"starting", "running"}:
+    status_zh: str | None = None
+    recovery_command: str | None = None
+    if worker_alive and not sup_alive:
+        stage = "running_without_supervisor"
+        status_zh = "在跑，沒有看守"
+        process_errors.append("running_without_supervisor")
+        process_errors.append(f"supervisor_dead:{sup_reason}")
+        saved_recovery = (
+            str(mstate.get("recovery_command") or "").strip()
+            if isinstance(mstate, Mapping)
+            else ""
+        )
+        if saved_recovery:
+            recovery_command = saved_recovery
+        else:
+            from .start import format_supervise_recovery_command
+
+            recovery_command = format_supervise_recovery_command(
+                config,
+                cohort_id=eff_cohort or "<cohort_id>",
+                kind=eff_kind,
+                target=eff_target if eff_target in {"formal", "shadow"} else "formal",
+                request_path=eff_req_path,
+            )
+    elif stage == "running_without_supervisor":
+        if worker_alive and sup_alive:
+            stage = "running"
+        else:
+            if not sup_alive:
+                process_errors.append(f"supervisor_dead:{sup_reason}")
+            if not worker_alive:
+                process_errors.append(f"worker_dead:{worker_reason}")
+    elif worker_alive and stage in {"starting", "running"}:
+        stage = "running"
+    elif stage in {"starting", "running"}:
         if not sup_alive:
             process_errors.append(f"supervisor_dead:{sup_reason}")
         if not worker_alive:
@@ -731,8 +820,11 @@ def get_status(
         "run_key": run_key,
         "cohort_id": eff_cohort,
         "kind": eff_kind,
-        "target": (tlock.get("target") if isinstance(tlock, Mapping) else None),
+        "target": (tlock.get("target") if isinstance(tlock, Mapping) else (mstate.get("target") if isinstance(mstate, Mapping) else None)),
         "stage": stage,
+        "status": stage,
+        "status_zh": status_zh,
+        "recovery_command": recovery_command,
         "active_session_id": session_id or None,
         "cu_used": cu_used,
         "last_heartbeat_at": mstate.get("last_heartbeat_at") if isinstance(mstate, Mapping) else None,

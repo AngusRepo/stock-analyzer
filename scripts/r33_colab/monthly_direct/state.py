@@ -213,6 +213,42 @@ def write_monthly_state(run_dir: Path, payload: Mapping[str, Any], *, now_utc: d
     return doc
 
 
+def merge_monthly_state(
+    run_dir: Path,
+    updates: Mapping[str, Any],
+    *,
+    fallback_base: Mapping[str, Any] | None = None,
+    preserve_existing_keys: tuple[str, ...] = (),
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Re-read latest on-disk monthly_direct_state.json under brief flock and merge without clobbering (CR r2 S3)."""
+    rdir = Path(run_dir)
+    rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_file = rdir / ".monthly_direct_state.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_file), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        latest = read_monthly_state(rdir)
+        base = dict(latest) if isinstance(latest, dict) else dict(fallback_base or {})
+        preserved = set(preserve_existing_keys)
+        for key, value in updates.items():
+            if key in preserved and key in base and base[key] is not None:
+                continue
+            base[key] = value
+        return write_monthly_state(rdir, base, now_utc=now_utc)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def read_prepare_status(run_dir: Path) -> dict[str, Any] | None:
     p = prepare_status_path(run_dir)
     if not p.exists():
@@ -262,10 +298,16 @@ def has_prior_run(run_dir: Path) -> bool:
         return True
     poller_sessions = rdir / "poller_sessions"
     if poller_sessions.is_dir():
+        # Card #1042 CR r2 必修 2 / SA Ruling #3: An empty `poller_sessions/<session>/` dir
+        # (or one containing only a stage manifest with zero worker/session artifacts) is NOT a prior run!
+        session_evidence_files = ("job_spec.json", "status.json", "receipt.json", "worker.log")
         try:
             for child in poller_sessions.iterdir():
-                if not child.name.startswith("."):
-                    return True
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir():
+                    if any((child / fname).is_file() for fname in session_evidence_files):
+                        return True
         except OSError:
             return True
     mstate = read_monthly_state(rdir)
@@ -273,7 +315,15 @@ def has_prior_run(run_dir: Path) -> bool:
         if mstate.get("active_session_id") or mstate.get("authorized_at") or mstate.get("sessions"):
             return True
         phase = str(mstate.get("phase") or "").strip().lower()
-        if phase in {"starting", "running", "interrupted", "failed", "completed", "published"}:
+        if phase in {
+            "starting",
+            "running",
+            "running_without_supervisor",
+            "interrupted",
+            "failed",
+            "completed",
+            "published",
+        }:
             return True
     return False
 

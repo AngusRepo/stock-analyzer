@@ -1515,6 +1515,7 @@ def test_kill_main_cli_status_running_supervise_reconnects_no_second_vm(tmp_path
     )
 
     # Simulate main CLI dying & supervisor dying, while worker + watchdog remain alive!
+    # CR r2 必修 3 / SA Ruling #4: worker alive + supervisor dead MUST report running_without_supervisor!
     live_pids.discard(77001)
     st = get_status(
         config,
@@ -1523,7 +1524,11 @@ def test_kill_main_cli_status_running_supervise_reconnects_no_second_vm(tmp_path
         pid_alive_fn=lambda pid: pid in live_pids,
         pid_start_time_fn=lambda _pid: "boot-t1",
     )
-    assert st["stage"] == "running"
+    assert st["ok"] is False
+    assert st["stage"] == "running_without_supervisor"
+    assert st["status"] == "running_without_supervisor"
+    assert st["status_zh"] == "在跑，沒有看守"
+    assert "supervise" in str(st["recovery_command"] or "")
     assert st["processes"]["supervisor"]["alive"] is False
     assert st["processes"]["worker"]["alive"] is True
     assert st["processes"]["watchdog"]["alive"] is True

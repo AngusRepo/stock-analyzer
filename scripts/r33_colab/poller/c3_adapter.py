@@ -1412,24 +1412,63 @@ class DetachedC3RunnerAdapter:
         *,
         session_id: str,
         request: ExternalRequest,
+        max_download_attempts: int = 3,
+        retry_backoff_s: float = 0.05,
     ) -> Path:
-        """Public wrapper to materialize/verify stage inputs BEFORE consuming authorization grant."""
+        """Public wrapper to materialize/verify stage inputs BEFORE consuming authorization grant.
+
+        Card #1042 CR r2 必修 2 / SA Ruling #3:
+        - Writes the pre-grant manifest under `<run_dir>/stage/` — NEVER creates
+          `poller_sessions/<session_id>/` before grant consumption!
+        - Retries transient GCS download failures (e.g. 503) up to `max_download_attempts` times.
+        """
         runs_root = Path(self._config.runs_root)
         runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         run_dir = runs_root / request.run_key
         run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        session_dir = self._session_dir(request.run_key, session_id)
-        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        return self._materialize_stage_manifest(session_id=session_id, request=request)
+        stage_dir = run_dir / "stage"
+        stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for priv_dir in (runs_root, run_dir, stage_dir):
+            try:
+                if priv_dir.stat().st_uid == os.geteuid():
+                    os.chmod(priv_dir, 0o700)
+            except OSError:
+                pass
+        pre_manifest_path = stage_dir / f"{session_id}.stage_items_manifest.json"
+        return self._materialize_stage_manifest(
+            session_id=session_id,
+            request=request,
+            manifest_path=pre_manifest_path,
+            max_download_attempts=max_download_attempts,
+            retry_backoff_s=retry_backoff_s,
+        )
 
     def _materialize_stage_manifest(
         self,
         *,
         session_id: str,
         request: ExternalRequest,
+        manifest_path: Path | None = None,
+        max_download_attempts: int = 3,
+        retry_backoff_s: float = 0.05,
     ) -> Path:
         """Reuse SHA-verified prepared files or stream-download planned GCS inputs, writing 0600 manifest (F2/S1)."""
-        planned, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
+        attempts_limit = max(1, int(max_download_attempts))
+        backoff_base = max(0.0, float(retry_backoff_s))
+
+        planned: list[Any] = []
+        stage_errs: list[str] = []
+        for attempt in range(1, attempts_limit + 1):
+            try:
+                planned, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
+                break
+            except (ValueError, FileNotFoundError):
+                raise
+            except Exception:
+                if attempt >= attempts_limit:
+                    raise
+                if backoff_base > 0:
+                    time.sleep(backoff_base * attempt)
         if stage_errs:
             raise RuntimeError(f"stage_preflight_failed:{','.join(stage_errs)}")
 
@@ -1473,58 +1512,82 @@ class DetachedC3RunnerAdapter:
                 )
                 continue
 
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=".r33_stage_",
-                suffix=".tmp",
-                dir=str(dest_path.parent),
-            )
-            tmp_path = Path(tmp_name)
-            try:
-                os.fchmod(fd, 0o600)
-                if obj.gcs_path in staged_by_gcs:
-                    src_path, digest = staged_by_gcs[obj.gcs_path]
-                    src_fd = open_verified_private_file_fd(
-                        src_path,
-                        expected_mode=0o600,
-                        label="stage_item_file",
-                    )
-                    with os.fdopen(fd, "wb") as dst_handle, os.fdopen(src_fd, "rb") as src_handle:
-                        while True:
-                            chunk = src_handle.read(_STAGE_STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            dst_handle.write(chunk)
-                        dst_handle.flush()
-                        os.fsync(dst_handle.fileno())
-                elif callable(download_to_path_fn):
-                    os.close(fd)
-                    ok = bool(download_to_path_fn(obj.gcs_path, tmp_path))
-                    if not ok:
-                        raise FileNotFoundError(f"stage_gcs_object_missing:{obj.gcs_path}")
-                    os.chmod(tmp_path, 0o600)
-                    hasher = hashlib.sha256()
-                    with tmp_path.open("rb") as read_handle:
-                        while True:
-                            chunk = read_handle.read(_STAGE_STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            hasher.update(chunk)
-                        os.fsync(read_handle.fileno())
-                    digest = hasher.hexdigest()
-                else:
-                    raw_bytes = self._read_gcs_object_bytes(obj.gcs_path)
-                    digest = hashlib.sha256(raw_bytes).hexdigest()
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(raw_bytes)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    del raw_bytes
-                os.replace(tmp_path, dest_path)
-                os.chmod(dest_path, 0o600)
-            except Exception:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            digest = ""
+            for attempt in range(1, attempts_limit + 1):
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".r33_stage_",
+                    suffix=".tmp",
+                    dir=str(dest_path.parent),
+                )
+                tmp_path = Path(tmp_name)
+                fd_closed = False
+                try:
+                    os.fchmod(fd, 0o600)
+                    if obj.gcs_path in staged_by_gcs:
+                        src_path, digest = staged_by_gcs[obj.gcs_path]
+                        src_fd = open_verified_private_file_fd(
+                            src_path,
+                            expected_mode=0o600,
+                            label="stage_item_file",
+                        )
+                        fd_closed = True
+                        with os.fdopen(fd, "wb") as dst_handle, os.fdopen(src_fd, "rb") as src_handle:
+                            while True:
+                                chunk = src_handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                dst_handle.write(chunk)
+                            dst_handle.flush()
+                            os.fsync(dst_handle.fileno())
+                    elif callable(download_to_path_fn):
+                        os.close(fd)
+                        fd_closed = True
+                        ok = bool(download_to_path_fn(obj.gcs_path, tmp_path))
+                        if not ok:
+                            raise FileNotFoundError(f"stage_gcs_object_missing:{obj.gcs_path}")
+                        os.chmod(tmp_path, 0o600)
+                        hasher = hashlib.sha256()
+                        with tmp_path.open("rb") as read_handle:
+                            while True:
+                                chunk = read_handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                            os.fsync(read_handle.fileno())
+                        digest = hasher.hexdigest()
+                    else:
+                        raw_bytes = self._read_gcs_object_bytes(obj.gcs_path)
+                        digest = hashlib.sha256(raw_bytes).hexdigest()
+                        fd_closed = True
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(raw_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        del raw_bytes
+                    os.replace(tmp_path, dest_path)
+                    os.chmod(dest_path, 0o600)
+                    break
+                except (ValueError, FileNotFoundError):
+                    if not fd_closed:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    raise
+                except Exception:
+                    if not fd_closed:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    if attempt >= attempts_limit:
+                        raise
+                    if backoff_base > 0:
+                        time.sleep(backoff_base * attempt)
 
             staged_by_gcs.setdefault(obj.gcs_path, (dest_path, digest))
             manifest_items.append(
@@ -1537,9 +1600,13 @@ class DetachedC3RunnerAdapter:
                 }
             )
 
-        manifest_path = self._session_dir(request.run_key, session_id) / "stage_items_manifest.json"
+        target_manifest_path = (
+            Path(manifest_path)
+            if manifest_path is not None
+            else (self._session_dir(request.run_key, session_id) / "stage_items_manifest.json")
+        )
         atomic_write_json_0600(
-            manifest_path,
+            target_manifest_path,
             {
                 "schema_version": STAGE_MANIFEST_SCHEMA_VERSION,
                 "cohort_id": request.cohort_id,
@@ -1551,7 +1618,7 @@ class DetachedC3RunnerAdapter:
                 "items": manifest_items,
             },
         )
-        return manifest_path
+        return target_manifest_path
 
     def _spawn_worker_process(self, *, job_spec_path: Path, log_path: Path) -> Any:
         cmd = [

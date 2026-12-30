@@ -51,7 +51,7 @@ from .state import (
     run_dir_for,
     saved_inputs_dir,
 )
-from .supervisor import MonthlyDirectSupervisor, get_status
+from .supervisor import MonthlyDirectSupervisor, get_status, has_active_session_to_supervise
 
 
 def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
@@ -366,6 +366,28 @@ def main(
                     "target_lock_conflict",
                     f"supervise target ({validated_target}) != frozen target_lock ({tlock.get('target')})",
                 )
+
+            # CR r2 Suggestion 2: If no active session exists yet (e.g. prepare-only dir),
+            # exit cleanly immediately WITHOUT holding supervisor lock or spawning a blocking daemon!
+            if not has_active_session_to_supervise(rdir):
+                noop_out = {
+                    "ok": True,
+                    "no_active_session": True,
+                    "detached": False,
+                    "run_key": loaded.request.run_key,
+                    "cohort_id": args.cohort,
+                    "target": validated_target,
+                    "detail": "no_active_session_nothing_to_supervise",
+                }
+                print(
+                    json.dumps(
+                        redact_monthly_structure(noop_out, extra_secrets=extra_secrets, bucket_names=bucket_names),
+                        sort_keys=True,
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
 
             # 必修 1: Default detached execution so closing terminal does NOT kill supervisor!
             if not bool(args.foreground):

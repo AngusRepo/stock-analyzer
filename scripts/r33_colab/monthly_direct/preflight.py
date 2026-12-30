@@ -47,8 +47,6 @@ from scripts.r33_colab.runner.boot_ledger import (
 from scripts.r33_colab.runner.ledger import (
     MONTHLY_TOTAL_CU_CAP,
     SiblingRunsRootError,
-    _parse_finite_non_negative_float,
-    _probe_sibling_lock_unlocked,
     check_monthly_cu_budget,
     compute_monthly_cu_usage,
     resolve_gpu_cu_per_hour,
@@ -219,227 +217,6 @@ def _extract_gcs_object_created_at(gcs_store: Any, gcs_path: str) -> str | None:
         except Exception:
             pass
     return None
-
-
-def _is_prepare_only_subdir(child: Path) -> bool:
-    """Return True iff `child` ONLY ran `prepare` (zero boot/session/runtime evidence)."""
-    if (child / "session_state.json").exists():
-        return False
-    if (child / "run.json").exists() or (child / "cu_ledger.jsonl").exists():
-        return False
-    if (child / "vm_sha256_manifest.json").exists() or (child / "outbox").exists():
-        return False
-    if has_prior_run(child):
-        return False
-    has_prepare_evidence = (
-        (child / "prepare_status.json").is_file()
-        or (child / "target_lock.json").is_file()
-        or (child / "prepared_stage_items_manifest.json").is_file()
-        or (child / "monthly_direct_saved").is_dir()
-        or (child / "stage").is_dir()
-    )
-    return has_prepare_evidence
-
-
-def _scan_single_booted_sibling_child(
-    child: Path,
-    *,
-    target_ym: str,
-) -> float:
-    """Validate a single sibling child that has `session_state.json` and return its month CU."""
-    state_file = child / "session_state.json"
-    try:
-        state_doc = json.loads(state_file.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise SiblingRunsRootError(
-            f"sibling_session_state_unreadable:{state_file}:{type(exc).__name__}:{exc}"
-        ) from exc
-    if not isinstance(state_doc, Mapping):
-        raise SiblingRunsRootError(f"sibling_session_state_not_object:{state_file}")
-
-    dir_run_key = child.name.strip()
-    raw_rk = state_doc.get("run_key")
-    if not isinstance(raw_rk, str) or not raw_rk.strip():
-        raise SiblingRunsRootError(f"sibling_session_state_missing_run_key:{state_file}")
-    if raw_rk.strip() != dir_run_key:
-        raise SiblingRunsRootError(
-            f"sibling_run_key_mismatch:dir={dir_run_key}:session_state={raw_rk.strip()}:path={state_file}"
-        )
-    if bool(state_doc.get("active_session")):
-        raise SiblingRunsRootError(f"sibling_session_open:active_session_present:run_key={dir_run_key}")
-    if bool(state_doc.get("pending_session")):
-        raise SiblingRunsRootError(f"sibling_session_open:pending_session_present:run_key={dir_run_key}")
-    if "vm_verification_status" in state_doc and bool(state_doc.get("unconfirmed_vm")):
-        raise SiblingRunsRootError(f"sibling_session_unsettled:unconfirmed_vm_present:run_key={dir_run_key}")
-
-    run_file = child / "run.json"
-    run_created_at = ""
-    if run_file.exists() or run_file.is_symlink():
-        if not run_file.is_file():
-            raise SiblingRunsRootError(f"sibling_run_json_unreadable:{run_file}")
-        try:
-            run_doc = json.loads(run_file.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise SiblingRunsRootError(f"sibling_run_json_unreadable:{run_file}:{type(exc).__name__}") from exc
-        if not isinstance(run_doc, Mapping):
-            raise SiblingRunsRootError(f"sibling_run_json_not_object:{run_file}")
-        rj_key = str(run_doc.get("run_key") or "").strip()
-        if not rj_key:
-            raise SiblingRunsRootError(f"sibling_run_json_missing_run_key:{run_file}")
-        if rj_key != dir_run_key:
-            raise SiblingRunsRootError(f"sibling_run_key_mismatch:dir={dir_run_key}:run_json={rj_key}")
-        run_created_at = str(run_doc.get("created_at") or "").strip()
-
-    if "cumulative_cu" not in state_doc or state_doc.get("cumulative_cu") is None:
-        raise SiblingRunsRootError(f"sibling_session_state_missing_cumulative_cu:{state_file}")
-    cum_cu = _parse_finite_non_negative_float(
-        state_doc.get("cumulative_cu"), field="cumulative_cu", path=state_file
-    )
-    raw_monthly = state_doc.get("monthly_cu")
-    if isinstance(raw_monthly, Mapping) and raw_monthly:
-        raw_target = raw_monthly.get(target_ym)
-        if raw_target is not None:
-            return _parse_finite_non_negative_float(
-                raw_target, field=f"monthly_cu[{target_ym!r}]", path=state_file
-            )
-        return 0.0
-    fallback_ym = to_taipei_year_month(
-        state_doc.get("updated_at") or run_created_at or state_doc.get("created_at")
-    )
-    if not fallback_ym or fallback_ym == target_ym:
-        return cum_cu
-    return 0.0
-
-
-def _scan_sibling_runs_roots_monthly(
-    runs_root: Path,
-    sibling_runs_roots: Sequence[Path],
-    *,
-    year_month: str,
-    stage: str,
-    current_run_key: str,
-) -> tuple[float, list[dict[str, Any]], list[str]]:
-    """Scan sibling runs roots supporting prepare-only subdirs as 0 CU while failing closed on booted missing state (必修 7)."""
-    if not sibling_runs_roots:
-        return 0.0, [], []
-    target_ym = to_taipei_year_month(year_month)
-    self_resolved = Path(runs_root).resolve(strict=False)
-    seen_roots: list[Path] = []
-    total_cu = 0.0
-    breakdown: list[dict[str, Any]] = []
-    errors: list[str] = []
-
-    for raw_sib in sibling_runs_roots:
-        sib_path = Path(raw_sib)
-        if not sib_path.exists() or not sib_path.is_dir():
-            errors.append(f"sibling_runs_root_missing:{sib_path}")
-            continue
-        sib_resolved = sib_path.resolve(strict=True)
-        if sib_resolved == self_resolved:
-            errors.append(f"sibling_runs_root_same_as_self:{sib_path}")
-            continue
-        if any(sib_resolved == prev for prev in seen_roots):
-            errors.append(f"sibling_runs_root_duplicate:{sib_path}")
-            continue
-        seen_roots.append(sib_resolved)
-        if (sib_resolved / "session_state.json").exists() or (sib_resolved / "run.json").exists():
-            errors.append(f"sibling_runs_root_is_run_dir_not_root:{sib_path}")
-            continue
-        try:
-            _probe_sibling_lock_unlocked(sib_resolved)
-        except SiblingRunsRootError as exc:
-            errors.append(str(exc))
-            continue
-
-        try:
-            children = sorted(sib_resolved.iterdir())
-        except OSError as exc:
-            errors.append(f"sibling_runs_root_unreadable:{sib_path}:{exc}")
-            continue
-
-        non_hidden_dirs = [c for c in children if not c.name.startswith(".") and (c.is_dir() or c.is_symlink())]
-        has_prepare_only = False
-        booted_children: list[Path] = []
-        for child in non_hidden_dirs:
-            if child.is_symlink() and not child.exists():
-                errors.append(f"sibling_entry_broken_symlink:{child}")
-                continue
-            if not child.is_dir():
-                continue
-            if (child / "session_state.json").is_file():
-                booted_children.append(child)
-            elif _is_prepare_only_subdir(child):
-                has_prepare_only = True
-                breakdown.append(
-                    {
-                        "runs_root": str(sib_resolved),
-                        "run_key": child.name,
-                        "status": "prepare_only",
-                        "cu_used": 0.0,
-                    }
-                )
-            else:
-                errors.append(f"sibling_session_state_missing:{child / 'session_state.json'}")
-
-        if not has_prepare_only and booted_children:
-            try:
-                scan = validate_and_scan_sibling_runs_roots(
-                    runs_root,
-                    (sib_resolved,),
-                    year_month=target_ym,
-                    stage=stage,
-                    current_run_key=current_run_key,
-                    check_sibling_locks=False,
-                )
-                total_cu = round(total_cu + float(scan.month_used_cu), 6)
-                for entry in scan.month_entries:
-                    breakdown.append(
-                        {
-                            "runs_root": str(sib_resolved),
-                            "run_key": str(entry.get("run_key") or ""),
-                            "status": "booted",
-                            "cu_used": round(float(entry.get("month_cu") or entry.get("cu") or 0.0), 6),
-                        }
-                    )
-                if not scan.month_entries:
-                    for child in booted_children:
-                        breakdown.append(
-                            {
-                                "runs_root": str(sib_resolved),
-                                "run_key": child.name,
-                                "status": "booted",
-                                "cu_used": 0.0,
-                            }
-                        )
-            except SiblingRunsRootError as exc:
-                errors.append(str(exc))
-        elif booted_children:
-            for child in booted_children:
-                try:
-                    c_cu = _scan_single_booted_sibling_child(child, target_ym=target_ym)
-                    total_cu = round(total_cu + c_cu, 6)
-                    breakdown.append(
-                        {
-                            "runs_root": str(sib_resolved),
-                            "run_key": child.name,
-                            "status": "booted",
-                            "cu_used": round(c_cu, 6),
-                        }
-                    )
-                except SiblingRunsRootError as exc:
-                    errors.append(str(exc))
-        elif not non_hidden_dirs and not has_prepare_only:
-            # Empty sibling root with 0 subdirs -> explicitly record 0 CU.
-            breakdown.append(
-                {
-                    "runs_root": str(sib_resolved),
-                    "run_key": None,
-                    "status": "empty_root",
-                    "cu_used": 0.0,
-                }
-            )
-
-    return total_cu, breakdown, errors
 
 
 def _dedupe_strs(items: Sequence[Any]) -> tuple[str, ...]:
@@ -678,13 +455,25 @@ def compute_monthly_cu_plan(
         exclude_run_key=None,
         sibling_runs_roots=(),
     )
-    sibling_used, sibling_breakdown, sibling_errors = _scan_sibling_runs_roots_monthly(
-        config.runs_root,
-        config.sibling_runs_roots,
-        year_month=ym,
-        stage=stage,
-        current_run_key=run_key,
-    )
+    # Single shared canonical sibling scan function (Card #1042 CR r2 必修 1 / SA Ruling #2):
+    # BOTH preflight and runner call `validate_and_scan_sibling_runs_roots` directly!
+    sibling_used = 0.0
+    sibling_breakdown: list[dict[str, Any]] = []
+    sibling_errors: list[str] = []
+    if config.sibling_runs_roots:
+        try:
+            sib_scan = validate_and_scan_sibling_runs_roots(
+                config.runs_root,
+                config.sibling_runs_roots,
+                year_month=ym,
+                stage=stage,
+                current_run_key=run_key,
+                check_sibling_locks=True,
+            )
+            sibling_used = round(float(sib_scan.month_used_cu), 6)
+            sibling_breakdown = [dict(item) for item in sib_scan.breakdown]
+        except SiblingRunsRootError as exc:
+            sibling_errors.append(str(exc))
     errors.extend(sibling_errors)
 
     other_used = round(own_other_used + sibling_used, 6)
@@ -737,7 +526,7 @@ def compute_monthly_cu_plan(
                     year_month=ym,
                     current_run_key=run_key,
                     current_run_prior_cu=current_prior,
-                    sibling_runs_roots=(),
+                    sibling_runs_roots=config.sibling_runs_roots,
                     check_sibling_locks=False,
                 )
             except Exception as exc:

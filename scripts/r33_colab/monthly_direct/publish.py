@@ -672,8 +672,38 @@ def run_publish(
                 "Run directory was created under a different runs_root (refusing cross-root formal/shadow publish)",
             )
 
+        # CR r2 Suggestion 6: Shadow publish omitting --equivalence-table when prior receipt/state
+        # used a shadow override (or official table missing) MUST give an explicit error code instead
+        # of falling through to opaque `fixed_publish_receipt_diverged`!
+        fixed_receipt_file_pre = publish_receipt_path(rdir)
+        prior_equiv_source: str | None = None
+        if fixed_receipt_file_pre.is_file():
+            try:
+                pre_doc = json.loads(fixed_receipt_file_pre.read_text(encoding="utf-8"))
+                if isinstance(pre_doc, Mapping):
+                    prior_equiv_source = str(pre_doc.get("equivalence_source") or "").strip() or None
+            except Exception:
+                pass
+        if prior_equiv_source is None:
+            mstate_pre = read_monthly_state(rdir)
+            if isinstance(mstate_pre, Mapping):
+                prior_equiv_source = str(mstate_pre.get("equivalence_source") or "").strip() or None
+        if target == "shadow" and config.equivalence_table_path is None and prior_equiv_source == "shadow_override":
+            raise PublishVerificationError(
+                "shadow_publish_missing_equivalence_table",
+                "Shadow publish requires --equivalence-table matching the prior shadow_override table",
+            )
+
         # SA #4: Reject --equivalence-table in formal mode; stamp source & SHA-256 into receipt!
-        _, equiv_source, equiv_sha256 = resolve_equivalence_table(config, target=target)
+        try:
+            _, equiv_source, equiv_sha256 = resolve_equivalence_table(config, target=target)
+        except MonthlyDirectError as exc:
+            if target == "shadow" and config.equivalence_table_path is None and exc.code == "equivalence_table_missing":
+                raise PublishVerificationError(
+                    "shadow_publish_missing_equivalence_table",
+                    "Shadow publish requires --equivalence-table (no official equivalence table found and --equivalence-table omitted)",
+                ) from None
+            raise
 
         # B3: Validate secrets config & obtain redaction handles.
         secrets_cfg = validate_secrets_config_file(

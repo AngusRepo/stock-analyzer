@@ -43,6 +43,7 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
     wanted = {str(symbol) for symbol in symbols}
     rows: dict[str, np.ndarray] = {}
     day_rows_by_sym: dict[str, np.ndarray] = {}
+    day_sectors_by_sym: dict[str, str] = {}
     batch_rows_expected = receipt.get("batch_rows")
     for index in range(receipt["batch_count"]):
         path = f"{prefix}/prep/batch_{index}.npz"
@@ -53,6 +54,11 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
             shard_symbols = shard["symbols"].astype(str)
             dates = np.asarray([str(d)[:10] for d in shard["dates"]])
             matrix = shard["X"]
+            shard_sectors = (
+                shard["sectors"].astype(str)
+                if "sectors" in shard.files
+                else None
+            )
         if matrix.ndim != 2 or matrix.shape[1] != len(names):
             raise ValueError("r33_prep_width_invalid")
         if (
@@ -68,9 +74,13 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
                 raise ValueError("r33_prep_duplicate_row:" + symbol)
             row_vec = np.asarray(matrix[position], dtype=np.float64).reshape(1, -1)
             day_rows_by_sym[symbol] = row_vec
+            day_sectors_by_sym[symbol] = (
+                str(shard_sectors[position]) if shard_sectors is not None else "unknown"
+            )
             if symbol in wanted:
                 rows[symbol] = row_vec
     day_symbols = sorted(day_rows_by_sym)
+    day_sectors = [day_sectors_by_sym[s] for s in day_symbols]
     day_matrix = (
         np.vstack([day_rows_by_sym[s] for s in day_symbols]).astype(np.float64)
         if day_symbols
@@ -78,7 +88,15 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
     )
     return {"schema_version": SCHEMA, "names": names, "rows": rows,
             "day_universe_symbols": day_symbols,
+            "day_universe_sectors": day_sectors,
             "day_matrix": day_matrix,
+            "source_gcs_prefix": prefix,
+            "batch_count": int(receipt["batch_count"]),
+            "feature_semantic_version": str(
+                receipt.get("feature_semantic_version")
+                or source.get("feature_semantic_version")
+                or LEGACY_SEMANTIC
+            ),
             "receipt_checksum": receipt["receipt_checksum"], "signal_date": signal_date,
             "pit_contract_version": receipt.get("pit_contract_version"),
             # N13: the sealed captures this prep was built from; a market-conditioner challenger's

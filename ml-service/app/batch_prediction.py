@@ -682,10 +682,59 @@ def _apply_artifact_batch_predictions(
             _record_feature_error(ctx, message, challenger=challenger)
 
 
+def _resolve_gnn_full_market_universe(
+    *,
+    artifact_metadata: dict[str, Any] | None,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
+) -> Any | None:
+    """Resolve full-market (~2,040 stock) node context for Card #995 GNN online inference.
+
+    Priority:
+    1. Already-loaded R33 `PREP_VIEWS[pit_version]` (zero extra GCS I/O; fail-closed if bound & missing).
+    2. Explicit `feature_source` + `signal_date` sealed `oof_forward_prep_v2` shards.
+    3. If `require_full_market_graph=True` and neither is available, fail closed (never silently fall back
+       to candidate-only graph).
+    """
+    from .r33_prep_rows import PREP_VIEWS
+
+    views = PREP_VIEWS.get()
+    if views is not None:
+        from .gnn_batch_runtime import full_market_gnn_universe_from_prep_view
+
+        pit_version = _artifact_pit_version(artifact_metadata)
+        view, _day_syms, _day_mat, _names = _extract_full_day_prep_matrix(views, pit_version)
+        return full_market_gnn_universe_from_prep_view(view)
+    if feature_source is not None:
+        if not str(signal_date or "").strip():
+            raise RuntimeError("gnn_full_market_signal_date_required")
+        from .gnn_batch_runtime import load_full_market_gnn_universe
+
+        preferred_semantic = (
+            str((artifact_metadata or {}).get("feature_semantic_version") or "").strip() or None
+        )
+        return load_full_market_gnn_universe(
+            feature_source=feature_source,
+            signal_date=str(signal_date),
+            preferred_semantic=preferred_semantic,
+            bucket=bucket,
+        )
+    if require_full_market_graph:
+        raise RuntimeError("gnn_full_market_feature_source_required")
+    return None
+
+
 def _apply_gnn_batch_context_predictions(
     contexts: list[_FeatureBatchContext],
     pool: dict | None,
     model_status: dict[str, str],
+    *,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
 ) -> None:
     try:
         status = _require_model_status(model_status, "GNN")
@@ -711,14 +760,40 @@ def _apply_gnn_batch_context_predictions(
             return
 
         node_features = np.vstack([row for _ctx, row in rows])
-        price_series = [getattr(ctx.req, "prices", []) or [] for ctx, _row in rows]
         context_records = [_build_gnn_similarity_context_record(ctx.req) for ctx, _row in rows]
-        scores, graph_report = predict_graphsage_scores(
-            artifact,
-            node_features=node_features,
-            price_series=price_series,
-            context_records=context_records,
+        full_market_universe = _resolve_gnn_full_market_universe(
+            artifact_metadata=artifact.metadata,
+            feature_source=feature_source,
+            signal_date=signal_date,
+            require_full_market_graph=require_full_market_graph,
+            bucket=bucket,
         )
+        if full_market_universe is not None:
+            from .gnn_batch_runtime import predict_graphsage_full_market_scores
+
+            candidate_symbols = [
+                str(getattr(ctx.req, "symbol", "") or "").strip()
+                for ctx, _row in rows
+            ]
+            candidate_sectors = [
+                str((rec.get("sector_factor") or {}).get("sector_key") or "")
+                for rec in context_records
+            ]
+            scores, graph_report = predict_graphsage_full_market_scores(
+                artifact,
+                candidate_symbols=candidate_symbols,
+                candidate_features=node_features,
+                candidate_sectors=candidate_sectors,
+                full_market_universe=full_market_universe,
+            )
+        else:
+            price_series = [getattr(ctx.req, "prices", []) or [] for ctx, _row in rows]
+            scores, graph_report = predict_graphsage_scores(
+                artifact,
+                node_features=node_features,
+                price_series=price_series,
+                context_records=context_records,
+            )
         for (ctx, _row), score in zip(rows, scores):
             _record_feature_score(ctx, "GNN", score)
         for ctx in contexts:
@@ -1054,6 +1129,11 @@ def _apply_variant_challenger_predictions(
 def _apply_active8_shadow_feature_predictions(
     contexts: list[_FeatureBatchContext],
     pool: dict,
+    *,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
 ) -> None:
     """Run selected registry candidates with zero production effect."""
     for model_name in _active8_shadow_candidate_names(pool):
@@ -1132,18 +1212,44 @@ def _apply_active8_shadow_feature_predictions(
                             challenger=True,
                         )
                 if rows:
-                    scores, _graph_report = predict_graphsage_scores(
-                        artifact,
-                        node_features=np.vstack([row for _ctx, row in rows]),
-                        price_series=[
-                            getattr(ctx.req, "prices", []) or []
-                            for ctx, _row in rows
-                        ],
-                        context_records=[
-                            _build_gnn_similarity_context_record(ctx.req)
-                            for ctx, _row in rows
-                        ],
+                    node_features = np.vstack([row for _ctx, row in rows])
+                    context_records = [
+                        _build_gnn_similarity_context_record(ctx.req)
+                        for ctx, _row in rows
+                    ]
+                    full_market_universe = _resolve_gnn_full_market_universe(
+                        artifact_metadata=artifact.metadata,
+                        feature_source=feature_source,
+                        signal_date=signal_date,
+                        require_full_market_graph=require_full_market_graph,
+                        bucket=bucket,
                     )
+                    if full_market_universe is not None:
+                        from .gnn_batch_runtime import predict_graphsage_full_market_scores
+
+                        scores, _graph_report = predict_graphsage_full_market_scores(
+                            artifact,
+                            candidate_symbols=[
+                                str(getattr(ctx.req, "symbol", "") or "").strip()
+                                for ctx, _row in rows
+                            ],
+                            candidate_features=node_features,
+                            candidate_sectors=[
+                                str((rec.get("sector_factor") or {}).get("sector_key") or "")
+                                for rec in context_records
+                            ],
+                            full_market_universe=full_market_universe,
+                        )
+                    else:
+                        scores, _graph_report = predict_graphsage_scores(
+                            artifact,
+                            node_features=node_features,
+                            price_series=[
+                                getattr(ctx.req, "prices", []) or []
+                                for ctx, _row in rows
+                            ],
+                            context_records=context_records,
+                        )
                     for (ctx, _row), score in zip(rows, scores):
                         _record_feature_score(
                             ctx,
@@ -1266,6 +1372,10 @@ def _build_feature_model_batch_runtime_overrides(
     requests: list[Any],
     *,
     pool_snapshot: dict | None = None,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
 ) -> list[dict]:
     from .prediction_runtime import (
         _BATCH_CHALLENGER_MODEL_ERRORS_KEY,
@@ -1370,7 +1480,17 @@ def _build_feature_model_batch_runtime_overrides(
                 continue
             _apply_artifact_batch_predictions(contexts, model_name, model_obj, meta, challenger=True)
 
-    _apply_active8_shadow_feature_predictions(contexts, pool)
+    if feature_source is not None or signal_date is not None or require_full_market_graph or bucket is not None:
+        _apply_active8_shadow_feature_predictions(
+            contexts,
+            pool,
+            feature_source=feature_source,
+            signal_date=signal_date,
+            require_full_market_graph=require_full_market_graph,
+            bucket=bucket,
+        )
+    else:
+        _apply_active8_shadow_feature_predictions(contexts, pool)
     _record_pit_views(contexts)
 
     built = iter([
@@ -1397,11 +1517,15 @@ def predict_gnn_graphsage_batch(
     payloads: list[dict],
     *,
     pool_snapshot: dict | None = None,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
 ) -> dict:
-    """Run GNN GraphSAGE over the complete candidate universe.
+    """Run GNN GraphSAGE over the full-market graph and emit candidate scores.
 
     This endpoint intentionally lives outside predict_batch_v2 chunking because
-    GraphSAGE needs cross-stock batch context to build graph edges.
+    GraphSAGE needs cross-stock graph context to build graph edges.
     """
     from .r33_prep_rows import require_bound
     require_bound(pool_snapshot)
@@ -1418,7 +1542,18 @@ def predict_gnn_graphsage_batch(
     if contexts:
         pool = pool_snapshot if pool_snapshot is not None else _load_model_pool()
         model_status = _model_pool_status(pool)
-        _apply_gnn_batch_context_predictions(contexts, pool, model_status)
+        if feature_source is not None or signal_date is not None or require_full_market_graph or bucket is not None:
+            _apply_gnn_batch_context_predictions(
+                contexts,
+                pool,
+                model_status,
+                feature_source=feature_source,
+                signal_date=signal_date,
+                require_full_market_graph=require_full_market_graph,
+                bucket=bucket,
+            )
+        else:
+            _apply_gnn_batch_context_predictions(contexts, pool, model_status)
 
         context_idx = 0
         for idx, current in enumerate(results):
@@ -1594,6 +1729,10 @@ def predict_stock_v2_batch(
     payloads: list[dict],
     *,
     pool_snapshot: dict | None = None,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
 ) -> list[dict]:
     request_cls, predict_fn = _runtime()
     if not payloads:
@@ -1613,12 +1752,24 @@ def predict_stock_v2_batch(
     if valid_positions:
         valid_requests = [requests_by_position[idx] for idx in valid_positions]
         try:
+            extra_gnn_kwargs: dict[str, Any] = {}
+            if feature_source is not None or signal_date is not None or require_full_market_graph or bucket is not None:
+                extra_gnn_kwargs = {
+                    "feature_source": feature_source,
+                    "signal_date": signal_date,
+                    "require_full_market_graph": require_full_market_graph,
+                    "bucket": bucket,
+                }
             if pool_snapshot is None:
-                overrides_by_request = _build_feature_model_batch_runtime_overrides(valid_requests)
+                overrides_by_request = _build_feature_model_batch_runtime_overrides(
+                    valid_requests,
+                    **extra_gnn_kwargs,
+                )
             else:
                 overrides_by_request = _build_feature_model_batch_runtime_overrides(
                     valid_requests,
                     pool_snapshot=pool_snapshot,
+                    **extra_gnn_kwargs,
                 )
             if len(overrides_by_request) != len(valid_requests):
                 raise RuntimeError(
@@ -1700,6 +1851,10 @@ def predict_stock_v2_batch_with_metrics(
     payloads: list[dict],
     *,
     pool_snapshot: dict | None = None,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
 ) -> dict:
     """Run batch prediction and expose container cache telemetry."""
     before = _get_model_cache_stats()
@@ -1719,13 +1874,22 @@ def predict_stock_v2_batch_with_metrics(
     report_contexts: list = []
     token = _PIT_SERVING_TELEMETRY.set(pit_contexts)
     report_token = _SERVING_REPORT_TELEMETRY.set(report_contexts)
+    extra_gnn_kwargs: dict[str, Any] = {}
+    if feature_source is not None or signal_date is not None or require_full_market_graph or bucket is not None:
+        extra_gnn_kwargs = {
+            "feature_source": feature_source,
+            "signal_date": signal_date,
+            "require_full_market_graph": require_full_market_graph,
+            "bucket": bucket,
+        }
     try:
         if pool_snapshot is None:
-            results = predict_stock_v2_batch(payloads)
+            results = predict_stock_v2_batch(payloads, **extra_gnn_kwargs)
         else:
             results = predict_stock_v2_batch(
                 payloads,
                 pool_snapshot=pool_snapshot,
+                **extra_gnn_kwargs,
             )
     finally:
         _SERVING_REPORT_TELEMETRY.reset(report_token)
@@ -1783,6 +1947,10 @@ def predict_stock_v2_chunked_with_metrics(
     chunk_size: int,
     batch_contract: dict | None = None,
     pool_snapshot: dict | None = None,
+    feature_source: dict[str, Any] | None = None,
+    signal_date: str | None = None,
+    require_full_market_graph: bool = False,
+    bucket: Any = None,
 ) -> dict:
     """Freeze one governed pool snapshot across every chunk in a Modal bundle."""
     chunk_size = max(1, int(chunk_size))
@@ -1813,11 +1981,21 @@ def predict_stock_v2_chunked_with_metrics(
             for item in chunk
         ]
 
+    extra_gnn_kwargs: dict[str, Any] = {}
+    if feature_source is not None or signal_date is not None or require_full_market_graph or bucket is not None:
+        extra_gnn_kwargs = {
+            "feature_source": feature_source,
+            "signal_date": signal_date,
+            "require_full_market_graph": require_full_market_graph,
+            "bucket": bucket,
+        }
+
     for chunk in chunks:
         try:
             batch = predict_stock_v2_batch_with_metrics(
                 chunk,
                 pool_snapshot=resolved_pool,
+                **extra_gnn_kwargs,
             )
             batch_responses.append(batch)
             chunk_results = batch.get("results") if isinstance(batch, dict) else None

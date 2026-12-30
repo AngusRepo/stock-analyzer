@@ -2465,17 +2465,33 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         except (TypeError, ValueError):
             chunk_size = len(payloads) or 1
         chunk_size = max(1, chunk_size)
+        feature_kwargs = {}
+        if "GNN" in active8_shadow_identities:
+            feature_kwargs = {
+                "feature_source": payload.get("timexer_feature_source"),
+                "signal_date": payload.get("run_date"),
+                "require_full_market_graph": True,
+            }
         return predict_stock_v2_chunked_with_metrics(
             payloads,
             chunk_size=chunk_size,
             batch_contract=payload.get("predict_batch_v2_contract") or {},
             pool_snapshot=frozen_pool,
+            **feature_kwargs,
         )
 
     def _gnn() -> dict:
         if not _is_active("GNN"):
             return _skip("GNN retired by model_pool")
-        return _with_r33_prep(lambda: predict_gnn_graphsage_batch(payloads, pool_snapshot=frozen_pool))
+        return _with_r33_prep(
+            lambda: predict_gnn_graphsage_batch(
+                payloads,
+                pool_snapshot=frozen_pool,
+                feature_source=payload.get("timexer_feature_source"),
+                signal_date=payload.get("run_date"),
+                require_full_market_graph=True,
+            )
+        )
 
     from app.pipeline_prediction_stages import SCOPE, namespace
     stage_journal = SCOPE.get()
@@ -2953,6 +2969,16 @@ def gnn_graphsage_universal_predict(payload: dict) -> dict:
     _setup_env()
     from app.batch_prediction import predict_gnn_graphsage_batch
 
+    feature_source = payload.get("timexer_feature_source") or payload.get("feature_source")
+    signal_date = payload.get("signal_date") or payload.get("run_date")
+    require_full = bool(payload.get("require_full_market_graph"))
+    if feature_source is not None or signal_date is not None or require_full:
+        return predict_gnn_graphsage_batch(
+            payload.get("payloads") or [],
+            feature_source=feature_source,
+            signal_date=signal_date,
+            require_full_market_graph=require_full,
+        )
     return predict_gnn_graphsage_batch(payload.get("payloads") or [])
 
 

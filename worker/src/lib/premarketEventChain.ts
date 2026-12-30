@@ -170,14 +170,26 @@ async function projectPremarketProgress(env: Bindings, date: string, rows?: Row[
   rows ??= (await databaseForDataDomain(env,'ops').prepare(`SELECT stage,status,cursor_key,attempt_count,lease_owner
     FROM pipeline_stage_runs WHERE business_date=? AND canonical_run_id=? AND stage LIKE 'premarket_v3:%'`)
     .bind(date,RUN(date)).all<Row>()).results
-  const setupDone = rows.some(r => r.stage === PREFIX + 'setup' && r.status === 'success')
+  const setupRow = rows.find(r => r.stage === PREFIX + 'setup' && r.status === 'success')
+  const setupDone = Boolean(setupRow)
+  let setupWarmup: unknown
+  try {
+    setupWarmup = setupRow ? JSON.parse(setupRow.cursor_key ?? '{}')?.output?.warmup : undefined
+  } catch {
+    setupWarmup = undefined
+  }
+  const setupWarmupFailed = typeof setupWarmup === 'string' && setupWarmup.startsWith('ERROR:')
   const published = rows.find(r => r.stage.startsWith(PREFIX + 'publish:') && r.status === 'success'
     && JSON.parse(r.cursor_key ?? '{}').output?.ready === true)
   const health = rows.find(r => r.stage === PREFIX + 'market-health')
   const failed = rows.find(r => r.status === 'error')
   const common = {run_date:date,run_id:RUN(date),run_scope:'live_canonical' as const,duration_ms:0}
   if (setupDone) await logSchedulerResult(env.KV,'morning-setup',{
-    ...common,status:'success',summary:'status=success event_stage=setup; successor stages follow immediately',
+    ...common,
+    status: setupWarmupFailed ? 'error' : 'success',
+    summary: setupWarmupFailed
+      ? `status=error event_stage=setup; non_blocking=true; ${setupWarmup}`
+      : 'status=success event_stage=setup; successor stages follow immediately',
   })
   if (published || failed) await logSchedulerResult(env.KV, failed && !setupDone && !published ? 'morning-setup' : 'pre-market-warmup',{
     ...common,status:health?.status === 'error' ? 'error' : published ? 'success' : 'error',

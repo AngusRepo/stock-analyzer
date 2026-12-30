@@ -1,4 +1,5 @@
 import type { EvidenceArtifactReader, EvidenceArtifactWriter } from './lib/evidenceArtifactContract'
+import type { HyperdriveBinding } from './lib/pgD1Adapter'
 
 export type R2Bucket = any
 
@@ -17,6 +18,8 @@ export type Bindings = {
   EXECUTION_DB?: D1Database
   PAPER_DB?: D1Database
   RESEARCH_DB?: D1Database
+  /** Cloudflare Hyperdrive PostgreSQL binding (Card #988 W1). Optional: D1 mode runs unchanged when absent. */
+  HYPERDRIVE?: HyperdriveBinding
   MULTI_D1_STRICT?: string
   MULTI_D1_ACTIVE_DOMAINS?: string
   /** Where the multi-D1 cutover control plane lives: 'legacy' (DB, default) or 'ops' (OPS_DB). */

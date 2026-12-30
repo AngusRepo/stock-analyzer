@@ -77,6 +77,8 @@ EXCLUDED_PATH_RE = re.compile(
     r"|^scripts/cloudsql/"
     r"|^tools/cloudsql/"
     r"|^ml-controller/pg_mirror/"
+    r"|^worker/src/generated/"
+    r"|^ml-controller/services/generated/"
 )
 
 # Strict SQL statement start detector (rejects CLI flags like `update-traffic` and English prose)

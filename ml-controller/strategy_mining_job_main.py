@@ -2428,10 +2428,17 @@ def main(*, research_routing_raw: str | None = None) -> int:
             exit_code = int(_run_strategy_mining())
         else:
             if research_routing_raw is not None:
-                routing_ctx = freeze_flow_routing_from_raw({"research": research_routing_raw})
+                scope = flow_routing_scope(freeze_flow_routing_from_raw({"research": research_routing_raw}))
+            elif os.environ.get("CLOUD_RUN_JOB", "").strip():
+                # Cloud Run Job: freeze all 7 domains, or the other six are read outside any scope.
+                from pg_mirror import connect as _pg_connect
+                from services.pg_d1_adapter import controller_db_routing_scope, register_default_pg_connect_fn
+
+                register_default_pg_connect_fn(_pg_connect.connect)
+                scope = controller_db_routing_scope("job:strategy-mining", require=("research",))
             else:
-                routing_ctx = freeze_flow_routing(["research"])
-            with flow_routing_scope(routing_ctx):
+                scope = flow_routing_scope(freeze_flow_routing(["research"]))
+            with scope:
                 exit_code = int(_run_strategy_mining())
     except Exception as exc:  # Includes setup/login/import failures before the inner run ledger exists.
         exit_code = 1

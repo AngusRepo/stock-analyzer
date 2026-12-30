@@ -1,4 +1,5 @@
 import type { Bindings } from '../types'
+import { shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import { paperExecutionNow } from './paperExecutionScope'
 
 // The legacy stockvision-db is a frozen rollback source. This module is the
@@ -41,8 +42,9 @@ export function requireLegacyDatabase(env: LegacyEnv, purpose: string): D1Databa
  */
 export function dataDomainControlPlaneDatabase(env: LegacyEnv): D1Database {
   if (dataDomainControlPlaneLocation(env) === 'ops') {
-    if (!env.OPS_DB) throw new Error('data_domain_control_plane_ops_binding_missing')
-    return env.OPS_DB
+    const opsDb = shadowDatabaseForDataDomain(env, 'ops')
+    if (!opsDb) throw new Error('data_domain_control_plane_ops_binding_missing')
+    return opsDb
   }
   return requireLegacyDatabase(env, 'data_domain_control_plane')
 }

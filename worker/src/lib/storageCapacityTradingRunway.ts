@@ -12,7 +12,7 @@
  */
 import type { Bindings } from '../types'
 import type { StorageHealthResult } from './artifactLifecycle'
-import { databaseForDataDomain, type DataDomain } from './dataDomainRegistry'
+import { databaseForDataDomain, shadowDatabaseForDataDomain, type DataDomain } from './dataDomainRegistry'
 import { sendOperatorAlertOnce } from './operatorAlert'
 import { isTwHoliday } from './schedulerPolicy'
 import {
@@ -336,7 +336,8 @@ export async function inspectEveningMarketDrainRunway(
     if (utilizationPct < DRAIN_UTILIZATION_PCT) {
       return { inDrain: false, utilizationPct, tradingNightsTo90Pct: null, note: '' }
     }
-    const bindingName = env.MARKET_DB && marketDb === env.MARKET_DB ? 'MARKET_DB' : 'DB'
+    const marketShadowDb = shadowDatabaseForDataDomain(env, 'market')
+    const bindingName = marketShadowDb && marketDb === marketShadowDb ? 'MARKET_DB' : 'DB'
     let nights: number | null = null
     try {
       const runway = await loadTradingNightCapacityRunway(env, [{

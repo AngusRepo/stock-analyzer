@@ -10,7 +10,7 @@
 import { resolveExpectedCompletedDataDate, resolveExpectedTradingDate } from '../lib/dataQualityMonitor'
 import { DAILY_READINESS_STAGE_CATALOG } from '../lib/opsChainStageCatalog'
 import { unlessInserted } from './dataReadiness'
-import { twDate, TW_OFFSET_MS, type MonitoringEnv } from './env'
+import { monitoringDomainDb, twDate, TW_OFFSET_MS, type MonitoringEnv } from './env'
 
 type Row = Record<string, unknown>
 const first = async (db: D1Database, sql: string, ...binds: unknown[]): Promise<Row> =>
@@ -144,7 +144,7 @@ export function singleSource(rows: QualityRow[], source: string, calendar: strin
 }
 
 async function latestCount(env: MonitoringEnv, table: string, column: string) {
-  const db = env.MARKET_DB
+  const db = monitoringDomainDb(env, 'market')
   const latest = (await first(db, `SELECT MAX(${column}) AS latest FROM ${table}`)).latest as string | null
   if (!latest) return { latest_date: null, rows_on_latest: 0 }
   const counted = await unlessInserted(db, env.MEMO, table, [latest], () => first(db, `SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = ?`, latest))
@@ -223,7 +223,7 @@ export const DATA_SOURCES_QUALITY_TAIL_PG_SQL = `
 `
 
 async function gapFill(env: MonitoringEnv) {
-  const db = env.OPS_DB
+  const db = monitoringDomainDb(env, 'ops')
   const run = await first(db, `SELECT run_id, generated_at, status, dataset_count, finlab_rows, gap_fill_rows, value_conflicts
      FROM finlab_backfill_runs WHERE rowid = (SELECT MAX(rowid) FROM finlab_backfill_runs)`)
   if (!run.run_id) return null
@@ -265,7 +265,7 @@ export async function dataSourcesReport(env: MonitoringEnv, nowMs: number) {
   ])
   const finlabDays = await tradingDaysBack(env.KV, finlabTarget)
   const screenerDays = screenerTarget === finlabTarget ? finlabDays : await tradingDaysBack(env.KV, screenerTarget)
-  const db = env.MARKET_DB
+  const db = monitoringDomainDb(env, 'market')
   const maxId = Number((await first(db, 'SELECT MAX(id) AS id FROM source_quality_metrics')).id ?? 0)
   const [quality, ptt, news, theme, canonical, fill] = await Promise.all([
     db.prepare(`SELECT id, source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, latest_materialization, metrics_json

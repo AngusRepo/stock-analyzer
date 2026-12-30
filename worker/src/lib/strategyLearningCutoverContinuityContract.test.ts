@@ -18,7 +18,8 @@ test('daily stats bind canonical producer and clear orphan projections', () => {
 })
 test('continuity repair is bounded and cannot promote', () => {
   assert.match(repair, /activeDataDomains\(env\)\.has\('learning'\)/)
-  assert.match(repair, /loadCanonicalHeads\(env\.OPS_DB/)
+  assert.match(repair, /shadowDatabaseForDataDomain\(env, 'ops'\)/)
+  assert.match(repair, /loadCanonicalHeads\(opsDb/)
   assert.match(repair, /loadLegacyRouteRows\([\s\S]*canonicalRunIds/)
   assert.match(repair, /strategy_router_score=COALESCE\(strategy_router_score, \?\)/)
   assert.match(repair, /strategy_learning_cutover_continuity_route_conflict/)

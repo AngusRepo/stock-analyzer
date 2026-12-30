@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { runWithDbRouting } from '../lib/pgD1Adapter'
 import { withNodeSpoolLearningMirror } from '../lib/learningMirrorNodeSpool'
 import { NODE_SCREENER_LEARNING_WRITE_TABLES } from '../lib/learningMirrorRouting'
 import { runBottomUpScreener } from '../lib/marketScreener'
@@ -123,7 +124,7 @@ async function main(): Promise<void> {
   const runId = args.runId || `screener-node-${Date.now()}`
   const baseEnv = buildBindings()
 
-  await withNodeSpoolLearningMirror(
+  await runWithDbRouting(baseEnv, 'job:node-screener', () => withNodeSpoolLearningMirror(
     baseEnv,
     {
       source: 'node:screener',
@@ -175,7 +176,7 @@ async function main(): Promise<void> {
 
       console.log(JSON.stringify(payload))
     },
-  )
+  ))
 }
 
 main().catch((error) => {

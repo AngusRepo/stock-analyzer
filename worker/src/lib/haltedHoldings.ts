@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { twToday } from './dateUtils'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { paperAccountId, paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionScope'
@@ -180,14 +181,6 @@ function isIsoDate(value: unknown): value is string {
 function positiveFinite(value: unknown): number | null {
   const n = Number(value)
   return Number.isFinite(n) && n > 0 ? n : null
-}
-
-function isMissingTableError(error: unknown): boolean {
-  return /no such table/i.test(String(error))
-}
-
-function isMissingColumnError(error: unknown): boolean {
-  return /no such column/i.test(String(error))
 }
 
 /**

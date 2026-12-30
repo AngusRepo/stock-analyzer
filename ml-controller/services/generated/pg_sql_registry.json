@@ -1,0 +1,1408 @@
+{
+  "schema_version": "stockvision-cloudsql-pg-sql-registry-v1",
+  "spec_ref": "output/cloudsql-wiring-20261227/SPEC.md",
+  "loaded_catalogs": [
+    "p0_pilot_sql_catalog.py"
+  ],
+  "counts": {
+    "static": 79,
+    "templates": 6,
+    "optional_where_templates": 0
+  },
+  "static": [
+    {
+      "d1_sql": "SELECT * FROM broker_execution_events\n               WHERE (broker_order_id=? OR client_tag=?) ORDER BY event_time,received_at,event_id",
+      "d1_sha8": "06d1db95",
+      "pg_sql": "SELECT event_id, intent_id, leg_id, broker_order_id, client_tag, event_type, event_status, event_time, exchange_sequence, payload_json, source, received_at FROM execution.broker_execution_events WHERE (broker_order_id = $1 OR client_tag = $2) ORDER BY event_time, received_at, event_id",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.events.for_order_all"
+      ]
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_events SET leg_id=?,intent_id=? WHERE event_id=?",
+      "d1_sha8": "09c0faaf",
+      "pg_sql": "UPDATE execution.broker_execution_events SET leg_id = $1, intent_id = $2 WHERE event_id = $3",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 3,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.events.link_leg"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_legs SET status='UNKNOWN',last_error=?,updated_at=CURRENT_TIMESTAMP WHERE leg_id=?",
+      "d1_sha8": "0ae9af13",
+      "pg_sql": "UPDATE execution.broker_execution_legs SET status = 'UNKNOWN', last_error = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE leg_id = $2",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.mark_submit_unknown"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "INSERT INTO risk_audit_log\n        (trigger_event, account_id, symbol, side, decision, halt,\n         triggered_count, severity, max_position_pct, buy_conf_threshold,\n         sell_conf_threshold, risk_state_json, order_validation_json, config_version)\n       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "d1_sha8": "0f24efd6",
+      "pg_sql": "INSERT INTO execution.risk_audit_log (trigger_event, account_id, symbol, side, decision, halt, triggered_count, severity, max_position_pct, buy_conf_threshold, sell_conf_threshold, risk_state_json, order_validation_json, config_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 14,
+      "source_files": [
+        "worker/src/lib/riskAudit.ts"
+      ],
+      "statement_ids": [
+        "exec.risk_audit.insert"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_legs SET status=?,filled_shares=MAX(filled_shares,?),\n               average_fill_price=COALESCE(?,average_fill_price),completed_at=COALESCE(?,completed_at),\n               updated_at=CURRENT_TIMESTAMP WHERE leg_id=?",
+      "d1_sha8": "216a9b6d",
+      "pg_sql": "UPDATE execution.broker_execution_legs SET status = $1, filled_shares = GREATEST(filled_shares, $2::bigint), average_fill_price = COALESCE($3::double precision, average_fill_price), completed_at = COALESCE($4::text, completed_at), updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE leg_id = $5",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 5,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.apply_event"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_legs SET status='REJECTED',last_error=?,completed_at=CURRENT_TIMESTAMP,\n               updated_at=CURRENT_TIMESTAMP WHERE leg_id=?",
+      "d1_sha8": "219ab82f",
+      "pg_sql": "UPDATE execution.broker_execution_legs SET status = 'REJECTED', last_error = $1, completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE leg_id = $2",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.mark_submit_rejected"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_intents SET status='SUBMITTING',updated_at=CURRENT_TIMESTAMP WHERE intent_id=?",
+      "d1_sha8": "24c2ae41",
+      "pg_sql": "UPDATE execution.broker_execution_intents SET status = 'SUBMITTING', updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE intent_id = $1",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.intents.mark_submitting"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "INSERT INTO broker_execution_legs\n                   (leg_id,intent_id,leg_key,client_tag,lot_type,requested_shares,broker_quantity,status)\n                   VALUES (?,?,?,?,?,?,?,'RESERVED')\n                   ON CONFLICT(intent_id,leg_key) DO NOTHING",
+      "d1_sha8": "2b192d38",
+      "pg_sql": "INSERT INTO execution.broker_execution_legs (leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status) VALUES ($1, $2, $3, $4, $5, $6, $7, 'RESERVED') ON CONFLICT (intent_id, leg_key) DO NOTHING",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 7,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.reserve"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT * FROM broker_execution_intents WHERE idempotency_key=? LIMIT 1",
+      "d1_sha8": "2c23b738",
+      "pg_sql": "SELECT intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json, blocked_reason, created_at, updated_at FROM execution.broker_execution_intents WHERE idempotency_key = $1 LIMIT 1",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.intents.find_by_idempotency_key"
+      ]
+    },
+    {
+      "d1_sql": "SELECT COUNT(*) count FROM broker_execution_intents WHERE trade_date=?",
+      "d1_sha8": "39a56af7",
+      "pg_sql": "SELECT COUNT(*) AS count FROM execution.broker_execution_intents WHERE trade_date = $1",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "worker/src/lib/dailyExecutionPaperLineage.ts"
+      ],
+      "statement_ids": [
+        "exec.lineage.intents_count"
+      ]
+    },
+    {
+      "d1_sql": "SELECT * FROM broker_execution_events\n               WHERE (broker_order_id=? OR client_tag=?) AND leg_id IS NULL ORDER BY event_time,received_at,event_id",
+      "d1_sha8": "421f94f9",
+      "pg_sql": "SELECT event_id, intent_id, leg_id, broker_order_id, client_tag, event_type, event_status, event_time, exchange_sequence, payload_json, source, received_at FROM execution.broker_execution_events WHERE (broker_order_id = $1 OR client_tag = $2) AND leg_id IS NULL ORDER BY event_time, received_at, event_id",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.events.for_order_unmatched"
+      ]
+    },
+    {
+      "d1_sql": "SELECT * FROM broker_execution_legs WHERE leg_id=? LIMIT 1",
+      "d1_sha8": "4a5a4ddc",
+      "pg_sql": "SELECT leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status, broker_order_id, submit_attempts, filled_shares, average_fill_price, last_error, claimed_at, acknowledged_at, completed_at, created_at, updated_at FROM execution.broker_execution_legs WHERE leg_id = $1 LIMIT 1",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.get_by_id"
+      ]
+    },
+    {
+      "d1_sql": "SELECT trade_date, symbol, lower(side) AS side, status FROM broker_execution_intents\n      WHERE trade_date >= ?",
+      "d1_sha8": "5811cc0b",
+      "pg_sql": "SELECT trade_date, symbol, LOWER(side) AS side, status FROM execution.broker_execution_intents WHERE trade_date >= $1",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "worker/src/monitoring/evidenceClocks.ts"
+      ],
+      "statement_ids": [
+        "exec.monitoring_clock.intents_since"
+      ]
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_legs SET broker_order_id=?,updated_at=CURRENT_TIMESTAMP\n                   WHERE leg_id=? AND broker_order_id IS NULL",
+      "d1_sha8": "627b743d",
+      "pg_sql": "UPDATE execution.broker_execution_legs SET broker_order_id = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE leg_id = $2 AND broker_order_id IS NULL",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.backfill_order_id"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "INSERT INTO broker_execution_intents\n               (intent_id,idempotency_key,account_id,trade_date,symbol,side,status,packet_hash,\n                approval_scope,requested_shares,limit_price,intent_json,packet_json)\n               VALUES (?,?,?,?,?,?,'RESERVED',?,?,?,?,?,?)\n               ON CONFLICT(idempotency_key) DO NOTHING",
+      "d1_sha8": "6f376309",
+      "pg_sql": "INSERT INTO execution.broker_execution_intents (intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json) VALUES ($1, $2, $3, $4, $5, $6, 'RESERVED', $7, $8, $9, $10, $11, $12) ON CONFLICT (idempotency_key) DO NOTHING",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 12,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.intents.reserve"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT trade_date, symbol, lower(side) AS side, status\n      FROM broker_execution_intents WHERE trade_date >= date('now', '-30 days')\n      ORDER BY trade_date DESC, symbol",
+      "d1_sha8": "97d9790e",
+      "pg_sql": "SELECT trade_date, symbol, LOWER(side) AS side, status FROM execution.broker_execution_intents WHERE trade_date >= to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-30 days', 'YYYY-MM-DD') ORDER BY trade_date DESC, symbol",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/lib/shadowEvidenceClocks.ts"
+      ],
+      "statement_ids": [
+        "exec.shadow_clock.intents_30d"
+      ]
+    },
+    {
+      "d1_sql": "SELECT * FROM broker_execution_legs\n               WHERE (? IS NOT NULL AND broker_order_id=?) OR (? IS NOT NULL AND client_tag=?) LIMIT 1",
+      "d1_sha8": "980e34b3",
+      "pg_sql": "SELECT leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status, broker_order_id, submit_attempts, filled_shares, average_fill_price, last_error, claimed_at, acknowledged_at, completed_at, created_at, updated_at FROM execution.broker_execution_legs WHERE ($1::text IS NOT NULL AND broker_order_id = $2::text) OR ($3::text IS NOT NULL AND client_tag = $4::text) LIMIT 1",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 4,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.match_order_or_tag"
+      ]
+    },
+    {
+      "d1_sql": "SELECT COUNT(*) AS n FROM broker_execution_intents\n               WHERE trade_date=? AND side=? AND status NOT IN ('BLOCKED','REJECTED')",
+      "d1_sha8": "9bf9fbd1",
+      "pg_sql": "SELECT COUNT(*) AS n FROM execution.broker_execution_intents WHERE trade_date = $1 AND side = $2 AND status NOT IN ('BLOCKED', 'REJECTED')",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.intents.daily_side_count"
+      ]
+    },
+    {
+      "d1_sql": "SELECT l.*,i.trade_date,i.symbol,i.side FROM broker_execution_legs l\n               JOIN broker_execution_intents i ON i.intent_id=l.intent_id\n               WHERE l.status IN ('SUBMITTING','UNKNOWN')\n               ORDER BY l.updated_at",
+      "d1_sha8": "a8f0061e",
+      "pg_sql": "SELECT l.leg_id, l.intent_id, l.leg_key, l.client_tag, l.lot_type, l.requested_shares, l.broker_quantity, l.status, l.broker_order_id, l.submit_attempts, l.filled_shares, l.average_fill_price, l.last_error, l.claimed_at, l.acknowledged_at, l.completed_at, l.created_at, l.updated_at, i.trade_date, i.symbol, i.side FROM execution.broker_execution_legs l JOIN execution.broker_execution_intents i ON i.intent_id = l.intent_id WHERE l.status IN ('SUBMITTING', 'UNKNOWN') ORDER BY l.updated_at",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.recoverable"
+      ]
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_legs SET status=?,broker_order_id=?,acknowledged_at=CURRENT_TIMESTAMP,\n               updated_at=CURRENT_TIMESTAMP WHERE leg_id=? AND (broker_order_id IS NULL OR broker_order_id=?)",
+      "d1_sha8": "ac8d0227",
+      "pg_sql": "UPDATE execution.broker_execution_legs SET status = $1, broker_order_id = $2, acknowledged_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE leg_id = $3 AND (broker_order_id IS NULL OR broker_order_id = $4)",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 4,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.mark_submit_ack"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "INSERT INTO risk_audit_log\n        (timestamp, trigger_event, account_id, symbol, side, decision, halt,\n         triggered_count, severity, max_position_pct, buy_conf_threshold,\n         sell_conf_threshold, risk_state_json, order_validation_json, config_version)\n       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n       WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE timestamp = ? AND json_extract(risk_state_json, '$._backfill_id') = ?)",
+      "d1_sha8": "ade2e9fe",
+      "pg_sql": "INSERT INTO execution.risk_audit_log (timestamp, trigger_event, account_id, symbol, side, decision, halt, triggered_count, severity, max_position_pct, buy_conf_threshold, sell_conf_threshold, risk_state_json, order_validation_json, config_version) SELECT $1::text, $2::text, $3::bigint, $4::text, $5::text, $6::text, $7::bigint, $8::bigint, $9::text, $10::double precision, $11::double precision, $12::double precision, $13::text, $14::text, $15::text WHERE NOT EXISTS (SELECT 1 FROM execution.risk_audit_log WHERE timestamp = $16::text AND (risk_state_json::jsonb ->> '_backfill_id') = $17::text)",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 17,
+      "source_files": [
+        "worker/src/lib/riskAudit.ts"
+      ],
+      "statement_ids": [
+        "exec.risk_audit.backfill_insert_idempotent"
+      ],
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_legs\n               SET status='SUBMITTING',submit_attempts=submit_attempts+1,claimed_at=CURRENT_TIMESTAMP,\n                   updated_at=CURRENT_TIMESTAMP,last_error=NULL\n               WHERE intent_id=? AND leg_key=? AND status='RESERVED' AND broker_order_id IS NULL\n               RETURNING *",
+      "d1_sha8": "b1029a10",
+      "pg_sql": "UPDATE execution.broker_execution_legs SET status = 'SUBMITTING', submit_attempts = submit_attempts + 1, claimed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), last_error = NULL WHERE intent_id = $1 AND leg_key = $2 AND status = 'RESERVED' AND broker_order_id IS NULL RETURNING leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status, broker_order_id, submit_attempts, filled_shares, average_fill_price, last_error, claimed_at, acknowledged_at, completed_at, created_at, updated_at",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.claim"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "INSERT INTO broker_execution_events\n               (event_id,intent_id,leg_id,broker_order_id,client_tag,event_type,event_status,event_time,\n                exchange_sequence,payload_json,source)\n               VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+      "d1_sha8": "bfa21063",
+      "pg_sql": "INSERT INTO execution.broker_execution_events (event_id, intent_id, leg_id, broker_order_id, client_tag, event_type, event_status, event_time, exchange_sequence, payload_json, source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (event_id) DO NOTHING",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 11,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.events.insert"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT event_id,leg_id FROM broker_execution_events WHERE event_id=? LIMIT 1",
+      "d1_sha8": "d19e4b88",
+      "pg_sql": "SELECT event_id, leg_id FROM execution.broker_execution_events WHERE event_id = $1 LIMIT 1",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.events.get_by_id"
+      ]
+    },
+    {
+      "d1_sql": "SELECT intent_id FROM broker_execution_legs WHERE leg_id=? LIMIT 1",
+      "d1_sha8": "e76314e9",
+      "pg_sql": "SELECT intent_id FROM execution.broker_execution_legs WHERE leg_id = $1 LIMIT 1",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.get_intent_id"
+      ]
+    },
+    {
+      "d1_sql": "DELETE FROM risk_audit_log WHERE timestamp < datetime('now', '-90 days')",
+      "d1_sha8": "e812979a",
+      "pg_sql": "DELETE FROM execution.risk_audit_log WHERE timestamp < to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-90 days', 'YYYY-MM-DD HH24:MI:SS')",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/lib/riskAudit.ts"
+      ],
+      "statement_ids": [
+        "exec.risk_audit.prune_90d"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT * FROM broker_execution_legs WHERE intent_id=? ORDER BY leg_key",
+      "d1_sha8": "eaf6f8a9",
+      "pg_sql": "SELECT leg_id, intent_id, leg_key, client_tag, lot_type, requested_shares, broker_quantity, status, broker_order_id, submit_attempts, filled_shares, average_fill_price, last_error, claimed_at, acknowledged_at, completed_at, created_at, updated_at FROM execution.broker_execution_legs WHERE intent_id = $1 ORDER BY leg_key",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.legs.list_by_intent"
+      ]
+    },
+    {
+      "d1_sql": "UPDATE broker_execution_intents SET status=?,updated_at=CURRENT_TIMESTAMP WHERE intent_id=?",
+      "d1_sha8": "efea1386",
+      "pg_sql": "UPDATE execution.broker_execution_intents SET status = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE intent_id = $2",
+      "domain": "execution",
+      "direction": "write",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/broker_execution_repository.py"
+      ],
+      "statement_ids": [
+        "exec.intents.refresh_status"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n      SELECT COUNT(*) count\n        FROM broker_execution_events\n       WHERE date(event_time)=date(?) OR date(received_at)=date(?)\n    ",
+      "d1_sha8": "fd7dc96d",
+      "pg_sql": "SELECT COUNT(*) AS count FROM execution.broker_execution_events WHERE sv_compat.sqlite_date(event_time) = sv_compat.sqlite_date($1::text) OR sv_compat.sqlite_date(received_at) = sv_compat.sqlite_date($2::text)",
+      "domain": "execution",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "worker/src/lib/dailyExecutionPaperLineage.ts"
+      ],
+      "statement_ids": [
+        "exec.lineage.events_count"
+      ]
+    },
+    {
+      "d1_sql": "\n        SELECT *\n        FROM pbo_results\n        WHERE source = ?\n        ORDER BY run_date DESC, created_at DESC\n        LIMIT 1\n        ",
+      "d1_sha8": "04cd0602",
+      "pg_sql": "SELECT * FROM research.pbo_results WHERE source = $1 ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/promotion_service.py"
+      ],
+      "statement_ids": [
+        "research.promotion.latest_pbo"
+      ]
+    },
+    {
+      "d1_sql": "SELECT receipt_id,run_key,logical_id,payload_json FROM research_trial_runs_v1 ORDER BY receipt_id LIMIT ?",
+      "d1_sha8": "0b0a4c5e",
+      "pg_sql": "SELECT receipt_id, run_key, logical_id, payload_json FROM research.research_trial_runs_v1 ORDER BY receipt_id LIMIT $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.verified_rows_all.research_trial_runs_v1"
+      ]
+    },
+    {
+      "d1_sql": "SELECT id, raw_distribution\n                   FROM monte_carlo_results\n                   WHERE run_date = ? AND source = ?\n                   LIMIT 1",
+      "d1_sha8": "0b53a397",
+      "pg_sql": "SELECT id, raw_distribution FROM research.monte_carlo_results WHERE run_date = $1 AND source = $2 LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/monte_carlo_service.py"
+      ],
+      "statement_ids": [
+        "research.mc.find_existing"
+      ]
+    },
+    {
+      "d1_sql": "\n                    INSERT OR REPLACE INTO strategy_similarity_matrix (\n                      run_id, left_id, right_id, similarity, similarity_method, feature_overlap\n                    ) VALUES (?, ?, ?, ?, 'candidate_factor_jaccard', ?)\n                    ",
+      "d1_sha8": "10a4938a",
+      "pg_sql": "INSERT INTO research.strategy_similarity_matrix (run_id, left_id, right_id, similarity, similarity_method, feature_overlap) VALUES ($1, $2, $3, $4, 'candidate_factor_jaccard', $5) ON CONFLICT (run_id, left_id, right_id) DO UPDATE SET similarity = EXCLUDED.similarity, similarity_method = EXCLUDED.similarity_method, feature_overlap = EXCLUDED.feature_overlap, hit_overlap = NULL, cluster_overlap = NULL, created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 5,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.upsert_similarity"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n        SELECT run_date, strategy, timerange, total_trades, win_rate,\n               sharpe, sortino, calmar, max_drawdown, cagr,\n               profit_factor, expectancy, raw_results, created_at\n          FROM backtest_results\n         WHERE total_trades > 0\n           AND run_date <= ?\n         ORDER BY run_date DESC, created_at DESC\n         LIMIT ?\n      ",
+      "d1_sha8": "15d40a7e",
+      "pg_sql": "SELECT run_date, strategy, timerange, total_trades, win_rate, sharpe, sortino, calmar, max_drawdown, cagr, profit_factor, expectancy, raw_results, created_at FROM research.backtest_results WHERE total_trades > 0 AND run_date <= $1 ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT $2",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "worker/src/lib/strategyPortfolioMetrics.ts"
+      ],
+      "statement_ids": [
+        "research.strategy_portfolio.backtest_overrides"
+      ]
+    },
+    {
+      "d1_sql": "\n                INSERT OR REPLACE INTO strategy_promotion_ledger (\n                  ledger_id, candidate_id, run_id, from_state, to_state, decision,\n                  failed_gates_json, packet_json, real_trading_effect\n                ) VALUES (?, ?, ?, 'research_candidate', ?, ?, ?, ?, 'none')\n                ",
+      "d1_sha8": "16a47aa3",
+      "pg_sql": "INSERT INTO research.strategy_promotion_ledger (ledger_id, candidate_id, run_id, from_state, to_state, decision, failed_gates_json, packet_json, real_trading_effect) VALUES ($1, $2, $3, 'research_candidate', $4, $5, $6, $7, 'none') ON CONFLICT (ledger_id) DO UPDATE SET candidate_id = EXCLUDED.candidate_id, run_id = EXCLUDED.run_id, from_state = 'research_candidate', to_state = EXCLUDED.to_state, decision = EXCLUDED.decision, failed_gates_json = EXCLUDED.failed_gates_json, packet_json = EXCLUDED.packet_json, real_trading_effect = 'none', approved_by = NULL, approved_at = NULL, created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 7,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.upsert_promotion_packet"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n        INSERT OR REPLACE INTO strategy_mining_runs (\n          run_id, run_date, cadence, algorithm, feature_registry_version,\n          feature_pool_count, core_prior_count, evidence_watch_count,\n          config_json, telemetry_json, status, decision_effect, updated_at\n        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'research_only', CURRENT_TIMESTAMP)\n        ",
+      "d1_sha8": "1a271f1b",
+      "pg_sql": "INSERT INTO research.strategy_mining_runs (run_id, run_date, cadence, algorithm, feature_registry_version, feature_pool_count, core_prior_count, evidence_watch_count, config_json, telemetry_json, status, decision_effect, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'running', 'research_only', to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) ON CONFLICT (run_id) DO UPDATE SET run_date = EXCLUDED.run_date, cadence = EXCLUDED.cadence, algorithm = EXCLUDED.algorithm, feature_registry_version = EXCLUDED.feature_registry_version, feature_pool_count = EXCLUDED.feature_pool_count, core_prior_count = EXCLUDED.core_prior_count, evidence_watch_count = EXCLUDED.evidence_watch_count, config_json = EXCLUDED.config_json, telemetry_json = EXCLUDED.telemetry_json, status = 'running', decision_effect = 'research_only', created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), updated_at = EXCLUDED.updated_at",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 10,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.upsert_run"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n        INSERT OR IGNORE INTO backtest_results\n        (run_date, strategy, timerange, total_trades, win_rate,\n         sharpe, sortino, calmar, max_drawdown, cagr,\n         profit_factor, expectancy, raw_results)\n        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n    ",
+      "d1_sha8": "1d6db828",
+      "pg_sql": "INSERT INTO research.backtest_results (run_date, strategy, timerange, total_trades, win_rate, sharpe, sortino, calmar, max_drawdown, cagr, profit_factor, expectancy, raw_results) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 13,
+      "source_files": [
+        "ml-controller/services/backtest_result_store.py"
+      ],
+      "statement_ids": [
+        "research.backtest_store.insert_ignore"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n        UPDATE strategy_mining_runs\n        SET status = ?, telemetry_json = ?, updated_at = CURRENT_TIMESTAMP\n        WHERE run_id = ?\n        ",
+      "d1_sha8": "2a8ce5d3",
+      "pg_sql": "UPDATE research.strategy_mining_runs SET status = $1, telemetry_json = $2, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE run_id = $3",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 3,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.update_run"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n                INSERT OR REPLACE INTO strategy_mining_candidates (\n                  candidate_id, run_id, algorithm, factor_ids_json, factor_weights_json,\n                  family_id, novelty_score, similarity_penalty, max_pairwise_similarity,\n                  validation_status, promotion_state, decision_effect, metrics_json, updated_at\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, CURRENT_TIMESTAMP)\n                ",
+      "d1_sha8": "2ba786f1",
+      "pg_sql": "INSERT INTO research.strategy_mining_candidates (candidate_id, run_id, algorithm, factor_ids_json, factor_weights_json, family_id, novelty_score, similarity_penalty, max_pairwise_similarity, validation_status, promotion_state, decision_effect, metrics_json, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'none', $12, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) ON CONFLICT (candidate_id) DO UPDATE SET run_id = EXCLUDED.run_id, algorithm = EXCLUDED.algorithm, factor_ids_json = EXCLUDED.factor_ids_json, factor_weights_json = EXCLUDED.factor_weights_json, family_id = EXCLUDED.family_id, novelty_score = EXCLUDED.novelty_score, similarity_penalty = EXCLUDED.similarity_penalty, max_pairwise_similarity = EXCLUDED.max_pairwise_similarity, validation_status = EXCLUDED.validation_status, promotion_state = EXCLUDED.promotion_state, decision_effect = 'none', metrics_json = EXCLUDED.metrics_json, created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), updated_at = EXCLUDED.updated_at",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 12,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.upsert_candidate"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT * FROM monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1",
+      "d1_sha8": "3697233c",
+      "pg_sql": "SELECT * FROM research.monte_carlo_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/routes/dashboardReadRoutes.ts"
+      ],
+      "statement_ids": [
+        "research.dashboard.mc_latest"
+      ]
+    },
+    {
+      "d1_sql": "SELECT receipt_id,run_key,logical_id,payload_json FROM research_trial_sources_v1 WHERE run_key=? ORDER BY receipt_id LIMIT ?",
+      "d1_sha8": "443a2ea9",
+      "pg_sql": "SELECT receipt_id, run_key, logical_id, payload_json FROM research.research_trial_sources_v1 WHERE run_key = $1 ORDER BY receipt_id LIMIT $2",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.verified_rows_by_run.research_trial_sources_v1"
+      ]
+    },
+    {
+      "d1_sql": "SELECT run_key,logical_id,payload_json FROM research_trial_observations_v1 WHERE receipt_id=?",
+      "d1_sha8": "46419bdd",
+      "pg_sql": "SELECT run_key, logical_id, payload_json FROM research.research_trial_observations_v1 WHERE receipt_id = $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.readback.research_trial_observations_v1"
+      ]
+    },
+    {
+      "d1_sql": "INSERT INTO research_trial_observations_v1(receipt_id,run_key,logical_id,payload_json,recorded_at) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM research_trial_observations_v1 WHERE receipt_id=?)",
+      "d1_sha8": "4fdff200",
+      "pg_sql": "INSERT INTO research.research_trial_observations_v1(receipt_id, run_key, logical_id, payload_json, recorded_at) SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_observations_v1 WHERE receipt_id = $6) ON CONFLICT (receipt_id) DO NOTHING",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 6,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.append.research_trial_observations_v1"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "INSERT OR REPLACE INTO backtest_results\n               (run_date, strategy, timerange, total_trades, win_rate,\n                sharpe, sortino, calmar, max_drawdown, cagr,\n                profit_factor, expectancy, raw_results)\n               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "d1_sha8": "5a8ca08c",
+      "pg_sql": "INSERT INTO research.backtest_results (run_date, strategy, timerange, total_trades, win_rate, sharpe, sortino, calmar, max_drawdown, cagr, profit_factor, expectancy, raw_results) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (run_date, strategy, timerange) DO UPDATE SET total_trades = EXCLUDED.total_trades, win_rate = EXCLUDED.win_rate, sharpe = EXCLUDED.sharpe, sortino = EXCLUDED.sortino, calmar = EXCLUDED.calmar, max_drawdown = EXCLUDED.max_drawdown, cagr = EXCLUDED.cagr, profit_factor = EXCLUDED.profit_factor, expectancy = EXCLUDED.expectancy, raw_results = EXCLUDED.raw_results, created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 13,
+      "source_files": [
+        "ml-controller/services/backtest_service.py"
+      ],
+      "statement_ids": [
+        "research.backtest_service.upsert_result"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n        SELECT run_id, run_date, status, config_json, telemetry_json\n        FROM strategy_mining_runs\n        WHERE run_date >= ? AND status IN ('completed', 'error', 'running') AND run_id != ?\n        ORDER BY run_date\n        ",
+      "d1_sha8": "5fceac0d",
+      "pg_sql": "SELECT run_id, run_date, status, config_json, telemetry_json FROM research.strategy_mining_runs WHERE run_date >= $1 AND status IN ('completed', 'error', 'running') AND run_id != $2 ORDER BY run_date ASC NULLS FIRST",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.prior_multiple_testing_runs"
+      ]
+    },
+    {
+      "d1_sql": "SELECT receipt_id,run_key,logical_id,payload_json FROM research_trial_observations_v1 ORDER BY receipt_id LIMIT ?",
+      "d1_sha8": "5fdd0aaa",
+      "pg_sql": "SELECT receipt_id, run_key, logical_id, payload_json FROM research.research_trial_observations_v1 ORDER BY receipt_id LIMIT $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.verified_rows_all.research_trial_observations_v1"
+      ]
+    },
+    {
+      "d1_sql": "SELECT status, telemetry_json FROM strategy_mining_runs WHERE run_id = ?",
+      "d1_sha8": "60ee2028",
+      "pg_sql": "SELECT status, telemetry_json FROM research.strategy_mining_runs WHERE run_id = $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.existing_run_row"
+      ]
+    },
+    {
+      "d1_sql": "\n                INSERT INTO strategy_backtest_results (\n                  candidate_id, run_id, source, start_date, end_date, cagr,\n                  sharpe, max_drawdown, calmar, turnover, pbo,\n                  deflated_sharpe_probability, decision, evidence_json\n                ) VALUES (?, ?, 'finlab', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'research_only', ?)\n                ",
+      "d1_sha8": "6b3786a8",
+      "pg_sql": "INSERT INTO research.strategy_backtest_results (candidate_id, run_id, source, start_date, end_date, cagr, sharpe, max_drawdown, calmar, turnover, pbo, deflated_sharpe_probability, decision, evidence_json) VALUES ($1, $2, 'finlab', $3, $4, $5, $6, $7, $8, $9, $10, $11, 'research_only', $12)",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 12,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.insert_backtest"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT attempt_id, run_date, source, status, n_partitions, observed_trades,\n                  required_trades, source_provenance_json, pbo_result_id, production_effect\n             FROM pbo_attempt_receipts WHERE attempt_id = ? LIMIT 1",
+      "d1_sha8": "70622aab",
+      "pg_sql": "SELECT attempt_id, run_date, source, status, n_partitions, observed_trades, required_trades, source_provenance_json, pbo_result_id, production_effect FROM research.pbo_attempt_receipts WHERE attempt_id = $1 LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/pbo_service.py"
+      ],
+      "statement_ids": [
+        "research.pbo.readback_attempt_receipt"
+      ]
+    },
+    {
+      "d1_sql": "INSERT INTO research_trial_sources_v1(receipt_id,run_key,logical_id,payload_json,recorded_at) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM research_trial_sources_v1 WHERE receipt_id=?)",
+      "d1_sha8": "73e427fa",
+      "pg_sql": "INSERT INTO research.research_trial_sources_v1(receipt_id, run_key, logical_id, payload_json, recorded_at) SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_sources_v1 WHERE receipt_id = $6) ON CONFLICT (receipt_id) DO NOTHING",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 6,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.append.research_trial_sources_v1"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT receipt_id,run_key,logical_id,payload_json FROM research_trial_observations_v1 WHERE run_key=? ORDER BY receipt_id LIMIT ?",
+      "d1_sha8": "7437b13e",
+      "pg_sql": "SELECT receipt_id, run_key, logical_id, payload_json FROM research.research_trial_observations_v1 WHERE run_key = $1 ORDER BY receipt_id LIMIT $2",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.verified_rows_by_run.research_trial_observations_v1"
+      ]
+    },
+    {
+      "d1_sql": "\nUPDATE strategy_backtest_results\nSET start_date = ?, end_date = ?, cagr = ?, sharpe = ?, max_drawdown = ?, calmar = ?, turnover = ?,\n    pbo = ?, deflated_sharpe_probability = ?, evidence_json = ?\nWHERE candidate_id = ? AND run_id = ?\n",
+      "d1_sha8": "840efb6c",
+      "pg_sql": "UPDATE research.strategy_backtest_results SET start_date = $1, end_date = $2, cagr = $3, sharpe = $4, max_drawdown = $5, calmar = $6, turnover = $7, pbo = $8, deflated_sharpe_probability = $9, evidence_json = $10 WHERE candidate_id = $11 AND run_id = $12",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 12,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.update_backtest"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at\n                 FROM monte_carlo_results\n                WHERE run_date = ? AND source IN ('paper', 'backtest')\n                ORDER BY created_at DESC",
+      "d1_sha8": "85538338",
+      "pg_sql": "SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at FROM research.monte_carlo_results WHERE run_date = $1 AND source IN ('paper', 'backtest') ORDER BY created_at DESC NULLS LAST",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/routers/backtest.py"
+      ],
+      "statement_ids": [
+        "research.reconcile.mc_by_date"
+      ]
+    },
+    {
+      "d1_sql": "INSERT OR IGNORE INTO monte_carlo_results\n                       (run_date, source, n_simulations, n_trades,\n                        historical_mdd, mdd_median, mdd_mean, mdd_std,\n                        mdd_95th, mdd_99th, mdd_worst, mdd_best,\n                        go_live_verdict, verdict_reason, raw_distribution)\n                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "d1_sha8": "8a1512e0",
+      "pg_sql": "INSERT INTO research.monte_carlo_results (run_date, source, n_simulations, n_trades, historical_mdd, mdd_median, mdd_mean, mdd_std, mdd_95th, mdd_99th, mdd_worst, mdd_best, go_live_verdict, verdict_reason, raw_distribution) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT DO NOTHING",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 15,
+      "source_files": [
+        "ml-controller/services/monte_carlo_service.py"
+      ],
+      "statement_ids": [
+        "research.mc.insert_ignore"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT run_key,logical_id,payload_json FROM research_trial_runs_v1 WHERE receipt_id=?",
+      "d1_sha8": "928b0a1c",
+      "pg_sql": "SELECT run_key, logical_id, payload_json FROM research.research_trial_runs_v1 WHERE receipt_id = $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.readback.research_trial_runs_v1"
+      ]
+    },
+    {
+      "d1_sql": "SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo,\n              n_oos_negative, oos_mean_return, is_mean_return, degradation,\n              go_live_verdict, verdict_reason, created_at\n         FROM pbo_results\n        ORDER BY run_date DESC, created_at DESC\n        LIMIT 1",
+      "d1_sha8": "94b7ba17",
+      "pg_sql": "SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation, go_live_verdict, verdict_reason, created_at FROM research.pbo_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/routes/dashboardReadRoutes.ts"
+      ],
+      "statement_ids": [
+        "research.dashboard.pbo_latest_result"
+      ]
+    },
+    {
+      "d1_sql": "SELECT run_key,logical_id,payload_json FROM research_trial_sources_v1 WHERE receipt_id=?",
+      "d1_sha8": "952235e7",
+      "pg_sql": "SELECT run_key, logical_id, payload_json FROM research.research_trial_sources_v1 WHERE receipt_id = $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.readback.research_trial_sources_v1"
+      ]
+    },
+    {
+      "d1_sql": "INSERT INTO research_trial_runs_v1(receipt_id,run_key,logical_id,payload_json,recorded_at) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM research_trial_runs_v1 WHERE receipt_id=?)",
+      "d1_sha8": "95907397",
+      "pg_sql": "INSERT INTO research.research_trial_runs_v1(receipt_id, run_key, logical_id, payload_json, recorded_at) SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_runs_v1 WHERE receipt_id = $6) ON CONFLICT (receipt_id) DO NOTHING",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 6,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.append.research_trial_runs_v1"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n        SELECT id, raw_results\n        FROM backtest_results\n        WHERE run_date = ? AND strategy = ? AND timerange = ?\n        LIMIT 1\n        ",
+      "d1_sha8": "9ebbf8d5",
+      "pg_sql": "SELECT id, raw_results FROM research.backtest_results WHERE run_date = $1 AND strategy = $2 AND timerange = $3 LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 3,
+      "source_files": [
+        "ml-controller/services/backtest_result_store.py"
+      ],
+      "statement_ids": [
+        "research.backtest_store.find_existing"
+      ]
+    },
+    {
+      "d1_sql": "\n  SELECT id, run_date, strategy, timerange, total_trades, max_drawdown\n    FROM backtest_results ORDER BY run_date DESC, created_at DESC, id DESC LIMIT 1",
+      "d1_sha8": "a855f316",
+      "pg_sql": "SELECT id, run_date, strategy, timerange, total_trades, max_drawdown FROM research.backtest_results ORDER BY run_date DESC, created_at DESC NULLS LAST, id DESC LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/lib/paperDrawdownCheck.ts"
+      ],
+      "statement_ids": [
+        "research.drawdown_check.backtest_reference"
+      ]
+    },
+    {
+      "d1_sql": "\n  WITH m AS (SELECT * FROM monte_carlo_results WHERE source = 'paper' ORDER BY run_date DESC, created_at DESC, id DESC LIMIT 1)\n  SELECT id, run_date, source, n_simulations, n_trades, mdd_95th,\n         CASE WHEN json_valid(raw_distribution) THEN json_extract(raw_distribution, '$.simulation_method') END AS simulation_method,\n         CASE WHEN json_valid(raw_distribution) THEN json_extract(raw_distribution, '$.return_semantics') END AS return_semantics,\n         CASE WHEN json_valid(raw_distribution) THEN json_extract(raw_distribution, '$.source_provenance.source_first_date') END AS source_first_date,\n         CASE WHEN json_valid(raw_distribution) THEN json_extract(raw_distribution, '$.source_provenance.source_last_date') END AS source_last_date\n    FROM m",
+      "d1_sha8": "ad1cc403",
+      "pg_sql": "WITH m AS (SELECT * FROM research.monte_carlo_results WHERE source = 'paper' ORDER BY run_date DESC, created_at DESC NULLS LAST, id DESC LIMIT 1) SELECT id, run_date, source, n_simulations, n_trades, mdd_95th, CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.simulation_method') END AS simulation_method, CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.return_semantics') END AS return_semantics, CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.source_provenance.source_first_date') END AS source_first_date, CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.source_provenance.source_last_date') END AS source_last_date FROM m",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/lib/paperDrawdownCheck.ts"
+      ],
+      "statement_ids": [
+        "research.drawdown_check.monte_carlo_reference"
+      ]
+    },
+    {
+      "d1_sql": "SELECT id, total_trades, raw_results, created_at\n                 FROM backtest_results\n                WHERE run_date = ? AND strategy = 'replay_mode_b'\n                ORDER BY created_at DESC LIMIT 1",
+      "d1_sha8": "ad30678a",
+      "pg_sql": "SELECT id, total_trades, raw_results, created_at FROM research.backtest_results WHERE run_date = $1 AND strategy = 'replay_mode_b' ORDER BY created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/routers/backtest.py"
+      ],
+      "statement_ids": [
+        "research.reconcile.backtest_by_date"
+      ]
+    },
+    {
+      "d1_sql": "\n      SELECT raw_results\n        FROM backtest_results\n       WHERE raw_results IS NOT NULL\n       ORDER BY run_date DESC, created_at DESC\n       LIMIT 1\n    ",
+      "d1_sha8": "adc1ce25",
+      "pg_sql": "SELECT raw_results FROM research.backtest_results WHERE raw_results IS NOT NULL ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/lib/observabilityEvents.ts"
+      ],
+      "statement_ids": [
+        "research.observability.latest_validation_packet"
+      ]
+    },
+    {
+      "d1_sql": "\n      SELECT\n        a.attempt_id,\n        a.run_date,\n        a.source,\n        a.status,\n        a.n_partitions,\n        a.observed_trades,\n        a.required_trades,\n        a.source_provenance_json,\n        a.pbo_result_id,\n        a.production_effect,\n        a.created_at,\n        p.pbo AS numeric_pbo,\n        p.n_combinations AS numeric_n_combinations,\n        p.n_oos_negative AS numeric_n_oos_negative,\n        p.oos_mean_return AS numeric_oos_mean_return,\n        p.is_mean_return AS numeric_is_mean_return,\n        p.degradation AS numeric_degradation,\n        p.go_live_verdict AS numeric_go_live_verdict,\n        p.verdict_reason AS numeric_verdict_reason\n      FROM pbo_attempt_receipts a\n      LEFT JOIN pbo_results p ON p.id = a.pbo_result_id\n      ORDER BY a.run_date DESC, a.created_at DESC, a.attempt_id DESC\n      LIMIT 1\n    ",
+      "d1_sha8": "b527dce7",
+      "pg_sql": "SELECT a.attempt_id, a.run_date, a.source, a.status, a.n_partitions, a.observed_trades, a.required_trades, a.source_provenance_json, a.pbo_result_id, a.production_effect, a.created_at, p.pbo AS numeric_pbo, p.n_combinations AS numeric_n_combinations, p.n_oos_negative AS numeric_n_oos_negative, p.oos_mean_return AS numeric_oos_mean_return, p.is_mean_return AS numeric_is_mean_return, p.degradation AS numeric_degradation, p.go_live_verdict AS numeric_go_live_verdict, p.verdict_reason AS numeric_verdict_reason FROM research.pbo_attempt_receipts a LEFT JOIN research.pbo_results p ON p.id = a.pbo_result_id ORDER BY a.run_date DESC, a.created_at DESC NULLS LAST, a.attempt_id DESC LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/routes/dashboardReadRoutes.ts"
+      ],
+      "statement_ids": [
+        "research.dashboard.pbo_latest_attempt"
+      ]
+    },
+    {
+      "d1_sql": "SELECT candidate_id FROM strategy_mining_candidates WHERE run_id = ?",
+      "d1_sha8": "b62ab761",
+      "pg_sql": "SELECT candidate_id FROM research.strategy_mining_candidates WHERE run_id = $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.candidates_by_run"
+      ]
+    },
+    {
+      "d1_sql": "INSERT OR IGNORE INTO pbo_results\n                       (run_date, source, n_partitions, n_combinations, n_trades,\n                        pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation,\n                        go_live_verdict, verdict_reason, raw_details)\n                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "d1_sha8": "bb56fe41",
+      "pg_sql": "INSERT INTO research.pbo_results (run_date, source, n_partitions, n_combinations, n_trades, pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation, go_live_verdict, verdict_reason, raw_details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 13,
+      "source_files": [
+        "ml-controller/services/pbo_service.py"
+      ],
+      "statement_ids": [
+        "research.pbo.insert_ignore"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n            SELECT mdd_95th, go_live_verdict FROM monte_carlo_results\n            ORDER BY run_date DESC LIMIT 1\n        ",
+      "d1_sha8": "bd4d4468",
+      "pg_sql": "SELECT mdd_95th, go_live_verdict FROM research.monte_carlo_results ORDER BY run_date DESC LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "ml-controller/graphs/weekly_audit_graph.py"
+      ],
+      "statement_ids": [
+        "research.weekly_audit.latest_mc"
+      ]
+    },
+    {
+      "d1_sql": "\n            SELECT run_id, run_date, config_json, telemetry_json, updated_at\n            FROM strategy_mining_runs\n            WHERE run_date >= ? AND status = 'completed' AND run_id != ?\n            ORDER BY updated_at DESC\n            LIMIT 1\n            ",
+      "d1_sha8": "c22bc77c",
+      "pg_sql": "SELECT run_id, run_date, config_json, telemetry_json, updated_at FROM research.strategy_mining_runs WHERE run_date >= $1 AND status = 'completed' AND run_id != $2 ORDER BY updated_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.prev_completed_telemetry"
+      ]
+    },
+    {
+      "d1_sql": "INSERT OR IGNORE INTO pbo_attempt_receipts\n           (attempt_id, run_date, source, status, n_partitions, observed_trades,\n            required_trades, source_provenance_json, pbo_result_id, production_effect)\n           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+      "d1_sha8": "c8e8a8a7",
+      "pg_sql": "INSERT INTO research.pbo_attempt_receipts (attempt_id, run_date, source, status, n_partitions, observed_trades, required_trades, source_provenance_json, pbo_result_id, production_effect) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0) ON CONFLICT DO NOTHING",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 9,
+      "source_files": [
+        "ml-controller/services/pbo_service.py"
+      ],
+      "statement_ids": [
+        "research.pbo.insert_attempt_receipt"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "\n        SELECT *\n        FROM monte_carlo_results\n        WHERE source = ?\n        ORDER BY run_date DESC, created_at DESC\n        LIMIT 1\n        ",
+      "d1_sha8": "d30b3b96",
+      "pg_sql": "SELECT * FROM research.monte_carlo_results WHERE source = $1 ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/promotion_service.py"
+      ],
+      "statement_ids": [
+        "research.promotion.latest_mc"
+      ]
+    },
+    {
+      "d1_sql": "SELECT id, raw_details\n                   FROM pbo_results\n                   WHERE run_date = ? AND source = ?\n                   LIMIT 1",
+      "d1_sha8": "d336ec58",
+      "pg_sql": "SELECT id, raw_details FROM research.pbo_results WHERE run_date = $1 AND source = $2 LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/pbo_service.py"
+      ],
+      "statement_ids": [
+        "research.pbo.find_existing",
+        "research.pbo.readback_inserted"
+      ]
+    },
+    {
+      "d1_sql": "\n        INSERT OR REPLACE INTO pbo_results\n        (run_date, source, n_partitions, n_combinations, n_trades,\n         pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation,\n         go_live_verdict, verdict_reason, raw_details)\n        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n    ",
+      "d1_sha8": "d96c8a2f",
+      "pg_sql": "INSERT INTO research.pbo_results (run_date, source, n_partitions, n_combinations, n_trades, pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation, go_live_verdict, verdict_reason, raw_details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (run_date, source) DO UPDATE SET n_partitions = EXCLUDED.n_partitions, n_combinations = EXCLUDED.n_combinations, n_trades = EXCLUDED.n_trades, pbo = EXCLUDED.pbo, n_oos_negative = EXCLUDED.n_oos_negative, oos_mean_return = EXCLUDED.oos_mean_return, is_mean_return = EXCLUDED.is_mean_return, degradation = EXCLUDED.degradation, go_live_verdict = EXCLUDED.go_live_verdict, verdict_reason = EXCLUDED.verdict_reason, raw_details = EXCLUDED.raw_details, created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 13,
+      "source_files": [
+        "ml-controller/services/pbo_audit_store.py"
+      ],
+      "statement_ids": [
+        "research.pbo_audit.upsert"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "d1_sql": "SELECT receipt_id,run_key,logical_id,payload_json FROM research_trial_sources_v1 ORDER BY receipt_id LIMIT ?",
+      "d1_sha8": "eb8badf4",
+      "pg_sql": "SELECT receipt_id, run_key, logical_id, payload_json FROM research.research_trial_sources_v1 ORDER BY receipt_id LIMIT $1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.verified_rows_all.research_trial_sources_v1"
+      ]
+    },
+    {
+      "d1_sql": "SELECT receipt_id,run_key,logical_id,payload_json FROM research_trial_runs_v1 WHERE run_key=? ORDER BY receipt_id LIMIT ?",
+      "d1_sha8": "ec7d0689",
+      "pg_sql": "SELECT receipt_id, run_key, logical_id, payload_json FROM research.research_trial_runs_v1 WHERE run_key = $1 ORDER BY receipt_id LIMIT $2",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.verified_rows_by_run.research_trial_runs_v1"
+      ]
+    },
+    {
+      "d1_sql": "\n            SELECT pbo, go_live_verdict FROM pbo_results\n            ORDER BY run_date DESC LIMIT 1\n        ",
+      "d1_sha8": "ecbc9b37",
+      "pg_sql": "SELECT pbo, go_live_verdict FROM research.pbo_results ORDER BY run_date DESC LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "ml-controller/graphs/weekly_audit_graph.py"
+      ],
+      "statement_ids": [
+        "research.weekly_audit.latest_pbo"
+      ]
+    },
+    {
+      "d1_sql": "SELECT id, run_date, created_at, raw_results FROM backtest_results\n                   WHERE run_date = ?\n                     AND strategy = 'replay_mode_b'\n                   ORDER BY created_at DESC LIMIT 1",
+      "d1_sha8": "f21d0aa4",
+      "pg_sql": "SELECT id, run_date, created_at, raw_results FROM research.backtest_results WHERE run_date = $1 AND strategy = 'replay_mode_b' ORDER BY created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/services/monte_carlo_service.py",
+        "ml-controller/services/pbo_service.py"
+      ],
+      "statement_ids": [
+        "research.mc.backtest_by_date",
+        "research.pbo.backtest_by_date"
+      ]
+    },
+    {
+      "d1_sql": "SELECT * FROM backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1",
+      "d1_sha8": "f53efdb4",
+      "pg_sql": "SELECT * FROM research.backtest_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 0,
+      "source_files": [
+        "worker/src/routes/dashboardReadRoutes.ts",
+        "ml-controller/services/promotion_service.py"
+      ],
+      "statement_ids": [
+        "research.dashboard.backtest_latest",
+        "research.promotion.latest_backtest"
+      ]
+    },
+    {
+      "d1_sql": "SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at\n                 FROM pbo_results\n                WHERE run_date = ? AND source = 'backtest'\n                ORDER BY created_at DESC LIMIT 1",
+      "d1_sha8": "f5faff77",
+      "pg_sql": "SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at FROM research.pbo_results WHERE run_date = $1 AND source = 'backtest' ORDER BY created_at DESC NULLS LAST LIMIT 1",
+      "domain": "research",
+      "direction": "read",
+      "expected_params": 1,
+      "source_files": [
+        "ml-controller/routers/backtest.py"
+      ],
+      "statement_ids": [
+        "research.reconcile.pbo_by_date"
+      ]
+    },
+    {
+      "d1_sql": "UPDATE strategy_mining_runs SET telemetry_json = ?, updated_at = CURRENT_TIMESTAMP WHERE run_id = ?",
+      "d1_sha8": "f7272d3d",
+      "pg_sql": "UPDATE research.strategy_mining_runs SET telemetry_json = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE run_id = $2",
+      "domain": "research",
+      "direction": "write",
+      "expected_params": 2,
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.mark_search_started"
+      ],
+      "lock": "single_row"
+    }
+  ],
+  "templates": [
+    {
+      "template_id": "research:tpl:2892a85c",
+      "kind": "in_list",
+      "domain": "research",
+      "direction": "write",
+      "d1_pattern": "UPDATE strategy_promotion_ledger SET to_state = 'research_candidate', decision = ? WHERE ledger_id IN (?*)",
+      "d1_sha8": "2892a85c",
+      "sample_d1_sql": "UPDATE strategy_promotion_ledger SET to_state = 'research_candidate', decision = ? WHERE ledger_id IN (?, ?)",
+      "sample_arities": [
+        2
+      ],
+      "slot_base_starts": [
+        2
+      ],
+      "sample_total_d1": 3,
+      "slot_kinds": [
+        "in"
+      ],
+      "slot_cols": [
+        1
+      ],
+      "min_arity": 1,
+      "max_arity": 500,
+      "pg_segments": [
+        "UPDATE research.strategy_promotion_ledger SET to_state = 'research_candidate', decision = ",
+        1,
+        " WHERE ledger_id IN (",
+        [
+          "in",
+          0,
+          ""
+        ],
+        ")"
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.supersede_packets"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "template_id": "research:tpl:2e826b65",
+      "kind": "in_list",
+      "domain": "research",
+      "direction": "write",
+      "d1_pattern": "UPDATE strategy_mining_candidates SET validation_status = ?, promotion_state = 'research_candidate', updated_at = CURRENT_TIMESTAMP WHERE candidate_id IN (?*)",
+      "d1_sha8": "2e826b65",
+      "sample_d1_sql": "UPDATE strategy_mining_candidates SET validation_status = ?, promotion_state = 'research_candidate', updated_at = CURRENT_TIMESTAMP WHERE candidate_id IN (?, ?)",
+      "sample_arities": [
+        2
+      ],
+      "slot_base_starts": [
+        2
+      ],
+      "sample_total_d1": 3,
+      "slot_kinds": [
+        "in"
+      ],
+      "slot_cols": [
+        1
+      ],
+      "min_arity": 1,
+      "max_arity": 500,
+      "pg_segments": [
+        "UPDATE research.strategy_mining_candidates SET validation_status = ",
+        1,
+        ", promotion_state = 'research_candidate', updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE candidate_id IN (",
+        [
+          "in",
+          0,
+          ""
+        ],
+        ")"
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.supersede_candidates"
+      ],
+      "lock": "single_row"
+    },
+    {
+      "template_id": "research:tpl:38e7a6d5",
+      "kind": "in_list",
+      "domain": "research",
+      "direction": "read",
+      "d1_pattern": "SELECT ledger_id FROM strategy_promotion_ledger WHERE candidate_id IN (?*) AND run_id = ?",
+      "d1_sha8": "38e7a6d5",
+      "sample_d1_sql": "SELECT ledger_id FROM strategy_promotion_ledger WHERE candidate_id IN (?, ?) AND run_id = ?",
+      "sample_arities": [
+        2
+      ],
+      "slot_base_starts": [
+        1
+      ],
+      "sample_total_d1": 3,
+      "slot_kinds": [
+        "in"
+      ],
+      "slot_cols": [
+        1
+      ],
+      "min_arity": 1,
+      "max_arity": 500,
+      "pg_segments": [
+        "SELECT ledger_id FROM research.strategy_promotion_ledger WHERE candidate_id IN (",
+        [
+          "in",
+          0,
+          ""
+        ],
+        ") AND run_id = ",
+        3
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.stale_packets_lookup"
+      ]
+    },
+    {
+      "template_id": "research:tpl:5885826f",
+      "kind": "in_list",
+      "domain": "research",
+      "direction": "read",
+      "d1_pattern": "SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN (?*) AND run_id = ?",
+      "d1_sha8": "5885826f",
+      "sample_d1_sql": "SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN (?, ?) AND run_id = ?",
+      "sample_arities": [
+        2
+      ],
+      "slot_base_starts": [
+        1
+      ],
+      "sample_total_d1": 3,
+      "slot_kinds": [
+        "in"
+      ],
+      "slot_cols": [
+        1
+      ],
+      "min_arity": 1,
+      "max_arity": 500,
+      "pg_segments": [
+        "SELECT candidate_id FROM research.strategy_backtest_results WHERE candidate_id IN (",
+        [
+          "in",
+          0,
+          ""
+        ],
+        ") AND run_id = ",
+        3
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.find_persisted_backtests",
+        "research.mining.stale_backtests_lookup"
+      ]
+    },
+    {
+      "template_id": "research:tpl:a27d4f78",
+      "kind": "in_list",
+      "domain": "research",
+      "direction": "read",
+      "d1_pattern": "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (?*)",
+      "d1_sha8": "a27d4f78",
+      "sample_d1_sql": "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (?,?,?)",
+      "sample_arities": [
+        3
+      ],
+      "slot_base_starts": [
+        1
+      ],
+      "sample_total_d1": 3,
+      "slot_kinds": [
+        "in"
+      ],
+      "slot_cols": [
+        1
+      ],
+      "min_arity": 1,
+      "max_arity": 500,
+      "pg_segments": [
+        "SELECT t.tgname AS name, pg_get_triggerdef(t.oid) || ' ' || COALESCE(pg_get_functiondef(t.tgfoid), '') AS sql FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND n.nspname = 'research' AND c.relname IN (",
+        [
+          "in",
+          0,
+          ""
+        ],
+        ")"
+      ],
+      "source_files": [
+        "ml-controller/services/research_trial_ledger.py"
+      ],
+      "statement_ids": [
+        "research.trial_ledger.assert_immutable_triggers"
+      ]
+    },
+    {
+      "template_id": "research:tpl:d430b4f1",
+      "kind": "in_list",
+      "domain": "research",
+      "direction": "write",
+      "d1_pattern": "UPDATE strategy_backtest_results SET decision = ? WHERE candidate_id IN (?*) AND run_id = ?",
+      "d1_sha8": "d430b4f1",
+      "sample_d1_sql": "UPDATE strategy_backtest_results SET decision = ? WHERE candidate_id IN (?, ?) AND run_id = ?",
+      "sample_arities": [
+        2
+      ],
+      "slot_base_starts": [
+        2
+      ],
+      "sample_total_d1": 4,
+      "slot_kinds": [
+        "in"
+      ],
+      "slot_cols": [
+        1
+      ],
+      "min_arity": 1,
+      "max_arity": 500,
+      "pg_segments": [
+        "UPDATE research.strategy_backtest_results SET decision = ",
+        1,
+        " WHERE candidate_id IN (",
+        [
+          "in",
+          0,
+          ""
+        ],
+        ") AND run_id = ",
+        4
+      ],
+      "source_files": [
+        "ml-controller/strategy_mining_job_main.py"
+      ],
+      "statement_ids": [
+        "research.mining.supersede_backtests"
+      ],
+      "lock": "single_row"
+    }
+  ],
+  "optional_where_templates": []
+}

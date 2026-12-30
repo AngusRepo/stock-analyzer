@@ -80,6 +80,11 @@ function assertNoWrite(meta: D1Result['meta'] | undefined, db: string): void {
 }
 
 const INNER = Symbol('readOnlyInner')
+const READ_ONLY_DB_TAG = Symbol('readOnlyD1Database')
+
+export function isReadOnlyD1Database(db: unknown): db is D1Database {
+  return Boolean(db && typeof db === 'object' && (db as Record<symbol, unknown>)[READ_ONLY_DB_TAG] === true)
+}
 
 type WrappedStatement = D1PreparedStatement & { [INNER]: { statement: D1PreparedStatement; sql: string; params: unknown[] } }
 
@@ -108,6 +113,7 @@ function wrapStatement(statement: D1PreparedStatement, sql: string, params: unkn
 
 export function readOnlyD1(db: D1Database, dbName: string, ledger: ReadLedger): D1Database {
   const wrapped = {
+    [READ_ONLY_DB_TAG]: true,
     prepare(sql: string) {
       assertReadOnlySql(sql)
       return wrapStatement(db.prepare(sql), sql, [], dbName, ledger)

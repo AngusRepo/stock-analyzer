@@ -724,6 +724,19 @@ def _classify_fstring_fingerprint(rel_path: str, func_name: str, preview: str) -
     return f"UNCLASSIFIED({rel_path}:{func_name}:{preview[:100]})"
 
 
+def _pg_native_node_ids(tree: ast.AST) -> set[int]:
+    """Nodes inside `*_PG_SQL` constants and `*_pg_sql()` builders: PG text (card #955) never goes through the D1 proxy."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            pg_native = all(isinstance(t, ast.Name) and t.id.endswith("_PG_SQL") for t in node.targets)
+        else:
+            pg_native = isinstance(node, ast.FunctionDef) and node.name.endswith("_pg_sql")
+        if pg_native:
+            ids.update(id(child) for child in ast.walk(node))
+    return ids
+
+
 def test_rebase_repairs_sql_constants_from_backfill_ast_pass_ops_whitelist() -> None:
     """SPEC #911 §3.2: AST-extract every canonical_adjusted_rebase_repairs_v1 SQL constant and validate on ops."""
     backfill_path = REPO_ROOT / "tools" / "finlab_v4_remote_backfill.py"
@@ -734,6 +747,7 @@ def test_rebase_repairs_sql_constants_from_backfill_ast_pass_ops_whitelist() -> 
         if isinstance(node, ast.JoinedStr)
         for value in node.values
     }
+    pg_native = _pg_native_node_ids(tree)
 
     extracted: list[tuple[int, str]] = []
     for node in sorted(ast.walk(tree), key=lambda item: getattr(item, "lineno", 0)):
@@ -741,6 +755,7 @@ def test_rebase_repairs_sql_constants_from_backfill_ast_pass_ops_whitelist() -> 
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
             and id(node) not in joined_children
+            and id(node) not in pg_native
             and "canonical_adjusted_rebase_repairs_v1" in node.value
             and _SQL_LEADING_VERB_RE.match(node.value)
         ):
@@ -816,8 +831,11 @@ def test_static_sql_tables_across_proxy_tools_match_domain_whitelist() -> None:
             if isinstance(node, ast.JoinedStr)
             for value in node.values
         }
+        pg_native = _pg_native_node_ids(tree)
 
         for node in sorted(ast.walk(tree), key=lambda item: getattr(item, "lineno", 0)):
+            if id(node) in pg_native:
+                continue
             # Skip PG-native SQL constants (`*_PG_SQL`) and builders (`*_pg_sql`): these target
             # PostgreSQL directly (`<domain>.<table>`) and never pass through the D1 proxy, so
             # they must NOT be added to `D1_PROXY_DOMAIN_TABLE_WHITELIST`.

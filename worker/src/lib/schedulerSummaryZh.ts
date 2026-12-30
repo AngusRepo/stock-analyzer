@@ -663,6 +663,7 @@ const FORMATTERS: Record<string, Formatter> = {
 
   'morning-setup': (p) => {
     if (/^status=success event_stage=setup/.test(p.raw)) return '盤前設定完成，後續階段立即接續'
+    if (/^status=error event_stage=setup; non_blocking=true/.test(p.raw)) return '盤前設定健康探測失敗（不擋盤前流程），詳見明細'
     if (/^status=error event_stage=/.test(p.raw)) return `盤前設定失敗：卡在${stageAt(premarketStage(p.map.get('event_stage')))}`
     return premarketEventChain(p)
   },
@@ -757,6 +758,17 @@ const FORMATTERS: Record<string, Formatter> = {
     const failed = listCount(p.map.get('failed'))
     const pending = listCount(p.map.get('pending'))
     const stop = p.map.get('stop')
+    const heldRaw = p.map.get('held_rebuild')
+    const heldStatusZh: Record<string, string> = {
+      pending: '待補建',
+      failed: '補建失敗',
+      blocked: '補建阻塞',
+      missing_ledger: '帳本缺列',
+    }
+    const heldItems = heldRaw
+      ? [...heldRaw.matchAll(/(\d{4}-\d{2}-\d{2})\(([^,)]+),(\d+)td(?:,(overdue))?(?:,est=([\d-]+)MB)?\)/g)]
+        .map((m) => `${m[1]}（${heldStatusZh[m[2]] ?? '未關帳'}，已擋 ${m[3]} 交易日${m[4] ? '，超時' : ''}${m[5] ? `，約 ${m[5]} MB` : ''}）`)
+      : []
     return join(
       `熱資料視窗清理${status === 'error' || failed > 0 ? (dry ? '預檢失敗（dry run，未寫入）' : '失敗') : dry ? '預檢（dry run，未寫入）' : status === 'success' ? '完成' : statusZh(status)}`,
       clause(
@@ -772,6 +784,7 @@ const FORMATTERS: Record<string, Formatter> = {
         pending > 0 && `${pending} 項政策待處理`,
         Number(p.map.get('blocked')) > 0 && `${n(p.map.get('blocked'))} 個資料集被擋`,
         failed > 0 && `${failed} 項政策失敗`,
+        heldItems.length > 0 && `補建待關帳攔阻 ${heldItems.join('、')}`,
       ),
       isTrue(p.map.get('backlog')) && '仍有積壓',
     )

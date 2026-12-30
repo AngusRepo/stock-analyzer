@@ -40,6 +40,11 @@ function fixture(learningTables: string[]) {
     VALUES('learning_lineage_v1','learning','predictions',120,3650,'r2','archive_delete',1,2,'active','test')`)
   sql.exec(readFileSync('domain-migrations/ops/0025_learning_m3_dataset_drain_gates.sql', 'utf8'))
   for (const table of ['predictions', ...learningTables]) sql.exec(tableDdl(learning, table))
+  if (learningTables.includes('strategy_decision_log')) {
+    sql.exec(tableDdl(learning, 'strategy_evidence_rebuild_runs_v5'))
+    sql.exec(`CREATE INDEX IF NOT EXISTS idx_strategy_evidence_rebuild_v5_status
+      ON strategy_evidence_rebuild_runs_v5(status, signal_date)`)
+  }
   sql.exec(readFileSync('domain-migrations/learning/0050_retention_source_release.sql', 'utf8'))
   // The predictions drain writes its cold stats in the delete batch (learning 0073, from main).
   sql.exec(readFileSync('domain-migrations/learning/0073_prediction_cold_stats.sql', 'utf8'))
@@ -602,6 +607,9 @@ test('strategy_decision_log (L-3a): 45-day gate drains two-stage chunks, raises 
     for (const [symbol, date, strategy] of [['2309', '2026-09-01', 's1'], ['2301', '2026-09-01', 's2'], ['2301', '2026-09-01', 's1'],
       ['2305', '2026-09-10', 's1'], ['2302', '2026-09-10', 's1'], ['2310', '2026-10-30', 's1'], ['2303', '2026-09-20', 's1']] as const)
       insert(f.sql, 'strategy_decision_log', decisionRow(symbol, date, strategy))
+    for (const date of ['2026-09-01', '2026-09-10', '2026-09-20']) {
+      f.sql.prepare(`INSERT OR IGNORE INTO strategy_evidence_rebuild_runs_v5(signal_date, status) VALUES(?, 'success')`).run(date)
+    }
     const before = f.hotRead('strategy_decision_log', 'date')
     f.gate('strategy_decision_log', 45)
     // Two rows a chunk: three days below the 2026-09-21 cutoff take three or more chunks.
@@ -652,6 +660,7 @@ test('drain datasets filter: a job pinned to one dataset never touches the other
   try {
     f.sql.exec(DECISION_FLOOR_MIGRATION)
     insert(f.sql, 'strategy_decision_log', decisionRow('2301', '2026-09-01'))
+    f.sql.prepare(`INSERT OR IGNORE INTO strategy_evidence_rebuild_runs_v5(signal_date, status) VALUES('2026-09-01', 'success')`).run()
     insert(f.sql, 'predictions', { id: 7, stock_id: 2330, model_name: 'ensemble', prediction_date: '2026-06-01',
       generated_at: '2026-06-01 10:00:00', created_at: '2026-06-01 10:00:00' })
     f.gate('strategy_decision_log', 45)
@@ -674,6 +683,7 @@ test('drain (L-3a): decision_log drains only when named in datasets=, never from
   try {
     f.sql.exec(DECISION_FLOOR_MIGRATION)
     insert(f.sql, 'strategy_decision_log', decisionRow('2301', '2026-09-01'))
+    f.sql.prepare(`INSERT OR IGNORE INTO strategy_evidence_rebuild_runs_v5(signal_date, status) VALUES('2026-09-01', 'success')`).run()
     insert(f.sql, 'predictions', { id: 7, stock_id: 2330, model_name: 'ensemble', prediction_date: '2026-06-01',
       generated_at: '2026-06-01 10:00:00', created_at: '2026-06-01 10:00:00' })
     f.gate('strategy_decision_log', 45)
@@ -719,6 +729,9 @@ test('D1 read cost (L-3a): decision_log drain statements are index SEARCHes; the
   try {
     f.sql.exec(DECISION_FLOOR_MIGRATION)
     for (let n = 1; n <= 5; n++) insert(f.sql, 'strategy_decision_log', decisionRow(String(2300 + n), n < 4 ? '2026-09-01' : '2026-09-02'))
+    for (const date of ['2026-09-01', '2026-09-02']) {
+      f.sql.prepare(`INSERT OR IGNORE INTO strategy_evidence_rebuild_runs_v5(signal_date, status) VALUES(?, 'success')`).run(date)
+    }
     f.gate('strategy_decision_log', 45)
     assert.equal((await decisionDrain(f, { limit: 2 })).deleted_rows, 5)
     const bounded = /^SCAN (json_each|j\b|expected|matched|candidates|budgeted|day|archive_rows|\(subquery|pragma_table_info|sqlite_master|CONSTANT ROW)/

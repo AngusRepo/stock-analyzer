@@ -85,11 +85,6 @@ export function normalizeAndValidateAuditJsonTargets(
   return requestedTargets
 }
 
-type WarmupSummary = {
-  ok: boolean
-  summary: string
-}
-
 async function paperShadowSourceMutationProtected(env: any): Promise<boolean> {
   const [active, cutover] = await Promise.all([
     env.KV.get(PAPER_SHADOW_BACKFILL_ACTIVE_KEY),
@@ -112,75 +107,6 @@ export function inferIntradayRescoreCron(rawCron?: string | null, scheduledAt?: 
   if (hour === 4 && minute >= 25) return '30 4 * * 1-5'
   if (hour === 4) return '0 4 * * 1-5'
   return 'manual'
-}
-
-function warmupTargetStatus(name: string, value: unknown): string {
-  const record = value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {}
-  const status = typeof record.status === 'string' && record.status.trim()
-    ? record.status.trim()
-    : 'unknown'
-  const details: string[] = []
-  if (name === 'strategy_similarity_evidence') {
-    const pam = typeof record.kmedoids_pam_preflight_status === 'string' && record.kmedoids_pam_preflight_status.trim()
-      ? record.kmedoids_pam_preflight_status.trim()
-      : ''
-    const owner = typeof record.algorithm_owner === 'string' && record.algorithm_owner.trim()
-      ? record.algorithm_owner.trim()
-      : ''
-    if (pam) details.push(`pam=${pam}`)
-    if (owner) details.push(`owner=${owner}`)
-  }
-  return `${name}=${status}${details.length ? `(${details.join(',')})` : ''}`
-}
-
-export function summarizeMlControllerWarmupTargets(body: unknown): WarmupSummary {
-  const targets = body && typeof body === 'object' && !Array.isArray(body)
-    ? (body as Record<string, unknown>).targets
-    : null
-  if (!targets || typeof targets !== 'object' || Array.isArray(targets)) {
-    return { ok: false, summary: 'targets=unknown' }
-  }
-
-  const entries = Object.entries(targets)
-  if (!entries.length) return { ok: false, summary: 'targets=empty' }
-
-  const summary = entries.map(([name, value]) => warmupTargetStatus(name, value)).join(' ')
-  const ok = entries.every(([, value]) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-    return (value as Record<string, unknown>).status === 'ok'
-  })
-  return { ok, summary }
-}
-
-async function runMlControllerWarmup(env: any): Promise<string> {
-  if (!env.ML_CONTROLLER_URL) return 'SKIP: ML_CONTROLLER_URL not set'
-  const headers: Record<string, string> = {}
-  if (env.ML_CONTROLLER_SECRET) headers['X-Controller-Token'] = env.ML_CONTROLLER_SECRET
-  const warmup = await fetch(`${env.ML_CONTROLLER_URL}/warmup`, {
-    method: 'POST',
-    headers,
-    signal: AbortSignal.timeout(120_000),
-  }).catch(() => null)
-  if (warmup?.ok) {
-    const body = await warmup.json().catch(() => ({})) as any
-    const targets = summarizeMlControllerWarmupTargets(body)
-    return `ML Controller warmup ${targets.ok ? 'ok' : 'degraded'} ${targets.summary}`
-  }
-
-  const res = await fetch(`${env.ML_CONTROLLER_URL}/health`, {
-    headers,
-    signal: AbortSignal.timeout(30_000),
-  }).catch(() => null)
-  if (!res?.ok) return `ML Controller warmup failed${warmup ? ` (${warmup.status})` : ''}; health failed${res ? ` (${res.status})` : ''}`
-  const health = await res.json().catch(() => ({})) as any
-  return [
-    `ML Controller warmup degraded${warmup ? ` (${warmup.status})` : ''}; health ok`,
-    `pipelineJob=${health.pipelineJobConfigured ? 'ok' : 'missing'}`,
-    `verifyJob=${health.verifyJobConfigured ? 'ok' : 'missing'}`,
-    `callback=${health.callbackConfigured ? 'ok' : 'missing'}`,
-  ].join(' ')
 }
 
 function parseBoundedPositiveInt(raw: string | null | undefined, fallback: number, max: number): number {
@@ -890,7 +816,6 @@ export function buildAdminWorkerDomainTaskMap(
       return `daily_execution_paper_lineage ${JSON.stringify(result)}`
     },
     warmup: () => deps.runMorningWarmup(),
-    'ml-warmup': () => runMlControllerWarmup(c.env),
     'pre-market-warmup': async () => {
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       return ensurePremarketEventChain(c.env,twToday())
@@ -1821,7 +1746,9 @@ export function buildAdminWorkerDomainTaskMap(
         pilotOneDay: pilot === 'one_day',
         datasetIds,
       })
-      if (result.status === 'error') throw new Error(`retention hot window drain failed ${JSON.stringify(result)}`)
+      if (result.status === 'error') {
+        throw new Error(`${summarizeRetentionHotWindowDrain(result)} ${JSON.stringify(result)}`)
+      }
       return summarizeRetentionHotWindowDrain(result)
     },
     // Manual, bounded rebuild of archived predictions chunks stamped with a later day's market risk.

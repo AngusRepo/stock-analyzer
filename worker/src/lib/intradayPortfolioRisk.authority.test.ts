@@ -62,6 +62,23 @@ async function main() {
  const stillTriggers=await update(450000,45,450000,false)
  assert.equal(stillTriggers.evaluation?.state.peakNav,480000);assert.equal(stillTriggers.state?.halt,true)
  assert.equal((await checkP9IntradayDrawdown(throwing,kv,45,day,450000,RISK_CONFIG_FIXTURE,deps,{allowPeakUpdate:false})).state?.halt,true)
+ // Card #1023 newTriggerProofNav guard:
+ // 1) Apparent breach (-6.7%) with non-breaching upper-bound proof (534k vs 525.2k peak) -> defers, halted=0, last_nav untouched.
+ await update(525200,46)
+ const deferred=await checkP9IntradayDrawdown(db,kv,46,day,490000,RISK_CONFIG_FIXTURE,deps,{allowPeakUpdate:false,newTriggerProofNav:534000})
+ assert.equal(deferred.state,null);assert.equal(deferred.newTriggerDeferred,true)
+ assert.equal(deferred.evaluation?.state.halted,false);assert.equal(deferred.evaluation?.state.lastNav,525200)
+ // 2) Uncomputable upper bound (null) -> defers, halted=0, last_nav untouched.
+ const uncomputable=await checkP9IntradayDrawdown(db,kv,46,day,490000,RISK_CONFIG_FIXTURE,deps,{allowPeakUpdate:false,newTriggerProofNav:null})
+ assert.equal(uncomputable.state,null);assert.equal(uncomputable.newTriggerDeferred,true)
+ assert.equal(uncomputable.evaluation?.state.halted,false);assert.equal(uncomputable.evaluation?.state.lastNav,525200)
+ // 3) Computable upper bound still proving >= 5% drawdown (490k vs 525.2k peak = 6.7%) -> triggers immediately!
+ const proven=await checkP9IntradayDrawdown(db,kv,46,day,480000,RISK_CONFIG_FIXTURE,deps,{allowPeakUpdate:false,newTriggerProofNav:490000})
+ assert.equal(proven.state?.halt,true);assert.equal(proven.newTriggerDeferred,undefined)
+ assert.equal(proven.evaluation?.state.halted,true);assert.equal(proven.evaluation?.state.lastNav,480000)
+ // 4) Already latched (halted=1) stays latched even when newTriggerProofNav=null or NAV rebounds!
+ const stayedLatched=await checkP9IntradayDrawdown(db,kv,46,day,520000,RISK_CONFIG_FIXTURE,deps,{allowPeakUpdate:false,newTriggerProofNav:null})
+ assert.equal(stayedLatched.state?.halt,true);assert.equal(stayedLatched.evaluation?.state.halted,true)
  console.log('P9 authority: actual D1 SQL, monotone peak/latch, account isolation, concurrency, legacy adoption, failures and bounds passed')
  } finally {await mf.dispose()}
 }

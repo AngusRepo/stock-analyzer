@@ -115,10 +115,8 @@ COVERED_STATEMENT_KEYS: frozenset[str] = frozenset(
         "learning:read:34fbfd7fd06f4b10",
         # 11. worker/src/lib/active8OofFreshness.ts (1)
         "learning:write:8ee4a8f2fe7c8da2",
-        # 12. worker/src/lib/adaptiveEngine.ts (4)
+        # 12. worker/src/lib/adaptiveEngine.ts (2)
         "core:read:7252de2d14fd04f0",
-        "learning:read:8417b8806755f79f",
-        "learning:read:f699b077570b3e2b",
         "paper:read:aa32b34bfa800cef",
         # 13. worker/src/lib/expectedReturnServingState.ts (1)
         "learning:read:3cad265bf2ed03bc",
@@ -1207,11 +1205,8 @@ class TestP1LearningB2LiveParity(unittest.TestCase):
             case_suffix=":conflict_update",
         )
 
-        # 12. adaptiveEngine.ts (4 + 1 accGlobal variant)
+        # 12. adaptiveEngine.ts (2)
         self._run("core:read:7252de2d14fd04f0", ("2026-12-20",))
-        self._run("learning:variant:adaptive_global_accuracy_30d", ("LightGBM", "XGBoost"), is_variant=True, aggregate_float_columns=("avg_acc",))
-        self._run("learning:read:8417b8806755f79f", ("LightGBM", "XGBoost"), ordered=False, aggregate_float_columns=("accuracy", "profit_factor"))
-        self._run("learning:read:f699b077570b3e2b", ("LightGBM", "XGBoost"), ordered=False, aggregate_float_columns=("accuracy", "profit_factor"))
         self._run("paper:read:aa32b34bfa800cef", ("2026-12-01 00:00:00",))
 
         # 13. expectedReturnServingState.ts (1)

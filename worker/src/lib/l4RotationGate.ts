@@ -11,7 +11,7 @@ import {
 import { quoteQualityFromL5 } from './finlabL5MarketData'
 import { shioajiBookObservation, validatedBookL5 } from './paperExecutionBook'
 import { loadConsecutiveAttentionSymbols, loadTradingRestrictionBuckets } from './tradingRestrictions'
-import { isOnCooldown, listActiveCooldownSymbols } from './postExit'
+import { createEnvCooldownAlertHandler, isOnCooldown, listActiveCooldownSymbols } from './postExit'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -248,7 +248,11 @@ export async function loadIntradayRotationForbiddenBuys(
   if (!plan) return out
   try {
     if (env.KV) {
-      for (const sym of await listActiveCooldownSymbols(env.KV)) {
+      const tradeDate = plan.execution_review?.tradeDate
+      for (const sym of await listActiveCooldownSymbols(env.KV, {
+        today: tradeDate,
+        onAlert: createEnvCooldownAlertHandler(env, 'l4_rotation_gate', tradeDate),
+      })) {
         const clean = String(sym ?? '').trim().toUpperCase()
         if (clean) out.add(clean)
       }
@@ -652,7 +656,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     // forbidden_buys / active cooldown, and recent simtrade / call_auction / l4_hard_risk_veto legs from readiness.
     if(hardBlockedSymbols.has(replacement)){recordSkip('restricted_hard_blocked');continue}
     if(consecutiveAttentionSymbols.has(replacement)){recordSkip('consecutive_attention_excluded');continue}
-    if(input.forbiddenBuys?.has(replacement) || (env.KV && await isOnCooldown(env.KV,replacement).catch(()=>false))){recordSkip('forbidden_buy');continue}
+    if(input.forbiddenBuys?.has(replacement) || (env.KV && await isOnCooldown(env.KV,replacement,{today:date,onAlert:createEnvCooldownAlertHandler(env,'l4_rotation_gate',date)}))){recordSkip('forbidden_buy');continue}
     const recentEvents = await db.prepare(RECENT_SIMTRADE_OR_VETO_SQL)
       .bind(replacement, simtradeSinceUtc, date)
       .all<{account_id:number;trade_date:string;event_type:string;reason:string|null;detail_json:string|null;created_at:string}>()

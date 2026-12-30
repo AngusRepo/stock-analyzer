@@ -219,7 +219,7 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/dateUtils.ts",
         "PAPER_AVAILABLE_CASH_SETTLEMENT_BUCKETS_PG_SQL",
     ),
-    # 4. worker/src/lib/intradayPortfolioRisk.ts (3)
+    # 4. worker/src/lib/intradayPortfolioRisk.ts (4)
     "paper:read:3e13a0a28418df08": (
         "worker/src/lib/intradayPortfolioRisk.ts",
         "PAPER_P9_INTRADAY_NAV_READ_PG_SQL",
@@ -231,6 +231,10 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
     "paper:write:7749572fa0598484": (
         "worker/src/lib/intradayPortfolioRisk.ts",
         "PAPER_P9_INTRADAY_NAV_CHECK_UPSERT_PG_SQL",
+    ),
+    "paper:write:95f33da0830876cf": (
+        "worker/src/lib/intradayPortfolioRisk.ts",
+        "PAPER_P9_INTRADAY_NAV_GUARDED_UPSERT_PG_SQL",
     ),
     # 5. worker/src/lib/l4AccountContext.ts (12)
     "paper:read:bd1650a2c186734e": (
@@ -668,7 +672,7 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperExecutionEvents.ts",
         "PAPER_EXECUTION_EVENT_INSERT_PG_SQL",
     ),
-    # 23. worker/src/lib/paperExitTasks.ts (25)
+    # 23. worker/src/lib/paperExitTasks.ts (26)
     "paper:write:440ea3b6812e3a79": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_UPDATE_POSITION_TRAIL_PG_SQL",
@@ -733,32 +737,36 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_POSITIONS_WITH_ENTRY_NOTE_PG_SQL",
     ),
-    "paper:read:2fc2754e7d522a98": (
+    "paper:read:3349fafda81854c7": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_RECENT_QUOTE_UNAVAILABLE_EVENT_PG_SQL",
     ),
-    "paper:read:faf6044052c06bc6": ("worker/src/lib/paperExitTasks.ts", "PAPER_EXIT_ACCOUNT_CASH_PG_SQL"),
-    "paper:read:0ad143d8f6d0d912": (
+    "paper:read:f8bb75f00745f12e": (
+        "worker/src/lib/paperExitTasks.ts",
+        "buildPaperExitUnreliableAllocatorSellSymbolsPgSql(2)",
+    ),
+    "paper:read:b374aca583216af7": ("worker/src/lib/paperExitTasks.ts", "PAPER_EXIT_ACCOUNT_CASH_PG_SQL"),
+    "paper:read:569814b1c811a379": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_LATEST_OR15_VWAP_HOLDING_EVENT_PG_SQL",
     ),
-    "paper:write:9ebb2a6f67246a92": (
+    "paper:write:c445916ab25ad0a4": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_DELETE_POSITION_PG_SQL",
     ),
-    "paper:write:bf579e7647028a2c": (
+    "paper:write:2baa05cc606cfddf": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_UPDATE_POSITION_INTRADAY_PARTIAL_PG_SQL",
     ),
-    "paper:write:de577e129b739b7e": (
+    "paper:write:230c1f5875ed4216": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_INTRADAY_EXIT_SELL_ORDER_PG_SQL",
     ),
-    "paper:write:2bf46005666a43b8": (
+    "paper:write:666f66669382589d": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_UPDATE_POSITION_INTRADAY_PARTIAL_PG_SQL",
     ),
-    "paper:write:e1b2659c4cd0a169": (
+    "paper:write:62efb690702ee8ee": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_GENERIC_SELL_ORDER_PG_SQL",
     ),
@@ -1280,6 +1288,12 @@ def _extract_ts_without_node_modules(repo_root: Path, arity: int = 2) -> dict[st
     pg_builders[rel][f"buildPaperExitSellRecommendationsPgSql({arity})"] = tmpl.replace(
         "${params}", in_params_2
     ).replace("${confParam}", f"${arity + 2}")
+    tmpl = _extract_ts_return_template(
+        _extract_ts_function_body(file_srcs[rel], "buildPaperExitUnreliableAllocatorSellSymbolsPgSql")
+    )
+    pg_builders[rel][f"buildPaperExitUnreliableAllocatorSellSymbolsPgSql({arity})"] = tmpl.replace(
+        "${params}", ", ".join(f"${i + 3}" for i in range(arity))
+    )
 
     # 6. paperOrderIntent.ts (all 4 revisionGuard modes — extracted from live TS builder templates!)
     rel = "worker/src/lib/paperOrderIntent.ts"

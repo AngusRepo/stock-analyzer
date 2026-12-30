@@ -417,6 +417,9 @@ test('#710 F2 board-lot depth wiring (xI): KV l5MinDepthLevels.boardLot=3 passes
 test('intraday_nav_marks_missing: a holding with no live quote and no previous-session close blocks the new buy', { skip }, async () => {
   const x = await nativeEntry({ held: { symbol: '3374', shares: 1000, previousClose: null } })
   try {
+    // Card #1023: today's last trade (cached by the exit poll) now marks the holding first; here none was cached.
+    const kvGet = x.f.env.KV.get.bind(x.f.env.KV) as any
+    x.f.env.KV.get = (async (key: string, ...rest: any[]) => key === 'intraday:price:3374' ? null : kvGet(key, ...rest)) as any
     x.at('09:25:00')
     await x.run()
     assert.deepEqual(x.buys(), [])
@@ -436,6 +439,16 @@ test('intraday_nav_marks_missing: a holding with no live quote and no previous-s
     assert.equal(meta.stage, 'intraday_nav_valuation')
     assert.equal(meta.reason, 'intraday_nav_marks_missing')
     assert.deepEqual(JSON.parse(meta.detail).missing_symbols, ['3374'])
+  } finally { x.f.close() }
+})
+
+test("intraday_nav_marks_missing counter: today's last trade marks the holding without a previous-session close", { skip }, async () => {
+  const x = await nativeEntry({ held: { symbol: '3374', shares: 1000, previousClose: null } })
+  try {
+    x.at('09:25:00')
+    await x.run()
+    assert.ok(!x.events('2330').some(e => e.reason === 'intraday_nav_marks_missing'))
+    assert.equal(x.buys().length, 1)
   } finally { x.f.close() }
 })
 

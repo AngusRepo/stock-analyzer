@@ -1,7 +1,7 @@
 """Card #621 PR-A (HC-B7 Phase 2 — A-tier routes & OOF/Modal services):
 Event-loop lag and per-endpoint Lock tests for:
 1. POST /walk_forward/oof/lifecycle (pre-dispatch service path + _OOF_LIFECYCLE_LOCK)
-2. POST /warmup (services/modal_client.py:_modal_batch_predict_v2 -> batch_predict_contract)
+2. services/modal_client.py:batch_predict (_modal_batch_predict_v2 -> batch_predict_contract)
 3. POST /model_pool/artifact_registry/auto_promote (_PROMOTION_CONTROLLER_LOCK)
 4. D3 A-tier async service helpers:
    - services/oof_continuation.py:probe_exact_cohort_wait
@@ -18,7 +18,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import main as app_main
 from routers import model_pool, walk_forward
 from services import (
     active8_daily_dispatch_guard,
@@ -176,10 +175,10 @@ def test_oof_lifecycle_serializes_concurrent_predispatch_with_lock(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 2. POST /warmup (services/modal_client.py:batch_predict_contract)
+# 2. services/modal_client.py:batch_predict (batch_predict_contract offload)
 # ---------------------------------------------------------------------------
 
-def test_warmup_offloads_modal_batch_predict_contract(monkeypatch):
+def test_modal_batch_predict_offloads_batch_predict_contract(monkeypatch):
     monkeypatch.setattr(modal_client, "_USE_MODAL", True)
     monkeypatch.setattr(modal_client, "_modal_predict_batch_v2_enabled", lambda: True)
 
@@ -195,27 +194,20 @@ def test_warmup_offloads_modal_batch_predict_contract(monkeypatch):
     class FakeFn:
         map = FakeMap()
 
-    async def fake_gnn(payloads):
-        return [{"stock_id": p["stock_id"], "signal": "HOLD"} for p in payloads]
-
-    async def fake_sim(payload):
-        return {"status": "ok", "n_input": 2, "n_success": 2}
-
     async def noop_obs(*_a, **_k):
         return None
 
     monkeypatch.setattr(modal_client, "batch_predict_contract", slow_contract)
     monkeypatch.setattr(modal_client, "_lookup", lambda _name: FakeFn())
     monkeypatch.setattr(modal_client, "_record_modal_observation", noop_obs)
-    monkeypatch.setattr(modal_client, "gnn_graphsage_batch_predict", fake_gnn)
-    monkeypatch.setattr(modal_client, "strategy_similarity_evidence", fake_sim)
+
+    payloads = [{"stock_id": 2330, "symbol": "2330"}, {"stock_id": 2317, "symbol": "2317"}]
 
     async def _run():
-        return await _measure_loop_lag(app_main.warmup())
+        return await _measure_loop_lag(modal_client.batch_predict(payloads))
 
-    payload, max_gap = asyncio.run(_run())
-    assert payload["status"] == "warmup_complete"
-    assert payload["targets"]["predict_batch_v2"]["status"] == "ok"
+    results, max_gap = asyncio.run(_run())
+    assert [r["stock_id"] for r in results] == [2330, 2317]
     assert max_gap < MAX_ALLOWED_TICK_GAP, f"event loop blocked for {max_gap:.3f}s"
 
 

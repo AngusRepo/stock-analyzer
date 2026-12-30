@@ -439,7 +439,7 @@ async function seedNeutralRelabelFixture(options: {
     JSON.stringify(strategyWeights), JSON.stringify(policyEvidence), canonicalPolicyPayload, policyChecksum,
   )
 
-  // Seed released floor (2026-10-30 in prod) and NAV replacement authority
+  // Seed released floor (2026-10-30 in prod), trading sessions, and NAV replacement authority
   const floor = options.releasedFloor ?? '2026-10-30'
   learningSql.prepare(`
     INSERT INTO learning_retention_releases_v1 (
@@ -447,6 +447,21 @@ async function seedNeutralRelabelFixture(options: {
     ) VALUES (?, 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
       'strategy_decision_log:released_floor', 1)
   `).run(`released-floor:strategy_decision_log:${floor}`)
+  coreSql.exec(`
+    CREATE TABLE IF NOT EXISTS market_trading_sessions (
+      session_date TEXT PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'test',
+      sample_size INTEGER NOT NULL DEFAULT 100
+    );
+  `)
+  for (let ms = Date.parse('2026-10-20T00:00:00Z'); ms <= Date.parse('2026-12-10T00:00:00Z'); ms += 86_400_000) {
+    const d = new Date(ms)
+    const dow = d.getUTCDay()
+    if (dow !== 0 && dow !== 6) {
+      coreSql.prepare(`INSERT OR IGNORE INTO market_trading_sessions (session_date, source, sample_size) VALUES (?, 'test', 100)`)
+        .run(d.toISOString().slice(0, 10))
+    }
+  }
   learningSql.prepare(`
     INSERT OR IGNORE INTO strategy_replacement_authority_v1 (singleton_id, owner, reason)
     VALUES (1, 'original_paired_daily_nav', 'paper_nav_governance_cutover')

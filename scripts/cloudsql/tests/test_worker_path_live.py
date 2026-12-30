@@ -286,5 +286,276 @@ class TestWorkerPathLivePg16AndEsbuild(unittest.TestCase):
             self.assertIn("SELECT 1 AS ok", bundle_text)
 
 
+class TestCard990W4GuardLivePg16(unittest.TestCase):
+    """Card #990 live PG16 verification: fail-closed W4 guard for `worker_path.py prepare`."""
+
+    @staticmethod
+    def _parse_dsn(base_dsn: str) -> tuple[str, int, str, str | None]:
+        if "://" in base_dsn:
+            u = urllib.parse.urlparse(base_dsn)
+            return (
+                u.hostname or "127.0.0.1",
+                u.port or 5432,
+                u.username or os.environ.get("USER") or "postgres",
+                u.password,
+            )
+        kv = dict(p.split("=", 1) for p in base_dsn.split() if "=" in p)
+        return (
+            kv.get("host", "127.0.0.1"),
+            int(kv.get("port", "5432")),
+            kv.get("user") or os.environ.get("USER") or "postgres",
+            kv.get("password"),
+        )
+
+    def _setup_w4_like_db(self, conn: object) -> None:
+        """Seed schemas/tables and W4-style sv_trade grants (limit 40, per-table DML, learning SELECT-only)."""
+        with conn.cursor() as cur:  # type: ignore[attr-defined]
+            cur.execute((CLOUDSQL_DIR / "roles.sql").read_text(encoding="utf-8"))
+            cur.execute("ALTER ROLE sv_trade CONNECTION LIMIT 40")
+            cur.execute("CREATE SCHEMA sv_compat")
+            cur.execute("CREATE SCHEMA sv_mirror")
+            cur.execute("CREATE SCHEMA paper; CREATE TABLE paper.orders (id serial PRIMARY KEY, note text)")
+            cur.execute("CREATE SCHEMA market; CREATE TABLE market.daily_prices (id serial PRIMARY KEY, px numeric)")
+            cur.execute("CREATE SCHEMA ops; CREATE TABLE ops.run_log (id serial PRIMARY KEY, msg text)")
+            cur.execute("CREATE SCHEMA core; CREATE TABLE core.stocks (id serial PRIMARY KEY, ticker text)")
+            cur.execute("CREATE SCHEMA learning; CREATE TABLE learning.readonly_tbl (id serial PRIMARY KEY, val text)")
+            cur.execute("GRANT USAGE ON SCHEMA paper, market, ops, core, learning, sv_compat TO sv_trade")
+            cur.execute("GRANT SELECT, INSERT, UPDATE ON TABLE paper.orders TO sv_trade")
+            cur.execute("GRANT SELECT ON TABLE market.daily_prices TO sv_trade")
+            cur.execute("GRANT SELECT, INSERT ON TABLE ops.run_log TO sv_trade")
+            cur.execute("GRANT SELECT ON TABLE core.stocks TO sv_trade")
+            cur.execute("GRANT SELECT ON TABLE learning.readonly_tbl TO sv_trade")
+        conn.commit()  # type: ignore[attr-defined]
+
+    def _assert_w4_sv_trade_untouched(self, conn: object) -> None:
+        with conn.cursor() as cur:  # type: ignore[attr-defined]
+            cur.execute("SELECT rolconnlimit FROM pg_roles WHERE rolname = 'sv_trade'")
+            self.assertEqual(cur.fetchone()[0], 40, "sv_trade rolconnlimit MUST remain 40 (NOT overwritten to 25!)")
+            cur.execute(
+                """
+                SELECT
+                  has_table_privilege('sv_trade', 'paper.orders', 'SELECT'),
+                  has_table_privilege('sv_trade', 'paper.orders', 'INSERT'),
+                  has_table_privilege('sv_trade', 'paper.orders', 'UPDATE'),
+                  has_table_privilege('sv_trade', 'market.daily_prices', 'SELECT'),
+                  has_table_privilege('sv_trade', 'ops.run_log', 'SELECT'),
+                  has_table_privilege('sv_trade', 'ops.run_log', 'INSERT'),
+                  has_table_privilege('sv_trade', 'core.stocks', 'SELECT'),
+                  has_table_privilege('sv_trade', 'learning.readonly_tbl', 'SELECT'),
+                  has_table_privilege('sv_trade', 'learning.readonly_tbl', 'INSERT'),
+                  has_table_privilege('sv_trade', 'learning.readonly_tbl', 'UPDATE'),
+                  has_table_privilege('sv_trade', 'learning.readonly_tbl', 'DELETE')
+                """
+            )
+            privs = cur.fetchone()
+            self.assertEqual(
+                privs,
+                (True, True, True, True, True, True, True, True, False, False, False),
+                f"W4 sv_trade grants were mutated! got={privs}",
+            )
+
+    def test_w4_guard_blocks_prepare_via_ledger_and_role_triggers_independently_on_real_pg16(self) -> None:
+        import psycopg  # type: ignore
+        from psycopg import sql as pg_sql  # type: ignore
+
+        base_dsn = _require_local_test_dsn()
+        host, port, admin_user, admin_pass = self._parse_dsn(base_dsn)
+        worker_pw = f"LiveW4GuardPw!{secrets.token_hex(12)}"
+
+        # 4 independent W4 trigger modes:
+        #   1. ledger `roles_w4.sql` ONLY (0 W4 roles)
+        #   2. ledger `grants_w4.sql` ONLY (0 W4 roles)
+        #   3. pg_roles `sv_gateway` ONLY (no applied_sql_v1 table)
+        #   4. pg_roles `sv_m1c_ops` ONLY (no applied_sql_v1 table)
+        scenarios = (
+            ("ledger_roles_w4", "roles_w4.sql", None),
+            ("ledger_grants_w4", "grants_w4.sql", None),
+            ("role_sv_gateway", None, "sv_gateway"),
+            ("role_sv_m1c_ops", None, "sv_m1c_ops"),
+        )
+        for label, ledger_fname, w4_role in scenarios:
+            with self.subTest(scenario=label):
+                tmp_db = f"sv_wp_w4_test_{secrets.token_hex(4)}"
+                with psycopg.connect(base_dsn, autocommit=True) as maint:
+                    with maint.cursor() as cur:
+                        cur.execute("DROP ROLE IF EXISTS sv_gateway")
+                        cur.execute("DROP ROLE IF EXISTS sv_m1c_ops")
+                        cur.execute(
+                            pg_sql.SQL(
+                                "CREATE DATABASE {} WITH ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                            ).format(pg_sql.Identifier(tmp_db))
+                        )
+                try:
+                    with psycopg.connect(
+                        host=host, port=port, dbname=tmp_db, user=admin_user, password=admin_pass, autocommit=False
+                    ) as conn:
+                        self._setup_w4_like_db(conn)
+                        with conn.cursor() as cur:
+                            if ledger_fname is not None:
+                                cur.execute(
+                                    "CREATE TABLE sv_mirror.applied_sql_v1 ("
+                                    "filename TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL)"
+                                )
+                                cur.execute(
+                                    "INSERT INTO sv_mirror.applied_sql_v1 (filename, sha256, applied_at) "
+                                    "VALUES (%s, %s, now())",
+                                    (ledger_fname, "a" * 64),
+                                )
+                            if w4_role is not None:
+                                cur.execute(
+                                    pg_sql.SQL(
+                                        "CREATE ROLE {} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT CONNECTION LIMIT 4"
+                                    ).format(pg_sql.Identifier(w4_role))
+                                )
+                        conn.commit()
+
+                        # A. Python-level fail-closed refusal in apply_worker_role_login_and_grants
+                        with self.assertRaises(wp.WorkerPathError) as ctx:
+                            wp.apply_worker_role_login_and_grants(
+                                conn,
+                                worker_role="sv_trade",
+                                worker_password=worker_pw,
+                                grant_schemas=("learning",),
+                                vault=wp.SecretVault([worker_pw]),
+                            )
+                        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+                        self.assertEqual(ctx.exception.error_class, "w4_active_prepare_refused")
+                        self.assertIn("REFUSED (W4 guard)", str(ctx.exception))
+                        self.assertIn(ledger_fname or w4_role, str(ctx.exception))
+                        conn.rollback()
+                        self._assert_w4_sv_trade_untouched(conn)
+
+                        # B. SQL-level DO $$ guard: piping the ENTIRE generated prepare SQL directly into PG16
+                        #    MUST abort with RaiseException BEFORE ALTER ROLE or any REVOKE/GRANT executes!
+                        scram = wp.compute_scram_sha256_verifier(worker_pw, "sv_trade", pgconn=conn.pgconn)
+                        stmts = wp.build_prepare_role_sql_statements(
+                            worker_role="sv_trade",
+                            conn_limit=25,
+                            scram_verifier=scram,
+                            cur_db=tmp_db,
+                            cur_owner=admin_user,
+                            grant_schemas=("learning",),
+                            has_sv_compat=True,
+                            existing_other_schemas=("paper", "market", "ops", "core"),
+                        )
+                        raw_sql = ";\n".join(
+                            (s.as_string(conn) if hasattr(s, "as_string") else str(s)).rstrip(";") for s in stmts
+                        ) + ";\n"
+                        with self.assertRaises(psycopg.errors.RaiseException) as sql_ctx:
+                            with conn.cursor() as cur:
+                                cur.execute(raw_sql)
+                        self.assertIn("REFUSED (W4 guard)", str(sql_ctx.exception))
+                        conn.rollback()
+                        self._assert_w4_sv_trade_untouched(conn)
+                finally:
+                    with psycopg.connect(base_dsn, autocommit=True) as maint:
+                        with maint.cursor() as cur:
+                            cur.execute(
+                                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                                (tmp_db,),
+                            )
+                            cur.execute(pg_sql.SQL("DROP DATABASE IF EXISTS {}").format(pg_sql.Identifier(tmp_db)))
+                            cur.execute("DROP ROLE IF EXISTS sv_gateway")
+                            cur.execute("DROP ROLE IF EXISTS sv_m1c_ops")
+                            cur.execute("ALTER ROLE sv_trade NOLOGIN CONNECTION LIMIT 25")
+
+    def test_w4_guard_fails_closed_on_real_pg16_permission_error_and_allows_stage1_ledger(self) -> None:
+        import psycopg  # type: ignore
+        from psycopg import sql as pg_sql  # type: ignore
+
+        base_dsn = _require_local_test_dsn()
+        host, port, admin_user, admin_pass = self._parse_dsn(base_dsn)
+        tmp_db = f"sv_wp_w4_perm_{secrets.token_hex(4)}"
+        unpriv_role = f"sv_unpriv_{secrets.token_hex(4)}"
+        unpriv_pw = f"UnprivPw990!{secrets.token_hex(8)}"
+        worker_pw = f"Stage1Pw990!{secrets.token_hex(12)}"
+
+        with psycopg.connect(base_dsn, autocommit=True) as maint:
+            with maint.cursor() as cur:
+                cur.execute("DROP ROLE IF EXISTS sv_gateway")
+                cur.execute("DROP ROLE IF EXISTS sv_m1c_ops")
+                cur.execute(
+                    pg_sql.SQL(
+                        "CREATE DATABASE {} WITH ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+                    ).format(pg_sql.Identifier(tmp_db))
+                )
+        try:
+            with psycopg.connect(
+                host=host, port=port, dbname=tmp_db, user=admin_user, password=admin_pass, autocommit=False
+            ) as conn:
+                with conn.cursor() as cur:
+                    cur.execute((CLOUDSQL_DIR / "roles.sql").read_text(encoding="utf-8"))
+                    cur.execute("CREATE SCHEMA sv_mirror")
+                    cur.execute(
+                        "CREATE TABLE sv_mirror.applied_sql_v1 ("
+                        "filename TEXT PRIMARY KEY, sha256 TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL)"
+                    )
+                    cur.execute(
+                        "INSERT INTO sv_mirror.applied_sql_v1 (filename, sha256, applied_at) VALUES "
+                        "('roles.sql', %s, now()), ('grants_stage1.sql', %s, now())",
+                        ("1" * 64, "2" * 64),
+                    )
+                    cur.execute("CREATE SCHEMA learning; CREATE TABLE learning.t1 (id serial PRIMARY KEY)")
+                    cur.execute("CREATE SCHEMA sv_compat")
+                    cur.execute(
+                        pg_sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                            pg_sql.Identifier(unpriv_role), pg_sql.Literal(unpriv_pw)
+                        )
+                    )
+                    cur.execute(
+                        pg_sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                            pg_sql.Identifier(tmp_db), pg_sql.Identifier(unpriv_role)
+                        )
+                    )
+                    # Unpriv role can see schema sv_mirror exists in information_schema (via USAGE),
+                    # OR cannot SELECT applied_sql_v1 -> hits real PG 42501 InsufficientPrivilege!
+                    cur.execute(pg_sql.SQL("GRANT USAGE ON SCHEMA sv_mirror TO {}").format(pg_sql.Identifier(unpriv_role)))
+                    cur.execute(
+                        pg_sql.SQL("REVOKE ALL ON TABLE sv_mirror.applied_sql_v1 FROM PUBLIC, {}").format(
+                            pg_sql.Identifier(unpriv_role)
+                        )
+                    )
+                    # Grant REFERENCES so information_schema.tables lists applied_sql_v1 while SELECT raises 42501!
+                    cur.execute(
+                        pg_sql.SQL("GRANT REFERENCES ON TABLE sv_mirror.applied_sql_v1 TO {}").format(
+                            pg_sql.Identifier(unpriv_role)
+                        )
+                    )
+                conn.commit()
+
+                # 1. Stage-1-only ledger (no W4 rows, no W4 roles) ALLOWS prepare identically to before!
+                res = wp.apply_worker_role_login_and_grants(
+                    conn,
+                    worker_role="sv_trade",
+                    worker_password=worker_pw,
+                    grant_schemas=("learning",),
+                    vault=wp.SecretVault([worker_pw]),
+                )
+                self.assertEqual(res["role_conn_limit"], 25)
+                self.assertTrue(res["rolcanlogin"])
+
+            # 2. Real PG16 InsufficientPrivilege (42501) on sv_mirror.applied_sql_v1 MUST fail closed!
+            with psycopg.connect(
+                host=host, port=port, dbname=tmp_db, user=unpriv_role, password=unpriv_pw, autocommit=False
+            ) as uconn:
+                with uconn.cursor() as ucur:
+                    with self.assertRaises(wp.WorkerPathError) as pctx:
+                        wp.assert_w4_not_active(ucur)
+                self.assertEqual(pctx.exception.exit_code, wp.EXIT_REFUSED)
+                self.assertEqual(pctx.exception.error_class, "w4_guard_check_failed")
+                self.assertEqual(pctx.exception.sqlstate, "42501")
+                uconn.rollback()
+        finally:
+            with psycopg.connect(base_dsn, autocommit=True) as maint:
+                with maint.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                        (tmp_db,),
+                    )
+                    cur.execute(pg_sql.SQL("DROP DATABASE IF EXISTS {}").format(pg_sql.Identifier(tmp_db)))
+                    cur.execute(pg_sql.SQL("DROP ROLE IF EXISTS {}").format(pg_sql.Identifier(unpriv_role)))
+                    cur.execute("ALTER ROLE sv_trade NOLOGIN CONNECTION LIMIT 25")
+
+
 if __name__ == "__main__":
     unittest.main()

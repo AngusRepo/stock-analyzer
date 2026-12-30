@@ -37,7 +37,6 @@
     - **判讀與處置**：exit code `0` 代表 `master_would_fail_closed=false`（覆蓋完整）；exit code `2` 代表 `master_would_fail_closed=true`（stderr 會印 `WARN`）；exit code `1` 代表讀取／傳輸異常（`status=unavailable`）。依 11/29 規則，若 `mkt16` 有缺口，precheck 不會靜默移除 `MASTER` 基礎家族，整個 release 維持 fail-closed。因 block 由 prep 綁定的不可變 sealed capture（`CAPTURE_KEYS`）建構且 selection 封存後綁定同一份 prep，**無法透過補舊 capture 原地重跑同一個 cohort**：若為 capture 本身缺資料，須修正 capture 後重開新 cohort（重訓 OOF）；若為 builder 缺陷則修 code 後重跑。處置期間 serving 維持 12 月 cohort（SPEC §8），不影響交易。
 - **Controller + Modal 同 SHA 同步部署**：兩者都從 `data/feature_registry/` 讀 PIT contract，必須同一個 source SHA 且避開 evening chain（TW 21:00–23:50）與重試時段部署；SHA 不同時 Modal 會 `pipeline_modal_source_sha_mismatch` 拒單。
 - **Cloud Run vs Modal 邊界**：Cloud Run `ml-service` image 未掛載 `data/feature_registry`（帶 PIT version 會 fail-closed `pit_contract_missing`）；只有 Modal image 有掛載。
-- **Modal warmup 陷阱**：warmup payload 不含 `per_stock_ts`，v1 冠軍升格後 warmup 回 `pit_lagged_history_missing` 屬預期，非故障。
 
 ## OOF Orchestrator 8 小時上限恢復（board `#186` 更正版）
 

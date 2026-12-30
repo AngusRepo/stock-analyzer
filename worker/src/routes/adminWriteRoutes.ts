@@ -1292,6 +1292,7 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
   }
 
   const {
+    checkNeutralRelabelReleasedFloorGuard,
     isLearningWriteFreezeWindowTw,
     isNeutralRelabelBelowFloorReport,
     runStrategyNeutralRelabelForDate,
@@ -1402,6 +1403,22 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
     })
   }
 
+  const learningDb = databaseForDataDomain(c.env, 'learning')
+  const marketDb = databaseForDataDomain(c.env, 'market')
+  for (const signalDate of signalDates) {
+    const floorGuard = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, signalDate)
+    if (!floorGuard.ok) {
+      return c.json({
+        success: false,
+        error: floorGuard.reason,
+        signal_date: signalDate,
+        released_floor: floorGuard.floor,
+        trading_days_above_floor: floorGuard.tradingDaysAboveFloor,
+        hint: 'Relabel requires the live strategy_decision_log released floor to be readable and at least 5 trading sessions before signal_date.',
+      }, 400)
+    }
+  }
+
   const runId = `strategy-neutral-relabel-${signalDates[0]}-${Date.now().toString(36)}`
   await c.env.UPDATE_QUEUE.sendBatch(signalDates.map((signalDate) => ({
     body: {
@@ -1420,6 +1437,79 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
     queued_dates: signalDates,
     note: 'Each signal_date was queued on the durable owner (1 message = 1 day); max 7 relabeled dates per night to stay within V5 drain budget.',
   }, 202)
+})
+
+// Board #1036 SA Decision: M1-c-only manual release for an overdue retention rebuild hold.
+// Strictly requires service token (no browser JWT), X-Actor: m1c, confirmation header, and Wei's verbatim approval.
+adminWriteRoutes.post('/api/admin/retention/rebuild-hold/release', async (c) => {
+  const authError = await requireServiceToken(c)
+  if (authError) return authError
+
+  const headerActor = String(c.req.header('X-Actor') ?? '').trim().toLowerCase()
+  type Body = {
+    signal_date?: unknown
+    wei_approval_verbatim?: unknown
+    actor?: unknown
+    approval_ref?: unknown
+    reason?: unknown
+  }
+  const body = await c.req.json<Body>().catch(() => ({} as Body))
+  const bodyActor = body.actor == null ? '' : String(body.actor).trim().toLowerCase()
+  if (headerActor !== 'm1c' || (bodyActor && bodyActor !== 'm1c')) {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_m1c_only',
+      hint: 'Manual retention rebuild-hold release may only be executed by M1-c with service token and header X-Actor: m1c.',
+    }, 403)
+  }
+
+  const {
+    RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER,
+    recordRetentionRebuildHoldManualRelease,
+  } = await import('../lib/retentionHotWindowDrain')
+  if (c.req.header(RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER) !== 'true') {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_confirm_header_required',
+      hint: `Header ${RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER}: true is required.`,
+    }, 400)
+  }
+
+  if (typeof body.wei_approval_verbatim !== 'string') {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_wei_approval_required',
+      hint: 'wei_approval_verbatim must be a non-empty string containing the target YYYY-MM-DD date.',
+    }, 400)
+  }
+  if (typeof body.signal_date !== 'string') {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_invalid_date',
+      hint: 'signal_date must be a YYYY-MM-DD string.',
+    }, 400)
+  }
+
+  try {
+    const receipt = await recordRetentionRebuildHoldManualRelease(c.env, {
+      signalDate: body.signal_date,
+      weiApprovalVerbatim: body.wei_approval_verbatim,
+      actor: 'm1c',
+      approvalRef: body.approval_ref == null ? null : String(body.approval_ref),
+      reason: body.reason == null ? null : String(body.reason),
+    })
+    return c.json({ ok: true, receipt }, 200)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const status = message.startsWith('retention_hold_release_date_already_released:')
+      || message.startsWith('retention_hold_release_no_active_hold:')
+      || message.startsWith('retention_hold_release_not_overdue:')
+      ? 409
+      : message.startsWith('retention_hold_release_m1c_only:')
+        ? 403
+        : 400
+    return c.json({ ok: false, error: message }, status)
+  }
 })
 
 const ARTIFACT_DIGEST_PATH_RE = /^walk_forward\/w\d+\/hmm_detector\.joblib$/

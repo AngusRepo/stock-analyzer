@@ -320,7 +320,8 @@ def test_grant_logins_sets_connection_limit_20_and_handles_platform_disallowed()
     assert "平台不允許" in combined
     assert ctrl_sa not in combined
     assert pipe_sa not in combined
-    assert deny_conn.committed is False
+    assert deny_conn.committed is True  # GRANTs were committed before the refused ALTER ROLE
+    assert deny_conn.limits == {}
     assert deny_conn.rolled_back is True
 
 

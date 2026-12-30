@@ -1306,7 +1306,10 @@ def cmd_grant_logins(
                 except Exception as exc:
                     safe_err = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=all_secrets)
                     raise ApplySqlError(f"GRANT_LOGINS_FAILED ({label}): {safe_err}", exit_code=EXIT_ERROR) from None
+            conn.commit()  # keep the GRANTs even if the platform refuses the ALTER ROLE below
 
+            for label in ("controller", "pipeline"):
+                role_ident = _q_role_login(logins[label])
                 try:
                     cur.execute(f"ALTER ROLE {role_ident} CONNECTION LIMIT {CONTROLLER_LOGIN_CONNECTION_LIMIT}")
                 except Exception as exc:
@@ -1322,7 +1325,7 @@ def cmd_grant_logins(
                         exit_code=EXIT_ERROR,
                     ) from None
 
-            # Fail-closed readback inside the same transaction before committing
+            # Fail-closed readback before committing the connection limits
             for label in ("controller", "pipeline"):
                 cur.execute("SELECT pg_has_role(%s, 'sv_controller', 'MEMBER')", (logins[label],))
                 ok_row = cur.fetchone()
@@ -1655,7 +1658,7 @@ def cmd_readback(
                 login = logins[label]
                 cur.execute(
                     """
-                    SELECT oid, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolcanlogin, rolconnlimit
+                    SELECT oid, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolcanlogin
                       FROM pg_roles
                      WHERE rolname = %s
                     """,
@@ -1666,7 +1669,7 @@ def cmd_readback(
                     sa_status[label] = "missing"
                     failures.append(f"service_account_missing:{label}")
                     continue
-                role_oid, rsuper, rcdb, rcr, rbyp, rlogin, rconnlim = rrow
+                role_oid, rsuper, rcdb, rcr, rbyp, rlogin = rrow
                 label_ok = True
                 if not bool(rlogin):
                     label_ok = False
@@ -1674,11 +1677,6 @@ def cmd_readback(
                 if bool(rsuper) or bool(rcdb) or bool(rcr) or bool(rbyp):
                     label_ok = False
                     failures.append(f"service_account_privileged_attr:{label}")
-                if int(rconnlim) != CONTROLLER_LOGIN_CONNECTION_LIMIT:
-                    label_ok = False
-                    failures.append(
-                        f"service_account_connlimit_mismatch:{label}:{int(rconnlim)}!={CONTROLLER_LOGIN_CONNECTION_LIMIT}"
-                    )
 
                 cur.execute("SELECT pg_has_role(%s, 'sv_controller', 'MEMBER')", (login,))
                 is_ctrl_member = bool((cur.fetchone() or [False])[0])

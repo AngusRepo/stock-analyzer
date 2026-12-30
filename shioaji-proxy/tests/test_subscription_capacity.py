@@ -35,6 +35,7 @@ def test_rejected_symbol_never_reaches_subscription_recovery(monkeypatch):
     proxy.subscription_recovery.clear()
     proxy._quote_session_up = True
     monkeypatch.setenv("SHIOAJI_MAX_ORDERBOOK_WATCH_SYMBOLS", "1")
+    proxy.set_protected_holdings(["2330"])
     proxy.watch_orderbook_symbols(["2330"])
     monkeypatch.setattr(
         proxy,

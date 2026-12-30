@@ -135,6 +135,11 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
 
     const intradayLock = await env.KV.get('cron:intraday-lock')
     ctx.waitUntil(maybeKeepWarmExecutionGateway(env, { phase: 'intraday' }).catch(() => {}))
+    ctx.waitUntil(
+      import('./shioajiProxyProtection')
+        .then(({ runIntradayProxyProtectionAndAlerts }) => runIntradayProxyProtectionAndAlerts(env))
+        .catch(() => {}),
+    )
     if (intradayLock) {
       await logCronResult(env.KV, 'intraday-check', {
         status: 'running',

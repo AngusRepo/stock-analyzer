@@ -48,6 +48,7 @@ from .keychain import (
     validate_executable_isolation,
     validate_runtime_user_isolation,
     validate_shared_boot_ledger_permissions,
+    verify_private_file_fstat,
 )
 from .redact import redact_sensitive_text
 
@@ -1316,13 +1317,118 @@ class DetachedC3RunnerAdapter:
             raise FileNotFoundError(f"stage_gcs_object_missing:{gcs_path}")
         return json.dumps(doc, sort_keys=True).encode("utf-8")
 
+    def _load_verified_prepared_stage_items(
+        self,
+        *,
+        request: ExternalRequest,
+        inputs_root: Path,
+    ) -> dict[str, tuple[Path, str, str, str]]:
+        """Load SHA-verified prepared stage items from `<runs_root>/<run_key>/prepared_stage_items_manifest.json`."""
+        prepared_manifest_path = Path(self._config.runs_root) / request.run_key / "prepared_stage_items_manifest.json"
+        if not prepared_manifest_path.is_file():
+            return {}
+        try:
+            doc = read_verified_private_json(
+                prepared_manifest_path,
+                expected_mode=0o600,
+                label="prepared_stage_items_manifest",
+            )
+        except Exception:
+            return {}
+        if not isinstance(doc, Mapping):
+            return {}
+        if str(doc.get("cohort_id") or "").strip() != request.cohort_id:
+            return {}
+        if str(doc.get("run_key") or "").strip() != request.run_key:
+            return {}
+        if str(doc.get("request_kind") or "").strip() != request.request_kind:
+            return {}
+        if str(doc.get("request_sha256") or "").strip().lower() != request.request_sha256.lower():
+            return {}
+        if str(doc.get("request_path") or "").strip() != request.request_path:
+            return {}
+
+        rows = doc.get("items")
+        if not isinstance(rows, list):
+            return {}
+
+        from .poller import compute_request_sha256
+
+        verified: dict[str, tuple[Path, str, str, str]] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            rel_path = str(row.get("rel_path") or "").strip()
+            gcs_path = str(row.get("gcs_path") or "").strip()
+            expected_sha = str(row.get("sha256") or "").strip().lower()
+            category = str(row.get("category") or "").strip()
+            if not rel_path or not expected_sha:
+                continue
+            dest_path = (inputs_root / rel_path).resolve()
+            if not dest_path.is_relative_to(inputs_root):
+                continue
+            if not dest_path.is_file():
+                continue
+            try:
+                fd = open_verified_private_file_fd(
+                    dest_path,
+                    expected_mode=0o600,
+                    label="prepared_stage_item_file",
+                )
+            except Exception:
+                continue
+            try:
+                hasher = hashlib.sha256()
+                is_request_item = (
+                    rel_path == request.request_path
+                    or rel_path.endswith("/oof_request.json")
+                    or rel_path.endswith("/full_fit_request.json")
+                )
+                raw_chunks: list[bytes] = []
+                with os.fdopen(fd, "rb") as handle:
+                    while True:
+                        chunk = handle.read(_STAGE_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        if is_request_item:
+                            raw_chunks.append(chunk)
+                actual_sha = hasher.hexdigest()
+                if actual_sha != expected_sha:
+                    continue
+                if is_request_item:
+                    req_doc = json.loads(b"".join(raw_chunks).decode("utf-8"))
+                    if not isinstance(req_doc, dict):
+                        continue
+                    if compute_request_sha256(req_doc).lower() != request.request_sha256.lower():
+                        continue
+                verified[rel_path] = (dest_path, actual_sha, gcs_path, category)
+            except Exception:
+                continue
+        return verified
+
+    def materialize_stage_manifest(
+        self,
+        *,
+        session_id: str,
+        request: ExternalRequest,
+    ) -> Path:
+        """Public wrapper to materialize/verify stage inputs BEFORE consuming authorization grant."""
+        runs_root = Path(self._config.runs_root)
+        runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        run_dir = runs_root / request.run_key
+        run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        session_dir = self._session_dir(request.run_key, session_id)
+        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return self._materialize_stage_manifest(session_id=session_id, request=request)
+
     def _materialize_stage_manifest(
         self,
         *,
         session_id: str,
         request: ExternalRequest,
     ) -> Path:
-        """Stream-download planned GCS inputs to FireCuda, compute SHA-256, and write 0600 manifest (F2/S1)."""
+        """Reuse SHA-verified prepared files or stream-download planned GCS inputs, writing 0600 manifest (F2/S1)."""
         planned, stage_errs = plan_stage_objects_for_request(request, self._gcs_store)
         if stage_errs:
             raise RuntimeError(f"stage_preflight_failed:{','.join(stage_errs)}")
@@ -1334,6 +1440,10 @@ class DetachedC3RunnerAdapter:
         except OSError:
             pass
 
+        prepared_by_rel = self._load_verified_prepared_stage_items(
+            request=request,
+            inputs_root=inputs_root,
+        )
         download_to_path_fn = getattr(self._gcs_store, "download_to_path", None)
         staged_by_gcs: dict[str, tuple[Path, str]] = {}
         manifest_items: list[dict[str, Any]] = []
@@ -1342,6 +1452,26 @@ class DetachedC3RunnerAdapter:
             if not dest_path.is_relative_to(inputs_root):
                 raise ValueError(f"stage_path_traversal_rejected:{obj.rel_path}")
             dest_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+            prep_entry = prepared_by_rel.get(obj.rel_path)
+            if (
+                prep_entry is not None
+                and prep_entry[0] == dest_path
+                and (not prep_entry[2] or prep_entry[2] == obj.gcs_path)
+                and (not prep_entry[3] or prep_entry[3] == obj.category)
+            ):
+                digest = prep_entry[1]
+                staged_by_gcs.setdefault(obj.gcs_path, (dest_path, digest))
+                manifest_items.append(
+                    {
+                        "rel_path": obj.rel_path,
+                        "local_path": str(dest_path),
+                        "sha256": digest,
+                        "category": obj.category,
+                        "cohort_id": request.cohort_id,
+                    }
+                )
+                continue
 
             fd, tmp_name = tempfile.mkstemp(
                 prefix=".r33_stage_",
@@ -1693,6 +1823,8 @@ class DetachedC3RunnerAdapter:
         self,
         request: ExternalRequest,
         grant: AuthorizationGrant,
+        *,
+        stage_manifest_path: Path | None = None,
     ) -> RunnerSessionResult:
         from .poller import RunnerSessionResult
 
@@ -1710,10 +1842,21 @@ class DetachedC3RunnerAdapter:
             except OSError:
                 pass
 
-        stage_manifest_path = self._materialize_stage_manifest(
-            session_id=session_id,
-            request=request,
-        )
+        if stage_manifest_path is not None:
+            resolved_manifest = Path(stage_manifest_path)
+            if not resolved_manifest.is_file():
+                raise FileNotFoundError(f"prematerialized_stage_manifest_missing:{resolved_manifest}")
+            verify_private_file_fstat(
+                resolved_manifest,
+                expected_mode=0o600,
+                label="prematerialized_stage_manifest",
+            )
+            stage_manifest_path = resolved_manifest
+        else:
+            stage_manifest_path = self._materialize_stage_manifest(
+                session_id=session_id,
+                request=request,
+            )
 
         job_spec_path = self._job_spec_path(request.run_key, session_id)
         status_path = self._status_path(request.run_key, session_id)

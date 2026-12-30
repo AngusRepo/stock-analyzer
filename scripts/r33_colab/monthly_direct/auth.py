@@ -92,16 +92,70 @@ def parse_strict_tz_iso(raw: Any, *, field_name: str = "answered_at") -> datetim
     return dt.astimezone(timezone.utc)
 
 
-def extract_request_created_at(request_payload: Mapping[str, Any]) -> datetime | None:
-    """Best-effort extract request creation timestamp from GCS request payload."""
+def extract_request_created_at(
+    request_payload: Mapping[str, Any],
+    *,
+    dispatch_doc: Mapping[str, Any] | None = None,
+    storage_created_at: datetime | str | None = None,
+) -> datetime:
+    """Fail-closed extraction of request creation timestamp (必修 5).
+
+    Order of precedence:
+    1. `dispatch.json` (`requested_at`, `created_at`, `dispatched_at`, `generated_at`, `timestamp`)
+    2. Request payload (`created_at`, `requested_at`, `dispatched_at`, `generated_at`, `timestamp`)
+    3. Storage object creation timestamp (e.g. GCS blob `time_created` / prepare metadata)
+    If none is available or valid timezone-aware ISO-8601 -> FAIL CLOSED!
+    """
+    candidates: list[tuple[str, Any]] = []
+    if isinstance(dispatch_doc, Mapping):
+        for key in ("requested_at", "created_at", "dispatched_at", "generated_at", "timestamp"):
+            if key in dispatch_doc:
+                candidates.append((f"dispatch.{key}", dispatch_doc.get(key)))
+        nested_dispatch = dispatch_doc.get("dispatch")
+        if isinstance(nested_dispatch, Mapping):
+            for key in ("requested_at", "created_at", "dispatched_at", "generated_at", "timestamp"):
+                if key in nested_dispatch:
+                    candidates.append((f"dispatch.dispatch.{key}", nested_dispatch.get(key)))
+            orch = nested_dispatch.get("orchestrator_result")
+            if isinstance(orch, Mapping):
+                for key in ("requested_at", "created_at", "dispatched_at"):
+                    if key in orch:
+                        candidates.append((f"dispatch.orchestrator_result.{key}", orch.get(key)))
+
     for key in ("created_at", "requested_at", "dispatched_at", "generated_at", "timestamp"):
-        raw = request_payload.get(key)
-        if isinstance(raw, str) and raw.strip():
+        if key in request_payload:
+            candidates.append((f"request.{key}", request_payload.get(key)))
+
+    for field_label, raw in candidates:
+        if isinstance(raw, datetime):
+            if raw.tzinfo is not None and raw.utcoffset() is not None:
+                return raw.astimezone(timezone.utc)
+        elif isinstance(raw, str) and raw.strip():
             try:
-                return parse_strict_tz_iso(raw, field_name=key)
+                return parse_strict_tz_iso(raw, field_name=field_label)
             except AuthorizationValidationError:
                 continue
-    return None
+
+    if isinstance(storage_created_at, datetime):
+        if storage_created_at.tzinfo is not None and storage_created_at.utcoffset() is not None:
+            return storage_created_at.astimezone(timezone.utc)
+    elif isinstance(storage_created_at, str) and storage_created_at.strip():
+        try:
+            return parse_strict_tz_iso(storage_created_at, field_name="storage_created_at")
+        except AuthorizationValidationError:
+            pass
+
+    raise AuthorizationValidationError(
+        "request_created_at_missing",
+        "Request creation timestamp missing from dispatch.json, request payload, and storage metadata (fail-closed)",
+    )
+
+
+def compute_answer_fingerprint(answered_at_dt: datetime, answer: str) -> str:
+    """SA #2: Canonical single-use fingerprint over (UTC answered_at, normalized answer text)."""
+    canonical_ts = answered_at_dt.astimezone(timezone.utc).isoformat()
+    norm_answer = " ".join(str(answer or "").strip().lower().split())
+    return hashlib.sha256(f"{canonical_ts}\n{norm_answer}".encode("utf-8")).hexdigest()
 
 
 def compute_grant_tail10(grant_id: str) -> str:
@@ -142,6 +196,7 @@ class MonthlyAuthorization:
     answered_at_dt: datetime
     recorded_by: str
     content_sha256: str
+    answer_fingerprint: str = ""
     shadow_prefix: str | None = None
     authorization_source: str = AUTHORIZATION_SOURCE
 
@@ -170,6 +225,8 @@ def load_and_validate_authorization(
     now_utc: datetime | None = None,
     max_age_seconds: float = float(DEFAULT_AUTH_MAX_AGE_SECONDS),
     expected_target: str | None = None,
+    dispatch_doc: Mapping[str, Any] | None = None,
+    storage_created_at: datetime | str | None = None,
 ) -> MonthlyAuthorization:
     """Strictly validate authorization JSON file against verified GCS ExternalRequest (0 boots on any error)."""
     if auth_file_path is None or not str(auth_file_path).strip():
@@ -330,14 +387,19 @@ def load_and_validate_authorization(
             details={"age_seconds": round(age_s, 1), "max_age_seconds": int(max_age_seconds)},
         )
 
-    request_created_dt = extract_request_created_at(request.payload)
-    if request_created_dt is not None and answered_dt < request_created_dt:
+    request_created_dt = extract_request_created_at(
+        request.payload,
+        dispatch_doc=dispatch_doc,
+        storage_created_at=storage_created_at,
+    )
+    if answered_dt < request_created_dt:
         raise AuthorizationValidationError(
             "authorization_answered_before_request",
             "answered_at cannot be earlier than request creation time",
         )
 
     content_sha256 = compute_auth_content_sha256(doc)
+    answer_fp = compute_answer_fingerprint(answered_dt, answer)
     return MonthlyAuthorization(
         request_sha256=req_sha,
         run_key=run_key,
@@ -355,23 +417,26 @@ def load_and_validate_authorization(
         answered_at_dt=answered_dt,
         recorded_by=recorded_by,
         content_sha256=content_sha256,
+        answer_fingerprint=answer_fp,
         shadow_prefix=shadow_prefix,
         authorization_source=AUTHORIZATION_SOURCE,
     )
 
 
 class ConsumedGrantStore:
-    """Global atomic O_EXCL consumed-grant ledger keyed by (grant_id, content_sha256, grant_tail10)."""
+    """Global atomic O_EXCL consumed-grant ledger keyed by (grant_id, content_sha256, grant_tail10, answer_fingerprint)."""
 
     def __init__(self, store_dir: Path) -> None:
         self.store_dir = Path(store_dir)
 
     def _marker_paths(self, auth: MonthlyAuthorization) -> dict[str, Path]:
         grant_hash = hashlib.sha256(auth.grant_id.encode("utf-8")).hexdigest()
+        answer_fp = auth.answer_fingerprint or compute_answer_fingerprint(auth.answered_at_dt, auth.answer)
         return {
             "grant_id": self.store_dir / f"grant_{grant_hash}.json",
             "content_sha256": self.store_dir / f"content_{auth.content_sha256}.json",
             "grant_tail10": self.store_dir / f"tail10_{auth.grant_tail10}.json",
+            "answer_fingerprint": self.store_dir / f"answer_{answer_fp}.json",
         }
 
     def check_not_consumed(self, auth: MonthlyAuthorization) -> None:
@@ -405,6 +470,7 @@ class ConsumedGrantStore:
                 "grant_id": auth.grant_id,
                 "grant_tail10": auth.grant_tail10,
                 "content_sha256": auth.content_sha256,
+                "answer_fingerprint": auth.answer_fingerprint or compute_answer_fingerprint(auth.answered_at_dt, auth.answer),
                 "request_sha256": auth.request_sha256,
                 "run_key": auth.run_key,
                 "cohort_id": auth.cohort_id,

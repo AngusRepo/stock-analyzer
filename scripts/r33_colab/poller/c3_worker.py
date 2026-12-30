@@ -620,8 +620,15 @@ def execute_job_spec(
             hb_kwargs: dict[str, Any] = {"extra_secrets": tuple(extra_redact)}
             if heartbeat_prefix:
                 hb_sig = inspect.signature(heartbeat_writer_cls)
-                if "path_prefix" in hb_sig.parameters:
-                    hb_kwargs["path_prefix"] = heartbeat_prefix
+                accepts_var_kw = any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in hb_sig.parameters.values()
+                )
+                if "path_prefix" not in hb_sig.parameters and not accepts_var_kw:
+                    raise RuntimeError(
+                        "shadow_heartbeat_path_prefix_unsupported:refusing_formal_heartbeat_fallback"
+                    )
+                hb_kwargs["path_prefix"] = heartbeat_prefix
             heartbeat_writer = heartbeat_writer_cls(
                 gcs_bucket,
                 **hb_kwargs,

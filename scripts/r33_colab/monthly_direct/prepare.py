@@ -291,6 +291,14 @@ def run_prepare(
                 atomic_write_bytes_0600(saved_prep_path, prep_raw)
                 saved_prep_rel = prep_rel
 
+        dispatch_requested_at = None
+        if isinstance(loaded.dispatch_doc, dict):
+            for k in ("requested_at", "created_at", "dispatched_at"):
+                v = loaded.dispatch_doc.get(k)
+                if isinstance(v, str) and v.strip():
+                    dispatch_requested_at = v.strip()
+                    break
+
         atomic_write_json_0600(
             saved_inputs_manifest_path(rdir),
             {
@@ -304,6 +312,8 @@ def run_prepare(
                 "saved_request_bytes_sha256": saved_req_bytes_sha,
                 "prep_manifest_gcs_path": saved_prep_rel,
                 "prep_manifest_bytes_sha256": saved_prep_sha,
+                "dispatch_requested_at": dispatch_requested_at,
+                "request_storage_created_at": loaded.request_storage_created_at,
                 "saved_at": utc_now_iso(eff_now_fn()),
             },
         )

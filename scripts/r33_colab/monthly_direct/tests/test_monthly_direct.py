@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 from typing import Any
@@ -30,6 +31,7 @@ for _p in (str(REPO_ROOT), str(CONTROLLER_DIR)):
 
 from google.api_core.exceptions import PreconditionFailed
 
+from scripts.r33_colab.monthly_direct import config as md_config_mod
 from scripts.r33_colab.monthly_direct.auth import (
     AuthorizationValidationError,
     ConsumedGrantStore,
@@ -80,14 +82,19 @@ from scripts.r33_colab.poller.poller import (
     RunnerStatus,
     compute_request_sha256,
 )
-from scripts.r33_colab.runner.runner import RunnerConfig, select_oof_resume_artifacts
+from scripts.r33_colab.runner.runner import (
+    RunnerConfig,
+    compute_shim_tree_sha256,
+    extract_modal_image_id,
+    select_oof_resume_artifacts,
+)
 from scripts.r33_colab.verify_publish.common import sha256_bytes
 from scripts.r33_colab.verify_publish.publisher import (
     PublishConflictError,
     PublishReadbackMismatchError,
 )
 from scripts.r33_colab.verify_publish.tests.conftest import (
-    PRODUCER_SHA,
+    PRODUCER_SHA as _CONFTEST_PRODUCER_SHA,
     build_full_fit_outbox_fixture,
     build_oof_outbox_fixture,
 )
@@ -98,15 +105,21 @@ SENTINEL_PROJECT = "sentinel-gcp-project-99999"
 SENTINEL_EMAIL = "operator-secret@example-corp.iam.gserviceaccount.com"
 FIXED_NOW = datetime(2027, 1, 3, 2, 30, 0, tzinfo=timezone.utc)
 LOCK_SHA = "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628"
-SHIM_SHA = "c" * 64
+SHIM_SHA = compute_shim_tree_sha256(REPO_ROOT / "scripts" / "r33_colab" / "shim")
+REAL_HEAD_SHA = subprocess.check_output(
+    ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True
+).strip().lower()
+PRODUCER_SHA = REAL_HEAD_SHA
+REAL_MODAL_IMAGE_ID = extract_modal_image_id((REPO_ROOT / "ml-service" / "modal_app.py").read_text(encoding="utf-8"))
 CODE_TAR_SHA = "d" * 64
 RUNTIME_A100 = "colab-a100"
 
 
 @pytest.fixture(autouse=True)
-def _forbid_real_sleep_and_keychain(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Autouse safety guard: forbid real time.sleep(>1.0s) and block macOS Keychain / null keyring."""
+def _forbid_real_sleep_and_keychain(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Autouse safety guard: forbid real time.sleep(>1.0s), block Keychain, isolate formal consumed-grants dir."""
     monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
+    monkeypatch.setattr(md_config_mod, "DEFAULT_CONSUMED_GRANTS_DIR", tmp_path / "formal_consumed_grants")
     orig_sleep = time.sleep
 
     def _safe_sleep(secs: float) -> None:
@@ -288,12 +301,12 @@ def _make_populated_equiv_table(tmp_path: Path, models: list[str], lock_sha: str
 
 
 def _make_fake_repo_lock(tmp_path: Path, lock_sha_target: str | None = None) -> tuple[Path, str, Path]:
-    """Create minimal lock receipt and use real repo_root with real lock file SHA."""
+    """Create minimal lock receipt (with valid modal image_id) and use real repo_root with real lock file SHA."""
     lock_file = REPO_ROOT / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
     actual_lock_sha = hashlib.sha256(lock_file.read_bytes()).hexdigest()
     receipt_path = _make_secure_file(
         tmp_path / "outside" / "lock_receipt.json",
-        json.dumps({"lock_sha256": actual_lock_sha}),
+        json.dumps({"lock_sha256": actual_lock_sha, "image_id": REAL_MODAL_IMAGE_ID}),
         mode=0o600,
     )
     return REPO_ROOT, actual_lock_sha, receipt_path
@@ -305,9 +318,12 @@ def _make_base_env(
     models_for_equiv: list[str] | None = None,
     use_real_empty_equiv_table: bool = False,
     sibling_runs_roots: tuple[Path, ...] = (),
+    no_shadow_runs: bool | None = None,
     shadow_heartbeat_disabled: bool = False,
     public_api_max_runtime_s: int = REQUIRED_PUBLIC_API_MAX_RUNTIME_S,
     estimated_oof_cu: float = 282.0,
+    target_is_shadow: bool = False,
+    monkeypatch: pytest.MonkeyPatch | None = None,
 ) -> dict[str, Any]:
     outside = tmp_path / "outside"
     outside.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -336,21 +352,30 @@ def _make_base_env(
     runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(runs_root, 0o700)
 
-    consumed_dir = outside / "consumed_grants"
-
     equiv_path: Path | None = None
+    populated_equiv: Path | None = None
     if not use_real_empty_equiv_table:
         from services.alpha_model_roster import R33_MODELS
 
         all_models = list(models_for_equiv or [*R33_MODELS, "ExtraTrees_MKT9", "LightGBM_NOETF"])
-        equiv_path = _make_populated_equiv_table(outside, all_models, lock_sha=actual_lock_sha)
+        populated_equiv = _make_populated_equiv_table(outside, all_models, lock_sha=actual_lock_sha)
+        if target_is_shadow:
+            equiv_path = populated_equiv
+        elif monkeypatch is not None:
+            monkeypatch.setattr(
+                md_config_mod,
+                "default_official_equivalence_table_path",
+                lambda _repo_root, _p=populated_equiv: _p,
+            )
+
+    eff_no_shadow = (not sibling_runs_roots) if no_shadow_runs is None else bool(no_shadow_runs)
 
     config = MonthlyDirectConfig(
         repo_root=repo_root,
         runs_root=runs_root,
         secrets_config_path=secrets_path,
         boot_attempts_ledger=boot_ledger,
-        consumed_grants_dir=consumed_dir,
+        consumed_grants_dir=(outside / "shadow_consumed_grants") if target_is_shadow else None,
         lock_receipt_path=lock_receipt_path,
         lock_sha256=actual_lock_sha,
         shim_sha256=SHIM_SHA,
@@ -358,6 +383,7 @@ def _make_base_env(
         colab_bin=str(fake_colab),
         equivalence_table_path=equiv_path,
         sibling_runs_roots=sibling_runs_roots,
+        no_shadow_runs=eff_no_shadow,
         shadow_heartbeat_disabled=shadow_heartbeat_disabled,
         public_api_max_runtime_s=public_api_max_runtime_s,
         estimated_oof_cu=estimated_oof_cu,
@@ -374,6 +400,7 @@ def _make_base_env(
         "secrets_path": secrets_path,
         "boot_ledger": boot_ledger,
         "fake_colab": fake_colab,
+        "populated_equiv": populated_equiv,
     }
 
 
@@ -584,8 +611,8 @@ def _ok_pkgs() -> tuple[bool, list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_oof_full_chain_accepted_by_controller(tmp_path: Path) -> None:
-    env = _make_base_env(tmp_path)
+def test_e2e_oof_full_chain_accepted_by_controller(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _make_base_env(tmp_path, monkeypatch=monkeypatch)
     config: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
@@ -594,6 +621,7 @@ def test_e2e_oof_full_chain_accepted_by_controller(tmp_path: Path) -> None:
     fixture = build_oof_outbox_fixture(
         tmp_path / "fixture_oof",
         cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
         runtime=RUNTIME_A100,
         window_ids=(0, 1),
     )
@@ -824,7 +852,7 @@ def test_e2e_oof_full_chain_accepted_by_controller(tmp_path: Path) -> None:
         full_fit_producer="colab",
         full_fit_gpu_type="A100",
         full_fit_lock_sha256=env["lock_sha"],
-        equivalence_table_path=config.equivalence_table_path,
+        equivalence_table_path=env["populated_equiv"],
     )
     assert guard_res["allowed"] is True, f"controller cross-env guard rejected: {guard_res}"
 
@@ -834,9 +862,9 @@ def test_e2e_oof_full_chain_accepted_by_controller(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_e2e_full_fit_full_chain_accepted_by_controller(tmp_path: Path) -> None:
+def test_e2e_full_fit_full_chain_accepted_by_controller(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ff_models = ("LightGBM", "ExtraTrees", "TabM", "TimeXer", "ExtraTrees_MKT9")
-    env = _make_base_env(tmp_path, models_for_equiv=list(ff_models))
+    env = _make_base_env(tmp_path, models_for_equiv=list(ff_models), monkeypatch=monkeypatch)
     config: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
@@ -845,6 +873,7 @@ def test_e2e_full_fit_full_chain_accepted_by_controller(tmp_path: Path) -> None:
     fixture = build_full_fit_outbox_fixture(
         tmp_path / "fixture_ff",
         cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
         runtime=RUNTIME_A100,
         release_models=ff_models,
     )
@@ -964,14 +993,20 @@ def test_e2e_full_fit_full_chain_accepted_by_controller(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_authorization_6_way_rejection_zero_boots(tmp_path: Path) -> None:
-    env = _make_base_env(tmp_path)
+def test_authorization_6_way_rejection_zero_boots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _make_base_env(tmp_path, monkeypatch=monkeypatch)
     config: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
 
     cohort_id = "active8-oof-r33-2027-01-03-auth"
-    fixture = build_oof_outbox_fixture(tmp_path / "fx", cohort_id=cohort_id, runtime=RUNTIME_A100, window_ids=(0,))
+    fixture = build_oof_outbox_fixture(
+        tmp_path / "fx",
+        cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        window_ids=(0,),
+    )
     _, req_sha, run_key = _seed_oof_gcs_request(bucket, fixture)
 
     boot_counter = {"count": 0}
@@ -1155,8 +1190,8 @@ def test_authorization_6_way_rejection_zero_boots(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_missing_model_missing_window_and_upload_resilience(tmp_path: Path) -> None:
-    env = _make_base_env(tmp_path)
+def test_missing_model_missing_window_and_upload_resilience(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _make_base_env(tmp_path, monkeypatch=monkeypatch)
     config: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
@@ -1165,6 +1200,7 @@ def test_missing_model_missing_window_and_upload_resilience(tmp_path: Path) -> N
     fixture = build_oof_outbox_fixture(
         tmp_path / "fx_pub",
         cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
         runtime=RUNTIME_A100,
         window_ids=(0, 1),
     )
@@ -1183,7 +1219,7 @@ def test_missing_model_missing_window_and_upload_resilience(tmp_path: Path) -> N
     saved_npz_bytes = target_npz.read_bytes()
     target_npz.unlink()
     with pytest.raises(PublishVerificationError) as exc_model:
-        run_publish(config, run_key=run_key, upload=True, gcs_store=gcs_store, bucket=bucket)
+        run_publish(config, run_key=run_key, upload=True, gcs_store=gcs_store, bucket=bucket, discord_notifier=FakeDiscord())
     assert "LightGBM@w1" in str(exc_model.value)
     assert bucket.write_calls == []
     target_npz.write_bytes(saved_npz_bytes)
@@ -1195,7 +1231,7 @@ def test_missing_model_missing_window_and_upload_resilience(tmp_path: Path) -> N
     man_doc["windows"] = [w for w in man_doc["windows"] if w["window_id"] != 1]
     man_file.write_text(json.dumps(man_doc, sort_keys=True), encoding="utf-8")
     with pytest.raises(PublishVerificationError) as exc_win:
-        run_publish(config, run_key=run_key, upload=True, gcs_store=gcs_store, bucket=bucket)
+        run_publish(config, run_key=run_key, upload=True, gcs_store=gcs_store, bucket=bucket, discord_notifier=FakeDiscord())
     assert "w1" in str(exc_win.value)
     assert bucket.write_calls == []
     man_file.write_bytes(saved_man_bytes)
@@ -1269,8 +1305,8 @@ def test_missing_model_missing_window_and_upload_resilience(tmp_path: Path) -> N
 # ---------------------------------------------------------------------------
 
 
-def test_post_boot_failure_then_resume_skips_recovered_windows(tmp_path: Path) -> None:
-    env = _make_base_env(tmp_path)
+def test_post_boot_failure_then_resume_skips_recovered_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _make_base_env(tmp_path, monkeypatch=monkeypatch)
     config: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
@@ -1279,6 +1315,7 @@ def test_post_boot_failure_then_resume_skips_recovered_windows(tmp_path: Path) -
     fixture = build_oof_outbox_fixture(
         tmp_path / "fx_res",
         cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
         runtime=RUNTIME_A100,
         window_ids=(0, 1),
     )
@@ -1401,14 +1438,20 @@ def test_post_boot_failure_then_resume_skips_recovered_windows(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-def test_kill_main_cli_status_running_supervise_reconnects_no_second_vm(tmp_path: Path) -> None:
-    env = _make_base_env(tmp_path)
+def test_kill_main_cli_status_running_supervise_reconnects_no_second_vm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _make_base_env(tmp_path, monkeypatch=monkeypatch)
     config: MonthlyDirectConfig = env["config"]
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
 
     cohort_id = "active8-oof-r33-2027-01-03-alive"
-    fixture = build_oof_outbox_fixture(tmp_path / "fx_alive", cohort_id=cohort_id, runtime=RUNTIME_A100, window_ids=(0,))
+    fixture = build_oof_outbox_fixture(
+        tmp_path / "fx_alive",
+        cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        window_ids=(0,),
+    )
     _, req_sha, run_key = _seed_oof_gcs_request(bucket, fixture)
 
     auth1 = _write_auth_file(
@@ -1538,15 +1581,19 @@ def test_kill_main_cli_status_running_supervise_reconnects_no_second_vm(tmp_path
 # ---------------------------------------------------------------------------
 
 
-def test_shadow_formal_isolation_zero_formal_writes_and_cross_publish_blocked(tmp_path: Path) -> None:
-    env = _make_base_env(tmp_path)
+def test_shadow_formal_isolation_zero_formal_writes_and_cross_publish_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _make_base_env(tmp_path, monkeypatch=monkeypatch)
     base_cfg: MonthlyDirectConfig = env["config"]
     shadow_runs_root = env["outside"] / "runs_shadow"
     shadow_runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(shadow_runs_root, 0o700)
 
     shadow_cfg = MonthlyDirectConfig(
-        **{**base_cfg.__dict__, "runs_root": shadow_runs_root}
+        **{
+            **base_cfg.__dict__,
+            "runs_root": shadow_runs_root,
+            "equivalence_table_path": env["populated_equiv"],
+        }
     )
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
@@ -1555,6 +1602,7 @@ def test_shadow_formal_isolation_zero_formal_writes_and_cross_publish_blocked(tm
     fixture = build_oof_outbox_fixture(
         tmp_path / "fx_shadow",
         cohort_id=shadow_cohort,
+        producer_sha=PRODUCER_SHA,
         runtime=RUNTIME_A100,
         window_ids=(0,),
     )
@@ -1708,7 +1756,13 @@ def test_a1_b2_b3_b5_c2_d2_f4_guards(tmp_path: Path) -> None:
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
     cohort_id = "active8-oof-r33-2027-01-03-a1"
-    fixture = build_oof_outbox_fixture(tmp_path / "fx_a1", cohort_id=cohort_id, runtime=RUNTIME_A100, window_ids=(0,))
+    fixture = build_oof_outbox_fixture(
+        tmp_path / "fx_a1",
+        cohort_id=cohort_id,
+        producer_sha=PRODUCER_SHA,
+        runtime=RUNTIME_A100,
+        window_ids=(0,),
+    )
     _seed_oof_gcs_request(bucket, fixture)
 
     pre_a1 = run_preflight(
@@ -1744,23 +1798,40 @@ def test_a1_b2_b3_b5_c2_d2_f4_guards(tmp_path: Path) -> None:
     assert (os.stat(env["boot_ledger"]).st_mode & 0o777) == 0o644  # Strictly read-only, did NOT chmod!
     os.chmod(env["boot_ledger"], 0o600)
 
-    # D2: Remaining daily boots < 3 -> warning emitted!
-    lines = [
-        json.dumps(
-            {
-                "event": "boot_attempt",
-                "attempt_id": f"att-{i}",
-                "ts_utc": (FIXED_NOW - timedelta(minutes=60 - i)).isoformat(),
-                "taipei_date": "2027-01-03",
-                "google_day_date": "2027-01-02",
-                "card_id": "1042",
-                "accelerator": "A100",
-                "transport": "public_api",
-                "outcome": "no_runtimes",
-            }
+    # D2: Remaining daily boots < 3 -> warning emitted (with closed boot_result events so no active A100 runtime)!
+    lines: list[str] = []
+    for i in range(16):  # 18 - 16 = 2 remaining (< 3!)
+        ts_a = (FIXED_NOW - timedelta(minutes=60 - i)).isoformat()
+        ts_r = (FIXED_NOW - timedelta(minutes=60 - i) + timedelta(seconds=5)).isoformat()
+        lines.append(
+            json.dumps(
+                {
+                    "event": "boot_attempt",
+                    "attempt_id": f"att-{i}",
+                    "ts_utc": ts_a,
+                    "taipei_date": "2027-01-03",
+                    "google_day_date": "2027-01-02",
+                    "card_id": "1042",
+                    "accelerator": "A100",
+                    "transport": "public_api",
+                }
+            )
         )
-        for i in range(16)  # 18 - 16 = 2 remaining (< 3!)
-    ]
+        lines.append(
+            json.dumps(
+                {
+                    "event": "boot_result",
+                    "attempt_id": f"att-{i}",
+                    "ts_utc": ts_r,
+                    "taipei_date": "2027-01-03",
+                    "google_day_date": "2027-01-02",
+                    "card_id": "1042",
+                    "accelerator": "A100",
+                    "transport": "public_api",
+                    "outcome": "failed_absent",
+                }
+            )
+        )
     env["boot_ledger"].write_text("\n".join(lines) + "\n", encoding="utf-8")
     pre_d2 = run_preflight(
         cfg,
@@ -1920,7 +1991,7 @@ def test_cli_has_no_resume_subcommand_and_rejects_manual_shadow_prefix(tmp_path:
     parser = build_parser()
     subparsers_action = next(a for a in parser._actions if getattr(a, "dest", None) == "command")
     choices = set(subparsers_action.choices.keys())
-    assert choices == {"preflight", "prepare", "start", "supervise", "status", "publish"}
+    assert choices == {"preflight", "prepare", "start", "supervise", "status", "publish", "shadow-readback"}
     assert "resume" not in choices
 
     env = _make_base_env(tmp_path)

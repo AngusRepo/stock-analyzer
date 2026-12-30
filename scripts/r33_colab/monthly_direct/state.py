@@ -251,6 +251,33 @@ def read_saved_inputs_manifest(run_dir: Path) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+def has_prior_run(run_dir: Path) -> bool:
+    """Return True iff `<run_dir>` has evidence of an already-started/booted run (distinct from prepare-only)."""
+    rdir = Path(run_dir)
+    if not rdir.is_dir():
+        return False
+    if (rdir / "session_state.json").is_file() or (rdir / "run.json").is_file():
+        return True
+    if (rdir / "cu_ledger.jsonl").is_file():
+        return True
+    poller_sessions = rdir / "poller_sessions"
+    if poller_sessions.is_dir():
+        try:
+            for child in poller_sessions.iterdir():
+                if not child.name.startswith("."):
+                    return True
+        except OSError:
+            return True
+    mstate = read_monthly_state(rdir)
+    if isinstance(mstate, Mapping):
+        if mstate.get("active_session_id") or mstate.get("authorized_at") or mstate.get("sessions"):
+            return True
+        phase = str(mstate.get("phase") or "").strip().lower()
+        if phase in {"starting", "running", "interrupted", "failed", "completed", "published"}:
+            return True
+    return False
+
+
 class SupervisorLock:
     """Non-blocking exclusive fcntl lock enforcing at most one supervisor per run_key (B7)."""
 
@@ -276,6 +303,13 @@ class SupervisorLock:
                 f"Failed to acquire supervisor lock: errno={exc.errno}",
             ) from None
         self._fd = fd
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.fsync(fd)
+        except OSError:
+            pass
         return True
 
     def release(self) -> None:

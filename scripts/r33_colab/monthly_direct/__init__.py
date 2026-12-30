@@ -29,8 +29,15 @@ from .preflight import (
     run_preflight,
 )
 from .prepare import PrepareResult, run_prepare
-from .publish import MonthlyPublishResult, PublishVerificationError, run_publish
-from .start import StartResult, run_start
+from .publish import (
+    MonthlyPublishConflictError,
+    MonthlyPublishReadbackMismatchError,
+    MonthlyPublishResult,
+    PublishVerificationError,
+    run_publish,
+)
+from .shadow_readback import ShadowReadbackResult, run_shadow_readback
+from .start import StartResult, build_supervisor_command, run_start
 from .supervisor import MonthlyDirectSupervisor, SupervisorCycleResult, get_status
 
 __all__ = [
@@ -45,6 +52,8 @@ __all__ = [
     "MonthlyDirectError",
     "MonthlyDirectSupervisor",
     "MonthlyHeartbeatClient",
+    "MonthlyPublishConflictError",
+    "MonthlyPublishReadbackMismatchError",
     "MonthlyPublishResult",
     "PreflightReport",
     "PrepareResult",
@@ -52,8 +61,10 @@ __all__ = [
     "REQUIRED_BOOT_BACKEND",
     "REQUIRED_GPU_TYPE",
     "REQUIRED_PUBLIC_API_MAX_RUNTIME_S",
+    "ShadowReadbackResult",
     "StartResult",
     "SupervisorCycleResult",
+    "build_supervisor_command",
     "compute_monthly_cu_plan",
     "derive_shadow_prefix",
     "get_status",
@@ -63,6 +74,7 @@ __all__ = [
     "run_preflight",
     "run_prepare",
     "run_publish",
+    "run_shadow_readback",
     "run_start",
     "validate_secrets_config_file",
     "validate_target_and_cohort",

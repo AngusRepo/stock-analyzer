@@ -37,7 +37,10 @@ from scripts.r33_colab.verify_publish.common import (
 from scripts.r33_colab.verify_publish.full_fit_verifier import verify_full_fit_outbox
 from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
 from scripts.r33_colab.verify_publish.publisher import (
+    PublishConflictError,
+    PublishReadbackMismatchError,
     PublishResult,
+    PublishTransportError,
     open_gcs_bucket,
     publish_verified_outbox,
 )
@@ -50,6 +53,7 @@ from .config import (
     TargetKind,
     redact_monthly_structure,
     redact_monthly_text,
+    resolve_equivalence_table,
     validate_secrets_config_file,
     validate_target_and_cohort,
 )
@@ -69,6 +73,14 @@ from .state import (
 
 class PublishVerificationError(MonthlyDirectError):
     """Raised when local verification, completeness check, or E1/F1-F4 invariant fails."""
+
+
+class MonthlyPublishConflictError(PublishVerificationError, PublishConflictError):
+    """Structured MonthlyDirectError + PublishConflictError with code='publish_remote_conflict' (SA #2 建議 5)."""
+
+
+class MonthlyPublishReadbackMismatchError(PublishVerificationError, PublishReadbackMismatchError):
+    """Structured MonthlyDirectError + PublishReadbackMismatchError with code='publish_readback_mismatch' (SA #2 建議 5)."""
 
 
 @dataclass(frozen=True)
@@ -125,6 +137,7 @@ def _load_or_recover_saved_inputs(
 
     req_file = sdir / "request.json"
     req_raw: bytes | None = None
+    recovered_from_gcs = False
     if req_file.is_file():
         candidate = req_file.read_bytes()
         expected_bytes_sha = str(saved_manifest.get("saved_request_bytes_sha256") or "").strip().lower()
@@ -144,8 +157,7 @@ def _load_or_recover_saved_inputs(
             doc = gcs_store.read_json(request_gcs_path)
             if isinstance(doc, dict):
                 req_raw = json.dumps(doc, sort_keys=True).encode("utf-8")
-        if req_raw is not None:
-            atomic_write_bytes_0600(req_file, req_raw)
+        recovered_from_gcs = req_raw is not None
 
     if req_raw is None:
         raise PublishVerificationError(
@@ -168,6 +180,8 @@ def _load_or_recover_saved_inputs(
             "saved_request_sha256_mismatch",
             "Recovered request.json canonical SHA-256 does not match frozen target_lock",
         )
+    if recovered_from_gcs:
+        atomic_write_bytes_0600(req_file, req_raw)
 
     # Ensure prep/manifest.json is present in saved_inputs_dir (for OOF verification).
     prep_prefix = str(request_doc.get("prep_gcs_prefix") or "").strip().rstrip("/")
@@ -420,6 +434,8 @@ def _resolve_deterministic_execution_meta(
     producer_runtime: str,
     gpu_type: str,
     prior_fixed_receipt: Mapping[str, Any] | None,
+    equivalence_source: str | None = None,
+    equivalence_table_sha256: str | None = None,
     elapsed_s_override: float | None = None,
     cu_delta_override: float | None = None,
 ) -> ExecutionMetadata:
@@ -492,6 +508,17 @@ def _resolve_deterministic_execution_meta(
     else:
         cu_delta = 0.0
 
+    eff_equiv_source = (
+        equivalence_source
+        if equivalence_source is not None
+        else (prior_fixed_receipt or {}).get("equivalence_source")
+    )
+    eff_equiv_sha = (
+        equivalence_table_sha256
+        if equivalence_table_sha256 is not None
+        else (prior_fixed_receipt or {}).get("equivalence_table_sha256")
+    )
+
     return ExecutionMetadata(
         lock_sha256=lock_sha,
         code_tar_sha256=code_tar_sha,
@@ -501,7 +528,68 @@ def _resolve_deterministic_execution_meta(
         producer_runtime=producer_runtime,
         gpu_type=gpu_type,
         authorization_source=AUTHORIZATION_SOURCE,
+        equivalence_source=str(eff_equiv_source) if eff_equiv_source else None,
+        equivalence_table_sha256=str(eff_equiv_sha).lower() if eff_equiv_sha else None,
     )
+
+
+def _send_publish_failure_discord(
+    config: MonthlyDirectConfig,
+    *,
+    run_dir: Path | None,
+    run_key: str,
+    cohort_id: str,
+    kind: str,
+    target: str,
+    error_code: str,
+    error_text: str,
+    discord_notifier: DiscordNotifier | None,
+    bucket_names: tuple[str, ...],
+    extra_secrets: tuple[str, ...],
+    now_utc: datetime,
+) -> None:
+    """SA #2 建議 5: Always send a redacted Discord alert on publish failure (never mask root error)."""
+    safe_err = redact_monthly_text(
+        error_text,
+        extra_secrets=extra_secrets,
+        bucket_names=bucket_names,
+    )
+    msg = redact_monthly_text(
+        f"[R33 Monthly Direct] Publish 失敗（code=`{error_code}` / kind=`{kind}` / target=`{target}` / "
+        f"cohort=`{cohort_id}` / run_key=`{run_key}`）：{safe_err}。",
+        extra_secrets=extra_secrets,
+        bucket_names=bucket_names,
+    )
+    notifier = discord_notifier
+    if notifier is None:
+        try:
+            notifier = FileDiscordNotifier(
+                secrets_config_path=config.secrets_config_path,
+                bucket_names=bucket_names,
+                timeout_seconds=5.0,
+            )
+        except Exception:
+            notifier = None
+    discord_err: str | None = None
+    if notifier is not None:
+        try:
+            notifier.send_message(msg)
+        except Exception as exc:
+            discord_err = redact_monthly_text(
+                f"discord_send_failed:{type(exc).__name__}:{exc}",
+                extra_secrets=extra_secrets,
+                bucket_names=bucket_names,
+            )
+    if run_dir is not None and run_dir.is_dir():
+        try:
+            mstate = read_monthly_state(run_dir)
+            if isinstance(mstate, dict):
+                mstate["publish_last_error"] = f"{error_code}:{safe_err}"
+                if discord_err is not None:
+                    mstate["discord_last_error"] = discord_err
+                write_monthly_state(run_dir, mstate, now_utc=now_utc)
+        except Exception:
+            pass
 
 
 def run_publish(
@@ -519,296 +607,375 @@ def run_publish(
     cu_delta_override: float | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> MonthlyPublishResult:
-    """Verify OOF or full-fit outbox and (only with upload=True) write-once publish with readback (F1-F4)."""
+    """Verify OOF or full-fit outbox and (only with upload=True) write-once publish with readback (F1-F4, SA #2/#4)."""
     eff_now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+    rdir: Path | None = None
+    cohort_id = ""
+    kind_label = "unknown"
+    target_label = str(requested_target or "unknown")
+    bucket_names: tuple[str, ...] = ()
+    extra_secrets: tuple[str, ...] = ()
 
-    # E1: Reject any manual --shadow-prefix on publish!
-    if manual_shadow_prefix is not None and str(manual_shadow_prefix).strip():
-        raise PublishVerificationError(
-            "manual_shadow_prefix_forbidden",
-            "publish does not accept --shadow-prefix; target is read strictly from frozen target_lock.json",
-        )
-
-    rdir = run_dir_for(config.runs_root, run_key)
-    if not rdir.is_dir():
-        raise PublishVerificationError("run_dir_missing", f"Run directory does not exist for run_key={run_key}")
-
-    # E1: Read frozen target_lock.json — NEVER allow switching target at publish time!
-    tlock = read_target_lock(rdir)
-    if tlock is None:
-        raise PublishVerificationError(
-            "target_lock_missing",
-            f"Frozen target_lock.json missing in run_dir for run_key={run_key}; refusing to publish",
-        )
-    frozen_target_raw = str(tlock.get("target") or "").strip().lower()
-    cohort_id = str(tlock.get("cohort_id") or "").strip()
-    kind_raw = str(tlock.get("request_kind") or "").strip().lower()
-    expected_req_sha = str(tlock.get("request_sha256") or "").strip().lower()
-    request_gcs_path = str(tlock.get("request_path") or "").strip()
-    frozen_shadow_prefix = tlock.get("shadow_prefix")
-    locked_runs_root = str(tlock.get("runs_root") or "").strip()
-
-    if kind_raw not in {"oof", "full_fit"}:
-        raise PublishVerificationError("target_lock_invalid_kind", f"Invalid locked kind: {kind_raw!r}")
-    kind: RequestKind = kind_raw  # type: ignore[assignment]
-
-    if requested_target is not None and str(requested_target).strip().lower() != frozen_target_raw:
-        raise PublishVerificationError(
-            "target_switch_forbidden",
-            f"Cannot switch publish target from frozen {frozen_target_raw!r} to {requested_target!r}",
-        )
-
-    # Validate target + cohort_id boundary (formal rejects shadow-, shadow requires shadow-).
-    target, expected_shadow_prefix = validate_target_and_cohort(
-        target=frozen_target_raw,
-        cohort_id=cohort_id,
-    )
-    if frozen_shadow_prefix != expected_shadow_prefix:
-        raise PublishVerificationError(
-            "target_lock_shadow_prefix_mismatch",
-            "Frozen target_lock shadow_prefix is inconsistent with cohort_id",
-        )
-    if locked_runs_root and Path(locked_runs_root).resolve() != Path(config.runs_root).resolve():
-        raise PublishVerificationError(
-            "target_lock_runs_root_mismatch",
-            "Run directory was created under a different runs_root (refusing cross-root formal/shadow publish)",
-        )
-
-    # B3: Validate secrets config & obtain redaction handles.
-    secrets_cfg = validate_secrets_config_file(
-        config.secrets_config_path,
-        repo_root=config.repo_root,
-    )
-    bucket_name = secrets_cfg.gcs_models_bucket
-    bucket_names = (bucket_name,)
-    extra_secrets = tuple(
-        s for s in (secrets_cfg.discord_webhook_url, secrets_cfg.colab_public_api_quota_project) if s
-    )
-
-    # F1: Load saved request.json & prep/manifest.json (with verified GCS fallback if missing).
-    request_doc, staged_dir = _load_or_recover_saved_inputs(
-        rdir,
-        expected_request_sha256=expected_req_sha,
-        request_gcs_path=request_gcs_path,
-        gcs_store=gcs_store,
-    )
-
-    # Locate outbox & executor-written vm_sha256_manifest.json.
-    outbox_dir = rdir / "outbox"
-    if not outbox_dir.is_dir():
-        raise PublishVerificationError("outbox_dir_missing", "Local outbox directory is missing")
-
-    vm_manifest_path = rdir / "vm_sha256_manifest.json"
-    if not vm_manifest_path.is_file():
-        raise PublishVerificationError(
-            "vm_sha256_manifest_missing",
-            "Executor vm_sha256_manifest.json is missing from run_dir",
-        )
     try:
-        vm_manifest = json.loads(vm_manifest_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise PublishVerificationError(
-            "vm_sha256_manifest_invalid",
-            f"Failed to parse vm_sha256_manifest.json: {type(exc).__name__}",
-        ) from None
-    if not isinstance(vm_manifest, dict):
-        raise PublishVerificationError("vm_sha256_manifest_invalid", "vm_sha256_manifest.json must be an object")
+        # E1: Reject any manual --shadow-prefix on publish!
+        if manual_shadow_prefix is not None and str(manual_shadow_prefix).strip():
+            raise PublishVerificationError(
+                "manual_shadow_prefix_forbidden",
+                "publish does not accept --shadow-prefix; target is read strictly from frozen target_lock.json",
+            )
 
-    # F4: Determine producer_runtime & gpu_type strictly from executor's vm_sha256_manifest + config.
-    producer_runtime, gpu_type = _resolve_runtime_and_gpu_from_executor(
-        vm_manifest,
-        config_gpu_type=config.gpu_type,
-    )
+        rdir = run_dir_for(config.runs_root, run_key)
+        if not rdir.is_dir():
+            raise PublishVerificationError("run_dir_missing", f"Run directory does not exist for run_key={run_key}")
 
-    # Explicit completeness check listing exact missing models / windows before full verification.
-    if kind == "oof":
-        check_oof_completeness(outbox_dir, cohort_id=cohort_id, oof_request=request_doc)
-    else:
-        check_full_fit_completeness(outbox_dir, cohort_id=cohort_id, full_fit_request=request_doc)
+        # E1: Read frozen target_lock.json — NEVER allow switching target at publish time!
+        tlock = read_target_lock(rdir)
+        if tlock is None:
+            raise PublishVerificationError(
+                "target_lock_missing",
+                f"Frozen target_lock.json missing in run_dir for run_key={run_key}; refusing to publish",
+            )
+        frozen_target_raw = str(tlock.get("target") or "").strip().lower()
+        cohort_id = str(tlock.get("cohort_id") or "").strip()
+        kind_raw = str(tlock.get("request_kind") or "").strip().lower()
+        expected_req_sha = str(tlock.get("request_sha256") or "").strip().lower()
+        request_gcs_path = str(tlock.get("request_path") or "").strip()
+        frozen_shadow_prefix = tlock.get("shadow_prefix")
+        locked_runs_root = str(tlock.get("runs_root") or "").strip()
+        target_label = frozen_target_raw or target_label
 
-    # F2: Check if immutable canonical receipt file already exists from a prior publish attempt.
-    fixed_receipt_file = publish_receipt_path(rdir)
-    prior_receipt_bytes: bytes | None = None
-    prior_receipt_doc: dict[str, Any] | None = None
-    if fixed_receipt_file.is_file():
-        prior_receipt_bytes = fixed_receipt_file.read_bytes()
+        if kind_raw not in {"oof", "full_fit"}:
+            raise PublishVerificationError("target_lock_invalid_kind", f"Invalid locked kind: {kind_raw!r}")
+        kind: RequestKind = kind_raw  # type: ignore[assignment]
+        kind_label = kind
+
+        if requested_target is not None and str(requested_target).strip().lower() != frozen_target_raw:
+            raise PublishVerificationError(
+                "target_switch_forbidden",
+                f"Cannot switch publish target from frozen {frozen_target_raw!r} to {requested_target!r}",
+            )
+
+        # Validate target + cohort_id boundary (formal rejects shadow-, shadow requires shadow-).
+        target, expected_shadow_prefix = validate_target_and_cohort(
+            target=frozen_target_raw,
+            cohort_id=cohort_id,
+        )
+        target_label = target
+        if frozen_shadow_prefix != expected_shadow_prefix:
+            raise PublishVerificationError(
+                "target_lock_shadow_prefix_mismatch",
+                "Frozen target_lock shadow_prefix is inconsistent with cohort_id",
+            )
+        if locked_runs_root and Path(locked_runs_root).resolve() != Path(config.runs_root).resolve():
+            raise PublishVerificationError(
+                "target_lock_runs_root_mismatch",
+                "Run directory was created under a different runs_root (refusing cross-root formal/shadow publish)",
+            )
+
+        # SA #4: Reject --equivalence-table in formal mode; stamp source & SHA-256 into receipt!
+        _, equiv_source, equiv_sha256 = resolve_equivalence_table(config, target=target)
+
+        # B3: Validate secrets config & obtain redaction handles.
+        secrets_cfg = validate_secrets_config_file(
+            config.secrets_config_path,
+            repo_root=config.repo_root,
+        )
+        bucket_name = secrets_cfg.gcs_models_bucket
+        bucket_names = (bucket_name,)
+        extra_secrets = tuple(
+            s for s in (secrets_cfg.discord_webhook_url, secrets_cfg.colab_public_api_quota_project) if s
+        )
+
+        # F1: Load saved request.json & prep/manifest.json (with verified GCS fallback if missing).
+        request_doc, staged_dir = _load_or_recover_saved_inputs(
+            rdir,
+            expected_request_sha256=expected_req_sha,
+            request_gcs_path=request_gcs_path,
+            gcs_store=gcs_store,
+        )
+
+        # Locate outbox & executor-written vm_sha256_manifest.json.
+        outbox_dir = rdir / "outbox"
+        if not outbox_dir.is_dir():
+            raise PublishVerificationError("outbox_dir_missing", "Local outbox directory is missing")
+
+        vm_manifest_path = rdir / "vm_sha256_manifest.json"
+        if not vm_manifest_path.is_file():
+            raise PublishVerificationError(
+                "vm_sha256_manifest_missing",
+                "Executor vm_sha256_manifest.json is missing from run_dir",
+            )
         try:
-            loaded_r = json.loads(prior_receipt_bytes.decode("utf-8"))
-            if isinstance(loaded_r, dict):
-                prior_receipt_doc = loaded_r
+            vm_manifest = json.loads(vm_manifest_path.read_text(encoding="utf-8"))
         except Exception as exc:
             raise PublishVerificationError(
-                "fixed_publish_receipt_corrupted",
-                f"Existing fixed publish receipt is invalid JSON: {type(exc).__name__}",
+                "vm_sha256_manifest_invalid",
+                f"Failed to parse vm_sha256_manifest.json: {type(exc).__name__}",
             ) from None
+        if not isinstance(vm_manifest, dict):
+            raise PublishVerificationError("vm_sha256_manifest_invalid", "vm_sha256_manifest.json must be an object")
 
-    exec_meta = _resolve_deterministic_execution_meta(
-        rdir,
-        config=config,
-        producer_runtime=producer_runtime,
-        gpu_type=gpu_type,
-        prior_fixed_receipt=prior_receipt_doc,
-        elapsed_s_override=elapsed_s_override,
-        cu_delta_override=cu_delta_override,
-    )
+        # F4: Determine producer_runtime & gpu_type strictly from executor's vm_sha256_manifest + config.
+        producer_runtime, gpu_type = _resolve_runtime_and_gpu_from_executor(
+            vm_manifest,
+            config_gpu_type=config.gpu_type,
+        )
 
-    # Determine producer_source_sha from run.json or config or request.
-    code_tar_commit_sha = str(config.producer_source_sha or "").strip().lower()
-    if not code_tar_commit_sha:
-        run_json_path = rdir / "run.json"
-        if run_json_path.is_file():
-            try:
-                rj = json.loads(run_json_path.read_text(encoding="utf-8"))
-                code_tar_commit_sha = str(rj.get("producer_source_sha") or "").strip().lower()
-            except Exception:
-                pass
-    if not code_tar_commit_sha:
-        code_tar_commit_sha = str(request_doc.get("producer_source_sha") or "").strip().lower()
-    if not code_tar_commit_sha and kind == "full_fit":
-        contract = request_doc.get("release_training_contract")
-        if isinstance(contract, Mapping):
-            code_tar_commit_sha = str(contract.get("producer_source_sha") or "").strip().lower()
-
-    # Run real verify_publish verifier (calls real ml-controller validators!).
-    try:
+        # Explicit completeness check listing exact missing models / windows before full verification.
         if kind == "oof":
-            verified: Any = verify_oof_outbox(
-                outbox_dir=outbox_dir,
-                oof_request=request_doc,
-                expected_request_sha256=expected_req_sha,
-                vm_sha256_manifest=vm_manifest,
-                code_tar_commit_sha=code_tar_commit_sha,
-                execution_meta=exec_meta,
-                expected_producer_source_sha=code_tar_commit_sha,
-                expected_producer_runtime=producer_runtime,
-                expected_rows_per_family=expected_rows_per_family,
-                staged_inputs_dir=staged_dir,
-                repo_root=config.repo_root,
-            )
+            check_oof_completeness(outbox_dir, cohort_id=cohort_id, oof_request=request_doc)
         else:
-            verified = verify_full_fit_outbox(
-                outbox_dir=outbox_dir,
-                full_fit_request=request_doc,
-                expected_request_sha256=expected_req_sha,
-                vm_sha256_manifest=vm_manifest,
-                execution_meta=exec_meta,
-                code_tar_commit_sha=code_tar_commit_sha,
-                expected_producer_runtime=producer_runtime,
-                expected_gpu_type=gpu_type,
-                staged_inputs_dir=staged_dir,
-                repo_root=config.repo_root,
-            )
-    except VerificationError as exc:
-        raise PublishVerificationError(exc.code, str(exc), details=exc.details) from None
+            check_full_fit_completeness(outbox_dir, cohort_id=cohort_id, full_fit_request=request_doc)
 
-    # Verify provenance field in canonical receipt (SPEC §授權檔).
-    if verified.execution_receipt.get("authorization_source") != AUTHORIZATION_SOURCE:
-        raise PublishVerificationError(
-            "receipt_authorization_source_invalid",
-            f"Receipt authorization_source must equal {AUTHORIZATION_SOURCE!r}",
-        )
-    if verified.execution_receipt.get("gpu_type") != gpu_type:
-        raise PublishVerificationError(
-            "receipt_gpu_type_mismatch",
-            f"Receipt gpu_type ({verified.execution_receipt.get('gpu_type')!r}) != {gpu_type!r}",
-        )
-    if verified.execution_receipt.get("producer_runtime") != producer_runtime:
-        raise PublishVerificationError(
-            "receipt_producer_runtime_mismatch",
-            f"Receipt producer_runtime ({verified.execution_receipt.get('producer_runtime')!r}) != {producer_runtime!r}",
-        )
-
-    # F2: Persist immutable canonical receipt bytes on first publish; verify exact equality on retry.
-    canonical_receipt_bytes = serialize_execution_receipt(
-        verified.execution_receipt,
-        bucket_name_to_redact=bucket_name,
-    )
-    receipt_sha = sha256_bytes(canonical_receipt_bytes)
-    if prior_receipt_bytes is not None:
-        if prior_receipt_bytes != canonical_receipt_bytes:
-            raise PublishVerificationError(
-                "fixed_publish_receipt_diverged",
-                "Re-verified execution_receipt bytes differ from fixed first-publish receipt; halting fail-closed",
-                details={
-                    "saved_sha256": sha256_bytes(prior_receipt_bytes),
-                    "new_sha256": receipt_sha,
-                },
-            )
-    else:
-        atomic_write_bytes_0600(fixed_receipt_file, canonical_receipt_bytes)
-
-    # F3: Publish (dry-run by default; live write-once + per-object readback SHA + commit-last when upload=True).
-    eff_bucket = bucket
-    if upload and eff_bucket is None:
-        eff_bucket = open_gcs_bucket(bucket_name)
-
-    pub_result = publish_verified_outbox(
-        verified,
-        bucket=eff_bucket,
-        upload=upload,
-        shadow_prefix=expected_shadow_prefix,
-        bucket_name_for_redaction=bucket_name,
-        verify_readback=True,
-    )
-
-    # Extra defense-in-depth E1 assertion on planned targets.
-    if target == "shadow":
-        for tpath in pub_result.planned_targets:
-            if tpath.startswith("walk_forward/oof_cohorts/"):
+        # F2: Check if immutable canonical receipt file already exists from a prior publish attempt.
+        fixed_receipt_file = publish_receipt_path(rdir)
+        prior_receipt_bytes: bytes | None = None
+        prior_receipt_doc: dict[str, Any] | None = None
+        if fixed_receipt_file.is_file():
+            prior_receipt_bytes = fixed_receipt_file.read_bytes()
+            try:
+                loaded_r = json.loads(prior_receipt_bytes.decode("utf-8"))
+                if isinstance(loaded_r, dict):
+                    prior_receipt_doc = loaded_r
+            except Exception as exc:
                 raise PublishVerificationError(
-                    "shadow_publish_formal_path_collision",
-                    f"Shadow publish target hit formal prefix: {tpath}",
-                )
+                    "fixed_publish_receipt_corrupted",
+                    f"Existing fixed publish receipt is invalid JSON: {type(exc).__name__}",
+                ) from None
 
-    discord_err: str | None = None
-    if upload:
-        mstate = read_monthly_state(rdir) or {}
-        mstate["phase"] = "published"
-        mstate["published_at"] = utc_now_iso(eff_now_fn())
-        mstate["published_commit_target"] = pub_result.final_commit_target
-        mstate["published_receipt_target"] = pub_result.execution_receipt_target
-        mstate["published_receipt_sha256"] = receipt_sha
-
-        notifier = discord_notifier
-        if notifier is None:
-            notifier = FileDiscordNotifier(
-                secrets_config_path=config.secrets_config_path,
-                bucket_names=bucket_names,
-            )
-        pub_msg = redact_monthly_text(
-            f"[R33 Monthly Direct] Publish 完成並通過讀回驗證（{kind} / target=`{target}` / "
-            f"cohort=`{cohort_id}` / run_key=`{run_key}` / "
-            f"uploaded={len(pub_result.uploaded_targets)} / skipped={len(pub_result.skipped_identical_targets)} / "
-            f"gpu={gpu_type} / runtime={producer_runtime}）。",
-            extra_secrets=extra_secrets,
-            bucket_names=bucket_names,
+        exec_meta = _resolve_deterministic_execution_meta(
+            rdir,
+            config=config,
+            producer_runtime=producer_runtime,
+            gpu_type=gpu_type,
+            prior_fixed_receipt=prior_receipt_doc,
+            equivalence_source=equiv_source,
+            equivalence_table_sha256=equiv_sha256,
+            elapsed_s_override=elapsed_s_override,
+            cu_delta_override=cu_delta_override,
         )
+
+        # Determine producer_source_sha from run.json or config or request.
+        code_tar_commit_sha = str(config.producer_source_sha or "").strip().lower()
+        if not code_tar_commit_sha:
+            run_json_path = rdir / "run.json"
+            if run_json_path.is_file():
+                try:
+                    rj = json.loads(run_json_path.read_text(encoding="utf-8"))
+                    code_tar_commit_sha = str(rj.get("producer_source_sha") or "").strip().lower()
+                except Exception:
+                    pass
+        if not code_tar_commit_sha:
+            code_tar_commit_sha = str(request_doc.get("producer_source_sha") or "").strip().lower()
+        if not code_tar_commit_sha and kind == "full_fit":
+            contract = request_doc.get("release_training_contract")
+            if isinstance(contract, Mapping):
+                code_tar_commit_sha = str(contract.get("producer_source_sha") or "").strip().lower()
+
+        # Run real verify_publish verifier (calls real ml-controller validators!).
         try:
-            notifier.send_message(pub_msg)
-            mstate["discord_last_error"] = None
-        except Exception as exc:
-            discord_err = redact_monthly_text(
-                f"discord_send_failed:{type(exc).__name__}:{exc}",
+            if kind == "oof":
+                verified: Any = verify_oof_outbox(
+                    outbox_dir=outbox_dir,
+                    oof_request=request_doc,
+                    expected_request_sha256=expected_req_sha,
+                    vm_sha256_manifest=vm_manifest,
+                    code_tar_commit_sha=code_tar_commit_sha,
+                    execution_meta=exec_meta,
+                    expected_producer_source_sha=code_tar_commit_sha,
+                    expected_producer_runtime=producer_runtime,
+                    expected_rows_per_family=expected_rows_per_family,
+                    staged_inputs_dir=staged_dir,
+                    repo_root=config.repo_root,
+                )
+            else:
+                verified = verify_full_fit_outbox(
+                    outbox_dir=outbox_dir,
+                    full_fit_request=request_doc,
+                    expected_request_sha256=expected_req_sha,
+                    vm_sha256_manifest=vm_manifest,
+                    execution_meta=exec_meta,
+                    code_tar_commit_sha=code_tar_commit_sha,
+                    expected_producer_runtime=producer_runtime,
+                    expected_gpu_type=gpu_type,
+                    staged_inputs_dir=staged_dir,
+                    repo_root=config.repo_root,
+                )
+        except VerificationError as exc:
+            raise PublishVerificationError(exc.code, str(exc), details=exc.details) from None
+
+        # Verify provenance fields in canonical receipt (SPEC §授權檔 + SA #4).
+        if verified.execution_receipt.get("authorization_source") != AUTHORIZATION_SOURCE:
+            raise PublishVerificationError(
+                "receipt_authorization_source_invalid",
+                f"Receipt authorization_source must equal {AUTHORIZATION_SOURCE!r}",
+            )
+        if verified.execution_receipt.get("gpu_type") != gpu_type:
+            raise PublishVerificationError(
+                "receipt_gpu_type_mismatch",
+                f"Receipt gpu_type ({verified.execution_receipt.get('gpu_type')!r}) != {gpu_type!r}",
+            )
+        if verified.execution_receipt.get("producer_runtime") != producer_runtime:
+            raise PublishVerificationError(
+                "receipt_producer_runtime_mismatch",
+                f"Receipt producer_runtime ({verified.execution_receipt.get('producer_runtime')!r}) != {producer_runtime!r}",
+            )
+        if verified.execution_receipt.get("equivalence_source") != equiv_source:
+            raise PublishVerificationError(
+                "receipt_equivalence_source_mismatch",
+                f"Receipt equivalence_source ({verified.execution_receipt.get('equivalence_source')!r}) != {equiv_source!r}",
+            )
+        if verified.execution_receipt.get("equivalence_table_sha256") != equiv_sha256:
+            raise PublishVerificationError(
+                "receipt_equivalence_table_sha256_mismatch",
+                "Receipt equivalence_table_sha256 does not match resolved equivalence table",
+            )
+
+        # F2: Persist immutable canonical receipt bytes on first publish; verify exact equality on retry.
+        canonical_receipt_bytes = serialize_execution_receipt(
+            verified.execution_receipt,
+            bucket_name_to_redact=bucket_name,
+        )
+        receipt_sha = sha256_bytes(canonical_receipt_bytes)
+        if prior_receipt_bytes is not None:
+            if prior_receipt_bytes != canonical_receipt_bytes:
+                raise PublishVerificationError(
+                    "fixed_publish_receipt_diverged",
+                    "Re-verified execution_receipt bytes differ from fixed first-publish receipt; halting fail-closed",
+                    details={
+                        "saved_sha256": sha256_bytes(prior_receipt_bytes),
+                        "new_sha256": receipt_sha,
+                    },
+                )
+        else:
+            atomic_write_bytes_0600(fixed_receipt_file, canonical_receipt_bytes)
+
+        # F3: Publish (dry-run by default; live write-once + per-object readback SHA + commit-last when upload=True).
+        eff_bucket = bucket
+        if upload and eff_bucket is None:
+            eff_bucket = open_gcs_bucket(bucket_name)
+
+        try:
+            pub_result = publish_verified_outbox(
+                verified,
+                bucket=eff_bucket,
+                upload=upload,
+                shadow_prefix=expected_shadow_prefix,
+                bucket_name_for_redaction=bucket_name,
+                verify_readback=True,
+            )
+        except PublishConflictError as exc:
+            raise MonthlyPublishConflictError(
+                "publish_remote_conflict",
+                f"gcs_write_once_sha256_conflict: {exc}",
+                details=exc.details,
+            ) from None
+        except PublishReadbackMismatchError as exc:
+            raise MonthlyPublishReadbackMismatchError(
+                "publish_readback_mismatch",
+                f"gcs_post_upload_readback_sha256_mismatch: {exc}",
+                details=exc.details,
+            ) from None
+        except PublishTransportError as exc:
+            raise PublishVerificationError(
+                "publish_transport_error",
+                str(exc),
+            ) from None
+        except VerificationError as exc:
+            raise PublishVerificationError(exc.code, str(exc), details=exc.details) from None
+
+        # Extra defense-in-depth E1 assertion on planned targets.
+        if target == "shadow":
+            for tpath in pub_result.planned_targets:
+                if tpath.startswith("walk_forward/oof_cohorts/"):
+                    raise PublishVerificationError(
+                        "shadow_publish_formal_path_collision",
+                        f"Shadow publish target hit formal prefix: {tpath}",
+                    )
+
+        discord_err: str | None = None
+        if upload:
+            mstate = read_monthly_state(rdir) or {}
+            mstate["phase"] = "published"
+            mstate["published_at"] = utc_now_iso(eff_now_fn())
+            mstate["published_commit_target"] = pub_result.final_commit_target
+            mstate["published_receipt_target"] = pub_result.execution_receipt_target
+            mstate["published_receipt_sha256"] = receipt_sha
+            mstate["equivalence_source"] = equiv_source
+            mstate["equivalence_table_sha256"] = equiv_sha256
+
+            notifier = discord_notifier
+            if notifier is None:
+                notifier = FileDiscordNotifier(
+                    secrets_config_path=config.secrets_config_path,
+                    bucket_names=bucket_names,
+                )
+            pub_msg = redact_monthly_text(
+                f"[R33 Monthly Direct] Publish 完成並通過讀回驗證（{kind} / target=`{target}` / "
+                f"cohort=`{cohort_id}` / run_key=`{run_key}` / "
+                f"uploaded={len(pub_result.uploaded_targets)} / skipped={len(pub_result.skipped_identical_targets)} / "
+                f"gpu={gpu_type} / runtime={producer_runtime}）。",
                 extra_secrets=extra_secrets,
                 bucket_names=bucket_names,
             )
-            mstate["discord_last_error"] = discord_err
-        write_monthly_state(rdir, mstate, now_utc=eff_now_fn())
+            try:
+                notifier.send_message(pub_msg)
+                mstate["discord_last_error"] = None
+            except Exception as exc:
+                discord_err = redact_monthly_text(
+                    f"discord_send_failed:{type(exc).__name__}:{exc}",
+                    extra_secrets=extra_secrets,
+                    bucket_names=bucket_names,
+                )
+                mstate["discord_last_error"] = discord_err
+            write_monthly_state(rdir, mstate, now_utc=eff_now_fn())
 
-    return MonthlyPublishResult(
-        ok=discord_err is None,
-        kind=kind,
-        target=target,
-        shadow_prefix=expected_shadow_prefix,
-        cohort_id=cohort_id,
-        run_key=run_key,
-        request_sha256=expected_req_sha,
-        producer_runtime=producer_runtime,
-        gpu_type=gpu_type,
-        authorization_source=AUTHORIZATION_SOURCE,
-        dry_run=not upload,
-        receipt_path=fixed_receipt_file,
-        receipt_sha256=receipt_sha,
-        publish_result=pub_result,
-        discord_error=discord_err,
-    )
+        return MonthlyPublishResult(
+            ok=discord_err is None,
+            kind=kind,
+            target=target,
+            shadow_prefix=expected_shadow_prefix,
+            cohort_id=cohort_id,
+            run_key=run_key,
+            request_sha256=expected_req_sha,
+            producer_runtime=producer_runtime,
+            gpu_type=gpu_type,
+            authorization_source=AUTHORIZATION_SOURCE,
+            dry_run=not upload,
+            receipt_path=fixed_receipt_file,
+            receipt_sha256=receipt_sha,
+            publish_result=pub_result,
+            discord_error=discord_err,
+        )
+    except MonthlyDirectError as exc:
+        _send_publish_failure_discord(
+            config,
+            run_dir=rdir,
+            run_key=run_key,
+            cohort_id=cohort_id,
+            kind=kind_label,
+            target=target_label,
+            error_code=exc.code,
+            error_text=str(exc),
+            discord_notifier=discord_notifier,
+            bucket_names=bucket_names,
+            extra_secrets=extra_secrets,
+            now_utc=eff_now_fn().astimezone(timezone.utc),
+        )
+        raise
+    except Exception as exc:
+        _send_publish_failure_discord(
+            config,
+            run_dir=rdir,
+            run_key=run_key,
+            cohort_id=cohort_id,
+            kind=kind_label,
+            target=target_label,
+            error_code="publish_failed",
+            error_text=f"{type(exc).__name__}:{exc}",
+            discord_notifier=discord_notifier,
+            bucket_names=bucket_names,
+            extra_secrets=extra_secrets,
+            now_utc=eff_now_fn().astimezone(timezone.utc),
+        )
+        raise PublishVerificationError("publish_failed", f"{type(exc).__name__}:{exc}") from None

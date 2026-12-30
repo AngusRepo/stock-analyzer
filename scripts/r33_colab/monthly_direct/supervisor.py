@@ -484,12 +484,20 @@ class MonthlyDirectSupervisor:
         *,
         poll_interval_s: float | None = None,
         max_cycles: int | None = None,
+        consecutive_failure_alert_threshold: int = 3,
     ) -> list[SupervisorCycleResult]:
-        """Acquire exclusive single-supervisor lock and poll until terminal/interrupted or max_cycles."""
+        """Acquire exclusive single-supervisor lock and poll until terminal/interrupted or max_cycles.
+
+        必修 1: Every iteration is wrapped in try/except Exception so a transient error (e.g. GCS 503
+        during heartbeat) NEVER kills the supervisor. Logs/records errors and sends a Discord alert
+        after `consecutive_failure_alert_threshold` consecutive failures while staying alive.
+        """
         interval = float(
             poll_interval_s if poll_interval_s is not None else self._config.supervisor_poll_interval_s
         )
+        alert_threshold = max(1, int(consecutive_failure_alert_threshold))
         results: list[SupervisorCycleResult] = []
+        consecutive_failures = 0
         with SupervisorLock(self._run_dir) as acquired:
             if not acquired:
                 raise MonthlyDirectError(
@@ -498,8 +506,50 @@ class MonthlyDirectSupervisor:
                 )
             cycle = 0
             while True:
-                res = self.run_one_cycle()
-                results.append(res)
+                try:
+                    res = self.run_one_cycle()
+                    consecutive_failures = 0
+                    results.append(res)
+                except Exception as exc:
+                    consecutive_failures += 1
+                    safe_err = self._redact(f"supervisor_cycle_error:{type(exc).__name__}:{exc}")
+                    discord_err: str | None = None
+                    session_id = ""
+                    try:
+                        now_utc = self._now_fn().astimezone(timezone.utc)
+                        st = read_monthly_state(self._run_dir) or {}
+                        session_id = str(st.get("active_session_id") or "")
+                        st["supervisor_pid"] = os.getpid()
+                        st["supervisor_pid_started_at"] = default_pid_start_time(os.getpid())
+                        st["supervisor_last_error"] = safe_err
+                        st["supervisor_last_error_at"] = utc_now_iso(now_utc)
+                        st["supervisor_consecutive_failures"] = consecutive_failures
+                        if consecutive_failures >= alert_threshold and (
+                            consecutive_failures == alert_threshold
+                            or consecutive_failures % alert_threshold == 0
+                        ):
+                            alert_msg = (
+                                f"[R33 Monthly Direct] Supervisor 連續失敗 {consecutive_failures} 次"
+                                f"（cohort=`{self._request.cohort_id}` / run_key=`{self._request.run_key}`）："
+                                f"{safe_err}。Supervisor 仍持續存活重試，不會自動改用 Modal。"
+                            )
+                            discord_err = self._send_discord(alert_msg, st)
+                        write_monthly_state(self._run_dir, st, now_utc=now_utc)
+                    except Exception:
+                        pass
+                    res = SupervisorCycleResult(
+                        run_key=self._request.run_key,
+                        session_id=session_id,
+                        status="error",
+                        detail=safe_err,
+                        cu_used=None,
+                        heartbeat_written=False,
+                        alerts_forwarded=0,
+                        warned_28h=False,
+                        discord_error=discord_err,
+                    )
+                    results.append(res)
+
                 cycle += 1
                 if res.status in {"completed", "failed", "interrupted"}:
                     break
@@ -666,8 +716,18 @@ def get_status(
     if worker_alive and stage in {"starting", "running"}:
         stage = "running"
 
+    # 必修 1: When state is starting/running, BOTH supervisor PID and worker PID MUST be alive.
+    process_errors: list[str] = []
+    if stage in {"starting", "running"}:
+        if not sup_alive:
+            process_errors.append(f"supervisor_dead:{sup_reason}")
+        if not worker_alive:
+            process_errors.append(f"worker_dead:{worker_reason}")
+
+    all_errors = list(dict.fromkeys([*discord_errors, *process_errors]))
+
     payload: dict[str, Any] = {
-        "ok": not discord_errors,
+        "ok": not all_errors,
         "run_key": run_key,
         "cohort_id": eff_cohort,
         "kind": eff_kind,
@@ -688,7 +748,7 @@ def get_status(
             "ok": not discord_errors,
             "errors": discord_errors,
         },
-        "errors": discord_errors,
+        "errors": all_errors,
     }
     return redact_monthly_structure(
         payload,

@@ -5,6 +5,7 @@ Implements Card #1042 SPEC.md + REVIEW.md (B1, B3, B4, B5, D1, D2, E1, F4).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 import re
 import sys
@@ -71,6 +72,7 @@ OOF_STAGE_MAX_CAP_CU = float(STAGE_CU_CAPS["monthly_oof"])  # 600.0
 FULL_FIT_STAGE_MAX_CAP_CU = float(STAGE_CU_CAPS["monthly_full_fit"])  # 200.0
 
 SHADOW_COHORT_PREFIX = "shadow-"
+OFFICIAL_EQUIVALENCE_TABLE_REL_PATH = Path("ml-controller") / "services" / "r33_colab_equivalence_v1.json"
 DEFAULT_CONSUMED_GRANTS_DIR = (
     Path.home() / ".local" / "state" / "stockvision" / "r33_monthly_direct_consumed_grants"
 )
@@ -236,7 +238,8 @@ class MonthlyDirectConfig:
     runs_root: Path
     secrets_config_path: Path
     boot_attempts_ledger: Path | None = None
-    consumed_grants_dir: Path = DEFAULT_CONSUMED_GRANTS_DIR
+    consumed_grants_dir: Path | None = None
+    consumed_grants_dir_override: Path | None = None
     lock_receipt_path: Path | None = None
     lock_sha256: str = ""
     shim_sha256: str = ""
@@ -246,6 +249,7 @@ class MonthlyDirectConfig:
     public_api_max_runtime_s: int = REQUIRED_PUBLIC_API_MAX_RUNTIME_S
     public_api_session_cu_cap: float | None = None
     sibling_runs_roots: tuple[Path, ...] = ()
+    no_shadow_runs: bool = False
     python_bin: str = sys.executable
     colab_bin: str = "colab"
     cohorts_prefix: str = "walk_forward/oof_cohorts/"
@@ -257,6 +261,12 @@ class MonthlyDirectConfig:
     supervisor_poll_interval_s: float = float(SUPERVISOR_POLL_INTERVAL_SECONDS)
     worker_stale_timeout_seconds: float = 900.0
     extra_runner_config: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def resolved_consumed_grants_dir(self) -> Path:
+        if self.consumed_grants_dir is not None:
+            return Path(self.consumed_grants_dir)
+        return Path(DEFAULT_CONSUMED_GRANTS_DIR)
 
     @property
     def producer_runtime(self) -> str:
@@ -389,3 +399,54 @@ class MonthlyDirectConfig:
 def resolve_default_boot_ledger() -> Path:
     """Resolve COLAB_BOOT_LEDGER or shared default boot ledger path."""
     return resolve_boot_attempts_ledger_path()
+
+
+def validate_consumed_grants_dir(config: MonthlyDirectConfig, *, target: TargetKind) -> Path:
+    """SA #2: Enforce fixed global consumed-grants dir in formal mode; custom dir allowed only in shadow."""
+    resolved_dir = config.resolved_consumed_grants_dir
+    if target == "formal":
+        fixed_dir = Path(DEFAULT_CONSUMED_GRANTS_DIR).resolve()
+        if config.consumed_grants_dir_override is not None or resolved_dir.resolve() != fixed_dir:
+            raise MonthlyDirectError(
+                "formal_custom_consumed_grants_dir_forbidden",
+                "Custom --consumed-grants-dir is forbidden in formal mode; fixed global directory is mandatory",
+            )
+    return resolved_dir
+
+
+def default_official_equivalence_table_path(repo_root: Path) -> Path:
+    """Return the official repo A100/L4 equivalence table path."""
+    return Path(repo_root) / OFFICIAL_EQUIVALENCE_TABLE_REL_PATH
+
+
+def resolve_equivalence_table(
+    config: MonthlyDirectConfig,
+    *,
+    target: TargetKind,
+) -> tuple[Path, str, str]:
+    """SA #4: Enforce official repo equivalence table in formal mode; allow shadow override with SHA stamp."""
+    if config.equivalence_table_path is not None:
+        if target == "formal":
+            raise MonthlyDirectError(
+                "formal_equivalence_table_override_forbidden",
+                "Passing --equivalence-table is forbidden in formal mode; official repo table is mandatory",
+            )
+        table_path = Path(config.equivalence_table_path)
+        source = "shadow_override"
+    else:
+        table_path = default_official_equivalence_table_path(config.repo_root)
+        source = "official_repo"
+
+    if not table_path.is_file():
+        raise MonthlyDirectError(
+            "equivalence_table_missing",
+            f"Equivalence table file not found ({source}): {table_path.name}",
+        )
+    try:
+        table_sha = hashlib.sha256(table_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise MonthlyDirectError(
+            "equivalence_table_unreadable",
+            f"Failed to read equivalence table ({source}): {type(exc).__name__}",
+        ) from None
+    return table_path, source, table_sha

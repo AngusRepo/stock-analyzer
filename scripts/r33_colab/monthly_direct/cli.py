@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from scripts.r33_colab.poller.poller import GcsClientRequestStore
 from scripts.r33_colab.verify_publish.publisher import open_gcs_bucket
@@ -40,8 +42,15 @@ from .heartbeat import MonthlyHeartbeatClient
 from .preflight import load_and_verify_request, run_preflight
 from .prepare import run_prepare
 from .publish import run_publish
-from .start import run_start
-from .state import read_target_lock, run_dir_for
+from .shadow_readback import run_shadow_readback
+from .start import _wait_for_supervisor_lock, build_supervisor_command, run_start
+from .state import (
+    ensure_private_run_dir,
+    is_supervisor_lock_held,
+    read_target_lock,
+    run_dir_for,
+    saved_inputs_dir,
+)
 from .supervisor import MonthlyDirectSupervisor, get_status
 
 
@@ -58,8 +67,8 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--consumed-grants-dir",
         type=Path,
-        default=DEFAULT_CONSUMED_GRANTS_DIR,
-        help="Global directory for O_EXCL consumed authorization grant locks",
+        default=None,
+        help="Global directory for O_EXCL consumed authorization grant locks (fixed in formal mode; override allowed only in shadow)",
     )
     parser.add_argument("--lock-receipt-path", type=Path, default=None, help="Pinned lock receipt path")
     parser.add_argument("--lock-sha256", default="", help="Pinned dependency lock SHA-256")
@@ -81,8 +90,14 @@ def _add_common_config_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         help="Sibling runs_root (e.g. shadow runs_root) included in monthly 1,200 CU cap",
     )
+    parser.add_argument(
+        "--no-shadow-runs",
+        action="store_true",
+        default=False,
+        help="Explicitly declare that no shadow runs exist (required in formal mode if --sibling-runs-root is omitted)",
+    )
     parser.add_argument("--colab-bin", default="colab", help="colab binary name or path")
-    parser.add_argument("--equivalence-table", type=Path, default=None, help="Optional equivalence table override")
+    parser.add_argument("--equivalence-table", type=Path, default=None, help="Shadow-only equivalence table override (forbidden in formal mode)")
     parser.add_argument("--estimated-oof-cu", type=float, default=DEFAULT_ESTIMATED_OOF_CU_A100)
     parser.add_argument("--estimated-full-fit-cu", type=float, default=DEFAULT_ESTIMATED_FULL_FIT_CU_A100)
     parser.add_argument(
@@ -111,6 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--cohort", required=True, help="Target cohort_id")
     p_pre.add_argument("--kind", required=True, choices=("oof", "full_fit"))
     p_pre.add_argument("--target", choices=("formal", "shadow"), default="formal")
+    p_pre.add_argument("--mode", choices=("start", "resume"), default=None, help="Optional start/resume mode check")
     p_pre.add_argument("--request-path", default=None, help="Optional explicit GCS request path")
 
     p_prep = sub.add_parser("prepare", help="0 CU stage input download, SHA verify & durable save")
@@ -129,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--request-path", default=None)
     p_start.add_argument("--poll-interval-s", type=float, default=float(SUPERVISOR_POLL_INTERVAL_SECONDS))
 
-    p_sup = sub.add_parser("supervise", help="Re-attach reconnect-only supervisor (NEVER boots a new VM)")
+    p_sup = sub.add_parser("supervise", help="Re-attach reconnect-only supervisor (detached by default; NEVER boots a new VM)")
     _add_common_config_args(p_sup)
     p_sup.add_argument("--cohort", required=True)
     p_sup.add_argument("--kind", required=True, choices=("oof", "full_fit"))
@@ -137,6 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sup.add_argument("--request-path", default=None)
     p_sup.add_argument("--poll-interval-s", type=float, default=float(SUPERVISOR_POLL_INTERVAL_SECONDS))
     p_sup.add_argument("--max-cycles", type=int, default=None)
+    p_sup.add_argument(
+        "--foreground",
+        action="store_true",
+        default=False,
+        help="Run supervisor loop in foreground instead of detaching (default is detached)",
+    )
 
     p_status = sub.add_parser("status", help="0 CU strictly read-only status")
     _add_common_config_args(p_status)
@@ -151,18 +173,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--target", choices=("formal", "shadow"), default=None)
     p_pub.add_argument("--expected-rows-per-family", type=int, default=None)
 
+    p_rb = sub.add_parser("shadow-readback", help="0 CU strictly read-only shadow verification via real ml-controller readers")
+    p_rb.add_argument("--prefix", required=True, help="Shadow prefix (e.g. shadow/shadow-2027-01)")
+    p_rb.add_argument("--cohort", required=True, help="Shadow cohort_id")
+    p_rb.add_argument("--kind", required=True, choices=("oof", "full_fit"))
+    p_rb.add_argument("--repo-root", type=Path, default=Path.cwd(), help="Pinned git worktree root")
+    p_rb.add_argument("--secrets-config", type=Path, default=None, help="0600 secrets JSON for GCS readback")
+    p_rb.add_argument("--local-root", type=Path, default=None, help="Optional local mirror root for offline readback")
+    p_rb.add_argument("--cutoff", default=None, help="Optional full-fit knowledge_cutoff_date (YYYY-MM-DD)")
+    p_rb.add_argument("--run-id", default=None, help="Optional full-fit run_id")
+
     return parser
 
 
 def _config_from_args(args: argparse.Namespace) -> MonthlyDirectConfig:
     boot_ledger = args.boot_attempts_ledger or resolve_default_boot_ledger()
     poll_interval = float(getattr(args, "poll_interval_s", SUPERVISOR_POLL_INTERVAL_SECONDS))
+    explicit_grants_dir = getattr(args, "consumed_grants_dir", None)
     return MonthlyDirectConfig(
         repo_root=args.repo_root,
         runs_root=args.runs_root,
         secrets_config_path=args.secrets_config,
         boot_attempts_ledger=boot_ledger,
-        consumed_grants_dir=args.consumed_grants_dir,
+        consumed_grants_dir=explicit_grants_dir,
+        consumed_grants_dir_override=explicit_grants_dir,
         lock_receipt_path=args.lock_receipt_path,
         lock_sha256=args.lock_sha256,
         shim_sha256=args.shim_sha256,
@@ -172,6 +206,7 @@ def _config_from_args(args: argparse.Namespace) -> MonthlyDirectConfig:
         public_api_max_runtime_s=args.public_api_max_runtime_s,
         public_api_session_cu_cap=args.public_api_session_cu_cap,
         sibling_runs_roots=tuple(args.sibling_runs_root or ()),
+        no_shadow_runs=bool(getattr(args, "no_shadow_runs", False)),
         colab_bin=args.colab_bin,
         equivalence_table_path=args.equivalence_table,
         estimated_oof_cu=args.estimated_oof_cu,
@@ -195,14 +230,51 @@ def main(
     *,
     gcs_store: Any | None = None,
     bucket: Any | None = None,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    config = _config_from_args(args)
     bucket_names: tuple[str, ...] = ()
     extra_secrets: tuple[str, ...] = ()
 
     try:
+        if args.command == "shadow-readback":
+            eff_bucket = bucket
+            if eff_bucket is None and args.local_root is None:
+                if args.secrets_config is None:
+                    raise MonthlyDirectError(
+                        "shadow_readback_source_missing",
+                        "Provide --local-root or --secrets-config for shadow-readback",
+                    )
+                sec = validate_secrets_config_file(args.secrets_config, repo_root=args.repo_root)
+                bucket_names = (sec.gcs_models_bucket,)
+                extra_secrets = tuple(
+                    s for s in (sec.discord_webhook_url, sec.colab_public_api_quota_project) if s
+                )
+                eff_bucket = open_gcs_bucket(sec.gcs_models_bucket)
+            rb = run_shadow_readback(
+                shadow_prefix=args.prefix,
+                cohort_id=args.cohort,
+                kind=args.kind,
+                repo_root=args.repo_root,
+                bucket=eff_bucket,
+                local_root=args.local_root,
+                cutoff=args.cutoff,
+                run_id=args.run_id,
+                bucket_names=bucket_names,
+                extra_secrets=extra_secrets,
+            )
+            print(
+                json.dumps(
+                    redact_monthly_structure(rb.to_dict(), extra_secrets=extra_secrets, bucket_names=bucket_names),
+                    sort_keys=True,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0 if rb.ok else 1
+
+        config = _config_from_args(args)
         if getattr(args, "shadow_prefix", None):
             raise MonthlyDirectError(
                 "manual_shadow_prefix_forbidden",
@@ -222,6 +294,16 @@ def main(
         if gcs_store is None and args.command in {"preflight", "prepare", "start", "supervise"}:
             gcs_store, bucket, bucket_names, extra_secrets = _open_gcs_store_from_config(config)
 
+        # 必修 6: Open storage client for `publish` when saved request.json is missing (or wrap provided bucket).
+        if args.command == "publish":
+            if gcs_store is None:
+                if bucket is not None:
+                    gcs_store = GcsClientRequestStore(bucket)
+                else:
+                    saved_req = saved_inputs_dir(run_dir_for(config.runs_root, args.run_key)) / "request.json"
+                    if not saved_req.is_file() or bool(args.upload):
+                        gcs_store, bucket, bucket_names, extra_secrets = _open_gcs_store_from_config(config)
+
         if args.command == "preflight":
             report = run_preflight(
                 config,
@@ -229,6 +311,7 @@ def main(
                 cohort_id=args.cohort,
                 kind=args.kind,
                 target=args.target,
+                mode=args.mode,
                 manual_shadow_prefix=args.shadow_prefix,
                 request_path_override=args.request_path,
             )
@@ -283,6 +366,63 @@ def main(
                     "target_lock_conflict",
                     f"supervise target ({validated_target}) != frozen target_lock ({tlock.get('target')})",
                 )
+
+            # 必修 1: Default detached execution so closing terminal does NOT kill supervisor!
+            if not bool(args.foreground):
+                rdir = ensure_private_run_dir(config.runs_root, loaded.request.run_key)
+                if is_supervisor_lock_held(rdir):
+                    raise MonthlyDirectError(
+                        "supervisor_already_running",
+                        f"Another supervisor is already running for run_key={loaded.request.run_key}",
+                    )
+                cmd = build_supervisor_command(
+                    config,
+                    cohort_id=args.cohort,
+                    kind=args.kind,
+                    target=validated_target,
+                    request_path=args.request_path or loaded.request.request_path,
+                    foreground=True,
+                    max_cycles=args.max_cycles,
+                )
+                log_path = rdir / "supervisor.log"
+                log_fd = os.open(str(log_path), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                os.fchmod(log_fd, 0o600)
+                with os.fdopen(log_fd, "ab") as log_handle:
+                    proc = popen_fn(
+                        cmd,
+                        cwd=str(config.repo_root),
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                        close_fds=True,
+                    )
+                locked, lock_reason = _wait_for_supervisor_lock(rdir, proc, timeout_s=10.0)
+                if not locked:
+                    raise MonthlyDirectError(
+                        "supervisor_start_failed",
+                        f"Detached supervisor failed to acquire lock for run_key={loaded.request.run_key}: {lock_reason}",
+                        details={"reason": lock_reason, "run_key": loaded.request.run_key},
+                    )
+                det_out = {
+                    "ok": True,
+                    "detached": True,
+                    "run_key": loaded.request.run_key,
+                    "cohort_id": args.cohort,
+                    "target": validated_target,
+                    "supervisor_pid": getattr(proc, "pid", None),
+                    "log_path": str(log_path),
+                }
+                print(
+                    json.dumps(
+                        redact_monthly_structure(det_out, extra_secrets=extra_secrets, bucket_names=bucket_names),
+                        sort_keys=True,
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+
             adapter_cfg = config.build_c3_adapter_config(
                 target=validated_target,
                 shadow_prefix=shadow_prefix,

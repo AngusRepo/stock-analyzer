@@ -1684,8 +1684,8 @@ export async function refreshStrategyMarginalEdgeV4(
     })
 
     if (status === 'promoted') {
-      // SA #3 (Card #1034 CR r1): prepare all locked cutover statements on unpaced `txTargetDb`
-      // and run pacing/lease wait BEFORE acquiring the advisory lock so only DB statements run under lock.
+      // SA #3 (Card #1034): the cutover batch runs on the unpaced `txTargetDb`; the pacer wraps the whole call, so
+      // the pause and the overload retry wait stay outside the advisory lock and every attempt takes the lock again.
       const prefixStatements: D1PreparedStatement[] = [legacyAtomicPromotionGuard(txTargetDb), ...replacementStatements]
       for (const proposal of replacement.accepted) {
         const [candidateId, candidateVersion] = proposal.candidateKey.split('|')
@@ -1769,7 +1769,7 @@ export async function refreshStrategyMarginalEdgeV4(
       const suffixStatements: D1PreparedStatement[] = [
         txTargetDb.prepare("UPDATE strategy_marginal_edge_runs_v4 SET status='promoted' WHERE run_id=?").bind(runId),
       ]
-      await persistStrategyPromotionCutoverBatch(txTargetDb, {
+      await writePacer.runPage(() => persistStrategyPromotionCutoverBatch(txTargetDb, {
         promotionEventId,
         asOfDate,
         summary: `replacements=${replacement.accepted.map((row) => row.candidateKey + '->' + row.incumbentKey).join(',')}`,
@@ -1790,10 +1790,9 @@ export async function refreshStrategyMarginalEdgeV4(
         prefixStatements,
         suffixStatements,
         beforeLock: async () => {
-          await writePacer.pauseIfNeeded()
           await options.assertLease?.()
         },
-      })
+      }))
     } else if (replacementStatements.length) {
       for (let offset = 0; offset < replacementStatements.length; offset += 100) {
         await db.batch(replacementStatements.slice(offset, offset + 100))
@@ -1815,8 +1814,8 @@ export async function refreshStrategyMarginalEdgeV4(
  * Commit the atomic strategy promotion cutover batch under the `ops:observability_event` advisory lock.
  *
  * Card #1034 CR r1 SA #2 & #3:
- * - Any pacing sleep / lease check (`beforeLock`) executes strictly BEFORE acquiring the PG advisory lock,
- *   so only the DB batch runs inside the lock.
+ * - The lease check (`beforeLock`) executes strictly BEFORE acquiring the PG advisory lock, so only the DB batch
+ *   runs inside the lock. The caller wraps this function in `writePacer.runPage(...)` for the pause and overload retry.
  * - Exported so live 2-connection PG16 contention tests exercise this exact production function.
  */
 export async function persistStrategyPromotionCutoverBatch(

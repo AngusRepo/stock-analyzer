@@ -220,7 +220,7 @@ class TestP2MarketCoreBatch2CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(sorted(verified_keys & dcr_keys), [])
         self.assertEqual(sorted(verified_keys & p0_keys), [])
         self.assertEqual(sorted(dcr_keys & p0_keys), [])
-        self.assertEqual(len(verified_keys), 145)
+        self.assertEqual(len(verified_keys), 142)
         self.assertEqual(len(p0_keys), 1)
         self.assertEqual(len(dcr_keys), 6)
         self.assertEqual(len(BATCH2_FILES), 19)
@@ -235,7 +235,7 @@ class TestP2MarketCoreBatch2CoverageAndGuardsOffline(unittest.TestCase):
         covered_ids = set(live_mod.COVERED_STATEMENT_IDS)
         self.assertEqual(sorted(catalog_ids - covered_ids), [])
         self.assertEqual(sorted(covered_ids - catalog_ids), [])
-        self.assertEqual(len(catalog_ids), 161)
+        self.assertEqual(len(catalog_ids), 158)
 
         live_src = (TESTS_DIR / "test_p2_market_core_b2_parity_live.py").read_text(encoding="utf-8")
         for stmt_id in sorted(catalog_ids):

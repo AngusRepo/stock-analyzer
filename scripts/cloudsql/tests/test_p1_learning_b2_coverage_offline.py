@@ -323,9 +323,9 @@ class TestP1LearningB2CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(sorted(covered_keys - catalog_keys), [], "Stale statement_keys in live parity suite")
         self.assertEqual(len(B2_ALL_FILES), 25)
         self.assertEqual(len(EXCLUDED_NEW_GRANT_FILES), 1)
-        self.assertEqual(len(catalog_keys), 160)
+        self.assertEqual(len(catalog_keys), 158)
         self.assertEqual(len(dcr_keys), 1)
-        self.assertEqual(len(self.variants), 17)
+        self.assertEqual(len(self.variants), 16)
         self.assertEqual(len(self.locks), 13)
         self.assertEqual(len(B2_RUNTIME_DDL_AND_PRAGMA_STATEMENTS), 2)
 
@@ -394,7 +394,6 @@ class TestP1LearningB2CoverageAndGuardsOffline(unittest.TestCase):
                 "worker/src/lib/retentionPredictionsReader.ts",
                 "worker/src/lib/strategyProductionPolicyStore.ts",
                 "worker/src/monitoring/evidenceClocks.ts",
-                "worker/src/lib/adaptiveEngine.ts",
                 "worker/src/lib/navRouteDependency.ts",
                 "ml-controller/services/expected_return_candidate_forward_evaluator.py",
                 "ml-controller/services/shadow_ab_service.py",
@@ -418,14 +417,6 @@ class TestP1LearningB2CoverageAndGuardsOffline(unittest.TestCase):
             mut_b = extract_b2_source_fragments(tmp_root)
             self.assertNotEqual(mut_b["candidate_forward.evidence_guard"], base_frags["candidate_forward.evidence_guard"])
             cfe_p.write_text(cfe_orig, encoding="utf-8")
-
-            # Mutation C: mutate accGlobal in adaptiveEngine.ts
-            ae_p = tmp_root / "worker/src/lib/adaptiveEngine.ts"
-            ae_orig = ae_p.read_text(encoding="utf-8-sig")
-            ae_p.write_text(ae_orig.replace("total_count >= 3", "total_count >= 5", 1), encoding="utf-8")
-            mut_c = extract_b2_source_fragments(tmp_root)
-            self.assertNotEqual(mut_c["adaptive_engine.acc_global_d1_sql"], base_frags["adaptive_engine.acc_global_d1_sql"])
-            ae_p.write_text(ae_orig, encoding="utf-8")
 
     def test_mutation_guards_fail_red_on_structural_and_nulls_regressions(self) -> None:
         # Mutation 1: Dropping NULLS LAST on nullable ORDER BY column

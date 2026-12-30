@@ -5405,9 +5405,6 @@ export const OTHER_ML_TECH_INDICATORS_500_PG_SQL = `
 export const OTHER_ML_CHIP_DATA_200_PG_SQL =
   'SELECT date, foreign_net, trust_net, dealer_net FROM market.chip_data WHERE symbol = $1 ORDER BY date DESC LIMIT 200'
 
-export const OTHER_ML_MODEL_ACCURACY_30D_PG_SQL =
-  "SELECT model_name, accuracy FROM learning.model_accuracy WHERE stock_id = $1 AND period = '30d'"
-
 export const OTHER_ML_LATEST_MARKET_RISK_SUMMARY_PG_SQL =
   'SELECT risk_level, risk_score, twii_bias AS twii_bias_20d, twii_close FROM core.market_risk ORDER BY date DESC LIMIT 1'
 
@@ -5481,10 +5478,8 @@ export function buildOtherSystemLogsPgSql(hasLevel: boolean): string {
 }
 
 export const OTHER_TRADE_PERFORMANCE_BY_STOCK_PG_SQL = `
-  SELECT tp.*, ma.accuracy, ma.profit_factor AS acc_profit_factor
+  SELECT tp.*
     FROM learning.trade_performance tp
-    LEFT JOIN learning.model_accuracy ma
-      ON tp.stock_id = ma.stock_id AND tp.model_name = ma.model_name AND ma.period = tp.period
    WHERE tp.stock_id = $1
    ORDER BY tp.period ASC, tp.profit_factor DESC NULLS LAST
 `
@@ -5502,24 +5497,6 @@ export const OTHER_TRADE_PERFORMANCE_SUMMARY_PG_SQL = `
    WHERE total_trades >= 5
    GROUP BY model_name, period
    ORDER BY period ASC, avg_profit_factor DESC NULLS LAST
-`
-
-export const OTHER_MODEL_ACCURACY_BY_STOCK_PG_SQL = `
-  SELECT model_name, accuracy, total_count, correct_count, avg_price_error, period, last_updated
-    FROM learning.model_accuracy
-   WHERE stock_id = $1
-   ORDER BY period ASC, accuracy DESC
-`
-
-export const OTHER_MODEL_ACCURACY_SUMMARY_PG_SQL = `
-  SELECT model_name, period,
-         SUM(total_count)::bigint AS total,
-         SUM(correct_count)::bigint AS correct,
-         ROUND((CAST(SUM(correct_count) AS DOUBLE PRECISION) / SUM(total_count)::double precision)::numeric, 3)::double precision AS accuracy
-    FROM learning.model_accuracy
-   WHERE total_count >= 5
-   GROUP BY model_name, period
-   ORDER BY period ASC, accuracy DESC
 `
 
 export const OTHER_NOTIFICATIONS_UNREAD_LIST_PG_SQL = `

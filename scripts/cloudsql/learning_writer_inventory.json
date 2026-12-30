@@ -5096,7 +5096,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2668,
+      "line": 2657,
       "verb": "INSERT INTO",
       "table": "predictions",
       "context": "W1",

@@ -13,8 +13,8 @@
   ],
   "table_count": 41,
   "summary": {
-    "static_writes_total": 142,
-    "static_writes_domain_db": 141,
+    "static_writes_total": 143,
+    "static_writes_domain_db": 142,
     "static_files_domain_db": 36,
     "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 5,
@@ -29,10 +29,10 @@
     "insert_select": 9,
     "json_funcs": 23,
     "multi_row_values": 1,
-    "on_conflict": 31,
-    "returning": 4,
+    "on_conflict": 32,
+    "returning": 5,
     "rowid_predicate": 1,
-    "scalar_max_min_ifnull": 4,
+    "scalar_max_min_ifnull": 5,
     "server_clock": 39,
     "with_cte": 2
   },
@@ -537,7 +537,32 @@
     },
     {
       "file": "worker/src/lib/intradayPortfolioRisk.ts",
-      "line": 154,
+      "line": 187,
+      "verb": "INSERT INTO",
+      "table": "paper_intraday_nav_risk_v1",
+      "context": "W1+P",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "returning",
+        "scalar_max_min_ifnull"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/intradayPortfolioRisk.ts",
+      "line": 206,
       "verb": "INSERT INTO",
       "table": "paper_intraday_nav_risk_v1",
       "context": "W1+P",
@@ -1339,7 +1364,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 492,
+      "line": 496,
       "verb": "INSERT INTO",
       "table": "paper_order_sizing_v1",
       "context": "W1+P",
@@ -1362,7 +1387,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3338,
+      "line": 3378,
       "verb": "INSERT INTO",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1387,7 +1412,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3374,
+      "line": 3414,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1410,7 +1435,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3495,
+      "line": 3535,
       "verb": "INSERT INTO",
       "table": "paper_settlements",
       "context": "W1+P",
@@ -1431,7 +1456,7 @@
     },
     {
       "file": "worker/src/lib/paperEntryTasks.ts",
-      "line": 3568,
+      "line": 3608,
       "verb": "INSERT INTO",
       "table": "decision_logs",
       "context": "W1+P",
@@ -1479,7 +1504,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 180,
+      "line": 184,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1502,7 +1527,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 494,
+      "line": 498,
       "verb": "UPDATE",
       "table": "paper_execution_events",
       "context": "W1+P",
@@ -1525,7 +1550,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 543,
+      "line": 547,
       "verb": "UPDATE",
       "table": "paper_execution_events",
       "context": "W1+P",
@@ -1546,30 +1571,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 567,
-      "verb": "UPDATE",
-      "table": "paper_execution_events",
-      "context": "W1+P",
-      "runtimes": [
-        "worker"
-      ],
-      "d1_execution_path": [
-        "worker_binding"
-      ],
-      "writes_domain_db": true,
-      "non_domain_reason": null,
-      "is_retention": false,
-      "retention_reason": null,
-      "sql_features": [
-        "json_funcs"
-      ],
-      "insert_shape": "non_insert",
-      "is_multi_row_insert": false,
-      "omits_rowid_alias_pk": false
-    },
-    {
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 593,
+      "line": 571,
       "verb": "UPDATE",
       "table": "paper_execution_events",
       "context": "W1+P",
@@ -1592,7 +1594,30 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 829,
+      "line": 597,
+      "verb": "UPDATE",
+      "table": "paper_execution_events",
+      "context": "W1+P",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "json_funcs"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "line": 833,
       "verb": "DELETE FROM",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1613,7 +1638,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 831,
+      "line": 835,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1634,7 +1659,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1575,
+      "line": 1682,
       "verb": "DELETE FROM",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1655,7 +1680,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1577,
+      "line": 1684,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1676,7 +1701,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1660,
+      "line": 1767,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1699,7 +1724,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 1667,
+      "line": 1774,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1720,7 +1745,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2262,
+      "line": 2442,
       "verb": "DELETE FROM",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1741,7 +1766,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2263,
+      "line": 2443,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1764,7 +1789,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2270,
+      "line": 2450,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -1785,7 +1810,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2437,
+      "line": 2618,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -1808,7 +1833,7 @@
     },
     {
       "file": "worker/src/lib/paperExitTasks.ts",
-      "line": 2444,
+      "line": 2625,
       "verb": "INSERT INTO",
       "table": "paper_orders",
       "context": "W1+P",
@@ -2296,7 +2321,7 @@
     },
     {
       "file": "worker/src/lib/paperSwingRuntime.ts",
-      "line": 53,
+      "line": 64,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -2317,7 +2342,7 @@
     },
     {
       "file": "worker/src/lib/paperSwingRuntime.ts",
-      "line": 110,
+      "line": 121,
       "verb": "UPDATE",
       "table": "paper_positions",
       "context": "W1+P",
@@ -2338,7 +2363,7 @@
     },
     {
       "file": "worker/src/lib/paperSwingRuntime.ts",
-      "line": 131,
+      "line": 142,
       "verb": "INSERT INTO",
       "table": "exit_shadow_log",
       "context": "W1+P",

@@ -2237,13 +2237,10 @@ export async function refreshDelistingAnnouncements(
     const notices = resolveDelistingNoticeDuplicates(
       response.announcements.map((rawRow) => classifyDelistingAnnouncement(rawRow)).filter((row) => Boolean(row.symbol)),
     )
-    // SA 12/29 (2-case rule): ambiguous delisting+revoke notices NEVER auto-unblock or cancel earlier
-    // delistings; instead they pause auto-sell while latest, keep buy-block active, and remind daily.
-    const latestNoticeDateBySymbol = new Map<string, string>()
+    // SA 12/29 (2-case rule) + SA 12/30 (a): ambiguous delisting+revoke notices NEVER auto-unblock or cancel earlier
+    // delistings; instead they pause auto-sell while latest, keep buy-block active (end_date = NULL), and remind every
+    // trading day while the buy-block remains active (not stopped by passed termination date or unrelated notices).
     for (const row of notices) {
-      if (row.announcementDate && row.announcementDate > (latestNoticeDateBySymbol.get(row.symbol) ?? '')) {
-        latestNoticeDateBySymbol.set(row.symbol, row.announcementDate)
-      }
       if (row.classification === 'confirmed_delisting' && row.announcementDate) {
         confirmed.push(row)
       } else if (row.classification === 'excluded_transfer') {
@@ -2335,7 +2332,8 @@ export async function refreshDelistingAnnouncements(
         marketSegment,
         startDate: row.announcementDate,
         // The block and the auto-sell both end with the listing, so a code that is listed again later is not affected.
-        endDate: row.terminationDate,
+        // SA 12/29 (CR r6 必修 2): an ambiguous delisting+revoke block is NEVER lifted automatically, not even past terminationDate.
+        endDate: row.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON ? null : row.terminationDate,
         source: DELISTING_RESTRICTION_SOURCE,
         sourceDate: row.announcementDate,
         title,
@@ -2344,10 +2342,14 @@ export async function refreshDelistingAnnouncements(
       })
     }
     const latestAmbiguousRevokeDateBySymbol = new Map<string, string>()
+    const latestConfirmedDateBySymbol = new Map<string, string>()
     const hasConfirmedBySymbol = new Set<string>()
     for (const state of postRefreshState.values()) {
       if (state.classification === 'confirmed_delisting') {
         hasConfirmedBySymbol.add(state.symbol)
+        if (state.announcementDate > (latestConfirmedDateBySymbol.get(state.symbol) ?? '')) {
+          latestConfirmedDateBySymbol.set(state.symbol, state.announcementDate)
+        }
       } else if (
         state.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON
         && state.announcementDate > (latestAmbiguousRevokeDateBySymbol.get(state.symbol) ?? '')
@@ -2459,16 +2461,22 @@ export async function refreshDelistingAnnouncements(
           },
         })
       }
+      const emittedAmbiguousRevokeSymbols = new Set<string>()
       for (const row of [...excludedRenames, ...ambiguous]) {
         if (!heldMap.has(row.symbol)) continue
         const isAmbiguousRevoke = row.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON
+        const latestConfirmedDate = latestConfirmedDateBySymbol.get(row.symbol)
+        const latestAmbiguousRevokeDate = latestAmbiguousRevokeDateBySymbol.get(row.symbol)
         if (isAmbiguousRevoke) {
-          // SA 12/29: remind once per trading day until a newer announcement arrives or termination passes.
-          if (row.terminationDate && row.terminationDate < tradeDate) continue
-          const latestDate = latestNoticeDateBySymbol.get(row.symbol)
-          if (latestDate && row.announcementDate && latestDate > row.announcementDate) continue
+          // SA 12/30 (a): remind every trading day while the buy-block remains active — NEVER stop because
+          // terminationDate passed or an unrelated later notice arrived; only stop when a newer confirmed
+          // delisting supersedes the pause and takes over auto-sell notifications.
+          if (latestConfirmedDate && row.announcementDate && latestConfirmedDate > row.announcementDate) continue
+          emittedAmbiguousRevokeSymbols.add(row.symbol)
         }
         const name = heldMap.get(row.symbol)!
+        const confirmedAutoSellUnpaused = hasConfirmedBySymbol.has(row.symbol)
+          && (!latestAmbiguousRevokeDate || (latestConfirmedDate != null && latestConfirmedDate > latestAmbiguousRevokeDate))
         const label = row.classification === 'excluded_rename_or_ticker_change'
           ? '更名／換代號（不自動賣出）'
           : isAmbiguousRevoke
@@ -2478,6 +2486,9 @@ export async function refreshDelistingAnnouncements(
           : isTemporaryDelistingBuyBlockCandidate(row)
             ? '無法確認是否真下市（已暫時擋買、不自動賣出）'
             : '無法確認是否真下市（僅通知、不自動賣出）'
+        const autoSellClause = !isAmbiguousRevoke && confirmedAutoSellUnpaused
+          ? '此則公告不觸發賣出（既有確認下市自動賣出不受影響）'
+          : '系統不會自動賣出'
         await notifyDelistingEventOnce(env, {
           symbol: row.symbol,
           name,
@@ -2485,12 +2496,49 @@ export async function refreshDelistingAnnouncements(
           tradeDate: isAmbiguousRevoke ? tradeDate : (row.announcementDate ?? tradeDate),
           ttlSeconds: isAmbiguousRevoke ? DELISTING_NOTIFY_TTL_SECONDS : DELISTING_ANNOUNCED_NOTIFY_TTL_SECONDS,
           level: isAmbiguousRevoke ? 'warn' : 'info',
-          message: `ℹ️ [下市相關公告提醒] ${name}(${row.symbol}) 歸類為「${label}」，系統不會自動賣出，請人工確認。公告日 ${row.announcementDate ?? '未知'}，主旨：${row.subject.slice(0, 140)}`,
+          message: `ℹ️ [下市相關公告提醒] ${name}(${row.symbol}) 歸類為「${label}」，${autoSellClause}，請人工確認。公告日 ${row.announcementDate ?? '未知'}，主旨：${row.subject.slice(0, 140)}`,
           meta: {
             announcement_date: row.announcementDate,
             termination_date: row.terminationDate,
             classification: row.classification,
             classification_reason: row.classificationReason,
+          },
+        })
+      }
+      // SA 12/30 (a): also remind daily for active ambiguous delisting+revoke blocks preserved in DB
+      // even when the original notice aged out of today's upstream feed.
+      for (const [symbol, latestRevokeDate] of latestAmbiguousRevokeDateBySymbol) {
+        if (!heldMap.has(symbol) || emittedAmbiguousRevokeSymbols.has(symbol)) continue
+        const latestConfirmedDate = latestConfirmedDateBySymbol.get(symbol)
+        if (latestConfirmedDate && latestConfirmedDate > latestRevokeDate) continue
+        const activeKey = `${symbol}:${latestRevokeDate}`
+        const activeState = existingActive.get(activeKey)
+        const name = heldMap.get(symbol)!
+        const label = hasConfirmedBySymbol.has(symbol)
+          ? '下市與撤銷字樣並存、無法判定（維持擋買、已暫停自動賣出，請人工確認）'
+          : '下市與撤銷字樣並存、無法判定（維持擋買、不自動賣出，請人工確認）'
+        let subjectText = activeState?.title ?? ''
+        if (activeState?.lineageJson) {
+          try {
+            const parsed = JSON.parse(activeState.lineageJson) as { subject?: unknown }
+            if (typeof parsed?.subject === 'string' && parsed.subject) subjectText = parsed.subject
+          } catch {
+            // fallback to title
+          }
+        }
+        await notifyDelistingEventOnce(env, {
+          symbol,
+          name,
+          eventType: 'ambiguous_or_excluded',
+          tradeDate,
+          ttlSeconds: DELISTING_NOTIFY_TTL_SECONDS,
+          level: 'warn',
+          message: `ℹ️ [下市相關公告提醒] ${name}(${symbol}) 歸類為「${label}」，系統不會自動賣出，請人工確認。公告日 ${latestRevokeDate}，主旨：${subjectText.slice(0, 140)}`,
+          meta: {
+            announcement_date: latestRevokeDate,
+            termination_date: null,
+            classification: 'ambiguous_notify_only',
+            classification_reason: DELISTING_REVOKE_AMBIGUOUS_REASON,
           },
         })
       }
@@ -2945,3 +2993,46 @@ SELECT symbol
    AND shares > 0
  ORDER BY symbol ASC
 `.trim()
+
+export const HELD_PAPER_POSITION_NAMES_PG_SQL = `
+SELECT symbol, name
+  FROM paper.paper_positions
+ WHERE account_id = $1
+   AND shares > 0
+ ORDER BY symbol ASC
+`.trim()
+
+export const ACTIVE_DELISTING_RESTRICTION_STATES_PG_SQL = `
+SELECT symbol, market_segment, start_date, end_date, source_date, title, source_url, lineage_json
+  FROM market.canonical_trading_restrictions
+ WHERE source = $1
+   AND active = 1
+   AND restriction_type = 'delisting'
+ ORDER BY symbol ASC, source_date ASC
+`.trim()
+
+export const CONFIRMED_DELISTINGS_ALL_PG_SQL = `
+SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
+  FROM market.canonical_trading_restrictions
+ WHERE source = $1
+   AND active = 1
+   AND restriction_type = 'delisting'
+   AND (start_date IS NULL OR start_date <= $2)
+ ORDER BY symbol ASC, source_date ASC
+`.trim()
+
+export function buildConfirmedDelistingsBySymbolsPgSql(symbolCount: number): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 3}`).join(',')
+  return `
+    SELECT symbol, market_segment, start_date, end_date, source, source_date, title, lineage_json
+      FROM market.canonical_trading_restrictions
+     WHERE source = $1
+       AND active = 1
+       AND restriction_type = 'delisting'
+       AND (start_date IS NULL OR start_date <= $2)
+       AND symbol IN (${placeholders})
+     ORDER BY symbol ASC, source_date ASC
+  `.trim()
+}

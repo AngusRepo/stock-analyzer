@@ -486,3 +486,84 @@ test('SA 12/29: notifyDelistingEventOnce error log omits stock ticker symbol', a
   assert.equal(warnings.length, 1)
   assert.equal(warnings[0].includes('9999'), false, `error log must not contain ticker symbol: ${warnings[0]}`)
 })
+
+test('CR r6 必修 1: revoke wording wins over missing/invalid terminationDate, rename wording, and transfer wording (keeping OTC registry & omnibus exceptions)', () => {
+  const revokeCases: Array<{
+    name: string
+    subject: string
+    terminationDate: string | null
+    expectedTerm: string | null
+  }> = [
+    {
+      name: 'normal terminationDate',
+      subject: '公告撤銷台揚（公司代號：2314）終止上市。',
+      terminationDate: '2026-12-21',
+      expectedTerm: '2026-12-21',
+    },
+    {
+      name: 'missing terminationDate',
+      subject: '公告撤銷台揚（公司代號：2314）終止上市。',
+      terminationDate: null,
+      expectedTerm: null,
+    },
+    {
+      name: 'terminationDate earlier than announcementDate',
+      subject: '公告撤銷台揚（公司代號：2314）終止上市。',
+      terminationDate: '2026-11-08',
+      expectedTerm: null,
+    },
+    {
+      name: 'revoke + rename wording',
+      subject: '公告撤銷台揚（公司代號：2314）更名暨終止上市。',
+      terminationDate: '2026-12-21',
+      expectedTerm: '2026-12-21',
+    },
+    {
+      name: 'revoke + transfer wording',
+      subject: '公告撤銷台揚（公司代號：2314）上市轉上櫃及終止上市案。',
+      terminationDate: '2026-12-21',
+      expectedTerm: '2026-12-21',
+    },
+  ]
+
+  for (const tc of revokeCases) {
+    for (const market of ['sii', 'otc'] as const) {
+      const res = classifyDelistingAnnouncement({
+        symbol: '2314',
+        market,
+        announcementDate: '2026-11-10',
+        terminationDate: tc.terminationDate,
+        subject: tc.subject,
+      })
+      assert.equal(res.classification, 'ambiguous_notify_only', `${tc.name} (${market})`)
+      assert.equal(res.classificationReason, DELISTING_REVOKE_AMBIGUOUS_REASON, `${tc.name} (${market})`)
+      assert.equal(res.terminationDate, tc.expectedTerm, `${tc.name} (${market}) terminationDate`)
+      assert.equal(isTemporaryDelistingBuyBlockCandidate(res), true, `${tc.name} (${market}) must buy-block`)
+    }
+  }
+
+  // Exception 1: confirmed OTC -> TWSE transfer registry still wins
+  const otcTransfer = classifyDelistingAnnouncement(
+    {
+      symbol: '6488',
+      market: 'otc',
+      announcementDate: '2026-11-10',
+      terminationDate: '2026-12-21',
+      subject: '公告撤銷環球晶圓（股票代號：6488）原終止櫃檯買賣作業。',
+    },
+    new Map([['6488', ['2026-12-21']]]),
+  )
+  assert.equal(otcTransfer.classification, 'excluded_transfer')
+  assert.equal(otcTransfer.classificationReason, 'otc_to_twse_transfer_registry')
+
+  // Exception 2: omnibus notice where another symbol is delisting/revoked
+  const omnibus = classifyDelistingAnnouncement({
+    symbol: '2314',
+    market: 'sii',
+    announcementDate: '2026-11-10',
+    terminationDate: '2026-12-21',
+    subject: '公告甲公司（公司代號：2314）變更交易方法；另撤銷乙公司（公司代號：5678）終止上市。',
+  })
+  assert.equal(omnibus.classification, 'ambiguous_notify_only')
+  assert.equal(omnibus.classificationReason, 'omnibus_notice_symbol_clause_not_delisting')
+})

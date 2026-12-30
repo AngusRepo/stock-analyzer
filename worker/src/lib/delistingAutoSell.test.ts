@@ -1316,11 +1316,16 @@ test('SA 12/29 (2-case rule + CR r5 必修 3 & 4): ambiguous delisting+revoke ke
     } finally { hPrior.close() }
   }
 
-  // Part C (必修 4): Past termination date stops daily ambiguous reminder (on termination date still reminds; after stops)
+  // Part C (CR r6 必修 2 + SA 12/30 (a)): Ambiguous delisting+revoke stores end_date=NULL so buy-block NEVER
+  // auto-lifts after terminationDate passes, AND daily reminders keep firing every trading day even past
+  // terminationDate or after an unrelated later notice (until manually cleared or superseded by a newer confirmed delisting).
   const hTerm = createDelistingHarness('2026-11-11', '18:15:00')
   try {
     hTerm.seedPosition('2314', '台揚', 2000, 20)
-    const rows = [
+    hTerm.seedFreshOfficial('2026-11-11')
+    hTerm.seedFreshOfficial('2026-11-12')
+    hTerm.seedFreshOfficial('2026-11-13')
+    let rows: any[] = [
       notice('2314', 'sii', '公告台揚（公司代號：2314）終止上市案，經股東臨時會決議取消。', {
         announcement_date: '2026-11-10',
         termination_date: '2026-11-11',
@@ -1332,13 +1337,139 @@ test('SA 12/29 (2-case rule + CR r5 必修 3 & 4): ambiguous delisting+revoke ke
     assert.equal(
       onTermDay.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length,
       1,
-      'daily reminder must still fire on terminationDate itself',
+      'daily reminder must fire on terminationDate itself',
     )
+    const storedRow = hTerm.sqls.market.prepare(
+      "SELECT end_date, active FROM canonical_trading_restrictions WHERE symbol='2314' AND source='finlab.delisting_announcements'",
+    ).get() as { end_date: string | null; active: number } | undefined
+    assert.equal(storedRow?.active, 1)
+    assert.equal(storedRow?.end_date, null, 'CR r6 必修 2: ambiguous revoke end_date must be NULL (never auto-lifts)')
+
+    // Day after terminationDate: buy-block MUST remain active AND daily reminder MUST continue!
     const afterTermDay = await withPaperExecutionScope(hTerm.ports, () => refreshDelistingAnnouncements(hTerm.env, '2026-11-12'))
     assert.equal(
       afterTermDay.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length,
-      0,
-      'daily reminder must stop once tradeDate is past terminationDate',
+      1,
+      'SA (a): daily reminder must continue past terminationDate while buy-block is active',
     )
+    const bucketsAfterTerm = await withPaperExecutionScope(
+      hTerm.ports,
+      () => loadTradingRestrictionBuckets(hTerm.env, '2026-11-12', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsAfterTerm.result.hardBlockedSymbols.has('2314'), true, 'CR r6 必修 2: buy-block must remain active past terminationDate')
+
+    // Later unrelated notice arrives (恢復普通交易): buy-block and daily reminder MUST NOT stop!
+    rows = [
+      ...rows,
+      notice('2314', 'sii', '台揚（公司代號：2314）恢復普通交易。', {
+        announcement_date: '2026-11-13',
+        termination_date: '2026-12-21',
+      }),
+    ]
+    const afterUnrelated = await withPaperExecutionScope(hTerm.ports, () => refreshDelistingAnnouncements(hTerm.env, '2026-11-13'))
+    assert.equal(
+      afterUnrelated.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length,
+      1,
+      'SA (a): unrelated later notice must NOT stop daily ambiguous reminder',
+    )
+    const bucketsAfterUnrelated = await withPaperExecutionScope(
+      hTerm.ports,
+      () => loadTradingRestrictionBuckets(hTerm.env, '2026-11-13', { refreshOfficialIfStale: false }),
+    )
+    assert.equal(bucketsAfterUnrelated.result.hardBlockedSymbols.has('2314'), true, 'buy-block must remain active after unrelated notice')
   } finally { hTerm.close() }
+})
+
+test('CR r6 必修 1 & 2 end-to-end: all 5 revoke variants pause auto-sell, keep buy-block, and remind daily', async () => {
+  const variants: Array<{ name: string; subject: string; termination_date: string | null }> = [
+    { name: 'normal term', subject: '公告撤銷台揚（公司代號：2314）終止上市。', termination_date: '2026-12-21' },
+    { name: 'missing term', subject: '公告撤銷台揚（公司代號：2314）終止上市。', termination_date: null },
+    { name: 'term < ann', subject: '公告撤銷台揚（公司代號：2314）終止上市。', termination_date: '2026-11-08' },
+    { name: 'revoke + rename', subject: '公告撤銷台揚（公司代號：2314）更名暨終止上市。', termination_date: '2026-12-21' },
+    { name: 'revoke + transfer', subject: '公告撤銷台揚（公司代號：2314）上市轉上櫃及終止上市案。', termination_date: '2026-12-21' },
+  ]
+  for (const v of variants) {
+    const h = createDelistingHarness('2026-11-09', '18:15:00')
+    try {
+      h.seedPosition('2314', '台揚', 2000, 20)
+      h.seedFreshOfficial('2026-11-11')
+      let feed: any[] = [
+        notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-05', termination_date: '2026-12-21' }),
+      ]
+      h.ports.fetchFrozen = async (input: any) =>
+        String(input).includes('/finlab/')
+          ? Response.json({ announcements: feed })
+          : booksPort(h, { '2314': 20 })()
+      await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-09'))
+
+      feed = [
+        notice('2314', 'sii', v.subject, { announcement_date: '2026-11-10', termination_date: v.termination_date }),
+        ...feed,
+      ]
+      h.ports.nowMs = Date.parse('2026-11-10T18:15:00+08:00')
+      const rRev = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+      assert.equal(
+        rRev.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length,
+        1,
+        `${v.name}: must emit ambiguous revoke warning`,
+      )
+
+      h.ports.nowMs = Date.parse('2026-11-11T09:05:00+08:00')
+      await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
+      assert.equal(sharesOf(h, '2314'), 2000, `${v.name}: must NOT auto-sell held shares`)
+
+      const b = await withPaperExecutionScope(
+        h.ports,
+        () => loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }),
+      )
+      assert.equal(b.result.hardBlockedSymbols.has('2314'), true, `${v.name}: must keep buy-block active`)
+    } finally { h.close() }
+  }
+})
+
+test('CR r6 mutation guard: deactivating one OTC pending row preserves all other active delisting rows AND their end_date', async () => {
+  const h = createDelistingHarness('2026-11-10', '18:15:00')
+  try {
+    const otcSubj = '公告環球晶圓（股票代號：6488）自115年12月21日起終止櫃檯買賣。'
+    let feed: any[] = [
+      notice('6488', 'otc', otcSubj, { announcement_date: '2026-11-10', termination_date: '2026-12-21' }),
+      notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-05', termination_date: '2026-12-21' }),
+      notice('2330', 'sii', '公告撤銷（公司代號：2330）終止上市。', { announcement_date: '2026-11-06', termination_date: '2026-12-15' }),
+    ]
+    h.ports.fetchFrozen = async () => Response.json({ announcements: feed })
+    // Also seed a historical delisting row with an explicit earlier end_date + an unrelated official halt row
+    h.seedDelistingRow('5371', '2025-01-02', '2025-02-02')
+    h.sqls.market.prepare(
+      "UPDATE canonical_trading_restrictions SET end_date = '2025-02-02' WHERE symbol = '5371'",
+    ).run()
+    h.sqls.market.prepare(
+      "INSERT INTO canonical_trading_restrictions(symbol,restriction_type,market_segment,start_date,end_date,source,source_date,title,source_url,lineage_json,active) VALUES('0050','halted','LISTED','2026-11-01',NULL,'official.twse_halt','2026-11-01','t','u','{}',1)",
+    ).run()
+
+    await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+
+    // Now resolve 6488 as excluded_transfer while omitting 2314/2330/5371 from today's feed
+    feed = [
+      notice('6488', 'otc', otcSubj, {
+        announcement_date: '2026-11-10',
+        termination_date: '2026-12-21',
+        classification: 'excluded_transfer',
+      }),
+    ]
+    await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
+
+    const rows = h.sqls.market.prepare(
+      'SELECT symbol, end_date, active, source FROM canonical_trading_restrictions ORDER BY symbol',
+    ).all() as Array<{ symbol: string; end_date: string | null; active: number; source: string }>
+    const bySym = new Map(rows.map((r) => [r.symbol, r]))
+
+    assert.equal(bySym.get('6488')?.active, 0, 'resolved OTC transfer must be deactivated')
+    assert.equal(bySym.get('2314')?.active, 1, 'confirmed delisting row must be rewritten and kept active')
+    assert.equal(bySym.get('2314')?.end_date, '2026-12-21', 'confirmed delisting row must preserve its exact end_date')
+    assert.equal(bySym.get('2330')?.active, 1, 'ambiguous revoke row must be rewritten and kept active')
+    assert.equal(bySym.get('2330')?.end_date, null, 'ambiguous revoke row must preserve end_date=NULL')
+    assert.equal(bySym.get('5371')?.active, 1, 'historical delisting row must be rewritten and kept active')
+    assert.equal(bySym.get('5371')?.end_date, '2025-02-02', 'historical delisting row must preserve its exact end_date')
+    assert.equal(bySym.get('0050')?.active, 1, 'non-delisting official halt row must remain untouched')
+  } finally { h.close() }
 })

@@ -382,3 +382,50 @@ def test_normalize_dedup_key_preserves_distinct_classification_reasons_same_day(
     )
     reasons = {row["classification_reason"] for row in payload["announcements"]}
     assert reasons == {"subject_missing_delisting_phrase", DELISTING_REVOKE_AMBIGUOUS_REASON}
+
+
+@pytest.mark.parametrize(
+    "subject,term_date,expected_term",
+    [
+        ("公告撤銷台揚（公司代號：2314）終止上市。", "2026-12-21", "2026-12-21"),
+        ("公告撤銷台揚（公司代號：2314）終止上市。", None, None),
+        ("公告撤銷台揚（公司代號：2314）終止上市。", "2026-11-08", None),
+        ("公告撤銷台揚（公司代號：2314）更名暨終止上市。", "2026-12-21", "2026-12-21"),
+        ("公告撤銷台揚（公司代號：2314）上市轉上櫃及終止上市案。", "2026-12-21", "2026-12-21"),
+    ],
+)
+def test_cr_r6_revoke_wins_over_missing_date_rename_and_transfer(subject, term_date, expected_term):
+    for market in ("sii", "otc"):
+        res = classify_delisting_announcement(
+            symbol="2314",
+            market=market,
+            announcement_date="2026-11-10",
+            termination_date=term_date,
+            subject=subject,
+        )
+        assert res.classification == "ambiguous_notify_only", f"{market}: {subject}"
+        assert res.classification_reason == DELISTING_REVOKE_AMBIGUOUS_REASON, f"{market}: {subject}"
+        assert res.termination_date == expected_term, f"{market}: {subject}"
+
+
+def test_cr_r6_revoke_keeps_otc_registry_and_omnibus_exceptions():
+    otc_transfer = classify_delisting_announcement(
+        symbol="6488",
+        market="otc",
+        announcement_date="2026-11-10",
+        termination_date="2026-12-21",
+        subject="公告撤銷環球晶圓（股票代號：6488）原終止櫃檯買賣作業。",
+        otc_transfer_dates={"6488": ["2026-12-21"]},
+    )
+    assert otc_transfer.classification == "excluded_transfer"
+    assert otc_transfer.classification_reason == "otc_to_twse_transfer_registry"
+
+    omnibus = classify_delisting_announcement(
+        symbol="2314",
+        market="sii",
+        announcement_date="2026-11-10",
+        termination_date="2026-12-21",
+        subject="公告甲公司（公司代號：2314）變更交易方法；另撤銷乙公司（公司代號：5678）終止上市。",
+    )
+    assert omnibus.classification == "ambiguous_notify_only"
+    assert omnibus.classification_reason == "omnibus_notice_symbol_clause_not_delisting"

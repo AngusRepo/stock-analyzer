@@ -198,7 +198,16 @@ def classify_delisting_announcement(
             source_dataset=source_dataset,
         )
 
-    if not ann_date or not term_date or term_date < ann_date:
+    # SA 12/29 (2-case rule): delisting wording + any revoke word (whitespace ignored) is always ambiguous.
+    # A withdrawal notice may carry no usable termination date or also mention a rename/market move, so this wins
+    # over date-validity, subject transfer, and rename checks (keeping OTC transfer registry and omnibus exceptions).
+    revoke_ambiguous = bool(
+        DELISTING_AFFIRMATIVE_RE.search(subj)
+        and DELISTING_REVOKE_VERB_RE.search(re.sub(r"[\s\u3000]+", "", subj))
+        and not _omnibus_symbol_clause_lacks_delisting(sym, subj)
+    )
+    dates_valid = bool(ann_date and term_date and term_date >= ann_date)
+    if not ann_date or (not dates_valid and not revoke_ambiguous):
         return ClassifiedDelistingAnnouncement(
             symbol=sym,
             market=mkt,
@@ -211,7 +220,7 @@ def classify_delisting_announcement(
         )
 
     # Rule 1a: OTC -> TWSE transfer cross-check from FinLab delisted_companies_otc (下櫃轉上市 == 'Y').
-    if otc_transfer_dates and sym in otc_transfer_dates:
+    if term_date and otc_transfer_dates and sym in otc_transfer_dates:
         for transfer_date in otc_transfer_dates[sym]:
             norm_tr = normalize_iso_date(transfer_date)
             if norm_tr and _days_between(norm_tr, term_date) <= OTC_TRANSFER_WINDOW_DAYS:
@@ -225,6 +234,18 @@ def classify_delisting_announcement(
                     classification_reason="otc_to_twse_transfer_registry",
                     source_dataset=source_dataset,
                 )
+
+    if revoke_ambiguous:
+        return ClassifiedDelistingAnnouncement(
+            symbol=sym,
+            market=mkt,
+            announcement_date=ann_date,
+            termination_date=term_date if dates_valid else None,
+            subject=subj,
+            classification="ambiguous_notify_only",
+            classification_reason=DELISTING_REVOKE_AMBIGUOUS_REASON,
+            source_dataset=source_dataset,
+        )
 
     if not subj:
         return ClassifiedDelistingAnnouncement(
@@ -287,21 +308,6 @@ def classify_delisting_announcement(
             subject=subj,
             classification="ambiguous_notify_only",
             classification_reason="omnibus_notice_symbol_clause_not_delisting",
-            source_dataset=source_dataset,
-        )
-
-    # Rule 3b2 (SA 12/29 2-case rule): strip all ASCII and fullwidth whitespace before checking revoke words.
-    # Any co-occurrence of delisting wording + revoke wording -> keep buy-block, pause auto-sell, notify daily.
-    subj_no_spaces = re.sub(r"[\s\u3000]+", "", subj)
-    if DELISTING_REVOKE_VERB_RE.search(subj_no_spaces):
-        return ClassifiedDelistingAnnouncement(
-            symbol=sym,
-            market=mkt,
-            announcement_date=ann_date,
-            termination_date=term_date,
-            subject=subj,
-            classification="ambiguous_notify_only",
-            classification_reason=DELISTING_REVOKE_AMBIGUOUS_REASON,
             source_dataset=source_dataset,
         )
 

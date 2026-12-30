@@ -194,7 +194,14 @@ export function classifyDelistingAnnouncement(
     }
   }
 
-  if (!announcementDate || !terminationDate || terminationDate < announcementDate) {
+  // SA 12/29 (2-case rule): delisting wording + any revoke word (whitespace ignored) is always ambiguous
+  // (keep buy-block, pause auto-sell, remind daily). A withdrawal notice may carry no usable termination date or also
+  // mention a rename/market move, so this must win over those checks; otherwise an earlier confirmed notice still sells.
+  const revokeAmbiguous = DELISTING_AFFIRMATIVE_RE.test(subject)
+    && DELISTING_REVOKE_VERB_RE.test(subject.replace(/[\s\u3000]+/g, ''))
+    && !omnibusSymbolClauseLacksDelisting(symbol, subject)
+  const datesValid = Boolean(announcementDate && terminationDate && terminationDate >= announcementDate)
+  if (!announcementDate || (!datesValid && !revokeAmbiguous)) {
     return {
       symbol,
       market,
@@ -208,7 +215,10 @@ export function classifyDelistingAnnouncement(
   }
 
   // Honor upstream transfer cross-check if already flagged by Controller's FinLab OTC registry.
-  if (String(input.classification ?? '') === 'excluded_transfer') {
+  if (
+    String(input.classification ?? '') === 'excluded_transfer'
+    && String(input.classification_reason ?? (input as { classificationReason?: unknown }).classificationReason ?? '') !== 'subject_market_transfer'
+  ) {
     return {
       symbol,
       market,
@@ -222,7 +232,7 @@ export function classifyDelistingAnnouncement(
   }
 
   const transferDates = otcTransferDates?.get(symbol)
-  if (transferDates && transferDates.some((d) => {
+  if (transferDates && terminationDate && transferDates.some((d) => {
     const norm = normalizeIsoDate(d)
     return norm != null && daysBetweenIso(norm, terminationDate) <= OTC_TRANSFER_WINDOW_DAYS
   })) {
@@ -234,6 +244,19 @@ export function classifyDelistingAnnouncement(
       subject,
       classification: 'excluded_transfer',
       classificationReason: 'otc_to_twse_transfer_registry',
+      sourceDataset,
+    }
+  }
+
+  if (revokeAmbiguous) {
+    return {
+      symbol,
+      market,
+      announcementDate,
+      terminationDate: datesValid ? terminationDate : null,
+      subject,
+      classification: 'ambiguous_notify_only',
+      classificationReason: DELISTING_REVOKE_AMBIGUOUS_REASON,
       sourceDataset,
     }
   }
@@ -299,23 +322,6 @@ export function classifyDelistingAnnouncement(
       subject,
       classification: 'ambiguous_notify_only',
       classificationReason: 'omnibus_notice_symbol_clause_not_delisting',
-      sourceDataset,
-    }
-  }
-
-  // SA 12/29 (2-case rule): strip all ASCII and fullwidth whitespace before checking revoke words.
-  // Any co-occurrence of delisting wording + revoke wording -> ambiguous_notify_only
-  // (keep buy-block, pause auto-sell, remind daily; never auto-unblock).
-  const subjectNoSpaces = subject.replace(/[\s\u3000]+/g, '')
-  if (DELISTING_REVOKE_VERB_RE.test(subjectNoSpaces)) {
-    return {
-      symbol,
-      market,
-      announcementDate,
-      terminationDate,
-      subject,
-      classification: 'ambiguous_notify_only',
-      classificationReason: DELISTING_REVOKE_AMBIGUOUS_REASON,
       sourceDataset,
     }
   }

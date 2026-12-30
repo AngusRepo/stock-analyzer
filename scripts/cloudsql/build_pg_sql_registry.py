@@ -921,6 +921,13 @@ NON_ADAPTER_PG_NATIVE_VARIANTS: frozenset[str] = frozenset({
     # real `retentionExactRows` queries without synthetic `archiveScan` are registered under their base keys.
     "multi_domain:read:7e660e637a6eaf9a:archive_scan",
     "multi_domain:read:72219b82333d7394:archive_scan",
+    # PR #965: the PG side is one atomic DELETE + receipt statement, the D1 side is only the receipt INSERT.
+    # It must run through the native release plan, never through the 1:1 D1 text lookup; the D1 key stays missing.
+    "multi_domain:write:7e3f6e3a8141ef7a:learning",
+    "multi_domain:write:7e3f6e3a8141ef7a:market",
+    "multi_domain:write:7e3f6e3a8141ef7a:ops",
+    "multi_domain:write:7e3f6e3a8141ef7a:paper",
+    "multi_domain:write:7e3f6e3a8141ef7a:research",
 })
 
 # Catalog entries that wrap an exported CTE fragment in a synthetic parity-test `SELECT` query.

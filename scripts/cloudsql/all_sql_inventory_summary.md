@@ -2,10 +2,10 @@
 
 - Schema version: `stockvision-cloudsql-p0-all-sql-inventory-v2`
 - Spec: `output/cloudsql-pg-native-cutover-20261225/SPEC.md`
-- Total statements (deduplicated per statement, line-number-independent): **3374** (Reads: **2407**, Writes: **967**, Files: **559**)
-- Machine-translatable (`yes`): **2377** (70.5%)
+- Total statements (deduplicated per statement, line-number-independent): **3375** (Reads: **2408**, Writes: **967**, Files: **559**)
+- Machine-translatable (`yes`): **2378** (70.5%)
 - Manual PG rewrite (`no`): **997**
-- PG-native migrated & parity-verified (catalog-matched): **84** (offline tool exempt: **1**, local sqlite exempt: **17**, design change required: **1**, pending: **3271**)
+- PG-native migrated & parity-verified (catalog-matched): **84** (offline tool exempt: **1**, local sqlite exempt: **17**, design change required: **1**, pending: **3272**)
 - Allowlisted non-domain SQL (explicit rationale): **33**
 - Unclassified: **0**
 
@@ -17,7 +17,7 @@
 | `market` | 473 | 106 | 579 | 151 | 391 | 188 | 67.5% | 0 | 579 | 14 |
 | `ops` | 411 | 326 | 737 | 182 | 572 | 165 | 77.6% | 0 | 737 | 48 |
 | `core` | 186 | 51 | 237 | 101 | 158 | 79 | 66.7% | 0 | 236 | 2 |
-| `paper` | 320 | 133 | 453 | 115 | 389 | 64 | 85.9% | 0 | 444 | 26 |
+| `paper` | 321 | 133 | 454 | 115 | 390 | 64 | 85.9% | 0 | 445 | 26 |
 | `research` | 32 | 19 | 51 | 15 | 41 | 10 | 80.4% | 50 | 0 | 2 |
 | `execution` | 18 | 15 | 33 | 6 | 28 | 5 | 84.8% | 33 | 0 | 2 |
 | `multi_domain` | 71 | 19 | 90 | 35 | 0 | 90 | 0.0% | 0 | 86 | 4 |
@@ -27,8 +27,8 @@
 
 | Reason | Count |
 |---|---:|
-| `dynamic_sql_template` | 739 |
-| `sqlite_system_meta` | 65 |
+| `dynamic_sql_template` | 738 |
+| `sqlite_system_meta` | 66 |
 | `table_valued_function_manual_rewrite:json_each` | 31 |
 | `function_not_whitelisted` | 23 |
 | `multi_domain_shared_sql` | 17 |

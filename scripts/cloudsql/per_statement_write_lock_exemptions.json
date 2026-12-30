@@ -1,60 +1,20 @@
 {
   "spec_ref": "stockvision-board#1028",
   "exemptions": {
-    "core:write:13f96ef079cfa7f8": {
-      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
-    },
-    "core:write:28317979392fb3f6": {
-      "where": "ml-controller/services/screener_core_replay.py replay_core_upsert",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
-    },
-    "core:write:2c082f876e6efddc": {
-      "where": "ml-controller/services/screener_core_replay.py replay_core_upsert",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
-    },
     "core:write:3a11cf991e375c5d": {
       "where": "worker/src/lib/screenerSeedQuality.ts buildScreenerSeedPruneSql",
       "owner": "card #1034",
       "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
-    },
-    "core:write:40a6206e1bf56499": {
-      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
     },
     "core:write:66c632a512b8484b": {
       "where": "worker/src/lib/finlabTaxonomy.ts syncFinLabIndustryProjection",
       "owner": "card #1034",
       "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
     },
-    "core:write:7b782ffdbbe57685": {
-      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
-    },
     "core:write:930b9046e7a07090": {
       "where": "worker/src/lib/screenerSeedQuality.ts buildScreenerSeedPruneSql",
       "owner": "card #1034",
       "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
-    },
-    "core:write:c6d04793923d2c7e": {
-      "where": "worker/src/routes/other.ts route:DELETE /:id",
-      "owner": "card #1034",
-      "reason": "alerts DELETE /:id 沒拿 core:alert_rules:user:<userId>"
-    },
-    "core:write:c7a04186339eb9fe": {
-      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
-    },
-    "core:write:df92868df30af596": {
-      "where": "ml-controller/services/screener_core_replay.py replay_core_upsert",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
     },
     "learning:write:003e06b80e812e66": {
       "where": "worker/src/lib/selectionReferenceEvidence.ts persistSelectionEvidenceV4",
@@ -231,11 +191,6 @@
       "owner": "learning 切換前",
       "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
     },
-    "learning:write:8c08320ccec49e88": {
-      "where": "worker/src/routes/other.ts route:POST /predict/:stockId",
-      "owner": "learning 切換前",
-      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
-    },
     "learning:write:8e51704bc531ac54": {
       "where": "worker/src/lib/strategyMetricSnapshots.ts publishMetricSnapshot",
       "owner": "learning 切換前",
@@ -308,11 +263,6 @@
     },
     "learning:write:c397e6f87baceb0f": {
       "where": "worker/src/lib/selectionReferenceEvidence.ts replaceSelectionEvidenceV4ForRelabel",
-      "owner": "learning 切換前",
-      "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
-    },
-    "learning:write:cd0d4523fbbf3a72": {
-      "where": "ml-controller/services/allocator_ev_feature_snapshot_backfill.py _snapshot_publish_statements",
       "owner": "learning 切換前",
       "reason": "1/11 前維持雙寫、讀 D1；切 PG 前要補鎖"
     },
@@ -401,11 +351,6 @@
       "owner": "card #1034",
       "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
     },
-    "multi_domain:write:ee7ea6e0343c5085": {
-      "where": "worker/src/lib/auditJsonArchive.ts scrubArchivedRows",
-      "owner": "card #1034",
-      "reason": "sqlite_sequence 只存在於 SQLite"
-    },
     "ops:write:12b6390a1dc9d941": {
       "where": "worker/src/lib/schedulerExecutionTickets.ts admitSchedulerChildTicket",
       "owner": "card #1034",
@@ -416,263 +361,23 @@
       "owner": "card #1034",
       "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
     },
-    "ops:write:b0b9a4d49c226866": {
-      "where": "worker/src/lib/pipelineStageLease.ts closePipelineExecutionChildRows",
-      "owner": "card #1034",
-      "reason": "跨列 EXISTS 更新沒包交易"
-    },
     "ops:write:e1244a287b543bd5": {
       "where": "worker/src/lib/marketScreener.ts writeScreenerFunnel",
       "owner": "card #1034",
       "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
-    },
-    "paper:write:0143b11648d6b8dc": {
-      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:032f8ad4e87f3ed0": {
-      "where": "worker/src/lib/paperOrderIntent.ts completePaperBuyIntent",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
     },
     "paper:write:04fc4017e3aabc73": {
       "where": "worker/src/lib/premarketSinglePlan.ts finalizeSinglePlan",
       "owner": "card #1034",
       "reason": "CR r1 修好檢查器後才看到，尚未判斷要補鎖還是登記為單句寫入"
     },
-    "paper:write:1207c7aa7195ca5f": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:152e613706df94d7": {
-      "where": "worker/src/lib/paperSwingRuntime.ts swingExitEvaluator",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:1b7ed79bf7309f51": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:36df8140d362db37": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:40a9a78adf8ebc1c": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:4458fe8c8c56592f": {
-      "where": "worker/src/lib/pendingBuyStore.ts replacePendingBuyState",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:4809a34f0543e1b4": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:54313efed5b3c38f": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:565af2fecf2e0475": {
-      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:59a6f7dc6b3b1b60": {
-      "where": "worker/src/lib/paperWorkerTasks.ts executeRescoreSell",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:5a770f9a6327d17b": {
-      "where": "worker/src/lib/paperWorkerTasks.ts executeRescoreSell",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:7061f47bb6711b43": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:748c593fa45f760c": {
-      "where": "ml-controller/services/native_paper_state.py prepare_native_state",
-      "owner": "不適用",
-      "reason": "寫的是記憶體或暫存 SQLite，不會連 PG"
-    },
-    "paper:write:74c5569aa500743a": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:7749572fa0598484": {
-      "where": "worker/src/lib/intradayPortfolioRisk.ts checkP9IntradayDrawdown",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:84bb4f3e09ba2378": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:8519548be413a32b": {
-      "where": "worker/src/lib/paperOrderIntent.ts acquirePaperBuyIntent",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:891104829488e2ae": {
-      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:8b4df942fcd801d9": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:92cbc29ae74620d3": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:92fbb1acbc44cb43": {
-      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:93fb7bc66667afea": {
-      "where": "worker/src/lib/l4Replan.ts requestL4Replan",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:983feeda8deaf3dd": {
-      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:9edfb6e4be23e919": {
-      "where": "worker/src/lib/p5Recovery.ts applyP5Recovery",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:9f0d91306c59af14": {
-      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:a089dcef17638656": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts defaultCommitDualHeadSwap",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:a8ac79b5c887ec6c": {
-      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:adb02b0d70c0d02c": {
-      "where": "worker/src/lib/paperOrderIntent.ts acquirePaperBuyIntent",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:b0f8a7299ca2a146": {
-      "where": "worker/src/lib/paperSettlementTasks.ts settlePaperT2",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:b8ab38fda4abf3ba": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:b96c6ce2e4738135": {
-      "where": "worker/src/lib/paperWorkerTasks.ts runDailySnapshot",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:bc88256c7c426480": {
-      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:bfca10aad15d8921": {
-      "where": "worker/src/lib/paperWorkerTasks.ts executeRescoreSell",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:c17a5ca51dc1c870": {
-      "where": "worker/src/lib/paperSettlementTasks.ts settlePaperT2",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:c35ff33bf50a877e": {
-      "where": "worker/src/lib/paperSwingRuntime.ts swingExitEvaluator",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
     "paper:write:c3994fec621b8215": {
       "where": "worker/src/lib/paperOrderIntent.ts l4BuySettlementStatements",
       "owner": "card #1009",
       "reason": "Paper 交易路徑尚未接鎖"
     },
-    "paper:write:ceb3f1ea28e245a7": {
-      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:d34d1caa799b3a91": {
-      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:d78ca8555231d69f": {
-      "where": "worker/src/lib/paperCorporateActions.ts processPaperCorporateActions",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:d86fcf89f8120a43": {
-      "where": "worker/src/lib/pendingBuyStore.ts replacePendingBuyState",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:dabf0b440c9c5bc7": {
-      "where": "worker/src/lib/paperDailyPlan.ts persistDailyReview",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:dcda8b04e680ea24": {
-      "where": "worker/src/lib/pendingBuyStore.ts replacePendingBuyState",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:de4a89c9a15f6085": {
-      "where": "worker/src/lib/intradayPortfolioRisk.ts readOrAdoptP9",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
     "paper:write:e20e4b350109d9bb": {
       "where": "worker/src/lib/paperOrderIntent.ts l4BuySettlementStatements",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:e9a0e5db7504b5b5": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:e9cda3f3130ac9a4": {
-      "where": "worker/src/lib/l4Replan.ts flushL4ReplansOwned",
-      "owner": "card #1009",
-      "reason": "Paper 交易路徑尚未接鎖"
-    },
-    "paper:write:ff1672189d224311": {
-      "where": "worker/src/lib/premarketInfraHaltRebuild.ts rollbackDualHeadAndPending",
       "owner": "card #1009",
       "reason": "Paper 交易路徑尚未接鎖"
     }

@@ -93,13 +93,13 @@
       "ml-controller/services/broker_execution_repository.py",
       "ml-controller/services/d1_domain_client.py"
     ],
-    "packaged_python_files_count": 20,
+    "packaged_python_files_count": 22,
     "paper_isolation_evidence": "All 20 packaged Python files in Dockerfile.execution-gateway inspected; only broker_execution_repository.py executes SQL (3 tables in execution schema). finlab_execution_adapter.py explicitly documents never writing paper-trade lifecycle rows; shadow/live services validate HMAC-signed packets without querying paper DB.",
     "paper_tables_accessed": []
   },
-  "inventory_sha256": "29c11d65b12992331ff0424a9fa0402976f7ad4d68775765fb53d19b4a1baaa6",
+  "inventory_sha256": "5ea1b7e9d615b72bac1dad091c17b813cd681a099dc4032a6a40e04195f71f7b",
   "inventory_source": "scripts/cloudsql/all_sql_inventory.json",
-  "inventory_statement_count": 3374,
+  "inventory_statement_count": 3375,
   "roles": {
     "sv_controller": {
       "allowed_schemas": [
@@ -148,6 +148,14 @@
             ],
             "source_file_count": 20
           },
+          "data_domain_cutover_probe_canary": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
           "market_risk": {
             "object_type": "table",
             "privileges": [
@@ -195,6 +203,14 @@
             "source_file_count": 1
           },
           "broker_execution_legs": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "data_domain_cutover_probe_canary": {
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -548,7 +564,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "dataset_snapshots": {
             "object_type": "table",
@@ -2291,6 +2307,14 @@
             ],
             "source_file_count": 2
           },
+          "data_domain_cutover_probe_canary": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
           "external_evidence_items": {
             "object_type": "table",
             "privileges": [
@@ -2722,6 +2746,14 @@
             "source_file_count": 1
           },
           "data_domain_backfill_cursors": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "data_domain_cutover_probe_canary": {
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -3171,7 +3203,15 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 4
+            "source_file_count": 5
+          },
+          "data_domain_cutover_probe_canary": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
           },
           "decision_logs": {
             "object_type": "table",
@@ -3179,7 +3219,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 3
           },
           "exit_shadow_log": {
             "object_type": "table",
@@ -3190,7 +3230,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 2
+            "source_file_count": 3
           },
           "l4_policy_account_rewards_v1": {
             "object_type": "table",
@@ -3210,7 +3250,7 @@
             "sequence_columns": [
               "account_id"
             ],
-            "source_file_count": 5
+            "source_file_count": 7
           },
           "l4_portfolio_plans_v1": {
             "object_type": "table",
@@ -3240,6 +3280,30 @@
             "sequence_columns": [],
             "source_file_count": 5
           },
+          "paper_atr_once_v1": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_challenger_candidates": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_challenger_daily_metrics": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
           "paper_corporate_entitlements_v1": {
             "object_type": "table",
             "privileges": [
@@ -3262,7 +3326,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "paper_daily_plan_reviews_v1": {
             "object_type": "table",
@@ -3270,7 +3334,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "paper_daily_snapshots": {
             "object_type": "table",
@@ -3289,7 +3353,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "paper_execution_events": {
             "object_type": "table",
@@ -3302,7 +3366,39 @@
             ],
             "source_file_count": 8
           },
+          "paper_exit_intents": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
           "paper_intraday_nav_risk_v1": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_kelly_calibration_artifacts_v1": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_kelly_calibration_head_v1": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_kelly_calibration_runs_v1": {
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -3320,6 +3416,14 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
+            "source_file_count": 2
+          },
+          "paper_order_intents": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
             "source_file_count": 1
           },
           "paper_orders": {
@@ -3353,7 +3457,32 @@
               "SELECT"
             ],
             "sequence_columns": [],
+            "source_file_count": 2
+          },
+          "paper_rotation_outcomes_v1": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
             "source_file_count": 1
+          },
+          "paper_second_breakout_signals_v2": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
+          },
+          "paper_second_breakout_state_v2": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT",
+              "UPDATE"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 2
           },
           "paper_settlements": {
             "object_type": "table",
@@ -3375,7 +3504,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "pending_buy_items": {
             "object_type": "table",
@@ -3386,7 +3515,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 3
+            "source_file_count": 4
           },
           "pending_buy_runs": {
             "object_type": "table",
@@ -3397,7 +3526,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 3
+            "source_file_count": 4
           },
           "premarket_serving_predictions_v1": {
             "object_type": "table",
@@ -3410,7 +3539,15 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 4
+            "source_file_count": 5
+          },
+          "promotion_audit_events": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
           }
         },
         "research": {
@@ -3452,6 +3589,14 @@
             ],
             "sequence_columns": [],
             "source_file_count": 2
+          },
+          "data_domain_cutover_probe_canary": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 1
           },
           "hypotheses": {
             "object_type": "table",
@@ -4866,11 +5011,11 @@
       "status": "active",
       "summary": {
         "identity_sequences": 243,
-        "mapped_inventory_statements": 1515,
-        "read_only_objects": 45,
+        "mapped_inventory_statements": 1516,
+        "read_only_objects": 62,
         "schema_count": 8,
-        "total_objects": 297,
-        "write_tables": 252
+        "total_objects": 315,
+        "write_tables": 253
       },
       "sv_compat_execute": true
     },
@@ -7184,7 +7329,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 14
+            "source_file_count": 15
           },
           "canonical_selection_outcomes_v1": {
             "object_type": "table",
@@ -7197,7 +7342,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 8
+            "source_file_count": 9
           },
           "config_lifecycle_events": {
             "object_type": "table",
@@ -7258,7 +7403,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 10
+            "source_file_count": 11
           },
           "entry_model_replay_reports": {
             "object_type": "table",
@@ -7387,6 +7532,7 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
@@ -7537,19 +7683,21 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 4
+            "source_file_count": 5
           },
           "pit_factor_shadow_daily_v1": {
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 6
+            "source_file_count": 7
           },
           "prediction_cold_stats_v1": {
             "object_type": "table",
@@ -7561,7 +7709,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 2
+            "source_file_count": 3
           },
           "predictions": {
             "object_type": "table",
@@ -7587,7 +7735,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 7
+            "source_file_count": 8
           },
           "price_horizon_label_rejections_v2": {
             "object_type": "table",
@@ -7613,7 +7761,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 14
+            "source_file_count": 15
           },
           "price_horizon_labels_v2": {
             "object_type": "table",
@@ -7626,7 +7774,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 6
+            "source_file_count": 7
           },
           "r33_roster_selection_v1": {
             "object_type": "table",
@@ -7697,10 +7845,11 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "selection_evidence_staging_runs_v1": {
             "object_type": "table",
@@ -7762,7 +7911,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 27
+            "source_file_count": 28
           },
           "signal_strength_bucket_daily_v1": {
             "object_type": "table",
@@ -7848,12 +7997,13 @@
             "privileges": [
               "SELECT",
               "INSERT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "strategy_decision_log": {
             "object_type": "table",
@@ -7866,7 +8016,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 15
+            "source_file_count": 16
           },
           "strategy_evidence_gap_dispositions_v1": {
             "object_type": "table",
@@ -8001,7 +8151,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 21
+            "source_file_count": 22
           },
           "strategy_learning_daily_stats": {
             "object_type": "table",
@@ -8232,10 +8382,11 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 8
+            "source_file_count": 9
           },
           "canonical_chip_daily": {
             "object_type": "table",
@@ -8253,28 +8404,31 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 10
+            "source_file_count": 11
           },
           "canonical_futures_daily": {
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 6
+            "source_file_count": 7
           },
           "canonical_institutional_amount_daily": {
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 8
+            "source_file_count": 9
           },
           "canonical_market_daily": {
             "object_type": "table",
@@ -8309,10 +8463,11 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 6
+            "source_file_count": 7
           },
           "canonical_revenue_monthly": {
             "object_type": "table",
@@ -8353,7 +8508,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 18
+            "source_file_count": 19
           },
           "concept_buzz": {
             "object_type": "table",
@@ -8451,7 +8606,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 10
+            "source_file_count": 11
           },
           "market_breadth": {
             "object_type": "table",
@@ -8522,7 +8677,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 15
+            "source_file_count": 16
           },
           "monthly_revenue": {
             "object_type": "table",
@@ -8574,10 +8729,11 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 8
+            "source_file_count": 9
           },
           "sector_flow_pit_generations_v1": {
             "object_type": "table",
@@ -8591,10 +8747,11 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "sector_heat": {
             "object_type": "table",
@@ -8667,7 +8824,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 33
+            "source_file_count": 34
           },
           "stock_profiles": {
             "object_type": "table",
@@ -8700,7 +8857,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 6
+            "source_file_count": 7
           },
           "stock_trading_restrictions": {
             "object_type": "table",
@@ -8721,7 +8878,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 17
+            "source_file_count": 18
           },
           "theme_signals": {
             "object_type": "table",
@@ -8734,7 +8891,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 7
+            "source_file_count": 8
           },
           "us_market_signals": {
             "object_type": "table",
@@ -9188,7 +9345,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "price_horizon_projection_status": {
             "object_type": "table",
@@ -9263,7 +9420,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 15
+            "source_file_count": 16
           },
           "screener_funnel_runs": {
             "object_type": "table",
@@ -9376,12 +9533,13 @@
             "privileges": [
               "SELECT",
               "INSERT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 7
+            "source_file_count": 8
           },
           "l4_policy_account_rewards_v1": {
             "object_type": "table",
@@ -9401,7 +9559,7 @@
               "UPDATE"
             ],
             "sequence_columns": [],
-            "source_file_count": 19
+            "source_file_count": 20
           },
           "l4_portfolio_plans_v1": {
             "object_type": "table",
@@ -9537,12 +9695,13 @@
             "privileges": [
               "SELECT",
               "INSERT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 4
+            "source_file_count": 5
           },
           "paper_execution_events": {
             "object_type": "table",
@@ -9555,7 +9714,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 25
+            "source_file_count": 26
           },
           "paper_exit_intents": {
             "object_type": "table",
@@ -9681,7 +9840,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 22
+            "source_file_count": 23
           },
           "paper_retention_releases_v1": {
             "object_type": "table",
@@ -9727,7 +9886,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 1
+            "source_file_count": 2
           },
           "paper_settlements": {
             "object_type": "table",
@@ -9752,7 +9911,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "pending_buy_items": {
             "object_type": "table",
@@ -9765,7 +9924,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 9
+            "source_file_count": 10
           },
           "pending_buy_runs": {
             "object_type": "table",
@@ -9778,7 +9937,7 @@
             "sequence_columns": [
               "id"
             ],
-            "source_file_count": 11
+            "source_file_count": 12
           },
           "premarket_serving_predictions_v1": {
             "object_type": "table",
@@ -9805,19 +9964,21 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 3
+            "source_file_count": 4
           },
           "backtest_results": {
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 7
+            "source_file_count": 8
           },
           "data_domain_cutover_probe_canary": {
             "object_type": "table",
@@ -9836,28 +9997,31 @@
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "pbo_attempt_receipts": {
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 4
+            "source_file_count": 5
           },
           "pbo_results": {
             "object_type": "table",
             "privileges": [
               "SELECT",
+              "UPDATE",
               "DELETE"
             ],
             "sequence_columns": [],
-            "source_file_count": 4
+            "source_file_count": 5
           },
           "research_retention_releases_v1": {
             "object_type": "table",
@@ -10842,7 +11006,7 @@
       "status": "active",
       "summary": {
         "identity_sequences": 191,
-        "mapped_inventory_statements": 2094,
+        "mapped_inventory_statements": 2095,
         "read_only_objects": 60,
         "schema_count": 7,
         "total_objects": 280,

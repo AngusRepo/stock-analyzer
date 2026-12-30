@@ -49,7 +49,7 @@ PRE_FIX_COMMIT = "6bc92ad96"
 # A whole file, category or domain is never excused: a new unverified daily statement is not listed and fails CI.
 EXEMPTIONS_PATH = SCRIPT_DIR / "per_statement_write_lock_exemptions.json"
 # The list may only shrink. Lower this number when entries are removed; raising it needs a CR decision.
-EXEMPTION_CEILING = 135
+EXEMPTION_CEILING = 76
 # Direct PG-syntax writes bypassed by the SQLite-origin inventory (tracked for Card #1034; may only shrink).
 PG_NATIVE_WRITE_CEILING = 37
 

@@ -2,7 +2,7 @@
 
 - **SPEC**: `output/cloudsql-wiring-20261227/SPEC.md §5 & §5.1 (Card #990)` + Card #74 §4 (`sv_owner` + 2 CD logins)
 - **Instance Tier**: `db-custom-2-8192` (2 vCPU / 8192 MiB RAM, Cloud SQL PostgreSQL 16 Enterprise, `asia-east1`)
-- **Inventory Source**: `scripts/cloudsql/all_sql_inventory.json` (`3374` statements, SHA-256 `29c11d65b1299233...`)
+- **Inventory Source**: `scripts/cloudsql/all_sql_inventory.json` (`3375` statements, SHA-256 `5ea1b7e9d615b72b...`)
 
 ## 1. Cloud SQL `db-custom-2-8192` `max_connections` Formula
 
@@ -72,14 +72,14 @@ All 10 Cloud Run Jobs use `psycopg_pool` capped at `max_size <= 4` per process (
 |---|---|---|---:|---:|---:|---:|
 | `sv_trade` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research` | `sv_mirror` | 280 | 220 | 60 | 191 |
 | `sv_worker_bg` | *(none)* | `learning`, `market`, `ops`, `core`, `paper`, `research`, `execution`, `sv_mirror` | 0 | 0 | 0 | 0 |
-| `sv_controller` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research`, `sv_mirror` | *(none)* | 297 | 252 | 45 | 243 |
+| `sv_controller` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research`, `sv_mirror` | *(none)* | 315 | 253 | 62 | 243 |
 | `sv_readonly` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `sv_mirror` | `research` | 56 | 0 | 56 | 0 |
 | `sv_gateway` | `execution` | `learning`, `market`, `ops`, `core`, `paper`, `research`, `sv_mirror` | 3 | 3 | 0 | 3 |
 | `sv_m1c_ops` | `core`, `execution`, `learning`, `market`, `ops`, `paper`, `research`, `sv_mirror` | *(none)* | 116 | 51 | 65 | 36 |
 
 ### Execution Gateway (`sv_gateway`) Isolation Verification
 
-- Inspected all **20** Python files copied into `Dockerfile.execution-gateway`.
+- Inspected all **22** Python files copied into `Dockerfile.execution-gateway`.
 - Allowed tables: strictly `execution.broker_execution_intents`, `execution.broker_execution_legs`, `execution.broker_execution_events` (`SELECT, INSERT, UPDATE` only — **0 `DELETE`**).
 - `paper` schema tables accessed directly by gateway: **0** (gateway receives paper-derived intent via HMAC-signed HTTP packet and never queries or mutates `paper` tables).
 - Denied schemas: `paper`, `learning`, `market`, `core`, `ops`, `research`, `sv_mirror` (plus `execution.risk_audit_log`, `execution.execution_retention_releases_v1`, `execution.data_domain_cutover_probe_canary`).

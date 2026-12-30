@@ -332,3 +332,18 @@ def register_candidate_execution_plans(*, collection: dict, query, writer, objec
     registered.sort(key=lambda item: registration_order[item['snapshot_id']])
     return {'status': 'native_execution_pairs_registered', 'registrations': registered,
         'production_effect': False, 'nav_maturity_credit': 0, 'promotion_allowed': False}
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# D1 SQL above remains 100% untouched.
+COLLECT_DUE_EXECUTION_FRAMES_PAIRS_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 "
+    "WHERE snapshot_kind = 'execution_pair' AND signal_date < $1 AND signal_date >= $2 "
+    "ORDER BY snapshot_id ASC"
+)
+COLLECT_PAIR_EXISTING_RECEIPT_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+REGISTER_CANDIDATE_EXISTING_EXECUTION_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)

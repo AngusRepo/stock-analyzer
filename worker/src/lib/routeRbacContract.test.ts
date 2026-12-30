@@ -221,6 +221,8 @@ function makeStubEnv() {
   }
   const kvStore = new Map<string, string>([
     ['trading:config', JSON.stringify(stubTradingConfig)],
+    ['db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' })],
+    ['db:routing:v1:research', JSON.stringify({ mode: 'd1_only' })],
   ])
   const kv = {
     async get(key: string, type?: string) {

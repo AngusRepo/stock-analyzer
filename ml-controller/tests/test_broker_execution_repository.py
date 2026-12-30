@@ -202,3 +202,15 @@ def test_unknown_submit_recovers_by_six_character_client_tag() -> None:
     recovered = repo.list_legs(intent_id)[0]
     assert recovered["status"] == "ACKNOWLEDGED"
     assert recovered["broker_order_id"] == "late-order-id"
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'execution': "d1"})):
+        yield

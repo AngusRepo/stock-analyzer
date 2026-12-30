@@ -820,3 +820,66 @@ def load_model_champion_history(
     except Exception as exc:  # noqa: BLE001 - migration availability is reported and fails closed.
         return [], {"status": "unavailable", "reason": str(exc), "rows": 0}
     return rows or [], {"status": "loaded", "reason": None, "rows": len(rows or [])}
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+EV_LINEAGE_SAME_RUN_PREDICTIONS_PG_SQL = """
+SELECT stock_id,
+       prediction_date,
+       model_name,
+       generated_at,
+       sv_compat.json_extract(forecast_data, '$.model_signal.model_version') AS model_version
+  FROM learning.predictions
+ WHERE prediction_date >= $1
+   AND prediction_date < $2
+   AND model_name IN (
+       'LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN',
+       'DLinear', 'PatchTST', 'iTransformer'
+   )
+   AND sv_compat.json_extract(forecast_data, '$.model_signal.model_version') IS NOT NULL
+ ORDER BY stock_id ASC, model_name ASC, sv_compat.sqlite_datetime(generated_at) ASC NULLS FIRST, id ASC
+""".strip()
+
+EV_LINEAGE_ARTIFACT_REGISTRY_PG_SQL = """
+SELECT artifact_id, model_name, version, artifact_path, metadata_path,
+       checksum, created_at
+  FROM learning.model_artifact_registry
+ WHERE model_name IN (
+     'LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN',
+     'DLinear', 'PatchTST', 'iTransformer'
+ )
+   AND artifact_path IS NOT NULL
+   AND trim(artifact_path) <> ''
+ ORDER BY model_name ASC, version ASC, sv_compat.sqlite_datetime(created_at) ASC NULLS FIRST,
+          candidate_type ASC, updated_at DESC, legacy_rowid ASC
+""".strip()
+
+
+def build_ev_lineage_next_session_open_pg_sql(date_count: int) -> str:
+    if not isinstance(date_count, int) or date_count < 1:
+        raise ValueError("ev_lineage_next_session_date_count_invalid")
+    values_sql = ", ".join(f"(${i}::text)" for i in range(1, date_count + 1))
+    return (
+        f"WITH signal_dates(signal_date) AS (VALUES {values_sql})\n"
+        "SELECT signal_date,\n"
+        "       (\n"
+        "         SELECT MIN(c.date)\n"
+        "           FROM market.canonical_market_daily c\n"
+        "          WHERE c.stock_id = '0050'\n"
+        "            AND c.source = 'finlab.price'\n"
+        "            AND sv_compat.sqlite_date(c.date) > sv_compat.sqlite_date(signal_dates.signal_date)\n"
+        "       ) AS next_session_date\n"
+        "  FROM signal_dates\n"
+        " ORDER BY signal_date ASC"
+    )
+
+
+EV_LINEAGE_MODEL_CHAMPION_HISTORY_PG_SQL = """
+SELECT model_name, version, artifact_id, effective_at, retired_at,
+       source, evidence_grade, evidence_json
+  FROM learning.model_champion_history
+ WHERE sv_compat.sqlite_datetime(effective_at) <= sv_compat.sqlite_datetime($1)
+   AND (retired_at IS NULL OR sv_compat.sqlite_datetime(retired_at) > sv_compat.sqlite_datetime($2))
+ ORDER BY model_name ASC, sv_compat.sqlite_datetime(effective_at) ASC NULLS FIRST
+""".strip()

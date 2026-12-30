@@ -41,3 +41,22 @@ def history_keys():
                 raise RuntimeError('retention_archive_revision_conflict')
             return False
         yield remember
+
+
+# Card #956 (P3 ops 956-b2, CR r1 S3): Explicit local-SQLite-only exemption.
+# Both PRAGMA statements run exclusively on an ephemeral local temp-dir `keys.sqlite`
+# spill scratchpad (`TemporaryDirectory(prefix='stockvision-cold-read-')`) created inside
+# `history_keys()` and removed on exit. They NEVER touch D1 or Cloud SQL, so no PG SQL
+# translation exists or is needed.
+LOCAL_SQLITE_EXEMPT_SQL = {
+    "pragma_cache_size": {
+        "statement_key": "system_meta:read:02088d7f5e8eec2f",
+        "exemption": "local_ephemeral_sqlite_only",
+        "reason": "Ephemeral local TemporaryDirectory keys.sqlite spill scratchpad PRAGMA; never executes on D1 or Cloud SQL.",
+    },
+    "pragma_journal_mode": {
+        "statement_key": "system_meta:read:63f05ddb61375861",
+        "exemption": "local_ephemeral_sqlite_only",
+        "reason": "Ephemeral local TemporaryDirectory keys.sqlite spill scratchpad PRAGMA; never executes on D1 or Cloud SQL.",
+    },
+}

@@ -281,3 +281,44 @@ def attach_timesfm_foundation_evidence_to_followup_payload(
         "samples": evidence.get("samples"),
         "decision": evidence.get("decision"),
     }
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL builders (Card #955 Batch `955-b4`, Phase 1 — additive only;
+# NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+def build_verified_foundation_predictions_pg_sql(has_run_date: bool) -> str:
+    if has_run_date:
+        return (
+            "SELECT p.id, p.stock_id, p.prediction_date, p.generated_at, "
+            "p.verified_at, p.actual_return_pct, p.forecast_data "
+            "FROM learning.predictions AS p "
+            "WHERE p.model_name = $1 "
+            "AND p.verified_at IS NOT NULL "
+            "AND p.actual_return_pct IS NOT NULL "
+            "AND sv_compat.sqlite_date(p.prediction_date) <= sv_compat.sqlite_date($2) "
+            "AND sv_compat.sqlite_date(p.prediction_date) >= left(sv_compat.sqlite_datetime($3, $4), 10) "
+            "ORDER BY sv_compat.sqlite_date(p.prediction_date) DESC NULLS LAST, "
+            "p.generated_at DESC NULLS LAST, p.id DESC "
+            "LIMIT $5"
+        )
+    return (
+        "SELECT p.id, p.stock_id, p.prediction_date, p.generated_at, "
+        "p.verified_at, p.actual_return_pct, p.forecast_data "
+        "FROM learning.predictions AS p "
+        "WHERE p.model_name = $1 "
+        "AND p.verified_at IS NOT NULL "
+        "AND p.actual_return_pct IS NOT NULL "
+        "AND sv_compat.sqlite_date(p.prediction_date) >= left(sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $2), 10) "
+        "ORDER BY sv_compat.sqlite_date(p.prediction_date) DESC NULLS LAST, "
+        "p.generated_at DESC NULLS LAST, p.id DESC "
+        "LIMIT $3"
+    )
+
+
+def build_foundation_stock_symbols_pg_sql(stock_count: int) -> str:
+    if stock_count <= 0:
+        raise ValueError("stock_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, stock_count + 1))
+    return f"SELECT id, symbol FROM core.stocks WHERE id IN ({placeholders}) ORDER BY id ASC"

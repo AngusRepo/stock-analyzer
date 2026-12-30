@@ -79,6 +79,14 @@ class DryRunLearning:
             self.rows.setdefault(key, record)
 
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+PG_OPB_WARM_START_SIGNAL_DATES_SQL = (
+    "SELECT DISTINCT signal_date FROM paper.l4_portfolio_plans_v1 "
+    "WHERE account_id = 1 AND activated = 1 AND signal_date <= $1 AND signal_date >= $2 "
+    "ORDER BY signal_date DESC LIMIT $3"
+)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--switch-packet', required=True, help='sealed r33_switch packet (JSON)')

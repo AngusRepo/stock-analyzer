@@ -66,3 +66,46 @@ export async function inspectSplitDomainSchemaReadiness(
 ): Promise<DomainSchemaReadiness[]> {
   return Promise.all([inspectDomain(env, 'execution'), inspectDomain(env, 'paper')])
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native catalog SQL & verifier companion (D1 runtime untouched).
+// Read-only `pg_catalog.pg_class` / `pg_catalog.pg_namespace` table-presence check for `execution` / `paper`.
+// Note: In D1 each domain is a separate SQLite DB (`sqlite_schema` has no schema filter); in PG all domains
+// live as schemas in one database so `$1` binds the validated domain schema name (`'execution'` | `'paper'`).
+export type SplitDomainPgReadinessTarget = 'execution' | 'paper'
+
+export const STORAGE_READINESS_PG_SQL = {
+  listDomainTables: {
+    statementKey: 'system_meta:read:414ca9f0db21e58d',
+    pgSql: `SELECT c.relname::text AS name
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = $1
+   AND c.relkind IN ('r', 'p')
+ ORDER BY c.relname ASC`,
+  },
+} as const
+
+export function verifySplitDomainTablesPg(
+  domain: SplitDomainPgReadinessTarget,
+  tableRows: readonly { name: string }[],
+): {
+  domain: SplitDomainPgReadinessTarget
+  expected_tables: number
+  present_tables: number
+  missing_tables: string[]
+  ready: boolean
+} {
+  if (domain !== 'execution' && domain !== 'paper') {
+    throw new Error(`storage_readiness_pg_invalid_domain:${String(domain)}`)
+  }
+  const expectedTables = tablesForDataDomainRouteReady(domain)
+  const presentSet = new Set(tableRows.map((row) => String(row.name)))
+  const missingTables = expectedTables.filter((table) => !presentSet.has(table))
+  return {
+    domain,
+    expected_tables: expectedTables.length,
+    present_tables: expectedTables.length - missingTables.length,
+    missing_tables: missingTables,
+    ready: missingTables.length === 0,
+  }
+}

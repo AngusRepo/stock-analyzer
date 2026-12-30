@@ -711,3 +711,34 @@ async def ensure_active8_daily_prep(
         content_type="application/json",
     )
     return {**receipt, "receipt_path": receipt_path}
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+# NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+SESSION_PRICE_ROWS_PG_SQL = (
+    "SELECT substr(date, 1, 10) AS trading_date, SUM(n)::bigint AS price_rows "
+    "FROM ("
+    "SELECT date, COUNT(*) AS n FROM market.stock_prices "
+    "WHERE date >= left(sv_compat.sqlite_datetime($1, '-45 days'), 10) "
+    "AND date < left(sv_compat.sqlite_datetime($2, '+1 day'), 10) "
+    "GROUP BY date"
+    ") AS per_date "
+    "WHERE substr(date, 1, 10) BETWEEN left(sv_compat.sqlite_datetime($3, '-45 days'), 10) "
+    "AND sv_compat.sqlite_date($4) "
+    "GROUP BY substr(date, 1, 10) "
+    "ORDER BY trading_date ASC"
+)
+
+OFFICIAL_MARKET_INDEX_SESSIONS_PG_SQL = (
+    "SELECT substr(date, 1, 10) AS trading_date, symbol, source "
+    "FROM market.canonical_market_index_daily "
+    "WHERE substr(date, 1, 10) BETWEEN left(sv_compat.sqlite_datetime($1, '-45 days'), 10) "
+    "AND sv_compat.sqlite_date($2) "
+    "AND close > 0 "
+    "AND ((symbol = 'TWII' AND source = 'twse.mi_5mins_hist.official') "
+    "OR (symbol = 'TWOII' AND source IN ('tpex.openapi.tpex_index', 'TPEX OpenAPI tpex_index'))) "
+    "ORDER BY trading_date ASC, symbol ASC, legacy_rowid ASC"
+)

@@ -8,14 +8,15 @@ import logging
 import re
 import uuid
 import anyio
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from services.d1_domain_client import DomainD1Client, D1DataDomain
+from services.pg_native_routing import flow_routing_dependency
 from services.research_trial_ledger import verified_rows, search_inventory, checksum, observation, append
 from services.research_validation import robustness_report, bundle, bundle_drift, causal_replay_audit, execution_component
 from services.worker_config_client import worker_fetch
 
-router=APIRouter(prefix='/research_validation',tags=['research_validation'])
+router=APIRouter(prefix='/research_validation',tags=['research_validation'],dependencies=[Depends(flow_routing_dependency(('research',)))])
 logger=logging.getLogger(__name__)
 
 
@@ -152,3 +153,12 @@ def production_bundle():
                        error['error_type'],error['error_code'])
         return {'status':'FAIL','reason':'canonical_serving_authority_unverified',
                 'promotion_authority':False,'drift_fields':[],**error}
+
+
+# ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+RESEARCH_VALIDATION_CANDIDATE_CONFIG_PG_SQL = """
+SELECT candidate_id, sandbox_id, source
+  FROM learning.parameter_candidate_registry
+ WHERE candidate_id = $1
+""".strip()

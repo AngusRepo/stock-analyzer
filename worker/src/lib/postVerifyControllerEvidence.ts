@@ -217,3 +217,60 @@ export async function verifyPostVerifyControllerEvidence(env:Bindings,evidence:P
     throw error
   }
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants & builders (additive; D1 unchanged) ──
+
+export const POST_VERIFY_CONTROLLER_REGISTRY_PG_SQL = `
+SELECT r.artifact_id, r.model_name, r.version, r.checksum,
+       r.training_run_id, r.candidate_type, r.artifact_path, r.state,
+       r.live_gate_status, r.promotion_decision,
+       j.doc ->> 'schema_version' AS ic_schema,
+       j.doc ->> 'evaluated_at' AS ic_evaluated_at,
+       j.doc ->> 'selection_slot' AS ic_selection_slot,
+       j.doc ->> 'model_name' AS ic_model_name,
+       j.doc ->> 'artifact_id' AS ic_artifact_id,
+       CASE
+         WHEN j.doc IS NULL OR NOT (j.doc ? 'decision') OR j.doc -> 'decision' = 'null'::jsonb THEN NULL
+         WHEN jsonb_typeof(j.doc -> 'decision') IN ('object', 'array') THEN (j.doc -> 'decision')::TEXT
+         ELSE j.doc ->> 'decision'
+       END AS ic_decision
+  FROM learning.model_artifact_registry r
+  LEFT JOIN LATERAL (
+    SELECT CASE
+             WHEN sv_compat.json_valid(r.live_evidence_json) THEN r.live_evidence_json::jsonb
+           END AS doc
+    OFFSET 0
+  ) AS j ON TRUE
+ WHERE r.artifact_id = $1
+`.trim()
+
+export function buildPostVerifyControllerHistoryPgSql(byEventId: boolean): string {
+  const keyPredicate = byEventId ? 'h.event_id = $4' : 'h.effective_at = $4'
+  return `
+SELECT h.event_id, h.model_name, h.version, h.artifact_id,
+       h.effective_at, h.source, h.evidence_grade,
+       j.doc ->> 'ensemble_artifact_id' AS ensemble_id,
+       j.doc ->> 'ensemble_payload_checksum' AS ensemble_checksum,
+       j.doc ->> 'training_run_id' AS training_run_id
+  FROM learning.model_champion_history h
+  LEFT JOIN LATERAL (
+    SELECT CASE
+             WHEN sv_compat.json_valid(h.evidence_json) THEN h.evidence_json::jsonb
+           END AS doc
+    OFFSET 0
+  ) AS j ON TRUE
+ WHERE h.artifact_id = $1
+   AND h.model_name = $2
+   AND h.version = $3
+   AND ${keyPredicate}
+   AND h.source = 'model_champion_history'
+   AND h.evidence_grade = 'exact'
+`.trim()
+}
+
+export const POST_VERIFY_CONTROLLER_ENSEMBLE_PG_SQL = `
+SELECT artifact_id, training_run_id, payload_json,
+       payload_checksum, base_artifact_set_checksum, state
+  FROM learning.active8_ensemble_artifacts_v1
+ WHERE artifact_id = $1
+`.trim()

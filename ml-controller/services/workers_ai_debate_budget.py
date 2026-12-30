@@ -158,3 +158,97 @@ async def reserve_call(*, client, account: str, token: str, model: str, messages
     if datetime.now(timezone.utc).date().isoformat() != day:
         raise RuntimeError('workers_ai_debate_budget_day_changed')
     return result
+
+
+# Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & standalone advisory lock
+# (SPEC concurrency rules #2-#4; D1 runtime untouched).
+# Every write to `workers_ai_debate_days_v2` / `workers_ai_debate_calls_v2` during reservation
+# MUST execute these two lock statements first in the same transaction on `(account_id, utc_day)`
+# so parallel callers cannot read stale `conservative_neurons` and breach `STOP_NEURONS`.
+PG_WORKERS_AI_DEBATE_BUDGET_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '5s'"
+PG_WORKERS_AI_DEBATE_BUDGET_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('ops:workers_ai_debate_budget:' || $1::text || ':' || $2::text, 0))"
+)
+
+_PG_DEBATE_BALANCE_SELECT_SQL = (
+    "SELECT d.account_id, d.utc_day, d.observed_neurons, d.baseline_neurons, "
+    "d.imported_completed, d.legacy_hold, d.reconciliation_receipt, d.updated_at, "
+    "(COALESCE(SUM(c.measured_neurons), 0)::bigint + d.imported_completed)::bigint AS completed_neurons, "
+    "(COALESCE(SUM(CASE WHEN c.measured_neurons IS NULL THEN c.bound_neurons ELSE 0 END), 0)::bigint "
+    "+ d.legacy_hold)::bigint AS reserved_neurons, "
+    "(GREATEST(d.observed_neurons, "
+    "d.baseline_neurons + d.imported_completed + COALESCE(SUM(c.measured_neurons), 0)::double precision) "
+    "+ d.legacy_hold "
+    "+ COALESCE(SUM(CASE WHEN c.measured_neurons IS NULL THEN c.bound_neurons ELSE 0 END), 0)::double precision"
+    ")::double precision AS conservative_neurons "
+    "FROM ops.workers_ai_debate_days_v2 d "
+    "LEFT JOIN ops.workers_ai_debate_calls_v2 c "
+    "ON c.account_id = d.account_id AND c.utc_day = d.utc_day "
+    "WHERE d.account_id = $1 AND d.utc_day = $2 "
+    "GROUP BY d.account_id, d.utc_day"
+)
+
+PG_WORKERS_AI_DEBATE_BUDGET_SQL = {
+    "upsert_debate_day": {
+        "statement_key": "ops:write:24fbf147bd56fe18",
+        "pg_sql": (
+            "INSERT INTO ops.workers_ai_debate_days_v2 "
+            "(account_id, utc_day, observed_neurons, baseline_neurons, legacy_hold, updated_at) "
+            "VALUES ($1, $2, $3, $4, "
+            "COALESCE((SELECT reserved_neurons FROM ops.workers_ai_debate_budget_v1 "
+            "WHERE account_id = $5 AND utc_day = $6), 0)::bigint, $7) "
+            "ON CONFLICT (account_id, utc_day) DO UPDATE SET "
+            "observed_neurons = GREATEST(workers_ai_debate_days_v2.observed_neurons, EXCLUDED.observed_neurons), "
+            "updated_at = EXCLUDED.updated_at"
+        ),
+    },
+    "reserve_debate_call": {
+        "statement_key": "ops:write:420b8be28f54d955",
+        "pg_sql": (
+            "INSERT INTO ops.workers_ai_debate_calls_v2 "
+            "(request_id, account_id, utc_day, bound_neurons, created_at) "
+            "SELECT $1::text, b.account_id, b.utc_day, $2::bigint, $3::text "
+            "FROM ("
+            "SELECT d.account_id, d.utc_day, "
+            "(GREATEST(d.observed_neurons, "
+            "d.baseline_neurons + d.imported_completed + COALESCE(SUM(c.measured_neurons), 0)::double precision) "
+            "+ d.legacy_hold "
+            "+ COALESCE(SUM(CASE WHEN c.measured_neurons IS NULL THEN c.bound_neurons ELSE 0 END), 0)::double precision"
+            ")::double precision AS conservative_neurons "
+            "FROM ops.workers_ai_debate_days_v2 d "
+            "LEFT JOIN ops.workers_ai_debate_calls_v2 c "
+            "ON c.account_id = d.account_id AND c.utc_day = d.utc_day "
+            "WHERE d.account_id = $4 AND d.utc_day = $5 "
+            "GROUP BY d.account_id, d.utc_day"
+            ") b "
+            "WHERE b.conservative_neurons + $6::bigint <= $7::double precision "
+            "RETURNING request_id"
+        ),
+    },
+    "settle_debate_call": {
+        "statement_key": "ops:write:68834e6964161fa5",
+        "pg_sql": (
+            "UPDATE ops.workers_ai_debate_calls_v2 "
+            "SET measured_neurons = $1, completed_at = $2 "
+            "WHERE request_id = $3 AND account_id = $4 AND utc_day = $5 "
+            "AND bound_neurons = $6 AND measured_neurons IS NULL "
+            "RETURNING measured_neurons"
+        ),
+    },
+    "read_debate_balance_after_reserve": {
+        "statement_key": "ops:read:0d7180708928e251",
+        "pg_sql": _PG_DEBATE_BALANCE_SELECT_SQL,
+    },
+    "read_debate_call_measured_neurons": {
+        "statement_key": "ops:read:763b335a03ab4ff2",
+        "pg_sql": (
+            "SELECT measured_neurons "
+            "FROM ops.workers_ai_debate_calls_v2 "
+            "WHERE request_id = $1 AND account_id = $2 AND utc_day = $3 AND bound_neurons = $4"
+        ),
+    },
+    "read_debate_balance_after_settle": {
+        "statement_key": "ops:read:fbcf9b0a076320e9",
+        "pg_sql": _PG_DEBATE_BALANCE_SELECT_SQL,
+    },
+}

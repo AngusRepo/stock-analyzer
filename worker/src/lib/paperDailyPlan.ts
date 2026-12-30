@@ -512,3 +512,63 @@ export async function persistDailyReview(db:D1Database,plan:L4PortfolioPlan,revi
   if(saved?.payload_json!==payload) throw new Error('daily_plan_immutable_conflict')
   return review
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG transaction writing `paper.paper_daily_plan_reviews_v1` / `paper.paper_daily_plan_heads_v1`
+// MUST execute `PAPER_DAILY_PLAN_LOCK_TIMEOUT_PG_SQL` and `PAPER_DAILY_PLAN_HEAD_FOR_UPDATE_PG_SQL`
+// as standalone first statements (fail closed if 0 rows) and re-read head checksum inside the lock.
+export const PAPER_DAILY_PLAN_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_DAILY_PLAN_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const PAPER_DAILY_PLAN_HEAD_CHECKSUM_PG_SQL =
+  'SELECT checksum FROM paper.paper_daily_plan_heads_v1 WHERE account_id = $1 AND trade_date = $2'
+
+export const PAPER_DAILY_PLAN_INSERT_INITIAL_REVIEW_PG_SQL =
+  'INSERT INTO paper.paper_daily_plan_reviews_v1 ' +
+  '(account_id, trade_date, checksum, plan_id, previous_hash, revision, payload_json) ' +
+  'VALUES ($1, $2, $3, $4, NULL, 0, $5) ON CONFLICT (account_id, trade_date, checksum) DO NOTHING'
+
+export const PAPER_DAILY_PLAN_INSERT_INITIAL_HEAD_PG_SQL = `INSERT INTO paper.paper_daily_plan_heads_v1
+  (account_id, trade_date, checksum, plan_id)
+  SELECT $1, $2, $3, $4
+  WHERE NOT EXISTS (SELECT 1 FROM paper.paper_order_intents WHERE account_id = $5 AND status = 'running')
+  ON CONFLICT (account_id, trade_date) DO NOTHING`
+
+export const PAPER_DAILY_PLAN_READ_HEAD_REVIEW_PAYLOAD_PG_SQL =
+  'SELECT r.payload_json FROM paper.paper_daily_plan_heads_v1 h ' +
+  'JOIN paper.paper_daily_plan_reviews_v1 r ' +
+  'ON r.account_id = h.account_id AND r.trade_date = h.trade_date AND r.checksum = h.checksum ' +
+  'WHERE h.account_id = $1 AND h.trade_date = $2'
+
+export const PAPER_DAILY_PLAN_INSERT_REVISION_REVIEW_PG_SQL = `INSERT INTO paper.paper_daily_plan_reviews_v1
+  (account_id, trade_date, checksum, plan_id, previous_hash, revision, payload_json)
+  SELECT $1, $2, $3, $4, $5, $6, $7
+  WHERE EXISTS (
+    SELECT 1 FROM paper.paper_daily_plan_heads_v1
+    WHERE account_id = $8 AND trade_date = $9 AND checksum = $10
+  )
+  ON CONFLICT (account_id, trade_date, checksum) DO NOTHING`
+
+export const PAPER_DAILY_PLAN_CAS_ADVANCE_HEAD_PG_SQL = `UPDATE paper.paper_daily_plan_heads_v1
+  SET checksum = $1
+  WHERE account_id = $2 AND trade_date = $3 AND checksum = $4
+    AND EXISTS (
+      SELECT 1 FROM paper.paper_daily_plan_reviews_v1
+      WHERE account_id = $5 AND trade_date = $6 AND checksum = $7 AND payload_json = $8
+    )
+    AND NOT EXISTS (SELECT 1 FROM paper.paper_order_intents WHERE account_id = $9 AND status = 'running')`
+
+export const PAPER_DAILY_PLAN_HEAD_CHECKSUM_AND_PLAN_PG_SQL =
+  'SELECT checksum, plan_id FROM paper.paper_daily_plan_heads_v1 WHERE account_id = $1 AND trade_date = $2'
+
+export const PAPER_DAILY_PLAN_REVIEW_PAYLOAD_BY_CHECKSUM_PG_SQL =
+  'SELECT payload_json FROM paper.paper_daily_plan_reviews_v1 WHERE account_id = $1 AND trade_date = $2 AND checksum = $3'

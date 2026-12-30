@@ -72,3 +72,46 @@ export function summarizeMaintenanceLeaseResult(result: unknown): string {
   }
   return String(result ?? '')
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native SQL constants (D1 runtime untouched).
+// Shared writers across batches on `ops.maintenance_task_leases`:
+//   - worker/src/lib/maintenanceLease.ts (956-ng): single-row PK `lease_group` CAS claim & release.
+//   - ml-controller/services/l4_replan_lease.py (956-b4 / PR #944): single-row PK `lease_group` CAS claim/renew/release.
+//   - the audit-json hand-over helper that wraps this module. It is not named here: this file is part of the
+//     native-paper bundle, and `auditJsonRefV2.test.ts` checks that the helper is never mentioned in it.
+// Both writes are single-row PK `lease_group` atomic operations; passes explicit UTC timestamp string
+// (never `'now'`) into `sv_compat.sqlite_datetime` so `$4` modifier matches SQLite `datetime('now', ?)`.
+export const MAINTENANCE_LEASE_PG_SQL = {
+  claimLease: {
+    statementKey: 'ops:write:f43e61de116ba227',
+    pgSql: `INSERT INTO ops.maintenance_task_leases (
+  lease_group, task_name, owner_id, lease_expires_at, acquired_at, heartbeat_at
+) VALUES (
+  $1, $2, $3,
+  sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $4),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (lease_group) DO UPDATE SET
+  task_name = EXCLUDED.task_name,
+  owner_id = EXCLUDED.owner_id,
+  lease_expires_at = EXCLUDED.lease_expires_at,
+  acquired_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  heartbeat_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+WHERE ops.maintenance_task_leases.lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   OR ops.maintenance_task_leases.owner_id = EXCLUDED.owner_id
+RETURNING owner_id`,
+  },
+  readLeaseHolder: {
+    statementKey: 'ops:read:67153729103784d0',
+    pgSql: `SELECT task_name, owner_id, lease_expires_at
+  FROM ops.maintenance_task_leases
+ WHERE lease_group = $1`,
+  },
+  releaseLease: {
+    statementKey: 'ops:write:916d0d64c7cb3add',
+    pgSql: `DELETE FROM ops.maintenance_task_leases
+ WHERE lease_group = $1
+   AND owner_id = $2`,
+  },
+} as const

@@ -149,3 +149,15 @@ export async function getUnsettledSettlementSummary(
     netUnsettledSettlement: unsettledSellAmount - unsettledBuyAmount,
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constant (additive only; D1 runtime untouched).
+// `SUM(CASE ... THEN 1 ELSE 0 END)` is cast `::bigint` because PG `SUM(integer)` returns `bigint`,
+// and `COALESCE(..., 0)::bigint` matches SQLite integer count cleanly.
+export const PAPER_UNSETTLED_SETTLEMENT_SUMMARY_PG_SQL = `SELECT
+    COALESCE(SUM(CASE WHEN side = 'buy' THEN amount ELSE 0.0 END), 0.0) AS unsettled_buy_amount,
+    COALESCE(SUM(CASE WHEN side = 'sell' THEN amount ELSE 0.0 END), 0.0) AS unsettled_sell_amount,
+    COALESCE(SUM(CASE WHEN side IS NULL OR side NOT IN ('buy', 'sell') OR amount IS NULL
+      OR pg_typeof(amount) NOT IN ('integer'::regtype, 'bigint'::regtype, 'double precision'::regtype, 'real'::regtype, 'numeric'::regtype)
+      OR amount < 0 THEN 1 ELSE 0 END), 0)::bigint AS invalid_amount_rows
+  FROM paper.paper_settlements
+  WHERE account_id = $1 AND settled = 0`

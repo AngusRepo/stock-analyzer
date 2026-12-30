@@ -115,3 +115,93 @@ def observe_published_plan(plan, snapshot_id, *, now=None, learning=None, paper=
     status=existing[0]['status'] if existing else packet['status']
     return {'status':status,'plan_id':plan['plan_id'],'production_effect':False,
             **refresh_outcomes(learning=learning,market=market,now=now)}
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+RFS_COMPARISON_INSERT_PG_SQL = """
+INSERT INTO learning.rfs_sparse_comparisons_v1 (
+  plan_id, schema_version, signal_date, policy_identity,
+  allocation_snapshot_id, observed_at, status, packet_checksum, payload_json
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (plan_id) DO NOTHING
+""".strip()
+
+RFS_COMPARISON_READBACK_PG_SQL = """
+SELECT packet_checksum, allocation_snapshot_id
+  FROM learning.rfs_sparse_comparisons_v1
+ WHERE plan_id = $1
+""".strip()
+
+RFS_COMPARISON_PENDING_OUTCOMES_PG_SQL = """
+SELECT c.plan_id, c.payload_json, c.observed_at
+  FROM learning.rfs_sparse_comparisons_v1 c
+ WHERE c.status = 'collecting'
+   AND c.schema_version = $1
+   AND (SELECT COUNT(*) FROM learning.rfs_sparse_outcomes_v1 o WHERE o.plan_id = c.plan_id) < 2
+ ORDER BY COALESCE(c.last_outcome_check_at, '') ASC, c.observed_at ASC, c.legacy_rowid ASC
+ LIMIT 40
+""".strip()
+
+RFS_COMPARISON_TOUCH_OUTCOME_CHECK_PG_SQL = """
+UPDATE learning.rfs_sparse_comparisons_v1
+   SET last_outcome_check_at = $1
+ WHERE plan_id = $2
+""".strip()
+
+RFS_COMPARISON_MARKET_SESSIONS_PG_SQL = """
+SELECT date
+  FROM market.canonical_market_daily
+ WHERE date >= $1
+   AND date <= $2
+   AND source IN ('finlab.price', 'finlab.rotc_price')
+ GROUP BY date
+HAVING COUNT(DISTINCT stock_id) >= 100
+ ORDER BY date ASC
+ LIMIT 21
+""".strip()
+
+
+def build_rfs_comparison_market_prices_pg_sql(symbol_count: int) -> str:
+    if not isinstance(symbol_count, int) or symbol_count < 1:
+        raise ValueError("rfs_comparison_symbol_count_invalid")
+    placeholders = ", ".join(f"${i}" for i in range(1, symbol_count + 1))
+    start_idx = symbol_count + 1
+    end_idx = symbol_count + 2
+    return (
+        "SELECT stock_id, date, adj_close\n"
+        "  FROM market.canonical_market_daily\n"
+        f" WHERE stock_id IN ({placeholders})\n"
+        f"   AND date >= ${start_idx}\n"
+        f"   AND date <= ${end_idx}\n"
+        "   AND source IN ('finlab.price', 'finlab.rotc_price')"
+    )
+
+
+RFS_COMPARISON_SELECT_OUTCOME_CHECKSUM_PG_SQL = """
+SELECT checksum
+  FROM learning.rfs_sparse_outcomes_v1
+ WHERE plan_id = $1
+   AND horizon = $2
+""".strip()
+
+RFS_COMPARISON_INSERT_OUTCOME_PG_SQL = """
+INSERT INTO learning.rfs_sparse_outcomes_v1 (
+  plan_id, horizon, entry_date, exit_date, delta,
+  incumbent_net, challenger_net, known_at, payload_json, checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (plan_id, horizon) DO NOTHING
+""".strip()
+
+RFS_COMPARISON_EXISTING_STATUS_PG_SQL = """
+SELECT packet_checksum, status
+  FROM learning.rfs_sparse_comparisons_v1
+ WHERE plan_id = $1
+""".strip()
+
+RFS_COMPARISON_PUBLISHED_PLAN_PG_SQL = """
+SELECT allocation_snapshot_id, payload_json
+  FROM paper.l4_portfolio_plans_v1
+ WHERE plan_id = $1
+   AND activated = 1
+""".strip()

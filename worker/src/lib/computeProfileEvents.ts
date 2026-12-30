@@ -196,3 +196,23 @@ export async function recordComputeEfficiencyReportEvent(
     event.reportJson,
   ).run(), 'efficiency report insert')
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const COMPUTE_PROFILE_EVENTS_PG_SQL = {
+  insertComputeProfileEvent: {
+    statementKey: 'ops:write:2ceb356267688376',
+    pgSql: `INSERT INTO ops.compute_profile_events
+  (event_date, provider, job_name, run_id, wall_sec, compute_sec, cpu, memory_mb,
+   gpu, est_usd, rows, features, symbols, trials, cache_hit_ratio, profile_json, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+        to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`,
+  },
+  insertComputeEfficiencyReport: {
+    statementKey: 'ops:write:eb0a5a73696691bd',
+    pgSql: `INSERT INTO ops.compute_efficiency_reports
+  (report_date, job_name, decision, baseline_profile_json, optimized_profile_json,
+   quality_json, efficiency_json, report_json, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+        to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`,
+  },
+} as const

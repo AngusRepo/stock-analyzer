@@ -469,3 +469,178 @@ def archive_superseded_oof_cohort(
         "eligibility": eligibility,
         "deleted_rows": deleted_rows,
     }
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL & locks (additive; D1 unchanged) ──
+#
+# Shared writers on `learning.active8_oof_predictions`, `learning.allocator_ev_oof_snapshots`,
+# `learning.l4_oof_predictions`, `learning.active8_oof_date_eligibility`, and
+# `learning.active8_oof_retention_ledger`:
+#   - ml-controller/services/oof_hot_archive.py (954-b4): archive + bounded hot-row delete
+#   - ml-controller/services/l4_oof_lifecycle.py (954-b3 / PR #937): cohort lifecycle writes
+#   - ml-controller/services/oof_retention_policy.py (954-b3 / PR #937): date eligibility upserts
+#   - ml-controller/services/active8_oof_cohort_materializer.py (954-b5): cohort materializer
+#
+# Transaction lock sequence for `_delete_hot_rows` (READ COMMITTED — aligned byte-for-byte with
+# `l4_oof_lifecycle.py` per `cohort_id`):
+#   1. OOF_HOT_ARCHIVE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. OOF_HOT_ARCHIVE_ADVISORY_LOCK_PG_SQL (`learning:active8_oof_cohort:<cohort_id>`)
+#   3. OOF_HOT_ARCHIVE_GUARD_LEDGER_FOR_SHARE_PG_SQL (`SELECT ... FROM learning.active8_oof_retention_ledger ... FOR SHARE`)
+#   4. build_oof_hot_row_lock_pg_sql(table) (`SELECT legacy_rowid FROM learning.<table> ... ORDER BY legacy_rowid ASC LIMIT $2 FOR UPDATE`)
+#   5. build_oof_hot_delete_pg_sql(table) (`DELETE FROM learning.<table> WHERE legacy_rowid IN (...)`)
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+_OOF_ARCHIVE_PG_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "active8_oof_predictions": (
+        "cohort_id", "fold_id", "prediction_date", "stock_id", "symbol",
+        "market_segment", "model_name", "raw_score", "rank_score", "target_return",
+        "label_known_date", "artifact_version", "artifact_checksum", "train_start",
+        "train_end", "test_start", "test_end", "target_semantic_version",
+        "score_semantic_version", "generated_at",
+    ),
+    "allocator_ev_oof_snapshots": (
+        "cohort_id", "fold_id", "snapshot_date", "stock_id", "symbol",
+        "market_segment", "forecast_data", "score", "score_components", "alpha_context",
+        "alpha_allocation", "market_heat_expected_return", "recommendation_lane",
+        "l4_model_version", "s12_source", "s12_asof_date", "label_known_date",
+        "model_set_signature", "target_semantic_version", "generation_mode",
+        "source_manifest_checksum", "generated_at",
+    ),
+    "l4_oof_predictions": (
+        "cohort_id", "fold_id", "prediction_date", "symbol", "market_segment",
+        "expected_return", "prediction_json", "trained_until", "model_version",
+        "eligible_for_efficacy", "generated_at",
+    ),
+}
+
+OOF_HOT_ARCHIVE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+OOF_HOT_ARCHIVE_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_oof_cohort:' || $1::text, 0))"
+)
+
+OOF_HOT_ARCHIVE_GUARD_LEDGER_FOR_SHARE_PG_SQL = """
+SELECT cohort_id, status, archive_verified_at
+  FROM learning.active8_oof_retention_ledger
+ WHERE cohort_id = $1
+   FOR SHARE
+""".strip()
+
+OOF_ARCHIVE_PREFLIGHT_COHORT_PG_SQL = """
+SELECT c.cohort_id, c.status, c.artifact_manifest_checksum, c.created_at,
+  (SELECT COUNT(*) FROM learning.active8_oof_predictions p WHERE p.cohort_id = c.cohort_id) AS prediction_rows,
+  (SELECT COUNT(*) FROM learning.allocator_ev_oof_snapshots s WHERE s.cohort_id = c.cohort_id) AS snapshot_rows,
+  (SELECT COUNT(*) FROM learning.l4_oof_predictions l WHERE l.cohort_id = c.cohort_id) AS l4_rows,
+  (SELECT COUNT(*) FROM learning.active8_oof_cohorts newer
+     WHERE newer.status = 'ready' AND newer.created_at > c.created_at) AS newer_ready_cohorts,
+  r.status AS retention_status, r.archive_store, r.archive_path,
+  r.archive_checksum, r.archive_row_count, r.archive_verified_at
+FROM learning.active8_oof_cohorts c
+LEFT JOIN learning.active8_oof_retention_ledger r ON r.cohort_id = c.cohort_id
+WHERE c.cohort_id = $1
+""".strip()
+
+OOF_ARCHIVE_PREFLIGHT_ARTIFACTS_PG_SQL = """
+SELECT artifact_id
+  FROM learning.model_artifact_registry
+ WHERE training_run_id = 'active8_oof:' || $1
+ ORDER BY artifact_id ASC
+""".strip()
+
+OOF_ARCHIVE_PREFLIGHT_HARD_REFS_PG_SQL = """
+SELECT COUNT(*) AS hard_reference_count
+  FROM ops.artifact_hard_references
+ WHERE active = 1
+   AND artifact_id IN (
+     SELECT t.value
+       FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+   )
+""".strip()
+
+
+def build_oof_archive_read_pg_sql(table: str) -> str:
+    if table not in _OOF_ARCHIVE_PG_TABLE_COLUMNS:
+        raise ValueError(f"oof_hot_archive_invalid_table:{table}")
+    cols_csv = ", ".join(_OOF_ARCHIVE_PG_TABLE_COLUMNS[table])
+    return (
+        f"SELECT legacy_rowid AS _archive_rowid, {cols_csv} "
+        f"FROM learning.{table} "
+        "WHERE cohort_id = $1 AND legacy_rowid > $2 "
+        "ORDER BY legacy_rowid ASC LIMIT $3"
+    )
+
+
+OOF_ARCHIVE_ELIGIBILITY_DATES_PG_SQL = """
+SELECT prediction_date FROM learning.active8_oof_predictions WHERE cohort_id = $1
+UNION
+SELECT snapshot_date AS prediction_date FROM learning.allocator_ev_oof_snapshots WHERE cohort_id = $2
+UNION
+SELECT prediction_date FROM learning.l4_oof_predictions WHERE cohort_id = $3
+ORDER BY prediction_date ASC
+""".strip()
+
+OOF_ARCHIVE_ELIGIBILITY_UPSERT_PG_SQL = f"""
+INSERT INTO learning.active8_oof_date_eligibility (
+  cohort_id, prediction_date, evidence_scope, eligibility_status,
+  reason_code, evidence_schema_version, source_manifest_checksum,
+  assessed_knowledge_cutoff
+) VALUES ($1, $2, $3, 'illegal', $4, 'oof-date-eligibility-v2', $5, $6)
+ON CONFLICT (cohort_id, prediction_date, evidence_scope) DO UPDATE SET
+  eligibility_status = 'illegal',
+  reason_code = EXCLUDED.reason_code,
+  evidence_schema_version = EXCLUDED.evidence_schema_version,
+  source_manifest_checksum = EXCLUDED.source_manifest_checksum,
+  assessed_knowledge_cutoff = EXCLUDED.assessed_knowledge_cutoff,
+  assessed_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+OOF_ARCHIVE_LEDGER_UPSERT_PG_SQL = f"""
+INSERT INTO learning.active8_oof_retention_ledger (
+  cohort_id, legality_state, retention_action, status,
+  d1_prediction_rows, d1_snapshot_rows, d1_l4_rows,
+  hard_reference_count, archive_store, archive_path,
+  archive_checksum, archive_row_count, archive_verified_at,
+  blocker_reason, updated_at
+) VALUES ($1, 'illegal', 'delete_hot', $2, $3, $4, $5, 0, 'gcs', $6, $7, $8, {_PG_NOW_UTC_EXPR}, NULL, {_PG_NOW_UTC_EXPR})
+ON CONFLICT (cohort_id) DO UPDATE SET
+  legality_state = 'illegal',
+  retention_action = 'delete_hot',
+  status = EXCLUDED.status,
+  d1_prediction_rows = EXCLUDED.d1_prediction_rows,
+  d1_snapshot_rows = EXCLUDED.d1_snapshot_rows,
+  d1_l4_rows = EXCLUDED.d1_l4_rows,
+  hard_reference_count = 0,
+  archive_store = 'gcs',
+  archive_path = EXCLUDED.archive_path,
+  archive_checksum = EXCLUDED.archive_checksum,
+  archive_row_count = EXCLUDED.archive_row_count,
+  archive_verified_at = {_PG_NOW_UTC_EXPR},
+  blocker_reason = NULL,
+  updated_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+
+def build_oof_hot_row_lock_pg_sql(table: str) -> str:
+    if table not in _OOF_ARCHIVE_PG_TABLE_COLUMNS:
+        raise ValueError(f"oof_hot_archive_invalid_table:{table}")
+    return (
+        f"SELECT legacy_rowid FROM learning.{table} "
+        "WHERE cohort_id = $1 ORDER BY legacy_rowid ASC LIMIT $2 FOR UPDATE"
+    )
+
+
+def build_oof_hot_delete_pg_sql(table: str) -> str:
+    if table not in _OOF_ARCHIVE_PG_TABLE_COLUMNS:
+        raise ValueError(f"oof_hot_archive_invalid_table:{table}")
+    return (
+        f"DELETE FROM learning.{table} WHERE legacy_rowid IN ("
+        f"SELECT legacy_rowid FROM learning.{table} "
+        "WHERE cohort_id = $1 ORDER BY legacy_rowid ASC LIMIT $2)"
+    )
+
+
+def build_oof_hot_remaining_count_pg_sql(table: str) -> str:
+    if table not in _OOF_ARCHIVE_PG_TABLE_COLUMNS:
+        raise ValueError(f"oof_hot_archive_invalid_table:{table}")
+    return f"SELECT COUNT(*) AS row_count FROM learning.{table} WHERE cohort_id = $1"

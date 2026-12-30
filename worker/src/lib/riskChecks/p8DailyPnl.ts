@@ -83,3 +83,19 @@ export async function checkP8DailyPnl(
   return state
   } catch(error) {return failClosedRiskCheck('P8',error,deps)}
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_P8_FRESH_ACCOUNT_BASELINE_PG_SQL = `SELECT
+    a.initial_cash AS initial_cash,
+    (SELECT COUNT(*) FROM paper.paper_daily_snapshots s WHERE s.account_id = a.id) AS snapshots,
+    (SELECT COUNT(*) FROM paper.paper_orders o
+      WHERE o.account_id = a.id
+        AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(o.created_at, '+8 hours')) < $1) AS orders
+  FROM paper.paper_accounts a
+  WHERE a.id = $2`
+
+export const PAPER_P8_SNAPSHOT_BY_DATE_PG_SQL =
+  'SELECT date, total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date = $2'
+
+export const PAPER_P8_LATEST_TWO_SNAPSHOTS_PG_SQL =
+  'SELECT date, total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date <= $2 ORDER BY date DESC LIMIT 2'

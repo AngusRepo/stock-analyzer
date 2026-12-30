@@ -27,7 +27,7 @@ import {
   pooledRotationAllocation,
   pooledRotationLegSymbols,
 } from './l4RotationGate'
-import { evaluateL4ExitDecision, pollIntradayStopLoss, recheckL4RotationBeforeSell } from './paperExitTasks'
+import { ExitPreconditionUnreadableError, evaluateL4ExitDecision, pollIntradayStopLoss, recheckL4RotationBeforeSell } from './paperExitTasks'
 import { runIntradayCheck } from './paperEntryTasks'
 import { l4TargetExitShares, type L4PortfolioPlan } from './l4PortfolioPlan'
 import {
@@ -924,10 +924,11 @@ test('F2 (R0b 12/21 tick isolation): per-holding throw logs error event and cont
     f.close()
   }
 
-  // Full runIntradayCheck 12/21 tick replay: even if pollIntradayStopLoss fails on 1216 (holding throw)
-  // OR throws globally, the SAME minute tick still proceeds to evaluate pending buy 8932 and writes intraday_technical_decision!
-  const tick = await setupLive1221ReadinessFixture({ liveSimtrade503: true })
-  try {
+  // Full runIntradayCheck 12/21 tick replay:
+  // Part A (Card #953 F1 / SPEC Rule ②): unreadable holdings MUST throw ExitPreconditionUnreadableError
+  // and HALT new-buy evaluation (0 intraday_technical_decision rows for 8932)!
+  const seedTick1221 = async () => {
+    const tick = await setupLive1221ReadinessFixture({ liveSimtrade503: true })
     tick.f.sqls.paper.prepare(
       `INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop,highest_since_entry)
        VALUES(1,'1216','1216',391,80,80,'2026-12-18',70,80),
@@ -952,35 +953,101 @@ test('F2 (R0b 12/21 tick isolation): per-holding throw logs error event and cont
     tick.f.seedRiskQuality('2026-12-18')
     tick.f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
     tick.f.sqls.learning.prepare('INSERT OR REPLACE INTO active8_ensemble_pointer_v1 VALUES(1,?,?,?,?)').run('l3-fixture', 'cohort-fixture', 'a'.repeat(64), 'b'.repeat(64))
-    // Inject a throw inside pollIntradayStopLoss ONLY (`SELECT * FROM paper_positions`) -> caught at paperEntryTasks.ts:500 -> new-buy still runs!
-    const origPrep = tick.f.env.PAPER_DB.prepare.bind(tick.f.env.PAPER_DB)
-    let injectedPollThrow = false
-    ;(tick.f.env.PAPER_DB as any).prepare = (sql: string) => {
-      if (!injectedPollThrow && sql.includes('AS entry_order_note')) {
-        injectedPollThrow = true
+    return tick
+  }
+
+  const tickHoldingsFail = await seedTick1221()
+  try {
+    const origPrep = tickHoldingsFail.f.env.PAPER_DB.prepare.bind(tickHoldingsFail.f.env.PAPER_DB)
+    let injectedHoldingsThrow = false
+    ;(tickHoldingsFail.f.env.PAPER_DB as any).prepare = (sql: string) => {
+      if (!injectedHoldingsThrow && sql.includes('AS entry_order_note')) {
+        injectedHoldingsThrow = true
         return {
-          bind: () => ({ all: async () => { throw new Error('simulated_poll_stop_loss_failure') } }),
+          bind: () => ({ all: async () => { throw new Error('simulated_holdings_unreadable') } }),
         }
       }
       return origPrep(sql)
     }
     try {
-      await withPaperExecutionScope(tick.f.ports, () => runIntradayCheck(tick.f.env))
+      await assert.rejects(
+        () => withPaperExecutionScope(tickHoldingsFail.f.ports, () => runIntradayCheck(tickHoldingsFail.f.env)),
+        (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'holdings_unreadable',
+        'SPEC Rule ②: unreadable holdings must throw ExitPreconditionUnreadableError instead of proceeding to new buys',
+      )
     } finally {
-      ;(tick.f.env.PAPER_DB as any).prepare = origPrep
+      ;(tickHoldingsFail.f.env.PAPER_DB as any).prepare = origPrep
     }
-    assert.equal(injectedPollThrow, true, 'pollIntradayStopLoss throw must have been injected')
-    const pollErr = tick.f.sqls.paper.prepare(
+    assert.equal(injectedHoldingsThrow, true, 'holdings read throw must have been injected')
+    const haltedBuyDecisions = tickHoldingsFail.f.sqls.paper.prepare(
+      "SELECT symbol, event_type, reason FROM paper_execution_events WHERE symbol='8932' AND event_type='intraday_technical_decision'",
+    ).all() as Array<{ symbol: string; event_type: string; reason: string }>
+    assert.equal(haltedBuyDecisions.length, 0, '8932 new-buy evaluation MUST NOT run when holdings are unreadable')
+  } finally {
+    tickHoldingsFail.f.close()
+  }
+
+  // Part B (board#802 tick isolation): a NON-holdings / NON-price failure inside pollIntradayStopLoss
+  // (e.g., transient cash balance read failure after holdings & quotes succeeded) is still isolated
+  // by board#802 so new-buy evaluation for 8932 still runs in the same minute tick!
+  const tickOtherErr = await seedTick1221()
+  try {
+    let sawHoldingsRead = false
+    let injectedNonPreconditionThrow = false
+    // Supply valid broker quotes for held 1216 & 2412 ONLY while pollIntradayStopLoss runs,
+    // so holdings + prices preconditions BOTH pass and pollIntradayStopLoss reaches SELECT cash FROM paper_accounts!
+    const origFetch = tickOtherErr.f.ports.fetchFrozen
+    tickOtherErr.f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const bodyStr = String(init?.body ?? '')
+      const isHeldQuoteReq =
+        !injectedNonPreconditionThrow &&
+        (url.includes('/snapshots') || url.includes('/quotes') || url.includes('/orderbook')) &&
+        (url.includes('1216') || bodyStr.includes('1216') || url.includes('2412') || bodyStr.includes('2412'))
+      if (isHeldQuoteReq) {
+        const nowIso = new Date(tickOtherErr.f.ports.nowMs - 50).toISOString()
+        const mk = (sym: string, px: number) => ({
+          symbol: sym, status: 'ok', source_time: nowIso, received_at: nowIso, confirmed_at: nowIso,
+          quote_age_ms: 50, source_age_ms: 50, lot_type: 'odd_lot', volume_unit: 'shares',
+          last: px, price: px, open: px, high: px, low: px, reference_price: px, total_volume: 50_000,
+          bid: px - 0.5, ask: px, bid_prices: [px - 0.5, px - 1, px - 1.5, px - 2, px - 2.5],
+          ask_prices: [px, px + 0.5, px + 1, px + 1.5, px + 2],
+          bid_volumes: Array(5).fill(1000), ask_volumes: Array(5).fill(1000),
+        })
+        return Response.json({ status: 'ok', data: { '1216': mk('1216', 82), '2412': mk('2412', 175) }, quotes: { '1216': mk('1216', 82), '2412': mk('2412', 175) } })
+      }
+      return origFetch(input, init)
+    }
+    const origPrep = tickOtherErr.f.env.PAPER_DB.prepare.bind(tickOtherErr.f.env.PAPER_DB)
+    ;(tickOtherErr.f.env.PAPER_DB as any).prepare = (sql: string) => {
+      if (sql.includes('AS entry_order_note')) {
+        sawHoldingsRead = true
+      }
+      if (sawHoldingsRead && !injectedNonPreconditionThrow && sql.includes('SELECT cash FROM paper_accounts')) {
+        injectedNonPreconditionThrow = true
+        return {
+          bind: () => ({ first: async () => { throw new Error('simulated_cash_read_failure_after_holdings') } }),
+        }
+      }
+      return origPrep(sql)
+    }
+    try {
+      await withPaperExecutionScope(tickOtherErr.f.ports, () => runIntradayCheck(tickOtherErr.f.env))
+    } finally {
+      ;(tickOtherErr.f.env.PAPER_DB as any).prepare = origPrep
+    }
+    assert.equal(injectedNonPreconditionThrow, true, 'non-holdings/non-price throw inside pollIntradayStopLoss must have been injected')
+    const pollErr = tickOtherErr.f.sqls.paper.prepare(
       "SELECT status, reason FROM paper_execution_events WHERE reason='poll_intraday_stop_loss_failed'",
     ).all() as Array<{ status: string; reason: string }>
     assert.equal(pollErr.length, 1)
     assert.equal(pollErr[0].status, 'error')
-    const buyDecisions = tick.f.sqls.paper.prepare(
+    const buyDecisions = tickOtherErr.f.sqls.paper.prepare(
       "SELECT symbol, event_type, reason FROM paper_execution_events WHERE symbol='8932' AND event_type='intraday_technical_decision'",
     ).all() as Array<{ symbol: string; event_type: string; reason: string }>
-    assert.ok(buyDecisions.length >= 1, '8932 new-buy intraday_technical_decision must still be written in the same tick after pollIntradayStopLoss throws')
+    assert.ok(buyDecisions.length >= 1, '8932 new-buy intraday_technical_decision must still be written for non-precondition pollIntradayStopLoss errors')
   } finally {
-    tick.f.close()
+    tickOtherErr.f.close()
   }
 })
 

@@ -276,3 +276,14 @@ def run_paired_session(*, snapshot_id: str, tapes: dict[str, Any], states: dict[
     return {'receipt_snapshot_id': seal['snapshot_id'], 'execution': receipt,
         'states': {arm: {key: outputs[arm][key] for key in ('state_sql', 'state_checksum')} for arm in ARMS},
         'production_effect': False, 'promotion_allowed': False, 'ev_prediction_dates_added': 0}
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# Note: `_native_private_kv` query on line 196 targets ephemeral in-memory private SQLite (`PrivatePaperStore`),
+# NOT D1/Cloud SQL, and is never translated. D1 SQL above remains 100% untouched.
+RUN_PAIRED_SESSION_PREVIOUS_JOURNAL_PG_SQL = (
+    "SELECT session_date, payload_json, payload_checksum "
+    "FROM learning.paired_nav_daily_journal_v1 "
+    "WHERE pair_id = $1 AND session_date < $2 "
+    "ORDER BY session_date DESC LIMIT 1"
+)

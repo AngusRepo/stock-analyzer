@@ -245,3 +245,18 @@ def published_model_order(query):
             or payload.get('payload_checksum') != row.get('payload_checksum')):
         raise ValueError('alpha_roster_published_pointer_invalid')
     return validate_order(payload['model_order'])
+
+
+# ── Card #954 (P1 learning Batch 954-ng-2): PG-native SQL (additive; D1 unchanged) ──
+
+ALPHA_MODEL_ROSTER_PUBLISHED_ORDER_PG_SQL = """
+SELECT a.payload_json,
+       a.payload_checksum,
+       a.state,
+       a.production_effect,
+       p.payload_checksum AS pointer_payload_checksum
+  FROM learning.active8_ensemble_pointer_v1 p
+  JOIN learning.active8_ensemble_artifacts_v1 a
+    ON a.artifact_id = p.artifact_id
+ WHERE p.singleton_id = 1
+""".strip()

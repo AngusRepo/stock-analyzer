@@ -214,3 +214,16 @@ export async function storePttBuzz(db: D1Database, date: string, buzz: ConceptBu
     await db.batch(batch.slice(i, i + BATCH_SIZE))
   }
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+// Deterministic tie-breakers `tag_type ASC, legacy_rowid ASC` match SQLite
+// `idx_finlab_taxonomy_tags_tag(tag, tag_type)` + temp B-tree order.
+export const LOAD_BUZZ_KEYWORDS_PG_SQL =
+  `SELECT tag, symbol FROM market.finlab_taxonomy_tags WHERE weight >= 0.3 AND tag_type IN ('industry_theme', 'subindustry') AND source = 'finlab.security_industry_themes' ORDER BY tag ASC, weight DESC NULLS LAST, tag_type ASC, legacy_rowid ASC`
+
+export const STORE_PTT_BUZZ_PG_SQL =
+  `INSERT INTO market.concept_buzz (date, concept, mention_count, sentiment_avg, top_posts, source) VALUES ($1, $2, $3, $4, $5, 'ptt') ON CONFLICT (date, concept, source) DO UPDATE SET mention_count = EXCLUDED.mention_count, sentiment_avg = EXCLUDED.sentiment_avg, top_posts = EXCLUDED.top_posts`

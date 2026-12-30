@@ -502,3 +502,51 @@ export async function processDurableSchedulerTask(
     throw error
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// All 3 writes are single-row atomic PK (`lock_key`) operations on `ops.scheduler_locks`.
+export const DURABLE_SCHEDULER_TASK_PG_SQL = {
+  claimDurableTaskRecoveryFence: {
+    statementKey: 'ops:write:df9fd521ea42cb14',
+    pgSql: `INSERT INTO ops.scheduler_locks (
+  lock_key, owner, run_date, run_id, created_at, expires_at
+) VALUES (
+  $1, $2, $3, $4,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $5)
+)
+ON CONFLICT (lock_key) DO UPDATE SET
+  owner = EXCLUDED.owner,
+  run_date = EXCLUDED.run_date,
+  run_id = EXCLUDED.run_id,
+  created_at = EXCLUDED.created_at,
+  expires_at = EXCLUDED.expires_at
+WHERE ops.scheduler_locks.expires_at IS NULL
+   OR ops.scheduler_locks.expires_at <= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING lock_key`,
+  },
+  readActiveDurableTaskRecoveryFence: {
+    statementKey: 'ops:read:ee33b05effbc4470',
+    pgSql: `SELECT owner, run_id
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1
+   AND expires_at > to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  rollbackDurableTaskRecoveryFence: {
+    statementKey: 'ops:write:eef52d20d0c07073',
+    pgSql: `DELETE FROM ops.scheduler_locks
+ WHERE lock_key = $1 AND owner = $2 AND run_id = $3`,
+  },
+  releaseDurableTaskRecoveryFence: {
+    statementKey: 'ops:write:0a2d95a3a03ea8da',
+    pgSql: `DELETE FROM ops.scheduler_locks
+ WHERE lock_key = $1 AND owner = $2 AND run_id = $3
+RETURNING lock_key`,
+  },
+  countDailyRecommendations: {
+    statementKey: 'core:read:49931e4fecee5328',
+    pgSql: `SELECT COUNT(*) AS n
+  FROM core.daily_recommendations
+ WHERE date = $1`,
+  },
+} as const

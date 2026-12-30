@@ -82,3 +82,33 @@ export async function recordIndicatorShardDone(
     .bind(finalizeOwnerKey(date, runId)).first<{ owner: string }>()
   return { doneCount, finalizeOwner: claim?.owner === owner }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & dynamic builder (D1 runtime untouched).
+export function buildReadIndicatorShardsDonePgSql(shardCount: number): string {
+  const count = Math.max(1, Math.floor(shardCount))
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `SELECT lock_key
+  FROM ops.scheduler_locks
+ WHERE lock_key IN (${placeholders})`
+}
+
+export const INDICATOR_SHARD_LEDGER_PG_SQL = {
+  insertShardDone: {
+    statementKey: 'ops:write:47deee1e74dd199d',
+    pgSql: `INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, 'indicator_shard_done', $2, $3, $4, $5)
+ON CONFLICT (lock_key) DO NOTHING`,
+  },
+  claimFinalizeOwner: {
+    statementKey: 'ops:write:2edb2465ad3c17d9',
+    pgSql: `INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (lock_key) DO NOTHING`,
+  },
+  readFinalizeOwner: {
+    statementKey: 'ops:read:1cd0e14c9d8c8b2b',
+    pgSql: `SELECT owner
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1`,
+  },
+} as const

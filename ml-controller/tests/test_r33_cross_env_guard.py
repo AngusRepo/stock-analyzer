@@ -62,7 +62,6 @@ SHADOW_A_EXPECTED_GRADES = {
     "ExtraTrees_MKT16": "N",
     "ExtraTrees_MKT18": "N",
     "ExtraTrees_MKT9": "N",
-    "GNN": "D",
     "LightGBM": "E",
     "LightGBM_MKT0": "E",
     "LightGBM_NOETF": "E",
@@ -99,7 +98,7 @@ def test_default_equivalence_table_populated_for_shadow_a_and_fails_closed_for_u
     assert calls["dispatch"] == []
     assert BUNDLE_PATH not in bucket.store
 
-    # GNN (grade D) in selected roster fails closed under the live Shadow-A lock.
+    # GNN (legacy grade D removed by Card #1050 until 3-seed re-measurement) fails closed under the live Shadow-A lock.
     bucket_gnn = Bucket()
     bucket_gnn.store[RECEIPT_PATH] = json.dumps({"producer": "colab", "lock_sha256": SHADOW_A_LOCK_SHA256}).encode()
     calls_gnn, _ = _patch_lifecycle(monkeypatch, selected=["LightGBM", "GNN"],
@@ -109,7 +108,7 @@ def test_default_equivalence_table_populated_for_shadow_a_and_fails_closed_for_u
     assert result_gnn["status"] == "failed"
     assert result_gnn["reason"] == "r33_cross_env_full_fit_blocked"
     assert result_gnn["cross_env_guard"]["detail"] == "models_not_equivalent"
-    assert result_gnn["cross_env_guard"]["blocked_models"] == {"GNN": "grade_D"}
+    assert result_gnn["cross_env_guard"]["blocked_models"] == {"GNN": "missing_from_table"}
     assert calls_gnn["dispatch"] == []
 
     # Non-GNN E/N models are allowed under the live Shadow-A lock.
@@ -545,8 +544,11 @@ def test_shadow_a_evidence_bundle_matches_equivalence_table() -> None:
     assert s3b["ga0_ok"] is True
 
     worst_grades = s3b["ga1_worst_grade_per_model"]
+    # Card #1050: GNN switched to 3-seed ensemble, invalidating its legacy single-seed L4 grade ("D").
+    expected_eq_models = {k: v for k, v in worst_grades.items() if k != "GNN"}
     eq_models = {k: v for k, v in entry.items() if k != "evidence"}
-    assert eq_models == worst_grades
+    assert "GNN" not in eq_models
+    assert eq_models == expected_eq_models
 
     assert s3c["env_probe_ga0_ok"] is True
     assert s3c["gc1_forward_pass"] is True

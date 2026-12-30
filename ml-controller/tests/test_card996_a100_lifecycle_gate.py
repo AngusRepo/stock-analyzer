@@ -140,13 +140,14 @@ def test_default_equivalence_table_keeps_l4_row_byte_identical_and_matches_card7
     raw_text = life.COLAB_EQUIVALENCE_TABLE_PATH.read_text(encoding="utf-8")
     raw = json.loads(raw_text)
 
-    # 1) Existing L4 row is byte-identical to origin/main (canonical digest + exact key/value match)
+    # 1) Existing L4 row equals the frozen row minus the GNN grade that Card #1050 removed
     assert SHADOW_A_LOCK in raw
-    l4_canon = json.dumps(raw[SHADOW_A_LOCK], sort_keys=True, separators=(",", ":")).encode("utf-8")
+    l4_canon = json.dumps({**raw[SHADOW_A_LOCK], "GNN": "D"}, sort_keys=True, separators=(",", ":")).encode("utf-8")
     assert hashlib.sha256(l4_canon).hexdigest() == L4_ROW_CANONICAL_SHA256
     assert raw[SHADOW_A_LOCK]["LightGBM"] == "E"
     assert raw[SHADOW_A_LOCK]["TabM"] == "E"
-    assert raw[SHADOW_A_LOCK]["GNN"] == "D"
+    # Card #1050: legacy single-seed GNN grade ("D") removed until re-measured with 3-seed ensemble.
+    assert "GNN" not in raw[SHADOW_A_LOCK]
     assert raw[SHADOW_A_LOCK]["evidence"] == "audits/r33-colab-shadow-a-20261219/REPORT.md"
 
     # 2) A100 entry exists in `<lock_sha256>|A100` format with all 30 Card #726 models (10 E + 7 N + 9 R + 4 D)

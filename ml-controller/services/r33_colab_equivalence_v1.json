@@ -6,7 +6,6 @@
     "ExtraTrees_MKT16": "N",
     "ExtraTrees_MKT18": "N",
     "ExtraTrees_MKT9": "N",
-    "GNN": "D",
     "LightGBM": "E",
     "LightGBM_MKT0": "E",
     "LightGBM_NOETF": "E",

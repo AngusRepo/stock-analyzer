@@ -697,6 +697,8 @@ def _apply_gnn_batch_context_predictions(
         for ctx in contexts:
             _record_feature_error(ctx, f"GNN: skipped by model_pool status={status}")
         return
+    from .gnn_seed_ensemble import GNNSeedEnsembleError
+
     try:
         from .gnn_batch_runtime import load_graphsage_artifact, predict_graphsage_scores
 
@@ -725,6 +727,8 @@ def _apply_gnn_batch_context_predictions(
             runtime_options = dict(getattr(ctx.req, "runtime_options", {}) or {})
             runtime_options["gnn_batch_context"] = graph_report
             ctx.req.runtime_options = runtime_options
+    except GNNSeedEnsembleError:
+        raise
     except Exception as exc:  # noqa: BLE001
         for ctx in contexts:
             _record_feature_error(ctx, f"GNN: {exc}")

@@ -23,6 +23,16 @@ from .model_store import _get_bucket
 from .gcs_batch_io import download_existing_blobs
 from .features import FEATURE_SEMANTIC_VERSION
 from .gnn_graph_contract import GNN_GRAPH_SEMANTIC_VERSION, build_feature_sector_edge_index
+from .gnn_seed_ensemble import (
+    DEFAULT_GNN_BASE_SEED,
+    DEFAULT_GNN_N_SEEDS,
+    GNN_ARTIFACT_SCHEMA_V2,
+    GNN_SEED_AGGREGATION,
+    build_gnn_seed_checkpoint_payload,
+    gnn_seed_schedule,
+    predict_gnn_models_scores,
+    validate_gnn_n_seeds,
+)
 from .prep_lineage import (
     attach_prep_lineage_aliases,
     collect_prep_lineage,
@@ -292,70 +302,95 @@ def _evaluate(
     include_predictions: bool = False,
     dates: np.ndarray | None = None,
 ) -> dict:
-    """Score graph snapshots. C28-09 (report only): also counts rows whose conv2 output is
-    all <= 0 (the head then sees zeros and every such row scores sigmoid(head.bias)) and the
-    largest same-score block per date. Neither changes any prediction."""
+    """Score graph snapshots with one model or a sequence of seed models.
+
+    When multiple seed models are provided, raw sigmoid outputs are averaged
+    before all downstream IC/OOF/tie metrics, and per-seed cross-sectional
+    standard deviation is recorded for metadata reporting.
+
+    C28-09 (report only): also counts rows whose conv2 output is all <= 0
+    and the largest same-score block per date. Neither changes any prediction.
+    """
     import torch
 
-    model.eval()
+    models = list(model) if isinstance(model, (list, tuple)) else [model]
+    if not models:
+        raise ValueError("gnn_evaluate_requires_at_least_one_model")
+    for m in models:
+        m.eval()
     dead_rows: list[int] = []
     tie_days: list[dict[str, Any]] = []
-    hook = None
-    if isinstance(getattr(model, "conv2", None), torch.nn.Module):
-        hook = model.conv2.register_forward_hook(
-            lambda _module, _inputs, out: dead_rows.append(int((out <= 0).all(dim=-1).sum().item())))
+    hooks = []
+    for m in models:
+        if isinstance(getattr(m, "conv2", None), torch.nn.Module):
+            hooks.append(
+                m.conv2.register_forward_hook(
+                    lambda _module, _inputs, out: dead_rows.append(int((out <= 0).all(dim=-1).sum().item()))
+                )
+            )
     all_pred: list[np.ndarray] = []
     all_y: list[np.ndarray] = []
     daily_ics: list[float] = []
     fold_metrics: list[dict[str, Any]] = []
     all_indices: list[np.ndarray] = []
-    with torch.no_grad():
-        snapshots = graph_snapshots
-        if snapshots is None:
-            snapshots, _report = _build_graph_snapshots(
-                groups,
-                x=x,
-                sectors=sectors,
-                top_k=top_k,
-                threshold=threshold,
-            )
-        for fold_idx, (idx, edge_np) in enumerate(snapshots, start=1):
-            xb = torch.tensor(x[idx], dtype=torch.float32, device=device)
-            yb = y[idx]
-            edge = torch.tensor(edge_np, dtype=torch.long, device=device)
-            pred = torch.sigmoid(model(xb, edge)).detach().cpu().numpy().reshape(-1)
-            all_pred.append(pred)
-            all_y.append(np.asarray(yb, dtype=np.float32).reshape(-1))
-            all_indices.append(np.asarray(idx, dtype=np.int64).reshape(-1))
-            ic = _spearman(pred, yb)
-            daily_ics.append(ic)
-            fold_metrics.append({
-                "fold_id": f"graph_snapshot_{fold_idx}",
-                "oos_ic": ic,
-                "test_rows": int(len(idx)),
-                "coverage": 1.0 if len(idx) else 0.0,
-                "node_coverage": 1.0 if len(idx) else 0.0,
-                "edge_count": int(edge_np.shape[1]) if edge_np.ndim == 2 else 0,
-            })
-            max_same = _max_same_value_rows(pred)
-            tie_days.append({
-                "signal_date": str(dates[idx[0]]) if dates is not None and len(idx) else f"graph_snapshot_{fold_idx}",
-                "rows": int(len(pred)),
-                "max_same_value_rows": max_same,
-                "max_same_value_share": round(max_same / len(pred), 6) if len(pred) else 0.0,
-            })
-    if hook is not None:
-        hook.remove()
+    per_seed_daily_stds: list[list[float]] = [[] for _ in models]
+    try:
+        with torch.no_grad():
+            snapshots = graph_snapshots
+            if snapshots is None:
+                snapshots, _report = _build_graph_snapshots(
+                    groups,
+                    x=x,
+                    sectors=sectors,
+                    top_k=top_k,
+                    threshold=threshold,
+                )
+            for fold_idx, (idx, edge_np) in enumerate(snapshots, start=1):
+                xb = torch.tensor(x[idx], dtype=torch.float32, device=device)
+                yb = y[idx]
+                edge = torch.tensor(edge_np, dtype=torch.long, device=device)
+                pred, per_seed = predict_gnn_models_scores(models, xb, edge, apply_sigmoid=True)
+                for seed_idx, seed_pred in enumerate(per_seed):
+                    per_seed_daily_stds[seed_idx].append(float(np.std(seed_pred)) if len(seed_pred) else 0.0)
+                all_pred.append(pred)
+                all_y.append(np.asarray(yb, dtype=np.float32).reshape(-1))
+                all_indices.append(np.asarray(idx, dtype=np.int64).reshape(-1))
+                ic = _spearman(pred, yb)
+                daily_ics.append(ic)
+                fold_metrics.append({
+                    "fold_id": f"graph_snapshot_{fold_idx}",
+                    "oos_ic": ic,
+                    "test_rows": int(len(idx)),
+                    "coverage": 1.0 if len(idx) else 0.0,
+                    "node_coverage": 1.0 if len(idx) else 0.0,
+                    "edge_count": int(edge_np.shape[1]) if edge_np.ndim == 2 else 0,
+                })
+                max_same = _max_same_value_rows(pred)
+                tie_days.append({
+                    "signal_date": str(dates[idx[0]]) if dates is not None and len(idx) else f"graph_snapshot_{fold_idx}",
+                    "rows": int(len(pred)),
+                    "max_same_value_rows": max_same,
+                    "max_same_value_share": round(max_same / len(pred), 6) if len(pred) else 0.0,
+                })
+    finally:
+        for hook in hooks:
+            hook.remove()
     pred_all = np.concatenate(all_pred) if all_pred else np.asarray([], dtype=float)
     y_all = np.concatenate(all_y) if all_y else np.asarray([], dtype=float)
+    per_seed_cs_std = [
+        round(float(np.mean(stds)), 6) if stds else 0.0
+        for stds in per_seed_daily_stds
+    ]
+    dead_denom = len(pred_all) * len(hooks)
     result = {
         "oos_ic": round(_spearman(pred_all, y_all), 6),
         "daily_ic_mean": round(float(np.mean(daily_ics)), 6) if daily_ics else 0.0,
         "daily_ic_count": len(daily_ics),
         "samples": int(len(y_all)),
         "pred_std": round(float(np.std(pred_all)), 6) if len(pred_all) else 0.0,
+        "per_seed_cross_sectional_std": per_seed_cs_std,
         "fold_metrics": fold_metrics,
-        "dead_zone_share": round(sum(dead_rows) / len(pred_all), 6) if hook is not None and len(pred_all) else None,
+        "dead_zone_share": round(sum(dead_rows) / dead_denom, 6) if hooks and dead_denom else None,
         "daily_max_same_value": {
             "threshold_share": TIE_GUARD_MIN_SHARE,
             "threshold_rows": TIE_GUARD_MIN_ROWS,
@@ -388,7 +423,7 @@ def _json_native_clone(obj: Any) -> Any:
 def _save_artifact(
     *,
     bucket,
-    model,
+    models_by_seed: list[tuple[int, int, Any]],
     version: str,
     metadata: dict,
     folder: str = "universal/gnn",
@@ -399,11 +434,11 @@ def _save_artifact(
     metadata_path = f"{folder}/metadata_{version}.json"
     clean_metadata = _json_native_clone(metadata)
     clean_architecture = _json_native_clone(metadata["architecture"])
-    payload = {
-        "state_dict": model.state_dict(),
-        "architecture": clean_architecture,
-        "metadata": clean_metadata,
-    }
+    payload = build_gnn_seed_checkpoint_payload(
+        seed_entries=[(seed_k, seed_val, model.state_dict()) for seed_k, seed_val, model in models_by_seed],
+        architecture=clean_architecture,
+        metadata=clean_metadata,
+    )
     buf = io.BytesIO()
     torch.save(payload, buf)
     raw = buf.getvalue()
@@ -440,8 +475,12 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
         if payload.get("standardization_clip") is not None
         else DEFAULT_STANDARDIZATION_CLIP
     )
-    seed = int(payload.get("seed") or 42)
-    reproducibility = configure_training_reproducibility(seed)
+    # Payload `seed` (default 42) is the base seed for the 3-seed schedule:
+    # seed_k = base_seed + window_id + 1000 * k (k=0,1,2; full-fit uses window_id=0).
+    base_seed = int(payload.get("seed") if payload.get("seed") is not None else DEFAULT_GNN_BASE_SEED)
+    n_seeds = validate_gnn_n_seeds(
+        payload.get("n_seeds") if payload.get("n_seeds") is not None else DEFAULT_GNN_N_SEEDS
+    )
     from . import research_arms
     research = research_arms.spec_of(payload)  # None on every formal run
     conv2_activation = research_arms.gnn_conv2_activation(payload)
@@ -454,6 +493,12 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     full_fit = requested(payload)
     if research is not None and (full_fit or generation_mode != "purged_oof"):
         raise ValueError("research_arm_requires_purged_oof_fold")
+    window_id = 0 if full_fit else int(payload.get("window_id") or 0)
+    seeds = gnn_seed_schedule(window_id, n_seeds=n_seeds, base_seed=base_seed)
+    # Record k=0 seed and reproducibility (matching MASTER) so full-fit (window_id=0)
+    # attests seed=42 and reproducibility.seed=42 rather than the last seed (2042).
+    seed = seeds[0]
+    reproducibility = configure_training_reproducibility(seed)
     stage_timings: dict[str, float] = {}
     stage_t0 = time.time()
     x_raw, batch_local_y, target_returns, dates, sectors, symbols, markets, label_known_dates, io_report = _load_npz_batches(
@@ -615,14 +660,15 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     import torch.nn.functional as F
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    def fit_model(fit_x, fit_graphs):
-        model = _build_model(n_features=x.shape[1], hidden_dim=hidden_dim, dropout=dropout,
+
+    def fit_model(fit_x, fit_graphs, *, fit_seed: int):
+        configure_training_reproducibility(fit_seed)
+        model = _build_model(n_features=fit_x.shape[1], hidden_dim=hidden_dim, dropout=dropout,
                              conv2_activation=conv2_activation).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-        rng = np.random.default_rng(seed)
+        rng = np.random.default_rng(fit_seed)
         train_losses: list[float] = []
 
-        stage_t0 = time.time()
         for epoch in range(max(1, epochs)):
             model.train()
             graph_order = np.arange(len(fit_graphs), dtype=np.int64)
@@ -644,18 +690,33 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
             train_losses.append(round(float(np.mean(epoch_losses)), 6) if epoch_losses else 0.0)
         return model, train_losses
 
+    def fit_ensemble(fit_x, fit_graphs):
+        fitted: list[tuple[int, int, Any]] = []
+        per_seed_losses: list[list[float]] = []
+        for seed_k, seed_val in enumerate(seeds):
+            model_k, losses_k = fit_model(fit_x, fit_graphs, fit_seed=seed_val)
+            fitted.append((seed_k, seed_val, model_k))
+            per_seed_losses.append(losses_k)
+        mean_losses = [
+            round(float(np.mean([losses[e] for losses in per_seed_losses])), 6)
+            for e in range(len(per_seed_losses[0]))
+        ] if per_seed_losses and per_seed_losses[0] else []
+        return fitted, mean_losses, per_seed_losses
+
     stage_t0 = time.time()
-    model, train_losses = fit_model(x, train_graphs)
+    models_by_seed, train_losses, _per_seed_train_losses = fit_ensemble(x, train_graphs)
+    trained_models = [m for _k, _sd, m in models_by_seed]
     stage_timings["train_s"] = round(time.time() - stage_t0, 3)
     print(
-        f"[GNNTrain] trained epochs={epochs} dates_per_epoch={min(max_train_dates_per_epoch, len(train_graphs))} "
+        f"[GNNTrain] trained n_seeds={n_seeds} seeds={seeds} epochs={epochs} "
+        f"dates_per_epoch={min(max_train_dates_per_epoch, len(train_graphs))} "
         f"elapsed_s={stage_timings['train_s']}",
         flush=True,
     )
 
     stage_t0 = time.time()
     eval_metrics = _evaluate(
-        model,
+        trained_models,
         groups=test_groups,
         x=x,
         y=y,
@@ -671,7 +732,7 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     oof_indices = np.asarray(eval_metrics.pop("_indices", []), dtype=np.int64)
     recent_train_graphs = train_graphs[-min(60, len(train_graphs)):]
     train_eval = _evaluate(
-        model,
+        trained_models,
         groups=train_groups[-len(recent_train_graphs):],
         x=x,
         y=y,
@@ -701,16 +762,16 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     fitted_rows = len(train_idx)
     deployment_graph_report = None
     if deployment_fit is not None:
-        configure_training_reproducibility(seed)
         stage_t0 = time.time()
+        # Standardize and build full-history graph snapshots once; all 3 seeds share them.
         x, medians, scales = _robust_standardize(x_raw, x_raw, clip_value=standardization_clip)
         deployment_graphs, deployment_graph_report = _build_graph_snapshots(
             _group_by_date(np.arange(len(y)), dates), x=x, sectors=sectors,
             top_k=edge_top_k, threshold=edge_threshold,
         )
-        model, deployment_losses = fit_model(x, deployment_graphs)
+        models_by_seed, deployment_losses, _dep_per_seed_losses = fit_ensemble(x, deployment_graphs)
         fitted_rows = len(y)
-        deployment_fit.update(performed=True, epochs=epochs, loss_history=deployment_losses)
+        deployment_fit.update(performed=True, epochs=epochs, n_seeds=n_seeds, seeds=list(seeds), loss_history=deployment_losses)
         stage_timings["deployment_refit_s"] = round(time.time() - stage_t0, 3)
 
     trained_at = datetime.now(timezone.utc).isoformat()
@@ -732,6 +793,10 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
         "standardization_clip": standardization_clip,
         "device": str(device),
         "seed": seed,
+        "base_seed": base_seed,
+        "window_id": window_id,
+        "n_seeds": n_seeds,
+        "seeds": list(seeds),
         "edge_top_k": edge_top_k,
         "edge_threshold": edge_threshold,
         "graph_semantic_version": GNN_GRAPH_SEMANTIC_VERSION,
@@ -748,13 +813,24 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
             "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
         },
     )
+    seed_ensemble_metadata = {
+        "n_seeds": n_seeds,
+        "seeds": list(seeds),
+        "base_seed": base_seed,
+        "window_id": window_id,
+        "aggregation": GNN_SEED_AGGREGATION,
+        "per_seed_cross_sectional_std": list(eval_metrics.get("per_seed_cross_sectional_std") or []),
+    }
     metadata = attach_prep_lineage_aliases({
         "schema_version": "graphsage_formal_artifact_v1",
-        "artifact_schema": "torch_graphsage_ranker_v1",
+        "artifact_schema": GNN_ARTIFACT_SCHEMA_V2,
         "version": version,
         "model_name": MODEL_NAME,
         "model_type": "graphsage",
         "family": "cross_stock_graph",
+        "n_seeds": n_seeds,
+        "seeds": list(seeds),
+        "seed_ensemble": seed_ensemble_metadata,
         "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
         "feature_semantic_version": feature_semantic,
         "target_rank_scope": GLOBAL_CROSS_SECTIONAL_RANK_VERSION,
@@ -829,8 +905,13 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
            if research is not None else {}),
     }, prep_lineage)
     stage_t0 = time.time()
-    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata,
-                           folder=research_arms.artifact_folder(payload, "universal/gnn"))
+    saved = _save_artifact(
+        bucket=bucket,
+        models_by_seed=[(k, sd, m.cpu()) for k, sd, m in models_by_seed],
+        version=version,
+        metadata=metadata,
+        folder=research_arms.artifact_folder(payload, "universal/gnn"),
+    )
     oof_artifact = None
     if generation_mode == "purged_oof":
         from .oof_lineage import save_oof_prediction_artifact
@@ -849,7 +930,7 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
             symbols=symbols[oof_indices],
             markets=markets[oof_indices],
             label_known_dates=label_known_dates[oof_indices],
-            split_metadata=split_meta,
+            split_metadata={**split_meta, "n_seeds": n_seeds, "seeds": list(seeds)},
         )
     stage_timings["upload_s"] = round(time.time() - stage_t0, 3)
     print(

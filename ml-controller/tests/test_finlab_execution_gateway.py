@@ -1,5 +1,6 @@
 from pathlib import Path
 from enum import Enum
+import logging
 import sys
 
 import pytest
@@ -253,3 +254,144 @@ def test_disconnected_session_is_replaced_by_one_controlled_recovery() -> None:
     assert created[0].api.logged_out is True
     assert gateway.health()["connected"] is True
     gateway.close()
+
+
+def _assert_safe_gateway_log_records(records: list[logging.LogRecord], *, expected_count: int) -> None:
+    assert len(records) == expected_count
+    formatter = logging.Formatter()
+    for rec in records:
+        assert rec.exc_info is None
+        formatted = formatter.format(rec)
+        assert "\n" not in formatted and "\r" not in formatted
+        assert "error_type=RuntimeError" in formatted
+        assert "status_code=502" in formatted
+        assert "msg_sha256=" in formatted
+        assert "frames=" in formatted
+        for forbidden in ("gw_secret_tok", "142.0", "1234567", "2330", "Authorization: Basic"):
+            assert forbidden not in formatted
+
+
+def _secret_broker_exc() -> RuntimeError:
+    exc = RuntimeError(
+        '{"token":"gw_secret_tok","price":142.0,"balance":1234567,"stock_id":"2330"} Authorization: Basic c2VjcmV0'
+    )
+    exc.status_code = 502  # type: ignore[attr-defined]
+    return exc
+
+
+def test_gateway_recover_and_close_log_allowlisted_summaries_without_raw_broker_text(caplog) -> None:
+    class FailingApi:
+        def __init__(self, fail_logout: bool = False) -> None:
+            self.stock_account = type("Account", (), {"account_id": "A1"})()
+            self.fail_logout = fail_logout
+
+        def update_status(self, account, timeout):
+            return None
+
+        def list_trades(self):
+            return []
+
+        def logout(self):
+            if self.fail_logout:
+                raise _secret_broker_exc()
+
+    class FailingAccount:
+        def __init__(self, *, fail_disconnect: bool = False, fail_logout: bool = False) -> None:
+            self.api = FailingApi(fail_logout=fail_logout)
+            self.fail_disconnect = fail_disconnect
+
+        def on_order_update(self, callback):
+            return None
+
+        def on_fill(self, callback):
+            return None
+
+        def on_connection(self, callback):
+            return None
+
+        def connect_realtime(self):
+            return None
+
+        def disconnect_realtime(self):
+            if self.fail_disconnect:
+                raise _secret_broker_exc()
+
+    created = [
+        FailingAccount(fail_disconnect=True, fail_logout=True),
+        FailingAccount(fail_disconnect=True, fail_logout=True),
+    ]
+    gateway = PersistentFinlabExecutionGateway(
+        Repository(),  # type: ignore[arg-type]
+        env=_env(),
+        account_factory=lambda: created.pop(0),
+    )
+    gateway._account = created.pop(0)
+    gateway._started = True
+    gateway._connected = False
+
+    with caplog.at_level(logging.WARNING, logger="services.finlab_execution_gateway"):
+        gateway._recover_connection()
+        gateway.close()
+
+    # 2 warnings in _recover_connection (disconnect + logout) + 2 errors in close (disconnect + logout)
+    _assert_safe_gateway_log_records(
+        [rec for rec in caplog.records if rec.levelno >= logging.WARNING],
+        expected_count=4,
+    )
+
+
+def test_gateway_background_event_and_reconcile_loops_log_allowlisted_summaries(caplog, monkeypatch) -> None:
+    from services import finlab_execution_gateway as gw_mod
+    from contextlib import nullcontext
+
+    class FailingRepo(Repository):
+        def record_broker_event(self, event_type, payload, *, source):
+            raise _secret_broker_exc()
+
+        def recoverable_legs(self):
+            return [{"leg_id": "leg-1", "status": "UNKNOWN"}]
+
+    gateway = PersistentFinlabExecutionGateway(FailingRepo(), env=_env())  # type: ignore[arg-type]
+    monkeypatch.setattr(gateway, "_freeze_flow_routing_with_retry", lambda **kwargs: object())
+    monkeypatch.setattr(gw_mod, "flow_routing_scope", lambda routing: nullcontext())
+    monkeypatch.setattr(gateway, "reconcile_once", lambda: (_ for _ in ()).throw(_secret_broker_exc()))
+    gateway._connected = True
+
+    # Trigger one iteration of _event_loop without sleeping
+    gateway._enqueue("ORDER_CALLBACK", {"broker_order_id": "ord-1"}, "shioaji_order_callback")
+    original_get = gateway._events.get
+
+    def get_once(*args, **kwargs):
+        item = original_get(*args, **kwargs)
+        gateway._stop.set()
+        return item
+
+    monkeypatch.setattr(gateway._events, "get", get_once)
+    with caplog.at_level(logging.ERROR, logger="services.finlab_execution_gateway"):
+        gateway._event_loop()
+
+    assert gateway.health()["unhealthy_reason"] == "broker_event_persistence_failed"
+    _assert_safe_gateway_log_records(
+        [rec for rec in caplog.records if rec.levelno >= logging.ERROR],
+        expected_count=1,
+    )
+
+    # Trigger one iteration of _reconcile_loop without waiting 10s
+    caplog.clear()
+    gateway._stop.clear()
+    gateway._unhealthy_reason = None
+    wait_calls = {"count": 0}
+
+    def fake_wait(_timeout):
+        wait_calls["count"] += 1
+        return wait_calls["count"] > 1
+
+    monkeypatch.setattr(gateway._stop, "wait", fake_wait)
+    with caplog.at_level(logging.ERROR, logger="services.finlab_execution_gateway"):
+        gateway._reconcile_loop()
+
+    assert gateway.health()["unhealthy_reason"] == "broker_reconciliation_failed"
+    _assert_safe_gateway_log_records(
+        [rec for rec in caplog.records if rec.levelno >= logging.ERROR],
+        expected_count=1,
+    )

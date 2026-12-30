@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import re
+import traceback
 from datetime import datetime, timezone
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -606,3 +609,142 @@ def reduce_leg_state(
     if event == "SUBMIT_REJECTED":
         return status if status in {"PARTIALLY_FILLED", "FILLED"} else "REJECTED"
     return status
+
+
+_INTERNAL_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*)*$")
+_INTERNAL_CODE_THREE_DIGITS_RE = re.compile(r"\d{3,}")
+_SINGLE_LINE_TOKEN_RE = re.compile(r"[\r\n\t\s]+")
+_SENSITIVE_CODE_PREFIX_MARKERS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "key",
+    "auth",
+    "bearer",
+    "jwt",
+    "hmac",
+    "signature",
+    "symbol",
+    "ticker",
+    "stock",
+    "price",
+    "amount",
+    "balance",
+    "cash",
+    "qty",
+    "quantity",
+    "shares",
+    "account",
+    "person",
+    "cert",
+)
+
+
+def _safe_single_line_token(value: Any) -> str:
+    return _SINGLE_LINE_TOKEN_RE.sub("_", str(value or "")).strip("_") or "unknown"
+
+
+def _extract_safe_frames(tb: Any, *, max_frames: int = 5) -> str:
+    if tb is None:
+        return "none"
+    extracted = traceback.extract_tb(tb)
+    if not extracted:
+        return "none"
+    tail = extracted[-max(1, max_frames):]
+    parts = [
+        f"{_safe_single_line_token(os.path.basename(frame.filename))}:{_safe_single_line_token(frame.name)}:{int(frame.lineno or 0)}"
+        for frame in tail
+    ]
+    return ">".join(parts) if parts else "none"
+
+
+def is_safe_internal_error_code(message: str) -> bool:
+    """Allowlist strictly static internal snake_case error codes (<=80 chars, no secrets/tickers/amounts)."""
+    if not message or len(message) > 80:
+        return False
+    if "_" not in message:
+        return False
+    if not _INTERNAL_ERROR_CODE_RE.fullmatch(message):
+        return False
+    if _INTERNAL_CODE_THREE_DIGITS_RE.search(message):
+        return False
+    if ":" in message:
+        prefix = message.split(":", 1)[0]
+        if any(marker in prefix for marker in _SENSITIVE_CODE_PREFIX_MARKERS):
+            return False
+    return True
+
+
+def safe_exception_diagnostic(exc: BaseException, *, max_frames: int = 5) -> dict[str, Any]:
+    """Extract strictly allowlisted, single-line exception fields (never raw broker text)."""
+    error_type = _safe_single_line_token(exc.__class__.__name__)
+    cause_types: list[str] = []
+    cause_frames = "none"
+    status_code: int | None = None
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    depth = 0
+    while current is not None and id(current) not in seen and depth < 6:
+        seen.add(id(current))
+        if depth > 0:
+            cause_types.append(_safe_single_line_token(current.__class__.__name__))
+            if current.__traceback__ is not None:
+                cause_frames = _extract_safe_frames(current.__traceback__, max_frames=max_frames)
+        if status_code is None:
+            for candidate in (
+                getattr(current, "status_code", None),
+                getattr(current, "http_status", None),
+                getattr(getattr(current, "response", None), "status_code", None),
+                getattr(current, "errno", None),
+            ):
+                if isinstance(candidate, int) and not isinstance(candidate, bool):
+                    status_code = candidate
+                    break
+            if status_code is None:
+                code_attr = getattr(current, "code", None)
+                if isinstance(code_attr, int) and not isinstance(code_attr, bool) and 100 <= code_attr <= 599:
+                    status_code = code_attr
+        next_exc = current.__cause__
+        if next_exc is None and not current.__suppress_context__:
+            next_exc = current.__context__
+        current = next_exc
+        depth += 1
+
+    raw_message = str(exc)
+    internal_code = raw_message if is_safe_internal_error_code(raw_message) else None
+    msg_len = len(raw_message)
+    msg_sha256 = hashlib.sha256(raw_message.encode("utf-8", errors="replace")).hexdigest()[:8]
+    frames = _extract_safe_frames(exc.__traceback__, max_frames=max_frames)
+
+    return {
+        "error_type": error_type,
+        "cause_types": "->".join(cause_types) if cause_types else "none",
+        "status_code": status_code,
+        "internal_code": internal_code,
+        "msg_len": msg_len,
+        "msg_sha256": msg_sha256,
+        "frames": frames,
+        "cause_frames": cause_frames,
+    }
+
+
+def format_safe_exception_summary(exc: BaseException, *, max_frames: int = 5) -> str:
+    """Format allowlisted exception diagnostics as a single log line."""
+    diag = safe_exception_diagnostic(exc, max_frames=max_frames)
+    parts = [
+        f"error_type={diag['error_type']}",
+        f"cause_types={diag['cause_types']}",
+    ]
+    if diag["status_code"] is not None:
+        parts.append(f"status_code={diag['status_code']}")
+    if diag["internal_code"] is not None:
+        parts.append(f"internal_code={diag['internal_code']}")
+    else:
+        parts.append(f"msg_len={diag['msg_len']}")
+        parts.append(f"msg_sha256={diag['msg_sha256']}")
+    parts.append(f"frames={diag['frames']}")
+    if diag["cause_frames"] != "none":
+        parts.append(f"cause_frames={diag['cause_frames']}")
+    return " ".join(parts)

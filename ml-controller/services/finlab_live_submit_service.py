@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import threading
-import traceback
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
 from services.broker_execution_contract import (
     NON_RETRYABLE_LEG_STATES,
+    format_safe_exception_summary,
     limit_price,
     order_legs,
     parse_time,
@@ -27,131 +26,11 @@ from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
 SCHEMA_VERSION = "finlab-live-submit-service-v2"
 SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE = "broker_submit_outcome_unknown"
 logger = logging.getLogger(__name__)
-SENSITIVE_ENV_KEYS = [
-    "SHIOAJI_API_KEY",
-    "SHIOAJI_SECRET_KEY",
-    "SHIOAJI_API_SECRET",
-    "SHIOAJI_CERT_PERSON_ID",
-    "SHIOAJI_CERT_PASSWORD",
-    "SHIOAJI_ACCOUNT_ID",
-    "LIVE_EXECUTION_HMAC_SECRET",
-    "EXECUTION_GATEWAY_SERVICE_TOKEN",
-    "ML_CONTROLLER_SECRET",
-]
-_SENSITIVE_ENV_KEY_MARKERS = (
-    "TOKEN",
-    "SECRET",
-    "PASSWORD",
-    "PASSWD",
-    "API_KEY",
-    "CREDENTIAL",
-    "PERSON_ID",
-    "ACCOUNT_ID",
-)
-_BEARER_TOKEN_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+")
-_JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
-_KV_SECRET_RE = re.compile(
-    r"(?i)\b(token|access_token|refresh_token|id_token|api[_-]?key|secret|password|passwd|authorization|signature|hmac)"
-    r"([ \t]*[:=][ \t]*)['\"]?[^\s'\",;)}\]]+['\"]?"
-)
-_LABELED_SYMBOL_RE = re.compile(
-    r"(?i)\b(symbol|ticker|stock[_-]?id|stock[_-]?code)([ \t]*[:=][ \t]*|[ \t]+)['\"]?[A-Za-z0-9._-]+['\"]?"
-)
-_TW_TICKER_SUFFIX_RE = re.compile(r"\b\d{4,6}[A-Za-z]?\.(?:TW|TWO)\b")
-_LABELED_AMOUNT_RE = re.compile(
-    r"(?i)\b(amount|notional|value|cash|balance|price|limit[_-]?price|qty|quantity|shares|lots|ntd|twd|usd|cost|total)"
-    r"([ \t]*[:=][ \t]*|[ \t]+)['\"]?[+-]?\d+(?:,\d{3})*(?:\.\d+)?['\"]?"
-)
-_CURRENCY_PREFIX_AMOUNT_RE = re.compile(
-    r"(?:NT\$|\$|(?:TWD|NTD|USD)[ \t]*)[+-]?\d+(?:,\d{3})*(?:\.\d+)?"
-)
-_CURRENCY_SUFFIX_AMOUNT_RE = re.compile(
-    r"[+-]?\d+(?:,\d{3})*(?:\.\d+)?[ \t]*(?:元|股|張|(?:TWD|NTD|USD)\b)"
-)
-_COMMA_NUMBER_RE = re.compile(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b")
 _SUBMIT_LOCK = threading.RLock()
 
 
 def _truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "enabled", "on"}
-
-
-def _sanitize(text: str, env: Mapping[str, str]) -> str:
-    sanitized = text
-    secret_values: set[str] = set()
-    for key in SENSITIVE_ENV_KEYS:
-        value = env.get(key)
-        if value and len(value) >= 3:
-            secret_values.add(value)
-    for key, value in env.items():
-        if not value or len(value) < 3:
-            continue
-        upper = key.upper()
-        if any(marker in upper for marker in _SENSITIVE_ENV_KEY_MARKERS):
-            secret_values.add(value)
-    for value in sorted(secret_values, key=len, reverse=True):
-        sanitized = sanitized.replace(value, "***")
-    sanitized = _BEARER_TOKEN_RE.sub("Bearer ***", sanitized)
-    sanitized = _JWT_TOKEN_RE.sub("***", sanitized)
-    sanitized = _KV_SECRET_RE.sub(r"\1\2***", sanitized)
-    return sanitized
-
-
-def _numeric_redaction_tokens(numbers: list[int | float | None]) -> list[str]:
-    tokens: set[str] = set()
-    for raw in numbers:
-        if raw is None:
-            continue
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if val <= 0:
-            continue
-        if val.is_integer():
-            iv = int(val)
-            if iv >= 10:
-                tokens.add(str(iv))
-                if iv >= 1000:
-                    tokens.add(f"{iv:,}")
-        else:
-            tokens.add(f"{val:g}")
-            tokens.add(f"{val:.2f}")
-            if val >= 1000:
-                tokens.add(f"{val:,.2f}")
-    return sorted(tokens, key=len, reverse=True)
-
-
-def _sanitize_diagnostic_log(
-    text: str,
-    env: Mapping[str, str],
-    *,
-    symbol: str,
-    numbers: list[int | float | None],
-) -> str:
-    """Scrub tokens/secrets, stock symbols, and monetary/share amounts for server logs."""
-    sanitized = _sanitize(text, env)
-    sanitized = _LABELED_SYMBOL_RE.sub(r"\1\2[REDACTED_SYMBOL]", sanitized)
-    sanitized = _TW_TICKER_SUFFIX_RE.sub("[REDACTED_SYMBOL]", sanitized)
-    clean_symbol = symbol.strip()
-    if clean_symbol:
-        sanitized = re.sub(
-            rf"(?<![A-Za-z0-9]){re.escape(clean_symbol)}(?![A-Za-z0-9])",
-            "[REDACTED_SYMBOL]",
-            sanitized,
-            flags=re.IGNORECASE,
-        )
-    sanitized = _LABELED_AMOUNT_RE.sub(r"\1\2[REDACTED_AMOUNT]", sanitized)
-    sanitized = _CURRENCY_PREFIX_AMOUNT_RE.sub("[REDACTED_AMOUNT]", sanitized)
-    sanitized = _CURRENCY_SUFFIX_AMOUNT_RE.sub("[REDACTED_AMOUNT]", sanitized)
-    sanitized = _COMMA_NUMBER_RE.sub("[REDACTED_AMOUNT]", sanitized)
-    for token in _numeric_redaction_tokens(numbers):
-        sanitized = re.sub(
-            rf"(?<![A-Za-z0-9.]){re.escape(token)}(?![A-Za-z0-9.])",
-            "[REDACTED_AMOUNT]",
-            sanitized,
-        )
-    return sanitized
 
 
 def _blocked(
@@ -231,6 +110,8 @@ def run_finlab_live_submit(
         return _blocked(packet, intent_error, env_status=env_status)
 
     repo = repository or D1BrokerExecutionRepository()
+    control_plane_error_type: str | None = None
+    control_plane_diag: str | None = None
     try:
         existing = repo.find_intent(str(packet.get("idempotency_key") or ""))
         trade_date = str(packet.get("trade_date") or packet_intent.get("tradeDate") or "")
@@ -240,7 +121,14 @@ def run_finlab_live_submit(
             daily_count = max(0, daily_count - 1)
         risk_config = (risk_loader or _default_risk_loader)()
     except Exception as exc:
-        return _blocked(packet, f"execution_control_plane_unavailable:{exc.__class__.__name__}", env_status=env_status)
+        control_plane_error_type = exc.__class__.__name__
+        control_plane_diag = format_safe_exception_summary(exc)
+    if control_plane_error_type is not None:
+        logger.warning(
+            "[live-submit] pre-submit failure stage=control_plane %s",
+            control_plane_diag,
+        )
+        return _blocked(packet, f"execution_control_plane_unavailable:{control_plane_error_type}", env_status=env_status)
 
     packet_errors = validate_execution_packet(
         packet,
@@ -261,6 +149,8 @@ def run_finlab_live_submit(
     exchange = str(broker_truth.get("exchange") or "")
     submitted: list[dict[str, Any]] = []
 
+    pre_submit_error_type: str | None = None
+    pre_submit_diag: str | None = None
     try:
         hub_revalidation = (
             snapshot_revalidator(packet)
@@ -281,13 +171,29 @@ def run_finlab_live_submit(
         if broker_errors:
             return _blocked(packet, broker_errors, env_status=env_status)
     except Exception as exc:
-        return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}", env_status=env_status)
+        pre_submit_error_type = exc.__class__.__name__
+        pre_submit_diag = format_safe_exception_summary(exc)
+    if pre_submit_error_type is not None:
+        logger.warning(
+            "[live-submit] pre-submit failure stage=revalidation %s",
+            pre_submit_diag,
+        )
+        return _blocked(packet, f"pre_submit_revalidation_failed:{pre_submit_error_type}", env_status=env_status)
 
     with _SUBMIT_LOCK:
+        reservation_error_type: str | None = None
+        reservation_diag: str | None = None
         try:
             reservation = repo.reserve_intent(packet)
         except Exception as exc:
-            return _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status)
+            reservation_error_type = exc.__class__.__name__
+            reservation_diag = format_safe_exception_summary(exc)
+        if reservation_error_type is not None:
+            logger.warning(
+                "[live-submit] pre-submit failure stage=reservation %s",
+                reservation_diag,
+            )
+            return _blocked(packet, f"execution_reservation_failed:{reservation_error_type}", env_status=env_status)
         if reservation.get("status") == "conflict":
             return _blocked(packet, "execution_idempotency_conflict", env_status=env_status)
 
@@ -326,6 +232,7 @@ def run_finlab_live_submit(
                 leg_errors = ["execution_packet_expired_before_leg"]
             else:
                 leg_packet = {**packet, "intent": {**packet_intent, "orderLegs": [leg]}}
+                leg_reval_diag: str | None = None
                 try:
                     leg_check = (
                         snapshot_revalidator(leg_packet)
@@ -335,6 +242,14 @@ def run_finlab_live_submit(
                     leg_errors = list(leg_check.get("errors") or [])
                 except Exception as exc:
                     leg_errors = [f"leg_market_data_revalidation_failed:{exc.__class__.__name__}"]
+                    leg_reval_diag = format_safe_exception_summary(exc)
+                if leg_reval_diag is not None:
+                    logger.warning(
+                        "[live-submit] pre-submit failure stage=leg_revalidation intent_id=%s leg_key=%s %s",
+                        intent_id,
+                        leg_key,
+                        leg_reval_diag,
+                    )
             if leg_errors:
                 reason = ",".join(sorted(set(leg_errors)))
                 repo.mark_submit_rejected(
@@ -357,6 +272,8 @@ def run_finlab_live_submit(
                 }
             quantity = int(leg.get("finlabQuantity") or leg.get("finlab_quantity") or 0)
             odd_lot = bool(leg.get("oddLot") if "oddLot" in leg else leg.get("odd_lot"))
+            rejected_reason: str | None = None
+            unknown_diag: str | None = None
             try:
                 order_id = execution_gateway.submit_leg(
                     symbol=symbol,
@@ -389,9 +306,14 @@ def run_finlab_live_submit(
                     }
                 )
             except BrokerOrderRejected as exc:
+                rejected_reason = str(exc)
+            except Exception as exc:
+                unknown_diag = format_safe_exception_summary(exc)
+
+            if rejected_reason is not None:
                 repo.mark_submit_rejected(
                     str(claimed.get("leg_id") or ""),
-                    str(exc),
+                    rejected_reason,
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
                 return {
@@ -407,39 +329,14 @@ def run_finlab_live_submit(
                     "live_submit_enabled": True,
                     "env_status": env_status,
                 }
-            except Exception as exc:
-                requested_shares = int(packet_intent.get("requestedShares") or 0)
-                leg_shares = int(claimed.get("requested_shares") or 0)
-                sensitive_numbers: list[int | float | None] = [
-                    price,
-                    quantity,
-                    requested_shares,
-                    leg_shares,
-                    price * requested_shares if price and requested_shares else None,
-                    price * leg_shares if price and leg_shares else None,
-                    broker_truth.get("available_cash") if isinstance(broker_truth.get("available_cash"), (int, float)) else None,
-                    broker_truth.get("position_shares") if isinstance(broker_truth.get("position_shares"), (int, float)) else None,
-                ]
-                diagnostic_detail = _sanitize_diagnostic_log(
-                    str(exc),
-                    values,
-                    symbol=symbol,
-                    numbers=sensitive_numbers,
-                )
-                diagnostic_trace = _sanitize_diagnostic_log(
-                    traceback.format_exc(limit=2),
-                    values,
-                    symbol=symbol,
-                    numbers=sensitive_numbers,
-                )
+
+            if unknown_diag is not None:
                 logger.error(
-                    "[live-submit] broker submit outcome unknown intent_id=%s leg_key=%s error_code=%s error_type=%s detail=%s trace=%s",
+                    "[live-submit] broker submit outcome unknown intent_id=%s leg_key=%s error_code=%s %s",
                     intent_id,
                     leg_key,
                     SUBMIT_OUTCOME_UNKNOWN_ERROR_CODE,
-                    exc.__class__.__name__,
-                    diagnostic_detail,
-                    diagnostic_trace,
+                    unknown_diag,
                 )
                 repo.mark_submit_unknown(
                     str(claimed.get("leg_id") or ""),

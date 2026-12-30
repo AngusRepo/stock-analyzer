@@ -314,9 +314,13 @@ DYNAMIC_READ_TABLE_RESOLUTIONS: dict[tuple[str, str], dict[str, list[str]]] = {
         "market": ["stock_prices", "chip_data", "technical_indicators", "canonical_market_daily"]
     },
     ("worker/src/monitoring/dataSources.ts", "${table}"): {
-        "market": ["stock_prices", "chip_data", "technical_indicators", "canonical_market_daily"],
-        "learning": ["predictions"],
-        "ops": ["pipeline_stage_runs"],
+        "market": [
+            "concept_buzz",
+            "theme_signals",
+            "canonical_market_daily",
+            "canonical_chip_daily",
+            "canonical_revenue_monthly",
+        ],
     },
     ("ml-controller/routers/walk_forward.py", "{EXPR}"): {
         "learning": ["active8_oof_predictions", "allocator_ev_oof_snapshots", "l4_oof_predictions"]

@@ -143,7 +143,7 @@ export function collectLikeGlobViolations(root = WORKER_ROOT): { violations: Vio
     scanned++
     violations.push(...scanLikeGlobPatterns(fs.readFileSync(file, 'utf8'), relPosix(root, file), { sql: true }))
   }
-  for (const file of walk(path.join(root, 'src'), (f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))) {
+  for (const file of walk(path.join(root, 'src'), (f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !f.includes(`${path.sep}generated${path.sep}`))) {
     scanned++
     violations.push(...scanLikeGlobPatterns(fs.readFileSync(file, 'utf8'), relPosix(root, file), { sql: false }))
   }

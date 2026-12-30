@@ -6483,10 +6483,10 @@ export const SYNC_MARKET_BREADTH_UPSERT_PG_SQL = `
 INSERT INTO market.market_breadth (
   date, advance_count, decline_count, unchanged_count, advance_ratio, sample_size, limit_down_count
 ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-ON CONFLICT(date) DO UPDATE SET
-  advance_count=EXCLUDED.advance_count, decline_count=EXCLUDED.decline_count,
-  unchanged_count=EXCLUDED.unchanged_count, advance_ratio=EXCLUDED.advance_ratio,
-  sample_size=EXCLUDED.sample_size, limit_down_count=EXCLUDED.limit_down_count
+ON CONFLICT (date) DO UPDATE SET
+  advance_count = EXCLUDED.advance_count, decline_count = EXCLUDED.decline_count,
+  unchanged_count = EXCLUDED.unchanged_count, advance_ratio = EXCLUDED.advance_ratio,
+  sample_size = EXCLUDED.sample_size, limit_down_count = EXCLUDED.limit_down_count
 `.trim()
 
 export const ENSURE_DAILY_MARKET_BREADTH_READ_PG_SQL =

@@ -1214,10 +1214,10 @@ function d1Decision(domain: DataDomain, releaseRef: string | null = null): Domai
   return Object.freeze({ domain, engine: 'd1' as const, rawMode: 'd1' as const, updatedAt: null, releaseRef })
 }
 
-function recordScopeMissing(entry: string, domain: DataDomain): void {
+function recordScopeMissing(entry: string, domain: DataDomain, emitWarn = true): void {
   const metric = `db_routing_scope_missing:${entry}`
   _scopeMissingCounts.set(metric, (_scopeMissingCounts.get(metric) ?? 0) + 1)
-  if (!_scopeMissingWarned.has(metric)) {
+  if (emitWarn && !_scopeMissingWarned.has(metric)) {
     _scopeMissingWarned.add(metric)
     console.warn(`[pgD1Adapter] ${metric} domain=${domain}`)
   }
@@ -1670,12 +1670,14 @@ export function resolvePgD1AdapterForDomain(
   const store = routingStorage.getStore()
   if (!store) {
     const entry = entryHint || `unscoped:${domain}`
-    recordScopeMissing(entry, domain)
-    if (effectiveStrictFlag(env)) {
+    const strict = effectiveStrictFlag(env)
+    const pgActive = pgMayBeInUse(env, {})
+    recordScopeMissing(entry, domain, strict || pgActive)
+    if (strict) {
       throw new DbRoutingScopeMissingError(entry, domain)
     }
     // No Hyperdrive binding and no DB_ROUTING_STRICT marker: PG cannot be active, so D1 mode reads no KV here.
-    if (pgMayBeInUse(env, {})) triggerBackgroundStrictRefresh(env?.KV)
+    if (pgActive) triggerBackgroundStrictRefresh(env?.KV)
     return null
   }
 

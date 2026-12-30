@@ -47,19 +47,19 @@
         "writes_missing_lock": 3
       },
       "market": {
-        "total": 579,
-        "reads": 473,
+        "total": 581,
+        "reads": 475,
         "writes": 106,
         "files": 151,
         "machine_translatable_yes": 391,
-        "machine_translatable_no": 188,
+        "machine_translatable_no": 190,
         "reads_translatable_yes": 309,
         "writes_translatable_yes": 82,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 579,
+        "pg_native_pending": 581,
         "writes_requiring_lock": 14,
         "writes_missing_lock": 0
       },
@@ -149,19 +149,19 @@
         "writes_missing_lock": 0
       },
       "multi_domain": {
-        "total": 90,
-        "reads": 71,
+        "total": 88,
+        "reads": 69,
         "writes": 19,
-        "files": 35,
+        "files": 34,
         "machine_translatable_yes": 0,
-        "machine_translatable_no": 90,
+        "machine_translatable_no": 88,
         "reads_translatable_yes": 0,
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 4,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 86,
+        "pg_native_pending": 84,
         "writes_requiring_lock": 4,
         "writes_missing_lock": 1
       },
@@ -42427,6 +42427,58 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "market:read:61f4249b0b08e584",
+      "file": "worker/src/monitoring/dataSources.ts",
+      "function": "latestCount",
+      "runtime": "monitoring_worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_chip_daily",
+        "canonical_market_daily",
+        "canonical_revenue_monthly",
+        "concept_buzz",
+        "theme_signals"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:f47cebb3670b864e",
+      "file": "worker/src/monitoring/dataSources.ts",
+      "function": "latestCount",
+      "runtime": "monitoring_worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_chip_daily",
+        "canonical_market_daily",
+        "canonical_revenue_monthly",
+        "concept_buzz",
+        "theme_signals"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "market:read:6276cb019789a8aa",
       "file": "worker/src/monitoring/dataSources.ts",
       "function": "twDate",
@@ -46709,64 +46761,6 @@
       "dynamic": false,
       "machine_translatable": "no",
       "untranslatable_reason": "multi_domain_shared_sql",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "multi_domain:read:61f4249b0b08e584",
-      "file": "worker/src/monitoring/dataSources.ts",
-      "function": "latestCount",
-      "runtime": "monitoring_worker",
-      "domain": "multi_domain",
-      "domains": [
-        "learning",
-        "market",
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "canonical_market_daily",
-        "chip_data",
-        "pipeline_stage_runs",
-        "predictions",
-        "stock_prices",
-        "technical_indicators"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "multi_domain:read:f47cebb3670b864e",
-      "file": "worker/src/monitoring/dataSources.ts",
-      "function": "latestCount",
-      "runtime": "monitoring_worker",
-      "domain": "multi_domain",
-      "domains": [
-        "learning",
-        "market",
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "canonical_market_daily",
-        "chip_data",
-        "pipeline_stage_runs",
-        "predictions",
-        "stock_prices",
-        "technical_indicators"
-      ],
-      "dynamic": true,
-      "machine_translatable": "no",
-      "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,

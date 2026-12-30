@@ -862,7 +862,7 @@ def load_all_batch2_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch2Sq
         add(
             f"market.data_sources.latest_max.{tbl}",
             rel,
-            "multi_domain:read:61f4249b0b08e584",
+            "market:read:61f4249b0b08e584",
             f"DATA_SOURCES_LATEST_MAX_PG_SQL_BY_TABLE['{tbl}']",
             pg_sql,
             d1_replacements={"${column}": col, "${table}": tbl},
@@ -873,7 +873,7 @@ def load_all_batch2_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch2Sq
         add(
             f"market.data_sources.latest_count.{tbl}",
             rel,
-            "multi_domain:read:f47cebb3670b864e",
+            "market:read:f47cebb3670b864e",
             f"DATA_SOURCES_LATEST_COUNT_PG_SQL_BY_TABLE['{tbl}']",
             pg_sql,
             d1_replacements={"${column}": col, "${table}": tbl},

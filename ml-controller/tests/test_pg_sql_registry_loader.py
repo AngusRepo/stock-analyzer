@@ -37,17 +37,31 @@ class TestPgSqlRegistryLoader(unittest.TestCase):
             self.assertEqual(hit2.d1_sha8, entry["d1_sha8"])
 
     def test_all_committed_templates_resolve_arity_1_2_250_500(self) -> None:
+        import re as _re
+
         self.assertEqual(self.registry.template_count, len(self.raw_json["templates"]))
         self.assertGreaterEqual(self.registry.template_count, 6)
+        slot_re = _re.compile(r"IN \(\?\*\)|VALUES \(\?tuple:(\d+)\*\)")
         for tpl in self.raw_json["templates"]:
             domain = tpl["domain"]
             pattern = tpl["d1_pattern"]
+            min_arity = int(tpl.get("min_arity", 1))
+            max_arity = int(tpl.get("max_arity", 500))
+            slot_matches = list(slot_re.finditer(pattern))
+            self.assertGreaterEqual(len(slot_matches), 1, f"Template missing dynamic slots: {pattern}")
             for arity in (1, 2, 250, 500):
-                marks = ", ".join("?" for _ in range(arity))
-                d1_sql = pattern.replace("IN (?*)", f"IN ({marks})")
+                if arity < min_arity or arity > max_arity:
+                    continue
+                def _expand(m: _re.Match[str], _a: int = arity) -> str:
+                    if m.group(1) is not None:
+                        cols = int(m.group(1))
+                        tup = "(" + ", ".join("?" for _ in range(cols)) + ")"
+                        return "VALUES " + ", ".join(tup for _ in range(_a))
+                    return "IN (" + ", ".join("?" for _ in range(_a)) + ")"
+                d1_sql = slot_re.sub(_expand, pattern)
                 hit = self.registry.lookup(domain, d1_sql)
                 self.assertEqual(hit.kind, "template")
-                self.assertEqual(hit.arities, (arity,))
+                self.assertEqual(hit.arities, tuple(arity for _ in slot_matches))
                 self.assertIn(f"${arity}", hit.pg_sql)
 
     def test_unregistered_sql_throws_pg_sql_missing_with_zero_leakage(self) -> None:

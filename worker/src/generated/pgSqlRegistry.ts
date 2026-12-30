@@ -516,8 +516,8 @@ function lookupInChunk(
 export const PG_SQL_REGISTRY_META = {
   "schemaVersion": "stockvision-cloudsql-pg-sql-registry-v1",
   "mode": "single-file",
-  "staticCount": 2355,
-  "templateCount": 260,
+  "staticCount": 2450,
+  "templateCount": 276,
   "optionalWhereCount": 0,
   "loadedCatalogs": [
     "p0_pilot_sql_catalog.py",
@@ -534,6 +534,7 @@ export const PG_SQL_REGISTRY_META = {
     "p2_market_core_b3_sql_catalog.py",
     "p2_market_core_b4_sql_catalog.py",
     "p2_market_core_closure_a_sql_catalog.py",
+    "p2_market_core_item_b_sql_catalog.py",
     "p2_market_core_ng_sql_catalog.py",
     "p3_ops_b2_sql_catalog.py",
     "p3_ops_b3_sql_catalog.py",
@@ -594,6 +595,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 1,
         "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT date, risk_level, risk_score, risk_summary FROM market_risk WHERE date = ? LIMIT 1": {
+        "d1_sql": "SELECT date, risk_level, risk_score, risk_summary FROM market_risk WHERE date = ? LIMIT 1",
+        "d1_sha8": "099e8c94",
+        "pg_sql": "SELECT date, risk_level, risk_score, risk_summary FROM core.market_risk WHERE date = $1 ORDER BY id ASC LIMIT 1",
+        "domain": "core",
+        "direction": "read",
+        "expected_params": 1
       },
       "UPDATE chat_sessions SET updated_at=datetime('now') WHERE id=?": {
         "d1_sql": "UPDATE chat_sessions SET updated_at=datetime('now') WHERE id=?",
@@ -858,6 +867,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 0
       },
+      "SELECT listing_market,listed_date_source,listing_observed_at,listing_checksum FROM stocks LIMIT 0": {
+        "d1_sql": "SELECT listing_market,listed_date_source,listing_observed_at,listing_checksum FROM stocks LIMIT 0",
+        "d1_sha8": "41c3d15e",
+        "pg_sql": "SELECT listing_market, listed_date_source, listing_observed_at, listing_checksum FROM core.stocks ORDER BY id ASC LIMIT 0",
+        "domain": "core",
+        "direction": "read",
+        "expected_params": 0
+      },
       "SELECT dr.symbol, dr.name, dr.signal, dr.confidence, dr.current_price, dr.reason, dr.score_components, dr.has_buy_signal, dr.eligible_for_ml, dr.eligible_for_pending_buy, dr.alpha_allocation FROM daily_recommendations dr WHERE dr.date = ? AND dr.eligible_for_pending_buy = 1 AND COALESCE(dr.has_buy_signal, 0) = 1 AND json_valid(dr.alpha_allocation) AND json_extract(dr.alpha_allocation, '$.selected') = 1 AND json_extract(dr.alpha_allocation, '$.engine') = 'sparse_tangent_inverse_risk' ORDER BY CASE WHEN json_valid(dr.score_components) THEN COALESCE( CAST(json_extract(dr.score_components, '$.finalScore') AS REAL), CAST(json_extract(dr.score_components, '$.total') AS REAL), 0 ) ELSE 0 END DESC, dr.confidence DESC LIMIT 20": {
         "d1_sql": "\n      SELECT dr.symbol, dr.name, dr.signal, dr.confidence, dr.current_price,\n             dr.reason, dr.score_components, dr.has_buy_signal,\n             dr.eligible_for_ml, dr.eligible_for_pending_buy, dr.alpha_allocation\n        FROM daily_recommendations dr\n       WHERE dr.date = ?\n         AND dr.eligible_for_pending_buy = 1\n         AND COALESCE(dr.has_buy_signal, 0) = 1\n         AND json_valid(dr.alpha_allocation)\n         AND json_extract(dr.alpha_allocation, '$.selected') = 1\n         AND json_extract(dr.alpha_allocation, '$.engine') = 'sparse_tangent_inverse_risk'\n       ORDER BY CASE WHEN json_valid(dr.score_components) THEN\n          COALESCE(\n            CAST(json_extract(dr.score_components, '$.finalScore') AS REAL),\n            CAST(json_extract(dr.score_components, '$.total') AS REAL),\n            0\n          ) ELSE 0 END DESC,\n          dr.confidence DESC\n       LIMIT 20\n    ",
         "d1_sha8": "41dfb8cb",
@@ -1112,6 +1129,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "write",
         "expected_params": 2
       },
+      "SELECT date,schema_version,status,known_score,upper_score,json,checksum FROM market_risk_quality_v1 LIMIT 0;": {
+        "d1_sql": "SELECT date,schema_version,status,known_score,upper_score,json,checksum FROM market_risk_quality_v1 LIMIT 0;",
+        "d1_sha8": "6767bde6",
+        "pg_sql": "SELECT date, schema_version, status, known_score, upper_score, json, checksum FROM core.market_risk_quality_v1 ORDER BY date ASC LIMIT 0",
+        "domain": "core",
+        "direction": "read",
+        "expected_params": 0
+      },
       "INSERT INTO chat_sessions (user_id, stock_id, title) VALUES (?,?,?)": {
         "d1_sql": "INSERT INTO chat_sessions (user_id, stock_id, title) VALUES (?,?,?)",
         "d1_sha8": "677fbcd8",
@@ -1340,6 +1365,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT id, symbol, sector, market, delisted_date FROM stocks WHERE delisted_date IS NULL",
         "d1_sha8": "95ec90af",
         "pg_sql": "SELECT id, symbol, sector, market, delisted_date FROM core.stocks WHERE delisted_date IS NULL",
+        "domain": "core",
+        "direction": "read",
+        "expected_params": 0
+      },
+      "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='stocks_listing_capture_conflict'": {
+        "d1_sql": "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='stocks_listing_capture_conflict'",
+        "d1_sha8": "9746ac17",
+        "pg_sql": "SELECT pg_catalog.pg_get_triggerdef(t.oid) || E'\n' || pg_catalog.pg_get_functiondef(t.tgfoid) AS sql\n  FROM pg_catalog.pg_trigger t\n  JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid\n  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n WHERE n.nspname = 'core'\n   AND c.relname = 'stocks'\n   AND NOT t.tgisinternal\n   AND t.tgenabled IN ('O', 'A')\n   AND t.tgname = 'stocks_listing_capture_conflict'",
         "domain": "core",
         "direction": "read",
         "expected_params": 0
@@ -1644,6 +1677,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT id FROM daily_recommendations WHERE date = ? AND ( signal IS NOT NULL OR COALESCE(ml_score, 0) <> 0 OR alpha_allocation IS NOT NULL ) LIMIT 1": {
+        "d1_sql": "\n    SELECT id\n      FROM daily_recommendations\n     WHERE date = ?\n       AND (\n         signal IS NOT NULL\n         OR COALESCE(ml_score, 0) <> 0\n         OR alpha_allocation IS NOT NULL\n       )\n     LIMIT 1\n  ",
+        "d1_sha8": "d9aa20ac",
+        "pg_sql": "SELECT id\n  FROM core.daily_recommendations\n WHERE date = $1\n   AND (\n     signal IS NOT NULL\n     OR COALESCE(ml_score, 0) <> 0\n     OR alpha_allocation IS NOT NULL\n   )\n ORDER BY id ASC\n LIMIT 1",
+        "domain": "core",
+        "direction": "read",
+        "expected_params": 1
+      },
       "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0 AND symbol=?": {
         "d1_sql": "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0 AND symbol=?",
         "d1_sha8": "d9b8defb",
@@ -1735,6 +1776,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "core",
         "direction": "read",
         "expected_params": 0
+      },
+      "SELECT id, symbol, market, name, in_current_watchlist FROM stocks WHERE COALESCE(UPPER(market), '') NOT IN ('US', 'NYSE', 'NASDAQ') AND COALESCE(UPPER(market), '') NOT LIKE '%ETF%' AND COALESCE(UPPER(market), '') NOT LIKE '%WARRANT%' AND id > ? AND (id % ?) = ? ORDER BY id ASC LIMIT ?": {
+        "d1_sql": "SELECT id, symbol, market, name, in_current_watchlist\n       FROM stocks\n      WHERE \n  COALESCE(UPPER(market), '') NOT IN ('US', 'NYSE', 'NASDAQ')\n  AND COALESCE(UPPER(market), '') NOT LIKE '%ETF%'\n  AND COALESCE(UPPER(market), '') NOT LIKE '%WARRANT%'\n\n        AND id > ?\n        AND (id % ?) = ?\n      ORDER BY id ASC\n      LIMIT ?",
+        "d1_sha8": "f708b2a1",
+        "pg_sql": "SELECT id, symbol, market, name, in_current_watchlist\n       FROM core.stocks\n      WHERE \n  COALESCE(UPPER(market), '') NOT IN ('US', 'NYSE', 'NASDAQ')\n  AND COALESCE(UPPER(market), '') NOT LIKE '%ETF%'\n  AND COALESCE(UPPER(market), '') NOT LIKE '%WARRANT%'\n\n        AND id > $1\n        AND (id % $2) = $3\n      ORDER BY id ASC\n      LIMIT $4",
+        "domain": "core",
+        "direction": "read",
+        "expected_params": 4
       },
       "SELECT COUNT(*) as cnt FROM alert_notifications WHERE user_id=? AND is_read=0": {
         "d1_sql": "SELECT COUNT(*) as cnt FROM alert_notifications WHERE user_id=? AND is_read=0",
@@ -3214,6 +3263,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 0
       },
+      "INSERT INTO canonical_regime_context_daily ( date, dataset, field, category, value, text_value, source, lineage_json, as_of_date ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(date, dataset, field, category, source) DO UPDATE SET value=excluded.value, text_value=excluded.text_value, lineage_json=excluded.lineage_json, as_of_date=excluded.as_of_date": {
+        "d1_sql": "\n      INSERT INTO canonical_regime_context_daily (\n        date, dataset, field, category, value, text_value, source, lineage_json, as_of_date\n      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n      ON CONFLICT(date, dataset, field, category, source) DO UPDATE SET\n        value=excluded.value,\n        text_value=excluded.text_value,\n        lineage_json=excluded.lineage_json,\n        as_of_date=excluded.as_of_date\n    ",
+        "d1_sha8": "03202b9f",
+        "pg_sql": "INSERT INTO market.canonical_regime_context_daily (\n  date, dataset, field, category, value, text_value, source, lineage_json, as_of_date\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\nON CONFLICT(date, dataset, field, category, source) DO UPDATE SET\n  value=EXCLUDED.value,\n  text_value=EXCLUDED.text_value,\n  lineage_json=EXCLUDED.lineage_json,\n  as_of_date=EXCLUDED.as_of_date",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 9,
+        "lock": "single_row"
+      },
       "SELECT date, zone, percentile_rank FROM screener_momentum_snapshots WHERE pool_definition = ? ORDER BY date DESC LIMIT 1": {
         "d1_sql": "SELECT date, zone, percentile_rank FROM screener_momentum_snapshots WHERE pool_definition = ? ORDER BY date DESC LIMIT 1",
         "d1_sha8": "0400a767",
@@ -3313,6 +3371,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT COUNT(*) AS n FROM canonical_regime_context_daily WHERE date >= MAX(?, COALESCE((SELECT MIN(floor_date) FROM (SELECT substr(MAX(artifact_id), -10) AS floor_date FROM market_retention_releases_v1 WHERE dataset_id IN ('canonical_regime_context_daily:released_floor','canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id)), ''))": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_regime_context_daily WHERE date >= MAX(?, COALESCE((SELECT MIN(floor_date) FROM (SELECT substr(MAX(artifact_id), -10) AS floor_date FROM market_retention_releases_v1 WHERE dataset_id IN ('canonical_regime_context_daily:released_floor','canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id)), ''))",
+        "d1_sha8": "0d5f83fc",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_regime_context_daily WHERE date >= CASE WHEN $1::text IS NULL THEN NULL WHEN $1::text >= COALESCE((SELECT MIN(floor_date) FROM (SELECT right(MAX(artifact_id), 10) AS floor_date FROM market.market_retention_releases_v1 WHERE dataset_id IN ('canonical_regime_context_daily:released_floor','canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id) AS floors), '') THEN $1::text ELSE COALESCE((SELECT MIN(floor_date) FROM (SELECT right(MAX(artifact_id), 10) AS floor_date FROM market.market_retention_releases_v1 WHERE dataset_id IN ('canonical_regime_context_daily:released_floor','canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id) AS floors), '') END",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT symbol, restriction_type, source FROM canonical_trading_restrictions WHERE 1 = 1 AND (start_date IS NULL OR start_date <= ?) AND (end_date IS NULL OR end_date >= ?) AND (source != 'finlab.trading_attention' OR source_date >= ?) AND date(source_date) <= date(?)": {
         "d1_sql": "SELECT symbol, restriction_type, source FROM canonical_trading_restrictions WHERE 1 = 1 AND (start_date IS NULL OR start_date <= ?) AND (end_date IS NULL OR end_date >= ?) AND (source != 'finlab.trading_attention' OR source_date >= ?) AND date(source_date) <= date(?)",
         "d1_sha8": "0d67b326",
@@ -3386,6 +3452,22 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 0
       },
+      "SELECT MAX(date) AS latest_date FROM canonical_market_daily": {
+        "d1_sql": "SELECT MAX(date) AS latest_date FROM canonical_market_daily",
+        "d1_sha8": "12a4d6cc",
+        "pg_sql": "SELECT MAX(date) AS latest_date FROM market.canonical_market_daily",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 0
+      },
+      "SELECT COUNT(*) AS n FROM canonical_market_daily WHERE date >= ? AND source = 'finlab.price'": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_market_daily WHERE date >= ? AND source = 'finlab.price'",
+        "d1_sha8": "12cc34e5",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_market_daily WHERE date >= $1 AND source = 'finlab.price'",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "DELETE FROM sector_taxonomy_membership_snapshots_v1 WHERE rowid IN (SELECT victim.rowid FROM sector_taxonomy_membership_snapshots_v1 victim WHERE victim.snapshot_date=? AND victim.tag_type='industry' AND victim.source=? AND EXISTS (SELECT 1 FROM sector_taxonomy_membership_snapshots_v1 better WHERE better.snapshot_date=victim.snapshot_date AND better.tag_type=victim.tag_type AND better.source=victim.source AND better.symbol=victim.symbol AND (date(better.source_as_of_date)>date(victim.source_as_of_date) OR (date(better.source_as_of_date)=date(victim.source_as_of_date) AND better.tag<victim.tag))))": {
         "d1_sql": "DELETE FROM sector_taxonomy_membership_snapshots_v1 WHERE rowid IN (SELECT victim.rowid FROM sector_taxonomy_membership_snapshots_v1 victim WHERE victim.snapshot_date=? AND victim.tag_type='industry' AND victim.source=? AND EXISTS (SELECT 1 FROM sector_taxonomy_membership_snapshots_v1 better WHERE better.snapshot_date=victim.snapshot_date AND better.tag_type=victim.tag_type AND better.source=victim.source AND better.symbol=victim.symbol AND (date(better.source_as_of_date)>date(victim.source_as_of_date) OR (date(better.source_as_of_date)=date(victim.source_as_of_date) AND better.tag<victim.tag))))",
         "d1_sha8": "148b4371",
@@ -3419,6 +3501,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 3
+      },
+      "SELECT COUNT(*) AS n FROM canonical_market_index_daily WHERE date >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_market_index_daily WHERE date >= ?",
+        "d1_sha8": "1961b488",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_market_index_daily WHERE date >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "INSERT INTO sector_flow ( date, sector, classification, rs_ratio, rs_momentum, quadrant, rotation_velocity, rotation_acceleration, quadrant_age, transition_path, rotation_score, rotation_regime, rotation_hysteresis, rotation_window, rrg_tail_json, stock_count, up_count, turnover_value, turnover_share, turnover_share_delta, foreign_net, trust_net, total_net, updated_at, pit_lineage_version, taxonomy_snapshot_id, taxonomy_membership_checksum, knowledge_cutoff_date, reconstruction_mode ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(date, sector, classification) DO UPDATE SET rs_ratio = excluded.rs_ratio, rs_momentum = excluded.rs_momentum, quadrant = excluded.quadrant, rotation_velocity = excluded.rotation_velocity, rotation_acceleration = excluded.rotation_acceleration, quadrant_age = excluded.quadrant_age, transition_path = excluded.transition_path, rotation_score = excluded.rotation_score, rotation_regime = excluded.rotation_regime, rotation_hysteresis = excluded.rotation_hysteresis, rotation_window = excluded.rotation_window, rrg_tail_json = excluded.rrg_tail_json, stock_count = excluded.stock_count, up_count = excluded.up_count, turnover_value = excluded.turnover_value, turnover_share = excluded.turnover_share, turnover_share_delta = excluded.turnover_share_delta, foreign_net = excluded.foreign_net, trust_net = excluded.trust_net, total_net = excluded.total_net, updated_at = excluded.updated_at, pit_lineage_version = excluded.pit_lineage_version, taxonomy_snapshot_id = excluded.taxonomy_snapshot_id, taxonomy_membership_checksum = excluded.taxonomy_membership_checksum, knowledge_cutoff_date = excluded.knowledge_cutoff_date, reconstruction_mode = excluded.reconstruction_mode": {
         "d1_sql": "INSERT INTO sector_flow ( date, sector, classification, rs_ratio, rs_momentum, quadrant, rotation_velocity, rotation_acceleration, quadrant_age, transition_path, rotation_score, rotation_regime, rotation_hysteresis, rotation_window, rrg_tail_json, stock_count, up_count, turnover_value, turnover_share, turnover_share_delta, foreign_net, trust_net, total_net, updated_at, pit_lineage_version, taxonomy_snapshot_id, taxonomy_membership_checksum, knowledge_cutoff_date, reconstruction_mode ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(date, sector, classification) DO UPDATE SET rs_ratio = excluded.rs_ratio, rs_momentum = excluded.rs_momentum, quadrant = excluded.quadrant, rotation_velocity = excluded.rotation_velocity, rotation_acceleration = excluded.rotation_acceleration, quadrant_age = excluded.quadrant_age, transition_path = excluded.transition_path, rotation_score = excluded.rotation_score, rotation_regime = excluded.rotation_regime, rotation_hysteresis = excluded.rotation_hysteresis, rotation_window = excluded.rotation_window, rrg_tail_json = excluded.rrg_tail_json, stock_count = excluded.stock_count, up_count = excluded.up_count, turnover_value = excluded.turnover_value, turnover_share = excluded.turnover_share, turnover_share_delta = excluded.turnover_share_delta, foreign_net = excluded.foreign_net, trust_net = excluded.trust_net, total_net = excluded.total_net, updated_at = excluded.updated_at, pit_lineage_version = excluded.pit_lineage_version, taxonomy_snapshot_id = excluded.taxonomy_snapshot_id, taxonomy_membership_checksum = excluded.taxonomy_membership_checksum, knowledge_cutoff_date = excluded.knowledge_cutoff_date, reconstruction_mode = excluded.reconstruction_mode",
@@ -3483,6 +3573,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT date FROM canonical_market_daily WHERE date<=? AND source IN ('finlab.price','finlab.rotc_price') GROUP BY date HAVING count(DISTINCT stock_id)>=100 ORDER BY date DESC LIMIT 60",
         "d1_sha8": "1c6268ba",
         "pg_sql": "SELECT date FROM market.canonical_market_daily WHERE date <= $1 AND source IN ('finlab.price', 'finlab.rotc_price') GROUP BY date HAVING COUNT(DISTINCT stock_id) >= 100 ORDER BY date DESC LIMIT 60",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT COUNT(*) AS n FROM canonical_broker_rank_daily WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), ''))": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_broker_rank_daily WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), ''))",
+        "d1_sha8": "1c656122",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_broker_rank_daily WHERE date >= CASE WHEN $1::text IS NULL THEN NULL WHEN $1::text >= COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), '') THEN $1::text ELSE COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), '') END",
         "domain": "market",
         "direction": "read",
         "expected_params": 1
@@ -3678,6 +3776,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT stock_id FROM stock_prices WHERE stock_id=? ORDER BY date LIMIT 1 OFFSET 19": {
+        "d1_sql": "SELECT stock_id FROM stock_prices WHERE stock_id=? ORDER BY date LIMIT 1 OFFSET 19",
+        "d1_sha8": "2845b927",
+        "pg_sql": "SELECT stock_id FROM market.stock_prices WHERE stock_id = $1 ORDER BY date ASC, id ASC LIMIT 1 OFFSET 19",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "WITH latest_theme_date AS ( SELECT MAX(date) AS latest_theme_date FROM sector_flow WHERE classification = 'industry_theme' AND quadrant IS NOT NULL ), latest_theme AS ( SELECT sector FROM sector_flow WHERE classification = 'industry_theme' AND quadrant IS NOT NULL AND date = (SELECT latest_theme_date FROM latest_theme_date) ), ranked_concepts AS ( SELECT st.symbol, st.tag, lt.sector AS matched_theme, ROW_NUMBER() OVER ( PARTITION BY st.symbol ORDER BY CASE WHEN lt.sector IS NOT NULL THEN 0 ELSE 1 END, st.weight DESC, st.tag ASC ) AS rn FROM finlab_taxonomy_tags st LEFT JOIN latest_theme lt ON lt.sector = st.tag WHERE st.tag_type = 'industry_theme' AND st.source = 'finlab.security_industry_themes' ) SELECT (SELECT latest_theme_date FROM latest_theme_date) AS latest_theme_date, (SELECT COUNT(*) FROM latest_theme) AS latest_theme_rows, COUNT(*) AS top_concept_symbols, SUM(CASE WHEN rc.matched_theme IS NULL THEN 1 ELSE 0 END) AS top_unmapped_symbols, SUM(CASE WHEN rc.tag = '其他' THEN 1 ELSE 0 END) AS top_other_symbols FROM ranked_concepts rc WHERE rc.rn = 1": {
         "d1_sql": "WITH latest_theme_date AS ( SELECT MAX(date) AS latest_theme_date FROM sector_flow WHERE classification = 'industry_theme' AND quadrant IS NOT NULL ), latest_theme AS ( SELECT sector FROM sector_flow WHERE classification = 'industry_theme' AND quadrant IS NOT NULL AND date = (SELECT latest_theme_date FROM latest_theme_date) ), ranked_concepts AS ( SELECT st.symbol, st.tag, lt.sector AS matched_theme, ROW_NUMBER() OVER ( PARTITION BY st.symbol ORDER BY CASE WHEN lt.sector IS NOT NULL THEN 0 ELSE 1 END, st.weight DESC, st.tag ASC ) AS rn FROM finlab_taxonomy_tags st LEFT JOIN latest_theme lt ON lt.sector = st.tag WHERE st.tag_type = 'industry_theme' AND st.source = 'finlab.security_industry_themes' ) SELECT (SELECT latest_theme_date FROM latest_theme_date) AS latest_theme_date, (SELECT COUNT(*) FROM latest_theme) AS latest_theme_rows, COUNT(*) AS top_concept_symbols, SUM(CASE WHEN rc.matched_theme IS NULL THEN 1 ELSE 0 END) AS top_unmapped_symbols, SUM(CASE WHEN rc.tag = '其他' THEN 1 ELSE 0 END) AS top_other_symbols FROM ranked_concepts rc WHERE rc.rn = 1",
         "d1_sha8": "2954b487",
@@ -3749,6 +3855,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 0
+      },
+      "INSERT INTO stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stock_id, date) DO UPDATE SET open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, adj_close=COALESCE(excluded.adj_close, stock_prices.adj_close), volume=excluded.volume, avg_price=COALESCE(stock_prices.avg_price, excluded.avg_price)": {
+        "d1_sql": "\n      INSERT INTO stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price)\n      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n      ON CONFLICT(stock_id, date) DO UPDATE SET\n        open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close,\n        adj_close=COALESCE(excluded.adj_close, stock_prices.adj_close), volume=excluded.volume,\n        avg_price=COALESCE(stock_prices.avg_price, excluded.avg_price)\n    ",
+        "d1_sha8": "2c0f6c9d",
+        "pg_sql": "INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\nON CONFLICT(stock_id, date) DO UPDATE SET\n  open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low, close=EXCLUDED.close,\n  adj_close=COALESCE(EXCLUDED.adj_close, market.stock_prices.adj_close), volume=EXCLUDED.volume,\n  avg_price=COALESCE(market.stock_prices.avg_price, EXCLUDED.avg_price)",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 9,
+        "lock": "single_row"
       },
       "SELECT * FROM market_regime_factor_packets WHERE date = ? LIMIT 1": {
         "d1_sql": "SELECT * FROM market_regime_factor_packets WHERE date = ? LIMIT 1",
@@ -3871,6 +3986,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT COUNT(*) AS count FROM canonical_futures_daily WHERE date = ? AND symbol IN ('TXF', 'TX') AND session = 'day'": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_futures_daily WHERE date = ? AND symbol IN ('TXF', 'TX') AND session = 'day'",
+        "d1_sha8": "33a81341",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_futures_daily WHERE date = $1 AND symbol IN ('TXF', 'TX') AND session = 'day'",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT symbol, tag FROM sector_taxonomy_membership_snapshots_v1 WHERE snapshot_date = ? AND snapshot_id = ? AND tag_type = 'industry' AND source = 'finlab.security_categories' AND membership_checksum = ? AND tag IS NOT NULL AND TRIM(tag) NOT IN ('', 'nan', 'None') ORDER BY symbol, tag": {
         "d1_sql": "SELECT symbol, tag FROM sector_taxonomy_membership_snapshots_v1 WHERE snapshot_date = ? AND snapshot_id = ? AND tag_type = 'industry' AND source = 'finlab.security_categories' AND membership_checksum = ? AND tag IS NOT NULL AND TRIM(tag) NOT IN ('', 'nan', 'None') ORDER BY symbol, tag",
         "d1_sha8": "34058f33",
@@ -3919,6 +4042,16 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "UPDATE financials SET pe=?, pb=?, dividend_yield=? WHERE stock_id=? AND period=(SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%')": {
+        "d1_sql": "\n              UPDATE financials SET pe=?, pb=?, dividend_yield=?\n               WHERE stock_id=?\n                 AND period=(SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%')\n            ",
+        "d1_sha8": "36d4d708",
+        "pg_sql": "UPDATE market.financials SET pe = $1, pb = $2, dividend_yield = $3\n WHERE stock_id = $4\n   AND period = (SELECT MAX(period) FROM market.financials WHERE stock_id = $5 AND period LIKE '%Q%')",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 5,
+        "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
       "SELECT session_date FROM market_trading_sessions WHERE session_date<=? ORDER BY session_date DESC LIMIT 21": {
         "d1_sql": "SELECT session_date FROM market_trading_sessions WHERE session_date<=? ORDER BY session_date DESC LIMIT 21",
         "d1_sha8": "36f68f2a",
@@ -3926,6 +4059,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 1
+      },
+      "SELECT COUNT(*) AS count FROM canonical_fundamental_features WHERE available_date=? AND as_of_date<=? AND source='finlab.daily_valuation' AND pe IS NOT NULL": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_fundamental_features WHERE available_date=? AND as_of_date<=? AND source='finlab.daily_valuation' AND pe IS NOT NULL",
+        "d1_sha8": "371ec11b",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_fundamental_features WHERE available_date = $1 AND as_of_date <= $2 AND source = 'finlab.daily_valuation' AND pe IS NOT NULL",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 2
       },
       "SELECT tag, symbol, source, source_as_of_date FROM sector_taxonomy_membership_snapshots_v1 WHERE snapshot_date=? AND tag_type=? ORDER BY tag, symbol": {
         "d1_sql": "\n            SELECT tag, symbol, source, source_as_of_date\n              FROM sector_taxonomy_membership_snapshots_v1\n             WHERE snapshot_date=? AND tag_type=?\n             ORDER BY tag, symbol\n            ",
@@ -4067,6 +4208,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT COUNT(*) AS count FROM canonical_market_index_daily WHERE date = ? AND symbol IN ('TWOII', 'OTC', 'TPEX')": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_market_index_daily WHERE date = ? AND symbol IN ('TWOII', 'OTC', 'TPEX')",
+        "d1_sha8": "411bd712",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_market_index_daily WHERE date = $1 AND symbol IN ('TWOII', 'OTC', 'TPEX')",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT * FROM sector_flow WHERE date = ? AND classification = ? ORDER BY total_net DESC": {
         "d1_sql": "SELECT * FROM sector_flow WHERE date = ? AND classification = ? ORDER BY total_net DESC",
         "d1_sha8": "4144c6bc",
@@ -4079,6 +4228,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT COUNT(*) AS count FROM margin_data WHERE date = ?",
         "d1_sha8": "41701846",
         "pg_sql": "SELECT COUNT(*) AS count FROM market.margin_data WHERE date = $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "WITH current_prices AS ( SELECT stock_id, date, close, source FROM canonical_market_daily WHERE date = ? AND source IN ('finlab.price', 'finlab.rotc_price') AND close IS NOT NULL AND close > 0 ), prev_dates AS ( SELECT cur.stock_id, cur.close, cur.source, ( SELECT prev.date FROM canonical_market_daily prev WHERE prev.stock_id = cur.stock_id AND prev.date < cur.date AND prev.source IN ('finlab.price', 'finlab.rotc_price') AND prev.close IS NOT NULL AND prev.close > 0 ORDER BY prev.date DESC LIMIT 1 ) AS prev_date FROM current_prices cur ) SELECT pd.stock_id, pd.close, pd.source, prev.close AS prev_close FROM prev_dates pd JOIN canonical_market_daily prev ON prev.stock_id = pd.stock_id AND prev.date = pd.prev_date AND prev.source IN ('finlab.price', 'finlab.rotc_price')": {
+        "d1_sql": "\n    WITH current_prices AS (\n      SELECT stock_id, date, close, source\n        FROM canonical_market_daily\n       WHERE date = ? AND source IN ('finlab.price', 'finlab.rotc_price')\n         AND close IS NOT NULL AND close > 0\n    ), prev_dates AS (\n      SELECT cur.stock_id, cur.close, cur.source, (\n        SELECT prev.date FROM canonical_market_daily prev\n         WHERE prev.stock_id = cur.stock_id AND prev.date < cur.date\n           AND prev.source IN ('finlab.price', 'finlab.rotc_price')\n           AND prev.close IS NOT NULL AND prev.close > 0\n         ORDER BY prev.date DESC LIMIT 1\n      ) AS prev_date\n        FROM current_prices cur\n    )\n    SELECT pd.stock_id, pd.close, pd.source, prev.close AS prev_close\n      FROM prev_dates pd\n      JOIN canonical_market_daily prev\n        ON prev.stock_id = pd.stock_id AND prev.date = pd.prev_date\n       AND prev.source IN ('finlab.price', 'finlab.rotc_price')\n  ",
+        "d1_sha8": "41eee24d",
+        "pg_sql": "WITH current_prices AS (\n  SELECT stock_id, date, close, source\n    FROM market.canonical_market_daily\n   WHERE date = $1 AND source IN ('finlab.price', 'finlab.rotc_price')\n     AND close IS NOT NULL AND close > 0\n), prev_dates AS (\n  SELECT cur.stock_id, cur.close, cur.source, (\n    SELECT prev.date FROM market.canonical_market_daily prev\n     WHERE prev.stock_id = cur.stock_id AND prev.date < cur.date\n       AND prev.source IN ('finlab.price', 'finlab.rotc_price')\n       AND prev.close IS NOT NULL AND prev.close > 0\n     ORDER BY prev.date DESC, prev.stock_id ASC, prev.source ASC LIMIT 1\n  ) AS prev_date\n    FROM current_prices cur\n)\nSELECT pd.stock_id, pd.close, pd.source, prev.close AS prev_close\n  FROM prev_dates pd\n  JOIN market.canonical_market_daily prev\n    ON prev.stock_id = pd.stock_id AND prev.date = pd.prev_date\n   AND prev.source IN ('finlab.price', 'finlab.rotc_price')",
         "domain": "market",
         "direction": "read",
         "expected_params": 1
@@ -4165,6 +4322,24 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 9,
         "lock": "pg_advisory_xact_lock(hashtext($1::text))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "INSERT INTO financials ( stock_id, period, period_type, eps, revenue, roe, operating_income, net_income, total_assets, total_liabilities ) VALUES (?, ?, 'quarterly', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(stock_id, period) DO UPDATE SET eps=COALESCE(excluded.eps, financials.eps), revenue=COALESCE(excluded.revenue, financials.revenue), roe=COALESCE(excluded.roe, financials.roe), operating_income=COALESCE(excluded.operating_income, financials.operating_income), net_income=COALESCE(excluded.net_income, financials.net_income), total_assets=COALESCE(excluded.total_assets, financials.total_assets), total_liabilities=COALESCE(excluded.total_liabilities, financials.total_liabilities)": {
+        "d1_sql": "\n            INSERT INTO financials (\n              stock_id, period, period_type, eps, revenue, roe,\n              operating_income, net_income, total_assets, total_liabilities\n            ) VALUES (?, ?, 'quarterly', ?, ?, ?, ?, ?, ?, ?)\n            ON CONFLICT(stock_id, period) DO UPDATE SET\n              eps=COALESCE(excluded.eps, financials.eps),\n              revenue=COALESCE(excluded.revenue, financials.revenue),\n              roe=COALESCE(excluded.roe, financials.roe),\n              operating_income=COALESCE(excluded.operating_income, financials.operating_income),\n              net_income=COALESCE(excluded.net_income, financials.net_income),\n              total_assets=COALESCE(excluded.total_assets, financials.total_assets),\n              total_liabilities=COALESCE(excluded.total_liabilities, financials.total_liabilities)\n          ",
+        "d1_sha8": "488f61e1",
+        "pg_sql": "INSERT INTO market.financials (\n  stock_id, period, period_type, eps, revenue, roe,\n  operating_income, net_income, total_assets, total_liabilities\n) VALUES ($1, $2, 'quarterly', $3, $4, $5, $6, $7, $8, $9)\nON CONFLICT(stock_id, period) DO UPDATE SET\n  eps=COALESCE(EXCLUDED.eps, market.financials.eps),\n  revenue=COALESCE(EXCLUDED.revenue, market.financials.revenue),\n  roe=COALESCE(EXCLUDED.roe, market.financials.roe),\n  operating_income=COALESCE(EXCLUDED.operating_income, market.financials.operating_income),\n  net_income=COALESCE(EXCLUDED.net_income, market.financials.net_income),\n  total_assets=COALESCE(EXCLUDED.total_assets, market.financials.total_assets),\n  total_liabilities=COALESCE(EXCLUDED.total_liabilities, market.financials.total_liabilities)",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 9,
+        "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT freshness_status, missing_rate, latest_materialization, metrics_json FROM source_quality_metrics WHERE source = 'finlab' AND dataset = 'trading_restrictions' AND as_of_date = ? ORDER BY latest_materialization DESC LIMIT 1": {
+        "d1_sql": "\n        SELECT freshness_status, missing_rate, latest_materialization, metrics_json\n          FROM source_quality_metrics\n         WHERE source = 'finlab'\n           AND dataset = 'trading_restrictions'\n           AND as_of_date = ?\n         ORDER BY latest_materialization DESC\n         LIMIT 1\n      ",
+        "d1_sha8": "495b23f1",
+        "pg_sql": "SELECT freshness_status, missing_rate, latest_materialization, metrics_json\n  FROM market.source_quality_metrics\n WHERE source = 'finlab'\n   AND dataset = 'trading_restrictions'\n   AND as_of_date = $1\n ORDER BY latest_materialization DESC, id ASC\n LIMIT 1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT source_id, source_kind, title, published_at, symbols_json, allowed_use, decision_effect, source_quality_score, entity_linking_confidence FROM external_evidence_items WHERE accepted = 1 AND julianday(published_at) >= julianday(?, '-10 days') AND julianday(published_at) < julianday(?) AND julianday(created_at) < julianday(?) AND EXISTS ( SELECT 1 FROM source_quality_metrics quality WHERE quality.source = external_evidence_items.source_id AND date(quality.as_of_date) >= date(?, '-4 days') AND date(quality.as_of_date) <= date(?) AND julianday(quality.created_at) < julianday(?) AND quality.freshness_status IN ('present', 'degraded_context_only') ) AND (symbols_json LIKE ? OR symbols_json LIKE ?) ORDER BY source_quality_score DESC, entity_linking_confidence DESC, published_at DESC, id DESC": {
         "d1_sql": "SELECT source_id, source_kind, title, published_at, symbols_json, allowed_use, decision_effect, source_quality_score, entity_linking_confidence FROM external_evidence_items WHERE accepted = 1 AND julianday(published_at) >= julianday(?, '-10 days') AND julianday(published_at) < julianday(?) AND julianday(created_at) < julianday(?) AND EXISTS ( SELECT 1 FROM source_quality_metrics quality WHERE quality.source = external_evidence_items.source_id AND date(quality.as_of_date) >= date(?, '-4 days') AND date(quality.as_of_date) <= date(?) AND julianday(quality.created_at) < julianday(?) AND quality.freshness_status IN ('present', 'degraded_context_only') ) AND (symbols_json LIKE ? OR symbols_json LIKE ?) ORDER BY source_quality_score DESC, entity_linking_confidence DESC, published_at DESC, id DESC",
@@ -4339,6 +4514,24 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT COUNT(*) AS n FROM canonical_futures_daily WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_futures_daily:released_floor'), ''))": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_futures_daily WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_futures_daily:released_floor'), ''))",
+        "d1_sha8": "570b2330",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_futures_daily WHERE date >= CASE WHEN $1::text IS NULL THEN NULL WHEN $1::text >= COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 WHERE dataset_id = 'canonical_futures_daily:released_floor'), '') THEN $1::text ELSE COALESCE((SELECT right(MAX(artifact_id), 10) FROM market.market_retention_releases_v1 WHERE dataset_id = 'canonical_futures_daily:released_floor'), '') END",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "INSERT INTO external_evidence_items ( source_id, source_kind, title, published_at, source_url, symbols_json, themes_json, allowed_use, decision_effect, source_quality_score, entity_linking_confidence, spam_filter_status, accepted, packet_checksum, raw_json ) SELECT 'anue', 'finlab_tw_news_cnyes', ?, ?, ?, ?, '[]', 'theme_context', 'theme_context', 0.86, ?, 'clean', 1, ?, ? WHERE NOT EXISTS ( SELECT 1 FROM external_evidence_items WHERE source_id='anue' AND source_url=? AND published_at=? )": {
+        "d1_sql": "\n        INSERT INTO external_evidence_items (\n          source_id, source_kind, title, published_at, source_url, symbols_json, themes_json,\n          allowed_use, decision_effect, source_quality_score, entity_linking_confidence,\n          spam_filter_status, accepted, packet_checksum, raw_json\n        )\n        SELECT 'anue', 'finlab_tw_news_cnyes', ?, ?, ?, ?, '[]',\n               'theme_context', 'theme_context', 0.86, ?, 'clean', 1, ?, ?\n        WHERE NOT EXISTS (\n          SELECT 1 FROM external_evidence_items\n           WHERE source_id='anue' AND source_url=? AND published_at=?\n        )\n    ",
+        "d1_sha8": "57983b10",
+        "pg_sql": "INSERT INTO market.external_evidence_items (\n  source_id, source_kind, title, published_at, source_url, symbols_json, themes_json,\n  allowed_use, decision_effect, source_quality_score, entity_linking_confidence,\n  spam_filter_status, accepted, packet_checksum, raw_json\n)\nSELECT 'anue', 'finlab_tw_news_cnyes', $1, $2, $3, $4, '[]',\n       'theme_context', 'theme_context', 0.86, $5, 'clean', 1, $6, $7\n WHERE NOT EXISTS (\n   SELECT 1 FROM market.external_evidence_items\n    WHERE source_id = 'anue' AND source_url = $8 AND published_at = $9\n )",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 9,
+        "lock": "pg_advisory_xact_lock(hashtext($1::text))",
+        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
       "SELECT period, gross_margin, operating_margin, roe, eps, pe, pb, dividend_yield, debt_ratio, current_ratio, operating_cash_flow, roa, free_cash_flow, capital_amount, common_stock_capital, preferred_stock_capital, total_assets, total_liabilities, equity_parent, source, available_date, as_of_date FROM canonical_fundamental_features WHERE stock_id = ? ORDER BY available_date DESC, period DESC, as_of_date DESC LIMIT 180": {
         "d1_sql": "\n      SELECT period, gross_margin, operating_margin, roe, eps, pe, pb,\n             dividend_yield, debt_ratio, current_ratio, operating_cash_flow,\n             roa, free_cash_flow, capital_amount, common_stock_capital,\n             preferred_stock_capital, total_assets, total_liabilities,\n             equity_parent, source, available_date, as_of_date\n        FROM canonical_fundamental_features\n       WHERE stock_id = ?\n  \n       ORDER BY available_date DESC, period DESC, as_of_date DESC\n       LIMIT 180\n    ",
         "d1_sha8": "581587f4",
@@ -4453,6 +4646,22 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 8,
         "lock": "single_row"
       },
+      "SELECT COUNT(*) AS n FROM canonical_broker_flow_daily WHERE date >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_broker_flow_daily WHERE date >= ?",
+        "d1_sha8": "5eec8d3c",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_broker_flow_daily WHERE date >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT advance_count,decline_count,unchanged_count,sample_size FROM market_breadth WHERE date=?": {
+        "d1_sql": "SELECT advance_count,decline_count,unchanged_count,sample_size FROM market_breadth WHERE date=?",
+        "d1_sha8": "5f4409a3",
+        "pg_sql": "SELECT advance_count, decline_count, unchanged_count, sample_size FROM market.market_breadth WHERE date = $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT (SELECT COUNT(*) FROM stock_tags) AS stock_tags, (SELECT COUNT(*) FROM sector_taxonomy_membership_snapshots_v1 WHERE tag_type='concept') AS concept_membership_snapshots, (SELECT COUNT(*) FROM sector_taxonomy_snapshot_runs_v1 WHERE tag_type='concept') AS concept_snapshot_runs, (SELECT COUNT(*) FROM sector_flow WHERE classification='theme') AS legacy_theme_sector_flow, (SELECT COUNT(*) FROM sector_flow_stocks details WHERE NOT EXISTS ( SELECT 1 FROM sector_taxonomy_snapshot_runs_v1 runs WHERE runs.snapshot_date=details.date AND runs.tag_type='industry_theme' AND runs.status='ready' )) AS orphan_sector_flow_stocks, (SELECT COUNT(*) FROM sector_taxonomy_snapshot_runs_v1 WHERE tag_type IN ('industry','industry_theme','subindustry') AND status<>'ready') AS non_ready_formal_runs": {
         "d1_sql": "\n        SELECT\n          (SELECT COUNT(*) FROM stock_tags) AS stock_tags,\n          (SELECT COUNT(*) FROM sector_taxonomy_membership_snapshots_v1\n            WHERE tag_type='concept') AS concept_membership_snapshots,\n          (SELECT COUNT(*) FROM sector_taxonomy_snapshot_runs_v1\n            WHERE tag_type='concept') AS concept_snapshot_runs,\n          (SELECT COUNT(*) FROM sector_flow WHERE classification='theme') AS legacy_theme_sector_flow,\n          (SELECT COUNT(*) FROM sector_flow_stocks details\n            WHERE NOT EXISTS (\n              SELECT 1 FROM sector_taxonomy_snapshot_runs_v1 runs\n               WHERE runs.snapshot_date=details.date\n                 AND runs.tag_type='industry_theme'\n                 AND runs.status='ready'\n            )) AS orphan_sector_flow_stocks,\n          (SELECT COUNT(*) FROM sector_taxonomy_snapshot_runs_v1\n            WHERE tag_type IN ('industry','industry_theme','subindustry')\n              AND status<>'ready') AS non_ready_formal_runs\n        ",
         "d1_sha8": "5f46efd3",
@@ -4460,6 +4669,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 0
+      },
+      "SELECT COUNT(*) AS n FROM canonical_chip_daily WHERE date >= ? AND market_segment = 'LISTED_OTC' AND source LIKE 'finlab.%'": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_chip_daily WHERE date >= ? AND market_segment = 'LISTED_OTC' AND source LIKE 'finlab.%'",
+        "d1_sha8": "5f776727",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_chip_daily WHERE date >= $1 AND market_segment = 'LISTED_OTC' AND source LIKE 'finlab.%'",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT session_date FROM market_trading_sessions WHERE session_date BETWEEN ? AND ? ORDER BY session_date": {
         "d1_sql": "SELECT session_date\n      FROM market_trading_sessions\n     WHERE session_date BETWEEN ? AND ?\n     ORDER BY session_date",
@@ -4476,6 +4693,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 0
+      },
+      "SELECT date, advance_ratio, bull_alignment_pct FROM market_breadth WHERE date <= ? ORDER BY date DESC LIMIT 5": {
+        "d1_sql": "SELECT date, advance_ratio, bull_alignment_pct FROM market_breadth WHERE date <= ? ORDER BY date DESC LIMIT 5",
+        "d1_sha8": "6133cc52",
+        "pg_sql": "SELECT date, advance_ratio, bull_alignment_pct FROM market.market_breadth WHERE date <= $1 ORDER BY date DESC LIMIT 5",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT MIN(date) AS d FROM chip_data": {
         "d1_sql": "SELECT MIN(date) AS d FROM chip_data",
@@ -4566,6 +4791,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT 1 AS present FROM canonical_market_daily WHERE stock_id = '0050' AND source = 'finlab.price' AND date(date) = date(?) LIMIT 1": {
+        "d1_sql": "\n        SELECT 1 AS present\n          FROM canonical_market_daily\n         WHERE stock_id = '0050'\n           AND source = 'finlab.price'\n           AND date(date) = date(?)\n         LIMIT 1\n      ",
+        "d1_sha8": "67503429",
+        "pg_sql": "SELECT 1 AS present\n  FROM market.canonical_market_daily\n WHERE stock_id = '0050'\n   AND source = 'finlab.price'\n   AND sv_compat.sqlite_date(date) = sv_compat.sqlite_date($1)\n ORDER BY date ASC\n LIMIT 1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT symbol, date, foreign_buy, foreign_sell, trust_buy, trust_sell, dealer_buy, dealer_sell FROM chip_data WHERE date >= ? AND date <= ?": {
         "d1_sql": "SELECT symbol, date, foreign_buy, foreign_sell, trust_buy, trust_sell, dealer_buy, dealer_sell FROM chip_data WHERE date >= ? AND date <= ?",
         "d1_sha8": "6758a106",
@@ -4573,6 +4806,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "SELECT COUNT(*) AS n FROM canonical_revenue_monthly WHERE revenue_month >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_revenue_monthly WHERE revenue_month >= ?",
+        "d1_sha8": "677c9762",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_revenue_monthly WHERE revenue_month >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "INSERT INTO canonical_trading_restrictions ( symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, source_url, lineage_json, active, updated_at ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP) ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET market_segment=excluded.market_segment, start_date=excluded.start_date, end_date=excluded.end_date, title=excluded.title, source_url=excluded.source_url, lineage_json=excluded.lineage_json, active=excluded.active, updated_at=CURRENT_TIMESTAMP": {
         "d1_sql": "INSERT INTO canonical_trading_restrictions ( symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, source_url, lineage_json, active, updated_at ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP) ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET market_segment=excluded.market_segment, start_date=excluded.start_date, end_date=excluded.end_date, title=excluded.title, source_url=excluded.source_url, lineage_json=excluded.lineage_json, active=excluded.active, updated_at=CURRENT_TIMESTAMP",
@@ -4693,6 +4934,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "lock": "pg_advisory_xact_lock(hashtext($1::text))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
+      "SELECT COUNT(*) AS count FROM canonical_chip_daily WHERE date = ?": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_chip_daily WHERE date = ?",
+        "d1_sha8": "7490b4d4",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_chip_daily WHERE date = $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "INSERT INTO sector_flow_stocks (date, theme, symbol, name, net_amount, foreign_net, trust_net, volume_ratio, classification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)": {
         "d1_sql": "INSERT INTO sector_flow_stocks (date, theme, symbol, name, net_amount, foreign_net, trust_net, volume_ratio, classification) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         "d1_sha8": "754e33ae",
@@ -4743,6 +4992,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 0
+      },
+      "SELECT COUNT(*) AS count FROM canonical_institutional_amount_daily WHERE date = ?": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_institutional_amount_daily WHERE date = ?",
+        "d1_sha8": "774eecd3",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_institutional_amount_daily WHERE date = $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT symbol, tag, tag_type, source, source_as_of_date AS as_of_date, 1.0 AS weight FROM sector_taxonomy_membership_snapshots_v1 WHERE snapshot_id=? AND tag_type=? ORDER BY tag, symbol": {
         "d1_sql": "SELECT symbol, tag, tag_type, source, source_as_of_date AS as_of_date, 1.0 AS weight FROM sector_taxonomy_membership_snapshots_v1 WHERE snapshot_id=? AND tag_type=? ORDER BY tag, symbol",
@@ -4871,6 +5128,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "INSERT INTO margin_data ( stock_id, date, margin_buy, margin_sell, margin_balance, short_buy, short_sell, short_balance, margin_usage_pct, short_ratio ) VALUES (?, ?, NULL, NULL, ?, NULL, NULL, ?, NULL, ?) ON CONFLICT(stock_id, date) DO UPDATE SET margin_balance=COALESCE(excluded.margin_balance, margin_data.margin_balance), short_balance=COALESCE(excluded.short_balance, margin_data.short_balance), short_ratio=COALESCE(excluded.short_ratio, margin_data.short_ratio)": {
+        "d1_sql": "\n        INSERT INTO margin_data (\n          stock_id, date, margin_buy, margin_sell, margin_balance,\n          short_buy, short_sell, short_balance, margin_usage_pct, short_ratio\n        ) VALUES (?, ?, NULL, NULL, ?, NULL, NULL, ?, NULL, ?)\n        ON CONFLICT(stock_id, date) DO UPDATE SET\n          margin_balance=COALESCE(excluded.margin_balance, margin_data.margin_balance),\n          short_balance=COALESCE(excluded.short_balance, margin_data.short_balance),\n          short_ratio=COALESCE(excluded.short_ratio, margin_data.short_ratio)\n      ",
+        "d1_sha8": "7f4caa1b",
+        "pg_sql": "INSERT INTO market.margin_data (\n  stock_id, date, margin_buy, margin_sell, margin_balance,\n  short_buy, short_sell, short_balance, margin_usage_pct, short_ratio\n) VALUES ($1, $2, NULL, NULL, $3, NULL, NULL, $4, NULL, $5)\nON CONFLICT(stock_id, date) DO UPDATE SET\n  margin_balance=COALESCE(EXCLUDED.margin_balance, market.margin_data.margin_balance),\n  short_balance=COALESCE(EXCLUDED.short_balance, market.margin_data.short_balance),\n  short_ratio=COALESCE(EXCLUDED.short_ratio, market.margin_data.short_ratio)",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 5,
+        "lock": "single_row"
+      },
       "SELECT close, source FROM canonical_market_index_daily WHERE symbol IN ('TWII', 'TAIEX') AND date = ? AND close > 1000 AND close < 100000 AND source != 'finlab.benchmark_return' ORDER BY CASE source WHEN 'finlab.taiex_total_index' THEN 0 WHEN 'twse.mi_5mins_hist.official' THEN 1 ELSE 2 END LIMIT 1": {
         "d1_sql": "SELECT close, source FROM canonical_market_index_daily WHERE symbol IN ('TWII', 'TAIEX') AND date = ? AND close > 1000 AND close < 100000 AND source != 'finlab.benchmark_return' ORDER BY CASE source WHEN 'finlab.taiex_total_index' THEN 0 WHEN 'twse.mi_5mins_hist.official' THEN 1 ELSE 2 END LIMIT 1",
         "d1_sha8": "8031b306",
@@ -4972,6 +5238,24 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 8,
         "lock": "single_row"
       },
+      "INSERT INTO canonical_trading_restrictions ( symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, source_url, lineage_json, active, updated_at ) VALUES (?, ?, NULL, ?, ?, 'finlab.trading_attention', ?, ?, ?, ?, 1, CURRENT_TIMESTAMP) ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET title=excluded.title, end_date=excluded.end_date, source_url=excluded.source_url, lineage_json=excluded.lineage_json, active=excluded.active, updated_at=CURRENT_TIMESTAMP": {
+        "d1_sql": "\n        INSERT INTO canonical_trading_restrictions (\n          symbol, restriction_type, market_segment, start_date, end_date, source,\n          source_date, title, source_url, lineage_json, active, updated_at\n        )\n        VALUES (?, ?, NULL, ?, ?, 'finlab.trading_attention', ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)\n        ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET\n          title=excluded.title,\n          end_date=excluded.end_date,\n          source_url=excluded.source_url,\n          lineage_json=excluded.lineage_json,\n          active=excluded.active,\n          updated_at=CURRENT_TIMESTAMP\n    ",
+        "d1_sha8": "8626c29b",
+        "pg_sql": "INSERT INTO market.canonical_trading_restrictions (\n  symbol, restriction_type, market_segment, start_date, end_date, source,\n  source_date, title, source_url, lineage_json, active, updated_at\n)\nVALUES ($1, $2, NULL, $3, $4, 'finlab.trading_attention', $5, $6, $7, $8, 1, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))\nON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET\n  title=EXCLUDED.title,\n  end_date=EXCLUDED.end_date,\n  source_url=EXCLUDED.source_url,\n  lineage_json=EXCLUDED.lineage_json,\n  active=EXCLUDED.active,\n  updated_at=to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 8,
+        "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT COUNT(*) AS n FROM chip_data WHERE date >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM chip_data WHERE date >= ?",
+        "d1_sha8": "8668bcb0",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.chip_data WHERE date >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT date FROM canonical_market_daily WHERE date >= ? AND date <= ? AND source IN ('finlab.price', 'finlab.rotc_price') ORDER BY date DESC LIMIT 1": {
         "d1_sql": "SELECT date FROM canonical_market_daily WHERE date >= ? AND date <= ? AND source IN ('finlab.price', 'finlab.rotc_price') ORDER BY date DESC LIMIT 1",
         "d1_sha8": "86c279af",
@@ -4987,6 +5271,16 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield) SELECT ?, ?, 'quarterly', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM financials WHERE stock_id=? AND period LIKE '%Q%')": {
+        "d1_sql": "\n              INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield)\n              SELECT ?, ?, 'quarterly', ?, ?, ?\n               WHERE NOT EXISTS (SELECT 1 FROM financials WHERE stock_id=? AND period LIKE '%Q%')\n            ",
+        "d1_sha8": "86df31a9",
+        "pg_sql": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield)\nSELECT $1, $2, 'quarterly', $3, $4, $5\n WHERE NOT EXISTS (SELECT 1 FROM market.financials WHERE stock_id = $6 AND period LIKE '%Q%')",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 6,
+        "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
       "INSERT INTO canonical_broker_flow_daily (stock_id, date, market_segment, buy_shares, sell_shares, net_shares, broker_count, concentration, source, lineage_json, as_of_date) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]'), json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'), json_extract(value, '$[8]'), json_extract(value, '$[9]'), json_extract(value, '$[10]') FROM json_each(?) WHERE 1 ON CONFLICT(stock_id, date, source) DO UPDATE SET market_segment=excluded.market_segment, buy_shares=excluded.buy_shares, sell_shares=excluded.sell_shares, net_shares=excluded.net_shares, broker_count=excluded.broker_count, concentration=excluded.concentration, lineage_json=excluded.lineage_json, as_of_date=excluded.as_of_date": {
         "d1_sql": "INSERT INTO canonical_broker_flow_daily (stock_id, date, market_segment, buy_shares, sell_shares, net_shares, broker_count, concentration, source, lineage_json, as_of_date) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]'), json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'), json_extract(value, '$[8]'), json_extract(value, '$[9]'), json_extract(value, '$[10]') FROM json_each(?) WHERE 1 ON CONFLICT(stock_id, date, source) DO UPDATE SET market_segment=excluded.market_segment, buy_shares=excluded.buy_shares, sell_shares=excluded.sell_shares, net_shares=excluded.net_shares, broker_count=excluded.broker_count, concentration=excluded.concentration, lineage_json=excluded.lineage_json, as_of_date=excluded.as_of_date",
@@ -5021,6 +5315,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 8,
         "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT COUNT(*) AS count, MAX(source_date) AS latest_source_date, MAX(updated_at) AS latest_materialization FROM canonical_trading_restrictions WHERE source = 'finlab.trading_attention' AND source_date <= ? AND (end_date IS NULL OR end_date >= ?)": {
+        "d1_sql": "\n        SELECT COUNT(*) AS count,\n               MAX(source_date) AS latest_source_date,\n               MAX(updated_at) AS latest_materialization\n          FROM canonical_trading_restrictions\n         WHERE source = 'finlab.trading_attention'\n           AND source_date <= ?\n           AND (end_date IS NULL OR end_date >= ?)\n      ",
+        "d1_sha8": "8a9127b5",
+        "pg_sql": "SELECT COUNT(*) AS count,\n       MAX(source_date) AS latest_source_date,\n       MAX(updated_at) AS latest_materialization\n  FROM market.canonical_trading_restrictions\n WHERE source = 'finlab.trading_attention'\n   AND source_date <= $1\n   AND (end_date IS NULL OR end_date >= $2)",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 2
       },
       "WITH ordered_dates AS ( SELECT date FROM canonical_chip_daily WHERE market_segment = 'LISTED_OTC' GROUP BY date ORDER BY date DESC LIMIT 2 ) SELECT c.date, SUM(COALESCE(c.margin_balance, 0)) AS margin_balance, SUM(COALESCE(c.short_balance, 0)) AS short_balance, SUM(CASE WHEN p.close IS NOT NULL THEN COALESCE(c.margin_balance, 0) * p.close * 1000 ELSE NULL END) AS estimated_margin_position_value, SUM(CASE WHEN p.close IS NOT NULL THEN COALESCE(c.short_balance, 0) * p.close * 1000 ELSE NULL END) AS estimated_short_position_value, COUNT(*) AS coverage_count, SUM(CASE WHEN p.close IS NOT NULL THEN 1 ELSE 0 END) AS priced_count FROM canonical_chip_daily c JOIN ordered_dates d ON c.date = d.date LEFT JOIN canonical_market_daily p ON p.stock_id = c.stock_id AND p.date = c.date AND p.market_segment = 'LISTED_OTC' AND p.source = 'finlab.price' WHERE c.market_segment = 'LISTED_OTC' GROUP BY c.date ORDER BY c.date DESC": {
         "d1_sql": "WITH ordered_dates AS ( SELECT date FROM canonical_chip_daily WHERE market_segment = 'LISTED_OTC' GROUP BY date ORDER BY date DESC LIMIT 2 ) SELECT c.date, SUM(COALESCE(c.margin_balance, 0)) AS margin_balance, SUM(COALESCE(c.short_balance, 0)) AS short_balance, SUM(CASE WHEN p.close IS NOT NULL THEN COALESCE(c.margin_balance, 0) * p.close * 1000 ELSE NULL END) AS estimated_margin_position_value, SUM(CASE WHEN p.close IS NOT NULL THEN COALESCE(c.short_balance, 0) * p.close * 1000 ELSE NULL END) AS estimated_short_position_value, COUNT(*) AS coverage_count, SUM(CASE WHEN p.close IS NOT NULL THEN 1 ELSE 0 END) AS priced_count FROM canonical_chip_daily c JOIN ordered_dates d ON c.date = d.date LEFT JOIN canonical_market_daily p ON p.stock_id = c.stock_id AND p.date = c.date AND p.market_segment = 'LISTED_OTC' AND p.source = 'finlab.price' WHERE c.market_segment = 'LISTED_OTC' GROUP BY c.date ORDER BY c.date DESC",
@@ -5079,6 +5381,22 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 1
+      },
+      "SELECT COUNT(*) AS n FROM stock_prices WHERE date >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM stock_prices WHERE date >= ?",
+        "d1_sha8": "91810d32",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.stock_prices WHERE date >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT MAX(date) AS max_date FROM canonical_market_daily WHERE source='finlab.price' AND adj_close IS NOT NULL": {
+        "d1_sql": "SELECT MAX(date) AS max_date FROM canonical_market_daily WHERE source='finlab.price' AND adj_close IS NOT NULL",
+        "d1_sha8": "91b99428",
+        "pg_sql": "SELECT MAX(date) AS max_date FROM market.canonical_market_daily WHERE source = 'finlab.price' AND adj_close IS NOT NULL",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 0
       },
       "SELECT stock_id, CASE WHEN length(date)=8 THEN substr(date,1,4)||'-'||substr(date,5,2)||'-'||substr(date,7,2) ELSE date END AS date, total_shares, holder_count, retail_shares, retail_pct, large_holder_shares, large_holder_pct, created_at FROM shareholding WHERE ((date >= ? AND date <= ?) OR (date >= replace(?, '-', '') AND date <= replace(?, '-', ''))) AND replace(date, '-', '') >= replace(?, '-', '') AND replace(date, '-', '') <= replace(?, '-', '') ORDER BY stock_id, date": {
         "d1_sql": "SELECT stock_id, CASE WHEN length(date)=8 THEN substr(date,1,4)||'-'||substr(date,5,2)||'-'||substr(date,7,2) ELSE date END AS date, total_shares, holder_count, retail_shares, retail_pct, large_holder_shares, large_holder_pct, created_at FROM shareholding WHERE ((date >= ? AND date <= ?) OR (date >= replace(?, '-', '') AND date <= replace(?, '-', ''))) AND replace(date, '-', '') >= replace(?, '-', '') AND replace(date, '-', '') <= replace(?, '-', '') ORDER BY stock_id, date",
@@ -5260,6 +5578,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 3
       },
+      "SELECT run_date,state_checksum,state_json,computed_at,recorded_at FROM market_regime_state_revisions_v1 LIMIT 0;": {
+        "d1_sql": "SELECT run_date,state_checksum,state_json,computed_at,recorded_at FROM market_regime_state_revisions_v1 LIMIT 0;",
+        "d1_sha8": "a172f330",
+        "pg_sql": "SELECT run_date, state_checksum, state_json, computed_at, recorded_at FROM market.market_regime_state_revisions_v1 ORDER BY run_date ASC, state_checksum ASC LIMIT 0",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 0
+      },
       "SELECT * FROM margin_data WHERE date >= ? AND date <= ? ORDER BY date, stock_id": {
         "d1_sql": "SELECT * FROM margin_data WHERE date >= ? AND date <= ? ORDER BY date, stock_id",
         "d1_sha8": "a17635f2",
@@ -5280,6 +5606,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT * FROM chip_data WHERE symbol=? ORDER BY date DESC LIMIT 252",
         "d1_sha8": "a4013ae4",
         "pg_sql": "SELECT * FROM market.chip_data WHERE symbol = $1 ORDER BY date DESC LIMIT 252",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT COUNT(DISTINCT market_segment) AS count FROM canonical_market_summary_daily WHERE date = ? AND market_segment IN ('LISTED', 'OTC')": {
+        "d1_sql": "SELECT COUNT(DISTINCT market_segment) AS count FROM canonical_market_summary_daily WHERE date = ? AND market_segment IN ('LISTED', 'OTC')",
+        "d1_sha8": "a4433481",
+        "pg_sql": "SELECT COUNT(DISTINCT market_segment) AS count FROM market.canonical_market_summary_daily WHERE date = $1 AND market_segment IN ('LISTED', 'OTC')",
         "domain": "market",
         "direction": "read",
         "expected_params": 1
@@ -5393,6 +5727,25 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "DELETE FROM canonical_trading_restrictions WHERE source = 'finlab.trading_attention' AND source_date < ?": {
+        "d1_sql": "\n        DELETE FROM canonical_trading_restrictions\n         WHERE source = 'finlab.trading_attention'\n           AND source_date < ?\n        ",
+        "d1_sha8": "ab226aa9",
+        "pg_sql": "DELETE FROM market.canonical_trading_restrictions\n WHERE source = 'finlab.trading_attention'\n   AND source_date < $1",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 1,
+        "lock": "pg_advisory_xact_lock(hashtextextended('market:canonical_trading_restrictions:' || $1::text, 0))",
+        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "INSERT INTO chip_data ( symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell, trust_net, dealer_buy, dealer_sell, dealer_net, margin_balance, short_balance ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(symbol, date) DO UPDATE SET foreign_buy=COALESCE(excluded.foreign_buy, chip_data.foreign_buy), foreign_sell=COALESCE(excluded.foreign_sell, chip_data.foreign_sell), foreign_net=COALESCE(excluded.foreign_net, chip_data.foreign_net), trust_buy=COALESCE(excluded.trust_buy, chip_data.trust_buy), trust_sell=COALESCE(excluded.trust_sell, chip_data.trust_sell), trust_net=COALESCE(excluded.trust_net, chip_data.trust_net), dealer_buy=COALESCE(excluded.dealer_buy, chip_data.dealer_buy), dealer_sell=COALESCE(excluded.dealer_sell, chip_data.dealer_sell), dealer_net=COALESCE(excluded.dealer_net, chip_data.dealer_net), margin_balance=COALESCE(excluded.margin_balance, chip_data.margin_balance), short_balance=COALESCE(excluded.short_balance, chip_data.short_balance)": {
+        "d1_sql": "\n      INSERT INTO chip_data (\n        symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell,\n        trust_net, dealer_buy, dealer_sell, dealer_net, margin_balance, short_balance\n      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n      ON CONFLICT(symbol, date) DO UPDATE SET\n        foreign_buy=COALESCE(excluded.foreign_buy, chip_data.foreign_buy),\n        foreign_sell=COALESCE(excluded.foreign_sell, chip_data.foreign_sell),\n        foreign_net=COALESCE(excluded.foreign_net, chip_data.foreign_net),\n        trust_buy=COALESCE(excluded.trust_buy, chip_data.trust_buy),\n        trust_sell=COALESCE(excluded.trust_sell, chip_data.trust_sell),\n        trust_net=COALESCE(excluded.trust_net, chip_data.trust_net),\n        dealer_buy=COALESCE(excluded.dealer_buy, chip_data.dealer_buy),\n        dealer_sell=COALESCE(excluded.dealer_sell, chip_data.dealer_sell),\n        dealer_net=COALESCE(excluded.dealer_net, chip_data.dealer_net),\n        margin_balance=COALESCE(excluded.margin_balance, chip_data.margin_balance),\n        short_balance=COALESCE(excluded.short_balance, chip_data.short_balance)\n    ",
+        "d1_sha8": "ac65bad7",
+        "pg_sql": "INSERT INTO market.chip_data (\n  symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell,\n  trust_net, dealer_buy, dealer_sell, dealer_net, margin_balance, short_balance\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)\nON CONFLICT(symbol, date) DO UPDATE SET\n  foreign_buy=COALESCE(EXCLUDED.foreign_buy, market.chip_data.foreign_buy),\n  foreign_sell=COALESCE(EXCLUDED.foreign_sell, market.chip_data.foreign_sell),\n  foreign_net=COALESCE(EXCLUDED.foreign_net, market.chip_data.foreign_net),\n  trust_buy=COALESCE(EXCLUDED.trust_buy, market.chip_data.trust_buy),\n  trust_sell=COALESCE(EXCLUDED.trust_sell, market.chip_data.trust_sell),\n  trust_net=COALESCE(EXCLUDED.trust_net, market.chip_data.trust_net),\n  dealer_buy=COALESCE(EXCLUDED.dealer_buy, market.chip_data.dealer_buy),\n  dealer_sell=COALESCE(EXCLUDED.dealer_sell, market.chip_data.dealer_sell),\n  dealer_net=COALESCE(EXCLUDED.dealer_net, market.chip_data.dealer_net),\n  margin_balance=COALESCE(EXCLUDED.margin_balance, market.chip_data.margin_balance),\n  short_balance=COALESCE(EXCLUDED.short_balance, market.chip_data.short_balance)",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 13,
+        "lock": "single_row"
+      },
       "SELECT snapshot_id, membership_checksum, status FROM sector_taxonomy_snapshot_runs_v1 WHERE snapshot_date=? AND tag_type=? LIMIT 1": {
         "d1_sql": "SELECT snapshot_id, membership_checksum, status FROM sector_taxonomy_snapshot_runs_v1 WHERE snapshot_date=? AND tag_type=? LIMIT 1",
         "d1_sha8": "ac7391bd",
@@ -5425,6 +5778,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "SELECT pool_definition FROM screener_momentum_snapshots LIMIT 0;": {
+        "d1_sql": "SELECT pool_definition FROM screener_momentum_snapshots LIMIT 0;",
+        "d1_sha8": "afdd5535",
+        "pg_sql": "SELECT pool_definition FROM market.screener_momentum_snapshots ORDER BY date ASC LIMIT 0",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 0
       },
       "SELECT tag, symbol, source, as_of_date source_as_of_date, lineage_json FROM finlab_taxonomy_tags WHERE tag_type = ? AND source = ? AND date(as_of_date) <= date(?)": {
         "d1_sql": "SELECT tag, symbol, source, as_of_date source_as_of_date, lineage_json FROM finlab_taxonomy_tags WHERE tag_type = ? AND source = ? AND date(as_of_date) <= date(?)",
@@ -5466,6 +5827,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT COUNT(*) AS n FROM monthly_revenue WHERE date >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM monthly_revenue WHERE date >= ?",
+        "d1_sha8": "b31f9230",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.monthly_revenue WHERE date >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT symbol, tag FROM ( SELECT symbol, tag, ROW_NUMBER() OVER ( PARTITION BY symbol ORDER BY date(as_of_date) DESC, tag ASC ) AS rn FROM finlab_taxonomy_tags WHERE tag_type='industry' AND source=? ) WHERE rn=1 ORDER BY symbol": {
         "d1_sql": "\n    SELECT symbol, tag\n    FROM (\n      SELECT symbol, tag,\n             ROW_NUMBER() OVER (\n               PARTITION BY symbol\n               ORDER BY date(as_of_date) DESC, tag ASC\n             ) AS rn\n      FROM finlab_taxonomy_tags\n      WHERE tag_type='industry' AND source=?\n    )\n    WHERE rn=1\n    ORDER BY symbol\n  ",
         "d1_sha8": "b324db5b",
@@ -5491,6 +5860,23 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 5,
         "lock": "single_row"
       },
+      "SELECT COUNT(*) AS n FROM canonical_market_summary_daily WHERE date >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_market_summary_daily WHERE date >= ?",
+        "d1_sha8": "b684d156",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_market_summary_daily WHERE date >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "INSERT INTO source_quality_metrics ( source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, schema_drift_status, entity_link_confidence, latest_materialization, metrics_json, created_at ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) ON CONFLICT(source, dataset, as_of_date) DO UPDATE SET freshness_status=excluded.freshness_status, missing_rate=excluded.missing_rate, duplicate_rate=excluded.duplicate_rate, schema_drift_status=excluded.schema_drift_status, entity_link_confidence=excluded.entity_link_confidence, latest_materialization=excluded.latest_materialization, metrics_json=excluded.metrics_json, created_at=datetime('now')": {
+        "d1_sql": "\n      INSERT INTO source_quality_metrics (\n        source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, schema_drift_status,\n        entity_link_confidence, latest_materialization, metrics_json, created_at\n      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))\n      ON CONFLICT(source, dataset, as_of_date) DO UPDATE SET\n        freshness_status=excluded.freshness_status,\n        missing_rate=excluded.missing_rate,\n        duplicate_rate=excluded.duplicate_rate,\n        schema_drift_status=excluded.schema_drift_status,\n        entity_link_confidence=excluded.entity_link_confidence,\n        latest_materialization=excluded.latest_materialization,\n        metrics_json=excluded.metrics_json,\n        created_at=datetime('now')\n    ",
+        "d1_sha8": "b7f49caa",
+        "pg_sql": "INSERT INTO market.source_quality_metrics (\n  source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, schema_drift_status,\n  entity_link_confidence, latest_materialization, metrics_json, created_at\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))\nON CONFLICT(source, dataset, as_of_date) DO UPDATE SET\n  freshness_status=EXCLUDED.freshness_status,\n  missing_rate=EXCLUDED.missing_rate,\n  duplicate_rate=EXCLUDED.duplicate_rate,\n  schema_drift_status=EXCLUDED.schema_drift_status,\n  entity_link_confidence=EXCLUDED.entity_link_confidence,\n  latest_materialization=EXCLUDED.latest_materialization,\n  metrics_json=EXCLUDED.metrics_json,\n  created_at=to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 10,
+        "lock": "single_row"
+      },
       "SELECT revenue_month AS date, revenue, mom AS revenue_mom, yoy AS revenue_yoy, source, as_of_date FROM canonical_revenue_monthly WHERE stock_id = ? ORDER BY revenue_month DESC, as_of_date DESC LIMIT ?": {
         "d1_sql": "\n      SELECT revenue_month AS date,\n             revenue,\n             mom AS revenue_mom,\n             yoy AS revenue_yoy,\n             source,\n             as_of_date\n        FROM canonical_revenue_monthly\n       WHERE stock_id = ?\n  \n       ORDER BY revenue_month DESC, as_of_date DESC\n       LIMIT ?\n    ",
         "d1_sha8": "b804f739",
@@ -5506,6 +5892,16 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield) VALUES ( ?, COALESCE((SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%'), ?), 'quarterly', ?, ?, ? ) ON CONFLICT(stock_id, period) DO UPDATE SET pe=COALESCE(excluded.pe, financials.pe), pb=COALESCE(excluded.pb, financials.pb), dividend_yield=COALESCE(excluded.dividend_yield, financials.dividend_yield)": {
+        "d1_sql": "\n        INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield)\n        VALUES (\n          ?, COALESCE((SELECT MAX(period) FROM financials WHERE stock_id=? AND period LIKE '%Q%'), ?),\n          'quarterly', ?, ?, ?\n        )\n        ON CONFLICT(stock_id, period) DO UPDATE SET\n          pe=COALESCE(excluded.pe, financials.pe), pb=COALESCE(excluded.pb, financials.pb),\n          dividend_yield=COALESCE(excluded.dividend_yield, financials.dividend_yield)\n      ",
+        "d1_sha8": "b956580d",
+        "pg_sql": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield)\nVALUES (\n  $1, COALESCE((SELECT MAX(period) FROM market.financials WHERE stock_id = $2 AND period LIKE '%Q%'), $3),\n  'quarterly', $4, $5, $6\n)\nON CONFLICT(stock_id, period) DO UPDATE SET\n  pe=COALESCE(EXCLUDED.pe, market.financials.pe), pb=COALESCE(EXCLUDED.pb, market.financials.pb),\n  dividend_yield=COALESCE(EXCLUDED.dividend_yield, market.financials.dividend_yield)",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 6,
+        "lock": "pg_advisory_xact_lock(hashtextextended('market:financials:' || $1::text, 0))",
+        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
       "SELECT symbol FROM stock_trading_restrictions WHERE 1 = 1 AND active = 1 AND (start_date IS NULL OR start_date <= ?) AND (end_date IS NULL OR end_date >= ?)": {
         "d1_sql": "SELECT symbol FROM stock_trading_restrictions WHERE 1 = 1 AND active = 1 AND (start_date IS NULL OR start_date <= ?) AND (end_date IS NULL OR end_date >= ?)",
@@ -5554,6 +5950,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 0
+      },
+      "SELECT stock_id, date, MAX(foreign_buy) AS foreign_buy, MAX(foreign_sell) AS foreign_sell, MAX(foreign_net) AS foreign_net, MAX(trust_buy) AS trust_buy, MAX(trust_sell) AS trust_sell, MAX(trust_net) AS trust_net, MAX(dealer_buy) AS dealer_buy, MAX(dealer_sell) AS dealer_sell, MAX(dealer_net) AS dealer_net, MAX(margin_balance) AS margin_balance, MAX(short_balance) AS short_balance FROM canonical_chip_daily WHERE date = ? AND source LIKE 'finlab.%' GROUP BY stock_id, date": {
+        "d1_sql": "\n      SELECT stock_id, date,\n             MAX(foreign_buy) AS foreign_buy, MAX(foreign_sell) AS foreign_sell,\n             MAX(foreign_net) AS foreign_net, MAX(trust_buy) AS trust_buy,\n             MAX(trust_sell) AS trust_sell, MAX(trust_net) AS trust_net,\n             MAX(dealer_buy) AS dealer_buy, MAX(dealer_sell) AS dealer_sell,\n             MAX(dealer_net) AS dealer_net, MAX(margin_balance) AS margin_balance,\n             MAX(short_balance) AS short_balance\n        FROM canonical_chip_daily\n       WHERE date = ? AND source LIKE 'finlab.%'\n       GROUP BY stock_id, date\n    ",
+        "d1_sha8": "bd0e1897",
+        "pg_sql": "SELECT stock_id, date,\n       MAX(foreign_buy) AS foreign_buy, MAX(foreign_sell) AS foreign_sell,\n       MAX(foreign_net) AS foreign_net, MAX(trust_buy) AS trust_buy,\n       MAX(trust_sell) AS trust_sell, MAX(trust_net) AS trust_net,\n       MAX(dealer_buy) AS dealer_buy, MAX(dealer_sell) AS dealer_sell,\n       MAX(dealer_net) AS dealer_net, MAX(margin_balance) AS margin_balance,\n       MAX(short_balance) AS short_balance\n  FROM market.canonical_chip_daily\n WHERE date = $1 AND source LIKE 'finlab.%'\n GROUP BY stock_id, date",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT stock_id, foreign_net, trust_net, dealer_net FROM canonical_chip_daily WHERE date = ?": {
         "d1_sql": "SELECT stock_id, foreign_net, trust_net, dealer_net FROM canonical_chip_daily WHERE date = ?",
@@ -5677,6 +6081,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "INSERT INTO market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio) VALUES (?, ?, ?, ?, ?) ON CONFLICT(date) DO UPDATE SET advance_count=excluded.advance_count, decline_count=excluded.decline_count, unchanged_count=excluded.unchanged_count, advance_ratio=excluded.advance_ratio": {
+        "d1_sql": "\n        INSERT INTO market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio)\n        VALUES (?, ?, ?, ?, ?)\n        ON CONFLICT(date) DO UPDATE SET\n          advance_count=excluded.advance_count,\n          decline_count=excluded.decline_count,\n          unchanged_count=excluded.unchanged_count,\n          advance_ratio=excluded.advance_ratio\n      ",
+        "d1_sha8": "c7c4f646",
+        "pg_sql": "INSERT INTO market.market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio)\nVALUES ($1, $2, $3, $4, $5)\nON CONFLICT(date) DO UPDATE SET\n  advance_count=EXCLUDED.advance_count,\n  decline_count=EXCLUDED.decline_count,\n  unchanged_count=EXCLUDED.unchanged_count,\n  advance_ratio=EXCLUDED.advance_ratio",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 5,
+        "lock": "single_row"
+      },
       "SELECT tag, symbol, source, as_of_date source_as_of_date, lineage_json FROM finlab_taxonomy_tags WHERE tag_type = ? AND source = ?": {
         "d1_sql": "SELECT tag, symbol, source, as_of_date source_as_of_date, lineage_json FROM finlab_taxonomy_tags WHERE tag_type = ? AND source = ?",
         "d1_sha8": "c9f5b3e2",
@@ -5705,6 +6118,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT DISTINCT symbol FROM finlab_taxonomy_tags WHERE tag_type = 'industry' AND source = 'finlab.security_categories'",
         "d1_sha8": "cc8cdf34",
         "pg_sql": "SELECT DISTINCT symbol FROM market.finlab_taxonomy_tags WHERE tag_type = 'industry' AND source = 'finlab.security_categories' ORDER BY symbol ASC",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 0
+      },
+      "SELECT (SELECT lineage_id FROM canonical_lineage_runs LIMIT 0), (SELECT lineage_id FROM canonical_broker_flow_daily LIMIT 0), (SELECT lineage_id FROM canonical_broker_rank_daily LIMIT 0), (SELECT lineage_id FROM canonical_chip_daily LIMIT 0), (SELECT lineage_id FROM canonical_fundamental_features LIMIT 0), (SELECT lineage_id FROM canonical_regime_context_daily LIMIT 0)": {
+        "d1_sql": "SELECT (SELECT lineage_id FROM canonical_lineage_runs LIMIT 0), (SELECT lineage_id FROM canonical_broker_flow_daily LIMIT 0), (SELECT lineage_id FROM canonical_broker_rank_daily LIMIT 0), (SELECT lineage_id FROM canonical_chip_daily LIMIT 0), (SELECT lineage_id FROM canonical_fundamental_features LIMIT 0), (SELECT lineage_id FROM canonical_regime_context_daily LIMIT 0)",
+        "d1_sha8": "ccfd184a",
+        "pg_sql": "SELECT (SELECT lineage_id FROM market.canonical_lineage_runs ORDER BY lineage_id ASC LIMIT 0) AS canonical_lineage_runs, (SELECT lineage_id FROM market.canonical_broker_flow_daily ORDER BY stock_id ASC, date ASC, source ASC LIMIT 0) AS canonical_broker_flow_daily, (SELECT lineage_id FROM market.canonical_broker_rank_daily ORDER BY stock_id ASC, date ASC, source ASC, rank_side ASC, rank_no ASC LIMIT 0) AS canonical_broker_rank_daily, (SELECT lineage_id FROM market.canonical_chip_daily ORDER BY stock_id ASC, date ASC, source ASC LIMIT 0) AS canonical_chip_daily, (SELECT lineage_id FROM market.canonical_fundamental_features ORDER BY stock_id ASC, period ASC, source ASC LIMIT 0) AS canonical_fundamental_features, (SELECT lineage_id FROM market.canonical_regime_context_daily ORDER BY date ASC, dataset ASC, field ASC, category ASC, source ASC LIMIT 0) AS canonical_regime_context_daily",
         "domain": "market",
         "direction": "read",
         "expected_params": 0
@@ -5780,6 +6201,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "SELECT MIN(date) AS entry FROM canonical_market_daily WHERE stock_id='0050' AND source='finlab.price' AND date>?": {
+        "d1_sql": "SELECT MIN(date) AS entry FROM canonical_market_daily WHERE stock_id='0050' AND source='finlab.price' AND date>?",
+        "d1_sha8": "d23ce49d",
+        "pg_sql": "SELECT MIN(date) AS entry FROM market.canonical_market_daily WHERE stock_id='0050' AND source='finlab.price' AND date>$1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT stock_id, date, close FROM stock_prices WHERE date <= ? AND date >= date(?, '-20 days') ORDER BY stock_id ASC, date DESC": {
         "d1_sql": "SELECT stock_id, date, close FROM stock_prices WHERE date <= ? AND date >= date(?, '-20 days') ORDER BY stock_id ASC, date DESC",
@@ -5911,6 +6340,22 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT stock_id, date, open, high, low, close, adj_close, volume, avg_price FROM canonical_market_daily WHERE date = ? AND source IN ('finlab.price', 'finlab.rotc_price') AND close IS NOT NULL": {
+        "d1_sql": "\n      SELECT stock_id, date, open, high, low, close, adj_close, volume, avg_price\n        FROM canonical_market_daily\n       WHERE date = ?\n         AND source IN ('finlab.price', 'finlab.rotc_price')\n         AND close IS NOT NULL\n    ",
+        "d1_sha8": "d76a3b3c",
+        "pg_sql": "SELECT stock_id, date, open, high, low, close, adj_close, volume, avg_price\n  FROM market.canonical_market_daily\n WHERE date = $1\n   AND source IN ('finlab.price', 'finlab.rotc_price')\n   AND close IS NOT NULL\n ORDER BY stock_id ASC, source ASC",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT COUNT(*) AS trading_days FROM market_trading_sessions WHERE session_date >= ? AND session_date < ?": {
+        "d1_sql": "SELECT COUNT(*) AS trading_days\n        FROM market_trading_sessions\n       WHERE session_date >= ? AND session_date < ?",
+        "d1_sha8": "d806ebbf",
+        "pg_sql": "SELECT COUNT(*) AS trading_days\n  FROM market.market_trading_sessions\n WHERE session_date >= $1\n   AND session_date < $2",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 2
+      },
       "SELECT session_date FROM market_trading_sessions WHERE session_date < ? ORDER BY session_date DESC LIMIT 1 OFFSET 4": {
         "d1_sql": "\n    SELECT session_date\n      FROM market_trading_sessions\n     WHERE session_date < ?\n     ORDER BY session_date DESC\n     LIMIT 1 OFFSET 4\n  ",
         "d1_sha8": "d8533abb",
@@ -5974,6 +6419,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "SELECT dataset, COUNT(*) AS count FROM canonical_regime_context_daily WHERE date = ? GROUP BY dataset": {
+        "d1_sql": "SELECT dataset, COUNT(*) AS count FROM canonical_regime_context_daily WHERE date = ? GROUP BY dataset",
+        "d1_sha8": "db4ffbe6",
+        "pg_sql": "SELECT dataset, COUNT(*) AS count FROM market.canonical_regime_context_daily WHERE date = $1 GROUP BY dataset",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT symbol, source, source_date, title, lineage_json FROM canonical_trading_restrictions WHERE source = ? AND active IN (0, 1) AND source_date >= ? AND source_date <= ?": {
         "d1_sql": "SELECT symbol, source, source_date, title, lineage_json FROM canonical_trading_restrictions WHERE source = ? AND active IN (0, 1) AND source_date >= ? AND source_date <= ?",
@@ -6079,6 +6532,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT COUNT(*) AS count FROM canonical_fundamental_features WHERE available_date=? AND as_of_date<=? AND source='finlab.daily_valuation' AND pb IS NOT NULL": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_fundamental_features WHERE available_date=? AND as_of_date<=? AND source='finlab.daily_valuation' AND pb IS NOT NULL",
+        "d1_sha8": "e39fe901",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_fundamental_features WHERE available_date = $1 AND as_of_date <= $2 AND source = 'finlab.daily_valuation' AND pb IS NOT NULL",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 2
+      },
       "SELECT MAX(available_date) AS max_available_date, COUNT(DISTINCT available_date) AS session_count, COUNT(*) AS row_count, COUNT(DISTINCT stock_id) AS stock_count, COUNT(DISTINCT CASE WHEN eps IS NOT NULL AND roe IS NOT NULL THEN stock_id END) AS eps_roe_stock_count FROM canonical_fundamental_features WHERE available_date >= ? AND available_date <= ? AND source = 'finlab.fundamental_factor_diversity'": {
         "d1_sql": "SELECT MAX(available_date) AS max_available_date, COUNT(DISTINCT available_date) AS session_count, COUNT(*) AS row_count, COUNT(DISTINCT stock_id) AS stock_count, COUNT(DISTINCT CASE WHEN eps IS NOT NULL AND roe IS NOT NULL THEN stock_id END) AS eps_roe_stock_count FROM canonical_fundamental_features WHERE available_date >= ? AND available_date <= ? AND source = 'finlab.fundamental_factor_diversity'",
         "d1_sha8": "e4b0736c",
@@ -6173,6 +6634,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT dataset_id, substr(MAX(artifact_id), -10) AS floor_date FROM market_retention_releases_v1 WHERE dataset_id IN ('canonical_regime_context_daily:released_floor', 'canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id": {
+        "d1_sql": "SELECT dataset_id, substr(MAX(artifact_id), -10) AS floor_date FROM market_retention_releases_v1 WHERE dataset_id IN ('canonical_regime_context_daily:released_floor', 'canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id",
+        "d1_sha8": "e9d372b6",
+        "pg_sql": "SELECT dataset_id, right(MAX(artifact_id), 10) AS floor_date FROM market.market_retention_releases_v1 WHERE dataset_id IN ('canonical_regime_context_daily:released_floor', 'canonical_regime_context_tw_business_indicators:released_floor') GROUP BY dataset_id",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 0
+      },
       "SELECT MAX(artifact_id) AS marker FROM market_retention_releases_v1 WHERE dataset_id=?": {
         "d1_sql": "SELECT MAX(artifact_id) AS marker FROM market_retention_releases_v1 WHERE dataset_id=?",
         "d1_sha8": "ea07dc32",
@@ -6228,6 +6697,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "INSERT INTO monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom) VALUES (?, ?, ?, ?, ?) ON CONFLICT(stock_id, date) DO UPDATE SET revenue=excluded.revenue, revenue_yoy=excluded.revenue_yoy, revenue_mom=excluded.revenue_mom": {
+        "d1_sql": "\n        INSERT INTO monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom)\n        VALUES (?, ?, ?, ?, ?)\n        ON CONFLICT(stock_id, date) DO UPDATE SET\n          revenue=excluded.revenue, revenue_yoy=excluded.revenue_yoy, revenue_mom=excluded.revenue_mom\n      ",
+        "d1_sha8": "ece61c90",
+        "pg_sql": "INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom)\nVALUES ($1, $2, $3, $4, $5)\nON CONFLICT(stock_id, date) DO UPDATE SET\n  revenue=EXCLUDED.revenue, revenue_yoy=EXCLUDED.revenue_yoy, revenue_mom=EXCLUDED.revenue_mom",
+        "domain": "market",
+        "direction": "write",
+        "expected_params": 5,
+        "lock": "single_row"
       },
       "SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal, macd_hist, atr14, bb_upper, bb_mid, bb_lower, plus_di14, minus_di14, adx14, parabolic_sar, cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10 FROM technical_indicators WHERE date >= ? AND date <= ? ORDER BY stock_id, date": {
         "d1_sql": "SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal, macd_hist, atr14, bb_upper, bb_mid, bb_lower, plus_di14, minus_di14, adx14, parabolic_sar, cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10 FROM technical_indicators WHERE date >= ? AND date <= ? ORDER BY stock_id, date",
@@ -6367,6 +6845,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT COUNT(*) AS count FROM canonical_market_index_daily WHERE date = ? AND symbol IN ('TWII', 'TAIEX')": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_market_index_daily WHERE date = ? AND symbol IN ('TWII', 'TAIEX')",
+        "d1_sha8": "f332269f",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_market_index_daily WHERE date = $1 AND symbol IN ('TWII', 'TAIEX')",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT symbol, title, lineage_json, created_at FROM canonical_trading_restrictions WHERE source = ? AND active IN (0, 1) AND source_date = ?": {
         "d1_sql": "SELECT symbol, title, lineage_json, created_at FROM canonical_trading_restrictions WHERE source = ? AND active IN (0, 1) AND source_date = ?",
         "d1_sha8": "f353d6ce",
@@ -6374,6 +6860,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 2
+      },
+      "SELECT COUNT(*) AS count FROM canonical_market_daily WHERE date = ?": {
+        "d1_sql": "SELECT COUNT(*) AS count FROM canonical_market_daily WHERE date = ?",
+        "d1_sha8": "f3b70d21",
+        "pg_sql": "SELECT COUNT(*) AS count FROM market.canonical_market_daily WHERE date = $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT run_date, state_json, state_checksum, computed_at, recorded_at FROM market_regime_state_revisions_v1 WHERE run_date <= ? UNION ALL SELECT run_date, state_json, state_checksum, computed_at, persisted_at AS recorded_at FROM market_regime_state_history_v1 WHERE run_date <= ? ORDER BY run_date": {
         "d1_sql": "SELECT run_date, state_json, state_checksum, computed_at, recorded_at FROM market_regime_state_revisions_v1 WHERE run_date <= ? UNION ALL SELECT run_date, state_json, state_checksum, computed_at, persisted_at AS recorded_at FROM market_regime_state_history_v1 WHERE run_date <= ? ORDER BY run_date",
@@ -6434,6 +6928,22 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "market",
         "direction": "read",
         "expected_params": 3
+      },
+      "SELECT COUNT(*) AS n FROM canonical_institutional_amount_daily WHERE date >= ?": {
+        "d1_sql": "SELECT COUNT(*) AS n FROM canonical_institutional_amount_daily WHERE date >= ?",
+        "d1_sha8": "f98af52b",
+        "pg_sql": "SELECT COUNT(*) AS n FROM market.canonical_institutional_amount_daily WHERE date >= $1",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT MAX(date) AS latest_date FROM canonical_chip_daily": {
+        "d1_sql": "SELECT MAX(date) AS latest_date FROM canonical_chip_daily",
+        "d1_sha8": "f9ffd3e5",
+        "pg_sql": "SELECT MAX(date) AS latest_date FROM market.canonical_chip_daily",
+        "domain": "market",
+        "direction": "read",
+        "expected_params": 0
       },
       "WITH latest_quality AS ( SELECT json_extract(metrics_json, '$.generated_at') AS generated_at, COUNT(*) AS source_quality_rows FROM source_quality_metrics WHERE as_of_date = ? AND source IN ('official_rss', 'company_ir_rss', 'gdelt_events') GROUP BY json_extract(metrics_json, '$.generated_at') HAVING COUNT(*) = 3 ORDER BY generated_at DESC LIMIT 1 ) SELECT latest_quality.generated_at, latest_quality.source_quality_rows, (SELECT COUNT(*) FROM theme_signals WHERE date = ? AND generated_at = latest_quality.generated_at) AS theme_rows, (SELECT COUNT(*) FROM stock_theme_features WHERE date = ? AND generated_at = latest_quality.generated_at) AS feature_rows FROM latest_quality": {
         "d1_sql": "\n    WITH latest_quality AS (\n      SELECT json_extract(metrics_json, '$.generated_at') AS generated_at,\n             COUNT(*) AS source_quality_rows\n        FROM source_quality_metrics\n       WHERE as_of_date = ?\n         AND source IN ('official_rss', 'company_ir_rss', 'gdelt_events')\n       GROUP BY json_extract(metrics_json, '$.generated_at')\n      HAVING COUNT(*) = 3\n       ORDER BY generated_at DESC\n       LIMIT 1\n    )\n    SELECT latest_quality.generated_at,\n           latest_quality.source_quality_rows,\n           (SELECT COUNT(*) FROM theme_signals\n             WHERE date = ? AND generated_at = latest_quality.generated_at) AS theme_rows,\n           (SELECT COUNT(*) FROM stock_theme_features\n             WHERE date = ? AND generated_at = latest_quality.generated_at) AS feature_rows\n      FROM latest_quality\n  ",
@@ -6898,6 +7408,42 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ", '-40 days'), 10) AND close IS NOT NULL AND close > 0 ORDER BY stock_id ASC, date DESC"
         ]
       },
+      "SELECT stock_id, revenue_month, revenue, yoy, mom FROM canonical_revenue_monthly WHERE stock_id IN (?*) AND source LIKE 'finlab.%' AND revenue_month >= date(?, 'start of month', '-18 months') AND revenue_month <= date(?) AND revenue IS NOT NULL": {
+        "template_id": "market:tpl:21b18826",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id, revenue_month, revenue, yoy, mom FROM canonical_revenue_monthly WHERE stock_id IN (?*) AND source LIKE 'finlab.%' AND revenue_month >= date(?, 'start of month', '-18 months') AND revenue_month <= date(?) AND revenue IS NOT NULL",
+        "d1_sha8": "21b18826",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id, revenue_month, revenue, yoy, mom FROM market.canonical_revenue_monthly WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND source LIKE 'finlab.%' AND revenue_month >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(sv_compat.sqlite_datetime(",
+          3,
+          ", 'start of month'), '-18 months')) AND revenue_month <= sv_compat.sqlite_date(",
+          4,
+          ") AND revenue IS NOT NULL ORDER BY stock_id ASC, revenue_month ASC, source ASC"
+        ]
+      },
       "SELECT symbol, SUM(CASE WHEN date >= date(?, '-20 days') THEN 1 ELSE 0 END) as freq20d, COUNT(*) as freq30d FROM screener_selection_history WHERE date >= date(?, '-30 days') AND date < ? AND symbol IN (?*) GROUP BY symbol": {
         "template_id": "market:tpl:22891cf1",
         "kind": "in_list",
@@ -7320,6 +7866,38 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           " AND x.close IS NOT NULL ) ORDER BY p.stock_id ASC"
         ]
       },
+      "SELECT revenue_month, source, COUNT(*) AS n FROM canonical_revenue_monthly WHERE revenue_month IN (?*) GROUP BY revenue_month, source": {
+        "template_id": "market:tpl:3ac60880",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT revenue_month, source, COUNT(*) AS n FROM canonical_revenue_monthly WHERE revenue_month IN (?*) GROUP BY revenue_month, source",
+        "d1_sha8": "3ac60880",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 2,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT revenue_month, source, COUNT(*) AS n FROM market.canonical_revenue_monthly WHERE revenue_month IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") GROUP BY revenue_month, source"
+        ]
+      },
       "SELECT stock_id,date,adj_close FROM canonical_market_daily WHERE stock_id IN (?*) AND date>=? AND date<=? AND source IN ('finlab.price','finlab.rotc_price')": {
         "template_id": "market:tpl:3acf9fb5",
         "kind": "in_list",
@@ -7567,6 +8145,41 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           " AND r.revenue_month = ( SELECT MAX(r2.revenue_month) FROM market.canonical_revenue_monthly r2 WHERE r2.stock_id = r.stock_id AND r2.revenue_month <= ",
           4,
           " ) ORDER BY r.stock_id ASC, r.revenue_month ASC, r.source ASC"
+        ]
+      },
+      "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' AND stock_id IN (?*) AND date>=? AND date<?": {
+        "template_id": "market:tpl:48c58f74",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' AND stock_id IN (?*) AND date>=? AND date<?",
+        "d1_sha8": "48c58f74",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id, date, adj_close FROM market.canonical_market_daily WHERE source = 'finlab.price' AND stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND date >= ",
+          3,
+          " AND date < ",
+          4
         ]
       },
       "SELECT stock_id, date, open, high, low, close, volume, avg_price FROM stock_prices WHERE stock_id IN (?*) AND date <= ? AND close IS NOT NULL ORDER BY stock_id, date DESC": {
@@ -8199,6 +8812,78 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           " )"
         ]
       },
+      "SELECT m1.stock_id, m1.margin_balance, m1.short_ratio FROM margin_data m1 INNER JOIN ( SELECT stock_id, MAX(replace(date, '-', '')) as max_date FROM margin_data WHERE stock_id IN (?*) AND replace(date, '-', '') <= replace(?, '-', '') GROUP BY stock_id) m2 ON m1.stock_id = m2.stock_id AND replace(m1.date, '-', '') = m2.max_date": {
+        "template_id": "market:tpl:8e4ae238",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT m1.stock_id, m1.margin_balance, m1.short_ratio FROM margin_data m1 INNER JOIN ( SELECT stock_id, MAX(replace(date, '-', '')) as max_date FROM margin_data WHERE stock_id IN (?*) AND replace(date, '-', '') <= replace(?, '-', '') GROUP BY stock_id) m2 ON m1.stock_id = m2.stock_id AND replace(m1.date, '-', '') = m2.max_date",
+        "d1_sha8": "8e4ae238",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 3,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT m1.stock_id, m1.margin_balance, m1.short_ratio FROM market.margin_data m1 INNER JOIN ( SELECT stock_id, MAX(replace(date, '-', '')) AS max_date FROM market.margin_data WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND replace(date, '-', '') <= replace(",
+          3,
+          ", '-', '') GROUP BY stock_id) m2 ON m1.stock_id = m2.stock_id AND replace(m1.date, '-', '') = m2.max_date"
+        ]
+      },
+      "SELECT symbol, date, foreign_net, trust_net, dealer_net, margin_balance, short_balance FROM chip_data WHERE symbol IN (?*) AND date >= date(?, ?) AND date <= date(?) ORDER BY symbol ASC, date ASC": {
+        "template_id": "market:tpl:904d609e",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT symbol, date, foreign_net, trust_net, dealer_net, margin_balance, short_balance FROM chip_data WHERE symbol IN (?*) AND date >= date(?, ?) AND date <= date(?) ORDER BY symbol ASC, date ASC",
+        "d1_sha8": "904d609e",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 5,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT symbol, date, foreign_net, trust_net, dealer_net, margin_balance, short_balance FROM market.chip_data WHERE symbol IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(",
+          3,
+          ", ",
+          4,
+          ")) AND date <= sv_compat.sqlite_date(",
+          5,
+          ") ORDER BY symbol ASC, date ASC"
+        ]
+      },
       "SELECT COUNT(*) AS cnt FROM stock_prices WHERE date = ? AND stock_id IN (?*) AND close IS NOT NULL AND close > 0 AND volume IS NOT NULL AND volume > 0": {
         "template_id": "market:tpl:92fd8d2d",
         "kind": "in_list",
@@ -8492,6 +9177,110 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ") AND ((tag_type = 'industry' AND source = 'finlab.security_categories') OR (tag_type IN ('industry_theme', 'subindustry') AND source = 'finlab.security_industry_themes'))"
         ]
       },
+      "SELECT f.stock_id AS symbol, f.eps, f.roe, f.pe, f.pb, f.dividend_yield FROM canonical_fundamental_features f WHERE f.stock_id IN (?*) AND f.available_date <= ? AND f.as_of_date <= ? AND f.source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation') ORDER BY f.stock_id, f.available_date DESC, f.period DESC": {
+        "template_id": "market:tpl:a2aef7f1",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT f.stock_id AS symbol, f.eps, f.roe, f.pe, f.pb, f.dividend_yield FROM canonical_fundamental_features f WHERE f.stock_id IN (?*) AND f.available_date <= ? AND f.as_of_date <= ? AND f.source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation') ORDER BY f.stock_id, f.available_date DESC, f.period DESC",
+        "d1_sha8": "a2aef7f1",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT f.stock_id AS symbol, f.eps, f.roe, f.pe, f.pb, f.dividend_yield FROM market.canonical_fundamental_features f WHERE f.stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND f.available_date <= ",
+          3,
+          " AND f.as_of_date <= ",
+          4,
+          " AND f.source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation') ORDER BY f.stock_id ASC, f.available_date DESC, f.period DESC, f.source ASC"
+        ]
+      },
+      "SELECT stock_id, date, open, high, low, close, volume, adj_close, avg_price FROM stock_prices WHERE stock_id IN (?*) AND date >= date(?,'-5 years') AND date <= date(?) ORDER BY stock_id ASC, date ASC": {
+        "template_id": "market:tpl:a55c700c",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id, date, open, high, low, close, volume, adj_close, avg_price FROM stock_prices WHERE stock_id IN (?*) AND date >= date(?,'-5 years') AND date <= date(?) ORDER BY stock_id ASC, date ASC",
+        "d1_sha8": "a55c700c",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id, date, open, high, low, close, volume, adj_close, avg_price FROM market.stock_prices WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(",
+          3,
+          ", '-5 years')) AND date <= sv_compat.sqlite_date(",
+          4,
+          ") ORDER BY stock_id ASC, date ASC"
+        ]
+      },
+      "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' AND adj_close IS NOT NULL AND date IN (?*)": {
+        "template_id": "market:tpl:a74bb641",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' AND adj_close IS NOT NULL AND date IN (?*)",
+        "d1_sha8": "a74bb641",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 2,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id, date, adj_close FROM market.canonical_market_daily WHERE source = 'finlab.price' AND adj_close IS NOT NULL AND date IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ")"
+        ]
+      },
       "WITH latest_chip AS ( SELECT symbol, MAX(date) AS date FROM chip_data WHERE date <= ? AND symbol IN (?*) GROUP BY symbol ) SELECT c.symbol, c.date, c.foreign_buy, c.foreign_sell, c.foreign_net, c.trust_buy, c.trust_sell, c.trust_net, c.dealer_buy, c.dealer_sell, c.dealer_net FROM chip_data c JOIN latest_chip l ON l.symbol = c.symbol AND l.date = c.date": {
         "template_id": "market:tpl:abb0517b",
         "kind": "in_list",
@@ -8630,6 +9419,46 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ") AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(",
           4,
           ") AND source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation') ORDER BY stock_id ASC NULLS FIRST, available_date ASC NULLS FIRST, period ASC NULLS FIRST"
+        ]
+      },
+      "SELECT stock_id AS symbol, date, market_segment, net_shares, estimated_amount, broker_count, concentration, source, as_of_date FROM canonical_broker_flow_daily WHERE stock_id IN (?*) AND date >= date(?, ?) AND date <= date(?) AND date(as_of_date) <= date(?) ORDER BY stock_id ASC, date ASC": {
+        "template_id": "market:tpl:b54317b1",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id AS symbol, date, market_segment, net_shares, estimated_amount, broker_count, concentration, source, as_of_date FROM canonical_broker_flow_daily WHERE stock_id IN (?*) AND date >= date(?, ?) AND date <= date(?) AND date(as_of_date) <= date(?) ORDER BY stock_id ASC, date ASC",
+        "d1_sha8": "b54317b1",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 6,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id AS symbol, date, market_segment, net_shares, estimated_amount, broker_count, concentration, source, as_of_date FROM market.canonical_broker_flow_daily WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(",
+          3,
+          ", ",
+          4,
+          ")) AND date <= sv_compat.sqlite_date(",
+          5,
+          ") AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(",
+          6,
+          ") ORDER BY stock_id ASC, date ASC, source ASC"
         ]
       },
       "SELECT stock_id, date(date) AS price_date, close FROM stock_prices WHERE stock_id IN (?*) AND date(date) <= date(?) AND date(date) >= date(?, ?) ORDER BY stock_id ASC, date(date) ASC": {
@@ -8815,6 +9644,46 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ") ORDER BY published_at DESC NULLS LAST LIMIT 240"
         ]
       },
+      "SELECT stock_id AS symbol, date, market_segment, foreign_net, trust_net, dealer_net, margin_balance, short_balance, source, as_of_date FROM canonical_chip_daily WHERE stock_id IN (?*) AND date >= date(?, ?) AND date <= date(?) AND date(as_of_date) <= date(?) ORDER BY stock_id ASC, date ASC": {
+        "template_id": "market:tpl:bdcdcff1",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id AS symbol, date, market_segment, foreign_net, trust_net, dealer_net, margin_balance, short_balance, source, as_of_date FROM canonical_chip_daily WHERE stock_id IN (?*) AND date >= date(?, ?) AND date <= date(?) AND date(as_of_date) <= date(?) ORDER BY stock_id ASC, date ASC",
+        "d1_sha8": "bdcdcff1",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 6,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id AS symbol, date, market_segment, foreign_net, trust_net, dealer_net, margin_balance, short_balance, source, as_of_date FROM market.canonical_chip_daily WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(",
+          3,
+          ", ",
+          4,
+          ")) AND date <= sv_compat.sqlite_date(",
+          5,
+          ") AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(",
+          6,
+          ") ORDER BY stock_id ASC, date ASC, source ASC"
+        ]
+      },
       "SELECT DISTINCT stock_id FROM canonical_market_daily WHERE stock_id IN (?*) AND date >= ? AND date <= ? AND source IN ('finlab.price', 'finlab.rotc_price')": {
         "template_id": "market:tpl:c195d66f",
         "kind": "in_list",
@@ -8849,6 +9718,42 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           " AND date <= ",
           4,
           " AND source IN ('finlab.price', 'finlab.rotc_price') ORDER BY stock_id ASC"
+        ]
+      },
+      "SELECT stock_id, pe, pb, dividend_yield FROM canonical_fundamental_features WHERE stock_id IN (?*) AND source = 'finlab.daily_valuation' AND available_date = ? AND as_of_date <= ? AND (pe IS NOT NULL OR pb IS NOT NULL OR dividend_yield IS NOT NULL)": {
+        "template_id": "market:tpl:c33606b2",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id, pe, pb, dividend_yield FROM canonical_fundamental_features WHERE stock_id IN (?*) AND source = 'finlab.daily_valuation' AND available_date = ? AND as_of_date <= ? AND (pe IS NOT NULL OR pb IS NOT NULL OR dividend_yield IS NOT NULL)",
+        "d1_sha8": "c33606b2",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id, pe, pb, dividend_yield FROM market.canonical_fundamental_features WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND source = 'finlab.daily_valuation' AND available_date = ",
+          3,
+          " AND as_of_date <= ",
+          4,
+          " AND (pe IS NOT NULL OR pb IS NOT NULL OR dividend_yield IS NOT NULL)"
         ]
       },
       "SELECT stock_id, COUNT(*) AS n FROM canonical_market_daily WHERE source = 'finlab.price' AND stock_id IN (?*) AND date <= ? AND close > 0 GROUP BY stock_id": {
@@ -9183,6 +10088,42 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ") ORDER BY symbol ASC, source_date DESC, source ASC"
         ]
       },
+      "SELECT stock_id AS symbol, yoy AS revenue_yoy, mom AS revenue_mom, revenue FROM ( SELECT r.*, ROW_NUMBER() OVER ( PARTITION BY r.stock_id ORDER BY r.revenue_month DESC, r.as_of_date DESC ) AS rn FROM canonical_revenue_monthly r WHERE r.stock_id IN (?*) AND r.revenue_month <= ? AND r.as_of_date <= ?) WHERE rn = 1": {
+        "template_id": "market:tpl:dfd30e05",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id AS symbol, yoy AS revenue_yoy, mom AS revenue_mom, revenue FROM ( SELECT r.*, ROW_NUMBER() OVER ( PARTITION BY r.stock_id ORDER BY r.revenue_month DESC, r.as_of_date DESC ) AS rn FROM canonical_revenue_monthly r WHERE r.stock_id IN (?*) AND r.revenue_month <= ? AND r.as_of_date <= ?) WHERE rn = 1",
+        "d1_sha8": "dfd30e05",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id AS symbol, yoy AS revenue_yoy, mom AS revenue_mom, revenue FROM ( SELECT r.*, ROW_NUMBER() OVER ( PARTITION BY r.stock_id ORDER BY r.revenue_month DESC, r.as_of_date DESC, r.source ASC ) AS rn FROM market.canonical_revenue_monthly r WHERE r.stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND r.revenue_month <= ",
+          3,
+          " AND r.as_of_date <= ",
+          4,
+          ") AS sub WHERE rn = 1"
+        ]
+      },
       "SELECT stock_id,date,value,source FROM canonical_market_daily WHERE stock_id IN (?*) AND date>=? AND date<=? AND source IN ('finlab.price','finlab.rotc_price')": {
         "template_id": "market:tpl:e4976085",
         "kind": "in_list",
@@ -9375,6 +10316,42 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ") ) AS tagged ORDER BY symbol ASC, priority ASC, weight DESC, tag ASC, tag_type ASC"
         ]
       },
+      "SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd_hist as macdHist, bb_upper, bb_lower, atr14, plus_di14, minus_di14, adx14, parabolic_sar, cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10 FROM technical_indicators WHERE stock_id IN (?*) AND date >= date(?,'-5 years') AND date <= date(?) ORDER BY stock_id ASC, date ASC": {
+        "template_id": "market:tpl:ef1da537",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd_hist as macdHist, bb_upper, bb_lower, atr14, plus_di14, minus_di14, adx14, parabolic_sar, cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10 FROM technical_indicators WHERE stock_id IN (?*) AND date >= date(?,'-5 years') AND date <= date(?) ORDER BY stock_id ASC, date ASC",
+        "d1_sha8": "ef1da537",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd_hist AS \"macdHist\", bb_upper, bb_lower, atr14, plus_di14, minus_di14, adx14, parabolic_sar, cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10 FROM market.technical_indicators WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(",
+          3,
+          ", '-5 years')) AND date <= sv_compat.sqlite_date(",
+          4,
+          ") ORDER BY stock_id ASC, date ASC"
+        ]
+      },
       "SELECT symbol,date,adj_close,as_of_date,source FROM (SELECT stock_id AS symbol,date,adj_close,as_of_date,source,ROW_NUMBER() OVER(PARTITION BY stock_id ORDER BY date DESC) AS rn FROM canonical_market_daily WHERE stock_id IN (?*) AND source='finlab.price' AND date<=? AND as_of_date<=?) WHERE rn<=? ORDER BY symbol,date": {
         "template_id": "market:tpl:f288790a",
         "kind": "in_list",
@@ -9455,6 +10432,44 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ") AND source IN ('finlab.price', 'finlab.rotc_price') ORDER BY stock_id ASC, date ASC, source ASC"
         ]
       },
+      "SELECT stock_id AS symbol,date,close,adj_close,as_of_date FROM canonical_market_daily WHERE stock_id IN (?*) AND source='finlab.price' AND date >= date(?,'-5 years') AND date <= date(?) AND date(as_of_date) <= date(?) ORDER BY stock_id,date": {
+        "template_id": "market:tpl:f608da0c",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id AS symbol,date,close,adj_close,as_of_date FROM canonical_market_daily WHERE stock_id IN (?*) AND source='finlab.price' AND date >= date(?,'-5 years') AND date <= date(?) AND date(as_of_date) <= date(?) ORDER BY stock_id,date",
+        "d1_sha8": "f608da0c",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 5,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id AS symbol, date, close, adj_close, as_of_date FROM market.canonical_market_daily WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND source = 'finlab.price' AND date >= sv_compat.sqlite_date(sv_compat.sqlite_datetime(",
+          3,
+          ", '-5 years')) AND date <= sv_compat.sqlite_date(",
+          4,
+          ") AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(",
+          5,
+          ") ORDER BY stock_id ASC, date ASC, source ASC"
+        ]
+      },
       "SELECT symbol, tag, tag_type FROM ( SELECT symbol, tag, tag_type, weight, 1 AS priority FROM finlab_taxonomy_tags WHERE ((tag_type='industry' AND source='finlab.security_categories') OR (tag_type IN ('industry_theme','subindustry') AND source='finlab.security_industry_themes')) AND symbol IN (?*) ) ORDER BY symbol, priority ASC, weight DESC": {
         "template_id": "market:tpl:f9934e07",
         "kind": "in_list",
@@ -9521,6 +10536,42 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           " AND date >= left(sv_compat.sqlite_datetime(",
           4,
           ", '-14 days'), 10) ) SELECT stock_id, SUM(estimated_amount)::double precision AS amount_5d, SUM(net_shares)::double precision AS net_shares_5d, MAX(CASE WHEN rn = 1 THEN estimated_amount END)::double precision AS latest_amount, MAX(CASE WHEN rn = 1 THEN broker_count END)::bigint AS broker_count_latest, MAX(CASE WHEN rn = 1 THEN concentration END)::double precision AS concentration_latest, MAX(CASE WHEN rn = 1 THEN source END) AS latest_source, MAX(CASE WHEN rn = 1 THEN date END) AS latest_date FROM scoped GROUP BY stock_id"
+        ]
+      },
+      "SELECT s1.stock_id, s1.retail_pct FROM shareholding s1 INNER JOIN ( SELECT stock_id, MAX(replace(date, '-', '')) as max_date FROM shareholding WHERE stock_id IN (?*) AND replace(date, '-', '') <= replace(?, '-', '') AND date(created_at, '+8 hours') <= ? GROUP BY stock_id) s2 ON s1.stock_id = s2.stock_id AND replace(s1.date, '-', '') = s2.max_date": {
+        "template_id": "market:tpl:fec2e089",
+        "kind": "in_list",
+        "domain": "market",
+        "direction": "read",
+        "d1_pattern": "SELECT s1.stock_id, s1.retail_pct FROM shareholding s1 INNER JOIN ( SELECT stock_id, MAX(replace(date, '-', '')) as max_date FROM shareholding WHERE stock_id IN (?*) AND replace(date, '-', '') <= replace(?, '-', '') AND date(created_at, '+8 hours') <= ? GROUP BY stock_id) s2 ON s1.stock_id = s2.stock_id AND replace(s1.date, '-', '') = s2.max_date",
+        "d1_sha8": "fec2e089",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT s1.stock_id, s1.retail_pct FROM market.shareholding s1 INNER JOIN ( SELECT stock_id, MAX(replace(date, '-', '')) AS max_date FROM market.shareholding WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND replace(date, '-', '') <= replace(",
+          3,
+          ", '-', '') AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(created_at, '+8 hours')) <= ",
+          4,
+          " GROUP BY stock_id) s2 ON s1.stock_id = s2.stock_id AND replace(s1.date, '-', '') = s2.max_date"
         ]
       }
     },
@@ -9778,6 +10829,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 4,
         "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT MIN(date) AS signal_date FROM strategy_decision_log WHERE date >= ? AND date < ?": {
+        "d1_sql": "SELECT MIN(date) AS signal_date\n        FROM strategy_decision_log\n       WHERE date >= ?\n         AND date < ?",
+        "d1_sha8": "08468d1b",
+        "pg_sql": "SELECT MIN(date) AS signal_date\n  FROM learning.strategy_decision_log\n WHERE date >= $1\n   AND date < $2",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 2
       },
       "UPDATE strategy_learning_daily_stats SET decisions=0, evaluable_decisions=0, unavailable_decisions=0, matched=0, decision_contract_version='strategy-evaluation-v2', projection_version='strategy-learning-daily-v2', updated_at=? WHERE date=? AND decision_contract_version='strategy-evaluation-v2'": {
         "d1_sql": "UPDATE strategy_learning_daily_stats\n       SET decisions=0, evaluable_decisions=0, unavailable_decisions=0, matched=0,\n           decision_contract_version='strategy-evaluation-v2',\n           projection_version='strategy-learning-daily-v2', updated_at=?\n     WHERE date=? AND decision_contract_version='strategy-evaluation-v2'",
@@ -10053,6 +11112,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 20,
         "lock": "pg_advisory_xact_lock(hashtextextended('learning:decision_log_released_floor', 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT COUNT(*) AS row_count FROM strategy_decision_log d WHERE d.date=? AND EXISTS ( SELECT 1 FROM selection_reference_snapshots_v1 r WHERE r.signal_date=d.date AND r.symbol=d.symbol AND r.producer_run_id=? AND r.hard_gate_passed=1 )": {
+        "d1_sql": "\n      SELECT COUNT(*) AS row_count\n        FROM strategy_decision_log d\n       WHERE d.date=? AND EXISTS (\n         SELECT 1 FROM selection_reference_snapshots_v1 r\n          WHERE r.signal_date=d.date AND r.symbol=d.symbol\n            AND r.producer_run_id=? AND r.hard_gate_passed=1\n       )\n    ",
+        "d1_sha8": "12339539",
+        "pg_sql": "SELECT COUNT(*) AS row_count\n  FROM learning.strategy_decision_log d\n WHERE d.date = $1 AND EXISTS (\n   SELECT 1 FROM learning.selection_reference_snapshots_v1 r\n    WHERE r.signal_date = d.date AND r.symbol = d.symbol\n      AND r.producer_run_id = $2 AND r.hard_gate_passed = 1\n )",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 2
       },
       "SELECT * FROM active8_ensemble_artifacts_v1 WHERE state='candidate' AND production_effect=0 AND julianday(created_at)<=julianday(?) AND knowledge_cutoff_date<=? ORDER BY created_at,artifact_id": {
         "d1_sql": "SELECT * FROM active8_ensemble_artifacts_v1 WHERE state='candidate' AND production_effect=0 AND julianday(created_at)<=julianday(?) AND knowledge_cutoff_date<=? ORDER BY created_at,artifact_id",
@@ -10968,6 +12035,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT signal_date, status, updated_at FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date >= ? AND signal_date < ? ORDER BY signal_date ASC": {
+        "d1_sql": "SELECT signal_date, status, updated_at\n      FROM strategy_evidence_rebuild_runs_v5\n     WHERE signal_date >= ?\n       AND signal_date < ?\n     ORDER BY signal_date ASC",
+        "d1_sha8": "32828c40",
+        "pg_sql": "SELECT signal_date, status, updated_at\n  FROM learning.strategy_evidence_rebuild_runs_v5\n WHERE signal_date >= $1\n   AND signal_date < $2\n ORDER BY signal_date ASC",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 2
+      },
       "SELECT DISTINCT strategy_id, strategy_version, strategy_status FROM strategy_label_matrix_v4 WHERE signal_date = ? AND producer_run_id = ?": {
         "d1_sql": "SELECT DISTINCT strategy_id, strategy_version, strategy_status\n      FROM strategy_label_matrix_v4\n     WHERE signal_date = ? AND producer_run_id = ?",
         "d1_sha8": "3291ad0b",
@@ -11133,6 +12208,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "learning",
         "direction": "read",
         "expected_params": 3
+      },
+      "SELECT signal_date, status, updated_at FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date = ? LIMIT 1": {
+        "d1_sql": "SELECT signal_date, status, updated_at\n      FROM strategy_evidence_rebuild_runs_v5\n     WHERE signal_date = ?\n     LIMIT 1",
+        "d1_sha8": "37cc6eee",
+        "pg_sql": "SELECT signal_date, status, updated_at\n  FROM learning.strategy_evidence_rebuild_runs_v5\n WHERE signal_date = $1\n LIMIT 1",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT strategy_id, strategy_version, SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN decisions ELSE 0 END) AS lifetime_decisions, SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN evaluable_decisions ELSE 0 END) AS lifetime_evaluable_decisions, SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN unavailable_decisions ELSE 0 END) AS lifetime_unavailable_decisions, SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN matched ELSE 0 END) AS lifetime_matched, COUNT(DISTINCT CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END) AS decision_dates, SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_samples ELSE 0 END) AS lifetime_reward_samples, SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_hits ELSE 0 END) AS lifetime_reward_hits, SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_sum ELSE 0 END) AS lifetime_reward_sum, COUNT(DISTINCT CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END) AS reward_dates, MAX(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END) AS latest_decision_date, MAX(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END) AS latest_reward_date FROM strategy_learning_daily_stats GROUP BY strategy_id, strategy_version": {
         "d1_sql": "SELECT strategy_id,\n           strategy_version,\n           SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN decisions ELSE 0 END) AS lifetime_decisions,\n           SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN evaluable_decisions ELSE 0 END) AS lifetime_evaluable_decisions,\n           SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN unavailable_decisions ELSE 0 END) AS lifetime_unavailable_decisions,\n           SUM(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' THEN matched ELSE 0 END) AS lifetime_matched,\n           COUNT(DISTINCT CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END) AS decision_dates,\n           SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_samples ELSE 0 END) AS lifetime_reward_samples,\n           SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_hits ELSE 0 END) AS lifetime_reward_hits,\n           SUM(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' THEN reward_sum ELSE 0 END) AS lifetime_reward_sum,\n           COUNT(DISTINCT CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END) AS reward_dates,\n           MAX(CASE WHEN decision_contract_version = 'strategy-evaluation-v2' AND decisions > 0 THEN date END) AS latest_decision_date,\n           MAX(CASE WHEN reward_contract_version = 'selection-reference-snapshot-v3' AND reward_samples > 0 THEN date END) AS latest_reward_date\n      FROM strategy_learning_daily_stats\n     GROUP BY strategy_id, strategy_version",
@@ -11855,6 +12938,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 3
       },
+      "SELECT 1 AS present FROM strategy_decision_log WHERE date = ? LIMIT 1": {
+        "d1_sql": "SELECT 1 AS present\n        FROM strategy_decision_log\n       WHERE date = ?\n       LIMIT 1",
+        "d1_sha8": "5686ac56",
+        "pg_sql": "SELECT 1 AS present\n  FROM learning.strategy_decision_log\n WHERE date = $1\n LIMIT 1",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT * FROM model_champion_pointers WHERE model_name=?": {
         "d1_sql": "SELECT * FROM model_champion_pointers WHERE model_name=?",
         "d1_sha8": "56d0e2d8",
@@ -11983,6 +13074,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT packet_checksum,status FROM rfs_sparse_comparisons_v1 WHERE plan_id=?",
         "d1_sha8": "5c4435a5",
         "pg_sql": "SELECT packet_checksum, status\n  FROM learning.rfs_sparse_comparisons_v1\n WHERE plan_id = $1",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions, matched FROM strategy_learning_daily_stats WHERE date = ? AND decision_contract_version = 'strategy-evaluation-v2' ORDER BY strategy_id ASC, strategy_version ASC": {
+        "d1_sql": "SELECT strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions, matched\n      FROM strategy_learning_daily_stats\n     WHERE date = ? AND decision_contract_version = 'strategy-evaluation-v2'\n     ORDER BY strategy_id ASC, strategy_version ASC",
+        "d1_sha8": "5c69fb4e",
+        "pg_sql": "SELECT strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions, matched\n  FROM learning.strategy_learning_daily_stats\n WHERE date = $1 AND decision_contract_version = 'strategy-evaluation-v2'\n ORDER BY strategy_id ASC, strategy_version ASC",
         "domain": "learning",
         "direction": "read",
         "expected_params": 1
@@ -12150,14 +13249,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
-      "SELECT model_name, accuracy FROM model_accuracy WHERE stock_id=? AND period='30d'": {
-        "d1_sql": "SELECT model_name, accuracy FROM model_accuracy WHERE stock_id=? AND period='30d'",
-        "d1_sha8": "61521903",
-        "pg_sql": "SELECT model_name, accuracy FROM learning.model_accuracy WHERE stock_id = $1 AND period = '30d'",
-        "domain": "learning",
-        "direction": "read",
-        "expected_params": 1
-      },
       "SELECT 1 FROM selection_evidence_staging_runs_v1 s WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated' AND s.payload_checksum=? AND s.staged_reference_count=s.expected_reference_count AND s.staged_cell_count=s.expected_cell_count AND EXISTS ( SELECT 1 FROM strategy_label_matrix_runs_v4 ready WHERE ready.producer_run_id=s.producer_run_id AND ready.signal_date=s.signal_date AND ready.status='ready' AND ready.labeler_version=? )": {
         "d1_sql": "SELECT 1\n        FROM selection_evidence_staging_runs_v1 s\n       WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated'\n         AND s.payload_checksum=?\n         AND s.staged_reference_count=s.expected_reference_count\n         AND s.staged_cell_count=s.expected_cell_count\n         AND EXISTS (\n           SELECT 1 FROM strategy_label_matrix_runs_v4 ready\n            WHERE ready.producer_run_id=s.producer_run_id\n              AND ready.signal_date=s.signal_date\n              AND ready.status='ready'\n              AND ready.labeler_version=?\n         )",
         "d1_sha8": "62e82634",
@@ -12198,6 +13289,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "learning",
         "direction": "read",
         "expected_params": 1
+      },
+      "SELECT COUNT(*) AS n FROM strategy_production_policy_history_v1 WHERE policy_id = ? AND knowledge_cutoff_date = ? AND checksum = ? AND status = 'active'": {
+        "d1_sql": "SELECT COUNT(*) AS n\n      FROM strategy_production_policy_history_v1\n     WHERE policy_id = ?\n       AND knowledge_cutoff_date = ?\n       AND checksum = ?\n       AND status = 'active'",
+        "d1_sha8": "63f49125",
+        "pg_sql": "SELECT COUNT(*) AS n\n  FROM learning.strategy_production_policy_history_v1\n WHERE policy_id = $1\n   AND knowledge_cutoff_date = $2\n   AND checksum = $3\n   AND status = 'active'",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 3
       },
       "SELECT t.stock_id,t.price_date,t.horizon_days FROM price_horizon_labels_v2 t JOIN json_each(?) j ON t.stock_id IS json_extract(j.value,'$.stock_id') AND t.price_date IS json_extract(j.value,'$.price_date') AND t.horizon_days IS json_extract(j.value,'$.horizon_days')": {
         "d1_sql": "SELECT t.stock_id,t.price_date,t.horizon_days FROM price_horizon_labels_v2 t JOIN json_each(?) j ON t.stock_id IS json_extract(j.value,'$.stock_id') AND t.price_date IS json_extract(j.value,'$.price_date') AND t.horizon_days IS json_extract(j.value,'$.horizon_days')",
@@ -12297,6 +13396,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT s.*, o.payload_checksum AS old_checksum,\n    n.payload_checksum AS new_checksum, o.source_run_id AS old_source, n.source_run_id AS new_source,\n    o.snapshot_kind AS old_kind, n.snapshot_kind AS new_kind,\n    n.signal_date AS new_signal_date, n.frozen_at AS new_frozen_at\n    FROM paired_native_prestart_successions_v1 s\n    JOIN paired_nav_frozen_manifests_v1 o ON o.snapshot_id=s.old_snapshot_id\n    LEFT JOIN paired_nav_frozen_manifests_v1 n ON n.snapshot_id=s.new_snapshot_id\n    WHERE o.signal_date=? LIMIT 65",
         "d1_sha8": "68c08f91",
         "pg_sql": "SELECT s.old_snapshot_id, s.new_snapshot_id, s.old_pair_id, s.new_pair_id,\n       s.payload_json, s.payload_checksum, s.recorded_at,\n       o.payload_checksum AS old_checksum,\n       n.payload_checksum AS new_checksum,\n       o.source_run_id AS old_source,\n       n.source_run_id AS new_source,\n       o.snapshot_kind AS old_kind,\n       n.snapshot_kind AS new_kind,\n       n.signal_date AS new_signal_date,\n       n.frozen_at AS new_frozen_at\n  FROM learning.paired_native_prestart_successions_v1 s\n  JOIN learning.paired_nav_frozen_manifests_v1 o ON o.snapshot_id = s.old_snapshot_id\n  LEFT JOIN learning.paired_nav_frozen_manifests_v1 n ON n.snapshot_id = s.new_snapshot_id\n WHERE o.signal_date = $1\n ORDER BY o.snapshot_kind ASC NULLS FIRST, o.legacy_rowid ASC\n LIMIT 65",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT id FROM predictions WHERE prediction_date = ? LIMIT 1": {
+        "d1_sql": "\n      SELECT id\n        FROM predictions\n       WHERE prediction_date = ?\n       LIMIT 1\n    ",
+        "d1_sha8": "68c85d7f",
+        "pg_sql": "SELECT id\n  FROM learning.predictions\n WHERE prediction_date = $1\n ORDER BY id ASC\n LIMIT 1",
         "domain": "learning",
         "direction": "read",
         "expected_params": 1
@@ -12426,14 +13533,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 0
       },
-      "SELECT tp.*, ma.accuracy, ma.profit_factor as acc_profit_factor FROM trade_performance tp LEFT JOIN model_accuracy ma ON tp.stock_id = ma.stock_id AND tp.model_name = ma.model_name AND ma.period = tp.period WHERE tp.stock_id=? ORDER BY tp.period, tp.profit_factor DESC NULLS LAST": {
-        "d1_sql": "SELECT tp.*, ma.accuracy, ma.profit_factor as acc_profit_factor FROM trade_performance tp LEFT JOIN model_accuracy ma ON tp.stock_id = ma.stock_id AND tp.model_name = ma.model_name AND ma.period = tp.period WHERE tp.stock_id=? ORDER BY tp.period, tp.profit_factor DESC NULLS LAST",
-        "d1_sha8": "6f5fe9c1",
-        "pg_sql": "SELECT tp.*, ma.accuracy, ma.profit_factor AS acc_profit_factor FROM learning.trade_performance tp LEFT JOIN learning.model_accuracy ma ON tp.stock_id = ma.stock_id AND tp.model_name = ma.model_name AND ma.period = tp.period WHERE tp.stock_id = $1 ORDER BY tp.period ASC, tp.profit_factor DESC NULLS LAST",
-        "domain": "learning",
-        "direction": "read",
-        "expected_params": 1
-      },
       "SELECT COUNT(*) candidate_rows, MIN(date) oldest_date, MAX(date) newest_date FROM strategy_decision_log WHERE date < ?": {
         "d1_sql": "SELECT COUNT(*) candidate_rows, MIN(date) oldest_date, MAX(date) newest_date FROM strategy_decision_log WHERE date < ?",
         "d1_sha8": "6f805759",
@@ -12501,6 +13600,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 19,
         "lock": "single_row"
       },
+      "SELECT signal_date, status, candidate_count, strategy_count, decision_rows, evaluable_rows, unavailable_rows, matrix_rows, labeler_version, evaluation_contract_version, source_checksum, producer_run_id, source_reference_contract_version, production_policy_id, production_policy_knowledge_cutoff_date, production_policy_checksum, production_policy_source_contract, blocker_reason, updated_at FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date = ? LIMIT 1": {
+        "d1_sql": "SELECT signal_date, status, candidate_count, strategy_count, decision_rows,\n           evaluable_rows, unavailable_rows, matrix_rows, labeler_version,\n           evaluation_contract_version, source_checksum, producer_run_id,\n           source_reference_contract_version, production_policy_id,\n           production_policy_knowledge_cutoff_date, production_policy_checksum,\n           production_policy_source_contract, blocker_reason, updated_at\n      FROM strategy_evidence_rebuild_runs_v5\n     WHERE signal_date = ?\n     LIMIT 1",
+        "d1_sha8": "724f57cf",
+        "pg_sql": "SELECT signal_date, status, candidate_count, strategy_count, decision_rows,\n       evaluable_rows, unavailable_rows, matrix_rows, labeler_version,\n       evaluation_contract_version, source_checksum, producer_run_id,\n       source_reference_contract_version, production_policy_id,\n       production_policy_knowledge_cutoff_date, production_policy_checksum,\n       production_policy_source_contract, blocker_reason, updated_at\n  FROM learning.strategy_evidence_rebuild_runs_v5\n WHERE signal_date = $1\n LIMIT 1",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT * FROM paired_nav_assessment_reservations_v1 WHERE pair_id>? OR (pair_id=? AND session_date>?) ORDER BY pair_id,session_date LIMIT 100": {
         "d1_sql": "SELECT * FROM paired_nav_assessment_reservations_v1\n                WHERE pair_id>? OR (pair_id=? AND session_date>?)\n                ORDER BY pair_id,session_date LIMIT 100",
         "d1_sha8": "72c7c60c",
@@ -12518,6 +13625,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 4,
         "lock": "pg_advisory_xact_lock(hashtextextended('learning:parameter_candidate:' || $1::text, 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT reference_candidate_count, strategy_count, expected_cell_count FROM strategy_label_matrix_runs_v4 WHERE signal_date=? AND producer_run_id=? AND status='ready'": {
+        "d1_sql": "\n      SELECT reference_candidate_count, strategy_count, expected_cell_count\n        FROM strategy_label_matrix_runs_v4\n       WHERE signal_date=? AND producer_run_id=? AND status='ready'\n    ",
+        "d1_sha8": "732c0bd9",
+        "pg_sql": "SELECT reference_candidate_count, strategy_count, expected_cell_count\n  FROM learning.strategy_label_matrix_runs_v4\n WHERE signal_date = $1 AND producer_run_id = $2 AND status = 'ready'",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 2
       },
       "SELECT * FROM prediction_cold_stats_v1 WHERE (stock_id, model_name) > (?, ?) ORDER BY stock_id, model_name LIMIT 2000": {
         "d1_sql": "SELECT * FROM prediction_cold_stats_v1 WHERE (stock_id, model_name) > (?, ?) ORDER BY stock_id, model_name LIMIT 2000",
@@ -13009,6 +14124,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT symbol, strategy_labeler_version, strategy_registry_checksum, feature_contract_version, strategy_challenger_affinity_version FROM selection_reference_snapshots_v1 WHERE signal_date = ? AND producer_run_id = ? AND hard_gate_passed = 1 ORDER BY symbol ASC": {
+        "d1_sql": "SELECT symbol, strategy_labeler_version, strategy_registry_checksum,\n           feature_contract_version, strategy_challenger_affinity_version\n      FROM selection_reference_snapshots_v1\n     WHERE signal_date = ? AND producer_run_id = ? AND hard_gate_passed = 1\n     ORDER BY symbol ASC",
+        "d1_sha8": "829d489a",
+        "pg_sql": "SELECT symbol, strategy_labeler_version, strategy_registry_checksum,\n       feature_contract_version, strategy_challenger_affinity_version\n  FROM learning.selection_reference_snapshots_v1\n WHERE signal_date = $1 AND producer_run_id = $2 AND hard_gate_passed = 1\n ORDER BY symbol ASC",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 2
+      },
       "SELECT a.payload_json -> '$.model_order' AS model_order_json, a.payload_json -> '$.payload_checksum' AS inner_payload_checksum_json, a.state, a.production_effect, a.payload_checksum, p.payload_checksum AS pointer_checksum FROM active8_ensemble_pointer_v1 p LEFT JOIN active8_ensemble_artifacts_v1 a ON a.artifact_id=p.artifact_id WHERE p.singleton_id=1": {
         "d1_sql": "SELECT a.payload_json -> '$.model_order' AS model_order_json, a.payload_json -> '$.payload_checksum' AS inner_payload_checksum_json, a.state, a.production_effect, a.payload_checksum, p.payload_checksum AS pointer_checksum FROM active8_ensemble_pointer_v1 p LEFT JOIN active8_ensemble_artifacts_v1 a ON a.artifact_id=p.artifact_id WHERE p.singleton_id=1",
         "d1_sha8": "8306f402",
@@ -13241,6 +14364,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT DISTINCT price_date AS signal_date FROM price_horizon_labels_v1\n     WHERE price_date >= ? AND price_date <= ?\n    UNION\n    SELECT DISTINCT price_date AS signal_date FROM price_horizon_labels_v2\n     WHERE price_date >= ? AND price_date <= ?",
         "d1_sha8": "8eba06fa",
         "pg_sql": "SELECT DISTINCT price_date AS signal_date\n  FROM learning.price_horizon_labels_v1\n WHERE price_date >= $1 AND price_date <= $2\nUNION\nSELECT DISTINCT price_date AS signal_date\n  FROM learning.price_horizon_labels_v2\n WHERE price_date >= $3 AND price_date <= $4",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 4
+      },
+      "SELECT symbol, strategy_id, strategy_version, strategy_status, evaluable, evaluability_status, unavailable_reason, strategy_hit, affinity_evidence_count, challenger_affinity_version, labeler_version, strategy_registry_checksum, reference_contract_version FROM strategy_label_matrix_v4 WHERE signal_date = ? AND producer_run_id = ? ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC LIMIT ? OFFSET ?": {
+        "d1_sql": "SELECT symbol, strategy_id, strategy_version, strategy_status,\n             evaluable, evaluability_status, unavailable_reason, strategy_hit,\n             affinity_evidence_count, challenger_affinity_version,\n             labeler_version, strategy_registry_checksum, reference_contract_version\n        FROM strategy_label_matrix_v4\n       WHERE signal_date = ? AND producer_run_id = ?\n       ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC\n       LIMIT ? OFFSET ?",
+        "d1_sha8": "8f6ffb75",
+        "pg_sql": "SELECT symbol, strategy_id, strategy_version, strategy_status,\n       evaluable, evaluability_status, unavailable_reason, strategy_hit,\n       affinity_evidence_count, challenger_affinity_version,\n       labeler_version, strategy_registry_checksum, reference_contract_version\n  FROM learning.strategy_label_matrix_v4\n WHERE signal_date = $1 AND producer_run_id = $2\n ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC\n LIMIT $3 OFFSET $4",
         "domain": "learning",
         "direction": "read",
         "expected_params": 4
@@ -14152,14 +15283,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
-      "SELECT model_name, period, SUM(total_count) as total, SUM(correct_count) as correct, ROUND(CAST(SUM(correct_count) AS REAL) / SUM(total_count), 3) as accuracy FROM model_accuracy WHERE total_count >= 5 GROUP BY model_name, period ORDER BY period, accuracy DESC": {
-        "d1_sql": "SELECT model_name, period, SUM(total_count) as total, SUM(correct_count) as correct, ROUND(CAST(SUM(correct_count) AS REAL) / SUM(total_count), 3) as accuracy FROM model_accuracy WHERE total_count >= 5 GROUP BY model_name, period ORDER BY period, accuracy DESC",
-        "d1_sha8": "a9ec2057",
-        "pg_sql": "SELECT model_name, period, SUM(total_count)::bigint AS total, SUM(correct_count)::bigint AS correct, ROUND((CAST(SUM(correct_count) AS DOUBLE PRECISION) / SUM(total_count)::double precision)::numeric, 3)::double precision AS accuracy FROM learning.model_accuracy WHERE total_count >= 5 GROUP BY model_name, period ORDER BY period ASC, accuracy DESC",
-        "domain": "learning",
-        "direction": "read",
-        "expected_params": 0
-      },
       "SELECT p.artifact_id, p.cohort_id, p.promoted_at, p.promotion_reason, a.state, a.knowledge_cutoff_date, a.training_run_id, a.validation_decision, a.created_at, a.payload_json -> '$.validation' AS validation_json FROM active8_ensemble_pointer_v1 p JOIN active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id WHERE p.singleton_id = 1": {
         "d1_sql": "SELECT p.artifact_id, p.cohort_id, p.promoted_at, p.promotion_reason, a.state, a.knowledge_cutoff_date,\n       a.training_run_id, a.validation_decision, a.created_at, a.payload_json -> '$.validation' AS validation_json\n  FROM active8_ensemble_pointer_v1 p JOIN active8_ensemble_artifacts_v1 a ON a.artifact_id = p.artifact_id\n WHERE p.singleton_id = 1",
         "d1_sha8": "aab8b3fe",
@@ -14543,6 +15666,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT id FROM predictions WHERE id IN (SELECT value FROM json_each(?))",
         "d1_sha8": "b6675632",
         "pg_sql": "SELECT id\n  FROM learning.predictions\n WHERE id IN (\n   SELECT value::bigint\n     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)\n )",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 1
+      },
+      "SELECT tp.* FROM trade_performance tp WHERE tp.stock_id=? ORDER BY tp.period, tp.profit_factor DESC NULLS LAST": {
+        "d1_sql": "SELECT tp.* FROM trade_performance tp WHERE tp.stock_id=? ORDER BY tp.period, tp.profit_factor DESC NULLS LAST",
+        "d1_sha8": "b690df0a",
+        "pg_sql": "SELECT tp.* FROM learning.trade_performance tp WHERE tp.stock_id = $1 ORDER BY tp.period ASC, tp.profit_factor DESC NULLS LAST, tp.model_name ASC",
         "domain": "learning",
         "direction": "read",
         "expected_params": 1
@@ -15089,14 +16220,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
-      "SELECT model_name, accuracy, total_count, correct_count, avg_price_error, period, last_updated FROM model_accuracy WHERE stock_id=? ORDER BY period, accuracy DESC": {
-        "d1_sql": "SELECT model_name, accuracy, total_count, correct_count, avg_price_error, period, last_updated FROM model_accuracy WHERE stock_id=? ORDER BY period, accuracy DESC",
-        "d1_sha8": "c6d8ee3c",
-        "pg_sql": "SELECT model_name, accuracy, total_count, correct_count, avg_price_error, period, last_updated FROM learning.model_accuracy WHERE stock_id = $1 ORDER BY period ASC, accuracy DESC",
-        "domain": "learning",
-        "direction": "read",
-        "expected_params": 1
-      },
       "SELECT (SELECT COUNT(*) FROM selection_reference_snapshots_staging_v1 WHERE attempt_id=?) reference_rows, (SELECT COUNT(*) FROM selection_reference_snapshots_staging_v1 WHERE attempt_id=? AND stock_id IS NOT NULL) identity_rows, (SELECT COUNT(*) FROM selection_reference_snapshots_staging_v1 WHERE attempt_id=? AND signal_date=? AND producer_run_id=? AND strategy_labeler_version=? AND strategy_registry_checksum=? AND feature_contract_version=? AND evidence_artifact_id=?) reference_contract_rows, (SELECT COUNT(*) FROM strategy_label_matrix_staging_v4 WHERE attempt_id=?) matrix_rows, (SELECT COUNT(*) FROM strategy_label_matrix_staging_v4 WHERE attempt_id=? AND signal_date=? AND producer_run_id=? AND labeler_version=? AND strategy_registry_checksum=? AND reference_contract_version=?) matrix_contract_rows": {
         "d1_sql": "SELECT\n        (SELECT COUNT(*) FROM selection_reference_snapshots_staging_v1\n          WHERE attempt_id=?) reference_rows,\n        (SELECT COUNT(*) FROM selection_reference_snapshots_staging_v1\n          WHERE attempt_id=? AND stock_id IS NOT NULL) identity_rows,\n        (SELECT COUNT(*) FROM selection_reference_snapshots_staging_v1\n          WHERE attempt_id=? AND signal_date=? AND producer_run_id=?\n            AND strategy_labeler_version=? AND strategy_registry_checksum=?\n            AND feature_contract_version=? AND evidence_artifact_id=?) reference_contract_rows,\n        (SELECT COUNT(*) FROM strategy_label_matrix_staging_v4\n          WHERE attempt_id=?) matrix_rows,\n        (SELECT COUNT(*) FROM strategy_label_matrix_staging_v4\n          WHERE attempt_id=? AND signal_date=? AND producer_run_id=?\n            AND labeler_version=? AND strategy_registry_checksum=?\n            AND reference_contract_version=?) matrix_contract_rows",
         "d1_sha8": "c6e609cf",
@@ -15231,6 +16354,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "\n  SELECT json_extract(m.row_json,'$.strategy_id') strategy_id,\n         json_extract(m.row_json,'$.strategy_version') strategy_version,\n         json_extract(m.row_json,'$.primary_horizon_days') primary_horizon_days,\n         json_extract(m.row_json,'$.metric_name') metric_name,\n         json_extract(m.row_json,'$.metric_value') metric_value,\n         json_extract(m.row_json,'$.metric_status') metric_status,\n         json_extract(m.row_json,'$.sample_count') sample_count,\n         json_extract(m.row_json,'$.mature_dates') mature_dates,\n         json_extract(m.row_json,'$.outcome_as_of_date') outcome_as_of_date,\n         json_extract(m.row_json,'$.definition_version') definition_version,\n         json_extract(m.row_json,'$.evidence_json') evidence_json\n    FROM strategy_evidence_metric_snapshot_rows_v2 m\n   WHERE m.snapshot_run_id=?\n     AND json_extract(m.row_json,'$.definition_version')=?\n   ORDER BY strategy_id, strategy_version, metric_name\n",
         "d1_sha8": "ca561c84",
         "pg_sql": "\n  SELECT sv_compat.json_extract(m.row_json, '$.strategy_id') AS strategy_id,\n         sv_compat.json_extract(m.row_json, '$.strategy_version') AS strategy_version,\n         sv_compat.json_extract(m.row_json, '$.primary_horizon_days')::BIGINT AS primary_horizon_days,\n         sv_compat.json_extract(m.row_json, '$.metric_name') AS metric_name,\n         sv_compat.json_extract(m.row_json, '$.metric_value')::DOUBLE PRECISION AS metric_value,\n         sv_compat.json_extract(m.row_json, '$.metric_status') AS metric_status,\n         sv_compat.json_extract(m.row_json, '$.sample_count')::BIGINT AS sample_count,\n         sv_compat.json_extract(m.row_json, '$.mature_dates')::BIGINT AS mature_dates,\n         sv_compat.json_extract(m.row_json, '$.outcome_as_of_date') AS outcome_as_of_date,\n         sv_compat.json_extract(m.row_json, '$.definition_version') AS definition_version,\n         sv_compat.json_extract(m.row_json, '$.evidence_json') AS evidence_json\n    FROM learning.strategy_evidence_metric_snapshot_rows_v2 m\n   WHERE m.snapshot_run_id = $1\n     AND sv_compat.json_extract(m.row_json, '$.definition_version') = $2\n   ORDER BY strategy_id ASC NULLS FIRST, strategy_version ASC NULLS FIRST, metric_name ASC NULLS FIRST\n",
+        "domain": "learning",
+        "direction": "read",
+        "expected_params": 2
+      },
+      "SELECT signal_date, producer_run_id, status, reference_candidate_count, strategy_count, expected_cell_count, persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version FROM strategy_label_matrix_runs_v4 WHERE signal_date = ? AND producer_run_id = ? LIMIT 1": {
+        "d1_sql": "SELECT signal_date, producer_run_id, status, reference_candidate_count, strategy_count,\n           expected_cell_count, persisted_cell_count, strategy_registry_checksum,\n           labeler_version, reference_contract_version\n      FROM strategy_label_matrix_runs_v4\n     WHERE signal_date = ? AND producer_run_id = ?\n     LIMIT 1",
+        "d1_sha8": "ca78fc06",
+        "pg_sql": "SELECT signal_date, producer_run_id, status, reference_candidate_count, strategy_count,\n       expected_cell_count, persisted_cell_count, strategy_registry_checksum,\n       labeler_version, reference_contract_version\n  FROM learning.strategy_label_matrix_runs_v4\n WHERE signal_date = $1 AND producer_run_id = $2\n LIMIT 1",
         "domain": "learning",
         "direction": "read",
         "expected_params": 2
@@ -18903,38 +20034,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "lock": "pg_advisory_xact_lock(hashtextextended('learning:strategy_decision_grid_repair:' || $1::text, 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
-      "SELECT model_name, SUM(total_count) AS total_count, CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS accuracy, CASE WHEN SUM(total_count) > 0 AND SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0 THEN SUM(COALESCE(profit_factor, 0) * total_count) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) ELSE NULL END AS profit_factor FROM model_accuracy WHERE period='30d' AND model_name IN (?*) GROUP BY model_name": {
-        "template_id": "learning:tpl:a4709f8b",
-        "kind": "in_list",
-        "domain": "learning",
-        "direction": "read",
-        "d1_pattern": "SELECT model_name, SUM(total_count) AS total_count, CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS accuracy, CASE WHEN SUM(total_count) > 0 AND SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0 THEN SUM(COALESCE(profit_factor, 0) * total_count) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) ELSE NULL END AS profit_factor FROM model_accuracy WHERE period='30d' AND model_name IN (?*) GROUP BY model_name",
-        "d1_sha8": "a4709f8b",
-        "sample_arities": [
-          2
-        ],
-        "slot_base_starts": [
-          1
-        ],
-        "sample_total_d1": 2,
-        "slot_kinds": [
-          "in"
-        ],
-        "slot_cols": [
-          1
-        ],
-        "min_arity": 1,
-        "max_arity": 500,
-        "pg_segments": [
-          "SELECT model_name, SUM(total_count)::bigint AS total_count, SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS accuracy, CASE WHEN SUM(total_count) > 0 AND SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0 THEN ( SUM(COALESCE(profit_factor, 0.0::double precision) * total_count::double precision) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)::double precision )::double precision ELSE NULL END AS profit_factor FROM learning.model_accuracy WHERE period = '30d' AND model_name IN (",
-          [
-            "in",
-            0,
-            ""
-          ],
-          ") GROUP BY model_name"
-        ]
-      },
       "SELECT model_name, COUNT(*) AS count, COUNT(DISTINCT stock_id) AS stocks, MAX(date(verified_at)) AS latest_date FROM (SELECT model_name, stock_id, verified_at FROM predictions INDEXED BY idx_pred_date_model_stock WHERE prediction_date >= date('now', '-11 days') AND model_name IN (?*) AND actual_return_pct IS NOT NULL AND verified_at IS NOT NULL AND date(prediction_date) >= date('now', '-7 days') UNION ALL SELECT model_name, stock_id, verified_at FROM predictions INDEXED BY idx_pred_date_model_stock WHERE prediction_date < '20' AND model_name IN (?*) AND actual_return_pct IS NOT NULL AND verified_at IS NOT NULL AND date(prediction_date) >= date('now', '-7 days')) GROUP BY model_name ORDER BY model_name": {
         "template_id": "learning:tpl:ada48914",
         "kind": "in_list",
@@ -19110,38 +20209,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
             ""
           ],
           ")) AS _cnt) = 0 THEN 1 ELSE CAST(('nav_promotion_committed_ml_source_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END AS baseline_stable"
-        ]
-      },
-      "SELECT model_name, SUM(total_count) AS total_count, CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS accuracy, CASE WHEN SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0 THEN SUM(COALESCE(profit_factor, 0) * total_count) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) ELSE NULL END AS profit_factor FROM model_accuracy WHERE period='90d' AND model_name IN (?*) GROUP BY model_name": {
-        "template_id": "learning:tpl:b87513c0",
-        "kind": "in_list",
-        "domain": "learning",
-        "direction": "read",
-        "d1_pattern": "SELECT model_name, SUM(total_count) AS total_count, CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS accuracy, CASE WHEN SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0 THEN SUM(COALESCE(profit_factor, 0) * total_count) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) ELSE NULL END AS profit_factor FROM model_accuracy WHERE period='90d' AND model_name IN (?*) GROUP BY model_name",
-        "d1_sha8": "b87513c0",
-        "sample_arities": [
-          2
-        ],
-        "slot_base_starts": [
-          1
-        ],
-        "sample_total_d1": 2,
-        "slot_kinds": [
-          "in"
-        ],
-        "slot_cols": [
-          1
-        ],
-        "min_arity": 1,
-        "max_arity": 500,
-        "pg_segments": [
-          "SELECT model_name, SUM(total_count)::bigint AS total_count, SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS accuracy, CASE WHEN SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0 THEN ( SUM(COALESCE(profit_factor, 0.0::double precision) * total_count::double precision) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)::double precision )::double precision ELSE NULL END AS profit_factor FROM learning.model_accuracy WHERE period = '90d' AND model_name IN (",
-          [
-            "in",
-            0,
-            ""
-          ],
-          ") GROUP BY model_name"
         ]
       },
       "SELECT \"artifact_id\", \"model_name\", \"version\", \"state\", \"artifact_path\", \"training_run_id\", \"feature_policy_version\", \"checksum\", \"offline_evidence_json\" FROM \"model_artifact_registry\" WHERE artifact_id IN (?*) ORDER BY artifact_id LIMIT 25": {
@@ -19346,6 +20413,38 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
             ""
           ],
           ")"
+        ]
+      },
+      "SELECT stock_id, model_name, accuracy, profit_factor, expectancy, avg_win_pct, avg_loss_pct, avg_trade_pnl_r, hit_target_rate, hit_stop_rate FROM model_accuracy WHERE stock_id IN (?*) AND period='30d' AND total_count >= 5": {
+        "template_id": "learning:tpl:cf214df6",
+        "kind": "in_list",
+        "domain": "learning",
+        "direction": "read",
+        "d1_pattern": "SELECT stock_id, model_name, accuracy, profit_factor, expectancy, avg_win_pct, avg_loss_pct, avg_trade_pnl_r, hit_target_rate, hit_stop_rate FROM model_accuracy WHERE stock_id IN (?*) AND period='30d' AND total_count >= 5",
+        "d1_sha8": "cf214df6",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          1
+        ],
+        "sample_total_d1": 2,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT stock_id, model_name, accuracy, profit_factor, expectancy, avg_win_pct, avg_loss_pct, avg_trade_pnl_r, hit_target_rate, hit_stop_rate FROM learning.model_accuracy WHERE stock_id IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND period = '30d' AND total_count >= 5"
         ]
       },
       "WITH requested(stock_id, prediction_date, entry_date) AS (VALUES (?tuple:3*)) SELECT stock_id, prediction_date, trade_pnl_pct, trade_pnl_r, verified_at, verification_label_known_date FROM ( SELECT p.stock_id, date(p.prediction_date) AS prediction_date, p.trade_pnl_pct, p.trade_pnl_r, p.verified_at, p.verification_label_known_date, ROW_NUMBER() OVER ( PARTITION BY p.stock_id, date(p.prediction_date) ORDER BY datetime(p.generated_at) DESC, p.id DESC ) AS row_number FROM predictions p JOIN requested requested ON requested.stock_id = p.stock_id AND requested.prediction_date = date(p.prediction_date) WHERE p.model_name = 'ensemble' AND datetime(p.generated_at) < datetime(requested.entry_date || ' 01:00:00') ) ranked WHERE row_number = 1": {
@@ -19703,38 +20802,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           18,
           " ORDER BY m.signal_date ASC, m.strategy_id ASC, m.symbol ASC, m.strategy_version ASC LIMIT ",
           19
-        ]
-      },
-      "SELECT CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS avg_acc, SUM(total_count) AS sample_count, COUNT(DISTINCT model_name) AS model_count FROM model_accuracy WHERE period='30d' AND total_count >= 3 AND model_name IN (?*)": {
-        "template_id": "learning:tpl:e707de38",
-        "kind": "in_list",
-        "domain": "learning",
-        "direction": "read",
-        "d1_pattern": "SELECT CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS avg_acc, SUM(total_count) AS sample_count, COUNT(DISTINCT model_name) AS model_count FROM model_accuracy WHERE period='30d' AND total_count >= 3 AND model_name IN (?*)",
-        "d1_sha8": "e707de38",
-        "sample_arities": [
-          2
-        ],
-        "slot_base_starts": [
-          1
-        ],
-        "sample_total_d1": 2,
-        "slot_kinds": [
-          "in"
-        ],
-        "slot_cols": [
-          1
-        ],
-        "min_arity": 1,
-        "max_arity": 500,
-        "pg_segments": [
-          "SELECT SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS avg_acc, SUM(total_count)::bigint AS sample_count, COUNT(DISTINCT model_name)::bigint AS model_count FROM learning.model_accuracy WHERE period = '30d' AND total_count >= 3 AND model_name IN (",
-          [
-            "in",
-            0,
-            ""
-          ],
-          ")"
         ]
       },
       "SELECT m.rowid AS matrix_row_id, m.signal_date, m.symbol, m.producer_run_id, m.strategy_id, m.strategy_version, m.strategy_status, m.alpha_bucket, m.affinity, m.affinity_version, m.affinity_evidence_count, CASE WHEN m.challenger_affinity_version='strategy-threshold-margin-affinity-v2' AND m.affinity_evidence_count>0 THEN m.challenger_affinity ELSE NULL END AS challenger_affinity, CASE WHEN m.challenger_affinity_version='strategy-threshold-margin-affinity-v2' AND m.affinity_evidence_count>0 THEN m.challenger_affinity_version ELSE NULL END AS challenger_affinity_version, m.position_weight, m.overlap, o.horizon_days, o.outcome_known_date, o.entry_date, o.exit_date, o.absolute_return_net, o.benchmark_return_net, o.residual_return_net, o.cross_section_rank FROM strategy_label_matrix_v4 m JOIN canonical_selection_outcomes_v1 o INDEXED BY idx_canonical_selection_outcomes_v1_strategy_join ON o.signal_date=m.signal_date AND o.symbol=m.symbol AND o.producer_run_id=m.producer_run_id WHERE m.strategy_hit=1 AND m.evaluable=1 AND m.strategy_id=? AND m.strategy_version=? AND o.outcome_known_date<=? AND EXISTS ( SELECT 1 FROM selection_reference_snapshots_v1 r WHERE r.signal_date=m.signal_date AND r.symbol=m.symbol AND r.producer_run_id=m.producer_run_id AND r.strategy_matrix_status='ready' AND EXISTS ( SELECT 1 FROM strategy_label_matrix_runs_v4 mr WHERE mr.producer_run_id=m.producer_run_id AND ((mr.reference_contract_version=? AND mr.labeler_version IN (?*)) OR (mr.reference_contract_version=? AND mr.labeler_version IN (?*))) AND mr.status='ready' AND mr.expected_cell_count>0 AND mr.persisted_cell_count=mr.expected_cell_count AND mr.labeler_version=r.strategy_labeler_version AND mr.strategy_registry_checksum=r.strategy_registry_checksum AND mr.reference_contract_version=r.feature_contract_version ) ) AND m.rowid>=? AND (m.rowid>? OR (m.rowid=? AND o.horizon_days>?)) ORDER BY m.rowid, o.horizon_days LIMIT 5000": {
@@ -20196,6 +21263,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "UPDATE canonical_adjusted_rebase_repairs_v1 SET event_closed_at=CURRENT_TIMESTAMP WHERE event_id=? AND event_closed_at IS NULL": {
+        "d1_sql": "UPDATE canonical_adjusted_rebase_repairs_v1 SET event_closed_at=CURRENT_TIMESTAMP WHERE event_id=? AND event_closed_at IS NULL",
+        "d1_sha8": "01853be5",
+        "pg_sql": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET event_closed_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE event_id = $1 AND event_closed_at IS NULL",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 1,
+        "lock": "single_row"
+      },
       "SELECT business_date, canonical_run_id, status, cursor_symbol, expected_candidates, processed_candidates, expected_decision_rows, persisted_decision_rows, lease_owner, lease_expires_at, attempt_count, last_error, updated_at, production_authority_intent, policy_closure_status, completed_at, policy_closure_completed_at FROM strategy_learning_runs WHERE business_date BETWEEN ? AND ? AND ( (status='queued' AND lease_owner IS NULL AND lease_expires_at IS NULL) OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at<=CURRENT_TIMESTAMP)) OR status='success' OR (status='error' AND EXISTS ( SELECT 1 FROM pipeline_stage_runs p WHERE p.business_date=strategy_learning_runs.business_date AND p.stage='post_verify_chain' AND p.canonical_run_id=strategy_learning_runs.canonical_run_id AND p.status='waiting' AND p.lease_owner IS NULL )) ) ORDER BY CASE WHEN status='error' THEN 0 WHEN status IN ('queued','running') THEN 1 ELSE 2 END, business_date DESC LIMIT ?": {
         "d1_sql": "SELECT \n  business_date, canonical_run_id, status, cursor_symbol,\n  expected_candidates, processed_candidates,\n  expected_decision_rows, persisted_decision_rows,\n  lease_owner, lease_expires_at, attempt_count, last_error, updated_at,\n  production_authority_intent, policy_closure_status,\n  completed_at, policy_closure_completed_at\n      FROM strategy_learning_runs\n     WHERE business_date BETWEEN ? AND ?\n       AND (\n         (status='queued' AND lease_owner IS NULL AND lease_expires_at IS NULL)\n         OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at<=CURRENT_TIMESTAMP))\n         OR status='success'\n         OR (status='error' AND EXISTS (\n           SELECT 1 FROM pipeline_stage_runs p\n            WHERE p.business_date=strategy_learning_runs.business_date\n              AND p.stage='post_verify_chain'\n              AND p.canonical_run_id=strategy_learning_runs.canonical_run_id\n              AND p.status='waiting' AND p.lease_owner IS NULL\n         ))\n       )\n     ORDER BY CASE WHEN status='error' THEN 0 WHEN status IN ('queued','running') THEN 1 ELSE 2 END,\n              business_date DESC\n     LIMIT ?",
         "d1_sha8": "01e68b7c",
@@ -20259,6 +21335,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "ops",
         "direction": "read",
         "expected_params": 3
+      },
+      "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='write_failed' WHERE run_id=?": {
+        "d1_sql": "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='write_failed' WHERE run_id=?",
+        "d1_sha8": "04af0f2f",
+        "pg_sql": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'write_failed' WHERE run_id = $1",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 1,
+        "lock": "single_row"
       },
       "SELECT 1 ok FROM data_retention_run_items WHERE status='success' AND deleted_rows=? AND CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.artifact_id') END=? AND json_extract(evidence_json,'$.checksum')=? LIMIT 1": {
         "d1_sql": "SELECT 1 ok FROM data_retention_run_items\n      WHERE status='success' AND deleted_rows=? AND CASE WHEN json_valid(evidence_json)\n      THEN json_extract(evidence_json,'$.artifact_id') END=?\n      AND json_extract(evidence_json,'$.checksum')=? LIMIT 1",
@@ -20562,6 +21647,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 4,
         "lock": "single_row"
       },
+      "SELECT run_id, event_id, anchor_dates_json, remaining_count FROM canonical_adjusted_rebase_repairs_v1 WHERE event_closed_at IS NULL AND remaining_count > 0 ORDER BY created_at ASC": {
+        "d1_sql": "SELECT run_id, event_id, anchor_dates_json, remaining_count FROM canonical_adjusted_rebase_repairs_v1 WHERE event_closed_at IS NULL AND remaining_count > 0 ORDER BY created_at ASC",
+        "d1_sha8": "154c1547",
+        "pg_sql": "SELECT run_id, event_id, anchor_dates_json, remaining_count FROM ops.canonical_adjusted_rebase_repairs_v1 WHERE event_closed_at IS NULL AND remaining_count > 0 ORDER BY created_at ASC, run_id ASC",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 0
+      },
       "INSERT INTO scheduler_locks (lock_key,owner,run_date,run_id,created_at,expires_at) VALUES (?,?,?,?,?,?) ON CONFLICT(lock_key) DO NOTHING": {
         "d1_sql": "INSERT INTO scheduler_locks\n    (lock_key,owner,run_date,run_id,created_at,expires_at) VALUES (?,?,?,?,?,?)\n    ON CONFLICT(lock_key) DO NOTHING",
         "d1_sha8": "15d9de5e",
@@ -20821,6 +21914,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "INSERT OR REPLACE INTO finlab_backfill_runs ( run_id, generated_at, lookback_years, dataset_count, finlab_rows, gap_fill_rows, value_conflicts, checksum, status, metadata_json ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)": {
+        "d1_sql": "\n        INSERT OR REPLACE INTO finlab_backfill_runs (\n          run_id, generated_at, lookback_years, dataset_count, finlab_rows,\n          gap_fill_rows, value_conflicts, checksum, status, metadata_json\n        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n        ",
+        "d1_sha8": "22799f1c",
+        "pg_sql": "INSERT INTO ops.finlab_backfill_runs (\n  run_id, generated_at, lookback_years, dataset_count, finlab_rows,\n  gap_fill_rows, value_conflicts, checksum, status, metadata_json\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\nON CONFLICT(run_id) DO UPDATE SET\n  generated_at=EXCLUDED.generated_at,\n  lookback_years=EXCLUDED.lookback_years,\n  dataset_count=EXCLUDED.dataset_count,\n  finlab_rows=EXCLUDED.finlab_rows,\n  gap_fill_rows=EXCLUDED.gap_fill_rows,\n  value_conflicts=EXCLUDED.value_conflicts,\n  checksum=EXCLUDED.checksum,\n  status=EXCLUDED.status,\n  metadata_json=EXCLUDED.metadata_json,\n  created_at=EXCLUDED.created_at,\n  legacy_rowid=EXCLUDED.legacy_rowid",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 10,
+        "lock": "single_row"
+      },
       "SELECT * FROM scheduler_execution_tickets_v1 WHERE ticket_id=? AND run_id=?": {
         "d1_sql": "SELECT * FROM scheduler_execution_tickets_v1 WHERE ticket_id=? AND run_id=?",
         "d1_sha8": "22be9e90",
@@ -21003,6 +22105,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "write",
         "expected_params": 7,
         "lock": "single_row"
+      },
+      "SELECT owner, expires_at FROM scheduler_locks WHERE lock_key = ? LIMIT 1": {
+        "d1_sql": "\n    SELECT owner, expires_at\n      FROM scheduler_locks\n     WHERE lock_key = ?\n     LIMIT 1\n  ",
+        "d1_sha8": "2e9e37d8",
+        "pg_sql": "SELECT owner, expires_at\n  FROM ops.scheduler_locks\n WHERE lock_key = $1\n ORDER BY lock_key ASC\n LIMIT 1",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 1
       },
       "DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?": {
         "d1_sql": "DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?",
@@ -21439,6 +22549,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 2,
         "lock": "single_row"
       },
+      "INSERT INTO source_key_attempts ( run_id, target_date, lane, canonical_dataset, field, api_key, source, required, status, rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum, error_code, error_message, generated_at, metadata_json ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)": {
+        "d1_sql": "\n            INSERT INTO source_key_attempts (\n              run_id, target_date, lane, canonical_dataset, field, api_key, source, required,\n              status, rows, target_rows, latest_date, artifact_uri, artifact_path,\n              artifact_checksum, error_code, error_message, generated_at, metadata_json\n            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n            ",
+        "d1_sha8": "4732987a",
+        "pg_sql": "INSERT INTO ops.source_key_attempts (\n  run_id, target_date, lane, canonical_dataset, field, api_key, source, required,\n  status, rows, target_rows, latest_date, artifact_uri, artifact_path,\n  artifact_checksum, error_code, error_message, generated_at, metadata_json\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 19,
+        "lock": "single_row"
+      },
       "SELECT ticket_kind FROM scheduler_execution_tickets_v1 WHERE ticket_id=? AND run_id=?": {
         "d1_sql": "SELECT ticket_kind FROM scheduler_execution_tickets_v1\n            WHERE ticket_id=? AND run_id=?",
         "d1_sha8": "480af798",
@@ -21626,6 +22745,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 6,
         "lock": "single_row"
       },
+      "INSERT INTO scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(lock_key) DO UPDATE SET owner=excluded.owner, run_date=excluded.run_date, run_id=excluded.run_id, created_at=excluded.created_at, expires_at=excluded.expires_at WHERE scheduler_locks.expires_at IS NULL OR scheduler_locks.expires_at <= excluded.created_at": {
+        "d1_sql": "\n      INSERT INTO scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)\n      VALUES (?, ?, ?, ?, ?, ?)\n      ON CONFLICT(lock_key) DO UPDATE SET\n        owner=excluded.owner,\n        run_date=excluded.run_date,\n        run_id=excluded.run_id,\n        created_at=excluded.created_at,\n        expires_at=excluded.expires_at\n      WHERE scheduler_locks.expires_at IS NULL\n         OR scheduler_locks.expires_at <= excluded.created_at\n    ",
+        "d1_sha8": "4fdb538b",
+        "pg_sql": "INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)\nVALUES ($1, $2, $3, $4, $5, $6)\nON CONFLICT(lock_key) DO UPDATE SET\n  owner=EXCLUDED.owner,\n  run_date=EXCLUDED.run_date,\n  run_id=EXCLUDED.run_id,\n  created_at=EXCLUDED.created_at,\n  expires_at=EXCLUDED.expires_at\nWHERE ops.scheduler_locks.expires_at IS NULL\n   OR ops.scheduler_locks.expires_at <= EXCLUDED.created_at",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 6,
+        "lock": "single_row"
+      },
       "INSERT INTO cost_events (ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)": {
         "d1_sql": "INSERT INTO cost_events (ts, date, source, provider, model, tokens_in, tokens_out, compute_sec, est_usd, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         "d1_sha8": "50047a7c",
@@ -21729,14 +22857,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
-      "SELECT artifact_id,checksum,dataset_id,row_count,released_at FROM ops_retention_releases_v1 WHERE dataset_id=? AND released_at < datetime('now','-5 seconds') AND (released_at>? OR (released_at=? AND artifact_id>?)) ORDER BY released_at,artifact_id LIMIT ?": {
-        "d1_sql": "SELECT artifact_id,checksum,dataset_id,row_count,released_at\n    FROM ops_retention_releases_v1 WHERE dataset_id=?\n      AND released_at < datetime('now','-5 seconds')\n      AND (released_at>? OR (released_at=? AND artifact_id>?))\n    ORDER BY released_at,artifact_id LIMIT ?",
-        "d1_sha8": "53afdc93",
-        "pg_sql": "SELECT artifact_id, checksum, dataset_id, row_count, released_at\n  FROM ops.ops_retention_releases_v1\n WHERE dataset_id = $1\n   AND released_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-5 seconds', 'YYYY-MM-DD HH24:MI:SS')\n   AND (released_at > $2 OR (released_at = $3 AND artifact_id > $4))\n ORDER BY released_at ASC NULLS FIRST, artifact_id ASC\n LIMIT $5",
-        "domain": "ops",
-        "direction": "read",
-        "expected_params": 5
-      },
       "SELECT artifact_id,COUNT(*) n FROM artifact_hard_references WHERE active=1 AND artifact_id IN (SELECT value FROM json_each(?)) GROUP BY artifact_id": {
         "d1_sql": "SELECT artifact_id,COUNT(*) n FROM artifact_hard_references WHERE active=1 AND artifact_id IN (SELECT value FROM json_each(?)) GROUP BY artifact_id",
         "d1_sha8": "53b67490",
@@ -21768,6 +22888,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "ops",
         "direction": "write",
         "expected_params": 4,
+        "lock": "single_row"
+      },
+      "INSERT INTO source_key_report ( target_date, lane, field, api_key, source, canonical_dataset, required, status, rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum, last_run_id, attempt_count, error_code, error_message, generated_at, updated_at, metadata_json ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, CURRENT_TIMESTAMP, ?) ON CONFLICT(target_date, lane, field, api_key) DO UPDATE SET source=excluded.source, canonical_dataset=excluded.canonical_dataset, required=excluded.required, status=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.status ELSE excluded.status END, rows=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.rows ELSE excluded.rows END, target_rows=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.target_rows ELSE excluded.target_rows END, latest_date=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.latest_date ELSE excluded.latest_date END, artifact_uri=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.artifact_uri ELSE excluded.artifact_uri END, artifact_path=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.artifact_path ELSE excluded.artifact_path END, artifact_checksum=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.artifact_checksum ELSE excluded.artifact_checksum END, last_run_id=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.last_run_id ELSE excluded.last_run_id END, attempt_count=source_key_report.attempt_count + 1, error_code=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.error_code ELSE excluded.error_code END, error_message=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.error_message ELSE excluded.error_message END, generated_at=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.generated_at ELSE excluded.generated_at END, updated_at=CURRENT_TIMESTAMP, metadata_json=CASE WHEN source_key_report.status IN ('ok', 'skipped_reused') AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0 AND excluded.status NOT IN ('ok', 'skipped_reused') THEN source_key_report.metadata_json ELSE excluded.metadata_json END": {
+        "d1_sql": "\n            INSERT INTO source_key_report (\n              target_date, lane, field, api_key, source, canonical_dataset, required, status,\n              rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum,\n              last_run_id, attempt_count, error_code, error_message, generated_at, updated_at,\n              metadata_json\n            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, CURRENT_TIMESTAMP, ?)\n            ON CONFLICT(target_date, lane, field, api_key) DO UPDATE SET\n              source=excluded.source,\n              canonical_dataset=excluded.canonical_dataset,\n              required=excluded.required,\n              status=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.status ELSE excluded.status END,\n              rows=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.rows ELSE excluded.rows END,\n              target_rows=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.target_rows ELSE excluded.target_rows END,\n              latest_date=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.latest_date ELSE excluded.latest_date END,\n              artifact_uri=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.artifact_uri ELSE excluded.artifact_uri END,\n              artifact_path=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.artifact_path ELSE excluded.artifact_path END,\n              artifact_checksum=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.artifact_checksum ELSE excluded.artifact_checksum END,\n              last_run_id=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.last_run_id ELSE excluded.last_run_id END,\n              attempt_count=source_key_report.attempt_count + 1,\n              error_code=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.error_code ELSE excluded.error_code END,\n              error_message=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.error_message ELSE excluded.error_message END,\n              generated_at=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.generated_at ELSE excluded.generated_at END,\n              updated_at=CURRENT_TIMESTAMP,\n              metadata_json=CASE\n                WHEN source_key_report.status IN ('ok', 'skipped_reused')\n                 AND COALESCE(source_key_report.target_rows, source_key_report.rows, 0) > 0\n                 AND excluded.status NOT IN ('ok', 'skipped_reused')\n                THEN source_key_report.metadata_json ELSE excluded.metadata_json END\n            ",
+        "d1_sha8": "561d40b7",
+        "pg_sql": "INSERT INTO ops.source_key_report (\n  target_date, lane, field, api_key, source, canonical_dataset, required, status,\n  rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum,\n  last_run_id, attempt_count, error_code, error_message, generated_at, updated_at,\n  metadata_json\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16, $17, $18, to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $19)\nON CONFLICT(target_date, lane, field, api_key) DO UPDATE SET\n  source=EXCLUDED.source,\n  canonical_dataset=EXCLUDED.canonical_dataset,\n  required=EXCLUDED.required,\n  status=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.status ELSE EXCLUDED.status END,\n  rows=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.rows ELSE EXCLUDED.rows END,\n  target_rows=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.target_rows ELSE EXCLUDED.target_rows END,\n  latest_date=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.latest_date ELSE EXCLUDED.latest_date END,\n  artifact_uri=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.artifact_uri ELSE EXCLUDED.artifact_uri END,\n  artifact_path=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.artifact_path ELSE EXCLUDED.artifact_path END,\n  artifact_checksum=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.artifact_checksum ELSE EXCLUDED.artifact_checksum END,\n  last_run_id=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.last_run_id ELSE EXCLUDED.last_run_id END,\n  attempt_count=ops.source_key_report.attempt_count + 1,\n  error_code=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.error_code ELSE EXCLUDED.error_code END,\n  error_message=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.error_message ELSE EXCLUDED.error_message END,\n  generated_at=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.generated_at ELSE EXCLUDED.generated_at END,\n  updated_at=to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),\n  metadata_json=CASE\n    WHEN ops.source_key_report.status IN ('ok', 'skipped_reused')\n     AND COALESCE(ops.source_key_report.target_rows, ops.source_key_report.rows, 0) > 0\n     AND EXCLUDED.status NOT IN ('ok', 'skipped_reused')\n    THEN ops.source_key_report.metadata_json ELSE EXCLUDED.metadata_json END",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 19,
         "lock": "single_row"
       },
       "UPDATE scheduler_execution_tickets_v1 SET status='accepted', status_authority='scheduler_http', attempt_count=?, attempt_id=?, last_summary=NULL, last_error=NULL, accepted_at=CURRENT_TIMESTAMP, started_at=NULL, completed_at=NULL, updated_at=CURRENT_TIMESTAMP WHERE ticket_id=? AND run_id=? AND payload_checksum=? AND status IN ('error','blocked') AND attempt_count=?": {
@@ -22094,6 +23223,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='applied', applied_at=CURRENT_TIMESTAMP, event_closed_at=CURRENT_TIMESTAMP WHERE run_id=?": {
+        "d1_sql": "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='applied', applied_at=CURRENT_TIMESTAMP, event_closed_at=CURRENT_TIMESTAMP WHERE run_id=?",
+        "d1_sha8": "6edb5959",
+        "pg_sql": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), event_closed_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE run_id = $1",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 1,
+        "lock": "single_row"
+      },
       "SELECT binding_name, used_bytes, max_bytes, observed_date, observed_at FROM storage_capacity_daily WHERE observed_date >= ? AND date(observed_at, '+8 hours') = observed_date": {
         "d1_sql": "SELECT binding_name, used_bytes, max_bytes, observed_date, observed_at\n  FROM storage_capacity_daily\n WHERE observed_date >= ?\n   AND date(observed_at, '+8 hours') = observed_date",
         "d1_sha8": "6f11ba0c",
@@ -22189,6 +23327,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
+      "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='applied', applied_at=CURRENT_TIMESTAMP WHERE run_id=?": {
+        "d1_sql": "UPDATE canonical_adjusted_rebase_repairs_v1 SET status='applied', applied_at=CURRENT_TIMESTAMP WHERE run_id=?",
+        "d1_sha8": "71de4296",
+        "pg_sql": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE run_id = $1",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 1,
+        "lock": "single_row"
+      },
       "UPDATE strategy_learning_runs SET status='queued', lease_owner=NULL, lease_expires_at=NULL, completed_at=NULL, policy_closure_status='pending', policy_closure_reason=?, policy_closure_completed_at=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND canonical_run_id=? AND status='running' AND lease_owner=? AND lease_expires_at >= CURRENT_TIMESTAMP AND processed_candidates=expected_candidates AND persisted_decision_rows=expected_decision_rows RETURNING 1 AS deferred": {
         "d1_sql": "\n    UPDATE strategy_learning_runs\n       SET status='queued', lease_owner=NULL, lease_expires_at=NULL, completed_at=NULL,\n           policy_closure_status='pending', policy_closure_reason=?,\n           policy_closure_completed_at=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP\n     WHERE business_date=? AND canonical_run_id=?\n       AND status='running' AND lease_owner=?\n       AND lease_expires_at >= CURRENT_TIMESTAMP\n       AND processed_candidates=expected_candidates\n       AND persisted_decision_rows=expected_decision_rows\n    RETURNING 1 AS deferred\n  ",
         "d1_sha8": "723938e7",
@@ -22197,6 +23344,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "write",
         "expected_params": 5,
         "lock": "single_row"
+      },
+      "SELECT row_count FROM finlab_materialization_receipts_v1 WHERE run_id >= ? AND run_id < ? AND dataset = 'canonical_regime_context_daily' AND data_date = ? AND status = 'write_acknowledged' ORDER BY persisted_at DESC, generated_at DESC, run_id DESC LIMIT 1": {
+        "d1_sql": "\n        SELECT row_count\n          FROM finlab_materialization_receipts_v1\n         WHERE run_id >= ? AND run_id < ?\n           AND dataset = 'canonical_regime_context_daily'\n           AND data_date = ?\n           AND status = 'write_acknowledged'\n         ORDER BY persisted_at DESC, generated_at DESC, run_id DESC\n         LIMIT 1\n      ",
+        "d1_sha8": "73856cb5",
+        "pg_sql": "SELECT row_count\n  FROM ops.finlab_materialization_receipts_v1\n WHERE run_id >= $1 AND run_id < $2\n   AND dataset = 'canonical_regime_context_daily'\n   AND data_date = $3\n   AND status = 'write_acknowledged'\n ORDER BY persisted_at DESC, generated_at DESC, run_id DESC, receipt_id ASC\n LIMIT 1",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 3
       },
       "UPDATE run_artifacts SET status='ready', checksum_verified_at=COALESCE(checksum_verified_at, CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP WHERE artifact_id=? AND status IN ('ready','validating','integrity_blocked')": {
         "d1_sql": "\n    UPDATE run_artifacts\n       SET status='ready', checksum_verified_at=COALESCE(checksum_verified_at, CURRENT_TIMESTAMP),\n           updated_at=CURRENT_TIMESTAMP\n     WHERE artifact_id=? AND status IN ('ready','validating','integrity_blocked')\n  ",
@@ -22478,6 +23633,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT artifact_id, business_date, r2_key, checksum, metadata_json, created_at FROM run_artifacts WHERE domain = ? AND schema_version = ? AND status = 'ready' ORDER BY created_at DESC, artifact_id ASC": {
+        "d1_sql": "SELECT artifact_id, business_date, r2_key, checksum, metadata_json, created_at\n        FROM run_artifacts\n       WHERE domain = ?\n         AND schema_version = ?\n         AND status = 'ready'\n       ORDER BY created_at DESC, artifact_id ASC",
+        "d1_sha8": "87cc2b93",
+        "pg_sql": "SELECT artifact_id, business_date, r2_key, checksum, metadata_json, created_at\n  FROM ops.run_artifacts\n WHERE domain = $1\n   AND schema_version = $2\n   AND status = 'ready'\n ORDER BY created_at DESC, artifact_id ASC",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 2
+      },
       "SELECT run_id FROM canonical_run_heads WHERE logical_run_key LIKE 'screener:%:TW:production:market_screener' AND substr(logical_run_key,10,10) >= ? AND substr(logical_run_key,10,10) <= ?": {
         "d1_sql": "SELECT run_id FROM canonical_run_heads WHERE logical_run_key LIKE 'screener:%:TW:production:market_screener' AND substr(logical_run_key,10,10) >= ? AND substr(logical_run_key,10,10) <= ?",
         "d1_sha8": "88309578",
@@ -22709,6 +23872,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "write",
         "expected_params": 2,
         "lock": "single_row"
+      },
+      "SELECT run_id FROM screener_funnel_runs WHERE date = ? AND status = 'success' ORDER BY created_at DESC LIMIT 1": {
+        "d1_sql": "\n    SELECT run_id\n      FROM screener_funnel_runs\n     WHERE date = ?\n       AND status = 'success'\n     ORDER BY created_at DESC\n     LIMIT 1\n  ",
+        "d1_sha8": "9558d7be",
+        "pg_sql": "SELECT run_id\n  FROM ops.screener_funnel_runs\n WHERE date = $1\n   AND status = 'success'\n ORDER BY created_at DESC, run_id ASC\n LIMIT 1",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 1
       },
       "INSERT INTO run_artifacts ( artifact_id, retention_class, status, domain, business_date, producer_run_id, canonical_run_id, r2_key, checksum, schema_version, row_count, byte_size, created_at, retain_until, pinned, legal_hold, hard_ref_count, checksum_verified_at, metadata_json, updated_at ) VALUES (?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(artifact_id) DO UPDATE SET retention_class=excluded.retention_class, status='ready', domain=excluded.domain, business_date=excluded.business_date, producer_run_id=excluded.producer_run_id, canonical_run_id=COALESCE(excluded.canonical_run_id, run_artifacts.canonical_run_id), r2_key=excluded.r2_key, checksum=excluded.checksum, schema_version=excluded.schema_version, row_count=excluded.row_count, byte_size=excluded.byte_size, retain_until=excluded.retain_until, checksum_verified_at=excluded.checksum_verified_at, payload_deleted_at=NULL, metadata_json=excluded.metadata_json, updated_at=CURRENT_TIMESTAMP": {
         "d1_sql": "\n    INSERT INTO run_artifacts (\n      artifact_id, retention_class, status, domain, business_date,\n      producer_run_id, canonical_run_id, r2_key, checksum, schema_version,\n      row_count, byte_size, created_at, retain_until, pinned, legal_hold,\n      hard_ref_count, checksum_verified_at, metadata_json, updated_at\n    ) VALUES (?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, CURRENT_TIMESTAMP)\n    ON CONFLICT(artifact_id) DO UPDATE SET\n      retention_class=excluded.retention_class,\n      status='ready',\n      domain=excluded.domain,\n      business_date=excluded.business_date,\n      producer_run_id=excluded.producer_run_id,\n      canonical_run_id=COALESCE(excluded.canonical_run_id, run_artifacts.canonical_run_id),\n      r2_key=excluded.r2_key,\n      checksum=excluded.checksum,\n      schema_version=excluded.schema_version,\n      row_count=excluded.row_count,\n      byte_size=excluded.byte_size,\n      retain_until=excluded.retain_until,\n      checksum_verified_at=excluded.checksum_verified_at,\n      payload_deleted_at=NULL,\n      metadata_json=excluded.metadata_json,\n      updated_at=CURRENT_TIMESTAMP\n  ",
@@ -22980,6 +24151,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT status, target_rows, latest_date FROM source_key_report WHERE target_date=? AND lane=? AND field=? ORDER BY updated_at DESC LIMIT 1": {
+        "d1_sql": "\n        SELECT status, target_rows, latest_date\n          FROM source_key_report\n         WHERE target_date=? AND lane=? AND field=?\n         ORDER BY updated_at DESC\n         LIMIT 1\n      ",
+        "d1_sha8": "a519bfa8",
+        "pg_sql": "SELECT status, target_rows, latest_date\n  FROM ops.source_key_report\n WHERE target_date = $1 AND lane = $2 AND field = $3\n ORDER BY updated_at DESC, api_key ASC\n LIMIT 1",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 3
+      },
       "SELECT COUNT(*) AS lanes, SUM(missing_in_stockvision) AS missing_in_stockvision, SUM(value_conflicts) AS value_conflicts, SUM(CASE WHEN json_extract(report_json, '$.summary.stockvision_observed') = 0 THEN 1 ELSE 0 END) AS unobserved FROM source_diff_report WHERE run_id = ?": {
         "d1_sql": "SELECT COUNT(*) AS lanes, SUM(missing_in_stockvision) AS missing_in_stockvision, SUM(value_conflicts) AS value_conflicts, SUM(CASE WHEN json_extract(report_json, '$.summary.stockvision_observed') = 0 THEN 1 ELSE 0 END) AS unobserved FROM source_diff_report WHERE run_id = ?",
         "d1_sha8": "a6d0d0e4",
@@ -23005,6 +24184,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "ops",
         "direction": "write",
         "expected_params": 5,
+        "lock": "single_row"
+      },
+      "UPDATE scheduler_locks SET owner = ?, expires_at = ? WHERE lock_key = ? AND owner = ? AND run_date = ? AND run_id = ? AND expires_at > ?": {
+        "d1_sql": "\n    UPDATE scheduler_locks\n       SET owner = ?, expires_at = ?\n     WHERE lock_key = ?\n       AND owner = ?\n       AND run_date = ?\n       AND run_id = ?\n       AND expires_at > ?\n  ",
+        "d1_sha8": "a7ab64e0",
+        "pg_sql": "UPDATE ops.scheduler_locks\n   SET owner = $1, expires_at = $2\n WHERE lock_key = $3\n   AND owner = $4\n   AND run_date = $5\n   AND run_id = $6\n   AND expires_at > $7",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 7,
         "lock": "single_row"
       },
       "SELECT payload_summary, status FROM webhook_log WHERE idempotency_key=? AND action='active8_release_completion_rebuild' LIMIT 2": {
@@ -23160,6 +24348,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT ticket_id FROM scheduler_execution_tickets_v1 LIMIT 0;": {
+        "d1_sql": "SELECT ticket_id FROM scheduler_execution_tickets_v1 LIMIT 0;",
+        "d1_sha8": "b08cfad1",
+        "pg_sql": "SELECT ticket_id FROM ops.scheduler_execution_tickets_v1 ORDER BY ticket_id ASC LIMIT 0",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 0
+      },
       "UPDATE pipeline_stage_runs SET cursor_key=?, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage=? AND canonical_run_id=? AND status='running' AND lease_owner=? AND lease_expires_at >= CURRENT_TIMESTAMP RETURNING cursor_key": {
         "d1_sql": "\n    UPDATE pipeline_stage_runs\n       SET cursor_key=?, updated_at=CURRENT_TIMESTAMP\n     WHERE business_date=? AND stage=?\n       AND canonical_run_id=?\n       AND status='running'\n       AND lease_owner=?\n       AND lease_expires_at >= CURRENT_TIMESTAMP\n    RETURNING cursor_key\n  ",
         "d1_sha8": "b0eb612b",
@@ -23204,6 +24400,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "ops",
         "direction": "read",
         "expected_params": 1
+      },
+      "UPDATE pipeline_stage_runs SET cursor_key=?,updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage=? AND canonical_run_id=? AND lease_owner=? AND lease_expires_at>=CURRENT_TIMESTAMP": {
+        "d1_sql": "UPDATE pipeline_stage_runs SET cursor_key=?,updated_at=CURRENT_TIMESTAMP\n        WHERE business_date=? AND stage=? AND canonical_run_id=? AND lease_owner=? AND lease_expires_at>=CURRENT_TIMESTAMP",
+        "d1_sha8": "b544b85a",
+        "pg_sql": "UPDATE ops.pipeline_stage_runs\n   SET cursor_key = $1,\n       updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')\n WHERE business_date = $2\n   AND stage = $3\n   AND canonical_run_id = $4\n   AND lease_owner = $5\n   AND lease_expires_at >= to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 5,
+        "lock": "single_row"
       },
       "UPDATE run_artifacts SET hard_ref_count=( SELECT COUNT(*) FROM artifact_hard_references r WHERE r.artifact_id=run_artifacts.artifact_id AND r.active=1 ), updated_at=CURRENT_TIMESTAMP WHERE artifact_id=?": {
         "d1_sql": "\n      UPDATE run_artifacts\n         SET hard_ref_count=(\n               SELECT COUNT(*) FROM artifact_hard_references r\n                WHERE r.artifact_id=run_artifacts.artifact_id AND r.active=1\n             ),\n             updated_at=CURRENT_TIMESTAMP\n       WHERE artifact_id=?\n    ",
@@ -23659,6 +24864,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 2,
         "lock": "single_row"
       },
+      "SELECT ticket_id, status, metadata_json, accepted_at FROM scheduler_execution_tickets_v1 WHERE ticket_id=? AND run_id=? AND business_date=? AND task=? LIMIT 1": {
+        "d1_sql": "\n        SELECT ticket_id, status, metadata_json, accepted_at FROM scheduler_execution_tickets_v1\n         WHERE ticket_id=? AND run_id=? AND business_date=? AND task=?\n         LIMIT 1\n      ",
+        "d1_sha8": "cc8a481a",
+        "pg_sql": "SELECT ticket_id, status, metadata_json, accepted_at\n  FROM ops.scheduler_execution_tickets_v1\n WHERE ticket_id = $1 AND run_id = $2 AND business_date = $3 AND task = $4\n ORDER BY ticket_id ASC\n LIMIT 1",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 4
+      },
       "INSERT INTO sector_flow_pit_rebuild_runs_v1 ( run_id, signal_date, status, reconstruction_mode, taxonomy_snapshot_ids_json, membership_checksums_json ) SELECT ?, ?, 'running', 'native', '{}', '{}' WHERE NOT EXISTS ( SELECT 1 FROM sector_flow_pit_rebuild_runs_v1 WHERE signal_date = ? AND status = 'running' AND started_at > datetime('now', ?) )": {
         "d1_sql": "INSERT INTO sector_flow_pit_rebuild_runs_v1 ( run_id, signal_date, status, reconstruction_mode, taxonomy_snapshot_ids_json, membership_checksums_json ) SELECT ?, ?, 'running', 'native', '{}', '{}' WHERE NOT EXISTS ( SELECT 1 FROM sector_flow_pit_rebuild_runs_v1 WHERE signal_date = ? AND status = 'running' AND started_at > datetime('now', ?) )",
         "d1_sha8": "ccfef4b7",
@@ -23711,6 +24924,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "ops",
         "direction": "read",
         "expected_params": 3
+      },
+      "SELECT status, cursor_key FROM pipeline_stage_runs WHERE business_date=? AND stage='screener_v2'": {
+        "d1_sql": "\n      SELECT status, cursor_key FROM pipeline_stage_runs\n       WHERE business_date=? AND stage='screener_v2'\n    ",
+        "d1_sha8": "d0cc8bea",
+        "pg_sql": "SELECT status, cursor_key\n  FROM ops.pipeline_stage_runs\n WHERE business_date = $1 AND stage = 'screener_v2'",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 1
       },
       "SELECT policy_id, dataset_id, status, cursor_date, cursor_key, cycle, backlog_remaining FROM data_retention_cursors WHERE policy_id=? AND dataset_id=?": {
         "d1_sql": "\n    SELECT policy_id, dataset_id, status, cursor_date, cursor_key, cycle, backlog_remaining\n      FROM data_retention_cursors\n     WHERE policy_id=? AND dataset_id=?\n  ",
@@ -23848,6 +25069,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "UPDATE scheduler_locks SET expires_at = ? WHERE lock_key = ? AND owner = ? AND run_date = ? AND run_id = ? AND expires_at > ?": {
+        "d1_sql": "\n    UPDATE scheduler_locks\n       SET expires_at = ?\n     WHERE lock_key = ?\n       AND owner = ?\n       AND run_date = ?\n       AND run_id = ?\n       AND expires_at > ?\n  ",
+        "d1_sha8": "d720cda9",
+        "pg_sql": "UPDATE ops.scheduler_locks\n   SET expires_at = $1\n WHERE lock_key = $2\n   AND owner = $3\n   AND run_date = $4\n   AND run_id = $5\n   AND expires_at > $6",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 6,
+        "lock": "single_row"
+      },
       "UPDATE pipeline_stage_runs SET status=?, last_error=?, lease_owner=NULL, lease_expires_at=NULL, completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage=? AND canonical_run_id=? AND cursor_key=? AND (status<>'success' OR ?='success') RETURNING status": {
         "d1_sql": "\n    UPDATE pipeline_stage_runs\n       SET status=?, last_error=?, lease_owner=NULL, lease_expires_at=NULL,\n           completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP\n     WHERE business_date=? AND stage=? AND canonical_run_id=? AND cursor_key=?\n       AND (status<>'success' OR ?='success')\n    RETURNING status\n  ",
         "d1_sha8": "d761f731",
@@ -23952,6 +25182,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 9,
         "lock": "single_row"
       },
+      "SELECT dataset_lane, MAX(finlab_rows) AS finlab_rows FROM source_diff_report WHERE source = 'finlab' AND run_id LIKE ? GROUP BY dataset_lane": {
+        "d1_sql": "\n    SELECT dataset_lane, MAX(finlab_rows) AS finlab_rows\n      FROM source_diff_report\n     WHERE source = 'finlab'\n       AND run_id LIKE ?\n     GROUP BY dataset_lane\n  ",
+        "d1_sha8": "df870172",
+        "pg_sql": "SELECT dataset_lane, MAX(finlab_rows) AS finlab_rows\n  FROM ops.source_diff_report\n WHERE source = 'finlab'\n   AND run_id LIKE $1\n GROUP BY dataset_lane",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 1
+      },
       "SELECT artifact_id, r2_key, checksum, status FROM run_artifacts WHERE status IN ('ready','validating','integrity_blocked') AND NOT EXISTS(SELECT 1 FROM artifact_deletion_claims_v1 c WHERE c.artifact_id=run_artifacts.artifact_id) AND payload_deleted_at IS NULL ORDER BY CASE WHEN checksum_verified_at IS NULL THEN 0 ELSE 1 END, updated_at ASC LIMIT ?": {
         "d1_sql": "\n    SELECT artifact_id, r2_key, checksum, status\n      FROM run_artifacts\n     WHERE status IN ('ready','validating','integrity_blocked')\n       AND NOT EXISTS(SELECT 1 FROM artifact_deletion_claims_v1 c WHERE c.artifact_id=run_artifacts.artifact_id)\n       AND payload_deleted_at IS NULL\n     ORDER BY CASE WHEN checksum_verified_at IS NULL THEN 0 ELSE 1 END,\n              updated_at ASC\n     LIMIT ?\n  ",
         "d1_sha8": "dfc5bf8e",
@@ -23992,6 +25230,24 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "ops",
         "direction": "read",
         "expected_params": 5
+      },
+      "INSERT INTO canonical_adjusted_rebase_repairs_v1 (run_id, event_id, business_date, window_start, status, rebased_total, repaired_count, remaining_count, repair_statements, remaining_statements_estimate, anchor_dates_json, kbreak_dates_json, repaired_symbols_json) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET event_id=excluded.event_id, business_date=excluded.business_date, window_start=excluded.window_start, status='planned', rebased_total=excluded.rebased_total, repaired_count=excluded.repaired_count, remaining_count=excluded.remaining_count, repair_statements=excluded.repair_statements, remaining_statements_estimate=excluded.remaining_statements_estimate, anchor_dates_json=excluded.anchor_dates_json, kbreak_dates_json=excluded.kbreak_dates_json, repaired_symbols_json=excluded.repaired_symbols_json, applied_at=NULL, labels_done_at=NULL, event_closed_at=NULL": {
+        "d1_sql": "INSERT INTO canonical_adjusted_rebase_repairs_v1 (run_id, event_id, business_date, window_start, status, rebased_total, repaired_count, remaining_count, repair_statements, remaining_statements_estimate, anchor_dates_json, kbreak_dates_json, repaired_symbols_json) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET event_id=excluded.event_id, business_date=excluded.business_date, window_start=excluded.window_start, status='planned', rebased_total=excluded.rebased_total, repaired_count=excluded.repaired_count, remaining_count=excluded.remaining_count, repair_statements=excluded.repair_statements, remaining_statements_estimate=excluded.remaining_statements_estimate, anchor_dates_json=excluded.anchor_dates_json, kbreak_dates_json=excluded.kbreak_dates_json, repaired_symbols_json=excluded.repaired_symbols_json, applied_at=NULL, labels_done_at=NULL, event_closed_at=NULL",
+        "d1_sha8": "e2f1f107",
+        "pg_sql": "INSERT INTO ops.canonical_adjusted_rebase_repairs_v1 (run_id, event_id, business_date, window_start, status, rebased_total, repaired_count, remaining_count, repair_statements, remaining_statements_estimate, anchor_dates_json, kbreak_dates_json, repaired_symbols_json) VALUES ($1, $2, $3, $4, 'planned', $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT(run_id) DO UPDATE SET event_id=EXCLUDED.event_id, business_date=EXCLUDED.business_date, window_start=EXCLUDED.window_start, status='planned', rebased_total=EXCLUDED.rebased_total, repaired_count=EXCLUDED.repaired_count, remaining_count=EXCLUDED.remaining_count, repair_statements=EXCLUDED.repair_statements, remaining_statements_estimate=EXCLUDED.remaining_statements_estimate, anchor_dates_json=EXCLUDED.anchor_dates_json, kbreak_dates_json=EXCLUDED.kbreak_dates_json, repaired_symbols_json=EXCLUDED.repaired_symbols_json, applied_at=NULL, labels_done_at=NULL, event_closed_at=NULL",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 12,
+        "lock": "single_row"
+      },
+      "INSERT INTO source_diff_report ( run_id, dataset_lane, source, generated_at, finlab_rows, stockvision_rows, matched_rows, missing_in_stockvision, missing_in_finlab, value_conflicts, schema_extra_fields, report_json, checksum ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)": {
+        "d1_sql": "\n            INSERT INTO source_diff_report (\n              run_id, dataset_lane, source, generated_at, finlab_rows, stockvision_rows,\n              matched_rows, missing_in_stockvision, missing_in_finlab, value_conflicts,\n              schema_extra_fields, report_json, checksum\n            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n            ",
+        "d1_sha8": "e3089fab",
+        "pg_sql": "INSERT INTO ops.source_diff_report (\n  run_id, dataset_lane, source, generated_at, finlab_rows, stockvision_rows,\n  matched_rows, missing_in_stockvision, missing_in_finlab, value_conflicts,\n  schema_extra_fields, report_json, checksum\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 13,
+        "lock": "single_row"
       },
       "SELECT stage, canonical_run_id, status, cursor_key FROM pipeline_stage_runs WHERE business_date=? AND stage IN ('pipeline_execution','post_pipeline_chain','verify_v2','screener_v2','post_verify_chain')": {
         "d1_sql": "\n      SELECT stage, canonical_run_id, status, cursor_key\n        FROM pipeline_stage_runs\n       WHERE business_date=?\n         AND stage IN ('pipeline_execution','post_pipeline_chain','verify_v2','screener_v2','post_verify_chain')\n    ",
@@ -24106,6 +25362,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT run_id, generated_at, status, dataset_count, finlab_rows, gap_fill_rows, value_conflicts FROM finlab_backfill_runs WHERE rowid = (SELECT MAX(rowid) FROM finlab_backfill_runs)",
         "d1_sha8": "e8db8cf0",
         "pg_sql": "SELECT run_id, generated_at, status, dataset_count, finlab_rows, gap_fill_rows, value_conflicts FROM ops.finlab_backfill_runs WHERE legacy_rowid = (SELECT MAX(legacy_rowid) FROM ops.finlab_backfill_runs)",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 0
+      },
+      "SELECT artifact_id,owner_id,lease_until,next_attempt_at,status FROM artifact_deletion_claims_v1 LIMIT 0;": {
+        "d1_sql": "SELECT artifact_id,owner_id,lease_until,next_attempt_at,status FROM artifact_deletion_claims_v1 LIMIT 0;",
+        "d1_sha8": "e8f8f0a1",
+        "pg_sql": "SELECT artifact_id, owner_id, lease_until, next_attempt_at, status FROM ops.artifact_deletion_claims_v1 ORDER BY artifact_id ASC LIMIT 0",
         "domain": "ops",
         "direction": "read",
         "expected_params": 0
@@ -24405,6 +25669,23 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 2
       },
+      "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_allocator_forecast_active_refs_v1';": {
+        "d1_sql": "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_allocator_forecast_active_refs_v1';",
+        "d1_sha8": "fbb1f890",
+        "pg_sql": "SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS sql\n  FROM pg_catalog.pg_index i\n  JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid\n  JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid\n  JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace\n WHERE n.nspname = 'ops'\n   AND tc.relname = 'artifact_hard_references'\n   AND ic.relname = 'idx_allocator_forecast_active_refs_v1'\n   AND i.indisvalid",
+        "domain": "ops",
+        "direction": "read",
+        "expected_params": 0
+      },
+      "UPDATE scheduler_execution_tickets_v1 SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?) WHERE ticket_id=? AND run_id=?": {
+        "d1_sql": "\n              UPDATE scheduler_execution_tickets_v1\n                 SET metadata_json=json_set(COALESCE(metadata_json,'{}'),'$.last_auth_reminder_at',?)\n               WHERE ticket_id=? AND run_id=?\n            ",
+        "d1_sha8": "fc9f7030",
+        "pg_sql": "UPDATE ops.scheduler_execution_tickets_v1\n   SET metadata_json = jsonb_set(\n         COALESCE(NULLIF(metadata_json, ''), '{}')::jsonb,\n         '{last_auth_reminder_at}',\n         to_jsonb($1::text),\n         true\n       )::text\n WHERE ticket_id = $2 AND run_id = $3",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 3,
+        "lock": "single_row"
+      },
       "SELECT table_name, status FROM data_domain_backfill_cursors WHERE domain=?": {
         "d1_sql": "SELECT table_name, status FROM data_domain_backfill_cursors\n         WHERE domain=?",
         "d1_sha8": "fca2552e",
@@ -24420,6 +25701,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "ops",
         "direction": "read",
         "expected_params": 2
+      },
+      "INSERT INTO gap_fill_candidates ( run_id, dataset_lane, canonical_table, stock_id, symbol, date, market_segment, field, finlab_value, stockvision_value, source, lineage_json, decision, generated_at ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)": {
+        "d1_sql": "\n                INSERT INTO gap_fill_candidates (\n                  run_id, dataset_lane, canonical_table, stock_id, symbol, date, market_segment,\n                  field, finlab_value, stockvision_value, source, lineage_json, decision, generated_at\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ",
+        "d1_sha8": "fd4db1c2",
+        "pg_sql": "INSERT INTO ops.gap_fill_candidates (\n  run_id, dataset_lane, canonical_table, stock_id, symbol, date, market_segment,\n  field, finlab_value, stockvision_value, source, lineage_json, decision, generated_at\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        "domain": "ops",
+        "direction": "write",
+        "expected_params": 14,
+        "lock": "single_row"
       },
       "UPDATE pipeline_stage_runs SET status='error', last_error=?, lease_owner=NULL, lease_expires_at=NULL, completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage='pipeline_execution' AND canonical_run_id=? AND status='running' AND lease_owner=? RETURNING status": {
         "d1_sql": "\n    UPDATE pipeline_stage_runs\n       SET status='error', last_error=?, lease_owner=NULL, lease_expires_at=NULL,\n           completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP\n     WHERE business_date=? AND stage='pipeline_execution'\n       AND canonical_run_id=? AND status='running' AND lease_owner=?\n    RETURNING status\n  ",
@@ -24506,6 +25796,42 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ],
           ") AND business_date < ",
           5
+        ]
+      },
+      "SELECT field, api_key, status, rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum, last_run_id FROM source_key_report WHERE target_date = ? AND lane = ? AND field IN (?*) AND status IN ('ok', 'skipped_reused') AND COALESCE(target_rows, rows, 0) > 0": {
+        "template_id": "ops:tpl:0ef68937",
+        "kind": "in_list",
+        "domain": "ops",
+        "direction": "read",
+        "d1_pattern": "SELECT field, api_key, status, rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum, last_run_id FROM source_key_report WHERE target_date = ? AND lane = ? AND field IN (?*) AND status IN ('ok', 'skipped_reused') AND COALESCE(target_rows, rows, 0) > 0",
+        "d1_sha8": "0ef68937",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          3
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT field, api_key, status, rows, target_rows, latest_date, artifact_uri, artifact_path, artifact_checksum, last_run_id FROM ops.source_key_report WHERE target_date = ",
+          1,
+          " AND lane = ",
+          2,
+          " AND field IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND status IN ('ok', 'skipped_reused') AND COALESCE(target_rows, rows, 0) > 0"
         ]
       },
       "WITH ranked AS ( SELECT i.symbol, i.name, i.evidence, i.score_after, i.rank, ROW_NUMBER() OVER ( PARTITION BY i.symbol ORDER BY CASE i.stage WHEN 'scoring' THEN 1 WHEN 'layer1_strategy_breadth_gate' THEN 2 WHEN 'l1_candidate_seed_after_overlay' THEN 3 WHEN 'final_selection' THEN 4 ELSE 4 END, COALESCE(i.rank, 999999) ASC ) AS row_rank FROM screener_funnel_items i WHERE i.run_id=? AND i.symbol IN (?*) ) SELECT symbol, name, evidence, score_after, rank FROM ranked WHERE row_rank=1": {
@@ -25042,6 +26368,40 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
           ") AND business_date >= ",
           7,
           " LIMIT 1500"
+        ]
+      },
+      "SELECT lane, field, api_key, required, status, rows, target_rows, latest_date FROM source_key_report WHERE target_date = ? AND lane IN (?*)": {
+        "template_id": "ops:tpl:b7d3910b",
+        "kind": "in_list",
+        "domain": "ops",
+        "direction": "read",
+        "d1_pattern": "SELECT lane, field, api_key, required, status, rows, target_rows, latest_date FROM source_key_report WHERE target_date = ? AND lane IN (?*)",
+        "d1_sha8": "b7d3910b",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          2
+        ],
+        "sample_total_d1": 3,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT lane, field, api_key, required, status, rows, target_rows, latest_date FROM ops.source_key_report WHERE target_date = ",
+          1,
+          " AND lane IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ")"
         ]
       },
       "SELECT stage, status, last_error, canonical_run_id FROM pipeline_stage_runs WHERE business_date = ? AND stage IN (?*)": {
@@ -25717,6 +27077,15 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
+      "INSERT INTO paper_intraday_nav_risk_v1 (account_id,trade_date,peak_nav,last_nav,halted,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,trade_date) DO UPDATE SET peak_nav=MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav), last_nav=CASE WHEN paper_intraday_nav_risk_v1.halted=1 OR (?=1 AND MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?>=?*MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)) OR (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)<? THEN excluded.last_nav ELSE paper_intraday_nav_risk_v1.last_nav END, halted=MAX(paper_intraday_nav_risk_v1.halted, CASE WHEN ?=1 AND MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?>=?*MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav) THEN 1 ELSE 0 END), updated_at=excluded.updated_at RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at": {
+        "d1_sql": "INSERT INTO paper_intraday_nav_risk_v1\n        (account_id,trade_date,peak_nav,last_nav,halted,updated_at) VALUES (?,?,?,?,?,?)\n        ON CONFLICT(account_id,trade_date) DO UPDATE SET\n          peak_nav=MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav),\n          last_nav=CASE\n            WHEN paper_intraday_nav_risk_v1.halted=1\n              OR (?=1 AND MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?>=?*MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav))\n              OR (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)<?\n            THEN excluded.last_nav\n            ELSE paper_intraday_nav_risk_v1.last_nav\n          END,\n          halted=MAX(paper_intraday_nav_risk_v1.halted,\n            CASE WHEN ?=1 AND MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-?>=?*MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav) THEN 1 ELSE 0 END),\n          updated_at=excluded.updated_at\n        RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at",
+        "d1_sha8": "06daa57a",
+        "pg_sql": "INSERT INTO paper.paper_intraday_nav_risk_v1\n  (account_id, trade_date, peak_nav, last_nav, halted, updated_at)\n  VALUES ($1, $2, $3, $4, $5, $6)\n  ON CONFLICT (account_id, trade_date) DO UPDATE SET\n    peak_nav = CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav\n        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END,\n    last_nav = CASE\n      WHEN paper_intraday_nav_risk_v1.halted = 1\n        OR ($7 = 1 AND (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav\n        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) - $8 >= $9 * (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav\n        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END))\n        OR ((CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav\n        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) - EXCLUDED.last_nav) / (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav\n        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) < $10\n      THEN EXCLUDED.last_nav\n      ELSE paper_intraday_nav_risk_v1.last_nav\n    END,\n    halted = CASE\n      WHEN paper_intraday_nav_risk_v1.halted = 1 THEN 1\n      WHEN $11 = 1 AND (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav\n        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) - $12 >= $13 * (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav\n        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) THEN 1\n      ELSE 0\n    END,\n    updated_at = EXCLUDED.updated_at\n  RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at",
+        "domain": "paper",
+        "direction": "write",
+        "expected_params": 13,
+        "lock": "single_row"
+      },
       "SELECT stock_id, model_name, prediction_date, generated_at, forecast_data, CURRENT_TIMESTAMP AS observed_at FROM premarket_serving_predictions_v1 WHERE prediction_date=? AND execution_checksum=? AND model_name='ensemble' AND stock_id>? ORDER BY stock_id LIMIT 80": {
         "d1_sql": "SELECT stock_id, model_name, prediction_date, generated_at, forecast_data, CURRENT_TIMESTAMP AS observed_at FROM premarket_serving_predictions_v1 WHERE prediction_date=? AND execution_checksum=? AND model_name='ensemble' AND stock_id>? ORDER BY stock_id LIMIT 80",
         "d1_sha8": "06ec1558",
@@ -25923,14 +27292,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
-      "WITH day AS MATERIALIZED ( SELECT paper_execution_events.trade_date AS d FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date < ? ORDER BY paper_execution_events.trade_date LIMIT 1 ), candidates AS MATERIALIZED ( SELECT rowid AS row_key, paper_execution_events.trade_date AS source_date, substr(paper_execution_events.trade_date,1,10) AS archive_date, \"paper_execution_events\".\"event_type\" AS __o0,\"paper_execution_events\".\"status\" AS __o1,\"paper_execution_events\".\"id\" AS __o2, ((length(CAST(json_quote(\"paper_execution_events\".\"id\") AS BLOB))+6)+(length(CAST(json_quote(\"paper_execution_events\".\"account_id\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"trade_date\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"symbol\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"side\") AS BLOB))+8)+(length(CAST(json_quote(\"paper_execution_events\".\"event_type\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"status\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"reason\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"detail_json\") AS BLOB))+15)+(length(CAST(json_quote(\"paper_execution_events\".\"order_id\") AS BLOB))+12)+(length(CAST(json_quote(\"paper_execution_events\".\"pending_run_id\") AS BLOB))+18)+(length(CAST(json_quote(\"paper_execution_events\".\"source\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"created_at\") AS BLOB))+14)) + 256 AS row_bytes FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date=(SELECT d FROM day) ORDER BY __o0,__o1,__o2 LIMIT ? ), budgeted AS MATERIALIZED ( SELECT *,SUM(row_bytes) OVER (ORDER BY __o0,__o1,__o2) AS total_bytes FROM candidates ) SELECT \"paper_execution_events\".rowid AS __cursor_key,budgeted.archive_date AS __archive_date,\"paper_execution_events\".* FROM budgeted JOIN \"paper_execution_events\" ON \"paper_execution_events\".rowid=budgeted.row_key WHERE budgeted.total_bytes<=? ORDER BY budgeted.source_date,budgeted.row_key": {
-        "d1_sql": "WITH day AS MATERIALIZED (\n    SELECT paper_execution_events.trade_date AS d FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\"\n     WHERE (1=1) AND paper_execution_events.trade_date < ?\n     ORDER BY paper_execution_events.trade_date LIMIT 1\n  ), candidates AS MATERIALIZED (\n    SELECT rowid AS row_key, paper_execution_events.trade_date AS source_date, substr(paper_execution_events.trade_date,1,10) AS archive_date,\n           \"paper_execution_events\".\"event_type\" AS __o0,\"paper_execution_events\".\"status\" AS __o1,\"paper_execution_events\".\"id\" AS __o2, ((length(CAST(json_quote(\"paper_execution_events\".\"id\") AS BLOB))+6)+(length(CAST(json_quote(\"paper_execution_events\".\"account_id\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"trade_date\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"symbol\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"side\") AS BLOB))+8)+(length(CAST(json_quote(\"paper_execution_events\".\"event_type\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"status\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"reason\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"detail_json\") AS BLOB))+15)+(length(CAST(json_quote(\"paper_execution_events\".\"order_id\") AS BLOB))+12)+(length(CAST(json_quote(\"paper_execution_events\".\"pending_run_id\") AS BLOB))+18)+(length(CAST(json_quote(\"paper_execution_events\".\"source\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"created_at\") AS BLOB))+14)) + 256 AS row_bytes\n      FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date=(SELECT d FROM day)\n     ORDER BY __o0,__o1,__o2 LIMIT ?\n  ), budgeted AS MATERIALIZED (\n    SELECT *,SUM(row_bytes) OVER (ORDER BY __o0,__o1,__o2) AS total_bytes FROM candidates\n  )\n  SELECT \"paper_execution_events\".rowid AS __cursor_key,budgeted.archive_date AS __archive_date,\"paper_execution_events\".*\n    FROM budgeted JOIN \"paper_execution_events\" ON \"paper_execution_events\".rowid=budgeted.row_key\n   WHERE budgeted.total_bytes<=? ORDER BY budgeted.source_date,budgeted.row_key",
-        "d1_sha8": "18e477d7",
-        "pg_sql": "WITH day AS MATERIALIZED (\n    SELECT paper.\"paper_execution_events\".trade_date AS d FROM paper.\"paper_execution_events\"\n     WHERE (1=1) AND paper.\"paper_execution_events\".trade_date < $1\n     ORDER BY paper.\"paper_execution_events\".trade_date ASC LIMIT 1\n  ), candidates AS MATERIALIZED (\n    SELECT \"id\" AS row_key, paper.\"paper_execution_events\".trade_date AS source_date, substr(paper.\"paper_execution_events\".trade_date, 1, 10) AS archive_date,\n           paper.\"paper_execution_events\".\"event_type\" AS __o0, paper.\"paper_execution_events\".\"status\" AS __o1, paper.\"paper_execution_events\".\"id\" AS __o2, (((octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"id\"), 'null'::jsonb)::text) + 6) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"account_id\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"trade_date\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"symbol\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"side\"), 'null'::jsonb)::text) + 8) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"event_type\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"status\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"reason\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"detail_json\"), 'null'::jsonb)::text) + 15) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"order_id\"), 'null'::jsonb)::text) + 12) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"pending_run_id\"), 'null'::jsonb)::text) + 18) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"source\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"created_at\"), 'null'::jsonb)::text) + 14)) + 256)::bigint AS row_bytes\n      FROM paper.\"paper_execution_events\" WHERE (1=1) AND paper.\"paper_execution_events\".trade_date = (SELECT d FROM day)\n     ORDER BY __o0 ASC NULLS FIRST, __o1 ASC NULLS FIRST, __o2 ASC NULLS FIRST LIMIT $2\n  ), budgeted AS MATERIALIZED (\n    SELECT *, (SUM(row_bytes) OVER (ORDER BY __o0 ASC NULLS FIRST, __o1 ASC NULLS FIRST, __o2 ASC NULLS FIRST))::bigint AS total_bytes FROM candidates\n  )\n  SELECT paper.\"paper_execution_events\".\"id\" AS __cursor_key, budgeted.archive_date AS __archive_date, paper.\"paper_execution_events\".\"id\", paper.\"paper_execution_events\".\"account_id\", paper.\"paper_execution_events\".\"trade_date\", paper.\"paper_execution_events\".\"symbol\", paper.\"paper_execution_events\".\"side\", paper.\"paper_execution_events\".\"event_type\", paper.\"paper_execution_events\".\"status\", paper.\"paper_execution_events\".\"reason\", paper.\"paper_execution_events\".\"detail_json\", paper.\"paper_execution_events\".\"order_id\", paper.\"paper_execution_events\".\"pending_run_id\", paper.\"paper_execution_events\".\"source\", paper.\"paper_execution_events\".\"created_at\"\n    FROM budgeted JOIN paper.\"paper_execution_events\" ON paper.\"paper_execution_events\".\"id\" = budgeted.row_key\n   WHERE budgeted.total_bytes <= $3 ORDER BY budgeted.source_date ASC, budgeted.row_key ASC",
-        "domain": "paper",
-        "direction": "read",
-        "expected_params": 3
-      },
       "SELECT allocation_snapshot_id FROM l4_portfolio_plans_v1 WHERE plan_id=? AND account_id=1 AND activated=1": {
         "d1_sql": "SELECT allocation_snapshot_id FROM l4_portfolio_plans_v1 WHERE plan_id=? AND account_id=1 AND activated=1",
         "d1_sha8": "1905b485",
@@ -25940,7 +27301,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 1
       },
       "UPDATE paper_positions SET shares=?, tp1_hit=?, trailing_stop=CASE WHEN ? > COALESCE(trailing_stop, 0) THEN ? ELSE trailing_stop END, trade_lifecycle_json=COALESCE(?, trade_lifecycle_json), updated_at=datetime('now') WHERE account_id=? AND symbol=?": {
-        "d1_sql": "\n          UPDATE paper_positions SET shares=?, tp1_hit=?,\n            trailing_stop=CASE WHEN ? > COALESCE(trailing_stop, 0) THEN ? ELSE trailing_stop END,\n            trade_lifecycle_json=COALESCE(?, trade_lifecycle_json),\n            updated_at=datetime('now')\n          WHERE account_id=? AND symbol=?\n        ",
+        "d1_sql": "UPDATE paper_positions SET shares=?, tp1_hit=?,\n              trailing_stop=CASE WHEN ? > COALESCE(trailing_stop, 0) THEN ? ELSE trailing_stop END,\n              trade_lifecycle_json=COALESCE(?, trade_lifecycle_json), updated_at=datetime('now')\n              WHERE account_id=? AND symbol=?",
         "d1_sha8": "196db796",
         "pg_sql": "UPDATE paper.paper_positions\n  SET shares = $1,\n      tp1_hit = $2,\n      trailing_stop = CASE WHEN $3 > COALESCE(trailing_stop, 0) THEN $4 ELSE trailing_stop END,\n      trade_lifecycle_json = COALESCE($5, trade_lifecycle_json),\n      updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')\n  WHERE account_id = $6 AND symbol = $7",
         "domain": "paper",
@@ -26020,7 +27381,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
       "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1": {
         "d1_sql": "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1",
         "d1_sha8": "1cec17d7",
-        "pg_sql": "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'sell' ORDER BY id DESC LIMIT 1 FOR SHARE",
+        "pg_sql": "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'sell' ORDER BY id DESC LIMIT 1",
         "domain": "paper",
         "direction": "read",
         "expected_params": 2
@@ -26077,16 +27438,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "write",
         "expected_params": 10,
         "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-        "lock_timeout": "SET LOCAL lock_timeout = '5s'"
-      },
-      "WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)), matched AS MATERIALIZED ( SELECT \"paper_execution_events\".rowid AS row_key FROM \"paper_execution_events\" JOIN expected ON \"paper_execution_events\".rowid=json_extract(expected.value, '$.__cursor_key') WHERE \"paper_execution_events\".\"account_id\" IS json_extract(expected.value, '$.account_id') AND \"paper_execution_events\".\"created_at\" IS json_extract(expected.value, '$.created_at') AND \"paper_execution_events\".\"detail_json\" IS json_extract(expected.value, '$.detail_json') AND \"paper_execution_events\".\"event_type\" IS json_extract(expected.value, '$.event_type') AND \"paper_execution_events\".\"id\" IS json_extract(expected.value, '$.id') AND \"paper_execution_events\".\"order_id\" IS json_extract(expected.value, '$.order_id') AND \"paper_execution_events\".\"pending_run_id\" IS json_extract(expected.value, '$.pending_run_id') AND \"paper_execution_events\".\"reason\" IS json_extract(expected.value, '$.reason') AND \"paper_execution_events\".\"side\" IS json_extract(expected.value, '$.side') AND \"paper_execution_events\".\"source\" IS json_extract(expected.value, '$.source') AND \"paper_execution_events\".\"status\" IS json_extract(expected.value, '$.status') AND \"paper_execution_events\".\"symbol\" IS json_extract(expected.value, '$.symbol') AND \"paper_execution_events\".\"trade_date\" IS json_extract(expected.value, '$.trade_date') AND paper_execution_events.trade_date < ? AND (1=1) ) DELETE FROM \"paper_execution_events\" WHERE rowid IN (SELECT row_key FROM matched) AND (SELECT COUNT(*) FROM matched)=(SELECT COUNT(*) FROM expected) RETURNING rowid AS deleted_key": {
-        "d1_sql": "WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)),\n    matched AS MATERIALIZED (\n      SELECT \"paper_execution_events\".rowid AS row_key FROM \"paper_execution_events\" JOIN expected\n        ON \"paper_execution_events\".rowid=json_extract(expected.value, '$.__cursor_key')\n       WHERE \"paper_execution_events\".\"account_id\" IS json_extract(expected.value, '$.account_id') AND \"paper_execution_events\".\"created_at\" IS json_extract(expected.value, '$.created_at') AND \"paper_execution_events\".\"detail_json\" IS json_extract(expected.value, '$.detail_json') AND \"paper_execution_events\".\"event_type\" IS json_extract(expected.value, '$.event_type') AND \"paper_execution_events\".\"id\" IS json_extract(expected.value, '$.id') AND \"paper_execution_events\".\"order_id\" IS json_extract(expected.value, '$.order_id') AND \"paper_execution_events\".\"pending_run_id\" IS json_extract(expected.value, '$.pending_run_id') AND \"paper_execution_events\".\"reason\" IS json_extract(expected.value, '$.reason') AND \"paper_execution_events\".\"side\" IS json_extract(expected.value, '$.side') AND \"paper_execution_events\".\"source\" IS json_extract(expected.value, '$.source') AND \"paper_execution_events\".\"status\" IS json_extract(expected.value, '$.status') AND \"paper_execution_events\".\"symbol\" IS json_extract(expected.value, '$.symbol') AND \"paper_execution_events\".\"trade_date\" IS json_extract(expected.value, '$.trade_date')\n         AND paper_execution_events.trade_date < ?\n         AND (1=1)\n    )\n    DELETE FROM \"paper_execution_events\"\n     WHERE rowid IN (SELECT row_key FROM matched)\n       AND (SELECT COUNT(*) FROM matched)=(SELECT COUNT(*) FROM expected)\n    RETURNING rowid AS deleted_key",
-        "d1_sha8": "2165aaa6",
-        "pg_sql": "WITH expected AS MATERIALIZED (SELECT value FROM jsonb_array_elements($1::text::jsonb) AS j(value)),\n    matched AS MATERIALIZED (\n      SELECT paper.\"paper_execution_events\".\"id\" AS row_key FROM paper.\"paper_execution_events\" JOIN expected\n        ON paper.\"paper_execution_events\".\"id\" = (expected.value ->> '__cursor_key')::bigint\n       WHERE COALESCE(to_jsonb(paper.\"paper_execution_events\".\"account_id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'account_id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"created_at\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'created_at', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"detail_json\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'detail_json', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"event_type\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'event_type', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"order_id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'order_id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"pending_run_id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'pending_run_id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"reason\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'reason', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"side\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'side', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"source\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'source', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"status\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'status', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"symbol\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'symbol', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"trade_date\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'trade_date', 'null'::jsonb)\n         AND paper.\"paper_execution_events\".trade_date < $2\n         AND (1=1)\n    )\n    DELETE FROM paper.\"paper_execution_events\"\n     WHERE \"id\" IN (SELECT row_key FROM matched)\n       AND (SELECT COUNT(*) FROM matched) = (SELECT COUNT(*) FROM expected)\n    RETURNING \"id\" AS deleted_key",
-        "domain": "paper",
-        "direction": "write",
-        "expected_params": 2,
-        "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
       "SELECT plan_id FROM l4_portfolio_plans_v1 WHERE account_id=1 AND signal_date=? AND activated=1 ORDER BY rowid DESC LIMIT 1": {
@@ -26260,7 +27611,7 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 1
       },
       "INSERT INTO paper_intraday_nav_risk_v1 (account_id,trade_date,peak_nav,last_nav,halted,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,trade_date) DO UPDATE SET peak_nav=MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav), last_nav=excluded.last_nav, halted=MAX(paper_intraday_nav_risk_v1.halted, CASE WHEN (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)>=? THEN 1 ELSE 0 END), updated_at=excluded.updated_at RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at": {
-        "d1_sql": "INSERT INTO paper_intraday_nav_risk_v1\n      (account_id,trade_date,peak_nav,last_nav,halted,updated_at) VALUES (?,?,?,?,?,?)\n      ON CONFLICT(account_id,trade_date) DO UPDATE SET\n        peak_nav=MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav),\n        last_nav=excluded.last_nav,\n        halted=MAX(paper_intraday_nav_risk_v1.halted,\n          CASE WHEN (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)>=? THEN 1 ELSE 0 END),\n        updated_at=excluded.updated_at\n      RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at",
+        "d1_sql": "INSERT INTO paper_intraday_nav_risk_v1\n        (account_id,trade_date,peak_nav,last_nav,halted,updated_at) VALUES (?,?,?,?,?,?)\n        ON CONFLICT(account_id,trade_date) DO UPDATE SET\n          peak_nav=MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav),\n          last_nav=excluded.last_nav,\n          halted=MAX(paper_intraday_nav_risk_v1.halted,\n            CASE WHEN (MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)-excluded.last_nav)/MAX(paper_intraday_nav_risk_v1.peak_nav,excluded.peak_nav)>=? THEN 1 ELSE 0 END),\n          updated_at=excluded.updated_at\n        RETURNING account_id,trade_date,peak_nav,last_nav,halted,updated_at",
         "d1_sha8": "325f35fe",
         "pg_sql": "INSERT INTO paper.paper_intraday_nav_risk_v1\n  (account_id, trade_date, peak_nav, last_nav, halted, updated_at)\n  VALUES ($1, $2, $3, $4, $5, $6)\n  ON CONFLICT (account_id, trade_date) DO UPDATE SET\n    peak_nav = CASE\n      WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL\n      WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav\n      ELSE EXCLUDED.peak_nav\n    END,\n    last_nav = EXCLUDED.last_nav,\n    halted = CASE\n      WHEN paper_intraday_nav_risk_v1.halted IS NULL THEN NULL\n      WHEN (CASE\n        WHEN paper_intraday_nav_risk_v1.peak_nav IS NULL OR EXCLUDED.peak_nav IS NULL THEN NULL\n        WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav\n        ELSE EXCLUDED.peak_nav\n      END) IS NULL THEN NULL\n      WHEN paper_intraday_nav_risk_v1.halted >= (\n        CASE WHEN ((\n          CASE\n            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav\n            ELSE EXCLUDED.peak_nav\n          END\n        ) - EXCLUDED.last_nav) / (\n          CASE\n            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav\n            ELSE EXCLUDED.peak_nav\n          END\n        ) >= $7 THEN 1 ELSE 0 END\n      ) THEN paper_intraday_nav_risk_v1.halted\n      ELSE (\n        CASE WHEN ((\n          CASE\n            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav\n            ELSE EXCLUDED.peak_nav\n          END\n        ) - EXCLUDED.last_nav) / (\n          CASE\n            WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav THEN paper_intraday_nav_risk_v1.peak_nav\n            ELSE EXCLUDED.peak_nav\n          END\n        ) >= $7 THEN 1 ELSE 0 END\n      )\n    END,\n    updated_at = EXCLUDED.updated_at\n  RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at",
         "domain": "paper",
@@ -26623,14 +27974,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "domain": "paper",
         "direction": "read",
         "expected_params": 1
-      },
-      "SELECT 1 FROM paper_execution_events INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date<? AND paper_execution_events.rowid NOT IN (SELECT value FROM json_each(?)) LIMIT 1": {
-        "d1_sql": "SELECT 1 FROM paper_execution_events INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1)\n    AND paper_execution_events.trade_date<?\n    AND paper_execution_events.rowid NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
-        "d1_sha8": "4b597503",
-        "pg_sql": "SELECT 1 AS \"1\" FROM paper.\"paper_execution_events\" WHERE (1=1)\n    AND paper.\"paper_execution_events\".trade_date < $1\n    AND paper.\"paper_execution_events\".\"id\" NOT IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS j(value)) LIMIT 1",
-        "domain": "paper",
-        "direction": "read",
-        "expected_params": 2
       },
       "UPDATE paper_positions SET shares=?,original_shares=? WHERE account_id=? AND symbol=?": {
         "d1_sql": "UPDATE paper_positions SET shares=?,original_shares=? WHERE account_id=? AND symbol=?",
@@ -27334,14 +28677,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
       },
-      "SELECT 1 FROM paper_execution_events INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date<? AND (paper_execution_events.trade_date>? OR (paper_execution_events.trade_date=? AND paper_execution_events.rowid>?)) LIMIT 1": {
-        "d1_sql": "SELECT 1 FROM paper_execution_events INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1)\n    AND paper_execution_events.trade_date<? AND (paper_execution_events.trade_date>? OR (paper_execution_events.trade_date=? AND paper_execution_events.rowid>?)) LIMIT 1",
-        "d1_sha8": "7a60599f",
-        "pg_sql": "SELECT 1 AS \"1\" FROM paper.\"paper_execution_events\" WHERE (1=1)\n    AND paper.\"paper_execution_events\".trade_date < $1 AND (paper.\"paper_execution_events\".trade_date > $2 OR (paper.\"paper_execution_events\".trade_date = $3 AND paper.\"paper_execution_events\".\"id\" > $4)) LIMIT 1",
-        "domain": "paper",
-        "direction": "read",
-        "expected_params": 4
-      },
       "SELECT name, shares, entry_price, entry_date, avg_cost FROM paper_positions WHERE account_id=? AND symbol=?": {
         "d1_sql": "SELECT name, shares, entry_price, entry_date, avg_cost FROM paper_positions WHERE account_id=? AND symbol=?",
         "d1_sha8": "7b7c8315",
@@ -27560,14 +28895,6 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "d1_sql": "SELECT COUNT(*) AS cold_rows, SUM(CASE WHEN ( LENGTH(COALESCE(detail_json, '')) > ? AND COALESCE(detail_json, '') NOT LIKE '%\"archived_to_r2\":true%' ) THEN 1 ELSE 0 END) AS archiveable_rows, MIN(trade_date) AS min_date, MAX(trade_date) AS max_date, SUM(CASE WHEN ( LENGTH(COALESCE(detail_json, '')) > ? AND COALESCE(detail_json, '') NOT LIKE '%\"archived_to_r2\":true%' ) THEN (LENGTH(COALESCE(detail_json, ''))) ELSE 0 END) AS archiveable_blob_bytes FROM paper_execution_events WHERE trade_date IS NOT NULL AND trade_date < ? AND (paper_execution_events.event_type IN ('finlab_l5_market_data','intraday_technical_decision','intraday_technical_snapshot','paper_broker_reconciliation','pending_buy','s12_intraday_structure'))",
         "d1_sha8": "91a74374",
         "pg_sql": "SELECT COUNT(*) AS cold_rows, SUM(CASE WHEN ( length(COALESCE(detail_json, '')) > $1 AND COALESCE(detail_json, '') NOT ILIKE '%\"archived_to_r2\":true%' ) THEN 1 ELSE 0 END)::bigint AS archiveable_rows, MIN(trade_date) AS min_date, MAX(trade_date) AS max_date, SUM(CASE WHEN ( length(COALESCE(detail_json, '')) > $2 AND COALESCE(detail_json, '') NOT ILIKE '%\"archived_to_r2\":true%' ) THEN (length(COALESCE(detail_json, ''))) ELSE 0 END)::bigint AS archiveable_blob_bytes FROM paper.paper_execution_events WHERE trade_date IS NOT NULL AND trade_date < $3 AND (paper.paper_execution_events.event_type IN ('finlab_l5_market_data','intraday_technical_decision','intraday_technical_snapshot','paper_broker_reconciliation','pending_buy','s12_intraday_structure'))",
-        "domain": "paper",
-        "direction": "read",
-        "expected_params": 3
-      },
-      "WITH candidates AS MATERIALIZED ( SELECT rowid AS row_key, paper_execution_events.trade_date AS source_date, substr(paper_execution_events.trade_date,1,10) AS archive_date, ((length(CAST(json_quote(\"paper_execution_events\".\"id\") AS BLOB))+6)+(length(CAST(json_quote(\"paper_execution_events\".\"account_id\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"trade_date\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"symbol\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"side\") AS BLOB))+8)+(length(CAST(json_quote(\"paper_execution_events\".\"event_type\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"status\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"reason\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"detail_json\") AS BLOB))+15)+(length(CAST(json_quote(\"paper_execution_events\".\"order_id\") AS BLOB))+12)+(length(CAST(json_quote(\"paper_execution_events\".\"pending_run_id\") AS BLOB))+18)+(length(CAST(json_quote(\"paper_execution_events\".\"source\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"created_at\") AS BLOB))+14)) + 256 AS row_bytes FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date < ? ORDER BY source_date,row_key LIMIT ? ), budgeted AS MATERIALIZED ( SELECT *,SUM(row_bytes) OVER (ORDER BY source_date,row_key) AS total_bytes FROM candidates ) SELECT \"paper_execution_events\".rowid AS __cursor_key,budgeted.archive_date AS __archive_date,\"paper_execution_events\".* FROM budgeted JOIN \"paper_execution_events\" ON \"paper_execution_events\".rowid=budgeted.row_key WHERE budgeted.total_bytes<=? ORDER BY budgeted.source_date,budgeted.row_key": {
-        "d1_sql": "WITH candidates AS MATERIALIZED (\n    SELECT rowid AS row_key, paper_execution_events.trade_date AS source_date, substr(paper_execution_events.trade_date,1,10) AS archive_date,\n           ((length(CAST(json_quote(\"paper_execution_events\".\"id\") AS BLOB))+6)+(length(CAST(json_quote(\"paper_execution_events\".\"account_id\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"trade_date\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"symbol\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"side\") AS BLOB))+8)+(length(CAST(json_quote(\"paper_execution_events\".\"event_type\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"status\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"reason\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"detail_json\") AS BLOB))+15)+(length(CAST(json_quote(\"paper_execution_events\".\"order_id\") AS BLOB))+12)+(length(CAST(json_quote(\"paper_execution_events\".\"pending_run_id\") AS BLOB))+18)+(length(CAST(json_quote(\"paper_execution_events\".\"source\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"created_at\") AS BLOB))+14)) + 256 AS row_bytes\n      FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date < ?\n     ORDER BY source_date,row_key LIMIT ?\n  ), budgeted AS MATERIALIZED (\n    SELECT *,SUM(row_bytes) OVER (ORDER BY source_date,row_key) AS total_bytes FROM candidates\n  )\n  SELECT \"paper_execution_events\".rowid AS __cursor_key,budgeted.archive_date AS __archive_date,\"paper_execution_events\".*\n    FROM budgeted JOIN \"paper_execution_events\" ON \"paper_execution_events\".rowid=budgeted.row_key\n   WHERE budgeted.total_bytes<=? ORDER BY budgeted.source_date,budgeted.row_key",
-        "d1_sha8": "93798a0e",
-        "pg_sql": "WITH candidates AS MATERIALIZED (\n    SELECT \"id\" AS row_key, paper.\"paper_execution_events\".trade_date AS source_date, substr(paper.\"paper_execution_events\".trade_date, 1, 10) AS archive_date,\n           (((octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"id\"), 'null'::jsonb)::text) + 6) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"account_id\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"trade_date\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"symbol\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"side\"), 'null'::jsonb)::text) + 8) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"event_type\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"status\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"reason\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"detail_json\"), 'null'::jsonb)::text) + 15) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"order_id\"), 'null'::jsonb)::text) + 12) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"pending_run_id\"), 'null'::jsonb)::text) + 18) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"source\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"created_at\"), 'null'::jsonb)::text) + 14)) + 256)::bigint AS row_bytes\n      FROM paper.\"paper_execution_events\" WHERE (1=1) AND paper.\"paper_execution_events\".trade_date < $1\n     ORDER BY source_date ASC, row_key ASC LIMIT $2\n  ), budgeted AS MATERIALIZED (\n    SELECT *, (SUM(row_bytes) OVER (ORDER BY source_date ASC, row_key ASC))::bigint AS total_bytes FROM candidates\n  )\n  SELECT paper.\"paper_execution_events\".\"id\" AS __cursor_key, budgeted.archive_date AS __archive_date, paper.\"paper_execution_events\".\"id\", paper.\"paper_execution_events\".\"account_id\", paper.\"paper_execution_events\".\"trade_date\", paper.\"paper_execution_events\".\"symbol\", paper.\"paper_execution_events\".\"side\", paper.\"paper_execution_events\".\"event_type\", paper.\"paper_execution_events\".\"status\", paper.\"paper_execution_events\".\"reason\", paper.\"paper_execution_events\".\"detail_json\", paper.\"paper_execution_events\".\"order_id\", paper.\"paper_execution_events\".\"pending_run_id\", paper.\"paper_execution_events\".\"source\", paper.\"paper_execution_events\".\"created_at\"\n    FROM budgeted JOIN paper.\"paper_execution_events\" ON paper.\"paper_execution_events\".\"id\" = budgeted.row_key\n   WHERE budgeted.total_bytes <= $3 ORDER BY budgeted.source_date ASC, budgeted.row_key ASC",
         "domain": "paper",
         "direction": "read",
         "expected_params": 3
@@ -27932,6 +29259,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "direction": "read",
         "expected_params": 1
       },
+      "SELECT DISTINCT signal_date FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 AND signal_date BETWEEN ? AND ? ORDER BY signal_date": {
+        "d1_sql": "SELECT DISTINCT signal_date FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 AND signal_date BETWEEN ? AND ? ORDER BY signal_date",
+        "d1_sha8": "ada8e4e7",
+        "pg_sql": "SELECT DISTINCT signal_date FROM paper.l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 AND signal_date BETWEEN $1 AND $2 ORDER BY signal_date ASC",
+        "domain": "paper",
+        "direction": "read",
+        "expected_params": 2
+      },
       "SELECT COUNT(*) AS n FROM paper_orders WHERE account_id=? AND source='manual' AND date(created_at,'+8 hours')=?": {
         "d1_sql": "SELECT COUNT(*) AS n FROM paper_orders WHERE account_id=? AND source='manual' AND date(created_at,'+8 hours')=?",
         "d1_sha8": "adaa917d",
@@ -28244,6 +29579,14 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
         "expected_params": 9,
         "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
         "lock_timeout": "SET LOCAL lock_timeout = '5s'"
+      },
+      "SELECT account_id,trade_date,peak_nav,last_nav,halted,updated_at FROM paper_intraday_nav_risk_v1 LIMIT 0;": {
+        "d1_sql": "SELECT account_id,trade_date,peak_nav,last_nav,halted,updated_at FROM paper_intraday_nav_risk_v1 LIMIT 0;",
+        "d1_sha8": "c53d024c",
+        "pg_sql": "SELECT account_id, trade_date, peak_nav, last_nav, halted, updated_at FROM paper.paper_intraday_nav_risk_v1 ORDER BY account_id ASC, trade_date ASC LIMIT 0",
+        "domain": "paper",
+        "direction": "read",
+        "expected_params": 0
       },
       "UPDATE paper_settlements SET settled=1,settled_at=datetime('now') WHERE settled=0 AND settlement_date<=? AND (? IS NULL OR account_id=?) AND EXISTS (SELECT 1 FROM paper_accounts a WHERE a.id=paper_settlements.account_id)": {
         "d1_sql": "UPDATE paper_settlements SET settled=1,settled_at=datetime('now')\n      WHERE settled=0 AND settlement_date<=? AND (? IS NULL OR account_id=?)\n        AND EXISTS (SELECT 1 FROM paper_accounts a WHERE a.id=paper_settlements.account_id)\n    ",
@@ -28941,6 +30284,42 @@ export const PG_SQL_REGISTRY_CHUNKS: Readonly<Record<DataDomain, DomainRegistryC
             ""
           ],
           ")"
+        ]
+      },
+      "SELECT DISTINCT symbol FROM paper_execution_events WHERE +account_id=CAST(? AS INTEGER) AND trade_date=? AND side='sell' AND symbol IN (?*) AND ( (event_type='paper_order' AND status IN ('pending','skipped','partial','blocked','error') AND COALESCE(reason, '') != 'l4_rotation_waiting_selected_leg') OR (event_type='live_execution_shadow' AND status NOT IN ('pass','partial')) )": {
+        "template_id": "paper:tpl:2900d908",
+        "kind": "in_list",
+        "domain": "paper",
+        "direction": "read",
+        "d1_pattern": "SELECT DISTINCT symbol FROM paper_execution_events WHERE +account_id=CAST(? AS INTEGER) AND trade_date=? AND side='sell' AND symbol IN (?*) AND ( (event_type='paper_order' AND status IN ('pending','skipped','partial','blocked','error') AND COALESCE(reason, '') != 'l4_rotation_waiting_selected_leg') OR (event_type='live_execution_shadow' AND status NOT IN ('pass','partial')) )",
+        "d1_sha8": "2900d908",
+        "sample_arities": [
+          2
+        ],
+        "slot_base_starts": [
+          3
+        ],
+        "sample_total_d1": 4,
+        "slot_kinds": [
+          "in"
+        ],
+        "slot_cols": [
+          1
+        ],
+        "min_arity": 1,
+        "max_arity": 500,
+        "pg_segments": [
+          "SELECT DISTINCT symbol FROM paper.paper_execution_events WHERE account_id = CAST(",
+          1,
+          " AS BIGINT) AND trade_date = ",
+          2,
+          " AND side = 'sell' AND symbol IN (",
+          [
+            "in",
+            0,
+            ""
+          ],
+          ") AND ( (event_type = 'paper_order' AND status IN ('pending', 'skipped', 'partial', 'blocked', 'error') AND COALESCE(reason, '') != 'l4_rotation_waiting_selected_leg') OR (event_type = 'live_execution_shadow' AND status NOT IN ('pass', 'partial')) )"
         ]
       },
       "SELECT id, trade_date, symbol, detail_json FROM paper_execution_events WHERE +account_id = CAST(? AS INTEGER) AND event_type = 'corporate_share_conversion' AND symbol IN (?*) AND trade_date <= ? ORDER BY trade_date ASC, id ASC": {

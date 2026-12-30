@@ -688,3 +688,22 @@ def test_generated_registry_is_active_and_resolves_every_statement() -> None:
         registry.resolve("ops", "SELECT 1")
     # Unified whitespace-normalized sha8 between pg_d1_adapter and pg_sql_registry_loader
     assert sql_sha8("  SELECT\n  1   FROM  t ") == sql_sha8("SELECT 1 FROM t")
+
+
+def test_exact_pg_duplicate_union_escalates_direction_to_write_and_unions_locks() -> None:
+    """Card #1044 CR r1 M9: when two D1 statements map to the same PG SQL, fail-closed union
+    MUST escalate direction to 'write' if EITHER entry is 'write', regardless of order."""
+    shared_pg = "DELETE FROM market.finlab_taxonomy_tags WHERE symbol = $1"
+    read_first = PgSqlRegistry([
+        PgSqlRegistryEntry(d1_sql="D1_A ?", pg_sql=shared_pg, domain="market", direction="read", locks=()),
+        PgSqlRegistryEntry(d1_sql="D1_B ?", pg_sql=shared_pg, domain="market", direction="write", locks=("single_row",)),
+    ])
+    write_first = PgSqlRegistry([
+        PgSqlRegistryEntry(d1_sql="D1_B ?", pg_sql=shared_pg, domain="market", direction="write", locks=("single_row",)),
+        PgSqlRegistryEntry(d1_sql="D1_A ?", pg_sql=shared_pg, domain="market", direction="read", locks=()),
+    ])
+    for reg in (read_first, write_first):
+        hit = reg.resolve_registered_pg("market", shared_pg, ("2330",))
+        assert hit.direction == "write"
+        assert "single_row" in hit.locks
+

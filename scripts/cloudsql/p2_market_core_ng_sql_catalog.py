@@ -961,7 +961,7 @@ def load_all_batch_ng_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, BatchN
     d1, _ = add_static_ts(rel, [
         ("core.paper_market_data.prev_trading_day", "core:read:31691c07e3ce3d42", "core", ("core",), "GET_PREV_TRADING_DAY_PG_SQL", "read"),
         ("paper.paper_market_data.log_regime_event", "paper:write:aec20c73506bd5ce", "paper", ("paper",), "LOG_REGIME_SHADOW_INSERT_PG_SQL", "write"),
-        ("paper.paper_market_data.last_sell_order", "paper:read:a41d29c01d13cf62", "paper", ("paper",), "RECORD_SELL_SETTLEMENT_LAST_ORDER_FOR_SHARE_PG_SQL", "read"),
+        ("paper.paper_market_data.last_sell_order", "paper:read:a41d29c01d13cf62", "paper", ("paper",), "RECORD_SELL_SETTLEMENT_LAST_ORDER_PG_SQL", "read"),
         ("paper.paper_market_data.insert_sell_settlement", "paper:write:4fbcb3c61bc51463", "paper", ("paper",), "RECORD_SELL_SETTLEMENT_INSERT_PG_SQL", "write"),
         ("multi_domain.paper_market_data.latest_price", "multi_domain:read:3dc055993116a71e", "multi_domain", ("core", "market"), "GET_LATEST_PRICE_PG_SQL", "read"),
         ("core.paper_market_data.stock_name", "core:read:0a9c189978687e12", "core", ("core",), "GET_STOCK_NAME_PG_SQL", "read"),

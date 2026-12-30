@@ -9,7 +9,7 @@ import { test } from 'node:test'
 // Any other INSERT/UPDATE/DELETE of matrix cells has to refresh or clear the summary.
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 const ALLOWED = ['worker/src/lib/selectionReferenceEvidence.ts', 'worker/src/lib/strategyLearning.ts']
-const SKIP = new Set(['node_modules', '.venv', 'venv', '__pycache__', 'dist', '.wrangler', 'tests', 'fixtures'])
+const SKIP = new Set(['node_modules', '.venv', 'venv', '__pycache__', 'dist', '.wrangler', 'tests', 'fixtures', 'generated'])
 const WRITE = /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+["`]?strategy_label_matrix_v4\b/i
 
 function* sources(dir: string): Generator<string> {

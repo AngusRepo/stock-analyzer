@@ -83,6 +83,8 @@ const adminTriggerRoutes = createAdminTriggerRoutes({
         tradingDayConfirmed: schedulerContext?.tradingDayConfirmed === true,
         entryCheckKvDegraded: schedulerContext?.entryCheckKvDegraded === true,
         entryCheckKvDegradedReasons: schedulerContext?.entryCheckKvDegradedReasons,
+        entryConfirmedNotPaused: schedulerContext?.entryConfirmedNotPaused === true,
+        roundKvBudget: schedulerContext?.roundKvBudget,
         executionCtx,
       })
     },
@@ -93,6 +95,8 @@ const adminTriggerRoutes = createAdminTriggerRoutes({
         tradingDayConfirmed: schedulerContext?.tradingDayConfirmed === true,
         entryCheckKvDegraded: schedulerContext?.entryCheckKvDegraded === true,
         entryCheckKvDegradedReasons: schedulerContext?.entryCheckKvDegradedReasons,
+        entryConfirmedNotPaused: schedulerContext?.entryConfirmedNotPaused === true,
+        roundKvBudget: schedulerContext?.roundKvBudget,
         executionCtx,
       })
     },

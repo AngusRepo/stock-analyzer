@@ -348,6 +348,22 @@ export const twseHolidayScheduleUnavailableKey = (year: number) => `market:twse_
  * The year's validated TWSE closure dates, or null when unknown. A recent load failure is
  * remembered for a few minutes and returns null without refetching, so strict callers still fail closed.
  */
+const SCHEDULER_KV_TIMEOUT_CONFIG_SYMBOL = Symbol.for('stockvision.paper.kv_timeout_config.v1')
+const DEFAULT_SCHEDULER_KV_TIMEOUT_MS = 1_500
+
+function resolveSchedulerKvTimeoutMs(): number {
+  const cfg = (globalThis as Record<PropertyKey, unknown>)[SCHEDULER_KV_TIMEOUT_CONFIG_SYMBOL] as { callTimeoutMs?: unknown } | undefined
+  const ms = Number(cfg?.callTimeoutMs)
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : DEFAULT_SCHEDULER_KV_TIMEOUT_MS
+}
+
+function isSchedulerKvTimeoutError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object'
+    && ((err as { isKvTimeout?: unknown }).isKvTimeout === true || (err as { name?: unknown }).name === 'KvTimeoutError'),
+  )
+}
+
 async function kvGetWithShortRetry<T = string>(
   kv: KVNamespace,
   key: string,
@@ -355,18 +371,35 @@ async function kvGetWithShortRetry<T = string>(
   attempts = 2,
   delayMs = 15,
 ): Promise<T | null> {
+  const timeoutMs = resolveSchedulerKvTimeoutMs()
   let lastError: unknown = null
   for (let i = 0; i < attempts; i += 1) {
+    let timer: ReturnType<typeof setTimeout> | null = null
     try {
-      const value = type
-        ? await (kv.get as (k: string, t: 'text' | 'json') => Promise<unknown>)(key, type)
-        : await kv.get(key)
+      const readPromise = type
+        ? (kv.get as (k: string, t: 'text' | 'json') => Promise<unknown>)(key, type)
+        : kv.get(key)
+      const value = await Promise.race([
+        readPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`kv_timeout:schedulerPolicy:${key}:${timeoutMs}ms`) as Error & { isKvTimeout: boolean }
+            err.name = 'KvTimeoutError'
+            err.isKvTimeout = true
+            reject(err)
+          }, timeoutMs)
+        }),
+      ])
       return (value ?? null) as T | null
     } catch (error) {
       lastError = error
+      // Never stack another hung retry after a KV timeout.
+      if (isSchedulerKvTimeoutError(error)) break
       if (i + 1 < attempts && delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs))
       }
+    } finally {
+      if (timer != null) clearTimeout(timer)
     }
   }
   throw lastError

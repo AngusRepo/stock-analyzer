@@ -58,6 +58,8 @@ import {
   canExecuteNewBuys,
   capturePaperKvOutageSnapshotIfEligible,
   clearPaperKvOutageSnapshotPause,
+  emitDaytradeEligibleCorruptAlert,
+  emitP9NavPeakMissingAlert,
   emitSnapshotDedupedAlert,
   enqueuePendingCooldownBackfill,
   flushPendingCooldownBackfills,
@@ -1222,8 +1224,8 @@ test('11. Corrupt/missing market:daytrade_eligible ONLY -> skips same-day positi
     assert.equal(sells.length, 1, 'Non-same-day position (2330) MUST sell while same-day position (2454) is skipped')
     assert.equal(sells[0].symbol, '2330')
     assert.ok(
-      fx.discordMessages.some((m) => m.includes('market:daytrade_eligible corrupt/missing') && m.includes('2454')),
-      'Alert MUST fire for corrupt daytrade_eligible skipping same-day position',
+      fx.discordMessages.some((m) => m.includes('market:daytrade_eligible corrupt/missing') && !/\b2454\b/.test(m)),
+      'Alert MUST fire for corrupt daytrade_eligible without leaking stock symbols',
     )
     const blockedEv = fx.f.sqls.paper.prepare("SELECT reason FROM paper_execution_events WHERE symbol='2454' AND status='blocked'").get() as any
     assert.equal(blockedEv?.reason, 'snapshot_daytrade_eligible_corrupt')
@@ -2755,7 +2757,7 @@ test('30. CR r3 Required #1: Global pause persisted onto today snapshot survives
       const srcPath = fileURLToPath(new URL('./paperKvOutageSnapshot.ts', import.meta.url))
       const workerLibDir = path.dirname(srcPath)
       const origSrc = fs.readFileSync(srcPath, 'utf-8')
-      const target = "if (row.paused_at != null && String(row.paused_at).trim() !== '') {"
+      const target = "if (row.paused_at != null && String(row.paused_at).trim() !== '' && options.entryConfirmedNotPaused !== true) {"
       assert.ok(origSrc.includes(target), 'paused_at guard MUST exist in paperKvOutageSnapshot.ts')
       const mutatedSrc = origSrc
         .replace(target, 'if (false) {')
@@ -3167,6 +3169,265 @@ test('34. CR r3 Additional Cron Entry Flag Mutation Test: handleScheduledCron wi
       })
       assert.equal(unguarded.mode, 'normal')
       assert.equal(unguarded.canExecuteNewBuys, true)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('35. CR r4 Required #2: Hung KV (all hang, trading:config-only hang, slow error) completes quickly with 1 sell, 0 buys, and bounded latency in both intraday-check and eod-exit', async () => {
+  const modes = ['all_hang', 'trading_config_only_hang', 'slow_error'] as const
+  const tasks = ['intraday-check', 'eod-exit'] as const
+
+  for (const mode of modes) {
+    for (const task of tasks) {
+      const fx = buildKvOutageFixture({
+        quoteMode: 'stop_loss_and_buy',
+        nowIso: task === 'eod-exit' ? '2026-09-14T05:22:00Z' : '2026-09-14T02:00:00Z',
+      })
+      fx.enableClock()
+      try {
+        await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+        await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+        fx.simulateColdStart()
+        setKvOutageRetryConfigForTests({ attempts: 2, delayMs: 5, callTimeoutMs: 40, roundBudgetMs: 90 })
+
+        const origGet = fx.f.env.KV.get.bind(fx.f.env.KV)
+        const origPut = fx.f.env.KV.put.bind(fx.f.env.KV)
+        const origDelete = fx.f.env.KV.delete.bind(fx.f.env.KV)
+        let underlyingCallsAfterFault = 0
+
+        if (mode === 'all_hang') {
+          fx.f.env.KV.get = (async () => {
+            underlyingCallsAfterFault += 1
+            return await new Promise<never>(() => {})
+          }) as any
+          fx.f.env.KV.put = (async () => {
+            underlyingCallsAfterFault += 1
+            return await new Promise<never>(() => {})
+          }) as any
+          fx.f.env.KV.delete = (async () => {
+            underlyingCallsAfterFault += 1
+            return await new Promise<never>(() => {})
+          }) as any
+        } else if (mode === 'trading_config_only_hang') {
+          fx.f.env.KV.get = (async (key: string, type?: any) => {
+            if (key === 'trading:config') {
+              underlyingCallsAfterFault += 1
+              return await new Promise<never>(() => {})
+            }
+            return await origGet(key, type)
+          }) as any
+          fx.f.env.KV.put = origPut
+          fx.f.env.KV.delete = origDelete
+        } else {
+          const slowFail = async () => {
+            underlyingCallsAfterFault += 1
+            await new Promise((r) => setTimeout(r, 25))
+            throw new Error('CF_KV_SLOW_503')
+          }
+          fx.f.env.KV.get = slowFail as any
+          fx.f.env.KV.put = slowFail as any
+          fx.f.env.KV.delete = slowFail as any
+        }
+
+        const t0 = Date.now()
+        const res = await app.fetch(makeTriggerRequest(task), fx.f.env as any, dummyExecCtx)
+        const elapsedMs = Date.now() - t0
+
+        assert.equal(res.status, 200, `${task}/${mode}: MUST complete 200 via snapshot fallback (elapsed=${elapsedMs}ms)`)
+        assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, `${task}/${mode}: MUST execute 1 sell and 0 buys`)
+        assert.ok(
+          elapsedMs < 600,
+          `${task}/${mode}: MUST complete within bounded timeout ceiling (got ${elapsedMs}ms, calls=${underlyingCallsAfterFault})`,
+        )
+        if (mode === 'trading_config_only_hang') {
+          assert.equal(underlyingCallsAfterFault, 1, `${task}/${mode}: hung trading:config MUST NOT retry a 2nd hung call`)
+        }
+        if (mode === 'all_hang') {
+          assert.ok(
+            underlyingCallsAfterFault <= 3,
+            `${task}/${mode}: round short-circuit MUST cap hung KV calls (got ${underlyingCallsAfterFault})`,
+          )
+        }
+      } finally {
+        fx.cleanup()
+      }
+    }
+  }
+})
+
+test('36. CR r4 Required #3: Daytrade-corrupt and P9-missing alerts dedup <= 2 alerts over 31 cold-start minutes with zero stock symbols and zero amounts', async () => {
+  // 36A: With Cloudflare Cache API (30-min TTL) across 31 cold starts (1 min apart)
+  {
+    const fx = buildKvOutageFixture({ nowIso: '2026-09-14T01:05:00Z' })
+    fx.enableClock()
+    const cacheEntries = new Map<string, { expiresAt: number }>()
+    const fakeCache = {
+      match: async (req: Request) => {
+        const hit = cacheEntries.get(req.url)
+        if (!hit || Date.now() >= hit.expiresAt) return undefined
+        return new Response('1')
+      },
+      put: async (req: Request, res: Response) => {
+        const cc = res.headers.get('Cache-Control') ?? ''
+        const m = cc.match(/max-age=(\d+)/)
+        const ttlSec = m ? Number(m[1]) : 1800
+        cacheEntries.set(req.url, { expiresAt: Date.now() + ttlSec * 1000 })
+      },
+      delete: async (req: Request) => cacheEntries.delete(req.url),
+    } as unknown as Cache
+
+    try {
+      const daytradeMsgs: string[] = []
+      const p9Msgs: string[] = []
+      for (let minute = 0; minute < 31; minute += 1) {
+        mock.timers.setTime(Date.parse('2026-09-14T01:05:00Z') + minute * 60_000)
+        resetPaperKvOutageSnapshotStateForTests()
+        setAlertDedupCacheForTests(fakeCache)
+        await emitDaytradeEligibleCorruptAlert(fx.f.env, fx.tradeDate, minute % 2 === 0 ? '2330' : '2454', {
+          skippedCount: 2,
+          deliver: async (_env, msg) => { daytradeMsgs.push(msg); return true },
+        })
+        await emitP9NavPeakMissingAlert(fx.f.env, fx.tradeDate, 'db_and_kv_unavailable', {
+          deliver: async (_env, msg) => { p9Msgs.push(msg); return true },
+        })
+      }
+      assert.ok(daytradeMsgs.length >= 1 && daytradeMsgs.length <= 2, `Cache API 31m daytrade alerts MUST be 1..2; got ${daytradeMsgs.length}`)
+      assert.ok(p9Msgs.length >= 1 && p9Msgs.length <= 2, `Cache API 31m P9 alerts MUST be 1..2; got ${p9Msgs.length}`)
+      for (const msg of [...daytradeMsgs, ...p9Msgs]) {
+        assert.doesNotMatch(msg, /\b(2330|2454|2317)\b/, `Alert MUST NOT contain stock symbols: ${msg}`)
+        assert.doesNotMatch(msg, /(?:\$|NT\$|TWD|\b\d{5,}\b)/, `Alert MUST NOT contain dollar amounts: ${msg}`)
+      }
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 36B: Without Cache API (null -> :00/:30 fixed clock fallback) across 31 cold starts (09:00..09:30 TW)
+  {
+    const fx = buildKvOutageFixture({ nowIso: '2026-09-14T01:00:00Z' })
+    fx.enableClock()
+    try {
+      const daytradeMsgs: string[] = []
+      const p9Msgs: string[] = []
+      for (let minute = 0; minute < 31; minute += 1) {
+        mock.timers.setTime(Date.parse('2026-09-14T01:00:00Z') + minute * 60_000)
+        resetPaperKvOutageSnapshotStateForTests()
+        setAlertDedupCacheForTests(null)
+        await emitDaytradeEligibleCorruptAlert(fx.f.env, fx.tradeDate, '2330', {
+          deliver: async (_env, msg) => { daytradeMsgs.push(msg); return true },
+        })
+        await emitP9NavPeakMissingAlert(fx.f.env, fx.tradeDate, 'db_and_kv_unavailable', {
+          deliver: async (_env, msg) => { p9Msgs.push(msg); return true },
+        })
+      }
+      assert.equal(daytradeMsgs.length, 2, `Clock-slot 31m (09:00..09:30) daytrade alerts MUST be exactly 2; got ${daytradeMsgs.length}`)
+      assert.equal(p9Msgs.length, 2, `Clock-slot 31m (09:00..09:30) P9 alerts MUST be exactly 2; got ${p9Msgs.length}`)
+      for (const msg of [...daytradeMsgs, ...p9Msgs]) {
+        assert.doesNotMatch(msg, /\b(2330|2454|2317)\b/, `Alert MUST NOT contain stock symbols: ${msg}`)
+        assert.doesNotMatch(msg, /(?:\$|NT\$|TWD|\b\d{5,}\b)/, `Alert MUST NOT contain dollar amounts: ${msg}`)
+      }
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('37. CR r4 Required #4: Unpaused entry + partial KV failure (prev-day holiday / today holiday / rate-limit) clears stale snapshot_paused and sells 1 (0 buy), while unreadable pause switch still halts (0 sell)', async () => {
+  // 37A: Unpaused + broken prev-day holiday key (holiday:2026-09-11) -> 1 sell, 0 buy, paused_at cleared!
+  for (const task of ['intraday-check', 'eod-exit'] as const) {
+    const fx = buildKvOutageFixture({
+      quoteMode: 'stop_loss_and_buy',
+      nowIso: task === 'eod-exit' ? '2026-09-14T05:22:00Z' : '2026-09-14T02:00:00Z',
+    })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      // Round 1: global pause active -> records paused_at on snapshot row
+      fx.f.kvs.set('scheduler:pause:global', 'operator_pause')
+      const pausedRes = await app.fetch(makeTriggerRequest(task), fx.f.env as any, dummyExecCtx)
+      assert.equal(pausedRes.status, 200)
+      assert.ok(fx.pg.rows.get(fx.tradeDate)?.paused_at, `${task}: paused_at MUST be recorded when paused`)
+
+      // Round 2: pause lifted, ONLY prev-day holiday key breaks!
+      fx.f.kvs.delete('scheduler:pause:global')
+      fx.setKvKeyFailCount(`holiday:${fx.prevDate}`, Number.POSITIVE_INFINITY)
+      const res = await app.fetch(makeTriggerRequest(task), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200, `${task}: unpaused + broken prev-day holiday MUST NOT deadlock on snapshot_paused`)
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 }, `${task}: MUST sell 1 and buy 0`)
+      assert.equal(fx.pg.rows.get(fx.tradeDate)?.paused_at, null, `${task}: stale paused_at MUST be cleared`)
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 37B: Unpaused + broken rate-limit key -> 1 sell, 0 buy, paused_at cleared!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.f.kvs.set('scheduler:pause:global', 'operator_pause')
+      await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.ok(fx.pg.rows.get(fx.tradeDate)?.paused_at)
+
+      // Lift pause, break ONLY rate-limit key!
+      fx.f.kvs.delete('scheduler:pause:global')
+      const rlKey = `ratelimit:admin-minute:intraday-check:${new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 13)}`
+      fx.setKvKeyFailCount(rlKey, Number.POSITIVE_INFINITY)
+
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200, 'Unpaused + broken rate-limit key MUST NOT deadlock on snapshot_paused')
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 })
+      assert.equal(fx.pg.rows.get(fx.tradeDate)?.paused_at, null, 'stale paused_at MUST be cleared')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 37C: Unpaused + broken today holiday key (holiday:2026-09-14) while scheduler:pause:global is readable & null -> 1 sell, 0 buy!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.f.kvs.set('scheduler:pause:global', 'operator_pause')
+      await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.ok(fx.pg.rows.get(fx.tradeDate)?.paused_at)
+
+      fx.f.kvs.delete('scheduler:pause:global')
+      fx.setKvKeyFailCount(`holiday:${fx.tradeDate}`, Number.POSITIVE_INFINITY)
+
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 200, 'Unpaused + broken today holiday key MUST sell 1 and clear pause')
+      assert.deepEqual(fx.orderCounts(), { sells: 1, buys: 0 })
+      assert.equal(fx.pg.rows.get(fx.tradeDate)?.paused_at, null)
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 37D: Pause switch itself unreadable -> MUST stay fail-closed (500 snapshot_paused, 0 sell, 0 buy, paused_at retained)!
+  {
+    const fx = buildKvOutageFixture({ quoteMode: 'stop_loss_and_buy', nowIso: '2026-09-14T02:00:00Z' })
+    fx.enableClock()
+    try {
+      await seedPendingBuy2317(fx.f.env, fx.tradeDate, fx.prevDate)
+      await capturePaperKvOutageSnapshotIfEligible(fx.f.env, { today: fx.tradeDate, tradingDayConfirmed: true })
+      fx.f.kvs.set('scheduler:pause:global', 'operator_pause')
+      await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.ok(fx.pg.rows.get(fx.tradeDate)?.paused_at)
+
+      // Pause switch itself fails to read -> MUST remain fail-closed!
+      fx.setKvKeyFailCount('scheduler:pause:global', Number.POSITIVE_INFINITY)
+      const res = await app.fetch(makeTriggerRequest('intraday-check'), fx.f.env as any, dummyExecCtx)
+      assert.equal(res.status, 500, 'Unreadable pause switch with recorded paused_at MUST fail closed (500)')
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+      assert.ok(fx.pg.rows.get(fx.tradeDate)?.paused_at, 'paused_at MUST remain set when pause switch is unreadable')
     } finally {
       fx.cleanup()
     }

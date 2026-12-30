@@ -342,7 +342,7 @@ class TestP4PaperBatch1CoverageAndGuardsOffline(unittest.TestCase):
         errs_dir = validate_batch1_dual_sql_pair(mut_dir, self.schemas)
         self.assertTrue(any("order_by_mismatch" in e for e in errs_dir), errs_dir)
 
-        cron_spec = self.catalog["paper:read:8034e4181737e499"]
+        cron_spec = self.catalog["paper:read:1b1b87f29a827a27"]
         mut_where = PaperBatch1DualSql(
             **{**cron_spec.__dict__, "pg_sql": cron_spec.pg_sql.replace("AND side = 'buy'", "")}
         )

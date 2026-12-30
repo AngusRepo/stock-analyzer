@@ -326,11 +326,18 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
 
     const isExitCapableTask = KV_OUTAGE_EXIT_CAPABLE_TASKS.has(task)
     const degradedKvGateReasons: string[] = []
+    let exitEntryKv: KVNamespace = c.env.KV
+    let exitKvTrip: ((reason: string) => void) | null = null
     if (isExitCapableTask) {
+      const { createRoundBoundedExitKv } = await import('../lib/paperKvOutageSnapshot')
+      const bounded = createRoundBoundedExitKv(c.env.KV)
+      exitEntryKv = bounded.kv
+      exitKvTrip = bounded.trip
+      schedulerContext.roundKvBudget = bounded.budget
       let rlCount = 0
       let rlReadOk = false
       try {
-        rlCount = parseInt((await c.env.KV.get(rlKey)) ?? '0', 10)
+        rlCount = parseInt((await exitEntryKv.get(rlKey)) ?? '0', 10)
         rlReadOk = true
       } catch {
         degradedKvGateReasons.push('rate_limit_kv_read_unreadable_bypassed')
@@ -343,7 +350,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           return c.json({ success: false, error: summary, ticket_id: schedulerTicketId }, 429)
         }
         try {
-          await c.env.KV.put(rlKey, String(rlCount + 1), { expirationTtl: 3600 })
+          await exitEntryKv.put(rlKey, String(rlCount + 1), { expirationTtl: 3600 })
         } catch {
           degradedKvGateReasons.push('rate_limit_kv_write_unreadable_bypassed')
           schedulerContext.entryCheckKvDegraded = true
@@ -391,7 +398,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     if (!c.req.query('force')) {
       let decision: Awaited<ReturnType<typeof shouldRunScheduledTask>> | null = null
       try {
-        decision = await shouldRunScheduledTask({ task, kv: c.env.KV, nowTw, checkAdHocClosure: true, alertEnv: c.env })
+        decision = await shouldRunScheduledTask({ task, kv: isExitCapableTask ? exitEntryKv : c.env.KV, nowTw, checkAdHocClosure: true, alertEnv: c.env })
       } catch (policyErr) {
         if (!isExitCapableTask) throw policyErr
         // Weekend check needs zero KV and MUST still skip even during total KV outage.
@@ -409,11 +416,36 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
             message: `${task} ${summary}`,
           })
         }
-        // Exit-capable task with unreadable KV: global pause switch (scheduler:pause:global) and/or
-        // KV holiday calendar are unreadable; mark entryCheckKvDegraded=true so downstream
-        // resolvePaperExitRuntime NEVER returns mode:'normal' and strictly requires today's valid
-        // Cloud SQL snapshot (sell-only, 0 buys) or fails closed (500, 0 buys, 0 sells).
-        degradedKvGateReasons.push('scheduler_policy_kv_unreadable_pause_switch_unknown')
+        // CR r4 Required #4: Distinguish "holiday key failed while pause switch IS readable & NOT paused"
+        // from "pause switch itself is unreadable" (fail-closed if unreadable or paused!).
+        const { kvGetTextWithRetry, recordPaperKvOutageSnapshotPause } = await import('../lib/paperKvOutageSnapshot')
+        const pauseProbe = await kvGetTextWithRetry(exitEntryKv, 'scheduler:pause:global', { attempts: 1, delayMs: 0 })
+        if (pauseProbe.ok && pauseProbe.value !== null) {
+          const pauseReason = `global_pause:${String(pauseProbe.value || 'paused').slice(0, 120)}`
+          await recordPaperKvOutageSnapshotPause(c.env, twDateForEntry, pauseReason)
+          const summary = `skipped by scheduler policy: ${pauseReason}`
+          await updateTicket('skipped', 'scheduler_http', summary)
+          await logSchedulerResult(exitEntryKv, task, { status: 'skipped', summary, duration_ms: 0, run_date: receiptRunDate() }).catch(() => {})
+          return c.json({
+            success: true,
+            skipped: true,
+            task,
+            tw_date: twDateForEntry,
+            policy: 'trading_day',
+            reason: pauseReason,
+            message: `${task} ${summary}`,
+          })
+        }
+        if (pauseProbe.ok && pauseProbe.value === null) {
+          // Pause switch is explicitly readable and NOT paused; a non-pause key (e.g. holiday) failed.
+          schedulerContext.entryConfirmedNotPaused = true
+          clearSnapshotPauseAfterRunDate = twDateForEntry
+          degradedKvGateReasons.push('scheduler_policy_holiday_kv_unreadable_not_paused')
+        } else {
+          // Pause switch itself is unreadable -> fail-closed against any recorded snapshot pause!
+          degradedKvGateReasons.push('scheduler_policy_kv_unreadable_pause_switch_unknown')
+          exitKvTrip?.('scheduler_policy_pause_unreadable')
+        }
         schedulerContext.policyReason = 'kv_outage_degraded_exit_fallback'
         schedulerContext.tradingDayConfirmed = false
         schedulerContext.entryCheckKvDegraded = true
@@ -430,7 +462,8 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           }
           const summary = `skipped by scheduler policy: ${decision.reason}`
           await updateTicket('skipped', 'scheduler_http', summary)
-          await logSchedulerResult(c.env.KV, task, { status: 'skipped', summary, duration_ms: 0, run_date: receiptRunDate() })
+          await logSchedulerResult(isExitCapableTask ? exitEntryKv : c.env.KV, task, { status: 'skipped', summary, duration_ms: 0, run_date: receiptRunDate() })
+            .catch((logErr) => { if (!isExitCapableTask) throw logErr; console.warn('[admin-trigger] skipped log failed (non-fatal):', logErr) })
           return c.json({
             success: true,
             skipped: true,
@@ -442,6 +475,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           })
         }
         if (isExitCapableTask) {
+          schedulerContext.entryConfirmedNotPaused = true
           clearSnapshotPauseAfterRunDate = decision.twDate
         }
         if (decision.policy.holidayGated) {
@@ -722,14 +756,20 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       const status = classifySchedulerSummary(summary)
       const maintenanceOwned = task === 'audit-json-retention' && /\bmaintenance_owner=durable_queue\b/.test(summary)
       const ownerKept = !maintenanceOwned && await settleTicket(schedulerHttpResultTicketStatus(task, status), summary)
-      if (!maintenanceOwned && !ownerKept && !await finLabOwnsRunLog(c.env, task, requestedRunDate, summary)) await logSchedulerResult(c.env.KV, task, {
-        status,
-        summary: logSummary,
-        duration_ms: Date.now() - t0,
-        run_id: finLabRunLogId(task, summary) ?? syncRunId,
-        run_date: receiptRunDate(),
-        strict: task === 'data-domain-shadow-backfill-next',
-      })
+      if (!maintenanceOwned && !ownerKept && !await finLabOwnsRunLog(c.env, task, requestedRunDate, summary)) {
+        const logKv = isExitCapableTask ? exitEntryKv : c.env.KV
+        await logSchedulerResult(logKv, task, {
+          status,
+          summary: logSummary,
+          duration_ms: Date.now() - t0,
+          run_id: finLabRunLogId(task, summary) ?? syncRunId,
+          run_date: receiptRunDate(),
+          strict: task === 'data-domain-shadow-backfill-next',
+        }).catch((logErr) => {
+          if (!isExitCapableTask) throw logErr
+          console.warn(`[admin-trigger] ${task} post-run scheduler log failed (non-fatal):`, logErr)
+        })
+      }
       return c.json({
         success: task === 'audit-json-retention' ? status !== 'error' : true,
         message: maintenanceOwned ? `${task} queued; completion pending` : task === 'audit-json-retention' ? `${task} status=${status}` : `${task} 執行成功`,
@@ -749,7 +789,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         ? (c.req.query('mode')?.trim().toLowerCase() === 'weekly' ? 'weekly' : 'daily')
         : undefined
       await logSchedulerResult(
-        c.env.KV,
+        isExitCapableTask ? exitEntryKv : c.env.KV,
         task,
         {
           status: 'error',

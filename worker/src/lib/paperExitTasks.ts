@@ -1368,6 +1368,8 @@ export async function runEODExit(
     tradingDayConfirmed?: boolean
     entryCheckKvDegraded?: boolean
     entryCheckKvDegradedReasons?: readonly string[]
+    entryConfirmedNotPaused?: boolean
+    roundKvBudget?: import('./paperKvOutageSnapshot').RoundKvTimeoutBudget
     executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
   },
 ): Promise<void> {
@@ -1381,6 +1383,8 @@ export async function runEODExit(
       tradingDayConfirmed: options?.tradingDayConfirmed === true,
       entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
       entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
+      entryConfirmedNotPaused: options?.entryConfirmedNotPaused === true,
+      roundKvBudget: options?.roundKvBudget,
     })
   } catch (err) {
     if (!(err instanceof KvOutageSnapshotUnavailableError)) {
@@ -1801,6 +1805,8 @@ export async function pollIntradayStopLoss(
     tradingDayConfirmed?: boolean
     entryCheckKvDegraded?: boolean
     entryCheckKvDegradedReasons?: readonly string[]
+    entryConfirmedNotPaused?: boolean
+    roundKvBudget?: import('./paperKvOutageSnapshot').RoundKvTimeoutBudget
     preResolvedRuntime?: PaperKvOutageRuntime
     skipSnapshotCapture?: boolean
     executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
@@ -1818,6 +1824,8 @@ export async function pollIntradayStopLoss(
         tradingDayConfirmed: options?.tradingDayConfirmed === true,
         entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
         entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
+        entryConfirmedNotPaused: options?.entryConfirmedNotPaused === true,
+        roundKvBudget: options?.roundKvBudget,
         skipSnapshotCapture: options?.skipSnapshotCapture === true,
       })
     } catch (err) {
@@ -2099,7 +2107,7 @@ export async function pollIntradayStopLoss(
   const intradayDeRiskSymbols = intradayRiskEval.deRiskSymbols
 
   await Promise.allSettled(
-    [...quoteMap].map(([symbol, quote]) => putIntradayPrice(env.KV, symbol, quote.last, undefined, {
+    [...quoteMap].map(([symbol, quote]) => putIntradayPrice(exitEnv.KV, symbol, quote.last, undefined, {
       source: quote.source ?? 'shioaji',
       quoteTime: quote.quoteTime ?? null,
       referencePrice: quote.referencePrice,
@@ -2940,8 +2948,12 @@ export const PAPER_EXIT_SUPERSEDE_PENDING_BY_RESOLUTION_PG_SQL = `UPDATE paper.p
 export const PAPER_EXIT_DAYTRADE_POSITIONS_PG_SQL =
   'SELECT * FROM paper.paper_positions WHERE account_id = $1 AND shares > 0 AND entry_date = $2'
 
+// Card #965 (CR r4 Required #1): PG sell position DELETE/UPDATE statements enforce `AND shares = $N`.
+// Every PG sell transaction MUST check `rowCount === 1` on the position mutation; if `rowCount !== 1`,
+// ROLLBACK immediately and execute ZERO `paper.paper_orders` / `paper.paper_settlements` INSERTs
+// (PG atomic equivalent of SQLite's `CASE WHEN changes() = 1 THEN ? ELSE NULL END` batch abort).
 export const PAPER_EXIT_DELETE_POSITION_PG_SQL =
-  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2 AND shares = $3'
 
 export const PAPER_EXIT_INSERT_DAYTRADE_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
@@ -2983,7 +2995,7 @@ export const PAPER_EXIT_UPDATE_POSITION_EOD_TP1_PG_SQL = `UPDATE paper.paper_pos
       trailing_stop = CASE WHEN $2 > COALESCE(trailing_stop, 0) THEN $3 ELSE trailing_stop END,
       trade_lifecycle_json = COALESCE($4, trade_lifecycle_json),
       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-  WHERE account_id = $5 AND symbol = $6`
+  WHERE account_id = $5 AND symbol = $6 AND shares = $7`
 
 export const PAPER_EXIT_INSERT_EOD_TP1_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
@@ -3007,7 +3019,7 @@ export const PAPER_EXIT_UPDATE_POSITION_INTRADAY_PARTIAL_PG_SQL = `UPDATE paper.
       trailing_stop = CASE WHEN $3 > COALESCE(trailing_stop, 0) THEN $4 ELSE trailing_stop END,
       trade_lifecycle_json = COALESCE($5, trade_lifecycle_json),
       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-  WHERE account_id = $6 AND symbol = $7`
+  WHERE account_id = $6 AND symbol = $7 AND shares = $8`
 
 export const PAPER_EXIT_INSERT_INTRADAY_EXIT_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)

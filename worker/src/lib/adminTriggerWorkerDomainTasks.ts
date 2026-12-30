@@ -855,10 +855,13 @@ export function buildAdminWorkerDomainTaskMap(
       const open = h >= 9 && (h < 13 || (h === 13 && m <= 30))
       if (!open && !c.req.query('force')) return Promise.resolve('SKIPPED: 非台股盤中時段，請加 force=1')
       // board#236 PR-B: non-blocking intraday gateway keep-warm (< 15m interval, KV-throttled to 9m).
-      const keepWarm = import('./executionGatewayKeepWarm')
-        .then(({ maybeKeepWarmExecutionGateway }) => maybeKeepWarmExecutionGateway(c.env, { phase: 'intraday' }))
-        .catch(() => {})
-      try { c.executionCtx.waitUntil(keepWarm) } catch { /* non-Workers test context */ }
+      // Skip KV-backed keep-warm when entry already detected degraded/hung KV so waitUntil never stalls.
+      if (!schedulerContext.entryCheckKvDegraded) {
+        const keepWarm = import('./executionGatewayKeepWarm')
+          .then(({ maybeKeepWarmExecutionGateway }) => maybeKeepWarmExecutionGateway(c.env, { phase: 'intraday' }))
+          .catch(() => {})
+        try { c.executionCtx.waitUntil(keepWarm) } catch { /* non-Workers test context */ }
+      }
       return deps.runIntradayCheck()
     },
     'eod-exit': () => {
@@ -911,7 +914,7 @@ export function buildAdminWorkerDomainTaskMap(
           duration_ms: 0,
           run_date: runDate,
           strict: false,
-        }).catch((err) => console.warn('[admin-trigger] intraday-rescore start log failed (non-fatal):', err))
+        }).catch((err) => console.warn('[admin-trigger] intraday-rescore start log error - non-fatal:', err))
       }
       try {
         let executionCtx: { waitUntil: (promise: Promise<unknown>) => void } | null = null
@@ -920,6 +923,8 @@ export function buildAdminWorkerDomainTaskMap(
           tradingDayConfirmed: schedulerContext.tradingDayConfirmed === true,
           entryCheckKvDegraded: schedulerContext.entryCheckKvDegraded === true,
           entryCheckKvDegradedReasons: schedulerContext.entryCheckKvDegradedReasons,
+          entryConfirmedNotPaused: schedulerContext.entryConfirmedNotPaused === true,
+          roundKvBudget: schedulerContext.roundKvBudget,
           executionCtx,
         })
         if (slotTask) {
@@ -929,7 +934,7 @@ export function buildAdminWorkerDomainTaskMap(
             duration_ms: Date.now() - startedAt,
             run_date: runDate,
             strict: false,
-          }).catch((err) => console.warn('[admin-trigger] intraday-rescore completion log failed (non-fatal):', err))
+          }).catch((err) => console.warn('[admin-trigger] intraday-rescore completion log error - non-fatal:', err))
         }
         return summary
       } catch (error) {
@@ -941,7 +946,7 @@ export function buildAdminWorkerDomainTaskMap(
             run_date: runDate,
             error: String(error),
             strict: false,
-          }).catch((err) => console.warn('[admin-trigger] intraday-rescore error log failed (non-fatal):', err))
+          }).catch((err) => console.warn('[admin-trigger] intraday-rescore error log error - non-fatal:', err))
         }
         throw error
       }

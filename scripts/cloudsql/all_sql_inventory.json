@@ -36369,9 +36369,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "market:read:7db22adcc88f9252",
+      "statement_key": "market:read:8634bdad7d4ced48",
       "file": "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
-      "function": "failed",
+      "function": "deferStrategyLearningFinalizer",
       "runtime": "worker",
       "domain": "market",
       "domains": [
@@ -49440,9 +49440,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:1d34b7cde58a1c6b",
+      "statement_key": "ops:read:0e75c493b2c587b4",
       "file": "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
-      "function": "enqueuePostScreenerPipelineContinuation",
+      "function": "deferStrategyLearningFinalizer",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -49451,9 +49451,7 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "canonical_run_heads",
-        "pipeline_runs",
-        "screener_funnel_runs"
+        "data_domain_cutovers"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -49464,31 +49462,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:32b937d1df1a64a3",
+      "statement_key": "ops:read:83216c83b93b4ba3",
       "file": "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
-      "function": "failed",
-      "runtime": "worker",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "read",
-      "verb": "SELECT",
-      "tables": [
-        "storage_capacity_daily"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": null,
-      "lock_rationale": null
-    },
-    {
-      "statement_key": "ops:read:b1330be330d01eb5",
-      "file": "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
-      "function": "failed",
+      "function": "deferStrategyLearningFinalizer",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -49508,9 +49484,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "ops:read:bb0dc99ad2229c3e",
+      "statement_key": "ops:read:95b245e5769fb5c9",
       "file": "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
-      "function": "failed",
+      "function": "deferStrategyLearningFinalizer",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -49519,7 +49495,31 @@
       "direction": "read",
       "verb": "SELECT",
       "tables": [
-        "data_domain_cutovers"
+        "storage_capacity_daily"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:1d34b7cde58a1c6b",
+      "file": "worker/src/lib/adminTriggerWorkerDomainTasks.ts",
+      "function": "enqueuePostScreenerPipelineContinuation",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_run_heads",
+        "pipeline_runs",
+        "screener_funnel_runs"
       ],
       "dynamic": false,
       "machine_translatable": "yes",

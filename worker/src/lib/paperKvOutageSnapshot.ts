@@ -81,6 +81,36 @@ export const SNAPSHOT_PG_STATEMENT_TIMEOUT_MS = 5_200
 export const SNAPSHOT_PG_TOTAL_TIMEOUT_MS = 6_000
 const DEFAULT_KV_RETRY_ATTEMPTS = 2
 const DEFAULT_KV_RETRY_DELAY_MS = 25
+export const DEFAULT_KV_CALL_TIMEOUT_MS = 1_500
+export const DEFAULT_KV_ROUND_BUDGET_MS = 3_000
+
+const KV_TIMEOUT_GLOBAL_CONFIG_SYMBOL = Symbol.for('stockvision.paper.kv_timeout_config.v1')
+const KV_ROUND_BUDGET_SYMBOL = Symbol.for('stockvision.paper.kv_round_budget.v1')
+
+export class KvTimeoutError extends Error {
+  readonly isKvTimeout = true as const
+  readonly timeoutMs: number
+  constructor(detail: string, timeoutMs = 0) {
+    super(`kv_timeout:${detail}`)
+    this.name = 'KvTimeoutError'
+    this.timeoutMs = timeoutMs
+  }
+}
+
+export function isKvTimeoutError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object'
+    && ((err as { isKvTimeout?: unknown }).isKvTimeout === true || (err as { name?: unknown }).name === 'KvTimeoutError'),
+  )
+}
+
+export interface RoundKvTimeoutBudget {
+  callTimeoutMs: number
+  roundBudgetMs: number
+  spentWaitMs: number
+  tripped: boolean
+  tripReason: string | null
+}
 
 // ─── Static PostgreSQL 16 Statements (Cloud SQL `paper` schema only, single-row PK) ───
 
@@ -434,8 +464,6 @@ const NO_PG_ALERT_DEDUP_TTL_SECONDS = 1800
 const NO_PG_ALERT_DEDUP_TTL_MS = NO_PG_ALERT_DEDUP_TTL_SECONDS * 1000
 const NO_PG_ALERT_CACHE_ORIGIN = 'https://paper-kv-outage-alert.internal'
 
-const _daytradeCorruptAlertedByDate = new Set<string>()
-const _p9MissingAlertedByDate = new Set<string>()
 const _adminTriggerDegradedAlertedByKey = new Set<string>()
 const _noPgAlertSentAtMsByKey = new Map<string, number>()
 const _noPgIncidentActiveByDate = new Set<string>()
@@ -446,30 +474,201 @@ let _alertDedupCacheOverrideForTests: Cache | null | undefined = undefined
 let _kvRetryConfig = {
   attempts: DEFAULT_KV_RETRY_ATTEMPTS,
   delayMs: DEFAULT_KV_RETRY_DELAY_MS,
+  callTimeoutMs: DEFAULT_KV_CALL_TIMEOUT_MS,
+  roundBudgetMs: DEFAULT_KV_ROUND_BUDGET_MS,
 }
+
+function syncGlobalKvTimeoutConfig(): void {
+  ;(globalThis as Record<PropertyKey, unknown>)[KV_TIMEOUT_GLOBAL_CONFIG_SYMBOL] = {
+    callTimeoutMs: _kvRetryConfig.callTimeoutMs,
+    roundBudgetMs: _kvRetryConfig.roundBudgetMs,
+  }
+}
+syncGlobalKvTimeoutConfig()
 
 let _snapshotPgTotalTimeoutMs = SNAPSHOT_PG_TOTAL_TIMEOUT_MS
 
 export function resetPaperKvOutageSnapshotStateForTests(): void {
-  _daytradeCorruptAlertedByDate.clear()
-  _p9MissingAlertedByDate.clear()
   _adminTriggerDegradedAlertedByKey.clear()
   _noPgAlertSentAtMsByKey.clear()
   _noPgIncidentActiveByDate.clear()
   _missingRoutingAlertedByKey.clear()
   _alertDedupCacheOverrideForTests = undefined
   _snapshotPgTotalTimeoutMs = SNAPSHOT_PG_TOTAL_TIMEOUT_MS
+  _kvRetryConfig = {
+    attempts: DEFAULT_KV_RETRY_ATTEMPTS,
+    delayMs: DEFAULT_KV_RETRY_DELAY_MS,
+    callTimeoutMs: DEFAULT_KV_CALL_TIMEOUT_MS,
+    roundBudgetMs: DEFAULT_KV_ROUND_BUDGET_MS,
+  }
+  syncGlobalKvTimeoutConfig()
 }
 
 export function setAlertDedupCacheForTests(cache: Cache | null | undefined): void {
   _alertDedupCacheOverrideForTests = cache
 }
 
-export function setKvOutageRetryConfigForTests(opts: { attempts?: number; delayMs?: number }): void {
+export function setKvOutageRetryConfigForTests(opts: {
+  attempts?: number
+  delayMs?: number
+  callTimeoutMs?: number
+  roundBudgetMs?: number
+}): void {
   _kvRetryConfig = {
     attempts: Math.max(1, Math.floor(opts.attempts ?? DEFAULT_KV_RETRY_ATTEMPTS)),
     delayMs: Math.max(0, Math.floor(opts.delayMs ?? DEFAULT_KV_RETRY_DELAY_MS)),
+    callTimeoutMs: Math.max(1, Math.floor(opts.callTimeoutMs ?? DEFAULT_KV_CALL_TIMEOUT_MS)),
+    roundBudgetMs: Math.max(1, Math.floor(opts.roundBudgetMs ?? DEFAULT_KV_ROUND_BUDGET_MS)),
   }
+  syncGlobalKvTimeoutConfig()
+}
+
+export function getRoundKvTimeoutBudget(target: unknown): RoundKvTimeoutBudget | null {
+  if (!target || typeof target !== 'object') return null
+  const direct = (target as Record<PropertyKey, unknown>)[KV_ROUND_BUDGET_SYMBOL] as RoundKvTimeoutBudget | undefined
+  if (direct) return direct
+  const maybeKv = (target as { KV?: unknown }).KV
+  if (maybeKv && typeof maybeKv === 'object') {
+    const viaKv = (maybeKv as Record<PropertyKey, unknown>)[KV_ROUND_BUDGET_SYMBOL] as RoundKvTimeoutBudget | undefined
+    if (viaKv) return viaKv
+  }
+  return null
+}
+
+async function runKvOpWithTimeout<T>(
+  op: () => Promise<T>,
+  label: string,
+  options?: { timeoutMs?: number; budget?: RoundKvTimeoutBudget | null },
+): Promise<T> {
+  const budget = options?.budget ?? null
+  if (budget?.tripped) {
+    throw new KvTimeoutError(`short_circuited:${label}:${budget.tripReason ?? 'budget_exhausted'}`, 0)
+  }
+  const baseTimeoutMs = Math.max(1, Math.floor(options?.timeoutMs ?? budget?.callTimeoutMs ?? _kvRetryConfig.callTimeoutMs))
+  let effectiveTimeoutMs = baseTimeoutMs
+  if (budget) {
+    const remaining = Math.floor(budget.roundBudgetMs - budget.spentWaitMs)
+    if (remaining <= 0) {
+      budget.tripped = true
+      budget.tripReason = budget.tripReason ?? `budget_exhausted:${label}`
+      throw new KvTimeoutError(`budget_exhausted:${label}`, 0)
+    }
+    effectiveTimeoutMs = Math.max(1, Math.min(baseTimeoutMs, remaining))
+  }
+  const t0 = Date.now()
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      op(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new KvTimeoutError(`${label}:${effectiveTimeoutMs}ms`, effectiveTimeoutMs)), effectiveTimeoutMs)
+      }),
+    ])
+  } catch (err) {
+    if (budget) {
+      const elapsed = Math.max(0, Date.now() - t0)
+      budget.spentWaitMs += elapsed
+      if (budget.spentWaitMs >= budget.roundBudgetMs) {
+        budget.tripped = true
+        budget.tripReason = budget.tripReason ?? (isKvTimeoutError(err) ? `timeout:${label}` : `slow_error:${label}`)
+      }
+    }
+    throw err
+  } finally {
+    if (timer != null) clearTimeout(timer)
+  }
+}
+
+export function createRoundBoundedExitKv(
+  underlyingKv: KVNamespace | null | undefined,
+  options?: { callTimeoutMs?: number; roundBudgetMs?: number; budget?: RoundKvTimeoutBudget },
+): {
+  kv: KVNamespace
+  budget: RoundKvTimeoutBudget
+  trip: (reason: string) => void
+} {
+  const existingBudget = options?.budget ?? getRoundKvTimeoutBudget(underlyingKv)
+  const budget: RoundKvTimeoutBudget = existingBudget ?? {
+    callTimeoutMs: Math.max(1, Math.floor(options?.callTimeoutMs ?? _kvRetryConfig.callTimeoutMs)),
+    roundBudgetMs: Math.max(1, Math.floor(options?.roundBudgetMs ?? _kvRetryConfig.roundBudgetMs)),
+    spentWaitMs: 0,
+    tripped: false,
+    tripReason: null,
+  }
+  const trip = (reason: string) => {
+    budget.tripped = true
+    if (!budget.tripReason) budget.tripReason = reason
+  }
+  const wrapped = {
+    get: async (key: string, type?: unknown): Promise<unknown> => {
+      if (!underlyingKv || typeof underlyingKv.get !== 'function') {
+        throw new Error(`kv_binding_missing:${key}`)
+      }
+      return await runKvOpWithTimeout(
+        () => (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type),
+        `get:${key}`,
+        { budget },
+      )
+    },
+    put: async (key: string, value: string | ArrayBuffer | ArrayBufferView | ReadableStream, opts?: Parameters<KVNamespace['put']>[2]) => {
+      if (!underlyingKv || typeof underlyingKv.put !== 'function') {
+        throw new Error(`kv_binding_missing:${key}`)
+      }
+      return await runKvOpWithTimeout(
+        () => underlyingKv.put(key, value as any, opts),
+        `put:${key}`,
+        { budget },
+      )
+    },
+    delete: async (key: string) => {
+      if (!underlyingKv || typeof underlyingKv.delete !== 'function') {
+        throw new Error(`kv_binding_missing:${key}`)
+      }
+      return await runKvOpWithTimeout(
+        () => underlyingKv.delete(key),
+        `delete:${key}`,
+        { budget },
+      )
+    },
+    list: async (opts?: Parameters<KVNamespace['list']>[0]) => {
+      if (!underlyingKv || typeof underlyingKv.list !== 'function') {
+        throw new Error('kv_binding_missing:list')
+      }
+      return await runKvOpWithTimeout(
+        () => underlyingKv.list(opts),
+        'list',
+        { budget },
+      )
+    },
+    getWithMetadata: async (key: string, type?: unknown) => {
+      const rawWithMeta = underlyingKv as unknown as { getWithMetadata?: (k: string, t?: unknown) => Promise<unknown> } | undefined
+      if (rawWithMeta && typeof rawWithMeta.getWithMetadata === 'function') {
+        return await runKvOpWithTimeout(
+          () => rawWithMeta.getWithMetadata!(key, type),
+          `getWithMetadata:${key}`,
+          { budget },
+        )
+      }
+      return { value: await wrapped.get(key, type), metadata: null, cacheStatus: null }
+    },
+  } as unknown as KVNamespace
+  Object.defineProperty(wrapped, KV_ROUND_BUDGET_SYMBOL, {
+    value: budget,
+    enumerable: false,
+    configurable: true,
+  })
+  return { kv: wrapped, budget, trip }
+}
+
+export function attachRoundKvTimeoutBudget<T extends Bindings>(env: T, budget: RoundKvTimeoutBudget): T {
+  const { kv } = createRoundBoundedExitKv(env.KV, { budget })
+  const cloned = Object.assign(Object.create(Object.getPrototypeOf(env)), env, { KV: kv }) as T
+  Object.defineProperty(cloned, KV_ROUND_BUDGET_SYMBOL, {
+    value: budget,
+    enumerable: false,
+    configurable: true,
+  })
+  return cloned
 }
 
 export function setSnapshotPgTimeoutForTests(totalTimeoutMs?: number): void {
@@ -669,20 +868,35 @@ function sleepMs(ms: number): Promise<void> {
 export async function kvGetTextWithRetry(
   kv: KVNamespace | null | undefined,
   key: string,
-  options?: { attempts?: number; delayMs?: number },
+  options?: { attempts?: number; delayMs?: number; timeoutMs?: number; budget?: RoundKvTimeoutBudget | null },
 ): Promise<{ ok: true; value: string | null } | { ok: false; error: unknown }> {
   if (!kv || typeof kv.get !== 'function') {
     return { ok: false, error: new Error('kv_binding_missing') }
   }
   const attempts = Math.max(1, options?.attempts ?? _kvRetryConfig.attempts)
   const delayMs = Math.max(0, options?.delayMs ?? _kvRetryConfig.delayMs)
+  const budget = options?.budget !== undefined ? options.budget : getRoundKvTimeoutBudget(kv)
   let lastError: unknown = null
   for (let i = 0; i < attempts; i += 1) {
+    if (budget?.tripped) {
+      return { ok: false, error: new KvTimeoutError(`short_circuited:get:${key}`, 0) }
+    }
     try {
-      const value = await kv.get(key, 'text')
+      // If `kv` is already wrapped with `createRoundBoundedExitKv`, avoid double-counting budget!
+      const alreadyWrapped = getRoundKvTimeoutBudget(kv) != null && options?.budget === undefined && options?.timeoutMs === undefined
+      const value = alreadyWrapped
+        ? await kv.get(key, 'text')
+        : await runKvOpWithTimeout(() => kv.get(key, 'text'), `get:${key}`, {
+          timeoutMs: options?.timeoutMs,
+          budget,
+        })
       return { ok: true, value: value == null ? null : String(value) }
     } catch (error) {
       lastError = error
+      // Never stack another hung retry after a KV timeout or tripped round budget.
+      if (isKvTimeoutError(error) || budget?.tripped) {
+        break
+      }
       if (i + 1 < attempts) await sleepMs(delayMs)
     }
   }
@@ -692,20 +906,34 @@ export async function kvGetTextWithRetry(
 export async function kvGetJsonWithRetry<T = unknown>(
   kv: KVNamespace | null | undefined,
   key: string,
-  options?: { attempts?: number; delayMs?: number },
+  options?: { attempts?: number; delayMs?: number; timeoutMs?: number; budget?: RoundKvTimeoutBudget | null },
 ): Promise<{ ok: true; value: T | null } | { ok: false; error: unknown }> {
   if (!kv || typeof kv.get !== 'function') {
     return { ok: false, error: new Error('kv_binding_missing') }
   }
   const attempts = Math.max(1, options?.attempts ?? _kvRetryConfig.attempts)
   const delayMs = Math.max(0, options?.delayMs ?? _kvRetryConfig.delayMs)
+  const budget = options?.budget !== undefined ? options.budget : getRoundKvTimeoutBudget(kv)
   let lastError: unknown = null
   for (let i = 0; i < attempts; i += 1) {
+    if (budget?.tripped) {
+      return { ok: false, error: new KvTimeoutError(`short_circuited:get:${key}`, 0) }
+    }
     try {
-      const value = await kv.get(key, 'json') as T | null
+      const alreadyWrapped = getRoundKvTimeoutBudget(kv) != null && options?.budget === undefined && options?.timeoutMs === undefined
+      const value = alreadyWrapped
+        ? await kv.get(key, 'json') as T | null
+        : await runKvOpWithTimeout(() => kv.get(key, 'json') as Promise<T | null>, `get:${key}`, {
+          timeoutMs: options?.timeoutMs,
+          budget,
+        })
       return { ok: true, value: value ?? null }
     } catch (error) {
       lastError = error
+      // Never stack another hung retry after a KV timeout or tripped round budget.
+      if (isKvTimeoutError(error) || budget?.tripped) {
+        break
+      }
       if (i + 1 < attempts) await sleepMs(delayMs)
     }
   }
@@ -778,8 +1006,10 @@ async function emitNoPgDedupedAlert(args: {
   kind: OutageAlertKind
   reasonBucket: string
   message: string
+  trackIncident?: boolean
   deliver: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
 }): Promise<{ sent: boolean; deduped: boolean; reverted: boolean; direct: boolean }> {
+  const trackIncident = args.trackIncident !== false
   const nowMs = paperExecutionNow()
   const memKey = `${args.tradeDate}:${args.kind}:${args.reasonBucket}`
   const prevSentMs = _noPgAlertSentAtMsByKey.get(memKey)
@@ -802,16 +1032,18 @@ async function emitNoPgDedupedAlert(args: {
         await cache.put(req, new Response('1', {
           headers: { 'Cache-Control': `max-age=${NO_PG_ALERT_DEDUP_TTL_SECONDS}` },
         })).catch(() => {})
-        if (args.kind !== 'recovered') {
-          _noPgIncidentActiveByDate.add(args.tradeDate)
-          await cache.put(
-            buildNoPgIncidentCacheRequest(args.tradeDate),
-            new Response('1', { headers: { 'Cache-Control': 'max-age=86400' } }),
-          ).catch(() => {})
-        } else {
-          _noPgIncidentActiveByDate.delete(args.tradeDate)
-          if (typeof cache.delete === 'function') {
-            await cache.delete(buildNoPgIncidentCacheRequest(args.tradeDate)).catch(() => {})
+        if (trackIncident) {
+          if (args.kind !== 'recovered') {
+            _noPgIncidentActiveByDate.add(args.tradeDate)
+            await cache.put(
+              buildNoPgIncidentCacheRequest(args.tradeDate),
+              new Response('1', { headers: { 'Cache-Control': 'max-age=86400' } }),
+            ).catch(() => {})
+          } else {
+            _noPgIncidentActiveByDate.delete(args.tradeDate)
+            if (typeof cache.delete === 'function') {
+              await cache.delete(buildNoPgIncidentCacheRequest(args.tradeDate)).catch(() => {})
+            }
           }
         }
       }
@@ -833,10 +1065,12 @@ async function emitNoPgDedupedAlert(args: {
   const delivered = await args.deliver(args.env, args.message)
   if (delivered) {
     _noPgAlertSentAtMsByKey.set(memKey, nowMs)
-    if (args.kind !== 'recovered') {
-      _noPgIncidentActiveByDate.add(args.tradeDate)
-    } else {
-      _noPgIncidentActiveByDate.delete(args.tradeDate)
+    if (trackIncident) {
+      if (args.kind !== 'recovered') {
+        _noPgIncidentActiveByDate.add(args.tradeDate)
+      } else {
+        _noPgIncidentActiveByDate.delete(args.tradeDate)
+      }
     }
   }
   return { sent: delivered, deduped: false, reverted: false, direct: false }
@@ -977,29 +1211,50 @@ function parseDaytradeEligibleList(raw: string | null | undefined): {
 export async function emitDaytradeEligibleCorruptAlert(
   env: { DISCORD_WEBHOOK_URL?: string } | null | undefined,
   tradeDate: string,
-  symbol: string,
-): Promise<void> {
-  const key = `${tradeDate}:${symbol}`
-  if (_daytradeCorruptAlertedByDate.has(key)) return
-  _daytradeCorruptAlertedByDate.add(key)
-  await deliverKvOutageDiscordAlert(
+  _symbol?: string,
+  options?: {
+    skippedCount?: number
+    deliver?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
+  },
+): Promise<{ sent: boolean; deduped: boolean }> {
+  const countNote = options?.skippedCount != null && Number.isFinite(options.skippedCount) && options.skippedCount > 0
+    ? ` (skipped_same_day_count=${Math.floor(options.skippedCount)})`
+    : ''
+  // CR r4 Required #3 (SA decision): max 1 alert per 30 minutes across cold starts (Cache API + :00/:30 clock fallback),
+  // and NEVER include stock symbols or dollar amounts in alert text.
+  const res = await emitNoPgDedupedAlert({
     env,
-    `[KvOutage/Alert] market:daytrade_eligible corrupt/missing in snapshot (${tradeDate}): skipping same-day position ${symbol}; non-same-day exits continue normally.`,
-  )
+    tradeDate,
+    kind: 'stale',
+    reasonBucket: 'daytrade_eligible_corrupt',
+    trackIncident: false,
+    message: `[KvOutage/Alert] market:daytrade_eligible corrupt/missing in snapshot (${tradeDate}): skipping same-day positions${countNote}; non-same-day exits continue normally.`,
+    deliver: options?.deliver ?? deliverKvOutageDiscordAlert,
+  })
+  return { sent: res.sent, deduped: res.deduped }
 }
 
 export async function emitP9NavPeakMissingAlert(
   env: { DISCORD_WEBHOOK_URL?: string } | null | undefined,
   tradeDate: string,
   reason: string,
-): Promise<void> {
-  const key = `${tradeDate}:p9_missing`
-  if (_p9MissingAlertedByDate.has(key)) return
-  _p9MissingAlertedByDate.add(key)
-  await deliverKvOutageDiscordAlert(
+  options?: {
+    deliver?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
+  },
+): Promise<{ sent: boolean; deduped: boolean }> {
+  const safeReason = String(reason || 'unavailable').replace(/[^a-zA-Z0-9_:-]/g, '_').slice(0, 80)
+  // CR r4 Required #3 (SA decision): max 1 alert per 30 minutes across cold starts (Cache API + :00/:30 clock fallback),
+  // and NEVER include stock symbols or dollar amounts in alert text.
+  const res = await emitNoPgDedupedAlert({
     env,
-    `[KvOutage/Alert] P9 intraday_nav_peak unavailable in both DB and KV (${tradeDate}, reason=${reason}): de-risk halted for P9 only; stop-loss exits remain active.`,
-  )
+    tradeDate,
+    kind: 'stale',
+    reasonBucket: 'p9_nav_peak_missing',
+    trackIncident: false,
+    message: `[KvOutage/Alert] P9 intraday_nav_peak unavailable in both DB and KV (${tradeDate}, reason=${safeReason}): de-risk halted for P9 only; stop-loss exits remain active.`,
+    deliver: options?.deliver ?? deliverKvOutageDiscordAlert,
+  })
+  return { sent: res.sent, deduped: res.deduped }
 }
 
 // ─── Snapshot Capture (when KV healthy + paper is PG + trading day confirmed) ─
@@ -1223,7 +1478,11 @@ export async function capturePaperKvOutageSnapshotIfEligible(
 export async function validatePaperKvOutageSnapshotRow(
   row: PaperKvOutageSnapshotRow,
   today: string,
-  options: { pgExecutorResolver?: (domain: DataDomain) => PgQueryExecutor | null | undefined } = {},
+  options: {
+    pgExecutorResolver?: (domain: DataDomain) => PgQueryExecutor | null | undefined
+    /** CR r4 Required #4: True ONLY when this round explicitly read `scheduler:pause:global` from KV and confirmed it is NOT paused. */
+    entryConfirmedNotPaused?: boolean
+  } = {},
 ): Promise<ValidatedPaperKvOutageSnapshot> {
   // Gate 1 (Date check — MUST fail closed if snapshot is not from today!)
   if (!row || typeof row.trade_date !== 'string' || row.trade_date !== today) {
@@ -1239,8 +1498,9 @@ export async function validatePaperKvOutageSnapshotRow(
     )
   }
 
-  // Gate 2b (CR r3 Required #1: Reversible global pause check — MUST fail closed if paused!)
-  if (row.paused_at != null && String(row.paused_at).trim() !== '') {
+  // Gate 2b (CR r3 Required #1 + CR r4 Required #4: Reversible global pause check — fail closed
+  // whenever `paused_at` is set UNLESS this round explicitly read `scheduler:pause:global` and confirmed NOT paused!)
+  if (row.paused_at != null && String(row.paused_at).trim() !== '' && options.entryConfirmedNotPaused !== true) {
     throw new KvOutageSnapshotUnavailableError(
       'snapshot_paused',
       today,
@@ -1379,6 +1639,7 @@ export async function loadValidatedPaperKvOutageSnapshot(
     caller: string
     pgExecutor?: PgQueryExecutor | null
     entryCheckKvDegradedReasons?: readonly string[]
+    entryConfirmedNotPaused?: boolean
     triggerReason?: string
     triggerDetail?: string | null
     deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
@@ -1459,9 +1720,16 @@ export async function loadValidatedPaperKvOutageSnapshot(
   }
 
   try {
-    return await validatePaperKvOutageSnapshotRow(row, today, {
+    const validated = await validatePaperKvOutageSnapshotRow(row, today, {
       pgExecutorResolver: options.pgExecutor ? (dom) => (dom === 'paper' ? options.pgExecutor : resolveDefaultPgExecutor(dom)) : undefined,
+      entryConfirmedNotPaused: options.entryConfirmedNotPaused === true,
     })
+    // CR r4 Required #4: If entry explicitly confirmed `scheduler:pause:global` is NOT paused while
+    // today's snapshot row still had a stale `paused_at`, clear it now (zero extra DB wait on normal rounds!).
+    if (options.entryConfirmedNotPaused === true && row.paused_at != null && String(row.paused_at).trim() !== '') {
+      await clearPaperKvOutageSnapshotPause(env, today, { pgExecutor: pg, deliverAlert: options.deliverAlert }).catch(() => {})
+    }
+    return validated
   } catch (err) {
     const reason = err instanceof KvOutageSnapshotUnavailableError ? err.reason : 'snapshot_invalid_payload'
     const pauseInfo = reason === 'snapshot_paused'
@@ -1551,11 +1819,20 @@ function createLazyHolidayFallbackExitEnv(
   options: {
     caller: string
     pgExecutor?: PgQueryExecutor | null
+    entryConfirmedNotPaused?: boolean
     deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
     tracker: RoundKvDegradationState
+    budget?: RoundKvTimeoutBudget | null
   },
 ): Bindings {
   const underlyingKv = env.KV
+  const budget = options.budget ?? getRoundKvTimeoutBudget(env) ?? {
+    callTimeoutMs: _kvRetryConfig.callTimeoutMs,
+    roundBudgetMs: _kvRetryConfig.roundBudgetMs,
+    spentWaitMs: 0,
+    tripped: false,
+    tripReason: null,
+  }
   let snapshotPromise: Promise<ValidatedPaperKvOutageSnapshot> | null = null
   let fallbackAlertSent = false
 
@@ -1564,6 +1841,7 @@ function createLazyHolidayFallbackExitEnv(
       snapshotPromise = loadValidatedPaperKvOutageSnapshot(env, today, {
         caller: options.caller,
         pgExecutor: options.pgExecutor,
+        entryConfirmedNotPaused: options.entryConfirmedNotPaused === true,
         triggerReason: 'partial_holiday_kv_unreadable',
         deliverAlert: options.deliverAlert,
       })
@@ -1571,11 +1849,18 @@ function createLazyHolidayFallbackExitEnv(
     return snapshotPromise
   }
 
+  const underlyingAlreadyBounded = getRoundKvTimeoutBudget(underlyingKv) === budget
+
+  const boundedCall = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    if (underlyingAlreadyBounded) return await fn()
+    return await runKvOpWithTimeout(fn, label, { budget })
+  }
+
   const get = async (key: string, type?: unknown): Promise<unknown> => {
     const isHolidayKey = key.startsWith('holiday:') || key.startsWith('market:twse_holiday_schedule:v2:')
     if (!isHolidayKey) {
       if (underlyingKv && typeof underlyingKv.get === 'function') {
-        return await (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type)
+        return await boundedCall(`get:${key}`, () => (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type))
       }
       throw new Error(`kv_binding_missing:${key}`)
     }
@@ -1584,13 +1869,18 @@ function createLazyHolidayFallbackExitEnv(
     const delayMs = Math.max(0, _kvRetryConfig.delayMs)
     let lastError: unknown = null
     for (let i = 0; i < attempts; i += 1) {
+      if (budget.tripped) {
+        lastError = new KvTimeoutError(`short_circuited:get:${key}`, 0)
+        break
+      }
       try {
         if (!underlyingKv || typeof underlyingKv.get !== 'function') {
           throw new Error('kv_binding_missing')
         }
-        return await (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type)
+        return await boundedCall(`get:${key}`, () => (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type))
       } catch (err) {
         lastError = err
+        if (isKvTimeoutError(err) || budget.tripped) break
         if (i + 1 < attempts) await sleepMs(delayMs)
       }
     }
@@ -1629,19 +1919,19 @@ function createLazyHolidayFallbackExitEnv(
     get,
     put: async (key: string, value: string | ArrayBuffer | ArrayBufferView | ReadableStream, opts?: Parameters<KVNamespace['put']>[2]) => {
       if (underlyingKv && typeof underlyingKv.put === 'function') {
-        return await underlyingKv.put(key, value as any, opts)
+        return await boundedCall(`put:${key}`, () => underlyingKv.put(key, value as any, opts))
       }
       throw new Error(`kv_binding_missing:${key}`)
     },
     delete: async (key: string) => {
       if (underlyingKv && typeof underlyingKv.delete === 'function') {
-        return await underlyingKv.delete(key)
+        return await boundedCall(`delete:${key}`, () => underlyingKv.delete(key))
       }
       throw new Error(`kv_binding_missing:${key}`)
     },
     list: async (opts?: Parameters<KVNamespace['list']>[0]) => {
       if (underlyingKv && typeof underlyingKv.list === 'function') {
-        return await underlyingKv.list(opts)
+        return await boundedCall('list', () => underlyingKv.list(opts))
       }
       throw new Error('kv_binding_missing:list')
     },
@@ -1651,11 +1941,17 @@ function createLazyHolidayFallbackExitEnv(
       }
       const rawWithMeta = underlyingKv as unknown as { getWithMetadata?: (k: string, t?: unknown) => Promise<unknown> } | undefined
       if (rawWithMeta && typeof rawWithMeta.getWithMetadata === 'function') {
-        return await rawWithMeta.getWithMetadata(key, type)
+        return await boundedCall(`getWithMetadata:${key}`, () => rawWithMeta.getWithMetadata!(key, type))
       }
       return { value: await get(key, type), metadata: null, cacheStatus: null }
     },
   } as unknown as KVNamespace
+
+  Object.defineProperty(wrappedKv, KV_ROUND_BUDGET_SYMBOL, {
+    value: budget,
+    enumerable: false,
+    configurable: true,
+  })
 
   Object.defineProperty(wrappedKv, KV_OUTAGE_ROUND_DEGRADATION_SYMBOL, {
     value: options.tracker,
@@ -1733,30 +2029,21 @@ export function createSnapshotExitKvAdapter(
     if (key.startsWith('risk:intraday_nav_peak:') || key === 'ml:adaptive_params' || key === 'p7:cohort_eval_cache_v1') {
       throw new Error(`kv_outage_kv_unavailable:${key}`)
     }
-    if (underlyingKv && typeof underlyingKv.get === 'function') {
-      return await (underlyingKv.get as (k: string, t?: unknown) => Promise<unknown>)(key, type)
-    }
+    // CR r4 Required #2: Once in snapshot outage mode, short-circuit ALL non-snapshot KV ops
+    // immediately (0ms) so hung KV on `market_regime_state:date:*`, `risk:p9:*`, `intraday:price:*`,
+    // `paper:cooldown:*`, etc. NEVER stalls the exit round!
     throw new Error(`kv_outage_kv_unavailable:${key}`)
   }
 
   const adapter = {
     get,
-    put: async (key: string, value: string | ArrayBuffer | ArrayBufferView | ReadableStream, options?: Parameters<KVNamespace['put']>[2]) => {
-      if (underlyingKv && typeof underlyingKv.put === 'function') {
-        return await underlyingKv.put(key, value as any, options)
-      }
+    put: async (key: string, _value: string | ArrayBuffer | ArrayBufferView | ReadableStream, _options?: Parameters<KVNamespace['put']>[2]) => {
       throw new Error(`kv_outage_kv_put_unavailable:${key}`)
     },
     delete: async (key: string) => {
-      if (underlyingKv && typeof underlyingKv.delete === 'function') {
-        return await underlyingKv.delete(key)
-      }
       throw new Error(`kv_outage_kv_delete_unavailable:${key}`)
     },
-    list: async (options?: Parameters<KVNamespace['list']>[0]) => {
-      if (underlyingKv && typeof underlyingKv.list === 'function') {
-        return await underlyingKv.list(options)
-      }
+    list: async (_options?: Parameters<KVNamespace['list']>[0]) => {
       throw new Error('kv_outage_kv_list_unavailable')
     },
     getWithMetadata: async (key: string, type?: unknown) => ({
@@ -1825,13 +2112,42 @@ export async function resolvePaperExitRuntime(
     /** Set true when an entry gate (holiday / scheduler:pause:global / ad-hoc closure) failed KV read after retry. */
     entryCheckKvDegraded?: boolean
     entryCheckKvDegradedReasons?: readonly string[]
+    /** CR r4 Required #4: True ONLY when entry explicitly read `scheduler:pause:global` and confirmed it is NOT paused. */
+    entryConfirmedNotPaused?: boolean
     /** Set true when an outer caller already owns post-exit snapshot capture for this cycle. */
     skipSnapshotCapture?: boolean
     pgExecutor?: PgQueryExecutor | null
+    roundKvBudget?: RoundKvTimeoutBudget | null
     deliverAlert?: (env: { DISCORD_WEBHOOK_URL?: string } | null | undefined, message: string) => Promise<boolean>
   },
 ): Promise<PaperKvOutageRuntime> {
   const today = options.today ?? twTodayString()
+  const roundBudget = options.roundKvBudget ?? getRoundKvTimeoutBudget(env) ?? {
+    callTimeoutMs: _kvRetryConfig.callTimeoutMs,
+    roundBudgetMs: _kvRetryConfig.roundBudgetMs,
+    spentWaitMs: 0,
+    tripped: false,
+    tripReason: null,
+  }
+  const boundedKv = getRoundKvTimeoutBudget(env.KV) === roundBudget
+    ? env.KV
+    : createRoundBoundedExitKv(env.KV, { budget: roundBudget }).kv
+  const boundedEnv = env.KV === boundedKv
+    ? env
+    : Object.assign(Object.create(Object.getPrototypeOf(env)), env, { KV: boundedKv }) as Bindings
+  Object.defineProperty(boundedEnv, KV_ROUND_BUDGET_SYMBOL, {
+    value: roundBudget,
+    enumerable: false,
+    configurable: true,
+  })
+  const inheritedLeaseOwner = getActiveKvOutageLeaseOwner(env)
+  if (inheritedLeaseOwner && !getActiveKvOutageLeaseOwner(boundedEnv)) {
+    Object.defineProperty(boundedEnv, KV_OUTAGE_LEASE_OWNER_SYMBOL, {
+      value: inheritedLeaseOwner,
+      enumerable: false,
+      configurable: true,
+    })
+  }
 
   // Already running inside a validated snapshot-mode exitEnv (e.g., cron -> runIntradayCheck -> pollIntradayStopLoss)
   const existingSnapshot = getActiveKvOutageSnapshot(env)
@@ -1864,7 +2180,7 @@ export async function resolvePaperExitRuntime(
     // - If KV returns valid JSON & passes validation: normal mode (snapshot capture deferred AFTER exits!).
     // - If KV throws across short retry OR returns corrupt/invalid `trading:config` content (SPEC 更正 #2):
     //   enter Cloud SQL snapshot fallback (sell-only, 0 buys; or halt + alert if no valid today snapshot).
-    const cfgProbe = await kvGetJsonWithRetry<unknown>(env.KV, 'trading:config')
+    const cfgProbe = await kvGetJsonWithRetry<unknown>(boundedKv, 'trading:config', { budget: roundBudget })
     if (cfgProbe.ok) {
       const { parseAndValidateTradingConfigObject } = await import('./tradingConfig')
       const { privateL4ResearchAllowed } = await import('./paperExecutionScope')
@@ -1888,52 +2204,62 @@ export async function resolvePaperExitRuntime(
       }
 
       if (tradingConfig !== null) {
-        const riskConfig = await (await import('./riskConfig')).getRiskConfig(env.KV)
-        const { freezeFlowRouting } = await import('./pgNativeRouting')
-        let executionRouting: FlowRoutingContext | null = null
-        let executionRoutingError: unknown = null
+        let riskConfig: RiskConfig | null = null
         try {
-          executionRouting = await freezeFlowRouting(env, ['execution'])
-        } catch (err) {
-          executionRoutingError = err
+          riskConfig = await (await import('./riskConfig')).getRiskConfig(boundedKv)
+        } catch {
+          riskConfig = null
+          fallbackTriggerReason = 'risk_config_unreadable'
         }
+        if (riskConfig !== null) {
+          const { freezeFlowRouting } = await import('./pgNativeRouting')
+          let executionRouting: FlowRoutingContext | null = null
+          let executionRoutingError: unknown = null
+          try {
+            executionRouting = await freezeFlowRouting(boundedEnv, ['execution'])
+          } catch (err) {
+            executionRoutingError = err
+          }
 
-        // Recovery alert for no-PG/D1 path (zero KV/PG calls when no prior incident).
-        await emitNoPgRecoveryAlertIfNeeded(env, today, options.deliverAlert).catch(() => {})
+          // Recovery alert for no-PG/D1 path (zero KV/PG calls when no prior incident).
+          await emitNoPgRecoveryAlertIfNeeded(env, today, options.deliverAlert).catch(() => {})
 
-        const roundTracker: RoundKvDegradationState = getRoundKvDegradationState(env) ?? {
-          degraded: false,
-          reasons: [],
-        }
-        const normalExitEnv = (scopedPaperAccountId() !== null || getRoundKvDegradationState(env))
-          ? env
-          : createLazyHolidayFallbackExitEnv(env, today, {
-            caller: options.caller,
-            pgExecutor: options.pgExecutor,
-            deliverAlert: options.deliverAlert,
-            tracker: roundTracker,
+          const roundTracker: RoundKvDegradationState = getRoundKvDegradationState(env) ?? {
+            degraded: false,
+            reasons: [],
+          }
+          const normalExitEnv = (scopedPaperAccountId() !== null || getRoundKvDegradationState(env))
+            ? boundedEnv
+            : createLazyHolidayFallbackExitEnv(boundedEnv, today, {
+              caller: options.caller,
+              pgExecutor: options.pgExecutor,
+              entryConfirmedNotPaused: options.entryConfirmedNotPaused === true,
+              deliverAlert: options.deliverAlert,
+              tracker: roundTracker,
+              budget: roundBudget,
+            })
+
+          const normalRuntime: PaperKvOutageRuntime = {
+            mode: 'normal',
+            snapshot: null,
+            exitEnv: normalExitEnv,
+            tradingConfig,
+            riskConfig,
+            executionRouting,
+            executionRoutingError,
+            get canExecuteNewBuys() {
+              return !roundTracker.degraded
+            },
+            // CR r2 必修 3: Snapshot capture is deferred until AFTER exits complete, at most once per cycle!
+            shouldCaptureSnapshot: options.skipSnapshotCapture !== true,
+          }
+          Object.defineProperty(normalRuntime, KV_OUTAGE_ROUND_DEGRADATION_SYMBOL, {
+            value: roundTracker,
+            enumerable: false,
+            configurable: true,
           })
-
-        const normalRuntime: PaperKvOutageRuntime = {
-          mode: 'normal',
-          snapshot: null,
-          exitEnv: normalExitEnv,
-          tradingConfig,
-          riskConfig,
-          executionRouting,
-          executionRoutingError,
-          get canExecuteNewBuys() {
-            return !roundTracker.degraded
-          },
-          // CR r2 必修 3: Snapshot capture is deferred until AFTER exits complete, at most once per cycle!
-          shouldCaptureSnapshot: options.skipSnapshotCapture !== true,
+          return normalRuntime
         }
-        Object.defineProperty(normalRuntime, KV_OUTAGE_ROUND_DEGRADATION_SYMBOL, {
-          value: roundTracker,
-          enumerable: false,
-          configurable: true,
-        })
-        return normalRuntime
       }
     }
   }
@@ -1944,6 +2270,7 @@ export async function resolvePaperExitRuntime(
     caller: options.caller,
     pgExecutor: pg,
     entryCheckKvDegradedReasons: options.entryCheckKvDegradedReasons,
+    entryConfirmedNotPaused: options.entryConfirmedNotPaused === true,
     triggerReason: fallbackTriggerReason,
     triggerDetail: fallbackTriggerDetail,
     deliverAlert: options.deliverAlert,

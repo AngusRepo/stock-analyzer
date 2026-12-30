@@ -635,11 +635,14 @@ export const PAPER_WORKER_ORDERS_COUNT_SINCE_PG_SQL =
 export const PAPER_WORKER_RESCORE_POSITION_PG_SQL =
   'SELECT name, shares, entry_price, entry_date, avg_cost FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
 
+// Card #965 (CR r4 Required #1): PG rescore-sell position mutations enforce `AND shares = $N`.
+// Every PG sell transaction MUST verify `rowCount === 1` before inserting `paper.paper_orders` / `paper.paper_settlements`
+// and ROLLBACK immediately on 0 rows (PG equivalent of SQLite's `changes() = 1` batch guard).
 export const PAPER_WORKER_RESCORE_DELETE_POSITION_PG_SQL =
-  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2 AND shares = $3'
 
 export const PAPER_WORKER_RESCORE_DECREMENT_POSITION_PG_SQL =
-  'UPDATE paper.paper_positions SET shares = shares - $1 WHERE account_id = $2 AND symbol = $3'
+  'UPDATE paper.paper_positions SET shares = shares - $1 WHERE account_id = $2 AND symbol = $3 AND shares = $4'
 
 export const PAPER_WORKER_RESCORE_INSERT_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)

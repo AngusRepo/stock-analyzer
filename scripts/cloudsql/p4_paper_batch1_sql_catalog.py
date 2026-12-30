@@ -155,11 +155,11 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "PG_OPB_WARM_START_SIGNAL_DATES_SQL",
     ),
     # worker/src/lib/cronOrchestrator.ts (2)
-    "paper:read:8034e4181737e499": (
+    "paper:read:1b1b87f29a827a27": (
         "worker/src/lib/cronOrchestrator.ts",
         "PAPER_CRON_INTRADAY_BUY_COUNT_PG_SQL",
     ),
-    "paper:read:e52035988e05a36c": (
+    "paper:read:e261e444220974e4": (
         "worker/src/lib/cronOrchestrator.ts",
         "PAPER_CRON_INTRADAY_BUY_COUNT_PG_SQL",
     ),

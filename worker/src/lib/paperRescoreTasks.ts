@@ -366,6 +366,8 @@ export async function runIntradayRescore(
     tradingDayConfirmed?: boolean
     entryCheckKvDegraded?: boolean
     entryCheckKvDegradedReasons?: readonly string[]
+    entryConfirmedNotPaused?: boolean
+    roundKvBudget?: import('./paperKvOutageSnapshot').RoundKvTimeoutBudget
     executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
   },
 ): Promise<string> {
@@ -376,6 +378,8 @@ export async function runIntradayRescore(
     tradingDayConfirmed: options?.tradingDayConfirmed === true,
     entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
     entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
+    entryConfirmedNotPaused: options?.entryConfirmedNotPaused === true,
+    roundKvBudget: options?.roundKvBudget,
   })
   const exitEnv = runtime.exitEnv
   const cfg = runtime.tradingConfig

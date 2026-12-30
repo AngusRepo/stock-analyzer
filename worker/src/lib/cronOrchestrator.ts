@@ -319,10 +319,15 @@ export async function handleScheduledCron(
   let effectiveEnv: Bindings = env
   let isHoliday = false
   let tradingDayConfirmed = false
+  if (isExitEligibleCron) {
+    const { attachRoundKvTimeoutBudget, createRoundBoundedExitKv } = await import('./paperKvOutageSnapshot')
+    const bounded = createRoundBoundedExitKv(env.KV)
+    effectiveEnv = attachRoundKvTimeoutBudget(env, bounded.budget)
+  }
   if (!isWeekend && !weekendCrons.has(cron)) {
     try {
       // Same trading-day owner as the GCP gate, including TWSE ad-hoc closures.
-      const session = await resolveTwTradingSession(env.KV, twTodayStr, env)
+      const session = await resolveTwTradingSession(effectiveEnv.KV, twTodayStr, effectiveEnv)
       isHoliday = !session.trading
       if (!isHoliday) {
         tradingDayConfirmed = true
@@ -336,7 +341,7 @@ export async function handleScheduledCron(
       // require today's valid Cloud SQL snapshot (sell-only, 0 buys) or fail closed!
       const { resolvePaperExitRuntime } = await import('./paperKvOutageSnapshot')
       try {
-        const runtime = await resolvePaperExitRuntime(env, {
+        const runtime = await resolvePaperExitRuntime(effectiveEnv, {
           today: twTodayStr,
           caller: `cron:${cron}`,
           entryCheckKvDegraded: true,
@@ -361,18 +366,18 @@ export async function handleScheduledCron(
       try {
         const summary = await fn()
         const status = classifyCronSummary(summary)
-        await logCronResult(env.KV, task, {
+        await logCronResult(effectiveEnv.KV, task, {
           status,
           summary,
           duration_ms: Date.now() - startedAt,
         }).catch((logErr) => console.warn(`[Cron] logCronResult(${task}) failed (non-fatal):`, logErr))
       } catch (e: any) {
-        await logCronResult(env.KV, task, {
+        await logCronResult(effectiveEnv.KV, task, {
           status: 'error',
           summary: e?.message ?? 'Unknown error',
           duration_ms: Date.now() - startedAt,
           error: String(e),
-        }, env as any).catch((logErr) => console.warn(`[Cron] logCronResult(${task}) error-log failed (non-fatal):`, logErr))
+        }, effectiveEnv as any).catch((logErr) => console.warn(`[Cron] logCronResult(${task}) error-log failed (non-fatal):`, logErr))
       }
     })())
 

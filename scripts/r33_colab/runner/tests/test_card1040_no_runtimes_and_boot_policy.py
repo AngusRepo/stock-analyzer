@@ -3425,3 +3425,748 @@ def test_1040_r4_sa4_sa5_monotonic_cu_never_decreases_and_manual_reconcile_notic
     assert "可能多算，請人工對帳" in notice4
     assert "再以兩者取小校正" not in notice4
     assert any(a.code == "cu_reconciliation_required" and "可能多算，請人工對帳" in a.message for a in al4)
+
+
+# ---------------------------------------------------------------------------
+# CR r4 Must-Fix 1 + SA Ruling #2: Post-Boot 5-Min Settle 403 & AST Guard
+# ---------------------------------------------------------------------------
+
+
+def _audit_runner_colab_call_sites_ast(
+    runner_src: str,
+    *,
+    transport_src: str | None = None,
+    public_api_src: str | None = None,
+) -> list[str]:
+    """SA Ruling #2 static/structural AST verifier for `scripts/r33_colab/runner/runner.py`.
+
+    Returns a list of violation messages (empty list == PASS). Fails if:
+    - Any Colab-contacting method on `ColabTransport` or `ColabPublicApiClient` is missing from
+      `_GATEWAY_TRANSPORT_OPS` / `_GATEWAY_PUBLIC_API_OPS`.
+    - Any direct `._inner` bypass or private transport/public-API method call appears outside gateways.
+    - Any `ColabPublicApiClient(...)` / `ColabTransport(...)` construction appears outside the explicit
+      gateway factory / allowlist.
+    - Any `_colab_boot_managed_guard()` or `_colab_teardown_guard()` wraps a call outside the strict
+      explicit allowlist (notably `get_runtime` / `list_runtimes` MUST NEVER be inside
+      `_colab_boot_managed_guard()`!).
+    - Any call to a Colab transport/public-API method uses an unguarded receiver outside the unified
+      gateway / explicit allowlist (`settle_closed_session`).
+    """
+    import ast
+    from scripts.r33_colab.runner.runner import _GATEWAY_PUBLIC_API_OPS, _GATEWAY_TRANSPORT_OPS
+
+    violations: list[str] = []
+
+    if transport_src is not None:
+        t_tree = ast.parse(transport_src)
+        t_methods: set[str] = set()
+        for n in t_tree.body:
+            if isinstance(n, ast.ClassDef) and n.name == "ColabTransport":
+                t_methods = {m.name for m in n.body if isinstance(m, ast.FunctionDef)}
+        t_non_colab_local = {
+            "__post_init__",
+            "mark_session_connected",
+            "is_within_post_connect_window",
+            "mark_job_running",
+            "is_job_running",
+            "clear_session_state",
+            "_assert_no_bulk_upload_while_job_running",
+            "redact",
+            "_public_api_prefix",
+            "_run_before_cli_hook",
+            "_build_cli_env",
+            "_cli",
+            "_cli_ok",
+            "_run_colab_new_isolated",
+            "_stop_own_on_create_interrupt",
+        }
+        uncovered_t = sorted(t_methods - set(_GATEWAY_TRANSPORT_OPS) - t_non_colab_local)
+        if uncovered_t:
+            violations.append(f"uncovered_transport_methods:{uncovered_t}")
+
+    if public_api_src is not None:
+        p_tree = ast.parse(public_api_src)
+        p_methods: set[str] = set()
+        for n in p_tree.body:
+            if isinstance(n, ast.ClassDef) and n.name == "ColabPublicApiClient":
+                p_methods = {m.name for m in n.body if isinstance(m, ast.FunctionDef)}
+        p_non_colab_local = {
+            "__init__",
+            "keychain_read_count",
+            "_get_http_session",
+            "_get_quota_project",
+            "_get_access_token",
+            "ensure_credentials_loaded",
+            "export_watchdog_stdin_payload",
+            "get_secrets_best_effort",
+            "_build_headers_and_secrets",
+            "_request_json",
+            "_verify_or_reject_assigned_runtime",
+            "_reconcile_same_runtime_after_ambiguous_post",
+        }
+        uncovered_p = sorted(p_methods - set(_GATEWAY_PUBLIC_API_OPS) - p_non_colab_local)
+        if uncovered_p:
+            violations.append(f"uncovered_public_api_methods:{uncovered_p}")
+
+    private_colab_methods = frozenset({
+        "_cli",
+        "_cli_ok",
+        "_run_colab_new_isolated",
+        "_stop_own_on_create_interrupt",
+        "_request_json",
+        "_verify_or_reject_assigned_runtime",
+        "_reconcile_same_runtime_after_ambiguous_post",
+    })
+    allowed_boot_managed_calls = frozenset({
+        ("R33ColabRunner._acquire_session_via_public_api", "create_runtime"),
+        ("R33ColabRunner._acquire_session_with_d9_d5_guard", "create_session"),
+    })
+    allowed_teardown_guard_contexts = frozenset({
+        "R33ColabRunner._stop_and_verify_public_api_gone",
+        "R33ColabRunner._stop_and_verify_own_gone",
+        "R33ColabRunner._stop_and_verify_own_gone._try_stop",
+        "R33ColabRunner._poll_loop",
+        "R33ColabRunner._run_locked",
+    })
+    allowed_raw_client_ctors = frozenset({
+        "R33ColabRunner._get_public_api_client",
+        "settle_closed_session",
+    })
+    allowed_settle_calls = frozenset({
+        ("settle_closed_session", "eff_api_client", "list_runtimes"),
+        ("settle_closed_session", "transport", "list_session_entries"),
+        ("settle_closed_session", "transport", "query_usage"),
+    })
+    allowed_inner_attr_contexts = frozenset({
+        "_ColabTransportGateway.__init__",
+        "_ColabTransportGateway.__getattr__",
+        "_ColabTransportGateway.__setattr__",
+        "_ColabPublicApiGateway.__init__",
+        "_ColabPublicApiGateway.__getattr__",
+        "_ColabPublicApiGateway.__setattr__",
+        "R33ColabRunner._exec_script_supports_post_connect_kwarg",
+    })
+
+    all_gateway_ops = set(_GATEWAY_TRANSPORT_OPS) | set(_GATEWAY_PUBLIC_API_OPS)
+    tree = ast.parse(runner_src)
+
+    class _AuditVisitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.scope: list[str] = []
+            self.in_boot_managed: int = 0
+            self.in_teardown: int = 0
+
+        @property
+        def ctx(self) -> str:
+            return ".".join(self.scope)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.scope.append(node.name)
+            self.generic_visit(node)
+            self.scope.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self.scope.append(node.name)
+            self.generic_visit(node)
+            self.scope.pop()
+
+        def visit_With(self, node: ast.With) -> None:
+            boot_inc = 0
+            td_inc = 0
+            for item in node.items:
+                expr_s = ast.unparse(item.context_expr)
+                if "_colab_boot_managed_guard" in expr_s:
+                    boot_inc += 1
+                if "_colab_teardown_guard" in expr_s:
+                    td_inc += 1
+            if td_inc and self.ctx not in allowed_teardown_guard_contexts:
+                violations.append(f"L{node.lineno}:unexpected_teardown_guard_in:{self.ctx}")
+            self.in_boot_managed += boot_inc
+            self.in_teardown += td_inc
+            self.generic_visit(node)
+            self.in_boot_managed -= boot_inc
+            self.in_teardown -= td_inc
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            if node.attr == "_inner" and self.ctx not in allowed_inner_attr_contexts:
+                violations.append(f"L{node.lineno}:direct_inner_bypass:{self.ctx}:{ast.unparse(node)}")
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                recv = ast.unparse(node.func.value)
+                if attr in ("ColabPublicApiClient", "ColabTransport") and self.ctx not in allowed_raw_client_ctors:
+                    violations.append(f"L{node.lineno}:unguarded_client_ctor:{self.ctx}:{recv}.{attr}")
+                if attr in private_colab_methods:
+                    violations.append(f"L{node.lineno}:direct_private_colab_call:{self.ctx}:{recv}.{attr}")
+                if attr in ("run", "Popen") and recv == "subprocess" and self.ctx != "build_producer_code_tar":
+                    violations.append(f"L{node.lineno}:unexpected_subprocess_call:{self.ctx}:{recv}.{attr}")
+                if attr in all_gateway_ops:
+                    if self.in_boot_managed > 0 and (self.ctx, attr) not in allowed_boot_managed_calls:
+                        violations.append(
+                            f"L{node.lineno}:disallowed_call_in_boot_managed_guard:{self.ctx}:{recv}.{attr}"
+                        )
+                    if self.in_teardown > 0 and self.ctx not in allowed_teardown_guard_contexts:
+                        violations.append(
+                            f"L{node.lineno}:disallowed_call_in_teardown_guard:{self.ctx}:{recv}.{attr}"
+                        )
+                    if (self.ctx, recv, attr) in allowed_settle_calls:
+                        pass
+                    elif attr in _GATEWAY_TRANSPORT_OPS:
+                        if recv != "self.transport":
+                            violations.append(
+                                f"L{node.lineno}:non_gateway_transport_receiver:{self.ctx}:{recv}.{attr}"
+                            )
+                    elif attr in _GATEWAY_PUBLIC_API_OPS:
+                        if recv not in ("client", "self._public_api_client"):
+                            violations.append(
+                                f"L{node.lineno}:non_gateway_public_api_receiver:{self.ctx}:{recv}.{attr}"
+                            )
+            elif isinstance(node.func, ast.Name):
+                if node.func.id in ("ColabPublicApiClient", "ColabTransport") and self.ctx not in allowed_raw_client_ctors:
+                    violations.append(f"L{node.lineno}:unguarded_client_ctor:{self.ctx}:{node.func.id}")
+            self.generic_visit(node)
+
+    _AuditVisitor().visit(tree)
+    return violations
+
+
+def test_1040_cr_r4_sa2_ast_guard_every_colab_call_routes_through_unified_gateway() -> None:
+    """SA Ruling #2 (Card #1040 CR r4): Structural AST guard scanning `runner.py`.
+
+    1. Real `runner.py`, `transport.py`, and `public_api.py` MUST have ZERO violations.
+    2. Synthetic regression checks prove the guard turns RED if anyone adds:
+       - a direct `ColabPublicApiClient().get_runtime(...)` call,
+       - a `client.get_runtime(...)` or `client.list_runtimes(...)` inside `_colab_boot_managed_guard()`,
+       - a `self.transport._inner.exec_script(...)` bypass, or
+       - a direct `self.transport._cli_ok(...)` call.
+    """
+    runner_dir = Path(__file__).resolve().parents[1]
+    runner_src = (runner_dir / "runner.py").read_text(encoding="utf-8")
+    transport_src = (runner_dir / "transport.py").read_text(encoding="utf-8")
+    public_api_src = (runner_dir / "public_api.py").read_text(encoding="utf-8")
+
+    real_violations = _audit_runner_colab_call_sites_ast(
+        runner_src,
+        transport_src=transport_src,
+        public_api_src=public_api_src,
+    )
+    assert real_violations == [], f"Colab call-site AST violations: {real_violations}"
+
+    # Self-test: synthetic unguarded call MUST turn red!
+    for bad_snippet, expected_tag in (
+        (
+            "class R33ColabRunner:\n"
+            "    def _bad(self):\n"
+            "        pub.ColabPublicApiClient().get_runtime('rt-1')\n",
+            "unguarded_client_ctor",
+        ),
+        (
+            "class R33ColabRunner:\n"
+            "    def _acquire_session_via_public_api(self, client):\n"
+            "        with self._colab_boot_managed_guard():\n"
+            "            client.get_runtime('rt-1')\n",
+            "disallowed_call_in_boot_managed_guard",
+        ),
+        (
+            "class R33ColabRunner:\n"
+            "    def _acquire_session_via_public_api(self, client):\n"
+            "        with self._colab_boot_managed_guard():\n"
+            "            client.list_runtimes()\n",
+            "disallowed_call_in_boot_managed_guard",
+        ),
+        (
+            "class R33ColabRunner:\n"
+            "    def _bad(self):\n"
+            "        self.transport._inner.exec_script('s', 'p', timeout=10)\n",
+            "direct_inner_bypass",
+        ),
+        (
+            "class R33ColabRunner:\n"
+            "    def _bad(self):\n"
+            "        self.transport._cli_ok('ls', ['ls'])\n",
+            "direct_private_colab_call",
+        ),
+    ):
+        found = _audit_runner_colab_call_sites_ast(bad_snippet)
+        assert any(expected_tag in v for v in found), (
+            f"AST guard failed to catch {expected_tag}: got {found}"
+        )
+
+
+def test_1040_cr_r4_mf1_post_boot_settle_403_breaks_immediately_single_block_and_single_alert(
+    tmp_path: Path,
+) -> None:
+    """CR r4 Must-Fix 1 + SA Ruling #2 through REAL public API boot path:
+    1. Boot returns 503 -> verify-runtime (`get_runtime`) returns 403 ->
+       403 received EXACTLY 1 time, 0 extra polls / 0 list_runtimes after block, 1 defensive DELETE,
+       1 `global_block`, 1 `boot_abuse_blocked` alert, `pending_session` preserved, watchdog armed.
+    2. Boot -> progress poll (`get_operation`) returns 403 -> verify-runtime returns 403 ->
+       verify-runtime receives 403 EXACTLY 1 time (stops immediately, 0 settle sleeps),
+       1 defensive DELETE, 1 `global_block`, 1 alert, `pending_session` preserved, watchdog armed.
+    3. Boot returns 503 -> verify normal (404 for 5m) -> final `list_runtimes` returns 403 ->
+       post-settle `list_runtimes` called 1 time, 1 defensive DELETE, 1 `global_block`,
+       EXACTLY 1 `boot_abuse_blocked` alert (NOT 2!), `pending_session` preserved, watchdog armed.
+    4. Counterexample: Boot returns 503 -> verify-runtime returns 500 or 404 ->
+       continues waiting full 5 minutes (300s), 0 `global_block`, 0 abuse alerts!
+    """
+    from scripts.r33_colab.runner.public_api_watchdog import WATCHDOG_STATE_FILENAME, load_watchdog_state
+
+    # Case 1a: Boot 503 -> immediate verify-runtime (`get_runtime`) returns 403
+    c1, api1, cfg1, items1, grant1, _tr1, r1 = _make_cr2_runner(tmp_path / "case1a_503_get403", with_venv_setup=False)
+    api1.post_fail_http_status = 503
+    api1.post_fail_http_message = "UNAVAILABLE transient capacity"
+    api1.get_always_error = 403
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_403"):
+        r1.run(auth_grant=grant1, stage_items=items1, session_name="sv-r4-mf1-c1a")
+    assert len(api1.post_calls) == 1
+    assert len(api1.get_calls) == 1  # Received 403 EXACTLY 1 time (0 extra calls after block!)
+    assert api1.list_calls == 1  # Preflight ONLY -> 0 list_runtimes after block!
+    assert sum(s for s in c1.sleeps if s == 10.0) == 0.0  # 0 settle sleeps after 403!
+    assert len(api1.delete_calls) == 1  # Attempt 1 defensive shutdown
+    assert _count_global_blocks(cfg1.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(r1) == 1
+    st1 = json.loads((cfg1.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st1["pending_session"] is not None
+    assert st1["vm_verification_status"] == "unconfirmed"
+    wd1 = load_watchdog_state(cfg1.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd1["disarmed"] is False
+
+    # Case 1b: Boot 503 -> create_runtime reconcile gets 404 -> runner's 5-min settle loop `get_runtime` returns 403!
+    from scripts.r33_colab.runner.public_api import PublicApiHttpError
+
+    c1b, api1b, cfg1b, items1b, grant1b, _tr1b, r1b = _make_cr2_runner(
+        tmp_path / "case1b_503_settle_loop_get403", with_venv_setup=False
+    )
+    api1b.post_fail_http_status = 503
+    api1b.post_fail_http_message = "UNAVAILABLE transient capacity"
+    orig_get_1b = r1b._public_api_client.get_runtime
+    settle_403_calls = {"n": 0}
+
+    def _get_403_in_settle_loop(*a: Any, **k: Any) -> Any:
+        # `create_runtime`'s internal reconcile passes `allow_404=True`; runner's 5-min settle loop passes `allow_404=False`!
+        if k.get("allow_404") is False:
+            settle_403_calls["n"] += 1
+            raise PublicApiHttpError(
+                f"public_api_http_403:GET /v1beta/runtimes/{a[0]}:Forbidden",
+                status_code=403,
+                http_method="GET",
+            )
+        return orig_get_1b(*a, **k)
+
+    r1b._public_api_client.get_runtime = _get_403_in_settle_loop  # type: ignore[method-assign]
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_403"):
+        r1b.run(auth_grant=grant1b, stage_items=items1b, session_name="sv-r4-mf1-c1b")
+    assert len(api1b.post_calls) == 1
+    assert settle_403_calls["n"] == 1  # Settle loop received 403 EXACTLY 1 time (NOT 31!)
+    assert api1b.list_calls == 1  # Preflight ONLY -> 0 list_runtimes after block!
+    assert sum(s for s in c1b.sleeps if s == 10.0) == 0.0  # Broke out immediately, 0 sleeps!
+    assert len(api1b.delete_calls) == 1
+    assert _count_global_blocks(cfg1b.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(r1b) == 1
+    st1b = json.loads((cfg1b.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st1b["pending_session"] is not None
+    assert st1b["vm_verification_status"] == "unconfirmed"
+    wd1b = load_watchdog_state(cfg1b.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd1b["disarmed"] is False
+
+    # Case 2: Boot -> progress poll (`get_operation`) 403 -> verify-runtime 403
+    c2, api2, cfg2, items2, grant2, _tr2, r2 = _make_cr2_runner(tmp_path / "case2_op403_get403", with_venv_setup=False)
+    api2.post_return_lro_name = "operations/op-r4-mf1-403"
+    api2.get_operation_http_status = 403
+    api2.get_always_error = 403
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_403"):
+        r2.run(auth_grant=grant2, stage_items=items2, session_name="sv-r4-mf1-c2")
+    assert len(api2.post_calls) == 1
+    assert len(api2.get_calls) == 1  # Verify-runtime receives 403 EXACTLY 1 time!
+    assert api2.list_calls == 1  # Preflight ONLY
+    assert sum(s for s in c2.sleeps if s == 10.0) == 0.0  # Stops immediately!
+    assert len(api2.delete_calls) == 1
+    assert _count_global_blocks(cfg2.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(r2) == 1
+    st2 = json.loads((cfg2.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st2["pending_session"] is not None
+    assert st2["vm_verification_status"] == "unconfirmed"
+    wd2 = load_watchdog_state(cfg2.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd2["disarmed"] is False
+
+    # Case 3: Boot 503 -> verify normal (404 for 5m) -> final `list_runtimes` returns 403
+    c3, api3, cfg3, items3, grant3, _tr3, r3 = _make_cr2_runner(tmp_path / "case3_503_list403", with_venv_setup=False)
+    api3.post_fail_http_status = 503
+    api3.post_fail_http_message = "UNAVAILABLE transient capacity"
+    api3.list_fail_after_post = 403
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_403"):
+        r3.run(auth_grant=grant3, stage_items=items3, session_name="sv-r4-mf1-c3")
+    assert len(api3.post_calls) == 1
+    assert sum(s for s in c3.sleeps if s == 10.0) >= 300.0
+    assert api3.list_calls == 2  # 1 preflight + EXACTLY 1 post-settle list_runtimes call
+    assert len(api3.delete_calls) == 1
+    assert _count_global_blocks(cfg3.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(r3) == 1  # Strictly deduplicated (NOT 2!)
+    st3 = json.loads((cfg3.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st3["pending_session"] is not None
+    assert st3["vm_verification_status"] == "unconfirmed"
+    wd3 = load_watchdog_state(cfg3.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd3["disarmed"] is False
+
+    # Case 4 (Counterexamples): verify-runtime returns 500 or 404 -> continues waiting full 5 minutes!
+    for err_label, get_err in (("500", 500), ("404", None)):
+        c4, api4, cfg4, items4, grant4, _tr4, r4 = _make_cr2_runner(
+            tmp_path / f"case4_counter_{err_label}", with_venv_setup=False
+        )
+        api4.post_fail_http_status = 503
+        api4.post_fail_http_message = "UNAVAILABLE transient capacity"
+        api4.list_fail_after_post = 500  # Stop after 1st attempt so test finishes in 1 boot
+        if get_err is not None:
+            api4.get_always_error = get_err
+        with pytest.raises(UnconfirmedVmError):
+            r4.run(auth_grant=grant4, stage_items=items4, session_name=f"sv-r4-mf1-c4-{err_label}")
+        assert sum(s for s in c4.sleeps if s == 10.0) >= 300.0
+        assert len(api4.get_calls) >= 30
+        assert _count_global_blocks(cfg4.boot_attempts_ledger) == 0
+        assert _count_abuse_alerts(r4) == 0
+
+
+def test_1040_cr_r4_mf2_unpack_disconnect_waits_up_to_cli_timeout_s(tmp_path: Path) -> None:
+    """CR r4 Must-Fix 2 + SA Ruling #3 (all fast deterministic via FakeClock):
+    1. Lock active, completes after 20s -> succeeds, unpack sent ONLY 1 time, 0 premature VM shutdown!
+    2. Lock active, completes after 90s -> succeeds, unpack sent ONLY 1 time, 0 premature VM shutdown!
+    3. Lock active, NEVER completes -> waits full `cli_timeout_s` (600s), sent ONLY 1 time,
+       then stops & shuts down VM (`StagingVerificationError`)!
+    4. Lock active, status check (`list_remote`) disconnects 2 times mid-wait, then recovers &
+       finishes -> succeeds, sent ONLY 1 time, 0 premature VM shutdown!
+    5. Status check receives 403 mid-wait -> immediately stops with `BootAbuseBlockedError`,
+       1 `global_block`, 1 `boot_abuse_blocked` alert!
+    """
+    from scripts.r33_colab.runner.runner import StagingVerificationError
+    from scripts.r33_colab.runner.tests.test_card702_public_api_boot import _extract_py_assign
+    from scripts.r33_colab.runner.transport import TransportError
+
+    def _run_unpack_wait_scenario(
+        tag: str,
+        *,
+        complete_after_s: float | None,
+        disconnect_polls: set[int] = frozenset(),
+        inject_403_on_poll: int | None = None,
+    ) -> tuple[FakeClock, FakePublicApiState, RunnerConfig, Any, R33ColabRunner, dict[str, Any]]:
+        clk, api_state, cfg, items, grant, tr, runner = _make_cr2_runner(
+            tmp_path / tag, with_venv_setup=False
+        )
+        orig_exec = tr.exec_script
+        orig_list_remote = tr.list_remote
+        meta: dict[str, Any] = {
+            "unpack_exec_calls": 0,
+            "work_list_calls": 0,
+            "disconnect_mono": None,
+            "marker_bytes": None,
+            "delete_calls_during_wait": 0,
+        }
+
+        def _exec_with_lock(
+            sess: str,
+            spath: Path,
+            *,
+            timeout: float,
+            retry_within_post_connect_window: bool = False,
+        ) -> tuple[int | None, bool, str, str]:
+            if Path(spath).name == "prepare_vm.py":
+                meta["unpack_exec_calls"] += 1
+                src = Path(spath).read_text(encoding="utf-8")
+                marker = {
+                    "ok": True,
+                    "code_tar_sha256": _extract_py_assign(src, "CODE_SHA"),
+                    "shim_tar_sha256": _extract_py_assign(src, "SHIM_SHA"),
+                    "inputs_tar_sha256": _extract_py_assign(src, "INPUTS_SHA"),
+                }
+                meta["marker_bytes"] = json.dumps(marker).encode("utf-8")
+                meta["disconnect_mono"] = clk.monotonic()
+                # Remote extract process holds `extract.lock` while running!
+                tr.remote_fs[f"{tr.remote_root}/work/extract.lock"] = b'{"pid": 4242}'
+                return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+            return orig_exec(
+                sess,
+                spath,
+                timeout=timeout,
+                retry_within_post_connect_window=retry_within_post_connect_window,
+            )
+
+        def _list_remote_dynamic(sess: str, rdir: str) -> list[str]:
+            if rdir.rstrip("/").endswith("/work") and meta["disconnect_mono"] is not None:
+                meta["work_list_calls"] += 1
+                poll_n = meta["work_list_calls"]
+                meta["delete_calls_during_wait"] = max(
+                    meta["delete_calls_during_wait"], len(api_state.delete_calls)
+                )
+                if inject_403_on_poll is not None and poll_n == inject_403_on_poll:
+                    raise TransportError(_SAMPLE_COLAB_403_ERR)
+                if poll_n in disconnect_polls:
+                    raise TransportError("requests.exceptions.ReadTimeout: Read timed out.")
+                elapsed = clk.monotonic() - float(meta["disconnect_mono"])
+                if complete_after_s is not None and elapsed >= complete_after_s:
+                    tr.remote_fs.pop(f"{tr.remote_root}/work/extract.lock", None)
+                    tr.remote_fs[f"{tr.remote_root}/work/extract.done"] = meta["marker_bytes"]
+                    return ["extract.done"]
+                return ["extract.lock"]
+            return orig_list_remote(sess, rdir)
+
+        tr.exec_script = _exec_with_lock  # type: ignore[method-assign]
+        tr.list_remote = _list_remote_dynamic  # type: ignore[method-assign]
+        return clk, api_state, cfg, items, grant, tr, runner, meta
+
+    # 1. Lock active, completes after 20s -> succeeds, sent ONLY 1 time, 0 premature VM shutdown!
+    c1, api1, _cfg1, items1, grant1, _tr1, r1, m1 = _run_unpack_wait_scenario(
+        "unpack_20s", complete_after_s=20.0
+    )
+    res1 = r1.run(auth_grant=grant1, stage_items=items1, session_name="sv-r4-mf2-20s")
+    assert res1.status == "completed"
+    assert m1["unpack_exec_calls"] == 1
+    assert m1["delete_calls_during_wait"] == 0
+    assert m1["work_list_calls"] >= 4  # Polled multiple times over 20s
+    assert len(api1.post_calls) == 1
+
+    # 2. Lock active, completes after 90s -> succeeds, sent ONLY 1 time, 0 premature VM shutdown!
+    c2, api2, _cfg2, items2, grant2, _tr2, r2, m2 = _run_unpack_wait_scenario(
+        "unpack_90s", complete_after_s=90.0
+    )
+    res2 = r2.run(auth_grant=grant2, stage_items=items2, session_name="sv-r4-mf2-90s")
+    assert res2.status == "completed"
+    assert m2["unpack_exec_calls"] == 1
+    assert m2["delete_calls_during_wait"] == 0
+    assert m2["work_list_calls"] >= 18  # Polled across full 90s (5s interval)
+    assert len(api2.post_calls) == 1
+
+    # 3. Lock active, NEVER completes -> waits full `cli_timeout_s` (600s), then stops & shuts down VM!
+    c3, api3, _cfg3, items3, grant3, tr3, r3, m3 = _run_unpack_wait_scenario(
+        "unpack_never_600s", complete_after_s=None
+    )
+    assert float(tr3.cli_timeout_s) == 600.0
+    with pytest.raises(StagingVerificationError, match="vm_stage_unpack_wait_timeout"):
+        r3.run(auth_grant=grant3, stage_items=items3, session_name="sv-r4-mf2-600s")
+    assert m3["unpack_exec_calls"] == 1  # NEVER resent after 600s wait timeout!
+    wait_elapsed_3 = c3.monotonic() - float(m3["disconnect_mono"])
+    assert wait_elapsed_3 >= 600.0
+    assert len(api3.delete_calls) == 1  # VM shut down cleanly after full 600s timeout!
+    assert len(api3.runtimes) == 0
+
+    # 4. Lock active, status check disconnects 2 times mid-wait, then recovers & finishes -> succeeds!
+    c4, api4, _cfg4, items4, grant4, _tr4, r4, m4 = _run_unpack_wait_scenario(
+        "unpack_2_disconnects", complete_after_s=25.0, disconnect_polls={2, 3}
+    )
+    res4 = r4.run(auth_grant=grant4, stage_items=items4, session_name="sv-r4-mf2-2disc")
+    assert res4.status == "completed"
+    assert m4["unpack_exec_calls"] == 1
+    assert m4["delete_calls_during_wait"] == 0
+    assert m4["work_list_calls"] >= 5
+
+    # 5. Status check receives 403 mid-wait -> immediately stops with 1 global_block & 1 alert!
+    c5, api5, cfg5, items5, grant5, _tr5, r5, m5 = _run_unpack_wait_scenario(
+        "unpack_mid_wait_403", complete_after_s=90.0, inject_403_on_poll=2
+    )
+    with pytest.raises(BootAbuseBlockedError):
+        r5.run(auth_grant=grant5, stage_items=items5, session_name="sv-r4-mf2-403")
+    assert m5["unpack_exec_calls"] == 1
+    assert m5["work_list_calls"] == 2  # Stopped IMMEDIATELY on poll 2 when 403 hit!
+    assert _count_global_blocks(cfg5.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(r5) == 1
+    assert len(api5.delete_calls) == 1
+    assert len(api5.runtimes) == 0
+
+
+def test_1040_cr_r4_sa4_post_vanish_settlement_boundary_and_prior_cu_no_double_add(
+    tmp_path: Path,
+) -> None:
+    """CR r4 SA Ruling #4 boundary & prior-CU double-add tests:
+    1. Post-vanish settlement (`session_lost`) deducts ONLY the current unclosed session's
+       post-vanish overcount and NEVER reduces already-closed / prior sessions' recorded CU
+       (nor already-closed prior months' CU).
+    2. Prior CU double-add guard: when prior recorded CU is `48.5` and current session adds `1.5`,
+       total recorded CU is EXACTLY `50.0` (NEVER `98.5` or `51.5`) across:
+       - fresh unclosed reconciliation (balance drop 1.5),
+       - already-persisted unclosed reconciliation (state=50.0, prior=48.5, zero balance drop <10m),
+       - live `DualCuMeter` + `_book_session_cu_in_state`.
+    """
+    from scripts.r33_colab.runner.ledger import CuCheckResult, DualCuMeter, compute_wall_cu
+    from scripts.r33_colab.runner.transport import ColabUsageSnapshot, TransportError
+
+    # --- Part A1: Live `_poll_loop` post-vanish settlement deducts ONLY current-session overcount ---
+    clk_a, api_a, cfg_a, items_a, grant_a, tr_a, r_a = _make_cr2_runner(
+        tmp_path / "post_vanish_boundary", with_venv_setup=False
+    )
+    cfg_a = replace(cfg_a, status_error_session_check_threshold=3, poll_interval_seconds=600.0)
+    r_a.config = cfg_a
+    # Pre-seed closed prior sessions: 48.5 CU in 2027-01 and 120.0 CU in already-closed 2026-12!
+    cfg_a.run_dir.mkdir(parents=True, exist_ok=True)
+    prior_closed_cu = 48.5
+    prior_closed_dec_cu = 120.0
+    (cfg_a.run_dir / "session_state.json").write_text(
+        json.dumps(
+            {
+                "cumulative_cu": prior_closed_cu,
+                "monthly_cu": {"2026-12": prior_closed_dec_cu, "2027-01": prior_closed_cu},
+                "active_session": None,
+                "pending_session": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tr_a.status_poll_sequence = [
+        {"state": "running", "completed_tasks": ["w01"], "outbox_files": []},
+    ]
+    poll_state = {"calls": 0, "peak_overcount_cu": 0.0}
+    orig_dl = tr_a.download_file
+
+    def _dl_then_vanish(sess: str, rpath: str, lpath: Path) -> Path:
+        if rpath.endswith("/work/status.json"):
+            poll_state["calls"] += 1
+            if poll_state["calls"] == 1:
+                # Poll 1: VM alive for 600s (10 min) -> books 48.5 + wall_cu(600s)
+                clk_a.advance(600.0)
+                return orig_dl(sess, rpath, lpath)
+            # After poll 1, VM vanishes! Status polls fail across 3 error streaks (+1800s dead wall time!)
+            api_a.runtimes.clear()
+            clk_a.advance(600.0)
+            st_now = json.loads((cfg_a.run_dir / "session_state.json").read_text(encoding="utf-8"))
+            poll_state["peak_overcount_cu"] = max(
+                poll_state["peak_overcount_cu"], float(st_now.get("cumulative_cu") or 0.0)
+            )
+            raise TransportError("requests.exceptions.ReadTimeout: Read timed out.")
+        return orig_dl(sess, rpath, lpath)
+
+    tr_a.download_file = _dl_then_vanish  # type: ignore[method-assign]
+    res_a = r_a.run(auth_grant=grant_a, stage_items=items_a, session_name="sv-r4-sa4-vanish")
+    assert res_a.status == "session_lost"
+    st_after = json.loads((cfg_a.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    expected_alive_cu = round(prior_closed_cu + compute_wall_cu(600.0, gpu_type=cfg_a.gpu_type), 6)
+    # `_poll_loop` itself briefly booked post-vanish overcount during error polls, then deducted ONLY
+    # that current-session post-vanish overcount down to `expected_alive_cu`, NEVER below prior 48.5!
+    assert poll_state["peak_overcount_cu"] > expected_alive_cu + 0.1
+    assert st_after["cumulative_cu"] == pytest.approx(expected_alive_cu, abs=0.05)
+    assert st_after["cumulative_cu"] >= prior_closed_cu
+    assert st_after["monthly_cu"]["2027-01"] == pytest.approx(expected_alive_cu, abs=0.05)
+    assert st_after["monthly_cu"]["2027-01"] >= prior_closed_cu
+    # Prior closed month MUST remain completely untouched!
+    assert st_after["monthly_cu"]["2026-12"] == pytest.approx(prior_closed_dec_cu, abs=1e-6)
+
+    # --- Part A2: Hard boundary on `_book_session_cu_in_state(monotonic_floor=False)` ---
+    # Even if a post-vanish check passes total < prior_run_cu, prior closed sessions' 48.5 is NEVER reduced!
+    boundary_state: dict[str, Any] = {
+        "cumulative_cu": 52.0,
+        "monthly_cu": {"2026-12": 120.0, "2027-01": 52.0},
+    }
+    low_chk = CuCheckResult(
+        wall_s=0.0,
+        wall_cu=0.0,
+        usage_delta_cu=0.0,
+        session_effective_cu=0.0,
+        cumulative_prior_cu=48.5,
+        total_effective_cu=40.0,  # Hypothetical under-prior value must be clamped at prior 48.5!
+        stage_cu_cap=600.0,
+        exceeded=False,
+        limiting_source="wall_clock",
+        gpu_type="A100",
+        rate_cu_per_hour=11.77,
+    )
+    booked_b = r_a._book_session_cu_in_state(
+        boundary_state,
+        prior_run_cu=48.5,
+        prior_month_cu=48.5,
+        session_month="2027-01",
+        check_result=low_chk,
+        monotonic_floor=False,
+    )
+    assert booked_b == pytest.approx(48.5, abs=1e-6)
+    assert boundary_state["cumulative_cu"] == pytest.approx(48.5, abs=1e-6)
+    assert boundary_state["monthly_cu"]["2027-01"] == pytest.approx(48.5, abs=1e-6)
+    assert boundary_state["monthly_cu"]["2026-12"] == pytest.approx(120.0, abs=1e-6)
+
+    # --- Part B: Prior CU double-add guard (prior 48.5 + current 1.5 == EXACTLY 50.0, NEVER 98.5!) ---
+    repo, sha = _make_mini_git_repo(tmp_path / "repo_prior_cu")
+
+    # B1: Fresh unclosed session reconcile: prior=48.5, state=48.5, balance drops 2000 -> 1998.5 (+1.5)
+    cfg_b1, _ = _make_config_and_inputs(
+        tmp_path / "b1_fresh", repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="A100"
+    )
+    clk_b1 = FakeClock(datetime(2027, 1, 16, 0, 0, 0, tzinfo=timezone.utc))
+    started_b1 = clk_b1.now().isoformat()
+    clk_b1.advance(600.0)  # 10 min A100 -> wall_cu ~ 1.9617, capped by balance drop 1.5 -> +1.5
+    tr_b1 = FakeColabTransport(
+        usage_seq=[ColabUsageSnapshot(remaining_cu=1998.5, active_assignments=0)], clock=clk_b1
+    )
+    r_b1 = R33ColabRunner(cfg_b1, tr_b1, sleep_fn=clk_b1.sleep, monotonic_fn=clk_b1.monotonic, now_fn=clk_b1.now)
+    st_b1: dict[str, Any] = {"cumulative_cu": 48.5, "monthly_cu": {"2027-01": 48.5}}
+    chk_b1 = r_b1._reconcile_unclosed_session_cu(
+        state=st_b1,
+        session_doc={
+            "session_name": "sv-b1",
+            "gpu_type": "A100",
+            "started_at_iso": started_b1,
+            "session_month": "2027-01",
+            "prior_cumulative_cu": 48.5,
+            "prior_month_cu": 48.5,
+            "usage_start": {"remaining_cu": 2000.0, "used_cu": None},
+        },
+        stage_cu_cap=600.0,
+        reason="test_prior_48_5_plus_1_5_fresh",
+    )
+    assert chk_b1.total_effective_cu == pytest.approx(50.0, abs=1e-6)
+    assert st_b1["cumulative_cu"] == pytest.approx(50.0, abs=1e-6)
+    assert st_b1["monthly_cu"]["2027-01"] == pytest.approx(50.0, abs=1e-6)
+
+    # B2: Already-persisted unclosed session reconcile: prior=48.5, state=50.0 (+1.5 already booked),
+    # 8 min wall, balance 2000 -> 2000 -> MUST stay EXACTLY 50.0 (NEVER 98.5, NEVER 51.5, NEVER 48.5!)
+    cfg_b2, _ = _make_config_and_inputs(
+        tmp_path / "b2_persisted", repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="A100"
+    )
+    clk_b2 = FakeClock(datetime(2027, 1, 16, 0, 0, 0, tzinfo=timezone.utc))
+    started_b2 = clk_b2.now().isoformat()
+    clk_b2.advance(480.0)
+    tr_b2 = FakeColabTransport(
+        usage_seq=[ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0)], clock=clk_b2
+    )
+    r_b2 = R33ColabRunner(cfg_b2, tr_b2, sleep_fn=clk_b2.sleep, monotonic_fn=clk_b2.monotonic, now_fn=clk_b2.now)
+    st_b2: dict[str, Any] = {"cumulative_cu": 50.0, "monthly_cu": {"2027-01": 50.0}}
+    chk_b2 = r_b2._reconcile_unclosed_session_cu(
+        state=st_b2,
+        session_doc={
+            "session_name": "sv-b2",
+            "gpu_type": "A100",
+            "started_at_iso": started_b2,
+            "session_month": "2027-01",
+            "prior_cumulative_cu": 48.5,
+            "prior_month_cu": 48.5,
+            "usage_start": {"remaining_cu": 2000.0, "used_cu": None},
+        },
+        stage_cu_cap=600.0,
+        reason="test_prior_48_5_plus_1_5_persisted",
+    )
+    assert chk_b2.total_effective_cu == pytest.approx(50.0, abs=1e-6)
+    assert st_b2["cumulative_cu"] == pytest.approx(50.0, abs=1e-6)
+    assert st_b2["monthly_cu"]["2027-01"] == pytest.approx(50.0, abs=1e-6)
+
+    # B3: Live `DualCuMeter` + `_book_session_cu_in_state`: prior=48.5 + current=1.5 -> EXACTLY 50.0!
+    meter = DualCuMeter(
+        stage_cu_cap=600.0,
+        cumulative_prior_cu=48.5,
+        usage_start=ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=1),
+        gpu_type="A100",
+    )
+    chk_b3 = meter.evaluate(
+        wall_s=300.0,  # ~0.9808 CU < 1.5 usage delta -> session_effective_cu == 1.5
+        current_usage=ColabUsageSnapshot(remaining_cu=1998.5, active_assignments=1),
+    )
+    assert chk_b3.session_effective_cu == pytest.approx(1.5, abs=1e-6)
+    assert chk_b3.total_effective_cu == pytest.approx(50.0, abs=1e-6)
+    st_b3: dict[str, Any] = {"cumulative_cu": 48.5, "monthly_cu": {"2027-01": 48.5}}
+    booked_b3 = r_b2._book_session_cu_in_state(
+        st_b3,
+        prior_run_cu=48.5,
+        prior_month_cu=48.5,
+        session_month="2027-01",
+        check_result=chk_b3,
+        monotonic_floor=True,
+    )
+    assert booked_b3 == pytest.approx(50.0, abs=1e-6)
+    assert st_b3["cumulative_cu"] == pytest.approx(50.0, abs=1e-6)
+    assert st_b3["monthly_cu"]["2027-01"] == pytest.approx(50.0, abs=1e-6)

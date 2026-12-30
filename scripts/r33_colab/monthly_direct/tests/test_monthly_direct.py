@@ -1756,12 +1756,15 @@ def test_d1_cu_formula_with_sibling_shadow_and_15pct_headroom(tmp_path: Path) ->
     assert any("cu_cap_below_estimated_plus_15pct" in e for e in plan_blocked.errors)
 
 
-def test_a1_b2_b3_b5_c2_d2_f4_guards(tmp_path: Path) -> None:
-    # A1: Real repo r33_colab_equivalence_v1.json has empty `<lock>|A100`:
+def test_a1_b2_b3_b5_c2_d2_f4_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A1: Official table with an empty `<lock>|A100` row (own copy: PR #1033 fills the real one):
     # - `kind="full_fit"` MUST fail closed!
     # - `kind="oof"` warns with `missing_from_table` without blocking boot (SA 12/30 ruling).
     env = _make_base_env(tmp_path, use_real_empty_equiv_table=True)
     cfg: MonthlyDirectConfig = env["config"]
+    empty_eq = tmp_path / "empty_a100_equiv.json"
+    empty_eq.write_text(json.dumps({f"{cfg.lock_sha256}|A100": {}}), encoding="utf-8")
+    monkeypatch.setattr(md_config_mod, "default_official_equivalence_table_path", lambda _repo_root: empty_eq)
     bucket: FakeGcsBucket = env["bucket"]
     gcs_store: FakeGcsStore = env["gcs_store"]
     cohort_id = "active8-oof-r33-2027-01-03-a1"

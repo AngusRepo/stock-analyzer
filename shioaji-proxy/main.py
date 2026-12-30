@@ -128,6 +128,14 @@ _watch_expired_at: dict[tuple[str, str], float] = {}
 _symbol_last_read_at: dict[tuple[str, str], float] = {}
 _symbol_activity_seq: dict[tuple[str, str], int] = {}
 _temporary_watch_symbols: set[tuple[str, str]] = set()
+# board#1041: holdings synced from Worker with 15-minute TTL (symbol -> expires_at).
+# Never logged or exposed by symbol; protects both board_lot and odd_lot streams.
+_protected_holdings: dict[str, float] = {}
+_watch_cap_alert_sent_at = 0.0
+_watch_cap_alert_inflight = False
+_watch_cap_alert_pending = 0
+_watch_cap_alert_last: dict | None = None
+_watch_cap_eviction_count = 0
 _unsubscribed_today: dict[str, str] = {}
 # (lot_type, "tick"|"bidask", symbol) the broker already stopped: callbacks still queued behind _state_lock are dropped,
 # otherwise they refill the cleared caches and the watchdog believes the stream is alive. Cleared before every subscribe.
@@ -1193,7 +1201,7 @@ def persist_symbol_bars(symbol: str, timeout: float | None = None, guarded: bool
         with _bar_store_lock:
             bar_store_stats["precondition_retries"] = int(bar_store_stats["precondition_retries"]) + 1
             _bar_store_dirty.add(symbol)
-        print(f"[BarStore] retry conflict: {name}, re-queued {symbol}", flush=True)
+        print("[BarStore] retry conflict, re-queued", flush=True)
         return False
     except Exception as exc:  # never let persistence break streaming
         _bar_store_record_failure("write", symbol, exc)
@@ -1330,7 +1338,7 @@ def restore_symbol_bars(symbol: str) -> bool:
         }
     with _bar_store_lock:
         bar_store_stats["restores"] = int(bar_store_stats["restores"]) + 1
-    print(f"[BarStore] restored {len(keep)} bars for {symbol} until {boundary.isoformat()}", flush=True)
+    print(f"[BarStore] restored {len(keep)} bars until {boundary.isoformat()}", flush=True)
     return True
 
 
@@ -1636,6 +1644,60 @@ def _is_market_ticker_symbol(symbol: str) -> bool:
     return False
 
 
+def protected_holdings_ttl_seconds() -> float:
+    return _env_float("SHIOAJI_PROTECTED_HOLDINGS_TTL_SECONDS", 900.0, 60.0, 7200.0)
+
+
+def _prune_protected_holdings_locked(now: float) -> None:
+    """Caller holds _state_lock."""
+    for sym, exp in list(_protected_holdings.items()):
+        if exp < now:
+            _protected_holdings.pop(sym, None)
+
+
+def _is_protected_holding_locked(symbol: str, *, now: float | None = None) -> bool:
+    """Caller holds _state_lock."""
+    normalized = str(symbol or "").strip().upper()
+    if not normalized:
+        return False
+    current = time.time() if now is None else now
+    _prune_protected_holdings_locked(current)
+    exp = _protected_holdings.get(normalized)
+    return exp is not None and exp >= current
+
+
+def protected_holdings_count(*, now: float | None = None) -> int:
+    current = time.time() if now is None else now
+    with _state_lock:
+        _prune_protected_holdings_locked(current)
+        return len(_protected_holdings)
+
+
+def set_protected_holdings(symbols: list[str], ttl_seconds: float | None = None) -> tuple[int, float]:
+    """Replace the protected-holdings set atomically with a TTL (default 15m). Never logs symbols."""
+    effective_ttl = (
+        max(60.0, min(float(ttl_seconds), 7200.0))
+        if ttl_seconds is not None and math.isfinite(float(ttl_seconds))
+        else protected_holdings_ttl_seconds()
+    )
+    now = time.time()
+    expires_at = now + effective_ttl
+    clean: dict[str, float] = {}
+    for sym in symbols:
+        normalized = str(sym or "").strip().upper()
+        if normalized:
+            clean[normalized] = expires_at
+    with _state_lock:
+        _protected_holdings.clear()
+        _protected_holdings.update(clean)
+        count = len(_protected_holdings)
+    print(
+        f"[Shioaji] Protected holdings updated: count={count} ttl_seconds={int(effective_ttl)}",
+        flush=True,
+    )
+    return count, effective_ttl
+
+
 def _protected_reason(symbol: str, lot_type: str = "board_lot", *, now: float | None = None) -> str | None:
     """Return protection reason if symbol must never be unsubscribed, else None (caller holds _state_lock)."""
     normalized = str(symbol or "").strip().upper()
@@ -1648,6 +1710,8 @@ def _protected_reason(symbol: str, lot_type: str = "board_lot", *, now: float | 
     if normalized in static_watchlist_symbols():
         return "static_watchlist"
     current = time.time() if now is None else now
+    if _is_protected_holding_locked(normalized, now=current):
+        return "protected_holding"
     if _active_stop_watch(normalized, now=current) is not None:
         return "active_stop_watch"
     # SA #1 (board#1025): odd-lot orderbook reference price depends on board-lot tick;
@@ -1899,7 +1963,7 @@ def _cap_eviction_candidates_locked(
         current - _cap_evicted_at.get(requester, 0.0) < CAP_EVICTED_COOLDOWN_SECONDS
         and _protected_reason(norm_excl_sym, norm_excl_lot, now=current) is None
     )
-    rows: list[tuple[float, int, str, str, int]] = []
+    rows: list[tuple[int, float, int, str, str, int]] = []
     for cand_lot, sub_sets in (
         ("board_lot", (subscribed, bidask_subscribed)),
         ("odd_lot", (odd_tick_subscribed, odd_bidask_subscribed)),
@@ -1928,9 +1992,11 @@ def _cap_eviction_candidates_locked(
                 last_read = max(last_read, _symbol_last_read_at.get(("odd_lot", cand_sym), 0.0))
             if requester_was_evicted and current - last_read < CAP_EVICTED_VICTIM_IDLE_SECONDS:
                 continue
-            rows.append((last_read, lot_priority, cand_sym, cand_lot, streams_held))
-    rows.sort(key=lambda item: (item[0], item[1], item[2]))
-    return [(sym, lt, streams) for _, _, sym, lt, streams in rows]
+            # board#1041: evict temporary watches before normal watches, least-recently-read first.
+            temp_rank = 0 if pair in _temporary_watch_symbols else 1
+            rows.append((temp_rank, last_read, lot_priority, cand_sym, cand_lot, streams_held))
+    rows.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [(sym, lt, streams) for _, _, _, sym, lt, streams in rows]
 
 
 def _check_subscription_cap_admission(
@@ -2076,6 +2142,45 @@ def _record_symbol_read(symbol: str, lot_type: str = "board_lot", *, promote_tem
                 mark_bar_store_dirty(BAR_STORE_SYMBOLS_KEY)
 
 
+def _schedule_watch_cap_alert() -> None:
+    """Emit operational alert when watch_orderbook_symbols hits capacity with no evictable entry (zero symbols)."""
+    global _watch_cap_alert_inflight
+    now = time.time()
+    with _state_lock:
+        if (
+            _watch_cap_alert_inflight
+            or _watch_cap_alert_pending <= 0
+            or _watch_cap_alert_last is None
+            or now - _watch_cap_alert_sent_at < CAP_ALERT_INTERVAL_SECONDS
+            or _alert_retry_wait_locked("watch_capacity_exhausted")
+        ):
+            return
+        _watch_cap_alert_inflight = True
+        covered = _watch_cap_alert_pending
+        info = dict(_watch_cap_alert_last)
+    message = (
+        f"lot_type={info['lot_type']} watch_count={info['watch_count']}/{info['capacity']} "
+        f"protected_holdings={info['protected_holdings_count']} "
+        f"admitted_holding={int(bool(info.get('admitted_holding')))} events_since_last={covered}"
+    )
+
+    def deliver() -> None:
+        global _watch_cap_alert_sent_at, _watch_cap_alert_inflight, _watch_cap_alert_pending
+        delivered = False
+        try:
+            delivered = _emit_operational_alert("watch_capacity_exhausted", message, severity="warning")
+        finally:
+            with _state_lock:
+                _watch_cap_alert_inflight = False
+                if delivered:
+                    _watch_cap_alert_sent_at = now
+                    _watch_cap_alert_pending -= covered
+
+    if not _try_start_alert_thread(deliver):
+        with _state_lock:
+            _watch_cap_alert_inflight = False
+
+
 def watch_orderbook_symbols(
     symbols: list[str],
     ttl_seconds: float | None = None,
@@ -2084,12 +2189,14 @@ def watch_orderbook_symbols(
     temporary: bool = False,
     preserve_temporary: bool = False,
 ) -> list[str]:
+    global _watch_cap_alert_pending, _watch_cap_alert_last, _watch_cap_eviction_count
     now = time.time()
     ttl = ttl_seconds if ttl_seconds is not None else orderbook_watch_ttl_seconds()
     clean: list[str] = []
     lot_type = normalize_lot_type(lot_type)
     watch_store = watched_odd_orderbook_symbols if lot_type == "odd_lot" else watched_orderbook_symbols
     capacity = orderbook_watch_capacity(lot_type)
+    should_schedule_watch_alert = False
     with _state_lock:
         expired = [(symbol, expires_at) for symbol, expires_at in watch_store.items() if expires_at < now]
         for symbol, expires_at in expired:
@@ -2101,27 +2208,65 @@ def watch_orderbook_symbols(
             normalized = str(symbol).strip().upper()
             if not normalized or normalized in clean:
                 continue
+            incoming_protected = _protected_reason(normalized, lot_type, now=now) is not None
             if normalized not in watch_store and len(watch_store) >= capacity:
-                key = f"{lot_type}:{normalized}"
-                orderbook_watch_rejections[key] = {
-                    "symbol": normalized,
-                    "lot_type": lot_type,
-                    "reason": "watch_capacity_exceeded",
-                    "capacity": capacity,
-                    "watch_count": len(watch_store),
-                    "rejected_at": get_tw_now().isoformat(),
-                }
-                print(
-                    f"[Shioaji] Orderbook watch rejected: {key} "
-                    f"watch_count={len(watch_store)} capacity={capacity}"
-                )
-                continue
+                # board#1041: evict least-recently-read non-protected symbol (temporary watches first).
+                evict_candidates = []
+                for existing_sym in sorted(watch_store.keys()):
+                    if existing_sym == normalized or existing_sym in clean:
+                        continue
+                    if _protected_reason(existing_sym, lot_type, now=now) is not None:
+                        continue
+                    existing_pair = (lot_type, existing_sym)
+                    temp_rank = 0 if existing_pair in _temporary_watch_symbols else 1
+                    last_read = _symbol_last_read_at.get(existing_pair, 0.0)
+                    evict_candidates.append((temp_rank, last_read, existing_sym))
+                if evict_candidates:
+                    evict_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+                    victim = evict_candidates[0][2]
+                    victim_pair = (lot_type, victim)
+                    victim_was_temp = victim_pair in _temporary_watch_symbols
+                    watch_store.pop(victim, None)
+                    subscription_recovery.pop(f"{lot_type}:{victim}", None)
+                    _temporary_watch_symbols.discard(victim_pair)
+                    _watch_expired_at[victim_pair] = now
+                    _watch_cap_eviction_count += 1
+                    if not victim_was_temp:
+                        mark_bar_store_dirty(BAR_STORE_SYMBOLS_KEY)
+                else:
+                    # Every slot in watch_store is protected: emit alert; NEVER block protected holdings.
+                    _prune_protected_holdings_locked(now)
+                    _watch_cap_alert_pending += 1
+                    _watch_cap_alert_last = {
+                        "lot_type": lot_type,
+                        "watch_count": len(watch_store),
+                        "capacity": capacity,
+                        "protected_holdings_count": len(_protected_holdings),
+                        "admitted_holding": incoming_protected,
+                    }
+                    should_schedule_watch_alert = True
+                    if not incoming_protected:
+                        key = f"{lot_type}:{normalized}"
+                        orderbook_watch_rejections[key] = {
+                            "symbol": normalized,
+                            "lot_type": lot_type,
+                            "reason": "watch_capacity_exceeded",
+                            "capacity": capacity,
+                            "watch_count": len(watch_store),
+                            "rejected_at": get_tw_now().isoformat(),
+                        }
+                        print(
+                            f"[Shioaji] Orderbook watch rejected: lot={lot_type} "
+                            f"watch_count={len(watch_store)} capacity={capacity}",
+                            flush=True,
+                        )
+                        continue
             clean.append(normalized)
             pair = (lot_type, normalized)
             was_watched = normalized in watch_store
             was_temporary = pair in _temporary_watch_symbols
             was_subscribed = _is_symbol_subscribed_locked(normalized, lot_type)
-            is_protected = _protected_reason(normalized, lot_type, now=now) is not None
+            is_protected = incoming_protected
             if preserve_temporary:
                 is_temp = was_temporary
                 if not was_watched and not is_temp:
@@ -2151,6 +2296,8 @@ def watch_orderbook_symbols(
                 _symbol_last_read_at[pair] = now
                 _symbol_activity_seq[pair] = _symbol_activity_seq.get(pair, 0) + 1
             orderbook_watch_rejections.pop(f"{lot_type}:{normalized}", None)
+    if should_schedule_watch_alert:
+        _schedule_watch_cap_alert()
     return clean
 
 
@@ -2960,7 +3107,7 @@ def subscribe_symbol(
     if not symbol or not api or not connected or not _quote_session_up or _process_poisoned:
         return False
     if not is_market_hours():
-        print(f"[Shioaji] Subscription deferred outside market hours: {symbol} lot={lot_type}")
+        print(f"[Shioaji] Subscription deferred outside market hours: lot={lot_type}")
         return False
 
     pair = (lot_type, symbol)
@@ -2974,7 +3121,7 @@ def subscribe_symbol(
             return {"ok": False}
         contract = current_api.Contracts.Stocks.get(symbol)
         if not contract:
-            print(f"[Shioaji] Contract not found: {symbol}")
+            print(f"[Shioaji] Contract not found: lot={lot_type}")
             return {"ok": False}
 
         with _state_lock:
@@ -3081,7 +3228,7 @@ def subscribe_symbol(
                         f"{PROCESS_INSTANCE_ID}:{subscribe_epoch}:{_tick_subscribe_seq}"
                     )
                 if _tick_subscribe_seq == 1:
-                    log_phase("first_tick_subscribed", symbol=symbol)
+                    log_phase("first_tick_subscribed")
                 # KBAR-NOTRADE-1208: GCS I/O runs on its own thread, never on this subscribe path.
                 restore_symbol_bars_async(symbol)
         else:
@@ -3102,9 +3249,9 @@ def subscribe_symbol(
                     )
                     with _state_lock:
                         odd_tick_subscribed.add(symbol)
-                    print(f"[Shioaji] Odd-lot Tick subscribed: {symbol}")
+                    print("[Shioaji] Odd-lot Tick subscribed")
                 except Exception as exc:
-                    print(f"[Shioaji] Odd-lot Tick subscribe warning (continuing with BidAsk): {symbol} error={exc}")
+                    print(f"[Shioaji] Odd-lot Tick subscribe warning (continuing with BidAsk): error={type(exc).__name__}")
 
         subscription_store = odd_bidask_subscribed if odd_lot else bidask_subscribed
         with _state_lock:
@@ -3118,7 +3265,7 @@ def subscribe_symbol(
                     intraday_odd=odd_lot,
                 )
             except Exception as exc:
-                print(f"[Shioaji] BidAsk unsubscribe failed: {symbol} lot={lot_type} error={exc}")
+                print(f"[Shioaji] BidAsk unsubscribe failed: lot={lot_type} error={type(exc).__name__}")
             with _state_lock:
                 subscription_store.discard(symbol)
             already_subscribed = False
@@ -3135,19 +3282,19 @@ def subscribe_symbol(
                 )
                 with _state_lock:
                     subscription_store.add(symbol)
-                print(f"[Shioaji] BidAsk subscribed: {symbol} lot={lot_type}")
+                print(f"[Shioaji] BidAsk subscribed: lot={lot_type}")
             except Exception as exc:
-                print(f"[Shioaji] BidAsk subscribe failed: {symbol} lot={lot_type} error={exc}")
+                print(f"[Shioaji] BidAsk subscribe failed: lot={lot_type} error={type(exc).__name__}")
                 return {"ok": False}
         return {"ok": True}
 
     try:
         result = run_streaming_control(
             subscribe_operation,
-            f"subscribe:{lot_type}:{symbol}:force={int(force_bidask)}",
+            f"subscribe:{lot_type}:force={int(force_bidask)}",
         )
     except Exception as exc:
-        print(f"[Shioaji] Subscribe {symbol} lot={lot_type} failed: {exc}")
+        print(f"[Shioaji] Subscribe failed: lot={lot_type} error={type(exc).__name__}")
         return False
 
     if isinstance(result, dict) and result.get("capacity_error"):
@@ -3208,7 +3355,7 @@ def _unsubscribe_symbol_on_lane(
                             f"{PROCESS_INSTANCE_ID}:{subscribe_epoch}:{_tick_subscribe_seq}"
                         )
             except Exception as exc:
-                print(f"[Shioaji] Concurrent-access resubscribe Tick failed: {lot_type}:{symbol} error={exc}", flush=True)
+                print(f"[Shioaji] Concurrent-access resubscribe Tick failed: lot={lot_type} error={type(exc).__name__}", flush=True)
         if resub_bidask:
             try:
                 current_api.quote.subscribe(
@@ -3220,7 +3367,7 @@ def _unsubscribe_symbol_on_lane(
                 with _state_lock:
                     (odd_bidask_subscribed if odd_lot else bidask_subscribed).add(symbol)
             except Exception as exc:
-                print(f"[Shioaji] Concurrent-access resubscribe BidAsk failed: {lot_type}:{symbol} error={exc}", flush=True)
+                print(f"[Shioaji] Concurrent-access resubscribe BidAsk failed: lot={lot_type} error={type(exc).__name__}", flush=True)
 
     import shioaji as sj
     current_api = api
@@ -3242,7 +3389,7 @@ def _unsubscribe_symbol_on_lane(
     if not contract:
         with _state_lock:
             _unsubscribe_failure_count += 1
-        print(f"[Shioaji] Unsubscribe failed (contract not found): {lot_type}:{symbol}", flush=True)
+        print(f"[Shioaji] Unsubscribe failed (contract not found): lot={lot_type}", flush=True)
         return {"ok": False, "failed": True}
 
     unsubscribed_bidask = False
@@ -3257,7 +3404,7 @@ def _unsubscribe_symbol_on_lane(
         except Exception as exc:
             with _state_lock:
                 _unsubscribe_failure_count += 1
-            print(f"[Shioaji] Unsubscribe failed: {lot_type}:{symbol} stream=BidAsk error={exc}", flush=True)
+            print(f"[Shioaji] Unsubscribe failed: lot={lot_type} stream=BidAsk error={type(exc).__name__}", flush=True)
             return {"ok": False, "failed": True}
         # Also when the caller already gave up waiting: this lane is still exclusive and the broker did stop
         # the stream. Keeping it in the set would serve a frozen book as live and never resubscribe it.
@@ -3287,7 +3434,7 @@ def _unsubscribe_symbol_on_lane(
         except Exception as exc:
             with _state_lock:
                 _unsubscribe_failure_count += 1
-            print(f"[Shioaji] Unsubscribe failed: {lot_type}:{symbol} stream=Tick error={exc}", flush=True)
+            print(f"[Shioaji] Unsubscribe failed: lot={lot_type} stream=Tick error={type(exc).__name__}", flush=True)
             return {"ok": False, "failed": True}
         with _state_lock:
             _unsubscribed_streams.add((lot_type, "tick", symbol))
@@ -3351,7 +3498,7 @@ def _unsubscribe_symbol_on_lane(
         )
         return {"ok": False, "aborted": True}
     if log_symbol:
-        print(f"[Shioaji] Unsubscribed: {lot_type}:{symbol}", flush=True)
+        print(f"[Shioaji] Unsubscribed: lot={lot_type}", flush=True)
     return {"ok": True}
 
 
@@ -3381,18 +3528,18 @@ def _unsubscribe_symbol_impl(
                 evict_watch=evict_watch,
                 log_symbol=log_symbol,
             ),
-            f"unsubscribe:{lot_type}:{symbol}",
+            f"unsubscribe:{lot_type}",
         )
     except Exception as exc:
         with _state_lock:
             _unsubscribe_failure_count += 1
-        print(f"[Shioaji] Unsubscribe failed: {lot_type}:{symbol} error={exc}", flush=True)
+        print(f"[Shioaji] Unsubscribe failed: lot={lot_type} error={type(exc).__name__}", flush=True)
         return False
     if result is None:
         if _streaming_control_timeout_count > timeouts_before:
             with _state_lock:
                 _unsubscribe_failure_count += 1
-            print(f"[Shioaji] Unsubscribe timeout: {lot_type}:{symbol}", flush=True)
+            print(f"[Shioaji] Unsubscribe timeout: lot={lot_type}", flush=True)
         return False
     if result.get("aborted") and aborted_out is not None:
         aborted_out.append(True)
@@ -3740,6 +3887,7 @@ def _watchdog_once() -> None:
         _auto_unsubscribe_once()
         _schedule_subscription_warn_alert()
         _schedule_subscription_cap_alert()
+        _schedule_watch_cap_alert()
         return
     if not connected:
         reset_shioaji_connection("watchdog_disconnected")
@@ -3775,6 +3923,7 @@ def _watchdog_once() -> None:
     _auto_unsubscribe_once()
     _schedule_subscription_warn_alert()
     _schedule_subscription_cap_alert()
+    _schedule_watch_cap_alert()
 
 
 def _watchdog_loop() -> None:
@@ -4021,7 +4170,9 @@ def health(authorization: str | None = Header(default=None)):
         "subscription_warn_alert_date": _subscription_warn_alert_date,
         "subscription_warn_alert_count": _subscription_warn_alert_count,
         "subscription_cap_eviction_count": _subscription_cap_eviction_count,
+        "watch_cap_eviction_count": _watch_cap_eviction_count,
         "subscription_capacity_error_count": _subscription_capacity_error_count,
+        "protected_holdings_count": protected_holdings_count(),
         "last_subscription_alert_at": _last_subscription_alert_at,
         "last_subscription_alert_type": _last_subscription_alert_type,
         "discord_alert_configured": bool(_discord_webhook_url()),
@@ -4835,7 +4986,7 @@ def _orderbook_payload(
         }
 
     except Exception as e:
-        print(f"[Orderbook] {symbol} failed: {e}")
+        print(f"[Orderbook] failed: lot={lot_type} error={type(e).__name__}")
         return 500, _orderbook_diagnostic(symbol, "error", message=str(e), lot_type=lot_type, **diag_kw)
 
 
@@ -5051,6 +5202,27 @@ def orderbook_watchlist(req: BatchRequest, authorization: str | None = Header(de
     return response
 
 
+class ProtectedHoldingsRequest(BaseModel):
+    symbols: list[str]
+    ttl_seconds: float | None = None
+
+
+@protected_router.post("/orderbook/protected-holdings")
+def orderbook_protected_holdings(
+    req: ProtectedHoldingsRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Sync current open holding symbols from Worker with TTL (default 15m). Never logs symbols."""
+    verify_token(authorization)
+    count, effective_ttl = set_protected_holdings(req.symbols, req.ttl_seconds)
+    return {
+        "status": "ok",
+        "protected_holdings_count": count,
+        "ttl_seconds": effective_ttl,
+        "tw_time": get_tw_now().isoformat(),
+    }
+
+
 @protected_router.post("/orderbook/unwatch")
 def orderbook_unwatch(req: UnwatchRequest, authorization: str | None = Header(default=None)):
     """Manually remove and unsubscribe expired or temporary watches (max 5 symbols per call)."""
@@ -5079,6 +5251,8 @@ def orderbook_unwatch(req: UnwatchRequest, authorization: str | None = Header(de
                 _temporary_watch_symbols.discard((lot_type, sym))
                 _watch_expired_at[(lot_type, sym)] = exp
 
+    idle_window = unsubscribe_idle_seconds()
+
     for symbol in clean_symbols:
         pair = (lot_type, symbol)
         with _state_lock:
@@ -5091,6 +5265,12 @@ def orderbook_unwatch(req: UnwatchRequest, authorization: str | None = Header(de
             is_temporary = pair in _temporary_watch_symbols
             if is_active_watch and not is_temporary:
                 rejected[symbol] = {"reason": "active_non_temporary_watch"}
+                continue
+            # board#1041 Comment #2: even after watch TTL expiry, never unwatch a non-temporary
+            # symbol that was read within the idle window (default 30 min).
+            last_read = _symbol_last_read_at.get(pair, 0.0)
+            if not is_temporary and last_read > 0 and (now - last_read) < idle_window:
+                rejected[symbol] = {"reason": "recently_read"}
                 continue
             is_subscribed = _is_symbol_subscribed_locked(symbol, lot_type)
             if not is_subscribed:
@@ -5106,7 +5286,11 @@ def orderbook_unwatch(req: UnwatchRequest, authorization: str | None = Header(de
             t = time.time()
             if _protected_reason(sym, lt, now=t) is not None:
                 return False
-            if sym in ws and ws[sym] >= t and (lt, sym) not in _temporary_watch_symbols:
+            is_temp_now = (lt, sym) in _temporary_watch_symbols
+            if sym in ws and ws[sym] >= t and not is_temp_now:
+                return False
+            lr = _symbol_last_read_at.get((lt, sym), 0.0)
+            if not is_temp_now and lr > 0 and (t - lr) < idle_window:
                 return False
             return True
 

@@ -856,7 +856,12 @@ export function buildAdminWorkerDomainTaskMap(
       const keepWarm = import('./executionGatewayKeepWarm')
         .then(({ maybeKeepWarmExecutionGateway }) => maybeKeepWarmExecutionGateway(c.env, { phase: 'intraday' }))
         .catch(() => {})
+      // board#1041: non-blocking holding protection sync (15m TTL) + proxy alert forwarding.
+      const proxyProtection = import('./shioajiProxyProtection')
+        .then(({ runIntradayProxyProtectionAndAlerts }) => runIntradayProxyProtectionAndAlerts(c.env))
+        .catch(() => {})
       try { c.executionCtx.waitUntil(keepWarm) } catch { /* non-Workers test context */ }
+      try { c.executionCtx.waitUntil(proxyProtection) } catch { /* non-Workers test context */ }
       return deps.runIntradayCheck()
     },
     'eod-exit': () => {

@@ -510,7 +510,8 @@ def test_broker_exception_retains_state_logs_once_allows_retry_and_never_poisons
     proxy = _load_proxy("shioaji_unsub_exc", monkeypatch)
     _assert_broker_failure_retains_state(proxy, monkeypatch)
     out = capsys.readouterr().out
-    assert "Unsubscribe failed: board_lot:2330" in out
+    assert "Unsubscribe failed: lot=board_lot" in out
+    assert "2330" not in out
 
 
 def test_broker_timeout_retains_state_allows_retry_and_never_poisons(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -705,8 +706,12 @@ def test_temporary_five_scenarios_and_manual_unwatch_contract(monkeypatch: pytes
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == "unwatch_symbol_limit"
 
-    # Expired normal watch CAN be manually unwatched
+    # Expired normal watch read within 30m is REJECTED (board#1041 Comment #2); once idle >= 30m it CAN be unwatched
     proxy.watched_orderbook_symbols["2303"] = time.time() - 10.0
+    recent_unwatch = proxy.orderbook_unwatch(proxy.UnwatchRequest(symbols=["2303"]))
+    assert recent_unwatch["status"] == "rejected"
+    assert recent_unwatch["rejected"]["2303"]["reason"] == "recently_read"
+    proxy._symbol_last_read_at[("board_lot", "2303")] = time.time() - (proxy.unsubscribe_idle_seconds() + 10.0)
     expired_unwatch = proxy.orderbook_unwatch(proxy.UnwatchRequest(symbols=["2303"]))
     assert expired_unwatch["status"] == "ok"
     assert expired_unwatch["unwatched"] == ["2303"]
@@ -861,7 +866,7 @@ def test_mutation_kill_mutating_state_on_broker_failure(monkeypatch: pytest.Monk
     """Mutation 3: removing subscription state on broker failure MUST turn failure-retention test RED."""
     mutated = _load_mutated_proxy(
         "shioaji_mut_state_on_fail",
-        '        except Exception as exc:\n            with _state_lock:\n                _unsubscribe_failure_count += 1\n            print(f"[Shioaji] Unsubscribe failed: {lot_type}:{symbol} stream=BidAsk error={exc}", flush=True)\n            return {"ok": False, "failed": True}',
+        '        except Exception as exc:\n            with _state_lock:\n                _unsubscribe_failure_count += 1\n            print(f"[Shioaji] Unsubscribe failed: lot={lot_type} stream=BidAsk error={type(exc).__name__}", flush=True)\n            return {"ok": False, "failed": True}',
         '        except Exception as exc:\n            with _state_lock:\n                _unsubscribe_failure_count += 1\n                (odd_bidask_subscribed if odd_lot else bidask_subscribed).discard(symbol)  # MUTATION\n            return {"ok": False, "failed": True}',
     )
     with pytest.raises(AssertionError):
@@ -2010,3 +2015,153 @@ def test_r3b_concurrent_reads_at_full_cap_keep_the_limit_and_one_alert_in_flight
     # Each new symbol pushes out at most one other; an evicted one pushes out nobody.
     assert 1 <= proxy._subscription_cap_eviction_count <= len(extra)
     assert not proxy.streaming_control_busy()
+
+
+# ── board#1041: Protected holdings, 80-cap eviction/alert, 30m recent-read unwatch,
+#    temp-first 200-cap eviction, and zero stock symbols in proxy logs ───────────────
+
+
+def test_1041_protected_holdings_endpoint_and_ttl_expiry(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    proxy = _load_proxy("shioaji_1041_holdings_ttl", monkeypatch)
+    _install_fake_sdk(proxy, monkeypatch)
+    monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    resp = proxy.orderbook_protected_holdings(proxy.ProtectedHoldingsRequest(symbols=["2330", "2317"], ttl_seconds=900))
+    assert resp["status"] == "ok"
+    assert resp["protected_holdings_count"] == 2
+    assert resp["ttl_seconds"] == 900.0
+    assert "2330" not in json.dumps(resp) and "2317" not in json.dumps(resp)
+
+    out = capsys.readouterr().out
+    assert "2330" not in out and "2317" not in out
+
+    # Both board_lot and odd_lot are protected while within TTL
+    assert proxy._protected_reason("2330", "board_lot", now=clock[0]) == "protected_holding"
+    assert proxy._protected_reason("2330", "odd_lot", now=clock[0]) == "protected_holding"
+    assert proxy.protected_holdings_count(now=clock[0]) == 2
+
+    # After 15 min TTL expires, protection is released
+    clock[0] += 901.0
+    assert proxy._protected_reason("2330", "board_lot", now=clock[0]) is None
+    assert proxy._protected_reason("2330", "odd_lot", now=clock[0]) is None
+    assert proxy.protected_holdings_count(now=clock[0]) == 0
+
+
+def test_1041_protected_holding_never_evicted_at_200_cap_and_temp_evicted_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = _load_proxy("shioaji_1041_cap200_priority", monkeypatch)
+    _install_fake_sdk(proxy, monkeypatch)
+    monkeypatch.setattr(proxy, "stream_subscription_limit", lambda: 6)
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    # 2330 = protected holding (oldest read), 2317 = normal watch (older read), 2454 = temporary watch (newer read)
+    proxy.set_protected_holdings(["2330"], ttl_seconds=900)
+    proxy.watch_orderbook_symbols(["2330"], lot_type="board_lot")
+    assert proxy.subscribe_symbol("2330", lot_type="board_lot") is True
+    clock[0] += 10.0
+    proxy.watch_orderbook_symbols(["2317"], lot_type="board_lot")
+    assert proxy.subscribe_symbol("2317", lot_type="board_lot") is True
+    clock[0] += 100.0
+    proxy.watch_orderbook_symbols(["2454"], lot_type="board_lot", temporary=True)
+    assert proxy.subscribe_symbol("2454", lot_type="board_lot") is True
+    assert sum(proxy.subscription_counts().values()) == 6
+
+    # Incoming normal symbol 2308 needs 2 slots: must evict temporary 2454 FIRST (even though 2317 was read earlier!),
+    # and must NEVER evict protected holding 2330.
+    clock[0] += 10.0
+    proxy.watch_orderbook_symbols(["2308"], lot_type="board_lot")
+    assert proxy.subscribe_symbol("2308", lot_type="board_lot") is True
+    assert "2330" in proxy.subscribed and "2317" in proxy.subscribed and "2308" in proxy.subscribed
+    assert "2454" not in proxy.subscribed
+
+    # Next incoming normal symbol 2881 evicts normal 2317, still NEVER touching protected holding 2330.
+    clock[0] += 10.0
+    proxy.watch_orderbook_symbols(["2881"], lot_type="board_lot")
+    assert proxy.subscribe_symbol("2881", lot_type="board_lot") is True
+    assert "2330" in proxy.subscribed and "2308" in proxy.subscribed and "2881" in proxy.subscribed
+    assert "2317" not in proxy.subscribed
+
+
+def test_1041_watch_80_cap_evicts_lru_non_protected_and_alerts_when_all_protected(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proxy = _load_proxy(
+        "shioaji_1041_watch_cap",
+        monkeypatch,
+        SHIOAJI_MAX_ORDERBOOK_WATCH_SYMBOLS="2",
+    )
+    _install_fake_sdk(proxy, monkeypatch)
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    # Slot 1: protected holding 2330; Slot 2: non-protected normal watch 2317
+    proxy.set_protected_holdings(["2330"], ttl_seconds=900)
+    assert proxy.watch_orderbook_symbols(["2330"], lot_type="board_lot") == ["2330"]
+    clock[0] += 5.0
+    assert proxy.watch_orderbook_symbols(["2317"], lot_type="board_lot") == ["2317"]
+    clock[0] += 5.0
+
+    # Incoming 2454 at watch cap=2: evicts non-protected 2317 (never 2330!)
+    assert proxy.watch_orderbook_symbols(["2454"], lot_type="board_lot") == ["2454"]
+    assert "2330" in proxy.watched_orderbook_symbols and "2454" in proxy.watched_orderbook_symbols
+    assert "2317" not in proxy.watched_orderbook_symbols
+    assert proxy._watch_cap_eviction_count == 1
+
+    # Now protect BOTH 2330 and 2454 -> watch list is 100% protected!
+    proxy.set_protected_holdings(["2330", "2454", "2308"], ttl_seconds=900)
+    # Non-holding 2881 is rejected AND emits operational alert (no Discord configured -> undelivered_alerts)
+    assert proxy.watch_orderbook_symbols(["2881"], lot_type="board_lot") == []
+    assert "watch_capacity_exhausted" in proxy._undelivered_alerts
+    # Incoming protected holding 2308 is NEVER blocked even when watch cap is full of protected symbols!
+    assert proxy.watch_orderbook_symbols(["2308"], lot_type="board_lot") == ["2308"]
+    assert "2308" in proxy.watched_orderbook_symbols
+
+    # Zero stock symbols in stdout logs or undelivered_alerts
+    out = capsys.readouterr().out
+    alerts_json = json.dumps(proxy.undelivered_alerts_summary())
+    for sym in ("2330", "2317", "2454", "2308", "2881"):
+        assert sym not in out
+        assert sym not in alerts_json
+
+
+def test_1041_manual_unwatch_rejects_expired_recently_read_and_protected_holdings(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proxy = _load_proxy("shioaji_1041_manual_unwatch_guard", monkeypatch)
+    _install_fake_sdk(proxy, monkeypatch)
+    monkeypatch.setattr(proxy, "verify_token", lambda _auth: None)
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(proxy.time, "time", lambda: clock[0])
+
+    # 2330 = protected holding; 2317 = expired watch read 10m ago (< 30m idle window); 2454 = expired watch read 40m ago
+    proxy.set_protected_holdings(["2330"], ttl_seconds=3600)
+    proxy.watch_orderbook_symbols(["2330", "2317", "2454"], ttl_seconds=60.0, lot_type="board_lot")
+    for s in ("2330", "2317", "2454"):
+        assert proxy.subscribe_symbol(s, lot_type="board_lot") is True
+
+    # Advance 40 min -> all watches expired; refresh read on 2317 only
+    clock[0] += 2400.0
+    proxy._record_symbol_read("2317", "board_lot")
+
+    resp = proxy.orderbook_unwatch(proxy.UnwatchRequest(symbols=["2330", "2317", "2454"]))
+    assert resp["unwatched"] == ["2454"]
+    assert resp["rejected"]["2330"]["reason"] == "protected:protected_holding"
+    assert resp["rejected"]["2317"]["reason"] == "recently_read"
+    assert "2330" in proxy.subscribed and "2317" in proxy.subscribed
+    assert "2454" not in proxy.subscribed
+
+    # Zero stock symbols leaked in proxy logs across subscribe + unwatch
+    out = capsys.readouterr().out
+    for sym in ("2330", "2317", "2454"):
+        assert sym not in out
+
+
+def test_1041_health_exposes_protected_holdings_count_without_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = _load_proxy("shioaji_1041_health", monkeypatch, PROXY_HEALTH_READ_TOKEN="h-tok")
+    _install_fake_sdk(proxy, monkeypatch)
+    proxy.set_protected_holdings(["2330", "2317"], ttl_seconds=900)
+    h = proxy.health(authorization="Bearer h-tok")
+    assert h["protected_holdings_count"] == 2
+    assert "2330" not in json.dumps(h) and "2317" not in json.dumps(h)

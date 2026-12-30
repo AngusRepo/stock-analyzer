@@ -340,3 +340,32 @@ export const PAPER_P9_INTRADAY_NAV_CHECK_UPSERT_PG_SQL = `INSERT INTO paper.pape
     END,
     updated_at = EXCLUDED.updated_at
   RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at`
+
+// Card #1023 guarded path twin. Same 13 bind positions as D1: $7/$11 = allow-new-trigger bit, $8/$12 = proof NAV,
+// $9/$10/$13 = threshold. Every column read here is NOT NULL and halted is 0/1, so MAX(a, b) needs no NULL branch.
+export const PAPER_P9_INTRADAY_NAV_GUARDED_UPSERT_PG_SQL = `INSERT INTO paper.paper_intraday_nav_risk_v1
+  (account_id, trade_date, peak_nav, last_nav, halted, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6)
+  ON CONFLICT (account_id, trade_date) DO UPDATE SET
+    peak_nav = CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav
+        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END,
+    last_nav = CASE
+      WHEN paper_intraday_nav_risk_v1.halted = 1
+        OR ($7 = 1 AND (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav
+        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) - $8 >= $9 * (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav
+        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END))
+        OR ((CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav
+        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) - EXCLUDED.last_nav) / (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav
+        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) < $10
+      THEN EXCLUDED.last_nav
+      ELSE paper_intraday_nav_risk_v1.last_nav
+    END,
+    halted = CASE
+      WHEN paper_intraday_nav_risk_v1.halted = 1 THEN 1
+      WHEN $11 = 1 AND (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav
+        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) - $12 >= $13 * (CASE WHEN paper_intraday_nav_risk_v1.peak_nav >= EXCLUDED.peak_nav
+        THEN paper_intraday_nav_risk_v1.peak_nav ELSE EXCLUDED.peak_nav END) THEN 1
+      ELSE 0
+    END,
+    updated_at = EXCLUDED.updated_at
+  RETURNING account_id, trade_date, peak_nav, last_nav, halted, updated_at`

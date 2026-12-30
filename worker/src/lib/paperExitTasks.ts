@@ -3027,6 +3027,20 @@ export function buildPaperExitSellRecommendationsPgSql(symbolCount: number): str
     WHERE date = $1 AND symbol IN (${params}) AND signal IN ('SELL', 'STRONG_SELL') AND confidence >= ${confParam}`
 }
 
+export function buildPaperExitUnreliableAllocatorSellSymbolsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 3}`).join(', ')
+  return `SELECT DISTINCT symbol FROM paper.paper_execution_events
+    WHERE account_id = CAST($1 AS BIGINT) AND trade_date = $2 AND side = 'sell' AND symbol IN (${params})
+      AND (
+        (event_type = 'paper_order' AND status IN ('pending', 'skipped', 'partial', 'blocked', 'error')
+          AND COALESCE(reason, '') != 'l4_rotation_waiting_selected_leg')
+        OR (event_type = 'live_execution_shadow' AND status NOT IN ('pass', 'partial'))
+      )`
+}
+
 export const PAPER_EXIT_INSERT_EOD_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
   VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, 'eod_exit', $9, $10, $11)`

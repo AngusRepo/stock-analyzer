@@ -815,7 +815,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         self._run_catalog_case("paper:read:2d4a7641e5bfa68f", (1,), ordered=False)
 
     def test_02_state_and_risk_modules(self) -> None:
-        # 13. intradayPortfolioRisk.ts (3)
+        # 13. intradayPortfolioRisk.ts (4)
         self._run_catalog_case("paper:read:3e13a0a28418df08", (1, "2026-12-20"))
         self._run_catalog_case(
             "paper:write:de4a89c9a15f6085",
@@ -829,6 +829,31 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             verify_table="paper_intraday_nav_risk_v1",
             verify_order_by="account_id ASC, trade_date ASC",
         )
+
+        # Card #1023 guarded upsert: (allow bit, proof NAV) decides a new trigger; an existing latch always stays.
+        for trade_date, seed_halted, allow, proof, want_halted, want_last in (
+            ("2026-11-02", 0, 0, 10000.0, 0, 9900.0),  # deferred: breach not proven, last_nav kept
+            ("2026-11-03", 0, 1, 9800.0, 0, 9900.0),  # proof NAV still above the threshold
+            ("2026-11-04", 0, 1, 9400.0, 1, 9300.0),  # proven breach
+            ("2026-11-05", 1, 0, 10000.0, 1, 9300.0),  # already latched
+        ):
+            _seed_both(
+                self.runners["paper"], "paper",
+                "INSERT INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (1, trade_date, 10000.0, 9900.0, seed_halted, "2026-11-02 01:00:00"),
+            )
+            self._run_catalog_case(
+                "paper:write:95f33da0830876cf",
+                (1, trade_date, 9950.0, 9300.0, 0, "2026-11-02 02:00:00", allow, proof, 0.05, 0.05, allow, proof, 0.05),
+                verify_table="paper_intraday_nav_risk_v1",
+                verify_order_by="account_id ASC, trade_date ASC",
+            )
+            with self.pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT peak_nav, last_nav, halted FROM paper.paper_intraday_nav_risk_v1 WHERE account_id = 1 AND trade_date = %s",
+                    (trade_date,),
+                )
+                self.assertEqual(tuple(cur.fetchone()), (10000.0, want_last, want_halted), trade_date)
 
         # 14. paperActiveChallenger.ts (4)
         self._run_catalog_case(
@@ -1494,7 +1519,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             verify_order_by="account_id ASC, session_date ASC",
         )
 
-        # 32. paperExitTasks.ts (25)
+        # 32. paperExitTasks.ts (26)
         self._run_catalog_case(
             "paper:write:440ea3b6812e3a79",
             (97.0, 108.0, 125.0, None, 1, "2330"),
@@ -1542,9 +1567,27 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         self._run_catalog_case("paper:read:dc9cbfba115e1a9b", (1,), ordered=False)
         self._run_catalog_case("core:read:f1f27ac52b093927", ("2026-12-20", "2454", "2330", 0.5), ordered=False)
         self._run_catalog_case("paper:read:816fc0f68d9fb52e", (1,), ordered=False)
-        self._run_catalog_case("paper:read:2fc2754e7d522a98", (1, "2026-12-20", "2330"))
-        self._run_catalog_case("paper:read:faf6044052c06bc6", (1,))
-        self._run_catalog_case("paper:read:0ad143d8f6d0d912", (1, "2026-12-20", "2330"))
+        self._run_catalog_case("paper:read:3349fafda81854c7", (1, "2026-12-20", "2330"))
+        self._run_catalog_case("paper:read:b374aca583216af7", (1,))
+        # Card #1013 A.4: 5 events, 2 must count (paper_order pending, shadow blocked); waiting leg, pass and buy side must not.
+        for eid, sym, side, etype, status, reason in (
+            (300, "1101", "sell", "paper_order", "pending", None),
+            (301, "1102", "sell", "live_execution_shadow", "blocked", None),
+            (302, "1101", "sell", "paper_order", "blocked", "x"),
+            (303, "1103", "sell", "paper_order", "skipped", "l4_rotation_waiting_selected_leg"),
+            (304, "1103", "sell", "live_execution_shadow", "pass", None),
+            (305, "1103", "buy", "paper_order", "error", None),
+        ):
+            _seed_both(
+                self.runners["paper"], "paper",
+                "INSERT INTO paper_execution_events (id, account_id, trade_date, symbol, side, event_type, status, reason, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (eid, 1, "2026-11-10", sym, side, etype, status, reason, "test", "2026-11-10 02:00:00"),
+            )
+        _reset_identity_seq(self.pg_conn, "paper", "paper_execution_events")
+        for syms, want in ((("1101", "1102"), 2), (("1102", "1103"), 1)):
+            rep = self._run_catalog_case("paper:read:f8bb75f00745f12e", (1, "2026-11-10", *syms), ordered=False)
+            self.assertEqual(rep.pg_row_count, want)
+        self._run_catalog_case("paper:read:569814b1c811a379", (1, "2026-12-20", "2330"))
         self._run_catalog_case(
             "paper:write:f23a7f3b8b38d904",
             (150, 99.0, 99.0, None, 1, "2330"),
@@ -1553,14 +1596,14 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:bf579e7647028a2c",
+            "paper:write:2baa05cc606cfddf",
             (120, 1, 100.0, 100.0, None, 1, "2330"),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:2bf46005666a43b8",
+            "paper:write:666f66669382589d",
             (100, 1, 101.0, 101.0, None, 1, "2330"),
             verify_table="paper_positions",
             verify_order_by="id ASC",
@@ -1588,14 +1631,14 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:de577e129b739b7e",
+            "paper:write:230c1f5875ed4216",
             (1, "2330", "TSMC", 20, 111.0, 3.0, 6.0, 2211.0, 0.8, "intraday_exit"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:e1b2659c4cd0a169",
+            "paper:write:62efb690702ee8ee",
             (1, "2330", "TSMC", 10, 112.0, 2.0, 3.0, 1115.0, "intraday_l4_rebalance", "EXIT", 0.8, "l4_reb"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
@@ -1615,7 +1658,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             [
                 ("paper:write:36cf9e195b4b1704", "3008"),
                 ("paper:write:95bd7ac2b90dbfa8", "3034"),
-                ("paper:write:9ebb2a6f67246a92", "2882"),
+                ("paper:write:c445916ab25ad0a4", "2882"),
             ],
             start=200,
         ):
@@ -2055,7 +2098,7 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
         """Concurrent sell (`paperExitTasks` + `paperSellTransaction`) vs T+2 settlement
         (`paperSettlementTasks`) serialize cleanly via shared `l4_portfolio_head_v1 FOR UPDATE`.
         """
-        sell_order_sql = CATALOG["paper:write:de577e129b739b7e"].pg_sql
+        sell_order_sql = CATALOG["paper:write:230c1f5875ed4216"].pg_sql
         sell_settle_sql = CATALOG["paper:write:f62f48997c81c8c3"].pg_sql
         apply_cash_sql = CATALOG["paper:write:b0f8a7299ca2a146"].pg_sql
         mark_settled_sql = CATALOG["paper:write:c17a5ca51dc1c870"].pg_sql
@@ -2207,7 +2250,7 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
             if lock:
                 self._exec_pg_param(cur, LOCK_SQLS["sell_tx_head_for_update"], (1,))
                 self.assertIsNotNone(cur.fetchone())
-            self._exec_pg_param(cur, CATALOG["paper:write:de577e129b739b7e"].pg_sql, (1, "2330", "TSMC", 10, 100.0, 2.0, 3.0, 995.0, 0.8, "exit"))
+            self._exec_pg_param(cur, CATALOG["paper:write:230c1f5875ed4216"].pg_sql, (1, "2330", "TSMC", 10, 100.0, 2.0, 3.0, 995.0, 0.8, "exit"))
             self._exec_pg_param(cur, CATALOG["paper:write:f62f48997c81c8c3"].pg_sql, (1, 1, "2330", 995.0, "2330", 995.0, "2026-12-18", "2026-12-20"))
             return cur.rowcount
         return _do

@@ -5,6 +5,7 @@ import {
   p5WindowSessions,
   type P5LossGuardPolicy,
 } from './riskChecks/p5Losses'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 
 export { p5WindowSessions }
 
@@ -120,6 +121,11 @@ export async function applyP5Recovery(
     request.validation_sha256, request.approved_by]
   const columns = ['request_id', 'account_id', 'cutoff_sell_id', 'last_order_id', 'previous_rearm_id',
     'incident_ref', 'repair_version', 'validation_ref', 'validation_sha256', 'approved_by']
+  return await withDomainTransaction(
+    db,
+    'paper',
+    [paperAccountHeadLock(accountId)],
+    async () => {
   const existing = await db.prepare('SELECT * FROM paper_p5_rearms_v1 WHERE request_id=?')
     .bind(request.request_id).first<Record<string, unknown>>()
   if (existing) {
@@ -143,4 +149,7 @@ export async function applyP5Recovery(
   if (!receipt) throw new Error('p5_recovery_stale_preview')
   if (!columns.every((key, i) => receipt[key] === values[i])) throw new Error('p5_recovery_request_id_conflict')
   return { written: Number(inserted.meta.changes) === 1, receipt }
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
 }

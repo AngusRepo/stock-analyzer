@@ -8,6 +8,7 @@ import { adjustCanonicalCorporatePriceBasis } from './canonicalTradeLifecycle'
 import { prepareCorporateOpeningBasis, readCorporateOpeningBasis } from './paperCorporateOpeningBasis'
 import { resolvePriorSessionHaltedValuationFallback } from './haltedHoldings'
 import { fetchMissedCorporateSnapshotFromSource } from './paperCorporateSource'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 
 export interface SubscriptionRights {
   ratio: number; issued_ratio: number; subscription_price: number
@@ -466,6 +467,11 @@ export async function processPaperCorporateActions(env: Bindings, sessionDate: s
   let now = paperExecutionDate()
   const startedAt = now.getTime()
   validateCorporateSnapshot(snapshot, sessionDate, now.getTime())
+  await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(accountId)],
+    async () => {
   const done = await db.prepare('SELECT source_checksum FROM paper_corporate_sessions_v1 WHERE account_id=? AND session_date=?')
     .bind(accountId, sessionDate).first<{ source_checksum: string }>()
   if (done) {
@@ -809,6 +815,9 @@ export async function processPaperCorporateActions(env: Bindings, sessionDate: s
   if (beforeCommit.toISOString() >= sessionDate + 'T01:00:00.000Z') throw new Error('paper_corporate_exdate_opening_state_required')
   const results = await db.batch(statements)
   if (results.length !== statements.length || results.some(r => r.success !== true)) throw new Error('paper_corporate_transaction_incomplete')
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
 }
 
 // Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract

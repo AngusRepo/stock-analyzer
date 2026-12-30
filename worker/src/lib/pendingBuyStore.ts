@@ -1,8 +1,10 @@
-import { paperExecutionDate } from './paperExecutionScope'
+import { paperAccountId, paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { PgD1Adapter } from './pgD1Adapter'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import {
   appendPendingBuyExecutionNote,
   applyPendingBuyExecutionEvents,
@@ -241,6 +243,7 @@ function normalizePendingBuyScoreProjections(pendingBuys: PendingBuy[]): Pending
 }
 
 async function hasDebateTurnsColumn(db: D1Database): Promise<boolean> {
+  if (db instanceof PgD1Adapter) return true
   const cached = debateTurnsColumnCache.get(db)
   if (cached != null) return cached
   try {
@@ -795,7 +798,11 @@ export async function replacePendingBuyState(
     ...(params.meta ?? {}),
   }
   let runId: number | null = null
-  try {
+  const txResult = await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(paperAccountId())],
+    async () => {
     const current = await pendingBuyDatabase(env).prepare(
       `SELECT id,source_reco_date,status,debate_status,candidate_count,error_message
        FROM pending_buy_runs WHERE trade_date=? AND status!='superseded' ORDER BY id DESC LIMIT 1`
@@ -811,9 +818,7 @@ export async function replacePendingBuyState(
       ).bind(current.id).all<PendingBuyItemRow>()
       if (pendingBuyPersistedContent((rows.results ?? []).map(mapItemRow), debateStatus, withTurns)
         === pendingBuyPersistedContent(pendingBuys, debateStatus, withTurns)) {
-        // Reconcile KV even after a previous post-D1 KV failure; keep the durable run ID.
-        await syncKvSnapshot(env, params.tradeDate, kvPendingBuys, { ...baseMeta, run_id: current.id })
-        return current.id
+        return { runId: current.id, unchanged: true }
       }
     }
     await pendingBuyDatabase(env).prepare(
@@ -912,8 +917,15 @@ export async function replacePendingBuyState(
         )
       }
     }
-  } catch (error) {
-    throw error
+    return { runId, unchanged: false }
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
+  runId = txResult.runId
+  if (txResult.unchanged && runId != null) {
+    // Reconcile KV even after a previous post-D1 KV failure; keep the durable run ID.
+    await syncKvSnapshot(env, params.tradeDate, kvPendingBuys, { ...baseMeta, run_id: runId })
+    return runId
   }
 
   const meta = runId != null ? { ...baseMeta, run_id: runId } : baseMeta

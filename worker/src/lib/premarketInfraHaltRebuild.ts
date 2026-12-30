@@ -13,6 +13,7 @@ import {
 import { isMaintenanceLeaseBusy, runWithMaintenanceLease } from './maintenanceLease'
 import { verifyDailyReview, type DailyPlanReview, type RiskRestriction } from './paperDailyPlan'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { paperExecutionNow } from './paperExecutionScope'
 import { checkCircuitBreakersForDomains, setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
@@ -521,6 +522,11 @@ async function defaultCommitDualHeadSwap(input: DualHeadSwapInput): Promise<void
   const anchor = newPlan.account_anchor
   const reviewPayload = JSON.stringify(newReview)
 
+  await withDomainTransaction(
+    paperDb,
+    'paper',
+    [paperAccountHeadLock(newPlan.account_id)],
+    async () => {
   const statements: D1PreparedStatement[] = [
     paperDb.prepare(`
       INSERT INTO l4_portfolio_plans_v1(plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
@@ -640,15 +646,13 @@ async function defaultCommitDualHeadSwap(input: DualHeadSwapInput): Promise<void
 
   await paperDb.batch(statements)
 
-  const [swappedL4Head, swappedOld, swappedNew, swappedDailyHead, savedReview] = await Promise.all([
-    paperDb.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>(),
-    paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(oldPlan.plan_id).first<{ activated: number }>(),
-    paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(newPlan.plan_id).first<{ activated: number }>(),
-    paperDb.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=? AND trade_date=?')
-      .bind(newPlan.account_id, newReview.tradeDate).first<{ checksum: string; plan_id: string }>(),
-    paperDb.prepare('SELECT payload_json FROM paper_daily_plan_reviews_v1 WHERE account_id=? AND trade_date=? AND checksum=?')
-      .bind(newPlan.account_id, newReview.tradeDate, newReview.checksum).first<{ payload_json: string }>(),
-  ])
+  const swappedL4Head = await paperDb.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>()
+  const swappedOld = await paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(oldPlan.plan_id).first<{ activated: number }>()
+  const swappedNew = await paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(newPlan.plan_id).first<{ activated: number }>()
+  const swappedDailyHead = await paperDb.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=? AND trade_date=?')
+    .bind(newPlan.account_id, newReview.tradeDate).first<{ checksum: string; plan_id: string }>()
+  const savedReview = await paperDb.prepare('SELECT payload_json FROM paper_daily_plan_reviews_v1 WHERE account_id=? AND trade_date=? AND checksum=?')
+    .bind(newPlan.account_id, newReview.tradeDate, newReview.checksum).first<{ payload_json: string }>()
   if (
     swappedL4Head?.plan_id !== newPlan.plan_id
     || Number(swappedOld?.activated) !== 0
@@ -659,6 +663,9 @@ async function defaultCommitDualHeadSwap(input: DualHeadSwapInput): Promise<void
   ) {
     throw new PremarketRebuildError(409, 'premarket_rebuild_plan_swap_conflict')
   }
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
 }
 
 interface RollbackDualHeadOutcome {
@@ -695,6 +702,11 @@ async function rollbackDualHeadAndPending(input: {
     'EXISTS(SELECT 1 FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=? AND checksum=? AND plan_id=?)'
   const restoredDailyHeadArgs = [tradeDate, oldReview.checksum, oldPlan.plan_id] as const
 
+  await withDomainTransaction(
+    paperDb,
+    'paper',
+    [paperAccountHeadLock(oldPlan.account_id)],
+    async () => {
   const paperStatements: D1PreparedStatement[] = [
     // 1. Double-head CAS MUST execute first; if a concurrent revision moved EITHER daily head OR L4 head
     //    off newPlan/newReview, this updates 0 rows and every subsequent statement below becomes a no-op.
@@ -756,6 +768,10 @@ async function rollbackDualHeadAndPending(input: {
   } else {
     await paperDb.batch(paperStatements)
   }
+    },
+    // The swap is already live: a busy account lock must not leave it half undone. The CAS makes a retry safe.
+    { onLockTimeout: 'retry' },
+  )
 
   let currentL4PlanId: string | null = null
   let currentDailyChecksum: string | null = null
@@ -787,12 +803,20 @@ async function rollbackDualHeadAndPending(input: {
   if (rolledBack) {
     if (pendingDb !== paperDb) {
       try {
-        await pendingDb.batch([
-          pendingDb.prepare("UPDATE pending_buy_runs SET status='superseded', updated_at=datetime('now') WHERE trade_date=? AND id>?")
-            .bind(tradeDate, oldRunId),
-          pendingDb.prepare("UPDATE pending_buy_runs SET status='halted', updated_at=datetime('now') WHERE id=?")
-            .bind(oldRunId),
-        ])
+        await withDomainTransaction(
+          pendingDb,
+          'paper',
+          [paperAccountHeadLock(oldPlan.account_id)],
+          async () => {
+            await pendingDb.batch([
+              pendingDb.prepare("UPDATE pending_buy_runs SET status='superseded', updated_at=datetime('now') WHERE trade_date=? AND id>?")
+                .bind(tradeDate, oldRunId),
+              pendingDb.prepare("UPDATE pending_buy_runs SET status='halted', updated_at=datetime('now') WHERE id=?")
+                .bind(oldRunId),
+            ])
+          },
+          { onLockTimeout: 'retry' },
+        )
       } catch (pendingErr) {
         return {
           rolledBack: false,

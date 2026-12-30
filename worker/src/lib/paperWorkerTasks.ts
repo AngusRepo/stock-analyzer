@@ -16,6 +16,7 @@ import { buildStockVisionSellOrderIntent } from './stockvisionOrderIntent'
 import { writeDailyExecutionPaperClosureArtifacts } from './dailyExecutionPaperLineage'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { DEFAULT_SELL_LOCK_MAX_RETRIES, paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { outstandingCorporateEntitlements, corporateReceivableBounds } from './paperCorporateActions'
 import { resolveSessionTwiiClose } from './paperTwiiMark'
 import {
@@ -243,6 +244,11 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
     })
   }
 
+  const { maxDrawdownToDate, sharpe30d, priorSnapshot } = await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(paperAccountId())],
+    async () => {
   const { results: allSnapshots } = await paperDb.prepare(
     'SELECT total_value FROM paper_daily_snapshots WHERE account_id=? AND date < ? ORDER BY date ASC',
   ).bind(paperAccountId(), today).all<any>()
@@ -340,6 +346,10 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
     VALUES(?,?,'snapshot_audit','verified','dated_marks_complete',?,'daily-snapshot')
   `).bind(paperAccountId(), today, JSON.stringify(valuation))])
   if (saved.some(result => !result.success)) throw new Error('paper_snapshot_mark_receipt_write_failed')
+  return { maxDrawdownToDate, sharpe30d, priorSnapshot }
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
 
   const { auditPaperSnapshotConsistency } = await import('./paperSnapshotAudit')
   await auditPaperSnapshotConsistency(env, {
@@ -463,6 +473,11 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   const tax = calcTax(txValue, cfg, false)
   const proceeds = txValue - commission - tax
 
+  const { orderId, entryPrice, daysHeld, sellOrderIntent } = await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(paperAccountId())],
+    async () => {
   const pos = await paperDb.prepare(
     'SELECT name, shares, entry_price, entry_date, avg_cost FROM paper_positions WHERE account_id=? AND symbol=?',
   ).bind(paperAccountId(), symbol).first<any>()
@@ -520,6 +535,10 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
     ),
   ])
   const orderId = await recordSellSettlement(paperDb, env.KV, paperAccountId(), symbol, proceeds)
+  return { orderId, entryPrice, daysHeld, sellOrderIntent }
+    },
+    { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+  )
   await recordPaperExecutionEvent(env, {
     symbol,
     side: 'sell',

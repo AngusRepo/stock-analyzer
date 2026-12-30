@@ -91,8 +91,9 @@ def test_ten_dates_use_identical_factory_without_waiting_for_weekday(monkeypatch
     monkeypatch.setattr(wf, "_oof_lifecycle_calendar", lambda *a, **k: (days[:150], {"cutoff": days[154]}))
     plan = AsyncMock(side_effect=lambda req: req.model_dump())
     monkeypatch.setattr(wf, "walk_forward_dry_run", plan)
+    monthly_kw = {"oof_producer": "modal", "full_fit_producer": "modal"} if cadence == "monthly" else {}
     result = asyncio.run(wf.run_walk_forward_oof_lifecycle(wf.OofLifecycleRequest(
-        cadence=cadence, end_date=days[154], dry_run=True, dispatch_full_fit=True)))
+        cadence=cadence, end_date=days[154], dry_run=True, dispatch_full_fit=True, **monthly_kw)))
     assert result["status"] == "dry_run"
     request = plan.call_args.args[0]
     assert request.start_date == parent["start_date"]

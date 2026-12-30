@@ -1,8 +1,14 @@
 """Shared fail-closed Colab boot-attempt throttling & abuse-block ledger (SPEC.md:536-555).
 
-Single canonical implementation shared byte-for-byte between:
-- `stockvision-cloudflare-v12/scripts/r33_colab/runner/boot_ledger.py` (PR #915 / Card #702)
-- `colab-mining/repo/research/colab_public_api/shared/boot_ledger.py` (Card #942 / #860 / #943)
+Sync / Drift Notice (Card #1040 SA Ruling #4 — NOT byte-for-byte identical to `colab-mining`):
+- StockVision copy: `stockvision-cloudflare-v12/scripts/r33_colab/runner/boot_ledger.py`
+  (pre-r2 baseline SHA-256 at `da51b6b0`: `2d2c7f5ebc3789a0e463cb1047f1992cb6f7bf9871cd56f7d0e03d1dd8998c84`;
+   verify live hash with `shasum -a 256`).
+- `colab-mining` copy: `colab-mining/repo/research/colab_public_api/shared/boot_ledger.py`
+  (SHA-256: `a02b7b8a2386819b4601e505ec24a1677aae484e89c6c460df3ec3d4c0f37310`).
+- WARNING: 整份複製過去會把十年線單台上限從 15 改成 360，同步前須先拆開常數。
+  Do NOT bulk-copy `boot_ledger.py` / `public_api.py` between repos until per-repo constants
+  are split out cleanly.
 
 Stdlib-only (ZERO third-party imports) so legacy `cli` mode in monthly training continues
 to work on bare Python without extra dependencies.
@@ -1001,7 +1007,7 @@ def _parse_and_summarize_locked(
                         "transport": "public_api",
                         "last_outcome": outcome,
                     }
-            # Note: boot_result NEVER counts toward the 20/day cap or 20m cooldown.
+            # Note: boot_result NEVER counts toward the 18/day cap or 40–50m cooldown.
             continue
 
         if event_kind == EVENT_MACHINE_STOPPED:

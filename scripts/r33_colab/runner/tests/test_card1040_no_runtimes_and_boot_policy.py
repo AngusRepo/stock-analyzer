@@ -260,6 +260,7 @@ def _make_runner_for_http_server(
     start_dt: datetime | None = None,
     **cfg_kw: Any,
 ) -> tuple[FakeClock, RunnerConfig, list[Any], Any, R33ColabRunner]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     clock = FakeClock(start_dt or datetime(2027, 1, 15, 0, 10, 0, tzinfo=timezone.utc))
     ledger = tmp_path / "boot_attempts.jsonl"
     ledger.write_text("", encoding="utf-8")
@@ -1095,3 +1096,470 @@ def test_1040_boot_policy_18_taipei_18_google_6_4h_40m_spacing_403_zero_requests
             runner.run(auth_grant=grant, stage_items=items, session_name="sv-after-403")
         assert srv.post_calls == []
         assert srv.list_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Card #1040 CR r1 & SA Rulings (必修 1-5, SA #2a, #2b, #3, #4, 建議 4-7)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("case_id", "lro_error_obj"),
+    [
+        ("code4_with_status", {"code": 4, "status": "DEADLINE_EXCEEDED", "message": "operation deadline exceeded"}),
+        ("code4_no_status", {"code": 4}),
+        ("code4_empty_message", {"code": 4, "message": ""}),
+        ("text_only_no_runtimes", {"code": 8, "message": "NO_RUNTIMES: temporary A100 capacity exhausted"}),
+    ],
+)
+def test_1040_r2_deadline_exceeded_and_text_only_no_runtimes_retry_up_to_10(
+    tmp_path: Path,
+    case_id: str,
+    lro_error_obj: dict[str, Any],
+) -> None:
+    """必修 1: LRO DEADLINE_EXCEEDED (with/without status, empty message) and text-only NO_RUNTIMES
+    (without structured details[].reason) all enter the 10-attempt capacity retry flow."""
+    with _RealColabPublicApiHttpServer() as srv:
+        srv.on_post = lambda n, qs, body: (200, {"name": f"operations/op-{case_id}-{n}", "done": False})
+        srv.on_get_op = lambda n, path: (
+            200,
+            {"name": path.lstrip("/"), "done": True, "error": dict(lro_error_obj)},
+        )
+        srv.on_list = lambda n, qs: (200, {"runtimes": []})
+
+        clock, cfg, items, grant, runner = _make_runner_for_http_server(tmp_path / case_id, srv)
+        res = runner.run(auth_grant=grant, stage_items=items, session_name=f"sv-{case_id}")
+
+    assert res.status == "gpu_unavailable"
+    assert len(srv.post_calls) == 10
+    assert len(srv.get_op_calls) == 10
+    snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
+    assert snap.unresolved_block is None
+    assert len(snap.active_public_api_runtimes) == 0
+
+
+@pytest.mark.parametrize(
+    ("case_id", "lro_error_obj"),
+    [
+        (
+            "code4_with_block_wording",
+            {"code": 4, "status": "DEADLINE_EXCEEDED", "message": "account suspended"},
+        ),
+        (
+            "text_only_no_runtimes_with_block_wording",
+            {"code": 8, "message": "NO_RUNTIMES because account suspended"},
+        ),
+    ],
+)
+def test_1040_r2_deadline_exceeded_and_text_no_runtimes_block_wording_stops_after_1_and_blocks(
+    tmp_path: Path,
+    case_id: str,
+    lro_error_obj: dict[str, Any],
+) -> None:
+    """必修 1 (strict block priority): block wording overrides DEADLINE_EXCEEDED / text-only NO_RUNTIMES ->
+    1 attempt only + global_block persisted."""
+    with _RealColabPublicApiHttpServer() as srv:
+        srv.on_post = lambda n, qs, body: (200, {"name": f"operations/op-{case_id}-{n}", "done": False})
+        srv.on_get_op = lambda n, path: (
+            200,
+            {"name": path.lstrip("/"), "done": True, "error": dict(lro_error_obj)},
+        )
+        srv.on_list = lambda n, qs: (200, {"runtimes": []})
+
+        clock, cfg, items, grant, runner = _make_runner_for_http_server(tmp_path / case_id, srv)
+        with pytest.raises((BootAbuseBlockedError, UnconfirmedVmError)):
+            runner.run(auth_grant=grant, stage_items=items, session_name=f"sv-{case_id}")
+
+    assert len(srv.post_calls) == 1
+    snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
+    assert snap.unresolved_block is not None
+
+
+def test_1040_r2_403_substring_removed_op_id_and_trace_id_no_false_block_real_403_blocks(
+    tmp_path: Path,
+) -> None:
+    """必修 2: op ID `a1b403cd9f` in 503 and trace ID `7f403ab1` in 500 NEVER trigger false global_block,
+    while real HTTP status_code=403 still triggers global_block after 1 attempt."""
+    # (a) LRO / POST 503 with op ID containing `403` -> retries up to 10, NO global_block
+    with _RealColabPublicApiHttpServer() as srv_a:
+        srv_a.on_post = lambda n, qs, body: (
+            503,
+            {"error": {"code": 503, "message": f"UNAVAILABLE op=a1b403cd9f attempt={n}"}},
+        )
+        srv_a.on_list = lambda n, qs: (200, {"runtimes": []})
+        clock_a, cfg_a, items_a, grant_a, runner_a = _make_runner_for_http_server(tmp_path / "op_403", srv_a)
+        res_a = runner_a.run(auth_grant=grant_a, stage_items=items_a, session_name="sv-op403")
+    assert res_a.status == "gpu_unavailable"
+    assert len(srv_a.post_calls) == 10
+    assert read_boot_ledger_snapshot(cfg_a.boot_attempts_ledger, now_utc=clock_a.now()).unresolved_block is None
+
+    # (b) Boot 500 with trace ID `7f403ab1` -> stops as UnconfirmedVmError, NO global_block!
+    with _RealColabPublicApiHttpServer() as srv_b:
+        srv_b.on_post = lambda n, qs, body: (
+            500,
+            {"error": {"code": 500, "message": "Internal error trace_id=7f403ab1"}},
+        )
+        srv_b.on_list = lambda n, qs: (200, {"runtimes": []})
+        clock_b, cfg_b, items_b, grant_b, runner_b = _make_runner_for_http_server(tmp_path / "trace_403", srv_b)
+        with pytest.raises(UnconfirmedVmError):
+            runner_b.run(auth_grant=grant_b, stage_items=items_b, session_name="sv-trace403")
+    assert len(srv_b.post_calls) == 1
+    assert read_boot_ledger_snapshot(cfg_b.boot_attempts_ledger, now_utc=clock_b.now()).unresolved_block is None
+
+    # (c) Real HTTP status_code=403 -> still triggers global_block after 1 attempt!
+    with _RealColabPublicApiHttpServer() as srv_c:
+        srv_c.on_post = lambda n, qs, body: (
+            403,
+            {"error": {"code": 403, "message": "Permission denied on project"}},
+        )
+        srv_c.on_list = lambda n, qs: (200, {"runtimes": []})
+        clock_c, cfg_c, items_c, grant_c, runner_c = _make_runner_for_http_server(tmp_path / "real_403", srv_c)
+        with pytest.raises(BootAbuseBlockedError):
+            runner_c.run(auth_grant=grant_c, stage_items=items_c, session_name="sv-real403")
+    assert len(srv_c.post_calls) == 1
+    assert read_boot_ledger_snapshot(cfg_c.boot_attempts_ledger, now_utc=clock_c.now()).unresolved_block is not None
+
+
+def test_1040_r2_403_client_error_forbidden_for_url_transport_only_and_warmup_stops_attempt_1(
+    tmp_path: Path,
+) -> None:
+    """必修 3: `403 Client Error: Forbidden for url` is detected in transport.py ONLY (NOT boot_ledger.py),
+    and `_run_public_api_l4_warmup` stops on attempt 1 (NOT 3) and persists global_block."""
+    from scripts.r33_colab.runner.boot_ledger import detect_boot_abuse_signal
+    from scripts.r33_colab.runner.transport import detect_raw_cli_abuse_signal
+
+    sample_err = "requests.exceptions.HTTPError: 403 Client Error: Forbidden for url: https://example.invalid/api/kernels"
+    assert detect_raw_cli_abuse_signal(sample_err) == "http_403_client_error"
+    assert detect_raw_cli_abuse_signal(sample_err.lower()) == "http_403_client_error"
+    # Shared boot_ledger MUST NOT falsely flag generic job stdout text containing this phrase
+    assert detect_boot_abuse_signal(
+        "job stdout log: pip download failed with 403 Client Error: Forbidden for url: https://pypi.org/simple/pkg/"
+    ) is None
+
+    # End-to-end warmup check: stops on attempt 1 (NOT 3) and persists global_block!
+    clock = FakeClock(datetime(2027, 1, 15, 2, 0, 0, tzinfo=timezone.utc))
+    api_state = FakePublicApiState(clock, token_ttl_s=10**7)
+    ledger = tmp_path / "boot_attempts.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg, items, grant, store, shim, sha = _build_fixture(tmp_path, stage="monthly_oof")
+    cfg = replace(cfg, gpu_type="L4", boot_attempts_ledger=ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=store,
+        clock=clock,
+        default_shim_sha256=shim,
+        default_producer_sha=sha,
+    )
+    transport.warmup_outcomes = [
+        (1, False, "", sample_err),
+        (0, False, json.dumps({"ok": True, "gpu_name": "NVIDIA L4"}) + "\n", ""),
+        (0, False, json.dumps({"ok": True, "gpu_name": "NVIDIA L4"}) + "\n", ""),
+    ]
+    from scripts.r33_colab.runner.tests.test_card702_public_api_boot import _make_api_client
+
+    runner = R33ColabRunner(
+        cfg,
+        transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(BootAbuseBlockedError):
+        runner.run(auth_grant=grant, stage_items=items, session_name="sv-warmup-403")
+    assert transport.warmup_exec_count == 1
+    snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
+    assert snap.unresolved_block is not None
+    # Verify global_block was written exactly once (not duplicated by outer pre-launch finally)
+    rows = [json.loads(ln) for ln in cfg.boot_attempts_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert sum(1 for r in rows if r.get("event") == "global_block") == 1
+
+
+def test_1040_r2_unclosed_session_balance_drop_cap_and_dual_cu_meter_untouched(
+    tmp_path: Path,
+) -> None:
+    """必修 4 (Wei Card #860): `_reconcile_unclosed_session_cu` applies `apply_unclosed_gap_balance_cap`
+    across all 3 balance scenarios, logs manual reconciliation notice when diff > 5 CU, and leaves
+    live `DualCuMeter` max-of-two untouched."""
+    from scripts.r33_colab.runner.ledger import (
+        DualCuMeter,
+        apply_unclosed_gap_balance_cap,
+    )
+    from scripts.r33_colab.runner.transport import ColabUsageSnapshot
+
+    # Direct helper checks (A100 1h -> 11.77 CU)
+    r1 = apply_unclosed_gap_balance_cap(11.77, last_balance_cu=2000.0, current_balance_cu=1990.0)
+    assert r1["gap_cu"] == pytest.approx(10.0, abs=1e-6)
+    assert r1["uncapped_gap_cu"] == pytest.approx(11.77, abs=1e-6)
+    assert r1["balance_drop_cu"] == pytest.approx(10.0, abs=1e-6)
+    assert r1["capped_by_balance_drop"] is True
+    assert r1["reconciliation_notice"] is None  # diff 1.77 <= 5.0
+
+    r1_big_diff = apply_unclosed_gap_balance_cap(11.77, last_balance_cu=2000.0, current_balance_cu=1995.0)
+    assert r1_big_diff["gap_cu"] == pytest.approx(5.0, abs=1e-6)
+    assert r1_big_diff["capped_by_balance_drop"] is True
+    assert r1_big_diff["reconciliation_notice"] is not None
+    assert "請人工對帳" in r1_big_diff["reconciliation_notice"]
+
+    r2 = apply_unclosed_gap_balance_cap(11.77, last_balance_cu=2000.0, current_balance_cu=1900.0)
+    assert r2["gap_cu"] == pytest.approx(11.77, abs=1e-6)
+    assert r2["uncapped_gap_cu"] == pytest.approx(11.77, abs=1e-6)
+    assert r2["balance_drop_cu"] == pytest.approx(100.0, abs=1e-6)
+    assert r2["capped_by_balance_drop"] is False
+    assert r2["reconciliation_notice"] is not None
+    assert "請人工對帳" in r2["reconciliation_notice"]
+
+    r3 = apply_unclosed_gap_balance_cap(11.77, last_balance_cu=2000.0, current_balance_cu=2050.0)
+    assert r3["gap_cu"] == pytest.approx(11.77, abs=1e-6)
+    assert r3["uncapped_gap_cu"] == pytest.approx(11.77, abs=1e-6)
+    assert r3["balance_drop_cu"] is None
+    assert r3["capped_by_balance_drop"] is False
+    assert r3["reconciliation_notice"] is None
+
+    # End-to-end `_reconcile_unclosed_session_cu` across all 3 table rows
+    repo, sha = _make_mini_git_repo(tmp_path)
+    for label, current_bal, exp_gap, exp_drop, exp_capped, exp_notice in [
+        ("drop_10", 1990.0, 10.0, 10.0, True, False),
+        ("drop_100_peer", 1900.0, 11.77, 100.0, False, True),
+        ("topup_2050", 2050.0, 11.77, None, False, False),
+    ]:
+        sub = tmp_path / label
+        cfg, _items = _make_config_and_inputs(sub, repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="A100")
+        clk = FakeClock(datetime(2027, 1, 15, 0, 0, 0, tzinfo=timezone.utc))
+        started_iso = clk.now().isoformat()
+        clk.advance(3600.0)  # 1h A100 = 11.77 CU
+        tr = FakeColabTransport(
+            usage_seq=[ColabUsageSnapshot(remaining_cu=current_bal, active_assignments=0)],
+            clock=clk,
+        )
+        runner = R33ColabRunner(cfg, tr, sleep_fn=clk.sleep, monotonic_fn=clk.monotonic, now_fn=clk.now)
+        state: dict[str, Any] = {"cumulative_cu": 0.0, "monthly_cu": {}}
+        session_doc = {
+            "session_name": f"sv-{label}",
+            "gpu_type": "A100",
+            "started_at_iso": started_iso,
+            "session_month": "2027-01",
+            "prior_cumulative_cu": 0.0,
+            "prior_month_cu": 0.0,
+            "usage_start": {"remaining_cu": 2000.0, "used_cu": None},
+        }
+        chk = runner._reconcile_unclosed_session_cu(
+            state=state,
+            session_doc=session_doc,
+            stage_cu_cap=600.0,
+            reason=f"test_{label}",
+        )
+        assert chk.total_effective_cu == pytest.approx(exp_gap, abs=1e-4)
+        assert state["cumulative_cu"] == pytest.approx(exp_gap, abs=1e-4)
+        ledger_rows = [
+            json.loads(ln)
+            for ln in (cfg.run_dir / "cu_ledger.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        rec_ev = [e for e in ledger_rows if e.get("event") == "unclosed_session_cu_reconciled"][-1]
+        assert rec_ev["uncapped_gap_cu"] == pytest.approx(11.77, abs=1e-4)
+        if exp_drop is None:
+            assert rec_ev["balance_drop_cu"] is None
+        else:
+            assert rec_ev["balance_drop_cu"] == pytest.approx(exp_drop, abs=1e-4)
+        assert rec_ev["capped_by_balance_drop"] is exp_capped
+        if exp_notice:
+            assert rec_ev["reconciliation_notice"] and "請人工對帳" in rec_ev["reconciliation_notice"]
+        else:
+            assert rec_ev["reconciliation_notice"] is None
+
+    # Live runtime `DualCuMeter` MUST still take max-of-two (untouched!)
+    live_meter = DualCuMeter(
+        stage_cu_cap=600.0,
+        usage_start=ColabUsageSnapshot(remaining_cu=2000.0),
+        gpu_type="A100",
+        foreign_sessions_present=False,
+    )
+    live_chk = live_meter.evaluate(wall_s=3600.0, current_usage=ColabUsageSnapshot(remaining_cu=1900.0))
+    assert live_chk.session_effective_cu == pytest.approx(100.0, abs=1e-4)
+    assert live_chk.limiting_source == "colab_usage"
+
+
+def test_1040_r2_sa2a_request_timeout_60_first_60s_retry_and_bulk_upload_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SA Ruling #2a (Card #1054 pattern):
+    (a) REQUEST_TIMEOUT=60 constant & injected into CLI env by default;
+    (b) Transient connection/timeout failure within first 60s after connecting retries & succeeds;
+    (c) Failure after 60s OR 403/abuse within 60s does NOT retry;
+    (d) Bulk upload (`upload_chunked` / `upload_file`) rejected while job is running."""
+    import subprocess
+    from scripts.r33_colab.runner.transport import (
+        BulkUploadDuringActiveJobError,
+        ColabTransport,
+        DEFAULT_REQUEST_TIMEOUT_S,
+        POST_CONNECT_RETRY_WINDOW_S,
+        REQUEST_TIMEOUT_ENV,
+        TransportError,
+    )
+
+    assert DEFAULT_REQUEST_TIMEOUT_S == 60
+    assert POST_CONNECT_RETRY_WINDOW_S == 60.0
+
+    # (a) REQUEST_TIMEOUT=60 injected when unset or invalid; valid positive int preserved
+    monkeypatch.delenv(REQUEST_TIMEOUT_ENV, raising=False)
+    tr_env = ColabTransport()
+    assert tr_env._build_cli_env()[REQUEST_TIMEOUT_ENV] == "60"
+    monkeypatch.setenv(REQUEST_TIMEOUT_ENV, "not-a-number")
+    assert tr_env._build_cli_env()[REQUEST_TIMEOUT_ENV] == "60"
+    monkeypatch.setenv(REQUEST_TIMEOUT_ENV, "90")
+    assert tr_env._build_cli_env()[REQUEST_TIMEOUT_ENV] == "90"
+    monkeypatch.delenv(REQUEST_TIMEOUT_ENV, raising=False)
+
+    # (b) Retry within first 60s after connecting succeeds
+    clk = FakeClock(datetime(2027, 1, 15, 3, 0, 0, tzinfo=timezone.utc))
+    tr = ColabTransport(
+        monotonic_fn=clk.monotonic,
+        sleep_fn=clk.sleep,
+        post_connect_retry_window_s=60.0,
+        post_connect_retry_delay_s=2.0,
+        post_connect_max_retries=3,
+    )
+    tr.mark_session_connected("sv-rt60")
+    calls: list[list[str]] = []
+
+    def _flaky_cli(args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd=args, timeout=60.0)
+        if len(calls) == 2:
+            return subprocess.CompletedProcess(args, 1, "", "Read timed out connecting to kernel")
+        return subprocess.CompletedProcess(args, 0, "ok.txt\n", "")
+
+    tr._cli = _flaky_cli  # type: ignore[method-assign]
+    files = tr.list_remote("sv-rt60", "/content")
+    assert files == ["ok.txt"]
+    assert len(calls) == 3
+
+    # (c1) 403/abuse within first 60s MUST NOT retry (1 attempt only!)
+    calls_403: list[list[str]] = []
+
+    def _abuse_cli(args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        calls_403.append(list(args))
+        return subprocess.CompletedProcess(
+            args, 1, "", "403 Client Error: Forbidden for url: https://example.invalid/api/kernels"
+        )
+
+    tr._cli = _abuse_cli  # type: ignore[method-assign]
+    with pytest.raises(TransportError) as exc_403:
+        tr.list_remote("sv-rt60", "/content")
+    assert len(calls_403) == 1
+    assert exc_403.value.abuse_signal == "http_403_client_error"
+
+    # (c2) Transient timeout AFTER 60s window MUST NOT retry (1 attempt only!)
+    clk.advance(61.0)
+    calls_late: list[list[str]] = []
+
+    def _late_timeout_cli(args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        calls_late.append(list(args))
+        raise subprocess.TimeoutExpired(cmd=args, timeout=60.0)
+
+    tr._cli = _late_timeout_cli  # type: ignore[method-assign]
+    with pytest.raises(subprocess.TimeoutExpired):
+        tr.list_remote("sv-rt60", "/content")
+    assert len(calls_late) == 1
+
+    # (d) Bulk upload forbidden over command channel while job is actively running!
+    dummy = tmp_path / "payload.tar"
+    dummy.write_bytes(b"payload-bytes")
+    tr.mark_job_running("sv-rt60", True)
+    with pytest.raises(BulkUploadDuringActiveJobError, match="bulk_upload_forbidden_while_job_running"):
+        tr.upload_chunked("sv-rt60", dummy, "/content", tmp_path / "chunks")
+    with pytest.raises(BulkUploadDuringActiveJobError, match="bulk_upload_forbidden_while_job_running"):
+        tr.upload_file("sv-rt60", dummy, "/content/payload.tar")
+
+    # After job stops, uploads are allowed again
+    tr.mark_job_running("sv-rt60", False)
+    tr._cli = lambda args, *, timeout=None: subprocess.CompletedProcess(args, 0, "", "")  # type: ignore[method-assign]
+    tr.upload_file("sv-rt60", dummy, "/content/payload.tar")
+
+
+def test_1040_r2_suggestion7_randomized_retry_interval_not_constant_40m(tmp_path: Path) -> None:
+    """SA Ruling #3 (建議 7 #2): Behavioral test proving retry intervals in [40m, 50m] are randomized
+    and NOT fixed to constant 40m (2400s). Mutating draw_random_boot_interval_s to 2400.0 MUST fail."""
+    with _RealColabPublicApiHttpServer() as srv:
+        srv.on_post = lambda n, qs, body: (200, {"name": f"operations/op-rand-{n}", "done": False})
+        srv.on_get_op = lambda n, path: (200, _lro_error_payload(reasons=("NO_RUNTIMES",), op_name=path.lstrip("/")))
+        srv.on_list = lambda n, qs: (200, {"runtimes": []})
+
+        clock, _cfg, items, grant, runner = _make_runner_for_http_server(tmp_path, srv)
+        post_times: list[float] = []
+        orig_on_post = srv.on_post
+
+        def _track(n: int, qs: dict[str, str], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            post_times.append(clock.epoch())
+            return orig_on_post(n, qs, body)
+
+        srv.on_post = _track
+        res = runner.run(auth_grant=grant, stage_items=items, session_name="sv-rand-interval")
+
+    assert res.status == "gpu_unavailable"
+    gaps = [b - a for a, b in zip(post_times, post_times[1:])]
+    assert len(gaps) == 9
+    assert all(2400.0 <= g <= 3000.0 + 1e-6 for g in gaps), f"gaps={gaps}"
+    # Must not be constant 40m (2400s) and must exhibit variation across 9 draws
+    assert len({round(g, 3) for g in gaps}) >= 2, f"intervals look constant: {gaps}"
+    assert any(g > 2401.0 for g in gaps), f"all intervals stuck at 40m floor: {gaps}"
+
+
+def test_1040_r2_suggestion7_and_4_duplicate_next_page_token_fails_closed_without_leaking_token() -> None:
+    """SA Ruling #3 (建議 7 #3) + 建議 4: Duplicate `nextPageToken` in `list_runtimes()` fails closed
+    immediately on page 2 AND never leaks any prefix of the page token in the error message."""
+    from scripts.r33_colab.runner.public_api import PublicApiError
+
+    secret_token = "opaque-next-page-token-secret-prefix-999999"
+    with _RealColabPublicApiHttpServer() as srv:
+        srv.on_list = lambda n, qs: (200, {"runtimes": [], "nextPageToken": secret_token})
+        client = ColabPublicApiClient(
+            api_base=srv.base_url,
+            token_provider=lambda: CANARY_OAUTH_TOKEN,
+            quota_project_provider=lambda: CANARY_QUOTA_PROJECT,
+            session=srv.new_session(),
+            request_timeout_s=5.0,
+        )
+        with pytest.raises(PublicApiError) as exc_info:
+            client.list_runtimes()
+
+    assert len(srv.list_calls) == 2  # Fail-closed on page 2, never loops to 50 pages
+    err_msg = str(exc_info.value)
+    assert "public_api_list_runtimes_duplicate_page_token" in err_msg
+    assert "opaque-next-page-token" not in err_msg
+    assert secret_token[:10] not in err_msg
+
+
+def test_1040_r2_suggestion5_html_parser_strips_malformed_script_and_style_and_no_tag_regex() -> None:
+    """建議 5 (CodeQL py/bad-tag-filter): `_extract_visible_text_from_non_json_body` uses stdlib
+    `HTMLParser` (no `_HTML_STYLE_SCRIPT_RE` regex) and strips `</script\\t\\n bar>` and `<style>`."""
+    from scripts.r33_colab.runner import public_api as pub_mod
+
+    assert not hasattr(pub_mod, "_HTML_STYLE_SCRIPT_RE")
+    raw_html = (
+        "<html><head><style>.hidden { display: none; }</style></head>"
+        "<body><!-- comment block -->"
+        "<script>var x = 'account suspended';</script\t\n bar>"
+        "<p>Service &amp; capacity temporarily unavailable</p>"
+        "</body></html>"
+    )
+    visible = pub_mod._extract_visible_text_from_non_json_body(raw_html)
+    assert "account suspended" not in visible
+    assert "display: none" not in visible
+    assert "comment block" not in visible
+    assert visible == "Service & capacity temporarily unavailable"
+
+
+def test_1040_r2_sa4_shared_file_headers_warn_about_drift_and_single_session_cap() -> None:
+    """SA Ruling #4: `boot_ledger.py` and `public_api.py` headers accurately document drift vs colab-mining
+    and carry the required single-session cap warning (15 -> 360)."""
+    from scripts.r33_colab.runner import boot_ledger as bl_mod
+    from scripts.r33_colab.runner import public_api as pub_mod
+
+    for mod in (bl_mod, pub_mod):
+        doc = mod.__doc__ or ""
+        assert "整份複製過去會把十年線單台上限從 15 改成 360，同步前須先拆開常數" in doc
+        assert "shared byte-for-byte" not in doc.lower()

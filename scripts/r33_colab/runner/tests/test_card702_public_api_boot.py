@@ -21,6 +21,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -111,7 +112,10 @@ class FakeClock:
 
     def advance(self, seconds: float) -> None:
         sec = float(seconds)
-        self._mono += sec
+        nxt_mono = self._mono + sec
+        if sec > 0.0 and nxt_mono <= self._mono:
+            nxt_mono = math.nextafter(self._mono, math.inf)
+        self._mono = nxt_mono
         self._dt = self._dt + timedelta(seconds=sec)
 
     def sleep(self, seconds: float) -> None:
@@ -5468,12 +5472,11 @@ def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None
     Any 1-byte drift between `stock-analyzer/scripts/r33_colab/runner/` and
     `colab-mining/work/942-shared-boot-files/` MUST turn RED immediately!
     """
-    # `boot_ledger.py` and `public_api.py` stay byte-exact with Card #942 r2.1;
-    # `public_api_watchdog.py` includes Card #992 §5 (30h ceiling) + CR r1 Mandatory #8
-    # (gui/<uid> -> user/<uid> fallback, --dry-load-test, Card+Discord primary notifications).
+    # Card #1040 r2 (SA Ruling #4): pinned to the current StockVision runner revisions
+    # (intentionally diverged from colab-mining; do not bulk-copy until constants are split).
     expected_hashes = {
-        "boot_ledger.py": "2d2c7f5ebc3789a0e463cb1047f1992cb6f7bf9871cd56f7d0e03d1dd8998c84",
-        "public_api.py": "2365abc64cd5e62a372e984d33fd23fa28330c71f583252a22570af7ab85f628",
+        "boot_ledger.py": "2451736ebd2d5eeff3ea7647fff89202ed4fe3e4271ed447cdffde6d5e65520e",
+        "public_api.py": "8749af6f015c38ea9ac7d7f192b30e9708b14859b290c908b11bf5605b9afca1",
         "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     runner_dir = Path(__file__).resolve().parents[1]

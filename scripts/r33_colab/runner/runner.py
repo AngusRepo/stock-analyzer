@@ -77,6 +77,7 @@ from .boot_ledger import (
     clear_global_block,
     detect_extra_non_no_runtimes_reason,
     draw_random_boot_interval_s,
+    is_lro_deadline_exceeded_error,
     is_no_runtimes_error,
     read_boot_ledger_snapshot,
     detect_boot_abuse_signal as _boot_ledger_detect_abuse_signal,
@@ -111,7 +112,9 @@ from .ledger import (
     STAGE_WAITING_GPU_CAPACITY,
     STATUS_GPU_UNAVAILABLE,
     SiblingRunsRootError,
+    UNCLOSED_GAP_MANUAL_RECONCILE_THRESHOLD_CU,
     append_ledger_event,
+    apply_unclosed_gap_balance_cap,
     check_monthly_cu_budget,
     compute_wall_cu,
     merge_sibling_prior_cu,
@@ -134,10 +137,12 @@ from .outbox_filter import (
 )
 from .transport import (
     ALLOWED_GPU_TYPE,
+    BulkUploadDuringActiveJobError,
     ColabSessionEntry,
     ColabTransport,
     ColabUsageSnapshot,
     DEFAULT_GPU_TYPE,
+    detect_raw_cli_abuse_signal,
     extract_abuse_signal,
     FOLD_HEARTBEAT_INTERVAL_S,
     GpuUnavailableError,
@@ -712,7 +717,6 @@ _CAPACITY_BLOCK_SUBSTRINGS: tuple[str, ...] = (
     "prohibit",
     "revoked",
     "disabled",
-    "403",
     "停權",
     "停用",
     "封鎖",
@@ -778,7 +782,8 @@ def _is_public_api_capacity_error(exc: BaseException) -> bool:
 
 def _is_public_api_capacity_unavailable_error(exc: BaseException) -> bool:
     """Card #1040: True when `POST /v1beta/runtimes` returned HTTP 503 OR an LRO error
-    (`status_code is None`) purely indicating `NO_RUNTIMES`, with ZERO block/abuse overrides.
+    (`status_code is None`) indicating `NO_RUNTIMES` (structured reason OR text-only) or
+    `DEADLINE_EXCEEDED` (`grpc_code == 4`), with ZERO block/abuse overrides.
 
     Strict block priority: if `_detect_capacity_block_or_abuse_signal(exc)` is non-None,
     `grpc_code in (7, 16)`, or `error_reasons` contains anything besides `NO_RUNTIMES`,
@@ -795,6 +800,10 @@ def _is_public_api_capacity_unavailable_error(exc: BaseException) -> bool:
         g_code = getattr(exc, "grpc_code", None)
         if isinstance(g_code, int) and g_code in (7, 16):
             return False
+        if is_lro_deadline_exceeded_error(exc):
+            return True
+        if is_no_runtimes_error(exc):
+            return True
         reasons = _extract_error_reasons_list(exc)
         if reasons and {r.upper() for r in reasons} == {"NO_RUNTIMES"}:
             return True
@@ -5904,15 +5913,48 @@ class R33ColabRunner:
         sibling_prior_cu = float(session_doc.get("sibling_prior_cu") or 0.0)
         raw_sess_gpu = session_doc.get("gpu_type") or self.config.gpu_type
         sess_gpu_type = raw_sess_gpu if isinstance(raw_sess_gpu, str) and raw_sess_gpu in ("A100", "L4") else self.config.gpu_type
-        meter = DualCuMeter(
-            stage_cu_cap=stage_cu_cap,
-            usage_start=usage_start,
-            cumulative_prior_cu=prior_run_cu,
-            sibling_prior_cu=sibling_prior_cu,
-            gpu_type=sess_gpu_type,
-            foreign_sessions_present=bool(session_doc.get("foreign_sessions_present")),
+        foreign_present = bool(session_doc.get("foreign_sessions_present"))
+        rate_cu_per_hr = resolve_gpu_cu_per_hour(sess_gpu_type)
+        wall_cu = compute_wall_cu(wall_s, rate_cu_per_hour=rate_cu_per_hr)
+        usage_delta: float | None = None
+        if usage_start is not None and current_usage is not None:
+            usage_delta = current_usage.delta_from(usage_start)
+
+        last_balance_cu = usage_start.remaining_cu if usage_start is not None else None
+        current_balance_cu = current_usage.remaining_cu if current_usage is not None else None
+        cap_res = apply_unclosed_gap_balance_cap(
+            wall_cu,
+            last_balance_cu=last_balance_cu,
+            current_balance_cu=current_balance_cu,
         )
-        chk = meter.evaluate(wall_s=wall_s, current_usage=current_usage)
+        if cap_res["reconciliation_notice"]:
+            self._log(str(cap_res["reconciliation_notice"]))
+
+        reconciled_session_cu = float(cap_res["gap_cu"])
+        if cap_res["capped_by_balance_drop"]:
+            limiting_source = "balance_drop_cap"
+        elif foreign_present:
+            limiting_source = "wall_clock_foreign_vm_active"
+        else:
+            limiting_source = "wall_clock"
+
+        reconcile_total = round(prior_run_cu + reconciled_session_cu, 6)
+        reconcile_combined = round(reconcile_total + sibling_prior_cu, 6)
+        chk = CuCheckResult(
+            wall_s=max(0.0, float(wall_s)),
+            wall_cu=wall_cu,
+            usage_delta_cu=usage_delta,
+            session_effective_cu=round(reconciled_session_cu, 6),
+            cumulative_prior_cu=round(prior_run_cu, 6),
+            total_effective_cu=reconcile_total,
+            stage_cu_cap=float(stage_cu_cap),
+            exceeded=reconcile_combined >= float(stage_cu_cap),
+            limiting_source=limiting_source,
+            sibling_prior_cu=round(sibling_prior_cu, 6),
+            combined_effective_cu=reconcile_combined,
+            gpu_type=sess_gpu_type,
+            rate_cu_per_hour=rate_cu_per_hr,
+        )
         booked_total = self._book_session_cu_in_state(
             state,
             prior_run_cu=prior_run_cu,
@@ -5920,7 +5962,7 @@ class R33ColabRunner:
             session_month=session_month,
             check_result=chk,
             started_at_iso=started_at_iso or None,
-            monotonic_floor=(not meter.foreign_sessions_present),
+            monotonic_floor=(not foreign_present and not bool(cap_res["capped_by_balance_drop"])),
         )
         booked_combined = round(booked_total + sibling_prior_cu, 6)
         effective_check = CuCheckResult(
@@ -5935,6 +5977,8 @@ class R33ColabRunner:
             limiting_source=chk.limiting_source,
             sibling_prior_cu=round(sibling_prior_cu, 6),
             combined_effective_cu=booked_combined,
+            gpu_type=sess_gpu_type,
+            rate_cu_per_hour=rate_cu_per_hr,
         )
         append_ledger_event(
             self.config.run_dir,
@@ -5943,6 +5987,11 @@ class R33ColabRunner:
                 "reason": reason,
                 "session_name": session_name,
                 "session_month": session_month,
+                "uncapped_gap_cu": cap_res["uncapped_gap_cu"],
+                "balance_drop_cu": cap_res["balance_drop_cu"],
+                "capped_by_balance_drop": cap_res["capped_by_balance_drop"],
+                "reconciliation_diff_cu": cap_res["reconciliation_diff_cu"],
+                "reconciliation_notice": cap_res["reconciliation_notice"],
                 **effective_check.to_dict(),
             },
             extra_secrets=self._extra_secrets,
@@ -6255,7 +6304,7 @@ class R33ColabRunner:
 
         def wait(total_s: float, wait_detail: str) -> None:
             slept = 0.0
-            while slept < total_s:
+            while total_s - slept > 1e-6:
                 # Controller marks the runner stale after 30 min without a heartbeat.
                 try:
                     self.heartbeat_writer.write(
@@ -6269,6 +6318,8 @@ class R33ColabRunner:
                 except Exception as hb_exc:
                     self._log(f"gpu_wait_heartbeat_transient_error:{type(hb_exc).__name__}:{hb_exc}")
                 step_s = min(900.0, total_s - slept)
+                if step_s <= 1e-6:
+                    break
                 self.sleep_fn(step_s)
                 slept += step_s
 
@@ -7019,10 +7070,11 @@ class R33ColabRunner:
                                     block_persist_err = p_err
 
                         elapsed_settle = max(0.0, self.monotonic_fn() - settle_start_mono)
-                        if elapsed_settle >= settle_window_s:
+                        remaining_settle = settle_window_s - elapsed_settle
+                        if remaining_settle <= 1e-6:
                             break
-                        step_s = min(settle_interval_s, max(0.0, settle_window_s - elapsed_settle))
-                        if step_s > 0.0:
+                        step_s = min(settle_interval_s, remaining_settle)
+                        if step_s > 1e-6:
                             self.sleep_fn(step_s)
                         else:
                             break
@@ -7092,8 +7144,8 @@ class R33ColabRunner:
                         # 1. Readable `list_runtimes()`, 0 own machines, no abuse/block wording ->
                         #    treat like 429 capacity refusal (disarm watchdog, record
                         #    `machine_stopped(confirmed_absent)` in shared boot_attempts.jsonl while
-                        #    keeping the boot_attempt counted toward 8/day & 30m cooldown, clear
-                        #    pending_session, raise `GpuUnavailableError` for shared 45m x max-8 retry).
+                        #    keeping the boot_attempt counted toward 18/day & 40–50m cooldown, clear
+                        #    pending_session, raise `GpuUnavailableError` for shared 40–50m x max-10 retry).
                         # 2. Own machine present in `list_runtimes()` -> NEVER open a 2nd VM;
                         #    fall through to existing defensive-DELETE + armed-watchdog + `UnconfirmedVmError`.
                         # 3. `list_runtimes()` unreadable or any 403/abuse wording -> full stop for human
@@ -7401,11 +7453,33 @@ class R33ColabRunner:
         last_err = ""
         for attempt in range(1, max_attempts + 1):
             t0 = self.monotonic_fn()
-            rc, timed_out, out, err = self.transport.exec_script(
-                session_name,
-                warmup_script,
-                timeout=timeout_s,
-            )
+            try:
+                rc, timed_out, out, err = self.transport.exec_script(
+                    session_name,
+                    warmup_script,
+                    timeout=timeout_s,
+                )
+            except Exception as exec_exc:
+                exec_abuse = extract_abuse_signal(exec_exc)
+                if exec_abuse is not None:
+                    self._record_global_block_or_alert(
+                        abuse_signal=exec_abuse,
+                        reason=f"public_api_warmup_abuse:{type(exec_exc).__name__}:{exec_exc}",
+                        session_name=session_name,
+                        backend=self.config.boot_backend,
+                        phase="public_api_warmup",
+                        exc=exec_exc,
+                    )
+                    block_err = BootAbuseBlockedError(
+                        _redact_secrets(
+                            f"BLOCKED:public_api_warmup_abuse:signal={exec_abuse}:{exec_exc}",
+                            extra_secrets=self._extra_secrets,
+                        ),
+                        abuse_signal=exec_abuse,
+                    )
+                    setattr(block_err, "_block_already_recorded", True)
+                    raise block_err from exec_exc
+                raise
             elapsed = max(0.0, self.monotonic_fn() - t0)
             if timed_out:
                 self._record_public_api_exec_hang(
@@ -7415,6 +7489,28 @@ class R33ColabRunner:
                 )
                 last_err = f"timeout_attempt_{attempt}"
             else:
+                if rc != 0:
+                    warmup_abuse = detect_raw_cli_abuse_signal(f"{err}\n{out}")
+                    if warmup_abuse is not None:
+                        red_err = _redact_secrets(
+                            f"rc={rc}:{err or out}", extra_secrets=self._extra_secrets
+                        )[-300:]
+                        self._record_global_block_or_alert(
+                            abuse_signal=warmup_abuse,
+                            reason=f"public_api_warmup_abuse:{red_err}",
+                            session_name=session_name,
+                            backend=self.config.boot_backend,
+                            phase="public_api_warmup",
+                        )
+                        block_err = BootAbuseBlockedError(
+                            _redact_secrets(
+                                f"BLOCKED:public_api_warmup_abuse:signal={warmup_abuse}:{red_err}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            abuse_signal=warmup_abuse,
+                        )
+                        setattr(block_err, "_block_already_recorded", True)
+                        raise block_err
                 parsed = _parse_last_json_obj(out) or {}
                 gpu_name = str(parsed.get("gpu_name") or out or "").strip()
                 actual_gpu = normalize_gpu_name_to_type(gpu_name)
@@ -7992,8 +8088,9 @@ class R33ColabRunner:
                     if usage_baseline is not None
                     else None
                 )
-                # Wei 12/26 AQ Boot Rules (daily cap 8/day Taipei, 30-min global cooldown, fail-closed
-                # shared `boot_attempts.jsonl` with `fcntl.flock`, global 403/abuse stop) BEFORE EVERY `colab new`!
+                # Wei 12/26 AQ + Card #1040 Boot Rules (daily cap 18/day Taipei / 18/day Google LA /
+                # 6/4h rolling, 40–50m global cooldown, fail-closed shared `boot_attempts.jsonl` with
+                # `fcntl.flock`, global 403/abuse stop) BEFORE EVERY `colab new`!
                 boot_ledger_path_cli = resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger)
                 boot_card_label_cli = str(self.config.boot_card_id or self.config.run_key or "r33")
                 try:
@@ -10640,6 +10737,8 @@ class R33ColabRunner:
                         backend=self.config.boot_backend,
                         phase="mid_run_poll",
                     )
+                if hasattr(self.transport, "clear_session_state"):
+                    self.transport.clear_session_state(session_name)
 
         if cleanup_exc is not None:
             raise SessionCleanupError(
@@ -11074,6 +11173,9 @@ class R33ColabRunner:
         pre_launch_session_lost = False
         pre_launch_abuse_signal: str | None = None
         pre_launch_abuse_detail: str = ""
+        pre_launch_block_already_recorded = False
+        if hasattr(self.transport, "mark_session_connected"):
+            self.transport.mark_session_connected(session_name, connected_mono=session_started_mono)
         with convert_termination_signals_to_keyboard_interrupt():
             try:
                 self.heartbeat_writer.write(
@@ -11315,6 +11417,8 @@ class R33ColabRunner:
                     raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
 
                 launched = True
+                if hasattr(self.transport, "mark_job_running"):
+                    self.transport.mark_job_running(session_name, True)
             except PinnedVenvError as exc:
                 if "vm_venv_setup_session_lost:" in str(exc):
                     pre_launch_session_lost = True
@@ -11322,9 +11426,12 @@ class R33ColabRunner:
             except BootAbuseBlockedError as pre_abuse_exc:
                 pre_launch_abuse_signal = pre_abuse_exc.abuse_signal or "http_403"
                 pre_launch_abuse_detail = str(pre_abuse_exc)
+                pre_launch_block_already_recorded = bool(
+                    getattr(pre_abuse_exc, "_block_already_recorded", False)
+                )
                 raise
             except Exception as pre_other_exc:
-                sig = detect_boot_abuse_signal(pre_other_exc)
+                sig = detect_boot_abuse_signal(pre_other_exc) or extract_abuse_signal(pre_other_exc)
                 if sig is not None:
                     pre_launch_abuse_signal = sig
                     pre_launch_abuse_detail = f"{type(pre_other_exc).__name__}:{pre_other_exc}"
@@ -11401,7 +11508,7 @@ class R33ColabRunner:
                                     "action_required": "inspect_colab_sessions_confirm_vm_ownership_then_clear_unconfirmed_vm",
                                 }
                             self._save_state(state)
-                        if pre_launch_abuse_signal is not None:
+                        if pre_launch_abuse_signal is not None and not pre_launch_block_already_recorded:
                             self._record_global_block_or_alert(
                                 abuse_signal=pre_launch_abuse_signal,
                                 reason=pre_launch_abuse_detail,
@@ -11409,6 +11516,8 @@ class R33ColabRunner:
                                 backend=self.config.boot_backend,
                                 phase="pre_launch",
                             )
+                        if hasattr(self.transport, "clear_session_state"):
+                            self.transport.clear_session_state(session_name)
                         if cleanup_failed_exc is not None:
                             raise cleanup_failed_exc
                         if pre_unconfirmed:
@@ -11423,6 +11532,8 @@ class R33ColabRunner:
                             )
 
         # 11. Hand off to 5-min poll loop (which owns `finally: colab stop` + `colab sessions` verification).
+        if hasattr(self.transport, "mark_job_running"):
+            self.transport.mark_job_running(session_name, True)
         return self._poll_loop(
             session_name=session_name,
             remote_status_path=remote_status_path,
@@ -11860,6 +11971,8 @@ class R33ColabRunner:
         remote_receipt_path = str(
             active.get("remote_receipt_path") or f"{remote_root}/work/execution_receipt.json"
         )
+        if hasattr(self.transport, "mark_job_running"):
+            self.transport.mark_job_running(session_name, True)
         return self._poll_loop(
             session_name=session_name,
             remote_status_path=str(active["remote_status_path"]),

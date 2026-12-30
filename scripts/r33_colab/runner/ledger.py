@@ -4,7 +4,7 @@ Provenance:
 - CU accounting model (`wall_s / 3600 * 2.73` paired with `colab usage` delta, taking max)
   and conservative budget guardrails are ported from:
     `/Volumes/FireCuda/CloudCode/colab-mining/repo/research/seq_ablation/driver.py`
-  and calibrated to SPEC §1.1, §4, §5.4 (Wei D8: 400 CU Dec validation, 250 CU monthly).
+  and calibrated to SPEC §1.1, §4, §5.4 (Wei D8 / Card #1040: 400 CU Dec validation, 1200 CU monthly).
 """
 from __future__ import annotations
 
@@ -982,7 +982,7 @@ def check_monthly_cu_budget(
 
     - Aggregates ALL stages together in the same calendar month (Asia/Taipei `UTC+8`),
       including all `--sibling-runs-root` directories (`exclude_run_key` applies ONLY to self).
-    - Cap is 400 CU for `2026-12`, and 250 CU for all other calendar months.
+    - Cap is 400 CU for `2026-12`, and 1200 CU for all other calendar months.
     - Combines `current_run_prior_cu + sibling_same_stage_cu` against `stage_cu_cap` so two runs
       sharing `(stage, run_key)` across separate `runs_root`s share the single stage cap (e.g. 150 CU).
     - Refuses if `combined_stage_prior >= stage_cu_cap` (stage already exhausted) OR if
@@ -1482,6 +1482,68 @@ def write_or_verify_run_json(
         run_json_path.unlink(missing_ok=True)
         raise
     return ImmutableRunRecord.from_dict(payload), True
+
+
+UNCLOSED_GAP_MANUAL_RECONCILE_THRESHOLD_CU = 5.0
+
+
+def apply_unclosed_gap_balance_cap(
+    uncapped_gap_cu: float,
+    *,
+    last_balance_cu: float | None,
+    current_balance_cu: float | None,
+    diff_alert_threshold_cu: float = UNCLOSED_GAP_MANUAL_RECONCILE_THRESHOLD_CU,
+) -> dict[str, Any]:
+    """Card #860 / Card #1040 CR r1 Must-Fix 4: Cap unclosed-session gap CU by account balance drop.
+
+    Applies ONLY to unclosed-session crash/reconnect reconciliation (`_reconcile_unclosed_session_cu`);
+    live runtime `DualCuMeter` max-of-two accounting is untouched.
+
+    Rules:
+    - When `last_balance_cu` and `current_balance_cu` are both finite and `current_balance_cu <= last_balance_cu`
+      (account balance dropped or stayed flat):
+      - `balance_drop_cu = round(max(0.0, last_balance_cu - current_balance_cu), 6)`
+      - If `balance_drop_cu < uncapped_gap_cu`: record `balance_drop_cu` with `capped_by_balance_drop=True`.
+      - Otherwise (e.g. another card running concurrently burned more CU): record `uncapped_gap_cu`
+        with `capped_by_balance_drop=False`.
+      - Whenever `abs(uncapped_gap_cu - balance_drop_cu) > diff_alert_threshold_cu` (strictly > 5.0 CU),
+        emit a non-blocking `"請人工對帳"` reconciliation notice with both numbers.
+    - When balance increased (`current_balance_cu > last_balance_cu`, e.g. top-up) or is unreadable:
+      - `balance_drop_cu = None`, `capped_by_balance_drop = False`, record `uncapped_gap_cu`.
+    """
+    uncapped = round(max(0.0, float(uncapped_gap_cu)), 6)
+    balance_drop_cu: float | None = None
+    capped_by_balance_drop = False
+    final_gap_cu = uncapped
+    reconciliation_diff_cu: float | None = None
+    reconciliation_notice: str | None = None
+
+    if last_balance_cu is not None and current_balance_cu is not None:
+        lb = float(last_balance_cu)
+        cb = float(current_balance_cu)
+        if math.isfinite(lb) and math.isfinite(cb) and cb <= lb + 1e-6:
+            balance_drop_cu = round(max(0.0, lb - cb), 6)
+            if balance_drop_cu < uncapped:
+                final_gap_cu = balance_drop_cu
+                capped_by_balance_drop = True
+            abs_diff = round(abs(uncapped - balance_drop_cu), 6)
+            reconciliation_diff_cu = abs_diff
+            if abs_diff > float(diff_alert_threshold_cu) + 1e-9:
+                reconciliation_notice = (
+                    f"[CU Reconciliation] 請人工對帳：前次未結帳估算 uncapped_gap_cu={uncapped:.4f} CU，"
+                    f"帳面餘額差 balance_drop_cu={balance_drop_cu:.4f} CU"
+                    f"（差額 {abs_diff:.4f} CU > {float(diff_alert_threshold_cu):.1f} CU；"
+                    f"已採 {final_gap_cu:.4f} CU，不擋本次開機）"
+                )
+
+    return {
+        "gap_cu": final_gap_cu,
+        "uncapped_gap_cu": uncapped,
+        "balance_drop_cu": balance_drop_cu,
+        "capped_by_balance_drop": capped_by_balance_drop,
+        "reconciliation_diff_cu": reconciliation_diff_cu,
+        "reconciliation_notice": reconciliation_notice,
+    }
 
 
 def append_ledger_event(

@@ -499,17 +499,20 @@ class TestF3MacCrashCuReconciliationAndPersistence:
         )
         res = runner.reconnect(code_tar_sha256=code_tar.tar_sha256)
         assert res.status == "session_lost"
-        assert res.cu_summary["total_effective_cu"] == pytest.approx(33.0, abs=1e-4)
+        # Card #860 / Card #1040 CR r1 Must-Fix 4: unclosed-session reconciliation caps at min(wall_cu, balance_drop)
+        # (12h L4 = 32.76 CU vs 33.0 balance drop -> 32.76 CU; extra 0.24 CU never overcharged).
+        expected_cu = round(12 * 2.73, 6)
+        assert res.cu_summary["total_effective_cu"] == pytest.approx(expected_cu, abs=1e-4)
         assert res.cu_summary["usage_delta_cu"] == pytest.approx(33.0, abs=1e-4)
-        assert res.cu_summary["wall_cu"] == pytest.approx(12 * 2.73, abs=1e-3)
+        assert res.cu_summary["wall_cu"] == pytest.approx(expected_cu, abs=1e-3)
 
         saved = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
-        assert saved["cumulative_cu"] == pytest.approx(33.0, abs=1e-4)
-        assert saved["monthly_cu"]["2027-01"] == pytest.approx(33.0, abs=1e-4)
+        assert saved["cumulative_cu"] == pytest.approx(expected_cu, abs=1e-4)
+        assert saved["monthly_cu"]["2027-01"] == pytest.approx(expected_cu, abs=1e-4)
         assert saved["active_session"] is None
 
         hb_doc = json.loads(bucket.blob(external_heartbeat_gcs_path(cfg.cohort_id)).download_as_text())
-        assert hb_doc["cu_used"] == pytest.approx(33.0, abs=1e-4)
+        assert hb_doc["cu_used"] == pytest.approx(expected_cu, abs=1e-4)
 
     def test_reconnect_session_lost_falls_back_to_wall_clock_when_usage_unavailable(self, tmp_path: Path) -> None:
         repo, sha = _make_mini_git_repo(tmp_path)
@@ -719,7 +722,8 @@ class TestF3MacCrashCuReconciliationAndPersistence:
             runner.run(auth_grant=_make_grant(cfg, "g-resume-2"), stage_items=stage_items, session_name="sv-new-2")
         assert transport.new_calls == []
         saved = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
-        assert saved["cumulative_cu"] == pytest.approx(18.0, abs=1e-4)
+        # Card #860 / Card #1040 CR r1 Must-Fix 4: 6h L4 = 16.38 CU vs 18.0 balance drop -> 16.38 CU (>= 15.0 cap).
+        assert saved["cumulative_cu"] == pytest.approx(round(6 * 2.73, 6), abs=1e-4)
         assert saved["active_session"] is None
 
 
@@ -851,7 +855,8 @@ class TestSuggestionsS1ThroughS6:
         res = runner.run(auth_grant=_make_grant(cfg, "g-new-ok"), stage_items=stage_items, session_name="sv-new-ok")
         assert res.status == "completed"
         assert [s for s, _ in transport.stop_calls] == ["sv-pending-orphan", "sv-new-ok"]
-        assert res.cu_summary["cumulative_prior_cu"] == pytest.approx(3.5, abs=1e-4)
+        # Card #860 / Card #1040 CR r1 Must-Fix 4: 1h L4 = 2.73 CU vs 3.5 balance drop -> 2.73 CU.
+        assert res.cu_summary["cumulative_prior_cu"] == pytest.approx(2.73, abs=1e-4)
 
     def test_s2_d9_readback_blocks_when_sessions_empty_but_active_assignments_nonzero(self, tmp_path: Path) -> None:
         """S2 (kills CR r2 mutation M3): `colab sessions`==[] & CU unchanged, BUT `active_assignments==1` -> ABORT!"""

@@ -1,8 +1,15 @@
 """Official Google Colab Public API boot, in-memory OAuth, redaction, and `sessions.json` bridge.
 
-Single canonical implementation shared byte-for-byte between:
-- `stockvision-cloudflare-v12/scripts/r33_colab/runner/public_api.py` (PR #915 / Card #702)
-- `colab-mining/repo/research/colab_public_api/shared/public_api.py` (Card #942 / #860 / #943)
+Sync / Drift Notice (Card #1040 SA Ruling #4 — NOT byte-for-byte identical to `colab-mining`):
+- StockVision copy: `stockvision-cloudflare-v12/scripts/r33_colab/runner/public_api.py`
+  (pre-r2 baseline SHA-256 at `da51b6b0`: `2365abc64cd5e62a372e984d33fd23fa28330c71f583252a22570af7ab85f628`;
+   diverges from `colab-mining` including single-session CU cap 360 vs 15, HTMLParser stripping,
+   and non-leaking duplicate page-token error; verify live hash with `shasum -a 256`).
+- `colab-mining` copy: `colab-mining/repo/research/colab_public_api/shared/public_api.py`
+  (SHA-256: `4fc908669faa00a528cab5492c9106e032dade431154597ae600a368d23ee4d5`).
+- WARNING: 整份複製過去會把十年線單台上限從 15 改成 360，同步前須先拆開常數。
+  Do NOT bulk-copy `boot_ledger.py` / `public_api.py` between repos until per-repo constants
+  are split out cleanly.
 
 Guarantees (Card #942 r2.1 F1-F5 + PR #915 r4.1):
 - Optional lazy imports for `requests` and `filelock` (`_require_requests`, `_sessions_store_lock`)
@@ -37,6 +44,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
 import html
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -1000,23 +1008,52 @@ def _extract_error_details_reasons(
     return reasons
 
 
-_HTML_STYLE_SCRIPT_RE = re.compile(r"(?is)<(?:style|script)\b[^>]*>.*?</(?:style|script)\s*>")
-_HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?-->")
-_HTML_TAG_RE = re.compile(r"(?s)<[^>]+>")
 _HTML_WS_RE = re.compile(r"\s+")
 _MAX_LIST_RUNTIMES_PAGES = 50
 
 
+class _VisibleHtmlTextExtractor(HTMLParser):
+    """Stdlib HTMLParser stripping `<script>`, `<style>`, comments, and tags safely (CodeQL py/bad-tag-filter)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in ("script", "style"):
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            self._chunks.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in ("script", "style"):
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            self._chunks.append(" ")
+        elif self._skip_depth == 0:
+            self._chunks.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        return _HTML_WS_RE.sub(" ", "".join(self._chunks)).strip()
+
+
 def _extract_visible_text_from_non_json_body(raw_body: str) -> str:
-    """Card #1049 r3 Must-Fix 4: Strip `<style>`, `<script>`, HTML comments & tags from non-JSON bodies."""
+    """Card #1049 r3 Must-Fix 4 + Card #1040 CR r1: Strip `<style>`, `<script>`, HTML comments & tags via `HTMLParser`."""
     text = str(raw_body or "")
     if "<" not in text:
         return text
-    cleaned = _HTML_STYLE_SCRIPT_RE.sub(" ", text)
-    cleaned = _HTML_COMMENT_RE.sub(" ", cleaned)
-    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
-    cleaned = html.unescape(cleaned)
-    return _HTML_WS_RE.sub(" ", cleaned).strip()
+    parser = _VisibleHtmlTextExtractor()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception:
+        return _HTML_WS_RE.sub(" ", html.unescape(text)).strip()
+    return parser.get_text()
 
 
 def _collect_full_untruncated_error_text(
@@ -1570,9 +1607,7 @@ class ColabPublicApiClient:
             if not next_tok:
                 break
             if next_tok in seen_tokens:
-                raise PublicApiError(
-                    f"public_api_list_runtimes_duplicate_page_token:{next_tok[:40]}"
-                )
+                raise PublicApiError("public_api_list_runtimes_duplicate_page_token")
             seen_tokens.add(next_tok)
             page_token = next_tok
         return out
@@ -1853,7 +1888,7 @@ class ColabPublicApiClient:
                     consecutive_absent_start = now_m
                     consecutive_absent_slept_s = 0.0
                 absent_elapsed = max(max(0.0, now_m - consecutive_absent_start), consecutive_absent_slept_s)
-                if absent_elapsed >= eff_window:
+                if absent_elapsed >= eff_window - 1e-6:
                     return {
                         "verified": True,
                         "runtime_id": rt_id,
@@ -2121,7 +2156,7 @@ class ColabPublicApiClient:
                 if not op_name:
                     raise PublicApiError("public_api_lro_missing_name")
                 elapsed = max(self._monotonic_fn() - start_mono, slept_total)
-                if elapsed >= float(lro_timeout_s):
+                if elapsed >= float(lro_timeout_s) - 1e-6:
                     existing, _sig = self._reconcile_same_runtime_after_ambiguous_post(
                         fixed_rt_id,
                         reconcile_get_delay_s=reconcile_get_delay_s,
@@ -2142,7 +2177,7 @@ class ColabPublicApiClient:
                         float(lro_poll_interval_s),
                         max(0.0, float(lro_timeout_s) - elapsed),
                     )
-                    if step_sleep > 0:
+                    if step_sleep > 1e-6:
                         self._sleep_fn(step_sleep)
                         slept_total += step_sleep
                 try:

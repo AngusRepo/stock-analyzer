@@ -866,11 +866,11 @@ def test_legacy_cli_mode_behavior_unchanged_and_shared_boot_modules_untouched(tm
 
     # Pin canonical `#942` r2.1 shared boot module SHA-256s (0 bytes drift allowed in Part 1).
     runner_dir = Path(__file__).resolve().parents[1]
-    # `boot_ledger.py` & `public_api.py` stay byte-exact with `#942` r2.1;
-    # `public_api_watchdog.py` includes Card #992 §5 (30h ceiling) + CR r1 Mandatory #8.
+    # Card #1040 r2 (SA Ruling #4): pinned to the current StockVision runner revisions
+    # (intentionally diverged from colab-mining; do not bulk-copy until constants are split).
     expected_sha256 = {
-        "boot_ledger.py": "2d2c7f5ebc3789a0e463cb1047f1992cb6f7bf9871cd56f7d0e03d1dd8998c84",
-        "public_api.py": "2365abc64cd5e62a372e984d33fd23fa28330c71f583252a22570af7ab85f628",
+        "boot_ledger.py": "2451736ebd2d5eeff3ea7647fff89202ed4fe3e4271ed447cdffde6d5e65520e",
+        "public_api.py": "8749af6f015c38ea9ac7d7f192b30e9708b14859b290c908b11bf5605b9afca1",
         "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     for fname, want in expected_sha256.items():

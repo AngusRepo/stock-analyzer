@@ -21,6 +21,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -96,12 +97,20 @@ class FakeClock:
         return datetime.fromtimestamp(self.epoch, tz=timezone.utc)
 
     def advance(self, seconds: float) -> None:
-        self.mono += seconds
-        self.epoch += seconds
+        sec = float(seconds)
+        nxt_mono = self.mono + sec
+        if sec > 0.0 and nxt_mono <= self.mono:
+            nxt_mono = math.nextafter(self.mono, math.inf)
+        self.mono = nxt_mono
+        nxt_epoch = self.epoch + sec
+        if sec > 0.0 and nxt_epoch <= self.epoch:
+            nxt_epoch = math.nextafter(self.epoch, math.inf)
+        self.epoch = nxt_epoch
 
     def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.advance(seconds)
+        sec = float(seconds)
+        self.sleeps.append(sec)
+        self.advance(sec)
 
 
 class FakeBlob:
@@ -226,6 +235,9 @@ class FakeColabTransport(ColabTransport):
         return self.usage_seq[idx]
 
     def upload_file(self, session_name: str, local_path: Path, remote_path: str) -> None:
+        self._assert_no_bulk_upload_while_job_running(
+            session_name, op="upload_file", remote_path=remote_path
+        )
         self.uploaded_files[remote_path] = Path(local_path).read_bytes()
 
     def exec_script(self, session_name: str, script_path: Path, *, timeout: float) -> tuple[int | None, bool, str, str]:

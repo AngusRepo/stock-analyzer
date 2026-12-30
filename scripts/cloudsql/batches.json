@@ -467,8 +467,15 @@
         "manual": 3
       },
       {
+        "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+        "statements": 7,
+        "writes": 0,
+        "needs_lock": 0,
+        "manual": 0
+      },
+      {
         "file": "worker/src/lib/strategyNeutralRelabel.ts",
-        "statements": 9,
+        "statements": 14,
         "writes": 3,
         "needs_lock": 0,
         "manual": 1
@@ -3078,7 +3085,7 @@
       },
       {
         "file": "worker/src/lib/retentionHotWindowDrain.ts",
-        "statements": 7,
+        "statements": 13,
         "writes": 0,
         "needs_lock": 0,
         "manual": 5

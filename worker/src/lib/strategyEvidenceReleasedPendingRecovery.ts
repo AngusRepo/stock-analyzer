@@ -556,17 +556,18 @@ export async function auditReleasedPendingEvidenceClosure(
       }
     }
 
+    const notApplicable = isNotApplicableStrategyEvaluability(archivedStatus)
     if (archivedStatus === 'EVALUABLE' && archivedEvaluable === 1) {
       evaluableRows += 1
-    } else if (archivedEvaluable === 0 && !isNotApplicableStrategyEvaluability(archivedStatus)) {
+    } else if (archivedEvaluable === 0 && !notApplicable) {
       unavailableRows += 1
     }
 
     const stratKey = `${clean(matrixCell.strategy_id)}|${clean(matrixCell.strategy_version)}`
     const bucket = archivedStatsByStrategy.get(stratKey) ?? { decisions: 0, evaluable: 0, unavailable: 0, matched: 0 }
-    bucket.decisions += 1
-    if (archivedEvaluable === 1) bucket.evaluable += 1
-    else if (!isNotApplicableStrategyEvaluability(archivedStatus)) bucket.unavailable += 1
+    if (!notApplicable) bucket.decisions += 1
+    if (archivedStatus === 'EVALUABLE' && archivedEvaluable === 1) bucket.evaluable += 1
+    else if (!notApplicable && archivedStatus !== 'EVALUABLE') bucket.unavailable += 1
     if (archivedEvaluable === 1 && archivedMatched === 1) bucket.matched += 1
     archivedStatsByStrategy.set(stratKey, bucket)
 
@@ -742,3 +743,67 @@ export async function auditReleasedPendingEvidenceClosure(
     },
   }
 }
+
+// Card #1036 (F4 / 954-b3): Additive PG-native read SQL constants (D1 runtime untouched).
+export const RELEASED_PENDING_RECOVERY_LEDGER_ROW_PG_SQL = `
+SELECT signal_date, status, candidate_count, strategy_count, decision_rows,
+       evaluable_rows, unavailable_rows, matrix_rows, labeler_version,
+       evaluation_contract_version, source_checksum, producer_run_id,
+       source_reference_contract_version, production_policy_id,
+       production_policy_knowledge_cutoff_date, production_policy_checksum,
+       production_policy_source_contract, blocker_reason, updated_at
+  FROM learning.strategy_evidence_rebuild_runs_v5
+ WHERE signal_date = $1
+ LIMIT 1
+`.trim()
+
+export const RELEASED_PENDING_RECOVERY_CANONICAL_HEAD_PG_SQL = `
+SELECT run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key = $1
+ LIMIT 1
+`.trim()
+
+export const RELEASED_PENDING_RECOVERY_MATRIX_RUN_PG_SQL = `
+SELECT signal_date, producer_run_id, status, reference_candidate_count, strategy_count,
+       expected_cell_count, persisted_cell_count, strategy_registry_checksum,
+       labeler_version, reference_contract_version
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE signal_date = $1 AND producer_run_id = $2
+ LIMIT 1
+`.trim()
+
+export const RELEASED_PENDING_RECOVERY_REFERENCE_ROWS_PG_SQL = `
+SELECT symbol, strategy_labeler_version, strategy_registry_checksum,
+       feature_contract_version, strategy_challenger_affinity_version
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1 AND producer_run_id = $2 AND hard_gate_passed = 1
+ ORDER BY symbol ASC
+`.trim()
+
+export const RELEASED_PENDING_RECOVERY_MATRIX_CELLS_PAGE_PG_SQL = `
+SELECT symbol, strategy_id, strategy_version, strategy_status,
+       evaluable, evaluability_status, unavailable_reason, strategy_hit,
+       affinity_evidence_count, challenger_affinity_version,
+       labeler_version, strategy_registry_checksum, reference_contract_version
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1 AND producer_run_id = $2
+ ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC
+ LIMIT $3 OFFSET $4
+`.trim()
+
+export const RELEASED_PENDING_RECOVERY_DAILY_STATS_PG_SQL = `
+SELECT strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions, matched
+  FROM learning.strategy_learning_daily_stats
+ WHERE date = $1 AND decision_contract_version = 'strategy-evaluation-v2'
+ ORDER BY strategy_id ASC, strategy_version ASC
+`.trim()
+
+export const RELEASED_PENDING_RECOVERY_ACTIVE_POLICY_COUNT_PG_SQL = `
+SELECT COUNT(*) AS n
+  FROM learning.strategy_production_policy_history_v1
+ WHERE policy_id = $1
+   AND knowledge_cutoff_date = $2
+   AND checksum = $3
+   AND status = 'active'
+`.trim()

@@ -5,6 +5,12 @@ export type DrainPass = {
   status: 'dry_run' | 'success' | 'error'
   backlog_remaining: boolean
   deleted_rows: number
+  /**
+   * When true, the policy reported a non-fatal status='error' (e.g. an overdue rebuild hold
+   * on a later date) while still making forward deletion progress on earlier eligible rows.
+   * Rounds continue up to the normal maxRounds / budgetMs ceiling instead of stopping at 1 pass.
+   */
+  continue_rounds_despite_error?: boolean
 }
 
 export async function runRetentionDrainRounds<T extends DrainPass>(input: {
@@ -38,7 +44,10 @@ export async function runRetentionDrainRounds<T extends DrainPass>(input: {
       attempts.push(result)
       latest.set(id, result)
       // Do not spin on failed readers, source changes, or zero-progress reconciliation.
-      if (!input.dryRun && result.status === 'success'
+      // An overdue rebuild hold keeps status='error' for alerting while still allowing
+      // normal multi-round progress on eligible rows before the hold cutoff.
+      const canContinue = result.status === 'success' || result.continue_rounds_despite_error === true
+      if (!input.dryRun && canContinue
           && result.backlog_remaining && result.deleted_rows > 0) next.push(id)
     }
     if (stopReason === 'time_budget') break

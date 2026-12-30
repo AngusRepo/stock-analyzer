@@ -316,7 +316,7 @@ async function loadVerifiedRetentionRebuildHoldManualReleases(
        WHERE domain = ?
          AND schema_version = ?
          AND status = 'ready'
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, artifact_id ASC
     `).bind(
       RETENTION_REBUILD_HOLD_MANUAL_RELEASE_DOMAIN,
       RETENTION_REBUILD_HOLD_MANUAL_RELEASE_SCHEMA_VERSION,
@@ -460,12 +460,25 @@ export async function recordRetentionRebuildHoldManualRelease(
      WHERE signal_date = ?
      LIMIT 1
   `).bind(signalDate).first<{ signal_date: string; status: string | null; updated_at: string | null }>()
-  if (!ledgerRow) {
-    throw new Error(`retention_hold_release_no_active_hold:${signalDate}:missing`)
-  }
-  const ledgerStatus = normalizeRebuildStatus(ledgerRow.status)
-  if (ledgerStatus === 'success') {
-    throw new Error(`retention_hold_release_no_active_hold:${signalDate}:success`)
+  let ledgerStatus: string
+  let ledgerUpdatedAt: string | null = null
+  if (ledgerRow) {
+    ledgerStatus = normalizeRebuildStatus(ledgerRow.status)
+    ledgerUpdatedAt = ledgerRow.updated_at ?? null
+    if (ledgerStatus === 'success') {
+      throw new Error(`retention_hold_release_no_active_hold:${signalDate}:success`)
+    }
+  } else {
+    const decisionPresent = await learningDb.prepare(`
+      SELECT 1 AS present
+        FROM strategy_decision_log
+       WHERE date = ?
+       LIMIT 1
+    `).bind(signalDate).first<{ present: number | string }>()
+    if (!decisionPresent) {
+      throw new Error(`retention_hold_release_no_active_hold:${signalDate}:missing`)
+    }
+    ledgerStatus = 'missing_ledger'
   }
 
   const weiApprovalSha256 = await sha256Text(weiApprovalVerbatim)
@@ -486,7 +499,7 @@ export async function recordRetentionRebuildHoldManualRelease(
       dataset_id: DECISION_LOG_FLOOR_DATASET,
       actor: 'm1c',
       ledger_status_at_release: ledgerStatus,
-      ledger_updated_at_at_release: ledgerRow.updated_at ?? null,
+      ledger_updated_at_at_release: ledgerUpdatedAt,
       released_floor_at_release: floorState.floor,
       wei_approval_verbatim: weiApprovalVerbatim,
       wei_approval_sha256: weiApprovalSha256,
@@ -522,11 +535,15 @@ export async function recordRetentionRebuildHoldManualRelease(
 }
 
 /**
- * Board #1036 (F1 + SA Decision): Read ALL unclosed (`status != 'success'`, including
+ * Board #1036 (F1 + SA Decisions): Read ALL unclosed (`status != 'success'`, including
  * `pending`, `failed`, `blocked`, NULL, or any unrecognized status) rows in
- * `strategy_evidence_rebuild_runs_v5` that have NOT yet crossed the `strategy_decision_log`
- * released floor and fall below `requestedCutoffDate`.
- * Uses PRIMARY KEY range index on `signal_date` (SEARCH, no table scan, no temp sort).
+ * `strategy_evidence_rebuild_runs_v5` AND any trading day in `[floor, requestedCutoffDate)`
+ * that has rows in `strategy_decision_log` but is completely missing from
+ * `strategy_evidence_rebuild_runs_v5` (`status = 'missing_ledger'`).
+ *
+ * Uses PRIMARY KEY range index on `strategy_evidence_rebuild_runs_v5(signal_date)` and
+ * per-day B-tree `MIN(date)` skip-seeks on `strategy_decision_log(date)` (SEARCH, no table scan,
+ * no temp sort, O(days) row reads instead of O(rows)).
  * Excludes only dates carrying a SHA-256-verified M1-c manual release receipt with verbatim Wei approval.
  * Fails closed on DB/receipts-table errors so retention never advances the floor blindly.
  */
@@ -542,30 +559,57 @@ export async function loadPendingStrategyEvidenceRebuildHold(
   if (!floorState.receiptsTable) {
     throw new Error('retention_hot_drain_pending_rebuild_check_failed:receipts_table_missing')
   }
-  const query = floorState.floor != null
-    ? learningDb.prepare(`
-        SELECT signal_date, status, updated_at
-          FROM strategy_evidence_rebuild_runs_v5
-         WHERE signal_date >= ?
-           AND signal_date < ?
-           AND (status IS NULL OR status != 'success')
-         ORDER BY signal_date ASC
-      `).bind(floorState.floor, requestedCutoffDate)
-    : learningDb.prepare(`
-        SELECT signal_date, status, updated_at
-          FROM strategy_evidence_rebuild_runs_v5
-         WHERE signal_date < ?
-           AND (status IS NULL OR status != 'success')
-         ORDER BY signal_date ASC
-      `).bind(requestedCutoffDate)
-  const { results } = await query.all<{ signal_date: string; status: string | null; updated_at: string | null }>()
-  const rawEntries: HeldRebuildEntry[] = (results ?? [])
-    .map((row) => ({
-      signal_date: String(row.signal_date ?? '').slice(0, 10),
-      status: normalizeRebuildStatus(row.status),
-      updated_at: row.updated_at == null ? null : String(row.updated_at),
-    }))
-    .filter((entry) => /^\d{4}-\d{2}-\d{2}$/.test(entry.signal_date))
+  const lowerBound = floorState.floor ?? ''
+  const { results } = await learningDb.prepare(`
+    SELECT signal_date, status, updated_at
+      FROM strategy_evidence_rebuild_runs_v5
+     WHERE signal_date >= ?
+       AND signal_date < ?
+     ORDER BY signal_date ASC
+  `).bind(lowerBound, requestedCutoffDate).all<{ signal_date: string; status: string | null; updated_at: string | null }>()
+
+  const allLedgerDates = new Set<string>()
+  const rawEntries: HeldRebuildEntry[] = []
+  for (const row of results ?? []) {
+    const signalDate = String(row.signal_date ?? '').slice(0, 10)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) continue
+    allLedgerDates.add(signalDate)
+    const status = normalizeRebuildStatus(row.status)
+    if (status !== 'success') {
+      rawEntries.push({
+        signal_date: signalDate,
+        status,
+        updated_at: row.updated_at == null ? null : String(row.updated_at),
+      })
+    }
+  }
+
+  // Board #1036 SA Decision #1 (12/29): a date with strategy_decision_log rows but NO row in
+  // strategy_evidence_rebuild_runs_v5 is treated as unbuilt ('missing_ledger') and held/alerted.
+  // Skip-scan by MIN(date) so we read 1 index entry per distinct day (not 22k rows/day).
+  let decisionCursor = lowerBound
+  for (let steps = 0; steps < 400 && decisionCursor < requestedCutoffDate; steps++) {
+    const nextRow = await learningDb.prepare(`
+      SELECT MIN(date) AS signal_date
+        FROM strategy_decision_log
+       WHERE date >= ?
+         AND date < ?
+    `).bind(decisionCursor, requestedCutoffDate).first<{ signal_date: string | null }>()
+    const found = String(nextRow?.signal_date ?? '').slice(0, 10)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(found) || found < decisionCursor || found >= requestedCutoffDate) {
+      break
+    }
+    if (!allLedgerDates.has(found)) {
+      rawEntries.push({
+        signal_date: found,
+        status: 'missing_ledger',
+        updated_at: null,
+      })
+    }
+    decisionCursor = dateOffset(found, 1)
+  }
+
+  rawEntries.sort((left, right) => left.signal_date.localeCompare(right.signal_date))
 
   const manualReleases = rawEntries.length > 0 && options?.opsDb && options?.artifacts
     ? await loadVerifiedRetentionRebuildHoldManualReleases(
@@ -611,6 +655,7 @@ type DrainPolicyResult = {
   deleted_rows: number
   archived_bytes: number
   backlog_remaining: boolean
+  continue_rounds_despite_error?: boolean
   // Archive-only sources without a verified cold reader: not drained, not a policy error.
   blocked_datasets: string[]
   held_rebuilds: RebuildHoldSummary[]
@@ -824,6 +869,8 @@ async function runPolicy(
   let deletedRows = 0
   let archivedBytes = 0
   const errors: string[] = []
+  let hasFatalError = false
+  let hasDeletableMore = false
   const blockedDatasets: string[] = []
   const heldRebuilds: RebuildHoldSummary[] = []
   const datasetCutoffs: Record<string, string | null> = {}
@@ -1055,9 +1102,9 @@ async function runPolicy(
         if (!dryRun) await retireRecentUnreleasedArchives(env, sourceDb, source, policyId)
         const candidates = await loadCandidates(sourceDb, source, sourceCutoff, limit)
         const rows = candidates.rows
-        const hasMore = candidates.hasMore || Boolean(reconciliation?.backlog_remaining)
-          || heldPendingDates.length > 0
+        const deletableMore = candidates.hasMore || Boolean(reconciliation?.backlog_remaining)
           || (pilot != null && await rowsRemainBefore(sourceDb, source, sourceCutoff, floorCutoff))
+        const hasMore = deletableMore || heldPendingDates.length > 0
         scannedRows += rows.length
         if (dryRun) {
           datasets.push({
@@ -1230,6 +1277,7 @@ async function runPolicy(
         const deleted = await deleteVerifiedRows(sourceDb, source, sourceCutoff, rows, artifact, compact)
         unreleased = null
         const backlogRemaining = hasMore
+        if (deleted > 0 && deletableMore) hasDeletableMore = true
         archivedRows += rows.length
         deletedRows += deleted
         await startRun()
@@ -1294,6 +1342,7 @@ async function runPolicy(
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
+        hasFatalError = true
         errors.push(`${configured.datasetId}:${message}`)
         const orphan = unreleased && sourceDb && !dryRun
           ? await retireUnreleasedArchive(env, sourceDb, configured, policyId, unreleased.artifact_id).catch(() => 'retire_failed')
@@ -1392,6 +1441,7 @@ async function runPolicy(
     deleted_rows: deletedRows,
     archived_bytes: archivedBytes,
     backlog_remaining: datasets.some((item) => item.backlog_remaining),
+    ...(!hasFatalError && deletedRows > 0 && hasDeletableMore ? { continue_rounds_despite_error: true } : {}),
     blocked_datasets: blockedDatasets,
     held_rebuilds: heldRebuilds,
     datasets,
@@ -1625,6 +1675,51 @@ export const RETENTION_HOT_WINDOW_DRAIN_PG_SQL = {
    AND table_name = $2
    AND column_name <> 'legacy_rowid'
  ORDER BY ordinal_position ASC`,
+  },
+  countHeldRebuildTradingDays: {
+    statementKey: 'market:read:154813758cc2f1fd',
+    pgSql: `SELECT COUNT(*) AS trading_days
+  FROM market.market_trading_sessions
+ WHERE session_date >= $1
+   AND session_date < $2`,
+  },
+  loadVerifiedRetentionRebuildHoldManualReleases: {
+    statementKey: 'ops:read:2ae4d50a7d30e515',
+    pgSql: `SELECT artifact_id, business_date, r2_key, checksum, metadata_json, created_at
+  FROM ops.run_artifacts
+ WHERE domain = $1
+   AND schema_version = $2
+   AND status = 'ready'
+ ORDER BY created_at DESC, artifact_id ASC`,
+  },
+  loadManualReleaseLedgerRow: {
+    statementKey: 'learning:read:0cc96333b8a3081a',
+    pgSql: `SELECT signal_date, status, updated_at
+  FROM learning.strategy_evidence_rebuild_runs_v5
+ WHERE signal_date = $1
+ LIMIT 1`,
+  },
+  checkManualReleaseDecisionLogPresent: {
+    statementKey: 'learning:read:904749beb9e147ad',
+    pgSql: `SELECT 1 AS present
+  FROM learning.strategy_decision_log
+ WHERE date = $1
+ LIMIT 1`,
+  },
+  loadRebuildLedgerRangeForHold: {
+    statementKey: 'learning:read:ca490b5fd78c5856',
+    pgSql: `SELECT signal_date, status, updated_at
+  FROM learning.strategy_evidence_rebuild_runs_v5
+ WHERE signal_date >= $1
+   AND signal_date < $2
+ ORDER BY signal_date ASC`,
+  },
+  findNextDecisionLogDateForHold: {
+    statementKey: 'learning:read:1ed394984c570f59',
+    pgSql: `SELECT MIN(date) AS signal_date
+  FROM learning.strategy_decision_log
+ WHERE date >= $1
+   AND date < $2`,
   },
 } as const
 

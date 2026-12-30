@@ -3362,3 +3362,10 @@ UPDATE learning.strategy_decision_log
    AND strategy_id = $11
    AND strategy_version = $12
 `.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_FLOOR_BUFFER_TRADING_DAYS_PG_SQL = `
+SELECT COUNT(*) AS trading_days
+  FROM market.market_trading_sessions
+ WHERE session_date >= $1
+   AND session_date < $2
+`.trim()

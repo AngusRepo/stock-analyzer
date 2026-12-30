@@ -30,6 +30,7 @@ import {
   summarizeRetentionHotWindowDrain,
 } from './retentionHotWindowDrain'
 import { classifySchedulerSummary } from './schedulerRunLogger'
+import { schedulerSummaryZh } from './schedulerSummaryZh'
 import {
   buildSelectionEvidenceV4,
   persistSelectionEvidenceV4,
@@ -2188,4 +2189,395 @@ test('13. SA Decision #4 & Suggestion 1: executable read-only CLI wrapper verifi
   opsSql.close()
   coreSql.close()
   marketSql.close()
+})
+
+test('14. CR r2 F5: read-only 2026-11-11 verifier matches production daily stats on NOT_APPLICABLE_OWNER (s12_formal_intraday_snapshot) candidate strategies', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const baseSpecs = testSpecs()
+  const s12CandidateSpec: StrategySpec = {
+    ...DEFAULT_STRATEGY_SPECS[0],
+    id: 'strat_s12_formal_intraday_v2',
+    name: 'S12 Formal Intraday Snapshot Candidate',
+    status: 'candidate',
+    ownerType: 'strategy',
+    variantId: 's12_formal_intraday_snapshot',
+    promotionStatus: 'candidate',
+    supportedRegimes: ['bull', 'sideways', 'volatile', 'bear'],
+    thresholds: { minPrice: 10 },
+  }
+  const specs = [...baseSpecs, s12CandidateSpec]
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, ['2026-11-11'])
+
+  await seedFullDay({
+    signalDate: '2026-11-11',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+
+  // Confirm production materializeStrategyDecisionDailyStats wrote decisions=0 for the NOT_APPLICABLE_OWNER strategy
+  const s12Stats = learningSql.prepare(`
+    SELECT decisions, evaluable_decisions, unavailable_decisions, matched
+      FROM strategy_learning_daily_stats
+     WHERE date = '2026-11-11' AND strategy_id = 'strat_s12_formal_intraday_v2'
+  `).get() as { decisions: number; evaluable_decisions: number; unavailable_decisions: number; matched: number }
+  assert.deepEqual(
+    { ...s12Stats },
+    { decisions: 0, evaluable_decisions: 0, unavailable_decisions: 0, matched: 0 },
+  )
+
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const drained = await runRetentionHotWindowDrain(env, {
+    businessDate: '2026-12-28',
+    policyIds: ['learning_lineage_v1'],
+    datasetIds: ['strategy_decision_log'],
+    limitPerDataset: 250,
+    maxRounds: 5,
+    confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+  })
+  assert.equal(drained.status, 'success')
+  learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='pending' WHERE signal_date='2026-11-11'`).run()
+
+  // F5 verification: read-only verifier MUST pass with ok=true when NOT_APPLICABLE_OWNER strategy is present!
+  const audit = await auditReleasedPendingEvidenceClosure(env, { signalDate: '2026-11-11' })
+  assert.equal(audit.ok, true, `expected ok=true with s12_formal_intraday_snapshot, got: ${audit.abort_reason}`)
+  assert.equal(audit.checks.daily_stats_parity_ok, true)
+  assert.deepEqual(audit.checks.daily_stats_mismatches, [])
+  assert.equal(audit.checks.archived_decision_log_parity_ok, true)
+  assert.ok(audit.closure_plan != null)
+  assert.ok(audit.rollback_plan != null)
+
+  learningSql.close()
+  opsSql.close()
+  coreSql.close()
+  marketSql.close()
+})
+
+test('15. CR r2 SA Decision #1: trading day with strategy_decision_log rows but NO strategy_evidence_rebuild_runs_v5 row is held, alerted after >3td, excludes empty days, and supports M1-c manual release', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const kv = createMemoryKv()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+
+  // Seed trading sessions including a holiday gap (2026-11-11 absent from sessions to test holiday trading-day count)
+  seedTradingSessions(marketSql, ['2026-11-05', '2026-11-06', '2026-11-09', '2026-11-10', '2026-11-12', '2026-11-13'])
+
+  // 2026-11-05: closed (status='success') -> should drain
+  await seedFullDay({
+    signalDate: '2026-11-05',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+  // 2026-11-06: NO decision rows and NO ledger row (empty day) -> MUST NOT block drain!
+  // 2026-11-09: HAS decision rows, then DELETE its ledger row so strategy_evidence_rebuild_runs_v5 has NO row!
+  const day09 = await seedFullDay({
+    signalDate: '2026-11-09',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
+  })
+  learningSql.prepare(`DELETE FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date = '2026-11-09'`).run()
+
+  const alertPayloads: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    alertPayloads.push(String(init?.body ?? ''))
+    return new Response(null, { status: 204 })
+  }) as typeof fetch
+
+  try {
+    const env = {
+      DB: createD1FromSqlite(coreSql),
+      LEARNING_DB: learningDb,
+      OPS_DB: opsDb,
+      MARKET_DB: marketDb,
+      ARTIFACTS: bucket,
+      KV: kv,
+      DISCORD_WEBHOOK_URL: 'https://discord.test/webhook-missing-ledger',
+      STOCKVISION_AUTH_TOKEN: 'm1c-service-secret-token',
+      JWT_SECRET: 'jwt-secret-for-test',
+      MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+    } as unknown as Bindings
+
+    // businessDate=2026-12-28 -> requestedCutoff=2026-11-13
+    // Trading sessions in [2026-11-09, 2026-11-13): 11/09, 11/10, 11/12 = 3 trading days (11/11 holiday skipped!) -> NOT overdue yet
+    const day3 = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-28',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 5,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(day3.status, 'success', '3 trading days (skipping 11/11 holiday) must not be overdue yet')
+    assert.equal(alertPayloads.length, 0)
+    // 2026-11-05 drained, empty day 2026-11-06 did not block, 2026-11-09 held as missing_ledger!
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-05'`).get() as any).n, 0)
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-09'`).get() as any).n, day09.expectedCells)
+    assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-09')
+    assert.equal(day3.held_rebuilds[0].hold_date, '2026-11-09')
+    assert.equal(day3.held_rebuilds[0].status, 'missing_ledger')
+    assert.equal(day3.held_rebuilds[0].held_trading_days, 3)
+
+    // businessDate=2026-12-29 -> requestedCutoff=2026-11-14 -> 4 trading days (11/09, 11/10, 11/12, 11/13) -> OVERDUE!
+    const day4Dry = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-29',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 2,
+      confirmPhrase: null, // dry-run MUST NOT send alert
+    })
+    assert.equal(day4Dry.status, 'dry_run')
+    assert.equal(alertPayloads.length, 0, 'dry-run must never send operator alert')
+
+    const day4Run1 = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-29',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 2,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(day4Run1.status, 'error')
+    assert.equal(alertPayloads.length, 1)
+    assert.match(alertPayloads[0], /status=missing_ledger/)
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-09'`).get() as any).n, day09.expectedCells)
+
+    // Same-day repeat run -> alert deduped (still 1 alert total)
+    const day4Run2 = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-29',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 2,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(day4Run2.status, 'error')
+    assert.equal(alertPayloads.length, 1, 'same-day overdue alert must be deduplicated')
+
+    // Next-day run -> sends 1 fresh alert (total 2)
+    seedTradingSessions(marketSql, ['2026-11-14'])
+    const day5Run = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-30',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 2,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(day5Run.status, 'error')
+    assert.equal(alertPayloads.length, 2, 'next-day overdue alert must fire once')
+
+    // Dashboard Chinese summary shows held_rebuild date when summary string is parsed
+    const zh = schedulerSummaryZh('retention-hot-window-drain', summarizeRetentionHotWindowDrain(day4Run1))
+    assert.ok(zh && zh.includes('2026-11-09（帳本缺列，已擋 4 交易日，超時'), `expected zh summary to include held date, got: ${zh}`)
+
+    // M1-c manual release refuses empty day 2026-11-06 (neither ledger nor decision rows),
+    // refuses missing confirm header, refuses already-success day, and accepts missing_ledger 2026-11-09!
+    const postRelease = (headers: Record<string, string>, body: Record<string, unknown>) =>
+      adminWriteRoutes.fetch(
+        new Request('http://localhost/api/admin/retention/rebuild-hold/release', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(body),
+        }),
+        env,
+      )
+    const noConfirm = await postRelease(
+      { Authorization: 'Bearer m1c-service-secret-token', 'X-Actor': 'm1c' },
+      { signal_date: '2026-11-09', wei_approval_verbatim: 'Wei 同意放行 2026-11-09' },
+    )
+    assert.equal(noConfirm.status, 400)
+    assert.equal((await noConfirm.json() as any).error, 'retention_hold_release_confirm_header_required')
+
+    const emptyDayRes = await postRelease(
+      {
+        Authorization: 'Bearer m1c-service-secret-token',
+        'X-Actor': 'm1c',
+        [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+      },
+      { signal_date: '2026-11-11', wei_approval_verbatim: 'Wei 同意放行 2026-11-11（空日測試）' },
+    )
+    assert.equal(emptyDayRes.status, 409)
+    assert.match((await emptyDayRes.json() as any).error, /retention_hold_release_no_active_hold:2026-11-11:missing/)
+
+    // Seed a success day >= floor and confirm manual release refuses already-success date
+    learningSql.prepare(`INSERT INTO strategy_evidence_rebuild_runs_v5(signal_date, status) VALUES('2026-11-12', 'success')`).run()
+    const successDayRes = await postRelease(
+      {
+        Authorization: 'Bearer m1c-service-secret-token',
+        'X-Actor': 'm1c',
+        [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+      },
+      { signal_date: '2026-11-12', wei_approval_verbatim: 'Wei 同意放行 2026-11-12（已成功測試）' },
+    )
+    assert.equal(successDayRes.status, 409)
+    assert.match((await successDayRes.json() as any).error, /retention_hold_release_no_active_hold:2026-11-12:success/)
+
+    // Valid M1-c release for missing_ledger 2026-11-09 -> 200 and unblocks drain!
+    const okRes = await postRelease(
+      {
+        Authorization: 'Bearer m1c-service-secret-token',
+        'X-Actor': 'm1c',
+        [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+      },
+      { signal_date: '2026-11-09', wei_approval_verbatim: 'Wei 2026-12-30：確認 2026-11-09 帳本缺列可放行清理' },
+    )
+    assert.equal(okRes.status, 200)
+    const okBody = await okRes.json() as any
+    assert.equal(okBody.receipt.ledger_status, 'missing_ledger')
+
+    const releasedDrain = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-29',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 5,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(releasedDrain.status, 'success')
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-09'`).get() as any).n, 0)
+  } finally {
+    globalThis.fetch = origFetch
+    learningSql.close()
+    opsSql.close()
+    coreSql.close()
+    marketSql.close()
+  }
+})
+
+test('16. CR r2 SA Decision #2: overdue hold drains earlier eligible rows across normal maxRounds (not 1-round 250-row cap) and catches up at normal cap after release', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const kv = createMemoryKv()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+
+  seedTradingSessions(marketSql, ['2026-11-05', '2026-11-06', '2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12'])
+
+  // Seed 2 earlier closed days (6 rows each = 12 rows total) BEFORE an overdue failed day (2026-11-09)
+  const day05 = await seedFullDay({
+    signalDate: '2026-11-05',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+  const day06 = await seedFullDay({
+    signalDate: '2026-11-06',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+  const day09 = await seedFullDay({
+    signalDate: '2026-11-09',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'failed',
+  })
+  const day10 = await seedFullDay({
+    signalDate: '2026-11-10',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'success',
+  })
+
+  const alertPayloads: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    alertPayloads.push(String(init?.body ?? ''))
+    return new Response(null, { status: 204 })
+  }) as typeof fetch
+
+  try {
+    const env = {
+      DB: createD1FromSqlite(coreSql),
+      LEARNING_DB: learningDb,
+      OPS_DB: opsDb,
+      MARKET_DB: marketDb,
+      ARTIFACTS: bucket,
+      KV: kv,
+      DISCORD_WEBHOOK_URL: 'https://discord.test/webhook-catchup',
+      MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+    } as unknown as Bindings
+
+    // businessDate=2026-12-28 -> cutoff=2026-11-13 -> 2026-11-09 held 4 trading days (overdue!).
+    // With limitPerDataset=2, maxRounds=10: MUST NOT stop at 1 round (2 rows); must drain ALL 12 rows of 11/05 + 11/06!
+    const whileOverdue = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-28',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 2,
+      maxRounds: 10,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(whileOverdue.status, 'error', 'overdue hold must still report status=error')
+    assert.equal(
+      whileOverdue.deleted_rows,
+      day05.expectedCells + day06.expectedCells,
+      'must drain all eligible rows before the overdue hold across multiple rounds instead of stopping at 1 round',
+    )
+    assert.ok(whileOverdue.policy_attempts > 1, `expected >1 rounds, got ${whileOverdue.policy_attempts}`)
+    assert.equal(alertPayloads.length, 1, 'alert must still fire once even across multiple catch-up rounds')
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date IN ('2026-11-05','2026-11-06')`).get() as any).n, 0)
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-09'`).get() as any).n, day09.expectedCells)
+    assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-09')
+
+    // Now release the hold (rebuild succeeds) and confirm post-hold catch-up drains all 11/09 + 11/10 rows at normal cap!
+    learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='success' WHERE signal_date='2026-11-09'`).run()
+    const afterRelease = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-28',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 2,
+      maxRounds: 10,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(afterRelease.status, 'success')
+    assert.equal(afterRelease.deleted_rows, day09.expectedCells + day10.expectedCells)
+    assert.ok(afterRelease.policy_attempts > 1)
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date IN ('2026-11-09','2026-11-10')`).get() as any).n, 0)
+    assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-13')
+  } finally {
+    globalThis.fetch = origFetch
+    learningSql.close()
+    opsSql.close()
+    coreSql.close()
+    marketSql.close()
+  }
 })

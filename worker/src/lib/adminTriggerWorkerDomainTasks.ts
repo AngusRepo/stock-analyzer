@@ -1821,7 +1821,9 @@ export function buildAdminWorkerDomainTaskMap(
         pilotOneDay: pilot === 'one_day',
         datasetIds,
       })
-      if (result.status === 'error') throw new Error(`retention hot window drain failed ${JSON.stringify(result)}`)
+      if (result.status === 'error') {
+        throw new Error(`${summarizeRetentionHotWindowDrain(result)} ${JSON.stringify(result)}`)
+      }
       return summarizeRetentionHotWindowDrain(result)
     },
     // Manual, bounded rebuild of archived predictions chunks stamped with a later day's market risk.

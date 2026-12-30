@@ -15,8 +15,8 @@
      - `assertCanonicalStrategyDecisionGridParity` 驗證通過；
      - `materializeStrategyDecisionDailyStats` 與 `refreshStrategyLearningHeads` 完成重算；
      - `strategy_evidence_rebuild_runs_v5` 將 `signal_date = '2026-11-11'` 設為 `status = 'pending'`，等待隔日盤後鏈的 `rebuildHistoricalStrategyEvidenceV5` 關帳。
-   - 但在 2026-12-28 `strategy-learning` 執行（14:38）之前，`retention-hot-window-drain-decision-log`（每日 TW 16:07–17:52，45 日熱窗）於 12/27 晚間與 12/28 歸檔並刪除 `2026-11-11` 的 `strategy_decision_log`，同時在 `learning_retention_releases_v1` 寫入不可逆的放行界線 `released-floor:strategy_decision_log:2026-11-13`。
-   - 因 `2026-11-11 < 2026-11-13`，`rebuildHistoricalStrategyEvidenceV5`（`worker/src/lib/strategyLearning.ts`）跳過界線前日期，導致 `strategy_evidence_rebuild_runs_v5` 的 `2026-11-11` 永遠停在 `pending`，使 `auditFormalStrategyEvidenceFrontier`（`worker/src/lib/eveningChainEvidenceClosure.ts`）每日報錯。
+   - 但在 2026-12-28 `strategy-learning` 執行（14:38）之前，`retention-hot-window-drain-decision-log`（每日 TW 16:07–17:52，45 日熱窗）於 12/27 晚間與 12/28 歸檔並刪除 `2026-11-11` 的 `strategy_decision_log`，同時在 `learning_retention_releases_v1` 寫入不可逆的放行界線（12/28 當時推進至 `released-floor:strategy_decision_log:2026-11-13`，後續每日清理仍會持續往前推進，操作時一律以當下實查的 `<current_released_floor>` 為準）。
+   - 因 `'2026-11-11' < <current_released_floor>`，`rebuildHistoricalStrategyEvidenceV5`（`worker/src/lib/strategyLearning.ts`）跳過界線前日期，導致 `strategy_evidence_rebuild_runs_v5` 的 `2026-11-11` 永遠停在 `pending`，使 `auditFormalStrategyEvidenceFrontier`（`worker/src/lib/eveningChainEvidenceClosure.ts`）每日報錯。
 
 2. **為何可以不重寫 `strategy_decision_log`、也不動 `0079` 觸發器與放行界線就安全恢復**：
    - 在 `rebuildHistoricalStrategyEvidenceV5` 流程中，若某日期的 `strategy_label_matrix_runs_v4` / `strategy_label_matrix_v4` / `selection_reference_snapshots_v1` 已完整具備 `strategy-labeler-v4-neutral-sentiment-v1` 與 `strategy-threshold-margin-affinity-v2`（`projectedExistingMatrix = true` 且 `frozenProjectionComplete = true`），且 `strategy_decision_log` 已全數符合 `strategy-evaluation-v2`，V5 重建**不會改寫任何一列** `strategy_label_matrix_v4`、`selection_reference_snapshots_v1` 或 `strategy_decision_log`；它實際只做核對、`strategy_learning_daily_stats` 重算，以及將 `strategy_evidence_rebuild_runs_v5` 該列標為 `success`。
@@ -66,12 +66,63 @@ CLI 內部呼叫 `auditReleasedPendingEvidenceClosure`（`worker/src/lib/strateg
 | --- | ---: | --- |
 | `learning.strategy_evidence_rebuild_runs_v5` | **1 列**（`WHERE signal_date = '2026-11-11' AND status = 'pending' AND updated_at = '<pre_change_updated_at>'`） | 依唯讀核對產出之 `closure_plan.set` 將 `status` 由 `'pending'` 更新為 `'success'`，並填入已核對之 `candidate_count`、`strategy_count`、`decision_rows`、`evaluable_rows`、`unavailable_rows`、`matrix_rows`、`source_checksum`、`labeler_version = 'strategy-decision-log-pit-reconstruction-v7-revenue-pit-fuse-v1'`（對應 `STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION`）、`evaluation_contract_version = 'strategy-evaluation-v2'`、`producer_run_id`、`source_reference_contract_version`、`production_policy_id`、`production_policy_knowledge_cutoff_date`、`production_policy_checksum`、`production_policy_source_contract`、`blocker_reason = NULL`、`updated_at = CURRENT_TIMESTAMP`。必須驗證 `changes = 1`；若 `changes = 0` 代表期間有其他更新介入，立即中止。 |
 | `learning.strategy_decision_log` | **0 列** | 不修改、不補插、不動 `0079` 觸發器。 |
-| `learning.learning_retention_releases_v1` | **0 列** | 保持不可變放行界線 `2026-11-13` 原樣。 |
+| `learning.learning_retention_releases_v1` | **0 列** | 保持不可變放行界線（依執行當下實查之 `<current_released_floor>`，例如 `>= 2026-11-13`，每日清理後會往前推進）原樣不動。 |
 | `learning.strategy_label_matrix_v4` / `strategy_label_matrix_runs_v4` / `selection_reference_snapshots_v1` | **0 列** | 線上已是核對通過的 `strategy-labeler-v4-neutral-sentiment-v1` 完整資料。 |
 | `learning.strategy_learning_daily_stats` / `strategy_learning_heads` | **0 列** | 唯讀核對確認已與封存決策列 100% 一致。 |
 
-> **Cloud SQL 同步步驟（必須標整張表，沒有單列 `mark-dirty`）**：
-> `strategy_evidence_rebuild_runs_v5` 在 `ml-controller/pg_mirror/catchup_class.json` 屬於 `updated_at` 增量補抄表，且現有 `scripts/cloudsql/pg_mirror_activate.py mark-dirty` 僅支援**整張表**標記（不支援單列或 `--window`）。若執行當下 Cloud SQL learning mirror 已啟用，完成 D1 單列更新後，M1-c 必須執行：
+#### 2.2.1 D1 套用 SQL（限 2027-01-09 Cloud SQL 切換前、且取得 Wei 明示核准與 2.1 唯讀核對 `ok: true` 後執行）
+
+M1-c 先依第 3 節固定 19 欄 `SELECT` 留存執行前快照並驗證 `sha256:<hex>` 等於 `rollback_plan.pre_change_row_sha256`，再以 `verify_20261111.json` 產出之 `closure_plan.set` 與 `closure_plan.where.expected_updated_at`（`<pre_change_updated_at>`）執行單列參數化 CAS 更新（**不可手填估算值，必須 100% 取自 `closure_plan.set`**）：
+
+```sql
+-- D1 learning database (wrangler / D1 REST parameterized bind)
+-- Bind order (?1..?18):
+--   1.  closure_plan.set.candidate_count
+--   2.  closure_plan.set.strategy_count
+--   3.  closure_plan.set.decision_rows
+--   4.  closure_plan.set.evaluable_rows
+--   5.  closure_plan.set.unavailable_rows
+--   6.  closure_plan.set.matrix_rows
+--   7.  closure_plan.set.source_checksum
+--   8.  closure_plan.set.labeler_version  ('strategy-decision-log-pit-reconstruction-v7-revenue-pit-fuse-v1')
+--   9.  closure_plan.set.evaluation_contract_version  ('strategy-evaluation-v2')
+--   10. closure_plan.set.producer_run_id
+--   11. closure_plan.set.source_reference_contract_version
+--   12. closure_plan.set.production_policy_id
+--   13. closure_plan.set.production_policy_knowledge_cutoff_date
+--   14. closure_plan.set.production_policy_checksum
+--   15. closure_plan.set.production_policy_source_contract
+--   16. closure_plan.where.signal_date  ('2026-11-11')
+--   17. closure_plan.where.expected_status  ('pending')
+--   18. closure_plan.where.expected_updated_at  (<pre_change_updated_at>)
+UPDATE strategy_evidence_rebuild_runs_v5
+   SET status = 'success',
+       candidate_count = ?1,
+       strategy_count = ?2,
+       decision_rows = ?3,
+       evaluable_rows = ?4,
+       unavailable_rows = ?5,
+       matrix_rows = ?6,
+       source_checksum = ?7,
+       labeler_version = ?8,
+       evaluation_contract_version = ?9,
+       producer_run_id = ?10,
+       source_reference_contract_version = ?11,
+       production_policy_id = ?12,
+       production_policy_knowledge_cutoff_date = ?13,
+       production_policy_checksum = ?14,
+       production_policy_source_contract = ?15,
+       blocker_reason = NULL,
+       updated_at = CURRENT_TIMESTAMP
+ WHERE signal_date = ?16
+   AND status = ?17
+   AND updated_at = ?18;
+```
+
+- **必要檢查**：`meta.changes` 必須嚴格等於 `1`；若 `changes = 0` 代表執行前快照到套用之間該列已被改寫，立即中止並重新執行 2.1 唯讀核對。
+
+> **Cloud SQL 同步步驟（僅適用 2027-01-09 切換前、D1 為主庫且 Cloud SQL learning mirror 啟用時；必須標整張表，沒有單列 `mark-dirty`）**：
+> `strategy_evidence_rebuild_runs_v5` 在 `ml-controller/pg_mirror/catchup_class.json` 屬於 `updated_at` 增量補抄表，且現有 `scripts/cloudsql/pg_mirror_activate.py mark-dirty` 僅支援**整張表**標記（不支援單列或 `--window`）。若執行當下仍以 D1 為主庫且 Cloud SQL learning mirror 已啟用，完成 D1 單列更新後，M1-c 必須執行：
 > 1. 整張表標記：`python3 scripts/cloudsql/pg_mirror_activate.py mark-dirty --table strategy_evidence_rebuild_runs_v5 --execute`；
 > 2. 執行 Cloud SQL 補抄與對帳（reconcile）；
 > 3. 讀回 D1 與 Cloud SQL 兩端的 `strategy_evidence_rebuild_runs_v5 WHERE signal_date = '2026-11-11'`，確認 19 欄全數 100% 一致。
@@ -79,8 +130,59 @@ CLI 內部呼叫 `auditReleasedPendingEvidenceClosure`（`worker/src/lib/strateg
 ### 2.3 執行後讀回驗證（M1-c 執行）
 
 1. 以第 3 節相同的固定 19 欄 `SELECT` 讀回 `learning.strategy_evidence_rebuild_runs_v5 WHERE signal_date = '2026-11-11'`，確認 `status = 'success'`、所有欄位與 `closure_plan.set` 完全一致，並**記錄寫入後的 `updated_at` 值（`<applied_updated_at>`）** 供還原 CAS 條件使用；
-2. 若 Cloud SQL learning mirror 已啟用，完成上述整張表 `mark-dirty`、對帳並讀回 Cloud SQL 該列確認一致；
+2. 若仍於 D1 主庫階段且 Cloud SQL learning mirror 已啟用，完成上述整張表 `mark-dirty`、對帳並讀回 Cloud SQL 該列確認一致；
 3. 執行唯讀 `auditFormalStrategyEvidenceFrontier`（或下一次盤後鏈 `evening-closure` / `strategy-learning`），確認 `2026-11-11` 出現在 `readyDates`、不再出現於 `backlog`。
+
+### 2.4 若於 2027-01-09 Cloud SQL 切換後才執行（PostgreSQL `learning` schema 寫法）
+
+若 Wei 核准並安排在 **2027-01-09 Cloud SQL 正式切換後**（Cloud SQL PostgreSQL 為主庫、D1 learning 停止寫入）才執行本案，操作對象改為 Cloud SQL `learning.strategy_evidence_rebuild_runs_v5`，**不再對 D1 寫入、亦不需跑 `pg_mirror_activate.py mark-dirty`**：
+
+1. **執行前固定 19 欄快照（PostgreSQL）**：
+   ```sql
+   SELECT signal_date, status, candidate_count, strategy_count, decision_rows,
+          evaluable_rows, unavailable_rows, matrix_rows, labeler_version,
+          evaluation_contract_version, source_checksum, producer_run_id,
+          source_reference_contract_version, production_policy_id,
+          production_policy_knowledge_cutoff_date, production_policy_checksum,
+          production_policy_source_contract, blocker_reason, updated_at
+     FROM learning.strategy_evidence_rebuild_runs_v5
+    WHERE signal_date = '2026-11-11'
+    LIMIT 1;
+   ```
+   依第 3 節規則以固定 19 欄緊湊 JSON 計算 `sha256:<64-hex>`，確認與唯讀核對產出之 `rollback_plan.pre_change_row_sha256` 一致（並以當下實查的 `learning.learning_retention_releases_v1` 界線 `<current_released_floor>` 為準，不寫死 `2026-11-13`）。
+2. **PostgreSQL 單列參數化套用 SQL（交易內鎖列＋CAS＋`RETURNING`）**：
+   ```sql
+   BEGIN;
+   SET LOCAL lock_timeout = '5s';
+   -- $1..$18 對應 2.2.1 相同順序（$1..$15 = closure_plan.set，
+   -- $16 = '2026-11-11'，$17 = 'pending'，$18 = <pre_change_updated_at>）
+   UPDATE learning.strategy_evidence_rebuild_runs_v5
+      SET status = 'success',
+          candidate_count = $1,
+          strategy_count = $2,
+          decision_rows = $3,
+          evaluable_rows = $4,
+          unavailable_rows = $5,
+          matrix_rows = $6,
+          source_checksum = $7,
+          labeler_version = $8,
+          evaluation_contract_version = $9,
+          producer_run_id = $10,
+          source_reference_contract_version = $11,
+          production_policy_id = $12,
+          production_policy_knowledge_cutoff_date = $13,
+          production_policy_checksum = $14,
+          production_policy_source_contract = $15,
+          blocker_reason = NULL,
+          updated_at = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    WHERE signal_date = $16
+      AND status = $17
+      AND updated_at = $18
+   RETURNING signal_date, status, updated_at;
+   -- 確認回傳嚴格 1 列並記下 <applied_updated_at> 後再 COMMIT；若 0 列則 ROLLBACK 中止。
+   COMMIT;
+   ```
+3. **PostgreSQL 讀回驗證**：以步驟 1 的固定 19 欄 `SELECT` 讀回 `learning.strategy_evidence_rebuild_runs_v5 WHERE signal_date = '2026-11-11'` 確認所有欄位一致，並確認盤後鏈 `auditFormalStrategyEvidenceFrontier` 轉綠。
 
 ---
 
@@ -100,11 +202,12 @@ CLI 內部呼叫 `auditReleasedPendingEvidenceClosure`（`worker/src/lib/strateg
       WHERE signal_date = '2026-11-11'
       LIMIT 1;
      ```
-   - **序列化與雜湊方式**：取單列物件（鍵名與順序固定為上述 19 欄），以緊湊 UTF-8 JSON（等同 JavaScript `JSON.stringify(row)`，無縮排空白、無結尾換行；或 Python `json.dumps(row, ensure_ascii=False, separators=(",", ":"))`）計算 SHA-256，其 hex 雜湊即與核對輸出之 `rollback_plan.pre_change_row_sha256` 100% 一致。
-   - 同時保留核對輸出的 `rollback_plan.restore_fields`（含原 `updated_at = <pre_change_updated_at>`）與步驟 2.3 讀回的 `<applied_updated_at>`。
+   - **序列化與雜湊方式**：取單列物件（鍵名與順序固定為上述 19 欄），以緊湊 UTF-8 JSON（等同 JavaScript `JSON.stringify(row)`，無縮排空白、無結尾換行；或 Python `json.dumps(row, ensure_ascii=False, separators=(",", ":"))`）計算 SHA-256 後加上 `sha256:` 前綴（格式為 `sha256:<64位小寫hex>`，等同 `sha256Text(serializeRebuildLedgerRowSnapshot(row))` 或 Python `f"sha256:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"`），該字串即與核對輸出之 `rollback_plan.pre_change_row_sha256` 100% 一致。
+   - 同時保留核對輸出的 `rollback_plan.restore_fields`（含原 `updated_at = <pre_change_updated_at>`）與步驟 2.3（或 2.4）讀回的 `<applied_updated_at>`。
 
 2. **還原步驟（含 CAS 防覆寫保護）**：
-   - `strategy_evidence_rebuild_runs_v5` 無不可變觸發器限制；若需撤回關帳，對 D1 執行帶 CAS 條件的單列參數化更新，**`WHERE` 必須同時鎖定 `signal_date`、`status = 'success'` 與我們剛寫入的 `updated_at = '<applied_updated_at>'`**，避免蓋掉期間他人的後續更新：
+   - `strategy_evidence_rebuild_runs_v5` 無不可變觸發器限制；若需撤回關帳，對主庫執行帶 CAS 條件的單列參數化更新，**`WHERE` 必須同時鎖定 `signal_date`、`status = 'success'` 與我們剛寫入的 `updated_at = '<applied_updated_at>'`**，避免蓋掉期間他人的後續更新：
+   - **D1 寫法（2027-01-09 切換前）**：
      ```sql
      UPDATE strategy_evidence_rebuild_runs_v5
         SET status = ?, candidate_count = ?, strategy_count = ?, decision_rows = ?,
@@ -117,13 +220,31 @@ CLI 內部呼叫 `auditReleasedPendingEvidenceClosure`（`worker/src/lib/strateg
         AND status = 'success'
         AND updated_at = '<applied_updated_at>';
      ```
-   - 必須驗證 `changes = 1`（若 `changes = 0`，代表該列已被其他作業改寫，立即中止並人工檢查）。
-   - 以步驟 1 相同的固定 19 欄 `SELECT` 讀回該列，以相同緊湊 UTF-8 JSON 計算 SHA-256，確認 100% 等於 `rollback_plan.pre_change_row_sha256`。
-   - **Cloud SQL 同步（重要：還原後不可靠增量補抄）**：
+   - **Cloud SQL PostgreSQL 寫法（2027-01-09 切換後）**：
+     ```sql
+     BEGIN;
+     SET LOCAL lock_timeout = '5s';
+     UPDATE learning.strategy_evidence_rebuild_runs_v5
+        SET status = $1, candidate_count = $2, strategy_count = $3, decision_rows = $4,
+            evaluable_rows = $5, unavailable_rows = $6, matrix_rows = $7, labeler_version = $8,
+            evaluation_contract_version = $9, source_checksum = $10, producer_run_id = $11,
+            source_reference_contract_version = $12, production_policy_id = $13,
+            production_policy_knowledge_cutoff_date = $14, production_policy_checksum = $15,
+            production_policy_source_contract = $16, blocker_reason = $17, updated_at = $18
+      WHERE signal_date = '2026-11-11'
+        AND status = 'success'
+        AND updated_at = $19
+     RETURNING signal_date, status, updated_at;
+     -- 確認回傳嚴格 1 列後再 COMMIT；若 0 列則 ROLLBACK 中止。
+     COMMIT;
+     ```
+   - 必須驗證影響列數嚴格等於 `1`（D1 `changes = 1` / PG `RETURNING` 1 列；若為 `0`，代表該列已被其他作業改寫，立即中止並人工檢查）。
+   - 以步驟 1 相同的固定 19 欄 `SELECT` 讀回該列，以相同緊湊 UTF-8 JSON 計算 `sha256:<64位小寫hex>`，確認 100% 等於 `rollback_plan.pre_change_row_sha256`。
+   - **Cloud SQL 同步（僅適用 2027-01-09 切換前、D1 為主庫且 mirror 啟用時；還原後不可靠增量補抄）**：
      - 因為還原會將 `updated_at` 寫回較舊的 `<pre_change_updated_at>`，而 Cloud SQL 對 `strategy_evidence_rebuild_runs_v5` 的日常補抄是依 `updated_at` 增量（`ml-controller/pg_mirror/catchup_class.json`），較舊的 `updated_at` **不會被增量補抄抓到**，會導致 Cloud SQL 停留在 `success`。
-     - 因此若 Cloud SQL learning mirror 已啟用，還原 D1 後**必須**執行整張表 `mark-dirty`：
+     - 因此若仍處於 D1 主庫＋Cloud SQL learning mirror 啟用階段，還原 D1 後**必須**執行整張表 `mark-dirty`：
        `python3 scripts/cloudsql/pg_mirror_activate.py mark-dirty --table strategy_evidence_rebuild_runs_v5 --execute`
-       再執行補抄／對帳，並讀回 D1 與 Cloud SQL 兩端的 `signal_date = '2026-11-11'` 單列，確認兩端皆回到 `status = 'pending'` 且 19 欄完全一致。
+       再執行補抄／對帳，並讀回 D1 與 Cloud SQL 兩端的 `signal_date = '2026-11-11'` 單列，確認兩端皆回到 `status = 'pending'` 且 19 欄完全一致。（若已於 2027-01-09 切換至 Cloud SQL 主庫，直接對 Cloud SQL 還原即可，不需 `mark-dirty`。）
 
 3. **還原成本與風險**：僅 1 列回復，0 資料遺失、不影響 `strategy_decision_log`、不影響 L4 推論與其他日期。
 
@@ -136,7 +257,7 @@ CLI 內部呼叫 `auditReleasedPendingEvidenceClosure`（`worker/src/lib/strateg
 - **Option B1（退回重標前矩陣並以冷封存重算 daily stats 後關帳）— 目前沒有工具，要另外開卡**：
   - 現有還原工具（`runStrategyNeutralRestoreForDate`）受安全護欄保護，會直接拒絕已過放行界線的日期；且現有 `materializeStrategyDecisionDailyStats` 依賴讀取熱窗（hot D1）的 `strategy_decision_log`，而 `2026-11-11` 的熱窗決策紀錄已歸檔刪除、受 `0079` 不可變觸發器保護不可再插回。
   - 若需走此路徑，**目前沒有現成工具，必須另外開卡**設計並審查「界線前矩陣還原＋冷封存 daily stats 重建」離線流程，經 Wei 核准後才能執行。
-- **Option B2（保留 `pending`、等待人工審查）**：維持現狀並由 `auditFormalStrategyEvidenceFrontier` 持續回報 `formal_ledger_pending_past_released_floor(已過放行界線，無法自動補建;floor=2026-11-13)`，不放寬任何關帳檢查。
+- **Option B2（保留 `pending`、等待人工審查）**：維持現狀並由 `auditFormalStrategyEvidenceFrontier` 持續回報 `formal_ledger_pending_past_released_floor(已過放行界線，無法自動補建;floor=<current_released_floor>)`（`<current_released_floor>` 隨每日清理動態往前推進，例如 12/28 為 `2026-11-13`），不放寬任何關帳檢查。
 
 ---
 

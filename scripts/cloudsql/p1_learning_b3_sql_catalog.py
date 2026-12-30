@@ -72,6 +72,7 @@ B3_TS_FILES: tuple[str, ...] = (
     "worker/src/lib/s12ReplayRewardHistory.ts",
     "worker/src/lib/selectionReferenceEvidence.ts",
     "worker/src/lib/signalStrengthBuckets.ts",
+    "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
     "worker/src/lib/strategyNeutralRelabel.ts",
     "worker/src/lib/strategyPortfolioMetrics.ts",
 )
@@ -1635,10 +1636,11 @@ def load_all_b3_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B3DualSql]:
     add(rel, "market:read:4ee26aee060a6ea5", "RESOLVE_BACKFILL_CANDIDATE_DATES_PG_SQL", c["RESOLVE_BACKFILL_CANDIDATE_DATES_PG_SQL"])
 
     # ------------------------------------------------------------------
-    # 26. worker/src/lib/strategyNeutralRelabel.ts (13)
+    # 26. worker/src/lib/strategyNeutralRelabel.ts (14)
     # ------------------------------------------------------------------
     rel = "worker/src/lib/strategyNeutralRelabel.ts"
     c, _ = ts_data[rel]
+    add(rel, "market:read:21e8e2abf4486d14", "STRATEGY_NEUTRAL_RELABEL_FLOOR_BUFFER_TRADING_DAYS_PG_SQL", c["STRATEGY_NEUTRAL_RELABEL_FLOOR_BUFFER_TRADING_DAYS_PG_SQL"])
     add(rel, "ops:read:108811ebddbecae1", "STRATEGY_NEUTRAL_RELABEL_CANONICAL_PRODUCER_PG_SQL", c["STRATEGY_NEUTRAL_RELABEL_CANONICAL_PRODUCER_PG_SQL"])
     add(rel, "learning:read:1ecfde0ba61f33ac", "STRATEGY_NEUTRAL_RELABEL_READY_RUN_HEADER_PG_SQL", c["STRATEGY_NEUTRAL_RELABEL_READY_RUN_HEADER_PG_SQL"])
     add(rel, "learning:read:e3003f47631b98d8", "STRATEGY_NEUTRAL_RELABEL_REFERENCE_DELTA_PAGE_PG_SQL", c["STRATEGY_NEUTRAL_RELABEL_REFERENCE_DELTA_PAGE_PG_SQL"])
@@ -1654,7 +1656,20 @@ def load_all_b3_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B3DualSql]:
     add(rel, "learning:write:032bd6121e68a013", "STRATEGY_NEUTRAL_RELABEL_RESTORE_DECISION_LOG_PG_SQL", c["STRATEGY_NEUTRAL_RELABEL_RESTORE_DECISION_LOG_PG_SQL"])
 
     # ------------------------------------------------------------------
-    # 27. worker/src/lib/strategyPortfolioMetrics.ts (2 pending; 1 P0 excluded)
+    # 27. worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts (7)
+    # ------------------------------------------------------------------
+    rel = "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts"
+    c, _ = ts_data[rel]
+    add(rel, "learning:read:f0242a197d43ea3d", "RELEASED_PENDING_RECOVERY_LEDGER_ROW_PG_SQL", c["RELEASED_PENDING_RECOVERY_LEDGER_ROW_PG_SQL"])
+    add(rel, "ops:read:fcc94e7b367f84a2", "RELEASED_PENDING_RECOVERY_CANONICAL_HEAD_PG_SQL", c["RELEASED_PENDING_RECOVERY_CANONICAL_HEAD_PG_SQL"])
+    add(rel, "learning:read:e951b9a2b4ee813a", "RELEASED_PENDING_RECOVERY_MATRIX_RUN_PG_SQL", c["RELEASED_PENDING_RECOVERY_MATRIX_RUN_PG_SQL"])
+    add(rel, "learning:read:ee6c4022abe2158b", "RELEASED_PENDING_RECOVERY_REFERENCE_ROWS_PG_SQL", c["RELEASED_PENDING_RECOVERY_REFERENCE_ROWS_PG_SQL"])
+    add(rel, "learning:read:89a0ccbf3591171a", "RELEASED_PENDING_RECOVERY_MATRIX_CELLS_PAGE_PG_SQL", c["RELEASED_PENDING_RECOVERY_MATRIX_CELLS_PAGE_PG_SQL"])
+    add(rel, "learning:read:47bd5b0e03387b64", "RELEASED_PENDING_RECOVERY_DAILY_STATS_PG_SQL", c["RELEASED_PENDING_RECOVERY_DAILY_STATS_PG_SQL"])
+    add(rel, "learning:read:f6bf32186b47652f", "RELEASED_PENDING_RECOVERY_ACTIVE_POLICY_COUNT_PG_SQL", c["RELEASED_PENDING_RECOVERY_ACTIVE_POLICY_COUNT_PG_SQL"])
+
+    # ------------------------------------------------------------------
+    # 28. worker/src/lib/strategyPortfolioMetrics.ts (2 pending; 1 P0 excluded)
     # ------------------------------------------------------------------
     rel = "worker/src/lib/strategyPortfolioMetrics.ts"
     c, _ = ts_data[rel]

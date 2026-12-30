@@ -2392,7 +2392,7 @@
   {
    "type": "gauge",
    "title": "證據累積（距 20 日門檻）",
-   "description": "各影子機制已累積的證據日數，滿 20 日轉青（可以下判斷）。影子 A＝Shadow A；RFS 配置＝RFS allocator；執行一致＝Execution parity，要有真實下單才會開始累積。RFS allocator 的證據日數、被擋的收據與滿 20 日的日數要等 RFS 比較表加上 D1 索引後 Worker 才提供（目前固定回 0），所以這一格先停在 0。",
+   "description": "各影子機制已累積的證據日數，滿 20 日轉青（可以下判斷）；讀不到來源時顯示「讀不到」（琥珀），不會顯示成 0。影子 A＝Shadow A；RFS 配置＝RFS allocator；執行一致＝Execution parity，要有真實下單才會開始累積。RFS allocator 的證據日數、被擋的收據與滿 20 日的日數要等 RFS 比較表加上 D1 索引後 Worker 才提供（目前固定回 0），所以這一格先停在 0。",
    "gridPos": {
     "x": 12,
     "y": 22,
@@ -2409,7 +2409,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([rows.{ 'name': $lookup({\"shadow_a\":\"影子 A\",\"rfs_allocator\":\"RFS 配置\",\"execution_parity\":\"執行一致\"}, mechanism), 'days': distinct_dates }])",
+     "root_selector": "([rows.{ 'name': $lookup({\"shadow_a\":\"影子 A\",\"rfs_allocator\":\"RFS 配置\",\"execution_parity\":\"執行一致\"}, mechanism), 'days': status = 'owner_read_unavailable' ? -1 : distinct_dates }])",
      "columns": [
       {
        "selector": "name",
@@ -2459,7 +2459,19 @@
      "decimals": 0,
      "min": 0,
      "max": 20,
-     "noValue": "尚未接資料",
+     "noValue": "讀不到",
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "-1": {
+         "text": "讀不到",
+         "color": "#ff9830",
+         "index": 0
+        }
+       }
+      }
+     ],
      "color": {
       "mode": "thresholds"
      },

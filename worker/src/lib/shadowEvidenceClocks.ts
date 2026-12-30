@@ -24,7 +24,7 @@ export type EvidenceClock = {
   status: string
   latest_evidence_date: string | null
   sample_count: number | null
-  distinct_dates: number
+  distinct_dates: number | null
   supported_regimes: string[]
   coverage: number | null
   incumbent_delta: number | null
@@ -69,6 +69,7 @@ function unavailable(
   governance: EvidenceClock['governance'],
   error: unknown,
 ): EvidenceClock {
+  const reason = error instanceof Error ? error.message : String(error)
   return {
     mechanism,
     label,
@@ -76,15 +77,19 @@ function unavailable(
     auto_promote: false,
     status: 'owner_read_unavailable',
     latest_evidence_date: null,
-    sample_count: 0,
-    distinct_dates: 0,
+    sample_count: null,
+    distinct_dates: null,
     supported_regimes: [],
     coverage: null,
     incumbent_delta: null,
     confidence_bound: null,
-    blockers: [`owner_read_failed:${error instanceof Error ? error.message : String(error)}`],
+    blockers: [`owner_read_failed:${reason}`],
     artifact_or_packet_checksum: null,
-    details: {},
+    details: {
+      unavailable: true,
+      display_status: '讀不到',
+      unavailable_reason: reason,
+    },
   }
 }
 

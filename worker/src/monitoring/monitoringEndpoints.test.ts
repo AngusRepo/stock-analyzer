@@ -577,25 +577,46 @@ test('/v1/evidence-clocks: shadow A walks dates by index; RFS totals are not ser
   assert.equal(clocks.execution_parity.status, 'not_applicable_no_real_intents')
 })
 
-test('/v1/evidence-clocks: missing db:routing:v1:execution KV displays owner_read_unavailable with routing_config_missing blocker while other clocks stay served', async () => {
-  await fx.kv.delete('db:routing:v1:execution')
-  try {
-    const keys = await accessKeys()
-    const handler = createMonitoringHandler({ now: () => NOW, fetch: keys.fetcher, cache: null })
-    const env = { ...fx.env, ACCESS_TEAM_DOMAIN: TEST_TEAM, ACCESS_AUD: TEST_AUD, MONITORING_READ_TOKEN: TEST_TOKEN }
+test('/v1/evidence-clocks: missing, broken KV, or disconnected execution DB displays owner_read_unavailable (null counts, 讀不到) while other clocks stay served', async () => {
+  const keys = await accessKeys()
+  const handler = createMonitoringHandler({ now: () => NOW, fetch: keys.fetcher, cache: null })
+  const baseEnv = { ...fx.env, ACCESS_TEAM_DOMAIN: TEST_TEAM, ACCESS_AUD: TEST_AUD, MONITORING_READ_TOKEN: TEST_TOKEN }
+  const fetchClocks = async (envOverride: Record<string, unknown> = {}) => {
     const response = await handler(
       new Request('https://monitoring.test/v1/evidence-clocks', { headers: await accessHeaders(keys, NOW) }),
-      env as never,
+      { ...baseEnv, ...envOverride } as never,
     )
     assert.equal(response.status, 200)
-    const body = (await response.json()) as any
+    return (await response.json()) as any
+  }
+  const assertDegraded = (body: any, expectedBlocker: string) => {
     const clocks = Object.fromEntries(body.rows.map((row: any) => [row.mechanism, row]))
     assert.equal(clocks.execution_parity.status, 'owner_read_unavailable')
     assert.equal(clocks.execution_parity.blocker_count, 1)
-    assert.equal(clocks.execution_parity.blockers, 'owner_read_failed:routing_config_missing:execution')
-    assert.equal(clocks.execution_parity.sample_count, 0)
-    assert.equal(clocks.shadow_a.status, 'pending_maturity', 'shadow_a remains served when execution routing KV is missing')
-    assert.equal(clocks.rfs_allocator.latest_evidence_date, X, 'rfs_allocator remains served when execution routing KV is missing')
+    assert.equal(clocks.execution_parity.blockers, expectedBlocker)
+    assert.equal(clocks.execution_parity.sample_count, null, 'unavailable execution_parity must NOT display as 0 samples')
+    assert.equal(clocks.execution_parity.distinct_dates, null, 'unavailable execution_parity must NOT display as 0 days')
+    assert.equal(body.details.execution_parity.display_status, '讀不到')
+    assert.equal(body.details.execution_parity.unavailable, true)
+    assert.equal(clocks.shadow_a.status, 'pending_maturity', 'shadow_a remains served when execution source is unavailable')
+    assert.equal(clocks.rfs_allocator.latest_evidence_date, X, 'rfs_allocator remains served when execution source is unavailable')
+  }
+
+  try {
+    // 1. Missing routing KV
+    await fx.kv.delete('db:routing:v1:execution')
+    assertDegraded(await fetchClocks(), 'owner_read_failed:routing_config_missing:execution')
+
+    // 2. Broken routing KV (malformed JSON & invalid mode)
+    await fx.kv.put('db:routing:v1:execution', '{corrupt-json')
+    assertDegraded(await fetchClocks(), 'owner_read_failed:routing_config_invalid_json:execution')
+    await fx.kv.put('db:routing:v1:execution', JSON.stringify({ mode: 'invalid_mode' }))
+    assertDegraded(await fetchClocks(), 'owner_read_failed:routing_config_invalid_mode:execution')
+
+    // 3. Execution DB disconnected (routing KV valid)
+    await fx.kv.put('db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' }))
+    const brokenExecDb = { prepare() { throw new Error('execution_db_disconnected') } }
+    assertDegraded(await fetchClocks({ EXECUTION_DB: brokenExecDb }), 'owner_read_failed:execution_db_disconnected')
   } finally {
     await fx.kv.put('db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' }))
   }

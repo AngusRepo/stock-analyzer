@@ -32,13 +32,12 @@ import {
   getPrevTradingDay,
   isDayTradeAllowed,
 } from './paperMarketData'
-import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
+import { batchGetAtrByDomain } from './paperMarketDomainData'
 import { loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
 import { buildSellOrderNote, calcRealizedPnlSnapshot } from './paperOrderAccounting'
-import { getIntradayPriceMap, putIntradayPrice } from './paperIntradayPriceCache'
-import { quoteSessionDate } from './paperValuationDate'
+import { putIntradayPrice } from './paperIntradayPriceCache'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { buildStockVisionSellOrderIntent } from './stockvisionOrderIntent'
 import { resolveTwEquityPriceBand, resolveTwLotFirstMatchGate } from './twEquityMarketContract'
@@ -73,9 +72,13 @@ import { assessOr15VwapHolding } from './or15VwapHolding'
 import {
   recordHaltedHoldingNoOrderEventOnce,
   resolveConfirmedHaltedHoldings,
-  resolvePriorSessionHaltedValuationFallback,
   type HaltedHoldingRecord,
 } from './haltedHoldings'
+import {
+  computeP9UpperBoundProofNav,
+  recordSubstituteValuationAuditOnce,
+  resolveHoldingValuations,
+} from './holdingValuation'
 
 function finiteNumber(value: unknown): number | null {
   const n = Number(value)
@@ -1043,157 +1046,27 @@ export async function evaluatePortfolioExitRisk(
     routingError: params.executionRoutingError,
     onAlert: params.onAuditAlert,
   }
-  const hasUsableLiveQuote = (symbol: string): boolean => {
-    const quote = quoteMap.get(symbol)
-    return Boolean(quote && Number.isFinite(quote.last) && quote.last > 0)
-  }
-  const hasExecutableLiveQuote = positions.some((pos: any) => {
-    const quote = quoteMap.get(pos.symbol)
-    return Boolean(quote && Number.isFinite(quote.last) && quote.last > 0 && quote.connectionAlive !== false)
+  // Card #1023 #1: unified holding valuation shared with paperEntryTasks.ts
+  // (live quote -> confirmed halted -> today's intraday_last -> prev_close -> resume-day pre-halt close).
+  const valuation = await resolveHoldingValuations(env, {
+    sessionDate,
+    positions,
+    quoteMap,
+    requireExecutableLiveQuoteForSubstitutes: true,
+    prevTradingDay: params.prevTradingDay,
+    useD1RetryForPrevClose: false,
+    logPrefix: `[PortfolioRisk:${mode}]`,
   })
-  const rawMissingQuotePositions = positions.filter((pos: any) => !hasUsableLiveQuote(String(pos.symbol)))
-  const haltedResult = rawMissingQuotePositions.length > 0
-    ? await resolveConfirmedHaltedHoldings(env, {
-      sessionDate,
-      symbols: rawMissingQuotePositions.map((pos: any) => String(pos.symbol)),
-      mode: 'intraday',
-      liveQuotes: quoteMap,
-      reuseIntradayCache: true,
-      refreshIfStale: true,
-    })
-    : {
-      sessionDate,
-      halted: new Map<string, HaltedHoldingRecord>(),
-      confirmedHaltSymbols: new Set<string>(),
-      confirmedHaltMeta: new Map(),
-      blockers: [],
-      cacheHit: false,
-    }
-  const confirmedHaltedMap = haltedResult.halted
-  const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
-  const haltedQuotePositions = rawMissingQuotePositions.filter((pos: any) => confirmedHaltedSymbols.has(String(pos.symbol)))
-  // board#816 CR r3 F1: dead-connection read-only quotes (connectionAlive === false) stay in quoteMap so
-  // stop-loss / TP / P9 / NAV still evaluate with the last same-day board trade price, while ALSO counting
-  // as missingQuotePositions so status='partial', missing_symbols, and holding_authoritative_market_data_unavailable
-  // accurately surface the disconnect. Confirmed halted holdings (Card #208) remain excluded.
-  const missingQuotePositions = positions.filter((pos: any) => {
-    const quote = quoteMap.get(pos.symbol)
-    if (!quote || !Number.isFinite(quote.last) || quote.last <= 0) {
-      return !confirmedHaltedSymbols.has(String(pos.symbol))
-    }
-    return quote.connectionAlive === false
-  })
-
-  const effectivePriceMap = new Map<string, number>()
-  const lockedSymbols = new Set<string>()
-  for (const [symbol, quote] of quoteMap) {
-    if (Number.isFinite(quote.last) && quote.last > 0) {
-      effectivePriceMap.set(symbol, Number(quote.last))
-      if (quote.connectionAlive === false) lockedSymbols.add(symbol)
-    }
-  }
-  for (const [symbol, record] of confirmedHaltedMap) {
-    effectivePriceMap.set(symbol, record.last_close)
-    lockedSymbols.add(symbol)
-  }
-  for (const pos of missingQuotePositions) {
-    lockedSymbols.add(String(pos.symbol))
-  }
-
-  const substituteValuations: ValuationSubstituteEvidence[] = []
-  const valuationCandidates = missingQuotePositions
-    .map((pos: any) => String(pos.symbol))
-    .filter((symbol) => !effectivePriceMap.has(symbol) && !haltedResult.confirmedHaltSymbols.has(symbol))
-
-  if (valuationCandidates.length > 0) {
-    if (hasExecutableLiveQuote) {
-      // E.1 Tier 1: today's last successful traded price from intraday KV cache (same sessionDate only).
-      const cachedIntraday = await getIntradayPriceMap(env.KV, valuationCandidates).catch((error) => {
-        console.warn(`[PortfolioRisk:${mode}] intraday price cache lookup failed (continuing to prev_close):`, error)
-        return new Map<string, { price: number; quote_time: string | null; as_of: string }>()
-      })
-      for (const symbol of valuationCandidates) {
-        const snap = cachedIntraday.get(symbol)
-        if (!snap) continue
-        const snapDate = snap.quote_time != null
-          ? quoteSessionDate(snap.quote_time)
-          : quoteSessionDate(snap.as_of)
-        const price = positiveNumber(snap.price)
-        if (snapDate === sessionDate && price != null) {
-          effectivePriceMap.set(symbol, price)
-          lockedSymbols.add(symbol)
-          substituteValuations.push({
-            symbol,
-            source: 'intraday_last',
-            price,
-            asOf: snap.quote_time ?? snap.as_of,
-            via: 'intraday_price_cache',
-          })
-        }
-      }
-    }
-
-    // E.1 Tier 2 (when at least one holding has an executable live quote): yesterday's close (`prev_close`),
-    // followed by Card #208 resume-day prior-session halted fallback (which also runs when no live quotes
-    // have arrived yet on a resume morning).
-    const remainingCandidates = valuationCandidates.filter((symbol) => !effectivePriceMap.has(symbol))
-    if (remainingCandidates.length > 0) {
-      try {
-        const prevTradingDay = params.prevTradingDay
-          ?? await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, sessionDate)
-        const prevCloses = await batchGetClosingPricesByDomain(env, remainingCandidates, prevTradingDay)
-          .catch(() => new Map<string, number>())
-        if (hasExecutableLiveQuote) {
-          for (const symbol of remainingCandidates) {
-            const close = positiveNumber(prevCloses.get(symbol))
-            if (close != null) {
-              effectivePriceMap.set(symbol, close)
-              lockedSymbols.add(symbol)
-              substituteValuations.push({
-                symbol,
-                source: 'prev_close',
-                price: close,
-                priceDate: prevTradingDay,
-                via: 'prev_session_close',
-              })
-            }
-          }
-        }
-        const noPrevCloseSymbols = remainingCandidates.filter(
-          (symbol) => !effectivePriceMap.has(symbol) && !prevCloses.has(symbol),
-        )
-        if (noPrevCloseSymbols.length > 0) {
-          const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
-            previousSession: prevTradingDay,
-            symbols: noPrevCloseSymbols,
-            refreshTradeDate: sessionDate,
-          })
-          for (const [symbol, record] of priorHalted) {
-            const price = positiveNumber(record.last_close)
-            if (price != null) {
-              effectivePriceMap.set(symbol, price)
-              lockedSymbols.add(symbol)
-              if (hasExecutableLiveQuote) {
-                substituteValuations.push({
-                  symbol,
-                  source: 'prev_close',
-                  price,
-                  priceDate: record.price_date,
-                  via: 'prior_session_halted_close',
-                })
-              }
-            }
-          }
-        }
-      } catch (error) {
-        console.warn(`[PortfolioRisk:${mode}] prev_close / resume-day fallback failed (fail-closed):`, error)
-      }
-    }
-  }
-
-  const missingValuationSymbols = positions
-    .map((pos: any) => String(pos.symbol))
-    .filter((symbol) => !effectivePriceMap.has(symbol))
+  const {
+    effectivePriceMap,
+    lockedSymbols,
+    substituteValuations,
+    missingValuationSymbols,
+    hasExecutableLiveQuote,
+    haltedResult,
+    haltedQuotePositions,
+    missingQuotePositions,
+  } = valuation
 
   // E.6: When NO holding has any usable price (e.g. all holdings lack live quotes), preserve halt + alert.
   if (effectivePriceMap.size === 0) {
@@ -1246,6 +1119,8 @@ export async function evaluatePortfolioExitRisk(
   let effectivePortfolioRisk = mergeIntradayPortfolioRisk(params.baseRisk, latchedP9State)
   let p9Triggered = p9Latched
   let p9NewlyTriggered = false
+  let p9NewTriggerDeferred = false
+  let p9DeferredAuditDetail: Record<string, unknown> | null = null
   let p9StatePresent = latchedP9State != null
   let l4CurrentNav: number | null = null
   let deRiskPlan: PortfolioDeRiskPlan | null = null
@@ -1290,10 +1165,24 @@ export async function evaluatePortfolioExitRisk(
         if (corporateBounds.complete && !hasNonHaltedSubstitutes) {
           l4CurrentNav = totalPortfolio
         }
-        // A previous-session close is not a price of today: when the holding later opens lower, the overnight gap would
-        // read as an intraday drawdown and P9 would empty the account. Such a round may trigger P9 against a peak that is
-        // already committed, but it never seeds or raises the peak.
-        const usesPrevSessionClose = substituteValuations.some((v) => v.via === 'prev_session_close')
+        // Card #1017 + Card #1023: whenever any holding uses `prev_close` (including resume-day
+        // `prior_session_halted_close`) or `intraday_last` KV lookup failed:
+        //  1) NEVER seed or raise today's P9 peak (`allowPeakUpdate = false`).
+        //  2) NEVER newly trigger P9 unless a committed peak already exists AND the conservative
+        //     upper-bound NAV (missing `prev_close` holdings at TWSE/OTC daily limit-up) still
+        //     proves drawdown >= threshold. Already-latched P9 (`halted=1`) stays latched.
+        const prevCloseGuardActive = valuation.usesPrevCloseFallback
+          || valuation.usesStaleIntradayQuoteFallback
+          || valuation.intradayCacheReadFailed
+        const proof = prevCloseGuardActive
+          ? await computeP9UpperBoundProofNav(env, {
+            positions: valuedPositions.map((p: any) => ({ symbol: String(p.symbol), shares: Number(p.shares ?? 0) })),
+            valuation,
+            settledCash: Number(account.cash ?? 0),
+            netUnsettledSettlement: settlement.netUnsettledSettlement,
+            corporateReceivablesUpper: corporateBounds.upper,
+          })
+          : null
         const riskConfig = await getRiskConfig(env.KV)
         const p9 = await checkP9IntradayDrawdown(
           paperDomainDatabase(env),
@@ -1304,14 +1193,37 @@ export async function evaluatePortfolioExitRisk(
           riskConfig,
           p9Deps,
           {
-            allowPeakUpdate: !usesPrevSessionClose,
+            allowPeakUpdate: !prevCloseGuardActive,
             currentNavUpperBound: totalPortfolio + corporateBounds.upper - corporateBounds.lower,
+            ...(prevCloseGuardActive ? { newTriggerProofNav: proof?.upperBoundNav ?? null } : {}),
           },
         )
         const p9CheckTriggered = Boolean(p9.state?.deRiskExistingPositions && p9.state.targetExposurePct === 0)
         p9StatePresent = p9Latched || p9.state != null
         p9NewlyTriggered = !p9Latched && p9CheckTriggered
         p9Triggered = p9Latched || p9CheckTriggered
+        if (p9.newTriggerDeferred) {
+          p9NewTriggerDeferred = true
+          p9DeferredAuditDetail = {
+            mode,
+            p9_triggered: false,
+            p9_new_trigger_deferred: true,
+            prev_close_symbols: valuation.prevCloseSymbols,
+            intraday_cache_read_failed: valuation.intradayCacheReadFailed,
+            intraday_cache_failed_symbols: valuation.intradayCacheFailedSymbols,
+            substitute_prices: substituteValuations,
+            locked_symbols: [...lockedSymbols].sort(),
+            peak_nav: p9.deferredDetail?.peakNav ?? null,
+            current_nav: p9.deferredDetail?.currentNav ?? totalPortfolio,
+            upper_bound_nav: proof?.upperBoundNav ?? null,
+            upper_bound_computable: proof?.computable ?? false,
+            upper_bound_reason: proof?.reason ?? null,
+            uncomputable_symbols: proof?.uncomputableSymbols ?? [],
+            apparent_drawdown: p9.deferredDetail?.apparentDrawdown ?? null,
+            proof_drawdown: p9.deferredDetail?.proofDrawdown ?? null,
+            threshold: p9.deferredDetail?.threshold ?? riskConfig.portfolio.intradayDrawdownHalt,
+          }
+        }
         // The check re-reads the latch, so its state replaces the earlier read (one P9 reason, as before Card #1017).
         // Only a failed check keeps the latch that was already read.
         effectivePortfolioRisk = mergeIntradayPortfolioRisk(
@@ -1383,7 +1295,8 @@ export async function evaluatePortfolioExitRisk(
     }
   }
 
-  // E.4: Explicitly record substitute price usage (and any unvalued locked symbols under latched P9).
+  // E.4 & Card #1023 #3/#4: Explicitly record substitute price usage (with split dedup namespaces
+  // `derisk` vs `p9` vs `p9_deferred` so de-risk / deferral never suppresses a P9 audit).
   const auditSubstituteNotes: string[] = substituteValuations.map(
     (v) => `substitute_valuation:${v.symbol}=${v.source}@${v.price}${v.priceDate ? `(${v.priceDate})` : v.asOf ? `(${v.asOf})` : ''}`,
   )
@@ -1399,40 +1312,79 @@ export async function evaluatePortfolioExitRisk(
     console.warn(
       `[PortfolioRisk:${mode}] evaluated with substitute/partial prices: `
       + `p9_triggered=${p9Triggered} p9_newly_triggered=${p9NewlyTriggered} p9_latched=${p9Latched} `
+      + `p9_deferred=${p9NewTriggerDeferred} `
       + `substitutes=${substituteValuations.map((v) => `${v.symbol}:${v.source}@${v.price}`).join(',') || 'none'}`
       + (missingValuationSymbols.length > 0 ? ` unvalued_locked=${missingValuationSymbols.join(',')}` : ''),
     )
-    if (p9Triggered || deRiskPlan?.required) {
-      const substituteAuditSymbols = [...new Set([
-        ...substituteValuations.map((v) => v.symbol),
-        ...(canRunLatchedP9PartialLiquidation ? missingValuationSymbols : []),
-      ])].sort()
-      const dedupKey = `paper:substitute_valuation_audit:${paperAccountId()}:${sessionDate}:${substituteAuditSymbols.join(',')}`
-      const alreadyRecorded = await env.KV.get(dedupKey).catch(() => null)
-      if (!alreadyRecorded) {
-        await recordPaperExecutionEvent(env, {
-          tradeDate: sessionDate,
-          symbol: null,
-          side: 'sell',
-          eventType: 'snapshot_audit',
-          status: p9Triggered ? 'p9_substitute_valuation' : 'derisk_substitute_valuation',
-          reason: p9Triggered ? 'p9_evaluated_with_substitute_prices' : 'derisk_evaluated_with_substitute_prices',
-          detail: {
-            mode,
-            p9_triggered: p9Triggered,
-            p9_newly_triggered: p9NewlyTriggered,
-            p9_latched: p9Latched,
-            substitute_prices: substituteValuations,
-            locked_symbols: [...lockedSymbols].sort(),
-            unvalued_missing_symbols: missingValuationSymbols,
-            de_risk_required: Boolean(deRiskPlan?.required),
-            de_risk_reductions: deRiskPlan?.reductions ?? {},
-          },
-          source: mode === 'eod' ? 'run_eod_exit' : 'poll_intraday_stop_loss',
-        })
-        await env.KV.put(dedupKey, '1', { expirationTtl: 36 * 3600 }).catch(() => undefined)
-      }
+    const substituteAuditSymbols = [...new Set([
+      ...substituteValuations.map((v) => v.symbol),
+      ...(canRunLatchedP9PartialLiquidation ? missingValuationSymbols : []),
+    ])].sort()
+    const auditSource = mode === 'eod' ? 'run_eod_exit' : 'poll_intraday_stop_loss'
+    if (p9Triggered) {
+      await recordSubstituteValuationAuditOnce(env, {
+        kind: 'p9',
+        sessionDate,
+        symbols: substituteAuditSymbols,
+        side: 'sell',
+        status: 'p9_substitute_valuation',
+        reason: 'p9_evaluated_with_substitute_prices',
+        detail: {
+          mode,
+          p9_triggered: p9Triggered,
+          p9_newly_triggered: p9NewlyTriggered,
+          p9_latched: p9Latched,
+          substitute_prices: substituteValuations,
+          locked_symbols: [...lockedSymbols].sort(),
+          unvalued_missing_symbols: missingValuationSymbols,
+          de_risk_required: Boolean(deRiskPlan?.required),
+          de_risk_reductions: deRiskPlan?.reductions ?? {},
+        },
+        source: auditSource,
+      })
+    } else if (deRiskPlan?.required) {
+      await recordSubstituteValuationAuditOnce(env, {
+        kind: 'derisk',
+        sessionDate,
+        symbols: substituteAuditSymbols,
+        side: 'sell',
+        status: 'derisk_substitute_valuation',
+        reason: 'derisk_evaluated_with_substitute_prices',
+        detail: {
+          mode,
+          p9_triggered: false,
+          p9_newly_triggered: false,
+          p9_latched: p9Latched,
+          substitute_prices: substituteValuations,
+          locked_symbols: [...lockedSymbols].sort(),
+          unvalued_missing_symbols: missingValuationSymbols,
+          de_risk_required: true,
+          de_risk_reductions: deRiskPlan?.reductions ?? {},
+        },
+        source: auditSource,
+      })
     }
+  }
+  if (p9NewTriggerDeferred && p9DeferredAuditDetail) {
+    const deferredSymbols = [...new Set([
+      ...valuation.prevCloseSymbols,
+      ...valuation.intradayCacheFailedSymbols,
+      ...substituteValuations.map((v) => v.symbol),
+    ])].sort()
+    console.warn(
+      `[PortfolioRisk:${mode}] P9 new trigger deferred due to prev_close fallback: `
+      + `symbols=${deferredSymbols.join(',')} substitutes=${substituteValuations.map((v) => `${v.symbol}:${v.source}@${v.price}`).join(',') || 'none'}`,
+    )
+    await recordSubstituteValuationAuditOnce(env, {
+      kind: 'p9_deferred',
+      sessionDate,
+      symbols: deferredSymbols,
+      side: 'sell',
+      status: 'p9_deferred_prev_close',
+      reason: 'p9_new_trigger_deferred_prev_close',
+      detail: p9DeferredAuditDetail,
+      source: mode === 'eod' ? 'run_eod_exit' : 'poll_intraday_stop_loss',
+    })
   }
 
   if (mode === 'eod') {

@@ -991,10 +991,10 @@ test('SA 12/28 entry-side P9 peak guard: prev_close fallback on entry never seed
     } finally { s.f.close() }
   }
 
-  // (a2) Entry-side line 1184 with prev_close fallback CAN still compare against an existing committed peak and trigger P9!
-  //      Earlier today peak reached 520k (yesterday close 490k). During pollIntradayStopLoss, 2330=105 (NAV=500k, dd=3.85% < 5%,
-  //      exit does NOT trigger P9); during entry's holding quote fetch, 2330 drops to 97.5 (NAV=485k: only -1.02% vs yesterday 490k
-  //      so P8 passes, while drawdown vs 520k peak is 6.73% >= 5%) -> ENTRY line 1184 itself triggers P9!
+  // (a2-1) Card #1023: when prev_close fallback makes apparent drawdown >= 5% (485k vs 520k peak = 6.73%),
+  //        but missing holdings' daily upper-bound (2206 limitUp=44 -> 88k, 2454 limitUp=88 -> 176k -> proofNav=509k,
+  //        dd=2.12% < 5%) does NOT prove drawdown >= 5%, entry MUST defer P9 new trigger (halted stays 0, last_nav
+  //        not polluted) and emit `p9_new_trigger_deferred_prev_close` audit!
   {
     const s = await setupEntryScenario({
       missing: ['2206', '2454'],
@@ -1018,8 +1018,47 @@ test('SA 12/28 entry-side P9 peak guard: prev_close fallback on entry never seed
       await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
       assert.ok(holdingFetchCount >= 2, 'must have executed both exit and entry holding quote fetches')
       assert.equal(s.p9Rows()[0].peak_nav, 520_000, 'peak must stay at 520k')
-      assert.equal(s.p9Rows()[0].last_nav, 485_000, 'entry must evaluate NAV=485k with 2330=97.5 + prev_close fallbacks')
-      assert.equal(s.p9Rows()[0].halted, 1, 'entry P9 must trigger against existing committed peak even with prev_close fallback')
+      assert.equal(s.p9Rows()[0].last_nav, 500_000, 'deferred entry must NOT overwrite last_nav with unconfirmed prev_close breach')
+      assert.equal(s.p9Rows()[0].halted, 0, 'Card #1023: entry P9 must NOT newly trigger when upper-bound NAV (509k) is within 5% of peak')
+      const deferredEvents = s.events().filter((e) => e.reason === 'p9_new_trigger_deferred_prev_close')
+      assert.equal(deferredEvents.length, 1, 'deferred entry P9 must emit snapshot_audit record')
+    } finally { s.f.close() }
+  }
+
+  // (a2-2) Card #1023 counter: when ONLY 2206 is missing (prev_close=40, limitUp=44 -> 88k) and remaining live
+  //        holdings ALONE prove drawdown >= 5% even at 2206 limitUp (2330=98 -> 196k, 2454=77 -> 154k, cash=50k:
+  //        currentNav=480k [-2.04% vs yday 490k so P8 passes], proofNav=488k vs peak 520k -> dd=6.15% >= 5%),
+  //        entry P9 STILL triggers immediately!
+  {
+    const s = await setupEntryScenario({
+      missing: ['2206'],
+      p9Row: { peakNav: 520_000, lastNav: 520_000, halted: 0 },
+    })
+    try {
+      let holdingFetchCount = 0
+      const baseFetch = s.f.ports.fetchFrozen
+      s.f.ports.fetchFrozen = async (input: any, init?: any) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        const req: string[] = body.symbols ?? []
+        const lot = body.lot_type === 'odd_lot' || url.includes('lot_type=odd_lot') ? 'odd_lot' : 'board_lot'
+        if (/\/(orderbooks|snapshots|quotes)$/.test(url) && req.includes('2330')) {
+          holdingFetchCount++
+          const livePx: Record<string, number> = holdingFetchCount >= 2
+            ? { '2330': 98, '2454': 77 }
+            : { '2330': 103, '2454': 82 }
+          return Response.json({
+            data: Object.fromEntries(req.filter((sym) => livePx[sym] != null)
+              .map((sym) => [sym, makeBrokerQuote(s.f.ports.nowMs, sym, livePx[sym], lot)])),
+          })
+        }
+        return baseFetch(input, init)
+      }
+      await withPaperExecutionScope(s.f.ports, () => runIntradayCheck(s.f.env))
+      assert.ok(holdingFetchCount >= 2, 'must have executed both exit and entry holding quote fetches')
+      assert.equal(s.p9Rows()[0].peak_nav, 520_000, 'peak must stay at 520k')
+      assert.equal(s.p9Rows()[0].last_nav, 480_000, 'entry must evaluate NAV=480k with 2330=98, 2454=77, 2206=prev_close@40')
+      assert.equal(s.p9Rows()[0].halted, 1, 'entry P9 must trigger when upper-bound NAV (488k) still proves drawdown >= 5%')
       assert.ok(
         s.events().some((e) => e.side === 'buy' && e.reason === 'p9_intraday_drawdown_halt'),
         'pending buy must be halted with p9_intraday_drawdown_halt by entry-side checkP9IntradayDrawdown',

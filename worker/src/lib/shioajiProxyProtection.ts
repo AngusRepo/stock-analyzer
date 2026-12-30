@@ -26,6 +26,13 @@ import {
 export const PROTECTED_HOLDINGS_TTL_SECONDS = 900
 const DEFAULT_SUBSCRIPTION_WARN_THRESHOLD = 180
 const PROXY_SYNC_TIMEOUT_MS = 5000
+const SYNC_CONSECUTIVE_FAILURE_ALERT_THRESHOLD = 3
+
+let consecutiveSyncFailures = { dateStr: '', count: 0 }
+
+export function _resetProxySyncFailureStateForTest(): void {
+  consecutiveSyncFailures = { dateStr: '', count: 0 }
+}
 
 export type ProxyProtectionEnv = Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings> & OperatorAlertEnv
 
@@ -40,6 +47,8 @@ export type ProxyHealthAlertEntry = {
   message?: string
   error?: string
   attempts?: number
+  first_failed_at?: string
+  last_failed_at?: string
 }
 
 export type ForwardProxyAlertsResult = {
@@ -75,10 +84,31 @@ function scrubAlertMessage(raw: unknown): string {
     .slice(0, 400)
 }
 
+async function recordSyncFailureAndAlertIfRepeated(
+  env: ProxyProtectionEnv,
+  dateStr: string,
+  reason: string,
+): Promise<void> {
+  if (consecutiveSyncFailures.dateStr !== dateStr) {
+    consecutiveSyncFailures = { dateStr, count: 1 }
+  } else {
+    consecutiveSyncFailures.count += 1
+  }
+  if (consecutiveSyncFailures.count >= SYNC_CONSECUTIVE_FAILURE_ALERT_THRESHOLD) {
+    await sendOperatorAlertOnce(
+      env,
+      `shioaji-proxy:holding_protection_sync_failed:${dateStr}`,
+      'shioaji-proxy',
+      `shioaji-proxy holding_protection_sync_failed (WARNING): consecutive_failures=${consecutiveSyncFailures.count} reason=${reason} date=${dateStr}`,
+    ).catch(() => {})
+  }
+}
+
 export async function syncProtectedHoldingsToProxy(
   env: ProxyProtectionEnv,
-  options: { fetchImpl?: typeof fetch; ttlSeconds?: number } = {},
+  options: { fetchImpl?: typeof fetch; ttlSeconds?: number; nowMs?: number } = {},
 ): Promise<SyncProtectedHoldingsResult> {
+  const dateStr = twDateString(options.nowMs)
   const proxyUrl = typeof env.SHIOAJI_PROXY_URL === 'string' ? stripTrailingSlash(env.SHIOAJI_PROXY_URL) : ''
   const token = typeof env.PROXY_SERVICE_TOKEN === 'string' ? env.PROXY_SERVICE_TOKEN.trim() : ''
   if (!proxyUrl || !token) {
@@ -91,6 +121,7 @@ export async function syncProtectedHoldingsToProxy(
     symbols = [...new Set(rawSymbols.map((s) => String(s ?? '').trim().toUpperCase()).filter(Boolean))]
   } catch (error) {
     console.warn(`[ShioajiProxyProtection] holdings read failed; skipping sync error=${errorType(error)}`)
+    await recordSyncFailureAndAlertIfRepeated(env, dateStr, 'db_read_failed')
     return { status: 'skipped', reason: 'db_read_failed' }
   }
 
@@ -107,16 +138,21 @@ export async function syncProtectedHoldingsToProxy(
       signal: AbortSignal.timeout(PROXY_SYNC_TIMEOUT_MS),
     })
     if (res.status === 404 || res.status === 405) {
+      console.warn(`[ShioajiProxyProtection] sync unsupported HTTP ${res.status}`)
       return { status: 'skipped', reason: 'unsupported_proxy' }
     }
     if (!res.ok) {
       console.warn(`[ShioajiProxyProtection] sync HTTP ${res.status}`)
+      await recordSyncFailureAndAlertIfRepeated(env, dateStr, `http_${res.status}`)
       return { status: 'failed', reason: `http_${res.status}` }
     }
+    consecutiveSyncFailures = { dateStr, count: 0 }
     return { status: 'synced', count: symbols.length, ttlSeconds }
   } catch (error) {
-    console.warn(`[ShioajiProxyProtection] sync failed error=${errorType(error)}`)
-    return { status: 'failed', reason: errorType(error) }
+    const reason = errorType(error)
+    console.warn(`[ShioajiProxyProtection] sync failed error=${reason}`)
+    await recordSyncFailureAndAlertIfRepeated(env, dateStr, reason)
+    return { status: 'failed', reason }
   }
 }
 
@@ -125,10 +161,7 @@ export async function forwardProxyHealthAlerts(
   options: { fetchImpl?: typeof fetch; nowMs?: number } = {},
 ): Promise<ForwardProxyAlertsResult> {
   const proxyUrl = typeof env.SHIOAJI_PROXY_URL === 'string' ? stripTrailingSlash(env.SHIOAJI_PROXY_URL) : ''
-  const healthToken = (
-    (typeof env.SHIOAJI_PROXY_HEALTH_TOKEN === 'string' ? env.SHIOAJI_PROXY_HEALTH_TOKEN.trim() : '')
-    || (typeof env.PROXY_SERVICE_TOKEN === 'string' ? env.PROXY_SERVICE_TOKEN.trim() : '')
-  )
+  const healthToken = typeof env.PROXY_SERVICE_TOKEN === 'string' ? env.PROXY_SERVICE_TOKEN.trim() : ''
   if (!proxyUrl || !healthToken) {
     return { status: 'skipped', reason: 'unconfigured', forwarded: [], skipped: [], failed: [] }
   }
@@ -163,6 +196,15 @@ export async function forwardProxyHealthAlerts(
     : []
   for (const item of rawUndelivered) {
     if (!item || typeof item !== 'object') continue
+    // CR r1 Suggestion #1: only forward undelivered alerts whose last_failed_at is today (TW date),
+    // preventing yesterday's stale alert from overwriting today's high-water / cap alert.
+    const rawTs = typeof item.last_failed_at === 'string' ? item.last_failed_at.trim() : ''
+    if (rawTs) {
+      const parsedMs = Date.parse(rawTs)
+      if (Number.isFinite(parsedMs) && twDateString(parsedMs) !== dateStr) {
+        continue
+      }
+    }
     const alertType = sanitizeAlertType(item.type)
     const severity = String(item.severity ?? 'warning').toUpperCase()
     const detail = scrubAlertMessage(item.message || item.error || 'proxy undelivered operational alert')

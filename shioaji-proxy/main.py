@@ -1069,10 +1069,11 @@ BAR_STORE_RESTORE_FROM_MINUTE = 9 * 60 + 1  # before 09:01 there is nothing of t
 
 
 def _bar_store_record_failure(kind: str, label: str, exc: Exception) -> None:
+    del label  # Never log stock symbols or object filenames carrying symbols (board#1041)
     with _bar_store_lock:
         bar_store_stats[f"{kind}_failures"] = int(bar_store_stats[f"{kind}_failures"]) + 1
-        bar_store_stats[f"last_{kind}_error"] = f"{type(exc).__name__}:{str(exc)[:120]}"
-    print(f"[BarStore] {kind} failed: {label} {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+        bar_store_stats[f"last_{kind}_error"] = type(exc).__name__
+    print(f"[BarStore] {kind} failed: error={type(exc).__name__}", flush=True)
 
 
 def _bar_store_owner_decision(text: str | None) -> str:
@@ -1195,7 +1196,7 @@ def persist_symbol_bars(symbol: str, timeout: float | None = None, guarded: bool
     except BarStorePreconditionFailed:
         with _bar_store_lock:
             bar_store_stats["superseded_skips"] = int(bar_store_stats["superseded_skips"]) + 1
-        print(f"[BarStore] skip: {name} owned by a newer instance", flush=True)
+        print("[BarStore] skip: object owned by a newer instance", flush=True)
         return False
     except _BarStoreRetryConflict:
         with _bar_store_lock:
@@ -2159,7 +2160,8 @@ def _schedule_watch_cap_alert() -> None:
         covered = _watch_cap_alert_pending
         info = dict(_watch_cap_alert_last)
     message = (
-        f"lot_type={info['lot_type']} watch_count={info['watch_count']}/{info['capacity']} "
+        f"lot_type={info['lot_type']} reason={info.get('reason', 'watch_capacity_exhausted')} "
+        f"watch_count={info['watch_count']}/{info['capacity']} "
         f"protected_holdings={info['protected_holdings_count']} "
         f"admitted_holding={int(bool(info.get('admitted_holding')))} events_since_last={covered}"
     )
@@ -2234,11 +2236,22 @@ def watch_orderbook_symbols(
                     if not victim_was_temp:
                         mark_bar_store_dirty(BAR_STORE_SYMBOLS_KEY)
                 else:
-                    # Every slot in watch_store is protected: emit alert; NEVER block protected holdings.
+                    # No evictable entry: distinguish "every slot protected" vs "single batch exceeded watch capacity".
                     _prune_protected_holdings_locked(now)
+                    unprotected_in_batch = sum(
+                        1
+                        for existing_sym in watch_store.keys()
+                        if existing_sym in clean and _protected_reason(existing_sym, lot_type, now=now) is None
+                    )
+                    exhausted_reason = (
+                        "batch_exceeds_watch_capacity"
+                        if unprotected_in_batch > 0
+                        else "all_watch_slots_protected"
+                    )
                     _watch_cap_alert_pending += 1
                     _watch_cap_alert_last = {
                         "lot_type": lot_type,
+                        "reason": exhausted_reason,
                         "watch_count": len(watch_store),
                         "capacity": capacity,
                         "protected_holdings_count": len(_protected_holdings),
@@ -2884,7 +2897,7 @@ def _dispatch_stop_breach(payload: dict) -> None:
             current = stop_breaches.get(str(payload.get("intent_key") or ""))
             if current:
                 current["webhook_error"] = str(exc)[:240]
-        print(f"[StopBreach] webhook failed intent={payload.get('intent_key')}: {exc}")
+        print(f"[StopBreach] webhook failed epoch={payload.get('session_epoch')} error={type(exc).__name__}")
 
 
 def _latch_stop_breach(symbol: str, tick: dict) -> dict | None:
@@ -2918,10 +2931,7 @@ def _latch_stop_breach(symbol: str, tick: dict) -> dict | None:
         "webhook_error": None,
     }
     stop_breaches[intent_key] = payload
-    print(
-        f"[StopBreach] latched {symbol} price={trigger_price} stop={stop_price} "
-        f"epoch={payload['session_epoch']} intent={intent_key}"
-    )
+    print(f"[StopBreach] latched epoch={payload['session_epoch']}")
     try:
         _stop_breach_dispatch_executor.submit(_dispatch_stop_breach, dict(payload))
     except Exception as exc:
@@ -3826,7 +3836,7 @@ def _execute_orderbook_recovery(symbol: str, reason: str, lot_type: str, failure
         if failures >= reconnect_after_consecutive_failures():
             print(
                 f"[Shioaji] Symbol refresh remains stale; keep session and retry symbol only: "
-                f"{lot_type}:{symbol} failures={failures} reason={reason}"
+                f"lot_type={lot_type} failures={failures} reason={reason}"
             )
         subscribe_symbol(symbol, force_bidask=True, lot_type=lot_type)
     except SubscriptionCapacityError as exc:

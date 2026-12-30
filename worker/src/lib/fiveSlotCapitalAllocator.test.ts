@@ -220,8 +220,8 @@ const baseConfig = {
     'canonical portfolio exposure cap must not be lifted by bullish context',
   )
   assert(
-    fiveSlotHoldingWeaknessScore({ symbol: 'WEAK', shares: 1000, avgCost: 100, lastPrice: 92, daysHeld: 8, tp1Hit: false }) > 35,
-    'weakness score should expose the same replacement evidence used by paper auto-swap',
+    fiveSlotHoldingWeaknessScore({ symbol: 'WEAK', shares: 1000, avgCost: 100, lastPrice: 92, daysHeld: 8, tp1Hit: false }) === 32,
+    'weakness score (without retired +20 tp1 constant) should equal lossScore(24) + staleScore(8) = 32',
   )
 }
 

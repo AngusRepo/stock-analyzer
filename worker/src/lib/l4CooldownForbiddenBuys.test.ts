@@ -148,13 +148,13 @@ test('Card #601: position.cooldownDays KV single owner falls back to legacy tabl
   try {
     const daysDefault = await withPaperExecutionScope(f.ports, () => setCooldown(f.env.KV, '2412', 'ModelRebalance'))
     assert.equal(daysDefault.result, 0)
-    assert.equal(await isOnCooldown(f.env.KV, '2412'), false)
+    assert.equal((await withPaperExecutionScope(f.ports, () => isOnCooldown(f.env.KV, '2412'))).result, false)
 
     const daysOverride = await withPaperExecutionScope(f.ports, () =>
       setCooldown(f.env.KV, '2412', 'ModelRebalance', { ModelRebalance: 2 }),
     )
     assert.equal(daysOverride.result, 2)
-    assert.equal(await isOnCooldown(f.env.KV, '2412'), true)
+    assert.equal((await withPaperExecutionScope(f.ports, () => isOnCooldown(f.env.KV, '2412'))).result, true)
   } finally { f.close() }
 
   // Invalid KV values fail validateTradingConfig and throw fail-closed in resolveCooldownDays.
@@ -177,7 +177,7 @@ test('Card #601: L4 rebalance / ehat_decay set 0 cooldown while HardStop populat
     ))).result
     assert.equal(rebOut.category, 'ModelRebalance')
     assert.equal(rebOut.cooldown_days, 0)
-    assert.equal(await isOnCooldown(f.env.KV, '2412'), false)
+    assert.equal((await withPaperExecutionScope(f.ports, () => isOnCooldown(f.env.KV, '2412'))).result, false)
 
     const decayOut = (await withPaperExecutionScope(f.ports, () => onPostExit(
       { env: f.env, today: '2026-09-14', soldSymbol: '2543', exitReason: 'swing_ehat_decay', exitAction: 'full_sell', accountId: 1 },
@@ -185,7 +185,7 @@ test('Card #601: L4 rebalance / ehat_decay set 0 cooldown while HardStop populat
     ))).result
     assert.equal(decayOut.category, 'EhatDecay')
     assert.equal(decayOut.cooldown_days, 0)
-    assert.equal(await isOnCooldown(f.env.KV, '2543'), false)
+    assert.equal((await withPaperExecutionScope(f.ports, () => isOnCooldown(f.env.KV, '2543'))).result, false)
 
     // 2) HardStop via onPostExit -> 5d cooldown, IS in captureL4AccountContext.forbidden_buys.
     const stopOut = (await withPaperExecutionScope(f.ports, () => onPostExit(
@@ -194,7 +194,7 @@ test('Card #601: L4 rebalance / ehat_decay set 0 cooldown while HardStop populat
     ))).result
     assert.equal(stopOut.category, 'HardStop')
     assert.equal(stopOut.cooldown_days, 5)
-    assert.equal(await isOnCooldown(f.env.KV, '2330'), true)
+    assert.equal((await withPaperExecutionScope(f.ports, () => isOnCooldown(f.env.KV, '2330'))).result, true)
 
     const account = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
     assert.ok(account.forbidden_buys.includes('2330'), `expected 2330 in forbidden_buys: ${JSON.stringify(account.forbidden_buys)}`)

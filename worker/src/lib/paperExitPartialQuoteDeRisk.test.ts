@@ -760,7 +760,8 @@ test('E.9 parity: all holdings with live quotes produce bit-for-bit identical pl
     assert.deepEqual(evalEod.substituteValuations, [])
     assert.deepEqual(evalEod.missingValuationSymbols, [])
     assert.equal(evalEod.effectivePortfolioRisk.valuationSubstitutes, undefined)
-    assert.equal(evalEod.effectivePortfolioRisk.evidenceNotes, undefined)
+    // No active L4 plan in this fixture: Card #1013 A.3 records that the weakness order was used.
+    assert.deepEqual(evalEod.effectivePortfolioRisk.evidenceNotes, ['derisk_ordering:weakness_fallback'])
 
     // Full pollIntradayStopLoss parity check
     const res = (await withPaperExecutionScope(s.f.ports, () => pollIntradayStopLoss(s.f.env, RED_RISK))).result
@@ -779,7 +780,7 @@ test('E.9 parity: all holdings with live quotes produce bit-for-bit identical pl
     const intradayAudit = s.audits().find((a) => a.trigger_event === 'intraday_exit')!
     const parsedState = JSON.parse(intradayAudit.risk_state_json)
     assert.equal(parsedState.valuationSubstitutes, undefined)
-    assert.equal(parsedState.evidenceNotes, undefined)
+    assert.deepEqual(parsedState.evidenceNotes, ['derisk_ordering:weakness_fallback'])
   } finally { s.f.close() }
 })
 

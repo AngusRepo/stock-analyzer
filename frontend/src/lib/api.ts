@@ -2072,15 +2072,8 @@ export interface AccountRiskStateResponse {
       set_at: string | null
       expires_at: string | null
       expires_date_tw: string | null
+      blocked_until_trading_date?: string | null
     }>
-  }
-  stop_day_freeze: {
-    status: 'ok' | 'error'
-    error: string | null
-    active: boolean
-    trigger_symbol: string | null
-    category: string | null
-    set_at: string | null
   }
 }
 

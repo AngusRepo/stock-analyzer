@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { applySwingDecay, assessSwingExit, closeSwingSession, swingDecayEvidence, swingDecayExitOpenMs, swingExitRules, SWING_DECAY_EXIT_POLICY,
+import { applySwingDecay, assessSwingExit, closeSwingSession, effectivePendingExitNotBeforeMs, swingDecayEvidence, swingDecayExitOpenMs, swingExitRules, SWING_DECAY_EXIT_POLICY,
   type SwingDecayEvidence, type SwingExitRules } from './paperSwingPolicy'
 import { readSwingState, writeSwingState } from './paperSwingLifecycle'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
@@ -22,6 +22,7 @@ export async function activatedPlan(env:Bindings,signalDate:string) {
 // Dates already alerted for invalid R33 exit rules, per isolate: polls rebuild the evaluator,
 // so this caps the alert at one row per date per isolate rather than one per poll.
 const rulesAlertedDates=new Set<string>()
+const maxHoldClockAlertedKeys=new Set<string>()
 
 /** One batch of daily prices per polling invocation; no LLM/optimizer calls. */
 export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_lifecycle_json?:unknown}[], date:string,
@@ -44,9 +45,19 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
       }
       return {action:'hold',reason}
     }
+    if(rules.maxHoldExitClockWarning) {
+      console.warn('[SwingExit] '+rules.maxHoldExitClockWarning)
+      const alertKey=`${date}:${rules.maxHoldExitClockWarning}`
+      if(!maxHoldClockAlertedKeys.has(alertKey)) {
+        maxHoldClockAlertedKeys.add(alertKey)
+        try {
+          await writeSystemLog(databaseForDataDomain(env,'ops'),'warn','swing-exit','Swing max-hold exit clock out of range; fell back to default',{warning:rules.maxHoldExitClockWarning,clock:rules.maxHoldExitClock,date})
+        } catch(logError) { console.warn('[SwingExit] clock fallback alert not written: '+String(logError)) }
+      }
+    }
     const nowMs=paperExecutionNow()
     // Price protection and already-durable exits survive missing daily data.
-    if(state.pendingExit && nowMs>=state.pendingExit.notBeforeMs)
+    if(state.pendingExit && nowMs>=effectivePendingExitNotBeforeMs(state.pendingExit,rules))
       return assessSwingExit(state,{date,nowMs,price,calendar:[]},rules)
     if(price<=state.entryPrice*rules.hardStopMultiplier) {
       const json=writeSwingState(pos.trade_lifecycle_json,{...state,pendingExit:{reason:'swing_hard_stop_8',notBeforeMs:nowMs}},rules)

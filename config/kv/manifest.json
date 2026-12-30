@@ -61,6 +61,27 @@
           "optuna": false,
           "note": "board#644 (#603 Phase 1-B): the Worker places the 13:20 second_waiting limit fill only when this is true (worker/src/lib/tradingConfig.ts l4SecondWaitingDeadlineFillEnabled; a non-boolean fails validation). No code default and not in DEFAULT_TRADING_CONFIG, so the merged config (Paper grant identity) only changes through the position link, which the release binds as a policy activation. Not in any Optuna search space."
         },
+        "exit.deRiskOpeningGraceMinutes": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[0, 60]",
+          "default": 0,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_DERISK_OPENING_GRACE_MINUTES",
+          "optuna": false,
+          "note": "board#1013 (12/28 SA): opening grace window in minutes from 09:00 TW during which lamp/exposure de-risk waits when any non-halted holding lacks today's live traded price (0 = disabled; never applies to P9 or individual hard stops; falls back to PR #991 partial-quote valuation once the window expires). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV field preserves Paper grant config identity. Validated by validateTradingConfig (int [0, 60]) and resolveDeRiskOpeningGraceMinutes. Not in any Optuna search space."
+        },
+        "exit.swingMaxHoldExitClock": {
+          "owner": "trading:config",
+          "type": "string",
+          "pattern": "^13:(0\\d|1\\d|2[0-4])$",
+          "range": "TW HH:MM in [13:00, 13:24] inclusive",
+          "default": "13:15",
+          "optional": true,
+          "default_owner": "worker/src/lib/paperSwingPolicy.ts:DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK",
+          "optuna": false,
+          "note": "board#1013 (§H): earliest TW continuous-session clock at which max-hold (swing_20_sessions) exits begin executing (13:25 closing-auction cutoff unchanged; deploy-day persisted pendingExit.notBeforeMs=13:24 is clamped forward to this clock). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV field preserves Paper grant config identity. Out-of-range or malformed values fall back to 13:15 with a warning/ops alert via resolveSwingMaxHoldExitClock without failing validateTradingConfig. Not in any Optuna search space."
+        },
         "l4Distribution.opb.market_proxy": {
           "owner": "trading:config",
           "type": "string",

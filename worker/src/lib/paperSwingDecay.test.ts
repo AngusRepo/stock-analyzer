@@ -22,13 +22,13 @@ const calendar = ['2026-10-02', '2026-10-05', '2026-10-06']
 test('exit rules: KV-owned stop and age in every mode, decay only under R33, no built-in fallback', () => {
   // Both modes read the KV values; only the decay flag follows operating_mode.
   assert.deepEqual(swingExitRules(orlConfig({ swingHardStopPct: -.5, swingMaxHoldSessions: 3 })),
-    { decay: false, hardStopPct: -.5, hardStopMultiplier: .5, maxHoldSessions: 3 })
+    { decay: false, hardStopPct: -.5, hardStopMultiplier: .5, maxHoldSessions: 3, maxHoldExitClock: '13:15' })
   assert.deepEqual(swingExitRules(r33Config({ swingHardStopPct: -.1, swingMaxHoldSessions: 15 })),
-    { decay: true, hardStopPct: -.1, hardStopMultiplier: .9, maxHoldSessions: 15 })
+    { decay: true, hardStopPct: -.1, hardStopMultiplier: .9, maxHoldSessions: 15, maxHoldExitClock: '13:15' })
   assert.deepEqual(swingExitRules({ exit: { swingHardStopPct: -.1, swingMaxHoldSessions: 15 } }),
-    { decay: false, hardStopPct: -.1, hardStopMultiplier: .9, maxHoldSessions: 15 })
+    { decay: false, hardStopPct: -.1, hardStopMultiplier: .9, maxHoldSessions: 15, maxHoldExitClock: '13:15' })
   // The pre-R33 ORL exit (-8% / 20 sessions) comes from KV values equal to the old built-in rules.
-  assert.deepEqual(orl, { decay: false, hardStopPct: -.08, hardStopMultiplier: .92, maxHoldSessions: 20 })
+  assert.deepEqual(orl, { decay: false, hardStopPct: -.08, hardStopMultiplier: .92, maxHoldSessions: 20, maxHoldExitClock: '13:15' })
   // Missing or invalid values fail closed the same way in every mode.
   for (const cfg of [{}, { l4Distribution: { operating_mode: R33 } }, { l4Distribution: { operating_mode: 'l4_mlp_v1' } }])
     assert.throws(() => swingExitRules(cfg), /swing_exit_rules_invalid:swingHardStopPct/)

@@ -1676,6 +1676,8 @@ class RunnerConfig:
                 "--receipt-output",
                 f"{remote_root}/work/execution_receipt.json",
             ]
+            if self.producer_runtime and str(self.producer_runtime).strip():
+                cmd.extend(["--producer-runtime", str(self.producer_runtime).strip()])
         if self.stage_list_path is not None and "--stage-list" not in cmd:
             cmd.extend(["--stage-list", f"{remote_root}/work/stage_list.json"])
         return tuple(cmd)
@@ -2334,10 +2336,13 @@ class GcsHeartbeatWriter:
         *,
         now_fn: Callable[[], datetime] | None = None,
         extra_secrets: tuple[str, ...] = (),
+        path_prefix: str | None = None,
     ) -> None:
         self.bucket = bucket
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.extra_secrets = extra_secrets
+        clean_prefix = str(path_prefix or "").strip().strip("/")
+        self.path_prefix = clean_prefix or None
         self.history: list[dict[str, Any]] = []
 
     def write(
@@ -2351,7 +2356,8 @@ class GcsHeartbeatWriter:
         cu_used: float | None = None,
         detail: str | None = None,
     ) -> dict[str, Any]:
-        path = external_heartbeat_gcs_path(cohort_id)
+        rel_path = external_heartbeat_gcs_path(cohort_id)
+        path = f"{self.path_prefix}/{rel_path}" if self.path_prefix else rel_path
         now_iso = self.now_fn().astimezone(timezone.utc).isoformat()
         payload: dict[str, Any] = {
             "schema_version": EXTERNAL_HEARTBEAT_SCHEMA_VERSION,

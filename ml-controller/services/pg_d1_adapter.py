@@ -214,7 +214,23 @@ class PgSqlRegistry:
                 continue
             norm_domain = entry.domain.strip().lower()
             self._exact[(norm_domain, entry.d1_sql)] = entry
-            self._exact_pg[(norm_domain, pg_sql)] = entry
+            pg_key = (norm_domain, pg_sql)
+            existing_pg = self._exact_pg.get(pg_key)
+            if existing_pg is None:
+                self._exact_pg[pg_key] = entry
+            else:
+                # Fail-closed union: never let a later entry overwrite an advisory lock or write direction.
+                merged_locks = tuple(dict.fromkeys((*existing_pg.locks, *entry.locks)))
+                merged_dir = "write" if (existing_pg.direction == "write" or entry.direction == "write") else "read"
+                self._exact_pg[pg_key] = PgSqlRegistryEntry(
+                    d1_sql=existing_pg.d1_sql,
+                    pg_sql=pg_sql,
+                    domain=norm_domain,
+                    direction=merged_dir,
+                    locks=merged_locks,
+                    param_map=existing_pg.param_map,
+                    returns_id=existing_pg.returns_id or entry.returns_id,
+                )
         for tpl in dynamic_templates:
             key = (tpl.domain.strip().lower(), normalize_dynamic_sql_pattern(tpl.pattern))
             self._dynamic.setdefault(key, []).append(tpl)

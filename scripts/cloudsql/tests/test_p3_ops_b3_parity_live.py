@@ -1334,7 +1334,7 @@ function loadTs(filePath, extraCtx) {{
   assert.deepEqual(JSON.parse(JSON.stringify(recOut)), {{ run_id: {json.dumps(rec_pg_row[0])}, is_canonical_head: true }});
 
   // C. retentionLearningDrainGates.ts: loadPolicyDrainGates() consuming real PG table-check & gate rows
-  const gateMod = loadTs({json.dumps(str((REPO_ROOT / "worker/src/lib/retentionLearningDrainGates.ts").resolve()))}, {{}});
+  const gateMod = loadTs({json.dumps(str((REPO_ROOT / "worker/src/lib/retentionLearningDrainGates.ts").resolve()))}, {{ pgExecutorForDatabase: () => null }});
   const gateDb = {{
     prepare: (sql) => ({{
       bind: () => ({{

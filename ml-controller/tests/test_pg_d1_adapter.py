@@ -713,7 +713,7 @@ def test_generated_registry_is_active_and_resolves_every_statement() -> None:
     assert len(registry._exact) == len(payload["static"])  # base-class index is filled too (PR #980 needs it)
     for entry in payload["static"]:
         params = (None,) * entry["expected_params"]
-        if "advisory" in (entry.get("lock") or ""):
+        if (entry.get("lock") or "single_row").strip().lower() != "single_row":
             with pytest.raises(PgExecutionError, match="pg_lock_required"):
                 registry.resolve(entry["domain"], entry["d1_sql"], params)
         else:

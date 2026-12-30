@@ -228,10 +228,17 @@ def _apply_sv_compat_migrations(pg_conn: Any) -> None:
     migs = sorted(mig_dir.glob("*.sql"))
     assert any(p.name.startswith("0001_") for p in migs), "Missing sv_compat 0001 migration"
     assert any(p.name.startswith("0002_") for p in migs), "Missing sv_compat 0002 json_patch migration"
-    with pg_conn.cursor() as cur:
-        for p in migs:
-            cur.execute(p.read_text(encoding="utf-8"))
     pg_conn.commit()
+    for p in migs:
+        text = p.read_text(encoding="utf-8")
+        pg_conn.autocommit = "pg-migrate: tx=off" in text  # CREATE INDEX CONCURRENTLY refuses a transaction block
+        try:
+            with pg_conn.cursor() as cur:
+                cur.execute(text)
+            if not pg_conn.autocommit:
+                pg_conn.commit()
+        finally:
+            pg_conn.autocommit = False
 
 
 def _dual_insert(

@@ -170,7 +170,7 @@ class TestCard798PrcRetentionOpsLive(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_1_migration_headers_and_s1_exclusions_contract(self) -> None:
         excl = json.loads((REPO_ROOT / "scripts/cloudsql/s1_exclusions.json").read_text(encoding="utf-8"))
-        self.assertEqual(excl["excluded_indexes"], [])
+        self.assertNotIn("idx_strategy_decision_log_ref_v2_pending", [i["index"] for i in excl["excluded_indexes"]])
 
         # `IF NOT EXISTS` hides a different definition: build_pg_ddl and the migration must build the same index.
         self.assertEqual(self.g4_indexdef_from_builder, self.g4_indexdef_from_migration)

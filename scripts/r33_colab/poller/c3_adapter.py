@@ -106,6 +106,24 @@ class RunnerLockProbeError(RuntimeError):
     """Fail-closed error raised when probing C3's exclusive runner lock fails (e.g. EACCES/ELOOP)."""
 
 
+class ConfirmedWorkerNotStartedError(RuntimeError):
+    """Raised when detached worker spawn is positively confirmed to have failed before any OS process started."""
+
+
+@dataclass(frozen=True)
+class PreparedC3Session:
+    """Pre-launch session files written before committing grant consumption (Card #1042 SA Ruling #2 & #3)."""
+
+    session_id: str
+    run_key: str
+    session_dir: Path
+    job_spec_path: Path
+    status_path: Path
+    receipt_path: Path
+    log_path: Path
+    initial_status: dict[str, Any]
+
+
 def cleanup_run_stage_inputs(runs_root: Path, run_key: str) -> bool:
     """Best-effort cleanup of large ``<runs_root>/<run_key>/stage/inputs`` cache after run settlement.
 
@@ -1886,15 +1904,14 @@ class DetachedC3RunnerAdapter:
             "created_at": _utc_now_iso(self._now_fn),
         }
 
-    def start_session(
+    def prepare_session(
         self,
         request: ExternalRequest,
         grant: AuthorizationGrant,
         *,
         stage_manifest_path: Path | None = None,
-    ) -> RunnerSessionResult:
-        from .poller import RunnerSessionResult
-
+    ) -> PreparedC3Session:
+        """Write all fallible session files (job_spec, initial `starting` status with session_id, receipt) BEFORE spawn."""
         session_id = build_c3_session_name(request, grant)
         runs_root = Path(self._config.runs_root)
         runs_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1927,6 +1944,7 @@ class DetachedC3RunnerAdapter:
 
         job_spec_path = self._job_spec_path(request.run_key, session_id)
         status_path = self._status_path(request.run_key, session_id)
+        receipt_path = self._receipt_path(request.run_key, session_id)
         log_path = self._worker_log_path(request.run_key, session_id)
 
         job_spec = self._build_job_spec(
@@ -1947,8 +1965,9 @@ class DetachedC3RunnerAdapter:
             "run_key": request.run_key,
             "cohort_id": request.cohort_id,
             "request_kind": request.request_kind,
-            "status": "running",
+            "status": "starting",
             "c3_status": "starting",
+            "possibly_started": True,
             "pid": None,
             "pid_started_at": None,
             "worker_heartbeat_at": now_iso,
@@ -1960,7 +1979,7 @@ class DetachedC3RunnerAdapter:
         }
         atomic_write_json_0600(status_path, initial_status)
         atomic_write_json_0600(
-            self._receipt_path(request.run_key, session_id),
+            receipt_path,
             {
                 "schema_version": ADAPTER_RECEIPT_SCHEMA_VERSION,
                 "boot_backend": job_spec["boot_backend"],
@@ -1971,43 +1990,124 @@ class DetachedC3RunnerAdapter:
                 "cohort_id": request.cohort_id,
                 "request_kind": request.request_kind,
                 "request_sha256": request.request_sha256,
-                "status": "running",
+                "status": "starting",
                 "c3_status": "starting",
+                "possibly_started": True,
                 "updated_at": now_iso,
             },
         )
+        return PreparedC3Session(
+            session_id=session_id,
+            run_key=request.run_key,
+            session_dir=session_dir,
+            job_spec_path=job_spec_path,
+            status_path=status_path,
+            receipt_path=receipt_path,
+            log_path=log_path,
+            initial_status=initial_status,
+        )
+
+    def spawn_prepared_session(
+        self,
+        prepared: PreparedC3Session,
+        *,
+        on_pid_obtained: Callable[[int | None, str | None], None] | None = None,
+    ) -> RunnerSessionResult:
+        """Spawn detached worker for a prepared session, recording PID immediately upon obtaining it."""
+        from .poller import RunnerSessionResult
 
         try:
-            proc = self._spawn_worker_process(job_spec_path=job_spec_path, log_path=log_path)
-        except Exception as exc:
+            proc = self._spawn_worker_process(
+                job_spec_path=prepared.job_spec_path,
+                log_path=prepared.log_path,
+            )
+        except (OSError, ValueError, ConfirmedWorkerNotStartedError) as exc:
             safe_err = redact_sensitive_text(str(exc), bucket_names=self._bucket_names)
-            failed_status = dict(initial_status)
+            failed_status = dict(prepared.initial_status)
             failed_status["status"] = "failed"
             failed_status["c3_status"] = "spawn_failed"
+            failed_status["possibly_started"] = False
             failed_status["detail"] = f"detached_worker_spawn_failed:{type(exc).__name__}:{safe_err}"
             failed_status["updated_at"] = _utc_now_iso(self._now_fn)
-            atomic_write_json_0600(status_path, failed_status)
-            raise RuntimeError(failed_status["detail"]) from None
+            try:
+                atomic_write_json_0600(prepared.status_path, failed_status)
+            except OSError:
+                pass
+            raise ConfirmedWorkerNotStartedError(failed_status["detail"]) from None
+        except Exception as exc:
+            if getattr(exc, "confirmed_not_started", False) is True:
+                safe_err = redact_sensitive_text(str(exc), bucket_names=self._bucket_names)
+                failed_status = dict(prepared.initial_status)
+                failed_status["status"] = "failed"
+                failed_status["c3_status"] = "spawn_failed"
+                failed_status["possibly_started"] = False
+                failed_status["detail"] = f"detached_worker_spawn_failed:{type(exc).__name__}:{safe_err}"
+                failed_status["updated_at"] = _utc_now_iso(self._now_fn)
+                try:
+                    atomic_write_json_0600(prepared.status_path, failed_status)
+                except OSError:
+                    pass
+                raise ConfirmedWorkerNotStartedError(failed_status["detail"]) from None
+            # Uncertain spawn outcome: NEVER overwrite status.json to `failed`!
+            raise
 
+        # Record child PID IMMEDIATELY upon obtaining it, BEFORE any other file writes (SA Ruling #3).
         pid = getattr(proc, "pid", None)
         pid_int = int(pid) if pid is not None else None
+        if callable(on_pid_obtained):
+            on_pid_obtained(pid_int, None)
         pid_started_at = self._pid_start_time(pid_int) if pid_int is not None else None
+        if callable(on_pid_obtained):
+            on_pid_obtained(pid_int, pid_started_at)
+
+        # Best-effort lightweight pidfile so supervise/status can find PID even if status.json write fails.
+        if pid_int is not None and pid_int > 0:
+            pidfile_path = prepared.status_path.with_name("worker.pid")
+            try:
+                atomic_write_json_0600(
+                    pidfile_path,
+                    {
+                        "session_id": prepared.session_id,
+                        "pid": pid_int,
+                        "pid_started_at": pid_started_at,
+                        "updated_at": _utc_now_iso(self._now_fn),
+                    },
+                )
+            except OSError:
+                pass
+
         started_iso = _utc_now_iso(self._now_fn)
-        started_status = dict(initial_status)
+        started_status = dict(prepared.initial_status)
+        started_status["status"] = "running"
+        started_status["c3_status"] = "running"
+        started_status["possibly_started"] = True
         started_status["pid"] = pid_int
         started_status["pid_started_at"] = pid_started_at
         started_status["worker_heartbeat_at"] = started_iso
-        started_status["c3_status"] = "running"
         started_status["detail"] = "detached_c3_worker_started"
         started_status["updated_at"] = started_iso
-        atomic_write_json_0600(status_path, started_status)
+        atomic_write_json_0600(prepared.status_path, started_status)
 
         return RunnerSessionResult(
-            session_id=session_id,
+            session_id=prepared.session_id,
             status="running",
             detail="detached_c3_worker_started",
             cu_used=None,
         )
+
+    def start_session(
+        self,
+        request: ExternalRequest,
+        grant: AuthorizationGrant,
+        *,
+        stage_manifest_path: Path | None = None,
+    ) -> RunnerSessionResult:
+        prepared = self.prepare_session(
+            request,
+            grant,
+            stage_manifest_path=stage_manifest_path,
+        )
+        return self.spawn_prepared_session(prepared)
 
     def _read_status_file(self, status_path: Path) -> dict[str, Any] | None:
         try:
@@ -2022,7 +2122,27 @@ class DetachedC3RunnerAdapter:
             raise
         except Exception:
             return None
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        if data.get("pid") is None:
+            pidfile_path = status_path.with_name("worker.pid")
+            if pidfile_path.is_file():
+                try:
+                    pdoc = read_verified_private_json(
+                        pidfile_path,
+                        expected_mode=0o600,
+                        label="adapter_worker_pidfile",
+                    )
+                    if isinstance(pdoc, Mapping):
+                        wpid = pdoc.get("pid")
+                        if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
+                            data = dict(data)
+                            data["pid"] = wpid
+                            if pdoc.get("pid_started_at") and not data.get("pid_started_at"):
+                                data["pid_started_at"] = pdoc.get("pid_started_at")
+                except Exception:
+                    pass
+        return data
 
     def _try_spawn_reconnect_worker(
         self,

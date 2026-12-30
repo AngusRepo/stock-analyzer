@@ -1161,7 +1161,8 @@ def test_r3_s4_ctrl_c_keyboard_interrupt_and_sigint_after_grant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Suggestion 4: Ctrl-C (KeyboardInterrupt / SIGINT) after grant: before worker -> failed; after worker -> running_without_supervisor."""
-    # Subcase A: KeyboardInterrupt BEFORE worker started -> failed state + failed heartbeat + Discord!
+    # Subcase A: KeyboardInterrupt AT spawn boundary (uncertain outcome, SA Ruling #3) ->
+    # MUST treat as running_without_supervisor (NEVER failed/啟動失敗), preserve session_id & grant consumed!
     env_a = _make_base_env(tmp_path / "a", monkeypatch=monkeypatch)
     cfg_a: MonthlyDirectConfig = env_a["config"]
     bucket_a: FakeGcsBucket = env_a["bucket"]
@@ -1185,11 +1186,11 @@ def test_r3_s4_ctrl_c_keyboard_interrupt_and_sigint_after_grant(
     )
     discord_a = FakeDiscord()
 
-    class CtrlCBeforeWorkerAdapter:
+    class CtrlCAtSpawnAdapter:
         def start_session(self, request: ExternalRequest, grant: Any, **kw: Any) -> Any:
             raise KeyboardInterrupt("user_ctrl_c")
 
-    with pytest.raises(MonthlyDirectError, match="start_interrupted_after_grant"):
+    with pytest.raises(MonthlyDirectError, match="running_without_supervisor"):
         run_start(
             cfg_a,
             gcs_store=store_a,
@@ -1201,15 +1202,17 @@ def test_r3_s4_ctrl_c_keyboard_interrupt_and_sigint_after_grant(
             adc_checker=_ok_adc,
             colab_auth_checker=_ok_colab,
             verify_pkgs_checker=_ok_pkgs,
-            adapter_factory=lambda *a, **kw: CtrlCBeforeWorkerAdapter(),
+            adapter_factory=lambda *a, **kw: CtrlCAtSpawnAdapter(),
             supervisor_spawner=lambda *a, **kw: (None, None),
             discord_notifier=discord_a,
         )
     st_a = read_monthly_state(run_dir_for(cfg_a.runs_root, rk_a))
-    assert st_a is not None and st_a["phase"] == "failed"
+    assert st_a is not None and st_a["phase"] == "running_without_supervisor"
+    assert st_a.get("active_session_id")
     hb_a = store_a.read_json(f"walk_forward/oof_cohorts/{cohort_a}/external_heartbeat.json")
-    assert hb_a is not None and hb_a["stage"] == "oof_failed"
-    assert any("啟動失敗" in m for m in discord_a.messages)
+    assert hb_a is not None and hb_a["stage"] == "oof_authorized"
+    assert any("Colab 仍在執行中" in m for m in discord_a.messages)
+    assert not any("啟動失敗" in m for m in discord_a.messages)
 
     # Subcase B: Real SIGINT AFTER worker started -> running_without_supervisor (NOT failed), heartbeat preserved!
     env_b = _make_base_env(tmp_path / "b", monkeypatch=monkeypatch)

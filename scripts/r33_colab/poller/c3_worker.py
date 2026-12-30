@@ -418,6 +418,20 @@ def execute_job_spec(
         raw_max_rt = spec.get("public_api_max_runtime_s")
         max_runtime_s = int(raw_max_rt) if raw_max_rt is not None else None
         status_path = Path(spec["status_path"])
+        # SA Ruling #3: Worker immediately writes back its own PID to worker.pid upon startup
+        # so parent/supervise/status can discover the live worker even if parent was interrupted right after spawn.
+        try:
+            atomic_write_json_0600(
+                status_path.with_name("worker.pid"),
+                {
+                    "session_id": session_id,
+                    "pid": pid,
+                    "pid_started_at": pid_started_at,
+                    "updated_at": _utc_now_iso(),
+                },
+            )
+        except OSError:
+            pass
         receipt_path = (
             Path(spec["receipt_path"])
             if spec.get("receipt_path")

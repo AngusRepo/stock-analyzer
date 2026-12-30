@@ -11,6 +11,7 @@ Contract:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 from typing import Any, Callable, Iterable
 
 from scripts.r33_colab.poller.poller import EXTERNAL_HEARTBEAT_SCHEMA_VERSION
@@ -206,20 +207,43 @@ class MonthlyHeartbeatClient:
         authorized_at: str,
         shadow_prefix: str | None = None,
         detail: str = "authorized_before_boot",
+        max_attempts: int = 3,
+        retry_backoff_s: float = 0.05,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> tuple[str | None, dict[str, Any] | None]:
-        """C1: Write authorized_at (UTC, tz-aware) and verify readback BEFORE VM boot."""
+        """C1 + CR r3 Must-Fix 1: Write authorized_at (UTC, tz-aware) and verify readback BEFORE VM boot.
+
+        Retries transient GCS write/readback errors (e.g. 503, temporary readback-missing) up to
+        `max_attempts` times, while failing immediately on deterministic validation/isolation/mismatch errors.
+        """
         if not authorized_at or not str(authorized_at).strip():
             raise MonthlyDirectError(
                 "authorized_at_required",
                 "authorized_at is mandatory before VM boot",
             )
-        return self.write_heartbeat(
-            cohort_id=cohort_id,
-            target=target,
-            stage=f"{request_kind}_authorized",
-            run_key=run_key,
-            authorized_at=authorized_at,
-            detail=detail,
-            shadow_prefix=shadow_prefix,
-            verify_readback=True,
-        )
+        attempts_limit = max(1, int(max_attempts))
+        backoff_base = max(0.0, float(retry_backoff_s))
+        for attempt in range(1, attempts_limit + 1):
+            try:
+                return self.write_heartbeat(
+                    cohort_id=cohort_id,
+                    target=target,
+                    stage=f"{request_kind}_authorized",
+                    run_key=run_key,
+                    authorized_at=authorized_at,
+                    detail=detail,
+                    shadow_prefix=shadow_prefix,
+                    verify_readback=True,
+                )
+            except MonthlyDirectError as exc:
+                if exc.code == "heartbeat_readback_missing" and attempt < attempts_limit:
+                    if backoff_base > 0:
+                        sleep_fn(backoff_base * attempt)
+                    continue
+                raise
+            except Exception:
+                if attempt >= attempts_limit:
+                    raise
+                if backoff_base > 0:
+                    sleep_fn(backoff_base * attempt)
+        raise MonthlyDirectError("heartbeat_write_failed", "Exhausted authorized heartbeat attempts")

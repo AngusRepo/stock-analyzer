@@ -22,6 +22,8 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
+import tempfile
 from typing import Any, Mapping
 
 from scripts.r33_colab.poller.auth_store import AuthorizationGrant, derive_run_key
@@ -424,7 +426,20 @@ def load_and_validate_authorization(
 
 
 class ConsumedGrantStore:
-    """Global atomic O_EXCL consumed-grant ledger keyed by (grant_id, content_sha256, grant_tail10, answer_fingerprint)."""
+    """Global atomic O_EXCL two-phase (`reserved` -> `consumed`) grant ledger.
+
+    Keyed by (grant_id, content_sha256, grant_tail10, answer_fingerprint):
+    - Phase 1 (`reserve_once`): atomically creates all 4 markers via `O_CREAT | O_EXCL` (0600)
+      with `state="reserved"` and a unique `reservation_token`. Blocks concurrent callers.
+    - Pre-launch rollback (`release_reservation`): removes ONLY markers matching `reservation_token`
+      and `state="reserved"`. NEVER removes `consumed`, unknown, or foreign markers.
+    - Phase 2 (`commit_consumed`): atomically transitions all 4 markers from `reserved` -> `consumed`
+      immediately before spawning the worker process.
+    - Confirmed-not-spawned rollback (`release_confirmed_unstarted_grant`): removes markers ONLY
+      when `reservation_token` matches AND caller positively confirmed no worker process was started.
+    - Fail-closed rule (SA Ruling #2): any marker in `consumed`, unreadable, corrupt, symlink, or
+      unknown state permanently blocks reuse.
+    """
 
     def __init__(self, store_dir: Path) -> None:
         self.store_dir = Path(store_dir)
@@ -439,52 +454,125 @@ class ConsumedGrantStore:
             "answer_fingerprint": self.store_dir / f"answer_{answer_fp}.json",
         }
 
-    def check_not_consumed(self, auth: MonthlyAuthorization) -> None:
-        """Read-only check that grant_id, content_sha256, and grant_tail10 have never been used."""
-        markers = self._marker_paths(auth)
-        for kind, marker_path in markers.items():
-            if marker_path.exists() or marker_path.is_symlink():
-                raise GrantAlreadyConsumedError(
-                    f"authorization_grant_already_consumed:{kind}",
-                    f"Authorization grant already consumed ({kind}); obtain a new authorization file",
-                    details={"collision_key": kind, "grant_id": auth.grant_id},
-                )
+    @staticmethod
+    def _atomic_replace_0600(path: Path, payload_bytes: bytes) -> None:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".r33_grant_",
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            os.chmod(path, 0o600)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
 
-    def consume_once(
+    @staticmethod
+    def _read_marker_doc(path: Path) -> dict[str, Any] | None:
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def _build_marker_payload(
         self,
         auth: MonthlyAuthorization,
         *,
-        consumed_at_utc: datetime | None = None,
+        state: str,
+        now_iso: str,
+        reservation_token: str | None = None,
+        reserved_at: str | None = None,
+    ) -> bytes:
+        doc: dict[str, Any] = {
+            "state": state,
+            "grant_id": auth.grant_id,
+            "grant_tail10": auth.grant_tail10,
+            "content_sha256": auth.content_sha256,
+            "answer_fingerprint": auth.answer_fingerprint or compute_answer_fingerprint(auth.answered_at_dt, auth.answer),
+            "request_sha256": auth.request_sha256,
+            "run_key": auth.run_key,
+            "cohort_id": auth.cohort_id,
+            "kind": auth.kind,
+            "mode": auth.mode,
+            "target": auth.target,
+            "recorded_by": auth.recorded_by,
+            "authorization_source": auth.authorization_source,
+        }
+        if reservation_token is not None:
+            doc["reservation_token"] = reservation_token
+        if state == "reserved":
+            doc["reserved_at"] = reserved_at or now_iso
+        else:
+            if reserved_at is not None:
+                doc["reserved_at"] = reserved_at
+            doc["consumed_at"] = now_iso
+        return (json.dumps(doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+    def inspect_grant_state(self, auth: MonthlyAuthorization) -> str:
+        """Inspect current grant marker state: 'unused', 'reserved', 'consumed', or 'uncertain'."""
+        markers = self._marker_paths(auth)
+        existing = [p for p in markers.values() if p.exists() or p.is_symlink()]
+        if not existing:
+            return "unused"
+        if len(existing) != len(markers):
+            return "uncertain"
+        states: set[str] = set()
+        for p in existing:
+            doc = self._read_marker_doc(p)
+            if doc is None:
+                return "uncertain"
+            st = str(doc.get("state") or "consumed").strip().lower()
+            if st not in {"reserved", "consumed"}:
+                return "uncertain"
+            states.add(st)
+        if states == {"reserved"}:
+            return "reserved"
+        if states == {"consumed"}:
+            return "consumed"
+        return "uncertain"
+
+    def check_not_consumed(self, auth: MonthlyAuthorization) -> None:
+        """Read-only check that grant_id, content_sha256, grant_tail10, and answer_fingerprint are unused."""
+        markers = self._marker_paths(auth)
+        for kind, marker_path in markers.items():
+            if marker_path.exists() or marker_path.is_symlink():
+                doc = self._read_marker_doc(marker_path)
+                raw_state = str(doc.get("state") or "consumed").strip().lower() if isinstance(doc, dict) else "uncertain"
+                if raw_state == "reserved":
+                    raise GrantAlreadyConsumedError(
+                        f"authorization_grant_already_reserved:{kind}",
+                        f"Authorization grant is currently reserved by an active launch ({kind})",
+                        details={"collision_key": kind, "grant_id": auth.grant_id, "state": "reserved"},
+                    )
+                raise GrantAlreadyConsumedError(
+                    f"authorization_grant_already_consumed:{kind}",
+                    f"Authorization grant already consumed ({kind}); obtain a new authorization file",
+                    details={"collision_key": kind, "grant_id": auth.grant_id, "state": raw_state},
+                )
+
+    def _create_markers_excl(
+        self,
+        auth: MonthlyAuthorization,
+        *,
+        payload_bytes: bytes,
     ) -> dict[str, Path]:
-        """Atomically mark grant as consumed via O_CREAT | O_EXCL (0600) across all 3 keys."""
         self.store_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             if self.store_dir.stat().st_uid == os.geteuid():
                 os.chmod(self.store_dir, 0o700)
         except OSError:
             pass
-
-        now_iso = (consumed_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
-        payload = json.dumps(
-            {
-                "grant_id": auth.grant_id,
-                "grant_tail10": auth.grant_tail10,
-                "content_sha256": auth.content_sha256,
-                "answer_fingerprint": auth.answer_fingerprint or compute_answer_fingerprint(auth.answered_at_dt, auth.answer),
-                "request_sha256": auth.request_sha256,
-                "run_key": auth.run_key,
-                "cohort_id": auth.cohort_id,
-                "kind": auth.kind,
-                "mode": auth.mode,
-                "target": auth.target,
-                "recorded_by": auth.recorded_by,
-                "authorization_source": auth.authorization_source,
-                "consumed_at": now_iso,
-            },
-            sort_keys=True,
-            indent=2,
-        ) + "\n"
-        payload_bytes = payload.encode("utf-8")
 
         markers = self._marker_paths(auth)
         created: list[Path] = []
@@ -531,3 +619,160 @@ class ConsumedGrantStore:
                     pass
             raise
         return markers
+
+    def reserve_once(
+        self,
+        auth: MonthlyAuthorization,
+        *,
+        reserved_at_utc: datetime | None = None,
+    ) -> str:
+        """Phase 1 (SA Ruling #2): Atomically reserve grant via O_CREAT | O_EXCL (`state='reserved'`).
+
+        Serializes concurrent callers (8-thread race yields at most 1 winner) while allowing
+        clean rollback if pre-launch preparation fails before `commit_consumed`.
+        """
+        now_iso = (reserved_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        token = secrets.token_hex(16)
+        payload_bytes = self._build_marker_payload(
+            auth,
+            state="reserved",
+            now_iso=now_iso,
+            reservation_token=token,
+            reserved_at=now_iso,
+        )
+        self._create_markers_excl(auth, payload_bytes=payload_bytes)
+        return token
+
+    def commit_consumed(
+        self,
+        auth: MonthlyAuthorization,
+        *,
+        reservation_token: str,
+        consumed_at_utc: datetime | None = None,
+    ) -> dict[str, Path]:
+        """Phase 2 (SA Ruling #2): Atomically transition reserved markers to permanent `state='consumed'`."""
+        if not reservation_token or not str(reservation_token).strip():
+            raise AuthorizationValidationError(
+                "grant_reservation_token_missing",
+                "Cannot commit grant consumption without a valid reservation_token",
+            )
+        markers = self._marker_paths(auth)
+        reserved_at: str | None = None
+        for kind, marker_path in markers.items():
+            doc = self._read_marker_doc(marker_path)
+            if doc is None:
+                raise AuthorizationValidationError(
+                    f"grant_reservation_unreadable:{kind}",
+                    f"Reserved grant marker missing or unreadable ({kind}); refusing launch (fail-closed)",
+                )
+            if str(doc.get("state") or "").strip().lower() != "reserved":
+                raise GrantAlreadyConsumedError(
+                    f"authorization_grant_already_consumed:{kind}",
+                    f"Authorization grant is not in reserved state ({kind})",
+                    details={"collision_key": kind, "grant_id": auth.grant_id},
+                )
+            if str(doc.get("reservation_token") or "") != reservation_token:
+                raise GrantAlreadyConsumedError(
+                    f"authorization_grant_reservation_mismatch:{kind}",
+                    f"Authorization grant reservation token mismatch ({kind})",
+                    details={"collision_key": kind, "grant_id": auth.grant_id},
+                )
+            if reserved_at is None and isinstance(doc.get("reserved_at"), str):
+                reserved_at = doc["reserved_at"]
+
+        now_iso = (consumed_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        payload_bytes = self._build_marker_payload(
+            auth,
+            state="consumed",
+            now_iso=now_iso,
+            reservation_token=reservation_token,
+            reserved_at=reserved_at,
+        )
+        for kind, marker_path in markers.items():
+            try:
+                self._atomic_replace_0600(marker_path, payload_bytes)
+            except Exception as exc:
+                raise AuthorizationValidationError(
+                    f"grant_commit_consumed_failed:{kind}",
+                    f"Failed to commit grant marker to consumed ({kind}): {type(exc).__name__}:{exc}",
+                ) from None
+        return markers
+
+    def release_reservation(
+        self,
+        auth: MonthlyAuthorization,
+        *,
+        reservation_token: str,
+    ) -> bool:
+        """Release a Phase-1 `reserved` grant on pre-launch failure. NEVER releases `consumed` or uncertain markers."""
+        if not reservation_token or not str(reservation_token).strip():
+            return False
+        markers = self._marker_paths(auth)
+        docs: dict[str, dict[str, Any]] = {}
+        for kind, marker_path in markers.items():
+            if not marker_path.exists() and not marker_path.is_symlink():
+                continue
+            doc = self._read_marker_doc(marker_path)
+            if doc is None:
+                return False
+            if str(doc.get("state") or "").strip().lower() != "reserved":
+                return False
+            if str(doc.get("reservation_token") or "") != reservation_token:
+                return False
+            docs[kind] = doc
+        if not docs:
+            return False
+        for marker_path in markers.values():
+            try:
+                marker_path.unlink(missing_ok=True)
+            except OSError:
+                return False
+        return True
+
+    def release_confirmed_unstarted_grant(
+        self,
+        auth: MonthlyAuthorization,
+        *,
+        reservation_token: str,
+    ) -> bool:
+        """Release grant ONLY when caller positively confirmed zero OS worker process was spawned (CR r3 Must-Fix 1).
+
+        Requires exact `reservation_token` match across all existing markers; never removes
+        foreign, unreadable, or corrupt markers.
+        """
+        if not reservation_token or not str(reservation_token).strip():
+            return False
+        markers = self._marker_paths(auth)
+        matched = False
+        for marker_path in markers.values():
+            if not marker_path.exists() and not marker_path.is_symlink():
+                continue
+            doc = self._read_marker_doc(marker_path)
+            if doc is None:
+                return False
+            if str(doc.get("reservation_token") or "") != reservation_token:
+                return False
+            matched = True
+        if not matched:
+            return False
+        for marker_path in markers.values():
+            try:
+                marker_path.unlink(missing_ok=True)
+            except OSError:
+                return False
+        return True
+
+    def consume_once(
+        self,
+        auth: MonthlyAuthorization,
+        *,
+        consumed_at_utc: datetime | None = None,
+    ) -> dict[str, Path]:
+        """Atomically mark grant as consumed via O_CREAT | O_EXCL (0600) across all 4 keys."""
+        now_iso = (consumed_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        payload_bytes = self._build_marker_payload(
+            auth,
+            state="consumed",
+            now_iso=now_iso,
+        )
+        return self._create_markers_excl(auth, payload_bytes=payload_bytes)

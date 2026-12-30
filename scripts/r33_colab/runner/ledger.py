@@ -456,8 +456,45 @@ def validate_and_scan_sibling_runs_roots(
                         f"sibling_session_state_missing:{state_file}"
                         ":run_json_present_without_session_state"
                         ":inspect_and_archive_or_remove_aborted_preboot_dir_if_no_vm_was_created"
+                        " (偵測到已有 run.json 但缺 session_state.json；請先確認 colab sessions 沒有殘留 VM，"
+                        "再封存或移除此未開機資料夾後重試)"
                     )
-                raise SiblingRunsRootError(f"sibling_session_state_missing:{state_file}")
+                evidence_hits: list[str] = []
+                for ev_name in (
+                    "monthly_direct_state.json",
+                    "poller_sessions",
+                    "cu_ledger.jsonl",
+                    "vm_sha256_manifest.json",
+                    "outbox",
+                ):
+                    p_ev = child / ev_name
+                    if p_ev.exists() or p_ev.is_symlink():
+                        evidence_hits.append(ev_name)
+                if any(n in evidence_hits for n in ("monthly_direct_state.json", "poller_sessions")) and not any(
+                    n in evidence_hits for n in ("cu_ledger.jsonl", "vm_sha256_manifest.json", "outbox")
+                ):
+                    raise SiblingRunsRootError(
+                        f"sibling_session_state_missing:{state_file}"
+                        f":consumed_grant_or_aborted_start_without_session_state:evidence={','.join(evidence_hits)}"
+                        ":confirm_no_colab_vm_running_then_archive_or_remove_aborted_dir_before_retrying"
+                        " (前次影子或啟動流程已用授權／進入啟動階段但未開機完成，留下缺少 session_state.json 的資料夾；"
+                        "請先確認 colab sessions 沒有殘留 VM，再將此資料夾封存或移除後重試)"
+                    )
+                if evidence_hits:
+                    raise SiblingRunsRootError(
+                        f"sibling_session_state_missing:{state_file}"
+                        f":boot_or_runtime_artifact_without_session_state:evidence={','.join(evidence_hits)}"
+                        ":confirm_no_colab_vm_running_reconcile_cu_then_restore_or_archive_dir"
+                        " (偵測到執行／帳本殘留檔案但缺少 session_state.json；請先確認沒有殘留 VM 並核對點數，"
+                        "補齊狀態檔或封存該資料夾後重試)"
+                    )
+                raise SiblingRunsRootError(
+                    f"sibling_session_state_missing:{state_file}"
+                    ":unknown_sibling_dir_without_session_state"
+                    ":confirm_no_vm_and_move_or_remove_unrelated_dir_from_sibling_runs_root"
+                    " (影子目錄下存在非 prepare-only 且無 session_state.json 的不明資料夾；"
+                    "請確認沒有殘留 VM 後將其移出或封存再重試)"
+                )
             try:
                 state_raw = state_file.read_text(encoding="utf-8")
                 state_doc = json.loads(state_raw)

@@ -378,6 +378,7 @@ class MonthlyDirectSupervisor:
         # Record live supervisor PID on every cycle and clear stale running_without_supervisor markers.
         state["supervisor_pid"] = os.getpid()
         state["supervisor_pid_started_at"] = default_pid_start_time(os.getpid())
+        state["possibly_started"] = False
         state.pop("status_zh", None)
         state.pop("recovery_command", None)
 
@@ -647,11 +648,12 @@ def get_status(
             except Exception:
                 eff_req_payload = None
 
-    # Read adapter status.json and C3 session_state.json (read-only!).
+    # Read adapter status.json (with worker.pid fallback) and C3 session_state.json (read-only!).
     session_id = str(mstate.get("active_session_id") or "").strip() if isinstance(mstate, Mapping) else ""
     adapter_status: dict[str, Any] | None = None
     if session_id:
-        sp = rdir / "poller_sessions" / session_id / "status.json"
+        sess_dir = rdir / "poller_sessions" / session_id
+        sp = sess_dir / "status.json"
         if sp.is_file():
             try:
                 raw = read_verified_private_json(sp, expected_mode=0o600, label="status_adapter_read")
@@ -662,6 +664,19 @@ def get_status(
                     adapter_status = json.loads(sp.read_text(encoding="utf-8"))
                 except Exception:
                     adapter_status = None
+        pidfile = sess_dir / "worker.pid"
+        if pidfile.is_file() and (not isinstance(adapter_status, Mapping) or adapter_status.get("pid") is None):
+            try:
+                pdoc = json.loads(pidfile.read_text(encoding="utf-8"))
+                if isinstance(pdoc, Mapping):
+                    wpid_pf = pdoc.get("pid")
+                    if isinstance(wpid_pf, int) and not isinstance(wpid_pf, bool) and wpid_pf > 0:
+                        adapter_status = dict(adapter_status) if isinstance(adapter_status, Mapping) else {"status": "starting"}
+                        adapter_status["pid"] = wpid_pf
+                        if pdoc.get("pid_started_at") and not adapter_status.get("pid_started_at"):
+                            adapter_status["pid_started_at"] = pdoc.get("pid_started_at")
+            except Exception:
+                pass
 
     c3_state: dict[str, Any] | None = None
     c3_state_path = rdir / "session_state.json"
@@ -767,51 +782,79 @@ def get_status(
         else None
     )
 
-    # CR r2 必修 3 / SA Ruling #4:
-    # Whenever worker_alive == True AND supervisor_alive == False, REGARDLESS of persisted `phase`
-    # (even "failed", "running_without_supervisor", "starting", "running", etc.), MUST return:
+    # CR r2 必修 3 / CR r3 SA Ruling #3 & #4 / Suggestion 4:
+    # - Whenever worker_alive == True AND supervisor_alive == False, REGARDLESS of persisted `phase`
+    #   (even "failed", "running_without_supervisor", "starting", "running", etc.), MUST return:
     #   ok=False, status/stage="running_without_supervisor", status_zh="在跑，沒有看守",
     #   and the exact `supervise` recovery command!
+    # - Whenever `stage == "starting"` with `possibly_started` (interrupted with unknown outcome):
+    #   MUST return ok=False (exit != 0) AND `recovery_command` so `supervise` can attach by session_id!
+    # - Whenever `stage == "failed"` (Suggestion 4): MUST return ok=False (exit != 0)!
     process_errors: list[str] = []
     status_zh: str | None = None
     recovery_command: str | None = None
-    if worker_alive and not sup_alive:
-        stage = "running_without_supervisor"
-        status_zh = "在跑，沒有看守"
-        process_errors.append("running_without_supervisor")
-        process_errors.append(f"supervisor_dead:{sup_reason}")
+    possibly_started = bool(
+        (isinstance(mstate, Mapping) and mstate.get("possibly_started"))
+        or (isinstance(adapter_status, Mapping) and adapter_status.get("possibly_started"))
+    )
+
+    def _resolve_recovery_cmd() -> str:
         saved_recovery = (
             str(mstate.get("recovery_command") or "").strip()
             if isinstance(mstate, Mapping)
             else ""
         )
-        if saved_recovery:
-            recovery_command = saved_recovery
-        else:
-            from .start import format_supervise_recovery_command
+        if saved_recovery and saved_recovery.startswith("cd "):
+            return saved_recovery
+        from .start import format_supervise_recovery_command
 
-            recovery_command = format_supervise_recovery_command(
-                config,
-                cohort_id=eff_cohort or "<cohort_id>",
-                kind=eff_kind,
-                target=eff_target if eff_target in {"formal", "shadow"} else "formal",
-                request_path=eff_req_path,
-            )
+        return format_supervise_recovery_command(
+            config,
+            cohort_id=eff_cohort or "<cohort_id>",
+            kind=eff_kind,
+            target=eff_target if eff_target in {"formal", "shadow"} else "formal",
+            request_path=eff_req_path,
+        )
+
+    if worker_alive and not sup_alive:
+        stage = "running_without_supervisor"
+        status_zh = "在跑，沒有看守"
+        process_errors.append("running_without_supervisor")
+        process_errors.append(f"supervisor_dead:{sup_reason}")
+        recovery_command = _resolve_recovery_cmd()
     elif stage == "running_without_supervisor":
         if worker_alive and sup_alive:
             stage = "running"
         else:
+            status_zh = "在跑，沒有看守"
+            process_errors.append("running_without_supervisor")
             if not sup_alive:
                 process_errors.append(f"supervisor_dead:{sup_reason}")
             if not worker_alive:
                 process_errors.append(f"worker_dead:{worker_reason}")
+            recovery_command = _resolve_recovery_cmd()
     elif worker_alive and stage in {"starting", "running"}:
         stage = "running"
-    elif stage in {"starting", "running"}:
+    elif stage == "starting":
+        if possibly_started:
+            process_errors.append("starting_outcome_unknown")
+            recovery_command = _resolve_recovery_cmd()
         if not sup_alive:
             process_errors.append(f"supervisor_dead:{sup_reason}")
         if not worker_alive:
             process_errors.append(f"worker_dead:{worker_reason}")
+    elif stage == "running":
+        if not sup_alive:
+            process_errors.append(f"supervisor_dead:{sup_reason}")
+        if not worker_alive:
+            process_errors.append(f"worker_dead:{worker_reason}")
+    elif stage == "failed":
+        fail_detail = (
+            str(mstate.get("last_detail") or "").strip()
+            if isinstance(mstate, Mapping)
+            else ""
+        )
+        process_errors.append(f"run_failed:{fail_detail}" if fail_detail else "run_failed")
 
     all_errors = list(dict.fromkeys([*discord_errors, *process_errors]))
 

@@ -632,7 +632,8 @@ def test_m2_start_session_error_and_sighup_cleanup(
     )
     _, req_sha, run_key = _seed_oof_gcs_request(bucket, fixture)
 
-    # Case A: start_session raises -> state=failed, heartbeat=oof_failed, Discord sent!
+    # Case A: start_session raises uncertain RuntimeError at spawn boundary (SA Ruling #3) ->
+    # NEVER report `failed` / `啟動失敗`; treat as `running_without_supervisor` and keep grant consumed!
     auth_a = _write_auth_file(
         tmp_path / "auth_ssfail.json",
         request_sha256=req_sha,
@@ -645,9 +646,9 @@ def test_m2_start_session_error_and_sighup_cleanup(
 
     class ExplodingAdapter:
         def start_session(self, request: ExternalRequest, grant: Any, **kw: Any) -> Any:
-            raise RuntimeError("detached_worker_spawn_failed:boom")
+            raise RuntimeError("ambiguous_spawn_error:boom")
 
-    with pytest.raises(MonthlyDirectError, match="start_session_failed"):
+    with pytest.raises(MonthlyDirectError, match="running_without_supervisor"):
         run_start(
             cfg,
             gcs_store=gcs_store,
@@ -665,10 +666,12 @@ def test_m2_start_session_error_and_sighup_cleanup(
         )
     rdir = run_dir_for(cfg.runs_root, run_key)
     st = read_monthly_state(rdir)
-    assert st is not None and st["phase"] == "failed"
+    assert st is not None and st["phase"] == "running_without_supervisor"
+    assert st.get("active_session_id")
     hb = gcs_store.read_json(f"walk_forward/oof_cohorts/{cohort_id}/external_heartbeat.json")
-    assert hb is not None and hb["stage"] == "oof_failed"
-    assert any("啟動失敗" in m for m in discord_a.messages)
+    assert hb is not None and hb["stage"] == "oof_authorized"
+    assert any("Colab 仍在執行中" in m for m in discord_a.messages)
+    assert not any("啟動失敗" in m for m in discord_a.messages)
 
     # Case B: SIGHUP before grant -> grant untouched & ZERO heartbeat written!
     env_b = _make_base_env(tmp_path / "b", monkeypatch=monkeypatch)
@@ -728,7 +731,8 @@ def test_m2_start_session_error_and_sighup_cleanup(
     )
     assert res_b.ok
 
-    # Case C: SIGHUP after grant (inside start_session) -> failed state + failed heartbeat + Discord!
+    # Case C: SIGHUP at/during spawn (inside start_session, SA Ruling #3) ->
+    # MUST treat as `running_without_supervisor` (NEVER `failed`/`啟動失敗`), preserve session_id & grant consumed!
     env_c = _make_base_env(tmp_path / "c", monkeypatch=monkeypatch)
     cfg_c: MonthlyDirectConfig = env_c["config"]
     bucket_c: FakeGcsBucket = env_c["bucket"]
@@ -750,7 +754,7 @@ def test_m2_start_session_error_and_sighup_cleanup(
         def start_session(self, request: ExternalRequest, grant: Any, **kw: Any) -> Any:
             os.kill(os.getpid(), signal.SIGHUP)
 
-    with pytest.raises(MonthlyDirectError, match="start_interrupted_after_grant"):
+    with pytest.raises(MonthlyDirectError, match="running_without_supervisor"):
         run_start(
             cfg_c,
             gcs_store=store_c,
@@ -767,10 +771,12 @@ def test_m2_start_session_error_and_sighup_cleanup(
             discord_notifier=discord_c,
         )
     st_c = read_monthly_state(run_dir_for(cfg_c.runs_root, run_key_c))
-    assert st_c is not None and st_c["phase"] == "failed"
+    assert st_c is not None and st_c["phase"] == "running_without_supervisor"
+    assert st_c.get("active_session_id")
     hb_c = store_c.read_json(f"walk_forward/oof_cohorts/{cohort_id}/external_heartbeat.json")
-    assert hb_c is not None and hb_c["stage"] == "oof_failed"
-    assert any("啟動失敗" in m for m in discord_c.messages)
+    assert hb_c is not None and hb_c["stage"] == "oof_authorized"
+    assert any("Colab 仍在執行中" in m for m in discord_c.messages)
+    assert not any("啟動失敗" in m for m in discord_c.messages)
 
 
 # ---------------------------------------------------------------------------

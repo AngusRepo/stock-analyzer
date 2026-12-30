@@ -744,10 +744,12 @@ def test_e2e_oof_full_chain_accepted_by_controller(tmp_path: Path, monkeypatch: 
     )
     assert start_res.ok and not start_res.dry_run
     assert len(adapters) == 1 and len(adapters[0].start_calls) == 1
-    # Strict E2 + C1 + B6 ordering: consume -> heartbeat authorized_at -> starting -> boot!
-    assert events.index("grant_consumed") < events.index("heartbeat_authorized_written_and_verified")
+    # Strict E2 + C1 + B6 + SA Ruling #2 two-phase grant ordering:
+    # reserve -> heartbeat authorized_at -> starting (with session_id) -> commit grant_consumed -> spawn!
+    assert events.index("grant_reserved") < events.index("heartbeat_authorized_written_and_verified")
     assert events.index("heartbeat_authorized_written_and_verified") < events.index("state_starting_written")
-    assert events.index("state_starting_written") < events.index("adapter_start_session")
+    assert events.index("state_starting_written") < events.index("grant_consumed")
+    assert events.index("grant_consumed") < events.index("adapter_start_session")
 
     hb_path = f"walk_forward/oof_cohorts/{cohort_id}/external_heartbeat.json"
     hb_doc = gcs_store.read_json(hb_path)

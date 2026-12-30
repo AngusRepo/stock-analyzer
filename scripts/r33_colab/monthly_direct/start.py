@@ -32,6 +32,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from scripts.r33_colab.poller.c3_adapter import (
+    ConfirmedWorkerNotStartedError,
     DetachedC3RunnerAdapter,
     _default_pid_alive,
     build_c3_session_name,
@@ -60,10 +61,12 @@ from .heartbeat import MonthlyHeartbeatClient
 from .preflight import load_and_verify_request, run_preflight
 from .prepare import run_prepare
 from .state import (
+    atomic_write_bytes_0600,
     ensure_private_run_dir,
     has_prior_run,
     is_supervisor_lock_held,
     merge_monthly_state,
+    monthly_state_path,
     read_monthly_state,
     read_prepare_status,
     read_target_lock,
@@ -211,14 +214,30 @@ def _read_adapter_status_dict(run_dir: Path, session_id: str | None) -> dict[str
     sid = str(session_id or "").strip()
     if not sid:
         return None
-    sp = Path(run_dir) / "poller_sessions" / sid / "status.json"
-    if not sp.is_file():
-        return None
-    try:
-        doc = json.loads(sp.read_text(encoding="utf-8"))
-        return doc if isinstance(doc, dict) else None
-    except Exception:
-        return None
+    sess_dir = Path(run_dir) / "poller_sessions" / sid
+    sp = sess_dir / "status.json"
+    doc: dict[str, Any] | None = None
+    if sp.is_file():
+        try:
+            loaded = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except Exception:
+            doc = None
+    pidfile = sess_dir / "worker.pid"
+    if pidfile.is_file() and (doc is None or doc.get("pid") is None):
+        try:
+            pdoc = json.loads(pidfile.read_text(encoding="utf-8"))
+            if isinstance(pdoc, dict):
+                wpid = pdoc.get("pid")
+                if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
+                    doc = dict(doc) if isinstance(doc, dict) else {"status": "starting"}
+                    doc["pid"] = wpid
+                    if pdoc.get("pid_started_at") and not doc.get("pid_started_at"):
+                        doc["pid_started_at"] = pdoc.get("pid_started_at")
+        except Exception:
+            pass
+    return doc
 
 
 def _is_run_completed_cleanly(run_dir: Path, session_id: str | None = None) -> bool:
@@ -282,6 +301,9 @@ def _inspect_worker_liveness_for_session(
     return False, None, None, str(session_result_status or "unknown")
 
 
+DISCORD_SAFE_MAX_CHARS = 1900
+
+
 def format_supervise_recovery_command(
     config: MonthlyDirectConfig,
     *,
@@ -290,7 +312,7 @@ def format_supervise_recovery_command(
     target: str,
     request_path: str | None = None,
 ) -> str:
-    """Return a copy-pasteable shell command to attach the detached reconnect-only supervisor."""
+    """Return a copy-pasteable shell command runnable from ANY working directory (SA Ruling #4 & Suggestion 2)."""
     cmd = build_supervisor_command(
         config,
         cohort_id=cohort_id,
@@ -299,7 +321,52 @@ def format_supervise_recovery_command(
         request_path=request_path,
         foreground=False,
     )
-    return shlex.join(cmd)
+    repo_root_str = str(Path(config.repo_root).resolve())
+    return f"cd {shlex.quote(repo_root_str)} && {shlex.join(cmd)}"
+
+
+def _format_unsupervised_discord_messages(
+    *,
+    kind: str,
+    mode: str,
+    target: str,
+    cohort_id: str,
+    run_key: str,
+    session_id: str | None,
+    worker_pid: int | None,
+    safe_err: str,
+    recovery_cmd: str,
+    extra_secrets: tuple[str, ...] = (),
+    bucket_names: tuple[str, ...] = (),
+    max_chars: int = DISCORD_SAFE_MAX_CHARS,
+) -> list[str]:
+    """Format running_without_supervisor Discord alert(s) strictly <= 1,900 chars so commands are NEVER truncated."""
+    short_err = safe_err[:260] + ("..." if len(safe_err) > 260 else "")
+    cmd_chunk = redact_monthly_text(
+        f"[R33 Monthly Direct] supervise 補啟指令（run_key=`{run_key}`，不會重開 VM）：\n`{recovery_cmd}`",
+        extra_secrets=extra_secrets,
+        bucket_names=bucket_names,
+    )
+    can_send_cmd_chunk = len(cmd_chunk) <= max_chars
+    tail_hint = (
+        "完整 `supervise` 補啟指令見下則訊息，或執行 `status` 查看 `recovery_command`。"
+        if can_send_cmd_chunk
+        else "補啟指令較長，請直接執行 `status` 複製輸出的 `recovery_command` 貼上執行（不會重開 VM）。"
+    )
+    msg1 = redact_monthly_text(
+        f"[R33 Monthly Direct] ⚠️ Colab 仍在執行中（在跑，沒有看守 / 沒有看守程式）"
+        f"（{kind} / mode=`{mode}` / target=`{target}` / "
+        f"cohort=`{cohort_id}` / run_key=`{run_key}` / "
+        f"session=`{session_id}` / worker_pid=`{worker_pid}`）：{short_err}。"
+        f"請立即以 `supervise` 接上看守（不會重開 VM）；{tail_hint}",
+        extra_secrets=extra_secrets,
+        bucket_names=bucket_names,
+    )
+    if len(msg1) > max_chars:
+        msg1 = msg1[: max_chars - 3] + "..."
+    if can_send_cmd_chunk:
+        return [msg1, cmd_chunk]
+    return [msg1]
 
 
 def _wait_for_supervisor_lock(
@@ -661,8 +728,15 @@ def run_start(
             except (OSError, ValueError):
                 pass
 
+    reservation_token: str | None = None
+    commit_started = False
     grant_consumed = False
+    spawn_attempted = False
     worker_started = False
+    heartbeat_written = False
+    state_written_by_us = False
+    session_dir_to_clean: Path | None = None
+    planned_session_id: str | None = None
     launched_session_id: str | None = None
     launched_session_status: str | None = None
     launched_worker_pid: int | None = None
@@ -676,13 +750,27 @@ def run_start(
     equiv_source: str | None = None
     equiv_sha256: str | None = None
 
+    # Snapshot pre-existing run_dir state so pre-launch rollbacks never leave `has_prior_run` artifacts.
+    prior_state_path = monthly_state_path(rdir)
+    prior_monthly_state_bytes: bytes | None = (
+        prior_state_path.read_bytes() if prior_state_path.is_file() else None
+    )
+    had_poller_sessions_dir = (rdir / "poller_sessions").exists()
+
     try:
+        # 8. SA Ruling #2 Phase 1: Atomically reserve grant (`state="reserved"`) via O_EXCL.
+        # Serializes concurrent callers (8-thread race -> 1 winner) while remaining cleanly
+        # releasable if ANY pre-launch step fails before the spawn boundary.
+        reserve_now = eff_now_fn().astimezone(timezone.utc)
+        reservation_token = grant_store.reserve_once(auth, reserved_at_utc=reserve_now)
+        _emit("grant_reserved")
+
         try:
             _, equiv_source, equiv_sha256 = resolve_equivalence_table(config, target=auth.target)
         except MonthlyDirectError:
             equiv_source, equiv_sha256 = None, None
 
-        # 8. 必修 2: Ensure prepare & ALL stage input downloads/verifications complete BEFORE consuming grant!
+        # 9. Ensure prepare & ALL stage input downloads/verifications complete BEFORE committing grant!
         pstatus = read_prepare_status(rdir) if rdir.exists() else None
         prepared_stage_manifest = rdir / "prepared_stage_items_manifest.json"
         need_prepare = (
@@ -703,7 +791,7 @@ def run_start(
             )
         _emit("prepare_passed")
 
-        # 9. Validate secrets config to collect redaction strings.
+        # 10. Validate secrets config to collect redaction strings.
         secrets_cfg = validate_secrets_config_file(
             config.secrets_config_path,
             repo_root=config.repo_root,
@@ -713,7 +801,7 @@ def run_start(
             s for s in (secrets_cfg.discord_webhook_url, secrets_cfg.colab_public_api_quota_project) if s
         )
 
-        # Build adapter & pre-materialize stage manifest BEFORE consuming grant (reuses prepare files, 0 downloads after grant!).
+        # Build adapter & pre-materialize stage manifest BEFORE committing grant (0 downloads after commit!).
         adapter_cfg = config.build_c3_adapter_config(
             target=auth.target,
             shadow_prefix=auth.shadow_prefix,
@@ -731,26 +819,21 @@ def run_start(
                 which_fn=which_fn,
             )
 
+        prep_now = eff_now_fn().astimezone(timezone.utc)
+        authorized_at_iso = prep_now.isoformat()
+        poller_grant = auth.to_poller_grant(authorized_at_utc=prep_now)
+        planned_session_id = build_c3_session_name(request, poller_grant)
+
         pre_stage_manifest_path: Path | None = None
         materialize_fn = getattr(adapter, "materialize_stage_manifest", None)
         if callable(materialize_fn):
-            pre_session_id = build_c3_session_name(
-                request,
-                auth.to_poller_grant(authorized_at_utc=now_utc),
-            )
             pre_stage_manifest_path = materialize_fn(
-                session_id=pre_session_id,
+                session_id=planned_session_id,
                 request=request,
             )
         _emit("stage_inputs_materialized")
 
-        # 10. STRICT E2 ORDER: preflight + prepare + stage materialization passed -> atomically consume grant (O_EXCL)!
-        consume_now = eff_now_fn().astimezone(timezone.utc)
-        grant_store.consume_once(auth, consumed_at_utc=consume_now)
-        grant_consumed = True
-        _emit("grant_consumed")
-
-        # Freeze target_lock.json inside run_dir (E1).
+        # 11. Freeze target_lock.json inside run_dir (E1) BEFORE committing grant.
         rdir = ensure_private_run_dir(config.runs_root, request.run_key)
         write_or_verify_target_lock(
             rdir,
@@ -760,12 +843,12 @@ def run_start(
             request_kind=kind,
             request_sha256=request.request_sha256,
             request_path=request.request_path,
-            now_utc=consume_now,
+            now_utc=prep_now,
         )
+        _emit("target_lock_frozen")
 
-        # 11. STRICT C1 ORDER: Write heartbeat with authorized_at (UTC, tz-aware) & read back BEFORE boot!
-        # For shadow runs, routed strictly to shadow heartbeat path (or disabled); ZERO formal writes!
-        authorized_at_iso = consume_now.isoformat()
+        # 12. STRICT C1 + CR r3 Must-Fix 1: Write heartbeat with authorized_at (UTC, tz-aware) & read back
+        # WITH transient retry BEFORE committing grant (routed to shadow path when target=="shadow"; ZERO formal writes!).
         hb_client = MonthlyHeartbeatClient(
             gcs_store,
             boot_backend=config.boot_backend,
@@ -786,9 +869,28 @@ def run_start(
             shadow_prefix=auth.shadow_prefix,
             detail=f"mode={auth.mode}:grant_id={auth.grant_id}",
         )
+        if hb_path is not None:
+            heartbeat_written = True
         _emit("heartbeat_authorized_written_and_verified")
 
-        # 12. STRICT B6 ORDER: Immediately write `starting` state BEFORE spawning worker.
+        # 13. Prepare session files (job_spec.json, initial status.json with session_id & starting/possibly_started,
+        # receipt.json) BEFORE committing grant so job/file write failures keep grant reusable!
+        prepared_session: Any = None
+        prepare_session_fn = getattr(adapter, "prepare_session", None)
+        spawn_prepared_fn = getattr(adapter, "spawn_prepared_session", None)
+        if callable(prepare_session_fn) and callable(spawn_prepared_fn):
+            session_dir_to_clean = rdir / "poller_sessions" / planned_session_id
+            prepared_session = prepare_session_fn(
+                request,
+                poller_grant,
+                stage_manifest_path=pre_stage_manifest_path,
+            )
+            planned_session_id = prepared_session.session_id
+            session_dir_to_clean = prepared_session.session_dir
+            _emit("session_prepared")
+
+        # 14. STRICT B6 + SA Ruling #3: Persist `starting` state WITH `active_session_id` AND
+        # `possibly_started=True` BEFORE committing grant and BEFORE spawning worker!
         prev_state = read_monthly_state(rdir) or {}
         sessions_history = list(prev_state.get("sessions") or [])
         state_doc = {
@@ -806,7 +908,8 @@ def run_start(
             "equivalence_source": equiv_source,
             "equivalence_table_sha256": equiv_sha256,
             "phase": "starting",
-            "active_session_id": None,
+            "possibly_started": True,
+            "active_session_id": planned_session_id,
             "worker_pid": None,
             "worker_pid_started_at": None,
             "supervisor_pid": None,
@@ -819,12 +922,55 @@ def run_start(
             "discord_last_error": None,
             "sessions": sessions_history,
         }
-        write_monthly_state(rdir, state_doc, now_utc=consume_now)
+        write_monthly_state(rdir, state_doc, now_utc=prep_now)
+        state_written_by_us = True
         _emit("state_starting_written")
 
-        # 13. Launch detached C3 worker via DetachedC3RunnerAdapter (reusing pre-materialized manifest!).
-        poller_grant = auth.to_poller_grant(authorized_at_utc=consume_now)
-        if pre_stage_manifest_path is not None:
+        # 15. SA Ruling #2 Phase 2: Transition grant from `reserved` -> `consumed` on the EXACT step
+        # immediately before spawning the worker process!
+        consume_now = eff_now_fn().astimezone(timezone.utc)
+        commit_started = True
+        grant_store.commit_consumed(
+            auth,
+            reservation_token=reservation_token,
+            consumed_at_utc=consume_now,
+        )
+        grant_consumed = True
+        _emit("grant_consumed")
+
+        # 16. Spawn detached C3 worker; record child PID IMMEDIATELY upon obtaining it, BEFORE any other writes!
+        spawn_attempted = True
+        launched_session_id = planned_session_id
+
+        def _on_pid_obtained(wpid: int | None, wstart: str | None) -> None:
+            nonlocal worker_started, launched_worker_pid, launched_worker_pid_start
+            worker_started = True
+            if wpid is not None and wpid > 0:
+                launched_worker_pid = wpid
+            if wstart:
+                launched_worker_pid_start = wstart
+            if wpid is not None and wpid > 0:
+                try:
+                    merge_monthly_state(
+                        rdir,
+                        {
+                            "active_session_id": planned_session_id,
+                            "worker_pid": launched_worker_pid,
+                            "worker_pid_started_at": launched_worker_pid_start,
+                            "possibly_started": True,
+                        },
+                        fallback_base=state_doc,
+                        now_utc=eff_now_fn(),
+                    )
+                except Exception:
+                    pass
+
+        if prepared_session is not None and callable(spawn_prepared_fn):
+            session_result = spawn_prepared_fn(
+                prepared_session,
+                on_pid_obtained=_on_pid_obtained,
+            )
+        elif pre_stage_manifest_path is not None:
             session_result = adapter.start_session(
                 request,
                 poller_grant,
@@ -837,13 +983,14 @@ def run_start(
         launched_session_status = session_result.status
         _emit("worker_started")
 
-        # Capture worker PID/start_time from adapter status.json if available.
+        # Capture worker PID/start_time from adapter status.json / worker.pid if available.
         sdoc = _read_adapter_status_dict(rdir, session_result.session_id)
         if isinstance(sdoc, Mapping):
             wpid_raw = sdoc.get("pid")
             if isinstance(wpid_raw, int) and not isinstance(wpid_raw, bool) and wpid_raw > 0:
                 launched_worker_pid = wpid_raw
-            launched_worker_pid_start = str(sdoc.get("pid_started_at") or "").strip() or None
+            if sdoc.get("pid_started_at"):
+                launched_worker_pid_start = str(sdoc.get("pid_started_at") or "").strip() or None
 
         sessions_history.append(
             {
@@ -858,10 +1005,11 @@ def run_start(
         state_doc["worker_pid"] = launched_worker_pid
         state_doc["worker_pid_started_at"] = launched_worker_pid_start
         state_doc["phase"] = session_result.status
+        state_doc["possibly_started"] = False
         state_doc["sessions"] = sessions_history
         write_monthly_state(rdir, state_doc, now_utc=eff_now_fn())
 
-        # 14. Spawn detached supervisor (B7 + 必修 3: forward all args + wait until supervisor acquires lock).
+        # 17. Spawn detached supervisor (B7 + 必修 3: forward all args + wait until supervisor acquires lock).
         if supervisor_spawner is not None:
             sup_pid, sup_start = supervisor_spawner(
                 config,
@@ -883,7 +1031,7 @@ def run_start(
             )
         _emit("supervisor_started")
 
-        # 15. Send Discord start notification (non-silent on failure).
+        # 18. Send Discord start notification (non-silent on failure; <= 1,900 chars).
         discord_err: str | None = None
         if notifier is None:
             notifier = FileDiscordNotifier(
@@ -896,6 +1044,8 @@ def run_start(
             extra_secrets=extra_secrets,
             bucket_names=bucket_names,
         )
+        if len(start_msg) > DISCORD_SAFE_MAX_CHARS:
+            start_msg = start_msg[: DISCORD_SAFE_MAX_CHARS - 3] + "..."
         try:
             notifier.send_message(start_msg)
         except Exception as exc:
@@ -910,6 +1060,7 @@ def run_start(
         # are NEVER clobbered by stale in-memory `state_doc`!
         post_updates: dict[str, Any] = {
             "discord_last_error": discord_err,
+            "possibly_started": False,
         }
         if sup_pid is not None:
             post_updates["supervisor_pid"] = sup_pid
@@ -959,109 +1110,180 @@ def run_start(
             status=final_status,
         )
     except (Exception, _StartSignalInterrupt, KeyboardInterrupt) as exc:
-        if not grant_consumed:
-            if isinstance(exc, (_StartSignalInterrupt, KeyboardInterrupt)):
-                raise MonthlyDirectError(
-                    "start_interrupted_before_grant",
-                    f"Start interrupted before grant consumption: {exc}",
-                ) from None
-            raise
-
-        fail_now = eff_now_fn().astimezone(timezone.utc)
         safe_err = redact_monthly_text(
             f"{type(exc).__name__}:{exc}",
             extra_secrets=extra_secrets,
             bucket_names=bucket_names,
         )
+
+        # Branch A (CR r3 Must-Fix 1 & SA Ruling #2):
+        # Pre-launch failure BEFORE committing grant, OR worker spawn positively confirmed NOT started.
+        # -> Update written heartbeat to `failed`, clean up local pre-launch artifacts so `has_prior_run`
+        #    is NOT triggered, and cleanly release the grant so the SAME grant can retry and succeed!
+        is_confirmed_not_started = (
+            not worker_started
+            and (
+                isinstance(exc, ConfirmedWorkerNotStartedError)
+                or getattr(exc, "confirmed_not_started", False) is True
+            )
+        )
+        if (not commit_started) or is_confirmed_not_started:
+            if heartbeat_written and hb_client is not None and authorized_at_iso:
+                try:
+                    hb_client.write_heartbeat(
+                        cohort_id=request.cohort_id,
+                        target=auth.target,
+                        stage=f"{kind}_failed",
+                        run_key=request.run_key,
+                        authorized_at=authorized_at_iso,
+                        detail=safe_err,
+                        shadow_prefix=auth.shadow_prefix,
+                        verify_readback=False,
+                    )
+                except Exception:
+                    pass
+
+            if session_dir_to_clean is not None and session_dir_to_clean.exists():
+                shutil.rmtree(session_dir_to_clean, ignore_errors=True)
+                if not had_poller_sessions_dir:
+                    poller_dir = rdir / "poller_sessions"
+                    if poller_dir.is_dir():
+                        try:
+                            poller_dir.rmdir()
+                        except OSError:
+                            pass
+
+            if state_written_by_us:
+                try:
+                    st_path = monthly_state_path(rdir)
+                    if prior_monthly_state_bytes is None:
+                        st_path.unlink(missing_ok=True)
+                    else:
+                        atomic_write_bytes_0600(st_path, prior_monthly_state_bytes)
+                except OSError:
+                    pass
+
+            if reservation_token is not None:
+                if not commit_started:
+                    grant_store.release_reservation(auth, reservation_token=reservation_token)
+                else:
+                    grant_store.release_confirmed_unstarted_grant(
+                        auth,
+                        reservation_token=reservation_token,
+                    )
+
+            if isinstance(exc, (_StartSignalInterrupt, KeyboardInterrupt)):
+                raise MonthlyDirectError(
+                    "start_interrupted_before_grant",
+                    f"Start interrupted before worker launch (grant released for retry): {safe_err}",
+                ) from None
+            if is_confirmed_not_started:
+                raise MonthlyDirectError(
+                    "worker_spawn_failed_not_started",
+                    f"Worker spawn confirmed not started (grant released for retry): {safe_err}",
+                ) from None
+            raise
+
+        fail_now = eff_now_fn().astimezone(timezone.utc)
         rdir = ensure_private_run_dir(config.runs_root, request.run_key)
 
-        # CR r2 必修 3 / SA Ruling #4: Once `start_session` has launched the worker,
-        # NEVER report "啟動失敗" or mark state/heartbeat as `failed` while Colab/worker is still alive!
-        if worker_started:
-            worker_alive, wpid, wstart, _wreason = _inspect_worker_liveness_for_session(
+        # Branch C (CR r3 Must-Fix 2 & SA Ruling #3):
+        # Once at or after the spawn boundary (unless confirmed NOT started above), ANY failure
+        # (uncertain spawn error, immediate SIGHUP/SIGINT, status.json ENOSPC, supervisor failure)
+        # MUST keep grant `consumed`, NEVER report "啟動失敗" or mark state/heartbeat `failed`,
+        # and ALWAYS treat as `running_without_supervisor` with persisted `active_session_id`!
+        if spawn_attempted:
+            eff_sid = launched_session_id or planned_session_id
+            _worker_alive, wpid, wstart, _wreason = _inspect_worker_liveness_for_session(
                 rdir,
-                launched_session_id,
-                session_result_status=launched_session_status,
+                eff_sid,
+                session_result_status=launched_session_status or "running",
                 pid_alive_fn=pid_alive_fn,
                 pid_start_time_fn=pid_start_time_fn,
             )
             eff_wpid = wpid if wpid is not None else launched_worker_pid
             eff_wstart = wstart if wstart is not None else launched_worker_pid_start
-            if worker_alive:
-                recovery_cmd = format_supervise_recovery_command(
-                    config,
-                    cohort_id=request.cohort_id,
+            recovery_cmd = format_supervise_recovery_command(
+                config,
+                cohort_id=request.cohort_id,
+                kind=kind,
+                target=auth.target,
+                request_path=request_path_override or request.request_path,
+            )
+            discord_err_warn: str | None = None
+            try:
+                eff_notifier = notifier
+                if eff_notifier is None:
+                    eff_notifier = FileDiscordNotifier(
+                        secrets_config_path=config.secrets_config_path,
+                        bucket_names=bucket_names,
+                    )
+                warn_msgs = _format_unsupervised_discord_messages(
                     kind=kind,
+                    mode=auth.mode,
                     target=auth.target,
-                    request_path=request_path_override or request.request_path,
+                    cohort_id=request.cohort_id,
+                    run_key=request.run_key,
+                    session_id=eff_sid,
+                    worker_pid=eff_wpid,
+                    safe_err=safe_err,
+                    recovery_cmd=recovery_cmd,
+                    extra_secrets=extra_secrets,
+                    bucket_names=bucket_names,
                 )
-                discord_err_warn: str | None = None
-                try:
-                    eff_notifier = notifier
-                    if eff_notifier is None:
-                        eff_notifier = FileDiscordNotifier(
-                            secrets_config_path=config.secrets_config_path,
-                            bucket_names=bucket_names,
-                        )
-                    warn_msg = redact_monthly_text(
-                        f"[R33 Monthly Direct] ⚠️ Colab 仍在執行中（在跑，沒有看守 / 沒有看守程式）"
-                        f"（{kind} / mode=`{auth.mode}` / target=`{auth.target}` / "
-                        f"cohort=`{request.cohort_id}` / run_key=`{request.run_key}` / "
-                        f"session=`{launched_session_id}` / worker_pid=`{eff_wpid}`）：{safe_err}。"
-                        f"請立即執行以下指令接上看守（不會重開 VM）：\n`{recovery_cmd}`",
-                        extra_secrets=extra_secrets,
-                        bucket_names=bucket_names,
-                    )
-                    eff_notifier.send_message(warn_msg)
-                except Exception as d_exc:
-                    discord_err_warn = redact_monthly_text(
-                        f"discord_send_failed:{type(d_exc).__name__}:{d_exc}",
-                        extra_secrets=extra_secrets,
-                        bucket_names=bucket_names,
-                    )
+                for msg_chunk in warn_msgs:
+                    eff_notifier.send_message(msg_chunk)
+            except Exception as d_exc:
+                discord_err_warn = redact_monthly_text(
+                    f"discord_send_failed:{type(d_exc).__name__}:{d_exc}",
+                    extra_secrets=extra_secrets,
+                    bucket_names=bucket_names,
+                )
 
-                unsupervised_updates: dict[str, Any] = {
-                    "phase": "running_without_supervisor",
+            unsupervised_updates: dict[str, Any] = {
+                "phase": "running_without_supervisor",
+                "status_zh": "在跑，沒有看守",
+                "possibly_started": True,
+                "active_session_id": eff_sid,
+                "worker_pid": eff_wpid,
+                "worker_pid_started_at": eff_wstart,
+                "supervisor_pid": None,
+                "supervisor_pid_started_at": None,
+                "recovery_command": recovery_cmd,
+                "last_detail": safe_err,
+            }
+            if discord_err_warn is not None:
+                unsupervised_updates["discord_last_error"] = discord_err_warn
+            try:
+                merge_monthly_state(
+                    rdir,
+                    unsupervised_updates,
+                    fallback_base=state_doc,
+                    now_utc=fail_now,
+                )
+            except Exception:
+                pass
+
+            raise MonthlyDirectError(
+                "running_without_supervisor",
+                (
+                    f"Colab worker may be running without supervisor (在跑，沒有看守) "
+                    f"for run_key={request.run_key}: {safe_err}"
+                ),
+                details={
+                    "status": "running_without_supervisor",
                     "status_zh": "在跑，沒有看守",
-                    "active_session_id": launched_session_id,
+                    "possibly_started": True,
+                    "run_key": request.run_key,
+                    "active_session_id": eff_sid,
                     "worker_pid": eff_wpid,
-                    "worker_pid_started_at": eff_wstart,
-                    "supervisor_pid": None,
-                    "supervisor_pid_started_at": None,
                     "recovery_command": recovery_cmd,
-                    "last_detail": safe_err,
-                }
-                if discord_err_warn is not None:
-                    unsupervised_updates["discord_last_error"] = discord_err_warn
-                try:
-                    merge_monthly_state(
-                        rdir,
-                        unsupervised_updates,
-                        fallback_base=state_doc,
-                        now_utc=fail_now,
-                    )
-                except Exception:
-                    pass
+                    "reason": safe_err,
+                },
+            ) from None
 
-                raise MonthlyDirectError(
-                    "running_without_supervisor",
-                    (
-                        f"Colab worker is still running without supervisor (在跑，沒有看守) "
-                        f"for run_key={request.run_key}: {safe_err}"
-                    ),
-                    details={
-                        "status": "running_without_supervisor",
-                        "status_zh": "在跑，沒有看守",
-                        "run_key": request.run_key,
-                        "active_session_id": launched_session_id,
-                        "worker_pid": eff_wpid,
-                        "recovery_command": recovery_cmd,
-                        "reason": safe_err,
-                    },
-                ) from None
-
-        # Failure or SIGHUP/SIGTERM/SIGINT/KeyboardInterrupt AFTER grant consumption and BEFORE worker running:
-        # write failed state, update heartbeat to failed (readback verified), and send Discord alert!
+        # Branch B: `commit_consumed` itself failed before reaching spawn -> grant state is
+        # consumed/uncertain (DO NOT release!), no VM was spawned -> mark state & heartbeat failed.
         if state_doc is None:
             state_doc = read_monthly_state(rdir) or {
                 "run_key": request.run_key,
@@ -1078,6 +1300,7 @@ def run_start(
                 "sessions": [],
             }
         state_doc["phase"] = "failed"
+        state_doc["possibly_started"] = False
         state_doc["last_detail"] = safe_err
         state_doc["supervisor_pid"] = None
         state_doc["supervisor_pid_started_at"] = None
@@ -1114,11 +1337,13 @@ def run_start(
                 )
             fail_msg = redact_monthly_text(
                 f"[R33 Monthly Direct] 啟動失敗（{kind} / mode=`{auth.mode}` / target=`{auth.target}` / "
-                f"cohort=`{request.cohort_id}` / run_key=`{request.run_key}`）：{safe_err}。"
+                f"cohort=`{request.cohort_id}` / run_key=`{request.run_key}`）：{safe_err[:300]}。"
                 f"已標記 failed，不會自動改用 Modal。",
                 extra_secrets=extra_secrets,
                 bucket_names=bucket_names,
             )
+            if len(fail_msg) > DISCORD_SAFE_MAX_CHARS:
+                fail_msg = fail_msg[: DISCORD_SAFE_MAX_CHARS - 3] + "..."
             eff_notifier.send_message(fail_msg)
         except Exception as d_exc:
             state_doc["discord_last_error"] = redact_monthly_text(
@@ -1135,13 +1360,13 @@ def run_start(
         if isinstance(exc, (_StartSignalInterrupt, KeyboardInterrupt)):
             raise MonthlyDirectError(
                 "start_interrupted_after_grant",
-                f"Start interrupted after grant consumption: {exc}",
+                f"Start interrupted during grant commit: {safe_err}",
             ) from None
         if isinstance(exc, MonthlyDirectError):
             raise
         raise MonthlyDirectError(
             "start_session_failed",
-            f"Start failed after grant consumption: {safe_err}",
+            f"Start failed during grant commit: {safe_err}",
         ) from None
     finally:
         _restore_signals()

@@ -310,8 +310,9 @@ def default_pg_connect() -> Any:
 
     Checks env DSN vars (`PG_RO_DSN`, `CLOUDSQL_RO_DSN`, `CLOUDSQL_PG_DSN`, `CLOUDSQL_DSN`)
     first (for local/operator runs via Cloud SQL Auth Proxy or ephemeral PG16), then falls
-    back to `pg_mirror.connect.connect` (Cloud Run IAM / password_file connector).
-    Never reads CLI argv and never leaks credentials in exceptions.
+    back to `pg_mirror.connect.connect` ONLY inside Cloud Run (`CLOUD_RUN_JOB` / `K_SERVICE`,
+    where `pg_mirror` is packaged; Modal images mount `tools/` without `pg_mirror`).
+    Never reads CLI argv, never falls back to D1, and never leaks credentials in exceptions.
     """
     for env_key in _PG_DSN_ENV_KEYS:
         dsn = str(os.environ.get(env_key) or "").strip()
@@ -319,9 +320,18 @@ def default_pg_connect() -> Any:
             import psycopg  # type: ignore[import-not-found]
 
             return psycopg.connect(dsn, connect_timeout=5)
-    from pg_mirror import connect as pg_connect
-
-    return pg_connect.connect()
+    if os.environ.get("CLOUD_RUN_JOB", "").strip() or os.environ.get("K_SERVICE", "").strip():
+        try:
+            from pg_mirror import connect as pg_connect
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "pg_mirror_unavailable: cannot connect to Cloud SQL without PG DSN or pg_mirror"
+            ) from exc
+        return pg_connect.connect()
+    raise RuntimeError(
+        "pg_dsn_not_configured: set PG_RO_DSN/CLOUDSQL_RO_DSN/CLOUDSQL_PG_DSN/CLOUDSQL_DSN "
+        "or run in Cloud Run (CLOUD_RUN_JOB/K_SERVICE) with pg_mirror"
+    )
 
 
 def unrouted_d1_refusal(domain: str, kv_get: Callable[[str], Any]) -> str | None:

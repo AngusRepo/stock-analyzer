@@ -1297,3 +1297,33 @@ def test_verify_history_refuses_a_receipt_with_a_duplicate_day(monkeypatch, fiel
     report = _verify_history(monkeypatch, d1_ev, SqliteDomainWorld(AS_OF_POST))
     assert report["overall"] == "FAIL"
     assert report["errors"] == [f"d1_evidence_duplicate_date:{field}:{d1_ev[field][3]['date']}"]
+
+
+def test_default_pg_connect_fails_closed_without_pg_mirror_on_modal_and_never_falls_back_to_d1(monkeypatch):
+    """CR r3 #2: Modal containers lack pg_mirror; default_pg_connect must fail closed, never read D1."""
+    for env_key in ("PG_RO_DSN", "CLOUDSQL_RO_DSN", "CLOUDSQL_PG_DSN", "CLOUDSQL_DSN", "CLOUD_RUN_JOB", "K_SERVICE"):
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setitem(sys.modules, "pg_mirror", None)
+    monkeypatch.setitem(sys.modules, "pg_mirror.connect", None)
+
+    with pytest.raises(RuntimeError, match="pg_dsn_not_configured"):
+        live_db.default_pg_connect()
+
+    # Inside Cloud Run without pg_mirror packaged -> also fails closed with explicit error.
+    monkeypatch.setenv("CLOUD_RUN_JOB", "r4-gate-check")
+    with pytest.raises(RuntimeError, match="pg_mirror_unavailable"):
+        live_db.default_pg_connect()
+
+    # RoutedReadOnlyDbReader routing to Cloud SQL fails closed with 0 D1 calls.
+    d1_calls: list[tuple[str, str]] = []
+    kv = {"db:routing:v1:paper": '{"mode":"pg_only"}'}
+    reader = live_db.RoutedReadOnlyDbReader(
+        ("paper",),
+        kv_get=kv.get,
+        d1_query_factory=lambda dom: lambda sql, params: d1_calls.append((dom, sql)) or [],
+    )
+    with pytest.raises(live_db.DomainReadUnavailableError):
+        reader("paper", "SELECT 1", [])
+    assert d1_calls == []
+    assert reader.d1_query_count_by_domain["paper"] == 0
+    assert reader.pg_query_count_by_domain["paper"] == 0

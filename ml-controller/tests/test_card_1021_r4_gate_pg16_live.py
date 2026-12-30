@@ -31,24 +31,19 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.live_pg
+
 ROOT = Path(__file__).resolve().parents[2]
 _TEST_DB_RE = re.compile(r"^sv_test_[a-z0-9_]+$")
-_CI_TRUTHY = frozenset({"1", "true", "yes", "on"})
-
-
-def _is_ci_env() -> bool:
-    return str(os.environ.get("CI") or "").strip().lower() in _CI_TRUTHY
 
 
 def _require_live_pg_dsn() -> str:
-    dsn = (os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+    dsn = (os.environ.get("CLOUDSQL_TEST_PG_DSN") or os.environ.get("PG16_TEST_URL") or "").strip()
     if not dsn:
-        if _is_ci_env():
-            pytest.fail(
-                "CLOUDSQL_TEST_PG_DSN is required when CI=true (fail-closed guard: "
-                "live PG16 parity tests must never silently skip in CI)"
-            )
-        pytest.skip("CLOUDSQL_TEST_PG_DSN not set (local non-CI run)")
+        pytest.fail(
+            "FAIL-CLOSED (Card #1021): CLOUDSQL_TEST_PG_DSN (or PG16_TEST_URL) is required "
+            "for live_pg tests (never skip)"
+        )
     return dsn
 
 

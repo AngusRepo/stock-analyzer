@@ -59,6 +59,38 @@ case "$suite" in
     # Shard 1 runs the ones pytest does not already spawn with its own fixture, plus Cloud SQL
     # offline tests (scripts/r33_colab/verify_publish/tests runs exclusively in the r33_colab suite).
     [ "$shard" = 1 ] || { echo "== $suite failures: $(wc -l < "$out")"; exit 0; }
+    # Card #1021 live PG16 parity tests: excluded from non-PG sharded runs and executed once here
+    # against the CI postgres:16 service (fail-closed if PG DSN is absent or 0 tests collected).
+    if [ -f tests/test_card_1021_r4_gate_pg16_live.py ]; then
+      pg16_dsn="${CLOUDSQL_TEST_PG_DSN:-${PG16_TEST_URL:-}}"
+      if [ "${CI:-}" = "true" ] && [ -z "$pg16_dsn" ]; then
+        fail "controller-1: CLOUDSQL_TEST_PG_DSN/PG16_TEST_URL missing for Card #1021 live PG16 tests"
+      elif [ -n "$pg16_dsn" ]; then
+        echo "== controller shard 1 Card #1021 live PG16 tests"
+        CLOUDSQL_TEST_PG_DSN="$pg16_dsn" python - <<'PY' || fail "controller-1: card-1021 PG16 test database unreachable"
+import os, psycopg
+with psycopg.connect(os.environ["CLOUDSQL_TEST_PG_DSN"], autocommit=True) as conn:
+    conn.execute("CREATE TABLE IF NOT EXISTS public._sv_parity_test_db_marker (marker_key TEXT PRIMARY KEY, created_at TIMESTAMPTZ DEFAULT now())")
+    conn.execute("ALTER TABLE public._sv_parity_test_db_marker ADD COLUMN IF NOT EXISTS marker_key TEXT")
+    conn.execute("INSERT INTO public._sv_parity_test_db_marker (marker_key) SELECT 'sv_parity_test_db_v1' WHERE NOT EXISTS (SELECT 1 FROM public._sv_parity_test_db_marker WHERE marker_key IS NOT NULL)")
+PY
+        c1021_rc=0
+        CLOUDSQL_TEST_PG_DSN="$pg16_dsn" PYTHONPATH="$(cd .. && pwd):$PWD:$(cd ../ml-service && pwd)" \
+          python -m pytest tests/test_card_1021_r4_gate_pg16_live.py \
+          -m live_pg -q -p no:cacheprovider --timeout=300 --junitxml="$RUNNER_TEMP/junit-card-1021-pg16.xml" || c1021_rc=$?
+        c1021_ids="$RUNNER_TEMP/card-1021-pg16-failures.txt"
+        if ! python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-card-1021-pg16.xml" > "$c1021_ids"; then
+          fail "controller-1: card-1021 live PG16 pytest produced no report"
+        else
+          cat "$c1021_ids" >> "$out"
+          if [ "$c1021_rc" -eq 5 ]; then
+            fail "controller-1: card-1021 live PG16 pytest collected no tests"
+          elif [ "$c1021_rc" -ne 0 ] && ! grep -q '[^[:space:]]' "$c1021_ids"; then
+            fail "controller-1: card-1021 live PG16 pytest exited $c1021_rc without failure ids"
+          fi
+        fi
+      fi
+    fi
     # Cloud SQL Stage 0 + Stage 1 (S1-0 / S1-1) offline unit & ratchet tests (non-live, non-local-wrangler).
     if [ -d ../scripts/cloudsql/tests ]; then
       mapfile -t cs_files < <(find ../scripts/cloudsql/tests -maxdepth 1 -name 'test_*.py' ! -name '*_live.py' | sort)

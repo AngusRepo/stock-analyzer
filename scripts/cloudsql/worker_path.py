@@ -2222,6 +2222,12 @@ def run_controller_iam_connector_query(
         with conn_cm as conn:
             with conn.cursor() as cur:
                 cur.execute("SET ROLE sv_controller")
+                ml_ctl_dir = str(DEFAULT_REPO_ROOT / "ml-controller")
+                if ml_ctl_dir not in sys.path:
+                    sys.path.insert(0, ml_ctl_dir)
+                from pg_mirror import connect as pg_mirror_connect  # type: ignore[import-not-found]
+
+                pg_mirror_connect.apply_role_session_settings(cur, "sv_controller")
                 cur.execute("SELECT current_user, 1")
                 row = cur.fetchone()
                 if not row or str(row[0]) != "sv_controller" or int(row[1]) != 1:

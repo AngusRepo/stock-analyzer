@@ -105,6 +105,9 @@ class _FakePgCursor:
         if sql.startswith("SET ROLE "):
             self._conn.current_user = sql.split("SET ROLE ", 1)[1].strip().strip('"')
             return
+        if "set_config(" in sql and params and len(params) == 3:
+            self._next_fetchone = (params[0], params[1], params[2])
+            return
         if "INSERT INTO sv_mirror.applied_flush_v1" in sql:
             fid = params[0]
             if fid in self._conn.applied_flushes:

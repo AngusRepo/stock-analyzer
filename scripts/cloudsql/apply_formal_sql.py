@@ -43,6 +43,7 @@ import formal_pg_conn as fpc  # noqa: E402
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_REFUSED = 2
+EXIT_PLATFORM_DISALLOWED = 6
 
 LEDGER_SCHEMA = "sv_mirror"
 LEDGER_TABLE = "applied_sql_v1"
@@ -80,6 +81,28 @@ EXPECTED_ROLES: dict[str, dict[str, Any]] = {
     "sv_controller": {"rolconnlimit": 20, "rolcanlogin": False},
     "sv_readonly": {"rolconnlimit": 5, "rolcanlogin": False},
 }
+CONTROLLER_LOGIN_CONNECTION_LIMIT: int = int(EXPECTED_ROLES["sv_controller"]["rolconnlimit"])
+
+_PLATFORM_DISALLOWED_SQLSTATES: frozenset[str] = frozenset({"42501", "0A000", "22023"})
+
+
+def _is_platform_disallowed_alter_role(exc: Exception) -> bool:
+    """Detect Cloud SQL platform refusal on ALTER ROLE <iam_user> CONNECTION LIMIT."""
+    sqlstate = str(getattr(exc, "sqlstate", "") or "").upper()
+    if sqlstate in _PLATFORM_DISALLOWED_SQLSTATES:
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "permission denied to alter role",
+            "must be member of role",
+            "cannot alter",
+            "not allowed",
+            "cloudsql",
+            "iam user",
+        )
+    )
 
 # Card #978 (R7 / F10): Dedicated Worker roles permitted to be enabled for LOGIN via worker_path.py.
 WORKER_LOGIN_ROLE_ALLOWLIST: frozenset[str] = frozenset({"sv_trade", "sv_worker_bg"})
@@ -1270,6 +1293,7 @@ def cmd_grant_logins(
                     {
                         "command": "grant-logins",
                         "status": "DRY_RUN",
+                        "connection_limit": CONTROLLER_LOGIN_CONNECTION_LIMIT,
                         "logins": {"controller": "exists", "pipeline": "exists"},
                     },
                     extra_secrets,
@@ -1283,6 +1307,21 @@ def cmd_grant_logins(
                     safe_err = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=all_secrets)
                     raise ApplySqlError(f"GRANT_LOGINS_FAILED ({label}): {safe_err}", exit_code=EXIT_ERROR) from None
 
+                try:
+                    cur.execute(f"ALTER ROLE {role_ident} CONNECTION LIMIT {CONTROLLER_LOGIN_CONNECTION_LIMIT}")
+                except Exception as exc:
+                    if _is_platform_disallowed_alter_role(exc):
+                        raise ApplySqlError(
+                            f"平台不允許修改登入帳號連線上限 ({label}): "
+                            f"platform_disallowed (connection_limit={CONTROLLER_LOGIN_CONNECTION_LIMIT})",
+                            exit_code=EXIT_PLATFORM_DISALLOWED,
+                        ) from None
+                    safe_err = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=all_secrets)
+                    raise ApplySqlError(
+                        f"GRANT_LOGINS_CONN_LIMIT_FAILED ({label}): {safe_err}",
+                        exit_code=EXIT_ERROR,
+                    ) from None
+
             # Fail-closed readback inside the same transaction before committing
             for label in ("controller", "pipeline"):
                 cur.execute("SELECT pg_has_role(%s, 'sv_controller', 'MEMBER')", (logins[label],))
@@ -1292,11 +1331,20 @@ def cmd_grant_logins(
                         f"GRANT_LOGINS_READBACK_FAIL: {label!r} is not a member of sv_controller",
                         exit_code=EXIT_ERROR,
                     )
+                cur.execute("SELECT rolconnlimit FROM pg_roles WHERE rolname = %s", (logins[label],))
+                lim_row = cur.fetchone()
+                actual_lim = int(lim_row[0]) if lim_row is not None and lim_row[0] is not None else None
+                if actual_lim != CONTROLLER_LOGIN_CONNECTION_LIMIT:
+                    raise ApplySqlError(
+                        f"GRANT_LOGINS_READBACK_FAIL: {label!r} rolconnlimit={actual_lim} != {CONTROLLER_LOGIN_CONNECTION_LIMIT}",
+                        exit_code=EXIT_ERROR,
+                    )
         conn.commit()
         return (
             {
                 "command": "grant-logins",
                 "status": "GRANT_LOGINS_OK",
+                "connection_limit": CONTROLLER_LOGIN_CONNECTION_LIMIT,
                 "logins": {"controller": "ok", "pipeline": "ok"},
             },
             extra_secrets,
@@ -1607,7 +1655,7 @@ def cmd_readback(
                 login = logins[label]
                 cur.execute(
                     """
-                    SELECT oid, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolcanlogin
+                    SELECT oid, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolcanlogin, rolconnlimit
                       FROM pg_roles
                      WHERE rolname = %s
                     """,
@@ -1618,7 +1666,7 @@ def cmd_readback(
                     sa_status[label] = "missing"
                     failures.append(f"service_account_missing:{label}")
                     continue
-                role_oid, rsuper, rcdb, rcr, rbyp, rlogin = rrow
+                role_oid, rsuper, rcdb, rcr, rbyp, rlogin, rconnlim = rrow
                 label_ok = True
                 if not bool(rlogin):
                     label_ok = False
@@ -1626,6 +1674,11 @@ def cmd_readback(
                 if bool(rsuper) or bool(rcdb) or bool(rcr) or bool(rbyp):
                     label_ok = False
                     failures.append(f"service_account_privileged_attr:{label}")
+                if int(rconnlim) != CONTROLLER_LOGIN_CONNECTION_LIMIT:
+                    label_ok = False
+                    failures.append(
+                        f"service_account_connlimit_mismatch:{label}:{int(rconnlim)}!={CONTROLLER_LOGIN_CONNECTION_LIMIT}"
+                    )
 
                 cur.execute("SELECT pg_has_role(%s, 'sv_controller', 'MEMBER')", (login,))
                 is_ctrl_member = bool((cur.fetchone() or [False])[0])

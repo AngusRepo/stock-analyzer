@@ -821,6 +821,9 @@ def run_e2e_probe(
         try:
             with conn.cursor() as cur:
                 cur.execute("SET ROLE sv_controller")
+                from pg_mirror import connect as pg_mirror_connect  # type: ignore[import-not-found]
+
+                pg_mirror_connect.apply_role_session_settings(cur, "sv_controller")
                 cur.execute("SELECT current_user")
                 cur_user = str((cur.fetchone() or [""])[0])
                 if cur_user != "sv_controller":

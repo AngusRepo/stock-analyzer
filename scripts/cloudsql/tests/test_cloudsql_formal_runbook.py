@@ -66,6 +66,7 @@ def _valid_describe_json() -> dict:
             "databaseFlags": [
                 {"name": "log_min_duration_statement", "value": "1000"},
                 {"name": "timezone", "value": "UTC"},
+                {"name": "log_error_verbosity", "value": "terse"},
             ],
         },
     }
@@ -349,7 +350,7 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
                     "--ssl-mode=ENCRYPTED_ONLY",
                     "--connector-enforcement=REQUIRED",
                     "--insights-config-query-insights-enabled",
-                    "--database-flags=log_min_duration_statement=1000,timezone=UTC",
+                    "--database-flags=log_min_duration_statement=1000,timezone=UTC,log_error_verbosity=terse",
                     "--deletion-protection",
                     "--async",
                     "--no-user-output-enabled",
@@ -588,6 +589,15 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             ("enterprise_plus_edition", lambda d: d["settings"].update(edition="ENTERPRISE_PLUS")),
             ("retained_backups_365", lambda d: d["settings"]["backupConfiguration"]["backupRetentionSettings"].update(retainedBackups=365)),
             ("bad_ssl_alone", lambda d: d["settings"]["ipConfiguration"].update(sslMode="ALLOW_UNENCRYPTED_AND_ENCRYPTED")),
+            ("log_error_verbosity_default", lambda d: d["settings"].update(databaseFlags=[
+                {"name": "log_min_duration_statement", "value": "1000"},
+                {"name": "timezone", "value": "UTC"},
+                {"name": "log_error_verbosity", "value": "default"},
+            ])),
+            ("log_error_verbosity_missing", lambda d: d["settings"].update(databaseFlags=[
+                {"name": "log_min_duration_statement", "value": "1000"},
+                {"name": "timezone", "value": "UTC"},
+            ])),
         ]
         for label, mut in cases:
             with self.subTest(case=label):

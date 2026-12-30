@@ -46,17 +46,46 @@ EXIT_REFUSED = 2
 
 LEDGER_SCHEMA = "sv_mirror"
 LEDGER_TABLE = "applied_sql_v1"
+# Session/transaction advisory lock shared with pg_migrate.py, so the two runners never write at the same time.
+PG_MIGRATE_ADVISORY_LOCK_KEY = 740020261227
 
 ALLOWLIST_EXACT_FILES: frozenset[str] = frozenset(
     {
         "roles.sql",
+        "roles_cd_74.sql",
         "pg_mirror_schema.sql",
         "grants_stage1.sql",
         "alter_triggers_search_path_stage1.sql",
     }
 )
 ALLOWLIST_MIGRATIONS_PREFIX = "pg_migrations/"
-REPEATABLE_FILES: frozenset[str] = frozenset({"roles.sql", "grants_stage1.sql"})
+REPEATABLE_FILES: frozenset[str] = frozenset({"roles.sql", "roles_cd_74.sql", "grants_stage1.sql"})
+
+# Card #74 added two `-- pg-migrate:` header lines to three files that production had already applied on
+# 2026-12-26. Pin the exact (recorded, current) SHA pair so the ledger keeps matching; any other edit still drifts.
+HEADER_ONLY_SHA_ALIASES: dict[str, tuple[str, str]] = {
+    "pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql": (
+        "4d3448088f3a826aadb27d56dcfba12d040f4075c2a2fedf5e8b1e48dddea8eb",
+        "73544d73e1f3390c90e6c7cdd12f5a4bf582a32793faceed64e6f31db5d01e10",
+    ),
+    "pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql": (
+        "962ef8288f56115c62cee33286896165ee6166524fe727b9f81902e09044c6fa",
+        "146f8f0ebb2a6dc8fbc0c0ccd374cafa6bd54a2d57b925796fc7f4303fa48b90",
+    ),
+    "pg_migrations/learning/0088_l4_opb_arm_replay_runs_context_identity.sql": (
+        "d5c4577b1f305e8936547073b6e2028241335d5eaa6a36bd01cd069de409e9e5",
+        "dea7de2de718b36a94ec1f6ca325bfcaa33fc5b09e27d86110fce499f5c1e68c",
+    ),
+}
+
+LEDGER_VALID_STATUSES: tuple[str, ...] = ("running", "applied", "failed", "baseline")
+LEDGER_SELECT_ONLY_ROLES: tuple[str, ...] = (
+    "sv_trade",
+    "sv_worker_bg",
+    "sv_controller",
+    "sv_readonly",
+    "sv_cd_check",
+)
 
 # SPEC §2 line 28: hardcoded canonical apply order
 DEFAULT_APPLY_ORDER: tuple[str, ...] = (
@@ -174,6 +203,11 @@ def _sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def ledger_sha_matches(filename: str, recorded_sha: str, current_sha: str) -> bool:
+    """True iff the ledger SHA is the current file SHA, or the pinned pre-header SHA of that same file."""
+    return recorded_sha == current_sha or HEADER_ONLY_SHA_ALIASES.get(filename) == (recorded_sha, current_sha)
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -330,61 +364,173 @@ def verify_git_invariants(
 
 
 # ---------------------------------------------------------------------------
-# Ledger Helpers (sv_mirror.applied_sql_v1, SELECT-only for sv_controller)
+# Ledger Helpers (sv_mirror.applied_sql_v1, SELECT-only for runtime & sv_cd_check)
 # ---------------------------------------------------------------------------
-def _fetch_existing_ledger(cur: Any) -> dict[str, dict[str, str]]:
+def _fetch_existing_ledger(cur: Any) -> dict[str, dict[str, Any]]:
     cur.execute(
         """
-        SELECT 1
-          FROM information_schema.tables
+        SELECT column_name
+          FROM information_schema.columns
          WHERE table_schema = %s AND table_name = %s
+         ORDER BY ordinal_position
         """,
         (LEDGER_SCHEMA, LEDGER_TABLE),
     )
-    if cur.fetchone() is None:
+    existing_cols = [str(r[0]) for r in cur.fetchall()]
+    if not existing_cols:
+        # information_schema hides tables the role cannot read; an unreadable ledger is NOT an empty ledger.
+        cur.execute(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = %s",
+            (LEDGER_SCHEMA, LEDGER_TABLE),
+        )
+        if cur.fetchone() is not None:
+            raise ApplySqlError(
+                f"REFUSED: {LEDGER_SCHEMA}.{LEDGER_TABLE} exists but this role cannot read it",
+                exit_code=EXIT_REFUSED,
+            )
         return {}
-    cur.execute(
-        f"SELECT filename, sha256, applied_at FROM {_q_ident(LEDGER_SCHEMA)}.{_q_ident(LEDGER_TABLE)}"
-    )
-    return {
-        str(fname): {"sha256": str(sha), "applied_at": str(ts)}
-        for fname, sha, ts in cur.fetchall()
-    }
+    col_set = set(existing_cols)
+    q_schema = _q_ident(LEDGER_SCHEMA)
+    q_table = _q_ident(LEDGER_TABLE)
+    extra_cols = ("status", "kind", "git_sha", "run_id", "started_at", "finished_at", "error_code")
+    select_exprs = ["filename", "sha256", "applied_at"] + [
+        (c if c in col_set else ("'applied'::text" if c == "status" else "NULL::text"))
+        for c in extra_cols
+    ]
+    cur.execute(f"SELECT {', '.join(select_exprs)} FROM {q_schema}.{q_table}")
+    out: dict[str, dict[str, Any]] = {}
+    for row in cur.fetchall():
+        fname = str(row[0])
+        out[fname] = {
+            "sha256": str(row[1]),
+            "applied_at": str(row[2]),
+            "status": str(row[3]) if row[3] is not None else "applied",
+            "kind": str(row[4]) if row[4] is not None else None,
+            "git_sha": str(row[5]) if row[5] is not None else None,
+            "run_id": str(row[6]) if row[6] is not None else None,
+            "started_at": str(row[7]) if row[7] is not None else None,
+            "finished_at": str(row[8]) if row[8] is not None else None,
+            "error_code": str(row[9]) if row[9] is not None else None,
+        }
+    return out
 
 
 def _ensure_ledger_and_select_only_grant(cur: Any) -> None:
-    """Create sv_mirror.applied_sql_v1 if needed and enforce sv_controller SELECT-only privilege."""
+    """Create or extend sv_mirror.applied_sql_v1 in-place and enforce SELECT-only grants for runtime roles."""
     q_schema = _q_ident(LEDGER_SCHEMA)
     q_table = _q_ident(LEDGER_TABLE)
-    cur.execute(f"CREATE SCHEMA IF NOT EXISTS {q_schema}")
+    # Check pg_namespace before CREATE SCHEMA so least-privilege `sv_owner` (no DB-level CREATE)
+    # never fails with InsufficientPrivilege when sv_mirror already exists.
+    cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (LEDGER_SCHEMA,))
+    if cur.fetchone() is None:
+        cur.execute(f"CREATE SCHEMA {q_schema}")
     cur.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {q_schema}.{q_table} (
           filename TEXT PRIMARY KEY,
           sha256 TEXT NOT NULL,
-          applied_at TEXT NOT NULL
+          applied_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'applied' CHECK (status IN ('running', 'applied', 'failed', 'baseline')),
+          kind TEXT,
+          git_sha TEXT,
+          run_id TEXT,
+          started_at TEXT,
+          finished_at TEXT,
+          error_code TEXT
         )
         """
     )
+    # In-place idempotent extension for pre-Card-#74 3-column installations (SPEC §3 #5-6)
+    cur.execute(
+        """
+        SELECT column_name, is_nullable, column_default
+          FROM information_schema.columns
+         WHERE table_schema = %s AND table_name = %s
+        """,
+        (LEDGER_SCHEMA, LEDGER_TABLE),
+    )
+    existing_cols = {str(r[0]): (str(r[1]).upper() == "YES", r[2]) for r in cur.fetchall()}
+    if "status" not in existing_cols:
+        cur.execute(f"ALTER TABLE {q_schema}.{q_table} ADD COLUMN status TEXT")
+        cur.execute(f"UPDATE {q_schema}.{q_table} SET status = 'applied' WHERE status IS NULL")
+        cur.execute(f"ALTER TABLE {q_schema}.{q_table} ALTER COLUMN status SET DEFAULT 'applied'")
+        cur.execute(f"ALTER TABLE {q_schema}.{q_table} ALTER COLUMN status SET NOT NULL")
+    else:
+        st_nullable, st_default = existing_cols["status"]
+        if st_nullable or st_default is None:
+            cur.execute(f"UPDATE {q_schema}.{q_table} SET status = 'applied' WHERE status IS NULL")
+            cur.execute(f"ALTER TABLE {q_schema}.{q_table} ALTER COLUMN status SET DEFAULT 'applied'")
+            cur.execute(f"ALTER TABLE {q_schema}.{q_table} ALTER COLUMN status SET NOT NULL")
+    for col in ("kind", "git_sha", "run_id", "started_at", "finished_at", "error_code"):
+        if col not in existing_cols:
+            cur.execute(f"ALTER TABLE {q_schema}.{q_table} ADD COLUMN {col} TEXT")
+    cur.execute(
+        """
+        SELECT 1
+          FROM pg_constraint con
+          JOIN pg_class c ON c.oid = con.conrelid
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = %s
+           AND c.relname = %s
+           AND con.contype = 'c'
+           AND pg_get_constraintdef(con.oid) LIKE '%%status%%running%%applied%%failed%%baseline%%'
+        """,
+        (LEDGER_SCHEMA, LEDGER_TABLE),
+    )
+    if cur.fetchone() is None:
+        cur.execute(
+            f"""
+            ALTER TABLE {q_schema}.{q_table}
+              ADD CONSTRAINT applied_sql_v1_status_check
+              CHECK (status IN ('running', 'applied', 'failed', 'baseline'))
+            """
+        )
+
     cur.execute(f"REVOKE ALL ON TABLE {q_schema}.{q_table} FROM PUBLIC")
-    cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'sv_controller'")
-    if cur.fetchone() is not None:
-        cur.execute(f"REVOKE ALL ON TABLE {q_schema}.{q_table} FROM sv_controller")
-        cur.execute(f"GRANT SELECT ON TABLE {q_schema}.{q_table} TO sv_controller")
+    for role in LEDGER_SELECT_ONLY_ROLES:
+        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+        if cur.fetchone() is not None:
+            q_role = _q_ident(role)
+            cur.execute(f"REVOKE ALL ON TABLE {q_schema}.{q_table} FROM {q_role}")
+            cur.execute(f"GRANT SELECT ON TABLE {q_schema}.{q_table} TO {q_role}")
 
 
-def _upsert_ledger_row(cur: Any, *, filename: str, sha256: str, applied_at: str) -> None:
+def _upsert_ledger_row(
+    cur: Any,
+    *,
+    filename: str,
+    sha256: str,
+    applied_at: str,
+    status: str = "applied",
+    kind: str | None = None,
+    git_sha: str | None = None,
+    run_id: str | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    error_code: str | None = None,
+) -> None:
+    if status not in LEDGER_VALID_STATUSES:
+        raise ApplySqlError(f"REFUSED: invalid ledger status {status!r}")
     q_schema = _q_ident(LEDGER_SCHEMA)
     q_table = _q_ident(LEDGER_TABLE)
     cur.execute(
         f"""
-        INSERT INTO {q_schema}.{q_table} (filename, sha256, applied_at)
-        VALUES (%s, %s, %s)
+        INSERT INTO {q_schema}.{q_table}
+          (filename, sha256, applied_at, status, kind, git_sha, run_id, started_at, finished_at, error_code)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (filename) DO UPDATE
           SET sha256 = EXCLUDED.sha256,
-              applied_at = EXCLUDED.applied_at
+              applied_at = EXCLUDED.applied_at,
+              status = EXCLUDED.status,
+              kind = EXCLUDED.kind,
+              git_sha = EXCLUDED.git_sha,
+              run_id = EXCLUDED.run_id,
+              started_at = EXCLUDED.started_at,
+              finished_at = EXCLUDED.finished_at,
+              error_code = EXCLUDED.error_code
         """,
-        (filename, sha256, applied_at),
+        (filename, sha256, applied_at, status, kind, git_sha, run_id, started_at, finished_at, error_code),
     )
 
 
@@ -400,6 +546,17 @@ def _query_invalid_indexes(cur: Any) -> list[str]:
         """
     )
     return [f"{r[0]}.{r[1]}" for r in cur.fetchall()]
+
+
+# Public reusable aliases for scripts/cloudsql/pg_migrate.py (SPEC §10: zero duplication)
+sha256_file = _sha256_file
+fetch_ledger = _fetch_existing_ledger
+ensure_ledger_table = _ensure_ledger_and_select_only_grant
+upsert_ledger_row = _upsert_ledger_row
+query_invalid_indexes = _query_invalid_indexes
+utc_now_iso = _utc_now_iso
+q_ident = _q_ident
+atomic_write_json = _atomic_write_json
 
 
 # ---------------------------------------------------------------------------
@@ -570,9 +727,18 @@ _EXPECTED_TABLE_STRUCTURES: dict[tuple[str, str], dict[str, Any]] = {
             "filename": ("text", False),
             "sha256": ("text", False),
             "applied_at": ("text", False),
+            "status": ("text", False),
+            "kind": ("text", True),
+            "git_sha": ("text", True),
+            "run_id": ("text", True),
+            "started_at": ("text", True),
+            "finished_at": ("text", True),
+            "error_code": ("text", True),
         },
         "pk": ("filename",),
-        "check_tokens": (),
+        "check_tokens": (
+            ("status", "running", "applied", "failed", "baseline"),
+        ),
     },
 }
 
@@ -859,6 +1025,12 @@ def _execute_batch(
     conn = pg_spec.open_connection(autocommit=False)
     try:
         with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_xact_lock(%s)", (PG_MIGRATE_ADVISORY_LOCK_KEY,))
+            if not (cur.fetchone() or [False])[0]:
+                err_msg = "REFUSED: pg_migrate_busy: another migration runner holds the advisory lock"
+                raise ApplySqlError(
+                    err_msg, exit_code=EXIT_REFUSED, receipt=_build_receipt(ok=False, error_msg=err_msg)
+                )
             existing = _fetch_existing_ledger(cur)
             to_record: list[tuple[str, str]] = []
 
@@ -870,7 +1042,15 @@ def _execute_batch(
                 forced_reapply = fname in reapply_files
 
                 if prev is not None:
-                    if prev["sha256"] == sha and not forced_reapply:
+                    if prev.get("status") in ("running", "failed"):
+                        err_msg = f"REFUSED: {fname!r} is recorded as {prev['status']} by pg_migrate.py; finish it there first"
+                        raise ApplySqlError(
+                            err_msg,
+                            exit_code=EXIT_REFUSED,
+                            receipt=_build_receipt(ok=False, error_msg=err_msg),
+                        )
+                    sha_same = ledger_sha_matches(fname, prev["sha256"], sha)
+                    if sha_same and not forced_reapply:
                         per_file.append(
                             {
                                 "filename": fname,
@@ -881,7 +1061,7 @@ def _execute_batch(
                             }
                         )
                         continue
-                    if prev["sha256"] != sha and not repeatable:
+                    if not sha_same and not repeatable:
                         per_file.append(
                             {
                                 "filename": fname,

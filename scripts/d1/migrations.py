@@ -31,7 +31,9 @@ from types import MappingProxyType
 
 ROOT = Path(__file__).resolve().parents[2]
 OVERRIDES = Path(__file__).with_name('overrides.json')
+RETIRED_DOMAINS = Path(__file__).with_name('retired_domains.json')
 WORKER = ROOT / 'worker'
+DOMAIN_DBS = frozenset({'market', 'learning', 'ops', 'core', 'execution', 'paper', 'research'})
 DATABASES = {
     'legacy': ('stockvision-db', 'migrations'),
     'market': ('stockvision-market-db', 'domain-migrations/market'),
@@ -374,16 +376,44 @@ def apply(db: str, execute: bool) -> None:
             raise SystemExit(f'{unrecorded}:record_error:{error!r}') from error
 
 
+def load_retired_domains(path: Path | None = None) -> set[str]:
+    """Load retired D1 domain names from scripts/d1/retired_domains.json (SPEC §9, fail-closed)."""
+    target = RETIRED_DOMAINS if path is None else path
+    if not target.is_file():
+        raise RuntimeError(f'retired_domains_missing:{target}')
+    try:
+        raw = json.loads(target.read_text(encoding='utf-8'))
+    except Exception as exc:
+        raise RuntimeError(f'retired_domains_invalid_json:{target}:{exc}') from exc
+    if not isinstance(raw, list):
+        raise RuntimeError(f'retired_domains_must_be_list:{target}')
+    retired: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or item not in DOMAIN_DBS:
+            raise RuntimeError(f'retired_domains_unknown_domain:{item!r}')
+        retired.add(item)
+    return retired
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('action', choices=['status', 'record', 'apply'])
     parser.add_argument('--db', choices=sorted(DATABASES), action='append')
     parser.add_argument('--execute', action='store_true', help='perform the writes (record/apply); default prints the plan')
     args = parser.parse_args()
-    dbs = args.db or sorted(DATABASES)
+    retired = load_retired_domains()
+    if args.db:
+        dbs = args.db
+    else:
+        dbs = [d for d in sorted(DATABASES) if d not in retired]
     if args.action != 'status' and len(dbs) != 1:
         parser.error('record/apply take exactly one --db')
     for db in dbs:
+        if db in retired:
+            if args.action == 'status':
+                print(json.dumps({'db': db, 'retired': True, 'files': 0, 'not_recorded': []}, ensure_ascii=False))
+                continue
+            raise SystemExit(f'domain_retired:{db}: D1 domain is retired in scripts/d1/retired_domains.json')
         if args.action == 'status':
             rows = status(db)
             print(json.dumps({'db': db, 'files': len(rows),

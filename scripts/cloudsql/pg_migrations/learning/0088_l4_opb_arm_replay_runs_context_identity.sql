@@ -1,3 +1,5 @@
+-- pg-migrate: kind=additive
+-- pg-migrate: tx=on
 -- Paired with worker/domain-migrations/learning/0088_l4_opb_arm_replay_runs_context_identity.sql
 -- Additive column and composite index binding OPB independent replay run receipts to context_identity.
 ALTER TABLE "learning"."l4_opb_arm_replay_runs_v1"

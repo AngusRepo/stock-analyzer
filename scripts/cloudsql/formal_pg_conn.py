@@ -79,8 +79,8 @@ _CLOUDSQL_CONN_NAME_RE = re.compile(r"\b[a-z][a-z0-9-]{4,29}:[a-z]+-[a-z0-9-]+:[
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b")
 
 
-def _extract_dsn_secrets(dsn: str) -> list[str]:
-    """Extract literal password/host/user fragments from a URI or libpq conninfo DSN."""
+def _extract_dsn_secrets(dsn: str, *, include_user: bool = False) -> list[str]:
+    """Extract literal password/host/(optional user) fragments from a URI or libpq conninfo DSN."""
     raw = (dsn or "").strip()
     if not raw:
         return []
@@ -91,6 +91,9 @@ def _extract_dsn_secrets(dsn: str) -> list[str]:
             if u.password:
                 found.append(u.password)
                 found.append(urllib.parse.unquote(u.password))
+            if include_user and u.username:
+                found.append(u.username)
+                found.append(urllib.parse.unquote(u.username))
             if u.hostname:
                 found.append(u.hostname)
         except Exception:
@@ -102,11 +105,17 @@ def _extract_dsn_secrets(dsn: str) -> list[str]:
                     k, v = tok.split("=", 1)
                     kl = k.strip().lower()
                     vl = v.strip()
-                    if kl in ("password", "host", "hostaddr") and vl:
+                    keys = ("password", "host", "hostaddr", "user") if include_user else ("password", "host", "hostaddr")
+                    if kl in keys and vl:
                         found.append(vl)
         except ValueError:
             pass
     return found
+
+
+def extract_dsn_secrets_with_user(dsn: str) -> list[str]:
+    """Extract DSN, password, host, AND username for strict log/summary redaction (Card #74)."""
+    return _extract_dsn_secrets(dsn, include_user=True)
 
 
 def sanitize_error_text(
@@ -421,7 +430,7 @@ class PgConnSpec:
     Custom __repr__ guarantees credentials are NEVER exposed in tracebacks or debug logs.
     """
 
-    mode: Literal["formal", "dsn"]
+    mode: Literal["formal", "dsn", "cd_iam"]
     dsn: str = ""
     connect_kwargs: dict[str, Any] | None = None
     secrets: tuple[str, ...] = ()
@@ -438,6 +447,18 @@ class PgConnSpec:
 
     def open_connection(self, *, autocommit: bool = False) -> Any:
         """Open a psycopg 3 connection and verify allowlisted DB name in formal mode."""
+        if self.mode == "cd_iam":
+            ck = dict(self.connect_kwargs or {})
+            if ck.get("host") != FORMAL_PROXY_HOST:
+                raise RuntimeError(
+                    f"REFUSED: cd_iam mode connects ONLY via local cloud-sql-proxy on {FORMAL_PROXY_HOST!r}"
+                )
+            validate_formal_proxy_port(ck.get("port"))
+            if not ck.get("user") or ck.get("dbname") != FORMAL_DB_ALLOWLIST:
+                raise RuntimeError(f"REFUSED: cd_iam mode requires user and dbname={FORMAL_DB_ALLOWLIST!r}")
+            # libpq reads PGHOSTADDR/PGSERVICE/PGOPTIONS even when host= is given; refuse them here too.
+            assert_formal_env_clean()
+
         import psycopg  # type: ignore
 
         if self.mode == "formal":
@@ -461,12 +482,51 @@ class PgConnSpec:
                 raise
             return conn
 
+        if self.mode == "cd_iam":
+            return psycopg.connect(**dict(self.connect_kwargs or {}), autocommit=autocommit)
+
         if not self.dsn:
             raise RuntimeError("REFUSED: Empty PG DSN")
         return psycopg.connect(self.dsn, autocommit=autocommit)
 
     def to_connect_factory(self, *, autocommit: bool = False) -> Callable[[], Any]:
         return lambda: self.open_connection(autocommit=autocommit)
+
+
+def build_cd_iam_conn_spec(
+    *,
+    user: str,
+    dbname: str = FORMAL_DB_ALLOWLIST,
+    proxy_port: int = 5432,
+    connect_timeout: int = FORMAL_CONNECT_TIMEOUT_SEC,
+) -> PgConnSpec:
+    """Build a passwordless IAM PgConnSpec connecting strictly via 127.0.0.1:<proxy_port> (Card #74)."""
+    valid_port = validate_formal_proxy_port(proxy_port)
+    clean_user = (user or "").strip()
+    clean_db = (dbname or "").strip()
+    if not clean_user:
+        raise RuntimeError("REFUSED: CD IAM user is required")
+    if clean_db != FORMAL_DB_ALLOWLIST:
+        raise RuntimeError(f"REFUSED: CD IAM dbname must be exactly {FORMAL_DB_ALLOWLIST!r}")
+    secrets: list[str] = [clean_user]
+    if "@" in clean_user:
+        domain_part = clean_user.split("@", 1)[1]
+        if domain_part.endswith(".iam"):
+            proj = domain_part[:-4]
+            if proj:
+                secrets.append(proj)
+    return PgConnSpec(
+        mode="cd_iam",
+        dsn="",
+        connect_kwargs={
+            "host": FORMAL_PROXY_HOST,
+            "port": valid_port,
+            "user": clean_user,
+            "dbname": clean_db,
+            "connect_timeout": connect_timeout,
+        },
+        secrets=tuple(secrets),
+    )
 
 
 def resolve_cli_pg_target(

@@ -1349,7 +1349,7 @@ class _HybridServerTransport(FakeColabTransport):
         return self._cli.query_usage()
 
     def download_file(self, session_name: str, remote_path: str, local_path: Path):
-        if remote_path.endswith("status.json"):
+        if remote_path.endswith("/work/status.json"):
             self._marker_file.write_text("in_poll_loop", encoding="utf-8")
             raw = self._status_file.read_bytes()
             local_path.parent.mkdir(parents=True, exist_ok=True)

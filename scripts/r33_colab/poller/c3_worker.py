@@ -571,6 +571,10 @@ def execute_job_spec(
             candidate_cfg["public_api_watchdog_secrets_config_path"] = Path(str(secrets_config_raw))
         gpu_wait_interval_s = float(spec.get("gpu_wait_poll_interval_s") or DEFAULT_GPU_WAIT_POLL_INTERVAL_S)
         gpu_wait_max_attempts = max(1, int(spec.get("gpu_wait_max_attempts") or DEFAULT_GPU_WAIT_MAX_ATTEMPTS))
+        if "gpu_wait_max_attempts" not in extra_cfg:
+            candidate_cfg["gpu_wait_max_attempts"] = gpu_wait_max_attempts
+        if "gpu_wait_poll_interval_s" not in extra_cfg:
+            candidate_cfg["gpu_wait_poll_interval_s"] = gpu_wait_interval_s
         if "l4_wait_poll_interval_s" not in extra_cfg:
             candidate_cfg["l4_wait_poll_interval_s"] = gpu_wait_interval_s
         if "l4_wait_max_seconds" not in extra_cfg:

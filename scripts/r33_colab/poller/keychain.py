@@ -5,8 +5,7 @@ Per Wei 2026-12-16 (F4) & 2026-12-17 AQ:
   macOS Keychain (``totp-secret``) and read via ``/usr/bin/security find-generic-password``.
 - Discord webhook URL and GCS models bucket name live in a dedicated ``r33poller:staff 0600``
   config file under the poller user's home directory so a locked Keychain after reboot can
-  immediately alert Discord (once per boot) instead of failing silently until the 36 h Modal
-  fallback.
+  immediately alert Discord (once per boot) instead of failing silently without operator notice.
 - Executable isolation checks verify that Python, ``sys.base_prefix``, every ``sys.path``
   entry, ``gh``, and ``colab`` (and every ancestor directory up to ``/``) are owned by ``root``
   or the poller user and are never writable by group or other.

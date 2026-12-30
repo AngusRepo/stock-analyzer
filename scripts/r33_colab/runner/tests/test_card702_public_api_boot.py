@@ -21,6 +21,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -76,6 +77,8 @@ from scripts.r33_colab.runner.transport import (
     ColabUsageSnapshot,
     SessionCleanupError,
     TransportError,
+    _is_transient_connect_or_timeout_error,
+    detect_raw_cli_abuse_signal,
     sha256_bytes,
     sha256_file,
 )
@@ -111,7 +114,10 @@ class FakeClock:
 
     def advance(self, seconds: float) -> None:
         sec = float(seconds)
-        self._mono += sec
+        nxt_mono = self._mono + sec
+        if sec > 0.0 and nxt_mono <= self._mono:
+            nxt_mono = math.nextafter(self._mono, math.inf)
+        self._mono = nxt_mono
         self._dt = self._dt + timedelta(seconds=sec)
 
     def sleep(self, seconds: float) -> None:
@@ -412,6 +418,7 @@ class FaithfulFakeColabCliTransport(ColabTransport):
         super().__init__(
             colab_bin="colab",
             monotonic_fn=clock.monotonic,
+            sleep_fn=clock.sleep,
             use_public_api=use_public_api,
             **kwargs,
         )
@@ -640,6 +647,7 @@ class FaithfulFakeColabCliTransport(ColabTransport):
         script_path: Path,
         *,
         timeout: float,
+        retry_within_post_connect_window: bool = False,
     ) -> tuple[int | None, bool, str, str]:
         self._run_before_cli_hook("exec")
         cli_args = [*self._public_api_prefix(), "exec", "-s", session_name, "--timeout", "0", "-f", str(script_path)]
@@ -682,6 +690,12 @@ class FaithfulFakeColabCliTransport(ColabTransport):
                     return None, True, "", ""
                 return 0, False, json.dumps({"ok": True, "shim_files": 4, "resume_files": 0}) + "\n", ""
 
+            if name == "setup_venv_launch.py":
+                self.remote_fs[f"{self.remote_root}/work/setup_venv_status.json"] = json.dumps(
+                    {"state": "completed", "rc": 0, "ok": True, "pid": 9001}
+                ).encode("utf-8")
+                return 0, False, json.dumps({"ok": True, "pid": 9001}) + "\n", ""
+
             if name == "run_probe.py":
                 return 0, False, json.dumps({"ok": True}) + "\n", ""
 
@@ -701,16 +715,43 @@ class FaithfulFakeColabCliTransport(ColabTransport):
 
             return 0, False, json.dumps({"ok": True}) + "\n", ""
 
-        rc, timed_out, out, err = _exec_once()
-        if (
-            not timed_out
-            and rc is not None
-            and rc != 0
-            and self.on_session_not_found_hook is not None
-            and f"Session '{session_name}' not found" in f"{err}\n{out}"
-        ):
-            if self.on_session_not_found_hook("exec", session_name):
-                return _exec_once()
+        max_attempts = max(1, int(self.post_connect_max_retries)) if retry_within_post_connect_window else 1
+        rc: int | None = None
+        timed_out = False
+        out = ""
+        err = ""
+        for attempt in range(1, max_attempts + 1):
+            attempt_started_mono = float(self.monotonic_fn())
+            rc, timed_out, out, err = _exec_once()
+            if not timed_out and rc == 0:
+                return rc, timed_out, out, err
+            combined = f"{err}\n{out}"
+            if detect_raw_cli_abuse_signal(combined) is not None:
+                return rc, timed_out, out, err
+            if (
+                not timed_out
+                and rc is not None
+                and rc != 0
+                and self.on_session_not_found_hook is not None
+                and f"Session '{session_name}' not found" in combined
+            ):
+                if self.on_session_not_found_hook("exec", session_name):
+                    rc, timed_out, out, err = _exec_once()
+                    if not timed_out and rc == 0:
+                        return rc, timed_out, out, err
+                    combined = f"{err}\n{out}"
+                    if detect_raw_cli_abuse_signal(combined) is not None:
+                        return rc, timed_out, out, err
+            if (
+                retry_within_post_connect_window
+                and attempt < max_attempts
+                and self.is_within_post_connect_window(session_name, at_mono=attempt_started_mono)
+                and (timed_out or _is_transient_connect_or_timeout_error(combined))
+            ):
+                if float(self.post_connect_retry_delay_s) > 0.0:
+                    self.sleep_fn(float(self.post_connect_retry_delay_s))
+                continue
+            return rc, timed_out, out, err
         return rc, timed_out, out, err
 
 
@@ -747,6 +788,11 @@ def _build_fixture(
         f'import modal\ndependency_image = modal.Image.from_id("{image_id}")\n',
         encoding="utf-8",
     )
+    lock_dir = repo / "scripts" / "r33_colab" / "env" / "lock"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    default_lock_file = lock_dir / "modal_lock.txt"
+    default_lock_file.write_text("# card1040 test lock\nnumpy==1.26.4\n", encoding="utf-8")
+    default_lock_sha = sha256_file(default_lock_file)
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "ci-bot@local.invalid"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
@@ -819,7 +865,7 @@ def _build_fixture(
         stage=stage,
         producer_source_sha=producer_sha,
         request_sha256=req_sha,
-        lock_sha256="a" * 64,
+        lock_sha256=default_lock_sha,
         shim_sha256=shim_sha,
         lock_receipt_path=lock_receipt,
         repo_root=repo,
@@ -2780,6 +2826,7 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
     For 403, ALSO records global BLOCKED in `boot_attempts.jsonl` so subsequent boots are refused!
     """
     from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+    from scripts.r33_colab.runner.public_api import PublicApiRateLimitStopError
 
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
@@ -2813,8 +2860,13 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
     assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
     assert exc_info.value.__cause__.status_code == op_status
     assert exc_info.value.__cause__.post_rejected is False
-    # Reconcile/settle ran full 5-min window (300s) and issued defensive DELETE -> 0 VMs left alive!
-    assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
+    # Reconcile/settle: 401/404 run full 5-min window (300s); 403 (CR r4 MF1) AND generic 429
+    # (Card #1040 CR r5 SA Ruling #3) break IMMEDIATELY after 1 lookup (0 settle sleeps)!
+    if op_status in (403, 429):
+        assert sum(s for s in clock.sleeps if s == 10.0) == 0.0
+        assert len(api_state.get_calls) == 1
+    else:
+        assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
     rt_id = api_state.post_calls[0]["runtimeId"]
     assert api_state.delete_calls == [rt_id]
     assert not api_state.runtimes
@@ -2830,6 +2882,12 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
         # F1 + Rule 5 interaction: ALSO marks global BLOCKED in shared boot ledger!
         with pytest.raises(BootAbuseBlockedError):
             check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+    elif op_status == 429:
+        # CR r5 SA Ruling #3: generic 429 MUST NOT write global_block; emits rate-limit alert!
+        assert isinstance(exc_info.value.__cause__, PublicApiRateLimitStopError)
+        check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+        assert len([a for a in runner.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+        assert len([a for a in runner.alerts if a.code == "boot_abuse_blocked"]) == 0
 
 
 @pytest.mark.parametrize("get_status", [401, 403, 429])
@@ -2844,6 +2902,7 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     """
     from dataclasses import replace
     from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+    from scripts.r33_colab.runner.public_api import PublicApiRateLimitStopError
 
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
@@ -2874,7 +2933,12 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
     assert exc_info.value.__cause__.status_code == get_status
     assert exc_info.value.__cause__.post_rejected is False
-    assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
+    if get_status in (403, 429):
+        assert sum(s for s in clock.sleeps if s == 10.0) == 0.0
+        # 1 inside `_try_get_same_runtime` + 0 in post-boot settle -> stops immediately!
+        assert len(api_state.get_calls) == 1
+    else:
+        assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
     rt_id = api_state.post_calls[0]["runtimeId"]
     assert api_state.delete_calls == [rt_id]
     assert not api_state.runtimes
@@ -2888,6 +2952,11 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     if get_status == 403:
         with pytest.raises(BootAbuseBlockedError):
             check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+    elif get_status == 429:
+        assert isinstance(exc_info.value.__cause__, PublicApiRateLimitStopError)
+        check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+        assert len([a for a in runner.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+        assert len([a for a in runner.alerts if a.code == "boot_abuse_blocked"]) == 0
 
 
 def test_r2_f1_direct_post_http_408_excluded_from_post_rejected_and_enters_settle(tmp_path: Path) -> None:
@@ -2947,7 +3016,7 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
     # Start 2026-12-26 10:00:00+08:00 == 2026-12-26 02:00:00Z
     t0 = datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc)
 
-    # Mix public_api L4, cli L4, cli CPU, and failures -> total 8 attempts, spaced 30 min apart!
+    # Mix public_api L4, cli L4, cli CPU, and failures -> total 18 attempts, spaced 45 min apart!
     specs = [
         ("702", "L4", "public_api", "succeeded"),
         ("943", "A100", "cli", "failed_503"),
@@ -2955,13 +3024,12 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
         ("702", "L4", "public_api", "failed_timeout"),
         ("943", "G4", "public_api", "failed_503"),
         ("860", "CPU", "cli", "succeeded"),
-        ("702", "L4", "cli", "failed_503"),
-        ("702", "L4", "public_api", "succeeded"),
-    ]
+    ] * 3
     from scripts.r33_colab.runner.boot_ledger import record_machine_stopped
 
+    t0 = datetime(2026, 12, 25, 16, 10, 0, tzinfo=timezone.utc)  # 2026-12-26 00:10+08:00 (fits 18 x 45m = 13.5h in same Taipei day)
     for i, (card, mtype, backend, outcome) in enumerate(specs):
-        at = t0 + timedelta(minutes=30 * i)
+        at = t0 + timedelta(minutes=45 * i)
         res = reserve_boot_attempt(
             ledger,
             now_utc=at,
@@ -2971,10 +3039,8 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
             backend=backend,
         )
         assert res.attempts_today_including_this == i + 1
-        # Recording outcome MUST NOT double-count toward the 8/day cap!
+        # Recording outcome MUST NOT double-count toward the 18/day cap!
         record_boot_attempt_outcome(res, now_utc=at + timedelta(seconds=12), status="done", result=outcome)
-        # Close each prior `public_api` VM via `machine_stopped` (must NOT count toward 8/day cap!)
-        # so the next `cli` / GPU attempt 30 min later is not blocked by active-VM concurrency guard.
         if backend == "public_api":
             record_machine_stopped(
                 ledger,
@@ -2986,25 +3052,25 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
                 now_utc=at + timedelta(minutes=10),
             )
 
-    # Attempt 9 on SAME Taipei day (even 60 min later!) MUST FAIL CLOSED with BootDailyCapExceededError!
-    with pytest.raises(BootDailyCapExceededError, match="attempts_today=8"):
+    # Attempt 19 on SAME Taipei day (after LA midnight: 2026-12-26 17:00 TW == 01:00 PST) -> Taipei 18/day cap blocks!
+    with pytest.raises(BootDailyCapExceededError, match="attempts_today=18"):
         reserve_boot_attempt(
             ledger,
-            now_utc=t0 + timedelta(minutes=30 * 8 + 30),
+            now_utc=datetime(2026, 12, 26, 9, 0, 0, tzinfo=timezone.utc),
             card="702",
-            run_key="rk-9",
+            run_key="rk-19",
             machine_type="L4",
             backend="public_api",
         )
 
-    # Now test Taipei midnight boundary + cross-midnight 30-min cooldown!
+    # Now test Taipei midnight boundary + cross-midnight 40-min cooldown!
     ledger2 = tmp_path / "boot_attempts_midnight.jsonl"
     ledger2.write_text("", encoding="utf-8")
     # 2026-12-26 23:55:00+08:00 == 2026-12-26 15:55:00Z
     tw_2355 = datetime(2026, 12, 26, 15, 55, 0, tzinfo=timezone.utc)
-    # Seed 8 attempts ending at 23:55 TW (spaced 30 min back)
-    for k in range(8):
-        at = tw_2355 - timedelta(minutes=30 * (7 - k))
+    # Seed 18 attempts ending at 23:55 TW (spaced 50 min back so at 00:05 TW only 5 fall in last 4h, isolating cooldown)
+    for k in range(18):
+        at = tw_2355 - timedelta(minutes=50 * (17 - k))
         res_k = reserve_boot_attempt(
             ledger2,
             now_utc=at,
@@ -3024,7 +3090,7 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
         )
     # 2026-12-27 00:05:00+08:00 (new Taipei day, daily count == 0, BUT only 10 min since 23:55!) -> COOLDOWN BLOCKS!
     tw_0005 = tw_2355 + timedelta(minutes=10)
-    with pytest.raises(BootCooldownActiveError, match="remaining_s=1200.0"):
+    with pytest.raises(BootCooldownActiveError, match="remaining_s=1800.0"):
         reserve_boot_attempt(
             ledger2,
             now_utc=tw_0005,
@@ -3033,11 +3099,11 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
             machine_type="CPU",
             backend="cli",
         )
-    # 2026-12-27 00:25:00+08:00 (30 min after 23:55 AND new Taipei day) -> ALLOWED (count == 1)!
-    tw_0025 = tw_2355 + timedelta(minutes=30)
+    # 2026-12-27 00:35:00+08:00 (40 min after 23:55 AND new Taipei day) -> ALLOWED (count == 1)!
+    tw_0035 = tw_2355 + timedelta(minutes=40)
     res_next = reserve_boot_attempt(
         ledger2,
-        now_utc=tw_0025,
+        now_utc=tw_0035,
         card="860",
         run_key="cross-mid-ok",
         machine_type="CPU",
@@ -3547,18 +3613,18 @@ def test_r3_f1_shared_ledger_contract_fixture_lock_filename_duplicate_id_and_boo
     assert not (tmp_path / ".boot_attempts.jsonl.lock").exists()
 
     # Case B: First 10 lines include `global_block_cleared` with approval_text -> unblocked;
-    # at 01:45Z (15 min after sample-att-04 at 01:30Z) -> blocked by 30-min cooldown!
+    # at 02:09Z (39 min after sample-att-04 at 01:30Z) -> blocked by 40-min cooldown!
     work_ledger.write_text("\n".join(fixture_lines[:10]) + "\n", encoding="utf-8")
     with pytest.raises(BootCooldownActiveError):
-        check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc) - timedelta(minutes=1))
-    # At 02:01Z (31 min after 01:30Z) -> allowed, count == 4 (boot_result & global_block & cleared NOT counted)!
-    snap_after_clear = check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 2, 1, 0, tzinfo=timezone.utc))
+        check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 2, 10, 0, tzinfo=timezone.utc) - timedelta(minutes=1))
+    # At 02:11Z (41 min after 01:30Z) -> allowed, count == 4 (boot_result & global_block & cleared NOT counted)!
+    snap_after_clear = check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 2, 11, 0, tzinfo=timezone.utc))
     assert snap_after_clear.attempts_today == 4
 
-    # Case C: Full fixture has 8 `boot_attempt`s on 2026-12-26 (Taipei) -> 9th blocked by 8/day cap!
+    # Case C: Full fixture has 8 `boot_attempt`s on 2026-12-26 (Taipei) -> allowed under 18/day, blocked when daily_cap=8!
     work_ledger.write_text("\n".join(fixture_lines) + "\n", encoding="utf-8")
     with pytest.raises(BootDailyCapExceededError, match="attempts_today=8"):
-        check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 6, 0, 0, tzinfo=timezone.utc))
+        check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 6, 0, 0, tzinfo=timezone.utc), daily_cap=8)
 
     # Case D: Duplicate `attempt_id` on `boot_attempt` MUST fail closed!
     dup_ledger = tmp_path / "dup_attempts.jsonl"
@@ -5460,12 +5526,11 @@ def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None
     Any 1-byte drift between `stock-analyzer/scripts/r33_colab/runner/` and
     `colab-mining/work/942-shared-boot-files/` MUST turn RED immediately!
     """
-    # `boot_ledger.py` and `public_api.py` stay byte-exact with Card #942 r2.1;
-    # `public_api_watchdog.py` includes Card #992 §5 (30h ceiling) + CR r1 Mandatory #8
-    # (gui/<uid> -> user/<uid> fallback, --dry-load-test, Card+Discord primary notifications).
+    # Card #1040 r4 (Suggestion 1 path-scrubbing in boot_ledger.py): pinned to current StockVision runner revisions
+    # (intentionally diverged from colab-mining; do not bulk-copy until constants are split).
     expected_hashes = {
-        "boot_ledger.py": "ee1ae3ef151330a2ae36e24141330047b13bc36f60c2a2a840a72d47a5e12122",
-        "public_api.py": "0ab47e7cbba4453c5588f6de49294a4b50f6c26a4a4edc4a3dd423fe9c17ae34",
+        "boot_ledger.py": "28d49dc5f78a7aa0e3894b5c216fea39c73111ae58b2648267e1b832a3aa7f7c",
+        "public_api.py": "91de1ee014c601b1f7001d059432ab607bddf53a807a5b4d1783e026b705b52b",
         "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     runner_dir = Path(__file__).resolve().parents[1]

@@ -1347,11 +1347,15 @@ def test_r4_f2_and_s1_e2e_stage_preflight_blocks_empty_and_cross_cohort_without_
         spawned.append(list(cmd))
         return _FakeProc()
 
+    lock_file = tmp_path / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text("# test lock\nnumpy==1.26.4\n", encoding="utf-8")
+    lock_sha = hashlib.sha256(lock_file.read_bytes()).hexdigest()
     adapter_cfg = C3AdapterConfig(
         runs_root=tmp_path / "runs_a",
         repo_root=tmp_path,
         lock_receipt_path=receipt,
-        lock_sha256="a" * 64,
+        lock_sha256=lock_sha,
         shim_sha256="b" * 64,
         producer_source_sha="1" * 40,
         colab_bin=str(fake_colab),

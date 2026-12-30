@@ -162,8 +162,8 @@ class TestF1ProcessLockFlock:
         assert grant_a.consumed is True
         assert [s for s, _ in t_a.stop_calls] == ["sv-live"]
 
-        # After A finishes and releases lock, B can now enter cleanly (after 30-min global cooldown)!
-        clock_b2 = FakeClock(start_epoch=clock_a.epoch + 1800.0)
+        # After A finishes and releases lock, B can now enter cleanly (after 40-min global cooldown)!
+        clock_b2 = FakeClock(start_epoch=clock_a.epoch + 2400.0)
         t_b2 = FakeColabTransport(
             status_seq=[{"state": "completed", "completed_tasks": ["w1"], "outbox_files": []}],
             default_shim_sha256=cfg.shim_sha256,
@@ -892,7 +892,7 @@ class TestF3OutboxDownloadErrorResilience:
 
         # Case 2: Persistent terminal download failure exhausts all retries -> raises `DownloadIntegrityError` & stops VM!
         cfg_fail, items_fail = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-term-fail")
-        clock_fail = FakeClock(start_epoch=clock_ok.epoch + 1800.0)
+        clock_fail = FakeClock(start_epoch=clock_ok.epoch + 2400.0)
         t_fail = FlakyTerminalTransport(
             fail_times=10,
             status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": [{"path": rel_npz, "sha256": sha256_bytes(npz_bytes)}]}],
@@ -923,11 +923,11 @@ class TestS1S2S3AndM16Hardening:
         cfg, stage_items = _make_config_and_inputs(
             tmp_path, repo=repo, producer_sha=sha, stage="monthly_oof", run_key="r33-s1-cross"
         )
-        # Seed another run already using 210 CU in 2027-01 (monthly_oof cap 80 -> 210+80=290 > 250 in Jan, but <=400 in Dec!).
+        # Seed another run already using 650 CU in 2027-01 (monthly_oof cap 600 -> 650+600=1250 > 1200 in Jan!).
         prior_dir = cfg.runs_root / "other-jan-run"
         prior_dir.mkdir(parents=True, exist_ok=True)
         (prior_dir / "session_state.json").write_text(
-            json.dumps({"run_key": "other-jan-run", "stage": "monthly_oof", "cumulative_cu": 210.0, "monthly_cu": {"2027-01": 210.0}}),
+            json.dumps({"run_key": "other-jan-run", "stage": "monthly_oof", "cumulative_cu": 650.0, "monthly_cu": {"2027-01": 650.0}}),
             encoding="utf-8",
         )
 
@@ -964,7 +964,7 @@ class TestS1S2S3AndM16Hardening:
             cfg, stage_items = _make_config_and_inputs(
                 tmp_path, repo=repo, producer_sha=sha, run_key=f"r33-s2-{idx}"
             )
-            clock_s2 = FakeClock(start_epoch=1_800_000_000.0 + idx * 1800.0)
+            clock_s2 = FakeClock(start_epoch=1_800_000_000.0 + idx * 2400.0)
             rel = f"walk_forward/oof_cohorts/{cfg.cohort_id}/w0/lightgbm.npz"
             t = FakeColabTransport(
                 status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": [{"path": rel, "sha256": bad_sha}]}],

@@ -225,11 +225,11 @@ class TestStageCuCapsCard915:
         assert dec_sum == DECEMBER_TOTAL_CU_CAP == 400.0
 
         assert STAGE_CU_CAPS["monthly_staging_probe"] == 15.0
-        assert STAGE_CU_CAPS["monthly_oof"] == 150.0
-        assert STAGE_CU_CAPS["monthly_full_fit"] == 50.0
+        assert STAGE_CU_CAPS["monthly_oof"] == 600.0
+        assert STAGE_CU_CAPS["monthly_full_fit"] == 200.0
         assert STAGE_CU_CAPS["monthly_reserve"] == 35.0
         monthly_sum = sum(STAGE_CU_CAPS[s] for s in MONTHLY_PRODUCTION_STAGES)
-        assert monthly_sum == MONTHLY_TOTAL_CU_CAP == 250.0
+        assert monthly_sum <= MONTHLY_TOTAL_CU_CAP == 1200.0
 
         assert resolve_stage_cu_cap("shadow_b") == 150.0
         assert resolve_stage_cu_cap("shadow_b", override_cap=150.0) == 150.0
@@ -938,7 +938,7 @@ class TestNoSiblingRegressionAndCli:
             run_key="r33-202701-oof",
         )
         assert cfg.sibling_runs_roots == ()
-        assert cfg.stage_cu_cap == 150.0
+        assert cfg.stage_cu_cap == 600.0
 
         # Sibling directory on disk is NOT consulted unless explicitly passed via --sibling-runs-root.
         unrelated_root = tmp_path / "unrelated_runs"

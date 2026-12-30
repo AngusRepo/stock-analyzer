@@ -864,6 +864,8 @@ class C3AdapterConfig:
             errors.append("lock_receipt_file_not_found")
         if not str(self.lock_sha256 or "").strip():
             errors.append("lock_sha256_missing")
+        else:
+            errors.extend(self._venv_lock_and_setup_preflight_errors())
         if not str(self.shim_sha256 or "").strip():
             errors.append("shim_sha256_missing")
         if require_producer_source_sha:
@@ -879,25 +881,67 @@ class C3AdapterConfig:
         return errors
 
 
+    def _venv_lock_and_setup_preflight_errors(self) -> list[str]:
+        """Card #1040: Verify pinned lock file exists, matches `lock_sha256`, and venv setup command can be built."""
+        errors: list[str] = []
+        runner_mod = importlib.import_module("scripts.r33_colab.runner.runner")
+        transport_mod = importlib.import_module("scripts.r33_colab.runner.transport")
+        extra_cfg = self.extra_runner_config if isinstance(self.extra_runner_config, Mapping) else {}
+
+        raw_lock_path = extra_cfg.get("venv_lock_path")
+        lock_path = (
+            Path(raw_lock_path)
+            if raw_lock_path is not None and str(raw_lock_path).strip()
+            else runner_mod.resolve_default_venv_lock_path(self.repo_root)
+        )
+        want_sha = str(self.lock_sha256 or "").strip().lower().removeprefix("sha256:")
+        if not lock_path.is_file():
+            errors.append("venv_lock_file_not_found")
+        else:
+            actual_sha = transport_mod.sha256_file(lock_path)
+            if actual_sha != want_sha:
+                errors.append("venv_lock_sha256_mismatch")
+
+        if "venv_setup_command" in extra_cfg and extra_cfg["venv_setup_command"] is not None:
+            setup_cmd = tuple(extra_cfg["venv_setup_command"])
+            if not setup_cmd and not extra_cfg.get("venv_python_path"):
+                errors.append("venv_setup_command_missing")
+        else:
+            remote_root = str(extra_cfg.get("remote_root") or "/content/r33_colab")
+            try:
+                cmd = runner_mod.build_default_venv_setup_command(
+                    remote_root=remote_root,
+                    lock_sha256=self.lock_sha256,
+                )
+                if not cmd:
+                    errors.append("venv_setup_command_missing")
+            except Exception:
+                errors.append("venv_setup_command_invalid")
+        return errors
+
     def _public_api_preflight_errors(self) -> list[str]:
         """Fail closed BEFORE TOTP on settings that would split the ledger or fail in the worker."""
         errors: list[str] = []
         if self.boot_attempts_ledger is None:
             errors.append("public_api_boot_attempts_ledger_required")
         runner_mod = importlib.import_module("scripts.r33_colab.runner.runner")
+        eff_gpu = normalize_gpu_type(self.gpu_type)
         hard_cap = float(runner_mod.HARD_PUBLIC_API_SESSION_CU_CAP)
         cap = (
             float(self.public_api_session_cu_cap)
             if self.public_api_session_cu_cap is not None
-            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[normalize_gpu_type(self.gpu_type)])
+            else float(runner_mod.DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU[eff_gpu])
         )
         if not 0.0 < cap <= hard_cap:
             errors.append(f"invalid_public_api_session_cu_cap:{cap}:hard_cap={hard_cap}")
-        # The runner stops the VM at the CU cap; a runtime budget it cannot pay for is a config error.
+        # Card #1040: Use actual target GPU CU/h burn rate (not fixed L4 rate) to verify session cap covers max runtime.
         runtime_h = float(self.public_api_max_runtime_s or runner_mod.DEFAULT_PUBLIC_API_MAX_RUNTIME_S) / 3600.0
-        min_cu = runtime_h * float(runner_mod.L4_CU_PER_HOUR)  # L4 is the cheapest allowed GPU
+        gpu_rate = float(runner_mod.resolve_gpu_cu_per_hour(eff_gpu))
+        min_cu = runtime_h * gpu_rate
         if cap < min_cu:
-            errors.append(f"public_api_session_cu_cap_below_runtime:cap={cap}:min_cu={round(min_cu, 2)}")
+            errors.append(
+                f"public_api_session_cu_cap_below_runtime:cap={cap}:min_cu={round(min_cu, 2)}:gpu_type={eff_gpu}"
+            )
         return errors
 
 

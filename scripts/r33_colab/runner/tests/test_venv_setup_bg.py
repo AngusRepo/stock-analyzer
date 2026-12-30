@@ -954,7 +954,17 @@ class TestRunnerDetachedVenvSetupIntegration:
         msg = str(exc_info.value)
         assert "vm_venv_setup_launch_failed:" in msg
         assert "tok_leak1234567890" not in msg
-        assert transport.venv_status_downloads == 0
+        # Card #1040 CR r2 SA Ruling #2: timeout within first 60s post-connect performs 1 idempotent
+        # remote-status check before deciding whether to retry (never enters `_poll_venv_setup`).
+        is_launch_timeout = isinstance(launch_outcome, tuple) and bool(launch_outcome[1])
+        if is_launch_timeout:
+            assert transport.venv_status_downloads <= 1
+        else:
+            assert transport.venv_status_downloads == 0
+        ledger_path = cfg.run_dir / "cu_ledger.jsonl"
+        if ledger_path.is_file():
+            events = [json.loads(ln).get("event") for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            assert "venv_setup_launched" not in events
         assert ("sv-vs-launch-fail", False) in transport.stop_calls
         assert transport.active_sessions == []
         assert "run_probe.py" not in transport.exec_scripts

@@ -326,8 +326,8 @@ def _check_boot_ledger_has_no_attempt(
                 matched_reason = "boot_attempt_matches_run_key"
             else:
                 # For mode=resume, older completed/interrupted prior sessions may share run_key;
-                # refuse if session is unspecified, matches our session, or occurred at/after reservation!
-                if not rec_sess or rec_sess == eff_sid:
+                # the runner records no session_name, so decide by time: refuse if at/after reservation.
+                if rec_sess and rec_sess == eff_sid:
                     matched_reason = "boot_attempt_matches_resume_run_key"
                 elif rec_ts is None or reserved_at_dt is None:
                     matched_reason = "boot_attempt_matches_resume_timestamp_unverifiable"
@@ -440,7 +440,9 @@ def _check_session_dir_guards(
             if mstate is None:
                 reasons.append("monthly_state_unreadable")
             else:
-                if mstate.get("worker_pid") is not None:
+                # resume killed before writing `starting`: the state (and worker_pid) is still the prior session's.
+                prior_state = norm_mode == "resume" and session_id and mstate.get("active_session_id") != session_id
+                if mstate.get("worker_pid") is not None and not prior_state:
                     reasons.append("monthly_state_has_worker_pid")
                 phase = str(mstate.get("phase") or "").strip().lower()
                 if norm_mode == "start" and phase in {
@@ -711,19 +713,6 @@ def run_release_reservation(
                 grant_created_at_str = str(ref_doc.get("grant_created_at") or "").strip() or None
                 expires_at_str = str(ref_doc.get("expires_at") or "").strip() or None
                 reserved_at_str = str(ref_doc.get("reserved_at") or "").strip() or None
-
-                # Also check secondary content_sha256 audit file to prevent rename bypass.
-                csha_audit = str(ref_doc.get("content_sha256") or "").strip()
-                if csha_audit:
-                    alt_audit = eff_consumed_dir / f"release_audit_content_{csha_audit}.json"
-                    if alt_audit.exists() or alt_audit.is_symlink():
-                        if "release_limit_exceeded" not in errors:
-                            checks["release_limit"] = {
-                                "ok": False,
-                                "reason": "release_limit_exceeded",
-                                "audit_path": str(alt_audit),
-                            }
-                            errors.append("release_limit_exceeded")
 
             marker_errors = list(dict.fromkeys(marker_errors))
             checks["markers"] = {

@@ -1005,7 +1005,15 @@ def run_preflight(
             cross_env_guard["equivalence_table_sha256"] = equiv_sha256
             if not cross_env_guard.get("allowed"):
                 detail = str(cross_env_guard.get("detail") or cross_env_guard.get("reason") or "blocked")
-                errors.append(f"cross_env_full_fit_guard_blocked:{detail}")
+                blocked_raw = cross_env_guard.get("blocked_models")
+                if isinstance(blocked_raw, Mapping) and blocked_raw:
+                    blocked_names = ",".join(sorted(str(m) for m in blocked_raw.keys()))
+                    errors.append(f"cross_env_full_fit_guard_blocked:{detail}:{blocked_names}")
+                elif isinstance(blocked_raw, (list, tuple, set)) and blocked_raw:
+                    blocked_names = ",".join(sorted(str(m) for m in blocked_raw))
+                    errors.append(f"cross_env_full_fit_guard_blocked:{detail}:{blocked_names}")
+                else:
+                    errors.append(f"cross_env_full_fit_guard_blocked:{detail}")
         except Exception as exc:
             cross_env_guard = {
                 "allowed": False,

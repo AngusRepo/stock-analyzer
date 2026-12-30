@@ -745,6 +745,7 @@ def default_pid_start_time(pid: int) -> str | None:
         proc = subprocess.run(
             ["ps", "-o", "lstart=", "-p", str(int(pid))],
             capture_output=True,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},  # caller locale/TZ must not change identity
             text=True,
             check=False,
             timeout=5.0,

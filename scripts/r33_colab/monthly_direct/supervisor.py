@@ -743,7 +743,6 @@ def get_status(
     mstate_grant_id = str(mstate.get("grant_id") or "").strip() if isinstance(mstate, Mapping) else None
     reservation_info = ConsumedGrantStore(config.resolved_consumed_grants_dir).find_stuck_reservation_for_run_key(
         run_key,
-        grant_id=mstate_grant_id,
         pid_alive_fn=pid_alive_fn,
         pid_start_time_fn=eff_start_fn,
     )
@@ -1003,8 +1002,10 @@ def get_status(
         )
         process_errors.append(f"run_interrupted:{int_detail}" if int_detail else "run_interrupted")
 
-    # SA Ruling #3: Detect stuck `"reserved"` grant and surface clear reason + copy-pasteable
-    # `release-reservation` commands (both dry-run and `--execute` forms, with `cd <quoted_repo_root> && ...`).
+    # SA Ruling #3 + CR r5 SA Ruling #2: Detect stuck `"reserved"` grant and surface clear reason.
+    # - When ALL 4 reservation files are present & reserved: surface copy-pasteable `release-reservation` commands.
+    # - When incomplete (1-3 of 4 files): fail-closed, tell operator "這份不能解，要新的授權",
+    #   and do NOT emit a doomed `release-reservation --execute` command.
     stuck_reservation: dict[str, Any] | None = None
     release_dry_run_cmd: str | None = None
     release_execute_cmd: str | None = None
@@ -1012,31 +1013,48 @@ def get_status(
         res_grant_id = str(reservation_info.get("grant_id") or "").strip()
         res_pid_alive = bool(reservation_info.get("reserving_pid_alive"))
         res_pid_reason = str(reservation_info.get("reserving_pid_reason") or "unknown")
-        is_stuck = (not res_pid_alive) or stage in {"failed", "starting"}
+        is_stuck = (not res_pid_alive) or (stage in {"failed", "starting"} and res_grant_id == mstate_grant_id)
         if res_grant_id and is_stuck and stage != "running_without_supervisor":
-            from .release import format_release_reservation_command
+            all_four_reserved = bool(reservation_info.get("all_four_reserved"))
+            present_marker_count = reservation_info.get("present_marker_count")
+            missing_markers = list(reservation_info.get("missing_markers") or [])
+            stuck_guidance: str | None = None
+            if all_four_reserved:
+                from .release import format_release_reservation_command
 
-            release_dry_run_cmd = format_release_reservation_command(
-                config,
-                grant_id=res_grant_id,
-                run_key=run_key,
-                target=eff_target if eff_target in {"formal", "shadow"} else "formal",
-                execute=False,
-            )
-            release_execute_cmd = format_release_reservation_command(
-                config,
-                grant_id=res_grant_id,
-                run_key=run_key,
-                target=eff_target if eff_target in {"formal", "shadow"} else "formal",
-                execute=True,
-            )
-            stuck_reason = (
-                f"grant_stuck_reserved:{res_pid_reason}"
-                if not res_pid_alive
-                else f"grant_stuck_reserved:stage={stage}:{res_pid_reason}"
-            )
+                release_dry_run_cmd = format_release_reservation_command(
+                    config,
+                    grant_id=res_grant_id,
+                    run_key=run_key,
+                    target=eff_target if eff_target in {"formal", "shadow"} else "formal",
+                    execute=False,
+                )
+                release_execute_cmd = format_release_reservation_command(
+                    config,
+                    grant_id=res_grant_id,
+                    run_key=run_key,
+                    target=eff_target if eff_target in {"formal", "shadow"} else "formal",
+                    execute=True,
+                )
+                stuck_reason = (
+                    f"grant_stuck_reserved:{res_pid_reason}"
+                    if not res_pid_alive
+                    else f"grant_stuck_reserved:stage={stage}:{res_pid_reason}"
+                )
+            else:
+                release_dry_run_cmd = None
+                release_execute_cmd = None
+                stuck_guidance = "這份不能解，要新的授權"
+                if status_zh is None:
+                    status_zh = stuck_guidance
+                stuck_reason = (
+                    f"grant_stuck_reserved_incomplete:{present_marker_count}/4:{stuck_guidance}"
+                    if present_marker_count is not None
+                    else f"grant_stuck_reserved_incomplete:{stuck_guidance}"
+                )
             stuck_reservation = {
                 "detected": True,
+                "releasable": all_four_reserved,
                 "grant_id": res_grant_id,
                 "run_key": run_key,
                 "run_id": reservation_info.get("run_id"),
@@ -1044,10 +1062,13 @@ def get_status(
                 "reserving_pid": reservation_info.get("reserving_pid"),
                 "reserving_pid_alive": res_pid_alive,
                 "reserving_pid_reason": res_pid_reason,
-                "all_four_reserved": bool(reservation_info.get("all_four_reserved")),
+                "all_four_reserved": all_four_reserved,
+                "present_marker_count": present_marker_count,
+                "missing_markers": missing_markers,
                 "reserved_at": reservation_info.get("reserved_at"),
                 "expires_at": reservation_info.get("expires_at"),
                 "reason": stuck_reason,
+                "guidance_zh": stuck_guidance,
                 "dry_run_command": release_dry_run_cmd,
                 "execute_command": release_execute_cmd,
             }

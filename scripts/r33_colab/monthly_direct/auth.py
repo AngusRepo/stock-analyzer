@@ -672,11 +672,12 @@ class ConsumedGrantStore:
                 candidates.append(gp)
         if not candidates:
             try:
-                candidates = sorted(self.store_dir.glob("grant_*.json"))
+                for pat in ("grant_*.json", "content_*.json", "tail10_*.json", "answer_*.json"):
+                    candidates.extend(sorted(self.store_dir.glob(pat)))
             except OSError:
                 return None
 
-        matches: list[dict[str, Any]] = []
+        matches_by_grant: dict[str, dict[str, Any]] = {}
         for gpath in candidates:
             doc = self._read_marker_doc(gpath)
             if doc is None:
@@ -689,8 +690,10 @@ class ConsumedGrantStore:
                 continue
             if run_key and doc_rk != str(run_key).strip():
                 continue
-            matches.append(doc)
+            if doc_gid and doc_gid not in matches_by_grant:
+                matches_by_grant[doc_gid] = doc
 
+        matches = list(matches_by_grant.values())
         if not matches:
             return None
         # Pick most recently reserved matching entry.
@@ -701,6 +704,8 @@ class ConsumedGrantStore:
         t10 = str(doc.get("grant_tail10") or "").strip()
         afp = str(doc.get("answer_fingerprint") or "").strip()
         all_four_reserved = False
+        present_marker_count = 0
+        missing_markers: list[str] = []
         if gid and csha and t10 and afp:
             mpaths = self.marker_paths_from_keys(
                 grant_id=gid,
@@ -710,17 +715,22 @@ class ConsumedGrantStore:
             )
             toks: set[str] = set()
             ok_all = True
-            for mp in mpaths.values():
+            for mk, mp in mpaths.items():
                 md = self._read_marker_doc(mp)
-                if md is None or str(md.get("state") or "").strip().lower() != "reserved":
+                if md is None:
+                    missing_markers.append(mk)
                     ok_all = False
-                    break
+                    continue
+                present_marker_count += 1
+                if str(md.get("state") or "").strip().lower() != "reserved":
+                    ok_all = False
+                    continue
                 tok = str(md.get("reservation_token") or "").strip()
                 if not tok:
                     ok_all = False
-                    break
+                    continue
                 toks.add(tok)
-            all_four_reserved = ok_all and len(toks) == 1
+            all_four_reserved = ok_all and present_marker_count == 4 and len(toks) == 1
 
         rpid = doc.get("reserving_pid")
         rstart = str(doc.get("reserving_pid_started_at") or "").strip() or None
@@ -762,6 +772,8 @@ class ConsumedGrantStore:
             "reserving_pid_alive": pid_alive,
             "reserving_pid_reason": pid_reason,
             "all_four_reserved": all_four_reserved,
+            "present_marker_count": present_marker_count,
+            "missing_markers": missing_markers,
         }
 
     def check_not_consumed(self, auth: MonthlyAuthorization) -> None:

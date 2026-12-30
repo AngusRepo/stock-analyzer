@@ -3,16 +3,16 @@
 
 Checks ALL 9 mandatory formal DB health gates (fail-closed -> any unreadable or failed check produces `NO_GO`):
   1. `pg_server_settings`: PG16+, `server_encoding == UTF8`, `TimeZone` in (`UTC`, `Etc/UTC`), non-empty collation
-  2. `role_logins`: all 4 application roles (`sv_trade`, `sv_worker_bg`, `sv_controller`, `sv_readonly`) have
-     `rolcanlogin = true` AND succeed on an actual read-only `SELECT 1` login test
+  2. `role_logins`: `sv_trade`, `sv_controller`, `sv_readonly`, `sv_gateway` each have a login (the role itself or a
+     member) that connects; `sv_worker_bg` has none (SPEC §5.1 #1)
   3. `migration_manifest_sha`: deterministic SHA-256 of repo `pg_migrations/**/*.sql` matches applied migrations
      in `sv_mirror.applied_sql_v1` with 0 dirty rows and 0 missing files
   4. `catalog_and_indexes`: all indexes across target domains have `indisvalid = true` & `indisready = true`,
      AND tables/columns/constraints/indexes match the logical schema manifest (`pg_catalog_diff`) with 0 diffs
   5. `sv_compat_functions_and_triggers`: `sv_compat` functions present (`p5_cutover_changelog_capture` etc.) and
      all domain triggers & changelog triggers enabled (`tgenabled != 'D'`, 0 untracked tables)
-  6. `permission_matrix`: `sv_readonly` is strictly SELECT-only (`default_transaction_read_only=on`, 0 DML grants),
-     app write roles have DML without TRUNCATE/SUPERUSER/ownership, `PUBLIC` has no schema CREATE
+  6. `permission_matrix`: table privileges equal `w4_role_grants_matrix.json` (Card #990) exactly, read-only logins
+     default to read-only, no SUPERUSER/ownership, `PUBLIC` has no schema CREATE
   7. `cloudsql_backup_and_pitr`: Cloud SQL `backupConfiguration.enabled == true` AND
      `pointInTimeRecoveryEnabled == true` (via read-only `gcloud sql instances describe`)
   8. `connection_headroom`: active connections strictly `< 50%` of `max_connections`
@@ -45,9 +45,23 @@ except ImportError:  # pragma: no cover - offline CI without psycopg
     psycopg = None  # type: ignore[assignment]
 
 SCHEMA_VERSION = "stockvision-p5-prior-day-health-v1"
-APP_ROLES: tuple[str, ...] = ("sv_trade", "sv_worker_bg", "sv_controller", "sv_readonly")
-WRITE_APP_ROLES: tuple[str, ...] = ("sv_trade", "sv_worker_bg", "sv_controller")
+# SPEC §5.1 #1: sv_worker_bg exists but must not be able to log in. The others are group roles; the login is
+# either the group itself or a member of it (login_roles_w4_template.sql).
+LOGIN_GROUPS: tuple[str, ...] = ("sv_trade", "sv_controller", "sv_readonly", "sv_gateway")
+DORMANT_ROLES: tuple[str, ...] = ("sv_worker_bg",)
+APP_ROLES: tuple[str, ...] = LOGIN_GROUPS + DORMANT_ROLES
+# Logins that can act as group role `g`. The Cloud SQL admin created the roles, so it is a member of all of them.
+LOGIN_ACTS_AS_ROLE_SQL = (
+    "l.rolcanlogin AND NOT l.rolsuper AND NOT l.rolcreaterole "
+    "AND (pg_has_role(l.oid, g.oid, 'SET') OR pg_has_role(l.oid, g.oid, 'USAGE'))"
+)
 MIGRATIONS_DIR: Path = SCRIPT_DIR / "pg_migrations"
+GRANTS_MATRIX_PATH: Path = SCRIPT_DIR / "w4_role_grants_matrix.json"
+# Migration files that have no ledger row when this check runs (runbook Phase 3), and why.
+MIGRATIONS_WITHOUT_LEDGER_ROW: dict[str, str] = {
+    "sv_compat/0005_p5_cutover_changelog_triggers.sql": "installed by p5_export_import; check 5 proves the triggers",
+    "sv_compat/0004_retention_autovacuum_tuning.sql": "applied in runbook Phase 5",
+}
 REQUIRED_HEALTH_CHECKS: tuple[str, ...] = (
     "pg_server_settings",
     "role_logins",
@@ -129,13 +143,18 @@ def _default_role_login_test(role: str, role_dsns: Mapping[str, str] | None) -> 
     try:
         with psycopg.connect(dsn, options="-c default_transaction_read_only=on") as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT current_user, 1")
+                cur.execute(
+                    f"SELECT {LOGIN_ACTS_AS_ROLE_SQL} FROM pg_roles l, pg_roles g "
+                    "WHERE l.rolname = current_user AND g.rolname = %s",
+                    (role,),
+                )
                 row = cur.fetchone()
-                if not row or str(row[0]) != role or int(row[1]) != 1:
-                    return False, f"unexpected_login_identity:{row!r}"
+                if not row or not row[0]:
+                    return False, "login_is_not_a_member_of_the_role"
         return True, "ok"
     except Exception as exc:
-        return False, common.sanitize_text(f"{type(exc).__name__}: {exc}")[:140]
+        # libpq repeats a malformed DSN, password included, in its message.
+        return False, f"{type(exc).__name__}:{getattr(exc, 'sqlstate', None) or 'no_sqlstate'}"
 
 
 def _check_pg_read_only(
@@ -145,6 +164,7 @@ def _check_pg_read_only(
     expected_collation: str | None = None,
     migrations_dir: Path | None = None,
     schema_manifest_dir: Path | None = None,
+    grants_matrix_path: Path | None = None,
     role_dsns: Mapping[str, str] | None = None,
     role_login_fn: Callable[[str], tuple[bool, str]] | None = None,
     catalog_compare_fn: Callable[[str, Sequence[str], Path | None], dict[str, Any]] | None = None,
@@ -154,7 +174,8 @@ def _check_pg_read_only(
         raise RuntimeError("psycopg is required for live PG read-only health check")
 
     checks: dict[str, dict[str, Any]] = {}
-    with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
+    # autocommit: one failing check must not turn every later one into "transaction is aborted".
+    with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on", autocommit=True) as conn:
         with conn.cursor() as cur:
             # 1. Version, UTF8 encoding, UTC timezone, collation
             try:
@@ -191,11 +212,19 @@ def _check_pg_read_only(
 
             # 2. Every role can log in
             try:
-                cur.execute("SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname = ANY(%s)", (list(APP_ROLES),))
+                cur.execute(
+                    f"SELECT g.rolname, EXISTS (SELECT 1 FROM pg_roles l WHERE {LOGIN_ACTS_AS_ROLE_SQL}) "
+                    "FROM pg_roles g WHERE g.rolname = ANY(%s)",
+                    (list(APP_ROLES),),
+                )
                 catalog_roles = {str(r[0]): bool(r[1]) for r in cur.fetchall()}
                 per_role: dict[str, Any] = {}
                 all_roles_ok = True
-                for role in APP_ROLES:
+                for role in DORMANT_ROLES:
+                    dormant_ok = catalog_roles.get(role) is False
+                    all_roles_ok = all_roles_ok and dormant_ok
+                    per_role[role] = {"dormant": True, "cannot_log_in": dormant_ok}
+                for role in LOGIN_GROUPS:
                     cat_ok = catalog_roles.get(role) is True
                     if role_login_fn is not None:
                         login_ok, detail = role_login_fn(role)
@@ -204,7 +233,7 @@ def _check_pg_read_only(
                     r_ok = bool(cat_ok and login_ok)
                     if not r_ok:
                         all_roles_ok = False
-                    per_role[role] = {"rolcanlogin": cat_ok, "login_ok": bool(login_ok), "detail": common.sanitize_text(str(detail))[:120]}
+                    per_role[role] = {"has_login": cat_ok, "login_ok": bool(login_ok), "detail": common.sanitize_text(str(detail))[:120]}
                 checks["role_logins"] = {"ok": all_roles_ok, "roles": per_role}
             except Exception as exc:
                 checks["role_logins"] = {"ok": False, "error": common.sanitize_text(str(exc))[:160]}
@@ -245,6 +274,7 @@ def _check_pg_read_only(
                         name_col = next((c for c in ("sql_path", "filename", "migration_file", "file_name", "name") if c in ledger_cols), None)
                         missing_files: list[str] = []
                         mismatched_files: list[str] = []
+                        without_ledger_row: dict[str, str] = {}
                         if sha_col and name_col:
                             cur.execute(
                                 f"SELECT {common.qident(name_col)}::text, {common.qident(sha_col)}::text "
@@ -255,7 +285,9 @@ def _check_pg_read_only(
                                 rel = mf["file"]
                                 base = Path(rel).name
                                 matches = [s for n, s in applied_rows if n == rel or n.endswith("/" + rel) or Path(n).name == base]
-                                if not matches:
+                                if not matches and rel in MIGRATIONS_WITHOUT_LEDGER_ROW:
+                                    without_ledger_row[rel] = MIGRATIONS_WITHOUT_LEDGER_ROW[rel]
+                                elif not matches:
                                     missing_files.append(rel)
                                 elif mf["sha256"] not in matches:
                                     mismatched_files.append(rel)
@@ -269,6 +301,7 @@ def _check_pg_read_only(
                             "applied_count": applied_cnt,
                             "dirty_count": dirty_cnt,
                             "missing_files": missing_files,
+                            "files_without_ledger_row": without_ledger_row,
                             "mismatched_files": mismatched_files,
                         }
             except Exception as exc:
@@ -371,11 +404,9 @@ def _check_pg_read_only(
                     if role not in role_meta:
                         perm_violations.append(f"role_missing:{role}")
                         continue
-                    r_sup, r_cdb, r_cr, r_cfg = role_meta[role]
+                    r_sup, r_cdb, r_cr, _cfg = role_meta[role]
                     if r_sup or r_cdb or r_cr:
                         perm_violations.append(f"role_excess_attr:{role}")
-                    if role == "sv_readonly" and not any("default_transaction_read_only=on" in str(c).lower() for c in r_cfg):
-                        perm_violations.append("sv_readonly_not_default_read_only")
                     cur.execute(
                         "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                         "WHERE n.nspname = ANY(%s) AND pg_get_userbyid(c.relowner) = %s",
@@ -383,6 +414,15 @@ def _check_pg_read_only(
                     )
                     if int(cur.fetchone()[0] or 0) > 0:
                         perm_violations.append(f"role_owns_tables:{role}")
+
+                # A role's settings do not follow SET ROLE, so every login behind sv_readonly needs its own.
+                cur.execute(
+                    f"SELECT COUNT(*) FROM pg_roles g JOIN pg_roles l ON {LOGIN_ACTS_AS_ROLE_SQL} "
+                    "WHERE g.rolname = 'sv_readonly' AND NOT COALESCE('default_transaction_read_only=on' = ANY(l.rolconfig), false)"
+                )
+                if int(cur.fetchone()[0]) > 0:
+                    perm_violations.append("sv_readonly_not_default_read_only")
+                perm_violations.extend(_grant_matrix_violations(cur, domains, grants_matrix_path or GRANTS_MATRIX_PATH))
 
                 for dom in domains:
                     cur.execute("SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = %s)", (dom,))
@@ -392,38 +432,6 @@ def _check_pg_read_only(
                     cur.execute("SELECT has_schema_privilege('public', %s, 'CREATE')", (dom,))
                     if bool(cur.fetchone()[0]):
                         perm_violations.append(f"public_can_create:{dom}")
-                    for role in APP_ROLES:
-                        if role not in role_meta:
-                            continue
-                        cur.execute("SELECT has_schema_privilege(%s, %s, 'USAGE')", (role, dom))
-                        if not bool(cur.fetchone()[0]):
-                            perm_violations.append(f"no_schema_usage:{role}:{dom}")
-                    # Verify sv_readonly has ZERO DML/TRUNCATE privileges and write roles have no TRUNCATE.
-                    cur.execute(
-                        """
-                        SELECT table_name
-                          FROM information_schema.tables
-                         WHERE table_schema = %s AND table_type = 'BASE TABLE'
-                         ORDER BY table_name
-                        """,
-                        (dom,),
-                    )
-                    tbls = [str(r[0]) for r in cur.fetchall()]
-                    for tbl in tbls:
-                        fqn = f"{common.qident(dom)}.{common.qident(tbl)}"
-                        if "sv_readonly" in role_meta:
-                            cur.execute("SELECT has_table_privilege('sv_readonly', %s, 'SELECT')", (fqn,))
-                            if not bool(cur.fetchone()[0]):
-                                perm_violations.append(f"sv_readonly_no_select:{dom}.{tbl}")
-                            for priv in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
-                                cur.execute("SELECT has_table_privilege('sv_readonly', %s, %s)", (fqn, priv))
-                                if bool(cur.fetchone()[0]):
-                                    perm_violations.append(f"sv_readonly_has_{priv.lower()}:{dom}.{tbl}")
-                        for wrole in WRITE_APP_ROLES:
-                            if wrole in role_meta:
-                                cur.execute("SELECT has_table_privilege(%s, %s, 'TRUNCATE')", (wrole, fqn))
-                                if bool(cur.fetchone()[0]):
-                                    perm_violations.append(f"{wrole}_has_truncate:{dom}.{tbl}")
                 checks["permission_matrix"] = {
                     "ok": len(perm_violations) == 0,
                     "violation_count": len(perm_violations),
@@ -460,6 +468,42 @@ def _check_pg_read_only(
     return checks
 
 
+def _grant_matrix_violations(cur: Any, domains: Sequence[str], matrix_path: Path) -> list[str]:
+    """Table and view privileges must equal the W4 matrix (Card #990) exactly; PUBLIC must have none."""
+    roles = json.loads(matrix_path.read_text(encoding="utf-8"))["roles"]
+    expected = {
+        (role, dom, table, priv)
+        for role, spec in roles.items()
+        for dom in domains
+        for table, meta in (spec["schemas"].get(dom) or {}).items()
+        for priv in meta["privileges"]
+    }
+    cur.execute(
+        """
+        SELECT CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END,
+               n.nspname, c.relname, acl.privilege_type
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
+         WHERE n.nspname = ANY(%s) AND c.relkind IN ('r', 'p', 'v', 'm')
+           AND (acl.grantee = 0 OR pg_get_userbyid(acl.grantee) = ANY(%s))
+        """,
+        (list(domains), sorted(set(roles) | set(APP_ROLES))),
+    )
+    actual = {(str(a), str(b), str(c), str(d)) for a, b, c, d in cur.fetchall()}
+    out = [f"grant_missing:{r}:{s}.{t}:{p}" for r, s, t, p in sorted(expected - actual)]
+    out += [f"grant_unexpected:{r}:{s}.{t}:{p}" for r, s, t, p in sorted(actual - expected)]
+    for role, spec in sorted(roles.items()):
+        for dom in domains:
+            cur.execute(
+                "SELECT has_schema_privilege(%s, %s, 'USAGE') AND NOT has_schema_privilege('public', %s, 'USAGE')",
+                (role, dom, dom),
+            )
+            if bool(cur.fetchone()[0]) != (dom in spec["allowed_schemas"]):
+                out.append(f"schema_usage_differs:{role}:{dom}")
+    return out
+
+
 def _compare_catalog_against_manifest(
     pg_dsn: str,
     domains: Sequence[str],
@@ -470,21 +514,36 @@ def _compare_catalog_against_manifest(
     per_domain: dict[str, Any] = {}
     all_ok = True
     for dom in domains:
-        cand = schema_manifest_dir / f"{dom}.logical.v2.json"
-        if not cand.is_file():
-            cand = schema_manifest_dir / f"{dom}.json"
+        cand = schema_manifest_dir / f"{dom}.json"  # p5_export_import writes <work-dir>/logical_fresh/<domain>.json
         if not cand.is_file():
             per_domain[dom] = {"ok": False, "error": f"manifest_missing:{dom}"}
             all_ok = False
             continue
         logical = json.loads(cand.read_text(encoding="utf-8"))
-        res = catalog_diff.compare_domain_catalog(pg_dsn, dom, logical, check_triggers=True)
-        diff_cnt = int(res.get("diff_count", -1))
+        with psycopg.connect(pg_dsn, options="-c default_transaction_read_only=on") as conn:
+            pg_cat = catalog_diff.inspect_pg_domain_catalog(conn, dom)
+        # The changelog triggers are ours, not part of the D1 schema; check 5 covers them.
+        pg_cat["triggers"] = [
+            t for t in pg_cat["triggers"] if not str(t["name"]).startswith(common.CHANGELOG_TRIGGER_PREFIX)
+        ]
+        res = catalog_diff.diff_pg_catalog_against_logical(pg_cat, logical, check_triggers=True)
+        diff_cnt = int(res["diff_count"])
         dom_ok = diff_cnt == 0
         if not dom_ok:
             all_ok = False
         per_domain[dom] = {"ok": dom_ok, "diff_count": diff_cnt}
     return {"ok": all_ok, "domains": per_domain}
+
+
+def resolve_prior_trading_date(read_holiday: Callable[[str], str | None], today: dt.date | None = None) -> str:
+    """Last Taiwan trading day before today; KV `holiday:*` is read for every weekday and a read error stops here."""
+    ref = today or (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=8)).date()
+    days = common.trading_days_in_window(
+        (ref - dt.timedelta(days=21)).isoformat(), (ref - dt.timedelta(days=1)).isoformat(), read_holiday=read_holiday
+    )
+    if not days:
+        raise ValueError("REFUSED: no trading day found in the last 21 days")
+    return days[-1]
 
 
 def run_prior_day_health_check(
@@ -497,6 +556,7 @@ def run_prior_day_health_check(
     expected_collation: str | None = None,
     migrations_dir: Path | None = None,
     schema_manifest_dir: Path | None = None,
+    grants_matrix_path: Path | None = None,
     role_dsns: Mapping[str, str] | None = None,
     role_login_fn: Callable[[str], tuple[bool, str]] | None = None,
     catalog_compare_fn: Callable[[str, Sequence[str], Path | None], dict[str, Any]] | None = None,
@@ -511,12 +571,9 @@ def run_prior_day_health_check(
     started_at = common.utc_now_iso()
     eff_trading_date = str(trading_date or "").strip()
     if not eff_trading_date:
-        tw_today = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=8)).date()
-        # Most recent weekday on or before yesterday TW.
-        cand = tw_today - dt.timedelta(days=1)
-        while cand.weekday() >= 5 or cand.isoformat() in common.TW_OFFICIAL_CLOSURES_DEFAULT:
-            cand -= dt.timedelta(days=1)
-        eff_trading_date = cand.isoformat()
+        raise ValueError("trading_date is required; use resolve_prior_trading_date (KV holidays)")
+    if target == "formal" and set(domains) != set(common.CUTOVER_DOMAIN_ORDER):
+        raise ValueError("REFUSED: a formal health receipt must cover all 6 cutover domains")
 
     checks: dict[str, dict[str, Any]] = {}
     if pg_checks_fn is not None:
@@ -533,6 +590,7 @@ def run_prior_day_health_check(
                     expected_collation=expected_collation,
                     migrations_dir=migrations_dir,
                     schema_manifest_dir=schema_manifest_dir,
+                    grants_matrix_path=grants_matrix_path,
                     role_dsns=role_dsns,
                     role_login_fn=role_login_fn,
                     catalog_compare_fn=catalog_compare_fn,
@@ -598,7 +656,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Card #958 (SA #3): Strictly read-only formal Cloud SQL health check producing prior_day_receipt.json."
     )
     p.add_argument("--target", choices=("formal", "trial"), default="formal")
-    p.add_argument("--trading-date", default=None, help="Prior trading day YYYY-MM-DD (default: most recent TW trading day)")
+    p.add_argument("--trading-date", default=None, help="Prior trading day YYYY-MM-DD (formal: derived from the KV holiday calendar)")
     p.add_argument("--domains", default=",".join(common.CUTOVER_DOMAIN_ORDER))
     p.add_argument("--instance", default="stockvision-pg-formal")
     p.add_argument("--formal-proxy-port", type=int, default=None)
@@ -606,7 +664,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pg-dsn", default=None, help="Local/trial PG16 DSN (rejected when --target formal)")
     p.add_argument("--expected-collation", default=None)
     p.add_argument("--migrations-dir", type=Path, default=None)
-    p.add_argument("--schema-manifest-dir", type=Path, default=None, help="Directory holding `<domain>.logical.v2.json` manifests")
+    p.add_argument("--schema-manifest-dir", type=Path, default=None, help="`<work-dir>/logical_fresh` of p5_export_import, holding `<domain>.json`")
     p.add_argument("--raw-out", type=Path, default=None, help="Output path for prior_day_raw.json")
     p.add_argument("--out", type=Path, default=None, help="Output path for prior_day_receipt.json")
     return p
@@ -631,9 +689,17 @@ def main(argv: list[str] | None = None) -> int:
         elif pg_dsn is None:
             pg_dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN")
 
+        trading_date = args.trading_date
+        if args.target == "formal":
+            import pg_native_routing_switch as switch_mod
+
+            trading_date = resolve_prior_trading_date(switch_mod._build_kv_get_put("prod", None)[0])
+            if args.trading_date not in (None, trading_date):
+                raise ValueError(f"REFUSED: --trading-date is not the previous trading day ({trading_date})")
+
         receipt = run_prior_day_health_check(
             target=args.target,
-            trading_date=args.trading_date,
+            trading_date=trading_date,
             domains=domains,
             instance=args.instance,
             pg_dsn=pg_dsn,

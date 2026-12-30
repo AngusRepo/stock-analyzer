@@ -153,6 +153,7 @@ def _build_all_valid_receipts(rdir: Path, *, git_sha: str | None = None) -> None
             "verdict": "GO",
             "failures": 0,
             "checks": _valid_prior_day_checks(),
+            "domains": list(common.CUTOVER_DOMAIN_ORDER),
         },
         "w5_prev_day_receipt.json": {
             **env,

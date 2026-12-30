@@ -116,6 +116,10 @@
           "type": "string",
           "format": "YYYY-MM-DD recent weekday"
         },
+        "domains": {
+          "type": "array",
+          "required_items": ["core", "market", "research", "execution", "ops", "paper"]
+        },
         "verdict": {
           "type": "string",
           "const": "GO"

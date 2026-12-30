@@ -446,6 +446,7 @@ def run_rollback_to_d1(
                 kv_put=kv_put,
                 kv_get=kv_get,
                 sleeper=sleeper,
+                clock=clock,
                 out_path=out_path.with_suffix(".unfreeze.json") if out_path is not None else None,
             )
             ret8_set = set(common.RESUMABLE_RETENTION_JOBS_8)

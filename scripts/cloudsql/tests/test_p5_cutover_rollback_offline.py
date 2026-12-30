@@ -641,6 +641,7 @@ def test_sa12_verify_cutover_reads_all_8_raw_receipts_directly(tmp_path: Path) -
                 "trading_date": "2027-01-08",
                 "verdict": "GO",
                 "failures": 0,
+                "domains": list(common.CUTOVER_DOMAIN_ORDER),
                 "checks": {
                     k: {"ok": True}
                     for k in (

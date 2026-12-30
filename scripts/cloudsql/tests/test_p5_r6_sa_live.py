@@ -17,10 +17,13 @@ for _p in (HERE, HERE.parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import build_pg_ddl as ddl_builder  # noqa: E402
 import p5_common as common  # noqa: E402
 import p5_export_import as export_import  # noqa: E402
 import p5_freeze_writes as fz  # noqa: E402
 import p5_prior_day_health_check as health_chk  # noqa: E402
+import schema_logical  # noqa: E402
+import translate_triggers  # noqa: E402
 
 pytestmark = pytest.mark.live_pg
 
@@ -97,111 +100,133 @@ def test_c3_benchmark_auto_selects_created_at_table_and_reports_server_ms() -> N
         _drop_temp_db(pg_dsn, trial_db)
 
 
-def test_sa3_live_prior_day_health_check_go_and_detects_trigger_or_grant_or_sha_failure(
-    tmp_path: Path,
-) -> None:
-    """SA #3 live PG16 verification: all 9 checks pass -> GO; breaking trigger/grant/sha -> NO_GO!"""
+def _formal_like_db(dsn: str, db_name: str, tmp_path: Path) -> tuple[Path, Path]:
+    """The execution domain as the cutover leaves it: DDL, changelog triggers, ledger, W4 roles and grants."""
+    logical = schema_logical.extract_logical_from_repo("execution")
+    manifest_dir = tmp_path / "logical_fresh"
+    manifest_dir.mkdir()
+    (manifest_dir / "execution.json").write_text(json.dumps(logical), encoding="utf-8")
+    bundle = ddl_builder.build_domain_ddl_bundle(logical)
+    if logical.get("triggers"):
+        bundle["40_triggers.sql"] = translate_triggers.translate_domain_triggers(logical)["sql"]
+    _, files = health_chk.compute_migration_manifest_sha256()
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"ALTER DATABASE {common.qident(db_name)} SET TimeZone TO 'UTC'")
+        for role in health_chk.APP_ROLES:
+            conn.execute(
+                f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
+                f"THEN CREATE ROLE {role} NOINHERIT; END IF; END $$;"
+            )
+            conn.execute(f"ALTER ROLE {role} {'NOLOGIN' if role in (*health_chk.DORMANT_ROLES, 'sv_trade') else 'LOGIN'}")
+        # As on Cloud SQL: sv_trade is reached through its own login, and the admin is a member of every role.
+        for role, attrs, groups in (("r6_trade_login", "", "sv_trade"), ("r6_admin", "CREATEROLE", ", ".join(health_chk.APP_ROLES))):
+            conn.execute(f"DROP ROLE IF EXISTS {role}")
+            conn.execute(f"CREATE ROLE {role} LOGIN NOINHERIT {attrs}")
+            conn.execute(f"GRANT {groups} TO {role} WITH ADMIN OPTION")
+        conn.execute("ALTER ROLE sv_readonly SET default_transaction_read_only = on")
+        conn.execute((health_chk.MIGRATIONS_DIR / "sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql").read_text())
+        for name in sorted(bundle):
+            conn.execute(bundle[name])
+        conn.execute("CREATE SCHEMA IF NOT EXISTS sv_mirror")
+        conn.execute("CREATE TABLE sv_mirror.applied_sql_v1 (filename TEXT PRIMARY KEY, sha256 TEXT NOT NULL, status TEXT NOT NULL)")
+        with conn.cursor() as cur:
+            # 0005 never gets a ledger row: p5_export_import installs it.
+            cur.executemany(
+                "INSERT INTO sv_mirror.applied_sql_v1 VALUES (%s, %s, 'applied')",
+                [(f"pg_migrations/{m['file']}", m["sha256"]) for m in files if m["file"] not in health_chk.MIGRATIONS_WITHOUT_LEDGER_ROW],
+            )
+    export_import.install_cutover_changelog_triggers(pg_dsn=dsn, domains=("execution",))
+    roles: dict[str, Any] = {}
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        tables = [r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'execution'").fetchall()]
+        for role, privs in (("sv_trade", ["SELECT"]), ("sv_controller", ["SELECT"]), ("sv_readonly", ["SELECT"]), ("sv_gateway", ["SELECT", "INSERT", "UPDATE"])):
+            roles[role] = {"allowed_schemas": ["execution"], "schemas": {"execution": {tbl: {"privileges": privs} for tbl in tables}}}
+            conn.execute(f"GRANT USAGE ON SCHEMA execution TO {role}")
+            conn.execute(f"GRANT {', '.join(privs)} ON ALL TABLES IN SCHEMA execution TO {role}")
+    roles["sv_worker_bg"] = {"allowed_schemas": [], "schemas": {}}
+    matrix = tmp_path / "w4_role_grants_matrix.json"
+    matrix.write_text(json.dumps({"roles": roles}), encoding="utf-8")
+    return manifest_dir, matrix
+
+
+GOOD_BACKUP = lambda _c: (0, json.dumps({"settings": {"backupConfiguration": {"enabled": True, "pointInTimeRecoveryEnabled": True}}}), "")  # noqa: E731
+
+
+def test_sa3_live_health_check_runs_every_real_check(tmp_path: Path) -> None:
+    """No check is replaced by a fake: real catalog compare, real logins, real grants."""
     pg_dsn = _live_pg_dsn()
     db_name = "sv_test_r6_health"
-    test_dsn = _ensure_temp_db(pg_dsn, db_name)
+    admin = _replace_dsn_db(pg_dsn, "postgres")
+    _drop_temp_db(pg_dsn, db_name)
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute(f"CREATE DATABASE {db_name} TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'")
+    dsn = _replace_dsn_db(pg_dsn, db_name)
     try:
-        manifest_sha, manifest_files = health_chk.compute_migration_manifest_sha256()
-        with psycopg.connect(test_dsn, autocommit=True) as conn:
-            conn.execute(f"ALTER DATABASE {common.qident(db_name)} SET TimeZone TO 'UTC'")
-            # Create roles if not present and configure least-privilege attrs + LOGIN.
-            for role in health_chk.APP_ROLES:
-                conn.execute(
-                    f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
-                    f"THEN CREATE ROLE {common.qident(role)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT; "
-                    f"ELSE ALTER ROLE {common.qident(role)} LOGIN NOCREATEDB NOCREATEROLE NOINHERIT; END IF; END $$;"
-                )
-            conn.execute("ALTER ROLE sv_readonly SET default_transaction_read_only = on")
-            conn.execute("CREATE SCHEMA IF NOT EXISTS market")
-            conn.execute("CREATE SCHEMA IF NOT EXISTS sv_mirror")
-            conn.execute("REVOKE CREATE ON SCHEMA market FROM PUBLIC")
-            conn.execute(
-                """
-                CREATE TABLE market.health_sample (
-                    id BIGINT PRIMARY KEY,
-                    val TEXT NOT NULL
-                )
-                """
+        manifest_dir, matrix = _formal_like_db(dsn, db_name, tmp_path)
+        base = dict(tok.split("=", 1) for tok in shlex.split(dsn))
+        role_dsns = {
+            r: " ".join(f"{k}={v}" for k, v in {**base, "user": "r6_trade_login" if r == "sv_trade" else r}.items())
+            for r in health_chk.LOGIN_GROUPS
+        }
+
+        def check() -> dict[str, Any]:
+            return health_chk.run_prior_day_health_check(
+                target="trial",
+                trading_date="2026-12-28",
+                domains=("execution",),
+                pg_dsn=dsn,
+                role_dsns=role_dsns,
+                grants_matrix_path=matrix,
+                schema_manifest_dir=manifest_dir,
+                cloudsql_cmd_runner=GOOD_BACKUP,
             )
-            conn.execute(
-                """
-                CREATE TABLE sv_mirror.applied_sql_v1 (
-                    sql_path TEXT PRIMARY KEY,
-                    sha256 TEXT NOT NULL,
-                    status TEXT NOT NULL
-                )
-                """
-            )
-            with conn.cursor() as cur:
-                cur.executemany(
-                    "INSERT INTO sv_mirror.applied_sql_v1 (sql_path, sha256, status) VALUES (%s, %s, 'applied')",
-                    [(m["file"], m["sha256"]) for m in manifest_files],
-                )
-        export_import.install_cutover_changelog_triggers(pg_dsn=test_dsn, domains=("market",))
-        with psycopg.connect(test_dsn, autocommit=True) as conn:
-            for role in health_chk.APP_ROLES:
-                conn.execute(f"GRANT USAGE ON SCHEMA market TO {common.qident(role)}")
-            conn.execute("GRANT SELECT ON ALL TABLES IN SCHEMA market TO sv_readonly")
-            for wrole in health_chk.WRITE_APP_ROLES:
-                conn.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA market TO {common.qident(wrole)}")
 
-        good_csql = lambda _c: (0, json.dumps({"settings": {"backupConfiguration": {"enabled": True, "pointInTimeRecoveryEnabled": True}}}), "")  # noqa: E731
-        go_rec = health_chk.run_prior_day_health_check(
-            target="trial",
-            trading_date="2026-12-28",
-            domains=("market",),
-            pg_dsn=test_dsn,
-            role_login_fn=lambda r: (True, "ok"),
-            catalog_compare_fn=lambda _dsn, _doms, _mdir: {"ok": True, "domains": {"market": {"ok": True, "diff_count": 0}}},
-            cloudsql_cmd_runner=good_csql,
-            out_path=tmp_path / "prior_day_receipt.json",
+        def write_counts() -> Any:
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                return conn.execute("SELECT SUM(n_tup_ins + n_tup_upd + n_tup_del) FROM pg_stat_user_tables").fetchone()
+
+        before = write_counts()
+        rec = check()
+        assert rec["verdict"] == "GO", rec["checks"]
+        assert write_counts() == before  # the check writes nothing
+
+        table = "execution.broker_execution_intents"
+        cases = (
+            ("role_logins", "ALTER ROLE sv_worker_bg LOGIN", "ALTER ROLE sv_worker_bg NOLOGIN"),
+            ("role_logins", "ALTER ROLE sv_gateway NOLOGIN", "ALTER ROLE sv_gateway LOGIN"),
+            ("catalog_and_indexes", f"ALTER TABLE {table} ADD COLUMN stray TEXT", f"ALTER TABLE {table} DROP COLUMN stray"),
+            ("permission_matrix", f"GRANT UPDATE ON {table} TO sv_trade", f"REVOKE UPDATE ON {table} FROM sv_trade"),
+            ("permission_matrix", f"REVOKE SELECT ON {table} FROM sv_readonly", f"GRANT SELECT ON {table} TO sv_readonly"),
+            ("permission_matrix", "ALTER ROLE sv_readonly RESET default_transaction_read_only", "ALTER ROLE sv_readonly SET default_transaction_read_only = on"),
+            ("sv_compat_functions_and_triggers", f"ALTER TABLE {table} DISABLE TRIGGER p5_chg_trg_ins", f"ALTER TABLE {table} ENABLE TRIGGER p5_chg_trg_ins"),
+            ("migration_manifest_sha", "UPDATE sv_mirror.applied_sql_v1 SET status = 'failed' WHERE filename LIKE '%0001_%'", "UPDATE sv_mirror.applied_sql_v1 SET status = 'applied'"),
         )
-        assert go_rec["verdict"] == "GO", go_rec
-        assert go_rec["failures"] == 0
-        assert go_rec["checks"]["migration_manifest_sha"]["manifest_sha256"] == manifest_sha
+        for name, breaks, repairs in cases:
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(breaks)
+            assert check()["failed_checks"] == [name], breaks
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(repairs)
+        assert check()["verdict"] == "GO"
+    finally:
+        _drop_temp_db(pg_dsn, db_name)
 
-        # Defect 1: Grant INSERT to sv_readonly -> permission_matrix MUST fail (NO_GO)!
-        with psycopg.connect(test_dsn, autocommit=True) as conn:
-            conn.execute("GRANT INSERT ON market.health_sample TO sv_readonly")
-        bad_perm = health_chk.run_prior_day_health_check(
-            target="trial",
-            trading_date="2026-12-28",
-            domains=("market",),
-            pg_dsn=test_dsn,
-            role_login_fn=lambda r: (True, "ok"),
-            catalog_compare_fn=lambda _dsn, _doms, _mdir: {"ok": True},
-            cloudsql_cmd_runner=good_csql,
-        )
-        assert bad_perm["verdict"] == "NO_GO" and "permission_matrix" in bad_perm["failed_checks"]
 
-        # Defect 2: Disable changelog trigger -> sv_compat_functions_and_triggers MUST fail!
-        with psycopg.connect(test_dsn, autocommit=True) as conn:
-            conn.execute("REVOKE INSERT ON market.health_sample FROM sv_readonly")
-            conn.execute("ALTER TABLE market.health_sample DISABLE TRIGGER p5_chg_trg_ins")
-        bad_trg = health_chk.run_prior_day_health_check(
-            target="trial",
-            trading_date="2026-12-28",
-            domains=("market",),
-            pg_dsn=test_dsn,
-            role_login_fn=lambda r: (True, "ok"),
-            catalog_compare_fn=lambda _dsn, _doms, _mdir: {"ok": True},
-            cloudsql_cmd_runner=good_csql,
-        )
-        assert bad_trg["verdict"] == "NO_GO" and "sv_compat_functions_and_triggers" in bad_trg["failed_checks"]
-
-        # SPEC §8.5 Live PG write watermark: stable when idle, advances on INSERT!
-        with psycopg.connect(test_dsn, autocommit=True) as conn:
-            conn.execute("ALTER TABLE market.health_sample ENABLE TRIGGER p5_chg_trg_ins")
-        wm1 = fz.probe_recent_write_watermark_pg(pg_dsn=test_dsn)
-        wm2 = fz.probe_recent_write_watermark_pg(pg_dsn=test_dsn)
-        assert wm1 == wm2
-        with psycopg.connect(test_dsn, autocommit=True) as conn:
-            conn.execute("INSERT INTO market.health_sample (id, val) VALUES (1, 'hello')")
-        wm3 = fz.probe_recent_write_watermark_pg(pg_dsn=test_dsn)
-        assert wm3 != wm2
+def test_spec85_pg_watermark_ignores_analyze_and_sees_writes() -> None:
+    pg_dsn = _live_pg_dsn()
+    db_name = "sv_test_r6_watermark"
+    dsn = _ensure_temp_db(pg_dsn, db_name)
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE SCHEMA market")
+            conn.execute("CREATE TABLE market.t (id BIGINT PRIMARY KEY, v TEXT)")
+            conn.execute("INSERT INTO market.t SELECT g, 'x' FROM generate_series(1, 500) g")
+        first = fz.probe_recent_write_watermark_pg(pg_dsn=dsn)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("VACUUM ANALYZE market.t")
+        assert fz.probe_recent_write_watermark_pg(pg_dsn=dsn) == first
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("UPDATE market.t SET v = 'y' WHERE id = 1")
+        assert fz.probe_recent_write_watermark_pg(pg_dsn=dsn) != first
     finally:
         _drop_temp_db(pg_dsn, db_name)

@@ -862,6 +862,8 @@ def evaluate_cutover_gates(
 
             if prior.get("verdict") != "GO":
                 prior_problems.append("prior_day_verdict_not_go")
+            if set(prior.get("domains") or ()) != set(common.CUTOVER_DOMAIN_ORDER):
+                prior_problems.append("prior_day_domains_incomplete")
             checks_map = prior.get("checks")
             if not isinstance(checks_map, Mapping):
                 prior_problems.append("prior_day_checks_missing")

@@ -208,7 +208,8 @@ def test_four_d1_cleanup_jobs_stay_paused_after_cutover(tmp_path: Path, kv: dict
     states = {j: "PAUSED" for j in before}
     rec = fz.run_unfreeze_writes(
         freeze_receipt={"schema_version": fz.SCHEMA_VERSION, "status": "FROZEN_OK", "original_job_states": before,
-                        "paused_write_schedulers": sorted(four | {"evening-chain"})},
+                        "paused_write_schedulers": sorted(four | {"evening-chain"}),
+                        "queue_delivery": {"dlq_counts_before": dict.fromkeys(common.CLOUDFLARE_QUEUE_DLQ_MAP.values(), 0)}},
         target="prod", apply=True, go=True,
         kv_get=None if kv is None else kv.get, kv_put=None if kv is None else kv.__setitem__,
         resume_fn=lambda j: states.__setitem__(j, "ENABLED"), list_scheduler_states_fn=lambda: dict(states),

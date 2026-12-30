@@ -1019,6 +1019,7 @@ class _VisibleHtmlTextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
         self._chunks: list[str] = []
+        self.has_unclosed_skip_or_comment: bool = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() in ("script", "style"):
@@ -1038,22 +1039,40 @@ class _VisibleHtmlTextExtractor(HTMLParser):
         if self._skip_depth == 0 and data:
             self._chunks.append(data)
 
+    def finish(self) -> str:
+        # Inspect buffered rawdata BEFORE close() so unclosed `<!--` comments and
+        # unclosed `<script>`/`<style>` tags are detected reliably across Python versions.
+        pending = str(getattr(self, "rawdata", "") or "")
+        if self._skip_depth > 0 or "<!--" in pending:
+            self.has_unclosed_skip_or_comment = True
+        self.close()
+        if self._skip_depth > 0:
+            self.has_unclosed_skip_or_comment = True
+        return _HTML_WS_RE.sub(" ", "".join(self._chunks)).strip()
+
     def get_text(self) -> str:
         return _HTML_WS_RE.sub(" ", "".join(self._chunks)).strip()
 
 
 def _extract_visible_text_from_non_json_body(raw_body: str) -> str:
-    """Card #1049 r3 Must-Fix 4 + Card #1040 CR r1: Strip `<style>`, `<script>`, HTML comments & tags via `HTMLParser`."""
+    """Card #1049 r3 Must-Fix 4 + Card #1040 CR r1/r2: Strip `<style>`, `<script>`, HTML comments & tags via `HTMLParser`.
+
+    Falls back to unescaped raw text (without regex tag filters, keeping CodeQL clean) when an
+    unclosed `<script>`, `<style>`, or `<!--` comment is detected at EOF so abuse keywords like
+    `suspended` after an unclosed tag are NEVER silently dropped.
+    """
     text = str(raw_body or "")
     if "<" not in text:
         return text
     parser = _VisibleHtmlTextExtractor()
     try:
         parser.feed(text)
-        parser.close()
+        visible = parser.finish()
     except Exception:
         return _HTML_WS_RE.sub(" ", html.unescape(text)).strip()
-    return parser.get_text()
+    if parser.has_unclosed_skip_or_comment:
+        return _HTML_WS_RE.sub(" ", html.unescape(text)).strip()
+    return visible
 
 
 def _collect_full_untruncated_error_text(

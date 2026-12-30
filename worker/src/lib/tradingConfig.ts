@@ -2697,9 +2697,9 @@ export const PREMARKET_OPTIONAL_SOURCES_DEADLINE_BOUNDS = Object.freeze({
 })
 export const PREMARKET_RESTRICTIONS_DEADLINE_BOUNDS = Object.freeze({
   minTw: '06:45',
-  maxTw: '08:40',
+  maxTw: '08:35',
   minMinutes: 6 * 60 + 45,
-  maxMinutes: 8 * 60 + 40,
+  maxMinutes: 8 * 60 + 35,
 })
 
 export function parsePremarketOptionalSourcesDeadlineTw(raw: unknown): {

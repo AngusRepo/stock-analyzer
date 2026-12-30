@@ -18,7 +18,7 @@ import { paperDomainDatabase } from './paperDomainDatabase'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
-import { dailyPlanOwner } from './paperDailyPlanRuntime'
+import { dailyPlanOwner, hasFinalizedDailyPlanForDate } from './paperDailyPlanRuntime'
 import { listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
 import {
@@ -29,9 +29,9 @@ import {
   PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
   PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
   readPremarketRestrictionsDeadlineState,
-  readPremarketRestrictionsHaltRecord,
-  recordPremarketRestrictionsHaltAndAlert,
+  readPremarketRestrictionsHaltRun,
   refreshPremarketOfficialRestrictions,
+  retryTradingRestrictionBucketsPastDeadline,
   type TradingRestrictionBuckets,
 } from './tradingRestrictions'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
@@ -247,40 +247,55 @@ export async function captureL4AccountContext(
   const riskConfigOutage = riskConfigUnavailable(risk)
   const riskConfigOutageHoldOnly = riskConfigOutage && cb.targetExposurePct !== 0
   const holdOnly = unknownEHalt || riskConfigOutageHoldOnly
-  // SA #2 + SA 12/28 + SA 12/29 rulings:
+  // SA #2 + SA 12/28 + SA 12/29 #1/#3/#4 rulings:
   // - Distinguish unreadable risk/restriction inputs from a genuine halt (black market or killSwitch).
-  // - Before the configured trading-restriction deadline (default 08:30 TW), unreadable restrictions
-  //   mark `risk_data_unavailable` so premarket controller retries instead of sealing `buys_halted`.
-  // - At/after that deadline on a live normal day (never in privateL4ResearchAllowed paired eval),
-  //   treat TODAY ONLY as `buys_halted: true` (no `risk_data_unavailable` for restrictions) so L4
-  //   still publishes a formal plan with zero new buys and intact plan-driven exits, alerted once.
+  // - `l4AccountContext` is strictly READ-ONLY for restriction-deadline halts: it reads today's
+  //   `pending_buy_runs` `halted` row from D1, NEVER writes halt state, and NEVER sends the
+  //   "今天停買" deadline alert (so strategy candidates or post-seal reads cannot mutate live state).
+  // - Before the configured deadline (default 08:30 TW), unreadable restrictions mark
+  //   `risk_data_unavailable` so premarket controller retries instead of sealing `buys_halted`.
+  // - At/after that deadline on a live normal non-finalized day (never in privateL4ResearchAllowed
+  //   paired eval, never after today's plan is already finalized), retry up to 3 reads (5s apart);
+  //   if any read succeeds, proceed normally; if all 3 fail, return `buys_halted: true` without
+  //   `risk_data_unavailable` so L4 publishes a formal zero-buy plan (finalize backfills D1 `halted` + alert).
   const hasGenuineHalt = Boolean(cb.halt && !cb.dataUnavailable)
   const isPrivateResearch = privateL4ResearchAllowed(env.KV)
   const priorRestrictionsDeadlineHalt = isPremarketAllocationRead && !isPrivateResearch && !hasGenuineHalt
-    ? await readPremarketRestrictionsHaltRecord(env.KV, todayTw)
+    ? await readPremarketRestrictionsHaltRun(env, todayTw)
     : null
+  const alreadyFinalizedToday = isPremarketAllocationRead && !isPrivateResearch && !hasGenuineHalt && !priorRestrictionsDeadlineHalt
+    ? await hasFinalizedDailyPlanForDate(env, todayTw)
+    : false
   let restrictionsDeadlineHalted = Boolean(priorRestrictionsDeadlineHalt)
   let restrictionsDataUnavailable = false
-  if (restrictionsUnavailable) {
+  if (restrictionsUnavailable && !priorRestrictionsDeadlineHalt) {
     if (hasGenuineHalt) {
       await notifyTradingRestrictionEvidenceIncomplete(
         env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
       )
-    } else {
-      const deadlineState = isPremarketAllocationRead && !isPrivateResearch
-        ? await readPremarketRestrictionsDeadlineState(env.KV, todayTw, paperExecutionNow())
-        : { past: false, deadlineTw: '08:30', deadlineMs: Number.NaN }
-      if (deadlineState.past && !isPrivateResearch) {
-        restrictionsDeadlineHalted = true
-        await recordPremarketRestrictionsHaltAndAlert(env, {
-          date: todayTw,
-          deadlineTw: deadlineState.deadlineTw,
-          caller: 'l4_account_context',
+    } else if (isPremarketAllocationRead && !isPrivateResearch && !alreadyFinalizedToday) {
+      const deadlineState = await readPremarketRestrictionsDeadlineState(env.KV, todayTw, paperExecutionNow())
+      if (deadlineState.past) {
+        const retried = await retryTradingRestrictionBucketsPastDeadline(env, todayTw, {
           reason: restrictionsUnavailableReason ?? 'incomplete',
           completeness: restrictionsUnavailableCompleteness,
         })
+        if (retried.ok) {
+          restrictionPolicy = retried.policy
+          restrictionsUnavailable = false
+        } else {
+          // Read-only deadline halt: return buys_halted=true without D1/KV writes or Discord alerts.
+          restrictionsDeadlineHalted = true
+        }
       } else {
         restrictionsDataUnavailable = true
+        await notifyTradingRestrictionEvidenceIncomplete(
+          env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
+        )
+      }
+    } else {
+      restrictionsDataUnavailable = true
+      if (!alreadyFinalizedToday) {
         await notifyTradingRestrictionEvidenceIncomplete(
           env, todayTw, 'l4_account_context', restrictionsUnavailableReason ?? 'incomplete', restrictionsUnavailableCompleteness,
         )

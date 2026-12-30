@@ -16,8 +16,7 @@ import {
   evaluateKvRestrictionFallbackFreshness,
   loadTradingRestrictionBuckets,
   notifyTradingRestrictionEvidenceIncomplete,
-  premarketRestrictionsHaltKvKey,
-  readPremarketRestrictionsHaltRecord,
+  readPremarketRestrictionsHaltRun,
 } from './tradingRestrictions'
 import {
   PREMARKET_CONFIG_DEFAULTS,
@@ -1449,7 +1448,7 @@ async function seedBuyAndSellL4Plan(
   return planId
 }
 
-test('SA 12/29 config: trading:config.premarket.restrictionsDeadlineTw defaults to 08:30 TW, validates [06:45, 08:40], and overrides wait cutoff', () => {
+test('SA 12/29 config: trading:config.premarket.restrictionsDeadlineTw defaults to 08:30 TW, validates [06:45, 08:35], and overrides wait cutoff', () => {
   const f = l4NativeFixture()
   try {
     assert.equal(PREMARKET_CONFIG_DEFAULTS.restrictionsDeadlineTw, '08:30')
@@ -1476,15 +1475,16 @@ test('SA 12/29 config: trading:config.premarket.restrictionsDeadlineTw defaults 
     assert.equal(isPastPremarketRestrictionsDeadline('2026-09-14', Date.parse('2026-09-14T08:14:59+08:00'), custom).past, false)
     assert.equal(isPastPremarketRestrictionsDeadline('2026-09-14', Date.parse('2026-09-14T08:15:00+08:00'), custom).past, true)
 
-    // Validation bounds [06:45, 08:40]
+    // Validation bounds [06:45, 08:35] (SA 12/29 #5: max lowered from 08:40 to 08:35 so L4 fits before 08:45)
     assert.deepEqual(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '06:45' } }), [])
-    assert.deepEqual(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:40' } }), [])
+    assert.deepEqual(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:35' } }), [])
     assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '06:44' } }).length > 0)
-    assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:41' } }).length > 0)
+    assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:36' } }).length > 0)
+    assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '08:40' } }).length > 0)
     assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: '09:00' } }).length > 0)
     assert.ok(validateTradingConfig({ ...f.cfg, premarket: { restrictionsDeadlineTw: 'bad' } }).length > 0)
     // Invalid KV falls back to default 08:30.
-    assert.deepEqual(resolvePremarketRestrictionsConfig({ premarket: { restrictionsDeadlineTw: '08:41' } }), {
+    assert.deepEqual(resolvePremarketRestrictionsConfig({ premarket: { restrictionsDeadlineTw: '08:36' } }), {
       restrictionsDeadlineTw: '08:30',
       deadlineMinutes: 8 * 60 + 30,
       fromKv: false,
@@ -1535,7 +1535,7 @@ test('SA 12/29 full lifecycle: before deadline waits & recovers to normal buys; 
         /premarket_wait:trading_restrictions_unavailable/,
       )
     })
-    assert.equal(await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-14'), null, 'no halt badge before deadline')
+    assert.equal(await readPremarketRestrictionsHaltRun(f.env, '2026-09-14'), null, 'no D1 halt run before deadline')
 
     // ── Phase 2: Recover BEFORE deadline (08:22 < 08:25) -> normal allocation & buys allowed ──
     f.ports.nowMs = Date.parse('2026-09-14T08:22:00+08:00')
@@ -1641,8 +1641,13 @@ test('SA 12/29 full lifecycle: before deadline waits & recovers to normal buys; 
     f.sqls.market.prepare(`INSERT OR REPLACE INTO stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES (1, '2026-09-14', 1000, 1010, 995, 1000, 1000, 100000), (2, '2026-09-14', 200, 202, 198, 200, 200, 100000)`).run()
     f.sqls.ops.prepare(`INSERT OR IGNORE INTO pipeline_stage_runs(business_date,stage,canonical_run_id,status) VALUES('2026-09-14','pipeline_execution','fixture-2026-09-14','success')`).run()
 
-    assert.ok(f.kvs.has(premarketRestrictionsHaltKvKey('2026-09-14')), 'day 1 key exists only for day 1')
-    assert.equal(await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-15'), null, 'day 2 has no halt record')
+    assert.ok(await readPremarketRestrictionsHaltRun(f.env, '2026-09-14'), 'day 1 D1 halt run exists only for day 1')
+    assert.equal(await readPremarketRestrictionsHaltRun(f.env, '2026-09-15'), null, 'day 2 has no D1 halt run')
+    assert.equal(
+      [...f.kvs.keys()].some((k) => k.startsWith('paper:premarket_restrictions_halt:')),
+      false,
+      'halt state must live ONLY in D1 pending_buy_runs, never in KV',
+    )
 
     const acctDay2 = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-14'))).result
     assert.equal((acctDay2 as any).risk_data_unavailable, undefined)
@@ -1686,7 +1691,7 @@ test('SA 12/29 paired-eval & morning-setup safety: privateL4ResearchAllowed stil
     const privateAcct = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
     assert.equal((privateAcct as any).risk_data_unavailable, true, 'paired eval must fail cell rather than silently halting')
     assert.deepEqual((privateAcct as any).risk_unavailable_layers, ['trading_restrictions'])
-    assert.equal(await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-14'), null)
+    assert.equal(await readPremarketRestrictionsHaltRun(f.env, '2026-09-14'), null)
     delete f.ports.allocateL4Private
 
     // 2. Live setupMorningPendingBuys past 08:30 writes today-only halted run instead of throwing premarket_wait forever.
@@ -1717,7 +1722,7 @@ test('SA 12/29 paired-eval & morning-setup safety: privateL4ResearchAllowed stil
     assert.equal(latestRun?.status, 'halted')
     assert.equal(latestRun?.candidate_count, 0)
     assert.equal(latestRun?.error_message, 'trading_restrictions_unavailable_deadline')
-    assert.equal((await readPremarketRestrictionsHaltRecord(f.env.KV, '2026-09-14'))?.label, '停牌名單讀不到，今天停買')
+    assert.equal((await readPremarketRestrictionsHaltRun(f.env, '2026-09-14'))?.label, '停牌名單讀不到，今天停買')
   } finally {
     f.close()
   }

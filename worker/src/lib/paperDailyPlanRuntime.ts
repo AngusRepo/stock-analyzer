@@ -6,6 +6,24 @@ import { verifyDailyReview, sealDailyReview, applyBackfillsToDailyReview, persis
 export const dailyPlanOwner = (env:Bindings) => env.PAPER_DAILY_PLAN_OWNER === 'premarket_once_v1'
 const today = () => new Date(paperExecutionNow()+8*3600_000).toISOString().slice(0,10)
 
+/** Card #1018 SA 12/29 #4: once today's daily plan is already finalized in `paper_daily_plan_heads_v1`,
+ * later restriction-list read failures must never convert today to halted or emit a deadline-halt alert. */
+export async function hasFinalizedDailyPlanForDate(
+  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
+  tradeDate = today(),
+): Promise<boolean> {
+  if (!dailyPlanOwner(env as Bindings)) return false
+  try {
+    const row = await paperDomainDatabase(env as Bindings).prepare(
+      'SELECT checksum FROM paper_daily_plan_heads_v1 WHERE account_id = ? AND trade_date = ? LIMIT 1',
+    ).bind(paperAccountId(), tradeDate).first<{ checksum: string }>()
+    return Boolean(row?.checksum)
+  } catch (error) {
+    if (/no such table/i.test(String(error))) return false
+    throw error
+  }
+}
+
 /** An absent daily seal disables target execution, never protective position exits. */
 export async function readL4ExecutionPlan(env:Bindings,planId?:string,tradeDate=today()) {
   if(!dailyPlanOwner(env)) return readL4PortfolioPlan(env,planId)

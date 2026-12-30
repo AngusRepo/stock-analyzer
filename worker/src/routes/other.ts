@@ -10,7 +10,10 @@ import {
   formatPremarketMissingSourcesLabel,
   readPremarketMissingSourcesRecord,
 } from '../lib/premarketOptionalSources'
-import { readPremarketRestrictionsHaltRecord } from '../lib/tradingRestrictions'
+import {
+  readPremarketRestrictionsDeadlineState,
+  readPremarketRestrictionsHaltRun,
+} from '../lib/tradingRestrictions'
 import { paperExecutionNow } from '../lib/paperExecutionScope'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
@@ -2691,10 +2694,13 @@ export async function attachPremarketStatusIfDegraded(env: Bindings, packet: Rec
   const twToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const [record, restrictionsHalt] = await Promise.all([
     readPremarketMissingSourcesRecord(env.KV, twToday),
-    readPremarketRestrictionsHaltRecord(env.KV, twToday),
+    readPremarketRestrictionsHaltRun(env, twToday).catch(() => null),
   ])
   const label = record ? formatPremarketMissingSourcesLabel(record.missing_sources) : null
   if (!label && !restrictionsHalt) return packet
+  const deadlineTw = restrictionsHalt
+    ? (await readPremarketRestrictionsDeadlineState(env.KV, twToday, paperExecutionNow()).catch(() => null))?.deadlineTw ?? '08:30'
+    : undefined
   return {
     ...packet,
     premarketStatus: {
@@ -2711,7 +2717,7 @@ export async function attachPremarketStatusIfDegraded(env: Bindings, packet: Rec
         ? {
             restrictions_buy_halted: true,
             restrictions_halt_label: restrictionsHalt.label,
-            restrictions_deadline_tw: restrictionsHalt.deadline_tw,
+            restrictions_deadline_tw: deadlineTw,
           }
         : {}),
     },

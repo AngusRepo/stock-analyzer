@@ -394,7 +394,7 @@
           "owner": "trading:config",
           "type": "string",
           "pattern": "^(0[6-8]:[0-5][0-9])$",
-          "range": "[06:45, 08:40] TW",
+          "range": "[06:45, 08:35] TW",
           "default": "08:30",
           "optional": true,
           "default_owner": "worker/src/lib/tradingConfig.ts:PREMARKET_CONFIG_DEFAULTS",

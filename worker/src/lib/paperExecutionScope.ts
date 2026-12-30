@@ -7,6 +7,7 @@ export interface PaperExecutionPorts {
   accountId: number
   nowMs: number
   executionUUID?: () => string
+  sleep?: (ms: number) => Promise<void>
   allocateL4Private?: (account: unknown) => Promise<unknown>
   databases: Readonly<Record<string, D1Database>>
   fetchFrozen: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -38,6 +39,11 @@ export const paperExecutionDate = (): Date => new Date(paperExecutionNow())
 export const paperAccountId = (): number => storage.getStore()?.accountId ?? 1
 export const scopedPaperAccountId = (): number | null => storage.getStore()?.accountId ?? null
 export const paperExecutionUUID = (): string => storage.getStore()?.executionUUID?.() ?? crypto.randomUUID()
+export async function paperExecutionSleep(ms: number): Promise<void> {
+  const scope = storage.getStore()
+  if (scope?.sleep) return scope.sleep(ms)
+  await new Promise<void>((resolve) => setTimeout(resolve, ms))
+}
 
 export function scopedPaperDatabase(env: unknown, domain: string): D1Database | undefined {
   const scope = storage.getStore()

@@ -1,4 +1,4 @@
-import { dailyPlanOwner } from './paperDailyPlanRuntime'
+import { dailyPlanOwner, hasFinalizedDailyPlanForDate } from './paperDailyPlanRuntime'
 import { singlePlanContext,dispatchSinglePlan,finalizeSinglePlan } from './premarketSinglePlan'
 import { ensurePaperCorporateSource } from './paperCorporateSource'
 import type { Bindings } from '../types'
@@ -18,11 +18,12 @@ import { prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks } from './paperIntra
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { paperAccountId, paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionScope'
 import {
-  isTradingRestrictionEvidenceComplete,
-  loadTradingRestrictionBuckets,
+  loadTradingRestrictionBucketsWithDeadlineRetry,
+  notifyPremarketRestrictionsDeadlineHalt,
   notifyTradingRestrictionEvidenceIncomplete,
+  PREMARKET_RESTRICTIONS_HALT_REASON,
   readPremarketRestrictionsDeadlineState,
-  recordPremarketRestrictionsHaltAndAlert,
+  readPremarketRestrictionsHaltRun,
 } from './tradingRestrictions'
 
 async function contextIdentity(env: Bindings, date: string): Promise<string> {
@@ -46,45 +47,70 @@ async function recordNoEntryPendingRun(env: Bindings, date: string, input: Recor
 
 /** The L4 plan captures `buys_halted` and non-held restrictions once and keeps them for the day, so it must not be
  * dispatched on unreadable risk or trading-restriction data before the restriction wait deadline (default 08:30 TW).
- * Past that deadline, unreadable trading restrictions switch to today-only buys-halted so the daily plan still seals
- * with zero new buys and intact plan-driven exits. A genuine halt always dispatches (it is the decision). */
-async function assertPremarketRiskReadable(env: Bindings, date?: string): Promise<void> {
+ * Past that deadline (after 3 reads separated by 5s all fail), persist today's `halted` run in D1 `pending_buy_runs`
+ * FIRST, then alert once and proceed so the daily plan still seals with zero new buys and intact plan-driven exits.
+ * If writing the D1 `halted` run fails, wait & retry next round (never alert or proceed without durable halt state).
+ * A genuine halt always dispatches (it is the decision). */
+async function assertPremarketRiskReadable(env: Bindings, date?: string, signalDate?: string): Promise<void> {
   const cb = await checkCircuitBreakersForDomains(env, await getTradingConfig(env.KV), env.KV, { newBuyScale: false })
   if (cb.halt && cb.dataUnavailable) throw new Error(
     `premarket_wait:risk_data_unavailable:${(cb.unavailableLayers ?? []).join(',') || 'risk'}:${(cb.reason ?? '').slice(0, 180)}`)
   if (date && !(cb.halt && !cb.dataUnavailable)) {
-    let failure: { reason: string; completeness: string } | null = null
-    try {
-      const restrictionPolicy = await loadTradingRestrictionBuckets(env, date, { refreshOfficialIfStale: false })
-      if (!isTradingRestrictionEvidenceComplete(restrictionPolicy.evidenceStatus)) {
-        failure = {
-          reason: restrictionPolicy.evidenceStatus.reason ?? restrictionPolicy.evidenceStatus.completeness,
-          completeness: restrictionPolicy.evidenceStatus.completeness,
-        }
-      }
-    } catch (error) {
-      failure = {
-        reason: error instanceof Error ? error.message : String(error),
-        completeness: 'READ_ERROR',
-      }
+    const isPrivateResearch = privateL4ResearchAllowed(env.KV)
+    const priorDeadlineHalt = !isPrivateResearch
+      ? await readPremarketRestrictionsHaltRun(env, date)
+      : null
+    if (priorDeadlineHalt) {
+      const deadlineState = await readPremarketRestrictionsDeadlineState(env.KV, date, paperExecutionNow())
+      await notifyPremarketRestrictionsDeadlineHalt(env, {
+        date,
+        deadlineTw: deadlineState.deadlineTw,
+        caller: 'premarket_pre_dispatch',
+        reason: priorDeadlineHalt.reason,
+        completeness: 'PRIOR_D1_HALT',
+      })
+      return
     }
-    if (failure) {
-      const deadlineState = !privateL4ResearchAllowed(env.KV)
-        ? await readPremarketRestrictionsDeadlineState(env.KV, date, paperExecutionNow())
-        : { past: false, deadlineTw: '08:30', deadlineMs: Number.NaN }
-      if (deadlineState.past && !privateL4ResearchAllowed(env.KV)) {
-        await recordPremarketRestrictionsHaltAndAlert(env, {
+    const alreadyFinalized = !isPrivateResearch
+      ? await hasFinalizedDailyPlanForDate(env, date)
+      : false
+    const check = await loadTradingRestrictionBucketsWithDeadlineRetry(env, date, {
+      allowDeadlineRetry: !isPrivateResearch && !alreadyFinalized,
+    })
+    if (!check.ok) {
+      const failure = check.failure ?? { reason: 'incomplete', completeness: 'READ_ERROR' }
+      if (check.deadlinePast && !isPrivateResearch && !alreadyFinalized) {
+        try {
+          await replacePendingBuyState(env, {
+            tradeDate: date,
+            sourceRecoDate: signalDate ?? null,
+            status: 'halted',
+            debateStatus: 'skipped',
+            errorMessage: PREMARKET_RESTRICTIONS_HALT_REASON,
+            pendingBuys: [],
+            meta: {
+              status: 'halted',
+              reason: PREMARKET_RESTRICTIONS_HALT_REASON,
+            },
+          })
+        } catch (persistError) {
+          const message = persistError instanceof Error ? persistError.message : String(persistError)
+          throw new Error(`premarket_wait:trading_restrictions_halt_persist_failed:${message.slice(0, 160)}`)
+        }
+        await notifyPremarketRestrictionsDeadlineHalt(env, {
           date,
-          deadlineTw: deadlineState.deadlineTw,
+          deadlineTw: check.deadlineTw,
           caller: 'premarket_pre_dispatch',
           reason: failure.reason,
           completeness: failure.completeness,
         })
         return
       }
-      await notifyTradingRestrictionEvidenceIncomplete(
-        env, date, 'premarket_pre_dispatch', failure.reason, failure.completeness,
-      )
+      if (!alreadyFinalized) {
+        await notifyTradingRestrictionEvidenceIncomplete(
+          env, date, 'premarket_pre_dispatch', failure.reason, failure.completeness,
+        )
+      }
       throw new Error(`premarket_wait:trading_restrictions_unavailable:${failure.reason.slice(0, 160)}`)
     }
   }
@@ -228,7 +254,11 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
         const runId=await deps.recordNoEntryPendingRun(env,date,input)
         return {next:'publish:0',receipt:{...input,plan_id:null,pending_run_id:runId}}
       }
-      await deps.assertPremarketRiskReadable(env, date)
+      await deps.assertPremarketRiskReadable(
+        env,
+        date,
+        typeof input.signal_date === 'string' ? input.signal_date : undefined,
+      )
       const planId=await deps.dispatchSinglePlan(env,input)
       await guard()
       await deps.recoverPaperMorningSetup(env,date,deps.settle)

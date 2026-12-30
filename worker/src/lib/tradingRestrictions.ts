@@ -1,5 +1,5 @@
-import { paperAccountId, paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
-import { databaseForDataDomain } from './dataDomainRegistry'
+import { paperAccountId, paperExecutionDate, paperExecutionNow, paperExecutionSleep } from './paperExecutionScope'
+import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { twToday } from './dateUtils'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
@@ -397,21 +397,17 @@ export async function notifyTradingRestrictionEvidenceIncomplete(
   }
 }
 
+export const PREMARKET_RESTRICTIONS_HALT_REASON = 'trading_restrictions_unavailable_deadline'
 export const PREMARKET_RESTRICTIONS_HALT_LABEL = '停牌名單讀不到，今天停買'
+export const PREMARKET_RESTRICTIONS_DEADLINE_RETRY_ATTEMPTS = 3
+export const PREMARKET_RESTRICTIONS_DEADLINE_RETRY_DELAY_MS = 5_000
 
-export interface PremarketRestrictionsHaltRecord {
+export interface PremarketRestrictionsHaltRun {
+  run_id: number
   date: string
-  deadline_tw: string
-  triggered_at: string
-  caller: string
-  completeness: string
+  triggered_at: string | null
   reason: string
   label: string
-}
-
-/** Uses the `paper:` KV prefix so paired-nav private isolation allows reading/writing without mutating allowlists. */
-export function premarketRestrictionsHaltKvKey(date: string): string {
-  return `paper:premarket_restrictions_halt:${date}`
 }
 
 export async function readPremarketRestrictionsDeadlineState(
@@ -425,30 +421,168 @@ export async function readPremarketRestrictionsDeadlineState(
   return isPastPremarketRestrictionsDeadline(tradeDate, nowMs, rawCfg)
 }
 
-export async function readPremarketRestrictionsHaltRecord(
-  kv: KVNamespace | undefined,
+/**
+ * Card #1018 SA 12/29 #1: today's restriction-deadline buy-halt state lives ONLY in D1
+ * `pending_buy_runs` (status='halted', error_message='trading_restrictions_unavailable_deadline'),
+ * never in KV (KV holds alert dedup only). Critical premarket paths let D1 errors propagate;
+ * display routes may catch and treat as absent.
+ */
+export async function readPremarketRestrictionsHaltRun(
+  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
   date: string,
-): Promise<PremarketRestrictionsHaltRecord | null> {
-  if (!kv) return null
-  try {
-    const raw = await kv.get(premarketRestrictionsHaltKvKey(date), 'json') as PremarketRestrictionsHaltRecord | null
-    if (!raw || raw.date !== date) return null
-    return {
-      ...raw,
-      label: typeof raw.label === 'string' && raw.label.trim() ? raw.label : PREMARKET_RESTRICTIONS_HALT_LABEL,
-    }
-  } catch {
+): Promise<PremarketRestrictionsHaltRun | null> {
+  const row = await databaseForTable(env as Bindings, 'pending_buy_runs').prepare(
+    `SELECT id, trade_date, status, error_message, created_at, updated_at
+       FROM pending_buy_runs
+      WHERE trade_date = ? AND status != 'superseded'
+      ORDER BY id DESC
+      LIMIT 1`,
+  ).bind(date).first<{
+    id: number
+    trade_date: string
+    status: string
+    error_message: string | null
+    created_at: string | null
+    updated_at: string | null
+  }>()
+  if (!row || row.status !== 'halted' || row.error_message !== PREMARKET_RESTRICTIONS_HALT_REASON) {
     return null
+  }
+  return {
+    run_id: Number(row.id),
+    date: row.trade_date,
+    triggered_at: row.updated_at ?? row.created_at ?? null,
+    reason: row.error_message,
+    label: PREMARKET_RESTRICTIONS_HALT_LABEL,
+  }
+}
+
+export interface TradingRestrictionLoadFailure {
+  reason: string
+  completeness: string
+}
+
+export interface TradingRestrictionLoadAttemptResult {
+  ok: boolean
+  policy: TradingRestrictionBuckets | null
+  failure: TradingRestrictionLoadFailure | null
+  attempts: number
+  deadlinePast: boolean
+  deadlineTw: string
+}
+
+async function loadCompleteRestrictionsOnce(
+  env: Bindings,
+  tradeDate: string,
+): Promise<{
+  ok: boolean
+  policy: TradingRestrictionBuckets | null
+  failure: TradingRestrictionLoadFailure | null
+}> {
+  try {
+    const policy = await loadTradingRestrictionBuckets(env, tradeDate, { refreshOfficialIfStale: false })
+    if (isTradingRestrictionEvidenceComplete(policy.evidenceStatus)) {
+      return { ok: true, policy, failure: null }
+    }
+    return {
+      ok: false,
+      policy: null,
+      failure: {
+        reason: policy.evidenceStatus.reason ?? policy.evidenceStatus.completeness,
+        completeness: policy.evidenceStatus.completeness,
+      },
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      policy: null,
+      failure: {
+        reason: error instanceof Error ? error.message : String(error),
+        completeness: 'READ_ERROR',
+      },
+    }
   }
 }
 
 /**
- * Card #1018 SA 12/29 ruling: when trading restrictions stay unreadable past the configured deadline
- * (default 08:30 TW in trading:config.premarket.restrictionsDeadlineTw), treat TODAY ONLY as buys-halted
- * so the formal plan still seals with zero new buys and intact plan-driven sells, emit ONE Discord alert
- * across all premarket checkpoints, and expose the day-only homepage status without touching account halt state.
+ * Card #1018 SA 12/29 #3: after the initial restriction read fails past the configured deadline,
+ * retry within the same check (3 reads total, 5 seconds apart) so a transient D1 glitch does not
+ * halt the whole day. Returns immediately on the first COMPLETE read.
  */
-export async function recordPremarketRestrictionsHaltAndAlert(
+export async function retryTradingRestrictionBucketsPastDeadline(
+  env: Bindings,
+  tradeDate: string,
+  initialFailure: TradingRestrictionLoadFailure,
+  options?: { totalAttempts?: number; delayMs?: number },
+): Promise<{
+  ok: boolean
+  policy: TradingRestrictionBuckets | null
+  failure: TradingRestrictionLoadFailure | null
+  attempts: number
+}> {
+  const totalAttempts = Math.max(1, options?.totalAttempts ?? PREMARKET_RESTRICTIONS_DEADLINE_RETRY_ATTEMPTS)
+  const delayMs = Math.max(0, options?.delayMs ?? PREMARKET_RESTRICTIONS_DEADLINE_RETRY_DELAY_MS)
+  let lastFailure = initialFailure
+  for (let attempt = 2; attempt <= totalAttempts; attempt += 1) {
+    await paperExecutionSleep(delayMs)
+    const next = await loadCompleteRestrictionsOnce(env, tradeDate)
+    if (next.ok && next.policy) return { ok: true, policy: next.policy, failure: null, attempts: attempt }
+    if (next.failure) lastFailure = next.failure
+  }
+  return { ok: false, policy: null, failure: lastFailure, attempts: totalAttempts }
+}
+
+export async function loadTradingRestrictionBucketsWithDeadlineRetry(
+  env: Bindings,
+  tradeDate: string,
+  options?: { allowDeadlineRetry?: boolean; totalAttempts?: number; delayMs?: number },
+): Promise<TradingRestrictionLoadAttemptResult> {
+  const first = await loadCompleteRestrictionsOnce(env, tradeDate)
+  if (first.ok && first.policy) {
+    return { ok: true, policy: first.policy, failure: null, attempts: 1, deadlinePast: false, deadlineTw: '08:30' }
+  }
+  const initialFailure = first.failure ?? { reason: 'incomplete', completeness: 'READ_ERROR' }
+  const allowDeadlineRetry = options?.allowDeadlineRetry ?? false
+  const deadlineState = allowDeadlineRetry
+    ? await readPremarketRestrictionsDeadlineState(env.KV, tradeDate, paperExecutionNow())
+    : { past: false, deadlineTw: '08:30', deadlineMs: Number.NaN }
+  if (!allowDeadlineRetry || !deadlineState.past) {
+    return {
+      ok: false,
+      policy: null,
+      failure: initialFailure,
+      attempts: 1,
+      deadlinePast: false,
+      deadlineTw: deadlineState.deadlineTw,
+    }
+  }
+  const retried = await retryTradingRestrictionBucketsPastDeadline(env, tradeDate, initialFailure, options)
+  if (retried.ok && retried.policy) {
+    return {
+      ok: true,
+      policy: retried.policy,
+      failure: null,
+      attempts: retried.attempts,
+      deadlinePast: true,
+      deadlineTw: deadlineState.deadlineTw,
+    }
+  }
+  return {
+    ok: false,
+    policy: null,
+    failure: retried.failure ?? initialFailure,
+    attempts: retried.attempts,
+    deadlinePast: true,
+    deadlineTw: deadlineState.deadlineTw,
+  }
+}
+
+/**
+ * Card #1018 SA 12/29 #1/#2: emit the once-per-day Discord alert and execution warning ONLY AFTER
+ * today's `halted` row has been durably persisted in D1 `pending_buy_runs`. KV is used solely
+ * for Discord alert deduplication (`paper:alert:premarket_restrictions_deadline_halt:<date>`).
+ */
+export async function notifyPremarketRestrictionsDeadlineHalt(
   env: Partial<Bindings>,
   params: {
     date: string
@@ -463,22 +597,6 @@ export async function recordPremarketRestrictionsHaltAndAlert(
   console.error(
     `[TradingRestrictions] ${params.caller} deadline buy-halt (${params.date}, deadline=${params.deadlineTw}): completeness=${completeness} reason=${detailReason}`,
   )
-  if (env.KV) {
-    const statusKey = premarketRestrictionsHaltKvKey(params.date)
-    const existing = await env.KV.get(statusKey).catch(() => null)
-    if (!existing) {
-      const record: PremarketRestrictionsHaltRecord = {
-        date: params.date,
-        deadline_tw: params.deadlineTw,
-        triggered_at: paperExecutionDate().toISOString(),
-        caller: params.caller,
-        completeness,
-        reason: detailReason,
-        label: PREMARKET_RESTRICTIONS_HALT_LABEL,
-      }
-      await env.KV.put(statusKey, JSON.stringify(record), { expirationTtl: 86400 }).catch(() => {})
-    }
-  }
   await recordPaperExecutionEvent(env as Bindings, {
     tradeDate: params.date,
     side: 'buy',

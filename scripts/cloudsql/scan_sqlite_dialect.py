@@ -391,7 +391,7 @@ def discover_prod_files(
         norm = rel.replace("\\", "/")
         if not any(norm == r or norm.startswith(r + "/") for r in roots_norm):
             continue
-        if norm.startswith(("scripts/cloudsql/", "tools/cloudsql/")) or norm in ("scripts/cloudsql", "tools/cloudsql"):
+        if norm.startswith(("scripts/cloudsql/", "tools/cloudsql/", "worker/src/generated/")) or norm in ("scripts/cloudsql", "tools/cloudsql"):
             continue
         if is_test_path(norm):
             continue

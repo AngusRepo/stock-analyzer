@@ -270,10 +270,13 @@ def test_shioaji_images_have_closed_local_files_and_no_d1_or_pg_imports(tmp_path
         req_file = svc_root / "requirements.txt"
         copied_py: list[Path] = []
         for line in dockerfile.read_text(encoding="utf-8").splitlines():
-            m = re.match(r"^COPY\s+(?:--\S+\s+)*(\S+)\s+(\S+)\s*$", line.strip())
-            if m and m.group(1).endswith(".py"):
-                src = svc_root / m.group(1)
-                assert src.is_file(), f"{service_dir}/Dockerfile copies missing file {m.group(1)}"
+            tokens = line.strip().split()
+            if not tokens or tokens[0] != "COPY":
+                continue
+            rest = [tok for tok in tokens[1:] if not tok.startswith("--")]
+            if len(rest) == 2 and rest[0].endswith(".py"):
+                src = svc_root / rest[0]
+                assert src.is_file(), f"{service_dir}/Dockerfile copies missing file {rest[0]}"
                 copied_py.append(src)
         assert copied_py, f"{service_dir}/Dockerfile must copy at least one .py file"
         pinned = {

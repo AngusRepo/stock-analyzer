@@ -909,7 +909,26 @@ def _resolve_lock_for_pair(
 # oof_storage_archive.py all 3 tables, native_paper_bootstrap.py all 38 paper/core tables).
 RUNTIME_SAMPLED_STATEMENTS: dict[str, str] = {
     "market:read:acae36d77bdf2022": "entryModelReplay.ts writes startDate/endDate into date('YYYY-MM-DD', ...) SQL text",
+    # Card #1044 CR r1 Mandatory #3: runtime table-swapping queries that only registered one sample table
+    "multi_domain:read:72219b82333d7394": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    "multi_domain:read:ee2228931b5d584c": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    "multi_domain:write:37ecd834b9e17495": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    "multi_domain:read:77c0d8996c54cf83": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    "multi_domain:read:7e660e637a6eaf9a": "retentionExactRows.ts runs across 6 domains/tables, only paper_execution_events is sampled",
+    "multi_domain:read:ffe4146265d50cba": "retentionReleaseReconciliation.ts runs across all 7 domain release tables, only ops_retention_releases_v1 is sampled",
 }
+
+_PG_READ_ROW_LOCK_RE = re.compile(
+    r"\bFOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b",
+    re.IGNORECASE,
+)
+
+# Card #1044 CR r1 Suggestion #3: explicit allowlist for intentional arity-1 ASC/DESC overrides
+# (worker/src/monitoring/chain.ts `dates === 1 ? 'ASC' : 'DESC'`), so accidental reversed sorts fail closed.
+_INTENTIONAL_ARITY1_ORDER_OVERRIDES: frozenset[tuple[str, str]] = frozenset({
+    ("ops", "49fbee8f"),
+    ("ops", "cade14bb"),
+})
 
 # PG-native multi-step query variants tested directly by live PG16 parity harnesses whose monolithic
 # D1 query is already registered 1:1 under its own primary statement key (so they are not D1->PG
@@ -1136,6 +1155,15 @@ def build_registry(
             })
             continue
 
+        if pair.direction == "read" and any(
+            not is_q and _PG_READ_ROW_LOCK_RE.search(seg)
+            for is_q, seg in _split_outside_quotes(canonical_pg)
+        ):
+            # Card #1044 CR r1 SQL Mandatory #1: registry read entries must NEVER carry FOR SHARE / FOR UPDATE
+            # (FOR SHARE requires UPDATE privilege on PG and breaks sv_trade read-only / non-tx callers).
+            errors.append(f"read_entry_forbids_row_lock:{pair.domain}:{pair.statement_id}")
+            continue
+
         lost = pg_missing_literals(pair, canonical_d1, canonical_pg)
         if lost:
             errors.append(f"pg_literal_missing:{pair.domain}:{pair.statement_id}:{','.join(lost)}")
@@ -1356,14 +1384,15 @@ def build_registry(
                     tpl["source_files"].append(sf)
             del static_by_key[skey]
         elif (
-            all(a == 1 for a in arities)
+            (dom, tpl["d1_sha8"]) in _INTENTIONAL_ARITY1_ORDER_OVERRIDES
+            and all(a == 1 for a in arities)
             and rendered_expected == sentry["expected_params"]
             and sentry.get("param_map") is None
             and tpl.get("lock") == sentry.get("lock")
             and re.sub(r"\b(?:ASC|DESC)\b", "DIR", _norm_pg_comma_ws(rendered_pg), flags=re.IGNORECASE)
             == re.sub(r"\b(?:ASC|DESC)\b", "DIR", _norm_pg_comma_ws(sentry["pg_sql"]), flags=re.IGNORECASE)
         ):
-            # Intentional arity-1 tiebreaker override (e.g. monitoring/chain.ts `dates === 1 ? 'ASC' : 'DESC'`):
+            # Intentional arity-1 tiebreaker override (allowlisted monitoring/chain.ts `dates === 1 ? 'ASC' : 'DESC'`):
             # keep static entry for arity=1 and narrow dynamic template to `min_arity=2`.
             tpl["min_arity"] = max(int(tpl.get("min_arity", 1)), 2)
         else:
@@ -1578,10 +1607,16 @@ _PY_WITH_NAME_JSON_RE = re.compile(r"with_name\(\s*['\"]([^'\"]+\.json)['\"]\s*\
 _TS_REL_IMPORT_RE = re.compile(r"""from\s+['"](\.[^'"]+)['"]""")
 _PY_LOCAL_IMPORT_RE = re.compile(r"from\s+(services\.[A-Za-z0-9_.]+)\s+import\b")
 _REPLACE_ALL_RE = re.compile(r"""\.replace(?:All)?\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*,\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\)""")
-_FIDELITY_SQL_START_RE = re.compile(
-    r"^(?:--[^\n]*\s+)*(?:\$?\{[^}]+\}\s+)*(?:SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE|PRAGMA)\b",
+_FIDELITY_SQL_VERB_RE = re.compile(
+    r"^(?:\$?\{[^}]+\}\s+)*(?:SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE|PRAGMA)\b",
     re.IGNORECASE,
 )
+
+
+def _matches_fidelity_sql_start(raw_or_canon: str) -> bool:
+    """Linear-time SQL start check (strips leading SQL comments without nested regex quantifiers)."""
+    cleaned = _strip_sql_comments_outside_quotes(raw_or_canon).lstrip()
+    return bool(_FIDELITY_SQL_VERB_RE.match(cleaned))
 _STRING_REPLACE_CALL_RE = re.compile(
     r"""\.replace\(\s*(?:'([^'\\\n]{4,})'|"([^"\\\n]{4,})")\s*,\s*(?:'([^'\\\n]{4,})'|"([^"\\\n]{4,})")(?:\s*,\s*\d+)?\s*,?\s*\)"""
 )
@@ -1667,13 +1702,13 @@ def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[s
             for cand in _expand_ts_consts(s):
                 cs = canonicalize_d1_sql(cand)
                 if len(cs) >= 12 and not inv._NON_SQL_PROSE_RE.match(cs) and (
-                    inv._looks_like_sql(cand) or _FIDELITY_SQL_START_RE.match(cs)
+                    inv._looks_like_sql(cand) or _matches_fidelity_sql_start(cand)
                 ):
                     _add(cand)
         for hbody in ts_local_helpers.values():
             for cand in _expand_ts_consts(hbody):
                 cs = canonicalize_d1_sql(cand)
-                if len(cs) >= 12 and not inv._NON_SQL_PROSE_RE.match(cs) and _FIDELITY_SQL_START_RE.match(cs):
+                if len(cs) >= 12 and not inv._NON_SQL_PROSE_RE.match(cs) and _matches_fidelity_sql_start(cand):
                     _add(cand)
         if rel_path.endswith(".ts"):
             try:
@@ -1748,7 +1783,7 @@ def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[s
                             max_adj_m = max(max_adj_m, cur_adj_m)
                         else:
                             cur_adj_m = 0
-                    if len(cs) >= 12 and lit_len >= 12 and max_adj_m < 3 and _FIDELITY_SQL_START_RE.match(cs):
+                    if len(cs) >= 12 and lit_len >= 12 and max_adj_m < 3 and _matches_fidelity_sql_start(rendered):
                         _add(rendered)
         except SyntaxError:
             pass
@@ -2693,6 +2728,38 @@ OFFLINE_TOOL_PREFIXES: tuple[str, ...] = (
     "ml-service/scripts/",
 )
 
+# Live runtime directory prefixes that MUST NEVER appear in OFFLINE_TOOL_PREFIXES (Card #1044 CR r1 M4).
+_FORBIDDEN_LIVE_EXEMPT_PREFIXES: tuple[str, ...] = (
+    "worker/src/",
+    "ml-controller/services/",
+    "ml-controller/routers/",
+    "ml-controller/pg_mirror/",
+    "ml-service/app/",
+    "ml-service/modal_app.py",
+    "frontend/",
+    "shioaji-proxy/",
+    "shioaji-research/",
+)
+
+# Structural markers proving a file in D1_ONLY_EXEMPT_FILES is a D1-only migration/control-plane/outbox file
+# rather than a live business store (Card #1044 CR r1 M5).
+_D1_ONLY_EXEMPT_SOURCE_MARKERS: tuple[str, ...] = (
+    "d1MirrorOutboxDatabase",
+    "monitoringPgMirrorOutboxDb",
+    "data_domain_control_revisions",
+    "data_domain_shadow",
+    "data_domain_writer_epoch",
+    "legacy_hot_data_retirement",
+    "LEGACY_CONTROL_PLANE_TABLES",
+    "shadow_backfill",
+    "writer_epoch",
+    "shadowManifest",
+    "shadow_manifest",
+    "data-domain-shadow-manifest",
+)
+
+_BUSINESS_PG_DOMAINS: frozenset[str] = frozenset({"core", "market", "execution", "paper", "research"})
+
 # D1-only migration, shadow-backfill, writer-epoch, legacy-hot-retirement, and D1-pinned monitoring
 # files that intentionally target D1 rather than Cloud SQL PG (pg-gap-1229.md §1(b), Card #1044 Req #4 & #5).
 D1_ONLY_EXEMPT_FILES: dict[str, str] = {
@@ -2705,6 +2772,121 @@ D1_ONLY_EXEMPT_FILES: dict[str, str] = {
     "worker/src/lib/legacyHotDataRetirement.ts": "d1_only_legacy_hot_retirement: Post-cutover legacy D1 hot data retirement cleanup",
     "worker/src/monitoring/pgMirror.ts": "d1_pinned_monitoring_pg_mirror_outbox: Permanently pinned to OPS D1 outbox via monitoringPgMirrorOutboxDb() (Card #1044 Req #5)",
 }
+
+
+def _collect_live_deployed_tool_files(repo_root: Path) -> frozenset[str]:
+    """Discover files under OFFLINE_TOOL_PREFIXES that are deployed or imported by live runtime services.
+
+    Card #1044 CR r1 Mandatory #1: any file COPY'd/checked in Dockerfile*, imported by
+    `ml-service/modal_app.py`, or imported by `ml-controller/services|routers` MUST NEVER
+    be silently exempted by `OFFLINE_TOOL_PREFIXES`.
+    """
+    live: set[str] = set()
+
+    def _add_if_exists(rel: str) -> None:
+        norm = rel.strip().lstrip("./")
+        if norm.startswith("app/"):
+            norm = norm[4:]
+        if norm and (repo_root / norm).is_file():
+            live.add(norm)
+
+    # 1. Top-level Dockerfiles (COPY sources, `test -f /app/...`, `from scripts.<m>`, `from tools.<m>`)
+    for df in sorted(repo_root.glob("Dockerfile*")):
+        if not df.is_file():
+            continue
+        text = df.read_text(encoding="utf-8", errors="ignore")
+        for line in text.splitlines():
+            tokens = line.strip().split()
+            if tokens and tokens[0].upper() == "COPY":
+                rest = [t for t in tokens[1:] if not t.startswith("--")]
+                if len(rest) >= 2:
+                    for src_tok in rest[:-1]:
+                        _add_if_exists(src_tok)
+            for m in re.finditer(r"test\s+-f\s+/app/([A-Za-z0-9_./-]+)", line):
+                _add_if_exists(m.group(1))
+            for m in re.finditer(r"\bfrom\s+(scripts|tools)\.([A-Za-z0-9_]+)\s+import\b", line):
+                pkg, mod = m.group(1), m.group(2)
+                _add_if_exists(f"{pkg}/{mod}.py")
+                if pkg == "scripts":
+                    _add_if_exists(f"ml-controller/scripts/{mod}.py")
+
+    # 2. Python AST imports from ml-service/modal_app.py and ml-controller/services|routers
+    py_roots: list[Path] = []
+    modal_app = repo_root / "ml-service" / "modal_app.py"
+    if modal_app.is_file():
+        py_roots.append(modal_app)
+    for sub in ("ml-controller/services", "ml-controller/routers"):
+        sub_dir = repo_root / sub
+        if sub_dir.is_dir():
+            py_roots.extend(sorted(sub_dir.glob("*.py")))
+
+    for py_path in py_roots:
+        try:
+            tree = ast.parse(py_path.read_text(encoding="utf-8-sig"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                mod = node.module
+                if mod == "tools":
+                    for alias in node.names:
+                        _add_if_exists(f"tools/{alias.name}.py")
+                elif mod.startswith("tools."):
+                    _add_if_exists(f"tools/{mod.split('.', 1)[1].replace('.', '/')}.py")
+                elif mod == "scripts":
+                    for alias in node.names:
+                        _add_if_exists(f"scripts/{alias.name}.py")
+                        _add_if_exists(f"ml-controller/scripts/{alias.name}.py")
+                        _add_if_exists(f"ml-service/scripts/{alias.name}.py")
+                elif mod.startswith("scripts."):
+                    tail = mod.split(".", 1)[1].replace(".", "/")
+                    _add_if_exists(f"scripts/{tail}.py")
+                    _add_if_exists(f"ml-controller/scripts/{tail}.py")
+                    _add_if_exists(f"ml-service/scripts/{tail}.py")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    name = alias.name
+                    if name.startswith("tools."):
+                        _add_if_exists(f"tools/{name.split('.', 1)[1].replace('.', '/')}.py")
+                    elif name.startswith("scripts."):
+                        tail = name.split(".", 1)[1].replace(".", "/")
+                        _add_if_exists(f"scripts/{tail}.py")
+                        _add_if_exists(f"ml-controller/scripts/{tail}.py")
+
+    return frozenset(live)
+
+
+def validate_exempt_configuration(
+    repo_root: Path,
+    result: RegistryBuildResult,
+) -> list[str]:
+    """Fail-closed guard against accidentally exempting live production code (Card #1044 CR r1 M4/M5)."""
+    errors: list[str] = []
+    for pref in OFFLINE_TOOL_PREFIXES:
+        norm = pref.strip().lstrip("./")
+        for forbidden in _FORBIDDEN_LIVE_EXEMPT_PREFIXES:
+            if norm == forbidden or norm.startswith(forbidden) or forbidden.startswith(norm):
+                errors.append(f"exempt_live_runtime_prefix:{pref}")
+                break
+
+    business_pg_files: set[str] = set()
+    for entry in (*result.static_entries, *result.template_entries):
+        if entry.get("domain") in _BUSINESS_PG_DOMAINS:
+            for sf in entry.get("source_files") or ():
+                business_pg_files.add(str(sf))
+
+    for rel in sorted(D1_ONLY_EXEMPT_FILES):
+        full = repo_root / rel
+        if not full.is_file():
+            errors.append(f"exempt_d1_only_file_missing:{rel}")
+            continue
+        if rel in business_pg_files:
+            errors.append(f"exempt_d1_only_has_business_pg_entries:{rel}")
+        text = full.read_text(encoding="utf-8-sig", errors="ignore")
+        if not any(marker in text for marker in _D1_ONLY_EXEMPT_SOURCE_MARKERS):
+            errors.append(f"exempt_d1_only_live_business_file:{rel}")
+
+    return errors
 
 
 # Explicit affected-domain overrides for `system_meta` statements whose file has no other concrete
@@ -2777,31 +2959,46 @@ def compute_inventory_accounting(
             if str(d) in VALID_DOMAIN_SET:
                 file_domains[rel].add(str(d))
 
-    # Build fast lookup maps from registry entries
-    registered_inv_keys: set[str] = set()
+    # Build fast per-domain lookup maps from registry entries (Card #1044 CR r1 Mandatory #3:
+    # multi-domain statements MUST be tracked per domain, never marking all domains covered from 1 domain).
+    registered_domains_by_ik: dict[str, set[str]] = defaultdict(set)
     unservable_keys = {u["inventory_key"] for u in result.unservable if u["inventory_key"]}
-    by_file_d1: dict[str, list[str]] = defaultdict(list)
-    exact_file_d1: set[tuple[str, str]] = set()
+    by_domain_file_d1: dict[tuple[str, str], list[str]] = defaultdict(list)
+    exact_domain_file_d1: set[tuple[str, str, str]] = set()
+    covered_files: set[str] = set()
 
     for entry in result.static_entries:
+        edom = str(entry["domain"])
         for ik in entry.get("inventory_keys") or ():
-            registered_inv_keys.add(ik)
+            registered_domains_by_ik[ik].add(edom)
         c = entry["canonical_d1_sql"]
         for f in entry.get("source_files") or ():
-            exact_file_d1.add((f, c))
-            by_file_d1[f].append(c)
+            exact_domain_file_d1.add((edom, f, c))
+            by_domain_file_d1[(edom, f)].append(c)
+            covered_files.add(f)
 
     for entry in result.template_entries:
+        edom = str(entry["domain"])
         for ik in entry.get("inventory_keys") or ():
-            registered_inv_keys.add(ik)
+            registered_domains_by_ik[ik].add(edom)
         c = canonicalize_d1_sql(entry["sample_d1_sql"])
         for f in entry.get("source_files") or ():
-            exact_file_d1.add((f, c))
-            by_file_d1[f].append(c)
+            exact_domain_file_d1.add((edom, f, c))
+            by_domain_file_d1[(edom, f)].append(c)
+            covered_files.add(f)
+
+    # Pre-index per-domain lookup helpers for O(1) P0 fallback checks
+    exact_by_dom: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    by_file_by_dom: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for edom, f, c in exact_domain_file_d1:
+        exact_by_dom[edom].add((f, c))
+    for (edom, f), c_list in by_domain_file_d1.items():
+        by_file_by_dom[edom][f] = c_list
+
+    live_deployed_tool_files = _collect_live_deployed_tool_files(repo_root)
 
     # Also build live-extracted SQL map per file only for files that have catalog coverage
     # so P0 entries (which have no explicit `inventory_key`) match 1:1 by exact statement_key -> raw SQL!
-    covered_files = set(by_file_d1.keys())
     stmt_key_to_canon: dict[str, str] = {}
     if covered_files:
         tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
@@ -2834,6 +3031,34 @@ def compute_inventory_accounting(
                 ).hexdigest()[:16]
                 stmt_key_to_canon[f"{dom}:{direction}:{digest}"] = canonicalize_d1_sql(raw_sql)
 
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "total": 0,
+            "registered": 0,
+            "exempt": 0,
+            "missing": 0,
+            "shared_missing": 0,
+            "effective_missing": 0,
+            "locked_writes": 0,
+            "missing_statements": [],
+            "shared_missing_statements": [],
+            "exempt_statements": [],
+            "locked_write_statements": [],
+        }
+
+    def _is_covered_for_domain(target_dom: str, skey: str, rel: str) -> bool:
+        if skey in unservable_keys:
+            return False
+        if target_dom in registered_domains_by_ik.get(skey, ()):
+            return True
+        if skey in stmt_key_to_canon:
+            canon = stmt_key_to_canon[skey]
+            dom_exact = exact_by_dom.get(target_dom, set())
+            dom_by_file = by_file_by_dom.get(target_dom, {})
+            if (rel, canon) in dom_exact or inv._is_in_verified_catalog(rel, canon, dom_exact, dom_by_file):
+                return True
+        return False
+
     by_domain: dict[str, dict[str, Any]] = {}
     total_registered = 0
     total_exempt = 0
@@ -2846,35 +3071,22 @@ def compute_inventory_accounting(
         rel = str(stmt["file"])
         pg_status = str(stmt.get("pg_native_status") or "pending")
 
-        bucket = by_domain.setdefault(
-            dom,
-            {
-                "total": 0,
-                "registered": 0,
-                "exempt": 0,
-                "missing": 0,
-                "shared_missing": 0,
-                "effective_missing": 0,
-                "missing_statements": [],
-                "shared_missing_statements": [],
-                "exempt_statements": [],
-            },
-        )
+        bucket = by_domain.setdefault(dom, _new_bucket())
         bucket["total"] += 1
 
-        is_registered = False
+        affected_domains = _resolve_affected_domains(stmt, file_domains)
         if skey in unservable_keys:
             pg_status = "adapter_unservable"
-        elif skey in registered_inv_keys:
-            is_registered = True
-        elif skey in stmt_key_to_canon:
-            canon = stmt_key_to_canon[skey]
-            if (rel, canon) in exact_file_d1 or inv._is_in_verified_catalog(
-                rel, canon, exact_file_d1, by_file_d1
-            ):
-                is_registered = True
 
-        if is_registered:
+        if dom in VALID_DOMAIN_SET:
+            is_fully_registered = _is_covered_for_domain(dom, skey, rel)
+            missing_domains = [] if is_fully_registered else [dom]
+        else:
+            covered_domains = [d for d in affected_domains if _is_covered_for_domain(d, skey, rel)]
+            missing_domains = [d for d in affected_domains if d not in covered_domains]
+            is_fully_registered = bool(affected_domains) and len(missing_domains) == 0
+
+        if is_fully_registered:
             bucket["registered"] += 1
             total_registered += 1
             continue
@@ -2882,11 +3094,11 @@ def compute_inventory_accounting(
         exempt_reason: str | None = None
         if skey in result.exempt_keys:
             exempt_reason = result.exempt_keys[skey]
-        elif pg_status == "offline_tool_exempt":
+        elif pg_status == "offline_tool_exempt" and rel not in live_deployed_tool_files:
             exempt_reason = str(stmt.get("lock_rationale") or "offline_tool_exempt")
         elif rel in D1_ONLY_EXEMPT_FILES:
             exempt_reason = D1_ONLY_EXEMPT_FILES[rel]
-        elif rel.startswith(OFFLINE_TOOL_PREFIXES):
+        elif rel.startswith(OFFLINE_TOOL_PREFIXES) and rel not in live_deployed_tool_files:
             exempt_reason = f"offline_tool_script_exempt:{rel.split('/', 1)[0]}"
 
         if exempt_reason:
@@ -2902,11 +3114,11 @@ def compute_inventory_accounting(
             total_exempt += 1
             continue
 
-        affected_domains = _resolve_affected_domains(stmt, file_domains)
         missing_rec = {
             "statement_key": skey,
             "source_domain": dom,
             "affected_domains": list(affected_domains),
+            "missing_domains": list(missing_domains),
             "file": rel,
             "function": stmt.get("function"),
             "direction": stmt.get("direction"),
@@ -2915,26 +3127,32 @@ def compute_inventory_accounting(
         bucket["missing"] += 1
         bucket["missing_statements"].append(missing_rec)
         if dom in ("multi_domain", "system_meta"):
-            for target_dom in affected_domains:
-                target_bucket = by_domain.setdefault(
-                    target_dom,
-                    {
-                        "total": 0,
-                        "registered": 0,
-                        "exempt": 0,
-                        "missing": 0,
-                        "shared_missing": 0,
-                        "effective_missing": 0,
-                        "missing_statements": [],
-                        "shared_missing_statements": [],
-                        "exempt_statements": [],
-                    },
-                )
+            for target_dom in missing_domains:
+                target_bucket = by_domain.setdefault(target_dom, _new_bucket())
                 target_bucket["shared_missing"] += 1
                 target_bucket["shared_missing_statements"].append(missing_rec)
         total_missing += 1
         if pg_status == "migrated_verified":
             migrated_regressions.append(f"migrated_statement_missing_from_registry:{skey}:{rel}")
+
+    # Card #1044 SA #2: count advisory-locked writes (rejected at runtime with `pg_lock_required`
+    # until wrapped in Card #1009 / PR #983 transaction wrappers) separately per domain.
+    total_locked_writes = 0
+    for entry in (*result.static_entries, *result.template_entries):
+        lock_str = str(entry.get("lock") or "")
+        if entry.get("direction") == "write" and "advisory" in lock_str.lower():
+            edom = str(entry["domain"])
+            target_bucket = by_domain.setdefault(edom, _new_bucket())
+            target_bucket["locked_writes"] += 1
+            target_bucket["locked_write_statements"].append(
+                {
+                    "statement_id": (entry.get("statement_ids") or ["?"])[0],
+                    "d1_sha8": entry.get("d1_sha8"),
+                    "source_files": list(entry.get("source_files") or ()),
+                    "lock": lock_str,
+                }
+            )
+            total_locked_writes += 1
 
     for dom_bucket in by_domain.values():
         dom_bucket["effective_missing"] = dom_bucket["missing"] + dom_bucket["shared_missing"]
@@ -2945,6 +3163,8 @@ def compute_inventory_accounting(
         "registered": total_registered,
         "exempt": total_exempt,
         "missing": total_missing,
+        "locked_writes": total_locked_writes,
+        "live_deployed_tool_files": sorted(live_deployed_tool_files),
         "migrated_regressions": migrated_regressions,
         "unservable": result.unservable,
         "by_domain": {k: by_domain[k] for k in sorted(by_domain)},
@@ -3844,7 +4064,8 @@ def check_generated_freshness(
 
 def cutover_gate_errors(accounting: Mapping[str, Any], domains: Iterable[str]) -> list[str]:
     """A domain can be switched only with 0 direct missing, 0 shared (`multi_domain`/`system_meta`)
-    missing statements that affect the domain, and 0 statements the adapter cannot serve."""
+    missing statements that affect the domain, 0 advisory-locked writes awaiting tx-wrapper cutover
+    (Card #1044 SA #2 / Card #1009), and 0 statements the adapter cannot serve."""
     errors: list[str] = []
     for dom in domains:
         d = dom.strip()
@@ -3863,6 +4084,13 @@ def cutover_gate_errors(accounting: Mapping[str, Any], domains: Iterable[str]) -
                 )
                 errors.append(
                     f"cutover_gate_shared_missing_nonzero:{d}:missing={dom_info['shared_missing']}:sample={sample_shared}"
+                )
+            if dom_info.get("locked_writes", 0) > 0:
+                sample_locked = ",".join(
+                    str(s["statement_id"]) for s in dom_info.get("locked_write_statements", [])[:5]
+                )
+                errors.append(
+                    f"cutover_gate_locked_writes_nonzero:{d}:locked={dom_info['locked_writes']}:sample={sample_locked}"
                 )
         errors.extend(
             f"cutover_gate_adapter_unservable:{d}:{u['statement_id']}:{u['file']}"
@@ -3902,7 +4130,8 @@ def run_bidirectional_check(
     # Direction 2: Production-constant fidelity
     errors.extend(verify_production_fidelity(repo_root, result))
 
-    # Direction 3: Inventory accounting + cutover gate
+    # Direction 3: Exempt config guard + Inventory accounting + cutover gate
+    errors.extend(validate_exempt_configuration(repo_root, result))
     accounting = compute_inventory_accounting(repo_root, result, inventory_path=inventory_path)
     errors.extend(accounting["migrated_regressions"])
 
@@ -3920,6 +4149,7 @@ def run_bidirectional_check(
             "registered": accounting["registered"],
             "exempt": accounting["exempt"],
             "missing": accounting["missing"],
+            "locked_writes": accounting.get("locked_writes", 0),
             "by_domain": {
                 k: {
                     "total": v["total"],
@@ -3928,6 +4158,7 @@ def run_bidirectional_check(
                     "missing": v["missing"],
                     "shared_missing": v.get("shared_missing", 0),
                     "effective_missing": v.get("effective_missing", v["missing"]),
+                    "locked_writes": v.get("locked_writes", 0),
                 }
                 for k, v in accounting["by_domain"].items()
             },

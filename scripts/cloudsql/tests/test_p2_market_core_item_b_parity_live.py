@@ -943,7 +943,7 @@ class TestP2MarketCoreItemBParityLive(unittest.TestCase):
             cases: list[tuple[str, list[Any], str, str, bool]] = [
                 ("payload.canonical_revenue_latest_2sym", ["2330", "2317", "2026-12-25", "2026-12-25"], "r.source ASC", "r.source DESC", True),
                 ("payload.canonical_fundamentals_2sym", ["2330", "2317", "2026-12-25", "2026-12-25"], "f.source ASC", "f.source DESC", False),
-                ("payload.finlab_taxonomy_industry_tags", ["2026-12-25"], "tag ASC", "tag DESC", True),
+                ("payload.finlab_taxonomy_industry_tags", ["2026-12-25"], "NULLS LAST, tag ASC", "NULLS LAST, tag DESC", True),
                 ("uo.regime_context_receipt_row_count", ["finlab-20261225-", "finlab-20261225-~", "2026-12-25"], "receipt_id ASC", "receipt_id DESC", False),
                 ("uo.source_key_canonical_parity_readiness", ["2026-12-25", "price", "close"], "api_key ASC", "api_key DESC", False),
                 ("uo.has_successful_screener_run", ["2026-12-25"], "run_id ASC", "run_id DESC", False),

@@ -770,7 +770,7 @@ def q(where):
                     {
                         "statement_key": "multi_domain:read:md0001",
                         "domain": "multi_domain",
-                        "domains_touched": ["execution", "research"],
+                        "domains": ["execution", "research"],
                         "direction": "read",
                         "file": "worker/src/lib/sharedJoin.ts",
                         "function": "crossJoin",
@@ -779,6 +779,7 @@ def q(where):
                     {
                         "statement_key": "system_meta:read:sm0001",
                         "domain": "system_meta",
+                        "domains": ["execution", "research"],
                         "direction": "read",
                         "file": "worker/src/lib/storageReadiness.ts",
                         "function": "probeMeta",
@@ -827,12 +828,36 @@ def q(where):
                 gate_errs,
             )
 
-            # Once both shared statements are registered, cutover gates turn GREEN for both domains.
+            # Card #1044 CR r1 Mandatory #3: registering ONLY `execution` for a multi-domain statement
+            # MUST NOT clear `research`'s shared_missing!
+            one_domain_only = reg.RegistryBuildResult(
+                static_entries=[
+                    *base_entries,
+                    _make_entry("multi_domain:read:md0001", "execution", "worker/src/lib/sharedJoin.ts", "md1_e"),
+                    _make_entry("system_meta:read:sm0001", "execution", "worker/src/lib/storageReadiness.ts", "sm1_e"),
+                ],
+                template_entries=[],
+                optional_where_templates=[],
+                loaded_catalogs=[],
+                exempt_keys={},
+                raw_pairs=[],
+            )
+            acc_one = reg.compute_inventory_accounting(REPO_ROOT, one_domain_only, inventory_path=inv_path)
+            self.assertEqual(acc_one["by_domain"]["execution"]["shared_missing"], 0)
+            self.assertEqual(acc_one["by_domain"]["research"]["shared_missing"], 2)
+            self.assertEqual(reg.cutover_gate_errors(acc_one, ["execution"]), [])
+            self.assertTrue(
+                any(e.startswith("cutover_gate_shared_missing_nonzero:research:missing=2:") for e in reg.cutover_gate_errors(acc_one, ["research"]))
+            )
+
+            # Once BOTH affected domains are registered, cutover gates turn GREEN for both domains.
             full = reg.RegistryBuildResult(
                 static_entries=[
                     *base_entries,
-                    _make_entry("multi_domain:read:md0001", "execution", "worker/src/lib/sharedJoin.ts", "md1"),
-                    _make_entry("system_meta:read:sm0001", "ops", "worker/src/lib/storageReadiness.ts", "sm1"),
+                    _make_entry("multi_domain:read:md0001", "execution", "worker/src/lib/sharedJoin.ts", "md1_e"),
+                    _make_entry("multi_domain:read:md0001", "research", "worker/src/lib/sharedJoin.ts", "md1_r"),
+                    _make_entry("system_meta:read:sm0001", "execution", "worker/src/lib/storageReadiness.ts", "sm1_e"),
+                    _make_entry("system_meta:read:sm0001", "research", "worker/src/lib/storageReadiness.ts", "sm1_r"),
                 ],
                 template_entries=[],
                 optional_where_templates=[],
@@ -844,6 +869,104 @@ def q(where):
             self.assertEqual(acc_full["by_domain"]["execution"]["shared_missing"], 0)
             self.assertEqual(acc_full["by_domain"]["research"]["shared_missing"], 0)
             self.assertEqual(reg.cutover_gate_errors(acc_full, ["execution", "research"]), [])
+
+            # Card #1044 SA #2: an advisory-locked write MUST block --require-zero-missing until tx-wrapped
+            with_locked_write = reg.RegistryBuildResult(
+                static_entries=[
+                    *full.static_entries,
+                    {
+                        **_make_entry("execution:write:lk0001", "execution", "worker/src/lib/riskAudit.ts", "lk1"),
+                        "direction": "write",
+                        "lock": "pg_advisory_xact_lock(hashtextextended('execution:lk:' || $1::text, 0))",
+                    },
+                ],
+                template_entries=[],
+                optional_where_templates=[],
+                loaded_catalogs=[],
+                exempt_keys={},
+                raw_pairs=[],
+            )
+            acc_lk = reg.compute_inventory_accounting(REPO_ROOT, with_locked_write, inventory_path=inv_path)
+            self.assertEqual(acc_lk["locked_writes"], 1)
+            self.assertEqual(acc_lk["by_domain"]["execution"]["locked_writes"], 1)
+            lk_errs = reg.cutover_gate_errors(acc_lk, ["execution"])
+            self.assertTrue(
+                any(e.startswith("cutover_gate_locked_writes_nonzero:execution:locked=1:") for e in lk_errs),
+                lk_errs,
+            )
+
+    def test_card1044_cr_r1_exempt_guards_and_live_deployed_tool_exclusion(self) -> None:
+        """Card #1044 CR r1 Mandatory #1 & SA #5 (M4/M5):
+        - Live deployed tools (Dockerfile COPY / modal_app.py / ml-controller imports) MUST NOT be exempted.
+        - Mutating OFFLINE_TOOL_PREFIXES with `ml-controller/services/` (M4) MUST fail.
+        - Mutating D1_ONLY_EXEMPT_FILES with `worker/src/lib/pendingBuyStore.ts` (M5) MUST fail.
+        """
+        live_tools = reg._collect_live_deployed_tool_files(REPO_ROOT)
+        for required_live in (
+            "tools/finlab_v4_remote_backfill.py",
+            "tools/finlab_macro_context_snapshot.py",
+            "tools/finlab_revenue_monthly_release.py",
+            "ml-controller/scripts/l4_distribution_refresh_job.py",
+        ):
+            self.assertIn(required_live, live_tools, f"{required_live} must be detected as live deployed tool")
+
+        res = reg.build_registry(REPO_ROOT)
+        self.assertEqual(reg.validate_exempt_configuration(REPO_ROOT, res), [])
+
+        # M4: adding ml-controller/services/ to OFFLINE_TOOL_PREFIXES must turn RED
+        orig_prefixes = reg.OFFLINE_TOOL_PREFIXES
+        try:
+            reg.OFFLINE_TOOL_PREFIXES = (*orig_prefixes, "ml-controller/services/")
+            m4_errs = reg.validate_exempt_configuration(REPO_ROOT, res)
+            self.assertTrue(
+                any("exempt_live_runtime_prefix:ml-controller/services/" in e for e in m4_errs),
+                m4_errs,
+            )
+        finally:
+            reg.OFFLINE_TOOL_PREFIXES = orig_prefixes
+
+        # M5: adding worker/src/lib/pendingBuyStore.ts to D1_ONLY_EXEMPT_FILES must turn RED
+        orig_d1 = dict(reg.D1_ONLY_EXEMPT_FILES)
+        try:
+            reg.D1_ONLY_EXEMPT_FILES["worker/src/lib/pendingBuyStore.ts"] = "d1_only_fake_test"
+            m5_errs = reg.validate_exempt_configuration(REPO_ROOT, res)
+            self.assertTrue(
+                any("pendingBuyStore.ts" in e for e in m5_errs),
+                m5_errs,
+            )
+        finally:
+            reg.D1_ONLY_EXEMPT_FILES.clear()
+            reg.D1_ONLY_EXEMPT_FILES.update(orig_d1)
+
+    def test_card1044_cr_r1_read_entries_forbid_for_share_or_for_update(self) -> None:
+        """Card #1044 CR r1 SQL Mandatory #1: registry read queries must NEVER carry FOR SHARE / FOR UPDATE."""
+        for bad_clause in ("FOR SHARE", "FOR UPDATE"):
+            bad_pair = reg.RawCatalogPair(
+                catalog_module="test_cat.py",
+                statement_id=f"paper.test.bad_{bad_clause.replace(' ', '_').lower()}",
+                inventory_key=None,
+                domain="paper",
+                domains=("paper",),
+                direction="read",
+                file="worker/src/routes/paper.ts",
+                symbol="BAD_LOCK_READ",
+                d1_sql="SELECT id FROM paper_orders WHERE account_id = ? LIMIT 1",
+                pg_sql=f"SELECT id FROM paper.paper_orders WHERE account_id = $1 LIMIT 1 {bad_clause}",
+            )
+            bad_res = reg.build_registry(REPO_ROOT, extra_pairs=[bad_pair])
+            self.assertTrue(
+                any("read_entry_forbids_row_lock:paper:" in e for e in bad_res.errors),
+                bad_res.errors,
+            )
+
+        live_res = reg.build_registry(REPO_ROOT)
+        for entry in (*live_res.static_entries, *live_res.template_entries):
+            if entry["direction"] == "read":
+                pg_text = entry.get("pg_sql") or entry.get("sample_pg_sql") or ""
+                self.assertFalse(
+                    reg._PG_READ_ROW_LOCK_RE.search(pg_text),
+                    f"Read entry {entry.get('statement_ids')} must not contain FOR SHARE/UPDATE: {pg_text}",
+                )
 
     def test_card1044_strip_sql_comments_preserves_quotes_and_ignores_comment_numbers(self) -> None:
         raw = "SELECT '-- 99', '/* 88 */', id FROM t -- ignore 123\n /* ignore 456 */ WHERE n = 14"

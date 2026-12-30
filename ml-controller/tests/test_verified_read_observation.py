@@ -70,7 +70,7 @@ def test_lineage_threadpool_checks_actual_domain_response_before_return(monkeypa
         return {'result':[{'results':deepcopy(state)}]}
     monkeypatch.setattr(domain.d1_client,'_post',post)
     monkeypatch.setattr(domain.d1_client,'read_raw_batch',
-        lambda requests, database_id, timeout:[post(request,timeout,database_id)['result'][0]['results'] for request in requests])
+        lambda requests, database_id, timeout, domain=None:[post(request,timeout,database_id)['result'][0]['results'] for request in requests])
     client=domain.client_for_domain('learning')
     def reader():
         rows=client.query('SELECT * FROM admission WHERE id=?',[1])

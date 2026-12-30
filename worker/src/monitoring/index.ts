@@ -279,8 +279,8 @@ export function createMonitoringHandler(deps: MonitoringDeps) {
           guardedEnv as unknown as Partial<Bindings>,
           'monitoring:fetch',
           async () => {
-            const routedEnv = readOnlyEnv(guardedEnv, ledger)
-            return route.run({ ...routedEnv, MEMO: memo }, nowMs, url.searchParams, { fetch: deps.fetch })
+            const routedEnv = readOnlyEnv({ ...guardedEnv, MEMO: memo }, ledger)
+            return route.run(routedEnv, nowMs, url.searchParams, { fetch: deps.fetch })
           },
           {
             hyperdriveBinding: env.HYPERDRIVE_MONITORING,

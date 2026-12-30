@@ -85,7 +85,10 @@ class TestPgSqlRegistryLoader(unittest.TestCase):
             slot_count = len(_DYNAMIC_SLOT_TOKEN_RE.findall(pattern))
             self.assertGreaterEqual(slot_count, 1, tpl["template_id"])
             self.assertEqual(slot_count, len(tpl["slot_kinds"]), tpl["template_id"])
+            min_arity, max_arity = int(tpl.get("min_arity", 1)), int(tpl.get("max_arity", 500))
             for arity in (1, 2, 250, 500):
+                if arity < min_arity or arity > max_arity:
+                    continue
                 expected_arities = (arity,) * slot_count
                 d1_sql = _instantiate_d1_pattern(pattern, expected_arities)
                 expected_total = _expected_total_params(tpl, expected_arities)

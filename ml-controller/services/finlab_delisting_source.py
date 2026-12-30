@@ -53,40 +53,14 @@ DELISTING_AFFIRMATIVE_RE = re.compile(
     r")"
 )
 
-# CR r4 (SA 3-stage rule) for subjects containing both delisting wording and a revoke verb:
-# 1. No revoke verb (or exact literal Rule-4 phrase below) -> normal delisting check.
-# 2. Clear revocation of the delisting itself -> `subject_delisting_revoked` (unblock, no auto-sell).
-# 3. Revoke verb present alongside delisting wording, not matching (2) -> `subject_delisting_revoke_ambiguous`
-#    (keep buy-block, no auto-sell, daily Discord alert to Wei, never cancel earlier confirmed delisting).
-DELISTING_REVOKE_VERB_RE = re.compile(r"(?:撤銷|撤回|廢止|取消|暫緩|停止執行)")
-
-# Rule 4 explicit literal allowlist (no loose negative lookaheads): phrases where the revoke verb
-# clearly targets public issuance / company registration rather than revoking the delisting itself.
-CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES: tuple[str, ...] = (
-    "撤銷公開發行並終止上市",
-    "撤銷公開發行並終止上櫃",
-    "撤銷公開發行並終止櫃檯買賣",
-    "撤銷公司登記，終止上市",
-    "撤銷公司登記，終止上櫃",
-    "終止上市暨公開發行一併撤銷",
-    "終止上櫃暨公開發行一併撤銷",
+# SA 12/29 (2-case rule, replacing r4 3-stage rule) for subjects containing delisting wording:
+# 1. Delisting wording + any revoke word below (ignoring ASCII/fullwidth spaces) -> `subject_delisting_revoke_ambiguous`
+#    (keep buy-block, pause auto-sell, remind Wei once per trading day; never auto-unblock).
+# 2. Delisting wording without revoke words -> `confirmed_delisting` (buy-block + auto-sell).
+DELISTING_REVOKE_VERB_RE = re.compile(
+    r"(?:撤銷|撤回|廢止|取消|暫緩|停止執行|註銷|作廢|免予|不予|延後|駁回)"
 )
 
-# Stage 2: verb directly next to delisting wording (at most prior-notice prefix + company name & code
-# + optional share modifier in between), or "終止上市...案/處分/公告" directly followed by the verb.
-DELISTING_REVOKED_RE = re.compile(
-    r"(?:撤銷|撤回|廢止|取消|暫緩|停止執行)"
-    r"(?:(?:原|本公司(?:\d{2,4}年\d{1,2}月\d{1,2}日)?)公告之?)?"
-    r"(?:[^，,、；;。暨並且而（(]{1,30}[（(](?:(?:公司|證券|股票)?代號[：:\s]*)?\d{4,6}(?:[A-Z][A-Z0-9]?)?(?:[，,][^）)]{0,20})?[）)])?"
-    r"之?(?:其|該)?(?:普通股|上[市櫃]之?|原上市)?(?:有價證券)?"
-    r"(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)"
-    r"|(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)"
-    r"之?(?:申請)?(?:乙案|一案|案|處分|公告|作業|程序)[，,]?"
-    r"(?:業經|已經|已|經|予|予以|應予)?"
-    r"(?:撤銷|撤回|廢止|取消|暫緩|停止執行)(?:確定|公告|案)?(?=$|[\s；;。，,、）)])"
-)
-
-DELISTING_REVOKED_REASON = "subject_delisting_revoked"
 DELISTING_REVOKE_AMBIGUOUS_REASON = "subject_delisting_revoke_ambiguous"
 
 NON_DELISTING_ONLY_ACTION_RE = re.compile(
@@ -290,19 +264,6 @@ def classify_delisting_announcement(
             source_dataset=source_dataset,
         )
 
-    # Rule 2b (Stage 2): explicit revocation of the delisting itself -> unblock & no auto-sell.
-    if DELISTING_REVOKED_RE.search(subj):
-        return ClassifiedDelistingAnnouncement(
-            symbol=sym,
-            market=mkt,
-            announcement_date=ann_date,
-            termination_date=term_date,
-            subject=subj,
-            classification="ambiguous_notify_only",
-            classification_reason=DELISTING_REVOKED_REASON,
-            source_dataset=source_dataset,
-        )
-
     # Rule 3a: Must explicitly state delisting / termination of listing/OTC trading.
     if not DELISTING_AFFIRMATIVE_RE.search(subj):
         return ClassifiedDelistingAnnouncement(
@@ -329,13 +290,10 @@ def classify_delisting_announcement(
             source_dataset=source_dataset,
         )
 
-    # Rule 3b2 (Stage 3 + Rule 4 literal exception): revoke verb co-occurs with delisting wording
-    # without matching Stage 2 or an explicit literal Rule-4 phrase -> keep buy-block, no auto-sell, notify daily.
-    subj_for_revoke_check = subj
-    for phrase in CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES:
-        if phrase in subj_for_revoke_check:
-            subj_for_revoke_check = subj_for_revoke_check.replace(phrase, "")
-    if DELISTING_REVOKE_VERB_RE.search(subj_for_revoke_check):
+    # Rule 3b2 (SA 12/29 2-case rule): strip all ASCII and fullwidth whitespace before checking revoke words.
+    # Any co-occurrence of delisting wording + revoke wording -> keep buy-block, pause auto-sell, notify daily.
+    subj_no_spaces = re.sub(r"[\s\u3000]+", "", subj)
+    if DELISTING_REVOKE_VERB_RE.search(subj_no_spaces):
         return ClassifiedDelistingAnnouncement(
             symbol=sym,
             market=mkt,
@@ -427,7 +385,7 @@ def normalize_delisting_frames(
 
     otc_transfers = extract_otc_transfer_dates(otc_delisted_frame)
     items: list[ClassifiedDelistingAnnouncement] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str]] = set()
 
     def _consume(frame: Any, dataset_name: str, require_symbol_col: str) -> None:
         for _, row in frame.iterrows():
@@ -451,6 +409,7 @@ def normalize_delisting_frames(
                 classified.announcement_date or "",
                 classified.termination_date or "",
                 classified.classification,
+                classified.classification_reason,
             )
             if dedup_key in seen:
                 continue

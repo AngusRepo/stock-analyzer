@@ -101,29 +101,11 @@ const RENAME_OR_TICKER_CHANGE_RE =
 const DELISTING_AFFIRMATIVE_RE =
   /(?:終止上市|終止上櫃|終止櫃檯買賣|終止在證券商營業處(?:所買賣|\.\.\.)|終止櫃買|終止(?:其|)(?:上市|上櫃|原上市|)有價證券|下市|下櫃|停止(?:櫃檯|在證券商營業處所)買賣[，,](?:並自|自|\.\.\.)|(?:起|日)終(?:止(?:櫃|在|上|市)?)?\.\.\.)/
 
-// CR r4 (SA 3-stage rule) for subjects containing both delisting wording and a revoke verb:
-// 1. No revoke verb (or exact literal Rule-4 phrase below) -> normal delisting check.
-// 2. Clear revocation of the delisting itself -> `subject_delisting_revoked` (unblock, no auto-sell).
-// 3. Revoke verb present alongside delisting wording, not matching (2) -> `subject_delisting_revoke_ambiguous`
-//    (keep buy-block, no auto-sell, daily Discord alert to Wei, never cancel earlier confirmed delisting).
-const DELISTING_REVOKE_VERB_RE = /(?:撤銷|撤回|廢止|取消|暫緩|停止執行)/
-
-// Rule 4 explicit literal allowlist (no loose negative lookaheads): phrases where the revoke verb
-// clearly targets public issuance / company registration rather than revoking the delisting itself.
-const CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES: readonly string[] = [
-  '撤銷公開發行並終止上市',
-  '撤銷公開發行並終止上櫃',
-  '撤銷公開發行並終止櫃檯買賣',
-  '撤銷公司登記，終止上市',
-  '撤銷公司登記，終止上櫃',
-  '終止上市暨公開發行一併撤銷',
-  '終止上櫃暨公開發行一併撤銷',
-]
-
-// Stage 2: verb directly next to delisting wording (at most prior-notice prefix + company name & code
-// + optional share modifier in between), or "終止上市...案/處分/公告" directly followed by the verb.
-const DELISTING_REVOKED_RE =
-  /(?:撤銷|撤回|廢止|取消|暫緩|停止執行)(?:(?:原|本公司(?:\d{2,4}年\d{1,2}月\d{1,2}日)?)公告之?)?(?:[^，,、；;。暨並且而（(]{1,30}[（(](?:(?:公司|證券|股票)?代號[：:\s]*)?\d{4,6}(?:[A-Z][A-Z0-9]?)?(?:[，,][^）)]{0,20})?[）)])?之?(?:其|該)?(?:普通股|上[市櫃]之?|原上市)?(?:有價證券)?(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)|(?:終止其?(?:上市|上櫃|櫃檯買賣|櫃買|在證券商(?:營業處所)?買賣|買賣|有價證券)|下市|下櫃)之?(?:申請)?(?:乙案|一案|案|處分|公告|作業|程序)[，,]?(?:業經|已經|已|經|予|予以|應予)?(?:撤銷|撤回|廢止|取消|暫緩|停止執行)(?:確定|公告|案)?(?=$|[\s；;。，,、）)])/
+// SA 12/29 (2-case rule, replacing r4 3-stage rule) for subjects containing delisting wording:
+// 1. Delisting wording + any revoke word below (ignoring ASCII/fullwidth spaces) -> `subject_delisting_revoke_ambiguous`
+//    (keep buy-block, pause auto-sell, remind Wei once per trading day; never auto-unblock).
+// 2. Delisting wording without revoke words -> `confirmed_delisting` (buy-block + auto-sell).
+const DELISTING_REVOKE_VERB_RE = /(?:撤銷|撤回|廢止|取消|暫緩|停止執行|註銷|作廢|免予|不予|延後|駁回)/
 
 const NON_DELISTING_ONLY_ACTION_RE =
   /(?:變更交易方[法式]|恢復普通交易|恢復交易|處置事由|列為處置)/
@@ -135,7 +117,6 @@ const SUBJECT_SYMBOL_RE =
 const OTC_LISTING_MENTION_RE = /證券交易所|集中交易市場|(?<!終止)上市/
 
 const OTC_TRANSFER_WINDOW_DAYS = 45
-export const DELISTING_REVOKED_REASON = 'subject_delisting_revoked' as const
 export const DELISTING_REVOKE_AMBIGUOUS_REASON = 'subject_delisting_revoke_ambiguous' as const
 /** Rows whose termination is older than this are not fetched or written again (they already expired in D1). */
 export const DELISTING_LOOKBACK_DAYS = 180
@@ -296,20 +277,6 @@ export function classifyDelistingAnnouncement(
     }
   }
 
-  // Stage 2: explicit revocation of the delisting itself -> unblock & no auto-sell.
-  if (DELISTING_REVOKED_RE.test(subject)) {
-    return {
-      symbol,
-      market,
-      announcementDate,
-      terminationDate,
-      subject,
-      classification: 'ambiguous_notify_only',
-      classificationReason: DELISTING_REVOKED_REASON,
-      sourceDataset,
-    }
-  }
-
   if (!DELISTING_AFFIRMATIVE_RE.test(subject)) {
     return {
       symbol,
@@ -336,15 +303,11 @@ export function classifyDelistingAnnouncement(
     }
   }
 
-  // Stage 3 (+ Rule 4 literal exception): revoke verb co-occurs with delisting wording without
-  // matching Stage 2 or an explicit literal Rule-4 phrase -> keep buy-block, no auto-sell, notify daily.
-  let subjectForRevokeCheck = subject
-  for (const phrase of CONFIRMED_DELISTING_WITH_REVOKE_VERB_PHRASES) {
-    if (subjectForRevokeCheck.includes(phrase)) {
-      subjectForRevokeCheck = subjectForRevokeCheck.split(phrase).join('')
-    }
-  }
-  if (DELISTING_REVOKE_VERB_RE.test(subjectForRevokeCheck)) {
+  // SA 12/29 (2-case rule): strip all ASCII and fullwidth whitespace before checking revoke words.
+  // Any co-occurrence of delisting wording + revoke wording -> ambiguous_notify_only
+  // (keep buy-block, pause auto-sell, remind daily; never auto-unblock).
+  const subjectNoSpaces = subject.replace(/[\s\u3000]+/g, '')
+  if (DELISTING_REVOKE_VERB_RE.test(subjectNoSpaces)) {
     return {
       symbol,
       market,
@@ -383,9 +346,9 @@ export function classifyDelistingAnnouncement(
 }
 
 /**
- * SA #3 + CR r4: Undecided OTC announcements (e.g., transfer registry unavailable or ambiguous listing wording)
- * and Stage-3 ambiguous delisting+revoke notices (both LISTED and OTC) temporarily buy-block without
- * triggering auto-sell, and auto-lift once resolved as transfer/rename/revocation.
+ * SA #3 + SA 12/29: Undecided OTC announcements (e.g., transfer registry unavailable or ambiguous listing wording)
+ * and ambiguous delisting+revoke notices (both LISTED and OTC) temporarily buy-block without
+ * triggering auto-sell.
  */
 export function isTemporaryDelistingBuyBlockCandidate(
   row: Pick<ClassifiedDelistingAnnouncement, 'classification' | 'classificationReason' | 'market' | 'announcementDate'>,
@@ -397,7 +360,6 @@ export function isTemporaryDelistingBuyBlockCandidate(
     && row.classificationReason !== 'invalid_symbol'
     && row.classificationReason !== 'invalid_or_missing_dates'
     && row.classificationReason !== 'omnibus_notice_symbol_clause_not_delisting'
-    && row.classificationReason !== DELISTING_REVOKED_REASON
   )
 }
 
@@ -410,7 +372,6 @@ export function resolveDelistingNoticeDuplicates(
 ): ClassifiedDelistingAnnouncement[] {
   const rank = (row: ClassifiedDelistingAnnouncement): number => {
     if (row.classification === 'excluded_transfer' || row.classification === 'excluded_rename_or_ticker_change') return 3
-    if (row.classificationReason === DELISTING_REVOKED_REASON) return 3
     if (isTemporaryDelistingBuyBlockCandidate(row)) return 2
     return row.classification === 'confirmed_delisting' ? 1 : 0
   }
@@ -692,7 +653,7 @@ export async function notifyDelistingEventOnce(
     )
     return { sent: true, deduped: false, channel }
   } catch (error) {
-    console.warn(`[Delisting] notifyDelistingEventOnce(${input.symbol}, ${input.eventType}) failed:`, error)
+    console.warn(`[Delisting] notifyDelistingEventOnce(${input.eventType}) failed:`, error)
     return { sent: false, deduped: false }
   }
 }

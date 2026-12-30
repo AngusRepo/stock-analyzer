@@ -5,7 +5,6 @@ import {
   classifyDelistingAnnouncement,
   DELISTING_FORCED_EXIT_REASON,
   DELISTING_REVOKE_AMBIGUOUS_REASON,
-  DELISTING_REVOKED_REASON,
   fetchFinLabDelistingAnnouncements,
   formatDelistingAnnouncedMessage,
   isPastDelistingTerminationDate,
@@ -385,49 +384,105 @@ test('SA #2/#3 helpers: termination cutoff stops auto-sell and undecided OTC not
   assert.equal(isTemporaryDelistingBuyBlockCandidate(listedOmnibus), false)
 })
 
-test('CR r3 + r4 (SA 3-stage rule): delisting+revoke classification covers confirmed, explicit revoke, and ambiguous review', () => {
-  // Expected: [subject, classification, classificationReason]
-  // Includes all r3 cases, all 5 CR r4 cases, and all 9 self-996-fix.patch cases re-labeled strictly per CR r4 3-stage rule.
+test('SA 12/29 (2-case rule): delisting+revoke classification marks all revoke-word co-occurrences ambiguous (keep buy-block, pause auto-sell, never auto-unblock)', () => {
+  // Exact shared sentence list mirrored verbatim in ml-controller/tests/test_finlab_delisting_source.py.
   const cases: readonly (readonly [string, 'confirmed_delisting' | 'ambiguous_notify_only', string])[] = [
-    // Stage 1: no revoke verb
+    // Case 2: delisting wording without any revoke word -> confirmed_delisting
     ['某公司（公司代號：9999）經停止買賣，終止上市有價證券。', 'confirmed_delisting', 'confirmed_delisting_subject'],
-    // Rule 4 explicit literal allowlist -> Stage 1 (confirmed)
-    ['某某（公司代號：9999）撤銷公開發行並終止上市。', 'confirmed_delisting', 'confirmed_delisting_subject'],
-    ['某某（公司代號：9999）經主管機關撤銷公司登記，終止上市。', 'confirmed_delisting', 'confirmed_delisting_subject'],
-    ['某某（公司代號：9999）終止上市暨公開發行一併撤銷。', 'confirmed_delisting', 'confirmed_delisting_subject'],
-    // Stage 2: clear revocation of the delisting itself -> unblock, no auto-sell
-    ['某公司（公司代號：9999）撤銷原公告終止上市。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    ['某公司（公司代號：9999）暫緩終止上市。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    ['公告撤銷某某股份有限公司（公司代號：9999）普通股終止上市。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    ['撤銷本公司115年11月1日公告之某某（公司代號：9999）終止上市案。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    ['某某（公司代號：9999）終止上市乙案，業經撤銷。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    // self-996-fix.patch #6-#9 -> Stage 2
-    ['公告某某（公司代號：9999）撤回終止上市申請。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    ['公告某某（公司代號：9999）申請終止上市案，業經撤回。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    ['公告某某（公司代號：9999）終止上市處分撤銷確定。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    ['公告某某（公司代號：9999）廢止終止上市公告。', 'ambiguous_notify_only', DELISTING_REVOKED_REASON],
-    // CR r4 5 sentences -> Stage 3 (ambiguous: keep buy-block, no auto-sell, notify Wei daily)
+    ['某某（公司代號：9999）終止上市暨停止公開發行日期。', 'confirmed_delisting', 'confirmed_delisting_subject'],
+    ['某某（公司代號：9999）上櫃有價證券終止櫃檯買賣暨停止公開發行日期。', 'confirmed_delisting', 'confirmed_delisting_subject'],
+    // Case 1: delisting wording + any revoke word -> subject_delisting_revoke_ambiguous (r3 / former Stage 2)
+    ['某公司（公司代號：9999）撤銷原公告終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某公司（公司代號：9999）暫緩終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告撤銷某某股份有限公司（公司代號：9999）普通股終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['撤銷本公司115年11月1日公告之某某（公司代號：9999）終止上市案。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）終止上市乙案，業經撤銷。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    // Former Rule 4 allowlist sentences (deleted per SA 12/29) -> Case 1
+    ['某公司（公司代號：9999）撤銷公開發行並終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）撤銷公開發行並終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）經主管機關撤銷公司登記，終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）終止上市暨公開發行一併撤銷。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    // CR r4 5 sentences -> Case 1
     ['取消融資融券交易暨終止上市', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['經法院撤銷重整裁定終止上市', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['公告某某（公司代號：9999）終止上市案，經股東臨時會決議取消。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['公告某某（公司代號：9999）撤銷股東會決議之終止上市案。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['公告某某（公司代號：9999）終止上市案，因重整裁定確定而撤銷。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
-    // self-996-fix.patch #1-#5 (re-labeled strictly per CR r4 Stage 3, NOT copied from patch's true/false)
+    // self-996-fix.patch 9 sentences -> ALL Case 1 under SA 12/29 2-case rule
     ['公告某某（公司代號：9999）取消融資融券交易暨終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['公告某甲（公司代號：8888）撤銷變更交易方法、某某（公司代號：9999）終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['公告某某（公司代號：9999）終止上市、某甲（公司代號：8888）處置措施取消。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['公告某某（公司代號：9999）經法院撤銷重整裁定終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
     ['公告某某（公司代號：9999）終止上市，原訂股東臨時會取消。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）撤回終止上市申請。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）申請終止上市案，業經撤回。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市處分撤銷確定。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）廢止終止上市公告。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    // CR r5 reviewer adversarial sentences -> ALL Case 1
+    ['公告取消融資融券交易之某某（公司代號：9999）普通股終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告經法院撤銷重整裁定之某某（公司代號：9999）普通股終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告取消現金增資某某（公司代號：9999）普通股終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告不予暫緩終止上市，某某（公司代號：9999）自115年12月21日起終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）申請撤銷終止上市處分，業經駁回，仍自115年12月21日起終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）不得撤回終止上市申請。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告撤銷某甲（公司代號：8888）終止上市，某某（公司代號：9999）終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）原核准終止上市暨公開發行一併撤銷，繼續上市買賣。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['某某（公司代號：9999）撤銷公開發行並終止上市案，業經股東會否決。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市公告取消後重行審核。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    // Isolated 1-per-word mutation coverage for all 12 revoke words
+    ['公告某某（公司代號：9999）終止上市並撤銷相關登記。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市案因故撤回部分文件。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）經廢止營業許可並終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市，同步取消信用交易資格。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市作業暫緩辦理。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市處分經法院裁定停止執行。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）股票註銷並終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）原終止上市通知作廢。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）免予終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）不予終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市日期延後。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）終止上市申請經主管機關駁回。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    // Whitespace & fullwidth-space stripping inside revoke words
+    ['公告某某（公司代號：9999）撤 銷原公告終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）撤\u3000銷原公告終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）停 止\u3000執 行終止上市處分。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
+    ['公告某某（公司代號：9999）不\u3000予終止上市。', 'ambiguous_notify_only', DELISTING_REVOKE_AMBIGUOUS_REASON],
   ]
 
   for (const [subject, expectedClass, expectedReason] of cases) {
-    const row = classifyDelistingAnnouncement({ symbol: '9999', market: 'sii', announcementDate: '2026-11-10', terminationDate: '2026-12-21', subject })
-    assert.equal(row.classification, expectedClass, subject)
-    assert.equal(row.classificationReason, expectedReason, subject)
-    if (expectedReason === DELISTING_REVOKE_AMBIGUOUS_REASON) {
-      assert.equal(isTemporaryDelistingBuyBlockCandidate(row), true, `Stage 3 must buy-block even on LISTED: ${subject}`)
-    } else if (expectedReason === DELISTING_REVOKED_REASON) {
-      assert.equal(isTemporaryDelistingBuyBlockCandidate(row), false, `Stage 2 must lift buy-block: ${subject}`)
+    for (const market of ['sii', 'otc'] as const) {
+      const row = classifyDelistingAnnouncement({
+        symbol: '9999',
+        market,
+        announcementDate: '2026-11-10',
+        terminationDate: '2026-12-21',
+        subject,
+      })
+      assert.equal(row.classification, expectedClass, `${market}: ${subject}`)
+      assert.equal(row.classificationReason, expectedReason, `${market}: ${subject}`)
+      if (expectedReason === DELISTING_REVOKE_AMBIGUOUS_REASON) {
+        assert.equal(isTemporaryDelistingBuyBlockCandidate(row), true, `Case 1 must buy-block on ${market}: ${subject}`)
+      }
     }
   }
+})
+
+test('SA 12/29: notifyDelistingEventOnce error log omits stock ticker symbol', async (t) => {
+  const warnings: string[] = []
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    warnings.push(args.map((a) => String(a)).join(' '))
+  })
+  const throwingEnv: any = {
+    KV: { get: async () => { throw new Error('kv_boom') } },
+    DB: {},
+  }
+  const res = await notifyDelistingEventOnce(throwingEnv, {
+    symbol: '9999',
+    eventType: 'announced',
+    tradeDate: '2026-11-10',
+    message: 'test',
+  })
+  assert.deepEqual(res, { sent: false, deduped: false })
+  assert.equal(warnings.length, 1)
+  assert.equal(warnings[0].includes('9999'), false, `error log must not contain ticker symbol: ${warnings[0]}`)
 })

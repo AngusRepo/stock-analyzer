@@ -7,7 +7,6 @@ import {
   DELISTING_REFRESH_STATUS_KEY,
   DELISTING_RESTRICTION_SOURCE,
   DELISTING_REVOKE_AMBIGUOUS_REASON,
-  DELISTING_REVOKED_REASON,
   DELISTING_SOURCE_FAILURE_BACKOFF_MS,
   DELISTING_SOURCE_URL,
   fetchFinLabDelistingAnnouncements,
@@ -1891,8 +1890,8 @@ async function readHeldPositionNames(env: Bindings): Promise<Map<string, string>
  */
 async function loadActiveDelistingRestrictionStates(
   env: Bindings,
-): Promise<Map<string, { symbol: string; announcementDate: string; classification: string }>> {
-  const out = new Map<string, { symbol: string; announcementDate: string; classification: string }>()
+): Promise<Map<string, { symbol: string; announcementDate: string; classification: string; classificationReason: string }>> {
+  const out = new Map<string, { symbol: string; announcementDate: string; classification: string; classificationReason: string }>()
   const marketDb = databaseForDataDomain(env, 'market')
   if (!marketDb || typeof (marketDb as { prepare?: unknown }).prepare !== 'function') return out
   const { results } = await marketDb.prepare(`
@@ -1926,7 +1925,10 @@ async function loadActiveDelistingRestrictionStates(
     const classification = typeof lineage?.classification === 'string' && lineage.classification
       ? lineage.classification
       : 'confirmed_delisting'
-    out.set(`${symbol}:${announcementDate}`, { symbol, announcementDate, classification })
+    const classificationReason = typeof lineage?.classification_reason === 'string'
+      ? lineage.classification_reason
+      : ''
+    out.set(`${symbol}:${announcementDate}`, { symbol, announcementDate, classification, classificationReason })
   }
   return out
 }
@@ -1968,20 +1970,13 @@ export async function refreshDelistingAnnouncements(
     const notices = resolveDelistingNoticeDuplicates(
       response.announcements.map((rawRow) => classifyDelistingAnnouncement(rawRow)).filter((row) => Boolean(row.symbol)),
     )
-    // A withdrawal cancels every earlier notice of that symbol; a new notice after it counts again.
-    // Stage-3 ambiguous revoke notices (DELISTING_REVOKE_AMBIGUOUS_REASON) MUST NOT cancel earlier delistings.
-    const revoked = new Map<string, ClassifiedDelistingAnnouncement>()
+    // SA 12/29 (2-case rule): ambiguous delisting+revoke notices NEVER auto-unblock or cancel earlier
+    // delistings; instead they pause auto-sell while latest, keep buy-block active, and remind daily.
     const latestNoticeDateBySymbol = new Map<string, string>()
     for (const row of notices) {
       if (row.announcementDate && row.announcementDate > (latestNoticeDateBySymbol.get(row.symbol) ?? '')) {
         latestNoticeDateBySymbol.set(row.symbol, row.announcementDate)
       }
-      if (row.classificationReason !== DELISTING_REVOKED_REASON || !row.announcementDate) continue
-      if (row.announcementDate > (revoked.get(row.symbol)?.announcementDate ?? '')) revoked.set(row.symbol, row)
-    }
-    for (const row of notices) {
-      const withdrawal = revoked.get(row.symbol)
-      if (withdrawal && withdrawal !== row && (row.announcementDate ?? '') <= withdrawal.announcementDate!) continue
       if (row.classification === 'confirmed_delisting' && row.announcementDate) {
         confirmed.push(row)
       } else if (row.classification === 'excluded_transfer') {
@@ -2003,14 +1998,8 @@ export async function refreshDelistingAnnouncements(
     for (const row of confirmed) {
       rowsToWrite.push({ row, active: 1, temporaryBuyBlock: false })
     }
-    for (const prior of existingActive.values()) {
-      const withdrawal = revoked.get(prior.symbol)
-      if (withdrawal && prior.announcementDate <= withdrawal.announcementDate!) {
-        rowsToWrite.push({ row: { ...withdrawal, announcementDate: prior.announcementDate }, active: 0, temporaryBuyBlock: false })
-      }
-    }
     for (const row of ambiguous) {
-      if (!row.announcementDate || row.classificationReason === DELISTING_REVOKED_REASON) continue
+      if (!row.announcementDate) continue
       const key = `${row.symbol}:${row.announcementDate}`
       const priorState = existingActive.get(key)
       if (row.classificationReason === 'otc_transfer_registry_unavailable' && priorState?.classification === 'confirmed_delisting') {
@@ -2018,7 +2007,7 @@ export async function refreshDelistingAnnouncements(
         continue
       }
       if (isTemporaryDelistingBuyBlockCandidate(row)) {
-        // SA #3: undecided OTC notice temporarily buy-blocks without enabling auto-sell.
+        // SA #3 + SA 12/29: undecided OTC or ambiguous delisting+revoke notice temporarily buy-blocks without enabling auto-sell.
         rowsToWrite.push({ row, active: 1, temporaryBuyBlock: true })
       } else if (priorState && row.classificationReason !== 'otc_transfer_registry_unavailable') {
         rowsToWrite.push({ row, active: 0, temporaryBuyBlock: false })
@@ -2029,6 +2018,34 @@ export async function refreshDelistingAnnouncements(
       const key = `${row.symbol}:${row.announcementDate}`
       if (existingActive.has(key)) {
         rowsToWrite.push({ row, active: 0, temporaryBuyBlock: false })
+      }
+    }
+    // Mirror post-refresh active state so notification wording stays 100% consistent with auto-sell pause/resume.
+    const postRefreshState = new Map(existingActive)
+    for (const { row, active } of rowsToWrite) {
+      if (!row.announcementDate) continue
+      const key = `${row.symbol}:${row.announcementDate}`
+      if (active === 1) {
+        postRefreshState.set(key, {
+          symbol: row.symbol,
+          announcementDate: row.announcementDate,
+          classification: row.classification,
+          classificationReason: row.classificationReason,
+        })
+      } else {
+        postRefreshState.delete(key)
+      }
+    }
+    const latestAmbiguousRevokeDateBySymbol = new Map<string, string>()
+    const hasConfirmedBySymbol = new Set<string>()
+    for (const state of postRefreshState.values()) {
+      if (state.classification === 'confirmed_delisting') {
+        hasConfirmedBySymbol.add(state.symbol)
+      } else if (
+        state.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON
+        && state.announcementDate > (latestAmbiguousRevokeDateBySymbol.get(state.symbol) ?? '')
+      ) {
+        latestAmbiguousRevokeDateBySymbol.set(state.symbol, state.announcementDate)
       }
     }
     for (const { row, active, temporaryBuyBlock } of rowsToWrite) {
@@ -2092,11 +2109,15 @@ export async function refreshDelistingAnnouncements(
       )
     }
 
-    // SPEC §B.2 & §B.5 + SA #3: notify held positions on confirmed announcement OR ambiguous/rename notice.
+    // SPEC §B.2 & §B.5 + SA #3 + SA 12/29: notify held positions on confirmed announcement OR ambiguous/rename notice.
     const heldMap = await readHeldPositionNames(env)
     if (heldMap.size > 0) {
       for (const row of confirmed) {
         if (!heldMap.has(row.symbol)) continue
+        // SA 12/29 (CR r5 必修 3): when a newer-or-same-day ambiguous delisting+revoke notice pauses auto-sell,
+        // do NOT emit a contradictory "planned auto-sell" notice for the paused earlier confirmed delisting.
+        const latestAmbiguousRevoke = latestAmbiguousRevokeDateBySymbol.get(row.symbol)
+        if (latestAmbiguousRevoke && latestAmbiguousRevoke >= row.announcementDate!) continue
         const name = heldMap.get(row.symbol)!
         const plannedSellDate = await resolvePlannedDelistingSellDate(env.KV, {
           announcementDate: row.announcementDate!,
@@ -2135,7 +2156,7 @@ export async function refreshDelistingAnnouncements(
         if (!heldMap.has(row.symbol)) continue
         const isAmbiguousRevoke = row.classificationReason === DELISTING_REVOKE_AMBIGUOUS_REASON
         if (isAmbiguousRevoke) {
-          // CR r4 Stage 3: remind once per trading day until a newer announcement arrives or termination passes.
+          // SA 12/29: remind once per trading day until a newer announcement arrives or termination passes.
           if (row.terminationDate && row.terminationDate < tradeDate) continue
           const latestDate = latestNoticeDateBySymbol.get(row.symbol)
           if (latestDate && row.announcementDate && latestDate > row.announcementDate) continue
@@ -2143,10 +2164,10 @@ export async function refreshDelistingAnnouncements(
         const name = heldMap.get(row.symbol)!
         const label = row.classification === 'excluded_rename_or_ticker_change'
           ? '更名／換代號（不自動賣出）'
-          : row.classificationReason === DELISTING_REVOKED_REASON
-            ? '公告撤銷下市（已解除擋買、不自動賣出）'
           : isAmbiguousRevoke
-            ? '下市與撤銷字樣並存、無法判定（維持擋買、不自動賣出，請人工確認）'
+            ? (hasConfirmedBySymbol.has(row.symbol)
+                ? '下市與撤銷字樣並存、無法判定（維持擋買、已暫停自動賣出，請人工確認）'
+                : '下市與撤銷字樣並存、無法判定（維持擋買、不自動賣出，請人工確認）')
           : isTemporaryDelistingBuyBlockCandidate(row)
             ? '無法確認是否真下市（已暫時擋買、不自動賣出）'
             : '無法確認是否真下市（僅通知、不自動賣出）'
@@ -2278,6 +2299,7 @@ async function readConfirmedDelistings(
     lineage_json: string | null
   }>()
   const notices = new Map<string, ActiveDelistingRecord[]>()
+  const latestAmbiguousRevokeBySymbol = new Map<string, string>()
   for (const row of results ?? []) {
     const symbol = cleanSymbol(row.symbol)
     if (!symbol) continue
@@ -2292,9 +2314,15 @@ async function readConfirmedDelistings(
         lineage = null
       }
     }
-    if (lineage?.classification && lineage.classification !== 'confirmed_delisting') continue
     const announcementDate = normalizeIsoDate(lineage?.announcement_date ?? row.start_date ?? row.source_date)
     if (!announcementDate) continue
+    if (lineage?.classification_reason === DELISTING_REVOKE_AMBIGUOUS_REASON) {
+      if (announcementDate > (latestAmbiguousRevokeBySymbol.get(symbol) ?? '')) {
+        latestAmbiguousRevokeBySymbol.set(symbol, announcementDate)
+      }
+      continue
+    }
+    if (lineage?.classification && lineage.classification !== 'confirmed_delisting') continue
     notices.set(symbol, [...(notices.get(symbol) ?? []), {
       symbol,
       announcementDate,
@@ -2307,9 +2335,17 @@ async function readConfirmedDelistings(
   for (const [symbol, rows] of notices) {
     rows.sort((a, b) => a.announcementDate.localeCompare(b.announcementDate))
     const latest = rows[rows.length - 1]
+    const latestAmbiguousRevoke = latestAmbiguousRevokeBySymbol.get(symbol)
+    // SA 12/29 (CR r5 必修 3): when the latest notice is ambiguous delisting+revoke,
+    // pause auto-sell while preserving earlier confirmed rows and the buy-block;
+    // resume only once a strictly newer confirmed_delisting arrives.
+    if (latestAmbiguousRevoke && latestAmbiguousRevoke >= latest.announcementDate) continue
+    const effectiveRows = latestAmbiguousRevoke
+      ? rows.filter((row) => row.announcementDate > latestAmbiguousRevoke)
+      : rows
     if (latest.terminationDate && latest.terminationDate < tradeDate) expired.set(symbol, latest)
     else {
-      const running = rows.find((row) => !row.terminationDate || row.terminationDate >= tradeDate)!
+      const running = effectiveRows.find((row) => !row.terminationDate || row.terminationDate >= tradeDate)!
       active.set(symbol, { ...latest, announcementDate: running.announcementDate })
     }
   }

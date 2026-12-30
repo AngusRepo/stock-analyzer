@@ -5,6 +5,8 @@ import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import {
   DELISTING_FORCED_EXIT_REASON,
+  DELISTING_NOTIFY_DEDUP_PREFIX,
+  DELISTING_NOTIFY_TTL_SECONDS,
   DELISTING_REFRESH_STATUS_KEY,
   DELISTING_RESTRICTION_SOURCE,
   notifyDelistingSourceFailureOnce,
@@ -912,7 +914,7 @@ test('CR r2 F3: two rows for one notice give one stable decision', async () => {
   } finally { h.close() }
 })
 
-test('CR r2 F4: a withdrawn delisting stops the block and the sale', async () => {
+test('CR r2 F4 (updated per SA 12/29 2-case rule): revocation wording pauses auto-sell while preserving buy-block and earlier row', async () => {
   const h = createDelistingHarness('2026-11-10', '18:15:00')
   try {
     let rows: any[] = [notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-05' })]
@@ -922,9 +924,13 @@ test('CR r2 F4: a withdrawn delisting stops the block and the sale', async () =>
     rows = [notice('2314', 'sii', '台揚（公司代號：2314）撤銷原公告終止上市。'), ...rows]
     await refresh(); await refresh()
     const active = await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-11'))
-    assert.equal(active.result.has('2314'), false)
+    assert.equal(active.result.has('2314'), false, 'latest ambiguous revoke notice must pause auto-sell')
     const buckets = await withPaperExecutionScope(h.ports, () => loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }))
-    assert.equal(buckets.result.hardBlockedSymbols.has('2314'), false)
+    assert.equal(buckets.result.hardBlockedSymbols.has('2314'), true, 'SA 12/29: revocation wording must NOT auto-lift buy-block')
+    const priorRow = h.sqls.market.prepare(
+      "SELECT active FROM canonical_trading_restrictions WHERE symbol='2314' AND source_date='2026-11-05' AND restriction_type='delisting'",
+    ).get() as any
+    assert.equal(priorRow?.active, 1, 'earlier confirmed delisting row must remain preserved')
   } finally { h.close() }
 })
 
@@ -1158,8 +1164,8 @@ test('SA #3 (r2): prior-evening and intraday fallback alerts include announcemen
   } finally { hIntraday.close() }
 })
 
-test('CR r4 Stage 3 (ambiguous delisting+revoke): keeps buy-block, skips auto-sell, reminds daily until resolved, and never cancels an earlier confirmed delisting', async () => {
-  // Part A: Standalone Stage 3 notice on a held LISTED stock
+test('SA 12/29 (2-case rule + CR r5 必修 3 & 4): ambiguous delisting+revoke keeps buy-block, pauses auto-sell (intraday+EOD), resumes on newer confirmed notice, stops daily reminders on newer confirmed notice or past termination, and uses 7-day TTL', async () => {
+  // Part A: Standalone ambiguous delisting+revoke notice on a held LISTED stock
   const h = createDelistingHarness('2026-11-10', '18:15:00')
   try {
     h.seedPosition('2314', '台揚', 2000, 20)
@@ -1167,75 +1173,172 @@ test('CR r4 Stage 3 (ambiguous delisting+revoke): keeps buy-block, skips auto-se
     h.seedFreshOfficial('2026-11-11')
     h.seedFreshOfficial('2026-11-12')
 
-    const stage3Subject = '公告台揚（公司代號：2314）終止上市案，經股東臨時會決議取消。'
-    let feedRows: any[] = [notice('2314', 'sii', stage3Subject, { announcement_date: '2026-11-10', termination_date: '2026-12-21' })]
+    const putTtls = new Map<string, number | undefined>()
+    const origKvPut = h.env.KV.put.bind(h.env.KV)
+    h.env.KV.put = async (key: string, value: string, opts?: { expirationTtl?: number }) => {
+      putTtls.set(key, opts?.expirationTtl)
+      return origKvPut(key, value, opts as any)
+    }
+
+    const ambiguousSubject = '公告台揚（公司代號：2314）終止上市案，經股東臨時會決議取消。'
+    let feedRows: any[] = [notice('2314', 'sii', ambiguousSubject, { announcement_date: '2026-11-10', termination_date: '2026-12-21' })]
     h.ports.fetchFrozen = async (input) => String(input).includes('/finlab/')
       ? Response.json({ announcements: feedRows })
       : booksPort(h, { '2314': 20 })()
 
-    // Day 1 (2026-11-10): repeated refreshes notify ONCE, keep buy-block, NOT auto-sell eligible
+    // Day 1 (2026-11-10): repeated refreshes notify ONCE with 7-day dedup TTL, keep buy-block, NOT auto-sell eligible
     const d1a = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
     const d1b = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-10'))
     assert.equal(d1a.result.ok, true)
     assert.equal(d1a.result.confirmedCount, 0)
     assert.equal(d1a.result.ambiguousCount, 1)
     const d1Alerts = [...d1a.notifications, ...d1b.notifications].filter((n) => n.message.includes('2314') && n.message.includes('維持擋買'))
-    assert.equal(d1Alerts.length, 1, 'Day 1 Stage 3 alert must fire once and dedup within the same day')
+    assert.equal(d1Alerts.length, 1, 'Day 1 ambiguous alert must fire once and dedup within the same day')
+    assert.equal(
+      putTtls.get(`${DELISTING_NOTIFY_DEDUP_PREFIX}2314:ambiguous_or_excluded:2026-11-10`),
+      DELISTING_NOTIFY_TTL_SECONDS,
+      'daily reminder dedup key must use 7-day TTL (7 * 86400)',
+    )
 
     const bucketsD1 = await withPaperExecutionScope(h.ports, () =>
       loadTradingRestrictionBuckets(h.env, '2026-11-11', { refreshOfficialIfStale: false }),
     )
-    assert.equal(bucketsD1.result.hardBlockedSymbols.has('2314'), true, 'Stage 3 must keep buy-block active')
+    assert.equal(bucketsD1.result.hardBlockedSymbols.has('2314'), true, 'ambiguous notice must keep buy-block active')
     const activeD1 = await withPaperExecutionScope(h.ports, () => loadActiveDelistingAnnouncements(h.env, '2026-11-11'))
-    assert.equal(activeD1.result.has('2314'), false, 'Stage 3 must NOT enter confirmed auto-sell list')
+    assert.equal(activeD1.result.has('2314'), false, 'ambiguous notice must NOT enter confirmed auto-sell list')
 
     // Day 2 (2026-11-11): intraday + EOD MUST NOT auto-sell; daily refresh sends Day 2 reminder once
     h.ports.nowMs = Date.parse('2026-11-11T09:05:00+08:00')
     await withPaperExecutionScope(h.ports, () => pollIntradayStopLoss(h.env, GREEN_RISK))
     h.ports.nowMs = Date.parse('2026-11-11T13:20:00+08:00')
     await withPaperExecutionScope(h.ports, () => runEODExit(h.env))
-    assert.equal(sharesOf(h, '2314'), 2000, 'Stage 3 held position must NOT be auto-sold')
+    assert.equal(sharesOf(h, '2314'), 2000, 'ambiguous held position must NOT be auto-sold')
     assert.equal((h.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE symbol='2314' AND side='sell'").get() as any).n, 0)
 
     const d2a = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-11'))
     const d2b = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-11'))
     const d2Alerts = [...d2a.notifications, ...d2b.notifications].filter((n) => n.message.includes('2314') && n.message.includes('維持擋買'))
-    assert.equal(d2Alerts.length, 1, 'Stage 3 must remind once per trading day until resolved')
+    assert.equal(d2Alerts.length, 1, 'ambiguous notice must remind once per trading day until resolved')
 
-    // Day 3 (2026-11-12): a newer clear revocation (Stage 2) arrives -> lifts buy-block and stops Stage 3 daily reminder
+    // Day 3 (2026-11-12): a newer CONFIRMED delisting arrives -> stops old daily reminder & sends confirmed notice
     feedRows = [
       ...feedRows,
-      notice('2314', 'sii', '公告撤銷台揚（公司代號：2314）普通股終止上市。', { announcement_date: '2026-11-12', termination_date: '2026-12-21' }),
+      notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-12', termination_date: '2026-12-21' }),
     ]
     const d3 = await withPaperExecutionScope(h.ports, () => refreshDelistingAnnouncements(h.env, '2026-11-12'))
-    assert.equal(d3.notifications.filter((n) => n.message.includes('維持擋買')).length, 0, 'Stage 3 daily reminder must stop once resolved by a newer notice')
-    const bucketsD3 = await withPaperExecutionScope(h.ports, () =>
-      loadTradingRestrictionBuckets(h.env, '2026-11-12', { refreshOfficialIfStale: false }),
+    assert.equal(
+      d3.notifications.filter((n) => n.message.includes('維持擋買')).length,
+      0,
+      'daily ambiguous reminder must stop once a newer confirmed delisting arrives',
     )
-    assert.equal(bucketsD3.result.hardBlockedSymbols.has('2314'), false, 'Stage 2 clear revocation must lift the temporary buy-block')
+    assert.equal(
+      d3.notifications.filter((n) => n.message.includes('持股下市公告')).length,
+      1,
+      'newer confirmed delisting must emit confirmed announcement notice',
+    )
   } finally { h.close() }
 
-  // Part B: Earlier confirmed delisting + later Stage 3 notice -> MUST NOT cancel the earlier confirmed delisting
-  const hPrior = createDelistingHarness('2026-11-10', '18:15:00')
-  try {
-    hPrior.seedPosition('2314', '台揚', 2000, 20)
-    let rows: any[] = [notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-05', termination_date: '2026-12-21' })]
-    hPrior.ports.fetchFrozen = async () => Response.json({ announcements: rows })
-    await withPaperExecutionScope(hPrior.ports, () => refreshDelistingAnnouncements(hPrior.env, '2026-11-05'))
+  // Part B (必修 3): Earlier confirmed delisting + later ambiguous notice -> pauses auto-sell (intraday & EOD),
+  // keeps earlier row & buy-block, avoids contradictory evening notice, and resumes once a newer confirmed notice arrives.
+  for (const resumeVia of ['intraday', 'eod'] as const) {
+    const hPrior = createDelistingHarness('2026-11-10', '18:15:00')
+    try {
+      hPrior.seedPosition('2314', '台揚', 2000, 20)
+      hPrior.seedFreshOfficial('2026-11-11')
+      hPrior.seedFreshOfficial('2026-11-12')
+      hPrior.seedFreshOfficial('2026-11-13')
 
-    rows = [
-      notice('2314', 'sii', '公告台揚（公司代號：2314）取消融資融券交易暨終止上市。', { announcement_date: '2026-11-10', termination_date: '2026-12-21' }),
-      ...rows,
+      // Both earlier confirmed (11/05) and newer ambiguous (11/10) appear together in refresh
+      let rows: any[] = [
+        notice('2314', 'sii', '公告台揚（公司代號：2314）終止上市案，經股東臨時會決議取消。', { announcement_date: '2026-11-10', termination_date: '2026-12-21' }),
+        notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-05', termination_date: '2026-12-21' }),
+      ]
+      hPrior.ports.fetchFrozen = async (input) => String(input).includes('/finlab/')
+        ? Response.json({ announcements: rows })
+        : booksPort(hPrior, { '2314': 20 })()
+
+      const rPause = await withPaperExecutionScope(hPrior.ports, () => refreshDelistingAnnouncements(hPrior.env, '2026-11-10'))
+      assert.equal(rPause.result.ok, true)
+      // Must NOT send contradictory "planned auto-sell" notice when paused by newer ambiguous notice!
+      assert.equal(
+        rPause.notifications.filter((n) => n.message.includes('持股下市公告')).length,
+        0,
+        'must not send contradictory auto-sell notice when latest notice is ambiguous',
+      )
+      assert.equal(
+        rPause.notifications.filter((n) => n.message.includes('2314') && n.message.includes('已暫停自動賣出') && n.message.includes('系統不會自動賣出')).length,
+        1,
+        'ambiguous notice must explain buy-block kept and auto-sell paused',
+      )
+
+      // Earlier confirmed row is still preserved (active=1), buy-block active, but auto-sell list PAUSED
+      const priorRow = hPrior.sqls.market.prepare(
+        "SELECT active FROM canonical_trading_restrictions WHERE symbol='2314' AND source_date='2026-11-05' AND restriction_type='delisting'",
+      ).get() as any
+      assert.equal(priorRow?.active, 1, 'earlier confirmed delisting row must NOT be cancelled')
+      const bucketsPaused = await withPaperExecutionScope(hPrior.ports, () =>
+        loadTradingRestrictionBuckets(hPrior.env, '2026-11-11', { refreshOfficialIfStale: false }),
+      )
+      assert.equal(bucketsPaused.result.hardBlockedSymbols.has('2314'), true, 'buy-block must remain active while paused')
+      const activePaused = await withPaperExecutionScope(hPrior.ports, () => loadActiveDelistingAnnouncements(hPrior.env, '2026-11-11'))
+      assert.equal(activePaused.result.has('2314'), false, 'auto-sell must be paused when latest notice is ambiguous')
+
+      // Next morning (2026-11-11): BOTH intraday and EOD must NOT sell while paused
+      hPrior.ports.nowMs = Date.parse('2026-11-11T09:05:00+08:00')
+      await withPaperExecutionScope(hPrior.ports, () => pollIntradayStopLoss(hPrior.env, GREEN_RISK))
+      hPrior.ports.nowMs = Date.parse('2026-11-11T13:20:00+08:00')
+      await withPaperExecutionScope(hPrior.ports, () => runEODExit(hPrior.env))
+      assert.equal(sharesOf(hPrior, '2314'), 2000, 'paused holding must NOT be sold intraday or EOD')
+      assert.equal((hPrior.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE symbol='2314' AND side='sell'").get() as any).n, 0)
+
+      // Day 3 (2026-11-12): a NEW confirmed delisting arrives -> stops ambiguous reminder and resumes auto-sell!
+      rows = [
+        notice('2314', 'sii', LISTED_SUBJECT, { announcement_date: '2026-11-12', termination_date: '2026-12-21' }),
+        ...rows,
+      ]
+      const rResume = await withPaperExecutionScope(hPrior.ports, () => refreshDelistingAnnouncements(hPrior.env, '2026-11-12'))
+      assert.equal(rResume.notifications.filter((n) => n.message.includes('維持擋買')).length, 0)
+      assert.equal(rResume.notifications.filter((n) => n.message.includes('持股下市公告')).length, 1)
+
+      const activeResumed = await withPaperExecutionScope(hPrior.ports, () => loadActiveDelistingAnnouncements(hPrior.env, '2026-11-13'))
+      assert.equal(activeResumed.result.has('2314'), true, 'newer confirmed delisting must resume auto-sell')
+      assert.equal(activeResumed.result.get('2314')?.announcementDate, '2026-11-12')
+
+      // Day 4 (2026-11-13): sells 100% via intraday or EOD!
+      if (resumeVia === 'intraday') {
+        hPrior.ports.nowMs = Date.parse('2026-11-13T09:05:00+08:00')
+        await withPaperExecutionScope(hPrior.ports, () => pollIntradayStopLoss(hPrior.env, GREEN_RISK))
+      } else {
+        hPrior.ports.nowMs = Date.parse('2026-11-13T13:20:00+08:00')
+        await withPaperExecutionScope(hPrior.ports, () => runEODExit(hPrior.env))
+      }
+      assert.equal(sharesOf(hPrior, '2314'), 0, `resumed confirmed delisting must sell 100% via ${resumeVia}`)
+    } finally { hPrior.close() }
+  }
+
+  // Part C (必修 4): Past termination date stops daily ambiguous reminder (on termination date still reminds; after stops)
+  const hTerm = createDelistingHarness('2026-11-11', '18:15:00')
+  try {
+    hTerm.seedPosition('2314', '台揚', 2000, 20)
+    const rows = [
+      notice('2314', 'sii', '公告台揚（公司代號：2314）終止上市案，經股東臨時會決議取消。', {
+        announcement_date: '2026-11-10',
+        termination_date: '2026-11-11',
+      }),
     ]
-    const r = await withPaperExecutionScope(hPrior.ports, () => refreshDelistingAnnouncements(hPrior.env, '2026-11-10'))
-    assert.equal(r.result.ok, true)
-    const active = await withPaperExecutionScope(hPrior.ports, () => loadActiveDelistingAnnouncements(hPrior.env, '2026-11-11'))
-    assert.equal(active.result.has('2314'), true, 'Stage 3 ambiguous notice must NEVER cancel an earlier confirmed delisting')
-    assert.equal(active.result.get('2314')?.announcementDate, '2026-11-05')
-    const buckets = await withPaperExecutionScope(hPrior.ports, () =>
-      loadTradingRestrictionBuckets(hPrior.env, '2026-11-11', { refreshOfficialIfStale: false }),
+    hTerm.ports.fetchFrozen = async () => Response.json({ announcements: rows })
+
+    const onTermDay = await withPaperExecutionScope(hTerm.ports, () => refreshDelistingAnnouncements(hTerm.env, '2026-11-11'))
+    assert.equal(
+      onTermDay.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length,
+      1,
+      'daily reminder must still fire on terminationDate itself',
     )
-    assert.equal(buckets.result.hardBlockedSymbols.has('2314'), true, 'buy-block must remain active')
-    assert.equal(r.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length, 1, 'Stage 3 alert still sent to Wei')
-  } finally { hPrior.close() }
+    const afterTermDay = await withPaperExecutionScope(hTerm.ports, () => refreshDelistingAnnouncements(hTerm.env, '2026-11-12'))
+    assert.equal(
+      afterTermDay.notifications.filter((n) => n.message.includes('2314') && n.message.includes('維持擋買')).length,
+      0,
+      'daily reminder must stop once tradeDate is past terminationDate',
+    )
+  } finally { hTerm.close() }
 })

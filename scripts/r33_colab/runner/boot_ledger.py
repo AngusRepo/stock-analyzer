@@ -28,14 +28,17 @@ Enforces ALL Wei 2026-12-26 AQ & SPEC.md:536-555 & Card #942 r2.1 (F1/F3) invari
        `transport`, `card_id`, `accelerator`, `attempt_id`; closes active VM tracking.
      - `global_block`: with redacted `reason`, blocks all future boots.
      - `global_block_cleared`: ONLY unblocks when non-empty `approval_text` is present.
-4. Daily cap: max 8 `boot_attempt` rows per Taipei day (`Asia/Taipei` 00:00-24:00) across ALL
-   cards, ALL accelerators, and BOTH transports (`public_api` + `cli`).
-5. Cooldown: >= 1800s (30 minutes) between ANY two `boot_attempt` rows (even across midnight).
+4. Daily cap: max 18 `boot_attempt` rows per Taipei day (`Asia/Taipei` 00:00-24:00) AND max 18 per
+   Google day (`America/Los_Angeles`) AND max 6 per rolling 4 hours across ALL cards, ALL
+   accelerators, and BOTH transports (`public_api` + `cli`).
+5. Cooldown: >= 2400s (40 minutes) hard floor between ANY two `boot_attempt` rows (even across
+   midnight), with randomized 40–50 min (`2400..3000s`) intervals freshly drawn on every retry.
 6. Per-class concurrency cap (F3): max 1 active GPU + max 1 active CPU simultaneously, checked
    inside the SAME exclusive lock during `reserve_boot_attempt`.
-7. 403 / abuse detection across HTTP 403, CLI 0.8.1 multiline/rich-box `ColabRequestError ...
-   Forbidden` & `Failed to issue request ... Forbidden`, `outcome: 5` (single or double quotes),
-   `suspected abusive activity`, and `INELIGIBLE_RUNTIME_SPEC`.
+7. 403 / 429 block & abuse detection across HTTP 403, HTTP 429 with suspension/block/denied/forbidden
+   wording (Card #1049), CLI 0.8.1 multiline/rich-box `ColabRequestError ... Forbidden` &
+   `Failed to issue request ... Forbidden`, `outcome: 5` (single or double quotes),
+   `suspected abusive activity`, `account suspended`, and `INELIGIBLE_RUNTIME_SPEC`.
 8. Never swallows `global_block` write failures: raises `BootBlockNotRecordedError` with explicit
    `"封鎖沒有記到"` (`block_not_recorded`) while preserving the original 403 block reason.
 9. Tracks active un-terminated `public_api` runtimes by `machine_key` so:
@@ -46,12 +49,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import sys
 from typing import Any, Callable, Iterable, Iterator, Mapping
@@ -63,13 +68,23 @@ BOOT_ATTEMPTS_LEDGER_ALT_ENV = "COLAB_BOOT_LEDGER_PATH"
 COLAB_CLI_ASSIGN_RETRIES_ENV = "COLAB_CLI_ASSIGN_RETRIES"
 FORCED_COLAB_CLI_ASSIGN_RETRIES = "0"
 
-DEFAULT_DAILY_BOOT_CAP = 8
-HARD_DAILY_BOOT_CAP = 8
-DEFAULT_BOOT_COOLDOWN_S = 1800.0
-MIN_BOOT_COOLDOWN_S = 1800.0
+DEFAULT_DAILY_BOOT_CAP = 18
+HARD_DAILY_BOOT_CAP = 18
+DEFAULT_BOOT_COOLDOWN_S = 2400.0
+MIN_BOOT_COOLDOWN_S = 2400.0
+MAX_BOOT_COOLDOWN_RANDOM_S = 3000.0
+DEFAULT_NO_RUNTIMES_MAX_RETRIES = 10
+DEFAULT_ROLLING_4H_BOOT_CAP = 6
+HARD_ROLLING_4H_BOOT_CAP = 6
+ROLLING_4H_WINDOW_S = 14400.0
+DEFAULT_GOOGLE_DAY_BOOT_CAP = 18
+HARD_GOOGLE_DAY_BOOT_CAP = 18
 MAX_ACTIVE_PER_CLASS = 1
 CLOCK_SKEW_TOLERANCE_S = 5.0
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+GOOGLE_DAY_TZ = ZoneInfo("America/Los_Angeles")
+
+_BOOT_INTERVAL_RNG = random.SystemRandom()
 
 EVENT_BOOT_ATTEMPT = "boot_attempt"
 EVENT_BOOT_RESULT = "boot_result"
@@ -118,6 +133,7 @@ _WHITESPACE_RUN_RE = re.compile(r"\s+")
 
 _ABUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("suspected_abusive_activity", re.compile(r"suspected\s+abusive\s+activity", re.IGNORECASE)),
+    ("account_suspended", re.compile(r"\baccount\s+(?:is\s+|has\s+been\s+)?suspen", re.IGNORECASE)),
     ("INELIGIBLE_RUNTIME_SPEC", re.compile(r"INELIGIBLE_RUNTIME_SPEC", re.IGNORECASE)),
     ("outcome_5", re.compile(r"""["']?outcome["']?\s*[:=]\s*5\b""", re.IGNORECASE)),
     (
@@ -134,6 +150,79 @@ _ABUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+
+# Card #1049 r3 Must-Fix 2 & 3: gRPC PERMISSION_DENIED (7) / UNAUTHENTICATED (16) patterns apply
+# STRICTLY to Google Public API error objects/responses — NEVER to remote `colab exec` job stdout/stderr!
+_API_ONLY_ABUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "grpc_permission_denied",
+        re.compile(r"(?i)(?:\bgrpc[_\s]?code\s*[:=]\s*7\b|\bpermission[_\s]+denied\b)"),
+    ),
+    (
+        "grpc_unauthenticated",
+        re.compile(r"(?i)(?:\bgrpc[_\s]?code\s*[:=]\s*16\b|\bunauthenticated\b)"),
+    ),
+)
+
+_HTTP_429_MARKER_RE = re.compile(
+    r"(?i)(?:\bpublic_api_http_429\b|\bhttp(?:_|\s+error\s+|\s+)429\b|"
+    r"\bstatus(?:_?code)?\s*[:=]\s*429\b|\b429\s+too\s+many\s+requests\b)"
+)
+_NON_BOOT_HTTP_401_RE = re.compile(r"(?i)\bpublic_api_http_401:(?:GET|HEAD|DELETE)\b")
+
+
+def _is_non_boot_http_401(
+    status_code: int | None,
+    http_method: str | None = None,
+    text: str = "",
+) -> bool:
+    """Card #1049 r3 followup (Sug 1): True for non-POST runtime read/delete HTTP 401 responses.
+
+    Google's ordinary transient HTTP 401 JSON body carries `"status": "UNAUTHENTICATED"`.
+    Excluding `UNAUTHENTICATED` / `grpc_code=16` on non-boot HTTP 401 prevents transient
+    token-refresh 401s during active execution from falsely killing the VM and writing
+    `global_block`, while preserving full `global_block` enforcement on LRO `grpc_code=16` /
+    `UNAUTHENTICATED`, boot POST 401, HTTP 403, and any 401 carrying explicit block stems.
+    """
+    if status_code != 401:
+        return False
+    m = str(http_method or "").strip().upper()
+    if m in ("GET", "HEAD", "DELETE"):
+        return True
+    if not m and text and _NON_BOOT_HTTP_401_RE.search(text):
+        return True
+    return False
+
+# Card #1049 r2 / Card #1040: normalize `_` -> space before matching root stems (NO `\b`!).
+# Covers suspend/suspen, abus, block, bann, denied, forbidden, unauth, revoked, disabled, and CJK stems.
+_BLOCK_STEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("block_stem_suspen", re.compile(r"(?i)suspen")),
+    ("block_stem_abus", re.compile(r"(?i)abus")),
+    ("block_stem_block", re.compile(r"(?i)block")),
+    ("block_stem_bann", re.compile(r"(?i)bann")),
+    ("block_stem_denied", re.compile(r"(?i)denied")),
+    ("block_stem_forbidden", re.compile(r"(?i)forbidden")),
+    ("block_stem_unauth", re.compile(r"(?i)unauth")),
+    ("block_stem_revoked", re.compile(r"(?i)revoked")),
+    ("block_stem_disabled", re.compile(r"(?i)disabled")),
+    ("block_stem_zh_suspended", re.compile(r"停權")),
+    ("block_stem_zh_disabled", re.compile(r"停用")),
+    ("block_stem_zh_blocked", re.compile(r"封鎖")),
+    ("block_stem_zh_denied", re.compile(r"拒絕")),
+    ("block_stem_zh_forbidden", re.compile(r"禁止")),
+)
+
+# Local non-Google-API exception classes that must NEVER be misclassified as Google account blocks
+# (e.g. local macOS keychain access denied / local monthly mutex blocked / local ledger errors).
+_LOCAL_NON_API_EXCEPTION_NAMES: frozenset[str] = frozenset({
+    "PublicApiAuthError",
+    "PublicApiKeychainDeniedError",
+    "PublicApiNotLoggedInError",
+    "MonthlyTrainingMutexBlockedError",
+    "MonthlyTrainingMutexError",
+})
+
+_NO_RUNTIMES_RE = re.compile(r"(?i)(?:\bNO_RUNTIMES\b|\bNO\s+RUNTIMES\b)")
 
 # Stdlib-only secret redaction for ledger reason/detail fields (tokens, GCP project IDs/numbers,
 # account emails, and runtime/colab proxy URLs).
@@ -234,11 +323,41 @@ class BootLedgerCorruptError(BootLedgerError):
 
 
 class BootDailyCapExceededError(BootLedgerError):
-    """Raised when Taipei-day boot attempts have reached the daily cap (8/day)."""
+    """Raised when Taipei-day boot attempts have reached the daily cap (18/day)."""
+
+
+class BootRolling4hCapExceededError(BootLedgerError):
+    """Raised when rolling 4-hour (14400s) boot attempts have reached the cap (6/4h)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        wait_seconds: float = 0.0,
+        next_available_utc: datetime | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self.next_available_utc = next_available_utc
+
+
+class BootGoogleDayCapExceededError(BootLedgerError):
+    """Raised when Google-day (`America/Los_Angeles`) boot attempts have reached the cap (18/day)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        wait_seconds: float = 0.0,
+        next_available_utc: datetime | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self.next_available_utc = next_available_utc
 
 
 class BootCooldownActiveError(BootLedgerError):
-    """Raised when fewer than 1800s (30 min) have elapsed since the latest boot attempt."""
+    """Raised when fewer than 2400s (40 min) have elapsed since the latest boot attempt."""
 
 
 class BootClockRollbackError(BootLedgerCorruptError, BootCooldownActiveError):
@@ -334,6 +453,11 @@ class BootLedgerSnapshot:
     last_event_utc: datetime | None = None
     seen_attempt_ids: frozenset[str] = frozenset()
     active_public_api_runtimes: tuple[dict[str, Any], ...] = ()
+    attempts_last_4h: int = 0
+    rolling_4h_attempt_timestamps: tuple[datetime, ...] = ()
+    google_day_date: str = ""
+    attempts_google_day: int = 0
+    next_google_day_reset_utc: datetime | None = None
 
     @property
     def active_public_api_machine_keys(self) -> frozenset[str]:
@@ -410,33 +534,293 @@ def _normalize_text_for_abuse_match(text: str) -> str:
     return _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
 
 
+def _normalize_text_for_stem_match(text: str) -> str:
+    """Card #1049 r2: Normalize box chars and replace underscores `_` with spaces for root-stem matching."""
+    cleaned = _BOX_DRAWING_RE.sub(" ", text).replace("_", " ")
+    return _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
+
+
+def detect_extra_non_no_runtimes_reason(reasons: Iterable[str] = ()) -> str | None:
+    """Card #1040: If `error_reasons` contains `NO_RUNTIMES` alongside ANY other reason, return block signal."""
+    cleaned = [str(r or "").strip() for r in reasons if str(r or "").strip()]
+    if not cleaned:
+        return None
+    has_no_runtimes = any(r.upper() == "NO_RUNTIMES" for r in cleaned)
+    if not has_no_runtimes:
+        return None
+    extras = [r for r in cleaned if r.upper() != "NO_RUNTIMES"]
+    if extras:
+        return f"extra_error_reason_with_no_runtimes:{extras[0]}"
+    return None
+
+
+def detect_public_api_block_signal(
+    raw_text: str,
+    *,
+    status_code: int | None = None,
+    grpc_code: int | None = None,
+    http_method: str | None = None,
+    error_reasons: Iterable[str] = (),
+) -> str | None:
+    """Card #1049 r2/r3 & Card #1040: Detect block/suspension/denied/forbidden/unauth signals on a Google API response.
+
+    - Treats HTTP `403`, `grpc_code == 7` (`PERMISSION_DENIED`), and (except on ordinary non-POST
+      runtime read/delete HTTP `401`) `grpc_code == 16` (`UNAUTHENTICATED`) as immediate global blocks.
+    - Treats `error_reasons` containing any reason other than `NO_RUNTIMES` alongside `NO_RUNTIMES`
+      as an immediate global block (Card #1040 strict block override).
+    - Matches case-insensitive substrings (`suspen`/`suspend`, `abus`, `block`, `bann`, `denied`,
+      `forbidden`, `unauth`, `revoked`, `disabled`, `停權`, `停用`, `封鎖`, `拒絕`, `禁止`) WITHOUT
+      word boundaries (`\b`) BEFORE truncation or redaction so codes like `ACCOUNT_SUSPENDED`,
+      `USER_BLOCKED`, `ACCESS_DENIED`, `USER_UNAUTH`, `ABUSE_DETECTED`, `details[].message`, and
+      text past char 300 are NEVER missed.
+    """
+    if isinstance(status_code, int) and status_code == 403:
+        return "http_403"
+    if isinstance(grpc_code, int) and grpc_code == 7:
+        return "grpc_permission_denied"
+    ignore_unauth = _is_non_boot_http_401(
+        status_code if isinstance(status_code, int) else None,
+        http_method,
+        str(raw_text or ""),
+    )
+    if (not ignore_unauth) and isinstance(grpc_code, int) and grpc_code == 16:
+        return "grpc_unauthenticated"
+    norm = _normalize_text_for_abuse_match(str(raw_text or ""))
+    norm_stem = _normalize_text_for_stem_match(str(raw_text or ""))
+    for signal_name, pattern in _ABUSE_PATTERNS:
+        if pattern.search(norm) or pattern.search(norm_stem):
+            return signal_name
+    for signal_name, pattern in _API_ONLY_ABUSE_PATTERNS:
+        if ignore_unauth and signal_name == "grpc_unauthenticated":
+            continue
+        if pattern.search(norm) or pattern.search(norm_stem):
+            return signal_name
+    for signal_name, pattern in _BLOCK_STEM_PATTERNS:
+        if ignore_unauth and signal_name == "block_stem_unauth":
+            continue
+        if pattern.search(norm_stem) or pattern.search(norm):
+            return signal_name
+    extra_reason_sig = detect_extra_non_no_runtimes_reason(error_reasons)
+    if extra_reason_sig is not None:
+        return extra_reason_sig
+    return None
+
+
+def contains_no_runtimes_token(raw_text: str, *, reasons: Iterable[str] = ()) -> bool:
+    """Return True iff `NO_RUNTIMES` appears in `reasons` or `raw_text` (case-insensitive)."""
+    for r in reasons:
+        if str(r or "").strip().upper() == "NO_RUNTIMES":
+            return True
+    text = str(raw_text or "")
+    if _NO_RUNTIMES_RE.search(text):
+        return True
+    return bool(_NO_RUNTIMES_RE.search(_normalize_text_for_stem_match(text)))
+
+
+def draw_random_boot_interval_s(
+    min_s: float = MIN_BOOT_COOLDOWN_S,
+    max_s: float = MAX_BOOT_COOLDOWN_RANDOM_S,
+    *,
+    rng: Any | None = None,
+) -> float:
+    """Card #1049 / #1040: Freshly draw a randomized inter-boot wait in `[min_s, max_s]` (default 40–50 min).
+
+    Enforces `min_s >= MIN_BOOT_COOLDOWN_S` (2400s = 40 min) fail-closed so NO path can ever wait
+    less than 40 minutes between consecutive boot requests.
+    """
+    lo = float(min_s)
+    hi = float(max_s)
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise ValueError(f"invalid_boot_interval_bounds:min={min_s!r}:max={max_s!r}")
+    if lo < MIN_BOOT_COOLDOWN_S:
+        raise ValueError(
+            f"invalid_boot_cooldown_s:{min_s!r}:must_be_ge_{MIN_BOOT_COOLDOWN_S}"
+        )
+    if hi < lo:
+        raise ValueError(f"invalid_boot_interval_range:min={lo}:max={hi}")
+    if hi == lo:
+        return lo
+    source = rng if rng is not None else _BOOT_INTERVAL_RNG
+    drawn = float(source.uniform(lo, hi))
+    if not math.isfinite(drawn):
+        raise ValueError(f"invalid_boot_interval_drawn:{drawn!r}")
+    return max(lo, min(hi, drawn))
+
+
+def _extract_error_status_and_text(
+    exc_or_text: Any,
+) -> tuple[int | None, int | None, str, str, tuple[str, ...], bool]:
+    """Extract `(status_code, grpc_code, normalized_text, stem_text, error_reasons, is_api_err)`."""
+    if exc_or_text is None:
+        return None, None, "", "", (), False
+    status_code: int | None = None
+    grpc_code: int | None = None
+    reasons_out: list[str] = []
+    is_api_err = False
+    if isinstance(exc_or_text, BaseException):
+        code = getattr(exc_or_text, "status_code", None)
+        if isinstance(code, int):
+            status_code = code
+        g_code = getattr(exc_or_text, "grpc_code", None)
+        if isinstance(g_code, int):
+            grpc_code = g_code
+        cls_name = type(exc_or_text).__name__
+        if (
+            cls_name in ("PublicApiHttpError", "PublicApiRateLimitStopError")
+            or hasattr(exc_or_text, "grpc_code")
+            or hasattr(exc_or_text, "response_excerpt")
+        ):
+            is_api_err = True
+        parts: list[str] = [str(exc_or_text)]
+        for attr in (
+            "raw_response_text",
+            "error_code",
+            "error_reason",
+            "response_excerpt",
+            "reason",
+            "stdout",
+            "stderr",
+        ):
+            val = getattr(exc_or_text, attr, None)
+            if val:
+                parts.append(str(val))
+                if attr == "error_reason":
+                    reasons_out.append(str(val).strip())
+        reasons = getattr(exc_or_text, "error_reasons", None)
+        if isinstance(reasons, (list, tuple)):
+            for r in reasons:
+                if r:
+                    rs = str(r).strip()
+                    parts.append(rs)
+                    if rs not in reasons_out:
+                        reasons_out.append(rs)
+        raw_text = "\n".join(parts)
+    else:
+        raw_text = str(exc_or_text)
+    normalized = _normalize_text_for_abuse_match(raw_text)
+    stem_text = _normalize_text_for_stem_match(raw_text)
+    if status_code is None and _HTTP_429_MARKER_RE.search(normalized):
+        status_code = 429
+    # Card #1049 r3 Must-Fix 3: Never promote arbitrary command output (e.g. `colab exec` stdout
+    # containing `grpc_code=0 ... blocked` or `public_api_http_200 block_size=3`) to `is_api_err=True`.
+    if not is_api_err and status_code in (403, 429):
+        is_api_err = True
+    return status_code, grpc_code, normalized, stem_text, tuple(reasons_out), is_api_err
+
+
 def detect_boot_abuse_signal(exc_or_text: Any) -> str | None:
-    """Detect HTTP 403, CLI multiline Forbidden, `outcome: 5`, abusive activity, or INELIGIBLE_RUNTIME_SPEC."""
+    """Detect HTTP 403, grpc_code=7/16, HTTP 429 / LRO block/suspension stems, CLI Forbidden, `outcome: 5`, abusive activity, or INELIGIBLE_RUNTIME_SPEC."""
     if exc_or_text is None:
         return None
     if isinstance(exc_or_text, BootAbuseBlockedError):
         return exc_or_text.abuse_signal or "blocked"
+    if isinstance(exc_or_text, BootLedgerError):
+        return None
+    if isinstance(exc_or_text, BaseException) and type(exc_or_text).__name__ in _LOCAL_NON_API_EXCEPTION_NAMES:
+        return None
     if isinstance(exc_or_text, BaseException):
-        code = getattr(exc_or_text, "status_code", None)
-        if isinstance(code, int) and code == 403:
-            return "http_403"
-        parts: list[str] = [str(exc_or_text)]
-        for attr in ("error_code", "error_reason", "response_excerpt", "reason", "stdout", "stderr"):
-            val = getattr(exc_or_text, attr, None)
-            if val:
-                parts.append(str(val))
-        reasons = getattr(exc_or_text, "error_reasons", None)
-        if isinstance(reasons, (list, tuple)):
-            parts.extend(str(r) for r in reasons if r)
-        raw_text = "\n".join(parts)
-    else:
-        raw_text = str(exc_or_text)
+        pre_sig = str(getattr(exc_or_text, "abuse_signal", "") or "").strip()
+        if pre_sig:
+            return pre_sig
 
-    normalized = _normalize_text_for_abuse_match(raw_text)
+    status_code, grpc_code, normalized, stem_text, reasons, is_api_err = _extract_error_status_and_text(
+        exc_or_text
+    )
+    http_method = (
+        getattr(exc_or_text, "http_method", None)
+        if isinstance(exc_or_text, BaseException)
+        else None
+    )
+    ignore_unauth = _is_non_boot_http_401(status_code, http_method, normalized)
+    if status_code == 403:
+        return "http_403"
+    if grpc_code == 7:
+        return "grpc_permission_denied"
+    if (not ignore_unauth) and grpc_code == 16:
+        return "grpc_unauthenticated"
     for signal_name, pattern in _ABUSE_PATTERNS:
-        if pattern.search(normalized):
+        if pattern.search(normalized) or pattern.search(stem_text):
             return signal_name
+    if is_api_err:
+        for signal_name, pattern in _API_ONLY_ABUSE_PATTERNS:
+            if ignore_unauth and signal_name == "grpc_unauthenticated":
+                continue
+            if pattern.search(normalized) or pattern.search(stem_text):
+                return signal_name
+        for signal_name, pattern in _BLOCK_STEM_PATTERNS:
+            if ignore_unauth and signal_name == "block_stem_unauth":
+                continue
+            if pattern.search(stem_text) or pattern.search(normalized):
+                return signal_name
+        extra_reason_sig = detect_extra_non_no_runtimes_reason(reasons)
+        if extra_reason_sig is not None:
+            return extra_reason_sig
     return None
+
+
+def classify_public_api_429(exc_or_text: Any) -> str | None:
+    """Card #1049 (#8174454335 + r2): Three-way classification for HTTP 429 responses.
+
+    Returns:
+      - `None`: not an HTTP 429 error.
+      - `"block"`: 429 carrying suspension/block/abuse/denied/forbidden root stems -> MUST record
+        `global_block` and stop all boots (0 retries), checked BEFORE `NO_RUNTIMES`.
+      - `"no_runtimes"`: 429 carrying `NO_RUNTIMES` (and NO block wording) -> capacity retryable.
+      - `"rate_limit_stop"`: 429 WITHOUT `NO_RUNTIMES` and WITHOUT block wording (e.g. `Too many
+        requests`) -> stop this run immediately, notify Claude, 0 retries, NO `global_block`.
+    """
+    if exc_or_text is None:
+        return None
+    status_code, _grpc_code, normalized, _stem_text, reasons, _is_api = _extract_error_status_and_text(
+        exc_or_text
+    )
+    if status_code != 429:
+        return None
+    if detect_boot_abuse_signal(exc_or_text) is not None:
+        return "block"
+    if bool(getattr(exc_or_text, "is_no_runtimes", False)) or contains_no_runtimes_token(
+        normalized, reasons=reasons
+    ):
+        return "no_runtimes"
+    return "rate_limit_stop"
+
+
+def is_no_runtimes_error(exc_or_text: Any) -> bool:
+    """Return True iff error is a non-blocked `NO_RUNTIMES` capacity-unavailable response (HTTP 429 or LRO)."""
+    if exc_or_text is None:
+        return False
+    if detect_boot_abuse_signal(exc_or_text) is not None:
+        return False
+    status_code, _grpc_code, normalized, _stem_text, reasons, _is_api = _extract_error_status_and_text(
+        exc_or_text
+    )
+    if status_code == 429:
+        return classify_public_api_429(exc_or_text) == "no_runtimes"
+    return bool(getattr(exc_or_text, "is_no_runtimes", False)) or contains_no_runtimes_token(
+        normalized, reasons=reasons
+    )
+
+
+def is_lro_deadline_exceeded_error(exc_or_text: Any) -> bool:
+    """Card #1049 r3 Must-Fix 1: Return True iff error is a non-blocked LRO `DEADLINE_EXCEEDED` (grpc_code=4).
+
+    Handles LRO errors with `code=4` even when `status` is absent or `message` is empty, as well
+    as LRO errors carrying `status='DEADLINE_EXCEEDED'` without integer `code`. Always returns
+    `False` whenever any block/suspension signal is present.
+    """
+    if exc_or_text is None:
+        return False
+    if detect_boot_abuse_signal(exc_or_text) is not None:
+        return False
+    if isinstance(exc_or_text, BaseException):
+        g_code = getattr(exc_or_text, "grpc_code", None)
+        if isinstance(g_code, int) and g_code == 4:
+            return True
+        s_code = getattr(exc_or_text, "status_code", None)
+        e_code = str(getattr(exc_or_text, "error_code", "") or "").strip().upper()
+        if s_code is None and e_code == "DEADLINE_EXCEEDED":
+            return True
+    return False
 
 
 def _parse_record_ts_utc(record: Mapping[str, Any], *, line_no: int, path: Path) -> datetime:
@@ -617,7 +1001,7 @@ def _parse_and_summarize_locked(
                         "transport": "public_api",
                         "last_outcome": outcome,
                     }
-            # Note: boot_result NEVER counts toward the 8/day cap or 30m cooldown.
+            # Note: boot_result NEVER counts toward the 20/day cap or 20m cooldown.
             continue
 
         if event_kind == EVENT_MACHINE_STOPPED:
@@ -668,6 +1052,22 @@ def _parse_and_summarize_locked(
     attempts_today = sum(
         1 for dt in boot_attempt_ts.values() if dt.astimezone(TAIPEI_TZ).date().isoformat() == today_tw
     )
+    la_now = now_dt.astimezone(GOOGLE_DAY_TZ)
+    today_la = la_now.date().isoformat()
+    next_la_date = la_now.date() + timedelta(days=1)
+    next_la_midnight_utc = datetime(
+        next_la_date.year, next_la_date.month, next_la_date.day, 0, 0, 0, tzinfo=GOOGLE_DAY_TZ
+    ).astimezone(timezone.utc)
+    attempts_google_day = sum(
+        1 for dt in boot_attempt_ts.values() if dt.astimezone(GOOGLE_DAY_TZ).date().isoformat() == today_la
+    )
+    in_4h_ts = tuple(
+        sorted(
+            dt
+            for dt in boot_attempt_ts.values()
+            if (now_dt - dt).total_seconds() < ROLLING_4H_WINDOW_S
+        )
+    )
     last_attempt_utc = max(boot_attempt_ts.values()) if boot_attempt_ts else None
     return BootLedgerSnapshot(
         ledger_path=ledger_path,
@@ -679,6 +1079,11 @@ def _parse_and_summarize_locked(
         unresolved_block=unresolved_block,
         seen_attempt_ids=frozenset(boot_attempt_ts.keys()),
         active_public_api_runtimes=tuple(active_api_by_aid.values()),
+        attempts_last_4h=len(in_4h_ts),
+        rolling_4h_attempt_timestamps=in_4h_ts,
+        google_day_date=today_la,
+        attempts_google_day=attempts_google_day,
+        next_google_day_reset_utc=next_la_midnight_utc,
     )
 
 
@@ -780,16 +1185,44 @@ def _validate_boot_allowed(
     accelerator: str | None = None,
     daily_cap: int = DEFAULT_DAILY_BOOT_CAP,
     cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S,
+    rolling_4h_cap: int = DEFAULT_ROLLING_4H_BOOT_CAP,
+    google_day_cap: int = DEFAULT_GOOGLE_DAY_BOOT_CAP,
+    lease_machine_key: str | None = None,
 ) -> None:
+    if isinstance(daily_cap, bool):
+        raise ValueError(f"invalid_boot_daily_cap:{daily_cap!r}:must_be_in_(0,{HARD_DAILY_BOOT_CAP}]")
     eff_cap = int(daily_cap)
     if eff_cap <= 0 or eff_cap > HARD_DAILY_BOOT_CAP:
         raise ValueError(f"invalid_boot_daily_cap:{daily_cap!r}:must_be_in_(0,{HARD_DAILY_BOOT_CAP}]")
-    eff_cooldown = float(cooldown_s)
-    if eff_cooldown < MIN_BOOT_COOLDOWN_S:
+    if isinstance(rolling_4h_cap, bool):
         raise ValueError(
-            f"invalid_boot_cooldown_s:{cooldown_s!r}:must_be_ge_{MIN_BOOT_COOLDOWN_S}"
+            f"invalid_boot_rolling_4h_cap:{rolling_4h_cap!r}:must_be_in_(0,{HARD_ROLLING_4H_BOOT_CAP}]"
+        )
+    eff_4h_cap = int(rolling_4h_cap)
+    if eff_4h_cap <= 0 or eff_4h_cap > HARD_ROLLING_4H_BOOT_CAP:
+        raise ValueError(
+            f"invalid_boot_rolling_4h_cap:{rolling_4h_cap!r}:must_be_in_(0,{HARD_ROLLING_4H_BOOT_CAP}]"
+        )
+    if isinstance(google_day_cap, bool):
+        raise ValueError(
+            f"invalid_boot_google_day_cap:{google_day_cap!r}:must_be_in_(0,{HARD_GOOGLE_DAY_BOOT_CAP}]"
+        )
+    eff_google_cap = int(google_day_cap)
+    if eff_google_cap <= 0 or eff_google_cap > HARD_GOOGLE_DAY_BOOT_CAP:
+        raise ValueError(
+            f"invalid_boot_google_day_cap:{google_day_cap!r}:must_be_in_(0,{HARD_GOOGLE_DAY_BOOT_CAP}]"
+        )
+    if isinstance(cooldown_s, bool):
+        raise ValueError(
+            f"invalid_boot_cooldown_s:{cooldown_s!r}:must_be_finite_and_ge_{MIN_BOOT_COOLDOWN_S}"
+        )
+    eff_cooldown = float(cooldown_s)
+    if not math.isfinite(eff_cooldown) or eff_cooldown <= 0.0 or eff_cooldown < MIN_BOOT_COOLDOWN_S:
+        raise ValueError(
+            f"invalid_boot_cooldown_s:{cooldown_s!r}:must_be_finite_and_ge_{MIN_BOOT_COOLDOWN_S}"
         )
     norm_transport = normalize_transport(transport)
+    now_dt = now_utc.astimezone(timezone.utc)
 
     if snap.unresolved_block is not None:
         sig = str(snap.unresolved_block.get("abuse_signal") or "blocked")
@@ -810,14 +1243,82 @@ def _validate_boot_allowed(
             f":ledger={snap.ledger_path}"
         )
 
+    # Card #1054 SPEC r9 §1.2/§1.4: Under an active machine-queue lease (0 POST), global_block above
+    # STILL blocks fail-closed; we verify the leased VM is open in ledger, subtract ONLY that VM,
+    # and skip daily/4h/Google-day/cooldown caps since no new boot request is being sent.
+    norm_lease_mkey = str(lease_machine_key or "").strip().lower() or None
+    if norm_lease_mkey is not None:
+        if norm_lease_mkey not in snap.active_public_api_machine_keys:
+            raise BootLedgerError(
+                f"boot_ledger_leased_vm_not_active:machine_key={norm_lease_mkey}:ledger={snap.ledger_path}"
+            )
+        if norm_transport == "public_api" and accelerator is not None and str(accelerator).strip():
+            req_class = classify_accelerator_class(accelerator)
+            remaining_same_class = [
+                item
+                for item in snap.active_public_api_runtimes
+                if str(item.get("machine_key") or "").strip().lower() != norm_lease_mkey
+                and str(item.get("vm_class") or classify_accelerator_class(item.get("accelerator"))) == req_class
+            ]
+            if len(remaining_same_class) >= MAX_ACTIVE_PER_CLASS:
+                active_keys = [
+                    str(item.get("machine_key") or item.get("attempt_id") or "unknown")
+                    for item in remaining_same_class
+                ]
+                raise BootConcurrencyCapExceededError(
+                    f"boot_concurrency_cap_exceeded:class={req_class}:max_active={MAX_ACTIVE_PER_CLASS}:"
+                    f"active_count={len(remaining_same_class)}:active_machine_keys={active_keys}"
+                    f":ledger={snap.ledger_path}"
+                )
+        return
+
     if snap.attempts_today >= eff_cap:
         raise BootDailyCapExceededError(
             f"boot_daily_cap_exceeded:taipei_date={snap.taipei_date}"
             f":attempts_today={snap.attempts_today}:cap={eff_cap}:ledger={snap.ledger_path}"
         )
 
+    # Card #1049 r4: Google day (America/Los_Angeles midnight reset) max 18 attempts!
+    if snap.attempts_google_day >= eff_google_cap:
+        next_la_utc = snap.next_google_day_reset_utc
+        if next_la_utc is None:
+            la_now = now_dt.astimezone(GOOGLE_DAY_TZ)
+            next_la_date = la_now.date() + timedelta(days=1)
+            next_la_utc = datetime(
+                next_la_date.year, next_la_date.month, next_la_date.day, 0, 0, 0, tzinfo=GOOGLE_DAY_TZ
+            ).astimezone(timezone.utc)
+        wait_la_s = max(0.0, (next_la_utc - now_dt).total_seconds())
+        raise BootGoogleDayCapExceededError(
+            f"boot_google_day_cap_exceeded:google_day_la={snap.google_day_date}"
+            f":attempts_google_day={snap.attempts_google_day}:cap={eff_google_cap}"
+            f":wait_seconds={round(wait_la_s, 1)}:next_available_utc={next_la_utc.isoformat()}"
+            f":ledger={snap.ledger_path}",
+            wait_seconds=wait_la_s,
+            next_available_utc=next_la_utc,
+        )
+
+    # Card #1049 r4: Rolling 4-hour (14400s) window max 6 attempts!
+    active_4h_ts = tuple(
+        ts for ts in snap.rolling_4h_attempt_timestamps if (now_dt - ts).total_seconds() < ROLLING_4H_WINDOW_S
+    )
+    attempts_4h = len(active_4h_ts) if snap.rolling_4h_attempt_timestamps else int(snap.attempts_last_4h)
+    if attempts_4h >= eff_4h_cap:
+        next_4h_utc: datetime | None = None
+        wait_4h_s = ROLLING_4H_WINDOW_S
+        if active_4h_ts:
+            idx_blk = max(0, len(active_4h_ts) - eff_4h_cap)
+            next_4h_utc = active_4h_ts[idx_blk] + timedelta(seconds=ROLLING_4H_WINDOW_S)
+            wait_4h_s = max(0.0, (next_4h_utc - now_dt).total_seconds())
+        raise BootRolling4hCapExceededError(
+            f"boot_rolling_4h_cap_exceeded:attempts_last_4h={attempts_4h}:cap={eff_4h_cap}"
+            f":window_s={ROLLING_4H_WINDOW_S}:wait_seconds={round(wait_4h_s, 1)}"
+            f":next_available_utc={next_4h_utc.isoformat() if next_4h_utc else None}"
+            f":ledger={snap.ledger_path}",
+            wait_seconds=wait_4h_s,
+            next_available_utc=next_4h_utc,
+        )
+
     if snap.last_attempt_utc is not None:
-        now_dt = now_utc.astimezone(timezone.utc)
         elapsed_s = (now_dt - snap.last_attempt_utc).total_seconds()
         if elapsed_s < eff_cooldown:
             remaining_s = max(0.0, eff_cooldown - elapsed_s)
@@ -921,6 +1422,9 @@ def check_boot_allowed(
     accelerator: str | None = None,
     daily_cap: int = DEFAULT_DAILY_BOOT_CAP,
     cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S,
+    rolling_4h_cap: int = DEFAULT_ROLLING_4H_BOOT_CAP,
+    google_day_cap: int = DEFAULT_GOOGLE_DAY_BOOT_CAP,
+    lease_machine_key: str | None = None,
 ) -> BootLedgerSnapshot:
     """Fail-closed preflight read-only check under exclusive `flock` (0 writes)."""
     p = Path(ledger_path)
@@ -934,6 +1438,9 @@ def check_boot_allowed(
             accelerator=accelerator,
             daily_cap=daily_cap,
             cooldown_s=cooldown_s,
+            rolling_4h_cap=rolling_4h_cap,
+            google_day_cap=google_day_cap,
+            lease_machine_key=lease_machine_key,
         )
         return snap
 
@@ -955,6 +1462,8 @@ def reserve_boot_attempt(
     session_name: str = "",
     daily_cap: int = DEFAULT_DAILY_BOOT_CAP,
     cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S,
+    rolling_4h_cap: int = DEFAULT_ROLLING_4H_BOOT_CAP,
+    google_day_cap: int = DEFAULT_GOOGLE_DAY_BOOT_CAP,
     attempt_id: str | None = None,
 ) -> ReservedBootAttempt:
     """Atomically verify ALL SPEC & F3 rules under `fcntl.flock` and append `boot_attempt` + `fsync` BEFORE boot.
@@ -991,6 +1500,8 @@ def reserve_boot_attempt(
             accelerator=eff_accel,
             daily_cap=daily_cap,
             cooldown_s=cooldown_s,
+            rolling_4h_cap=rolling_4h_cap,
+            google_day_cap=google_day_cap,
         )
 
         record: dict[str, Any] = {
@@ -1298,12 +1809,48 @@ class SharedBootLedger:
         *,
         daily_cap: int = DEFAULT_DAILY_BOOT_CAP,
         min_spacing_s: float = DEFAULT_BOOT_COOLDOWN_S,
+        rolling_4h_cap: int = DEFAULT_ROLLING_4H_BOOT_CAP,
+        google_day_cap: int = DEFAULT_GOOGLE_DAY_BOOT_CAP,
         utc_now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.ledger_path = resolve_boot_attempts_ledger_path(ledger_path)
         self.lock_path = boot_ledger_lock_path(self.ledger_path)
-        self.daily_cap = int(daily_cap)
-        self.min_spacing_s = float(min_spacing_s)
+        if isinstance(daily_cap, bool):
+            raise ValueError(f"invalid_boot_daily_cap:{daily_cap!r}:must_be_in_(0,{HARD_DAILY_BOOT_CAP}]")
+        eff_cap = int(daily_cap)
+        if eff_cap <= 0 or eff_cap > HARD_DAILY_BOOT_CAP:
+            raise ValueError(f"invalid_boot_daily_cap:{daily_cap!r}:must_be_in_(0,{HARD_DAILY_BOOT_CAP}]")
+        if isinstance(rolling_4h_cap, bool):
+            raise ValueError(
+                f"invalid_boot_rolling_4h_cap:{rolling_4h_cap!r}:must_be_in_(0,{HARD_ROLLING_4H_BOOT_CAP}]"
+            )
+        eff_4h_cap = int(rolling_4h_cap)
+        if eff_4h_cap <= 0 or eff_4h_cap > HARD_ROLLING_4H_BOOT_CAP:
+            raise ValueError(
+                f"invalid_boot_rolling_4h_cap:{rolling_4h_cap!r}:must_be_in_(0,{HARD_ROLLING_4H_BOOT_CAP}]"
+            )
+        if isinstance(google_day_cap, bool):
+            raise ValueError(
+                f"invalid_boot_google_day_cap:{google_day_cap!r}:must_be_in_(0,{HARD_GOOGLE_DAY_BOOT_CAP}]"
+            )
+        eff_google_cap = int(google_day_cap)
+        if eff_google_cap <= 0 or eff_google_cap > HARD_GOOGLE_DAY_BOOT_CAP:
+            raise ValueError(
+                f"invalid_boot_google_day_cap:{google_day_cap!r}:must_be_in_(0,{HARD_GOOGLE_DAY_BOOT_CAP}]"
+            )
+        if isinstance(min_spacing_s, bool):
+            raise ValueError(
+                f"invalid_boot_cooldown_s:{min_spacing_s!r}:must_be_finite_and_ge_{MIN_BOOT_COOLDOWN_S}"
+            )
+        eff_spacing = float(min_spacing_s)
+        if not math.isfinite(eff_spacing) or eff_spacing <= 0.0 or eff_spacing < MIN_BOOT_COOLDOWN_S:
+            raise ValueError(
+                f"invalid_boot_cooldown_s:{min_spacing_s!r}:must_be_finite_and_ge_{MIN_BOOT_COOLDOWN_S}"
+            )
+        self.daily_cap = eff_cap
+        self.min_spacing_s = eff_spacing
+        self.rolling_4h_cap = eff_4h_cap
+        self.google_day_cap = eff_google_cap
         self._utc_now_fn = utc_now_fn
 
     def snapshot(self, *, now_utc: datetime | None = None) -> BootLedgerSnapshot:
@@ -1333,7 +1880,22 @@ class SharedBootLedger:
         transport: str = "public_api",
         accelerator: str | None = None,
         now_utc: datetime | None = None,
+        lease_machine_key: str | None = None,
     ) -> BootLedgerSnapshot:
+        eff_lease_mkey = lease_machine_key
+        if eff_lease_mkey is None:
+            # SPEC r9 §1.2: Even in dry-run (e.g. Card #899 stage 2 calling check_allowed directly),
+            # honor an active machine-queue lease so the card is not blocked by its own leased VM!
+            try:
+                from research.colab_public_api.machine_lease import load_and_validate_active_lease
+
+                active_lease = load_and_validate_active_lease(
+                    now_utc=(now_utc or (self._utc_now_fn() if self._utc_now_fn else None))
+                )
+                if active_lease is not None:
+                    eff_lease_mkey = active_lease.machine_key
+            except ImportError:
+                pass
         return check_boot_allowed(
             self.ledger_path,
             now_utc=now_utc,
@@ -1342,6 +1904,9 @@ class SharedBootLedger:
             accelerator=accelerator,
             daily_cap=self.daily_cap,
             cooldown_s=self.min_spacing_s,
+            rolling_4h_cap=self.rolling_4h_cap,
+            google_day_cap=self.google_day_cap,
+            lease_machine_key=eff_lease_mkey,
         )
 
     def reserve_boot_attempt(
@@ -1377,6 +1942,8 @@ class SharedBootLedger:
             session_name=session_name,
             daily_cap=self.daily_cap,
             cooldown_s=self.min_spacing_s,
+            rolling_4h_cap=self.rolling_4h_cap,
+            google_day_cap=self.google_day_cap,
             attempt_id=attempt_id,
         )
 

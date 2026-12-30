@@ -869,8 +869,8 @@ def test_legacy_cli_mode_behavior_unchanged_and_shared_boot_modules_untouched(tm
     # `boot_ledger.py` & `public_api.py` stay byte-exact with `#942` r2.1;
     # `public_api_watchdog.py` includes Card #992 §5 (30h ceiling) + CR r1 Mandatory #8.
     expected_sha256 = {
-        "boot_ledger.py": "ee1ae3ef151330a2ae36e24141330047b13bc36f60c2a2a840a72d47a5e12122",
-        "public_api.py": "0ab47e7cbba4453c5588f6de49294a4b50f6c26a4a4edc4a3dd423fe9c17ae34",
+        "boot_ledger.py": "2d2c7f5ebc3789a0e463cb1047f1992cb6f7bf9871cd56f7d0e03d1dd8998c84",
+        "public_api.py": "2365abc64cd5e62a372e984d33fd23fa28330c71f583252a22570af7ab85f628",
         "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     for fname, want in expected_sha256.items():

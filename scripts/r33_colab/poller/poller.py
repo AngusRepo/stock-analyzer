@@ -84,14 +84,22 @@ FORBIDDEN_NON_SECRET_CONFIG_KEYS: tuple[str, ...] = (
 DEFAULT_COHORTS_PREFIX = "walk_forward/oof_cohorts/"
 DEFAULT_STATE_PATH = Path.home() / ".local" / "state" / "stockvision" / "r33_colab_poller_state.json"
 
-# SPEC §5.4 monthly estimates and per-stage CU caps (Wei D8).
+from scripts.r33_colab.runner.ledger import (
+    GPU_WAIT_MAX_ATTEMPTS,
+    GPU_WAIT_POLL_INTERVAL_MAX_S,
+    GPU_WAIT_POLL_INTERVAL_MIN_S,
+    MONTHLY_TOTAL_CU_CAP,
+    STAGE_CU_CAPS,
+)
+
+# SPEC §5.4 monthly estimates and single-source per-stage CU caps (Card #1040: read from ledger.py).
 OOF_ESTIMATED_CU_RANGE = "27-46 CU"
 OOF_ESTIMATED_WALL_HOURS = "10-17 h"
-OOF_STAGE_CU_CAP = 150
+OOF_STAGE_CU_CAP = int(STAGE_CU_CAPS["monthly_oof"])
 
 FULL_FIT_ESTIMATED_CU_RANGE = "3-10 CU"
 FULL_FIT_ESTIMATED_WALL_HOURS = "1-2.5 h"
-FULL_FIT_STAGE_CU_CAP = 50
+FULL_FIT_STAGE_CU_CAP = int(STAGE_CU_CAPS["monthly_full_fit"])
 
 RunnerState = Literal["running", "completed", "interrupted", "failed"]
 
@@ -682,6 +690,8 @@ def build_confirmation_card_body(
     )
     expected_action = "resume" if requires_resume else "go"
 
+    min_wait_m = int(round(GPU_WAIT_POLL_INTERVAL_MIN_S / 60))
+    max_wait_m = int(round(GPU_WAIT_POLL_INTERVAL_MAX_S / 60))
     meta_lines = [
         "Parent: #663",
         "",
@@ -690,7 +700,7 @@ def build_confirmation_card_body(
         f"- **Cohort**: `{request.cohort_id}`",
         f"- **Stage**: `{kind_label}`",
         f"- **Boot Backend**: `{eff_backend}`",
-        f"- **GPU 機型**: `{eff_gpu}`（等不到時每 45 分鐘重試、最多 8 次後回報 `gpu_unavailable`，不自動改換其他機型）",
+        f"- **GPU 機型**: `{eff_gpu}`（等不到時每 {min_wait_m}–{max_wait_m} 分鐘隨機間隔重試、最多 {GPU_WAIT_MAX_ATTEMPTS} 次後回報 `gpu_unavailable` 並立即通知 Wei 決定，不自動改換其他機型或改用 Modal）",
     ]
     if max_runtime_s is not None:
         hours_str = f"{float(max_runtime_s) / 3600.0:.2f}".rstrip("0").rstrip(".")
@@ -1621,10 +1631,15 @@ class ColabPoller:
                 cu_used=status_obj.cu_used,
                 detail=status_obj.detail or "failed",
             )
+            no_auto_modal_note = (
+                "不會自動改用 Modal，請 Wei 決定後續處理。"
+                if "gpu_unavailable" in str(status_obj.detail or "").lower()
+                else ""
+            )
             msg = (
                 f"[R33 Colab] 執行失敗（{record.request_kind} / cohort=`{record.cohort_id}` / "
                 f"run_key=`{record.run_key}` / session=`{status_obj.session_id}`{cu_fragment}）"
-                f"{detail_fragment}。確認卡將移至 Done。"
+                f"{detail_fragment}。{no_auto_modal_note}確認卡將移至 Done。"
             )
             self._safe_post_card_comment(record.issue_number, msg)
             self._safe_mark_issue_done(
@@ -1739,8 +1754,8 @@ class ColabPoller:
         """Probe TOTP Keychain on every tick (Wei 2026-12-17 AQ).
 
         If Keychain is locked or unreadable, marks the tick ``blocked_keychain_locked`` and
-        sends a Discord alert AT MOST ONCE per OS boot so poller never fails silently until
-        the 36-hour Modal fallback.
+        sends a Discord alert AT MOST ONCE per OS boot so Wei is notified immediately to decide
+        (never auto-falls back to Modal).
         """
         try:
             secret = read_totp_secret(
@@ -1765,7 +1780,7 @@ class ColabPoller:
                     f"[R33 Colab] ⚠️ Keychain 已鎖定或無法讀取 TOTP（`blocked_keychain_locked`）："
                     f"本次巡檢已中止，請以獨立使用者 `{self._expected_user}` 登入 Mac 一次"
                     f"（Fast User Switching）以解鎖 `login.keychain-db`；未解鎖前無法驗證授權，"
-                    f"請勿等待 36 小時自動退回 Modal。"
+                    f"不會自動改用 Modal，請 Wei 決定後續處理。"
                 )
                 if not self._dry_run:
                     try:

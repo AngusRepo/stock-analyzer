@@ -56,17 +56,28 @@ from .boot_ledger import (
     BootClockRollbackError,
     BootCooldownActiveError,
     BootDailyCapExceededError,
+    BootGoogleDayCapExceededError,
+    BootRolling4hCapExceededError,
     BootAbuseBlockedError,
     BootLedgerCorruptError,
     BootLedgerError,
     DEFAULT_BOOT_COOLDOWN_S,
     DEFAULT_DAILY_BOOT_CAP,
+    DEFAULT_GOOGLE_DAY_BOOT_CAP,
+    DEFAULT_ROLLING_4H_BOOT_CAP,
     HARD_DAILY_BOOT_CAP,
+    HARD_GOOGLE_DAY_BOOT_CAP,
+    HARD_ROLLING_4H_BOOT_CAP,
+    MAX_BOOT_COOLDOWN_RANDOM_S,
     MIN_BOOT_COOLDOWN_S,
     ReservedBootAttempt,
     boot_ledger_lock_path,
     check_boot_allowed,
+    classify_public_api_429,
     clear_global_block,
+    detect_extra_non_no_runtimes_reason,
+    draw_random_boot_interval_s,
+    is_no_runtimes_error,
     read_boot_ledger_snapshot,
     detect_boot_abuse_signal as _boot_ledger_detect_abuse_signal,
     record_boot_abuse_block,
@@ -78,10 +89,16 @@ from .boot_ledger import (
 from .ledger import (
     A100_CU_PER_HOUR,
     CuCheckResult,
+    DECEMBER_VALIDATION_MONTH,
+    DEFAULT_PUBLIC_API_SESSION_CU_CAP,
+    DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU,
     DualCuMeter,
     GPU_WAIT_MAX_ATTEMPTS,
     GPU_WAIT_MAX_SECONDS,
+    GPU_WAIT_POLL_INTERVAL_MAX_S,
+    GPU_WAIT_POLL_INTERVAL_MIN_S,
     GPU_WAIT_POLL_INTERVAL_S,
+    HARD_PUBLIC_API_SESSION_CU_CAP,
     IDLE_ALERT_SECONDS,
     ImmutableRunRecord,
     L4_CU_PER_HOUR,
@@ -101,6 +118,7 @@ from .ledger import (
     read_sibling_same_stage_cu_best_effort,
     read_sibling_same_stage_cu_by_root_best_effort,
     resolve_gpu_cu_per_hour,
+    resolve_monthly_total_cu_cap,
     resolve_stage_cu_cap,
     to_taipei_year_month,
     validate_and_scan_sibling_runs_roots,
@@ -139,16 +157,12 @@ from .transport import (
     validate_gpu_type,
 )
 
-# Card #702 / Card #992 §5 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
+# Card #702 / Card #992 §5 / Card #1040 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
+# Session CU caps (`DEFAULT_PUBLIC_API_SESSION_CU_CAP`, `HARD_PUBLIC_API_SESSION_CU_CAP`,
+# `DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU`) are single-sourced from `.ledger`.
 DEFAULT_PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
 DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
 HARD_PUBLIC_API_MAX_RUNTIME_S = MAX_VM_WALL_S  # 30h = 108,000s (Card #992 §5: configurable for ~24h 30-model monthly runs)
-DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
-HARD_PUBLIC_API_SESSION_CU_CAP = 150.0  # Card #996 §2: monthly total cap; stage/monthly caps still apply.
-DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU: dict[str, float] = {
-    "L4": DEFAULT_PUBLIC_API_SESSION_CU_CAP,
-    "A100": HARD_PUBLIC_API_SESSION_CU_CAP,
-}
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
 COLAB_CLI_TOKEN_REFRESH_MARGIN_S = 5 * 60.0  # Mirrors `google-colab-cli 0.8.1` `common.py:118`
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MAX_ATTEMPTS = 3
@@ -673,40 +687,122 @@ def _is_public_api_runtime_gone_exc(exc: BaseException) -> bool:
     return type(exc).__name__ == "PublicApiRuntimeGoneError"
 
 
-def _is_public_api_capacity_error(exc: BaseException) -> bool:
-    """True for an explicit HTTP 429 refusal of the boot request (no VM was created).
+def _extract_error_reasons_list(exc: BaseException) -> list[str]:
+    out: list[str] = []
+    raw_reasons = getattr(exc, "error_reasons", None)
+    if isinstance(raw_reasons, (list, tuple)):
+        for r in raw_reasons:
+            rs = str(r or "").strip()
+            if rs and rs not in out:
+                out.append(rs)
+    single = str(getattr(exc, "error_reason", "") or "").strip()
+    if single and single not in out:
+        out.append(single)
+    return out
 
-    HTTP 503 is handled separately via the 5-min settle + `list_runtimes()` verification
-    path (Card #996 SA Rule 1); other HTTP 5xx keep the CR r1 F2 settle + `UnconfirmedVmError` path.
-    """
-    return type(exc).__name__ == "PublicApiHttpError" and getattr(exc, "status_code", None) == 429
 
-
-def _is_public_api_503_error(exc: BaseException) -> bool:
-    """True when `POST /v1beta/runtimes` returned HTTP 503 (Card #996 SA Rule 1)."""
-    return type(exc).__name__ == "PublicApiHttpError" and getattr(exc, "status_code", None) == 503
-
-
-_PUBLIC_API_503_BLOCK_OR_ABUSE_RE = re.compile(
-    r"(?:\babuse\b|\babusive\b|\bblocked\b|\bsuspended\b|\bbanned\b|\bforbidden\b|\bprohibited\b|\b403\b)",
-    re.IGNORECASE,
+_CAPACITY_BLOCK_SUBSTRINGS: tuple[str, ...] = (
+    "suspend",
+    "abus",
+    "block",
+    "bann",
+    "denied",
+    "forbidden",
+    "unauth",
+    "prohibit",
+    "revoked",
+    "disabled",
+    "403",
+    "停權",
+    "停用",
+    "封鎖",
+    "拒絕",
+    "禁止",
 )
 
 
-def _detect_503_block_or_abuse_signal(exc: BaseException) -> str | None:
-    """Detect abuse/block wording in an HTTP 503 error (supplements `detect_boot_abuse_signal`)."""
+def _detect_capacity_block_or_abuse_signal(exc: BaseException) -> str | None:
+    """Card #1040 strict block override for 503 / 429 / LRO `NO_RUNTIMES` errors.
+
+    Returns a non-None block signal whenever ANY of the following holds:
+    - `detect_boot_abuse_signal(exc)` triggers (403, abuse stems, etc.)
+    - `grpc_code` is `7` (`PERMISSION_DENIED`) or `16` (`UNAUTHENTICATED`)
+    - `error_reasons` contains any reason other than `NO_RUNTIMES` alongside `NO_RUNTIMES`
+    - Error text contains `suspend`, `abus`, `block`, `denied`, `forbidden`, `unauth`
+      (case-insensitive substring match, NO `\\b`, so underscore-delimited tokens match).
+    """
     sig = detect_boot_abuse_signal(exc)
     if sig is not None:
         return sig
+    g_code = getattr(exc, "grpc_code", None)
+    if isinstance(g_code, int) and g_code == 7:
+        return "grpc_permission_denied"
+    if isinstance(g_code, int) and g_code == 16:
+        return "grpc_unauthenticated"
+    reasons = _extract_error_reasons_list(exc)
+    extra_reason_sig = detect_extra_non_no_runtimes_reason(reasons)
+    if extra_reason_sig is not None:
+        return extra_reason_sig
     parts: list[str] = [str(exc)]
     for attr in ("error_code", "error_reason", "response_excerpt", "reason"):
         val = getattr(exc, attr, None)
         if val:
             parts.append(str(val))
-    m = _PUBLIC_API_503_BLOCK_OR_ABUSE_RE.search("\n".join(parts))
-    if m is not None:
-        return f"http_503_block_or_abuse:{m.group(0).lower()}"
+    parts.extend(reasons)
+    low = "\n".join(parts).lower()
+    prefix = "http_503_block_or_abuse" if getattr(exc, "status_code", None) == 503 else "capacity_block_or_abuse"
+    for tok in _CAPACITY_BLOCK_SUBSTRINGS:
+        if tok in low:
+            return f"{prefix}:{tok}"
     return None
+
+
+# Backwards-compatible alias retained for any external callers/tests.
+_detect_503_block_or_abuse_signal = _detect_capacity_block_or_abuse_signal
+
+
+def _is_public_api_capacity_error(exc: BaseException) -> bool:
+    """Card #1040 (12/29 supplement, overrides #996): True ONLY for HTTP 429 explicitly carrying
+    `NO_RUNTIMES` with NO block/suspension/denied/forbidden/unauth override and NO extra reasons.
+
+    Plain HTTP 429 without `NO_RUNTIMES` (e.g. `Too many requests`) MUST stop immediately (0 retries).
+    """
+    if type(exc).__name__ not in ("PublicApiHttpError", "PublicApiRateLimitStopError"):
+        return False
+    if getattr(exc, "status_code", None) != 429:
+        return False
+    if _detect_capacity_block_or_abuse_signal(exc) is not None:
+        return False
+    return classify_public_api_429(exc) == "no_runtimes"
+
+
+def _is_public_api_capacity_unavailable_error(exc: BaseException) -> bool:
+    """Card #1040: True when `POST /v1beta/runtimes` returned HTTP 503 OR an LRO error
+    (`status_code is None`) purely indicating `NO_RUNTIMES`, with ZERO block/abuse overrides.
+
+    Strict block priority: if `_detect_capacity_block_or_abuse_signal(exc)` is non-None,
+    `grpc_code in (7, 16)`, or `error_reasons` contains anything besides `NO_RUNTIMES`,
+    this ALWAYS returns `False`.
+    """
+    if type(exc).__name__ != "PublicApiHttpError":
+        return False
+    if _detect_capacity_block_or_abuse_signal(exc) is not None:
+        return False
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 503:
+        return True
+    if status_code is None:
+        g_code = getattr(exc, "grpc_code", None)
+        if isinstance(g_code, int) and g_code in (7, 16):
+            return False
+        reasons = _extract_error_reasons_list(exc)
+        if reasons and {r.upper() for r in reasons} == {"NO_RUNTIMES"}:
+            return True
+    return False
+
+
+# Backwards-compatible alias retained for any external callers/tests.
+_is_public_api_503_error = _is_public_api_capacity_unavailable_error
 
 
 def _is_explicit_public_api_4xx_rejection(exc: BaseException) -> bool:
@@ -716,7 +812,7 @@ def _is_explicit_public_api_4xx_rejection(exc: BaseException) -> bool:
     (401/403/429) NEVER carry `post_rejected=True` and MUST enter the 5-min reconcile/settle path
     without disarming watchdogs or clearing `pending_session`.
     """
-    if type(exc).__name__ != "PublicApiHttpError":
+    if type(exc).__name__ not in ("PublicApiHttpError", "PublicApiRateLimitStopError"):
         return False
     if not bool(getattr(exc, "post_rejected", False)):
         return False
@@ -860,6 +956,9 @@ NON_TREE_METADATA_MODELS: frozenset[str] = frozenset(
 
 # Default C1 pinned venv interpreter relative path under `remote_root` (never system Py3.13 python).
 DEFAULT_VENV_PYTHON_REL = "venv/bin/python"
+DEFAULT_VENV_LOCK_REL = Path("scripts") / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+DEFAULT_VENV_UV_VERSION = "0.7.19"
+DEFAULT_VENV_PYTHON_VERSION = "3.12.10"
 _FORBIDDEN_SYSTEM_PYTHON_BASENAMES: frozenset[str] = frozenset({
     "python",
     "python3",
@@ -1245,6 +1344,51 @@ def validate_pinned_venv_python(python_path: str) -> str:
     return norm
 
 
+def resolve_default_venv_lock_path(repo_root: Path | str) -> Path:
+    """Card #1040: Resolve default C1 pinned dependency lock path inside `repo_root`."""
+    return Path(repo_root) / DEFAULT_VENV_LOCK_REL
+
+
+def build_default_venv_setup_command(
+    *,
+    remote_root: str = "/content/r33_colab",
+    lock_sha256: str,
+    uv_version: str = DEFAULT_VENV_UV_VERSION,
+    python_version: str = DEFAULT_VENV_PYTHON_VERSION,
+) -> tuple[str, ...]:
+    """Card #1040: Build canonical detached VM command installing uv 0.7.19 and building the pinned venv.
+
+    Installs `uv==0.7.19` if missing/mismatched, exports `CYTHON_FORCE_REGEN=1`, and runs
+    `scripts.r33_colab.env.build_lock build --venv <remote_root>/venv
+     --lock <remote_root>/work/modal_lock.txt --expected-sha256 <lock_sha256> --python 3.12.10`.
+    """
+    want_sha = str(lock_sha256 or "").strip().lower().removeprefix("sha256:")
+    if not _HEX64_RE.fullmatch(want_sha):
+        raise PinnedVenvError(f"invalid_lock_sha256_for_venv_setup:{lock_sha256!r}")
+    root = str(remote_root or "/content/r33_colab").strip().rstrip("/")
+    if not root or not root.startswith("/"):
+        raise PinnedVenvError(f"invalid_remote_root_for_venv_setup:{remote_root!r}")
+    venv_dir = f"{root}/venv"
+    lock_remote = f"{root}/work/modal_lock.txt"
+    script = (
+        "set -euo pipefail\n"
+        "export CYTHON_FORCE_REGEN=1\n"
+        "export UV_PYTHON_DOWNLOADS=automatic\n"
+        'UV_BIN="$(command -v uv || true)"\n'
+        f'if [ -z "$UV_BIN" ] || [ "$("$UV_BIN" --version 2>/dev/null | awk \'{{print $2}}\')" != "{uv_version}" ]; then\n'
+        f'  python3 -m pip install --no-cache-dir --quiet "uv=={uv_version}"\n'
+        '  UV_BIN="$(command -v uv || python3 -c \'import os,shutil,sys; print(shutil.which("uv") or os.path.join(os.path.dirname(sys.executable),"uv"))\')"\n'
+        "fi\n"
+        f'PYTHONPATH="{root}/code" python3 -m scripts.r33_colab.env.build_lock build '
+        f'--venv "{venv_dir}" '
+        f'--lock "{lock_remote}" '
+        f'--expected-sha256 "{want_sha}" '
+        f'--python "{python_version}" '
+        '--uv-bin "$UV_BIN"\n'
+    )
+    return ("/bin/bash", "-lc", script)
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     """Configuration for one R33 Colab run or resume execution."""
@@ -1273,6 +1417,7 @@ class RunnerConfig:
     l4_wait_poll_interval_s: float = float(GPU_WAIT_POLL_INTERVAL_S)
     l4_wait_max_seconds: float = float(GPU_WAIT_MAX_SECONDS)
     gpu_wait_poll_interval_s: float | None = None
+    gpu_wait_poll_interval_max_s: float | None = None
     gpu_wait_max_seconds: float | None = None
     gpu_wait_max_attempts: int = GPU_WAIT_MAX_ATTEMPTS
     status_error_session_check_threshold: int = 2
@@ -1335,6 +1480,8 @@ class RunnerConfig:
     public_api_preflight_usage_retry_delay_s: float = DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRY_DELAY_S
     boot_attempts_ledger: Path | None = None
     boot_daily_cap: int = DEFAULT_DAILY_BOOT_CAP
+    boot_google_day_cap: int = DEFAULT_GOOGLE_DAY_BOOT_CAP
+    boot_rolling_4h_cap: int = DEFAULT_ROLLING_4H_BOOT_CAP
     boot_cooldown_s: float = DEFAULT_BOOT_COOLDOWN_S
     assign_retries: int = 0
     boot_card_id: str = ""
@@ -1360,6 +1507,14 @@ class RunnerConfig:
         if isinstance(self.boot_daily_cap, bool) or int(self.boot_daily_cap) <= 0 or int(self.boot_daily_cap) > HARD_DAILY_BOOT_CAP:
             raise ValueError(
                 f"invalid_boot_daily_cap:{self.boot_daily_cap!r}:must_be_in_(0,{HARD_DAILY_BOOT_CAP}]"
+            )
+        if isinstance(self.boot_google_day_cap, bool) or int(self.boot_google_day_cap) <= 0 or int(self.boot_google_day_cap) > HARD_GOOGLE_DAY_BOOT_CAP:
+            raise ValueError(
+                f"invalid_boot_google_day_cap:{self.boot_google_day_cap!r}:must_be_in_(0,{HARD_GOOGLE_DAY_BOOT_CAP}]"
+            )
+        if isinstance(self.boot_rolling_4h_cap, bool) or int(self.boot_rolling_4h_cap) <= 0 or int(self.boot_rolling_4h_cap) > HARD_ROLLING_4H_BOOT_CAP:
+            raise ValueError(
+                f"invalid_boot_rolling_4h_cap:{self.boot_rolling_4h_cap!r}:must_be_in_(0,{HARD_ROLLING_4H_BOOT_CAP}]"
             )
         eff_cd = float(self.boot_cooldown_s)
         if not math.isfinite(eff_cd) or eff_cd < MIN_BOOT_COOLDOWN_S:
@@ -1407,6 +1562,34 @@ class RunnerConfig:
             if self.gpu_wait_poll_interval_s is not None
             else self.l4_wait_poll_interval_s
         )
+
+    @property
+    def effective_gpu_wait_poll_interval_max_s(self) -> float:
+        lo = self.effective_gpu_wait_poll_interval_s
+        if self.gpu_wait_poll_interval_max_s is not None:
+            return max(lo, float(self.gpu_wait_poll_interval_max_s))
+        return max(lo, float(GPU_WAIT_POLL_INTERVAL_MAX_S))
+
+    @property
+    def resolved_venv_lock_path(self) -> Path | None:
+        """Card #1040: Auto-resolve `<repo_root>/scripts/r33_colab/env/lock/modal_lock.txt` when `lock_sha256` is set."""
+        if self.venv_lock_path is not None:
+            return Path(self.venv_lock_path)
+        if str(self.lock_sha256 or "").strip():
+            return resolve_default_venv_lock_path(self.repo_root)
+        return None
+
+    @property
+    def resolved_venv_setup_command(self) -> tuple[str, ...] | None:
+        """Card #1040: Auto-generate pinned uv 0.7.19 + build_lock venv setup command when omitted."""
+        if self.venv_setup_command is not None:
+            return tuple(self.venv_setup_command)
+        if str(self.lock_sha256 or "").strip() and self.resolved_venv_lock_path is not None:
+            return build_default_venv_setup_command(
+                remote_root=self.remote_root,
+                lock_sha256=self.lock_sha256,
+            )
+        return None
 
     @property
     def effective_gpu_wait_max_seconds(self) -> float:
@@ -1470,7 +1653,7 @@ class RunnerConfig:
             validate_pinned_venv_python(self.env_probe_command[0])
             return tuple(self.env_probe_command)
         cmd = [self.resolved_venv_python, "-m", "scripts.r33_colab.env.probe", "--gpu-type", self.gpu_type]
-        if self.venv_lock_path is not None:
+        if self.resolved_venv_lock_path is not None:
             cmd.extend(["--lock", f"{remote_root}/work/modal_lock.txt"])
         return tuple(cmd)
 
@@ -2777,6 +2960,7 @@ class R33ColabRunner:
         self._public_api_watchdog_state_path: Path | None = None
         self._public_api_boot_requested_mono: float | None = None
         self._public_api_boot_requested_iso: str | None = None
+        self._last_boot_attempt_utc: datetime | None = None
         self._public_api_in_hook: bool = False
         self._actual_gpu_type: str | None = None
 
@@ -6045,15 +6229,22 @@ class R33ColabRunner:
         state: dict[str, Any],
         **kwargs: Any,
     ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
-        """Card #996 §1.5: retry `GpuUnavailableError` every 45 min, at most 8 boots, then give up.
+        """Card #1040 / #1049 / #1054: retry `GpuUnavailableError` with randomized 40–50 min
+        inter-boot intervals (deducting the 5-min confirmed-absent settle window so total spacing
+        stays in [40m, 50m]), up to 10 attempts per run, then report `gpu_unavailable` and notify
+        Wei immediately (NEVER auto-falls back to Modal).
 
-        Only a verified "no VM was created" capacity refusal is retried. 403/abuse, unconfirmed VMs,
-        GPU mismatch and every other error propagate on the first occurrence.
+        Only a verified "no VM was created" capacity refusal (HTTP 429 with `NO_RUNTIMES`, HTTP 503
+        confirmed absent, or LRO `NO_RUNTIMES` confirmed absent) is retried. 403/abuse, generic
+        HTTP 429 without `NO_RUNTIMES`, unconfirmed VMs, GPU mismatch, and every other error
+        propagate on the first occurrence.
         """
         max_attempts = self.config.effective_gpu_wait_max_attempts
-        interval_s = self.config.effective_gpu_wait_poll_interval_s
+        min_interval_s = max(float(self.config.boot_cooldown_s), self.config.effective_gpu_wait_poll_interval_s)
+        max_interval_s = max(min_interval_s, self.config.effective_gpu_wait_poll_interval_max_s)
         attempt = 0
         cooldown_waits = 0
+        rolling_4h_waits = 0
         grant_id: str | None = None
 
         def wait(total_s: float, wait_detail: str) -> None:
@@ -6079,6 +6270,7 @@ class R33ColabRunner:
             attempt += 1
             detail = ""
             quota_used_up = False
+            self._last_boot_attempt_utc = None
             try:
                 return self._acquire_session_via_public_api(
                     auth_grant=auth_grant,
@@ -6089,15 +6281,30 @@ class R33ColabRunner:
                 )
             except GpuUnavailableError as exc:
                 detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
-            except BootDailyCapExceededError as exc:
-                # Card #996 CR r2: Even when today's 8/8 boot quota was already exhausted before
-                # attempt 1, return `gpu_unavailable` (0 POSTs, grant unconsumed) so the batch
-                # falls back to Modal cleanly instead of marking `failed`.
+            except (BootDailyCapExceededError, BootGoogleDayCapExceededError) as exc:
+                # Card #1040: When today's 18/18 Taipei-day or Google-day (America/Los_Angeles)
+                # boot quota is exhausted, return `gpu_unavailable` (0 extra POSTs) and notify Wei
+                # immediately to decide (NEVER auto-falls back to Modal).
                 attempt -= 1
                 quota_used_up = True
                 detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+            except BootRolling4hCapExceededError as exc:
+                # Rolling 4-hour 6-boot cap reached: wait without consuming an attempt until
+                # the earliest blocking attempt ages out of the 4h window.
+                if rolling_4h_waits >= int(self.config.boot_daily_cap):
+                    attempt -= 1
+                    quota_used_up = True
+                    detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+                else:
+                    rolling_4h_waits += 1
+                    attempt -= 1
+                    wait(
+                        max(1.0, float(exc.wait_seconds) + 1.0),
+                        f"boot_rolling_4h_wait_{rolling_4h_waits}:{self.config.gpu_type}",
+                    )
+                    continue
             except BootCooldownActiveError as exc:
-                # Another card booted < 30 min ago. No request was sent, so this is not one of our attempts.
+                # Another card booted < 40 min ago. No request was sent, so this is not one of our attempts.
                 # Every wait needs a new boot by someone else, so the daily cap bounds the loop.
                 if isinstance(exc, BootClockRollbackError) or cooldown_waits >= int(self.config.boot_daily_cap):
                     raise
@@ -6131,15 +6338,32 @@ class R33ColabRunner:
                 )
                 self._emit_alert(
                     code=STATUS_GPU_UNAVAILABLE,
-                    message=f"gpu_unavailable:{self.config.gpu_type}:after_{attempt}_attempts:{detail}",
+                    message=(
+                        f"gpu_unavailable:{self.config.gpu_type}:after_{attempt}_attempts"
+                        f":不自動改用 Modal，請 Wei 決定後續處理:{detail}"
+                    ),
                     session_name=session_name,
                     details=event,
                 )
                 return False, None, None, 0.0
+            target_interval_s = draw_random_boot_interval_s(min_interval_s, max_interval_s)
+            already_elapsed_s = 0.0
+            if self._last_boot_attempt_utc is not None:
+                already_elapsed_s = max(
+                    0.0,
+                    (self.now_fn().astimezone(timezone.utc) - self._last_boot_attempt_utc).total_seconds(),
+                )
+            remaining_wait_s = max(0.0, target_interval_s - already_elapsed_s)
+            wait_event = {
+                **event,
+                "target_interval_s": round(target_interval_s, 1),
+                "already_elapsed_s": round(already_elapsed_s, 1),
+                "remaining_wait_s": round(remaining_wait_s, 1),
+            }
             append_ledger_event(
-                self.config.run_dir, "gpu_unavailable_retry_wait", event, extra_secrets=self._extra_secrets
+                self.config.run_dir, "gpu_unavailable_retry_wait", wait_event, extra_secrets=self._extra_secrets
             )
-            wait(interval_s, f"gpu_unavailable_attempt_{attempt}:{self.config.gpu_type}")
+            wait(remaining_wait_s, f"gpu_unavailable_attempt_{attempt}:{self.config.gpu_type}")
 
     def _acquire_session_via_public_api(
         self,
@@ -6181,6 +6405,8 @@ class R33ColabRunner:
                 accelerator=self.config.gpu_type,
                 daily_cap=int(self.config.boot_daily_cap),
                 cooldown_s=float(self.config.boot_cooldown_s),
+                rolling_4h_cap=int(self.config.boot_rolling_4h_cap),
+                google_day_cap=int(self.config.boot_google_day_cap),
             )
         except BootLedgerError as ble:
             self._emit_alert(
@@ -6440,9 +6666,10 @@ class R33ColabRunner:
             # Wei 12/26 AQ Rule 1-3 & 5: Atomically verify & append boot attempt under `fcntl.flock`
             # BEFORE consuming grant or sending `POST /v1beta/runtimes`!
             try:
+                reserve_now_utc = self.now_fn().astimezone(timezone.utc)
                 reserved_boot: ReservedBootAttempt = reserve_boot_attempt(
                     boot_ledger_path,
-                    now_utc=self.now_fn().astimezone(timezone.utc),
+                    now_utc=reserve_now_utc,
                     card=boot_card_label,
                     run_key=self.config.run_key,
                     machine_type=self.config.gpu_type,
@@ -6451,8 +6678,11 @@ class R33ColabRunner:
                     attempt_id=boot_attempt_id,
                     daily_cap=int(self.config.boot_daily_cap),
                     cooldown_s=float(self.config.boot_cooldown_s),
+                    rolling_4h_cap=int(self.config.boot_rolling_4h_cap),
+                    google_day_cap=int(self.config.boot_google_day_cap),
                 )
                 self._public_api_attempt_id = reserved_boot.attempt_id
+                self._last_boot_attempt_utc = _parse_iso_utc(reserved_boot.ts_utc) or reserve_now_utc
             except BootLedgerError as ble:
                 wd.disarm_watchdog_state(
                     watchdog_state_path,
@@ -6623,6 +6853,11 @@ class R33ColabRunner:
                 #    disarming watchdogs on unconfirmed!) AND mark BLOCKED in `boot_attempts.jsonl`!
                 with shield_termination_signals():
                     abuse_signal = detect_boot_abuse_signal(boot_exc)
+                    if abuse_signal is None and type(boot_exc).__name__ in (
+                        "PublicApiHttpError",
+                        "PublicApiRateLimitStopError",
+                    ):
+                        abuse_signal = _detect_capacity_block_or_abuse_signal(boot_exc)
                     boot_err_summary = _redact_secrets(
                         f"{type(boot_exc).__name__}:{boot_exc}",
                         extra_secrets=self._extra_secrets,
@@ -6714,6 +6949,27 @@ class R33ColabRunner:
                             raise BootAbuseBlockedError(msg, abuse_signal=abuse_signal) from boot_exc
                         if _is_public_api_capacity_error(boot_exc):
                             raise GpuUnavailableError(f"public_api_{boot_err_summary}") from boot_exc
+                        if (
+                            getattr(boot_exc, "status_code", None) == 429
+                            or type(boot_exc).__name__ == "PublicApiRateLimitStopError"
+                        ):
+                            rate_msg = _redact_secrets(
+                                f"STOP:public_api_http_429_rate_limit_no_retry:runtime_id={runtime_id}"
+                                f":請通知 Claude（無 NO_RUNTIMES，不重試、不寫 global_block）:{boot_err_summary}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                            self._emit_alert(
+                                code="public_api_http_429_rate_limit_stop",
+                                message=rate_msg,
+                                session_name=session_name,
+                                details={
+                                    "runtime_id": runtime_id,
+                                    "status_code": 429,
+                                    "retried": False,
+                                    "notify": "claude",
+                                },
+                            )
+                            raise boot_exc
                         raise boot_exc
 
                     settle_window_s = max(0.0, float(self.config.public_api_boot_settle_window_s))
@@ -6839,11 +7095,11 @@ class R33ColabRunner:
                         listed_runtimes_after_503: list[dict[str, Any]] | None = None
                         list_after_503_err: str | None = None
                         own_in_list_after_503: list[str] = []
-                        if _is_public_api_503_error(boot_exc) and not isinstance(boot_exc, KeyboardInterrupt):
+                        if _is_public_api_capacity_unavailable_error(boot_exc) and not isinstance(boot_exc, KeyboardInterrupt):
                             extra_503_abuse = (
                                 abuse_signal
                                 if abuse_signal is not None
-                                else _detect_503_block_or_abuse_signal(boot_exc)
+                                else _detect_capacity_block_or_abuse_signal(boot_exc)
                             )
                             if extra_503_abuse is not None and abuse_signal is None:
                                 abuse_signal = extra_503_abuse
@@ -10555,10 +10811,11 @@ class R33ColabRunner:
                 expected_env_sha256=self.config.env_sha256,
             )
 
-        # Optional C1 lock file & S5 stage_list.json pre-VM verification.
+        # Card #1040: Pre-VM pinned venv lock & setup command verification (0 boots on error).
+        effective_venv_lock_path = self.config.resolved_venv_lock_path
         venv_lock_sha: str | None = None
-        if self.config.venv_lock_path is not None:
-            lock_path = Path(self.config.venv_lock_path)
+        if effective_venv_lock_path is not None:
+            lock_path = Path(effective_venv_lock_path)
             if not lock_path.is_file():
                 raise StagingVerificationError(f"venv_lock_missing:{lock_path}")
             venv_lock_sha = sha256_file(lock_path)
@@ -10567,6 +10824,12 @@ class R33ColabRunner:
                 raise StagingVerificationError(
                     f"venv_lock_sha256_mismatch:actual={venv_lock_sha}:expected={want_lock}"
                 )
+
+        effective_venv_setup_command = self.config.resolved_venv_setup_command
+        if not effective_venv_setup_command and self.config.venv_python_path is None:
+            raise PinnedVenvError(
+                "venv_setup_command_missing:fresh_vm_has_no_pinned_venv:refusing_to_boot"
+            )
 
         stage_list_sha: str | None = None
         if self.config.stage_list_path is not None:
@@ -10770,7 +11033,7 @@ class R33ColabRunner:
             else float(budget_summary.get("sibling_same_stage_cu") or 0.0)
         )
         cu_meter = DualCuMeter(
-            stage_cu_cap=persisted_record.stage_cu_cap,
+            stage_cu_cap=float(budget_summary.get("effective_stage_cu_cap") or persisted_record.stage_cu_cap),
             usage_start=usage_start,
             cumulative_prior_cu=float(state.get("cumulative_cu") or 0.0),
             sibling_prior_cu=sibling_prior_cu,
@@ -10835,8 +11098,8 @@ class R33ColabRunner:
                     resume_parts = self.transport.upload_chunked(
                         session_name, resume_tar, "/content", self.config.stage_dir / "chunks_resume"
                     )
-                if self.config.venv_lock_path is not None:
-                    self.transport.upload_file(session_name, Path(self.config.venv_lock_path), "/content/modal_lock.txt")
+                if effective_venv_lock_path is not None:
+                    self.transport.upload_file(session_name, Path(effective_venv_lock_path), "/content/modal_lock.txt")
                 if self.config.stage_list_path is not None:
                     self.transport.upload_file(session_name, Path(self.config.stage_list_path), "/content/stage_list.json")
 
@@ -10920,12 +11183,12 @@ class R33ColabRunner:
                     detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
                     raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
 
-                # 8b. Optional C1 pinned venv build step (detached background + status polling, `board#818`).
-                if self.config.venv_setup_command:
+                # 8b. C1 pinned venv build step (detached background + status polling, `board#818`, auto-built per Card #1040).
+                if effective_venv_setup_command:
                     self._run_detached_venv_setup(
                         session_name=session_name,
                         remote_root=remote_root,
-                        venv_setup_command=self.config.venv_setup_command,
+                        venv_setup_command=effective_venv_setup_command,
                     )
 
                 # 9. Mandatory VM env probe inside pinned venv (F2: never skipped, never system Py3.13).
@@ -11559,8 +11822,14 @@ class R33ColabRunner:
             else persisted_record.gpu_type
         )
         self._actual_gpu_type = reconnect_gpu_type
+        reconnect_ym = to_taipei_year_month(active.get("started_at") or self.now_fn())
+        effective_reconnect_stage_cap = (
+            min(persisted_record.stage_cu_cap, resolve_monthly_total_cu_cap(reconnect_ym))
+            if reconnect_ym == DECEMBER_VALIDATION_MONTH
+            else persisted_record.stage_cu_cap
+        )
         cu_meter = DualCuMeter(
-            stage_cu_cap=persisted_record.stage_cu_cap,
+            stage_cu_cap=effective_reconnect_stage_cap,
             usage_start=usage_start,
             cumulative_prior_cu=base_prior_cu,
             sibling_prior_cu=reconnect_sibling_prior_cu,

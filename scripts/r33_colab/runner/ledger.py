@@ -56,13 +56,15 @@ def resolve_gpu_cu_per_hour(gpu_type: Any, *, allow_conservative_fallback: bool 
     return float(GPU_CU_PER_HOUR_TABLE[str(gpu_type)])
 
 
-# Three-layer time & idle guardrails (SPEC §4 & C3 & Card #996 §1.5).
+# Three-layer time & idle guardrails (SPEC §4 & C3 & Card #996 §1.5 & Card #1040 / #1049 / #1054).
 MAX_VM_WALL_S = 30 * 3600  # 108,000 s hard self-kill inside VM detached wrapper
 IDLE_ALERT_SECONDS = 45 * 60  # 2,700 s without task progress triggers idle alert
 POLL_INTERVAL_SECONDS = 5 * 60  # 300 s Mac poll + GCS heartbeat interval
-GPU_WAIT_POLL_INTERVAL_S = 45 * 60  # 2,700 s (45 min) GPU availability retry interval (Card #996 §1.5)
-GPU_WAIT_MAX_ATTEMPTS = 8  # Max 8 boot attempts before `gpu_unavailable` (Card #996 §1.5)
-GPU_WAIT_MAX_SECONDS = 6 * 3600  # 21,600 s max GPU wait window (6h)
+GPU_WAIT_POLL_INTERVAL_MIN_S = 40 * 60  # 2,400 s (40 min) randomized inter-boot floor (Card #1040/#1049/#1054)
+GPU_WAIT_POLL_INTERVAL_MAX_S = 50 * 60  # 3,000 s (50 min) randomized inter-boot ceiling (Card #1040/#1049/#1054)
+GPU_WAIT_POLL_INTERVAL_S = GPU_WAIT_POLL_INTERVAL_MIN_S  # 2,400 s (40 min) floor
+GPU_WAIT_MAX_ATTEMPTS = 10  # Max 10 boot attempts per run before `gpu_unavailable` (Card #1040/#1049/#1054)
+GPU_WAIT_MAX_SECONDS = GPU_WAIT_MAX_ATTEMPTS * GPU_WAIT_POLL_INTERVAL_MAX_S  # 30,000 s (8.33h)
 # Backwards-compatible aliases (kept for existing imports/tests).
 L4_WAIT_POLL_INTERVAL_S = GPU_WAIT_POLL_INTERVAL_S
 L4_WAIT_MAX_SECONDS = GPU_WAIT_MAX_SECONDS
@@ -99,11 +101,21 @@ def normalize_gpu_wait_status(status: Any) -> str:
         return STATUS_GPU_UNAVAILABLE
     return token
 
-# Stage CU caps from SPEC §5.4 (Wei D8).
+# Single-source Public API single-session CU caps (Card #1040):
+# - L4 default stays 15 CU (unchanged).
+# - A100 default & hard cap raised 150 -> 360 CU (covers 30h * 11.77 = 353.1 CU).
+DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
+HARD_PUBLIC_API_SESSION_CU_CAP = 360.0
+DEFAULT_PUBLIC_API_SESSION_CU_CAP_BY_GPU: Mapping[str, float] = {
+    "L4": DEFAULT_PUBLIC_API_SESSION_CU_CAP,
+    "A100": HARD_PUBLIC_API_SESSION_CU_CAP,
+}
+
+# Stage CU caps from SPEC §5.4 (Wei D8) + Card #1040 monthly production cap update.
 TAIPEI_TZ = timezone(timedelta(hours=8))
 DECEMBER_VALIDATION_MONTH = "2026-12"
 DECEMBER_TOTAL_CU_CAP = 400.0
-MONTHLY_TOTAL_CU_CAP = 250.0
+MONTHLY_TOTAL_CU_CAP = 1200.0
 DECEMBER_VALIDATION_STAGES: frozenset[str] = frozenset({
     "env_probe",
     "smoke",
@@ -119,17 +131,17 @@ MONTHLY_PRODUCTION_STAGES: frozenset[str] = frozenset({
     "monthly_reserve",
 })
 STAGE_CU_CAPS: Mapping[str, float] = {
-    # December validation stages (total 400 CU: 8 + 15 + 100 + 150 + 30 + 97 = 400)
+    # December validation stages (total 400 CU: 8 + 15 + 100 + 150 + 30 + 97 = 400 — unchanged)
     "env_probe": 8.0,
     "smoke": 15.0,
     "shadow_a": 100.0,
     "shadow_b": 150.0,
     "gc2_gc4": 30.0,
     "rerun_reserve": 97.0,
-    # Monthly production stages (total 250 CU — unchanged)
+    # Monthly production stages (Card #1040: OOF 600 / full-fit 200 / monthly total 1200)
     "monthly_staging_probe": 15.0,
-    "monthly_oof": 150.0,
-    "monthly_full_fit": 50.0,
+    "monthly_oof": 600.0,
+    "monthly_full_fit": 200.0,
     "monthly_reserve": 35.0,
 }
 
@@ -181,10 +193,10 @@ def to_taipei_year_month(value: datetime | str | None) -> str:
 
 
 def resolve_monthly_total_cu_cap(year_month: str) -> float:
-    """Return calendar-month total CU cap across ALL stages (Wei D8 / SPEC §9 / F2).
+    """Return calendar-month total CU cap across ALL stages (Wei D8 / SPEC §9 / Card #1040).
 
     `2026-12` (December validation month) shares a 400 CU cap across all stages;
-    all other calendar months share a 250 CU cap across all stages.
+    all other calendar months share a 1200 CU cap across all stages.
     """
     ym = to_taipei_year_month(year_month)
     if ym == DECEMBER_VALIDATION_MONTH:
@@ -1001,7 +1013,8 @@ def check_monthly_cu_budget(
     sibling_same_stage_cu = round(max(0.0, float(sibling_scan.same_stage_cu)), 6)
     combined_stage_prior = round(prior + sibling_same_stage_cu, 6)
     cap = float(stage_cu_cap)
-    remaining_stage_headroom = round(max(0.0, cap - combined_stage_prior), 6)
+    effective_cap = min(cap, total_cap) if target_ym == DECEMBER_VALIDATION_MONTH else cap
+    remaining_stage_headroom = round(max(0.0, effective_cap - combined_stage_prior), 6)
 
     if current_run_month_cu is None:
         current_run_projected = round(prior + remaining_stage_headroom, 6)
@@ -1029,6 +1042,7 @@ def check_monthly_cu_budget(
         "current_run_prior_cu": prior,
         "current_run_month_cu": prior if current_run_month_cu is None else round(max(0.0, float(current_run_month_cu)), 6),
         "stage_cu_cap": cap,
+        "effective_stage_cu_cap": effective_cap,
         "sibling_runs_roots": [str(p) for p in sibling_scan.resolved_roots],
         "sibling_month_used_cu": sibling_scan.month_used_cu,
         "sibling_same_stage_cu": sibling_same_stage_cu,
@@ -1039,11 +1053,11 @@ def check_monthly_cu_budget(
         "remaining_after_stage_cu": round(total_cap - projected_total, 6),
         "other_runs": breakdown,
     }
-    if combined_stage_prior >= cap:
+    if combined_stage_prior >= effective_cap:
         raise MonthlyCuBudgetExceededError(
             f"stage_cu_cap_already_exhausted:run_key={current_run_key}"
             f":prior={prior}:sibling_prior={sibling_same_stage_cu}"
-            f":combined={combined_stage_prior}:cap={cap}"
+            f":combined={combined_stage_prior}:cap={effective_cap}"
         )
     if projected_total > total_cap + 1e-6:
         raise MonthlyCuBudgetExceededError(

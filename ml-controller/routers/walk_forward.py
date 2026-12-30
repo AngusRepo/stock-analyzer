@@ -3306,6 +3306,34 @@ class OofLifecycleRequest(BaseModel):
     full_fit_gpu_type: Literal["A100", "L4"] | None = None
 
 
+def _require_explicit_or_persisted_monthly_producers(
+    *,
+    cadence: str,
+    oof_producer_explicit: bool,
+    full_fit_producer_explicit: bool,
+    persisted_oof_producer: str | None,
+    persisted_full_fit_producer: str | None,
+) -> None:
+    """Card #1040: Fail closed when `cadence == 'monthly'` omits `oof_producer`/`full_fit_producer`
+    and has no persisted values in `dispatch.json` (never silently defaults to `'modal'`)."""
+    if str(cadence or "").strip().lower() != "monthly":
+        return
+    missing: list[str] = []
+    if not oof_producer_explicit and persisted_oof_producer is None:
+        missing.append("oof_producer")
+    if not full_fit_producer_explicit and persisted_full_fit_producer is None:
+        missing.append("full_fit_producer")
+    if missing:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"monthly_oof_lifecycle_requires_explicit_producers:missing={','.join(missing)}"
+                ":monthly cadence must specify oof_producer and full_fit_producer explicitly "
+                "(or continue a batch with persisted dispatch.json values; never defaults to modal)"
+            ),
+        )
+
+
 # KD-03: normal load is ~6 indexed D1 reads per window (seconds); this only caps a hung D1.
 HMM_WINDOW_ENV_DEADLINE_S = 180
 OOF_TRAIN_SESSIONS = 60
@@ -4817,6 +4845,13 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                         "training_dispatched": False,
                         "promotion_attempted": False,
                     }
+                _require_explicit_or_persisted_monthly_producers(
+                    cadence=cadence,
+                    oof_producer_explicit=oof_producer_explicit,
+                    full_fit_producer_explicit=full_fit_producer_explicit,
+                    persisted_oof_producer=persisted_oof_producer,
+                    persisted_full_fit_producer=persisted_full_fit_producer,
+                )
                 plan = WalkForwardRequest(
                     model_profile_schema_version=req.model_profile_schema_version,
                     models=list(r33_active_models) if r33_active_models is not None else None,
@@ -4963,6 +4998,13 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         _reconcile_dispatch_producers(selected_dispatch)
+    _require_explicit_or_persisted_monthly_producers(
+        cadence=cadence,
+        oof_producer_explicit=oof_producer_explicit,
+        full_fit_producer_explicit=full_fit_producer_explicit,
+        persisted_oof_producer=persisted_oof_producer,
+        persisted_full_fit_producer=persisted_full_fit_producer,
+    )
     try:
         validate_external_producer_scope(
             oof_producer=oof_producer,
@@ -5285,6 +5327,13 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _require_explicit_or_persisted_monthly_producers(
+            cadence=cadence,
+            oof_producer_explicit="oof_producer" in req.model_fields_set,
+            full_fit_producer_explicit="full_fit_producer" in req.model_fields_set,
+            persisted_oof_producer=pre_p_oof,
+            persisted_full_fit_producer=pre_p_ff,
+        )
         if "oof_producer" in req.model_fields_set or pre_p_oof is not None or pre_oof != "modal":
             env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = pre_oof
         if "full_fit_producer" in req.model_fields_set or pre_p_ff is not None or pre_ff != "modal":

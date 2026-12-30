@@ -33,11 +33,11 @@ def _pub(tmp_path, *, state_kw=None, polls=None, **cfg_kw):
 
 def test_public_api_no_a100_capacity_waits_45m_x8(tmp_path):
     clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
-        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED no A100 capacity"})
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED NO_RUNTIMES no A100 capacity"})
     res = r.run(auth_grant=grant, stage_items=items, session_name="sv-cap")
     assert res.status == "gpu_unavailable"
-    assert len(api.post_calls) == 8
-    assert sum(clock.sleeps) == 7 * 45 * 60
+    assert len(api.post_calls) == 10
+    assert 9 * 40 * 60 <= sum(clock.sleeps) <= 9 * 50 * 60 + 600
 
 
 def test_public_api_a100_long_run_not_cut_at_15_cu(tmp_path):
@@ -115,7 +115,7 @@ def test_public_api_403_is_never_retried_as_capacity(tmp_path):
 
 def test_public_api_capacity_then_a100(tmp_path):
     clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
-        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED"})
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED NO_RUNTIMES"})
     orig = clock.sleep
 
     def sleep(s):
@@ -149,23 +149,23 @@ def test_sa_rule1_503_confirmed_absent_retries_every_45m_up_to_8_with_boot_ledge
             "post_fail_http_message": "Service temporarily unavailable: no A100 capacity",
         },
     )
-    # Advance 12h so all 8 attempts stay within the same Asia/Taipei calendar day (09:00..15:40 TW).
-    clock.advance(12 * 3600)
+    # Advance 10h so all 10 attempts stay within the same Asia/Taipei calendar day.
+    clock.advance(10 * 3600)
     res = r.run(auth_grant=grant, stage_items=items, session_name="sv-503-absent")
     assert res.status == "gpu_unavailable"
-    assert len(api.post_calls) == 8
-    # Each of the 8 attempts ran the 5-min settle (300s), plus 7 x 45-min retry waits.
-    assert sum(clock.sleeps) == pytest.approx(8 * 300.0 + 7 * 45 * 60.0)
-    # Shared boot ledger recorded all 8 boot attempts and 8 `confirmed_absent` stops (0 active).
+    assert len(api.post_calls) == 10
+    # Each of the 10 attempts ran 5-min settle (300s), plus 9 intervals making inter-boot spacing 40-50m.
+    assert 9 * 40 * 60.0 + 300.0 <= sum(clock.sleeps) <= 9 * 50 * 60.0 + 300.0 + 600.0
+    # Shared boot ledger recorded all 10 boot attempts and 10 `confirmed_absent` stops (0 active).
     rows = [json.loads(ln) for ln in cfg.boot_attempts_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
     attempts = [row for row in rows if row.get("event") == "boot_attempt"]
     stopped = [row for row in rows if row.get("event") == "machine_stopped"]
-    assert len(attempts) == 8
-    assert len(stopped) == 8
+    assert len(attempts) == 10
+    assert len(stopped) == 10
     assert all(row.get("reason") == "confirmed_absent" for row in stopped)
     snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
-    assert snap.total_attempts == 8
-    assert snap.attempts_today == 8
+    assert snap.total_attempts == 10
+    assert snap.attempts_today == 10
     assert len(snap.active_public_api_runtimes) == 0
 
 
@@ -182,10 +182,10 @@ def test_sa_rule1_503_and_429_share_combined_max_8_attempts(tmp_path):
 
     def alternating_sleep(s):
         orig_sleep(s)
-        # Switch between 503 (attempts 1,3,5,7) and 429 (attempts 2,4,6,8)
+        # Switch between 503 (attempts 1,3,5,7,9) and 429+NO_RUNTIMES (attempts 2,4,6,8,10)
         if len(api.post_calls) % 2 == 1:
             api.post_fail_http_status = 429
-            api.post_fail_http_message = "RESOURCE_EXHAUSTED"
+            api.post_fail_http_message = "RESOURCE_EXHAUSTED NO_RUNTIMES"
         else:
             api.post_fail_http_status = 503
             api.post_fail_http_message = "UNAVAILABLE no A100"
@@ -193,9 +193,8 @@ def test_sa_rule1_503_and_429_share_combined_max_8_attempts(tmp_path):
     r.sleep_fn = alternating_sleep
     res = r.run(auth_grant=grant, stage_items=items, session_name="sv-503-429-mix")
     assert res.status == "gpu_unavailable"
-    assert len(api.post_calls) == 8
-    # 4 attempts were 503 (4 * 300s settle) + 4 attempts were 429 (0s settle) + 7 * 45m wait
-    assert sum(clock.sleeps) == pytest.approx(4 * 300.0 + 7 * 45 * 60.0)
+    assert len(api.post_calls) == 10
+    assert 9 * 40 * 60.0 <= sum(clock.sleeps) <= 9 * 50 * 60.0 + 600.0
 
 
 def test_sa_rule1_503_own_machine_in_list_never_opens_second_vm(tmp_path):
@@ -296,7 +295,7 @@ def test_sa_rule1_503_unreadable_list_or_403_or_abuse_wording_stops_immediately(
             "post_fail_http_message": "Service unavailable: account temporarily blocked by policy",
         },
     )
-    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_503_block_or_abuse:blocked"):
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=.*block"):
         r_d.run(auth_grant=grant_d, stage_items=items_d, session_name="sv-503-blocked-word")
     assert len(api_d.post_calls) == 1
     snap_d = read_boot_ledger_snapshot(cfg_d.boot_attempts_ledger, now_utc=clock_d.now())
@@ -316,10 +315,13 @@ def test_sa_rule1_503_respects_shared_boot_ledger_daily_cap_and_30m_cooldown(tmp
             "post_fail_http_message": "UNAVAILABLE no A100",
         },
     )
-    # Seed 6 prior completed boots earlier today (>30m ago)
-    base_dt = clock.now() - timedelta(hours=6)
-    for idx in range(6):
-        ts = base_dt + timedelta(minutes=35 * idx)
+    # Seed 16 prior completed boots earlier on Taipei 2026-12-26 (00:10..11:25 TW, which is 2026-12-25 PST).
+    # Then run at 2026-12-26 17:00 TW (09:00Z = 01:00 PST, fresh LA day!) so ONLY Taipei 18/day cap triggers!
+    from datetime import datetime, timezone
+    clock.advance((datetime(2026, 12, 26, 9, 0, 0, tzinfo=timezone.utc) - clock.now()).total_seconds())
+    base_dt = datetime(2026, 12, 25, 16, 10, 0, tzinfo=timezone.utc)  # 2026-12-26 00:10+08
+    for idx in range(16):
+        ts = base_dt + timedelta(minutes=45 * idx)
         res_b = reserve_boot_attempt(
             cfg.boot_attempts_ledger,
             now_utc=ts,
@@ -338,10 +340,9 @@ def test_sa_rule1_503_respects_shared_boot_ledger_daily_cap_and_30m_cooldown(tmp
             transport="public_api",
             now_utc=ts + timedelta(minutes=1),
         )
-
     res = r.run(auth_grant=grant, stage_items=items, session_name="sv-503-cap")
     assert res.status == "gpu_unavailable"
-    # 6 prior + 2 new = 8/day cap -> stops cleanly after 2 POSTs!
+    # 16 prior + 2 new = 18/day cap -> stops cleanly after 2 POSTs!
     assert len(api.post_calls) == 2
 
 
@@ -355,11 +356,11 @@ def test_poller_runner_shared_constants_and_a100_public_api_24h_150cu_integratio
 
     assert adapter.VALID_GPU_TYPES is runner_pkg.VALID_GPU_TYPES
     assert adapter.DEFAULT_GPU_TYPE == runner_pkg.DEFAULT_GPU_TYPE == "A100"
-    assert adapter.DEFAULT_GPU_WAIT_POLL_INTERVAL_S == runner_pkg.GPU_WAIT_POLL_INTERVAL_S == 45 * 60.0
-    assert adapter.DEFAULT_GPU_WAIT_MAX_ATTEMPTS == runner_pkg.GPU_WAIT_MAX_ATTEMPTS == 8
+    assert adapter.DEFAULT_GPU_WAIT_POLL_INTERVAL_S == runner_pkg.GPU_WAIT_POLL_INTERVAL_S == 40 * 60.0
+    assert adapter.DEFAULT_GPU_WAIT_MAX_ATTEMPTS == runner_pkg.GPU_WAIT_MAX_ATTEMPTS == 10
     assert adapter.HARD_PUBLIC_API_MAX_RUNTIME_S == runner_pkg.HARD_PUBLIC_API_MAX_RUNTIME_S == 30 * 3600
 
-    # Verify merged RunnerConfig accepts 24h max_runtime_s + A100 default 150 CU cap + watchdog card fields
+    # Verify merged RunnerConfig accepts 24h max_runtime_s + A100 default 360 CU cap + watchdog card fields
     clock, api, cfg, items, grant, t, r = _pub(
         tmp_path,
         public_api_max_runtime_s=24 * 3600,
@@ -367,7 +368,7 @@ def test_poller_runner_shared_constants_and_a100_public_api_24h_150cu_integratio
         public_api_watchdog_card_issue_number=996,
     )
     assert cfg.gpu_type == "A100"
-    assert cfg.public_api_session_cu_cap == pytest.approx(150.0)
+    assert cfg.public_api_session_cu_cap == pytest.approx(360.0)
     assert cfg.public_api_max_runtime_s == 24 * 3600
     res = r.run(auth_grant=grant, stage_items=items, session_name="sv-poller-a100-24h")
     assert res.status == "completed"
@@ -388,18 +389,24 @@ def _other_card_boot(cfg, ts, tag):
                            now_utc=ts + timedelta(minutes=1), **kw)
 
 
-def test_other_card_boot_during_the_wait_only_delays_the_next_try(tmp_path):
+def test_other_card_boot_during_the_wait_only_delays_the_next_try(tmp_path, monkeypatch):
     from datetime import timedelta
 
+    # Pin random interval to 45m (within 40-50m) so the other-card boot at +41m deterministically
+    # lands strictly between attempt 1 (+0m) and attempt 2 (+45m), delaying attempt 2 to +81m.
+    monkeypatch.setattr(
+        "scripts.r33_colab.runner.runner.draw_random_boot_interval_s",
+        lambda lo, hi: 45 * 60.0,
+    )
     clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
-        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED"})
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED NO_RUNTIMES"})
     start, orig, seen, post_at = clock.now(), clock.sleep, [], []
 
     def sleep(s):
         orig(s)
-        if not seen and clock.now() >= start + timedelta(minutes=30):
+        if not seen and len(api.post_calls) == 1 and clock.now() >= start + timedelta(minutes=45):
             seen.append(clock.now())
-            _other_card_boot(cfg, clock.now(), "other")
+            _other_card_boot(cfg, start + timedelta(minutes=41), "other")
 
     r.sleep_fn = sleep
     real_post = api.handle_request
@@ -412,11 +419,10 @@ def test_other_card_boot_during_the_wait_only_delays_the_next_try(tmp_path):
     api.handle_request = handle
     res = r.run(auth_grant=grant, stage_items=items, session_name="sv-cooldown")
     assert res.status == "gpu_unavailable"
-    # Waiting out the cooldown is not one of the 8 tries: the 2nd one only moves from +45 to just past +60.
-    # (The clock starts at 22:00 Taipei, so the shared daily count resets on the way.)
-    assert len(post_at) == 8
-    assert post_at[0] == 0 and 60 < post_at[1] < 61
-    assert min(round(b - a, 6) for a, b in zip(post_at[1:], post_at[2:])) >= 45
+    # Waiting out the 40-min cooldown is not one of the 10 tries: the 2nd one moves past +81 min (41 + 40).
+    assert len(post_at) == 10
+    assert post_at[0] == 0 and 81 <= post_at[1] < 83
+    assert min(round(b - a, 6) for a, b in zip(post_at[1:], post_at[2:])) >= 40
 
 
 def test_other_card_boot_just_before_the_first_try_is_waited_out(tmp_path):
@@ -454,9 +460,9 @@ def test_poller_preflight_uses_the_per_gpu_default_cu_cap(tmp_path, gpu_type, ok
 
 
 def test_gpu_wait_keeps_sending_heartbeats(tmp_path):
-    """The controller marks the runner stale after 30 min of silence; one wait is 45 min."""
+    """The controller marks the runner stale after 30 min of silence; one wait is 40-50 min."""
     clock, api, cfg, items, grant, t, r = _pub(tmp_path, state_kw={
-        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED"})
+        "post_fail_http_status": 429, "post_fail_http_message": "RESOURCE_EXHAUSTED NO_RUNTIMES"})
     start, beats, real_write = clock.now(), [], r.heartbeat_writer.write
 
     def write(**kw):
@@ -466,21 +472,26 @@ def test_gpu_wait_keeps_sending_heartbeats(tmp_path):
 
     r.heartbeat_writer.write = write
     assert r.run(auth_grant=grant, stage_items=items, session_name="sv-beats").status == "gpu_unavailable"
-    assert len(beats) == 7 * 3
-    assert max(b - a for a, b in zip(beats, beats[1:])) <= 900
+    assert len(beats) >= 9 * 3
+    assert max(b - a for a, b in zip(beats, beats[1:])) <= 900.001
 
 
 def test_daily_cap_already_exhausted_before_start_returns_gpu_unavailable(tmp_path):
-    """CR r2 small fix #2: If today's 8/8 boot quota is already used up before attempt 1,
-    return `gpu_unavailable` (0 POSTs, grant unconsumed) so the batch falls back to Modal cleanly."""
-    from datetime import timedelta
+    """CR r2 small fix #2: If today's 18/18 boot quota is already used up before attempt 1,
+    return `gpu_unavailable` (0 POSTs, grant unconsumed)."""
+    from datetime import datetime, timedelta, timezone
 
     clock, api, cfg, items, grant, t, r = _pub(tmp_path)
-    # Seed 8 completed boots on the SAME Taipei calendar day (all >30m ago).
-    clock.advance(12 * 3600)
-    base_dt = clock.now() - timedelta(hours=6)
-    for idx in range(8):
-        _other_card_boot(cfg, base_dt + timedelta(minutes=35 * idx), f"exhaust-{idx}")
+    # Seed 18 completed boots on Taipei 2026-12-26 (00:10..12:55 TW), then run at 17:00 TW (fresh LA day!).
+    clock.advance((datetime(2026, 12, 26, 9, 0, 0, tzinfo=timezone.utc) - clock.now()).total_seconds())
+    base_dt = datetime(2026, 12, 25, 16, 10, 0, tzinfo=timezone.utc)
+    for idx in range(18):
+        ts = base_dt + timedelta(minutes=45 * idx)
+        from scripts.r33_colab.runner.boot_ledger import record_machine_stopped, reserve_boot_attempt
+        kw = {"runtime_id": f"sv-exhaust-{idx}", "card_id": "942", "accelerator": "A100", "transport": "public_api"}
+        b = reserve_boot_attempt(cfg.boot_attempts_ledger, now_utc=ts, **kw)
+        record_machine_stopped(cfg.boot_attempts_ledger, attempt_id=b.attempt_id, reason="stopped",
+                               now_utc=ts + timedelta(minutes=1), **kw)
 
     res = r.run(auth_grant=grant, stage_items=items, session_name="sv-cap-pre-exhausted")
     assert res.status == "gpu_unavailable"

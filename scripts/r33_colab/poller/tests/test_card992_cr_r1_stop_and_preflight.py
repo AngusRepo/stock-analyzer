@@ -45,11 +45,16 @@ def _setup(tmp_path: Path, *, state_key: str = "active_session") -> tuple[C3Adap
     atomic_write_json_0600(session_dir / "status.json", {"status": "running", "pid": None})
     receipt = tmp_path / "lock.json"
     receipt.write_text("{}", encoding="utf-8")
+    lock_file = tmp_path / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text("# test lock\nnumpy==1.26.4\n", encoding="utf-8")
+    import hashlib as _hl
+    lock_sha = _hl.sha256(lock_file.read_bytes()).hexdigest()
     cfg = C3AdapterConfig(
         runs_root=tmp_path / "runs",
         repo_root=tmp_path,
         lock_receipt_path=receipt,
-        lock_sha256="a" * 64,
+        lock_sha256=lock_sha,
         shim_sha256="b" * 64,
         producer_source_sha="c" * 40,
         secrets_config_path=_write_0600_secrets(tmp_path),

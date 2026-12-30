@@ -324,7 +324,7 @@ class TestF2CalendarMonthCuBudgetAcrossAllStages:
     """CR r2 F2 repros + Taiwan timezone & cross-month resume attribution."""
 
     def test_rc_january_validation_stage_usage_counted_against_250(self, tmp_path: Path) -> None:
-        """CR r2 Repro RC-1: 2027-01 `rerun_reserve` (200 CU) + `monthly_oof` (150 CU) = 350 > 250 -> REJECT!"""
+        """CR r2 Repro RC-1: 2027-01 `rerun_reserve` (700 CU) + `monthly_oof` (600 CU) = 1300 > 1200 -> REJECT!"""
         runs_root = tmp_path / "runs"
         prior = runs_root / "r33-202701-rerun-reserve"
         prior.mkdir(parents=True)
@@ -333,14 +333,14 @@ class TestF2CalendarMonthCuBudgetAcrossAllStages:
             encoding="utf-8",
         )
         (prior / "session_state.json").write_text(
-            json.dumps({"run_key": "r33-202701-rerun-reserve", "cumulative_cu": 200.0}),
+            json.dumps({"run_key": "r33-202701-rerun-reserve", "cumulative_cu": 700.0}),
             encoding="utf-8",
         )
         with pytest.raises(MonthlyCuBudgetExceededError, match="monthly_cu_budget_exceeded"):
             check_monthly_cu_budget(
                 runs_root,
                 stage="monthly_oof",
-                stage_cu_cap=150.0,
+                stage_cu_cap=600.0,
                 year_month="2027-01",
                 current_run_key="r33-202701-monthly-oof",
             )
@@ -409,7 +409,7 @@ class TestF2CalendarMonthCuBudgetAcrossAllStages:
         state1 = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
         assert state1["monthly_cu"]["2026-12"] == pytest.approx(20.0)
 
-        # In 2027-01, another run burns 200 CU.
+        # In 2027-01, another run burns 1150 CU.
         jan_other = cfg.runs_root / "r33-202701-other"
         jan_other.mkdir(parents=True)
         (jan_other / "run.json").write_text(
@@ -417,11 +417,11 @@ class TestF2CalendarMonthCuBudgetAcrossAllStages:
             encoding="utf-8",
         )
         (jan_other / "session_state.json").write_text(
-            json.dumps({"run_key": "r33-202701-other", "cumulative_cu": 200.0, "monthly_cu": {"2027-01": 200.0}}),
+            json.dumps({"run_key": "r33-202701-other", "cumulative_cu": 1150.0, "monthly_cu": {"2027-01": 1150.0}}),
             encoding="utf-8",
         )
         # Resume `r33-cross-month` on 2027-01-01 02:00+08:00 (= 2026-12-31 18:00Z):
-        # Remaining stage headroom is 100 - 20 = 80 CU. 200 + 80 = 280 > 250 -> MUST REJECT!
+        # Remaining stage headroom is 150 - 20 = 130 CU. 1150 + 130 = 1280 > 1200 -> MUST REJECT!
         clock_jan = FakeClock(start_epoch=datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc).timestamp())
         t2 = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock_jan)
         r2 = R33ColabRunner(
@@ -433,7 +433,7 @@ class TestF2CalendarMonthCuBudgetAcrossAllStages:
         # Verify 2026-12 usage is isolated from 2027-01 usage.
         jan_total, _ = compute_monthly_cu_usage(cfg.runs_root, year_month="2027-01")
         dec_total, _ = compute_monthly_cu_usage(cfg.runs_root, year_month="2026-12")
-        assert jan_total == pytest.approx(200.0)
+        assert jan_total == pytest.approx(1150.0)
         assert dec_total == pytest.approx(20.0)
 
 

@@ -36,12 +36,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
+import html
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -57,7 +59,22 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - bare Python without requests (F1)
     _requests = None  # type: ignore[assignment]
 
-from .boot_ledger import detect_boot_abuse_signal
+from .boot_ledger import (
+    classify_public_api_429,
+    contains_no_runtimes_token,
+    detect_boot_abuse_signal,
+    detect_extra_non_no_runtimes_reason,
+    detect_public_api_block_signal,
+)
+try:
+    from .ledger import (
+        DEFAULT_PUBLIC_API_SESSION_CU_CAP,
+        HARD_PUBLIC_API_SESSION_CU_CAP,
+    )
+except ImportError:
+    # Standalone verbatim copy in sibling repos (e.g. colab-mining) without runner/ledger.py
+    DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
+    HARD_PUBLIC_API_SESSION_CU_CAP = 360.0
 
 # ---------------------------------------------------------------------------
 # Lazy dependency helpers (F1 / PR #915 r4.1 parity)
@@ -121,12 +138,10 @@ ALLOWED_TEN_YEAR_PUBLIC_API_SPECS: frozenset[tuple[str, str, str]] = frozenset({
     ("VARIANT_TPU", "V6E1", "SHAPE_STANDARD"),
 })
 
-# SPEC defaults & hard caps
+# SPEC defaults & hard caps (session CU caps single-sourced from `.ledger` per Card #1040)
 DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600  # 10,800 s (3 hours default for monthly runner)
 HARD_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
 MAX_TEN_YEAR_SINGLE_VM_RUNTIME_S = 20 * 3600  # 72,000 s (20 hours hard max per SPEC.md:531)
-DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
-HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
 DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
 DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS = 3
 DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S = 90.0
@@ -251,6 +266,9 @@ class PublicApiHttpError(PublicApiError):
         response_excerpt: str = "",
         operation_name: str | None = None,
         post_rejected: bool = False,
+        abuse_signal: str | None = None,
+        is_no_runtimes: bool = False,
+        http_method: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -261,6 +279,15 @@ class PublicApiHttpError(PublicApiError):
         self.response_excerpt = response_excerpt
         self.operation_name = operation_name
         self.post_rejected = bool(post_rejected)
+        self.abuse_signal = abuse_signal
+        self.is_no_runtimes = bool(is_no_runtimes)
+        self.http_method = (str(http_method).strip().upper() or None) if http_method else None
+
+
+class PublicApiRateLimitStopError(PublicApiHttpError):
+    """Card #1049 Case 3: HTTP 429 without NO_RUNTIMES and without block wording -> stop run, 0 retries, notify Claude."""
+
+    is_rate_limit_stop: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -973,6 +1000,70 @@ def _extract_error_details_reasons(
     return reasons
 
 
+_HTML_STYLE_SCRIPT_RE = re.compile(r"(?is)<(?:style|script)\b[^>]*>.*?</(?:style|script)\s*>")
+_HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?-->")
+_HTML_TAG_RE = re.compile(r"(?s)<[^>]+>")
+_HTML_WS_RE = re.compile(r"\s+")
+_MAX_LIST_RUNTIMES_PAGES = 50
+
+
+def _extract_visible_text_from_non_json_body(raw_body: str) -> str:
+    """Card #1049 r3 Must-Fix 4: Strip `<style>`, `<script>`, HTML comments & tags from non-JSON bodies."""
+    text = str(raw_body or "")
+    if "<" not in text:
+        return text
+    cleaned = _HTML_STYLE_SCRIPT_RE.sub(" ", text)
+    cleaned = _HTML_COMMENT_RE.sub(" ", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = html.unescape(cleaned)
+    return _HTML_WS_RE.sub(" ", cleaned).strip()
+
+
+def _collect_full_untruncated_error_text(
+    raw_body: str,
+    err_obj: Mapping[str, Any] | None = None,
+    *,
+    parsed_body: Any | None = None,
+) -> str:
+    """Card #1049 r2/r3: Gather FULL untruncated Google error text (decoding JSON `\\uXXXX` escapes incl. `details[].metadata`)."""
+    parts: list[str] = []
+    if raw_body:
+        parts.append(str(raw_body))
+    if parsed_body is not None:
+        try:
+            parts.append(json.dumps(parsed_body, ensure_ascii=False))
+        except Exception:
+            pass
+    if isinstance(err_obj, Mapping):
+        try:
+            parts.append(json.dumps(dict(err_obj), ensure_ascii=False))
+        except Exception:
+            pass
+        for key in ("status", "message", "reason"):
+            val = err_obj.get(key)
+            if val:
+                parts.append(str(val))
+        details = err_obj.get("details")
+        if isinstance(details, list):
+            for item in details:
+                if isinstance(item, Mapping):
+                    for dk in ("reason", "message", "detail", "description", "domain"):
+                        dv = item.get(dk)
+                        if dv:
+                            parts.append(str(dv))
+                elif item:
+                    parts.append(str(item))
+    elif parsed_body is None and raw_body:
+        stripped = str(raw_body).strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                decoded = json.loads(stripped)
+                parts.append(json.dumps(decoded, ensure_ascii=False))
+            except Exception:
+                pass
+    return "\n".join(parts)
+
+
 def parse_runtime_dict(data: Mapping[str, Any]) -> PublicApiRuntime:
     """Parse a `Runtime` JSON object WITHOUT fabricating default L4/variant/shape when fields are missing (F5)."""
     name = str(data.get("name") or "").strip()
@@ -1292,11 +1383,19 @@ class ColabPublicApiClient:
             err_code = None
             err_msg = ""
             err_reasons: list[str] = []
+            parsed_err: Any | None = None
+            parsed_err_obj: Mapping[str, Any] | None = None
+            err_grpc_code: int | None = None
+            is_json_body = False
             try:
                 parsed_err = json.loads(raw_body)
+                is_json_body = True
                 if isinstance(parsed_err, dict):
                     err_obj = parsed_err.get("error")
                     if isinstance(err_obj, dict):
+                        parsed_err_obj = err_obj
+                        if isinstance(err_obj.get("code"), int) and int(err_obj["code"]) in (7, 16):
+                            err_grpc_code = int(err_obj["code"])
                         err_code = (
                             str(err_obj.get("status") or err_obj.get("code") or "").strip() or None
                         )
@@ -1304,26 +1403,100 @@ class ColabPublicApiClient:
                         err_reasons = _extract_error_details_reasons(err_obj, extra_secrets=secrets)
             except Exception:
                 pass
+            # Card #1049 r3 Must-Fix 4 & 6:
+            # - When body is NOT JSON (e.g. Google 502/503 HTML error page with `display:inline-block`),
+            #   strip `<style>`, `<script>`, and HTML tags so ONLY visible plain text is inspected!
+            # - When body IS JSON, pass `parsed_body` so `details[].metadata` `\uXXXX` escapes decode cleanly!
+            visible_body = raw_body if is_json_body else _extract_visible_text_from_non_json_body(raw_body)
+            full_raw_err = _collect_full_untruncated_error_text(
+                visible_body,
+                parsed_err_obj,
+                parsed_body=(parsed_err if is_json_body else None),
+            )
+            raw_block_sig = detect_public_api_block_signal(
+                full_raw_err,
+                status_code=int(resp.status_code),
+                grpc_code=err_grpc_code,
+                http_method=method.upper(),
+                error_reasons=err_reasons,
+            )
+            raw_has_no_runtimes = (
+                raw_block_sig is None
+                and detect_extra_non_no_runtimes_reason(err_reasons) is None
+                and contains_no_runtimes_token(full_raw_err, reasons=err_reasons)
+            )
+            excerpt_source = err_msg or visible_body
+            if (
+                raw_block_sig is not None
+                and isinstance(parsed_err_obj, Mapping)
+                and parsed_err_obj.get("details")
+                and detect_public_api_block_signal(
+                    err_msg,
+                    status_code=int(resp.status_code),
+                    grpc_code=err_grpc_code,
+                    http_method=method.upper(),
+                )
+                is None
+            ):
+                try:
+                    details_txt = json.dumps(parsed_err_obj.get("details"), ensure_ascii=False)
+                    excerpt_source = f"{err_msg} | {details_txt}" if err_msg else details_txt
+                except Exception:
+                    pass
             excerpt = _redact_and_excerpt(
-                err_msg or raw_body,
+                excerpt_source,
                 max_chars=300,
                 from_tail=False,
                 extra_secrets=secrets,
             )
+            reason_tag = f":reason={err_reasons[0]}" if err_reasons else ""
             http_exc = PublicApiHttpError(
                 redact_public_api_secrets(
-                    f"public_api_http_{resp.status_code}:{method} {path}:code={err_code}:{excerpt}",
+                    f"public_api_http_{resp.status_code}:{method} {path}:code={err_code}{reason_tag}:{excerpt}",
                     extra_secrets=secrets,
                 ),
                 status_code=int(resp.status_code),
+                grpc_code=err_grpc_code,
                 error_code=err_code,
                 error_reason=err_reasons[0] if err_reasons else None,
                 error_reasons=err_reasons,
                 response_excerpt=excerpt,
+                abuse_signal=raw_block_sig,
+                is_no_runtimes=raw_has_no_runtimes,
+                http_method=method.upper(),
             )
-            sig = detect_boot_abuse_signal(http_exc)
-            if sig is not None and self._on_abuse_block is not None:
-                self._on_abuse_block(sig, str(http_exc))
+            sig = raw_block_sig or detect_boot_abuse_signal(http_exc)
+            if sig is not None:
+                http_exc.abuse_signal = sig
+                http_exc.is_no_runtimes = False
+                if self._on_abuse_block is not None:
+                    self._on_abuse_block(sig, str(http_exc))
+                raise http_exc
+            if int(resp.status_code) == 429:
+                cls_429 = classify_public_api_429(http_exc)
+                if cls_429 == "rate_limit_stop":
+                    stop_exc = PublicApiRateLimitStopError(
+                        redact_public_api_secrets(
+                            f"STOP:public_api_http_429_rate_limit_no_retry:{method} {path}:"
+                            f"code={err_code}:{excerpt}:notify_claude_no_retry",
+                            extra_secrets=secrets,
+                        ),
+                        status_code=429,
+                        grpc_code=err_grpc_code,
+                        error_code=err_code,
+                        error_reason=err_reasons[0] if err_reasons else None,
+                        error_reasons=err_reasons,
+                        response_excerpt=excerpt,
+                        http_method=method.upper(),
+                    )
+                    print(
+                        f"[ColabAPI] STOP HTTP 429 without NO_RUNTIMES (notify Claude; 0 retries, no global_block): {stop_exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    raise stop_exc
+                if cls_429 == "no_runtimes":
+                    http_exc.is_no_runtimes = True
             raise http_exc
 
         body = _strip_xssi(resp.text or "").strip()
@@ -1372,17 +1545,36 @@ class ColabPublicApiClient:
         return parse_runtime_dict(raw)
 
     def list_runtimes(self) -> list[dict[str, Any]]:
-        """`GET /v1beta/runtimes` -> sanitized runtime list (proxy tokens & URLs stripped)."""
-        raw = self._request_json("GET", "/v1beta/runtimes")
-        runtimes = raw.get("runtimes") or []
-        if not isinstance(runtimes, list):
-            return []
+        """`GET /v1beta/runtimes` -> complete sanitized runtime list following `nextPageToken` (fail-closed on incomplete pagination)."""
         out: list[dict[str, Any]] = []
-        for item in runtimes:
-            if not isinstance(item, Mapping):
-                continue
-            rt = parse_runtime_dict(item)
-            out.append(rt.to_public_dict())
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        pages = 0
+        while True:
+            pages += 1
+            if pages > _MAX_LIST_RUNTIMES_PAGES:
+                raise PublicApiError(
+                    f"public_api_list_runtimes_pagination_limit_exceeded:max_pages={_MAX_LIST_RUNTIMES_PAGES}"
+                )
+            req_params = {"pageToken": page_token} if page_token else None
+            raw = self._request_json("GET", "/v1beta/runtimes", params=req_params)
+            runtimes = raw.get("runtimes")
+            if runtimes is not None and not isinstance(runtimes, list):
+                raise PublicApiError("public_api_list_runtimes_invalid_runtimes_type")
+            for item in (runtimes or ()):
+                if not isinstance(item, Mapping):
+                    continue
+                rt = parse_runtime_dict(item)
+                out.append(rt.to_public_dict())
+            next_tok = str(raw.get("nextPageToken") or raw.get("next_page_token") or "").strip()
+            if not next_tok:
+                break
+            if next_tok in seen_tokens:
+                raise PublicApiError(
+                    f"public_api_list_runtimes_duplicate_page_token:{next_tok[:40]}"
+                )
+            seen_tokens.add(next_tok)
+            page_token = next_tok
         return out
 
     def verify_project_header_zero_cu(self) -> list[dict[str, Any]]:
@@ -1987,8 +2179,36 @@ class ColabPublicApiClient:
                     )
                     if existing is not None:
                         return _verify_rt(existing), True
+                # Card #1049 r2: Inspect FULL UNTRUNCATED LRO error object (including details[].message,
+                # grpc_code=7 PERMISSION_DENIED, and text past char 300) BEFORE truncation or redaction!
+                full_lro_raw = _collect_full_untruncated_error_text(
+                    json.dumps(dict(err), ensure_ascii=False), err
+                )
+                lro_block_sig = detect_public_api_block_signal(
+                    full_lro_raw,
+                    status_code=None,
+                    grpc_code=grpc_code,
+                    error_reasons=reasons,
+                )
+                lro_has_no_runtimes = (
+                    lro_block_sig is None
+                    and detect_extra_non_no_runtimes_reason(reasons) is None
+                    and contains_no_runtimes_token(full_lro_raw, reasons=reasons)
+                )
+                lro_msg = str(err.get("message") or "")
+                lro_excerpt_src = lro_msg
+                if (
+                    lro_block_sig is not None
+                    and err.get("details")
+                    and detect_public_api_block_signal(lro_msg) is None
+                ):
+                    try:
+                        lro_det = json.dumps(err.get("details"), ensure_ascii=False)
+                        lro_excerpt_src = f"{lro_msg} | {lro_det}" if lro_msg else lro_det
+                    except Exception:
+                        pass
                 excerpt = _redact_and_excerpt(
-                    str(err.get("message") or ""),
+                    lro_excerpt_src,
                     max_chars=300,
                     from_tail=False,
                     extra_secrets=secrets,
@@ -2007,10 +2227,15 @@ class ColabPublicApiClient:
                     error_reasons=reasons,
                     response_excerpt=excerpt,
                     operation_name=op_name or None,
+                    abuse_signal=lro_block_sig,
+                    is_no_runtimes=lro_has_no_runtimes,
                 )
-                sig = detect_boot_abuse_signal(lro_exc)
-                if sig is not None and self._on_abuse_block is not None:
-                    self._on_abuse_block(sig, str(lro_exc))
+                sig = lro_block_sig or detect_boot_abuse_signal(lro_exc)
+                if sig is not None:
+                    lro_exc.abuse_signal = sig
+                    lro_exc.is_no_runtimes = False
+                    if self._on_abuse_block is not None:
+                        self._on_abuse_block(sig, str(lro_exc))
                 raise lro_exc
 
             resp_obj = op.get("response")

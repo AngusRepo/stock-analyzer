@@ -449,11 +449,15 @@ def test_f1_resolve_colab_bin_checks_path_and_local_bin_and_preflight(tmp_path: 
 
     receipt = tmp_path / "lock_receipt.json"
     receipt.write_text(json.dumps({"modal_image_id": "im-test"}), encoding="utf-8")
+    lock_file = tmp_path / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text("# test lock\nnumpy==1.26.4\n", encoding="utf-8")
+    lock_sha = hashlib.sha256(lock_file.read_bytes()).hexdigest()
     good_cfg = C3AdapterConfig(
         runs_root=tmp_path / "runs",
         repo_root=tmp_path,
         lock_receipt_path=receipt,
-        lock_sha256="a" * 64,
+        lock_sha256=lock_sha,
         shim_sha256="b" * 64,
         producer_source_sha="1" * 40,
         colab_bin=str(local_colab),
@@ -1427,12 +1431,16 @@ def test_r4_f2_stage_preflight_blocks_empty_missing_and_cross_cohort_and_materia
     fake_colab = tmp_path / "colab"
     fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
     os.chmod(fake_colab, 0o755)
+    lock_file = tmp_path / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text("# test lock\nnumpy==1.26.4\n", encoding="utf-8")
+    lock_sha = hashlib.sha256(lock_file.read_bytes()).hexdigest()
 
     cfg = C3AdapterConfig(
         runs_root=tmp_path / "runs",
         repo_root=tmp_path,
         lock_receipt_path=receipt,
-        lock_sha256="a" * 64,
+        lock_sha256=lock_sha,
         shim_sha256="b" * 64,
         producer_source_sha="1" * 40,
         colab_bin=str(fake_colab),
@@ -1603,11 +1611,16 @@ def _make_adapter_config(tmp_path: Path) -> C3AdapterConfig:
     if not fake_colab.exists():
         fake_colab.write_text("#!/bin/sh\n", encoding="utf-8")
         os.chmod(fake_colab, 0o755)
+    lock_file = tmp_path / "scripts" / "r33_colab" / "env" / "lock" / "modal_lock.txt"
+    if not lock_file.exists():
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_file.write_text("# test lock\nnumpy==1.26.4\n", encoding="utf-8")
+    lock_sha = hashlib.sha256(lock_file.read_bytes()).hexdigest()
     return C3AdapterConfig(
         runs_root=tmp_path / "runs",
         repo_root=tmp_path,
         lock_receipt_path=receipt,
-        lock_sha256="2" * 64,
+        lock_sha256=lock_sha,
         shim_sha256="3" * 64,
         producer_source_sha="1" * 40,
         colab_bin=str(fake_colab),

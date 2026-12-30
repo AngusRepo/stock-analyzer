@@ -15,7 +15,7 @@
 
 import type { MiddlewareHandler } from 'hono'
 import type { Bindings, Variables } from '../types'
-import { assertReadOnlySql } from '../monitoring/readOnlyD1'
+import { assertReadOnlySql } from './readOnlySql'
 import { WORKER_RUNTIME_VERSION, type WorkerVersionMetadata } from './runtimeVersion'
 
 export const WRITE_FREEZE_KV_KEY = 'db:maintenance:write_freeze'

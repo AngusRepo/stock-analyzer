@@ -296,9 +296,37 @@ def test_order_requests_do_not_wait_for_a_slow_kv_read(monkeypatch):
         release.set()
 
 
+def _collect_live_route_paths(app) -> set[str]:
+    """Collect registered HTTP paths across FastAPI 0.121 (flattened APIRoute) and 0.137+ (_IncludedRouter)."""
+    paths: set[str] = set()
+
+    def _walk(routes, prefix: str = "") -> None:
+        for route in routes:
+            # FastAPI >= 0.137 stores app.include_router() entries as _IncludedRouter wrappers.
+            orig_router = getattr(route, "original_router", None)
+            if orig_router is not None:
+                ctx = getattr(route, "include_context", None)
+                sub_prefix = prefix + (getattr(ctx, "prefix", "") or "")
+                _walk(getattr(orig_router, "routes", ()), sub_prefix)
+                continue
+            route_path = getattr(route, "path", "") or ""
+            sub_routes = getattr(route, "routes", None)
+            if sub_routes:
+                _walk(sub_routes, prefix + route_path)
+            elif route_path:
+                paths.add(prefix + route_path)
+
+    _walk(app.routes)
+    return paths
+
+
 def test_order_paths_exist_on_the_live_apps():
-    live = {getattr(r, "path", "") for a in (execution_gateway_app.app, controller_main.app) for r in a.routes}
+    gw_paths = _collect_live_route_paths(execution_gateway_app.app)
+    ctl_paths = _collect_live_route_paths(controller_main.app)
+    live = gw_paths | ctl_paths
     assert write_freeze.WRITE_FREEZE_ORDER_PATHS <= live
+    assert {"/v1/execute", "/v1/shadow/validate"} <= gw_paths
+    assert {"/finlab/execution/live-submit", "/finlab/execution/live-relay", "/finlab/execution/shadow-relay"} <= ctl_paths
 
 
 def test_execution_gateway_reports_write_freeze_only_to_authenticated_callers(monkeypatch):

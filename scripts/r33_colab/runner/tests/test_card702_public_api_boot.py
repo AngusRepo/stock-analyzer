@@ -2826,6 +2826,7 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
     For 403, ALSO records global BLOCKED in `boot_attempts.jsonl` so subsequent boots are refused!
     """
     from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+    from scripts.r33_colab.runner.public_api import PublicApiRateLimitStopError
 
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
@@ -2859,8 +2860,9 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
     assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
     assert exc_info.value.__cause__.status_code == op_status
     assert exc_info.value.__cause__.post_rejected is False
-    # Reconcile/settle: non-403 runs full 5-min window (300s); 403 breaks IMMEDIATELY after 1 lookup (Card #1040 CR r4 Must-Fix 1)!
-    if op_status == 403:
+    # Reconcile/settle: 401/404 run full 5-min window (300s); 403 (CR r4 MF1) AND generic 429
+    # (Card #1040 CR r5 SA Ruling #3) break IMMEDIATELY after 1 lookup (0 settle sleeps)!
+    if op_status in (403, 429):
         assert sum(s for s in clock.sleeps if s == 10.0) == 0.0
         assert len(api_state.get_calls) == 1
     else:
@@ -2880,6 +2882,12 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
         # F1 + Rule 5 interaction: ALSO marks global BLOCKED in shared boot ledger!
         with pytest.raises(BootAbuseBlockedError):
             check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+    elif op_status == 429:
+        # CR r5 SA Ruling #3: generic 429 MUST NOT write global_block; emits rate-limit alert!
+        assert isinstance(exc_info.value.__cause__, PublicApiRateLimitStopError)
+        check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+        assert len([a for a in runner.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+        assert len([a for a in runner.alerts if a.code == "boot_abuse_blocked"]) == 0
 
 
 @pytest.mark.parametrize("get_status", [401, 403, 429])
@@ -2894,6 +2902,7 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     """
     from dataclasses import replace
     from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+    from scripts.r33_colab.runner.public_api import PublicApiRateLimitStopError
 
     clock = FakeClock()
     api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
@@ -2924,10 +2933,10 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
     assert exc_info.value.__cause__.status_code == get_status
     assert exc_info.value.__cause__.post_rejected is False
-    if get_status == 403:
+    if get_status in (403, 429):
         assert sum(s for s in clock.sleeps if s == 10.0) == 0.0
-        # 1 inside `_try_get_same_runtime` + at most 1 in post-boot settle -> stops immediately!
-        assert len(api_state.get_calls) <= 2
+        # 1 inside `_try_get_same_runtime` + 0 in post-boot settle -> stops immediately!
+        assert len(api_state.get_calls) == 1
     else:
         assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
     rt_id = api_state.post_calls[0]["runtimeId"]
@@ -2943,6 +2952,11 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     if get_status == 403:
         with pytest.raises(BootAbuseBlockedError):
             check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+    elif get_status == 429:
+        assert isinstance(exc_info.value.__cause__, PublicApiRateLimitStopError)
+        check_boot_allowed(shared_ledger, now_utc=clock.now() + timedelta(hours=2))
+        assert len([a for a in runner.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+        assert len([a for a in runner.alerts if a.code == "boot_abuse_blocked"]) == 0
 
 
 def test_r2_f1_direct_post_http_408_excluded_from_post_rejected_and_enters_settle(tmp_path: Path) -> None:

@@ -786,6 +786,22 @@ def _is_public_api_capacity_error(exc: BaseException) -> bool:
     return classify_public_api_429(exc) == "no_runtimes"
 
 
+def _is_public_api_generic_429_rate_limit_error(exc: BaseException) -> bool:
+    """Card #1040 CR r5 SA Ruling #3: True iff error is a generic HTTP 429 WITHOUT block/abuse
+    wording and WITHOUT `NO_RUNTIMES` (must stop immediately on attempt 1, emit
+    `public_api_http_429_rate_limit_stop` alert, and NEVER write `global_block`).
+    """
+    if type(exc).__name__ not in ("PublicApiHttpError", "PublicApiRateLimitStopError"):
+        return False
+    if getattr(exc, "status_code", None) != 429:
+        return False
+    if detect_boot_abuse_signal(exc) is not None:
+        return False
+    if _detect_capacity_block_or_abuse_signal(exc) is not None:
+        return False
+    return classify_public_api_429(exc) == "rate_limit_stop"
+
+
 def _is_public_api_capacity_unavailable_error(exc: BaseException) -> bool:
     """Card #1040: True when `POST /v1beta/runtimes` returned HTTP 503 OR an LRO error
     (`status_code is None`) indicating `NO_RUNTIMES` (structured reason OR text-only) or
@@ -7597,9 +7613,14 @@ class R33ColabRunner:
                     saw_get_error = False
                     last_get_err: str | None = None
                     found_rt: Any = None
+                    rate_limit_stop_exc: BaseException | None = (
+                        boot_exc
+                        if abuse_signal is None and _is_public_api_generic_429_rate_limit_error(boot_exc)
+                        else None
+                    )
 
                     boot_exc_already_failed_runtime_get = (
-                        abuse_signal is not None
+                        (abuse_signal is not None or rate_limit_stop_exc is not None)
                         and str(getattr(boot_exc, "http_method", "") or "").upper() == "GET"
                         and f"/runtimes/{runtime_id}" in str(boot_exc)
                     )
@@ -7633,16 +7654,21 @@ class R33ColabRunner:
                                 block_persisted_ok, block_persist_err = self._global_block_outcome_this_run
                             break
                         except Exception as get_exc:
-                            # Non-404 non-abuse error (5xx, timeout, 401/429): NEVER treat as 404; keep waiting!
                             saw_get_error = True
                             last_get_err = _redact_secrets(
                                 f"{type(get_exc).__name__}:{get_exc}",
                                 extra_secrets=self._extra_secrets,
                             )
+                            if abuse_signal is None and _is_public_api_generic_429_rate_limit_error(get_exc):
+                                # CR r5 SA Ruling #3: Generic HTTP 429 without block wording and without
+                                # NO_RUNTIMES MUST stop polling immediately on attempt 1 (NO 5-min wait,
+                                # NO global_block), attempt 1 defensive shutdown, and preserve unconfirmed_vm!
+                                rate_limit_stop_exc = get_exc
+                                break
 
-                        if abuse_signal is not None:
-                            # Boot itself already returned 403/abuse: allow at most 1 lookup to find own runtime,
-                            # then stop immediately instead of polling for 5 minutes.
+                        if abuse_signal is not None or rate_limit_stop_exc is not None:
+                            # Boot itself already returned 403/abuse or generic HTTP 429: allow at most
+                            # 1 lookup to find own runtime, then stop immediately instead of polling 5 min.
                             break
 
                         elapsed_settle = max(0.0, self.monotonic_fn() - settle_start_mono)
@@ -7656,7 +7682,11 @@ class R33ColabRunner:
                             break
 
                     if found_rt is not None:
-                        if isinstance(boot_exc, KeyboardInterrupt) or abuse_signal is not None:
+                        if (
+                            isinstance(boot_exc, KeyboardInterrupt)
+                            or abuse_signal is not None
+                            or rate_limit_stop_exc is not None
+                        ):
                             vstop = self._stop_and_verify_public_api_gone(
                                 session_name,
                                 runtime_id=found_rt.endpoint,
@@ -7682,6 +7712,32 @@ class R33ColabRunner:
                                         },
                                     )
                                     raise BootAbuseBlockedError(msg, abuse_signal=abuse_signal) from boot_exc
+                                if rate_limit_stop_exc is not None:
+                                    rate_msg = _redact_secrets(
+                                        f"STOP:public_api_http_429_rate_limit_no_retry:runtime_id={found_rt.endpoint}"
+                                        f":stopped_verified=True:請通知 Claude（無 NO_RUNTIMES，不重試、不寫 global_block）"
+                                        f":{type(rate_limit_stop_exc).__name__}:{rate_limit_stop_exc}",
+                                        extra_secrets=self._extra_secrets,
+                                    )
+                                    self._emit_alert(
+                                        code="public_api_http_429_rate_limit_stop",
+                                        message=rate_msg,
+                                        session_name=session_name,
+                                        details={
+                                            "runtime_id": found_rt.endpoint,
+                                            "status_code": 429,
+                                            "retried": False,
+                                            "stopped_verified": True,
+                                            "notify": "claude",
+                                        },
+                                    )
+                                    if isinstance(rate_limit_stop_exc, pub.PublicApiRateLimitStopError):
+                                        raise rate_limit_stop_exc
+                                    raise pub.PublicApiRateLimitStopError(
+                                        rate_msg,
+                                        status_code=429,
+                                        http_method=getattr(rate_limit_stop_exc, "http_method", None),
+                                    ) from rate_limit_stop_exc
                                 raise SessionCreationInterruptedError(
                                     _redact_secrets(
                                         f"public_api_boot_interrupted:{session_name}:stopped={found_rt.endpoint}",
@@ -7706,6 +7762,23 @@ class R33ColabRunner:
                                         "ledger_path": str(boot_ledger_path),
                                     },
                                 )
+                            elif rate_limit_stop_exc is not None:
+                                self._emit_alert(
+                                    code="public_api_http_429_rate_limit_stop",
+                                    message=_redact_secrets(
+                                        f"STOP:public_api_http_429_rate_limit_no_retry:runtime_id={found_rt.endpoint}"
+                                        f":stop_unverified={vstop.failure_reason}:請通知 Claude（無 NO_RUNTIMES，不重試、不寫 global_block）",
+                                        extra_secrets=self._extra_secrets,
+                                    ),
+                                    session_name=session_name,
+                                    details={
+                                        "runtime_id": found_rt.endpoint,
+                                        "status_code": 429,
+                                        "retried": False,
+                                        "watchdog_kept_armed": True,
+                                        "notify": "claude",
+                                    },
+                                )
                             self._record_unconfirmed_vm_and_raise(
                                 state=state,
                                 session_name=session_name,
@@ -7714,9 +7787,18 @@ class R33ColabRunner:
                                 reason=(
                                     f"public_api_boot_stop_failed:{vstop.failure_reason}"
                                     + (f":BLOCKED:abuse_signal={abuse_signal}" if abuse_signal else "")
+                                    + (
+                                        f":RATE_LIMIT_429_STOP:{type(rate_limit_stop_exc).__name__}"
+                                        if rate_limit_stop_exc is not None and abuse_signal is None
+                                        else ""
+                                    )
                                 ),
                                 authorized_at=auth_grant.authorized_at,
-                                cause=boot_exc,
+                                cause=(
+                                    rate_limit_stop_exc
+                                    if rate_limit_stop_exc is not None and abuse_signal is None
+                                    else boot_exc
+                                ),
                             )
                         runtime = found_rt
                         recovered_via_get = True
@@ -7764,7 +7846,7 @@ class R33ColabRunner:
                                     block_persisted_ok = False
                                     block_persist_err = p_err
 
-                            if abuse_signal is None:
+                            if abuse_signal is None and rate_limit_stop_exc is None:
                                 try:
                                     # CR r4 Must-Fix 1 + SA Ruling #2: Route through unified 403 gateway
                                     # (NO `_colab_boot_managed_guard()` bypass!).
@@ -7787,6 +7869,11 @@ class R33ColabRunner:
                                         f"{type(list_exc).__name__}:{list_exc}",
                                         extra_secrets=self._extra_secrets,
                                     )
+                                    if _is_public_api_generic_429_rate_limit_error(list_exc):
+                                        # CR r5 SA Ruling #3: Generic HTTP 429 on final `list_runtimes` ->
+                                        # stop immediately, emit rate-limit alert, NO global_block, defensive
+                                        # shutdown + preserve pending_session + armed watchdog + unconfirmed_vm.
+                                        rate_limit_stop_exc = list_exc
                                 else:
                                     for item in listed_runtimes_after_503:
                                         ep = (
@@ -7868,6 +7955,24 @@ class R33ColabRunner:
                                     "ledger_path": str(boot_ledger_path),
                                 },
                             )
+                        elif rate_limit_stop_exc is not None:
+                            self._emit_alert(
+                                code="public_api_http_429_rate_limit_stop",
+                                message=_redact_secrets(
+                                    f"STOP:public_api_http_429_rate_limit_no_retry:runtime_id={runtime_id}"
+                                    f":watchdog_kept_armed=True:請通知 Claude（無 NO_RUNTIMES，不重試、不寫 global_block）"
+                                    f":{type(rate_limit_stop_exc).__name__}:{rate_limit_stop_exc}",
+                                    extra_secrets=self._extra_secrets,
+                                ),
+                                session_name=session_name,
+                                details={
+                                    "runtime_id": runtime_id,
+                                    "status_code": 429,
+                                    "retried": False,
+                                    "watchdog_kept_armed": True,
+                                    "notify": "claude",
+                                },
+                            )
                         append_ledger_event(
                             self.config.run_dir,
                             "public_api_boot_uncertain_settle_exhausted",
@@ -7883,6 +7988,7 @@ class R33ColabRunner:
                                 "defensive_delete_error": defensive_del_err,
                                 "watchdog_kept_armed": True,
                                 "abuse_signal": abuse_signal,
+                                "rate_limit_stop": bool(rate_limit_stop_exc is not None and abuse_signal is None),
                                 "original_error": boot_err_summary,
                             },
                             extra_secrets=self._extra_secrets,
@@ -7894,6 +8000,11 @@ class R33ColabRunner:
                             + (f":list_error={list_after_503_err}" if list_after_503_err else "")
                             + (f":own_runtimes_present={own_in_list_after_503}" if own_in_list_after_503 else "")
                             + (f":BLOCKED:abuse_signal={abuse_signal}" if abuse_signal else "")
+                            + (
+                                f":RATE_LIMIT_429_STOP:{type(rate_limit_stop_exc).__name__}"
+                                if rate_limit_stop_exc is not None and abuse_signal is None
+                                else ""
+                            )
                         )
                         self._record_unconfirmed_vm_and_raise(
                             state=state,
@@ -7902,7 +8013,11 @@ class R33ColabRunner:
                             path=("create_interrupted" if isinstance(boot_exc, KeyboardInterrupt) else "create_error"),
                             reason=unconf_reason,
                             authorized_at=auth_grant.authorized_at,
-                            cause=boot_exc,
+                            cause=(
+                                rate_limit_stop_exc
+                                if rate_limit_stop_exc is not None and abuse_signal is None
+                                else boot_exc
+                            ),
                         )
 
             assert runtime is not None
@@ -8197,8 +8312,9 @@ class R33ColabRunner:
             work_files = self.transport.list_remote(session_name, f"{root_clean}/work")
         except BootAbuseBlockedError:
             raise
-        except Exception:
-            return False, False, False
+        except Exception as ls_exc:
+            # `/work` is created by the unpack script itself: VM answered "no such dir" -> never started.
+            return False, False, bool(getattr(ls_exc, "remote_path_missing", False))
         if "extract.done" in work_files or "stage_unpack_done.json" in work_files:
             download_had_transient_err = False
             for rel, local_name, fname in (

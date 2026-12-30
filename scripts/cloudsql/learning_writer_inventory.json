@@ -4831,7 +4831,7 @@
     },
     {
       "file": "worker/src/lib/strategyNeutralRelabel.ts",
-      "line": 1678,
+      "line": 1858,
       "verb": "UPDATE",
       "table": "strategy_evidence_rebuild_runs_v5",
       "context": "W1",
@@ -4848,7 +4848,7 @@
     },
     {
       "file": "worker/src/lib/strategyNeutralRelabel.ts",
-      "line": 2319,
+      "line": 2520,
       "verb": "UPDATE",
       "table": "strategy_decision_log",
       "context": "W1",
@@ -4865,7 +4865,7 @@
     },
     {
       "file": "worker/src/lib/strategyNeutralRelabel.ts",
-      "line": 2848,
+      "line": 3059,
       "verb": "UPDATE",
       "table": "strategy_decision_log",
       "context": "W1",

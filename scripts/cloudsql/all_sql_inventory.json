@@ -11,17 +11,17 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3360,
-    "total_reads": 2393,
+    "total_statements": 3374,
+    "total_reads": 2407,
     "total_writes": 967,
-    "total_files": 558,
-    "machine_translatable_yes": 2363,
+    "total_files": 559,
+    "machine_translatable_yes": 2377,
     "machine_translatable_no": 997,
     "pg_native_migrated_verified": 84,
     "pg_native_offline_tool_exempt": 1,
     "pg_native_local_sqlite_exempt": 17,
     "pg_native_design_change_required": 1,
-    "pg_native_pending": 3257,
+    "pg_native_pending": 3271,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -30,53 +30,53 @@
     "write_lock_rule_conflicts": [],
     "by_domain": {
       "learning": {
-        "total": 1096,
-        "reads": 800,
+        "total": 1106,
+        "reads": 810,
         "writes": 296,
-        "files": 248,
-        "machine_translatable_yes": 788,
+        "files": 250,
+        "machine_translatable_yes": 798,
         "machine_translatable_no": 308,
-        "reads_translatable_yes": 559,
+        "reads_translatable_yes": 569,
         "writes_translatable_yes": 229,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 1096,
+        "pg_native_pending": 1106,
         "writes_requiring_lock": 54,
         "writes_missing_lock": 3
       },
       "market": {
-        "total": 577,
-        "reads": 471,
+        "total": 579,
+        "reads": 473,
         "writes": 106,
-        "files": 149,
-        "machine_translatable_yes": 389,
+        "files": 151,
+        "machine_translatable_yes": 391,
         "machine_translatable_no": 188,
-        "reads_translatable_yes": 307,
+        "reads_translatable_yes": 309,
         "writes_translatable_yes": 82,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 577,
+        "pg_native_pending": 579,
         "writes_requiring_lock": 14,
         "writes_missing_lock": 0
       },
       "ops": {
-        "total": 735,
-        "reads": 409,
+        "total": 737,
+        "reads": 411,
         "writes": 326,
-        "files": 181,
-        "machine_translatable_yes": 570,
+        "files": 182,
+        "machine_translatable_yes": 572,
         "machine_translatable_no": 165,
-        "reads_translatable_yes": 315,
+        "reads_translatable_yes": 317,
         "writes_translatable_yes": 255,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
         "pg_native_local_sqlite_exempt": 0,
         "pg_native_design_change_required": 0,
-        "pg_native_pending": 735,
+        "pg_native_pending": 737,
         "writes_requiring_lock": 48,
         "writes_missing_lock": 4
       },
@@ -22314,6 +22314,94 @@
       "lock_rationale": "Card #956 956-b3 (CRITICAL cross-batch lock alignment with PR #930 / 954-b2): inserts into learning_retention_releases_v1 after checking prediction_cold_stats_v1 invariants; shares exact 64-bit advisory lock ('learning:decision_log_released_floor', 5s timeout) with strategyLearning.ts (954-b2 PR #930), learningReleasedDateFloor.ts (954-b6), retentionPredictionColdStats.ts (954-b3), and retentionSourceRelease.ts (954-wait), plus deterministic FOR UPDATE on prediction_cold_stats_v1."
     },
     {
+      "statement_key": "learning:read:1ed394984c570f59",
+      "file": "worker/src/lib/retentionHotWindowDrain.ts",
+      "function": "loadPendingStrategyEvidenceRebuildHold",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_decision_log"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:ca490b5fd78c5856",
+      "file": "worker/src/lib/retentionHotWindowDrain.ts",
+      "function": "loadPendingStrategyEvidenceRebuildHold",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_evidence_rebuild_runs_v5"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:0cc96333b8a3081a",
+      "file": "worker/src/lib/retentionHotWindowDrain.ts",
+      "function": "recordRetentionRebuildHoldManualRelease",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_evidence_rebuild_runs_v5"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:904749beb9e147ad",
+      "file": "worker/src/lib/retentionHotWindowDrain.ts",
+      "function": "recordRetentionRebuildHoldManualRelease",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_decision_log"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "learning:read:875b5eccb0a48b1d",
       "file": "worker/src/lib/retentionLearningColdReader.ts",
       "function": "hotIdentities",
@@ -26063,6 +26151,138 @@
       "verb": "SELECT",
       "tables": [
         "strategy_evidence_metric_snapshot_rows_v2"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:47bd5b0e03387b64",
+      "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+      "function": "auditReleasedPendingEvidenceClosure",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_learning_daily_stats"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:89a0ccbf3591171a",
+      "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+      "function": "auditReleasedPendingEvidenceClosure",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_label_matrix_v4"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:e951b9a2b4ee813a",
+      "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+      "function": "auditReleasedPendingEvidenceClosure",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_label_matrix_runs_v4"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:ee6c4022abe2158b",
+      "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+      "function": "auditReleasedPendingEvidenceClosure",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "selection_reference_snapshots_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:f0242a197d43ea3d",
+      "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+      "function": "auditReleasedPendingEvidenceClosure",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_evidence_rebuild_runs_v5"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "learning:read:f6bf32186b47652f",
+      "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+      "function": "auditReleasedPendingEvidenceClosure",
+      "runtime": "worker",
+      "domain": "learning",
+      "domains": [
+        "learning"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "strategy_production_policy_history_v1"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -39280,6 +39500,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "market:read:154813758cc2f1fd",
+      "file": "worker/src/lib/retentionHotWindowDrain.ts",
+      "function": "countHeldRebuildTradingDays",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "market_trading_sessions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "market:read:8f4d635355b4b6c5",
       "file": "worker/src/lib/retentionMarketReader.ts",
       "function": "rowKey",
@@ -40258,6 +40500,28 @@
       "dynamic": true,
       "machine_translatable": "no",
       "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "market:read:21e8e2abf4486d14",
+      "file": "worker/src/lib/strategyNeutralRelabel.ts",
+      "function": "checkNeutralRelabelReleasedFloorGuard",
+      "runtime": "worker",
+      "domain": "market",
+      "domains": [
+        "market"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "market_trading_sessions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
       "lock": null,
@@ -58893,6 +59157,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "ops:read:2ae4d50a7d30e515",
+      "file": "worker/src/lib/retentionHotWindowDrain.ts",
+      "function": "loadVerifiedRetentionRebuildHoldManualReleases",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "run_artifacts"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "ops:read:e249ae39807bb71c",
       "file": "worker/src/lib/retentionLearningColdReader.ts",
       "function": "hotIdentities",
@@ -60529,6 +60815,28 @@
       "statement_key": "ops:read:e79bfd35a5be92e6",
       "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
       "function": "canonicalRunIdsBefore",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "canonical_run_heads"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:fcc94e7b367f84a2",
+      "file": "worker/src/lib/strategyEvidenceReleasedPendingRecovery.ts",
+      "function": "auditReleasedPendingEvidenceClosure",
       "runtime": "worker",
       "domain": "ops",
       "domains": [

@@ -97,9 +97,9 @@
     "paper_isolation_evidence": "All 20 packaged Python files in Dockerfile.execution-gateway inspected; only broker_execution_repository.py executes SQL (3 tables in execution schema). finlab_execution_adapter.py explicitly documents never writing paper-trade lifecycle rows; shadow/live services validate HMAC-signed packets without querying paper DB.",
     "paper_tables_accessed": []
   },
-  "inventory_sha256": "5d5f487322423570db17c69505480f7db37044fe32651abc2d85e29d92d20527",
+  "inventory_sha256": "29c11d65b12992331ff0424a9fa0402976f7ad4d68775765fb53d19b4a1baaa6",
   "inventory_source": "scripts/cloudsql/all_sql_inventory.json",
-  "inventory_statement_count": 3360,
+  "inventory_statement_count": 3374,
   "roles": {
     "sv_controller": {
       "allowed_schemas": [
@@ -5243,7 +5243,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 2
+            "source_file_count": 3
           },
           "strategy_candidate_contexts": {
             "object_type": "table",
@@ -5265,15 +5265,7 @@
             ],
             "source_file_count": 4
           },
-          "strategy_label_matrix_runs_v4": {
-            "object_type": "table",
-            "privileges": [
-              "SELECT"
-            ],
-            "sequence_columns": [],
-            "source_file_count": 3
-          },
-          "strategy_label_matrix_v4": {
+          "strategy_evidence_rebuild_runs_v5": {
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -5281,7 +5273,31 @@
             "sequence_columns": [],
             "source_file_count": 1
           },
+          "strategy_label_matrix_runs_v4": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 4
+          },
+          "strategy_label_matrix_v4": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 2
+          },
           "strategy_learning_daily_stats": {
+            "object_type": "table",
+            "privileges": [
+              "SELECT"
+            ],
+            "sequence_columns": [],
+            "source_file_count": 2
+          },
+          "strategy_production_policy_history_v1": {
             "object_type": "table",
             "privileges": [
               "SELECT"
@@ -5666,7 +5682,7 @@
               "SELECT"
             ],
             "sequence_columns": [],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "data_domain_backfill_cursors": {
             "object_type": "table",
@@ -6266,10 +6282,10 @@
       "status": "active",
       "summary": {
         "identity_sequences": 36,
-        "mapped_inventory_statements": 273,
-        "read_only_objects": 63,
+        "mapped_inventory_statements": 280,
+        "read_only_objects": 65,
         "schema_count": 8,
-        "total_objects": 114,
+        "total_objects": 116,
         "write_tables": 51
       },
       "sv_compat_execute": true
@@ -7947,7 +7963,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 5
+            "source_file_count": 6
           },
           "strategy_label_matrix_runs_v4": {
             "object_type": "table",
@@ -8506,7 +8522,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 14
+            "source_file_count": 15
           },
           "monthly_revenue": {
             "object_type": "table",
@@ -9208,7 +9224,7 @@
             "sequence_columns": [
               "legacy_rowid"
             ],
-            "source_file_count": 20
+            "source_file_count": 21
           },
           "scheduler_execution_tickets_v1": {
             "object_type": "table",
@@ -10826,7 +10842,7 @@
       "status": "active",
       "summary": {
         "identity_sequences": 191,
-        "mapped_inventory_statements": 2087,
+        "mapped_inventory_statements": 2094,
         "read_only_objects": 60,
         "schema_count": 7,
         "total_objects": 280,

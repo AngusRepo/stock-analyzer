@@ -18,6 +18,8 @@ import r33_cutover_switch as tool  # noqa: E402
 from services import r33_switch  # noqa: E402
 from test_r33_switch import _inputs  # noqa: E402
 
+_REAL_VALIDATE_PACKET = r33_switch.validate_packet
+
 
 class Learning:
     def __init__(self, pointer):
@@ -1824,6 +1826,31 @@ def test_prebuild_table_blocks_on_byte_mismatch_and_degraded_config_contract(wor
     assert not out_bm.exists()
 
 
+def test_prebuild_table_blocks_when_cloud_already_stores_different_table(world, monkeypatch, tmp_path):
+    """CR r4 suggestion #4 (gap 1): prebuild-table must fail closed if GCS already holds a different table."""
+    from services import r33_crossfit_serving as serving
+
+    env = _setup_prebuild_world(world, monkeypatch)
+    cloud_table_path = f"r33/monthly_candidates/c_jan/{serving.table_name(serving.HINGE_ESTIMATOR)}"
+    env.blobs[cloud_table_path] = b'{"different_cloud_table": true}'
+
+    out_diff = tmp_path / 'prebuild_cloud_diff'
+    with pytest.raises(RuntimeError, match='stored_serving_table_differs'):
+        tool.prebuild_table(env.make_args(out_diff))
+    assert not out_diff.exists()
+    assert world.writes == []
+
+    # When GCS already holds the exact byte-identical table, prebuild-table succeeds cleanly.
+    del env.blobs[cloud_table_path]
+    out_ref = tmp_path / 'prebuild_ref'
+    tool.prebuild_table(env.make_args(out_ref))
+    exact_bytes = (out_ref / serving.table_name(serving.HINGE_ESTIMATOR)).read_bytes()
+    env.blobs[cloud_table_path] = exact_bytes
+    out_same = tmp_path / 'prebuild_cloud_same'
+    tool.prebuild_table(env.make_args(out_same))
+    assert (out_same / serving.table_name(serving.HINGE_ESTIMATOR)).read_bytes() == exact_bytes
+
+
 @pytest.mark.parametrize('stat_status', ['insufficient_evidence', 'no_floor_lower_bound_positive'])
 def test_prepare_and_activate_allow_acknowledged_statistical_no_evidence_and_seal_into_packet(
         world, monkeypatch, tmp_path, capsys, stat_status):
@@ -1906,9 +1933,10 @@ def test_broken_table_never_bypasses_even_with_allow_no_evidence_checksum_flag(
     assert world.writes == []
 
 
-def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensemble(
-        world, monkeypatch, tmp_path, capsys):
-    """CR r3 required #2: executable post-promotion rollback subcommand (dry-run default + --execute)."""
+def _setup_reverse_cutover_world(world, monkeypatch, tmp_path, *, use_real_clock=False, load_delay_s=0.0):
+    """Put the v4 c1 ensemble live and stage a prior archived v3 `old` ensemble for reverse-cutover tests."""
+    import hashlib
+    import time
     from services import active8_paper_admission, d1_domain_client, r33_calibration_job
     from services import r33_crossfit_serving as serving, worker_config_client
     from services.r33_isotonic_calibration import checksum as cal_checksum
@@ -1930,7 +1958,6 @@ def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensembl
         item['artifact_id'] = f'{m}:old'
     prior_bundle_path = 'r33/monthly_candidates/old/bundle.json'
     prior_bundle_bytes = json.dumps(prior_bundle).encode('utf-8')
-    import hashlib
     prior_bundle_sha = hashlib.sha256(prior_bundle_bytes).hexdigest()
 
     v4_gate = _valid_v4_gate(round_trip_cost=0.005)
@@ -1963,7 +1990,11 @@ def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensembl
         def download_as_text(self): return blobs[self.name].decode('utf-8')
 
     monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=Blob, name='b'))
-    monkeypatch.setattr(tool, '_now', lambda: inp['approved_at'])
+    if use_real_clock:
+        # Keep real tool._now and restore real r33_switch.validate_packet (do NOT stub clock!).
+        monkeypatch.setattr(r33_switch, 'validate_packet', _REAL_VALIDATE_PACKET)
+    else:
+        monkeypatch.setattr(tool, '_now', lambda: inp['approved_at'])
     monkeypatch.setattr(r33_switch, 'check_oof_checks_report', lambda raw, b: inp['oof_checks_report'])
     monkeypatch.setattr(d1_domain_client, 'client_for_domain',
                         lambda domain: types.SimpleNamespace(query=lambda sql, params: [{'plan_id': inp['current_plan_id']}]))
@@ -1974,18 +2005,25 @@ def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensembl
         'model_order': list(prior_table['model_order']),
         'variant': prior_table['variant'],
     }
-    monkeypatch.setattr(serving, 'load_bundle_inputs', lambda b, *, bucket, ops_query: (source, 'oof', 'pool'))
+
+    def fake_load_bundle_inputs(b, *, bucket, ops_query):
+        if load_delay_s > 0:
+            time.sleep(load_delay_s)
+        return source, 'oof', 'pool'
+
+    monkeypatch.setattr(serving, 'load_bundle_inputs', fake_load_bundle_inputs)
     monkeypatch.setattr(r33_calibration_job, 'pool_score_table',
                         lambda oof, pool, *, models, variant: _pool_table(signal=0.01))
 
-    # Update live merged config mock so it reflects whichever trading:config is currently in KV.
     live_base = deepcopy(world.packet['approval']['configuration']['trading_config'])
+
     def live_merged():
         cfg = deepcopy(live_base)
         raw_kv = world.kv['trading:config']
         cfg['l4Distribution'] = deepcopy(raw_kv['l4Distribution'])
         cfg['exit'] = {**cfg.get('exit', {}), **(raw_kv.get('exit') or {})}
         return cfg
+
     monkeypatch.setattr(worker_config_client, 'load_active_trading_config', live_merged)
 
     grant_key = world.packet['writes']['grant']['key']
@@ -1993,34 +2031,49 @@ def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensembl
                         lambda admission, **kw: deepcopy(world.kv[grant_key]
                                                          if admission == world.kv.get(active8_paper_admission.KEY) else None))
 
-    # Mock promote_r33_reinstate to transition pointer + archived row -> production cleanly.
     reinstate_calls = []
+
     def fake_reinstate(pkt, *, learning_client, confirm=True, reason='r33_cutover_reverse'):
         reinstate_calls.append((pkt['ensemble_row']['artifact_id'], confirm, reason))
         world.learning.pointer.update({k: pkt['ensemble_row'][k] for k in r33_switch.IDENTITY_KEYS})
         world.learning.rows[pkt['ensemble_row']['artifact_id']].update(state='production', production_effect=1)
         return {'status': 'ok', 'readback_verified': True, 'decision': 'reinstate_active8_ensemble_atomic_bundle'}
+
     monkeypatch.setattr(r33_switch, 'promote_r33_reinstate', fake_reinstate)
 
     evidence_file = tmp_path / 'rev_evidence.json'
     evidence_file.write_text(json.dumps(inp['source_evidence']))
     wei_file = tmp_path / 'rev_wei.json'
     wei_file.write_text(json.dumps(inp['wei_approval']))
-    rev_out = tmp_path / 'reverse_out'
 
-    rev_args = Namespace(
-        out=rev_out,
-        execute=False,
-        bundle_path=prior_bundle_path,
-        serving_table=None,
-        source_evidence=evidence_file,
-        wei_approval=wei_file,
-        source_reference='SYNTHETIC-REVERSE',
-        business_date=inp['business_date'],
-        effective_signal_date=inp['effective_signal_date'],
-        swing_hard_stop_pct=-0.08,
-        swing_max_hold_sessions=20,
+    def make_args(out_dir, *, execute=False, serving_table=None):
+        return Namespace(
+            out=out_dir,
+            execute=execute,
+            bundle_path=prior_bundle_path,
+            serving_table=serving_table,
+            source_evidence=evidence_file,
+            wei_approval=wei_file,
+            source_reference='SYNTHETIC-REVERSE',
+            business_date=inp['business_date'],
+            effective_signal_date=inp['effective_signal_date'],
+            swing_hard_stop_pct=-0.08,
+            swing_max_hold_sessions=20,
+        )
+
+    return types.SimpleNamespace(
+        inp=inp, blobs=blobs, prior_bundle_path=prior_bundle_path,
+        prior_table=prior_table, prior_table_path=prior_table_path,
+        prior_row=prior_row, reinstate_calls=reinstate_calls, make_args=make_args,
     )
+
+
+def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensemble(
+        world, monkeypatch, tmp_path, capsys):
+    """CR r3 required #2: executable post-promotion rollback subcommand (dry-run default + --execute)."""
+    env = _setup_reverse_cutover_world(world, monkeypatch, tmp_path)
+    rev_out = tmp_path / 'reverse_out'
+    rev_args = env.make_args(rev_out, execute=False)
 
     # 1. Worker blocked -> dry-run exits non-zero with 0 writes.
     world.worker['sha'] = 'stale_worker'
@@ -2038,7 +2091,7 @@ def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensembl
     assert dry['action'] == 'reverse_cutover'
     assert dry['cloud_writes'] == 0
     assert dry['target_cohort_id'] == 'old'
-    assert dry['target_artifact_id'] == prior_row['artifact_id']
+    assert dry['target_artifact_id'] == env.prior_row['artifact_id']
     assert dry['target_serving_table_schema_version'] == 'l4-extreme-vol-admission-v3'
     assert dry['worker_check']['serves_source'] is True
     assert world.writes == []
@@ -2054,8 +2107,8 @@ def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensembl
     assert exec_out['target_cohort_id'] == 'old'
     assert exec_out['target_serving_table_schema_version'] == 'l4-extreme-vol-admission-v3'
     assert world.learning.pointer['cohort_id'] == 'old'
-    assert world.learning.pointer['artifact_id'] == prior_row['artifact_id']
-    assert len(reinstate_calls) == 1 and reinstate_calls[0][1] is True
+    assert world.learning.pointer['artifact_id'] == env.prior_row['artifact_id']
+    assert len(env.reinstate_calls) == 1 and env.reinstate_calls[0][1] is True
     assert (rev_out / 'reverse-cutover-01-receipt.json').is_file()
 
     # 4. Re-running reverse-cutover --execute after completion is idempotent (already_completed=True, 0 new writes).
@@ -2065,6 +2118,100 @@ def test_reverse_cutover_dry_run_default_and_execute_reinstates_prior_v3_ensembl
     rerun = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert rerun['status'] == 'rolled_back' and rerun['already_completed'] is True
     assert len(world.writes) == writes_before
+
+
+def test_reverse_cutover_real_clock_with_slow_bundle_load_passes_dry_run_and_execute(
+        world, monkeypatch, tmp_path, capsys):
+    """CR r4 required #1: real wall-clock test with >1s bundle load (no stubbed _now / validate_packet).
+
+    Regression guard: capturing `now` before loading DB/config/GCS and reusing it after `_now()`
+    fails with `active8_paper_admission_invalid` whenever loading takes >1s in production.
+    """
+    env = _setup_reverse_cutover_world(world, monkeypatch, tmp_path, use_real_clock=True, load_delay_s=1.25)
+    rev_out = tmp_path / 'reverse_real_clock'
+
+    capsys.readouterr()
+    tool.reverse_cutover(env.make_args(rev_out, execute=False))
+    dry = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert dry['mode'] == 'dry_run'
+    assert dry['cloud_writes'] == 0
+    assert (rev_out / 'reverse-packet.json').is_file()
+    assert world.writes == []
+
+    capsys.readouterr()
+    tool.reverse_cutover(Namespace(out=rev_out, execute=True))
+    exec_out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert exec_out['status'] == 'rolled_back'
+    assert exec_out['steps_completed'] == list(r33_switch.STEPS)
+    assert world.learning.pointer['cohort_id'] == 'old'
+    assert world.learning.pointer['artifact_id'] == env.prior_row['artifact_id']
+
+
+def test_reverse_cutover_execute_refuses_without_persisted_reverse_packet(world, monkeypatch, tmp_path):
+    """CR r4 suggestion #1: --execute must fail closed unless reverse-packet.json was persisted by dry-run."""
+    env = _setup_reverse_cutover_world(world, monkeypatch, tmp_path)
+    rev_out = tmp_path / 'reverse_no_packet'
+
+    # Even when all prepare arguments are passed alongside --execute, refuse without reverse-packet.json.
+    with pytest.raises(SystemExit, match='r33_switch:reverse_cutover_execute_requires_prepared_packet:'):
+        tool.reverse_cutover(env.make_args(rev_out, execute=True))
+    assert not rev_out.exists()
+    assert world.writes == []
+    assert world.learning.pointer['cohort_id'] == 'c1'
+
+
+def test_reverse_cutover_checks_deployed_version_packet_version_and_archived_table(
+        world, monkeypatch, tmp_path):
+    """CR r4 suggestion #4 (gaps 2–4): cover deployed-version, packet-version, and archived-table checks."""
+    env = _setup_reverse_cutover_world(world, monkeypatch, tmp_path)
+
+    # Gap 2: deployed-version check (_require_deployed_checkout) rejects mismatched local HEAD.
+    world.head['sha'] = 'unreleased_local_sha'
+    with pytest.raises(SystemExit, match='is not the deployed controller source'):
+        tool.reverse_cutover(env.make_args(tmp_path / 'rev_bad_head', execute=False))
+    assert world.writes == []
+    world.head['sha'] = 's'
+
+    # Gap 4a: archived-table comparison during prepare rejects local --serving-table differing from GCS.
+    tampered_table = tmp_path / 'tampered_prior_table.json'
+    tampered_payload = deepcopy(env.prior_table)
+    tampered_payload['payload_checksum'] = '0' * 64
+    tampered_table.write_text(json.dumps(tampered_payload))
+    out_tampered = tmp_path / 'rev_tampered_local'
+    with pytest.raises(RuntimeError, match='stored_serving_table_differs'):
+        tool.reverse_cutover(env.make_args(out_tampered, execute=False, serving_table=tampered_table))
+    assert not (out_tampered / 'reverse-packet.json').exists()
+    assert world.writes == []
+
+    # Gap 4b: archived-table missing in GCS fails closed during prepare.
+    saved_blob = env.blobs.pop(env.prior_table_path)
+    out_missing = tmp_path / 'rev_missing_blob'
+    with pytest.raises(RuntimeError, match='stored_serving_table_missing:'):
+        tool.reverse_cutover(env.make_args(out_missing, execute=False))
+    assert not (out_missing / 'reverse-packet.json').exists()
+    env.blobs[env.prior_table_path] = saved_blob
+
+    # Prepare a valid reverse-packet.json first to test packet-version and dry-run archived-table checks.
+    rev_out = tmp_path / 'rev_prepared'
+    tool.reverse_cutover(env.make_args(rev_out, execute=False))
+    assert (rev_out / 'reverse-packet.json').is_file()
+
+    # Gap 3: packet-version check rejects when deployed controller SHA changed after reverse-packet prepare.
+    world.deployed['source_sha'] = 'newer_deployed_sha'
+    world.head['sha'] = 'newer_deployed_sha'
+    with pytest.raises(SystemExit, match='deployed controller source changed since reverse-packet prepare'):
+        tool.reverse_cutover(Namespace(out=rev_out, execute=False))
+    with pytest.raises(SystemExit, match='deployed controller source changed since reverse-packet prepare'):
+        tool.reverse_cutover(Namespace(out=rev_out, execute=True))
+    assert world.writes == []
+    world.deployed['source_sha'] = 's'
+    world.head['sha'] = 's'
+
+    # Gap 4c: archived-table comparison during dry-run rejects if GCS archived blob drifted after prepare.
+    env.blobs[env.prior_table_path] = b'{"drifted_archived_table": true}'
+    with pytest.raises(RuntimeError, match='stored_serving_table_differs'):
+        tool.reverse_cutover(Namespace(out=rev_out, execute=False))
+    assert world.writes == []
 
 
 def test_reverse_cutover_exits_nonzero_when_execute_returns_rollback_failed(world, monkeypatch, tmp_path):

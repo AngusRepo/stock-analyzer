@@ -53,6 +53,15 @@ export function extractAlertableExtremeVolReasons(raw: unknown): string[] {
     }
   }
 
+  // Form 3: raw extreme_vol_admission_summary `{ by_status: { blocked_gate_missing: N } }`
+  // (CR r4 suggestion #3: predictions completely lacked extreme_vol_admission gate data)
+  if (payload.by_status && typeof payload.by_status === 'object' && !Array.isArray(payload.by_status)) {
+    const missingCount = (payload.by_status as Record<string, unknown>).blocked_gate_missing
+    if (typeof missingCount === 'number' && Number.isFinite(missingCount) && missingCount > 0) {
+      found.add('blocked_gate_missing')
+    }
+  }
+
   return Array.from(found).sort()
 }
 

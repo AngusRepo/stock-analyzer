@@ -102,6 +102,28 @@ test('extractAlertableExtremeVolReasons excludes normal statistical no-evidence 
     }),
     ['round_trip_cost_changed'],
   )
+  // CR r4 suggestion #3: predictions completely lacking gate data (`by_status.blocked_gate_missing > 0`) must alert.
+  assert.deepEqual(
+    extractAlertableExtremeVolReasons({
+      gates: [],
+      by_status: { blocked_gate_missing: 2 },
+    }),
+    ['blocked_gate_missing'],
+  )
+  assert.deepEqual(
+    extractAlertableExtremeVolReasons({
+      gates: [],
+      by_status: { blocked_gate_missing: 0, admitted: 3 },
+    }),
+    [],
+  )
+  assert.deepEqual(
+    extractAlertableExtremeVolReasons({
+      status: 'invalid',
+      reasons: ['blocked_gate_missing'],
+    }),
+    ['blocked_gate_missing'],
+  )
   const sanitized = extractAlertableExtremeVolReasons({
     status: 'invalid',
     reasons: ['https://secret.example/leak?token=abc'],
@@ -188,6 +210,21 @@ test('pipeline callback alerts once per day on invalid gate, skips statistical n
     rewait()
     assert.equal((await post({ l4_extreme_vol_admission_alert: SCHEMA_INVALID })).status, 200)
     assert.equal(deliveries.length, 1, 'same day and reason alerts once')
+
+    // 5b. CR r4 suggestion #3: blocked_gate_missing (predictions lacked gate data) also alerts once per day.
+    rewait()
+    assert.equal(
+      (await post({ l4_extreme_vol_admission_alert: { gates: [], by_status: { blocked_gate_missing: 2 }, extreme_names: 2 } })).status,
+      200,
+    )
+    assert.equal(deliveries.length, 2)
+    assert.ok(deliveries[1].includes('blocked_gate_missing'))
+    rewait()
+    assert.equal(
+      (await post({ l4_extreme_vol_admission_alert: { status: 'invalid', reasons: ['blocked_gate_missing'], extreme_names: 2 } })).status,
+      200,
+    )
+    assert.equal(deliveries.length, 2, 'blocked_gate_missing deduplicates across compact and raw forms')
 
     // 6. Alert / KV failure never breaks callback acceptance.
     rewait()

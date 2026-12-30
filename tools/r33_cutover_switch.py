@@ -1061,17 +1061,20 @@ def reverse_cutover(args):
     from services.worker_config_client import load_active_trading_config
 
     out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
     packet_path = out / 'reverse-packet.json'
+    if args.execute and not packet_path.exists():
+        raise SystemExit(
+            'r33_switch:reverse_cutover_execute_requires_prepared_packet:' + str(packet_path)
+        )
+    out.mkdir(parents=True, exist_ok=True)
     bucket = _bucket()
-    now = datetime.now(timezone.utc)
 
     prepared_new_packet = False
     if packet_path.exists():
         packet = json.loads(packet_path.read_text())
         if packet.get('rollback') is not True:
             raise SystemExit('r33_switch:reverse_cutover_requires_rollback_packet')
-        r33_switch.validate_packet(packet, now=now, rollback=True)
+        r33_switch.validate_packet(packet, now=datetime.now(timezone.utc), rollback=True)
     else:
         needed = ('bundle_path', 'source_evidence', 'wei_approval', 'source_reference',
                   'business_date', 'effective_signal_date', 'swing_hard_stop_pct', 'swing_max_hold_sessions')
@@ -1172,7 +1175,7 @@ def reverse_cutover(args):
             archive_uri=f'gs://{bucket.name}/{args.bundle_path}',
             serving_sanity=sanity,
             oof_checks_report=oof_checks_report,
-            now=now,
+            now=datetime.now(timezone.utc),
             live_ensemble=live_ensemble,
         )
         if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
@@ -1242,7 +1245,7 @@ def reverse_cutover(args):
     started_at = _now()
     result = r33_switch.execute_reverse_cutover(
         packet,
-        now=now,
+        now=datetime.now(timezone.utc),
         kv_read=_kv_read,
         kv_write=_kv_write,
         load_merged_config=load_active_trading_config,

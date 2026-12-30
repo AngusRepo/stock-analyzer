@@ -854,3 +854,33 @@ def test_extreme_vol_admission_alert_payload_filters_statistical_no_evidence_and
     }))
     assert "l4_extreme_vol_admission_alert" not in cb_suppressed
     assert "extreme_vol_gate=" not in cb_suppressed["summary"]
+
+
+def test_extreme_vol_admission_alert_payload_alerts_on_blocked_gate_missing_without_gates():
+    """CR r4 suggestion #3: when predictions carry no extreme_vol_admission data at all,
+    gates is empty while by_status has blocked_gate_missing -> must still emit an alert."""
+    from graphs import daily_pipeline_v2 as graph
+
+    payload = _extreme_payload()
+    ctx = build_alpha_context({"current_price": 0.0}, {"signal": "HOLD"}, payload, "bull",
+                              liquidity_pool=_pool(payload))
+    rows = [{"alpha_context": ctx.to_dict()}]
+    # Predictions completely omit `extreme_vol_admission` -> gates=[] and by_status={'blocked_gate_missing': 1}.
+    summary = graph.extreme_vol_admission_summary(rows, predictions={"3265": {"signal": "HOLD"}})
+    assert summary["gates"] == []
+    assert summary["by_status"] == {"blocked_gate_missing": 1}
+
+    alert = graph.extreme_vol_admission_alert_payload(summary)
+    assert alert is not None
+    assert alert["status"] == "invalid"
+    assert alert["reasons"] == ["blocked_gate_missing"]
+    assert alert["extreme_names"] == 1
+    assert alert["skipped"] == 1
+    assert alert["gate_count"] == 0
+
+    # Zero count or unrelated by_status does NOT alert.
+    assert graph.extreme_vol_admission_alert_payload({
+        "extreme_names": 1, "skipped": 0,
+        "by_status": {"admitted": 1, "blocked_gate_missing": 0},
+        "gates": [],
+    }) is None

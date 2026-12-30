@@ -3696,21 +3696,29 @@ NON_ALERT_EXTREME_VOL_ADMISSION_REASONS = frozenset({
 
 def extreme_vol_admission_alert_payload(summary: dict | None) -> dict | None:
     """Return a compact operator-alert payload when extreme_vol_admission_summary contains an invalid
-    gate whose reason is NOT a normal statistical no-evidence outcome (Card #1015 CR r3 #3)."""
+    gate whose reason is NOT a normal statistical no-evidence outcome, or when rows were blocked with
+    `blocked_gate_missing` (Card #1015 CR r3 #3 & CR r4 suggestion #3)."""
     if not isinstance(summary, dict):
         return None
     gates = summary.get("gates")
-    if not isinstance(gates, list):
-        return None
     alert_gates = [
-        gate for gate in gates
+        gate for gate in (gates if isinstance(gates, list) else [])
         if isinstance(gate, dict)
         and gate.get("status") == "invalid"
         and str(gate.get("reason") or "").strip() not in NON_ALERT_EXTREME_VOL_ADMISSION_REASONS
     ]
-    if not alert_gates:
+    by_status = summary.get("by_status")
+    blocked_gate_missing_count = 0
+    if isinstance(by_status, dict):
+        raw_missing = by_status.get("blocked_gate_missing")
+        if isinstance(raw_missing, (int, float)) and not isinstance(raw_missing, bool) and raw_missing > 0:
+            blocked_gate_missing_count = int(raw_missing)
+    if not alert_gates and blocked_gate_missing_count <= 0:
         return None
-    reasons = sorted({str(gate.get("reason") or "unknown").strip() or "unknown" for gate in alert_gates})
+    reasons_set = {str(gate.get("reason") or "unknown").strip() or "unknown" for gate in alert_gates}
+    if blocked_gate_missing_count > 0:
+        reasons_set.add("blocked_gate_missing")
+    reasons = sorted(reasons_set)
     checksums = sorted({
         str(gate["calibration_checksum"]).strip()[:16]
         for gate in alert_gates

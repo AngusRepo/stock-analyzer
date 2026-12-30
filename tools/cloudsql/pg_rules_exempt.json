@@ -19,12 +19,6 @@
       "rule": "PG007",
       "statement_key": "exec.legs.apply_event",
       "reason": "ml-controller/services/broker_execution_repository.py::_EXEC_SQL_APPLY_EVENT_LEG binds a guaranteed non-null Python int for $2::bigint and execution.broker_execution_legs.filled_shares is INTEGER NOT NULL DEFAULT 0, so GREATEST(filled_shares, $2::bigint) matches SQLite MAX(filled_shares, ?) identically."
-    },
-    {
-      "rule": "PG010",
-      "file": "scripts/deploy_worker_with_provenance.mjs",
-      "sql_contains": "create index idx_allocator_forecast_active_refs_v1 on ops.artifact_hard_references",
-      "reason": "JS string prefix compared against pg_get_indexdef() output in isValidAllocatorForecastIndexPgDef; it is never executed as DDL."
     }
   ]
 }

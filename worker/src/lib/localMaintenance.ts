@@ -23,9 +23,8 @@ const D1_SAFE_IN_BIND_LIMIT = 90
 //     (shares advisory lock key `core:alert_rules:user:<user_id>` with other.ts from Batch 955-b2)
 //   - market.intraday_minute_bars: localMaintenance.ts, s12RuntimeBars.ts
 //   - market.shareholding: localMaintenance.ts (sole writer)
-//   - market.factor_scores: dead legacy schema-mismatched write in runWeeklyICAudit (tracked in
-//     DESIGN_CHANGE_REQUIRED_STATEMENTS; `market.factor_scores` schema has `(stock_id, date, ...)`
-//     not `(feature, ic_mean, ...)`).
+//   - market.factor_scores: dead legacy schema-mismatched write in runWeeklyICAudit was retired
+//     in Card #1047 (`market.factor_scores` schema has `(stock_id, date, ...)` not `(feature, ic_mean, ...)`).
 export const LOCAL_MAINT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 
 export const O4_TICKET_CLEANUP_ADVISORY_LOCK_PG_SQL =
@@ -276,16 +275,8 @@ export async function runWeeklyICAudit(env: Bindings) {
   if (data.weak_features?.length) {
     await env.KV.put('ml:weak_features', JSON.stringify(data.weak_features), { expirationTtl: 7 * 86400 })
   }
-
-  for (const row of (data.details ?? [])) {
-    const feature = String(row.feature ?? '').trim()
-    if (!feature) continue
-    await databaseForDataDomain(env, 'market').prepare(`
-      INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-    `).bind(feature, row.ic_mean ?? row.ic ?? null, row.ic_std ?? null, row.icir ?? null, row.ic_trend ?? null, row.effective ? 1 : 0)
-      .run().catch(() => {})
-  }
+  // Card #1047: retired dead schema-mismatched `INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ...)`
+  // loop (`market.factor_scores` defines `(stock_id, date, ...)`; previously failed on every D1 call and was swallowed).
 }
 
 export async function runWeeklyDriftCheck(env: Bindings) {

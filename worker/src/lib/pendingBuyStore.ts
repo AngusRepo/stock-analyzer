@@ -3,7 +3,6 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { isMissingColumnError, isMissingTableError } from './d1ErrorClassification'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { PgD1Adapter } from './pgD1Adapter'
 import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import {
   appendPendingBuyExecutionNote,
@@ -243,16 +242,12 @@ function normalizePendingBuyScoreProjections(pendingBuys: PendingBuy[]): Pending
 }
 
 async function hasDebateTurnsColumn(db: D1Database): Promise<boolean> {
-  if (db instanceof PgD1Adapter) return true
   const cached = debateTurnsColumnCache.get(db)
   if (cached != null) return cached
-  try {
-    const { results } = await db.prepare('PRAGMA table_info(pending_buy_items)').all<{ name: string }>()
-    debateTurnsColumnCache.set(db, (results ?? []).some((row) => row.name === 'debate_turns_json'))
-  } catch {
-    debateTurnsColumnCache.set(db, false)
-  }
-  return debateTurnsColumnCache.get(db)!
+  const { results } = await db.prepare('PRAGMA table_info(pending_buy_items)').all<{ name: string }>()
+  const present = hasDebateTurnsColumnInRows(results ?? [])
+  debateTurnsColumnCache.set(db, present)
+  return present
 }
 
 function mapItemRow(row: PendingBuyItemRow): PendingBuy {

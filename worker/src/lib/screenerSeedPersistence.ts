@@ -77,3 +77,43 @@ export function buildScreenerCoreBeforeDailyRecsPgSql(symbolCount: number): stri
     `FROM core.daily_recommendations WHERE date = $1 AND symbol IN (${placeholders})`
   )
 }
+
+/** Card #1047 (cloudsql-migration): PG-native equivalents for sqlite_master / sqlite_sequence pre-write capture. */
+export const SCREENER_CORE_BEFORE_SCHEMA_PG_SQL = `SELECT
+  'CREATE TABLE ' || quote_ident(c.table_name) || ' (' ||
+  string_agg(
+    quote_ident(c.column_name) || ' ' ||
+    CASE
+      WHEN c.column_name = 'id' THEN 'INTEGER PRIMARY KEY AUTOINCREMENT'
+      WHEN c.data_type IN ('bigint', 'integer', 'smallint') THEN 'INTEGER'
+      WHEN c.data_type IN ('double precision', 'real', 'numeric') THEN 'REAL'
+      WHEN c.data_type = 'bytea' THEN 'BLOB'
+      ELSE 'TEXT'
+    END ||
+    CASE WHEN c.column_name <> 'id' AND c.is_nullable = 'NO' THEN ' NOT NULL' ELSE '' END ||
+    CASE
+      WHEN c.column_name <> 'id' AND c.column_default IS NOT NULL AND c.column_default NOT LIKE 'nextval(%' THEN
+        ' DEFAULT ' ||
+        CASE
+          WHEN c.column_default LIKE 'to_char(%statement_timestamp()%' THEN '(datetime(''now''))'
+          ELSE regexp_replace(c.column_default, '::[a-z_ ]+', '', 'g')
+        END
+      ELSE ''
+    END,
+    ', ' ORDER BY c.ordinal_position
+  ) || ', UNIQUE(date, stock_id))' AS sql
+FROM information_schema.columns c
+WHERE c.table_schema = 'core'
+  AND c.table_name = 'daily_recommendations'
+  AND c.column_name <> 'legacy_rowid'
+GROUP BY c.table_name`
+
+export const SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL = `SELECT GREATEST(
+  COALESCE(
+    (SELECT last_value FROM pg_catalog.pg_sequences
+      WHERE schemaname = 'core' AND sequencename = 'daily_recommendations_id_seq'),
+    0
+  ),
+  COALESCE((SELECT MAX(id) FROM core.daily_recommendations), 0)
+)::bigint AS seq`
+

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "statements": {
+    "card1047.pending_buy_store.has_debate_turns_column": "c834f32bd60be6a60b6f0b789a75d1fd9cdded5d61b3ba9f87d697c31f54db7b",
+    "card1047.retention_archive.legacy_table_schema_core": "f954717c555c00d87886e3b4db92f7f4974fd0a777a0a118a45137915b414822",
+    "card1047.retention_archive.legacy_table_schema_execution": "97a52b23dc054088112aa1e0e8cd6937e8f5c6040f50d5024e8f1efdee456b9f",
+    "card1047.retention_archive.legacy_table_schema_market": "bbe9bbd3a8e15c97f986fbdd4132876054e2544f3a6db84039f8734133fdf403",
+    "card1047.retention_archive.legacy_table_schema_ops": "373ec4f70bd93e42132ac222f07aa51607805cca86753b99addef629d6443333",
+    "card1047.retention_archive.legacy_table_schema_paper": "d594af16a3ccd3dde23b5d46eb60481206e7e2ae04ad76d464b8176d686e6001",
+    "card1047.retention_archive.legacy_table_schema_research": "938d9dbbca24d713c99cf17d00cf985a136d47b9293ad28b357dbf9e5235cb9b",
+    "card1047.screener_seed_persistence.daily_recs_schema": "3697c7f5941ce837b296cf72e30f88fca06ba4c6887b9f8e699ff3662d4f2e07",
+    "card1047.screener_seed_persistence.daily_recs_sequence": "969dc6e69da7f614edce6d66e37840022ea0f5ff85bcabe27c038dc74f1258bf"
+  }
+}

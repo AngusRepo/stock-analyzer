@@ -42,6 +42,7 @@ from .heartbeat import MonthlyHeartbeatClient
 from .preflight import load_and_verify_request, run_preflight
 from .prepare import run_prepare
 from .publish import run_publish
+from .release import run_release_reservation
 from .shadow_readback import run_shadow_readback
 from .start import _wait_for_supervisor_lock, build_supervisor_command, run_start
 from .state import (
@@ -183,6 +184,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--cutoff", default=None, help="Optional full-fit knowledge_cutoff_date (YYYY-MM-DD)")
     p_rb.add_argument("--run-id", default=None, help="Optional full-fit run_id")
 
+    p_rel = sub.add_parser(
+        "release-reservation",
+        help="M1-c only: dry-run check by default; --execute manually releases a stuck `reserved` grant (max 1 per grant)",
+    )
+    p_rel.add_argument("--repo-root", type=Path, default=Path.cwd(), help="Pinned git worktree root")
+    p_rel.add_argument("--runs-root", type=Path, required=True, help="Runs root directory")
+    p_rel.add_argument("--secrets-config", type=Path, default=None, help="Optional secrets JSON path")
+    p_rel.add_argument(
+        "--boot-attempts-ledger",
+        type=Path,
+        default=None,
+        help="Explicit boot_attempts.jsonl path (defaults to COLAB_BOOT_LEDGER / shared path)",
+    )
+    p_rel.add_argument(
+        "--consumed-grants-dir",
+        type=Path,
+        default=None,
+        help="Consumed grants dir (fixed in formal mode; override allowed only in shadow)",
+    )
+    p_rel.add_argument("--authorization-file", type=Path, default=None, help="Authorization JSON file")
+    p_rel.add_argument("--grant-id", default=None, help="Reserved grant_id (alternative to --authorization-file)")
+    p_rel.add_argument("--run-key", default=None, help="Optional run_key cross-check")
+    p_rel.add_argument("--target", choices=("formal", "shadow"), default=None, help="Target mode (formal or shadow)")
+    p_rel.add_argument("--reservation-token", default=None, help="Optional expected reservation_token cross-check")
+    p_rel.add_argument("--reason", default="manual_m1c_stuck_reservation_release", help="Operator audit reason")
+    p_rel.add_argument(
+        "--execute",
+        action="store_true",
+        default=False,
+        help="Actually release the stuck reservation after acquiring exclusive lock and verifying all 4 conditions",
+    )
+    p_rel.add_argument("--shadow-prefix", default=None, help=argparse.SUPPRESS)
+
     return parser
 
 
@@ -273,6 +307,46 @@ def main(
                 )
             )
             return 0 if rb.ok else 1
+
+        if args.command == "release-reservation":
+            if getattr(args, "shadow_prefix", None):
+                raise MonthlyDirectError(
+                    "manual_shadow_prefix_forbidden",
+                    "--shadow-prefix is forbidden; upload prefix is derived strictly from frozen target",
+                )
+            boot_ledger = args.boot_attempts_ledger or resolve_default_boot_ledger()
+            explicit_grants_dir = getattr(args, "consumed_grants_dir", None)
+            rel_cfg = MonthlyDirectConfig(
+                repo_root=args.repo_root,
+                runs_root=args.runs_root,
+                secrets_config_path=args.secrets_config or (Path(args.runs_root) / ".unused_secrets.json"),
+                boot_attempts_ledger=boot_ledger,
+                consumed_grants_dir=explicit_grants_dir,
+                consumed_grants_dir_override=explicit_grants_dir,
+            )
+            rel_res = run_release_reservation(
+                rel_cfg,
+                authorization_file=args.authorization_file,
+                grant_id=args.grant_id,
+                run_key=args.run_key,
+                target=args.target,
+                expected_reservation_token=args.reservation_token,
+                execute=bool(args.execute),
+                reason=args.reason,
+            )
+            print(
+                json.dumps(
+                    redact_monthly_structure(
+                        rel_res.to_dict(),
+                        extra_secrets=extra_secrets,
+                        bucket_names=bucket_names,
+                    ),
+                    sort_keys=True,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0 if rel_res.ok else 1
 
         config = _config_from_args(args)
         if getattr(args, "shadow_prefix", None):

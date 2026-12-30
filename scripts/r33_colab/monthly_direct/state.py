@@ -63,7 +63,7 @@ def atomic_write_bytes_0600(path: Path, raw: bytes) -> None:
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
         os.chmod(path, 0o600)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise

@@ -257,10 +257,17 @@ def test_r4_mf1_row1b_heartbeat_persistent_503_releases_grant_and_retry_succeeds
         def __init__(self, b: FakeGcsBucket) -> None:
             super().__init__(b)
             self.hb_attempts = 0
+            self.authorized_hb_attempts = 0
+            self.failed_cleanup_hb_attempts = 0
 
         def write_json(self, path: str, payload: Any) -> None:
             if path.endswith("external_heartbeat.json"):
                 self.hb_attempts += 1
+                stage_val = str((payload or {}).get("stage") or "")
+                if stage_val.endswith("_failed"):
+                    self.failed_cleanup_hb_attempts += 1
+                else:
+                    self.authorized_hb_attempts += 1
                 raise RuntimeError("503 Service Unavailable")
             super().write_json(path, payload)
 
@@ -286,7 +293,9 @@ def test_r4_mf1_row1b_heartbeat_persistent_503_releases_grant_and_retry_succeeds
             supervisor_spawner=lambda *a, **kw: (74112, "s"),
             discord_notifier=FakeDiscord(),
         )
-    assert bad_store.hb_attempts == 3
+    assert bad_store.authorized_hb_attempts == 3
+    assert bad_store.failed_cleanup_hb_attempts == 1
+    assert bad_store.hb_attempts == 4
     assert len(launches) == 0
     assert has_prior_run(run_dir_for(cfg.runs_root, rk)) is False
     assert list(cfg.resolved_consumed_grants_dir.glob("*.json")) == []

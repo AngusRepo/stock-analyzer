@@ -36,6 +36,12 @@ from .publish import (
     PublishVerificationError,
     run_publish,
 )
+from .release import (
+    ReleaseReservationResult,
+    build_release_reservation_command,
+    format_release_reservation_command,
+    run_release_reservation,
+)
 from .shadow_readback import ShadowReadbackResult, run_shadow_readback
 from .start import StartResult, build_supervisor_command, run_start
 from .supervisor import MonthlyDirectSupervisor, SupervisorCycleResult, get_status
@@ -61,12 +67,15 @@ __all__ = [
     "REQUIRED_BOOT_BACKEND",
     "REQUIRED_GPU_TYPE",
     "REQUIRED_PUBLIC_API_MAX_RUNTIME_S",
+    "ReleaseReservationResult",
     "ShadowReadbackResult",
     "StartResult",
     "SupervisorCycleResult",
+    "build_release_reservation_command",
     "build_supervisor_command",
     "compute_monthly_cu_plan",
     "derive_shadow_prefix",
+    "format_release_reservation_command",
     "get_status",
     "load_and_validate_authorization",
     "load_and_verify_request",
@@ -74,6 +83,7 @@ __all__ = [
     "run_preflight",
     "run_prepare",
     "run_publish",
+    "run_release_reservation",
     "run_shadow_readback",
     "run_start",
     "validate_secrets_config_file",

@@ -706,10 +706,26 @@ def run_start(
 
     # Install temporary SIGHUP/SIGTERM/SIGINT handlers so mid-download / mid-start interrupts
     # (including Ctrl-C / KeyboardInterrupt, CR r2 Suggestion 4) are handled cleanly.
+    # SA Ruling #2 / CR r4 Must-Fix 1: Mask SIGHUP/SIGTERM/SIGINT immediately upon receiving
+    # the first signal AND at the very start of cleanup, restoring original handlers in finally:,
+    # so a 2nd SIGHUP arriving 0.5ms later (e.g. zsh terminal close) CANNOT interrupt cleanup!
     installed_signal_handlers: dict[int, Any] = {}
     is_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _ignore_signals_during_cleanup() -> None:
+        if not is_main_thread:
+            return
+        for sig_name in ("SIGHUP", "SIGTERM", "SIGINT"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is not None:
+                try:
+                    signal.signal(sig_num, signal.SIG_IGN)
+                except (OSError, ValueError):
+                    pass
+
     if is_main_thread:
         def _handle_interrupt_signal(signum: int, _frame: Any) -> None:
+            _ignore_signals_during_cleanup()
             raise _StartSignalInterrupt(signum)
 
         for sig_name in ("SIGHUP", "SIGTERM", "SIGINT"):
@@ -759,10 +775,22 @@ def run_start(
 
     try:
         # 8. SA Ruling #2 Phase 1: Atomically reserve grant (`state="reserved"`) via O_EXCL.
-        # Serializes concurrent callers (8-thread race -> 1 winner) while remaining cleanly
-        # releasable if ANY pre-launch step fails before the spawn boundary.
+        # Records reserving process PID + start time + run_id + session_id + grant_created_at/expires_at
+        # in EVERY reservation file; serializes concurrent callers (8-thread race -> 1 winner) while
+        # remaining cleanly releasable if ANY pre-launch step fails before the spawn boundary.
         reserve_now = eff_now_fn().astimezone(timezone.utc)
-        reservation_token = grant_store.reserve_once(auth, reserved_at_utc=reserve_now)
+        planned_session_id = build_c3_session_name(
+            request,
+            auth.to_poller_grant(authorized_at_utc=reserve_now),
+        )
+        exec_run_id = str(request.run_id or request.run_key)
+        reservation_token = grant_store.reserve_once(
+            auth,
+            reserved_at_utc=reserve_now,
+            pid_start_time_fn=pid_start_time_fn,
+            run_id=exec_run_id,
+            session_id=planned_session_id,
+        )
         _emit("grant_reserved")
 
         try:
@@ -860,6 +888,12 @@ def run_start(
             bucket_names=bucket_names,
             extra_secrets=extra_secrets,
         )
+        # CR r4 Suggestion 1: Mark `heartbeat_written = True` BEFORE calling
+        # `write_authorized_heartbeat_and_readback`, so if the GCS write succeeds and readback
+        # hits repeated 503 (or an interrupt arrives mid-readback), cleanup STILL marks the formal
+        # heartbeat `"failed"` instead of leaving it stuck in `oof_authorized`!
+        if auth.target == "formal" or not config.shadow_heartbeat_disabled:
+            heartbeat_written = True
         hb_path, hb_payload = hb_client.write_authorized_heartbeat_and_readback(
             cohort_id=request.cohort_id,
             target=auth.target,
@@ -869,8 +903,8 @@ def run_start(
             shadow_prefix=auth.shadow_prefix,
             detail=f"mode={auth.mode}:grant_id={auth.grant_id}",
         )
-        if hb_path is not None:
-            heartbeat_written = True
+        if hb_path is None:
+            heartbeat_written = False
         _emit("heartbeat_authorized_written_and_verified")
 
         # 13. Prepare session files (job_spec.json, initial status.json with session_id & starting/possibly_started,
@@ -922,8 +956,8 @@ def run_start(
             "discord_last_error": None,
             "sessions": sessions_history,
         }
-        write_monthly_state(rdir, state_doc, now_utc=prep_now)
         state_written_by_us = True
+        write_monthly_state(rdir, state_doc, now_utc=prep_now)
         _emit("state_starting_written")
 
         # 15. SA Ruling #2 Phase 2: Transition grant from `reserved` -> `consumed` on the EXACT step
@@ -1110,6 +1144,9 @@ def run_start(
             status=final_status,
         )
     except (Exception, _StartSignalInterrupt, KeyboardInterrupt) as exc:
+        # Ignore SIGHUP/SIGTERM/SIGINT at the VERY start of rollback/cleanup so a 2nd signal
+        # (e.g. zsh sending 2 SIGHUPs 0.5ms apart on terminal close) CANNOT cut cleanup short!
+        _ignore_signals_during_cleanup()
         safe_err = redact_monthly_text(
             f"{type(exc).__name__}:{exc}",
             extra_secrets=extra_secrets,

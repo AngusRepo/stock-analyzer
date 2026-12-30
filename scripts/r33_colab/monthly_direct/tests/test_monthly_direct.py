@@ -1998,7 +1998,16 @@ def test_cli_has_no_resume_subcommand_and_rejects_manual_shadow_prefix(tmp_path:
     parser = build_parser()
     subparsers_action = next(a for a in parser._actions if getattr(a, "dest", None) == "command")
     choices = set(subparsers_action.choices.keys())
-    assert choices == {"preflight", "prepare", "start", "supervise", "status", "publish", "shadow-readback"}
+    assert choices == {
+        "preflight",
+        "prepare",
+        "start",
+        "supervise",
+        "status",
+        "publish",
+        "shadow-readback",
+        "release-reservation",
+    }
     assert "resume" not in choices
 
     env = _make_base_env(tmp_path)

@@ -13,8 +13,9 @@ Binding rules:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import json
@@ -23,10 +24,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import tempfile
-from typing import Any, Mapping
+import threading
+from typing import Any, Callable, Iterator, Mapping
 
 from scripts.r33_colab.poller.auth_store import AuthorizationGrant, derive_run_key
+from scripts.r33_colab.poller.c3_adapter import _default_pid_alive, default_pid_start_time
 from scripts.r33_colab.poller.poller import ExternalRequest
 from scripts.r33_colab.runner.ledger import GPU_WAIT_MAX_ATTEMPTS
 
@@ -425,54 +429,131 @@ def load_and_validate_authorization(
     )
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    """Fsync a directory fd so atomic renames/creates are durable before proceeding (SA Ruling #4)."""
+    fd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _ignore_termination_signals() -> Iterator[None]:
+    """Temporarily ignore SIGHUP/SIGTERM/SIGINT on the main thread during critical cleanup/rename."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_handlers: dict[int, Any] = {}
+    for sig_name in ("SIGHUP", "SIGTERM", "SIGINT"):
+        sig_num = getattr(signal, sig_name, None)
+        if sig_num is not None:
+            try:
+                prev_handlers[sig_num] = signal.getsignal(sig_num)
+                signal.signal(sig_num, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+    try:
+        yield
+    finally:
+        for sig_num, handler in prev_handlers.items():
+            try:
+                signal.signal(sig_num, handler)
+            except (OSError, ValueError):
+                pass
+
+
 class ConsumedGrantStore:
     """Global atomic O_EXCL two-phase (`reserved` -> `consumed`) grant ledger.
 
     Keyed by (grant_id, content_sha256, grant_tail10, answer_fingerprint):
     - Phase 1 (`reserve_once`): atomically creates all 4 markers via `O_CREAT | O_EXCL` (0600)
-      with `state="reserved"` and a unique `reservation_token`. Blocks concurrent callers.
+      with `state="reserved"`, unique `reservation_token`, reserving process `reserving_pid` +
+      `reserving_pid_started_at`, `run_id`, `session_id`, `grant_created_at`, and `expires_at`.
+      Blocks concurrent callers; cleans up partial files on any `BaseException` (incl. signals).
     - Pre-launch rollback (`release_reservation`): removes ONLY markers matching `reservation_token`
       and `state="reserved"`. NEVER removes `consumed`, unknown, or foreign markers.
-    - Phase 2 (`commit_consumed`): atomically transitions all 4 markers from `reserved` -> `consumed`
-      immediately before spawning the worker process.
+    - Phase 2 (`commit_consumed`): stages ALL 4 temp files first (disk-full / ENOSPC safe: reverts
+      temp files so all 4 markers remain `"reserved"`), atomically renames all 4 to `"consumed"`,
+      and `fsync`s parent directory BEFORE returning to spawn the worker process (SA Ruling #4).
     - Confirmed-not-spawned rollback (`release_confirmed_unstarted_grant`): removes markers ONLY
       when `reservation_token` matches AND caller positively confirmed no worker process was started.
     - Fail-closed rule (SA Ruling #2): any marker in `consumed`, unreadable, corrupt, symlink, or
-      unknown state permanently blocks reuse.
+      unknown state permanently blocks reuse; stuck `"reserved"` grants are NEVER auto-reclaimed
+      during `start` (require manual M1-c `release-reservation`).
     """
 
     def __init__(self, store_dir: Path) -> None:
         self.store_dir = Path(store_dir)
 
-    def _marker_paths(self, auth: MonthlyAuthorization) -> dict[str, Path]:
-        grant_hash = hashlib.sha256(auth.grant_id.encode("utf-8")).hexdigest()
-        answer_fp = auth.answer_fingerprint or compute_answer_fingerprint(auth.answered_at_dt, auth.answer)
+    def marker_paths_from_keys(
+        self,
+        *,
+        grant_id: str,
+        content_sha256: str,
+        grant_tail10: str,
+        answer_fingerprint: str,
+    ) -> dict[str, Path]:
+        grant_hash = hashlib.sha256(str(grant_id).encode("utf-8")).hexdigest()
         return {
             "grant_id": self.store_dir / f"grant_{grant_hash}.json",
-            "content_sha256": self.store_dir / f"content_{auth.content_sha256}.json",
-            "grant_tail10": self.store_dir / f"tail10_{auth.grant_tail10}.json",
-            "answer_fingerprint": self.store_dir / f"answer_{answer_fp}.json",
+            "content_sha256": self.store_dir / f"content_{content_sha256}.json",
+            "grant_tail10": self.store_dir / f"tail10_{grant_tail10}.json",
+            "answer_fingerprint": self.store_dir / f"answer_{answer_fingerprint}.json",
         }
 
+    def _marker_paths(self, auth: MonthlyAuthorization) -> dict[str, Path]:
+        answer_fp = auth.answer_fingerprint or compute_answer_fingerprint(auth.answered_at_dt, auth.answer)
+        return self.marker_paths_from_keys(
+            grant_id=auth.grant_id,
+            content_sha256=auth.content_sha256,
+            grant_tail10=auth.grant_tail10,
+            answer_fingerprint=answer_fp,
+        )
+
     @staticmethod
-    def _atomic_replace_0600(path: Path, payload_bytes: bytes) -> None:
+    def _stage_temp_0600(path: Path, payload_bytes: bytes) -> Path:
         fd, tmp_name = tempfile.mkstemp(
             prefix=".r33_grant_",
             suffix=".tmp",
             dir=str(path.parent),
         )
         tmp_path = Path(tmp_name)
+        fd_closed = False
         try:
             os.fchmod(fd, 0o600)
+            fd_closed = True
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
+            return tmp_path
+        except BaseException:
+            if not fd_closed:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def _atomic_replace_0600(cls, path: Path, payload_bytes: bytes) -> None:
+        tmp_path = cls._stage_temp_0600(path, payload_bytes)
+        try:
             os.replace(tmp_path, path)
             os.chmod(path, 0o600)
-        except Exception:
-            if tmp_path.exists():
+        except BaseException:
+            try:
                 tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             raise
 
     @staticmethod
@@ -493,7 +574,17 @@ class ConsumedGrantStore:
         now_iso: str,
         reservation_token: str | None = None,
         reserved_at: str | None = None,
+        reserving_pid: int | None = None,
+        reserving_pid_started_at: str | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
+        grant_created_at: str | None = None,
+        expires_at: str | None = None,
     ) -> bytes:
+        eff_created_at = grant_created_at or auth.answered_at
+        eff_expires_at = expires_at or (
+            auth.answered_at_dt + timedelta(seconds=DEFAULT_AUTH_MAX_AGE_SECONDS)
+        ).astimezone(timezone.utc).isoformat()
         doc: dict[str, Any] = {
             "state": state,
             "grant_id": auth.grant_id,
@@ -502,13 +593,22 @@ class ConsumedGrantStore:
             "answer_fingerprint": auth.answer_fingerprint or compute_answer_fingerprint(auth.answered_at_dt, auth.answer),
             "request_sha256": auth.request_sha256,
             "run_key": auth.run_key,
+            "run_id": str(run_id or auth.run_key),
             "cohort_id": auth.cohort_id,
             "kind": auth.kind,
             "mode": auth.mode,
             "target": auth.target,
             "recorded_by": auth.recorded_by,
             "authorization_source": auth.authorization_source,
+            "grant_created_at": eff_created_at,
+            "expires_at": eff_expires_at,
         }
+        if session_id is not None and str(session_id).strip():
+            doc["session_id"] = str(session_id).strip()
+        if reserving_pid is not None:
+            doc["reserving_pid"] = int(reserving_pid)
+        if reserving_pid_started_at is not None:
+            doc["reserving_pid_started_at"] = str(reserving_pid_started_at)
         if reservation_token is not None:
             doc["reservation_token"] = reservation_token
         if state == "reserved":
@@ -528,6 +628,7 @@ class ConsumedGrantStore:
         if len(existing) != len(markers):
             return "uncertain"
         states: set[str] = set()
+        tokens: set[str] = set()
         for p in existing:
             doc = self._read_marker_doc(p)
             if doc is None:
@@ -536,11 +637,132 @@ class ConsumedGrantStore:
             if st not in {"reserved", "consumed"}:
                 return "uncertain"
             states.add(st)
+            if st == "reserved":
+                tok = str(doc.get("reservation_token") or "").strip()
+                if not tok:
+                    return "uncertain"
+                tokens.add(tok)
         if states == {"reserved"}:
-            return "reserved"
+            return "reserved" if len(tokens) == 1 else "uncertain"
         if states == {"consumed"}:
             return "consumed"
         return "uncertain"
+
+    def find_stuck_reservation_for_run_key(
+        self,
+        run_key: str,
+        *,
+        grant_id: str | None = None,
+        pid_alive_fn: Callable[[int], bool] = _default_pid_alive,
+        pid_start_time_fn: Callable[[int], str | None] | None = None,
+    ) -> dict[str, Any] | None:
+        """Strictly read-only scan for a `reserved` grant matching `run_key` (or `grant_id`)."""
+        if not self.store_dir.is_dir():
+            return None
+        eff_start_fn = (
+            pid_start_time_fn
+            if pid_start_time_fn is not None
+            else (default_pid_start_time if pid_alive_fn is _default_pid_alive else None)
+        )
+        candidates: list[Path] = []
+        if grant_id and str(grant_id).strip():
+            gh = hashlib.sha256(str(grant_id).strip().encode("utf-8")).hexdigest()
+            gp = self.store_dir / f"grant_{gh}.json"
+            if gp.is_file() and not gp.is_symlink():
+                candidates.append(gp)
+        if not candidates:
+            try:
+                candidates = sorted(self.store_dir.glob("grant_*.json"))
+            except OSError:
+                return None
+
+        matches: list[dict[str, Any]] = []
+        for gpath in candidates:
+            doc = self._read_marker_doc(gpath)
+            if doc is None:
+                continue
+            if str(doc.get("state") or "").strip().lower() != "reserved":
+                continue
+            doc_rk = str(doc.get("run_key") or "").strip()
+            doc_gid = str(doc.get("grant_id") or "").strip()
+            if grant_id and str(grant_id).strip() and doc_gid != str(grant_id).strip():
+                continue
+            if run_key and doc_rk != str(run_key).strip():
+                continue
+            matches.append(doc)
+
+        if not matches:
+            return None
+        # Pick most recently reserved matching entry.
+        matches.sort(key=lambda d: str(d.get("reserved_at") or ""))
+        doc = matches[-1]
+        gid = str(doc.get("grant_id") or "").strip()
+        csha = str(doc.get("content_sha256") or "").strip()
+        t10 = str(doc.get("grant_tail10") or "").strip()
+        afp = str(doc.get("answer_fingerprint") or "").strip()
+        all_four_reserved = False
+        if gid and csha and t10 and afp:
+            mpaths = self.marker_paths_from_keys(
+                grant_id=gid,
+                content_sha256=csha,
+                grant_tail10=t10,
+                answer_fingerprint=afp,
+            )
+            toks: set[str] = set()
+            ok_all = True
+            for mp in mpaths.values():
+                md = self._read_marker_doc(mp)
+                if md is None or str(md.get("state") or "").strip().lower() != "reserved":
+                    ok_all = False
+                    break
+                tok = str(md.get("reservation_token") or "").strip()
+                if not tok:
+                    ok_all = False
+                    break
+                toks.add(tok)
+            all_four_reserved = ok_all and len(toks) == 1
+
+        rpid = doc.get("reserving_pid")
+        rstart = str(doc.get("reserving_pid_started_at") or "").strip() or None
+        pid_alive = False
+        pid_reason = "reserving_pid_missing"
+        if isinstance(rpid, int) and not isinstance(rpid, bool) and rpid > 0:
+            if not pid_alive_fn(rpid):
+                pid_alive = False
+                pid_reason = "reserving_pid_not_alive"
+            elif rstart and eff_start_fn is not None:
+                cur = eff_start_fn(rpid)
+                if not cur:
+                    pid_alive = True
+                    pid_reason = "reserving_pid_start_unverifiable"
+                elif cur == rstart:
+                    pid_alive = True
+                    pid_reason = "reserving_pid_alive"
+                else:
+                    pid_alive = False
+                    pid_reason = "reserving_pid_reused"
+            else:
+                pid_alive = True
+                pid_reason = "reserving_pid_alive_no_start_check"
+
+        return {
+            "grant_id": gid,
+            "run_key": str(doc.get("run_key") or "").strip(),
+            "run_id": str(doc.get("run_id") or doc.get("run_key") or "").strip(),
+            "session_id": str(doc.get("session_id") or "").strip() or None,
+            "cohort_id": str(doc.get("cohort_id") or "").strip() or None,
+            "kind": str(doc.get("kind") or "").strip() or None,
+            "mode": str(doc.get("mode") or "").strip() or None,
+            "target": str(doc.get("target") or "").strip().lower() or None,
+            "reserved_at": doc.get("reserved_at"),
+            "grant_created_at": doc.get("grant_created_at"),
+            "expires_at": doc.get("expires_at"),
+            "reserving_pid": rpid if isinstance(rpid, int) and not isinstance(rpid, bool) else None,
+            "reserving_pid_started_at": rstart,
+            "reserving_pid_alive": pid_alive,
+            "reserving_pid_reason": pid_reason,
+            "all_four_reserved": all_four_reserved,
+        }
 
     def check_not_consumed(self, auth: MonthlyAuthorization) -> None:
         """Read-only check that grant_id, content_sha256, grant_tail10, and answer_fingerprint are unused."""
@@ -552,7 +774,10 @@ class ConsumedGrantStore:
                 if raw_state == "reserved":
                     raise GrantAlreadyConsumedError(
                         f"authorization_grant_already_reserved:{kind}",
-                        f"Authorization grant is currently reserved by an active launch ({kind})",
+                        (
+                            f"Authorization grant is currently reserved ({kind}); "
+                            "never auto-reclaimed — inspect with `status` or manually release via `release-reservation`"
+                        ),
                         details={"collision_key": kind, "grant_id": auth.grant_id, "state": "reserved"},
                     )
                 raise GrantAlreadyConsumedError(
@@ -598,23 +823,37 @@ class ConsumedGrantStore:
                         "consumed_grant_lock_error",
                         f"Failed to create consumed grant marker ({kind}): errno={exc.errno}",
                     ) from None
+                fd_closed = False
                 try:
                     os.fchmod(fd, 0o600)
+                    fd_closed = True
                     with os.fdopen(fd, "wb") as handle:
                         handle.write(payload_bytes)
                         handle.flush()
                         os.fsync(handle.fileno())
-                except Exception:
-                    try:
-                        marker_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                except BaseException:
+                    if not fd_closed:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    with _ignore_termination_signals():
+                        try:
+                            marker_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     raise
                 created.append(marker_path)
-        except Exception:
-            for path in created:
+            _fsync_dir(self.store_dir)
+        except BaseException:
+            with _ignore_termination_signals():
+                for path in created:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 try:
-                    path.unlink(missing_ok=True)
+                    _fsync_dir(self.store_dir)
                 except OSError:
                     pass
             raise
@@ -625,20 +864,37 @@ class ConsumedGrantStore:
         auth: MonthlyAuthorization,
         *,
         reserved_at_utc: datetime | None = None,
+        reserving_pid: int | None = None,
+        reserving_pid_started_at: str | None = None,
+        pid_start_time_fn: Callable[[int], str | None] | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
     ) -> str:
         """Phase 1 (SA Ruling #2): Atomically reserve grant via O_CREAT | O_EXCL (`state='reserved'`).
 
-        Serializes concurrent callers (8-thread race yields at most 1 winner) while allowing
-        clean rollback if pre-launch preparation fails before `commit_consumed`.
+        Generates `reservation_token` BEFORE writing any marker file, records reserving PID +
+        start time + run_id/session_id + grant_created_at/expires_at in EVERY reservation file,
+        and cleans up partial files on any `BaseException` (including signals).
         """
-        now_iso = (reserved_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        # Generate reservation_token BEFORE writing any files!
         token = secrets.token_hex(16)
+        now_iso = (reserved_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        eff_pid = os.getpid() if reserving_pid is None else int(reserving_pid)
+        if reserving_pid_started_at is not None:
+            eff_pid_start: str | None = str(reserving_pid_started_at)
+        else:
+            start_fn = pid_start_time_fn if pid_start_time_fn is not None else default_pid_start_time
+            eff_pid_start = start_fn(eff_pid)
         payload_bytes = self._build_marker_payload(
             auth,
             state="reserved",
             now_iso=now_iso,
             reservation_token=token,
             reserved_at=now_iso,
+            reserving_pid=eff_pid,
+            reserving_pid_started_at=eff_pid_start,
+            run_id=run_id or auth.run_key,
+            session_id=session_id,
         )
         self._create_markers_excl(auth, payload_bytes=payload_bytes)
         return token
@@ -650,7 +906,16 @@ class ConsumedGrantStore:
         reservation_token: str,
         consumed_at_utc: datetime | None = None,
     ) -> dict[str, Path]:
-        """Phase 2 (SA Ruling #2): Atomically transition reserved markers to permanent `state='consumed'`."""
+        """Phase 2 (SA Ruling #2 & #4): Disk-full-safe transition `reserved` -> `consumed` + dir fsync.
+
+        1. Verifies all 4 markers are `reserved` with matching `reservation_token`.
+        2. Stages ALL 4 temp files (write + fsync) BEFORE renaming any marker. If any write/fsync
+           fails (e.g. ENOSPC), unlinks all partial temp files so all 4 markers stay `reserved`.
+        3. Atomically renames all 4 markers (reverts to original `reserved` bytes if an intermediate
+           rename fails).
+        4. `fsync`s each unique parent directory BEFORE returning (so worker spawn never runs before
+           durable commit).
+        """
         if not reservation_token or not str(reservation_token).strip():
             raise AuthorizationValidationError(
                 "grant_reservation_token_missing",
@@ -658,6 +923,13 @@ class ConsumedGrantStore:
             )
         markers = self._marker_paths(auth)
         reserved_at: str | None = None
+        reserving_pid: int | None = None
+        reserving_pid_started_at: str | None = None
+        run_id: str | None = None
+        session_id: str | None = None
+        grant_created_at: str | None = None
+        expires_at: str | None = None
+        original_raw: dict[str, bytes] = {}
         for kind, marker_path in markers.items():
             doc = self._read_marker_doc(marker_path)
             if doc is None:
@@ -677,8 +949,27 @@ class ConsumedGrantStore:
                     f"Authorization grant reservation token mismatch ({kind})",
                     details={"collision_key": kind, "grant_id": auth.grant_id},
                 )
+            try:
+                original_raw[kind] = marker_path.read_bytes()
+            except OSError as exc:
+                raise AuthorizationValidationError(
+                    f"grant_reservation_unreadable:{kind}",
+                    f"Failed to read reserved marker bytes ({kind}): errno={exc.errno}",
+                ) from None
             if reserved_at is None and isinstance(doc.get("reserved_at"), str):
                 reserved_at = doc["reserved_at"]
+            if reserving_pid is None and isinstance(doc.get("reserving_pid"), int) and not isinstance(doc.get("reserving_pid"), bool):
+                reserving_pid = int(doc["reserving_pid"])
+            if reserving_pid_started_at is None and isinstance(doc.get("reserving_pid_started_at"), str):
+                reserving_pid_started_at = doc["reserving_pid_started_at"]
+            if run_id is None and isinstance(doc.get("run_id"), str):
+                run_id = doc["run_id"]
+            if session_id is None and isinstance(doc.get("session_id"), str):
+                session_id = doc["session_id"]
+            if grant_created_at is None and isinstance(doc.get("grant_created_at"), str):
+                grant_created_at = doc["grant_created_at"]
+            if expires_at is None and isinstance(doc.get("expires_at"), str):
+                expires_at = doc["expires_at"]
 
         now_iso = (consumed_at_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
         payload_bytes = self._build_marker_payload(
@@ -687,11 +978,80 @@ class ConsumedGrantStore:
             now_iso=now_iso,
             reservation_token=reservation_token,
             reserved_at=reserved_at,
+            reserving_pid=reserving_pid,
+            reserving_pid_started_at=reserving_pid_started_at,
+            run_id=run_id,
+            session_id=session_id,
+            grant_created_at=grant_created_at,
+            expires_at=expires_at,
         )
-        for kind, marker_path in markers.items():
+
+        # Stage ALL 4 temp files BEFORE renaming ANY target marker (SA Ruling #4 disk-full safety).
+        staged_temps: dict[str, Path] = {}
+        try:
+            for kind, marker_path in markers.items():
+                staged_temps[kind] = self._stage_temp_0600(marker_path, payload_bytes)
+        except Exception as exc:
+            with _ignore_termination_signals():
+                for tmp_p in staged_temps.values():
+                    try:
+                        tmp_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise AuthorizationValidationError(
+                f"grant_commit_consumed_failed:{kind}",
+                f"Failed to stage consumed grant marker ({kind}): {type(exc).__name__}:{exc}",
+                details={"still_reserved": True},
+            ) from None
+        except BaseException:
+            with _ignore_termination_signals():
+                for tmp_p in staged_temps.values():
+                    try:
+                        tmp_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
+
+        # Atomically rename all 4 markers under signal protection, then fsync parent dirs.
+        replaced_kinds: list[str] = []
+        with _ignore_termination_signals():
             try:
-                self._atomic_replace_0600(marker_path, payload_bytes)
+                for kind, marker_path in markers.items():
+                    tmp_p = staged_temps[kind]
+                    os.replace(tmp_p, marker_path)
+                    os.chmod(marker_path, 0o600)
+                    replaced_kinds.append(kind)
+                parent_dirs = {p.parent for p in markers.values()}
+                for pdir in parent_dirs:
+                    _fsync_dir(pdir)
             except Exception as exc:
+                for kind_k, tmp_p in staged_temps.items():
+                    if kind_k not in replaced_kinds:
+                        try:
+                            tmp_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                # Best-effort revert any already-replaced markers back to original `reserved` bytes.
+                for rev_kind in reversed(replaced_kinds):
+                    rev_path = markers[rev_kind]
+                    rev_bytes = original_raw[rev_kind]
+                    try:
+                        self._atomic_replace_0600(rev_path, rev_bytes)
+                    except OSError:
+                        try:
+                            fd_rev = os.open(str(rev_path), os.O_WRONLY | os.O_TRUNC, 0o600)
+                            with os.fdopen(fd_rev, "wb") as rev_h:
+                                rev_h.write(rev_bytes)
+                                rev_h.flush()
+                                os.fsync(rev_h.fileno())
+                            os.chmod(rev_path, 0o600)
+                        except OSError:
+                            pass
+                for pdir in {p.parent for p in markers.values()}:
+                    try:
+                        _fsync_dir(pdir)
+                    except OSError:
+                        pass
                 raise AuthorizationValidationError(
                     f"grant_commit_consumed_failed:{kind}",
                     f"Failed to commit grant marker to consumed ({kind}): {type(exc).__name__}:{exc}",
@@ -722,11 +1082,16 @@ class ConsumedGrantStore:
             docs[kind] = doc
         if not docs:
             return False
-        for marker_path in markers.values():
+        with _ignore_termination_signals():
+            for marker_path in markers.values():
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError:
+                    return False
             try:
-                marker_path.unlink(missing_ok=True)
+                _fsync_dir(self.store_dir)
             except OSError:
-                return False
+                pass
         return True
 
     def release_confirmed_unstarted_grant(
@@ -755,11 +1120,16 @@ class ConsumedGrantStore:
             matched = True
         if not matched:
             return False
-        for marker_path in markers.values():
+        with _ignore_termination_signals():
+            for marker_path in markers.values():
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError:
+                    return False
             try:
-                marker_path.unlink(missing_ok=True)
+                _fsync_dir(self.store_dir)
             except OSError:
-                return False
+                pass
         return True
 
     def consume_once(

@@ -26,9 +26,9 @@ from scripts.r33_colab.poller.c3_adapter import (
     default_pid_start_time,
 )
 from scripts.r33_colab.poller.keychain import read_verified_private_json
-from scripts.r33_colab.poller.poller import DiscordNotifier, ExternalRequest, FileDiscordNotifier
+from scripts.r33_colab.poller.poller import DiscordNotifier, ExternalRequest, FileDiscordNotifier, RunnerStatus
 
-from .auth import parse_strict_tz_iso
+from .auth import ConsumedGrantStore, parse_strict_tz_iso
 from .config import (
     MonthlyDirectConfig,
     MonthlyDirectError,
@@ -315,6 +315,10 @@ class MonthlyDirectSupervisor:
         sleep_fn: Callable[[float], None] = time.sleep,
         bucket_names: Iterable[str] = (),
         extra_secrets: Iterable[str] = (),
+        starting_grace_seconds: float = 5.0,
+        starting_grace_poll_interval_s: float = 0.25,
+        pid_alive_fn: Callable[[int], bool] | None = None,
+        pid_start_time_fn: Callable[[int], str | None] | None = None,
     ) -> None:
         self._config = config
         self._request = request
@@ -328,6 +332,113 @@ class MonthlyDirectSupervisor:
         self._bucket_names = tuple(bucket_names)
         self._extra_secrets = tuple(extra_secrets)
         self._run_dir = run_dir_for(config.runs_root, request.run_key)
+        self._starting_grace_seconds = max(0.0, float(starting_grace_seconds))
+        self._starting_grace_poll_interval_s = max(0.005, float(starting_grace_poll_interval_s))
+        self._pid_alive_fn = pid_alive_fn
+        self._pid_start_time_fn = pid_start_time_fn
+
+    def _effective_pid_checkers(self) -> tuple[Callable[[int], bool], Callable[[int], str | None] | None]:
+        alive_fn = self._pid_alive_fn or getattr(self._adapter, "_pid_alive", None) or _default_pid_alive
+        if self._pid_start_time_fn is not None:
+            start_fn: Callable[[int], str | None] | None = self._pid_start_time_fn
+        else:
+            adapter_start = getattr(self._adapter, "_pid_start_time", None)
+            if callable(adapter_start):
+                start_fn = adapter_start
+            else:
+                start_fn = default_pid_start_time if alive_fn is _default_pid_alive else None
+        return alive_fn, start_fn
+
+    def _session_has_pid_or_terminal(self, session_id: str) -> bool:
+        sess_dir = self._run_dir / "poller_sessions" / session_id
+        pidfile = sess_dir / "worker.pid"
+        if pidfile.is_file():
+            try:
+                pdoc = json.loads(pidfile.read_text(encoding="utf-8"))
+                if isinstance(pdoc, Mapping):
+                    wpid = pdoc.get("pid")
+                    if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
+                        return True
+            except Exception:
+                pass
+        sp = sess_dir / "status.json"
+        if sp.is_file():
+            try:
+                sdoc = json.loads(sp.read_text(encoding="utf-8"))
+                if isinstance(sdoc, Mapping):
+                    wpid = sdoc.get("pid")
+                    if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
+                        return True
+                    st = str(sdoc.get("status") or "").strip().lower()
+                    if st in {"completed", "failed", "interrupted"}:
+                        return True
+            except Exception:
+                pass
+        c3_sp = self._run_dir / "session_state.json"
+        if c3_sp.is_file():
+            try:
+                c3_doc = json.loads(c3_sp.read_text(encoding="utf-8"))
+                if isinstance(c3_doc, Mapping) and c3_doc.get("active_session"):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _persisted_monthly_worker_alive(self, state: Mapping[str, Any]) -> tuple[bool, int | None]:
+        alive_fn, start_fn = self._effective_pid_checkers()
+        wpid = state.get("worker_pid")
+        wstart = str(state.get("worker_pid_started_at") or "").strip() or None
+        alive, _ = _is_same_pid_alive(
+            wpid,
+            wstart,
+            pid_alive_fn=alive_fn,
+            pid_start_time_fn=start_fn,
+        )
+        return alive, (int(wpid) if alive and isinstance(wpid, int) else None)
+
+    def _await_starting_worker_grace(
+        self,
+        session_id: str,
+        state: Mapping[str, Any],
+    ) -> RunnerStatus | None:
+        """CR r4 Suggestion 2: Check persisted PID / wait briefly before concluding `interrupted` during `starting`/`possibly_started`."""
+        is_starting = (
+            str(state.get("phase") or "").strip().lower() == "starting"
+            or bool(state.get("possibly_started"))
+        )
+        if not is_starting:
+            return None
+        if self._session_has_pid_or_terminal(session_id):
+            return None
+
+        waited = 0.0
+        grace_s = self._starting_grace_seconds
+        poll_step = min(self._starting_grace_poll_interval_s, grace_s) if grace_s > 0 else 0.0
+        while grace_s > 0 and waited < grace_s:
+            step = min(poll_step, grace_s - waited)
+            if step <= 0:
+                break
+            self._sleep(step)
+            waited += step
+            if self._session_has_pid_or_terminal(session_id):
+                return None
+
+        # After grace window: if worker.pid/status.json still not written, check latest persisted
+        # worker_pid in monthly_direct_state.json before letting poll_session conclude `interrupted`.
+        latest_state = read_monthly_state(self._run_dir) or state
+        persisted_alive, persisted_pid = self._persisted_monthly_worker_alive(latest_state)
+        if persisted_alive and persisted_pid is not None:
+            return RunnerStatus(
+                session_id=session_id,
+                status="running",
+                detail=f"detached_worker_starting_pid_alive:pid={persisted_pid}",
+                cu_used=(
+                    float(latest_state["cu_used"])
+                    if isinstance(latest_state, Mapping) and latest_state.get("cu_used") is not None
+                    else None
+                ),
+            )
+        return None
 
     def _redact(self, text: str) -> str:
         return redact_monthly_text(
@@ -375,6 +486,10 @@ class MonthlyDirectSupervisor:
                 f"No active_session_id recorded for run_key={self._request.run_key}",
             )
 
+        # CR r4 Suggestion 2: If attaching during `starting` / `possibly_started` before worker.pid
+        # is written, check persisted PID / wait bounded grace window before concluding `interrupted`.
+        grace_status = self._await_starting_worker_grace(session_id, state)
+
         # Record live supervisor PID on every cycle and clear stale running_without_supervisor markers.
         state["supervisor_pid"] = os.getpid()
         state["supervisor_pid_started_at"] = default_pid_start_time(os.getpid())
@@ -383,7 +498,11 @@ class MonthlyDirectSupervisor:
         state.pop("recovery_command", None)
 
         # B7: Strictly reconnect-only via poll_session (NEVER calls start_session!).
-        runner_status = self._adapter.poll_session(session_id, self._request)
+        runner_status = (
+            grace_status
+            if grace_status is not None
+            else self._adapter.poll_session(session_id, self._request)
+        )
 
         # Forward new alerts with monotonic seq deduplication.
         delivered_map = dict(state.get("delivered_alert_seqs") or {})
@@ -619,10 +738,21 @@ def get_status(
     mstate = read_monthly_state(rdir) if rdir.exists() else None
     pstatus = read_prepare_status(rdir) if rdir.exists() else None
 
+    # SA Ruling #3: Strictly read-only inspection of any stuck `"reserved"` grant for this run_key
+    # (works even when killed during prepare/download before target_lock/monthly_direct_state exist!).
+    mstate_grant_id = str(mstate.get("grant_id") or "").strip() if isinstance(mstate, Mapping) else None
+    reservation_info = ConsumedGrantStore(config.resolved_consumed_grants_dir).find_stuck_reservation_for_run_key(
+        run_key,
+        grant_id=mstate_grant_id,
+        pid_alive_fn=pid_alive_fn,
+        pid_start_time_fn=eff_start_fn,
+    )
+
     eff_cohort = (
         str(cohort_id or "").strip()
         or (str(tlock.get("cohort_id") or "").strip() if isinstance(tlock, Mapping) else "")
         or (str(mstate.get("cohort_id") or "").strip() if isinstance(mstate, Mapping) else "")
+        or (str(reservation_info.get("cohort_id") or "").strip() if isinstance(reservation_info, Mapping) else "")
     )
     eff_kind: RequestKind = (
         kind
@@ -634,6 +764,11 @@ def get_status(
         or (
             str(mstate.get("request_kind") or "").strip()  # type: ignore[assignment]
             if isinstance(mstate, Mapping) and mstate.get("request_kind") in {"oof", "full_fit"}
+            else None
+        )
+        or (
+            str(reservation_info.get("kind") or "").strip()  # type: ignore[assignment]
+            if isinstance(reservation_info, Mapping) and reservation_info.get("kind") in {"oof", "full_fit"}
             else "oof"
         )
     )
@@ -773,7 +908,11 @@ def get_status(
         else (
             str(mstate.get("target") or "").strip().lower()
             if isinstance(mstate, Mapping) and mstate.get("target")
-            else "formal"
+            else (
+                str(reservation_info.get("target") or "").strip().lower()
+                if isinstance(reservation_info, Mapping) and reservation_info.get("target")
+                else ("shadow" if eff_cohort.startswith("shadow-") else "formal")
+            )
         )
     )
     eff_req_path = (
@@ -855,6 +994,66 @@ def get_status(
             else ""
         )
         process_errors.append(f"run_failed:{fail_detail}" if fail_detail else "run_failed")
+    elif stage == "interrupted":
+        # CR r4 Suggestion 3: `interrupted` MUST return ok=False and non-zero exit code (just like `failed`).
+        int_detail = (
+            str(mstate.get("last_detail") or "").strip()
+            if isinstance(mstate, Mapping)
+            else ""
+        )
+        process_errors.append(f"run_interrupted:{int_detail}" if int_detail else "run_interrupted")
+
+    # SA Ruling #3: Detect stuck `"reserved"` grant and surface clear reason + copy-pasteable
+    # `release-reservation` commands (both dry-run and `--execute` forms, with `cd <quoted_repo_root> && ...`).
+    stuck_reservation: dict[str, Any] | None = None
+    release_dry_run_cmd: str | None = None
+    release_execute_cmd: str | None = None
+    if isinstance(reservation_info, Mapping) and not worker_alive:
+        res_grant_id = str(reservation_info.get("grant_id") or "").strip()
+        res_pid_alive = bool(reservation_info.get("reserving_pid_alive"))
+        res_pid_reason = str(reservation_info.get("reserving_pid_reason") or "unknown")
+        is_stuck = (not res_pid_alive) or stage in {"failed", "starting"}
+        if res_grant_id and is_stuck and stage != "running_without_supervisor":
+            from .release import format_release_reservation_command
+
+            release_dry_run_cmd = format_release_reservation_command(
+                config,
+                grant_id=res_grant_id,
+                run_key=run_key,
+                target=eff_target if eff_target in {"formal", "shadow"} else "formal",
+                execute=False,
+            )
+            release_execute_cmd = format_release_reservation_command(
+                config,
+                grant_id=res_grant_id,
+                run_key=run_key,
+                target=eff_target if eff_target in {"formal", "shadow"} else "formal",
+                execute=True,
+            )
+            stuck_reason = (
+                f"grant_stuck_reserved:{res_pid_reason}"
+                if not res_pid_alive
+                else f"grant_stuck_reserved:stage={stage}:{res_pid_reason}"
+            )
+            stuck_reservation = {
+                "detected": True,
+                "grant_id": res_grant_id,
+                "run_key": run_key,
+                "run_id": reservation_info.get("run_id"),
+                "session_id": reservation_info.get("session_id"),
+                "reserving_pid": reservation_info.get("reserving_pid"),
+                "reserving_pid_alive": res_pid_alive,
+                "reserving_pid_reason": res_pid_reason,
+                "all_four_reserved": bool(reservation_info.get("all_four_reserved")),
+                "reserved_at": reservation_info.get("reserved_at"),
+                "expires_at": reservation_info.get("expires_at"),
+                "reason": stuck_reason,
+                "dry_run_command": release_dry_run_cmd,
+                "execute_command": release_execute_cmd,
+            }
+            if stage in {"not_started", "prepared", "starting"}:
+                stage = "stuck_reservation"
+            process_errors.append(stuck_reason)
 
     all_errors = list(dict.fromkeys([*discord_errors, *process_errors]))
 
@@ -863,11 +1062,22 @@ def get_status(
         "run_key": run_key,
         "cohort_id": eff_cohort,
         "kind": eff_kind,
-        "target": (tlock.get("target") if isinstance(tlock, Mapping) else (mstate.get("target") if isinstance(mstate, Mapping) else None)),
+        "target": (
+            tlock.get("target")
+            if isinstance(tlock, Mapping)
+            else (
+                mstate.get("target")
+                if isinstance(mstate, Mapping)
+                else (reservation_info.get("target") if isinstance(reservation_info, Mapping) else None)
+            )
+        ),
         "stage": stage,
         "status": stage,
         "status_zh": status_zh,
         "recovery_command": recovery_command,
+        "stuck_reservation": stuck_reservation,
+        "release_reservation_dry_run_command": release_dry_run_cmd,
+        "release_reservation_execute_command": release_execute_cmd,
         "active_session_id": session_id or None,
         "cu_used": cu_used,
         "last_heartbeat_at": mstate.get("last_heartbeat_at") if isinstance(mstate, Mapping) else None,

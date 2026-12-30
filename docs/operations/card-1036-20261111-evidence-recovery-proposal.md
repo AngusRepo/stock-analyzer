@@ -72,6 +72,8 @@ CLI 內部呼叫 `auditReleasedPendingEvidenceClosure`（`worker/src/lib/strateg
 
 #### 2.2.1 D1 套用 SQL（限 2027-01-09 Cloud SQL 切換前、且取得 Wei 明示核准與 2.1 唯讀核對 `ok: true` 後執行）
 
+> **執行時段限制**：人工執行套用與還原時，請避開台灣時間 `01:00–07:00`（夜間重標與熱窗清理時段），並避開 `14:38` 起的盤後策略學習窗口。
+
 M1-c 先依第 3 節固定 19 欄 `SELECT` 留存執行前快照並驗證 `sha256:<hex>` 等於 `rollback_plan.pre_change_row_sha256`，再以 `verify_20261111.json` 產出之 `closure_plan.set` 與 `closure_plan.where.expected_updated_at`（`<pre_change_updated_at>`）執行單列參數化 CAS 更新（**不可手填估算值，必須 100% 取自 `closure_plan.set`**）：
 
 ```sql
@@ -135,6 +137,8 @@ UPDATE strategy_evidence_rebuild_runs_v5
 
 ### 2.4 若於 2027-01-09 Cloud SQL 切換後才執行（PostgreSQL `learning` schema 寫法）
 
+> **執行時段限制**：請同樣避開台灣時間 `01:00–07:00` 與 `14:38` 起的盤後策略學習窗口。
+
 若 Wei 核准並安排在 **2027-01-09 Cloud SQL 正式切換後**（Cloud SQL PostgreSQL 為主庫、D1 learning 停止寫入）才執行本案，操作對象改為 Cloud SQL `learning.strategy_evidence_rebuild_runs_v5`，**不再對 D1 寫入、亦不需跑 `pg_mirror_activate.py mark-dirty`**：
 
 1. **執行前固定 19 欄快照（PostgreSQL）**：
@@ -187,6 +191,8 @@ UPDATE strategy_evidence_rebuild_runs_v5
 ---
 
 ## 3. 還原做法（Rollback Plan）
+
+> **執行時段限制**：執行還原 SQL 時請同樣避開台灣時間 `01:00–07:00` 與 `14:38` 起的盤後策略學習窗口。
 
 1. **執行前快照與 SHA-256 規格（禁止用 `SELECT *`）**：
    - D1 `strategy_evidence_rebuild_runs_v5` 歷經多次 `ALTER TABLE` migration，資料表實體欄位順序與核對程式不同，**不可使用 `SELECT *`**。

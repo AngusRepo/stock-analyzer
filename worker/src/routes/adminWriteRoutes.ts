@@ -1475,10 +1475,25 @@ adminWriteRoutes.post('/api/admin/retention/rebuild-hold/release', async (c) => 
     }, 400)
   }
 
+  if (typeof body.wei_approval_verbatim !== 'string') {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_wei_approval_required',
+      hint: 'wei_approval_verbatim must be a non-empty string containing the target YYYY-MM-DD date.',
+    }, 400)
+  }
+  if (typeof body.signal_date !== 'string') {
+    return c.json({
+      ok: false,
+      error: 'retention_hold_release_invalid_date',
+      hint: 'signal_date must be a YYYY-MM-DD string.',
+    }, 400)
+  }
+
   try {
     const receipt = await recordRetentionRebuildHoldManualRelease(c.env, {
-      signalDate: String(body.signal_date ?? ''),
-      weiApprovalVerbatim: String(body.wei_approval_verbatim ?? ''),
+      signalDate: body.signal_date,
+      weiApprovalVerbatim: body.wei_approval_verbatim,
       actor: 'm1c',
       approvalRef: body.approval_ref == null ? null : String(body.approval_ref),
       reason: body.reason == null ? null : String(body.reason),
@@ -1488,6 +1503,7 @@ adminWriteRoutes.post('/api/admin/retention/rebuild-hold/release', async (c) => 
     const message = error instanceof Error ? error.message : String(error)
     const status = message.startsWith('retention_hold_release_date_already_released:')
       || message.startsWith('retention_hold_release_no_active_hold:')
+      || message.startsWith('retention_hold_release_not_overdue:')
       ? 409
       : message.startsWith('retention_hold_release_m1c_only:')
         ? 403

@@ -1680,21 +1680,21 @@ test('9. SA Decision: M1-c-only manual release entry requires service token + X-
   const { bucket, objects } = createMemoryR2()
   const specs = testSpecs()
   const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
-  seedTradingSessions(marketSql, ['2026-11-11', '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17'])
+  seedTradingSessions(marketSql, ['2026-11-06', '2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17'])
 
-  // Seed 2026-11-09 as already released (< floor 2026-11-10) and 2026-11-11 as stuck failed (>= floor)
+  // Seed 2026-11-06 as already released (< floor 2026-11-09) and 2026-11-09 as stuck failed (>3td before cutoff)
   await seedFullDay({
-    signalDate: '2026-11-09',
+    signalDate: '2026-11-06',
     learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
     labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
   })
-  const day11 = await seedFullDay({
-    signalDate: '2026-11-11',
+  const day09 = await seedFullDay({
+    signalDate: '2026-11-09',
     learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
     labelerMode: 'v4_relabeled', rebuildStatus: 'failed',
   })
   await learningDb.batch([
-    raiseReleasedDateFloorStatement(learningDb, '2026-11-10', { checksum: 'sha256:' + 'f'.repeat(64), rowCount: 6 }),
+    raiseReleasedDateFloorStatement(learningDb, '2026-11-09', { checksum: 'sha256:' + 'f'.repeat(64), rowCount: 6 }),
   ])
 
   const env = {
@@ -1719,7 +1719,7 @@ test('9. SA Decision: M1-c-only manual release entry requires service token + X-
     )
 
   // (a) No auth token -> 401
-  assert.equal((await postRelease({}, { signal_date: '2026-11-11', wei_approval_verbatim: 'Wei 同意放行 2026-11-11' })).status, 401)
+  assert.equal((await postRelease({}, { signal_date: '2026-11-09', wei_approval_verbatim: 'Wei 同意放行 2026-11-09' })).status, 401)
   // (b) Wrong actor (not m1c) -> 403
   const nonM1c = await postRelease(
     {
@@ -1727,7 +1727,7 @@ test('9. SA Decision: M1-c-only manual release entry requires service token + X-
       'X-Actor': 'dashboard-admin',
       [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
     },
-    { signal_date: '2026-11-11', wei_approval_verbatim: 'Wei 同意放行 2026-11-11' },
+    { signal_date: '2026-11-09', wei_approval_verbatim: 'Wei 同意放行 2026-11-09' },
   )
   assert.equal(nonM1c.status, 403)
   assert.equal((await nonM1c.json() as any).error, 'retention_hold_release_m1c_only')
@@ -1739,22 +1739,22 @@ test('9. SA Decision: M1-c-only manual release entry requires service token + X-
       'X-Actor': 'm1c',
       [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
     },
-    { signal_date: '2026-11-11', wei_approval_verbatim: '   ' },
+    { signal_date: '2026-11-09', wei_approval_verbatim: '   ' },
   )
   assert.equal(noApproval.status, 400)
   assert.equal((await noApproval.json() as any).error, 'retention_hold_release_wei_approval_required')
 
-  // (d) Already-released 2026-11-09 (< floor 2026-11-10) -> 409 refused
+  // (d) Already-released 2026-11-06 (< floor 2026-11-09) -> 409 refused
   const alreadyRel = await postRelease(
     {
       Authorization: 'Bearer m1c-service-secret-token',
       'X-Actor': 'm1c',
       [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
     },
-    { signal_date: '2026-11-09', wei_approval_verbatim: 'Wei 同意放行 2026-11-09（測試應被拒）' },
+    { signal_date: '2026-11-06', wei_approval_verbatim: 'Wei 同意放行 2026-11-06（測試應被拒）' },
   )
   assert.equal(alreadyRel.status, 409)
-  assert.match((await alreadyRel.json() as any).error, /^retention_hold_release_date_already_released:2026-11-09/)
+  assert.match((await alreadyRel.json() as any).error, /^retention_hold_release_date_already_released:2026-11-06/)
 
   // (e) Valid M1-c request with Wei verbatim approval -> 200 + immutable R2 & ops.run_artifacts receipt
   const okRes = await postRelease(
@@ -1764,33 +1764,34 @@ test('9. SA Decision: M1-c-only manual release entry requires service token + X-
       [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
     },
     {
-      signal_date: '2026-11-11',
-      wei_approval_verbatim: 'Wei 2026-12-29：2026-11-11 補建已確認放棄，同意手動放行清理熱窗',
+      signal_date: '2026-11-09',
+      wei_approval_verbatim: 'Wei 2026-12-30：2026-11-09 補建已確認放棄，同意手動放行清理熱窗',
       approval_ref: 'AngusRepo/stockvision-board#1036',
     },
   )
   assert.equal(okRes.status, 200)
   const okJson = await okRes.json() as any
   assert.equal(okJson.ok, true)
-  assert.equal(okJson.receipt.signal_date, '2026-11-11')
+  assert.equal(okJson.receipt.signal_date, '2026-11-09')
   assert.equal(okJson.receipt.actor, 'm1c')
   assert.equal(okJson.receipt.ledger_status, 'failed')
+  assert.ok(typeof okJson.receipt.expires_at === 'string' && okJson.receipt.expires_at.length > 0)
   assert.match(okJson.receipt.wei_approval_sha256, /^sha256:[a-f0-9]{64}$/)
 
   // Tamper R2 receipt -> fail-closed (hold stays active!)
   const receiptKey = okJson.receipt.r2_key as string
   const origReceiptBody = objects.get(receiptKey)!
-  objects.set(receiptKey, origReceiptBody.replace('2026-11-11', '2026-11-19'))
-  const holdWhenTampered = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-14', {
+  objects.set(receiptKey, origReceiptBody.replace('2026-11-09', '2026-11-19'))
+  const holdWhenTampered = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-15', {
     opsDb,
     artifacts: bucket,
   })
-  assert.equal(holdWhenTampered.holdDate, '2026-11-11', 'tampered manual release receipt must NOT release hold')
+  assert.equal(holdWhenTampered.holdDate, '2026-11-09', 'tampered manual release receipt must NOT release hold')
   objects.set(receiptKey, origReceiptBody)
 
-  // With intact verified receipt -> drain honors manual release and drains 2026-11-11!
+  // With intact verified receipt -> drain honors manual release and drains 2026-11-09!
   const drained = await runRetentionHotWindowDrain(env, {
-    businessDate: '2026-12-29', // cutoff = 2026-11-14
+    businessDate: '2026-12-30', // cutoff = 2026-11-15
     policyIds: ['learning_lineage_v1'],
     datasetIds: ['strategy_decision_log'],
     limitPerDataset: 250,
@@ -1798,13 +1799,14 @@ test('9. SA Decision: M1-c-only manual release entry requires service token + X-
     confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
   })
   assert.equal(drained.status, 'success')
-  assert.equal(day11.expectedCells > 0, true)
+  assert.equal(day09.expectedCells > 0, true)
   assert.equal(
-    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-11'`).get() as any).n,
+    (learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-09'`).get() as any).n,
     0,
-    '2026-11-11 should drain once M1-c manual release receipt with Wei approval is verified',
+    '2026-11-09 should drain once M1-c manual release receipt with Wei approval is verified',
   )
-  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-14')
+  assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-15')
+  assert.ok(summarizeRetentionHotWindowDrain(drained).includes('manual_release=2026-11-09'))
 
   learningSql.close()
   opsSql.close()
@@ -2573,6 +2575,166 @@ test('16. CR r2 SA Decision #2: overdue hold drains earlier eligible rows across
     assert.ok(afterRelease.policy_attempts > 1)
     assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date IN ('2026-11-09','2026-11-10')`).get() as any).n, 0)
     assert.equal(await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET), '2026-11-13')
+  } finally {
+    globalThis.fetch = origFetch
+    learningSql.close()
+    opsSql.close()
+    coreSql.close()
+    marketSql.close()
+  }
+})
+
+test('17. CR r3 F6: manual release enforces active overdue hold list, string approval with matching date, 24h expiry, status-change invalidation, summary & alert', async () => {
+  const learningSql = loadMigratedSqlite(LEARNING_MIGRATIONS)
+  const opsSql = loadMigratedSqlite(OPS_MIGRATIONS)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec(CORE_SCHEMA)
+  const marketSql = new DatabaseSync(':memory:')
+  marketSql.exec(MARKET_SCHEMA)
+  enableDecisionLogRetentionGate(opsSql)
+
+  const learningDb = createD1FromSqlite(learningSql)
+  const opsDb = createD1FromSqlite(opsSql)
+  const marketDb = createD1FromSqlite(marketSql)
+  const { bucket } = createMemoryR2()
+  const specs = testSpecs()
+  const { strategyWeights, policyState, policyChecksum } = await seedPolicyAndRegistry(learningSql, specs, '2026-11-01')
+  seedTradingSessions(marketSql, [
+    '2026-11-05', '2026-11-06', '2026-11-09', '2026-11-10', '2026-11-11',
+    '2026-11-12', '2026-11-13', '2026-11-16', '2026-11-17', '2026-12-20',
+  ])
+
+  // Seed 2026-11-09 (failed, >3td overdue before 2026-11-15 cutoff),
+  // 2026-11-13 (failed, only 1td before 2026-11-15 -> NOT overdue!),
+  // and 2026-12-20 (missing_ledger, AFTER 2026-11-15 cutoff -> NOT eligible!).
+  const day09 = await seedFullDay({
+    signalDate: '2026-11-09',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'failed',
+  })
+  await seedFullDay({
+    signalDate: '2026-11-13',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'failed',
+  })
+  await seedFullDay({
+    signalDate: '2026-12-20',
+    learningSql, opsSql, coreSql, r2Bucket: bucket, specs, strategyWeights, policyState, policyChecksum,
+    labelerMode: 'v4_relabeled', rebuildStatus: 'pending',
+  })
+  learningSql.prepare(`DELETE FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date='2026-12-20'`).run()
+
+  const alertPayloads: string[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    alertPayloads.push(String(init?.body ?? ''))
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }) as typeof fetch
+
+  const kvStore = new Map<string, string>()
+  const fakeKv = {
+    get: async (k: string) => kvStore.get(k) ?? null,
+    put: async (k: string, v: string) => { kvStore.set(k, v) },
+  }
+  const env = {
+    DB: createD1FromSqlite(coreSql),
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MARKET_DB: marketDb,
+    ARTIFACTS: bucket,
+    KV: fakeKv,
+    DISCORD_WEBHOOK_URL: 'https://discord.example.test/webhook',
+    STOCKVISION_AUTH_TOKEN: 'm1c-service-secret-token',
+    JWT_SECRET: 'jwt-secret-for-test',
+    MULTI_D1_ACTIVE_DOMAINS: 'core,market,learning,ops',
+  } as unknown as Bindings
+
+  const m1cHeaders = {
+    Authorization: 'Bearer m1c-service-secret-token',
+    'X-Actor': 'm1c',
+    [RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER]: 'true',
+  }
+  const postRelease = (body: Record<string, unknown>) =>
+    adminWriteRoutes.fetch(
+      new Request('http://localhost/api/admin/retention/rebuild-hold/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...m1cHeaders },
+        body: JSON.stringify(body),
+      }),
+      env,
+    )
+
+  try {
+    // Repro #3: non-string wei_approval_verbatim ({}, number, array, null) -> 400 refused!
+    for (const badVerbatim of [{}, 1234567890, ['2026-11-09'], null]) {
+      const res = await postRelease({ signal_date: '2026-11-09', wei_approval_verbatim: badVerbatim })
+      assert.equal(res.status, 400, `expected 400 for non-string verbatim ${JSON.stringify(badVerbatim)}`)
+      assert.equal((await res.json() as any).error, 'retention_hold_release_wei_approval_required')
+    }
+
+    // Repro #1a: date mismatch between approval text and signal_date -> 400 refused!
+    const mismatchDate = await postRelease({
+      signal_date: '2026-11-09',
+      wei_approval_verbatim: 'Wei 同意放行 2026-11-05 熱窗清理',
+    })
+    assert.equal(mismatchDate.status, 400)
+    assert.match((await mismatchDate.json() as any).error, /^retention_hold_release_approval_date_mismatch:2026-11-09/)
+
+    // Repro #1b: recent date NOT before today's drain cutoff -> 409 refused!
+    const recentDate = await postRelease({
+      signal_date: '2026-12-20',
+      wei_approval_verbatim: 'Wei 同意放行 2026-12-20 熱窗清理',
+    })
+    assert.equal(recentDate.status, 409)
+    assert.match((await recentDate.json() as any).error, /not_before_cutoff/)
+
+    // Repro #1c: held date with <= 3 trading days (not overdue) -> 409 refused!
+    const notOverdue = await postRelease({
+      signal_date: '2026-11-13',
+      wei_approval_verbatim: 'Wei 同意放行 2026-11-13 熱窗清理',
+    })
+    assert.equal(notOverdue.status, 409)
+    assert.match((await notOverdue.json() as any).error, /^retention_hold_release_not_overdue:2026-11-13/)
+
+    // Valid release for overdue 2026-11-09 -> 200
+    const okRes = await postRelease({
+      signal_date: '2026-11-09',
+      wei_approval_verbatim: 'Wei 2026-12-30 確認同意手動放行 2026-11-09 補建卡住清理',
+    })
+    assert.equal(okRes.status, 200)
+
+    // Repro #2a: receipt expired after >24h -> IGNORED (hold stays active!)
+    const expiredHold = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-15', {
+      opsDb,
+      artifacts: bucket,
+      nowIso: new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString(),
+    })
+    assert.equal(expiredHold.holdDate, '2026-11-09', 'receipt older than 24h must NOT release hold')
+
+    // Repro #2b: status transitions failed -> success -> pending -> old receipt invalidated!
+    learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='pending' WHERE signal_date='2026-11-09'`).run()
+    const statusChangedHold = await loadPendingStrategyEvidenceRebuildHold(learningDb, '2026-11-15', {
+      opsDb,
+      artifacts: bucket,
+    })
+    assert.equal(statusChangedHold.holdDate, '2026-11-09', 'status change failed->pending must invalidate old receipt')
+
+    // Normal valid release still works when status stays 'failed' even if updated_at advances from daily retries!
+    learningSql.prepare(`UPDATE strategy_evidence_rebuild_runs_v5 SET status='failed', updated_at='2026-12-30 03:00:00' WHERE signal_date='2026-11-09'`).run()
+    const drainRes = await runRetentionHotWindowDrain(env, {
+      businessDate: '2026-12-30',
+      policyIds: ['learning_lineage_v1'],
+      datasetIds: ['strategy_decision_log'],
+      limitPerDataset: 250,
+      maxRounds: 5,
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(day09.expectedCells > 0, true)
+    assert.equal((learningSql.prepare(`SELECT COUNT(*) n FROM strategy_decision_log WHERE date='2026-11-09'`).get() as any).n, 0)
+    assert.ok(drainRes.manually_released_rebuilds.some((item) => item.signal_date === '2026-11-09'))
+    const summaryText = summarizeRetentionHotWindowDrain(drainRes)
+    assert.ok(summaryText.includes('manual_release=2026-11-09'), `expected summary to include manual_release=2026-11-09, got: ${summaryText}`)
+    assert.ok(alertPayloads.some((p) => p.includes('Manual Release Honored') && p.includes('2026-11-09')), 'operator alert must fire when manual release is honored')
   } finally {
     globalThis.fetch = origFetch
     learningSql.close()

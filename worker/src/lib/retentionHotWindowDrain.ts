@@ -187,6 +187,8 @@ export const RETENTION_REBUILD_HOLD_MANUAL_RELEASE_SCHEMA_VERSION =
 export const RETENTION_REBUILD_HOLD_MANUAL_RELEASE_CONFIRM_HEADER =
   'X-Confirm-Retention-Hold-Release' as const
 export const RETENTION_REBUILD_HOLD_MIN_APPROVAL_CHARS = 8
+/** Board #1036 CR r3 SA Decision (F6): manual release receipt expires after 24 hours. */
+export const RETENTION_REBUILD_HOLD_MANUAL_RELEASE_TTL_MS = 24 * 60 * 60 * 1000
 
 export type HeldRebuildEntry = {
   signal_date: string
@@ -202,7 +204,16 @@ export type VerifiedManualHoldRelease = {
   actor: 'm1c'
   wei_approval_sha256: string
   wei_approval_verbatim: string
+  ledger_status_at_release: string
   created_at: string
+  expires_at: string
+}
+
+export type ManualHoldReleaseSummary = {
+  signal_date: string
+  artifact_id: string
+  wei_approval_sha256: string
+  alert_delivery?: string | null
 }
 
 export type RebuildHoldSummary = {
@@ -295,11 +306,17 @@ async function countHeldRebuildTradingDays(
 async function loadVerifiedRetentionRebuildHoldManualReleases(
   opsDb: D1Database,
   artifacts: Bindings['ARTIFACTS'],
-  candidateDates: readonly string[],
+  candidateEntries: readonly HeldRebuildEntry[],
+  nowIso: string = new Date().toISOString(),
 ): Promise<Map<string, VerifiedManualHoldRelease>> {
   const verified = new Map<string, VerifiedManualHoldRelease>()
-  if (!candidateDates.length) return verified
-  const wanted = new Set(candidateDates)
+  if (!candidateEntries.length) return verified
+  const nowMs = Date.parse(nowIso)
+  if (!Number.isFinite(nowMs)) return verified
+  const entryByDate = new Map<string, HeldRebuildEntry>()
+  for (const entry of candidateEntries) {
+    entryByDate.set(entry.signal_date, entry)
+  }
   let rows: Array<{
     artifact_id: string
     business_date: string
@@ -338,7 +355,8 @@ async function loadVerifiedRetentionRebuildHoldManualReleases(
   }
   for (const row of rows) {
     const signalDate = String(row.business_date ?? '').slice(0, 10)
-    if (!wanted.has(signalDate) || verified.has(signalDate)) continue
+    const currentEntry = entryByDate.get(signalDate)
+    if (!currentEntry || verified.has(signalDate)) continue
     let meta: Record<string, unknown> | null = null
     try {
       const parsed = JSON.parse(String(row.metadata_json ?? '{}'))
@@ -353,6 +371,8 @@ async function loadVerifiedRetentionRebuildHoldManualReleases(
       || meta.signal_date !== signalDate
       || typeof meta.wei_approval_sha256 !== 'string'
       || !/^sha256:[a-f0-9]{64}$/.test(meta.wei_approval_sha256)
+      || typeof meta.expires_at !== 'string'
+      || typeof meta.ledger_status_at_release !== 'string'
     ) {
       continue
     }
@@ -374,12 +394,27 @@ async function loadVerifiedRetentionRebuildHoldManualReleases(
       }
       const payload = envelope.payload as Record<string, unknown>
       const verbatim = typeof payload.wei_approval_verbatim === 'string' ? payload.wei_approval_verbatim.trim() : ''
+      const payloadStatus = typeof payload.ledger_status_at_release === 'string' ? payload.ledger_status_at_release : ''
+      const payloadExpiresAt = typeof payload.expires_at === 'string' ? payload.expires_at : ''
+      const payloadReleasedAt = typeof payload.released_at === 'string' ? payload.released_at : row.created_at
+      const expiresMs = Date.parse(payloadExpiresAt)
+      const releasedMs = Date.parse(payloadReleasedAt)
       if (
         payload.schema_version !== RETENTION_REBUILD_HOLD_MANUAL_RELEASE_SCHEMA_VERSION
         || payload.signal_date !== signalDate
         || payload.dataset_id !== DECISION_LOG_FLOOR_DATASET
         || payload.actor !== 'm1c'
         || verbatim.length < RETENTION_REBUILD_HOLD_MIN_APPROVAL_CHARS
+        || !verbatim.includes(signalDate)
+        || !payloadStatus
+        || payloadStatus !== meta.ledger_status_at_release
+        || payloadStatus !== currentEntry.status
+        || !payloadExpiresAt
+        || payloadExpiresAt !== meta.expires_at
+        || !Number.isFinite(expiresMs)
+        || !Number.isFinite(releasedMs)
+        || nowMs > expiresMs
+        || (nowMs - releasedMs) > RETENTION_REBUILD_HOLD_MANUAL_RELEASE_TTL_MS
       ) {
         continue
       }
@@ -393,7 +428,9 @@ async function loadVerifiedRetentionRebuildHoldManualReleases(
         actor: 'm1c',
         wei_approval_sha256: verbatimSha,
         wei_approval_verbatim: verbatim,
+        ledger_status_at_release: payloadStatus,
         created_at: row.created_at,
+        expires_at: payloadExpiresAt,
       })
     } catch {
       continue
@@ -402,22 +439,17 @@ async function loadVerifiedRetentionRebuildHoldManualReleases(
   return verified
 }
 
-/**
- * Board #1036 SA Decision: M1-c-only manual release for an overdue rebuild hold.
- * Requires explicit Wei verbatim approval text and writes an immutable incident_pinned
- * receipt (R2 + ops.run_artifacts via writeEvidenceArtifact); refuses without approval text,
- * refuses non-m1c callers, and refuses already-released or already-success dates.
- */
-export async function recordRetentionRebuildHoldManualRelease(
-  env: Bindings,
-  input: {
-    signalDate: string
-    weiApprovalVerbatim: string
-    actor: string
-    approvalRef?: string | null
-    reason?: string | null
-  },
-): Promise<{
+export type RetentionRebuildHoldManualReleaseInput = {
+  signalDate: string
+  weiApprovalVerbatim: string
+  actor: string
+  approvalRef?: string | null
+  reason?: string | null
+  businessDate?: string | null
+  nowIso?: string | null
+}
+
+export type RetentionRebuildHoldManualReleaseReceipt = {
   artifact_id: string
   r2_key: string
   checksum: string
@@ -425,50 +457,84 @@ export async function recordRetentionRebuildHoldManualRelease(
   dataset_id: typeof DECISION_LOG_FLOOR_DATASET
   actor: 'm1c'
   ledger_status: string
+  held_trading_days: number
+  cutoff_date: string
   wei_approval_sha256: string
   wei_approval_verbatim: string
   approval_ref: string | null
   reason: string | null
   created_at: string
-}> {
-  if (!env.ARTIFACTS) throw new Error('retention_hold_release_r2_binding_missing')
+  expires_at: string
+}
+
+function validateManualReleaseInput(input: RetentionRebuildHoldManualReleaseInput): {
+  signalDate: string
+  weiApprovalVerbatim: string
+  nowMs: number
+} {
   const actor = String(input.actor ?? '').trim().toLowerCase()
   if (actor !== 'm1c') {
     throw new Error(`retention_hold_release_m1c_only:${actor || 'missing'}`)
   }
-  const signalDate = String(input.signalDate ?? '').trim()
+  if (typeof input.signalDate !== 'string') {
+    throw new Error('retention_hold_release_invalid_date:non_string')
+  }
+  const signalDate = input.signalDate.trim()
   if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) {
     throw new Error(`retention_hold_release_invalid_date:${signalDate}`)
   }
-  const weiApprovalVerbatim = String(input.weiApprovalVerbatim ?? '').trim()
+  if (typeof input.weiApprovalVerbatim !== 'string') {
+    throw new Error('retention_hold_release_wei_approval_required')
+  }
+  const weiApprovalVerbatim = input.weiApprovalVerbatim.trim()
   if (weiApprovalVerbatim.length < RETENTION_REBUILD_HOLD_MIN_APPROVAL_CHARS) {
     throw new Error('retention_hold_release_wei_approval_required')
   }
-
-  const learningDb = databaseForDataDomain(env, 'learning')
-  const floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
-  if (!floorState.receiptsTable) {
-    throw new Error('retention_hold_release_receipts_table_missing')
+  if (!weiApprovalVerbatim.includes(signalDate)) {
+    throw new Error(`retention_hold_release_approval_date_mismatch:${signalDate}`)
   }
+  const nowMs = input.nowIso ? Date.parse(input.nowIso) : Date.now()
+  if (!Number.isFinite(nowMs)) {
+    throw new Error('retention_hold_release_invalid_now')
+  }
+  return { signalDate, weiApprovalVerbatim, nowMs }
+}
+
+/**
+ * Board #1036 F6 hardened manual release: M1-c-only override for an active, overdue
+ * (>3 trading days) rebuild hold with string date-matched Wei approval, 24h expiry, and
+ * ledger-status snapshot invalidation.
+ */
+export async function recordRetentionRebuildHoldManualRelease(
+  env: Bindings,
+  input: RetentionRebuildHoldManualReleaseInput,
+): Promise<RetentionRebuildHoldManualReleaseReceipt> {
+  if (!env.ARTIFACTS) throw new Error('retention_hold_release_r2_binding_missing')
+  const { signalDate, weiApprovalVerbatim, nowMs } = validateManualReleaseInput(input)
+  const learningDb = databaseForDataDomain(env, 'learning')
+  const opsDb = databaseForDataDomain(env, 'ops')
+  const floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
+  if (!floorState.receiptsTable) throw new Error('retention_hold_release_receipts_table_missing')
   if (floorState.floor != null && signalDate < floorState.floor) {
     throw new Error(`retention_hold_release_date_already_released:${signalDate}:floor=${floorState.floor}`)
   }
-
+  const effectiveBusinessDate = normalizeBusinessDate(input.businessDate)
+  const policy = await loadPolicy(opsDb, LEARNING_DRAIN_POLICY_ID)
+  const datasetWindow = policyDatasetHotWindow(LEARNING_DRAIN_POLICY_ID, DECISION_LOG_FLOOR_DATASET, Number(policy.hot_retention_days))
+  const cutoffDate = retentionHotDrainCutoff(effectiveBusinessDate, datasetWindow.days, DECISION_LOG_FLOOR_DATASET, effectiveBusinessDate)
+  if (!(signalDate < cutoffDate)) {
+    throw new Error(`retention_hold_release_no_active_hold:${signalDate}:not_before_cutoff=${cutoffDate}`)
+  }
   const ledgerRow = await learningDb.prepare(`
     SELECT signal_date, status, updated_at
       FROM strategy_evidence_rebuild_runs_v5
      WHERE signal_date = ?
      LIMIT 1
   `).bind(signalDate).first<{ signal_date: string; status: string | null; updated_at: string | null }>()
-  let ledgerStatus: string
-  let ledgerUpdatedAt: string | null = null
-  if (ledgerRow) {
-    ledgerStatus = normalizeRebuildStatus(ledgerRow.status)
-    ledgerUpdatedAt = ledgerRow.updated_at ?? null
-    if (ledgerStatus === 'success') {
-      throw new Error(`retention_hold_release_no_active_hold:${signalDate}:success`)
-    }
-  } else {
+  if (ledgerRow && normalizeRebuildStatus(ledgerRow.status) === 'success') {
+    throw new Error(`retention_hold_release_no_active_hold:${signalDate}:success`)
+  }
+  if (!ledgerRow) {
     const decisionPresent = await learningDb.prepare(`
       SELECT 1 AS present
         FROM strategy_decision_log
@@ -478,13 +544,26 @@ export async function recordRetentionRebuildHoldManualRelease(
     if (!decisionPresent) {
       throw new Error(`retention_hold_release_no_active_hold:${signalDate}:missing`)
     }
-    ledgerStatus = 'missing_ledger'
+  }
+  const activeHold = await loadPendingStrategyEvidenceRebuildHold(learningDb, cutoffDate)
+  const matchedEntry = activeHold.heldEntries.find((entry) => entry.signal_date === signalDate)
+  if (!matchedEntry) {
+    throw new Error(`retention_hold_release_no_active_hold:${signalDate}:not_in_active_hold`)
+  }
+  const ledgerStatus = matchedEntry.status
+  const ledgerUpdatedAt = matchedEntry.updated_at
+  const heldTradingDays = await countHeldRebuildTradingDays(env, signalDate, cutoffDate)
+  if (heldTradingDays <= RETENTION_REBUILD_HOLD_ALERT_MAX_TRADING_DAYS) {
+    throw new Error(
+      `retention_hold_release_not_overdue:${signalDate}:${heldTradingDays}td<=${RETENTION_REBUILD_HOLD_ALERT_MAX_TRADING_DAYS}td`,
+    )
   }
 
   const weiApprovalSha256 = await sha256Text(weiApprovalVerbatim)
   const approvalRef = input.approvalRef ? String(input.approvalRef).trim().slice(0, 300) || null : null
   const reason = input.reason ? String(input.reason).trim().slice(0, 500) || null : null
-  const releasedAt = new Date().toISOString()
+  const releasedAt = new Date(nowMs).toISOString()
+  const expiresAt = new Date(nowMs + RETENTION_REBUILD_HOLD_MANUAL_RELEASE_TTL_MS).toISOString()
 
   const artifact = await writeEvidenceArtifact(env, {
     domain: RETENTION_REBUILD_HOLD_MANUAL_RELEASE_DOMAIN,
@@ -501,20 +580,27 @@ export async function recordRetentionRebuildHoldManualRelease(
       ledger_status_at_release: ledgerStatus,
       ledger_updated_at_at_release: ledgerUpdatedAt,
       released_floor_at_release: floorState.floor,
+      cutoff_date_at_release: cutoffDate,
+      held_trading_days_at_release: heldTradingDays,
       wei_approval_verbatim: weiApprovalVerbatim,
       wei_approval_sha256: weiApprovalSha256,
       approval_ref: approvalRef,
       reason,
       released_at: releasedAt,
+      expires_at: expiresAt,
     },
     metadata: {
       signal_date: signalDate,
       dataset_id: DECISION_LOG_FLOOR_DATASET,
       actor: 'm1c',
       ledger_status_at_release: ledgerStatus,
+      cutoff_date_at_release: cutoffDate,
+      held_trading_days_at_release: heldTradingDays,
       wei_approval_sha256: weiApprovalSha256,
       wei_approval_excerpt: weiApprovalVerbatim.slice(0, 160),
       approval_ref: approvalRef,
+      released_at: releasedAt,
+      expires_at: expiresAt,
     },
   })
 
@@ -526,11 +612,14 @@ export async function recordRetentionRebuildHoldManualRelease(
     dataset_id: DECISION_LOG_FLOOR_DATASET,
     actor: 'm1c',
     ledger_status: ledgerStatus,
+    held_trading_days: heldTradingDays,
+    cutoff_date: cutoffDate,
     wei_approval_sha256: weiApprovalSha256,
     wei_approval_verbatim: weiApprovalVerbatim,
     approval_ref: approvalRef,
     reason,
     created_at: artifact.created_at,
+    expires_at: expiresAt,
   }
 }
 
@@ -553,6 +642,7 @@ export async function loadPendingStrategyEvidenceRebuildHold(
   options?: {
     opsDb?: D1Database | null
     artifacts?: Bindings['ARTIFACTS'] | null
+    nowIso?: string | null
   },
 ): Promise<PendingStrategyEvidenceRebuildHold> {
   const floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
@@ -615,7 +705,8 @@ export async function loadPendingStrategyEvidenceRebuildHold(
     ? await loadVerifiedRetentionRebuildHoldManualReleases(
       options.opsDb,
       options.artifacts,
-      rawEntries.map((entry) => entry.signal_date),
+      rawEntries,
+      options.nowIso ?? new Date().toISOString(),
     )
     : new Map<string, VerifiedManualHoldRelease>()
 
@@ -659,6 +750,7 @@ type DrainPolicyResult = {
   // Archive-only sources without a verified cold reader: not drained, not a policy error.
   blocked_datasets: string[]
   held_rebuilds: RebuildHoldSummary[]
+  manually_released_rebuilds: ManualHoldReleaseSummary[]
   datasets: DrainDatasetResult[]
   error?: string
 }
@@ -873,6 +965,7 @@ async function runPolicy(
   let hasDeletableMore = false
   const blockedDatasets: string[] = []
   const heldRebuilds: RebuildHoldSummary[] = []
+  const manuallyReleasedRebuilds: ManualHoldReleaseSummary[] = []
   const datasetCutoffs: Record<string, string | null> = {}
 
   // Ledger writes are lazy: a pass that archives nothing and changes no cursor writes no OPS row,
@@ -996,6 +1089,7 @@ async function runPolicy(
           })
           manuallyReleasedDates = hold.manuallyReleasedDates
           if (manuallyReleasedDates.length > 0) {
+            const releasedList = manuallyReleasedDates.map((item) => item.signal_date).join(',')
             console.warn(JSON.stringify({
               event: 'retention_hot_drain_manual_release_honored',
               policy_id: policyId,
@@ -1003,6 +1097,36 @@ async function runPolicy(
               business_date: businessDate,
               manually_released_dates: manuallyReleasedDates,
             }))
+            let releaseAlertDelivery: string | null = null
+            if (!dryRun) {
+              try {
+                const { sendOperatorAlertOnce } = await import('./operatorAlert')
+                const dedupKey = `alert:retention-rebuild-hold-manual-release:${releasedList}:${businessDate}`
+                const msg = [
+                  `[Retention Rebuild Hold Manual Release Honored] dataset=${configured.datasetId}`,
+                  `dates=${releasedList} business_date=${businessDate} requested_cutoff=${requestedFloorCutoff}`,
+                  `artifacts=${manuallyReleasedDates.map((item) => item.artifact_id).join(',')}`,
+                ].join('\n')
+                releaseAlertDelivery = await sendOperatorAlertOnce(
+                  env,
+                  dedupKey,
+                  'retention-hot-window-drain',
+                  msg,
+                )
+              } catch (alertErr) {
+                releaseAlertDelivery = 'not_sent:delivery_failed'
+                console.warn(
+                  'retention_hot_drain_manual_release_alert_failed',
+                  alertErr instanceof Error ? alertErr.message.slice(0, 160) : String(alertErr).slice(0, 160),
+                )
+              }
+            }
+            for (const item of manuallyReleasedDates) {
+              manuallyReleasedRebuilds.push({
+                ...item,
+                ...(releaseAlertDelivery ? { alert_delivery: releaseAlertDelivery } : {}),
+              })
+            }
           }
           if (hold.holdDate && hold.holdDate < floorCutoff) {
             floorCutoff = hold.holdDate
@@ -1444,6 +1568,7 @@ async function runPolicy(
     ...(!hasFatalError && deletedRows > 0 && hasDeletableMore ? { continue_rounds_despite_error: true } : {}),
     blocked_datasets: blockedDatasets,
     held_rebuilds: heldRebuilds,
+    manually_released_rebuilds: manuallyReleasedRebuilds,
     datasets,
     ...(errors.length ? { error: errors.join('; ') } : {}),
   }
@@ -1516,6 +1641,15 @@ export async function runRetentionHotWindowDrain(
   })
   const policies = rounds.latest
   const failed = policies.filter((policy) => policy.status === 'error')
+  const manuallyReleasedByKey = new Map<string, ManualHoldReleaseSummary>()
+  for (const attempt of rounds.attempts) {
+    for (const item of attempt.manually_released_rebuilds) {
+      const key = `${item.signal_date}:${item.artifact_id}`
+      if (!manuallyReleasedByKey.has(key)) {
+        manuallyReleasedByKey.set(key, item)
+      }
+    }
+  }
   return {
     schema_version: 'retention-hot-window-drain-v1' as const,
     status: failed.length ? 'error' as const : dryRun ? 'dry_run' as const : 'success' as const,
@@ -1540,6 +1674,7 @@ export async function runRetentionHotWindowDrain(
     blocked_datasets: [...new Set(policies.flatMap((policy) =>
       policy.blocked_datasets.map((dataset) => `${policy.policy_id}:${dataset}`)))],
     held_rebuilds: policies.flatMap((policy) => policy.held_rebuilds),
+    manually_released_rebuilds: [...manuallyReleasedByKey.values()],
     policies,
   }
 }
@@ -1552,6 +1687,9 @@ export function summarizeRetentionHotWindowDrain(
         `held_rebuild=${result.held_rebuilds.map((item) =>
           `${item.hold_date}(${item.status},${item.held_trading_days}td${item.overdue ? ',overdue' : ''},est=${item.estimated_extra_mb_low}-${item.estimated_extra_mb_high}MB)`).join(',')}`,
       ]
+    : []
+  const manualReleaseSummary = (result.manually_released_rebuilds?.length ?? 0) > 0
+    ? [`manual_release=${[...new Set(result.manually_released_rebuilds.map((item) => item.signal_date))].join(',')}`]
     : []
   return [
     `retention_hot_window_drain status=${result.status}`,
@@ -1570,6 +1708,7 @@ export function summarizeRetentionHotWindowDrain(
     `failed=${result.failed_policies.join(',') || 'none'}`,
     `blocked=${result.blocked_datasets.length}`,
     ...heldSummary,
+    ...manualReleaseSummary,
   ].join(' ')
 }
 

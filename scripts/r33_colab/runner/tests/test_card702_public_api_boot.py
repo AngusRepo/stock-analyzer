@@ -5503,10 +5503,10 @@ def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None
     Any 1-byte drift between `stock-analyzer/scripts/r33_colab/runner/` and
     `colab-mining/work/942-shared-boot-files/` MUST turn RED immediately!
     """
-    # Card #1040 r2 (SA Ruling #4): pinned to the current StockVision runner revisions
+    # Card #1040 r4 (Suggestion 1 path-scrubbing in boot_ledger.py): pinned to current StockVision runner revisions
     # (intentionally diverged from colab-mining; do not bulk-copy until constants are split).
     expected_hashes = {
-        "boot_ledger.py": "2451736ebd2d5eeff3ea7647fff89202ed4fe3e4271ed447cdffde6d5e65520e",
+        "boot_ledger.py": "28d49dc5f78a7aa0e3894b5c216fea39c73111ae58b2648267e1b832a3aa7f7c",
         "public_api.py": "91de1ee014c601b1f7001d059432ab607bddf53a807a5b4d1783e026b705b52b",
         "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }

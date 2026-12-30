@@ -1578,40 +1578,46 @@ def apply_unclosed_gap_balance_cap(
     last_balance_cu: float | None,
     current_balance_cu: float | None,
     wall_s: float | None = None,
+    previously_recorded_cu: float = 0.0,
     diff_alert_threshold_cu: float = UNCLOSED_GAP_MANUAL_RECONCILE_THRESHOLD_CU,
     stale_zero_drop_min_wall_s: float = UNCLOSED_GAP_STALE_ZERO_DROP_MIN_WALL_S,
 ) -> dict[str, Any]:
-    """Card #860 / Card #1040 CR r1 Must-Fix 4 + CR r2 SA Ruling #3: Cap unclosed-session gap CU by balance drop.
+    """Card #860 / Card #1040 CR r3 SA Rulings #4 & #5: Cap fresh unclosed-session gap CU while enforcing strict monotonic CU.
 
     Applies ONLY to unclosed-session crash/reconnect reconciliation (`_reconcile_unclosed_session_cu`);
     live runtime `DualCuMeter` max-of-two accounting is untouched.
 
-    Rules:
-    - When `last_balance_cu` and `current_balance_cu` are both finite and `current_balance_cu <= last_balance_cu`
-      (account balance dropped or stayed flat):
+    Rules (SA Rulings #4 & #5):
+    - **Monotonic CU (SA Ruling #4)**: Previously recorded CU (`previously_recorded_cu`) can NEVER be
+      decreased under ANY circumstance — regardless of whether `wall_s <= 600s` or `wall_s > 600s`.
+    - When `last_balance_cu` and `current_balance_cu` are both finite and `current_balance_cu <= last_balance_cu`:
       - `balance_drop_cu = round(max(0.0, last_balance_cu - current_balance_cu), 6)`
-      - **SA Ruling #3 (stale zero balance drop after > 10 min)**:
-        If `wall_s is not None and wall_s > stale_zero_drop_min_wall_s` (default 600s) AND
-        `balance_drop_cu == 0.0`, treat Colab's balance API as not yet updated:
-        do NOT cap to 0.0 (and do NOT zero out previously recorded CU); record `uncapped_gap_cu`
-        (`hours * rate`), set `capped_by_balance_drop=False`, `balance_stale_zero_drop=True`,
-        `pending_reconciliation=True`, and emit a `"請人工對帳"` reconciliation notice.
-      - Otherwise:
-        - If `balance_drop_cu < uncapped_gap_cu`: record `balance_drop_cu` with `capped_by_balance_drop=True`.
-        - Otherwise (e.g. another card running concurrently burned more CU): record `uncapped_gap_cu`
-          with `capped_by_balance_drop=False`.
-        - Whenever `abs(uncapped_gap_cu - balance_drop_cu) > diff_alert_threshold_cu` (strictly > 5.0 CU),
-          set `pending_reconciliation=True` and emit a non-blocking `"請人工對帳"` reconciliation notice.
+      - **Stale zero balance drop after > 10 min (`wall_s > 600s` & `balance_drop_cu == 0.0`)**:
+        Treat Colab's balance API as not yet updated: record `max(uncapped_gap_cu, previously_recorded_cu)`,
+        set `balance_stale_zero_drop=True`, `pending_reconciliation=True`, and emit a manual
+        reconciliation notice explicitly stating `「可能多算，請人工對帳」` (SA Ruling #5).
+      - **Otherwise**:
+        - Compute fresh gap `raw_gap_cu = min(uncapped_gap_cu, balance_drop_cu)` (capped when
+          `balance_drop_cu < uncapped_gap_cu`).
+        - Apply strict monotonic floor: `final_gap_cu = max(raw_gap_cu, previously_recorded_cu)`.
+        - If `previously_recorded_cu > raw_gap_cu` (monotonic floor preserved a higher prior CU):
+          never decrease it; when `previously_recorded_cu > balance_drop_cu` and either
+          `abs(previously_recorded_cu - balance_drop_cu) > diff_alert_threshold_cu` or
+          `wall_s > stale_zero_drop_min_wall_s`, set `pending_reconciliation=True` and emit a notice
+          stating `「可能多算，請人工對帳」` (SA Ruling #5).
+        - Otherwise when `abs(uncapped_gap_cu - balance_drop_cu) > diff_alert_threshold_cu` (> 5.0 CU),
+          set `pending_reconciliation=True` and emit a non-blocking `「請人工對帳」` notice.
     - When balance increased (`current_balance_cu > last_balance_cu`, e.g. top-up) or is unreadable:
       - `balance_drop_cu = None`, `capped_by_balance_drop = False`, `balance_stale_zero_drop = False`,
-        record `uncapped_gap_cu`.
+        record `max(uncapped_gap_cu, previously_recorded_cu)`.
     """
     uncapped = round(max(0.0, float(uncapped_gap_cu)), 6)
+    prev_recorded = round(max(0.0, float(previously_recorded_cu or 0.0)), 6)
     balance_drop_cu: float | None = None
     capped_by_balance_drop = False
     balance_stale_zero_drop = False
     pending_reconciliation = False
-    final_gap_cu = uncapped
+    final_gap_cu = round(max(uncapped, prev_recorded), 6)
     reconciliation_diff_cu: float | None = None
     reconciliation_notice: str | None = None
 
@@ -1629,28 +1635,50 @@ def apply_unclosed_gap_balance_cap(
                 balance_stale_zero_drop = True
                 capped_by_balance_drop = False
                 pending_reconciliation = True
-                final_gap_cu = uncapped
-                reconciliation_diff_cu = round(abs(uncapped - balance_drop_cu), 6)
+                final_gap_cu = round(max(uncapped, prev_recorded), 6)
+                reconciliation_diff_cu = round(abs(final_gap_cu - balance_drop_cu), 6)
                 reconciliation_notice = (
-                    f"[CU Reconciliation] 請人工對帳（待對帳）：前次未結帳已跑 {eff_wall_s:.1f}s"
+                    f"[CU Reconciliation] 可能多算，請人工對帳（待對帳）：前次未結帳已跑 {eff_wall_s:.1f}s"
                     f"（> {float(stale_zero_drop_min_wall_s):.0f}s），但帳面餘額完全未變（balance_drop_cu=0.0000 CU），"
-                    f"視為餘額尚未更新；先依時數×費率暫記 {final_gap_cu:.4f} CU"
-                    f"（uncapped_gap_cu={uncapped:.4f} CU），待後續餘額更新後再以兩者取小校正，不擋本次開機"
+                    f"視為餘額尚未更新；依時數×費率／已記下限記 {final_gap_cu:.4f} CU"
+                    f"（uncapped_gap_cu={uncapped:.4f} CU），不擋本次開機"
                 )
             else:
+                raw_gap_cu = uncapped
                 if balance_drop_cu < uncapped:
-                    final_gap_cu = balance_drop_cu
+                    raw_gap_cu = balance_drop_cu
                     capped_by_balance_drop = True
-                abs_diff = round(abs(uncapped - balance_drop_cu), 6)
-                reconciliation_diff_cu = abs_diff
-                if abs_diff > float(diff_alert_threshold_cu) + 1e-9:
-                    pending_reconciliation = True
-                    reconciliation_notice = (
-                        f"[CU Reconciliation] 請人工對帳：前次未結帳估算 uncapped_gap_cu={uncapped:.4f} CU，"
-                        f"帳面餘額差 balance_drop_cu={balance_drop_cu:.4f} CU"
-                        f"（差額 {abs_diff:.4f} CU > {float(diff_alert_threshold_cu):.1f} CU；"
-                        f"已採 {final_gap_cu:.4f} CU，不擋本次開機）"
-                    )
+                if prev_recorded > raw_gap_cu + 1e-9:
+                    # SA Ruling #4: NEVER decrease previously recorded CU (neither <10m nor >=10m)!
+                    final_gap_cu = prev_recorded
+                    capped_by_balance_drop = False
+                    abs_diff = round(abs(prev_recorded - balance_drop_cu), 6)
+                    reconciliation_diff_cu = abs_diff
+                    if (
+                        prev_recorded > balance_drop_cu + 1e-9
+                        and (
+                            abs_diff > float(diff_alert_threshold_cu) + 1e-9
+                            or (eff_wall_s is not None and eff_wall_s > float(stale_zero_drop_min_wall_s))
+                        )
+                    ):
+                        pending_reconciliation = True
+                        reconciliation_notice = (
+                            f"[CU Reconciliation] 可能多算，請人工對帳：先前已記 {prev_recorded:.4f} CU，"
+                            f"帳面餘額差 balance_drop_cu={balance_drop_cu:.4f} CU"
+                            f"（差額 {abs_diff:.4f} CU；點數只加不減，維持 {final_gap_cu:.4f} CU，不擋本次開機）"
+                        )
+                else:
+                    final_gap_cu = raw_gap_cu
+                    abs_diff = round(abs(uncapped - balance_drop_cu), 6)
+                    reconciliation_diff_cu = abs_diff
+                    if abs_diff > float(diff_alert_threshold_cu) + 1e-9:
+                        pending_reconciliation = True
+                        reconciliation_notice = (
+                            f"[CU Reconciliation] 請人工對帳：前次未結帳估算 uncapped_gap_cu={uncapped:.4f} CU，"
+                            f"帳面餘額差 balance_drop_cu={balance_drop_cu:.4f} CU"
+                            f"（差額 {abs_diff:.4f} CU > {float(diff_alert_threshold_cu):.1f} CU；"
+                            f"已採 {final_gap_cu:.4f} CU，不擋本次開機）"
+                        )
 
     return {
         "gap_cu": final_gap_cu,

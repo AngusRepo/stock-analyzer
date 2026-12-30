@@ -541,3 +541,20 @@ export async function refreshLinUcbRewardLedger(
     persisted_rows: persisted,
   }
 }
+
+/** Card #1046 (cloudsql-migration): PG-native SQL builder for batched `(date, stock_id)` OR-pair lookup (batch size 1..40). */
+export function buildLinUcbRecommendationContextByPairsPgSql(pairCount: number): string {
+  if (!Number.isInteger(pairCount) || pairCount < 1 || pairCount > 40) {
+    throw new RangeError(`pairCount must be 1..40, got ${pairCount}`)
+  }
+  const pairClause = Array.from(
+    { length: pairCount },
+    (_, idx) => `(date = $${idx * 2 + 1} AND stock_id = $${idx * 2 + 2}::bigint)`,
+  ).join(' OR ')
+  return `SELECT date, stock_id, market_segment, recommendation_lane, has_buy_signal,
+       ml_vote_summary, score_components, alpha_context, alpha_allocation
+  FROM core.daily_recommendations
+ WHERE ${pairClause}
+ ORDER BY date ASC, stock_id ASC`
+}
+

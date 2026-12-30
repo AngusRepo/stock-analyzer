@@ -637,3 +637,26 @@ export async function signalBucketsReport(env: MonitoringEnv, nowMs: number) {
     rows: dailyRows,
   }
 }
+
+/** Card #1046 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
+export const MODEL_OPS_POLICY_SEAL_HEADS_PG_SQL = `SELECT trade_date, plan_id
+  FROM paper.paper_daily_plan_heads_v1
+ WHERE account_id = $1 AND trade_date >= $2 AND trade_date <= $3
+ ORDER BY trade_date ASC`
+
+export const MODEL_OPS_POLICY_SEAL_REVIEWS_PG_SQL = `SELECT trade_date,
+       MIN(created_at) AS first_sealed_at,
+       MAX(created_at) AS last_revised_at,
+       MAX(revision)::bigint AS revision
+  FROM paper.paper_daily_plan_reviews_v1
+ WHERE account_id = $1 AND trade_date >= $2 AND trade_date <= $3
+ GROUP BY trade_date
+ ORDER BY trade_date ASC`
+
+export const MODEL_OPS_OPB_LEDGER_PLANS_PG_SQL = `SELECT signal_date, activated, created_at,
+       sv_compat.json_extract(payload_json, '$.opb.context_identity') AS context_identity,
+       sv_compat.json_extract(payload_json, '$.opb.schema_version') AS schema_version
+  FROM paper.l4_portfolio_plans_v1
+ WHERE account_id = $1 AND signal_date >= $2
+ ORDER BY legacy_rowid ASC, plan_id ASC`
+

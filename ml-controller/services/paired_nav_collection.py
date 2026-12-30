@@ -485,3 +485,13 @@ def replay_frozen_allocation(*, snapshot_id: str, query: Query, run_allocation=N
     return {'snapshot_id': snapshot_id, 'allocation_replay_decision': 'PASS' if matches else 'FAIL',
             'expected_checksum': digest(packet['formal_output']), 'actual_checksum': digest(replay),
             'execution_parity_decision': 'MISSING', 'nav_maturity_credit': 0, 'promotion_allowed': False}
+
+
+# ---------------------------------------------------------------------------
+# Card #1046 (cloudsql-migration): PG-native SQL equivalent matching existing
+# paper registry entry byte-for-byte (additive only).
+# ---------------------------------------------------------------------------
+PG_LOOKUP_EXISTING_ALLOCATION_CONTEXT_SQL = (
+    "SELECT snapshot_id FROM paper.allocation_context_manifests_v1 WHERE snapshot_id = $1"
+)
+

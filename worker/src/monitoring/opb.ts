@@ -181,3 +181,51 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
       .sort((a, b) => a.arm_id.localeCompare(b.arm_id)),
   }
 }
+
+/** Card #1046 (cloudsql-migration): PG-native SQL equivalents (additive only; D1 execution paths stay untouched). */
+export const OPB_PLANS_PG_SQL = `SELECT plan_id, signal_date, activated, created_at,
+       CASE jsonb_typeof(payload_json::jsonb #> '{opb,enabled}')
+         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{opb,enabled}') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (payload_json::jsonb #>> '{opb,enabled}')::bigint
+         ELSE NULL
+       END AS enabled,
+       sv_compat.json_extract(payload_json, '$.opb.arm_id') AS arm_id,
+       sv_compat.json_extract(payload_json, '$.opb.status') AS status,
+       CASE jsonb_typeof(payload_json::jsonb #> '{opb,arm_inert}')
+         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{opb,arm_inert}') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (payload_json::jsonb #>> '{opb,arm_inert}')::bigint
+         ELSE NULL
+       END AS arm_inert,
+       CASE WHEN (payload_json::jsonb #> '{opb,effective_groups}') IS NULL THEN NULL
+            WHEN jsonb_typeof(payload_json::jsonb #> '{opb,effective_groups}') = 'array'
+              THEN jsonb_array_length(payload_json::jsonb #> '{opb,effective_groups}')::bigint
+            ELSE 0::bigint
+       END AS effective_groups,
+       sv_compat.json_extract(payload_json, '$.opb.context_identity') AS context_identity,
+       sv_compat.json_extract(payload_json, '$.opb.schema_version') AS schema_version,
+       (payload_json::jsonb #> '{opb,arm_statistics}')::text AS arm_statistics_json
+  FROM paper.l4_portfolio_plans_v1
+ WHERE account_id = $1 AND signal_date >= $2
+ ORDER BY legacy_rowid ASC, plan_id ASC`
+
+export const OPB_RECEIPTS_PG_SQL = `SELECT receipt_id, known_date, policy_identity,
+       sv_compat.json_extract(payload_json, '$.arm_id') AS arm_id,
+       CASE jsonb_typeof(payload_json::jsonb #> '{complete}')
+         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{complete}') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (payload_json::jsonb #>> '{complete}')::bigint
+         ELSE NULL
+       END AS complete,
+       sv_compat.json_extract(payload_json, '$.reason') AS reason,
+       CASE jsonb_typeof(payload_json::jsonb #> '{reward}')
+         WHEN 'number' THEN (payload_json::jsonb #>> '{reward}')::double precision
+         ELSE NULL
+       END AS reward,
+       CASE jsonb_typeof(payload_json::jsonb #> '{arm_inert}')
+         WHEN 'boolean' THEN CASE WHEN (payload_json::jsonb #>> '{arm_inert}') = 'true' THEN 1::bigint ELSE 0::bigint END
+         WHEN 'number' THEN (payload_json::jsonb #>> '{arm_inert}')::bigint
+         ELSE NULL
+       END AS arm_inert
+  FROM paper.l4_policy_account_rewards_v1
+ WHERE legacy_rowid > (SELECT MAX(legacy_rowid) FROM paper.l4_policy_account_rewards_v1) - $1
+ ORDER BY legacy_rowid ASC, receipt_id ASC`
+

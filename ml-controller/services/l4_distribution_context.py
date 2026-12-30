@@ -102,3 +102,15 @@ def publish_plan(plan, allocation_snapshot_id):
     if result.get('plan_id')!=plan['plan_id'] or result.get('status')!='stored':
         raise ValueError('l4_distribution_plan_publication_failed')
     return result
+
+
+# ---------------------------------------------------------------------------
+# Card #1046 (cloudsql-migration): PG-native SQL equivalent (additive only).
+# ---------------------------------------------------------------------------
+PG_L4_POLICY_ACCOUNT_REWARDS_BEFORE_SQL = (
+    "SELECT payload_json "
+    "FROM paper.l4_policy_account_rewards_v1 "
+    "WHERE known_date < $1 "
+    "ORDER BY known_date ASC, receipt_id ASC"
+)
+

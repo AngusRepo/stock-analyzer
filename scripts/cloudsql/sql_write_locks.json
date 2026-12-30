@@ -4599,6 +4599,12 @@
       "sql_contains": "INSERT INTO canonical_regime_context_daily",
       "lock": "single_row",
       "rationale": "Single-row PK(date, dataset, field, category, source) upsert on market.canonical_regime_context_daily; inspects no other rows."
+    },
+    {
+      "file": "ml-controller/routers/walk_forward.py",
+      "sql_contains": "UPDATE webhook_log",
+      "lock": "single_row",
+      "rationale": "Card #1046: Single-row UPDATE keyed on PRIMARY KEY idempotency_key in ops.webhook_log (_record_terminal_poll_sync)."
     }
   ]
 }

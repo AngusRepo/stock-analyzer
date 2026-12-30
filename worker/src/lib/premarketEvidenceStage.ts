@@ -1,5 +1,6 @@
 import { paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import type { Bindings } from '../types'
 
 /** One fenced producer per TW date. Failed attempts cool down; successes are immutable. */
@@ -11,7 +12,12 @@ export async function runPremarketEvidenceStage<T>(env: Bindings, date: string, 
   const key = `premarket_v2:${stage}`
   const existing = await read()
   if (existing) return existing
-  const claim = await db.prepare(`
+  const claimed = await withDomainTransaction(
+    db,
+    'ops',
+    [advisoryLock('ops', `ops:premarket_evidence_stage:${date}:${key}`)],
+    async () => {
+      const acquired = await db.prepare(`
     INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status,
       attempt_count, lease_owner, lease_expires_at, queued_at, started_at, updated_at)
     VALUES (?, ?, ?, 'running', 1, ?, datetime('now', '+600 seconds'), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
@@ -29,15 +35,24 @@ export async function runPremarketEvidenceStage<T>(env: Bindings, date: string, 
       AND pipeline_stage_runs.lease_expires_at < CURRENT_TIMESTAMP
     RETURNING attempt_count
   `).bind(date, key, `${date}:${key}`, owner).first<{ attempt_count: number }>()
-  if (!claim) {
-    // A crashed final attempt must terminate visibly rather than wait forever.
-    await db.prepare(`UPDATE pipeline_stage_runs SET status='error', last_error='attempts_exhausted_after_lease_expiry',
+      if (!acquired) {
+        // A crashed final attempt must terminate visibly rather than wait forever.
+        await db.prepare(`UPDATE pipeline_stage_runs SET status='error', last_error='attempts_exhausted_after_lease_expiry',
       lease_owner=NULL, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage=?
       AND status='running' AND attempt_count>=3 AND lease_expires_at < CURRENT_TIMESTAMP`).bind(date, key).run()
-    const state = await db.prepare(`SELECT status, attempt_count, lease_expires_at FROM pipeline_stage_runs
+        const state = await db.prepare(`SELECT status, attempt_count, lease_expires_at FROM pipeline_stage_runs
       WHERE business_date=? AND stage=?`).bind(date, key).first<any>()
+        // Return, do not throw: a throw inside the PG transaction would roll the terminal status back.
+        return { acquired: null, state }
+      }
+      return { acquired, state: null }
+    },
+  )
+  if (!claimed.acquired) {
+    const { state } = claimed
     throw new Error(`premarket_wait:${stage}:${state?.status ?? 'unknown'}:attempt=${state?.attempt_count ?? 0}:next=${state?.lease_expires_at ?? ''}`)
   }
+  const claim = claimed.acquired
   const assertOwner = async () => {
     const active = await db.prepare(`SELECT 1 AS ok FROM pipeline_stage_runs WHERE business_date=? AND stage=?
       AND lease_owner=? AND status='running' AND lease_expires_at >= CURRENT_TIMESTAMP`)

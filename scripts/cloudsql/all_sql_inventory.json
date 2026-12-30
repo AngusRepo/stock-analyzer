@@ -11,15 +11,15 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3377,
-    "total_reads": 2405,
+    "total_statements": 3378,
+    "total_reads": 2406,
     "total_writes": 972,
     "total_files": 563,
-    "machine_translatable_yes": 2383,
+    "machine_translatable_yes": 2384,
     "machine_translatable_no": 994,
     "pg_native_migrated_verified": 80,
     "pg_native_offline_tool_exempt": 1,
-    "pg_native_pending": 3296,
+    "pg_native_pending": 3297,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -87,17 +87,17 @@
         "writes_missing_lock": 2
       },
       "paper": {
-        "total": 450,
-        "reads": 319,
+        "total": 451,
+        "reads": 320,
         "writes": 131,
         "files": 114,
-        "machine_translatable_yes": 388,
+        "machine_translatable_yes": 389,
         "machine_translatable_no": 62,
-        "reads_translatable_yes": 286,
+        "reads_translatable_yes": 287,
         "writes_translatable_yes": 102,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 450,
+        "pg_native_pending": 451,
         "writes_requiring_lock": 25,
         "writes_missing_lock": 25
       },
@@ -68354,9 +68354,251 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "paper:read:dc61c3ab63957065",
+      "statement_key": "paper:write:324651c789a768ac",
       "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "failed",
+      "function": "buildDayTradeStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:9900c25d26bc3aac",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildDayTradeStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:60c2bd1ecf01fc4b",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:67e15db958fb72fc",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:2c3e36535b6613b1",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:cecd36c711b615da",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildEodPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:62db06dc4387ce2c",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "DELETE FROM",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:90820c620693cf9e",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:908b13b6b5d7a613",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayFullStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:1cc0d3655e632fda",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:write:8e7c47d100d29d3d",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "buildIntradayPartialStatements",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "paper:read:92f1e893714aa63c",
+      "file": "worker/src/lib/paperExitTasks.ts",
+      "function": "forceDayTradeClose",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -68440,116 +68682,6 @@
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:write:2bf46005666a43b8",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "noteHoldingQuoteDiagnostic",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:9ebb2a6f67246a92",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "noteHoldingQuoteDiagnostic",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "DELETE FROM",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:bf579e7647028a2c",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "noteHoldingQuoteDiagnostic",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:de577e129b739b7e",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "noteHoldingQuoteDiagnostic",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:e1b2659c4cd0a169",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "noteHoldingQuoteDiagnostic",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
     },
     {
       "statement_key": "paper:write:440ea3b6812e3a79",
@@ -68683,138 +68815,6 @@
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:write:0d9299b5a6efb644",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:36cf9e195b4b1704",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "DELETE FROM",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:4c93ed1e6e4d0e7d",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:6a96c519036d4964",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:aa5565a6980adc4c",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "DELETE FROM",
-      "tables": [
-        "paper_positions"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "paper:write:d92f0733de7037e0",
-      "file": "worker/src/lib/paperExitTasks.ts",
-      "function": "resolveConfirmedHaltedHoldings",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "paper_orders"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
     },
     {
       "statement_key": "paper:write:540e663dfa491c29",
@@ -69658,6 +69658,28 @@
       "pg_native_status": "pending",
       "requires_lock": true,
       "lock": "",
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:556f9bf798f081f8",
+      "file": "worker/src/lib/paperSellTransaction.ts",
+      "function": "only",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_positions"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
       "lock_rationale": null
     },
     {

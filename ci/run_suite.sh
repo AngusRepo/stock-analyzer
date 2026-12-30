@@ -18,6 +18,13 @@ case "$suite" in
   worker)
     cd worker
     npm ci --no-audit --no-fund || { fail "worker: npm ci"; exit 0; }
+    # SPEC §4.1 #6: PG16 live transaction/adapter tests must run in CI (never skip when CI=true).
+    if [ "${CI:-}" = "true" ] && [ -z "${PG16_TEST_URL:-}" ]; then
+      fail "worker: PG16_TEST_URL missing in CI (SPEC §4.1 #6)"
+    elif [ -n "${PG16_TEST_URL:-}" ]; then
+      node -e "import('pg').then(async ({Client})=>{const c=new Client({connectionString:process.env.PG16_TEST_URL});await c.connect();await c.query('CREATE TABLE IF NOT EXISTS public._sv_parity_test_db_marker (created_at TIMESTAMPTZ DEFAULT now())');await c.end()})" \
+        || fail "worker: PG16 test database unreachable"
+    fi
     npx tsc --noEmit -p tsconfig.json > "$RUNNER_TEMP/tsc.txt" 2>&1 || tsc_ids "worker tsc" < "$RUNNER_TEMP/tsc.txt"
     npx tsc --noEmit -p tsconfig.tests.json > "$RUNNER_TEMP/tsc-tests.txt" 2>&1 || tsc_ids "worker tsc tests" < "$RUNNER_TEMP/tsc-tests.txt"
     # Repo tools tests (../tools/*.test.ts) run here too: they import Worker code and need its tsx.
@@ -39,6 +46,13 @@ case "$suite" in
     # Infra ids carry the shard: merged with the other shards, one shard's crash must not
     # match the same id from a different base shard and pass as pre-existing.
     controller_deps || { fail "controller-$shard: dependency install"; exit 0; }
+    # SPEC §4.1 #6: PG16 live transaction/adapter tests must run in CI (never skip when CI=true).
+    if [ "${CI:-}" = "true" ] && { [ -z "${PG16_TEST_URL:-}" ] || [ -z "${PG988_TEST_DSN:-}" ]; }; then
+      fail "controller-$shard: PG16_TEST_URL/PG988_TEST_DSN missing in CI (SPEC §4.1 #6)"
+    elif [ -n "${PG16_TEST_URL:-}" ]; then
+      python -c "import os, psycopg; conn=psycopg.connect(os.environ['PG16_TEST_URL'], autocommit=True); conn.execute('CREATE TABLE IF NOT EXISTS public._sv_parity_test_db_marker (created_at TIMESTAMPTZ DEFAULT now())'); conn.close()" \
+        || fail "controller-$shard: PG16 test database unreachable"
+    fi
     cd ml-controller
     python "$tools/shard_controller.py" "$shard" "$shards" > "$RUNNER_TEMP/shard.txt"       || { fail "controller-$shard: shard assignment"; exit 0; }
     mapfile -t files < "$RUNNER_TEMP/shard.txt"

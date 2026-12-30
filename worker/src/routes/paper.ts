@@ -23,6 +23,11 @@ import { costHurdle, decayState, entryEhat, entryPlanRefs, ehatFromPlanRow, next
 import { requirePaperOwner } from '../lib/auth'
 import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from '../lib/tradingConfig'
 import { getStockName } from '../lib/paperMarketData'
+import {
+  DEFAULT_SELL_LOCK_MAX_RETRIES,
+  paperAccountHeadLock,
+  withDomainTransaction,
+} from '../lib/pgDomainTransaction'
 import { batchGetAtrByDomain, getLatestPriceByDomain } from '../lib/paperMarketDomainData'
 import {
   calcCommission,
@@ -79,6 +84,7 @@ import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { hydratePredictionRows } from '../lib/predictionsRunContract'
 import { paperDomainDatabase } from '../lib/paperDomainDatabase'
 import { executeContinuousPaperBatch, isPaperContinuousSession } from '../lib/paperContinuousExecution'
+import { assertPgPositionUnchanged } from '../lib/paperSellTransaction'
 import { getRiskConfig } from '../lib/riskConfig'
 import { validateOrder } from '../lib/validateOrder'
 import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } from '../lib/stockIdentityMarketBridge'
@@ -1762,9 +1768,15 @@ paper.post('/buy', async (c) => {
     }),
   )
 
-  await executeContinuousPaperBatch(c.env,[
-    // Upsert position immediately for T+0 paper state.
-    paperDomainDatabase(c.env).prepare(`
+  const lastOrder = await withDomainTransaction(
+    c.env,
+    'paper',
+    [paperAccountHeadLock(ACCOUNT_ID)],
+    async () => {
+      await assertPgPositionUnchanged(c.env, symbol, oldShares)
+      await executeContinuousPaperBatch(c.env,[
+        // Upsert position immediately for T+0 paper state.
+        paperDomainDatabase(c.env).prepare(`
       INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, updated_at,
         entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry,
         stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares)
@@ -1775,35 +1787,39 @@ paper.post('/buy', async (c) => {
         name      = excluded.name,
         updated_at = datetime('now')
     `).bind(
-      ACCOUNT_ID,
-      symbol,
-      name,
-      newShares,
-      newAvgCost,
-      price,
-      todayStr,
-      initialStop,
-      initialStop,
-      price,
-      slMult,
-      tp1Price,
-      tp2Price,
-      sharesRaw,
-    ),
+          ACCOUNT_ID,
+          symbol,
+          name,
+          newShares,
+          newAvgCost,
+          price,
+          todayStr,
+          initialStop,
+          initialStop,
+          price,
+          slMult,
+          tp1Price,
+          tp2Price,
+          sharesRaw,
+        ),
 
-    // Insert order row.
-    orderInsert,
-  ])
+        // Insert order row.
+        orderInsert,
+      ])
 
-  // Resolve inserted order id for settlement linkage.
-  const lastOrder = await paperDomainDatabase(c.env).prepare(
-    "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='buy' ORDER BY id DESC LIMIT 1"
-  ).bind(ACCOUNT_ID, symbol).first<{ id: number }>()
+      // Resolve inserted order id for settlement linkage.
+      const insertedOrder = await paperDomainDatabase(c.env).prepare(
+        "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='buy' ORDER BY id DESC LIMIT 1"
+      ).bind(ACCOUNT_ID, symbol).first<{ id: number }>()
 
-  await paperDomainDatabase(c.env).prepare(`
+      await paperDomainDatabase(c.env).prepare(`
     INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
     VALUES (?, ?, ?, 'buy', ?, ?, ?)
-  `).bind(ACCOUNT_ID, lastOrder?.id ?? 0, symbol, totalCost, todayStr, settlementDate).run()
+  `).bind(ACCOUNT_ID, insertedOrder?.id ?? 0, symbol, totalCost, todayStr, settlementDate).run()
+      return insertedOrder
+    },
+    { onLockTimeout: 'fail_fast' },
+  )
 
   await recordPaperExecutionEvent(c.env, {
     tradeDate: todayStr,
@@ -1952,29 +1968,39 @@ paper.post('/sell', async (c) => {
     VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).bind(ACCOUNT_ID, symbol, name, sharesRaw, price, commission, tax, proceeds, source, signal ?? null, confidence ?? null, sellNote)
 
-  await executeContinuousPaperBatch(c.env,[
-    // Update or delete position row depending on remaining shares.
-    newShares > 0
-      ? paperDomainDatabase(c.env).prepare(
-          "UPDATE paper_positions SET shares=?, updated_at=datetime('now') WHERE account_id=? AND symbol=?"
-        ).bind(newShares, ACCOUNT_ID, symbol)
-      : paperDomainDatabase(c.env).prepare(
-          'DELETE FROM paper_positions WHERE account_id=? AND symbol=?'
-        ).bind(ACCOUNT_ID, symbol),
+  const lastSellOrder = await withDomainTransaction(
+    c.env,
+    'paper',
+    [paperAccountHeadLock(ACCOUNT_ID)],
+    async () => {
+      await assertPgPositionUnchanged(c.env, symbol, pos.shares)
+      await executeContinuousPaperBatch(c.env,[
+        // Update or delete position row depending on remaining shares.
+        newShares > 0
+          ? paperDomainDatabase(c.env).prepare(
+              "UPDATE paper_positions SET shares=?, updated_at=datetime('now') WHERE account_id=? AND symbol=?"
+            ).bind(newShares, ACCOUNT_ID, symbol)
+          : paperDomainDatabase(c.env).prepare(
+              'DELETE FROM paper_positions WHERE account_id=? AND symbol=?'
+            ).bind(ACCOUNT_ID, symbol),
 
-    // 建立賣出結算記錄。
-    sellOrderInsert,
-  ])
+        // 建立賣出結算記錄。
+        sellOrderInsert,
+      ])
 
-  // 用最新 sell order_id 寫入 settlement 紀錄。
-  const lastSellOrder = await paperDomainDatabase(c.env).prepare(
-    "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1"
-  ).bind(ACCOUNT_ID, symbol).first<{ id: number }>()
+      // 用最新 sell order_id 寫入 settlement 紀錄。
+      const insertedSell = await paperDomainDatabase(c.env).prepare(
+        "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1"
+      ).bind(ACCOUNT_ID, symbol).first<{ id: number }>()
 
-  await paperDomainDatabase(c.env).prepare(`
-    INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
-    VALUES (?, ?, ?, 'sell', ?, ?, ?)
-  `).bind(ACCOUNT_ID, lastSellOrder?.id ?? 0, symbol, proceeds, todayStr, settlementDate).run()
+      await paperDomainDatabase(c.env).prepare(`
+        INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
+        VALUES (?, ?, ?, 'sell', ?, ?, ?)
+      `).bind(ACCOUNT_ID, insertedSell?.id ?? 0, symbol, proceeds, todayStr, settlementDate).run()
+      return insertedSell
+    },
+    { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+  )
 
   await recordPaperExecutionEvent(c.env, {
     tradeDate: todayStr,
@@ -2045,12 +2071,19 @@ paper.post('/reset', async (c) => {
 
   if ((await getTradingConfig(c.env.KV)).l4Distribution) return c.json({error:'new_l4_requires_explicit_account_epoch_migration_before_reset'},409)
 
-  await paperDomainDatabase(c.env).batch([
-    paperDomainDatabase(c.env).prepare("UPDATE paper_accounts SET cash=1000000.0, updated_at=datetime('now') WHERE id=?").bind(ACCOUNT_ID),
-    paperDomainDatabase(c.env).prepare('DELETE FROM paper_positions WHERE account_id=?').bind(ACCOUNT_ID),
-    paperDomainDatabase(c.env).prepare('DELETE FROM paper_orders WHERE account_id=?').bind(ACCOUNT_ID),
-    paperDomainDatabase(c.env).prepare('DELETE FROM paper_daily_snapshots WHERE account_id=?').bind(ACCOUNT_ID),
-  ])
+  await withDomainTransaction(
+    c.env,
+    'paper',
+    [paperAccountHeadLock(ACCOUNT_ID)],
+    async () => {
+      await paperDomainDatabase(c.env).batch([
+        paperDomainDatabase(c.env).prepare("UPDATE paper_accounts SET cash=1000000.0, updated_at=datetime('now') WHERE id=?").bind(ACCOUNT_ID),
+        paperDomainDatabase(c.env).prepare('DELETE FROM paper_positions WHERE account_id=?').bind(ACCOUNT_ID),
+        paperDomainDatabase(c.env).prepare('DELETE FROM paper_orders WHERE account_id=?').bind(ACCOUNT_ID),
+        paperDomainDatabase(c.env).prepare('DELETE FROM paper_daily_snapshots WHERE account_id=?').bind(ACCOUNT_ID),
+      ])
+    },
+  )
 
   return c.json({ status: 'success', message: '模擬帳戶已重置為 NT$1,000,000' })
 })

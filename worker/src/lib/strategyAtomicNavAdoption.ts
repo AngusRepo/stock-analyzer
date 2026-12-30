@@ -4,6 +4,7 @@ import type { StrategySpecRegistryRow } from './strategyLearning'
 import { registryRowToStrategySpec } from './strategyLearning'
 import { verifyNavPolicyPromotionEvidence, originalNavComparisonContext, navJournalFrontierGuard } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'
+import { learningChampionPromotionLocks, withDomainTransaction } from './pgDomainTransaction'
 import { readCurrentCanonicalAtomicPolicy } from './atomicStrategySource'
 import { readNavRouteDependency } from './navRouteDependency'
 import { paperExecutionNow } from './paperExecutionScope'
@@ -135,8 +136,15 @@ export async function adoptNavAtomicStrategy(db: D1Database, env: Bindings, requ
   const lastSource = await readCurrentCanonicalAtomicPolicy(env, proof.asOfDate, now)
   if (lastSource.source.source_checksum !== currentSource.source.source_checksum) fail('source_changed_before_commit')
   await verifyNavCurrentContext(db, proof, readCurrent, env)
-  const result = await db.batch(statements)
-  if (result.length !== statements.length || result.some(row => !row.success)) fail('publication_incomplete')
-  await prepared.verifyCommitted()
+  await withDomainTransaction(
+    db,
+    'learning',
+    learningChampionPromotionLocks(['atomic_strategy', 'l4_alpha_ev'], { includeNavAdoption: true }),
+    async () => {
+      const result = await db.batch(statements)
+      if (result.length !== statements.length || result.some(row => !row.success)) fail('publication_incomplete')
+      await prepared.verifyCommitted()
+    },
+  )
   return publication(db, payload, false)
 }

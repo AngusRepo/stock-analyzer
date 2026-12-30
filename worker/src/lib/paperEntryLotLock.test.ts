@@ -29,14 +29,14 @@ test('AUD-5/AUD-24 wiring: one relock to the sized lot book, fills annotated as 
   assert.ok(board.includes("marketDataLotType: 'board_lot'") && board.includes('quoteQualityFromL5(l5, l5Thresholds'), 'board relock is quality-gated like odd')
   assert.ok(entry.indexOf('if (authoritativeSnapshot.lotType !== lotType) {') < entry.indexOf('const twExecutionGate = resolveTwEquityExecutionGate({'), 'relock precedes the odd-lot book gate')
   assert.ok(entry.includes("fill_model: 'authoritative_depth_vwap'") && !/\bslippage_ticks:/.test(entry), 'entry fill annotation')
-  assert.equal(exit.split("fill_model: 'authoritative_depth_vwap'").length - 1, 3, 'exit depth fills (detail and both sell notes) are annotated')
+  assert.equal(exit.split("fill_model: 'authoritative_depth_vwap'").length - 1, 5, 'exit depth fills (detail, both sell notes and both retry-refresh notes) are annotated')
   // Placement: only notes whose fill came from resolvePositionExitSellFill (depth VWAP) carry the annotation;
   // the EOD paths fill through resolveExitSellFill (KV fillSlippageTicks model) and stay unannotated.
   const eod = exit.slice(exit.indexOf('export async function runEODExit'), exit.indexOf('export async function pollIntradayStopLoss'))
-  assert.ok(eod.includes('resolveExitSellFill(quote, resolveFillSlippageTicks(cfg))') && !eod.includes('fill_model'))
+  assert.ok(eod.includes('resolveExitSellFill(activeQuote, resolveFillSlippageTicks(cfg))') && !eod.includes('fill_model'))
   const intraday = exit.slice(exit.indexOf('export async function pollIntradayStopLoss'))
   const notes = intraday.split('buildSellOrderNote({').slice(1)
-  assert.equal(notes.length, 2)
+  assert.equal(notes.length, 4, 'full, full on retry, partial, partial on retry')
   for (const [i, note] of notes.entries()) {
     assert.ok(note.slice(0, note.indexOf('})')).includes("fill_model: 'authoritative_depth_vwap'"), `intraday sell note ${i}`)
     const before = intraday.split('buildSellOrderNote({')[i]

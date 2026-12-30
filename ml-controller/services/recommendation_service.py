@@ -5278,23 +5278,29 @@ def write_predictions_to_d1(
                 skipped_model_rows or "none",
             )
 
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+
     if not statements:
         return 0
     if allow_outbox_defer:
         if not run_date or not producer_run_id:
             raise ValueError("learning_outbox_predictions_identity_missing")
         try:
-            stale_deleted = (
-                prune_predictions_outside_universe(prune_stock_ids, run_date)
-                if prune_stock_ids is not None
-                else 0
-            )
-            _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
-            learning_observation = None
-            if nav_execution is not None:
-                learning_observation = read_execution(query=_predictions_query, receipt=nav_execution)
-                if execution_sink is not None and not paper_authority_written:
-                    execution_sink(learning_observation)
+            with with_domain_transaction(
+                "learning",
+                [advisory_lock("learning", "retention_exact_delete:learning:predictions")],
+            ):
+                stale_deleted = (
+                    prune_predictions_outside_universe(prune_stock_ids, run_date)
+                    if prune_stock_ids is not None
+                    else 0
+                )
+                _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
+                learning_observation = None
+                if nav_execution is not None:
+                    learning_observation = read_execution(query=_predictions_query, receipt=nav_execution)
+                    if execution_sink is not None and not paper_authority_written:
+                        execution_sink(learning_observation)
             if write_status_sink is not None:
                 write_status_sink({
                     "status": "written",
@@ -5336,11 +5342,15 @@ def write_predictions_to_d1(
             )
             return inserted_rows
 
-    _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
-    if nav_execution is not None:
-        observation = read_execution(query=_predictions_query, receipt=nav_execution)
-        if execution_sink is not None:
-            execution_sink(observation)
+    with with_domain_transaction(
+        "learning",
+        [advisory_lock("learning", "retention_exact_delete:learning:predictions")],
+    ):
+        _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
+        if nav_execution is not None:
+            observation = read_execution(query=_predictions_query, receipt=nav_execution)
+            if execution_sink is not None:
+                execution_sink(observation)
     # Count inserted rows explicitly because cleanup adds delete-only statements.
     logger.info(f"[recommendation_service] Wrote {inserted_rows} prediction rows to D1 (incl. per-model)")
     return inserted_rows

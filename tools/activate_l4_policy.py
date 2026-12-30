@@ -457,6 +457,10 @@ WORKER_RISK_VIEW_REQUEST_TIMEOUT_S = 15.0
 
 KV_READBACK_WINDOW_SECONDS = 90
 KV_READBACK_INTERVAL_SECONDS = 5
+# Cloudflare KV REST reads are edge-cached for ~60s and PUT does not purge the edge cache.
+# Wait >60s before re-reading during rollback or final rollback confirmation so a stale
+# pre-PUT cached read can never masquerade as "already restored" or hide a foreign write.
+KV_EDGE_CACHE_SETTLE_SECONDS = 65.0
 
 
 def kv_readback_eventually(get, name, value, *, window=KV_READBACK_WINDOW_SECONDS,
@@ -658,11 +662,12 @@ def required_worker_fields_for_transition(frm, to_val, *, forward: bool) -> tupl
     return tuple(field for field in target_fields if field not in existing_fields)
 
 
-def transition_enables_r1(frm, to_val, *, forward: bool) -> bool:
-    """True iff a forward trading:config transition enables constant_correlation_lw_v1."""
+def transition_enables_r1(frm, to_val, *, forward: bool = True) -> bool:
+    """True iff a trading:config transition (forward OR backward) turns constant_correlation_lw_v1 ON.
+    Emergency rollbacks OFF R1 (to_val != R1) remain exempt so operators can always disable R1."""
+    del forward
     return (
-        forward
-        and _trading_config_covariance_estimator(to_val) == R1_COVARIANCE_ESTIMATOR
+        _trading_config_covariance_estimator(to_val) == R1_COVARIANCE_ESTIMATOR
         and _trading_config_covariance_estimator(frm) != R1_COVARIANCE_ESTIMATOR
     )
 
@@ -1026,10 +1031,13 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
             time.sleep(KV_READBACK_INTERVAL_SECONDS)
 
     def _rollback_put(key, value, own_vals):
-        """Write rollback `value` for `key`, re-reading BEFORE every PUT attempt so a
-        retry can NEVER overwrite a foreign writer's value (CR r4 Must-Fix #1)."""
+        """Write rollback `value` for `key`, waiting past KV's ~60s edge cache and re-reading
+        BEFORE every PUT attempt so a stale cached read can never skip a needed rollback AND
+        a retry can NEVER overwrite a foreign writer's value (CR r4 Must-Fix #1 + CR r5 Must-Fix #1)."""
         last_exc = None
         for attempt in range(ROLLBACK_IO_RETRIES + 1):
+            # Wait past KV's ~60s edge cache before reading live state (first attempt & every retry).
+            time.sleep(KV_EDGE_CACHE_SETTLE_SECONDS)
             # Re-read BEFORE every attempt; if unreadable, refuse to blind-PUT.
             live_val = _rollback_read(key)
             if live_val == value:
@@ -1210,6 +1218,7 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                     _try_save_receipt()
 
                 if failed_rollback_entries:
+                    time.sleep(KV_EDGE_CACHE_SETTLE_SECONDS)
                     live_now = {}
                     for k in active_keys:
                         try:
@@ -1222,6 +1231,9 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
 
                 kv_restored = True
                 rb_from, rb_to = rollback_plan[0][0], start_idx
+                # Wait past KV's ~60s edge cache before final readback confirmation so stale cached
+                # values can never report an un-rolled-back key as cleanly restored (CR r5 Must-Fix #1).
+                time.sleep(KV_EDGE_CACHE_SETTLE_SECONDS)
                 if any(_rollback_read(k) != states[start_idx][k] for k in active_keys):
                     raise RuntimeError('rollback_kv_readback_mismatch:' + label(start_idx))
                 _poll_worker_risk_view(make_post_risk_view(require_no_repair=False), lambda view: view == risk_before)

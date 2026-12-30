@@ -1945,3 +1945,228 @@ def test_cr_r4_final_receipt_disk_failure_prints_verified_notice_to_stderr(tmp_p
     assert 'config_written_readback_verified' in err
     assert '設定已完成並驗證' in err
 
+
+# --- CR r5 Must-Fix #1 (60s KV edge-cache rollback tests) + 2 SA mutation guards -----------------
+
+def _install_kv_edge_cache(world, monkeypatch, *, ttl_s: float = 60.0):
+    """Wrap `runtime_context.kv_get` with a 60s read cache that PUT does NOT invalidate
+    (matching Cloudflare KV REST read behavior documented in `kv_readback_eventually`)."""
+    tool = world.tool
+    tool.kv_readback_eventually.__kwdefaults__.update(clock=world.clock, sleep=world.clock.sleep)
+    assert tool.time.monotonic is world.clock
+    rc = sys.modules['runtime_context']
+    orig_get = rc.kv_get
+    cache = {}
+
+    def cached_get(key):
+        if key in cache and world.clock() < cache[key][1]:
+            return json.loads(json.dumps(cache[key][0]))
+        val = orig_get(key)
+        cache[key] = (json.loads(json.dumps(val)), world.clock() + ttl_s)
+        return val
+
+    rc.kv_get = cached_get
+    return cached_get, cache
+
+
+def _install_stale_exec(world, monkeypatch, cached_get):
+    from services import active8_nav_adoption, active8_paper_admission
+
+    def cur_grant():
+        body = cached_get('trading:config')['body']
+        idx = world.states.index({'trading:config': body, 'trading:risk_config': world.kv['trading:risk_config']})
+        return world.grants[idx]
+
+    monkeypatch.setattr(active8_nav_adoption, 'current_execution_configuration', lambda: cur_grant()['configuration'])
+    monkeypatch.setattr(active8_paper_admission, 'verify_active_approval', lambda adm: cur_grant())
+
+
+def _state_index(world) -> int:
+    for i, st in enumerate(world.states):
+        if world.kv.get('trading:config') == st['trading:config']:
+            return i
+    return -1
+
+
+@pytest.mark.parametrize('exec_mode', ['stale_exec', 'fresh_exec'])
+@pytest.mark.parametrize('start_at,to_arg,fail_put_n', [(0, '1', 1), (1, '2', 1), (0, '2', 1), (0, '2', 2), (2, '3', 1), (2, 'source', 1)])
+@pytest.mark.parametrize('err_kind', ['disconnect', 'http_500'])
+def test_cr_r5_edge_cache_forward_landed_error_always_rolls_back(tmp_path, monkeypatch, start_at, to_arg, fail_put_n, exec_mode, err_kind):
+    """CR r5 Must-Fix #1: with 60s KV edge cache, when a forward PUT actually lands on KV but
+    the response drops or returns 500, rollback MUST wait past the 60s cache before re-reading
+    so it never treats the stale pre-PUT cached value as 'already restored'."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, _ = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    world.kv['trading:config'] = deepcopy(world.states[start_at]['trading:config'])
+    cached_get, _ = _install_kv_edge_cache(world, monkeypatch, ttl_s=60.0)
+    if exec_mode == 'stale_exec':
+        _install_stale_exec(world, monkeypatch, cached_get)
+
+    orig_req = sys.modules['runtime_context'].request
+    tc_puts = {'n': 0}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+        if method == 'PUT' and '/values/' in url:
+            key = unquote(url.split('/values/')[1].split('?')[0])
+            if key == 'trading:config':
+                tc_puts['n'] += 1
+                if tc_puts['n'] == fail_put_n:
+                    if err_kind == 'disconnect':
+                        raise ConnectionError('reset_after_land')
+                    raise RuntimeError('kv_write_failed:trading:config')
+        return reply
+
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', to_arg, '--execute']
+    with pytest.raises(RuntimeError):
+        world.tool.main()
+    assert _state_index(world) == start_at, f'KV stayed at P{_state_index(world)} instead of rolling back to P{start_at}'
+
+
+@pytest.mark.parametrize('start_at,to_arg', [(1, '2'), (0, '1')])
+def test_cr_r5_edge_cache_disconnect_plus_unreadable_snapshot_index_still_rolls_back(tmp_path, monkeypatch, start_at, to_arg):
+    """CR r5 Must-Fix #1 (most dangerous case): forward PUT lands & disconnects + snapshot index
+    returns 500 during rollback -> must STILL roll back live KV to start_at (never falsely report rolled back)."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, _ = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    world.kv['trading:config'] = deepcopy(world.states[start_at]['trading:config'])
+    cached_get, _ = _install_kv_edge_cache(world, monkeypatch, ttl_s=60.0)
+    _install_stale_exec(world, monkeypatch, cached_get)
+
+    rc = sys.modules['runtime_context']
+    orig_req = rc.request
+    tc_puts = {'n': 0}
+
+    def wrapped_get(k):
+        if k.endswith('index') and tc_puts['n'] >= 1:
+            return {'http_status': 500, 'body': None}
+        return cached_get(k)
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+        if method == 'PUT' and '/values/' in url:
+            key = unquote(url.split('/values/')[1].split('?')[0])
+            if key == 'trading:config':
+                tc_puts['n'] += 1
+                if tc_puts['n'] == 1:
+                    raise ConnectionError('reset_after_land')
+        return reply
+
+    rc.kv_get = wrapped_get
+    rc.request = wrapped_req
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', to_arg, '--execute']
+    with pytest.raises(RuntimeError):
+        world.tool.main()
+    assert _state_index(world) == start_at
+
+
+@pytest.mark.parametrize('kind', ['A1_disconnect_foreign', 'A2b_500_foreign'])
+@pytest.mark.parametrize('rb_step', [1, 2])
+def test_cr_r5_edge_cache_foreign_writer_never_overwritten(tmp_path, monkeypatch, kind, rb_step):
+    """CR r5 Must-Fix #1 + CR r4 Must-Fix #1 combined: even under 60s KV edge cache, a foreign
+    write during rollback retry MUST be observed after cache settle and NEVER overwritten."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    _install_kv_edge_cache(world, monkeypatch, ttl_s=60.0)
+    orig_req = sys.modules['runtime_context'].request
+    foreign_val = {**deepcopy(raw), 'foreign_edge_cache_marker': f'{kind}_{rb_step}'}
+    state = {'fwd_puts': 0, 'in_rb': False, 'rb_puts': 0, 'injected': False}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            key = unquote(url.split('/values/')[1].split('?')[0])
+            if key == 'trading:config':
+                if not state['in_rb']:
+                    state['fwd_puts'] += 1
+                    reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                    if state['fwd_puts'] == 2:
+                        state['in_rb'] = True
+                        raise ConnectionError('trigger_2step_rollback')
+                    return reply
+                state['rb_puts'] += 1
+                if state['rb_puts'] == rb_step and not state['injected']:
+                    state['injected'] = True
+                    if kind == 'A1_disconnect_foreign':
+                        orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                        world.kv['trading:config'] = deepcopy(foreign_val)
+                        raise ConnectionError('rb_drop_after_foreign')
+                    world.kv['trading:config'] = deepcopy(foreign_val)
+                    return {'http_status': 500, 'body': {'success': False}}
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='production_config_changed_before_rollback_write:trading:config'):
+        world.tool.main()
+    assert world.kv['trading:config'] == foreign_val
+
+
+def test_cr_r5_mutation_guards_r1_ast_not_substring_and_step_down_to_r1_checks_marker(tmp_path, monkeypatch):
+    """CR r5 SA mutation guards:
+    1. Replacing AST marker parser with plain substring search MUST fail end-to-end `activate-chain`
+       when `l4_portfolio.py` only has the marker in a comment or nested function.
+    2. Stepping DOWN from P3 -> P2 (where P2 still enables R1) MUST still require the R1 marker."""
+    auth = 'Wei 1/11 cutover chain'
+
+    # Guard 1: commented / nested marker rejected end-to-end on activate-chain --to 2
+    for fake_py in (
+        '# L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n',
+        'def _not_top_level():\n    L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n',
+        'DOC = "L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True"\n',
+    ):
+        world, raw = _post_111_three_step_world(tmp_path / f'g1_{abs(hash(fake_py))}', monkeypatch, authorization=auth)
+        monkeypatch.setattr(world.tool, 'read_controller_portfolio_at_sha', lambda *_a, _txt=fake_py, **_kw: _txt)
+        sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(world.tmp),
+                    '--out', str(world.out), '--controller', str(world.controller),
+                    '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+        with pytest.raises(RuntimeError, match='live_controller_r1_solver_fix_missing'):
+            world.tool.main()
+        assert world.kv['trading:config'] == raw
+
+    # Guard 2: stepping BACKWARD from a non-R1 state back into an R1-enabled state MUST check marker
+    # (turning R1 ON via rollback is just as unsafe without PR #1016; turning R1 OFF stays exempt).
+    world_back, raw_back = _post_111_three_step_world(tmp_path / 'g2_back', monkeypatch, authorization=auth)
+    p1_b, p2_b = world_back.chain[0], world_back.chain[1]
+    p3_disable_r1 = prepare_policy_covariance_estimator_packet(
+        raw_config=p2_b['next_config'], merged_config=p2_b['next_merged_config'], risk_config=p2_b['next_risk_config'],
+        covariance_estimator='pairwise_fallback_v1', engineering_receipt={'step': 'disable_r1'}, source_reference=auth,
+    )
+    g3_disable_r1 = {
+        'admission': {'a': 1}, 'source_reference': auth, 'approval_checksum': '9' * 64,
+        'configuration': {'trading_config': p3_disable_r1['next_merged_config'], 'risk_config': p3_disable_r1['next_risk_config']},
+        'approved_l4_execution_policy_change': {'activation_checksums': [
+            digest(p1_b['activation']), digest(p2_b['activation']), digest(p3_disable_r1['activation']),
+        ]},
+    }
+    world_back.chain = [p1_b, p2_b, p3_disable_r1]
+    world_back.states = chain_states(world_back.chain)
+    world_back.grants[3] = g3_disable_r1
+    world_back.kv['grant:p3'] = g3_disable_r1
+    world_back.kv['trading:config'] = deepcopy(world_back.states[3]['trading:config'])
+    (world_back.out / 'policy-chain.json').write_text(json.dumps(world_back.chain), encoding='utf-8')
+    (world_back.out / 'policy-grants.json').write_text(json.dumps(world_back.grants[1:]), encoding='utf-8')
+    world_back.sync_admission()
+    monkeypatch.setattr(world_back.tool, 'read_controller_portfolio_at_sha', lambda *_a, **_kw: '# no marker\n')
+    assert world_back.tool.transition_enables_r1(world_back.states[3]['trading:config'], world_back.states[2]['trading:config'], forward=False) is True
+    assert world_back.tool.transition_enables_r1(world_back.states[2]['trading:config'], world_back.states[1]['trading:config'], forward=False) is False
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(world_back.tmp),
+                '--out', str(world_back.out), '--controller', str(world_back.controller),
+                '--admission-dir', str(world_back.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='live_controller_r1_solver_fix_missing'):
+        world_back.tool.main()
+    assert _state_index(world_back) == 3
+
+

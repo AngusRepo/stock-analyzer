@@ -61,6 +61,27 @@
           "optuna": false,
           "note": "board#644 (#603 Phase 1-B): the Worker places the 13:20 second_waiting limit fill only when this is true (worker/src/lib/tradingConfig.ts l4SecondWaitingDeadlineFillEnabled; a non-boolean fails validation). No code default and not in DEFAULT_TRADING_CONFIG, so the merged config (Paper grant identity) only changes through the position link, which the release binds as a policy activation. Not in any Optuna search space."
         },
+        "exit.deRiskOpeningGraceMinutes": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[0, 60]",
+          "default": 0,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_DERISK_OPENING_GRACE_MINUTES",
+          "optuna": false,
+          "note": "board#1013 (12/28 SA): opening grace window in minutes from 09:00 TW during which lamp/exposure de-risk waits when any non-halted holding lacks today's live traded price (0 = disabled; never applies to P9 or individual hard stops; falls back to PR #991 partial-quote valuation once the window expires). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV field preserves Paper grant config identity. Validated by validateTradingConfig (int [0, 60]) and resolveDeRiskOpeningGraceMinutes. Not in any Optuna search space."
+        },
+        "exit.swingMaxHoldExitClock": {
+          "owner": "trading:config",
+          "type": "string",
+          "pattern": "^13:(0\\d|1\\d|2[0-4])$",
+          "range": "TW HH:MM in [13:00, 13:24] inclusive",
+          "default": "13:15",
+          "optional": true,
+          "default_owner": "worker/src/lib/paperSwingPolicy.ts:DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK",
+          "optuna": false,
+          "note": "board#1013 (§H): earliest TW continuous-session clock at which max-hold (swing_20_sessions) exits begin executing (13:25 closing-auction cutoff unchanged; deploy-day persisted pendingExit.notBeforeMs=13:24 is clamped forward to this clock). Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV field preserves Paper grant config identity. Out-of-range or malformed values fall back to 13:15 with a warning/ops alert via resolveSwingMaxHoldExitClock without failing validateTradingConfig. Not in any Optuna search space."
+        },
         "l4Distribution.opb.market_proxy": {
           "owner": "trading:config",
           "type": "string",
@@ -96,6 +117,18 @@
           "default_owner": "none: absent disables the beta exposure lower bound (current behavior unchanged)",
           "optuna": false,
           "note": "board#215 (Wei 2026-12-13): invested-weight normalized portfolio beta lower bound (sum(w_i * beta_i) >= floor * sum(w_i)) enforced as a hard MILP constraint in l4_portfolio.allocate (weighted exposure_groups). Also overridable per OPB v3 arm (V3_ARM_KEYS) while sharing base beta_window_sessions. 不寫＝關閉；1 月 A/B arm；改值要 Wei go."
+        },
+        "l4Distribution.sealedExecution.covariance_estimator": {
+          "owner": "trading:config",
+          "type": "string",
+          "enum": [
+            "pairwise_fallback_v1",
+            "constant_correlation_lw_v1"
+          ],
+          "optional": true,
+          "absent_means": "pairwise_fallback_v1",
+          "optuna": false,
+          "note": "board#1024 (Wei 2026-12-28 AQ): five-session covariance estimator switch for L4 sealedExecution (single owner). Absent or pairwise_fallback_v1 keeps the legacy pairwise/Ledoit-Wolf estimator bit-for-bit identical; constant_correlation_lw_v1 enables the Card #1016 universal analytical Constant-Correlation Ledoit-Wolf (2004) estimator (R1) on every day including all-complete days. Unknown values fail closed. Not in any Optuna search space; flipped to constant_correlation_lw_v1 with the 2027-01-11 policy cutover."
         },
         "alphaFramework.riskOverlay.extremeVolThreshold": {
           "owner": "trading:config",
@@ -475,7 +508,7 @@
       }
     },
     "trading:risk_config": {
-      "digest": "b7f3f0d2288ccbed3a2c80b26778ae199cb5108f2420a54d1aceaf277c62e32e",
+      "digest": "e6f272b277bc9caa2fedec4e3d86cd6ebe0a12365e2821c1043cc268c45bfe5c",
       "runtime_owned": [],
       "fields": {
         "portfolio.drawdownHalt": {

@@ -48,6 +48,22 @@ BEGIN
     RAISE EXCEPTION 'grants_stage1 requires schema sv_mirror (apply scripts/cloudsql/pg_mirror_schema.sql first)';
   END IF;
 
+  -- Card #990 (W4, SPEC §5.1 #4): Once W4 per-table grants are applied, re-running
+  -- grants_stage1.sql would revoke sv_controller's non-learning schema privileges and
+  -- re-introduce Stage 1 broad default privileges. Fail closed immediately.
+  IF to_regclass('sv_mirror.applied_sql_v1') IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1 FROM sv_mirror.applied_sql_v1 WHERE filename = 'grants_w4.sql'
+    ) THEN
+      RAISE EXCEPTION 'REFUSED (W4 guard): grants_w4.sql is already recorded in sv_mirror.applied_sql_v1; re-running grants_stage1.sql is forbidden after W4';
+    END IF;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_gateway')
+     AND to_regclass('execution.broker_execution_intents') IS NOT NULL
+     AND has_table_privilege('sv_gateway', 'execution.broker_execution_intents', 'INSERT') THEN
+    RAISE EXCEPTION 'REFUSED (W4 guard): W4 grants are active (sv_gateway holds execution ledger grants); re-running grants_stage1.sql is forbidden after W4';
+  END IF;
+
   -- 1. Database-level least privilege
   EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', v_db);
   EXECUTE format('REVOKE ALL ON DATABASE %I FROM sv_controller', v_db);

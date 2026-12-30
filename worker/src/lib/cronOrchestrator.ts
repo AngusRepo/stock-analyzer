@@ -13,6 +13,7 @@ import { isTwIntradayTradingMinute } from './twMarketSession'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { settlePaperT2 } from './paperSettlementTasks'
 import { runIntradayRescore } from './paperRescoreTasks'
+import { maybeKeepWarmExecutionGateway } from './executionGatewayKeepWarm'
 export { settlePaperT2 } from './paperSettlementTasks'
 
 function twNow() {
@@ -23,77 +24,37 @@ function twDateString() {
   return twNow().toISOString().slice(0, 10)
 }
 
-type MlControllerProbeResult = {
-  ok: boolean
-  summary: string
-}
-
-function warmupTargetSummary(body: unknown): MlControllerProbeResult {
-  const targets = body && typeof body === 'object' && !Array.isArray(body)
-    ? (body as Record<string, unknown>).targets
-    : null
-  if (!targets || typeof targets !== 'object' || Array.isArray(targets)) {
-    return { ok: false, summary: 'targets=unknown' }
-  }
-
-  const entries = Object.entries(targets)
-  if (!entries.length) return { ok: false, summary: 'targets=empty' }
-
-  const parts = entries.map(([name, value]) => {
-    const record = value && typeof value === 'object' && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : {}
-    const status = typeof record.status === 'string' && record.status.trim()
-      ? record.status.trim()
-      : 'unknown'
-    return `${name}=${status}`
-  })
-
-  return {
-    ok: entries.every(([, value]) => {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-      return (value as Record<string, unknown>).status === 'ok'
-    }),
-    summary: parts.join(' '),
-  }
-}
+// ml-controller sits at min instances 0 at 07:15, so this probe is what cold-starts it. Cold starts were
+// measured at 22-43 s (62 s worst); same 120 s budget as the hmm-maintenance call (FG-11b).
+export const CONTROLLER_HEALTH_TIMEOUT_MS = 120_000
 
 async function probeMlController(env: Bindings): Promise<string> {
   if (!env.ML_CONTROLLER_URL) return 'ML-Controller:skip(no ML_CONTROLLER_URL)'
 
   const headers = env.ML_CONTROLLER_SECRET ? { 'X-Controller-Token': env.ML_CONTROLLER_SECRET } : {}
-  let warmupNote = ''
-  try {
-    const warmup = await fetch(`${env.ML_CONTROLLER_URL}/warmup`, {
-      method: 'POST',
-      headers,
-      signal: AbortSignal.timeout(40_000),
-    })
-    if (warmup.ok) {
-      const body = await warmup.json().catch(() => ({})) as any
-      const targets = warmupTargetSummary(body)
-      return targets.ok
-        ? `ML-Controller:ok warmup=ok ${targets.summary}`
-        : `ML-Controller:ok warmup=degraded ${targets.summary}`
-    }
-    warmupNote = `warmup_http=${warmup.status}`
-  } catch (e: any) {
-    warmupNote = `warmup_error=${e?.message ?? String(e)}`
-  }
-
   try {
     const res = await fetch(`${env.ML_CONTROLLER_URL}/health`, {
+      method: 'GET',
       headers,
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(CONTROLLER_HEALTH_TIMEOUT_MS),
     })
-    if (!res.ok) return `ML-Controller:fail(${res.status}; ${warmupNote})`
-    const health = await res.json().catch(() => ({})) as any
+    if (!res.ok) return `ML-Controller:fail(${res.status})`
+    const health = await res.json().catch(() => null) as Record<string, unknown> | null
+    if (!health || typeof health !== 'object' || Array.isArray(health)) {
+      return 'ML-Controller:fail(invalid_json)'
+    }
+    if (health.status !== 'ok') {
+      return `ML-Controller:fail(status=${String(health.status ?? 'missing')})`
+    }
     const pipelineJob = health.pipelineJobConfigured ? 'ok' : 'missing'
     const verifyJob = health.verifyJobConfigured ? 'ok' : 'missing'
     const callback = health.callbackConfigured ? 'ok' : 'missing'
-    return `ML-Controller:ok health_fallback ${warmupNote} pipelineJob=${pipelineJob} verifyJob=${verifyJob} callback=${callback}`
+    if (pipelineJob === 'missing' || verifyJob === 'missing' || callback === 'missing') {
+      return `ML-Controller:fail(config_missing pipelineJob=${pipelineJob} verifyJob=${verifyJob} callback=${callback})`
+    }
+    return `ML-Controller:ok health=ok pipelineJob=${pipelineJob} verifyJob=${verifyJob} callback=${callback}`
   } catch (e: any) {
-    return `ML-Controller:error(${warmupNote}; health_error=${e?.message ?? String(e)})`
+    return `ML-Controller:error(${e?.message ?? String(e)})`
   }
 }
 
@@ -130,10 +91,21 @@ export async function runPreMarketWarmup(env: Bindings, phase: 'all' | 'setup' |
     }
   }
 
+  if (phase !== 'setup') {
+    const gatewayWarm = await maybeKeepWarmExecutionGateway(env, { phase: 'premarket', force: true }).catch(() => null)
+    if (gatewayWarm && gatewayWarm.status !== 'skipped') {
+      results.push(`Gateway:${gatewayWarm.status === 'ok' ? 'ok' : `degraded(${gatewayWarm.reason})`}`)
+    }
+  }
+
   const summary = results.join(', ') || 'no warm targets'
   const hasDrift = results.some((item) => item.includes(':fail(') || item.includes(':error(') || item.includes('=missing'))
   return hasDrift ? `ERROR: control-plane drift ${summary}` : summary
 }
+
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+export const PAPER_CRON_INTRADAY_BUY_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS cnt FROM paper.paper_orders WHERE created_at >= $1 AND side = 'buy'"
 
 async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twTodayStr: string) {
   ctx.waitUntil((async () => {
@@ -162,6 +134,7 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
     const before = beforeRow?.cnt ?? 0
 
     const intradayLock = await env.KV.get('cron:intraday-lock')
+    ctx.waitUntil(maybeKeepWarmExecutionGateway(env, { phase: 'intraday' }).catch(() => {}))
     if (intradayLock) {
       await logCronResult(env.KV, 'intraday-check', {
         status: 'running',

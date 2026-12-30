@@ -551,7 +551,8 @@ def load_canonical_risk_payloads(market_query, symbols, *, day, lookback, proxy=
     ]
 
 
-def rebuild_five_session_risk_evidence(market_query, symbols, *, day, lookback, minimum_windows, proxy=None):
+def rebuild_five_session_risk_evidence(market_query, symbols, *, day, lookback, minimum_windows, proxy=None,
+                                       covariance_estimator=None):
     """Rebuild five-session measured covariance from current D1 canonical prices via unmodified owners."""
     from services.l4_dated_risk import build_dated_risk
     from services.l4_execution_evidence import measured_five_session_covariance
@@ -559,7 +560,8 @@ def rebuild_five_session_risk_evidence(market_query, symbols, *, day, lookback, 
     payloads = load_canonical_risk_payloads(market_query, ordered, day=day, lookback=lookback, proxy=proxy)
     packet = build_dated_risk(payloads, signal_date=day, lookback=lookback)
     try:
-        evidence = measured_five_session_covariance(packet, ordered, minimum_windows)
+        evidence = measured_five_session_covariance(
+            packet, ordered, minimum_windows, estimator=covariance_estimator)
     except Exception as exc:
         setattr(exc, 'warm_risk_evidence_checksum', packet['checksum'])
         setattr(exc, 'warm_risk_source', WARM_RISK_SOURCE)
@@ -569,7 +571,8 @@ def rebuild_five_session_risk_evidence(market_query, symbols, *, day, lookback, 
 
 def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, ehat_receipt, alpha_policy=None,
                     round_trip_cost=None, market_query=None, load_pool=None, load_latest=None,
-                    risk_lookback=None, minimum_covariance_windows=None, market_proxy=None):
+                    risk_lookback=None, minimum_covariance_windows=None, market_proxy=None,
+                    covariance_estimator=None):
     """runtime/recommendations of the frozen day -> the same day under the new L3.
 
     The rank pool is built against the frozen day's own holdings, and the frozen
@@ -661,6 +664,7 @@ def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, eha
             _, risk_evidence = rebuild_five_session_risk_evidence(
                 market_query, risk_symbols, day=day, lookback=risk_lookback,
                 minimum_windows=minimum_covariance_windows, proxy=market_proxy,
+                covariance_estimator=covariance_estimator,
             )
             out_runtime['five_session_risk_evidence'] = risk_evidence
             apply.risk_source = WARM_RISK_SOURCE
@@ -712,16 +716,18 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
     fold_ids = sorted({r['fold_id'] for r in oof_rows if r['prediction_date'] == day and r['model_name'] in models})
     fold_trained_before(windows, fold_ids, day, table)
     curve, receipt = past_only_curve(table, day)
+    from services.l4_execution_evidence import policy_covariance_estimator
     sealed = live.get('sealedExecution') if isinstance(live.get('sealedExecution'), dict) else {}
     rebuild_risk = bool(sealed.get('require_matched_risk_horizon'))
     risk_lookback = int((live.get('constraints') or {}).get('return_history_lookback_sessions', 252)) if rebuild_risk else None
     min_cov_windows = int(sealed['minimum_covariance_windows']) if rebuild_risk else None
+    cov_estimator = policy_covariance_estimator(sealed) if rebuild_risk else None
     override = frozen_override(day=day, scores=scores,
                                pool=pool, load_pool=load_pool, load_latest=load_latest, ensemble=ensemble,
                                l3_identity=identity, curve=curve, ehat_receipt=receipt, alpha_policy=alpha_policy,
                                round_trip_cost=round_trip_cost, market_query=clients['market'].query,
                                risk_lookback=risk_lookback, minimum_covariance_windows=min_cov_windows,
-                               market_proxy=market_proxy(live))
+                               market_proxy=market_proxy(live), covariance_estimator=cov_estimator)
     label_known_max = receipt['label_known_date']
     attested_fold_dates = [
         windows[f]['train_label_known_max'] for f in fold_ids
@@ -951,6 +957,7 @@ def _recompute_day_risk_checksum(live, *, day: str, plan_id: str, clients) -> st
     deterministically), or None if target symbols are unavailable (fail-open to recompute). Transient
     D1/transport errors propagate so callers keep the day retryable rather than silently skipping it.
     """
+    from services.l4_execution_evidence import policy_covariance_estimator
     from services.l4_opb_selection import market_proxy
     sealed = live.get('sealedExecution') if isinstance(live.get('sealedExecution'), dict) else {}
     if not sealed.get('require_matched_risk_horizon'):
@@ -960,6 +967,7 @@ def _recompute_day_risk_checksum(live, *, day: str, plan_id: str, clients) -> st
         return None
     lookback = int((live.get('constraints') or {}).get('return_history_lookback_sessions', 252))
     min_windows = int(sealed['minimum_covariance_windows'])
+    cov_estimator = policy_covariance_estimator(sealed)
     try:
         _, evidence = rebuild_five_session_risk_evidence(
             clients['market'].query,
@@ -968,6 +976,7 @@ def _recompute_day_risk_checksum(live, *, day: str, plan_id: str, clients) -> st
             lookback=lookback,
             minimum_windows=min_windows,
             proxy=market_proxy(live),
+            covariance_estimator=cov_estimator,
         )
         return str(evidence['checksum'])
     except Exception as exc:

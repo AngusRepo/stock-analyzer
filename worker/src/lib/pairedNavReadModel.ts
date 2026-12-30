@@ -175,3 +175,138 @@ export async function readPairedNav(db: D1Database, requestedDate: string): Prom
       : 'paired_nav_read_or_identity_failed'] }
   }
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+// Read-only module (3 SELECT statements, 0 writes).
+// `PAIRED_NAV_JOURNAL_SUMMARY_PG_SQL` parses `payload_json` ONCE in a `MATERIALIZED`
+// CTE (Card #979 / duplicate JSON parsing rule) instead of ~40 per-column parses.
+
+export const PAIRED_NAV_ALLOCATION_CONTEXTS_PG_SQL = `
+SELECT COUNT(DISTINCT signal_date) AS dates,
+       MAX(signal_date) AS latest
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_kind = 'allocation_context'
+   AND signal_date <= $1
+`.trim()
+
+export const PAIRED_NAV_JOURNAL_SUMMARY_PG_SQL = `
+WITH parsed AS MATERIALIZED (
+  SELECT pair_id,
+         session_date,
+         payload_json::jsonb AS j
+    FROM learning.paired_nav_daily_journal_v1
+   WHERE session_date <= $1
+)
+SELECT pair_id,
+       COUNT(*) AS accounted_sessions,
+       COUNT(j ->> 'net_return_delta') AS sessions,
+       SUM(CASE WHEN (j ->> 'net_return_delta') IS NULL THEN 1 ELSE 0 END) AS unverified_sessions,
+       SUM(CASE
+         WHEN jsonb_typeof(j -> 'net_return_delta') = 'null'
+          AND jsonb_typeof(j #> '{arms,candidate,nav}') = 'number'
+          AND jsonb_typeof(j #> '{arms,baseline,nav}') = 'number'
+          AND (CASE WHEN jsonb_typeof(j #> '{arms,candidate,nav}') = 'number' THEN (j #>> '{arms,candidate,nav}')::double precision >= 0 ELSE FALSE END)
+          AND (CASE WHEN jsonb_typeof(j #> '{arms,baseline,nav}') = 'number' THEN (j #>> '{arms,baseline,nav}')::double precision >= 0 ELSE FALSE END)
+          AND (
+            jsonb_typeof(j #> '{arms,candidate,daily_return}') = 'number'
+            OR (
+              (j #>> '{arms,candidate,return_status}') = 'undefined_zero_opening_nav'
+              AND (CASE WHEN jsonb_typeof(j #> '{arms,candidate,nav}') = 'number' THEN (j #>> '{arms,candidate,nav}')::double precision = 0 ELSE FALSE END)
+            )
+          )
+          AND (
+            jsonb_typeof(j #> '{arms,baseline,daily_return}') = 'number'
+            OR (
+              (j #>> '{arms,baseline,return_status}') = 'undefined_zero_opening_nav'
+              AND (CASE WHEN jsonb_typeof(j #> '{arms,baseline,nav}') = 'number' THEN (j #>> '{arms,baseline,nav}')::double precision = 0 ELSE FALSE END)
+            )
+          )
+          AND (
+            (
+              (j #>> '{arms,candidate,return_status}') = 'undefined_zero_opening_nav'
+              AND jsonb_typeof(j #> '{arms,candidate,nav}') = 'number'
+              AND (CASE WHEN jsonb_typeof(j #> '{arms,candidate,nav}') = 'number' THEN (j #>> '{arms,candidate,nav}')::double precision = 0 ELSE FALSE END)
+              AND jsonb_typeof(j #> '{arms,candidate,daily_return}') = 'null'
+            )
+            OR (
+              (j #>> '{arms,baseline,return_status}') = 'undefined_zero_opening_nav'
+              AND jsonb_typeof(j #> '{arms,baseline,nav}') = 'number'
+              AND (CASE WHEN jsonb_typeof(j #> '{arms,baseline,nav}') = 'number' THEN (j #>> '{arms,baseline,nav}')::double precision = 0 ELSE FALSE END)
+              AND jsonb_typeof(j #> '{arms,baseline,daily_return}') = 'null'
+            )
+          )
+         THEN 1 ELSE 0 END) AS undefined_return_sessions,
+       SUM(CASE
+         WHEN (jsonb_typeof(j #> '{arms,candidate,nav}') = 'number' AND (CASE WHEN jsonb_typeof(j #> '{arms,candidate,nav}') = 'number' THEN (j #>> '{arms,candidate,nav}')::double precision = 0 ELSE FALSE END))
+           OR (jsonb_typeof(j #> '{arms,baseline,nav}') = 'number' AND (CASE WHEN jsonb_typeof(j #> '{arms,baseline,nav}') = 'number' THEN (j #>> '{arms,baseline,nav}')::double precision = 0 ELSE FALSE END))
+         THEN 1 ELSE 0 END) AS zero_nav_sessions,
+       MAX(session_date) AS latest_accounting_session,
+       MAX(CASE WHEN (j ->> 'net_return_delta') IS NOT NULL THEN session_date END) AS latest_session,
+       MIN(j #>> '{pair_identity,candidate_checksum}') AS candidate_checksum,
+       MIN(j #>> '{pair_identity,baseline_checksum}') AS baseline_checksum,
+       COUNT(CASE WHEN j -> 'comparison' IS NOT NULL AND jsonb_typeof(j -> 'comparison') <> 'null' THEN j -> 'comparison' END) AS comparison_sessions,
+       COUNT(DISTINCT CASE WHEN j -> 'comparison' IS NOT NULL AND jsonb_typeof(j -> 'comparison') <> 'null' THEN j -> 'comparison' END) AS comparison_versions,
+       MIN(j #>> '{comparison,owner}') AS comparison_owner,
+       MIN(j #>> '{comparison,kind}') AS comparison_kind,
+       MIN(j #>> '{comparison,baseline_kind}') AS comparison_baseline_kind,
+       MIN(j #>> '{comparison,strategy_ab}') AS strategy_ab_tag,
+       SUM(CASE
+         WHEN jsonb_typeof(j -> 'comparison') IS NULL THEN 0
+         WHEN (j #>> '{comparison,schema_version}') = 'paired-nav-comparison-v1'
+          AND (j #>> '{comparison,candidate_checksum}') = (j #>> '{pair_identity,candidate_checksum}')
+          AND (j #>> '{comparison,baseline_checksum}') = (j #>> '{pair_identity,baseline_checksum}')
+          AND (
+            ((j #>> '{comparison,owner}') IN ('ensemble', 'l4_alpha_ev')
+              AND (j #>> '{comparison,kind}') = 'incumbent_replacement'
+              AND (j #>> '{comparison,baseline_kind}') = 'frozen_incumbent_policy')
+            OR ((j #>> '{comparison,owner}') = 'ensemble'
+              AND (j #>> '{comparison,kind}') = 'strategy_bundle_replacement'
+              AND (j #>> '{comparison,baseline_kind}') = 'frozen_incumbent_complete_chain')
+            OR ((j #>> '{comparison,owner}') = 'allocator_ev_fusion'
+              AND (j #>> '{comparison,kind}') = 'incremental_layer'
+              AND (j #>> '{comparison,baseline_kind}') = 'exact_frozen_l4_candidate')
+            OR ((j #>> '{comparison,owner}') = 'l15_route'
+              AND (j #>> '{comparison,kind}') = 'route_policy_contrast'
+              AND (j #>> '{comparison,baseline_kind}') = 'frozen_incumbent_route')
+            OR ((j #>> '{comparison,owner}') = 'opb_arm_prior'
+              AND (j #>> '{comparison,kind}') = 'allocator_policy_contrast'
+              AND (j #>> '{comparison,baseline_kind}') = 'exact_frozen_incumbent_allocator')
+            OR ((j #>> '{comparison,owner}') = 'atomic_strategy'
+              AND (j #>> '{comparison,kind}') = 'atomic_strategy_replacement'
+              AND (j #>> '{comparison,baseline_kind}') = 'frozen_incumbent_strategy_policy')
+          )
+         THEN 0 ELSE 1 END) AS invalid_comparisons,
+       COUNT(DISTINCT j #>> '{pair_identity,candidate_checksum}') AS candidate_versions,
+       COUNT(DISTINCT j #>> '{pair_identity,baseline_checksum}') AS baseline_versions,
+       COUNT(DISTINCT j #>> '{pair_identity,configuration_checksum}') AS configuration_versions,
+       COUNT(DISTINCT j #>> '{pair_identity,execution_owner_version}') AS execution_versions,
+       SUM(CASE
+         WHEN jsonb_typeof(j -> 'net_return_delta') IN ('number', 'null')
+          AND (
+            jsonb_typeof(j -> 'net_return_delta') = 'null'
+            OR (CASE WHEN jsonb_typeof(j -> 'net_return_delta') = 'number' THEN abs((j ->> 'net_return_delta')::double precision) <= 1.7976931348623157e308::double precision ELSE FALSE END)
+          )
+          AND (j ->> 'schema_version') = 'paired-nav-journal-v1'
+          AND (j #>> '{pair_identity,pair_id}') = pair_id
+          AND (j ->> 'pair_id') = pair_id
+          AND (j ->> 'session_date') = session_date
+          AND jsonb_typeof(j #> '{pair_identity,candidate_checksum}') = 'string'
+          AND length(trim(j #>> '{pair_identity,candidate_checksum}')) > 0
+          AND jsonb_typeof(j #> '{pair_identity,baseline_checksum}') = 'string'
+          AND length(trim(j #>> '{pair_identity,baseline_checksum}')) > 0
+          AND jsonb_typeof(j #> '{pair_identity,configuration_checksum}') = 'string'
+          AND length(trim(j #>> '{pair_identity,configuration_checksum}')) > 0
+          AND jsonb_typeof(j #> '{pair_identity,execution_owner_version}') = 'string'
+          AND length(trim(j #>> '{pair_identity,execution_owner_version}')) > 0
+         THEN 0 ELSE 1 END) AS invalid_rows
+  FROM parsed
+ GROUP BY pair_id
+ ORDER BY pair_id ASC
+`.trim()
+
+export const PAIRED_NAV_LIFECYCLE_CLOSURES_PG_SQL = `
+SELECT pair_id, payload_json, payload_checksum
+  FROM learning.paired_nav_lifecycle_closures_v1
+ WHERE transition_signal_date <= $1
+ ORDER BY pair_id ASC
+`.trim()

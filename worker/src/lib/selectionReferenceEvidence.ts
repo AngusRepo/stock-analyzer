@@ -1979,3 +1979,893 @@ export async function replaceSelectionEvidenceV4ForRelabel(
     throw error
   }
 }
+
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL & locks (additive; D1 unchanged) ──
+//
+// Shared writers on `learning.selection_reference_snapshots_v1`,
+// `learning.strategy_label_matrix_v4`, `learning.strategy_label_matrix_runs_v4`,
+// `learning.selection_evidence_staging_runs_v1`,
+// `learning.selection_reference_snapshots_staging_v1`, and
+// `learning.strategy_label_matrix_staging_v4`:
+//   - worker/src/lib/selectionReferenceEvidence.ts (954-b3): 32 writes (21 needs_lock)
+//     in `persistSelectionEvidenceV4`, `replaceSelectionEvidenceV4ForRelabel`,
+//     and `reconcileSelectionDecisionEvidenceV4`
+//   - worker/src/lib/selectionReferenceRepair.ts (954-b4)
+//   - worker/src/lib/strategyLabelMatrixRunSummary.ts (954-b5)
+//   - worker/src/lib/strategyLearningCutoverContinuity.ts (954-b6)
+//   - worker/src/lib/strategyLearning.ts (954-b2 / PR #930): does NOT acquire
+//     `learning:selection_evidence_run:<producer_run_id>` (concurrent relabel vs rebuild
+//     leaves rebuild's conditional UPDATE touching 0 rows, equivalent to rebuild-then-relabel)
+//   - worker/src/lib/retentionExactRows.ts (957-b2) / ml-controller/services/retention_archive.py
+//
+// Transaction lock sequence (READ COMMITTED):
+//   1. SELECTION_EVIDENCE_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+//   2. SELECTION_EVIDENCE_ADVISORY_LOCK_PG_SQL (`learning:selection_evidence_run:<producer_run_id>`)
+//   3. Standalone row-locks (`ORDER BY ... FOR UPDATE`) BEFORE content-checked DELETE/UPDATE:
+//      - SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL
+//      - SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL
+//      - SELECTION_EVIDENCE_ROW_LOCK_MATRIX_CELLS_PG_SQL
+//      - SELECTION_EVIDENCE_ROW_LOCK_REFERENCE_ROWS_PG_SQL
+//      - SELECTION_EVIDENCE_ROW_LOCK_STAGING_REFS_PG_SQL
+//      - SELECTION_EVIDENCE_ROW_LOCK_STAGING_MATRIX_PG_SQL
+//      - SELECTION_EVIDENCE_ROW_LOCK_SINGLE_REF_PG_SQL
+//   4. Actual write / atomic cutover statements.
+
+const PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+const PG_MINUS_30M_UTC_EXPR =
+  "to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '30 minutes', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const SELECTION_EVIDENCE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const SELECTION_EVIDENCE_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('learning:selection_evidence_run:' || $1::text, 0))"
+
+export const SELECTION_EVIDENCE_ROW_LOCK_STAGING_RUN_PG_SQL = `
+SELECT producer_run_id
+  FROM learning.selection_evidence_staging_runs_v1
+ WHERE producer_run_id = $1
+ ORDER BY producer_run_id ASC
+   FOR UPDATE
+`.trim()
+
+export const SELECTION_EVIDENCE_ROW_LOCK_MATRIX_RUN_PG_SQL = `
+SELECT producer_run_id
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE producer_run_id = $1
+ ORDER BY producer_run_id ASC
+   FOR UPDATE
+`.trim()
+
+export const SELECTION_EVIDENCE_ROW_LOCK_MATRIX_CELLS_PG_SQL = `
+SELECT legacy_rowid
+  FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+ ORDER BY legacy_rowid ASC
+   FOR UPDATE
+`.trim()
+
+export const SELECTION_EVIDENCE_ROW_LOCK_REFERENCE_ROWS_PG_SQL = `
+SELECT legacy_rowid
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+ ORDER BY legacy_rowid ASC
+   FOR UPDATE
+`.trim()
+
+export const SELECTION_EVIDENCE_ROW_LOCK_STAGING_REFS_PG_SQL = `
+SELECT legacy_rowid
+  FROM learning.selection_reference_snapshots_staging_v1
+ WHERE producer_run_id = $1
+ ORDER BY legacy_rowid ASC
+   FOR UPDATE
+`.trim()
+
+export const SELECTION_EVIDENCE_ROW_LOCK_STAGING_MATRIX_PG_SQL = `
+SELECT legacy_rowid
+  FROM learning.strategy_label_matrix_staging_v4
+ WHERE producer_run_id = $1
+ ORDER BY legacy_rowid ASC
+   FOR UPDATE
+`.trim()
+
+export const SELECTION_EVIDENCE_ROW_LOCK_SINGLE_REF_PG_SQL = `
+SELECT legacy_rowid
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND symbol = $2
+   AND producer_run_id = $3
+ ORDER BY legacy_rowid ASC
+   FOR UPDATE
+`.trim()
+
+export function buildStrategyFormalMatureCompatibilityPgSql(
+  tableAlias = 'mr',
+  startParamIndex = 4,
+): { sql: string; binds: string[]; nextParamIndex: number } {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableAlias)) {
+    throw new Error(`invalid_strategy_formal_mature_table_alias:${tableAlias}`)
+  }
+  if (!Number.isInteger(startParamIndex) || startParamIndex < 1) {
+    throw new Error(`invalid_strategy_formal_mature_start_param:${startParamIndex}`)
+  }
+  let idx = startParamIndex
+  const clauses: string[] = []
+  const binds: string[] = []
+  for (const entry of SELECTION_REFERENCE_FORMAL_MATURE_COMPATIBILITY) {
+    const pContract = `$${idx}`
+    idx += 1
+    binds.push(entry.referenceContractVersion)
+    const pLabelers = entry.labelerVersions.map((ver) => {
+      const p = `$${idx}`
+      idx += 1
+      binds.push(ver)
+      return p
+    })
+    clauses.push(
+      `(${tableAlias}.reference_contract_version = ${pContract} AND ${tableAlias}.labeler_version IN (${pLabelers.join(', ')}))`,
+    )
+  }
+  return { sql: `(${clauses.join(' OR ')})`, binds, nextParamIndex: idx }
+}
+
+export function buildStrategyRedundancyBackfillDatesPgSql(
+  formalMatureCompatibilityPg?: { sql: string },
+): string {
+  const compatSql = formalMatureCompatibilityPg?.sql?.trim()
+  if (!compatSql) {
+    throw new Error('strategy_redundancy_backfill_missing_pg_compat_fragment')
+  }
+  return `
+SELECT DISTINCT mr.signal_date, mr.producer_run_id
+  FROM jsonb_each_text($1::text::jsonb) AS h(key, value)
+  JOIN learning.strategy_label_matrix_runs_v4 mr
+    ON mr.producer_run_id = h.value
+   AND mr.signal_date = h.key
+ WHERE mr.signal_date BETWEEN $2 AND $3
+   AND mr.status = 'ready'
+   AND ${compatSql}
+   AND NOT EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_v4 m
+      WHERE m.signal_date = mr.signal_date
+        AND m.producer_run_id = mr.producer_run_id
+        AND m.labeler_version IS DISTINCT FROM mr.labeler_version
+   )
+   AND NOT EXISTS (
+     SELECT 1 FROM learning.selection_reference_snapshots_v1 r
+      WHERE r.signal_date = mr.signal_date
+        AND r.producer_run_id = mr.producer_run_id
+        AND r.strategy_labeler_version IS DISTINCT FROM mr.labeler_version
+   )
+ ORDER BY mr.signal_date ASC, mr.producer_run_id ASC
+`.trim()
+}
+
+export function buildResolveReferenceStockIdsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`selection_reference_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
+  return `
+SELECT id, symbol
+  FROM core.stocks
+ WHERE symbol IN (${placeholders})
+`.trim()
+}
+
+export const RECONCILE_SELECTION_REFERENCES_BY_PRODUCER_PG_SQL = `
+SELECT symbol, producer_run_id, strategy_selected, rejection_reason
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND strategy_labeled = 1
+   AND strategy_matrix_status = 'ready'
+ ORDER BY symbol ASC
+`.trim()
+
+export function buildReconcileDailyRecommendationsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`reconcile_daily_recs_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return `
+SELECT symbol, ml_score, ml_vote_summary, alpha_allocation, signal,
+       has_buy_signal, eligible_for_ml, eligible_for_pending_buy, score_components
+  FROM core.daily_recommendations
+ WHERE date = $1
+   AND symbol IN (${placeholders})
+`.trim()
+}
+
+export const RECONCILE_SELECTION_REFERENCES_LEGACY_JOIN_PG_SQL = `
+SELECT r.symbol, r.producer_run_id, r.strategy_selected, r.rejection_reason,
+       dr.ml_score, dr.ml_vote_summary, dr.alpha_allocation,
+       dr.signal, dr.has_buy_signal, dr.eligible_for_ml,
+       dr.eligible_for_pending_buy, dr.score_components
+  FROM learning.selection_reference_snapshots_v1 r
+  LEFT JOIN core.daily_recommendations dr
+    ON dr.date = r.signal_date AND dr.symbol = r.symbol
+ WHERE r.signal_date = $1
+   AND r.strategy_labeled = 1
+   AND r.strategy_matrix_status = 'ready'
+   AND EXISTS (
+     SELECT 1 FROM ops.canonical_run_heads h
+      WHERE h.logical_run_key = 'screener:' || r.signal_date || ':TW:production:market_screener'
+        AND h.run_id = r.producer_run_id
+   )
+ ORDER BY r.symbol ASC
+`.trim()
+
+export const RECONCILE_SELECTION_REFERENCE_UPDATE_PG_SQL = `
+UPDATE learning.selection_reference_snapshots_v1
+   SET ml_evaluated = $1,
+       l4_feature_available = $2,
+       l4_production_eligible = $3,
+       fusion_feature_available = $4,
+       primary_expected_return_available = $5,
+       ev_owner_available = $6,
+       allocation_selected = $7,
+       final_signal = $8,
+       pending_buy_eligible = $9,
+       pending_buy_candidate = $10,
+       selection_stage = $11,
+       rejection_reason = $12,
+       selection_chain_contract_version = $13,
+       selection_chain_receipt_json = $14,
+       score_components = COALESCE(score_components, $15),
+       decision_evidence_reconciled_at = ${PG_NOW_UTC_EXPR}
+ WHERE signal_date = $16
+   AND symbol = $17
+   AND producer_run_id = $18
+`.trim()
+
+export const SELECTION_READY_REFERENCE_COVERAGE_PG_SQL = `
+SELECT COUNT(*) AS row_count,
+       SUM(CASE WHEN (r.symbol, r.stock_id) IN (
+         SELECT (j.value ->> 'symbol'), (j.value ->> 'stock_id')::bigint
+           FROM jsonb_array_elements($1::text::jsonb) AS j(value)
+       ) THEN 1 ELSE 0 END) AS identity_count,
+       SUM(CASE
+         WHEN r.signal_date = $2 AND r.hard_gate_passed = 1
+          AND r.strategy_labeler_version = $3 AND r.strategy_registry_checksum = $4
+          AND r.feature_contract_version = $5 AND r.evidence_artifact_id = $6
+         THEN 1 ELSE 0 END) AS contract_count
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date = $7
+   AND r.producer_run_id = $8
+`.trim()
+
+export const STRATEGY_READY_MATRIX_COVERAGE_PG_SQL = `
+SELECT COUNT(*) AS row_count,
+       SUM(CASE WHEN m.symbol IN (
+         SELECT refs.value FROM jsonb_array_elements_text($1::text::jsonb) AS refs(value)
+       ) THEN 1 ELSE 0 END) AS reference_identity_count,
+       SUM(CASE WHEN (m.strategy_id, m.strategy_version) IN (
+         SELECT (strategies.value ->> 'strategy_id'), (strategies.value ->> 'strategy_version')
+           FROM jsonb_array_elements($2::text::jsonb) AS strategies(value)
+       ) THEN 1 ELSE 0 END) AS strategy_identity_count,
+       SUM(CASE
+         WHEN m.signal_date = $3 AND m.labeler_version = $4
+          AND m.strategy_registry_checksum = $5 AND m.reference_contract_version = $6
+         THEN 1 ELSE 0 END) AS contract_count
+  FROM learning.strategy_label_matrix_v4 m
+ WHERE m.signal_date = $7
+   AND m.producer_run_id = $8
+`.trim()
+
+export const PERSIST_PREVIOUS_ROUTING_ROWS_PG_SQL = `
+SELECT signal_date, symbol, strategy_router_version, strategy_router_score,
+       strategy_challenger_route_version, strategy_challenger_route_score
+  FROM learning.selection_reference_snapshots_v1
+ WHERE producer_run_id = $1
+`.trim()
+
+export const PERSIST_READ_MATRIX_RUN_PG_SQL = `
+SELECT status, signal_date, reference_candidate_count, strategy_count, expected_cell_count,
+       persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version,
+       evidence_artifact_id, payload_checksum, promotion_attempt_id
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE producer_run_id = $1
+`.trim()
+
+export const PERSIST_VERIFY_REGIME_COVERAGE_PG_SQL = `
+SELECT COUNT(*) AS matching_cells
+  FROM jsonb_array_elements($1::text::jsonb) AS expected(value)
+  JOIN learning.strategy_label_matrix_v4 m
+    ON m.signal_date = (expected.value ->> 'signal_date')
+   AND m.symbol = (expected.value ->> 'symbol')
+   AND m.producer_run_id = (expected.value ->> 'producer_run_id')
+   AND m.strategy_id = (expected.value ->> 'strategy_id')
+   AND m.strategy_version = (expected.value ->> 'strategy_version')
+ WHERE m.pre_regime_setup_hit IS NOT DISTINCT FROM (expected.value ->> 'pre_regime_setup_hit')::integer
+   AND m.regime_eligible IS NOT DISTINCT FROM (expected.value ->> 'regime_eligible')::integer
+   AND m.formal_veto_reason IS NOT DISTINCT FROM (expected.value ->> 'formal_veto_reason')
+   AND m.counterfactual_affinity IS NOT DISTINCT FROM (expected.value ->> 'counterfactual_affinity')::double precision
+   AND m.counterfactual_production_effect IS NOT DISTINCT FROM (expected.value ->> 'counterfactual_production_effect')::integer
+`.trim()
+
+export const PERSIST_ACQUIRE_STAGING_LEASE_PG_SQL = `
+INSERT INTO learning.selection_evidence_staging_runs_v1 (
+  producer_run_id, attempt_id, signal_date, status,
+  expected_reference_count, expected_strategy_count, expected_cell_count,
+  staged_reference_count, staged_cell_count, strategy_registry_checksum,
+  labeler_version, reference_contract_version, evidence_artifact_id, payload_checksum
+)
+SELECT $1, $2, $3, 'writing', $4, $5, $6, 0, 0, $7, $8, $9, $10, $11
+ WHERE NOT EXISTS (
+   SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+    WHERE ready.producer_run_id = $12 AND ready.status = 'ready'
+ )
+ON CONFLICT (producer_run_id) DO UPDATE SET
+  attempt_id = EXCLUDED.attempt_id,
+  signal_date = EXCLUDED.signal_date,
+  status = 'writing',
+  expected_reference_count = EXCLUDED.expected_reference_count,
+  expected_strategy_count = EXCLUDED.expected_strategy_count,
+  expected_cell_count = EXCLUDED.expected_cell_count,
+  staged_reference_count = 0,
+  staged_cell_count = 0,
+  strategy_registry_checksum = EXCLUDED.strategy_registry_checksum,
+  labeler_version = EXCLUDED.labeler_version,
+  reference_contract_version = EXCLUDED.reference_contract_version,
+  evidence_artifact_id = EXCLUDED.evidence_artifact_id,
+  payload_checksum = EXCLUDED.payload_checksum,
+  error_code = NULL,
+  created_at = ${PG_NOW_UTC_EXPR},
+  updated_at = ${PG_NOW_UTC_EXPR}
+WHERE NOT EXISTS (
+  SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+   WHERE ready.producer_run_id = EXCLUDED.producer_run_id AND ready.status = 'ready'
+) AND (
+  selection_evidence_staging_runs_v1.status IN ('failed', 'promoted')
+  OR (
+    selection_evidence_staging_runs_v1.status IN ('writing', 'validated')
+    AND selection_evidence_staging_runs_v1.updated_at < ${PG_MINUS_30M_UTC_EXPR}
+  )
+)
+`.trim()
+
+export const PERSIST_CLEANUP_STALE_STAGING_REFS_PG_SQL = `
+DELETE FROM learning.selection_reference_snapshots_staging_v1
+ WHERE producer_run_id = $1
+   AND attempt_id <> $2
+   AND EXISTS (
+     SELECT 1 FROM learning.selection_evidence_staging_runs_v1 owner
+      WHERE owner.producer_run_id = $3
+        AND owner.attempt_id = $4
+        AND owner.status = 'writing'
+   )
+`.trim()
+
+export const PERSIST_CLEANUP_STALE_STAGING_MATRIX_PG_SQL = `
+DELETE FROM learning.strategy_label_matrix_staging_v4
+ WHERE producer_run_id = $1
+   AND attempt_id <> $2
+   AND EXISTS (
+     SELECT 1 FROM learning.selection_evidence_staging_runs_v1 owner
+      WHERE owner.producer_run_id = $3
+        AND owner.attempt_id = $4
+        AND owner.status = 'writing'
+   )
+`.trim()
+
+export const STAGING_WRITER_HEARTBEAT_PG_SQL = `
+UPDATE learning.selection_evidence_staging_runs_v1
+   SET updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE producer_run_id = $1
+   AND attempt_id = $2
+   AND status = 'writing'
+`.trim()
+
+export const PERSIST_STAGE_REFERENCE_INSERT_PG_SQL = `
+INSERT INTO learning.selection_reference_snapshots_staging_v1 (
+  attempt_id, signal_date, symbol, producer_run_id, stock_id, name, market_segment, sector,
+  hard_gate_passed, hard_gate_reason, feature_available, feature_rejection_reason, strategy_labeled,
+  strategy_selected, ml_selected, l4_selected, ev_owner_available, final_signal,
+  selection_stage, rejection_reason, selection_propensity, score_v2, score_components,
+  allocation_selected, decision_evidence_reconciled_at,
+  strategy_labeler_version, strategy_affinity_version, strategy_router_version, strategy_router_score,
+  strategy_challenger_affinity_version, strategy_challenger_route_version, strategy_challenger_route_score,
+  strategy_registry_checksum, feature_contract_version, evidence_artifact_id
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8,
+  1, 'hard_filters_passed', $9, $10, 1,
+  $11, 0, 0, 0, NULL,
+  $12, $13, 1.0, $14, $15, 0, NULL,
+  $16, $17, $18, $19, $20, $21, $22, $23, $24, $25
+)
+`.trim()
+
+export const STAGE_MATRIX_BULK_INSERT_PG_SQL = `
+INSERT INTO learning.strategy_label_matrix_staging_v4 (
+  attempt_id, signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+  strategy_status, alpha_bucket, family_id, production_owner,
+  strategy_hit, pre_regime_setup_hit, regime_eligible, formal_veto_reason,
+  counterfactual_affinity, counterfactual_production_effect,
+  weak_label, affinity, affinity_version, match_strength,
+  threshold_margin, affinity_evidence_count, position_weight,
+  challenger_affinity, challenger_affinity_version, challenger_position_weight, overlap,
+  evaluable, evaluability_status, unavailable_reason, label_reason, labeler_version,
+  strategy_registry_checksum, reference_contract_version
+)
+SELECT
+  $1,
+  j.value ->> 'signal_date',
+  j.value ->> 'symbol',
+  j.value ->> 'producer_run_id',
+  j.value ->> 'strategy_id',
+  j.value ->> 'strategy_version',
+  j.value ->> 'strategy_status',
+  j.value ->> 'alpha_bucket',
+  j.value ->> 'family_id',
+  (j.value ->> 'production_owner')::integer,
+  (j.value ->> 'strategy_hit')::integer,
+  (j.value ->> 'pre_regime_setup_hit')::integer,
+  (j.value ->> 'regime_eligible')::integer,
+  j.value ->> 'formal_veto_reason',
+  (j.value ->> 'counterfactual_affinity')::double precision,
+  (j.value ->> 'counterfactual_production_effect')::integer,
+  (j.value ->> 'weak_label')::double precision,
+  (j.value ->> 'affinity')::double precision,
+  j.value ->> 'affinity_version',
+  (j.value ->> 'match_strength')::double precision,
+  (j.value ->> 'threshold_margin')::double precision,
+  (j.value ->> 'affinity_evidence_count')::integer,
+  (j.value ->> 'position_weight')::double precision,
+  (j.value ->> 'challenger_affinity')::double precision,
+  j.value ->> 'challenger_affinity_version',
+  (j.value ->> 'challenger_position_weight')::double precision,
+  (j.value ->> 'overlap')::double precision,
+  (j.value ->> 'evaluable')::integer,
+  j.value ->> 'evaluability_status',
+  j.value ->> 'unavailable_reason',
+  NULL::text,
+  j.value ->> 'labeler_version',
+  j.value ->> 'strategy_registry_checksum',
+  $2
+  FROM jsonb_array_elements($3::text::jsonb) AS j(value)
+`.trim()
+
+export const PERSIST_STAGING_COVERAGE_COUNTS_PG_SQL = `
+SELECT
+  (SELECT COUNT(*) FROM learning.selection_reference_snapshots_staging_v1
+    WHERE attempt_id = $1) AS reference_rows,
+  (SELECT COUNT(*) FROM learning.selection_reference_snapshots_staging_v1
+    WHERE attempt_id = $2 AND stock_id IS NOT NULL) AS identity_rows,
+  (SELECT COUNT(*) FROM learning.selection_reference_snapshots_staging_v1
+    WHERE attempt_id = $3 AND signal_date = $4 AND producer_run_id = $5
+      AND strategy_labeler_version = $6 AND strategy_registry_checksum = $7
+      AND feature_contract_version = $8 AND evidence_artifact_id = $9) AS reference_contract_rows,
+  (SELECT COUNT(*) FROM learning.strategy_label_matrix_staging_v4
+    WHERE attempt_id = $10) AS matrix_rows,
+  (SELECT COUNT(*) FROM learning.strategy_label_matrix_staging_v4
+    WHERE attempt_id = $11 AND signal_date = $12 AND producer_run_id = $13
+      AND labeler_version = $14 AND strategy_registry_checksum = $15
+      AND reference_contract_version = $16) AS matrix_contract_rows
+`.trim()
+
+export const STAGING_MARK_VALIDATED_PG_SQL = `
+UPDATE learning.selection_evidence_staging_runs_v1
+   SET status = 'validated',
+       staged_reference_count = $1,
+       staged_cell_count = $2,
+       error_code = NULL,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE producer_run_id = $3
+   AND attempt_id = $4
+   AND status = 'writing'
+   AND payload_checksum = $5
+`.trim()
+
+export const STAGING_READ_RECEIPT_PG_SQL = `
+SELECT status, payload_checksum
+  FROM learning.selection_evidence_staging_runs_v1
+ WHERE producer_run_id = $1
+   AND attempt_id = $2
+`.trim()
+
+export function buildPersistValidatedAttemptSubqueryPgSql(startParamIndex = 1): string {
+  const p1 = `$${startParamIndex}`
+  const p2 = `$${startParamIndex + 1}`
+  const p3 = `$${startParamIndex + 2}`
+  return `
+SELECT 1
+  FROM learning.selection_evidence_staging_runs_v1 s
+ WHERE s.producer_run_id = ${p1}
+   AND s.attempt_id = ${p2}
+   AND s.status = 'validated'
+   AND s.payload_checksum = ${p3}
+   AND s.staged_reference_count = s.expected_reference_count
+   AND s.staged_cell_count = s.expected_cell_count
+   AND NOT EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+      WHERE ready.producer_run_id = s.producer_run_id AND ready.status = 'ready'
+   )
+`.trim()
+}
+
+export const PERSIST_VALIDATED_ATTEMPT_PROBE_PG_SQL = buildPersistValidatedAttemptSubqueryPgSql(1)
+
+export const PERSIST_CUTOVER_DELETE_MATRIX_PG_SQL = `
+DELETE FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND EXISTS (${buildPersistValidatedAttemptSubqueryPgSql(3)})
+`.trim()
+
+export const PERSIST_CUTOVER_DELETE_REFS_PG_SQL = `
+DELETE FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND EXISTS (${buildPersistValidatedAttemptSubqueryPgSql(3)})
+`.trim()
+
+export const PERSIST_CUTOVER_INSERT_REFS_PG_SQL = `
+INSERT INTO learning.selection_reference_snapshots_v1 (
+  signal_date, symbol, producer_run_id, stock_id, name, market_segment, sector,
+  hard_gate_passed, hard_gate_reason, feature_available, feature_rejection_reason, strategy_labeled,
+  strategy_selected, ml_selected, l4_selected, ev_owner_available, final_signal,
+  selection_stage, rejection_reason, selection_propensity, score_v2, score_components,
+  allocation_selected, decision_evidence_reconciled_at,
+  strategy_labeler_version, strategy_affinity_version, strategy_router_version, strategy_router_score,
+  strategy_challenger_affinity_version, strategy_challenger_route_version, strategy_challenger_route_score,
+  strategy_registry_checksum, feature_contract_version, evidence_artifact_id
+)
+SELECT
+  st.signal_date, st.symbol, st.producer_run_id, st.stock_id, st.name, st.market_segment, st.sector,
+  st.hard_gate_passed, st.hard_gate_reason, st.feature_available, st.feature_rejection_reason, st.strategy_labeled,
+  st.strategy_selected, st.ml_selected, st.l4_selected, st.ev_owner_available, st.final_signal,
+  st.selection_stage, st.rejection_reason, st.selection_propensity, st.score_v2, st.score_components,
+  st.allocation_selected, st.decision_evidence_reconciled_at,
+  st.strategy_labeler_version, st.strategy_affinity_version, st.strategy_router_version, st.strategy_router_score,
+  st.strategy_challenger_affinity_version, st.strategy_challenger_route_version, st.strategy_challenger_route_score,
+  st.strategy_registry_checksum, st.feature_contract_version, st.evidence_artifact_id
+  FROM learning.selection_reference_snapshots_staging_v1 st
+  JOIN learning.selection_evidence_staging_runs_v1 s
+    ON s.producer_run_id = st.producer_run_id AND s.attempt_id = st.attempt_id
+ WHERE st.attempt_id = $1
+   AND s.status = 'validated'
+   AND s.payload_checksum = $2
+   AND s.staged_reference_count = s.expected_reference_count
+   AND s.staged_cell_count = s.expected_cell_count
+   AND NOT EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+      WHERE ready.producer_run_id = s.producer_run_id AND ready.status = 'ready'
+   )
+`.trim()
+
+export const PERSIST_CUTOVER_INSERT_MATRIX_PG_SQL = `
+INSERT INTO learning.strategy_label_matrix_v4 (
+  signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+  strategy_status, alpha_bucket, family_id, production_owner,
+  strategy_hit, pre_regime_setup_hit, regime_eligible, formal_veto_reason,
+  counterfactual_affinity, counterfactual_production_effect,
+  weak_label, affinity, affinity_version, match_strength,
+  threshold_margin, affinity_evidence_count, position_weight,
+  challenger_affinity, challenger_affinity_version, challenger_position_weight, overlap,
+  evaluable, evaluability_status, unavailable_reason, label_reason, labeler_version,
+  strategy_registry_checksum, reference_contract_version
+)
+SELECT
+  st.signal_date, st.symbol, st.producer_run_id, st.strategy_id, st.strategy_version,
+  st.strategy_status, st.alpha_bucket, st.family_id, st.production_owner,
+  st.strategy_hit, st.pre_regime_setup_hit, st.regime_eligible, st.formal_veto_reason,
+  st.counterfactual_affinity, st.counterfactual_production_effect,
+  st.weak_label, st.affinity, st.affinity_version, st.match_strength,
+  st.threshold_margin, st.affinity_evidence_count, st.position_weight,
+  st.challenger_affinity, st.challenger_affinity_version, st.challenger_position_weight, st.overlap,
+  st.evaluable, st.evaluability_status, st.unavailable_reason, st.label_reason, st.labeler_version,
+  st.strategy_registry_checksum, st.reference_contract_version
+  FROM learning.strategy_label_matrix_staging_v4 st
+  JOIN learning.selection_evidence_staging_runs_v1 s
+    ON s.producer_run_id = st.producer_run_id AND s.attempt_id = st.attempt_id
+ WHERE st.attempt_id = $1
+   AND s.status = 'validated'
+   AND s.payload_checksum = $2
+   AND s.staged_reference_count = s.expected_reference_count
+   AND s.staged_cell_count = s.expected_cell_count
+   AND NOT EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+      WHERE ready.producer_run_id = s.producer_run_id AND ready.status = 'ready'
+   )
+`.trim()
+
+export const PERSIST_CUTOVER_UPSERT_RUN_READY_PG_SQL = `
+INSERT INTO learning.strategy_label_matrix_runs_v4 (
+  producer_run_id, signal_date, status, reference_candidate_count,
+  strategy_count, expected_cell_count, persisted_cell_count,
+  strategy_registry_checksum, labeler_version, reference_contract_version,
+  evidence_artifact_id, payload_checksum, promotion_attempt_id, error_code
+)
+SELECT producer_run_id, signal_date, 'ready', expected_reference_count,
+       expected_strategy_count, expected_cell_count, staged_cell_count,
+       strategy_registry_checksum, labeler_version, reference_contract_version,
+       evidence_artifact_id, payload_checksum, $1, NULL
+  FROM learning.selection_evidence_staging_runs_v1
+ WHERE producer_run_id = $2
+   AND attempt_id = $3
+   AND status = 'validated'
+   AND payload_checksum = $4
+   AND staged_reference_count = expected_reference_count
+   AND staged_cell_count = expected_cell_count
+ON CONFLICT (producer_run_id) DO UPDATE SET
+  signal_date = EXCLUDED.signal_date,
+  status = 'ready',
+  reference_candidate_count = EXCLUDED.reference_candidate_count,
+  strategy_count = EXCLUDED.strategy_count,
+  expected_cell_count = EXCLUDED.expected_cell_count,
+  persisted_cell_count = EXCLUDED.persisted_cell_count,
+  strategy_registry_checksum = EXCLUDED.strategy_registry_checksum,
+  labeler_version = EXCLUDED.labeler_version,
+  reference_contract_version = EXCLUDED.reference_contract_version,
+  evidence_artifact_id = EXCLUDED.evidence_artifact_id,
+  payload_checksum = EXCLUDED.payload_checksum,
+  promotion_attempt_id = EXCLUDED.promotion_attempt_id,
+  error_code = NULL,
+  updated_at = ${PG_NOW_UTC_EXPR}
+WHERE strategy_label_matrix_runs_v4.status <> 'ready'
+`.trim()
+
+export const PERSIST_CUTOVER_MARK_STAGING_PROMOTED_PG_SQL = `
+UPDATE learning.selection_evidence_staging_runs_v1 AS s
+   SET status = 'promoted',
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE s.producer_run_id = $1
+   AND s.attempt_id = $2
+   AND s.status = 'validated'
+   AND s.payload_checksum = $3
+   AND EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+      WHERE ready.producer_run_id = s.producer_run_id
+        AND ready.status = 'ready'
+        AND ready.promotion_attempt_id = $4
+        AND ready.payload_checksum = $5
+        AND ready.evidence_artifact_id = s.evidence_artifact_id
+   )
+`.trim()
+
+export const CUTOVER_DELETE_PROMOTED_STAGING_MATRIX_PG_SQL = `
+DELETE FROM learning.strategy_label_matrix_staging_v4
+ WHERE attempt_id = $1
+   AND EXISTS (
+     SELECT 1 FROM learning.selection_evidence_staging_runs_v1 owner
+      WHERE owner.producer_run_id = $2
+        AND owner.attempt_id = $3
+        AND owner.status = 'promoted'
+   )
+`.trim()
+
+export const CUTOVER_DELETE_PROMOTED_STAGING_REFS_PG_SQL = `
+DELETE FROM learning.selection_reference_snapshots_staging_v1
+ WHERE attempt_id = $1
+   AND EXISTS (
+     SELECT 1 FROM learning.selection_evidence_staging_runs_v1 owner
+      WHERE owner.producer_run_id = $2
+        AND owner.attempt_id = $3
+        AND owner.status = 'promoted'
+   )
+`.trim()
+
+export const PERSIST_MARK_CONCURRENT_IDEMPOTENT_FAILED_PG_SQL = `
+UPDATE learning.selection_evidence_staging_runs_v1
+   SET status = 'failed',
+       error_code = 'concurrent_idempotent_ready',
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE producer_run_id = $1
+   AND attempt_id = $2
+   AND status = 'validated'
+`.trim()
+
+export const PERSIST_DELETE_STAGING_MATRIX_BY_ATTEMPT_PG_SQL = `
+DELETE FROM learning.strategy_label_matrix_staging_v4
+ WHERE attempt_id = $1
+`.trim()
+
+export const PERSIST_DELETE_STAGING_REFS_BY_ATTEMPT_PG_SQL = `
+DELETE FROM learning.selection_reference_snapshots_staging_v1
+ WHERE attempt_id = $1
+`.trim()
+
+export const STAGING_MARK_FAILED_PG_SQL = `
+UPDATE learning.selection_evidence_staging_runs_v1
+   SET status = 'failed',
+       error_code = $1,
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE producer_run_id = $2
+   AND attempt_id = $3
+   AND status IN ('writing', 'validated')
+`.trim()
+
+export const RELABEL_READ_MATRIX_RUN_PG_SQL = `
+SELECT status, signal_date, reference_candidate_count, strategy_count, expected_cell_count,
+       persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version,
+       evidence_artifact_id, payload_checksum, promotion_attempt_id, updated_at
+  FROM learning.strategy_label_matrix_runs_v4
+ WHERE producer_run_id = $1
+`.trim()
+
+export const RELABEL_ACQUIRE_STAGING_LEASE_PG_SQL = `
+INSERT INTO learning.selection_evidence_staging_runs_v1 (
+  producer_run_id, attempt_id, signal_date, status,
+  expected_reference_count, expected_strategy_count, expected_cell_count,
+  staged_reference_count, staged_cell_count, strategy_registry_checksum,
+  labeler_version, reference_contract_version, evidence_artifact_id, payload_checksum
+)
+SELECT $1, $2, $3, 'writing', $4, $5, $6, $7, 0, $8, $9, $10, $11, $12
+ WHERE EXISTS (
+   SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+    WHERE ready.producer_run_id = $13
+      AND ready.signal_date = $14
+      AND ready.status = 'ready'
+      AND ready.labeler_version = $15
+ )
+ON CONFLICT (producer_run_id) DO UPDATE SET
+  attempt_id = EXCLUDED.attempt_id,
+  signal_date = EXCLUDED.signal_date,
+  status = 'writing',
+  expected_reference_count = EXCLUDED.expected_reference_count,
+  expected_strategy_count = EXCLUDED.expected_strategy_count,
+  expected_cell_count = EXCLUDED.expected_cell_count,
+  staged_reference_count = EXCLUDED.staged_reference_count,
+  staged_cell_count = 0,
+  strategy_registry_checksum = EXCLUDED.strategy_registry_checksum,
+  labeler_version = EXCLUDED.labeler_version,
+  reference_contract_version = EXCLUDED.reference_contract_version,
+  evidence_artifact_id = EXCLUDED.evidence_artifact_id,
+  payload_checksum = EXCLUDED.payload_checksum,
+  error_code = NULL,
+  created_at = ${PG_NOW_UTC_EXPR},
+  updated_at = ${PG_NOW_UTC_EXPR}
+WHERE EXISTS (
+  SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+   WHERE ready.producer_run_id = EXCLUDED.producer_run_id
+     AND ready.signal_date = EXCLUDED.signal_date
+     AND ready.status = 'ready'
+     AND ready.labeler_version = $16
+) AND (
+  selection_evidence_staging_runs_v1.status IN ('failed', 'promoted')
+  OR (
+    selection_evidence_staging_runs_v1.status IN ('writing', 'validated')
+    AND selection_evidence_staging_runs_v1.updated_at < ${PG_MINUS_30M_UTC_EXPR}
+  )
+)
+`.trim()
+
+export const RELABEL_STAGING_COVERAGE_COUNTS_PG_SQL = `
+SELECT
+  (SELECT COUNT(*) FROM learning.strategy_label_matrix_staging_v4
+    WHERE attempt_id = $1) AS matrix_rows,
+  (SELECT COUNT(*) FROM learning.strategy_label_matrix_staging_v4
+    WHERE attempt_id = $2 AND signal_date = $3 AND producer_run_id = $4
+      AND labeler_version = $5 AND strategy_registry_checksum = $6
+      AND reference_contract_version = $7) AS matrix_contract_rows
+`.trim()
+
+export function buildRelabelValidatedAttemptSubqueryPgSql(startParamIndex = 1): string {
+  const p1 = `$${startParamIndex}`
+  const p2 = `$${startParamIndex + 1}`
+  const p3 = `$${startParamIndex + 2}`
+  const p4 = `$${startParamIndex + 3}`
+  return `
+SELECT 1
+  FROM learning.selection_evidence_staging_runs_v1 s
+ WHERE s.producer_run_id = ${p1}
+   AND s.attempt_id = ${p2}
+   AND s.status = 'validated'
+   AND s.payload_checksum = ${p3}
+   AND s.staged_reference_count = s.expected_reference_count
+   AND s.staged_cell_count = s.expected_cell_count
+   AND EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+      WHERE ready.producer_run_id = s.producer_run_id
+        AND ready.signal_date = s.signal_date
+        AND ready.status = 'ready'
+        AND ready.labeler_version = ${p4}
+   )
+`.trim()
+}
+
+export const RELABEL_VALIDATED_ATTEMPT_PROBE_PG_SQL = buildRelabelValidatedAttemptSubqueryPgSql(1)
+
+export const RELABEL_CUTOVER_DELETE_MATRIX_PG_SQL = `
+DELETE FROM learning.strategy_label_matrix_v4
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND EXISTS (${buildRelabelValidatedAttemptSubqueryPgSql(3)})
+`.trim()
+
+export const RELABEL_CUTOVER_INSERT_MATRIX_PG_SQL = `
+INSERT INTO learning.strategy_label_matrix_v4 (
+  signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+  strategy_status, alpha_bucket, family_id, production_owner,
+  strategy_hit, pre_regime_setup_hit, regime_eligible, formal_veto_reason,
+  counterfactual_affinity, counterfactual_production_effect,
+  weak_label, affinity, affinity_version, match_strength,
+  threshold_margin, affinity_evidence_count, position_weight,
+  challenger_affinity, challenger_affinity_version, challenger_position_weight, overlap,
+  evaluable, evaluability_status, unavailable_reason, label_reason, labeler_version,
+  strategy_registry_checksum, reference_contract_version
+)
+SELECT
+  st.signal_date, st.symbol, st.producer_run_id, st.strategy_id, st.strategy_version,
+  st.strategy_status, st.alpha_bucket, st.family_id, st.production_owner,
+  st.strategy_hit, st.pre_regime_setup_hit, st.regime_eligible, st.formal_veto_reason,
+  st.counterfactual_affinity, st.counterfactual_production_effect,
+  st.weak_label, st.affinity, st.affinity_version, st.match_strength,
+  st.threshold_margin, st.affinity_evidence_count, st.position_weight,
+  st.challenger_affinity, st.challenger_affinity_version, st.challenger_position_weight, st.overlap,
+  st.evaluable, st.evaluability_status, st.unavailable_reason, st.label_reason, st.labeler_version,
+  st.strategy_registry_checksum, st.reference_contract_version
+  FROM learning.strategy_label_matrix_staging_v4 st
+  JOIN learning.selection_evidence_staging_runs_v1 s
+    ON s.producer_run_id = st.producer_run_id AND s.attempt_id = st.attempt_id
+ WHERE st.attempt_id = $1
+   AND s.status = 'validated'
+   AND s.payload_checksum = $2
+   AND s.staged_reference_count = s.expected_reference_count
+   AND s.staged_cell_count = s.expected_cell_count
+   AND EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+      WHERE ready.producer_run_id = s.producer_run_id
+        AND ready.signal_date = s.signal_date
+        AND ready.status = 'ready'
+        AND ready.labeler_version = $3
+   )
+`.trim()
+
+export const RELABEL_CUTOVER_UPDATE_REFS_PG_SQL = `
+UPDATE learning.selection_reference_snapshots_v1
+   SET strategy_labeler_version = $1,
+       strategy_challenger_affinity_version = COALESCE($2, strategy_challenger_affinity_version)
+ WHERE signal_date = $3
+   AND producer_run_id = $4
+   AND EXISTS (${buildRelabelValidatedAttemptSubqueryPgSql(5)})
+`.trim()
+
+export const RELABEL_CUTOVER_UPDATE_MATRIX_RUN_PG_SQL = `
+UPDATE learning.strategy_label_matrix_runs_v4
+   SET labeler_version = $1,
+       payload_checksum = $2,
+       promotion_attempt_id = $3,
+       error_code = NULL,
+       updated_at = CASE
+         WHEN sv_compat.julianday(${PG_NOW_UTC_EXPR}) > sv_compat.julianday(updated_at) THEN ${PG_NOW_UTC_EXPR}
+         ELSE sv_compat.sqlite_datetime(updated_at, '+1 second')
+       END
+ WHERE producer_run_id = $4
+   AND signal_date = $5
+   AND status = 'ready'
+   AND labeler_version = $6
+   AND EXISTS (${buildRelabelValidatedAttemptSubqueryPgSql(7)})
+`.trim()
+
+export const RELABEL_CUTOVER_MARK_STAGING_PROMOTED_PG_SQL = `
+UPDATE learning.selection_evidence_staging_runs_v1 AS s
+   SET status = 'promoted',
+       updated_at = ${PG_NOW_UTC_EXPR}
+ WHERE s.producer_run_id = $1
+   AND s.attempt_id = $2
+   AND s.status = 'validated'
+   AND s.payload_checksum = $3
+   AND EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 ready
+      WHERE ready.producer_run_id = s.producer_run_id
+        AND ready.status = 'ready'
+        AND ready.promotion_attempt_id = $4
+        AND ready.payload_checksum = $5
+        AND ready.labeler_version = $6
+   )
+`.trim()
+
+export const RELABEL_READBACK_REF_CONTRACT_COUNT_PG_SQL = `
+SELECT COUNT(*) AS contract_count
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND hard_gate_passed = 1
+   AND strategy_labeler_version = $3
+   AND strategy_registry_checksum = $4
+   AND feature_contract_version = $5
+`.trim()

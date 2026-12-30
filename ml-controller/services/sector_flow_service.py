@@ -1414,3 +1414,400 @@ def ensure_sector_flow_daily_closure(
             "DELETE FROM sector_flow_pit_rebuild_runs_v1 WHERE run_id = ? AND status = 'running'",
             [claim_id],
         )
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants & builders (Card #955 Batch `955-b4`, Phase 1 —
+# additive only; NOT wired into live execution).
+#
+# Shared writers across batches (Phase 2 cutover preconditions):
+#   - `market.sector_flow`, `market.sector_flow_stocks`,
+#     `market.sector_taxonomy_snapshot_runs_v1`,
+#     `market.sector_taxonomy_membership_snapshots_v1`:
+#     shared with `tools/repair_finlab_taxonomy_owner.py` (PR #902),
+#     `ml-controller/services/finlab_canonical_materializer.py` (Batch `955-b4`),
+#     `worker/src/lib/marketScreener.ts` (PR #936),
+#     `ml-controller/services/retention_archive.py`, and
+#     `worker/src/lib/retentionExactRows.ts`.
+#     Taxonomy snapshot + sector_flow replace writes acquire the shared
+#     `SECTOR_FLOW_TAXONOMY_LOCK_KEY = "market:finlab_taxonomy_owner:repair"`
+#     via `pg_advisory_xact_lock(hashtext($1::text))` under `SET LOCAL lock_timeout = '5s'`,
+#     plus standalone `ORDER BY ... FOR UPDATE` row locks before DELETE/UPDATE.
+#   - `ops.sector_flow_pit_rebuild_runs_v1` (`_claim_sector_flow_closure`):
+#     serialized per `signal_date` via `pg_advisory_xact_lock(hashtextextended('ops:sector_flow_closure:' || $1::text, 0))`
+#     + `FOR SHARE` guard on active running claims under `SET LOCAL lock_timeout = '5s'`.
+# ---------------------------------------------------------------------------
+
+SECTOR_FLOW_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+SECTOR_FLOW_CLOSURE_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('ops:sector_flow_closure:' || $1::text, 0))"
+)
+SECTOR_FLOW_CLOSURE_ACTIVE_CLAIM_SHARE_PG_SQL = (
+    "SELECT run_id FROM ops.sector_flow_pit_rebuild_runs_v1 "
+    "WHERE signal_date = $1 AND status = 'running' "
+    "AND started_at > sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $2) "
+    "ORDER BY run_id ASC FOR SHARE"
+)
+
+SECTOR_FLOW_TAXONOMY_LOCK_KEY = "market:finlab_taxonomy_owner:repair"
+SECTOR_FLOW_TAXONOMY_ADVISORY_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
+SECTOR_FLOW_DELETE_ROW_LOCK_PG_SQL = (
+    "SELECT id FROM market.sector_flow "
+    "WHERE date = $1 AND classification = $2 ORDER BY id ASC FOR UPDATE"
+)
+SECTOR_FLOW_STOCKS_DELETE_ROW_LOCK_PG_SQL = (
+    "SELECT id FROM market.sector_flow_stocks WHERE date = $1 ORDER BY id ASC FOR UPDATE"
+)
+TAXONOMY_SNAPSHOT_RUN_ROW_LOCK_PG_SQL = (
+    "SELECT legacy_rowid FROM market.sector_taxonomy_snapshot_runs_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 ORDER BY legacy_rowid ASC FOR UPDATE"
+)
+
+STOCK_IDENTITIES_PG_SQL = "SELECT id, symbol FROM core.stocks ORDER BY id ASC"
+STOCK_NAMES_PG_SQL = "SELECT symbol, name FROM core.stocks ORDER BY id ASC"
+
+MEMBER_RETURNS_5D_PG_SQL = (
+    "SELECT stock_id, date, close "
+    "FROM market.stock_prices "
+    "WHERE date <= $1 AND date >= left(sv_compat.sqlite_datetime($2, '-20 days'), 10) "
+    "ORDER BY stock_id ASC, date DESC"
+)
+
+# Note: `"current_date"` MUST be double-quoted in PG because `CURRENT_DATE` is a reserved keyword.
+SYMBOL_SESSION_STATE_PG_SQL = (
+    "WITH sessions AS ("
+    "SELECT DISTINCT date FROM market.stock_prices WHERE date <= $1 ORDER BY date DESC LIMIT 2"
+    "), "
+    "bounds AS ("
+    'SELECT MAX(date) AS "current_date", MIN(date) AS previous_date FROM sessions'
+    ") "
+    "SELECT cur.stock_id, cur.close AS current_close, cur.volume AS current_volume, "
+    "prev.close AS previous_close, prev.volume AS previous_volume "
+    "FROM bounds AS b "
+    'JOIN market.stock_prices AS cur ON cur.date = b."current_date" '
+    "JOIN market.stock_prices AS prev ON prev.stock_id = cur.stock_id AND prev.date = b.previous_date "
+    'WHERE b."current_date" = $2 AND b."current_date" <> b.previous_date '
+    "AND cur.close > 0 AND prev.close > 0 "
+    "AND cur.volume IS NOT NULL AND cur.volume >= 0 "
+    "AND prev.volume IS NOT NULL AND prev.volume >= 0 "
+    "ORDER BY cur.stock_id ASC"
+)
+
+TWII_RETURN_SESSIONS_5D_PG_SQL = (
+    "SELECT DISTINCT date FROM market.stock_prices "
+    "WHERE date <= $1 AND date >= left(sv_compat.sqlite_datetime($2, '-20 days'), 10) "
+    "ORDER BY date DESC LIMIT 6"
+)
+
+TWII_CLOSE_ENDPOINTS_PG_SQL = (
+    "SELECT date, twii_close FROM core.market_risk WHERE date IN ($1, $2) ORDER BY date ASC"
+)
+
+TAXONOMY_STORAGE_PG_SQL = (
+    "SELECT storage.snapshot_date, storage.snapshot_id "
+    "FROM market.sector_taxonomy_snapshot_runs_v1 AS storage "
+    "WHERE storage.tag_type = $1 AND storage.membership_checksum = $2 "
+    "AND storage.status = 'ready' AND storage.snapshot_date <= $3 "
+    "AND EXISTS ("
+    "SELECT 1 FROM market.sector_taxonomy_membership_snapshots_v1 AS probe "
+    "WHERE probe.snapshot_id = storage.snapshot_id "
+    "AND probe.snapshot_date = storage.snapshot_date "
+    "AND probe.tag_type = storage.tag_type"
+    ") "
+    "ORDER BY storage.snapshot_date DESC LIMIT 1"
+)
+
+PERSISTED_TAXONOMY_MANIFEST_PG_SQL = (
+    "SELECT snapshot_id, membership_checksum, expected_row_count, persisted_row_count, status "
+    "FROM market.sector_taxonomy_snapshot_runs_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 LIMIT 1"
+)
+
+PERSISTED_TAXONOMY_MEMBERSHIP_ROWS_PG_SQL = (
+    "SELECT tag, symbol, source "
+    "FROM market.sector_taxonomy_membership_snapshots_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 AND snapshot_id = $3 "
+    "ORDER BY tag ASC, symbol ASC"
+)
+
+PREVIOUS_READY_TAXONOMY_RUN_PG_SQL = (
+    "SELECT snapshot_date, membership_checksum "
+    "FROM market.sector_taxonomy_snapshot_runs_v1 "
+    "WHERE tag_type = $1 AND status = 'ready' AND snapshot_date < $2 "
+    "ORDER BY snapshot_date DESC LIMIT 1"
+)
+
+TAXONOMY_OWN_ROWS_PRESENT_PG_SQL = (
+    "SELECT 1 AS present "
+    "FROM market.sector_taxonomy_membership_snapshots_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 LIMIT 1"
+)
+
+TAXONOMY_STORED_PAYLOAD_PG_SQL = (
+    "SELECT tag, symbol, source, source_as_of_date, source_lineage_json, membership_checksum "
+    "FROM market.sector_taxonomy_membership_snapshots_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 AND snapshot_id = $3 "
+    "ORDER BY tag ASC, symbol ASC"
+)
+
+UPSERT_UNCHANGED_TAXONOMY_RECEIPT_PG_SQL = (
+    "INSERT INTO market.sector_taxonomy_snapshot_runs_v1 ("
+    "snapshot_date, tag_type, snapshot_id, membership_checksum, "
+    "expected_row_count, persisted_row_count, status, completed_at"
+    ") VALUES ($1, $2, $3, $4, $5, $6, 'ready', to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) "
+    "ON CONFLICT (snapshot_date, tag_type) DO UPDATE SET "
+    "snapshot_id = EXCLUDED.snapshot_id, "
+    "membership_checksum = EXCLUDED.membership_checksum, "
+    "expected_row_count = EXCLUDED.expected_row_count, "
+    "persisted_row_count = EXCLUDED.persisted_row_count, "
+    "status = 'ready', "
+    "error_code = NULL, "
+    "completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), "
+    "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+)
+
+EXISTING_TAXONOMY_RUN_PG_SQL = (
+    "SELECT snapshot_id, membership_checksum, status "
+    "FROM market.sector_taxonomy_snapshot_runs_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 LIMIT 1"
+)
+
+UPSERT_TAXONOMY_RUN_WRITING_PG_SQL = (
+    "INSERT INTO market.sector_taxonomy_snapshot_runs_v1 ("
+    "snapshot_date, tag_type, snapshot_id, membership_checksum, "
+    "expected_row_count, persisted_row_count, status"
+    ") VALUES ($1, $2, $3, $4, $5, 0, 'writing') "
+    "ON CONFLICT (snapshot_date, tag_type) DO UPDATE SET "
+    "snapshot_id = EXCLUDED.snapshot_id, "
+    "membership_checksum = EXCLUDED.membership_checksum, "
+    "expected_row_count = EXCLUDED.expected_row_count, "
+    "persisted_row_count = 0, "
+    "status = 'writing', "
+    "error_code = NULL, "
+    "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+)
+
+INSERT_TAXONOMY_MEMBERSHIP_SNAPSHOT_PG_SQL = (
+    "INSERT INTO market.sector_taxonomy_membership_snapshots_v1 ("
+    "snapshot_date, snapshot_id, tag_type, tag, symbol, source, "
+    "source_as_of_date, source_lineage_json, membership_checksum"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) "
+    "ON CONFLICT (snapshot_date, tag_type, tag, symbol) DO NOTHING"
+)
+
+TAXONOMY_SNAPSHOT_VERIFY_COUNTS_PG_SQL = (
+    "SELECT COUNT(*) AS row_count, "
+    "MIN(membership_checksum) AS min_checksum, "
+    "MAX(membership_checksum) AS max_checksum "
+    "FROM market.sector_taxonomy_membership_snapshots_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 AND snapshot_id = $3"
+)
+
+UPDATE_TAXONOMY_RUN_READY_PG_SQL = (
+    "UPDATE market.sector_taxonomy_snapshot_runs_v1 "
+    "SET persisted_row_count = $1, status = 'ready', error_code = NULL, "
+    "completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), "
+    "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+    "WHERE snapshot_date = $2 AND tag_type = $3 AND snapshot_id = $4"
+)
+
+UPDATE_TAXONOMY_RUN_FAILED_PG_SQL = (
+    "UPDATE market.sector_taxonomy_snapshot_runs_v1 "
+    "SET status = 'failed', error_code = $1, "
+    "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+    "WHERE snapshot_date = $2 AND tag_type = $3 AND snapshot_id = $4"
+)
+
+
+def build_taxonomy_memberships_pg_sql(*, industry: bool, has_as_of_date: bool) -> str:
+    asof_filter = " AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date($3)" if has_as_of_date else ""
+    if industry:
+        return (
+            "SELECT tag, symbol, source, as_of_date AS source_as_of_date, lineage_json "
+            "FROM ("
+            "SELECT tag, symbol, source, as_of_date, lineage_json, "
+            "ROW_NUMBER() OVER ("
+            "PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC"
+            ") AS rn "
+            "FROM market.finlab_taxonomy_tags "
+            f"WHERE tag_type = $1 AND source = $2{asof_filter}"
+            ") AS ranked "
+            "WHERE rn = 1 "
+            "ORDER BY symbol ASC, tag ASC"
+        )
+    return (
+        "SELECT tag, symbol, source, as_of_date AS source_as_of_date, lineage_json "
+        "FROM market.finlab_taxonomy_tags "
+        f"WHERE tag_type = $1 AND source = $2{asof_filter} "
+        "ORDER BY symbol ASC, tag ASC"
+    )
+
+
+def build_attach_market_closes_pg_sql(stock_count: int) -> str:
+    if stock_count <= 0:
+        raise ValueError("stock_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, stock_count + 1))
+    max_p = stock_count + 1
+    min_p = stock_count + 2
+    return (
+        "SELECT stock_id, date, close FROM market.stock_prices "
+        f"WHERE stock_id IN ({placeholders}) "
+        f"AND date <= ${max_p} AND date >= left(sv_compat.sqlite_datetime(${min_p}, '-20 days'), 10) "
+        "AND close IS NOT NULL "
+        "ORDER BY stock_id ASC, date ASC"
+    )
+
+
+def build_canonical_symbol_cash_flows_5d_pg_sql(date_count: int) -> str:
+    """Empirically matches SQLite `idx_canonical_chip_date_segment_stock(date DESC, market_segment, stock_id)`
+    + `legacy_rowid ASC` so first-row-wins deduplication in `_accumulate_cash_flow` is 100% deterministic.
+    """
+    if date_count <= 0:
+        raise ValueError("date_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, date_count + 1))
+    return (
+        "SELECT c.stock_id AS symbol, c.date, "
+        "c.foreign_net AS foreign_net, c.trust_net AS trust_net, c.dealer_net AS dealer_net "
+        "FROM market.canonical_chip_daily AS c "
+        f"WHERE c.date IN ({placeholders}) "
+        "ORDER BY c.date DESC, c.market_segment ASC NULLS FIRST, c.stock_id ASC, c.legacy_rowid ASC"
+    )
+
+
+def build_legacy_symbol_cash_flows_5d_pg_sql(date_count: int) -> str:
+    if date_count <= 0:
+        raise ValueError("date_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, date_count + 1))
+    return (
+        "SELECT c.symbol, c.date, "
+        "c.foreign_net AS foreign_net, c.trust_net AS trust_net, c.dealer_net AS dealer_net "
+        "FROM market.chip_data AS c "
+        f"WHERE c.date IN ({placeholders}) "
+        "ORDER BY c.date ASC, c.symbol ASC"
+    )
+
+
+CASH_FLOW_SESSIONS_PG_SQL = (
+    "SELECT DISTINCT date FROM market.stock_prices "
+    "WHERE date <= $1 ORDER BY date DESC LIMIT $2"
+)
+
+DELETE_SECTOR_FLOW_STOCKS_BY_DATE_PG_SQL = (
+    "DELETE FROM market.sector_flow_stocks WHERE date = $1"
+)
+
+INSERT_SECTOR_FLOW_STOCK_DETAIL_PG_SQL = (
+    "INSERT INTO market.sector_flow_stocks "
+    "(date, theme, symbol, name, net_amount, foreign_net, trust_net, volume_ratio, classification) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+)
+
+PREV_RS_RATIOS_PG_SQL = (
+    "SELECT sector, rs_ratio FROM market.sector_flow "
+    "WHERE classification = $1 AND pit_lineage_version = $2 AND rs_ratio IS NOT NULL "
+    "AND date = ("
+    "SELECT date FROM market.sector_flow "
+    "WHERE classification = $3 AND pit_lineage_version = $4 "
+    "AND rs_ratio IS NOT NULL AND date < $5 "
+    "GROUP BY date ORDER BY date DESC LIMIT 1 OFFSET 4"
+    ") "
+    "ORDER BY sector ASC"
+)
+
+RRG_HISTORY_PG_SQL = (
+    "SELECT sector, date, rs_ratio, rs_momentum, quadrant "
+    "FROM market.sector_flow "
+    "WHERE classification = $1 AND pit_lineage_version = $2 AND rs_ratio IS NOT NULL "
+    "AND date IN ("
+    "SELECT date FROM market.sector_flow "
+    "WHERE classification = $3 AND pit_lineage_version = $4 "
+    "AND rs_ratio IS NOT NULL AND date < $5 "
+    "GROUP BY date ORDER BY date DESC LIMIT $6"
+    ") "
+    "ORDER BY sector ASC, date ASC"
+)
+
+DELETE_SECTOR_FLOW_SLICE_PG_SQL = (
+    "DELETE FROM market.sector_flow WHERE date = $1 AND classification = $2"
+)
+
+UPSERT_SECTOR_FLOW_PG_SQL = (
+    "INSERT INTO market.sector_flow ("
+    "date, sector, classification, rs_ratio, rs_momentum, quadrant, "
+    "rotation_velocity, rotation_acceleration, quadrant_age, transition_path, "
+    "rotation_score, rotation_regime, rotation_hysteresis, rotation_window, rrg_tail_json, "
+    "stock_count, up_count, turnover_value, turnover_share, turnover_share_delta, "
+    "foreign_net, trust_net, total_net, updated_at, pit_lineage_version, "
+    "taxonomy_snapshot_id, taxonomy_membership_checksum, knowledge_cutoff_date, reconstruction_mode"
+    ") VALUES ("
+    "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, "
+    "$16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29"
+    ") "
+    "ON CONFLICT (date, sector, classification) DO UPDATE SET "
+    "rs_ratio = EXCLUDED.rs_ratio, "
+    "rs_momentum = EXCLUDED.rs_momentum, "
+    "quadrant = EXCLUDED.quadrant, "
+    "rotation_velocity = EXCLUDED.rotation_velocity, "
+    "rotation_acceleration = EXCLUDED.rotation_acceleration, "
+    "quadrant_age = EXCLUDED.quadrant_age, "
+    "transition_path = EXCLUDED.transition_path, "
+    "rotation_score = EXCLUDED.rotation_score, "
+    "rotation_regime = EXCLUDED.rotation_regime, "
+    "rotation_hysteresis = EXCLUDED.rotation_hysteresis, "
+    "rotation_window = EXCLUDED.rotation_window, "
+    "rrg_tail_json = EXCLUDED.rrg_tail_json, "
+    "stock_count = EXCLUDED.stock_count, "
+    "up_count = EXCLUDED.up_count, "
+    "turnover_value = EXCLUDED.turnover_value, "
+    "turnover_share = EXCLUDED.turnover_share, "
+    "turnover_share_delta = EXCLUDED.turnover_share_delta, "
+    "foreign_net = EXCLUDED.foreign_net, "
+    "trust_net = EXCLUDED.trust_net, "
+    "total_net = EXCLUDED.total_net, "
+    "updated_at = EXCLUDED.updated_at, "
+    "pit_lineage_version = EXCLUDED.pit_lineage_version, "
+    "taxonomy_snapshot_id = EXCLUDED.taxonomy_snapshot_id, "
+    "taxonomy_membership_checksum = EXCLUDED.taxonomy_membership_checksum, "
+    "knowledge_cutoff_date = EXCLUDED.knowledge_cutoff_date, "
+    "reconstruction_mode = EXCLUDED.reconstruction_mode"
+)
+
+INSERT_SECTOR_FLOW_REBUILD_RUN_PG_SQL = (
+    "INSERT INTO ops.sector_flow_pit_rebuild_runs_v1 ("
+    "run_id, signal_date, status, reconstruction_mode, "
+    "taxonomy_snapshot_ids_json, membership_checksums_json, "
+    "rows_written, blocker_json, completed_at"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+)
+
+COMPLETED_SECTOR_FLOW_RUN_PG_SQL = (
+    "SELECT run_id, status, reconstruction_mode, rows_written, completed_at "
+    "FROM ops.sector_flow_pit_rebuild_runs_v1 "
+    "WHERE signal_date = $1 AND status <> 'running' "
+    "ORDER BY started_at DESC NULLS LAST, completed_at DESC NULLS LAST, run_id DESC "
+    "LIMIT 1"
+)
+
+SECTOR_FLOW_PIT_GENERATION_PG_SQL = (
+    "SELECT generation_id, available_at, row_count "
+    "FROM market.sector_flow_pit_generations_v1 "
+    "WHERE generation_id = $1 AND signal_date = $2"
+)
+
+CLAIM_SECTOR_FLOW_CLOSURE_PG_SQL = (
+    "INSERT INTO ops.sector_flow_pit_rebuild_runs_v1 ("
+    "run_id, signal_date, status, reconstruction_mode, "
+    "taxonomy_snapshot_ids_json, membership_checksums_json"
+    ") "
+    "SELECT $1, $2, 'running', 'native', '{}', '{}' "
+    "WHERE NOT EXISTS ("
+    "SELECT 1 FROM ops.sector_flow_pit_rebuild_runs_v1 "
+    "WHERE signal_date = $3 AND status = 'running' "
+    "AND started_at > sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $4)"
+    ")"
+)
+
+RELEASE_SECTOR_FLOW_CLOSURE_CLAIM_PG_SQL = (
+    "DELETE FROM ops.sector_flow_pit_rebuild_runs_v1 "
+    "WHERE run_id = $1 AND status = 'running'"
+)

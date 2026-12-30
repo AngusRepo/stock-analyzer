@@ -294,3 +294,42 @@ export async function runS12ResearchStructureSnapshots(
     if (leaseAcquired) await releaseS12ResearchLease(opsDb, leaseRunId)
   }
 }
+
+// ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+export const LOAD_S12_RESEARCH_COHORT_SYMBOLS_BY_DATE_PG_SQL = `
+SELECT r.symbol, r.name, NULL AS rank, r.score_v2 AS score_after, r.selection_stage AS stage
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date = $1
+   AND r.symbol > $2
+   AND EXISTS (
+     SELECT 1 FROM ops.canonical_run_heads h
+      WHERE h.logical_run_key = 'screener:' || r.signal_date || ':TW:production:market_screener'
+        AND h.run_id = r.producer_run_id
+   )
+ ORDER BY r.symbol ASC, r.producer_run_id ASC
+ LIMIT $3
+`.trim()
+
+export const LOAD_S12_RESEARCH_CANONICAL_RUN_HEAD_PG_SQL = `
+SELECT run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key = $1
+ LIMIT 1
+`.trim()
+
+export const LOAD_S12_RESEARCH_COHORT_SYMBOLS_FOR_RUN_PG_SQL = `
+SELECT symbol, name, NULL AS rank, score_v2 AS score_after, selection_stage AS stage
+  FROM learning.selection_reference_snapshots_v1
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+ ORDER BY symbol ASC
+ LIMIT $3
+`.trim()
+
+export const LOAD_S12_STOCK_MARKET_PG_SQL = `
+SELECT market
+  FROM core.stocks
+ WHERE symbol = $1
+ LIMIT 1
+`.trim()

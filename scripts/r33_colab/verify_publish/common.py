@@ -24,6 +24,18 @@ EXECUTION_RECEIPT_SCHEMA = "r33-colab-execution-receipt-v1"
 EXECUTION_RECEIPT_REQUIRED_FIELDS: tuple[str, ...] = ("producer_runtime", "lock_sha256")
 CANONICAL_COLAB_PRODUCER = "colab"
 REDACTED_BUCKET_TOKEN = "<redacted-bucket>"
+VALID_GPU_TYPES: frozenset[str] = frozenset({"A100", "L4"})
+
+
+def validate_receipt_gpu_type(value: Any, *, field_name: str = "gpu_type") -> str:
+    """Strictly validate receipt GPU type (`'A100'` or `'L4'`, exact uppercase; fail-closed)."""
+    if not isinstance(value, str) or value not in VALID_GPU_TYPES:
+        raise VerificationError(
+            f"invalid_{field_name}",
+            f"{field_name} must be exact 'A100' or 'L4', got {value!r}",
+            details={field_name: value},
+        )
+    return value
 
 # Global production / serving prefixes that Colab outbox uploads MUST NEVER touch,
 # even if referenced by a tampered manifest/terminal or request field.
@@ -69,6 +81,7 @@ class ExecutionMetadata:
     cu_before: float | None = None
     cu_after: float | None = None
     producer_runtime: str | None = None
+    gpu_type: str | None = None
 
     def resolved_cu_delta(self) -> float:
         if self.cu_delta is not None:
@@ -838,6 +851,7 @@ def build_execution_receipt(
     manifest_checksum: str | None = None,
     terminal_payload_checksum: str | None = None,
     producer_source_sha: str | None = None,
+    gpu_type: str | None = None,
     verification_summary: Mapping[str, Any] | None = None,
     bucket_name_to_redact: str | None = None,
 ) -> dict[str, Any]:
@@ -890,6 +904,9 @@ def build_execution_receipt(
         receipt["producer_source_sha"] = normalize_commit_sha(
             producer_source_sha, field_name="producer_source_sha"
         )
+    eff_gpu_type = gpu_type if gpu_type is not None else execution_meta.gpu_type
+    if eff_gpu_type is not None:
+        receipt["gpu_type"] = validate_receipt_gpu_type(eff_gpu_type, field_name="gpu_type")
     if verification_summary:
         receipt["verification_summary"] = dict(verification_summary)
 

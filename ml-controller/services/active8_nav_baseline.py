@@ -99,3 +99,64 @@ def read_committed_nav_baseline(*, formal, query, now=None):
         'observed_at': clock.isoformat(), 'published_at': grant.published_at,
         'formal': {key: pointer[0][key] for key in IDENTITY},
         'receipt_json': grant.receipt_json, 'anchors': list(reads.values())}
+
+
+# Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+_ACTIVE8_NAV_BASELINE_REGISTRY_COLS = (
+    'artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path, '
+    'training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, '
+    'final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly, '
+    'offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, '
+    'live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at'
+)
+_ACTIVE8_NAV_BASELINE_POINTER_COLS = (
+    'model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id, '
+    'promoted_at, promotion_reason, promotion_evidence_json, updated_at'
+)
+_ACTIVE8_NAV_BASELINE_ENSEMBLE_ARTIFACT_COLS = (
+    'artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, payload_json, '
+    'payload_checksum, base_artifact_set_checksum, validation_decision, validation_json, '
+    'archive_uri, state, production_effect, created_at, updated_at'
+)
+_ACTIVE8_NAV_BASELINE_ENSEMBLE_POINTER_COLS = (
+    'singleton_id, artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum, '
+    'promoted_at, promotion_reason, promotion_evidence_json'
+)
+_ACTIVE8_NAV_BASELINE_HISTORY_COLS = (
+    'event_id, model_name, version, artifact_id, effective_at, retired_at, '
+    'source, evidence_grade, evidence_json, created_at'
+)
+
+ACTIVE8_NAV_BASELINE_ENSEMBLE_ARTIFACT_PG_SQL = (
+    f'SELECT {_ACTIVE8_NAV_BASELINE_ENSEMBLE_ARTIFACT_COLS} '
+    'FROM learning.active8_ensemble_artifacts_v1 WHERE artifact_id = $1'
+)
+
+ACTIVE8_NAV_BASELINE_ENSEMBLE_POINTER_PG_SQL = (
+    f'SELECT {_ACTIVE8_NAV_BASELINE_ENSEMBLE_POINTER_COLS} '
+    'FROM learning.active8_ensemble_pointer_v1 WHERE singleton_id = 1'
+)
+
+
+def build_active8_nav_baseline_registry_by_ids_pg_sql(count: int) -> str:
+    if count < 1:
+        raise ValueError('active8_nav_baseline_empty_in_list')
+    slots = ', '.join(f'${i}' for i in range(1, count + 1))
+    return f'SELECT {_ACTIVE8_NAV_BASELINE_REGISTRY_COLS} FROM learning.model_artifact_registry WHERE artifact_id IN ({slots})'
+
+
+def build_active8_nav_baseline_pointers_by_models_pg_sql(count: int) -> str:
+    if count < 1:
+        raise ValueError('active8_nav_baseline_empty_in_list')
+    slots = ', '.join(f'${i}' for i in range(1, count + 1))
+    return f'SELECT {_ACTIVE8_NAV_BASELINE_POINTER_COLS} FROM learning.model_champion_pointers WHERE model_name IN ({slots})'
+
+
+def build_active8_nav_baseline_open_history_by_models_pg_sql(count: int) -> str:
+    if count < 1:
+        raise ValueError('active8_nav_baseline_empty_in_list')
+    slots = ', '.join(f'${i}' for i in range(1, count + 1))
+    return (
+        f'SELECT {_ACTIVE8_NAV_BASELINE_HISTORY_COLS} '
+        f'FROM learning.model_champion_history WHERE retired_at IS NULL AND model_name IN ({slots})'
+    )

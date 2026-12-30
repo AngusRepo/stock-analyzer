@@ -306,3 +306,17 @@ def query_cache_identity(query):
         database = database_id_for_domain(owner.domain, require_specific=getattr(owner, 'require_specific', False))
         return ('domain-d1', d1_client.CF_ACCOUNT_ID, database, d1_client.STRATEGY_MINING_D1_WORKER_ONLY)
     return query
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants (Card #954-ng, Phase 1 unwired) ----
+# D1 SQL above remains 100% untouched.
+_FROZEN_MANIFEST_PG_COLUMNS = (
+    "snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id"
+)
+REUSABLE_COMPARISON_MANIFEST_PG_SQL = (
+    f"SELECT {_FROZEN_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+POLICY_DEFINITIONS_MANIFEST_PG_SQL = (
+    f"SELECT {_FROZEN_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)

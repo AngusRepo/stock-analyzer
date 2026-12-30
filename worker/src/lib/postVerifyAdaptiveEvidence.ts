@@ -131,3 +131,16 @@ export async function verifyPostVerifyAdaptiveEvidence(env: Bindings, task: Task
     throw error
   }
 }
+
+// ── Card #954 (P1 learning Batch 2): PG-native SQL (additive; D1 unchanged) ──
+
+export const POST_VERIFY_LINUCB_LEDGER_PAGE_PG_SQL = `
+SELECT policy_id, arm_id, context_hash, samples, reward_sum, reward_mean,
+       last_reward_at, updated_at, evidence_json
+  FROM learning.meta_reward_ledger
+ WHERE policy_id = 'LinUCB'
+   AND updated_at = $1
+   AND ($2::text IS NULL OR arm_id > $3::text OR (arm_id = $4::text AND context_hash > $5::text))
+ ORDER BY arm_id ASC, context_hash ASC
+ LIMIT 512
+`.trim()

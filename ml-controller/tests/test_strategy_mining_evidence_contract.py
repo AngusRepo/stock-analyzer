@@ -83,3 +83,15 @@ def test_miner_search_objective_does_not_use_holdout():
     objectives = source.split("PYMOO_OBJECTIVES = {", 1)[1].split("}", 1)[0]
     code = "\n".join(line for line in objectives.splitlines() if not line.strip().startswith("#"))
     assert "holdout" not in code
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

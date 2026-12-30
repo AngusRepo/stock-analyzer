@@ -1160,3 +1160,146 @@ def candidate_forward_frontier(evaluation: dict[str, Any], *,
                          "reason": "locked_candidate_mature_frontier_incomplete"})
     return {"business_date": business_date, "expected_prediction_date": expected_prediction_date,
             "retry_required": bool(gaps), "gaps": gaps}
+
+
+# ── Card #954 (P1 learning Batch 2): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+# Unified 64-bit advisory lock (`learning:model_champion_pointer:<model_name>`) shared across:
+#   - ml-controller/services/expected_return_candidate_forward_evaluator.py (954-b2)
+#   - ml-controller/services/model_artifact_registry.py (954 Batch 1)
+#   - worker/src/lib/opbNavPublication.ts (954 Batch 1)
+#   - worker/src/lib/opbNavRetirement.ts (954 Batch 1)
+#   - worker/src/lib/expectedReturnServingRegistry.ts (954-b6)
+# Serializes model_artifact_registry CAS updates against concurrent champion pointer promotions.
+CANDIDATE_FORWARD_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+CANDIDATE_FORWARD_LOCK_OWNER_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+)
+
+CANDIDATE_FORWARD_ALLOWED_IDENTITY_COLUMNS: frozenset[str] = frozenset(
+    {
+        "artifact_id",
+        "model_name",
+        "version",
+        "candidate_type",
+        "checksum",
+        "source_run_date",
+        "training_run_id",
+        "created_at",
+        "offline_evidence_json",
+    }
+)
+
+
+def build_candidate_forward_rows_pg_sql(*, has_trained_until: bool = False) -> str:
+    trained_until_clause = (
+        "\n   AND sv_compat.json_extract(offline_evidence_json, '$.training_data.trained_until') = $1"
+        if has_trained_until
+        else ""
+    )
+    return (
+        "SELECT artifact_id, model_name, version, state, artifact_path, checksum,\n"
+        "       source_run_date, offline_gate_decision, offline_gate_failed_gates,\n"
+        "       training_run_id, updated_at, live_gate_status, live_evidence_json, promotion_decision,\n"
+        "       sv_compat.json_extract(offline_evidence_json, '$.training_data.trained_until') AS artifact_trained_until\n"
+        "  FROM learning.model_artifact_registry\n"
+        " WHERE model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')\n"
+        f"   AND candidate_type IN ('l4_alpha_ev_refresh', 'allocator_ev_fusion_refresh'){trained_until_clause}\n"
+        " ORDER BY source_run_date DESC NULLS LAST, updated_at DESC NULLS LAST, artifact_id DESC\n"
+        " LIMIT 80"
+    )
+
+
+def build_persist_candidate_gate_state_pg_sql(identity_keys: tuple[str, ...] | list[str] = ()) -> str:
+    keys = list(identity_keys)
+    if set(keys) - CANDIDATE_FORWARD_ALLOWED_IDENTITY_COLUMNS:
+        raise ValueError("candidate_forward_registry_guard_invalid")
+    identity_guard = "".join(
+        f" AND {key} IS NOT DISTINCT FROM ${11 + idx}::text"
+        for idx, key in enumerate(keys)
+    )
+    return (
+        "UPDATE learning.model_artifact_registry\n"
+        f"   SET state = $1, live_gate_status = $2, live_evidence_json = $3,\n"
+        f"       promotion_decision = $4, updated_at = {_PG_NOW_UTC_EXPR}\n"
+        " WHERE artifact_id = $5 AND checksum = $6 AND state = $7\n"
+        "   AND COALESCE(live_evidence_json, '') = $8\n"
+        f"   AND COALESCE(live_gate_status, '') = $9 AND COALESCE(promotion_decision, '') = $10{identity_guard}"
+    )
+
+
+def build_candidate_gate_state_readback_pg_sql(identity_keys: tuple[str, ...] | list[str] = ()) -> str:
+    keys = list(identity_keys)
+    if set(keys) - CANDIDATE_FORWARD_ALLOWED_IDENTITY_COLUMNS:
+        raise ValueError("candidate_forward_registry_guard_invalid")
+    columns = ["state", "live_gate_status", "live_evidence_json", "promotion_decision", *keys]
+    return (
+        f"SELECT {', '.join(columns)}\n"
+        "  FROM learning.model_artifact_registry\n"
+        " WHERE artifact_id = $1 AND checksum = $2"
+    )
+
+
+CANDIDATE_FORWARD_PERSIST_EVALUATIONS_PG_SQL = f"""
+INSERT INTO learning.expected_return_candidate_preoutcome_evaluations (
+  evaluation_id, candidate_artifact_id, candidate_artifact_checksum,
+  model_name, model_version, model_fingerprint, cohort_id,
+  source_run_date, artifact_trained_until, selection_semantic_floor_date,
+  extension_manifest_checksum, prediction_date,
+  label_known_date, sample_count, prediction_corr, baseline_corr,
+  corr_delta, spread, baseline_spread, spread_delta, top_return,
+  quality_decision, evidence_json, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, {_PG_NOW_UTC_EXPR})
+ON CONFLICT (candidate_artifact_id, model_fingerprint, prediction_date) DO UPDATE SET
+  extension_manifest_checksum = EXCLUDED.extension_manifest_checksum,
+  artifact_trained_until = EXCLUDED.artifact_trained_until,
+  selection_semantic_floor_date = EXCLUDED.selection_semantic_floor_date,
+  label_known_date = EXCLUDED.label_known_date,
+  sample_count = EXCLUDED.sample_count,
+  prediction_corr = EXCLUDED.prediction_corr,
+  baseline_corr = EXCLUDED.baseline_corr,
+  corr_delta = EXCLUDED.corr_delta,
+  spread = EXCLUDED.spread,
+  baseline_spread = EXCLUDED.baseline_spread,
+  spread_delta = EXCLUDED.spread_delta,
+  top_return = EXCLUDED.top_return,
+  quality_decision = EXCLUDED.quality_decision,
+  evidence_json = EXCLUDED.evidence_json,
+  updated_at = {_PG_NOW_UTC_EXPR}
+""".strip()
+
+CANDIDATE_FORWARD_STORED_EVALUATIONS_PG_SQL = """
+SELECT prediction_date, label_known_date, sample_count,
+       prediction_corr, baseline_corr, corr_delta, spread,
+       baseline_spread, spread_delta, top_return, quality_decision,
+       candidate_artifact_checksum, extension_manifest_checksum, evidence_json
+  FROM learning.expected_return_candidate_preoutcome_evaluations
+ WHERE candidate_artifact_id = $1
+   AND model_fingerprint = $2
+   AND (label_known_date <= $3 OR label_known_date IS NULL OR label_known_date = '')
+ ORDER BY prediction_date ASC
+""".strip()
+
+CANDIDATE_FORWARD_SELECTION_SEMANTIC_FLOOR_DATE_PG_SQL = """
+SELECT MIN(signal_date) AS selection_semantic_floor_date
+  FROM learning.strategy_route_backfill_eligibility_v1
+ WHERE route_version = $1
+   AND affinity_version = $2
+   AND status IN ('eligible', 'pending_maturity')
+   AND reference_rows > 0
+   AND signal_date <= $3
+""".strip()
+
+CANDIDATE_FORWARD_ACTIVE_LOCKED_LANE_PG_SQL = """
+SELECT artifact_id, model_name, training_run_id, source_run_date,
+       state, offline_gate_decision, offline_gate_failed_gates,
+       sv_compat.json_extract(offline_evidence_json, '$.training_data.trained_until') AS artifact_trained_until
+  FROM learning.model_artifact_registry
+ WHERE model_name = 'l4_alpha_ev'
+   AND candidate_type = 'l4_alpha_ev_refresh'
+   AND state IN ('shadowing', 'live_gate_passed')
+   AND source_run_date <= $1
+ ORDER BY source_run_date ASC NULLS FIRST, updated_at ASC NULLS FIRST, artifact_id ASC
+""".strip()

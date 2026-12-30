@@ -9,7 +9,7 @@ UNKNOWN = {'','UNKNOWN','UNCLASSIFIED','NONE','NULL'}
 # What a v1 policy (frozen-context replays only) was solved with when its constraints left a knob out.
 V1_ALLOCATOR_DEFAULTS = {'risk_aversion':2.,'alpha_strength':1.,'turnover_penalty':0.,'l2_penalty':0.}
 
-def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_packet=None, beta_reference=None):
+def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_packet=None, beta_reference=None, shared_cache=None):
     knobs = deepcopy(constraints)
     cluster_cap = finite(knobs.pop('max_cluster_weight',.55),'max_cluster_weight')
     sector_cap = knobs.pop('sector_concentration_cap',.5)
@@ -23,22 +23,35 @@ def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_p
         raise ValueError('l4_native_cluster_controls_invalid')
     if sector_cap is not None and not 0 <= finite(sector_cap,'sector_cap') <= 1:
         raise ValueError('l4_native_sector_control_invalid')
-    similarity = similarity_components(symbols,history,edge_threshold=threshold,
-        threshold_quantile=quantile,daily_vol_floor=DAILY_VOL_FLOOR,min_observations=MIN_RETURN_OBSERVATIONS,dated_covariance_packet=dated_covariance_packet)
-    groups = {'cluster:'+group['cluster_id']:{'symbols':group['symbols'],'cap':cluster_cap}
+    sim_key = ('similarity', threshold, quantile)
+    if shared_cache is not None and sim_key in shared_cache:
+        similarity = shared_cache[sim_key]
+    else:
+        similarity = similarity_components(symbols,history,edge_threshold=threshold,
+            threshold_quantile=quantile,daily_vol_floor=DAILY_VOL_FLOOR,min_observations=MIN_RETURN_OBSERVATIONS,dated_covariance_packet=dated_covariance_packet)
+        if shared_cache is not None:
+            shared_cache[sim_key] = similarity
+    groups = {'cluster:'+group['cluster_id']:{'symbols':list(group['symbols']),'cap':cluster_cap}
               for group in similarity['clusters']}
-    sectors,unknown = defaultdict(list),[]
-    for symbol in symbols:
-        sector = str((rows.get(symbol) or holdings.get(symbol) or {}).get('sector') or '').strip().upper()
-        if sector in UNKNOWN:unknown.append(symbol)
-        else:sectors[sector].append(symbol)
+    if shared_cache is not None and 'sectors_pressure' in shared_cache:
+        sectors, unknown, pressure, sector_by_symbol, pressure_by_symbol = shared_cache['sectors_pressure']
+    else:
+        sectors,unknown = defaultdict(list),[]
+        for symbol in symbols:
+            sector = str((rows.get(symbol) or holdings.get(symbol) or {}).get('sector') or '').strip().upper()
+            if sector in UNKNOWN:unknown.append(symbol)
+            else:sectors[sector].append(symbol)
+        pressure=[]
+        for symbol in symbols:
+            row=rows.get(symbol) or {}
+            value=next((row[k] for k in ('turnover_pressure','turnover','expected_turnover') if row.get(k) is not None),0.)
+            pressure.append(max(0.,finite(value,'turnover_pressure')))
+        sector_by_symbol = {s:k for k,v in sectors.items() for s in v}
+        pressure_by_symbol = dict(zip(symbols,pressure))
+        if shared_cache is not None:
+            shared_cache['sectors_pressure'] = (sectors, unknown, pressure, sector_by_symbol, pressure_by_symbol)
     if sector_cap is not None:
-        groups.update({'sector:'+sector:{'symbols':members,'cap':sector_cap} for sector,members in sectors.items()})
-    pressure=[]
-    for symbol in symbols:
-        row=rows.get(symbol) or {}
-        value=next((row[k] for k in ('turnover_pressure','turnover','expected_turnover') if row.get(k) is not None),0.)
-        pressure.append(max(0.,finite(value,'turnover_pressure')))
+        groups.update({'sector:'+sector:{'symbols':list(members),'cap':sector_cap} for sector,members in sectors.items()})
     # The policy owns every objective knob (v2: l4Distribution.constraints, NEW-H1f); no code default stands in.
     missing=[key for key in V1_ALLOCATOR_DEFAULTS if key not in knobs]
     if missing:
@@ -46,10 +59,10 @@ def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_p
     horizon=knobs.pop('covariance_horizon_sessions',5)
     if type(horizon) is not int or horizon not in (1,5):
         raise ValueError('l4_covariance_horizon_invalid')
-    evidence={'similarity':similarity,'sector_by_symbol':{s:k for k,v in sectors.items() for s in v},
-        'sector_unknown_symbols':unknown,'max_cluster_weight':cluster_cap,'sector_concentration_cap':sector_cap,
+    evidence={'similarity':similarity,'sector_by_symbol':dict(sector_by_symbol),
+        'sector_unknown_symbols':list(unknown),'max_cluster_weight':cluster_cap,'sector_concentration_cap':sector_cap,
         'covariance_horizon_sessions':horizon,'constraints_owner':'same_full_pool_optimizer',
-        'turnover_pressure_by_symbol':dict(zip(symbols,pressure))}
+        'turnover_pressure_by_symbol':dict(pressure_by_symbol)}
     if beta_floor is not None:
         from services.l4_dated_risk import is_dated_risk, estimate_beta
         if isinstance(beta_floor, bool) or not 0 < finite(beta_floor, 'beta_exposure_floor') <= 2:
@@ -65,7 +78,13 @@ def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_p
                 'forbidden_due_to_beta': [], 'halt': False,
             }
         else:
-            est = estimate_beta(history, symbols, reference_symbol=beta_reference, window=beta_window)
+            beta_key = ('beta', beta_window, beta_reference)
+            if shared_cache is not None and beta_key in shared_cache:
+                est = shared_cache[beta_key]
+            else:
+                est = estimate_beta(history, symbols, reference_symbol=beta_reference, window=beta_window)
+                if shared_cache is not None:
+                    shared_cache[beta_key] = est
             if not est['reference_available']:
                 evidence['beta'] = {
                     'window': beta_window, 'reference_symbol': beta_reference, 'floor': float(beta_floor),
@@ -92,7 +111,7 @@ def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_p
                     'beta_missing_held_treated_as_zero': missing_held,
                     'forbidden_due_to_beta': sorted(unavailable), 'halt': False,
                 }
-    return knobs,groups,pressure,horizon,evidence
+    return knobs,groups,list(pressure),horizon,evidence
 
 
 def full_l3_attribution(rows,predictions,outputs,feature_rows,*,model_feature_names,unavailable=None,utility_semantic='five_session_gross_decimal'):

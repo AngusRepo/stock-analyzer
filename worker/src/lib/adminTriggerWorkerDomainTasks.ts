@@ -85,11 +85,6 @@ export function normalizeAndValidateAuditJsonTargets(
   return requestedTargets
 }
 
-type WarmupSummary = {
-  ok: boolean
-  summary: string
-}
-
 async function paperShadowSourceMutationProtected(env: any): Promise<boolean> {
   const [active, cutover] = await Promise.all([
     env.KV.get(PAPER_SHADOW_BACKFILL_ACTIVE_KEY),
@@ -112,75 +107,6 @@ export function inferIntradayRescoreCron(rawCron?: string | null, scheduledAt?: 
   if (hour === 4 && minute >= 25) return '30 4 * * 1-5'
   if (hour === 4) return '0 4 * * 1-5'
   return 'manual'
-}
-
-function warmupTargetStatus(name: string, value: unknown): string {
-  const record = value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {}
-  const status = typeof record.status === 'string' && record.status.trim()
-    ? record.status.trim()
-    : 'unknown'
-  const details: string[] = []
-  if (name === 'strategy_similarity_evidence') {
-    const pam = typeof record.kmedoids_pam_preflight_status === 'string' && record.kmedoids_pam_preflight_status.trim()
-      ? record.kmedoids_pam_preflight_status.trim()
-      : ''
-    const owner = typeof record.algorithm_owner === 'string' && record.algorithm_owner.trim()
-      ? record.algorithm_owner.trim()
-      : ''
-    if (pam) details.push(`pam=${pam}`)
-    if (owner) details.push(`owner=${owner}`)
-  }
-  return `${name}=${status}${details.length ? `(${details.join(',')})` : ''}`
-}
-
-export function summarizeMlControllerWarmupTargets(body: unknown): WarmupSummary {
-  const targets = body && typeof body === 'object' && !Array.isArray(body)
-    ? (body as Record<string, unknown>).targets
-    : null
-  if (!targets || typeof targets !== 'object' || Array.isArray(targets)) {
-    return { ok: false, summary: 'targets=unknown' }
-  }
-
-  const entries = Object.entries(targets)
-  if (!entries.length) return { ok: false, summary: 'targets=empty' }
-
-  const summary = entries.map(([name, value]) => warmupTargetStatus(name, value)).join(' ')
-  const ok = entries.every(([, value]) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-    return (value as Record<string, unknown>).status === 'ok'
-  })
-  return { ok, summary }
-}
-
-async function runMlControllerWarmup(env: any): Promise<string> {
-  if (!env.ML_CONTROLLER_URL) return 'SKIP: ML_CONTROLLER_URL not set'
-  const headers: Record<string, string> = {}
-  if (env.ML_CONTROLLER_SECRET) headers['X-Controller-Token'] = env.ML_CONTROLLER_SECRET
-  const warmup = await fetch(`${env.ML_CONTROLLER_URL}/warmup`, {
-    method: 'POST',
-    headers,
-    signal: AbortSignal.timeout(120_000),
-  }).catch(() => null)
-  if (warmup?.ok) {
-    const body = await warmup.json().catch(() => ({})) as any
-    const targets = summarizeMlControllerWarmupTargets(body)
-    return `ML Controller warmup ${targets.ok ? 'ok' : 'degraded'} ${targets.summary}`
-  }
-
-  const res = await fetch(`${env.ML_CONTROLLER_URL}/health`, {
-    headers,
-    signal: AbortSignal.timeout(30_000),
-  }).catch(() => null)
-  if (!res?.ok) return `ML Controller warmup failed${warmup ? ` (${warmup.status})` : ''}; health failed${res ? ` (${res.status})` : ''}`
-  const health = await res.json().catch(() => ({})) as any
-  return [
-    `ML Controller warmup degraded${warmup ? ` (${warmup.status})` : ''}; health ok`,
-    `pipelineJob=${health.pipelineJobConfigured ? 'ok' : 'missing'}`,
-    `verifyJob=${health.verifyJobConfigured ? 'ok' : 'missing'}`,
-    `callback=${health.callbackConfigured ? 'ok' : 'missing'}`,
-  ].join(' ')
 }
 
 function parseBoundedPositiveInt(raw: string | null | undefined, fallback: number, max: number): number {
@@ -852,6 +778,11 @@ export function buildAdminWorkerDomainTaskMap(
       const m = new Date().getUTCMinutes()
       const open = h >= 9 && (h < 13 || (h === 13 && m <= 30))
       if (!open && !c.req.query('force')) return Promise.resolve('SKIPPED: 非台股盤中時段，請加 force=1')
+      // board#236 PR-B: non-blocking intraday gateway keep-warm (< 15m interval, KV-throttled to 9m).
+      const keepWarm = import('./executionGatewayKeepWarm')
+        .then(({ maybeKeepWarmExecutionGateway }) => maybeKeepWarmExecutionGateway(c.env, { phase: 'intraday' }))
+        .catch(() => {})
+      try { c.executionCtx.waitUntil(keepWarm) } catch { /* non-Workers test context */ }
       return deps.runIntradayCheck()
     },
     'eod-exit': () => {
@@ -876,12 +807,15 @@ export function buildAdminWorkerDomainTaskMap(
     },
     'daily-snapshot': () => deps.runDailySnapshot(requestedRunDate()),
     'daily-execution-paper-lineage': async () => {
-      const { ensureDailyExecutionPaperClosureArtifacts } = await import('./dailyExecutionPaperLineage')
-      const result = await ensureDailyExecutionPaperClosureArtifacts(c.env, requestedRunDate() || twToday())
+      const [{ ensureDailyExecutionPaperClosureArtifacts }, { freezeFlowRouting }] = await Promise.all([
+        import('./dailyExecutionPaperLineage'),
+        import('./pgNativeRouting'),
+      ])
+      const executionRouting = await freezeFlowRouting(c.env, ['execution'])
+      const result = await ensureDailyExecutionPaperClosureArtifacts(c.env, requestedRunDate() || twToday(), executionRouting)
       return `daily_execution_paper_lineage ${JSON.stringify(result)}`
     },
     warmup: () => deps.runMorningWarmup(),
-    'ml-warmup': () => runMlControllerWarmup(c.env),
     'pre-market-warmup': async () => {
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       return ensurePremarketEventChain(c.env,twToday())
@@ -1812,7 +1746,9 @@ export function buildAdminWorkerDomainTaskMap(
         pilotOneDay: pilot === 'one_day',
         datasetIds,
       })
-      if (result.status === 'error') throw new Error(`retention hot window drain failed ${JSON.stringify(result)}`)
+      if (result.status === 'error') {
+        throw new Error(`${summarizeRetentionHotWindowDrain(result)} ${JSON.stringify(result)}`)
+      }
       return summarizeRetentionHotWindowDrain(result)
     },
     // Manual, bounded rebuild of archived predictions chunks stamped with a later day's market risk.
@@ -1837,24 +1773,68 @@ export function buildAdminWorkerDomainTaskMap(
         const { refreshUsdTwdRate } = await import('./usdTwdRate')
         const r = await refreshUsdTwdRate(c.env)
         if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
-      })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
-      const creditFreePromise = (async () => {
-        const { refreshCreditSpreadFree, summarizeCreditFreeResult } = await import('./creditSpreadFree')
-        const r = await refreshCreditSpreadFree(c.env)
+      })().catch((e) => console.warn('[usd-twd] refresh failed:', e instanceof Error ? e.name : typeof e)))
+      const proxyPromise = (async () => {
+        const { refreshHygIeiProxy } = await import('./creditSpreadFree')
+        return refreshHygIeiProxy(c.env)
+      })().catch(() => ({ status: 'failed' as const, reason: 'proxy_unexpected_error' }))
+      const { fetchAndStoreUSLeading } = await import('./usLeading')
+      let fredResult: import('./usLeading').FredHySpreadFetchResult | undefined
+      let fredDate: string | undefined
+      let fredNowMs: number | undefined
+      let signal: Awaited<ReturnType<typeof fetchAndStoreUSLeading>> = null
+      let premarketFailure: { error: unknown } | null = null
+      try {
+        signal = await fetchAndStoreUSLeading(c.env, {
+          onFredResult: (r, twDate, nowMs) => { fredResult = r; fredDate = twDate; fredNowMs = nowMs },
+        })
+        const { ensurePremarketEventChain } = await import('./premarketEventChain')
+        await ensurePremarketEventChain(c.env, twToday())
+      } catch (error) {
+        // Missing US quotes still fail this task, but only after this round's FRED outcome reached the homepage/alert.
+        if (!fredResult) throw error
+        premarketFailure = { error }
+      }
+      const creditFree = await (async () => {
+        const { finalizeCreditSpreadHomepage, summarizeCreditFreeResult } = await import('./creditSpreadFree')
+        const proxyResult = await proxyPromise
+        const todayTw = signal?.date ?? fredDate ?? twToday()
+        const nowMs = signal?.fetched_at && Number.isFinite(Date.parse(signal.fetched_at))
+          ? Date.parse(signal.fetched_at)
+          : (fredNowMs ?? Date.now())
+        const effectiveFred: import('./creditSpreadFree').CreditFredApiInput = fredResult
+          ?? (signal?.hy_source === 'fred_api' && signal.hy_spread != null && signal.hy_spread_chg != null && signal.source_times?.hy
+            ? {
+              data: {
+                value: signal.hy_spread,
+                prevValue: Math.round((signal.hy_spread - signal.hy_spread_chg) * 10_000) / 10_000,
+                observedAt: signal.source_times.hy,
+              },
+              source: 'fred_api',
+              reason: null,
+              attempts: 0,
+            }
+            : {
+              data: null,
+              source: 'none',
+              reason: 'fred_api_unavailable',
+              attempts: 0,
+            })
+        const r = await finalizeCreditSpreadHomepage(
+          c.env,
+          { todayTw, fred: effectiveFred, proxy: proxyResult },
+          { now: () => nowMs },
+        )
         const summary = summarizeCreditFreeResult(r)
         if (summary.oas !== 'ok' || summary.proxy !== 'ok') {
           console.warn('[credit-free] refresh:', summary.reasons.join(','))
         }
         return summary
       })().catch((e) => {
-        console.warn('[credit-free] refresh failed:', e)
+        console.warn('[credit-free] refresh failed:', e instanceof Error ? e.name : typeof e)
         return { oas: 'failed' as const, proxy: 'failed' as const, reasons: ['credit_free_unexpected_error'] }
       })
-      const { fetchAndStoreUSLeading } = await import('./usLeading')
-      const signal = await fetchAndStoreUSLeading(c.env)
-      const { ensurePremarketEventChain } = await import('./premarketEventChain')
-      await ensurePremarketEventChain(c.env, twToday())
-      const creditFree = await creditFreePromise
+      if (premarketFailure) throw premarketFailure.error
       return signal ? { ...signal, credit_free: creditFree } : { credit_free: creditFree }
     },
     adapt: async () => {

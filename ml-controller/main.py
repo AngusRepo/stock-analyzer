@@ -15,7 +15,6 @@ Auth: X-Controller-Token header (set ML_CONTROLLER_SECRET env var)
 """
 import hmac
 import os
-import asyncio
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from services.json_logging import RootTicketMiddleware, configure_json_logging
@@ -25,7 +24,6 @@ configure_json_logging()
 from pg_mirror.hook import install as install_pg_mirror_hook
 install_pg_mirror_hook(source="controller:ml-controller")
 from services.modal_client import batch_predict_contract
-from services.trading_config_loader import DEFAULT_REQUIRED_CONFIG
 from routers import paper_corporate, paired_nav, research_validation, news, deploy_consistency, pg_mirror_ops
 
 from routers import predict, retrain_trigger, retrain_followup, verify, recommend, risk, status, sector_flow, backtest, pipeline, audit, adversarial, regime, regime_shadow, walk_forward, model_pool, config_pool, admin, research_benchmark, dataset_snapshots, paper_challenger, breeze2, finlab, external_evidence, strategy_similarity, strategy_mining, screener, l4_alpha_ev, allocator_ev_fusion, opb_arm_prior, s12_structure, mops_openapi_archive
@@ -182,125 +180,3 @@ def health():
         "backtestResearchJobConfigured": all([backtest_research_job_name, gcp_project_id, gcp_region]),
         "batchPredictContract": batch_predict_contract(),
     }
-
-
-def _warmup_payload(symbol: str, stock_id: int) -> dict:
-    prices = [
-        {
-            "date": f"2026-01-{(idx % 28) + 1:02d}",
-            "open": 99.8 + idx * 0.1,
-            "high": 100.5 + idx * 0.1,
-            "low": 99.5 + idx * 0.1,
-            "close": 100.0 + idx * 0.1,
-            "adj_close": 100.0 + idx * 0.1,
-            "volume": 1_000_000 + idx * 1000,
-        }
-        for idx in range(60)
-    ]
-    return {
-        "stock_id": stock_id,
-        "symbol": symbol,
-        "prices": prices,
-        "indicators": [],
-        "stock_meta": {"market_segment": "LISTED"},
-        "adaptive_params": {
-            "provenance": {"fallback": False, "source": "ml_controller_warmup"},
-            "threshold_components": {"effective_delta": 0.0},
-        },
-        "trading_config": DEFAULT_REQUIRED_CONFIG,
-        "runtime_options": {"owner": "ml_controller_warmup"},
-    }
-
-
-def _strategy_similarity_warmup_payload() -> dict:
-    return {
-        "edge_threshold": 0.1,
-        "strategies": [
-            {"strategy_id": "warmup_strategy_a", "family_id": "warmup", "symbols": ["2330", "2317", "2454"]},
-            {"strategy_id": "warmup_strategy_b", "family_id": "warmup", "symbols": ["2330", "2317", "2308"]},
-            {"strategy_id": "warmup_strategy_c", "family_id": "warmup", "symbols": ["3037", "2344", "2408"]},
-        ],
-    }
-
-
-def _summarize_strategy_similarity_warmup_result(result) -> dict:
-    if not isinstance(result, dict):
-        return {
-            "status": "degraded",
-            "error": "invalid_strategy_similarity_evidence_result",
-        }
-
-    preflight = result.get("kmedoids_pam_preflight")
-    preflight_status = result.get("kmedoids_pam_preflight_status")
-    if isinstance(preflight, dict) and preflight.get("status"):
-        preflight_status = preflight.get("status")
-
-    is_official_modal = result.get("algorithm_owner") == "ml-service-modal-python"
-    is_computed = result.get("status") == "computed"
-    is_pam_ready = preflight_status == "pass"
-    return {
-        "status": "ok" if is_computed and is_official_modal and is_pam_ready else "degraded",
-        "n_input": result.get("strategy_count"),
-        "component_count": result.get("component_count"),
-        "edge_count": result.get("edge_count"),
-        "algorithm_owner": result.get("algorithm_owner"),
-        "medoid_algorithm": result.get("medoid_algorithm"),
-        "kmedoids_pam_preflight_status": preflight_status,
-        "error": result.get("reason") or result.get("error"),
-    }
-
-
-@app.post("/warmup", dependencies=[Depends(verify_token)])
-async def warmup():
-    """Prewarm Modal hot-path inference functions before the daily pipeline."""
-    from services import modal_client
-    from services.warmup_service import run_named_warmups
-
-    payloads = [_warmup_payload("2330", 2330), _warmup_payload("2317", 2317)]
-    targets = {
-        "predict_batch_v2": modal_client.batch_predict(payloads),
-        "gnn_graphsage_universal_predict": modal_client.gnn_graphsage_batch_predict(payloads),
-        "strategy_similarity_evidence": modal_client.strategy_similarity_evidence(_strategy_similarity_warmup_payload()),
-    }
-    outcomes = await run_named_warmups(targets)
-    results = {}
-    for name, outcome in outcomes.items():
-        if outcome.error:
-            results[name] = {
-                "status": "error",
-                "error": outcome.error,
-                "elapsed_sec": outcome.elapsed_sec,
-            }
-            continue
-        try:
-            result = outcome.value
-            if name == "strategy_similarity_evidence":
-                summary = _summarize_strategy_similarity_warmup_result(result)
-                summary["elapsed_sec"] = outcome.elapsed_sec
-                results[name] = summary
-                continue
-            if isinstance(result, list):
-                n_error = sum(1 for item in result if isinstance(item, dict) and item.get("error"))
-                results[name] = {
-                    "status": "ok" if n_error == 0 else "degraded",
-                    "elapsed_sec": outcome.elapsed_sec,
-                    "n_input": len(result),
-                    "n_success": len(result) - n_error,
-                    "n_error": n_error,
-                    "error": next((item.get("error") for item in result if isinstance(item, dict) and item.get("error")), None),
-                }
-                continue
-            results[name] = {
-                "status": "ok" if not (isinstance(result, dict) and result.get("error")) else "degraded",
-                "elapsed_sec": outcome.elapsed_sec,
-                "n_input": result.get("n_input") if isinstance(result, dict) else None,
-                "n_success": result.get("n_success") if isinstance(result, dict) else None,
-                "error": result.get("error") if isinstance(result, dict) else None,
-            }
-        except Exception as exc:  # noqa: BLE001 - malformed evidence must not fail the endpoint.
-            results[name] = {
-                "status": "error",
-                "error": f"{type(exc).__name__}: {exc}",
-                "elapsed_sec": outcome.elapsed_sec,
-            }
-    return {"status": "warmup_complete", "targets": results}

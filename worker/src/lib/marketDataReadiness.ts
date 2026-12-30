@@ -324,3 +324,38 @@ async function alertMarketDataCoverage(
   // delivered alert, a failed write would page on every readiness call.
   if (deduped && !dedupReadFailed) await sendOperatorAlertOnce(env, dedupKey, 'market-data-coverage', message, { newEvent: true })
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+export type MarketDataReadinessPgTable =
+  | 'stock_prices'
+  | 'chip_data'
+  | 'margin_data'
+  | 'technical_indicators'
+
+export const MARKET_DATA_READINESS_LATEST_DATE_PG_SQL_BY_TABLE: Record<MarketDataReadinessPgTable, string> = {
+  stock_prices: `SELECT MAX(date) AS latest_date FROM market.stock_prices`,
+  chip_data: `SELECT MAX(date) AS latest_date FROM market.chip_data`,
+  margin_data: `SELECT MAX(date) AS latest_date FROM market.margin_data`,
+  technical_indicators: `SELECT MAX(date) AS latest_date FROM market.technical_indicators`,
+}
+
+export const MARKET_DATA_READINESS_COUNT_ON_DATE_PG_SQL_BY_TABLE: Record<MarketDataReadinessPgTable, string> = {
+  stock_prices: `SELECT COUNT(*) AS count FROM market.stock_prices WHERE date = $1`,
+  chip_data: `SELECT COUNT(*) AS count FROM market.chip_data WHERE date = $1`,
+  margin_data: `SELECT COUNT(*) AS count FROM market.margin_data WHERE date = $1`,
+  technical_indicators: `SELECT COUNT(*) AS count FROM market.technical_indicators WHERE date = $1`,
+}
+
+export const MARKET_DATA_READINESS_BASELINE_PG_SQL_BY_TABLE: Record<MarketDataReadinessPgTable, string> = {
+  stock_prices: `SELECT date, COUNT(*) AS count FROM market.stock_prices WHERE date IN (SELECT DISTINCT date FROM market.stock_prices WHERE date < $1 ORDER BY date DESC LIMIT $2) GROUP BY date ORDER BY count DESC, date DESC LIMIT 1`,
+  chip_data: `SELECT date, COUNT(*) AS count FROM market.chip_data WHERE date IN (SELECT DISTINCT date FROM market.chip_data WHERE date < $1 ORDER BY date DESC LIMIT $2) GROUP BY date ORDER BY count DESC, date DESC LIMIT 1`,
+  margin_data: `SELECT date, COUNT(*) AS count FROM market.margin_data WHERE date IN (SELECT DISTINCT date FROM market.margin_data WHERE date < $1 ORDER BY date DESC LIMIT $2) GROUP BY date ORDER BY count DESC, date DESC LIMIT 1`,
+  technical_indicators: `SELECT date, COUNT(*) AS count FROM market.technical_indicators WHERE date IN (SELECT DISTINCT date FROM market.technical_indicators WHERE date < $1 ORDER BY date DESC LIMIT $2) GROUP BY date ORDER BY count DESC, date DESC LIMIT 1`,
+}
+
+export const LATEST_PRICE_SEGMENT_STOCK_IDS_PG_SQL =
+  `SELECT stock_id FROM market.stock_prices WHERE date = $1 ORDER BY stock_id ASC`

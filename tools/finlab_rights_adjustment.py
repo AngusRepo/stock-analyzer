@@ -567,7 +567,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preview-results", type=Path,
                     help="JSON of the preview run on production (wrangler --json output or a list of rows): "
                          "writes apply_pending.sql / rollback_pending.sql with the pending statements only")
+    ap.add_argument("--dialect", choices=("d1", "pg"), default="d1",
+                    help="target SQL dialect for emitted .sql files: d1 (default, Cloudflare D1 / SQLite) or pg (Cloud SQL PostgreSQL 16)")
     args = ap.parse_args(argv)
+    if args.replay and args.dialect == "pg":
+        ap.error("--replay verifies emitted SQL against local SQLite and only supports --dialect d1")
     manifest = json.loads((args.root / "manifest.json").read_text())
     end_date = args.end_date or manifest.get("end_date")
     hook = CaptureRights(close=pd.read_parquet(args.root / "close.parquet"),
@@ -586,14 +590,20 @@ def main(argv: list[str] | None = None) -> int:
         for r in _result_rows(json.loads(args.first_stored.read_text())):
             first_stored.setdefault(r["tbl"], {})[str(r["symbol"])] = r["first_date"]
     anchor_rows = anchors(pd.read_parquet(args.root / "adj_close.parquet"), plan, starts, first_stored)
-    statements = d1_statements(plan, stock_ids, allow, anchor_rows)
+    if args.dialect == "pg":
+        statements = build_rights_adjustment_pg_sql(plan, stock_ids, allow, anchor_rows)
+        first_stored_sql = first_stored_pg_sql(plan, stock_ids)
+    else:
+        statements = d1_statements(plan, stock_ids, allow, anchor_rows)
+        first_stored_sql = first_stored_statements(plan, stock_ids)
     header = (f"-- {SCHEMA_VERSION} dry-run from capture {manifest.get('capture_id')} end {end_date}\n"
               f"-- plan_sha256 {hook.receipt['plan_sha256']}; applied events {hook.receipt['applied']}\n")
     pd.DataFrame(statements["keys"]).to_csv(args.out / "statements.csv", index=False)
     for kind in ("preview", "explain", "apply", "rollback"):
         (args.out / f"{kind}.sql").write_text(header + "\n".join(statements[kind]) + "\n")
-    (args.out / "first_stored.sql").write_text(header + "\n".join(first_stored_statements(plan, stock_ids)) + "\n")
+    (args.out / "first_stored.sql").write_text(header + "\n".join(first_stored_sql) + "\n")
     report = {**hook.receipt, "capture_id": manifest.get("capture_id"), "end_date": end_date,
+              "dialect": args.dialect,
               "statements": {k: len(statements[k]) for k in ("preview", "apply", "rollback")},
               "stock_prices_included": stock_ids is not None, "allow_rebase_runs": list(allow),
               "table_starts": starts, "first_stored": first_stored is not None}
@@ -610,6 +620,168 @@ def main(argv: list[str] | None = None) -> int:
     (args.out / "receipt.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str))
     print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
     return 0
+
+
+# ============================================================================
+# Card #955 Item B (SA Decision #3) — Additive PG16 SQL Generators
+# (0 deleted lines in D1 path; default --dialect d1 unchanged byte-for-byte)
+# ============================================================================
+
+
+def _lit_pg_sql(value) -> str:
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return repr(float(value))
+
+
+def _adj_pg_sql(table: str, key: str, key_value: str, day: str, extra: str = "") -> str:
+    return (
+        f"(SELECT adj_close FROM market.{table} WHERE {key}={key_value}{extra} "
+        f"AND date={_lit_pg_sql(day)} AND adj_close > 0)"
+    )
+
+
+def _adj_ratio_pg_sql(table: str, key: str, key_value: str, a: str, b: str, extra: str = "") -> str:
+    return f"({_adj_pg_sql(table, key, key_value, a, extra)} / {_adj_pg_sql(table, key, key_value, b, extra)})"
+
+
+def _near_pg_sql(expr: str, value: float, tol: float = 1e-6) -> str:
+    return f"ABS({expr} / ({_lit_pg_sql(value)})::double precision - 1) < {tol}"
+
+
+def _rebased_pg_sql(symbol: str, allow_runs: tuple[str, ...]) -> str:
+    cond = "_lj.val IS NOT NULL"
+    if allow_runs:
+        cond += (
+            " AND COALESCE(_lj.val ->> 'run_id', '') "
+            f"NOT IN ({','.join(_lit_pg_sql(r) for r in allow_runs)})"
+        )
+    return (
+        "EXISTS (SELECT 1 FROM ("
+        "SELECT (NULLIF(lineage_json, '')::jsonb -> 'adjusted_rebase_repair') AS val "
+        f"FROM market.canonical_market_daily WHERE stock_id={_lit_pg_sql(symbol)} "
+        f"AND source='finlab.price') AS _lj WHERE {cond})"
+    )
+
+
+def _consistent_pg_sql(table: str, key: str, extra: str, key_value: str, events, anchor) -> str:
+    checks = []
+    boundary = anchor
+    for e in events:
+        v = e.adj_prev / e.adj_ex
+        r = _adj_ratio_pg_sql(table, key, key_value, e.prev_date, e.ex_date, extra)
+        checks.append(f"({_near_pg_sql(r, v)} OR {_near_pg_sql(r, v * e.m)})")
+        if boundary is not None and boundary[0] < e.prev_date:
+            checks.append(
+                _near_pg_sql(
+                    _adj_ratio_pg_sql(table, key, key_value, boundary[0], e.prev_date, extra),
+                    boundary[1] / e.adj_prev,
+                )
+            )
+        boundary = (e.ex_date, e.adj_ex)
+    return "COALESCE(" + " AND ".join(checks) + ", FALSE)" if checks else "TRUE"
+
+
+def first_stored_pg_sql(plan, stock_ids: dict | None = None) -> list[str]:
+    """PG16 equivalent of first_stored_statements (schema-qualified market.*)."""
+    tables = {
+        "canonical_market_daily": ("stock_id", " AND source='finlab.price'"),
+        "stock_prices": ("stock_id", ""),
+    }
+    out = []
+    for symbol in sorted(set(plan.loc[plan["status"] == "applied", "symbol"])):
+        targets = [("canonical_market_daily", _lit_pg_sql(symbol))]
+        if stock_ids is not None and symbol in stock_ids:
+            targets.append(("stock_prices", str(int(stock_ids[symbol]))))
+        for table, key_value in targets:
+            key, extra = tables[table]
+            out.append(
+                f"SELECT '{table}'::text AS tbl, {_lit_pg_sql(symbol)}::text AS symbol, "
+                f"(SELECT MIN(date) FROM market.{table} WHERE {key}={key_value}{extra}) AS first_date;"
+            )
+    return out
+
+
+def build_rights_adjustment_pg_sql(
+    plan,
+    stock_ids: dict | None = None,
+    allow_rebase_runs: tuple[str, ...] = (),
+    anchor_rows: dict | None = None,
+) -> dict[str, list]:
+    """PG16 equivalent of d1_statements: schema-qualified market.*, single-parse JSONB CTE
+    (PG001 clean), PG boolean guards, and EXPLAIN UPDATE (PG002 clean)."""
+    tables = {
+        "canonical_market_daily": ("stock_id", " AND source='finlab.price'", ("adj_open", "adj_high", "adj_low", "adj_close")),
+        "stock_prices": ("stock_id", "", ("adj_close",)),
+    }
+    out: dict[str, list] = {"keys": [], "preview": [], "explain": [], "apply": [], "rollback": []}
+    anchor_rows = anchor_rows or {}
+    applied = plan[plan["status"] == "applied"].sort_values(["symbol", "ex_date"])
+    allow_tuple = tuple(allow_rebase_runs)
+    allow_cond = ""
+    if allow_tuple:
+        allow_cond = (
+            " AND COALESCE(_lj.val ->> 'run_id', '') "
+            f"NOT IN ({','.join(_lit_pg_sql(r) for r in allow_tuple)})"
+        )
+    for symbol, events in applied.groupby("symbol", sort=True):
+        rebased = _rebased_pg_sql(symbol, allow_tuple)
+        rebase_cte = (
+            "WITH _rebase_meta AS ("
+            "SELECT "
+            f"COALESCE(BOOL_OR(_lj.val IS NOT NULL{allow_cond}), FALSE) AS is_rebased, "
+            "string_agg(DISTINCT (_lj.val ->> 'run_id'), ',' ORDER BY (_lj.val ->> 'run_id')) "
+            "FILTER (WHERE _lj.val IS NOT NULL) AS rebase_runs "
+            "FROM ("
+            "SELECT (NULLIF(lineage_json, '')::jsonb -> 'adjusted_rebase_repair') AS val "
+            f"FROM market.canonical_market_daily WHERE stock_id={_lit_pg_sql(symbol)} "
+            "AND source='finlab.price') AS _lj) "
+        )
+        targets = [("canonical_market_daily", _lit_pg_sql(symbol))]
+        if stock_ids is not None and symbol in stock_ids:
+            targets.append(("stock_prices", str(int(stock_ids[symbol]))))
+        event_rows = list(events.itertuples(index=False))
+        for table, key_value in targets:
+            key, extra, fields = tables[table]
+            anchor = anchor_rows.get(table, {}).get(symbol)
+            if anchor is not None:
+                in_reach = [e for e in event_rows if e.prev_date >= anchor[0]]
+            else:
+                in_reach = [] if table in anchor_rows else event_rows
+            consistent_bool = _consistent_pg_sql(table, key, extra, key_value, in_reach, anchor)
+            for e in event_rows:
+                v = e.adj_prev / e.adj_ex
+                ratio = _adj_ratio_pg_sql(table, key, key_value, e.prev_date, e.ex_date, extra)
+                where = f"{key}={key_value}{extra} AND date < {_lit_pg_sql(e.ex_date)}"
+                before, after = _near_pg_sql(ratio, v), _near_pg_sql(ratio, v * e.m)
+                tag = f"-- {table} {symbol} ex {e.ex_date} m={e.m!r}"
+                out["keys"].append({"tbl": table, "symbol": symbol, "ex_date": e.ex_date, "m": float(e.m)})
+                out["preview"].append(
+                    f"{rebase_cte}"
+                    f"SELECT '{table}'::text AS tbl, {_lit_pg_sql(symbol)}::text AS symbol, "
+                    f"{_lit_pg_sql(e.ex_date)}::text AS ex_date, "
+                    f"{ratio} AS stored_ratio, ({_lit_pg_sql(v)})::double precision AS vendor_ratio, "
+                    f"({_lit_pg_sql(v * e.m)})::double precision AS corrected_ratio, "
+                    f"(SELECT COUNT(*) FROM market.{table} WHERE {where}) AS rows_before_ex, "
+                    "_rebase_meta.rebase_runs AS rebase_runs, "
+                    f"(CASE WHEN {consistent_bool} THEN 1 ELSE 0 END) AS consistent, "
+                    "CASE WHEN _rebase_meta.is_rebased THEN 'rebased' "
+                    f"WHEN {ratio} IS NULL THEN 'no_rows' "
+                    f"WHEN NOT ({before} OR {after}) THEN 'mismatch' "
+                    f"WHEN NOT ({consistent_bool}) THEN 'inconsistent' "
+                    f"WHEN {before} THEN 'pending' ELSE 'applied' END AS state "
+                    "FROM _rebase_meta;"
+                )
+                sets = ", ".join(f"{f} = {f} * ({_lit_pg_sql(e.m)})::double precision" for f in fields)
+                unsets = ", ".join(f"{f} = {f} / ({_lit_pg_sql(e.m)})::double precision" for f in fields)
+                guard = f"AND ({consistent_bool}) AND NOT ({rebased})"
+                out["apply"].append(f"{tag}\nUPDATE market.{table} SET {sets} WHERE {where} AND {before} {guard};")
+                out["rollback"].append(f"{tag}\nUPDATE market.{table} SET {unsets} WHERE {where} AND {after} {guard};")
+                out["explain"].append(f"EXPLAIN UPDATE market.{table} SET {sets} WHERE {where} AND {before} {guard};")
+    return out
+
+
+pg_statements = build_rights_adjustment_pg_sql
 
 
 if __name__ == "__main__":

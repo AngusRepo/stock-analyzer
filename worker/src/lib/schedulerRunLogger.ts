@@ -75,7 +75,6 @@ const TASK_NAMES: Record<string, string> = {
   update: 'Market Data Update',
   'indicator-queue': 'Indicator Queue',
   'indicator-queue-watchdog': 'Indicator Queue Recovery Watchdog',
-  'ml-warmup': 'ML Warmup',
   'post-pipeline-chain': 'Post Pipeline Chain',
   'post-verify-chain': 'Post Verify Chain',
   'post-screener-pipeline': 'Post Screener Pipeline Continuation',

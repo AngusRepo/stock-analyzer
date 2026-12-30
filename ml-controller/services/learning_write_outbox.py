@@ -967,3 +967,189 @@ def drain_pending(
         "failed": failed,
         "advisories": advisories,
     }
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL & locks (additive; D1 unchanged) ──
+#
+# Shared writers across batches:
+#   - `learning.paired_nav_daily_journal_v1`:
+#       * ml-controller/services/learning_write_outbox.py (954-b4): `_replay_daily_journal`
+#       * ml-controller/services/paired_nav_journal.py (954-ng / PR #935): chain append
+#       * worker/src/lib/pairedNavJournalFrontier.ts (954-b3 / PR #937): FOR SHARE frontier guard
+#     Lock sequence (READ COMMITTED — aligned byte-for-byte with PR #935 & PR #937):
+#       1. LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#       2. LEARNING_OUTBOX_JOURNAL_ADVISORY_LOCK_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>`)
+#       3. LEARNING_OUTBOX_JOURNAL_ROW_LOCK_PG_SQL (`SELECT pair_id, session_date ... ORDER BY session_date ASC FOR UPDATE`)
+#       4. REPLAY_DAILY_JOURNAL_INSERT_PG_SQL
+#   - `learning.paired_nav_cold_views_v1` / `paired_nav_cold_objects_v1` / `paired_nav_frozen_manifests_v1`:
+#       * ml-controller/services/learning_write_outbox.py (954-b4): `_replay_allocation_context_projection`
+#       * ml-controller/services/paired_nav_journal.py (954-ng / PR #935)
+#       * ml-controller/services/paired_nav_cold.py (954-ng / PR #935)
+#       * ml-controller/services/paired_nav_orphan_archive.py (954-b3 / PR #937)
+#     Aligned per `snapshot_id` via `LEARNING_OUTBOX_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL`
+#     (`learning:paired_nav_frozen_parts:<snapshot_id>`).
+#   - `learning.predictions`:
+#       * ml-controller/services/learning_write_outbox.py (954-b4): `_replay_predictions`
+#       * worker/src/lib/retentionExactRows.ts (957-b2), worker/src/lib/retentionPredictionColdStats.ts (954-b3)
+#     Aligned via `LEARNING_OUTBOX_PREDICTIONS_ADVISORY_LOCK_PG_SQL` (`retention_exact_delete:'learning':'predictions'`)
+#     + `LEARNING_OUTBOX_PREDICTIONS_ROW_LOCK_PG_SQL` (`ORDER BY id ASC FOR UPDATE`).
+#     Lock sequence for `_replay_predictions` — all in ONE transaction, locks before the first read:
+#       1. LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL
+#       2. LEARNING_OUTBOX_PREDICTIONS_ADVISORY_LOCK_PG_SQL
+#       3. LEARNING_OUTBOX_PREDICTIONS_ROW_LOCK_PG_SQL
+#       4. REPLAY_PREDICTIONS_READ_EXISTING_PG_SQL / REPLAY_PREDICTIONS_EXISTING_STOCK_IDS_PG_SQL
+#       5. stale + target DELETE, then INSERT_PREDICTION_EXPLICIT_TIMESTAMP_PG_SQL
+#     ml-controller/services/recommendation_service.py (not yet migrated) deletes and re-inserts the
+#     same prediction_date and must take the same two locks when its batch lands.
+
+LEARNING_OUTBOX_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+LEARNING_OUTBOX_JOURNAL_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+)
+
+LEARNING_OUTBOX_JOURNAL_ROW_LOCK_PG_SQL = """
+SELECT pair_id, session_date
+  FROM learning.paired_nav_daily_journal_v1
+ WHERE pair_id = $1
+ ORDER BY session_date ASC
+   FOR UPDATE
+""".strip()
+
+LEARNING_OUTBOX_FROZEN_PARTS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))"
+)
+
+LEARNING_OUTBOX_PREDICTIONS_ADVISORY_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))"
+)
+
+LEARNING_OUTBOX_PREDICTIONS_ROW_LOCK_PG_SQL = """
+SELECT id
+  FROM learning.predictions
+ WHERE prediction_date = $1
+ ORDER BY id ASC
+   FOR UPDATE
+""".strip()
+
+INSERT_PREDICTION_EXPLICIT_TIMESTAMP_PG_SQL = f"""
+INSERT INTO learning.predictions (
+    {COL_STOCK_ID}, {COL_MODEL_NAME}, {COL_GENERATED_AT}, {COL_PREDICTION_DATE}, {COL_HORIZON}, {COL_DIRECTION_ACCURACY},
+    {COL_FORECAST_DATA}, {COL_ENTRY_PRICE}, {COL_STOP_LOSS}, {COL_TARGET1}, {COL_TARGET2},
+    {COL_TRADE_SIGNAL}, {COL_FEATURE_VERSION}, {COL_SIGNAL_RAW}
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+""".strip()
+
+REPLAY_COLD_VIEWS_INSERT_PG_SQL = """
+INSERT INTO learning.paired_nav_cold_views_v1 (snapshot_id, part_no, payload_text)
+VALUES ($1, $2, $3)
+ON CONFLICT (snapshot_id, part_no) DO NOTHING
+""".strip()
+
+REPLAY_COLD_VIEWS_READBACK_PG_SQL = """
+SELECT part_no, payload_text
+  FROM learning.paired_nav_cold_views_v1
+ WHERE snapshot_id = $1
+ ORDER BY part_no ASC
+""".strip()
+
+REPLAY_COLD_OBJECTS_INSERT_PG_SQL = """
+INSERT INTO learning.paired_nav_cold_objects_v1 (
+  snapshot_id, payload_checksum, object_key, payload_bytes, original_part_count,
+  view_kind, view_checksum, view_part_count, verified_at, retain_until
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (snapshot_id) DO NOTHING
+""".strip()
+
+REPLAY_COLD_OBJECTS_READBACK_PG_SQL = """
+SELECT snapshot_id, payload_checksum, object_key, payload_bytes, original_part_count,
+       view_kind, view_checksum, view_part_count, verified_at, retain_until
+  FROM learning.paired_nav_cold_objects_v1
+ WHERE snapshot_id = $1
+""".strip()
+
+REPLAY_FROZEN_MANIFEST_INSERT_PG_SQL = """
+INSERT INTO learning.paired_nav_frozen_manifests_v1 (
+  snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+  part_count, prospective, snapshot_kind, parent_snapshot_id
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (snapshot_id) DO NOTHING
+""".strip()
+
+REPLAY_FROZEN_MANIFEST_READBACK_PG_SQL = """
+SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+       part_count, prospective, snapshot_kind, parent_snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_id = $1
+""".strip()
+
+REPLAY_DAILY_JOURNAL_INSERT_PG_SQL = """
+INSERT INTO learning.paired_nav_daily_journal_v1 (
+  pair_id, session_date, snapshot_id, previous_checksum, payload_json, payload_checksum
+)
+SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::text
+ WHERE NOT EXISTS (
+   SELECT 1
+     FROM learning.paired_nav_daily_journal_v1
+    WHERE pair_id = $7 AND session_date > $8
+ )
+   AND COALESCE(
+     (SELECT payload_checksum
+        FROM learning.paired_nav_daily_journal_v1
+       WHERE pair_id = $9 AND session_date < $10
+       ORDER BY session_date DESC
+       LIMIT 1),
+     ''
+   ) = $11
+ON CONFLICT (pair_id, session_date) DO NOTHING
+""".strip()
+
+REPLAY_DAILY_JOURNAL_READBACK_PG_SQL = """
+SELECT snapshot_id, payload_json, payload_checksum
+  FROM learning.paired_nav_daily_journal_v1
+ WHERE pair_id = $1
+   AND session_date = $2
+""".strip()
+
+RESOLVE_PAPER_PREDICTIONS_AUTHORITY_PG_SQL = """
+SELECT stock_id, producer_run_id, generated_at
+  FROM paper.premarket_serving_predictions_v1
+ WHERE prediction_date = $1
+   AND model_name = 'ensemble'
+ ORDER BY stock_id ASC
+""".strip()
+
+REPLAY_PREDICTIONS_READ_EXISTING_PG_SQL = f"""
+SELECT {COL_STOCK_ID}, {COL_MODEL_NAME}, {COL_GENERATED_AT}, {COL_PREDICTION_DATE},
+       {COL_HORIZON}, {COL_DIRECTION_ACCURACY}, {COL_FORECAST_DATA}, {COL_ENTRY_PRICE},
+       {COL_STOP_LOSS}, {COL_TARGET1}, {COL_TARGET2}, {COL_TRADE_SIGNAL},
+       {COL_FEATURE_VERSION}, {COL_SIGNAL_RAW}
+  FROM learning.predictions
+ WHERE {COL_PREDICTION_DATE} = $1
+ ORDER BY {COL_STOCK_ID} ASC, {COL_MODEL_NAME} ASC, {COL_GENERATED_AT} DESC NULLS LAST, id DESC
+""".strip()
+
+REPLAY_PREDICTIONS_EXISTING_STOCK_IDS_PG_SQL = f"""
+SELECT DISTINCT {COL_STOCK_ID} AS stock_id
+  FROM learning.predictions
+ WHERE {COL_PREDICTION_DATE} = $1
+""".strip()
+
+
+def build_replay_predictions_delete_stale_pg_sql(stock_id_count: int) -> str:
+    if not isinstance(stock_id_count, int) or stock_id_count < 1:
+        raise ValueError(f"learning_outbox_invalid_stale_stock_id_count:{stock_id_count}")
+    placeholders = ", ".join(f"${i}" for i in range(2, stock_id_count + 2))
+    return (
+        f"DELETE FROM learning.predictions "
+        f"WHERE {COL_PREDICTION_DATE} = $1 AND {COL_STOCK_ID} IN ({placeholders})"
+    )
+
+
+REPLAY_PREDICTIONS_DELETE_TARGET_PG_SQL = f"""
+DELETE FROM learning.predictions
+ WHERE {COL_STOCK_ID} = $1
+   AND {COL_PREDICTION_DATE} = $2
+""".strip()
+
+REPLAY_PREDICTIONS_READBACK_PG_SQL = REPLAY_PREDICTIONS_READ_EXISTING_PG_SQL

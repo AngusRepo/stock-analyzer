@@ -228,3 +228,38 @@ numeric failures remain errors, not fabricated neutral observations.
     return records, {'status': 'incomplete' if errors else 'personas_computed',
         'opinions': opinions, 'errors': errors, 'no_chip_symbols': no_chips,
         'input_checksum': digest(inputs), 'context_checksum': context['source_checksum']}
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+def build_persona_finlab_taxonomy_tags_pg_sql(symbol_count: int) -> str:
+    """Build PG-native market.finlab_taxonomy_tags query for `capture_persona_context`."""
+    n = int(symbol_count)
+    if n <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(1, n + 1))
+    return (
+        "SELECT symbol, tag, weight, as_of_date, created_at "
+        "FROM market.finlab_taxonomy_tags "
+        "WHERE tag_type = 'industry_theme' "
+        "AND source = 'finlab.security_industry_themes' "
+        f"AND symbol IN ({placeholders}) "
+        f"AND sv_compat.sqlite_date(as_of_date) <= sv_compat.sqlite_date(${n + 1}) "
+        f"AND sv_compat.sqlite_datetime(created_at) <= sv_compat.sqlite_datetime(${n + 2}) "
+        "ORDER BY symbol ASC, weight DESC NULLS LAST, tag ASC"
+    )
+
+
+def build_persona_concept_buzz_pg_sql(concept_count: int) -> str:
+    """Build PG-native market.concept_buzz query for `capture_persona_context`."""
+    n = int(concept_count)
+    if n <= 0:
+        raise ValueError("concept_count must be positive")
+    placeholders = ",".join(f"${i}" for i in range(2, n + 2))
+    return (
+        "SELECT date, concept, sentiment_avg, source, created_at "
+        "FROM market.concept_buzz "
+        f"WHERE date = $1 AND source = 'ptt' AND concept IN ({placeholders}) "
+        f"AND sv_compat.sqlite_datetime(created_at) <= sv_compat.sqlite_datetime(${n + 2}) "
+        "ORDER BY concept ASC"
+    )

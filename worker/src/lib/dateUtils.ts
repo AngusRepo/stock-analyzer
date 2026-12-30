@@ -114,3 +114,16 @@ export async function getAvailableCash(
 
   return available
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_AVAILABLE_CASH_ACCOUNT_PG_SQL =
+  'SELECT cash FROM paper.paper_accounts WHERE id = $1'
+
+export const PAPER_AVAILABLE_CASH_SETTLEMENT_BUCKETS_PG_SQL = `SELECT
+    CASE WHEN settlement_date <= $1 THEN $2 ELSE settlement_date END AS bucket_date,
+    COALESCE(SUM(CASE WHEN side = 'sell' THEN amount ELSE 0.0 END), 0.0) AS sell_total,
+    COALESCE(SUM(CASE WHEN side = 'buy' THEN amount ELSE 0.0 END), 0.0) AS buy_total
+  FROM paper.paper_settlements
+  WHERE account_id = $3 AND settled = 0
+  GROUP BY 1
+  ORDER BY bucket_date ASC`

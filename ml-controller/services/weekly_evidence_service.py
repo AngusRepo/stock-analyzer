@@ -389,3 +389,15 @@ def run_historical_weekly_comparison(
             "verdict_reason": pbo.verdict_reason,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+# NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+HISTORY_FRESHNESS_SESSIONS_PG_SQL = (
+    "SELECT COUNT(*) AS sessions, MAX(session_date) AS last_session "
+    "FROM market.market_trading_sessions "
+    "WHERE session_date > $1 AND session_date <= $2"
+)

@@ -120,3 +120,88 @@ def load_frozen_memberships(query: Query, *, snapshot_ids: dict[str, str], rows:
             raise RuntimeError(f"sector_generation_membership_integrity_failed:{layer}")
         memberships.extend(row for row in members if row["symbol"] in requested_symbols)
     return memberships
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL & concurrency locks (additive; D1 unchanged) ──
+# Shared writers on `market.sector_flow` / `market.sector_taxonomy_*` / `market.sector_flow_pit_generations_v1`:
+#   - `ml-controller/services/sector_flow_pit_history.py` (955-ng): `publish_sector_generation`
+#   - `ml-controller/services/sector_flow_service.py` (955-b4): writes `sector_flow` & `sector_taxonomy_*`
+#   - `tools/repair_finlab_taxonomy_owner.py` (955-b1): repairs `sector_taxonomy_*` & `sector_flow`
+# Lock sequence for `publish_sector_generation` (READ COMMITTED — aligned byte-for-byte with 955-b1 & 955-b4):
+#   1. SECTOR_FLOW_PIT_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. SECTOR_FLOW_PIT_TAXONOMY_ADVISORY_LOCK_PG_SQL (`hashtext('market:finlab_taxonomy_owner:repair')`)
+#   3. PUBLISH_SECTOR_GENERATION_GUARD_SECTOR_FLOW_FOR_SHARE_PG_SQL
+#   4. PUBLISH_SECTOR_GENERATION_GUARD_MANIFEST_FOR_SHARE_PG_SQL
+#   5. PUBLISH_SECTOR_GENERATION_READ_FLOW_PG_SQL / LOAD_FROZEN_MANIFEST_PG_SQL / LOAD_FROZEN_MEMBERSHIPS_PG_SQL
+#   6. PUBLISH_SECTOR_GENERATION_INSERT_PG_SQL + PUBLISH_SECTOR_GENERATION_READBACK_PG_SQL
+
+SECTOR_FLOW_PIT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+SECTOR_FLOW_PIT_TAXONOMY_LOCK_KEY = "market:finlab_taxonomy_owner:repair"
+SECTOR_FLOW_PIT_TAXONOMY_ADVISORY_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
+
+PUBLISH_SECTOR_GENERATION_GUARD_SECTOR_FLOW_FOR_SHARE_PG_SQL = """
+SELECT id
+  FROM market.sector_flow
+ WHERE date = $1
+   AND classification IN ('industry', 'industry_theme', 'subindustry')
+ ORDER BY id ASC
+   FOR SHARE
+""".strip()
+
+PUBLISH_SECTOR_GENERATION_GUARD_MANIFEST_FOR_SHARE_PG_SQL = """
+SELECT snapshot_date, tag_type
+  FROM market.sector_taxonomy_snapshot_runs_v1
+ WHERE snapshot_id = $1
+   AND tag_type = $2
+ ORDER BY snapshot_date ASC, tag_type ASC
+   FOR SHARE
+""".strip()
+
+PUBLISH_SECTOR_GENERATION_READ_FLOW_PG_SQL = """
+SELECT date, sector, classification, rs_ratio, rs_momentum, rotation_score,
+       rotation_regime, total_net, stock_count, up_count, turnover_share_delta,
+       pit_lineage_version, taxonomy_snapshot_id, taxonomy_membership_checksum,
+       knowledge_cutoff_date, reconstruction_mode
+  FROM market.sector_flow
+ WHERE date = $1
+   AND classification IN ('industry', 'industry_theme', 'subindustry')
+ ORDER BY classification ASC NULLS FIRST, sector ASC
+""".strip()
+
+PUBLISH_SECTOR_GENERATION_INSERT_PG_SQL = """
+INSERT INTO market.sector_flow_pit_generations_v1
+  (generation_id, signal_date, available_at, payload_json, payload_checksum, row_count)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (generation_id) DO NOTHING
+""".strip()
+
+PUBLISH_SECTOR_GENERATION_READBACK_PG_SQL = """
+SELECT generation_id, signal_date, available_at, payload_json, payload_checksum, row_count, created_at
+  FROM market.sector_flow_pit_generations_v1
+ WHERE generation_id = $1
+""".strip()
+
+LOAD_SECTOR_GENERATION_PG_SQL = """
+SELECT generation_id, signal_date, available_at, payload_json, payload_checksum, row_count, created_at
+  FROM market.sector_flow_pit_generations_v1
+ WHERE signal_date < $1
+   AND available_at <= $2
+ ORDER BY signal_date DESC, available_at DESC, generation_id DESC
+ LIMIT 1
+""".strip()
+
+LOAD_FROZEN_MANIFEST_PG_SQL = """
+SELECT membership_checksum, expected_row_count, persisted_row_count, status, completed_at
+  FROM market.sector_taxonomy_snapshot_runs_v1
+ WHERE snapshot_id = $1
+   AND tag_type = $2
+""".strip()
+
+LOAD_FROZEN_MEMBERSHIPS_PG_SQL = """
+SELECT symbol, tag, tag_type, source, source_as_of_date AS as_of_date,
+       1.0::double precision AS weight
+  FROM market.sector_taxonomy_membership_snapshots_v1
+ WHERE snapshot_id = $1
+   AND tag_type = $2
+ ORDER BY tag ASC, symbol ASC
+""".strip()

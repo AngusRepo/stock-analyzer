@@ -6,7 +6,7 @@ import { executeContinuousPaperBatch } from './paperContinuousExecution'
 import { writeSwingState, readSwingFillExit } from './paperSwingLifecycle'
 import { swingExecutionAuthorization, swingExecutionRejection } from './paperSwingExecution'
 import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRuntime'
-import { selectL4InPlanBackfills } from './paperDailyPlan'
+import { checkL4BackfillPlanGuard, evaluateL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
 import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
@@ -15,11 +15,11 @@ export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification, writeSystemLog } from './notify'
-import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
+import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig, type TradingConfig } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, isCallAuctionOrderbookStatus, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs, executionBookSourceFromLotType, executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
-import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
+import { batchGetAtrByDomain } from './paperMarketDomainData'
 import { calcCommission, calcTax, resolveLimitBuyFill } from './paperTradeMath'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { forceDayTradeClose, pollIntradayStopLoss, type IntradayStopLossPollResult } from './paperExitTasks'
@@ -89,13 +89,17 @@ import { computeProjectedVolumeRatio } from './preTradeMomentum'
 import { computePaperPositionValuation, computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import { checkSymbolCooldown, createEnvCooldownAlertHandler } from './postExit'
 import {
   recordHaltedHoldingNoOrderEventOnce,
   resolveConfirmedHaltedHoldings,
-  resolvePriorSessionHaltedValuationFallback,
-  type HaltedHoldingBlocker,
   type HaltedHoldingRecord,
 } from './haltedHoldings'
+import {
+  computeP9UpperBoundProofNav,
+  recordSubstituteValuationAuditOnce,
+  resolveHoldingValuations,
+} from './holdingValuation'
 import { readScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   buildFiveSlotCapitalPlan,
@@ -107,7 +111,7 @@ import {
 } from './fiveSlotCapitalAllocator'
 import { l4SparseSizingFromWatchPoints, resolveL4SparseBudgetFloor } from './l4SparseAllocationSizing'
 import { withD1ReadRetry } from './d1TransientRetry'
-import { getRiskConfig } from './riskConfig'
+import { getRiskConfig, riskConfigUnavailable } from './riskConfig'
 import { normalizeCanonicalMarketRiskLevel } from './marketRiskRuntime'
 
 /** L2 medium-risk sizing scale for a canonical level; levels outside medium_risk_levels (default none) get 1. */
@@ -495,7 +499,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
   const opsDb = databaseForDataDomain(env, 'ops')
-  const cfg = await getTradingConfig(env.KV)
+  const { sendDailyDedupedDiscordAlert } = await import('./riskAudit')
+  let cfg: TradingConfig
+  try {
+    cfg = await getTradingConfig(env.KV)
+  } catch (err) {
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'trading_config_unreadable:intraday_check',
+      '[TradingConfig/Alert] trading:config unreadable in runIntradayCheck: buys and sells halted until KV recovers.',
+    )
+    throw err
+  }
   const riskCfg = await getRiskConfig(env.KV)
   const configuredMaxSingleNamePct = riskCfg.position.maxSingleNamePct
   const { hour: twHour, minute: twMin } = getTwClockParts()
@@ -503,18 +518,79 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const isMarketOpen = isTwIntradayTradingMinute()
 
   if (!isMarketOpen) return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
+  const {
+    DomainRoutingConfigError,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    freezeFlowRouting,
+  } = await import('./pgNativeRouting')
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = null
+  let executionRoutingError: unknown = null
+  try {
+    executionRouting = await freezeFlowRouting(env, ['execution'])
+  } catch (err) {
+    // F8 (Wei 12/25 AQ「買停，賣照常」): capture routing error so pollIntradayStopLoss
+    // still runs stop-loss/de-risk sells, then halt BEFORE any new-buy evaluation below!
+    executionRoutingError = err
+  }
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_precheck')
   }
 
+  const cancelUnfilledPendingBuysBeforeClose = async (): Promise<void> => {
+    const pendingSnapshot = await withD1ReadRetry(
+      'close_pending_snapshot',
+      'pending_buy_state',
+      () => loadPendingBuySnapshot(env, today, { allowFallbackRecent: false }),
+    )
+    if (pendingSnapshot.pendingBuys.length > 0) {
+      const pendingBuys = pendingSnapshot.pendingBuys
+      const cancelled = pendingBuys.map((b) => b.symbol).join(', ')
+      console.log(`[Intraday] cancelling unfilled pending buys before close: ${cancelled}`)
+      void sendDiscordNotification(
+        (env as any).DISCORD_WEBHOOK_URL,
+        `Cancel unfilled pending buys before close\n${pendingBuys.map((b) => `- ${b.symbol} ${b.name} @ $${b.ml_entry_price}`).join('\n')}`,
+      )
+      await markPendingBuyExecutionEvents(
+        env,
+        today,
+        pendingBuys,
+        pendingBuys.map((item) => ({ symbol: item.symbol, status: 'cancelled', reason: 'rod_cancelled' })),
+        { stage: 'intraday_close', reason: 'rod_cancelled' },
+      )
+    }
+  }
   const baseCb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
   // board#802 (v1.3 R0b, CR F2): isolate pollIntradayStopLoss errors so new-buy evaluation still runs
   // for this minute (never swallow global lease_lost or paper_execution_scope errors).
+  const { ExitPreconditionUnreadableError } = await import('./paperExitTasks')
   let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
   try {
-    holdingPoll = await pollIntradayStopLoss(env, baseCb)
+    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting, {
+      routingError: executionRoutingError,
+      haltOnBrokerDisconnect: true,
+    })
   } catch (error) {
+    // F3 (Card #953 CR r3) + CR r5 Polish #1: Never swallow unreadable holdings/broker-quote preconditions
+    // into board#802 catch — halt both sells AND new buys immediately, while still cancelling unfilled
+    // pending buys after 13:21/13:25 before rethrowing!
+    if (
+      error instanceof ExitPreconditionUnreadableError ||
+      error instanceof DomainRoutingConfigError ||
+      error instanceof PgTransportUnavailableError ||
+      error instanceof PgExecutionError
+    ) {
+      if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
+        await cancelUnfilledPendingBuysBeforeClose().catch((cancelErr) => {
+          console.error(
+            '[Intraday/F8] 13:25 cancel unfilled pending buys failed:',
+            cancelErr instanceof Error ? cancelErr.message : String(cancelErr),
+          )
+        })
+      }
+      throw error
+    }
     const msg = error instanceof Error ? error.message : String(error)
     if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
     console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
@@ -528,6 +604,27 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       source: 'run_intraday_check',
     }).catch(() => {})
     holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
+  }
+  // F8 (Wei 12/25 AQ「買停，賣照常」): sell phase finished above.
+  // Suggestion 4: still cancel unfilled pending buys at 13:25 before throwing!
+  // Suggestion 1: emit daily-deduped Discord alert when buys halt due to unreadable routing config.
+  if (executionRoutingError !== null || executionRouting === null) {
+    if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
+      await cancelUnfilledPendingBuysBeforeClose().catch((err) => {
+        console.error(
+          '[Intraday/F8] 13:25 cancel unfilled pending buys failed:',
+          err instanceof Error ? err.message : String(err),
+        )
+      })
+    }
+    const routingErr = executionRoutingError ?? new DomainRoutingConfigError('routing_not_frozen', 'execution')
+    const reasonCode = routingErr instanceof DomainRoutingConfigError ? routingErr.code : 'routing_unavailable'
+    await sendDailyDedupedDiscordAlert(
+      env,
+      `routing_unreadable_buy_halt:intraday:${reasonCode}`,
+      `[Intraday/F8] New buys HALTED because execution routing config is unreadable (${reasonCode}); stop-loss/de-risk sells remain active.`,
+    )
+    throw routingErr
   }
   // After the buy window, cancelled pending rows no longer carry a plan reference.
   // Holding exits have already checked their own L4 target; do not revalidate a buy batch.
@@ -578,28 +675,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   if (twHour === 13 && twMin === 24) await forceDayTradeClose(env, cfg, today)
   if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
-
-    const pendingSnapshot = await withD1ReadRetry(
-      'close_pending_snapshot',
-      'pending_buy_state',
-      () => loadPendingBuySnapshot(env, today, { allowFallbackRecent: false }),
-    )
-    if (pendingSnapshot.pendingBuys.length > 0) {
-      const pendingBuys = pendingSnapshot.pendingBuys
-      const cancelled = pendingBuys.map((b) => b.symbol).join(', ')
-      console.log(`[Intraday] cancelling unfilled pending buys before close: ${cancelled}`)
-      void sendDiscordNotification(
-        (env as any).DISCORD_WEBHOOK_URL,
-        `Cancel unfilled pending buys before close\n${pendingBuys.map((b) => `- ${b.symbol} ${b.name} @ $${b.ml_entry_price}`).join('\n')}`,
-      )
-      await markPendingBuyExecutionEvents(
-        env,
-        today,
-        pendingBuys,
-        pendingBuys.map((item) => ({ symbol: item.symbol, status: 'cancelled', reason: 'rod_cancelled' })),
-        { stage: 'intraday_close', reason: 'rod_cancelled' },
-      )
-    }
+    await cancelUnfilledPendingBuysBeforeClose()
     return holdingPoll
   }
 
@@ -640,6 +716,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       decision: cb.halt ? 'halt' : 'executed',
       side: 'buy',
       riskState: cb,
+    }, executionRouting, {
+      policy: 'halt_on_failure',
+      env,
     })
   }
   // board#249 Part B/C: resolve per-field swing entry constants & recheck limits without failing getTradingConfig.
@@ -1036,74 +1115,23 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     if (price != null && Number.isFinite(observedAtMs) && holdingQuoteNowMs - observedAtMs <= quoteMaxAgeMs.signal)
       posQuotePriceMap.set(symbol, price)
   }
-  const quoteMissingPosSymbols = posSymbols.filter((symbol: string) => !posQuotePriceMap.has(symbol))
   const previousSession = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, today)
-  // Card #208 §2.1-2.3 & r1 F1/F4/F6: check confirmed halted holdings among positions without a fresh live quote
-  // (refreshing stale official halt sources once with 5m backoff and reusing the per-symbol intraday cache).
-  // Confirmed halted holdings mark at their verified prior last close even across multi-day halts.
-  // F4 / SPEC Appendix #6: when halt source is stale/unreadable (no confirmed valuation blocker), preserve
-  // main's previousSession exact-close rule; ONLY block previousSession fallback when an official halt row
-  // is confirmed AND corporate-action / prior-trading-day continuity guards failed.
-  const posHaltedResolution = quoteMissingPosSymbols.length > 0
-    ? await resolveConfirmedHaltedHoldings(env, {
-      sessionDate: today,
-      symbols: quoteMissingPosSymbols,
-      mode: 'intraday',
-      liveQuotes: posQuoteMap,
-      reuseIntradayCache: true,
-      refreshIfStale: true,
-    })
-    : {
-      sessionDate: today,
-      halted: new Map<string, HaltedHoldingRecord>(),
-      confirmedHaltSymbols: new Set<string>(),
-      confirmedHaltMeta: new Map(),
-      blockers: [] as HaltedHoldingBlocker[],
-      cacheHit: false,
-    }
-  const posHaltedBlockedSymbols = new Set<string>(
-    posHaltedResolution.blockers
-      .filter((b) => b.reason === 'halt_corporate_action_during_suspension'
-        || b.reason === 'halt_missing_prior_trading_day'
-        || b.reason === 'halt_corporate_action_check_failed'
-        || b.reason === 'halt_post_exchange_valuation_uncomputable')
-      .map((b) => b.symbol),
-  )
-  // AUD-20: a non-halted holding without a live quote is marked only at the previous session's exact close.
-  const posFallbackPriceMap = quoteMissingPosSymbols.length > 0
-    ? await withD1ReadRetry(
-      'position_price_fallback',
-      'stock_prices_session_close',
-      () => batchGetClosingPricesByDomain(env, quoteMissingPosSymbols, previousSession),
-    )
-    : new Map<string, number>()
-  for (const blockedSymbol of posHaltedBlockedSymbols) {
-    posFallbackPriceMap.delete(blockedSymbol)
-  }
-  for (const [symbol, record] of posHaltedResolution.halted) {
-    posFallbackPriceMap.set(symbol, record.last_close)
-  }
-  // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the stock is no longer halted
-  // today (premarket set end_date=previousSession, active=0), has no live quote yet, and has no
-  // previousSession close because it was halted yesterday, re-evaluate against previousSession
-  // for VALUATION ONLY (never lock orders or emit halted_holding_no_order on a resumed stock).
-  const resumeFallbackCandidates = quoteMissingPosSymbols.filter(
-    (symbol: string) =>
-      !posFallbackPriceMap.has(symbol)
-      && !posHaltedResolution.halted.has(symbol)
-      && !posHaltedResolution.confirmedHaltSymbols.has(symbol)
-      && !posHaltedBlockedSymbols.has(symbol),
-  )
-  if (resumeFallbackCandidates.length > 0) {
-    const priorHaltedMarks = await resolvePriorSessionHaltedValuationFallback(env, {
-      previousSession,
-      symbols: resumeFallbackCandidates,
-      refreshTradeDate: today,
-    })
-    for (const [symbol, record] of priorHaltedMarks) {
-      posFallbackPriceMap.set(symbol, record.last_close)
-    }
-  }
+  // Card #1023 #1: share ONE unified holding valuation resolver with paperExitTasks.ts
+  // (live quote [fresh within quoteMaxAgeMs.signal] -> confirmed halted -> today's intraday_last -> prev_close -> resume-day pre-halt close).
+  const entryHoldingValuation = await resolveHoldingValuations(env, {
+    sessionDate: today,
+    positions: (positions ?? []).map((pos: any) => ({
+      symbol: String(pos.symbol ?? ''),
+      shares: Number(pos.shares ?? 0),
+    })),
+    quoteMap: posQuoteMap,
+    liveQuotePrices: posQuotePriceMap,
+    requireExecutableLiveQuoteForSubstitutes: false,
+    prevTradingDay: previousSession,
+    useD1RetryForPrevClose: true,
+    logPrefix: '[Allocator]',
+  })
+  const posHaltedResolution = entryHoldingValuation.haltedResult
   if (posHaltedResolution.halted.size > 0) {
     await Promise.all([...posHaltedResolution.halted.values()].map((record) => recordHaltedHoldingNoOrderEventOnce(env, {
       tradeDate: today,
@@ -1118,8 +1146,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       symbol: String(pos.symbol ?? ''),
       shares: Number(pos.shares ?? 0),
     })),
-    quotePrices: posQuotePriceMap,
-    fallbackPrices: posFallbackPriceMap,
+    quotePrices: entryHoldingValuation.liveQuotePrices,
+    fallbackPrices: entryHoldingValuation.fallbackPrices,
   })
   const posValueMap = positionValuation.symbolPrices
   if (positionValuation.missingSymbols.length > 0) {
@@ -1181,9 +1209,82 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   {
     // Seed/evaluate NAV before ANY new entry, including empty accounts and uncertain retained rights.
-    const risk = await checkP9IntradayDrawdown(paperDomainDatabase(env), env.KV, paperAccountId(), today, totalPortfolio, riskCfg,
+    // Card #1017 + Card #1023: whenever any holding uses `prev_close` (including resume-day
+    // `prior_session_halted_close`) or `intraday_last` KV read failed:
+    //  1) NEVER seed or raise today's peak (`allowPeakUpdate = false`).
+    //  2) NEVER newly trigger P9 unless a committed peak already exists AND the conservative
+    //     upper-bound NAV (missing `prev_close` holdings at TWSE/OTC daily limit-up) still
+    //     proves drawdown >= threshold. Already-latched P9 (`halted=1`) stays latched.
+    const prevCloseGuardActive = entryHoldingValuation.usesPrevCloseFallback
+      || entryHoldingValuation.usesStaleIntradayQuoteFallback
+      || entryHoldingValuation.intradayCacheReadFailed
+    const proof = prevCloseGuardActive
+      ? await computeP9UpperBoundProofNav(env, {
+        positions: (positions ?? []).map((pos: any) => ({
+          symbol: String(pos.symbol ?? ''),
+          shares: Number(pos.shares ?? 0),
+        })),
+        valuation: entryHoldingValuation,
+        settledCash,
+        netUnsettledSettlement: settlement.netUnsettledSettlement,
+        corporateReceivablesUpper: corporateBounds.upper,
+      })
+      : null
+    const risk = await checkP9IntradayDrawdown(
+      paperDomainDatabase(env),
+      env.KV,
+      paperAccountId(),
+      today,
+      totalPortfolio,
+      riskCfg,
       { defaults: cb, effectiveBuy: cb.buyConfThreshold, effectiveSell: cb.sellConfThreshold },
-      totalPortfolio + corporateBounds.upper - corporateBounds.lower)
+      {
+        allowPeakUpdate: !prevCloseGuardActive,
+        currentNavUpperBound: totalPortfolio + corporateBounds.upper - corporateBounds.lower,
+        ...(prevCloseGuardActive ? { newTriggerProofNav: proof?.upperBoundNav ?? null } : {}),
+      },
+    )
+    if (risk.newTriggerDeferred) {
+      const deferredSymbols = [...new Set([
+        ...entryHoldingValuation.prevCloseSymbols,
+        ...entryHoldingValuation.staleIntradayQuoteSymbols,
+        ...entryHoldingValuation.intradayCacheFailedSymbols,
+        ...entryHoldingValuation.substituteValuations.map((v) => v.symbol),
+      ])].sort()
+      console.warn(
+        `[Allocator] P9 new trigger deferred due to prev_close fallback: `
+        + `symbols=${deferredSymbols.join(',')} substitutes=${entryHoldingValuation.substituteValuations.map((v) => `${v.symbol}:${v.source}@${v.price}`).join(',') || 'none'}`,
+      )
+      await recordSubstituteValuationAuditOnce(env, {
+        kind: 'p9_deferred',
+        sessionDate: today,
+        symbols: deferredSymbols,
+        side: 'buy',
+        status: 'p9_deferred_prev_close',
+        reason: 'p9_new_trigger_deferred_prev_close',
+        detail: {
+          mode: 'intraday_entry',
+          p9_triggered: false,
+          p9_new_trigger_deferred: true,
+          prev_close_symbols: entryHoldingValuation.prevCloseSymbols,
+          stale_intraday_quote_symbols: entryHoldingValuation.staleIntradayQuoteSymbols,
+          intraday_cache_read_failed: entryHoldingValuation.intradayCacheReadFailed,
+          intraday_cache_failed_symbols: entryHoldingValuation.intradayCacheFailedSymbols,
+          substitute_prices: entryHoldingValuation.substituteValuations,
+          locked_symbols: [...entryHoldingValuation.lockedSymbols].sort(),
+          peak_nav: risk.deferredDetail?.peakNav ?? null,
+          current_nav: risk.deferredDetail?.currentNav ?? totalPortfolio,
+          upper_bound_nav: proof?.upperBoundNav ?? null,
+          upper_bound_computable: proof?.computable ?? false,
+          upper_bound_reason: proof?.reason ?? null,
+          uncomputable_symbols: proof?.uncomputableSymbols ?? [],
+          apparent_drawdown: risk.deferredDetail?.apparentDrawdown ?? null,
+          proof_drawdown: risk.deferredDetail?.proofDrawdown ?? null,
+          threshold: risk.deferredDetail?.threshold ?? riskCfg.portfolio.intradayDrawdownHalt,
+        },
+        source: 'paper_entry_p9_guard',
+      })
+    }
     if (risk.state?.halt) {
       const reason = risk.evaluation ? 'p9_intraday_drawdown_halt' : 'p9_state_unavailable'
       const detail = JSON.stringify({ lower: totalPortfolio,
@@ -1269,78 +1370,76 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             && isEligibleBackfillDonor(swingSidecars.get(b.symbol), or15BarErrors.get(b.symbol)),
           )
           .map((b) => b.symbol)
-        const backupCandidates = Object.entries(activePlan.targets as Record<string, {
-          locked?: boolean
-          current_weight: number
-          weight: number
-          expected_return_gross?: number | null
-        }>)
-          .filter(([sym, target]) =>
-            !target.locked
-            && target.current_weight === 0
-            && target.weight <= 1e-8
-            && (activePlan.execution_review!.weights[sym] ?? 0) <= 1e-8
-            && !heldSet.has(sym)
-            && !blockedSymbols.has(sym)
-            && !pendingSet.has(sym)
-            && Number.isFinite(target.expected_return_gross)
-            && (target.expected_return_gross as number) > roundTripCost,
-          )
-          .map(([sym]) => sym)
-        if (donorSymbols.length > 0 && backupCandidates.length > 0) {
-          const backupQuotes = await batchGetIntradayOHLC(backupCandidates, {
-            SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-            PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-            requireBrokerQuote: true,
-          })
+        if (donorSymbols.length > 0) {
+          const backfillRiskLimits = {
+            buys_halted: Boolean(cb.halt || riskCfg.system.killSwitch || riskConfigUnavailable(riskCfg)),
+          }
+          const guardBlockedReason = checkL4BackfillPlanGuard(activePlan, backfillRiskLimits)
+          const planForbiddenSet = guardBlockedReason === null
+            ? new Set(activePlan.forbidden_buys!)
+            : new Set<string>()
+          const backupCandidates = guardBlockedReason === null
+            ? Object.entries(activePlan.targets as Record<string, {
+              locked?: boolean
+              current_weight: number
+              weight: number
+              expected_return_gross?: number | null
+            }>)
+              .filter(([sym, target]) =>
+                !target.locked
+                && target.current_weight === 0
+                && target.weight <= 1e-8
+                && (activePlan.execution_review!.weights[sym] ?? 0) <= 1e-8
+                && !heldSet.has(sym)
+                && !blockedSymbols.has(sym)
+                && !planForbiddenSet.has(sym)
+                && !pendingSet.has(sym)
+                && Number.isFinite(target.expected_return_gross)
+                && (target.expected_return_gross as number) > roundTripCost,
+              )
+              .map(([sym]) => sym)
+            : []
           const candidatesWithFirstSignal = new Set<string>()
           const evaluatedBackups = new Map<string, {
             quote: IntradayOHLC
             receipt: Awaited<ReturnType<typeof swingEntryAssessor>>
           }>()
-          // Bounded concurrency + noLatch=true so unselected backup candidates never write D1 latches.
-          for (let i = 0; i < backupCandidates.length; i += BACKFILL_EVAL_CONCURRENCY) {
-            const chunk = backupCandidates.slice(i, i + BACKFILL_EVAL_CONCURRENCY)
-            await Promise.all(chunk.map(async (sym) => {
-              const quote = backupQuotes.get(sym)
-              if (!quote || !(quote.last > 0)) return
-              const syntheticPending: PendingBuy = {
-                symbol: sym,
-                name: sym,
-                signal: 'BUY',
-                confidence: 0.8,
-                ml_entry_price: quote.last,
-                ml_stop_loss: null,
-                ml_target1: null,
-                ml_target2: null,
-                reason: 'l4_in_plan_backfill_candidate',
-                watch_points: [`l4_plan:${activePlan.plan_id}`],
-                debate_verdict: 'l4_distribution',
-                risk_pct: 0,
-                kelly_pct: null,
-              }
-              const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote, { noLatch: true })
-              evaluatedBackups.set(sym, { quote, receipt })
-              if (isEligibleBackfillCandidate(receipt.assessment, receipt.barError, cutoffMs)) {
-                candidatesWithFirstSignal.add(sym)
-              }
-            }))
+          if (guardBlockedReason === null && backupCandidates.length > 0) {
+            const backupQuotes = await batchGetIntradayOHLC(backupCandidates, {
+              SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+              PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+              requireBrokerQuote: true,
+            })
+            // Bounded concurrency + noLatch=true so unselected backup candidates never write D1 latches.
+            for (let i = 0; i < backupCandidates.length; i += BACKFILL_EVAL_CONCURRENCY) {
+              const chunk = backupCandidates.slice(i, i + BACKFILL_EVAL_CONCURRENCY)
+              await Promise.all(chunk.map(async (sym) => {
+                const quote = backupQuotes.get(sym)
+                if (!quote || !(quote.last > 0)) return
+                const syntheticPending: PendingBuy = {
+                  symbol: sym,
+                  name: sym,
+                  signal: 'BUY',
+                  confidence: 0.8,
+                  ml_entry_price: quote.last,
+                  ml_stop_loss: null,
+                  ml_target1: null,
+                  ml_target2: null,
+                  reason: 'l4_in_plan_backfill_candidate',
+                  watch_points: [`l4_plan:${activePlan.plan_id}`],
+                  debate_verdict: 'l4_distribution',
+                  risk_pct: 0,
+                  kelly_pct: null,
+                }
+                const receipt = await swingEntryAssessor(syntheticPending, quote.last, quote, { noLatch: true })
+                evaluatedBackups.set(sym, { quote, receipt })
+                if (isEligibleBackfillCandidate(receipt.assessment, receipt.barError, cutoffMs)) {
+                  candidatesWithFirstSignal.add(sym)
+                }
+              }))
+            }
           }
-          if (evalKey) {
-            await env.KV.put(
-              evalKey,
-              JSON.stringify({
-                tradeDate: today,
-                planId: activePlan.plan_id,
-                cutoff: backfillCutoff,
-                evaluatedAtMs: nowMs,
-                donors: donorSymbols,
-                eligibleCandidates: [...candidatesWithFirstSignal],
-              }),
-              { expirationTtl: 86400 },
-            ).catch(() => {})
-          }
-          const transfers = selectL4InPlanBackfills({
+          const { transfers, diagnostics } = evaluateL4InPlanBackfills({
             plan: activePlan,
             review: activePlan.execution_review,
             tradeDate: today,
@@ -1352,7 +1451,27 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             maxPositions: maxPos,
             activePositionSymbols: heldSet,
             blockedSymbols,
+            riskLimits: backfillRiskLimits,
           })
+          if (evalKey && (guardBlockedReason !== null || backupCandidates.length > 0 || diagnostics.excludedBackupsCount > 0)) {
+            await env.KV.put(
+              evalKey,
+              JSON.stringify({
+                tradeDate: today,
+                planId: activePlan.plan_id,
+                cutoff: backfillCutoff,
+                evaluatedAtMs: nowMs,
+                donors: donorSymbols,
+                eligibleCandidates: [...candidatesWithFirstSignal],
+                transfersCount: transfers.length,
+                blockedReason: diagnostics.blockedReason,
+                excludedBackupsCount: diagnostics.excludedBackupsCount,
+                excludedReasonCounts: diagnostics.excludedReasonCounts,
+                excludedReasonCodes: diagnostics.excludedReasonCodes,
+              }),
+              { expirationTtl: 86400 },
+            ).catch(() => {})
+          }
           if (transfers.length > 0) {
             await applyBackfillsToDailyExecutionPlan(env, activePlan.plan_id, transfers, today)
             const promotedSymbols = transfers.map((t) => t.toSymbol)
@@ -1427,6 +1546,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
                   expected_return_gross: transfer.expectedReturnGross,
                   round_trip_cost: transfer.roundTripCost,
                   plan_id: activePlan.plan_id,
+                  excluded_backups_count: diagnostics.excludedBackupsCount,
+                  excluded_backup_reasons: diagnostics.excludedReasonCounts,
+                  excluded_backup_reason_codes: diagnostics.excludedReasonCodes,
                 },
                 pendingRunId,
                 source: SWING_POLICY_VERSION,
@@ -1454,6 +1576,28 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
               })
             }
             pendingSymbols = pendingBuys.map((b) => b.symbol)
+          } else if (diagnostics.blockedReason !== null || diagnostics.excludedBackupsCount > 0) {
+            await recordPaperExecutionEvent(env, {
+              tradeDate: today,
+              symbol: null,
+              side: 'buy',
+              eventType: 'pending_buy',
+              status: 'skipped',
+              reason: diagnostics.blockedReason
+                ? `l4_in_plan_backfill_${diagnostics.blockedReason}`
+                : 'l4_in_plan_backfill_no_eligible_backup',
+              detail: {
+                cutoff: backfillCutoff,
+                plan_id: activePlan.plan_id,
+                donors: donorSymbols,
+                blocked_reason: diagnostics.blockedReason,
+                excluded_backups_count: diagnostics.excludedBackupsCount,
+                excluded_backup_reasons: diagnostics.excludedReasonCounts,
+                excluded_backup_reason_codes: diagnostics.excludedReasonCodes,
+              },
+              pendingRunId,
+              source: SWING_POLICY_VERSION,
+            })
           }
         }
       }
@@ -1890,6 +2034,33 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       console.warn(`[Intraday] ${pending.symbol} restricted execution gate`)
       recordExecutionEvent(pending.symbol, 'skipped', 'restricted_execution_gate', 'delisting_or_execution_block')
       stateChanged = true
+      continue
+    }
+
+    // Card #1013 A.2 + A.2 補充: share the exact same trading-day cooldown evaluator as L4 premarket
+    // forbidden_buys, and fail-closed (+ alert) if the cooldown KV record is unreadable/malformed.
+    const cooldownCheck = await checkSymbolCooldown(env.KV, pending.symbol, {
+      today,
+      nowMs: paperExecutionNow(),
+      onAlert: createEnvCooldownAlertHandler(env, 'intraday_entry_cooldown_gate', today),
+    })
+    if (cooldownCheck.blocked) {
+      const isReadErr = cooldownCheck.reason === 'kv_read_error' || cooldownCheck.reason === 'record_malformed'
+      console.warn(
+        `[Intraday] ${pending.symbol} blocked by post-exit cooldown gate (${cooldownCheck.reason}`
+        + `${cooldownCheck.blockedUntilTradingDate ? ` until=${cooldownCheck.blockedUntilTradingDate}` : ''})`,
+      )
+      if (isReadErr) {
+        recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'post_exit_cooldown_read_failed')
+      } else {
+        recordExecutionEvent(
+          pending.symbol,
+          'skipped',
+          'post_exit_cooldown_active',
+          `cooldown_until_${cooldownCheck.blockedUntilTradingDate ?? 'legacy_ttl'}`,
+        )
+        stateChanged = true
+      }
       continue
     }
 
@@ -2936,6 +3107,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       env: env as any,
       intent: orderIntent,
       snapshots: shadowSnapshots,
+      quoteMaxAgeMs,
       referencePrice: shadowBand.referencePrice,
       limitUp: shadowBand.limitUp ?? 0,
       limitDown: shadowBand.limitDown ?? 0,
@@ -3774,3 +3946,167 @@ export function formatL4HardVetoReason(reason: string, detail?: string | null): 
   }
   return cleanReason || 'execution_hard_risk_veto'
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants, builders & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG buy-fill transaction MUST:
+//   1. Execute `PAPER_ENTRY_LOCK_TIMEOUT_PG_SQL` and `PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL` as
+//      standalone first statements inside the same PG transaction.
+//   2. Fail closed and abort if `PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL` returns 0 rows.
+//   3. Re-read available cash (`PAPER_ENTRY_ACCOUNT_PG_SQL`), daily buy total/order count
+//      (`PAPER_ENTRY_TODAY_BUY_SPEND_PG_SQL`), and current holdings (`PAPER_ENTRY_POSITION_FOR_BUY_PG_SQL`)
+//      INSIDE the locked transaction AFTER acquiring `FOR UPDATE` (never commit stale pre-lock values).
+export const PAPER_ENTRY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_ENTRY_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export function buildIntradayTechnicalBaselinePgSql(chunkSize: number): string {
+  if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE) {
+    throw new RangeError(`invalid_intraday_technical_baseline_chunk_size:${chunkSize}`)
+  }
+  const valueRows = Array.from({ length: chunkSize }, (_, i) => `($${i + 1}::bigint)`).join(', ')
+  const dateParam = `$${chunkSize + 1}`
+  return `WITH s(id) AS (VALUES ${valueRows})
+    SELECT ti.stock_id,
+           ti.obv_temperature_60 AS "obvTemperature60",
+           ti.adaptive_rsi_upper_50 AS "adaptiveRsiUpper50"
+    FROM s
+    JOIN market.technical_indicators ti
+      ON ti.stock_id = s.id
+     AND ti.date = (
+       SELECT t2.date
+       FROM market.technical_indicators t2
+       WHERE t2.stock_id = s.id AND t2.date < ${dateParam}
+       ORDER BY t2.date DESC, t2.id DESC
+       LIMIT 1
+     )`
+}
+
+export const PAPER_ENTRY_FINLAB_L5_HISTORY_PG_SQL =
+  'SELECT detail_json, created_at FROM paper.paper_execution_events ' +
+  "WHERE trade_date = $1 AND symbol = $2 AND side = 'buy' AND event_type = 'finlab_l5_market_data' " +
+  'ORDER BY created_at DESC, id ASC LIMIT $3'
+
+export const PAPER_ENTRY_HAS_FILLED_BUY_TODAY_PG_SQL =
+  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'buy' AND created_at >= $3 " +
+  'ORDER BY created_at DESC, id ASC LIMIT 1'
+
+export const PAPER_ENTRY_ACCOUNT_PG_SQL =
+  'SELECT cash, initial_cash FROM paper.paper_accounts WHERE id = $1'
+
+export const PAPER_ENTRY_OPEN_POSITIONS_BASIC_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export function buildPaperEntryStockNamesPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, name FROM core.stocks WHERE symbol IN (${params})`
+}
+
+export const PAPER_ENTRY_L4_REPLACEMENT_EVENTS_PG_SQL =
+  'SELECT symbol FROM paper.paper_execution_events ' +
+  "WHERE account_id = $1 AND event_type = 'pending_buy' AND trade_date = $2 " +
+  "AND reason = 'l4_distribution_required_for_replacement'"
+
+export const PAPER_ENTRY_UNSETTLED_RECENT_SELLS_PG_SQL =
+  "SELECT SUM(total_cost) AS unsettled FROM paper.paper_orders WHERE account_id = $1 AND side = 'sell' " +
+  "AND created_at > to_char((statement_timestamp() AT TIME ZONE 'UTC') - INTERVAL '2 days', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const PAPER_ENTRY_TODAY_BUY_SPEND_PG_SQL =
+  'SELECT COALESCE(SUM(total_cost), 0.0) AS total, ' +
+  'COUNT(DISTINCT COALESCE(CASE WHEN sv_compat.json_valid(note) ' +
+  "THEN sv_compat.json_extract(note, '$.entry_authorization.id') END, 'order:' || id::text)) AS order_count " +
+  "FROM paper.paper_orders WHERE account_id = $1 AND side = 'buy' AND created_at >= $2"
+
+export const PAPER_ENTRY_OPEN_POSITIONS_RISK_PG_SQL =
+  'SELECT symbol, shares, avg_cost, entry_date, tp1_hit, initial_stop, trailing_stop, highest_since_entry ' +
+  'FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export function buildPaperEntryStockSectorsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, sector FROM core.stocks WHERE symbol IN (${params})`
+}
+
+export const PAPER_ENTRY_OPEN_POSITIONS_WITH_NAME_PG_SQL =
+  'SELECT symbol, name, shares, avg_cost, entry_date, tp1_hit, initial_stop, trailing_stop, highest_since_entry ' +
+  'FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_ENTRY_OPEN_POSITIONS_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS cnt FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_ENTRY_SINGLE_STOCK_SECTOR_PG_SQL =
+  'SELECT sector FROM core.stocks WHERE symbol = $1'
+
+export const PAPER_ENTRY_POSITION_FOR_BUY_PG_SQL =
+  'SELECT shares, avg_cost, trade_lifecycle_json FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_ENTRY_POSITION_SHARES_PG_SQL =
+  'SELECT shares FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
+export const PAPER_ENTRY_UPSERT_POSITION_PG_SQL = `INSERT INTO paper.paper_positions
+  (account_id, symbol, name, shares, avg_cost, updated_at, entry_price, entry_date, initial_stop,
+   trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares,
+   trade_lifecycle_json)
+  VALUES ($1, $2, $3, $4, $5, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          $6, $7, $8, $9, $10, $11, $12, $13, 0, $14, $15)
+  ON CONFLICT (account_id, symbol) DO UPDATE SET
+    shares = EXCLUDED.shares,
+    avg_cost = EXCLUDED.avg_cost,
+    name = EXCLUDED.name,
+    original_shares = CASE WHEN $16 = 1 THEN paper_positions.original_shares + EXCLUDED.original_shares ELSE paper_positions.original_shares END,
+    trade_lifecycle_json = (
+      SELECT CASE
+        WHEN $17 = 1 THEN paper_positions.trade_lifecycle_json
+        WHEN parsed.old_j IS NOT NULL AND jsonb_typeof(parsed.old_j -> 'position_tp1_progress') = 'object'
+        THEN jsonb_set($15::text::jsonb, '{position_tp1_progress}', parsed.old_j -> 'position_tp1_progress', true)::text
+        ELSE EXCLUDED.trade_lifecycle_json
+      END
+      FROM (
+        SELECT CASE WHEN sv_compat.json_valid(paper_positions.trade_lifecycle_json)
+          THEN paper_positions.trade_lifecycle_json::jsonb END AS old_j
+      ) AS parsed
+    ),
+    updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`
+
+export const PAPER_ENTRY_INSERT_BUY_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note, created_at)
+  VALUES ($1, $2, $3, 'buy', $4, $5, $6, 0, $7, 'auto_ml', $8, $9, $10,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PAPER_ENTRY_LAST_BUY_ORDER_ID_PG_SQL =
+  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'buy' ORDER BY id DESC LIMIT 1"
+
+// Run in its own transaction after the buy commits, as D1 does: a failed write must not roll the buy back.
+export const PAPER_ENTRY_INSERT_ORDER_SIZING_PG_SQL =
+  'INSERT INTO paper.paper_order_sizing_v1 (order_id, portfolio_value) VALUES ($1, $2) ' +
+  'ON CONFLICT (order_id) DO NOTHING'
+
+export const PAPER_ENTRY_INSERT_BUY_SETTLEMENT_PG_SQL = `INSERT INTO paper.paper_settlements
+  (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
+  VALUES ($1, $2, $3, 'buy', $4, $5, $6)`
+
+export const PAPER_ENTRY_RECO_SCORE_COMPONENTS_PG_SQL =
+  'SELECT score_components FROM core.daily_recommendations WHERE date = $1 AND symbol = $2'
+
+export const PAPER_ENTRY_UPSERT_DECISION_LOG_PG_SQL = `INSERT INTO paper.decision_logs
+  (date, symbol, action, score_components, ml_signal, ml_confidence, market_risk, sector, entry_price)
+  VALUES ($1, $2, 'BUY', $3, $4, $5, $6, $7, $8)
+  ON CONFLICT (date, symbol, action) DO UPDATE SET
+    score_components = EXCLUDED.score_components,
+    ml_signal = EXCLUDED.ml_signal,
+    ml_confidence = EXCLUDED.ml_confidence,
+    market_risk = EXCLUDED.market_risk,
+    sector = EXCLUDED.sector,
+    entry_price = EXCLUDED.entry_price`

@@ -128,3 +128,57 @@ def load_hmm_window_envs(train_ends, out=None):
             out[str(window_id)] = {"status": "not_trained", "reason": f"{type(exc).__name__}:{str(exc)[:200]}",
                                    "history_days": 0}
     return out
+
+
+# PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+LATEST_HMM_INPUT_DATE_PG_SQL = (
+    "SELECT MAX(r.date) AS date "
+    "FROM core.market_risk r "
+    "JOIN core.market_risk_quality_v1 q ON r.date = q.date "
+    "WHERE r.date <= $1 "
+    "AND q.schema_version = 'market-risk-quality-v1' "
+    "AND q.status IN ('complete', 'bounded') "
+    "AND q.known_score = q.upper_score "
+    "AND r.risk_score = q.upper_score"
+)
+
+LOAD_HMM_INDEX_PRICES_PG_SQL = (
+    "SELECT date, close, source "
+    "FROM market.canonical_market_index_daily "
+    "WHERE symbol IN ('TWII', 'TAIEX') AND source = $1 AND date <= $2 "
+    "ORDER BY date DESC LIMIT 1200"
+)
+
+LOAD_HMM_TRADING_SESSIONS_PG_SQL = (
+    "SELECT session_date "
+    "FROM market.market_trading_sessions "
+    "WHERE session_date <= $1 "
+    "ORDER BY session_date DESC LIMIT 1200"
+)
+
+LOAD_HMM_RISK_HISTORY_PG_SQL = (
+    "SELECT r.date, r.risk_score, r.vix, q.schema_version AS quality_version, "
+    "q.status AS quality_status, q.known_score AS quality_known_score, "
+    "q.upper_score AS quality_upper_score, q.checksum AS quality_checksum, "
+    "q.json AS quality_json "
+    "FROM core.market_risk r "
+    "JOIN core.market_risk_quality_v1 q ON r.date = q.date "
+    "WHERE r.date <= $1 "
+    "ORDER BY r.date DESC LIMIT 600"
+)
+
+LOAD_HMM_MARKET_BREADTH_PG_SQL = (
+    "SELECT date, advance_ratio, bull_alignment_pct "
+    "FROM market.market_breadth "
+    "WHERE date <= $1 "
+    "ORDER BY date DESC LIMIT 600"
+)
+
+LOAD_HMM_US_MARKET_SIGNALS_PG_SQL = (
+    "SELECT date, gspc_return, sox_return, created_at "
+    "FROM market.us_market_signals "
+    "WHERE date = $1 "
+    "AND sv_compat.sqlite_datetime(created_at) <= sv_compat.sqlite_datetime($2::text) "
+    "LIMIT 1"
+)

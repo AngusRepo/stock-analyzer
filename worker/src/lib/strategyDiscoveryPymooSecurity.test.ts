@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
+import { runMonthlyStrategyMining } from './controllerResearchWorkflows'
 import { strategyMiningDispatchKey } from './strategyMiningGateway'
 
 class FakeKV {
@@ -126,6 +127,35 @@ async function main() {
     error: 'late conflicting callback',
   }, kv, db)
   assert.equal(conflicting.status, 409)
+
+  // Card #994: Modal startup failure -> Controller HTTP 503 -> runMonthlyStrategyMining MUST throw
+  // (so scheduler sees HTTP 500 / error, never 200) and record dispatch_failed in KV.
+  const origFetch = globalThis.fetch
+  const failKv = new FakeKV()
+  try {
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({
+        detail: 'strategy_mining_modal_trigger_failed:ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4',
+      }),
+      { status: 503, headers: { 'Content-Type': 'application/json' } },
+    )) as any
+    await assert.rejects(
+      () => runMonthlyStrategyMining({
+        ML_CONTROLLER_URL: 'https://controller.example.test',
+        ML_CONTROLLER_SECRET: 'controller-secret',
+        KV: failKv as unknown as KVNamespace,
+        DB: db as unknown as D1Database,
+      } as any, '2026-12-05'),
+      /monthly strategy mining HTTP503.*pyarrow requires NumPy 2\.0/,
+    )
+    const dispatchEntries = [...failKv.store.entries()].filter(([k]) => k.startsWith('strategy-mining:dispatch:'))
+    assert.equal(dispatchEntries.length, 1)
+    const dispatchState = JSON.parse(dispatchEntries[0][1])
+    assert.equal(dispatchState.status, 'dispatch_failed')
+    assert.match(String(dispatchState.error), /HTTP503/)
+  } finally {
+    globalThis.fetch = origFetch
+  }
 }
 
 main().catch(error => {

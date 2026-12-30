@@ -45,14 +45,19 @@ CALIBRATION_COST_OWNER = ("trading:config.fees(2*commission*discount_factor+tax)
 OOF_COLUMNS = ("prediction_date", "symbol", "market_segment", "model_name", "raw_score",
                "target_return", "label_known_date", "fold_id")
 CROSS_ENV_BLOCKED_REASON = "r33_cross_env_full_fit_blocked"
+MIXED_GPU_BLOCKED_REASON = "r33_mixed_gpu_full_fit_blocked"
 OOF_EXECUTION_RECEIPT_FILENAME = "execution_receipt.json"
 EXECUTION_RECEIPT_REQUIRED_FIELDS = ("producer_runtime", "lock_sha256")
 # Table model keys MUST be alpha_model_roster canonical names (e.g. "LightGBM",
 # "ExtraTrees_MKT9", "LightGBM_NOETF"), never lowercase slot aliases (e.g. "et_mkt9", "lgbm_noetf").
 COLAB_EQUIVALENCE_TABLE_PATH = Path(__file__).with_name("r33_colab_equivalence_v1.json")
 EQUIVALENCE_METADATA_KEYS = frozenset({"evidence"})
-EQUIVALENCE_VALID_GRADES = frozenset({"E", "N", "D"})
+EQUIVALENCE_VALID_GRADES = frozenset({"E", "N", "R", "D"})
 EQUIVALENCE_ALLOWED_GRADES = frozenset({"E", "N"})
+EQUIVALENCE_RANK_SIMILAR_GRADE = "R"
+EQUIVALENCE_VALID_GPU_TYPES = frozenset({"A100", "L4"})
+EQUIVALENCE_LEGACY_DEFAULT_GPU_TYPE = "L4"
+_EQUIVALENCE_TREE_BASE_FAMILIES = frozenset({"LightGBM", "ExtraTrees", "XGBoost"})
 
 
 def gate_round_trip_cost() -> dict:
@@ -761,10 +766,67 @@ def _extract_receipt_lock_sha256(receipt: dict | None) -> tuple[str | None, str 
     return next(iter(unique)), None
 
 
+def _is_tree_roster_model(model_name: str) -> bool:
+    """Return True if `model_name` is a CPU tree model or tree-based challenger in `alpha_model_roster`."""
+    if model_name in _EQUIVALENCE_TREE_BASE_FAMILIES:
+        return True
+    from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_VARIANT_CHALLENGER_BASE
+
+    base_spec = R33_CHALLENGER_BASE.get(model_name) or R33_VARIANT_CHALLENGER_BASE.get(model_name)
+    if isinstance(base_spec, (tuple, list)) and base_spec:
+        return str(base_spec[0]).strip() in _EQUIVALENCE_TREE_BASE_FAMILIES
+    return False
+
+
+def _extract_receipt_gpu_type(
+    receipt: dict | None,
+    *,
+    default_if_missing: str | None = EQUIVALENCE_LEGACY_DEFAULT_GPU_TYPE,
+) -> tuple[str | None, str | None]:
+    """Extract strict `gpu_type` (`'A100'` or `'L4'`) from an execution receipt.
+
+    Legacy OOF receipts without `gpu_type` default to `'L4'` when `default_if_missing='L4'`.
+    Pre-seal A100 verification passes `default_if_missing=None` so missing `gpu_type` fails closed.
+    """
+    if not isinstance(receipt, dict):
+        return None, "execution_receipt_missing"
+    runtime = str(receipt.get("producer_runtime") or "").strip().lower()
+    runtime_gpu = {"colab-a100": "A100", "colab-l4": "L4"}.get(runtime)
+    if "gpu_type" not in receipt or receipt["gpu_type"] is None:
+        if runtime_gpu == "A100":
+            return None, "execution_receipt_gpu_type_missing"
+        if default_if_missing is not None:
+            return default_if_missing, None
+        return None, "execution_receipt_gpu_type_missing"
+    raw = receipt["gpu_type"]
+    if not isinstance(raw, str) or raw not in EQUIVALENCE_VALID_GPU_TYPES:
+        return None, "execution_receipt_gpu_type_invalid"
+    if runtime_gpu is not None and runtime_gpu != raw:
+        return None, "execution_receipt_gpu_type_runtime_conflict"
+    return raw, None
+
+
+def equivalence_table_key(lock_sha256: str, gpu_type: str) -> str:
+    """Return canonical equivalence table lookup key for `(lock_sha256, gpu_type)` (Card #996 §4).
+
+    - L4 uses `<lock_sha256>` (preserving existing L4 row untouched).
+    - A100 uses `<lock_sha256>|A100` (separate row; never falls back to L4).
+    """
+    if gpu_type == "A100":
+        return f"{lock_sha256}|A100"
+    if gpu_type == "L4":
+        return lock_sha256
+    raise ValueError(f"invalid_equivalence_gpu_type:{gpu_type!r}")
+
+
 def load_colab_equivalence_table(path: Path | str | None = None) -> tuple[dict[str, dict[str, str]] | None, str | None]:
     """Load and strictly validate r33_colab_equivalence_v1.json.
 
-    Schema: { "<lock_sha256>": { "<canonical_model_name>": "E"|"N"|"D", "evidence": "<audit path>" } }
+    Schema:
+      {
+        "<lock_sha256>": { "<canonical_model_name>": "E"|"N"|"D", "evidence": "<audit path>" },
+        "<lock_sha256>|A100": { "<canonical_model_name>": "E"|"N"|"R"|"D", "evidence": "<audit path>" }
+      }
     Model keys MUST be alpha_model_roster canonical names (e.g., "LightGBM", "ExtraTrees_MKT9",
     "LightGBM_NOETF"), never lowercase slot aliases.
     Fail-closed on unreadable, non-JSON, non-object, invalid metadata, or invalid grade values.
@@ -783,6 +845,10 @@ def load_colab_equivalence_table(path: Path | str | None = None) -> tuple[dict[s
     for lock_key, entry in parsed.items():
         if not isinstance(lock_key, str) or not lock_key.strip() or lock_key.strip() != lock_key:
             return None, "equivalence_table_lock_key_invalid"
+        if "|" in lock_key:
+            parts = lock_key.split("|")
+            if len(parts) != 2 or not parts[0].strip() or parts[0].strip() != parts[0] or parts[1] not in EQUIVALENCE_VALID_GPU_TYPES:
+                return None, "equivalence_table_lock_key_invalid"
         if not isinstance(entry, dict):
             return None, f"equivalence_table_entry_invalid:{lock_key}"
         for key, val in entry.items():
@@ -807,6 +873,8 @@ def _read_cohort_producer_artifacts(bucket, manifest_path: str) -> dict[str, Any
         "execution_receipt_sha256": None,
         "execution_receipt_error": None,
         "dispatch_producer": None,
+        "dispatch_full_fit_gpu_type": None,
+        "dispatch_full_fit_lock_sha256": None,
         "dispatch_error": None,
     }
     receipt_blob = bucket.blob(receipt_path)
@@ -837,7 +905,133 @@ def _read_cohort_producer_artifacts(bucket, manifest_path: str) -> dict[str, Any
                     out["dispatch_error"] = err
                 else:
                     out["dispatch_producer"] = producer
+                if "full_fit_gpu_type" in dispatch and dispatch["full_fit_gpu_type"] is not None:
+                    out["dispatch_full_fit_gpu_type"] = dispatch["full_fit_gpu_type"]
+                if "full_fit_lock_sha256" in dispatch and dispatch["full_fit_lock_sha256"] is not None:
+                    out["dispatch_full_fit_lock_sha256"] = dispatch["full_fit_lock_sha256"]
     return out
+
+
+def verify_full_fit_execution_receipt_before_seal(
+    *,
+    bucket,
+    cohort_id: str,
+    knowledge_cutoff_date: str,
+    run_id: str,
+    expected_gpu_type: str = "A100",
+    expected_lock_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Re-verify full-fit execution receipt's actual GPU type & lock before sealing bundle.json (Card #996 §4)."""
+    receipt_path = full_fit_execution_receipt_path(cohort_id, knowledge_cutoff_date, run_id)
+    blob = bucket.blob(receipt_path)
+    if not blob.exists():
+        return {
+            "allowed": False,
+            "reason": MIXED_GPU_BLOCKED_REASON,
+            "detail": "full_fit_execution_receipt_missing",
+            "receipt_path": receipt_path,
+            "expected_gpu_type": expected_gpu_type,
+            "actual_gpu_type": None,
+            "expected_lock_sha256": expected_lock_sha256,
+            "actual_lock_sha256": None,
+        }
+    try:
+        receipt, receipt_sha = _read(blob)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return {
+            "allowed": False,
+            "reason": MIXED_GPU_BLOCKED_REASON,
+            "detail": "full_fit_execution_receipt_invalid_json",
+            "receipt_path": receipt_path,
+            "expected_gpu_type": expected_gpu_type,
+            "actual_gpu_type": None,
+            "expected_lock_sha256": expected_lock_sha256,
+            "actual_lock_sha256": None,
+        }
+    if not isinstance(receipt, dict):
+        return {
+            "allowed": False,
+            "reason": MIXED_GPU_BLOCKED_REASON,
+            "detail": "full_fit_execution_receipt_not_an_object",
+            "receipt_path": receipt_path,
+            "expected_gpu_type": expected_gpu_type,
+            "actual_gpu_type": None,
+            "expected_lock_sha256": expected_lock_sha256,
+            "actual_lock_sha256": None,
+        }
+
+    ff_prod, ff_prod_err = _extract_named_producer(
+        receipt,
+        keys=("producer_runtime", "producer", "runtime"),
+        error_prefix="full_fit_execution_receipt",
+        required=True,
+    )
+    if ff_prod_err or ff_prod != "colab":
+        return {
+            "allowed": False,
+            "reason": MIXED_GPU_BLOCKED_REASON,
+            "detail": ff_prod_err or f"full_fit_execution_receipt_producer_not_colab:{ff_prod}",
+            "receipt_path": receipt_path,
+            "receipt_sha256": receipt_sha,
+            "expected_gpu_type": expected_gpu_type,
+            "actual_gpu_type": receipt.get("gpu_type"),
+            "expected_lock_sha256": expected_lock_sha256,
+            "actual_lock_sha256": receipt.get("lock_sha256"),
+        }
+
+    actual_gpu, gpu_err = _extract_receipt_gpu_type(
+        receipt, default_if_missing=None if expected_gpu_type == "A100" else EQUIVALENCE_LEGACY_DEFAULT_GPU_TYPE
+    )
+    if gpu_err or actual_gpu != expected_gpu_type:
+        return {
+            "allowed": False,
+            "reason": MIXED_GPU_BLOCKED_REASON,
+            "detail": gpu_err or f"full_fit_actual_gpu_type_mismatch:expected={expected_gpu_type}:actual={actual_gpu}",
+            "receipt_path": receipt_path,
+            "receipt_sha256": receipt_sha,
+            "expected_gpu_type": expected_gpu_type,
+            "actual_gpu_type": actual_gpu,
+            "expected_lock_sha256": expected_lock_sha256,
+            "actual_lock_sha256": receipt.get("lock_sha256"),
+        }
+
+    actual_lock, lock_err = _extract_receipt_lock_sha256(receipt)
+    if lock_err:
+        return {
+            "allowed": False,
+            "reason": MIXED_GPU_BLOCKED_REASON,
+            "detail": f"full_fit_{lock_err}",
+            "receipt_path": receipt_path,
+            "receipt_sha256": receipt_sha,
+            "expected_gpu_type": expected_gpu_type,
+            "actual_gpu_type": actual_gpu,
+            "expected_lock_sha256": expected_lock_sha256,
+            "actual_lock_sha256": actual_lock,
+        }
+    if expected_lock_sha256 is not None and actual_lock != expected_lock_sha256:
+        return {
+            "allowed": False,
+            "reason": MIXED_GPU_BLOCKED_REASON,
+            "detail": "full_fit_lock_sha256_mismatch",
+            "receipt_path": receipt_path,
+            "receipt_sha256": receipt_sha,
+            "expected_gpu_type": expected_gpu_type,
+            "actual_gpu_type": actual_gpu,
+            "expected_lock_sha256": expected_lock_sha256,
+            "actual_lock_sha256": actual_lock,
+        }
+
+    return {
+        "allowed": True,
+        "reason": None,
+        "detail": None,
+        "receipt_path": receipt_path,
+        "receipt_sha256": receipt_sha,
+        "expected_gpu_type": expected_gpu_type,
+        "actual_gpu_type": actual_gpu,
+        "expected_lock_sha256": expected_lock_sha256,
+        "actual_lock_sha256": actual_lock,
+    }
 
 
 def evaluate_cross_env_full_fit_guard(
@@ -852,32 +1046,51 @@ def evaluate_cross_env_full_fit_guard(
     manifest: dict[str, Any] | None = None,
     oof_producer: str | None = None,
     full_fit_producer: str | None = None,
+    full_fit_gpu_type: str | None = None,
+    full_fit_lock_sha256: str | None = None,
     equivalence_table_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed Colab / cross-env equivalence guard before dispatching full-fit (board#700 / Wei D6).
+    """Fail-closed Colab / cross-env / same-GPU equivalence guard before dispatching full-fit (board#700 / Wei D6 / Card #996 §4).
 
     Triggered whenever:
     - cohort execution_receipt (or dispatch/manifest/arg) indicates Colab / non-Modal OOF producer, OR
     - full_fit_producer differs from oof_producer (cross-env mismatch in either direction).
 
-    Legacy Modal cohorts (no execution_receipt and both producers Modal) pass through untouched.
+    Card #996 §4 A100 & Grade R rules:
+    - Legacy receipts without `gpu_type` default to `'L4'` and look up `<lock_sha256>`.
+    - A100 receipts look up `<lock_sha256>|A100` (never falls back to L4 row).
+    - Grade `R` is allowed ONLY when ALL hold:
+      1. OOF is Colab with `gpu_type="A100"`.
+      2. Full-fit is Colab with `full_fit_gpu_type="A100"`.
+      3. `full_fit_lock_sha256` equals OOF `lock_sha256`.
+      4. Model is NOT a tree model.
+    - Full-fit on Modal with any Grade `R` model, or mixed Colab GPUs (e.g. L4 OOF + A100 full-fit),
+      or mismatched locks -> blocked with `r33_mixed_gpu_full_fit_blocked`.
+    - Legacy Modal cohorts (no execution_receipt and both producers Modal) pass through untouched.
     """
-    def _blocked(detail: str, *, oof_prod=None, ff_prod=None, lock_sha256=None,
+    def _blocked(detail: str, *, reason: str = CROSS_ENV_BLOCKED_REASON, oof_prod=None, ff_prod=None,
+                 lock_sha256=None, oof_gpu=None, ff_gpu=None, ff_lock=None, table_key=None,
                  blocked_models=None, grades=None, evidence=None, triggers=None) -> dict[str, Any]:
         return {
             "triggered": True,
             "allowed": False,
-            "reason": CROSS_ENV_BLOCKED_REASON,
+            "reason": reason,
             "detail": detail,
             "triggers": list(triggers or ()),
             "oof_producer": oof_prod,
             "full_fit_producer": ff_prod,
+            "oof_gpu_type": oof_gpu,
+            "full_fit_gpu_type": ff_gpu,
             "lock_sha256": lock_sha256,
+            "full_fit_lock_sha256": ff_lock,
+            "table_key": table_key,
             "execution_receipt_path": execution_receipt_path,
             "execution_receipt_sha256": execution_receipt_sha256,
             "blocked_models": dict(blocked_models or {}),
             "grades": dict(grades or {}),
             "evidence": evidence,
+            "has_rank_similar_models": any(g == EQUIVALENCE_RANK_SIMILAR_GRADE for g in (grades or {}).values()),
+            "requires_full_fit_a100_seal_check": False,
         }
 
     if execution_receipt_error:
@@ -944,36 +1157,99 @@ def evaluate_cross_env_full_fit_guard(
             "triggers": [],
             "oof_producer": eff_oof_prod,
             "full_fit_producer": ff_prod,
+            "oof_gpu_type": None,
+            "full_fit_gpu_type": None,
             "lock_sha256": None,
+            "full_fit_lock_sha256": None,
+            "table_key": None,
             "execution_receipt_path": execution_receipt_path if execution_receipt is not None else None,
             "execution_receipt_sha256": execution_receipt_sha256,
             "blocked_models": {},
             "grades": {},
             "evidence": None,
+            "has_rank_similar_models": False,
+            "requires_full_fit_a100_seal_check": False,
         }
 
     lock_sha256, lock_err = _extract_receipt_lock_sha256(execution_receipt)
     if lock_err:
         return _blocked(lock_err, oof_prod=eff_oof_prod, ff_prod=ff_prod, triggers=triggers)
 
+    oof_gpu, oof_gpu_err = _extract_receipt_gpu_type(
+        execution_receipt, default_if_missing=EQUIVALENCE_LEGACY_DEFAULT_GPU_TYPE
+    )
+    if oof_gpu_err or oof_gpu is None:
+        return _blocked(
+            oof_gpu_err or "execution_receipt_gpu_type_invalid",
+            oof_prod=eff_oof_prod, ff_prod=ff_prod, lock_sha256=lock_sha256, triggers=triggers,
+        )
+
+    ff_gpu: str | None = None
+    if full_fit_gpu_type is not None:
+        if not isinstance(full_fit_gpu_type, str) or full_fit_gpu_type not in EQUIVALENCE_VALID_GPU_TYPES:
+            return _blocked(
+                "full_fit_gpu_type_invalid",
+                reason=MIXED_GPU_BLOCKED_REASON,
+                oof_prod=eff_oof_prod, ff_prod=ff_prod, lock_sha256=lock_sha256,
+                oof_gpu=oof_gpu, ff_gpu=full_fit_gpu_type, triggers=triggers,
+            )
+        ff_gpu = full_fit_gpu_type
+
+    ff_lock: str | None = None
+    if full_fit_lock_sha256 is not None:
+        if (
+            not isinstance(full_fit_lock_sha256, str)
+            or not full_fit_lock_sha256.strip()
+            or full_fit_lock_sha256.strip() != full_fit_lock_sha256
+        ):
+            return _blocked(
+                "full_fit_lock_sha256_invalid",
+                reason=MIXED_GPU_BLOCKED_REASON,
+                oof_prod=eff_oof_prod, ff_prod=ff_prod, lock_sha256=lock_sha256,
+                oof_gpu=oof_gpu, ff_gpu=ff_gpu, ff_lock=full_fit_lock_sha256, triggers=triggers,
+            )
+        ff_lock = full_fit_lock_sha256
+
+    # Card #996 §4 / Test 3: Block mixed GPU types across Colab OOF & Colab full-fit (e.g. L4 OOF + A100 full-fit)
+    # and block explicit lock_sha256 mismatch between OOF and full-fit.
+    if eff_oof_prod == "colab" and ff_prod == "colab" and ff_gpu is not None and ff_gpu != oof_gpu:
+        return _blocked(
+            f"mixed_gpu_type:{oof_gpu}->{ff_gpu}",
+            reason=MIXED_GPU_BLOCKED_REASON,
+            oof_prod=eff_oof_prod, ff_prod=ff_prod, lock_sha256=lock_sha256,
+            oof_gpu=oof_gpu, ff_gpu=ff_gpu, ff_lock=ff_lock, triggers=triggers,
+        )
+    if ff_lock is not None and ff_lock != lock_sha256:
+        return _blocked(
+            "full_fit_lock_sha256_mismatch",
+            reason=MIXED_GPU_BLOCKED_REASON,
+            oof_prod=eff_oof_prod, ff_prod=ff_prod, lock_sha256=lock_sha256,
+            oof_gpu=oof_gpu, ff_gpu=ff_gpu, ff_lock=ff_lock, triggers=triggers,
+        )
+
     table, table_err = load_colab_equivalence_table(equivalence_table_path)
     if table_err or table is None:
         return _blocked(table_err or "equivalence_table_unreadable", oof_prod=eff_oof_prod, ff_prod=ff_prod,
-                        lock_sha256=lock_sha256, triggers=triggers)
+                        lock_sha256=lock_sha256, oof_gpu=oof_gpu, ff_gpu=ff_gpu, ff_lock=ff_lock, triggers=triggers)
 
-    entry = table.get(lock_sha256)
+    table_key = equivalence_table_key(lock_sha256, oof_gpu)
+    entry = table.get(table_key)
     if entry is None:
         return _blocked("lock_sha256_not_in_table", oof_prod=eff_oof_prod, ff_prod=ff_prod,
-                        lock_sha256=lock_sha256, triggers=triggers)
+                        lock_sha256=lock_sha256, oof_gpu=oof_gpu, ff_gpu=ff_gpu, ff_lock=ff_lock,
+                        table_key=table_key, triggers=triggers)
 
     evidence = entry.get("evidence")
     roster_items = list(roster or ())
     if not roster_items:
         return _blocked("empty_roster", oof_prod=eff_oof_prod, ff_prod=ff_prod,
-                        lock_sha256=lock_sha256, evidence=evidence, triggers=triggers)
+                        lock_sha256=lock_sha256, oof_gpu=oof_gpu, ff_gpu=ff_gpu, ff_lock=ff_lock,
+                        table_key=table_key, evidence=evidence, triggers=triggers)
 
     blocked_models: dict[str, str] = {}
     grades: dict[str, str] = {}
+    mixed_gpu_r_violation = False
+    r_block_detail: str | None = None
     for model in roster_items:
         if not isinstance(model, str) or not model or model in EQUIVALENCE_METADATA_KEYS:
             blocked_models[str(model)] = "invalid_model_name"
@@ -981,16 +1257,42 @@ def evaluate_cross_env_full_fit_guard(
         grade = entry.get(model)
         if grade is None:
             blocked_models[model] = "missing_from_table"
-        else:
-            grades[model] = grade
-            if grade not in EQUIVALENCE_ALLOWED_GRADES:
-                blocked_models[model] = f"grade_{grade}"
+            continue
+        grades[model] = grade
+        if grade in EQUIVALENCE_ALLOWED_GRADES:
+            continue
+        if grade == EQUIVALENCE_RANK_SIMILAR_GRADE:
+            if _is_tree_roster_model(model):
+                blocked_models[model] = "tree_model_grade_R_disallowed"
+                continue
+            r_fail: str | None = None
+            if eff_oof_prod != "colab" or oof_gpu != "A100":
+                r_fail = "grade_R_requires_colab_a100_oof"
+            elif ff_prod != "colab":
+                r_fail = "grade_R_blocked_for_modal_full_fit"
+            elif ff_gpu != "A100":
+                r_fail = "grade_R_requires_colab_a100_full_fit"
+            elif ff_lock is None or ff_lock != lock_sha256:
+                r_fail = "grade_R_requires_matching_full_fit_lock_sha256"
+            if r_fail is not None:
+                mixed_gpu_r_violation = True
+                if r_block_detail is None:
+                    r_block_detail = r_fail
+                blocked_models[model] = r_fail
+            continue
+        blocked_models[model] = f"grade_{grade}"
 
     if blocked_models:
-        return _blocked("models_not_equivalent", oof_prod=eff_oof_prod, ff_prod=ff_prod,
-                        lock_sha256=lock_sha256, blocked_models=blocked_models, grades=grades,
+        eff_reason = MIXED_GPU_BLOCKED_REASON if mixed_gpu_r_violation else CROSS_ENV_BLOCKED_REASON
+        eff_detail = r_block_detail if (mixed_gpu_r_violation and r_block_detail) else "models_not_equivalent"
+        return _blocked(eff_detail, reason=eff_reason, oof_prod=eff_oof_prod, ff_prod=ff_prod,
+                        lock_sha256=lock_sha256, oof_gpu=oof_gpu, ff_gpu=ff_gpu, ff_lock=ff_lock,
+                        table_key=table_key, blocked_models=blocked_models, grades=grades,
                         evidence=evidence, triggers=triggers)
 
+    has_r = any(g == EQUIVALENCE_RANK_SIMILAR_GRADE for g in grades.values())
+    # Modal full-fit has no Colab receipt; only E/N models get this far on that path.
+    requires_a100_seal = bool(ff_prod == "colab" and (oof_gpu == "A100" or ff_gpu == "A100" or has_r))
     return {
         "triggered": True,
         "allowed": True,
@@ -999,12 +1301,18 @@ def evaluate_cross_env_full_fit_guard(
         "triggers": triggers,
         "oof_producer": eff_oof_prod,
         "full_fit_producer": ff_prod,
+        "oof_gpu_type": oof_gpu,
+        "full_fit_gpu_type": ff_gpu,
         "lock_sha256": lock_sha256,
+        "full_fit_lock_sha256": ff_lock,
+        "table_key": table_key,
         "execution_receipt_path": execution_receipt_path,
         "execution_receipt_sha256": execution_receipt_sha256,
         "blocked_models": {},
         "grades": grades,
         "evidence": evidence,
+        "has_rank_similar_models": has_r,
+        "requires_full_fit_a100_seal_check": requires_a100_seal,
     }
 
 
@@ -1034,6 +1342,36 @@ def _send_incumbent_health_alert(context: str, message: str) -> bool:
     return sent
 
 
+def declared_fold_dates(manifest: dict, prices=None) -> dict[str, list[str]]:
+    """Declared test session dates per fold from cohort manifest windows + sealed price capture.
+
+    - If a window carries an explicit non-empty `test_dates` list, those ISO dates are used directly.
+    - Otherwise, each window's `test_range = [test_start, test_end]` is intersected with the sealed
+      price capture's trading calendar (`prices["date"]`).
+    """
+    from services.r33_roster_selection import _iso
+
+    cal_dates: list[str] = []
+    if prices is not None and hasattr(prices, "columns") and "date" in prices.columns and prices.height > 0:
+        cal_dates = sorted({str(d)[:10] for d in prices["date"].to_list() if str(d or "").strip()})
+
+    out: dict[str, list[str]] = {}
+    for window in manifest.get("windows") or []:
+        fold_id = f"w{window['window_id']}"
+        explicit = window.get("test_dates")
+        if isinstance(explicit, (list, tuple)) and explicit:
+            out[fold_id] = sorted({str(d)[:10] for d in explicit if str(d or "").strip()})
+            continue
+        test_range = window.get("test_range") or []
+        if len(test_range) == 2:
+            t_start, t_end = str(test_range[0])[:10], str(test_range[1])[:10]
+            if _iso(t_start) and _iso(t_end):
+                out[fold_id] = [d for d in cal_dates if t_start <= d <= t_end]
+                continue
+        out[fold_id] = []
+    return out
+
+
 def _materialize_incumbent_health(
     *,
     bucket,
@@ -1057,16 +1395,29 @@ def _materialize_incumbent_health(
     """
     from services import r33_roster_selection
 
+    serving = selection.get("serving_at_selection")
+    serving_models = serving.get("model_order") if isinstance(serving, dict) else None
+    receipt_comp_failures = r33_roster_selection.incumbent_completeness_failures_from_selection(
+        selection, serving_models
+    )
     health_blob = bucket.blob(prefix + "/incumbent_health.json")
     try:
         if health_blob.exists():
             health, health_checksum = _read(health_blob)
+            comp_failures = list(health.get("completeness_failures") or receipt_comp_failures)
+            if comp_failures:
+                logger.warning(
+                    "[r33_incumbent_health] incumbent completeness failed cohort=%s (cached): %s",
+                    cohort_id,
+                    [(c.get("model_name"), c.get("reason")) for c in comp_failures],
+                )
             return {
                 "path": health_blob.name,
                 "checksum": health_checksum,
                 "status": health.get("status"),
                 "incumbent_healthy": health.get("incumbent_healthy"),
                 "reason": health.get("reason"),
+                "completeness_failures": comp_failures,
                 "alert_triggered": bool(health.get("alert_triggered")),
                 "alert_sent": bool(health.get("alert_sent")),
                 "report_only": True,
@@ -1080,13 +1431,12 @@ def _materialize_incumbent_health(
             "status": "unavailable",
             "incumbent_healthy": None,
             "reason": f"read_failed:{type(exc).__name__}:{str(exc)[:200]}",
+            "completeness_failures": receipt_comp_failures,
             "alert_triggered": False,
             "alert_sent": False,
             "report_only": True,
         }
 
-    serving = selection.get("serving_at_selection")
-    serving_models = serving.get("model_order") if isinstance(serving, dict) else None
     if not isinstance(serving_models, list) or not serving_models:
         health = r33_roster_selection.unavailable_incumbent_health(
             reason="serving_roster_missing",
@@ -1097,6 +1447,7 @@ def _materialize_incumbent_health(
             selection_receipt_checksum=selection_checksum,
             selection_status=selection.get("status"),
             new_models=selection.get("selected"),
+            completeness_failures=receipt_comp_failures,
         )
     else:
         try:
@@ -1120,7 +1471,15 @@ def _materialize_incumbent_health(
                 selection_receipt_checksum=selection_checksum,
                 max_seconds=INCUMBENT_HEALTH_MAX_SECONDS,
                 monotonic_fn=INCUMBENT_HEALTH_MONOTONIC_FN,
+                expected_fold_dates=data.get("expected_fold_dates"),
             )
+            comp_failures = list(health.get("completeness_failures") or ())
+            if comp_failures:
+                logger.warning(
+                    "[r33_incumbent_health] incumbent completeness failed cohort=%s: %s",
+                    cohort_id,
+                    [(c.get("model_name"), c.get("reason")) for c in comp_failures],
+                )
             if health.get("status") == "new_blocked_incumbent_failing":
                 alert_fn = INCUMBENT_HEALTH_ALERT_FN or _send_incumbent_health_alert
                 msg = (
@@ -1156,6 +1515,7 @@ def _materialize_incumbent_health(
                 incumbent_models=serving_models,
                 new_models=selection.get("selected"),
                 elapsed_seconds=exc.elapsed_seconds,
+                completeness_failures=receipt_comp_failures,
             )
             return {
                 "path": health_blob.name,
@@ -1165,6 +1525,7 @@ def _materialize_incumbent_health(
                 "incumbent_healthy": None,
                 "reason": health.get("reason"),
                 "elapsed_seconds": health.get("elapsed_seconds"),
+                "completeness_failures": list(health.get("completeness_failures") or ()),
                 "alert_triggered": False,
                 "alert_sent": False,
                 "report_only": True,
@@ -1187,6 +1548,7 @@ def _materialize_incumbent_health(
                 selection_status=selection.get("status"),
                 incumbent_models=serving_models,
                 new_models=selection.get("selected"),
+                completeness_failures=receipt_comp_failures,
             )
             return {
                 "path": health_blob.name,
@@ -1195,6 +1557,7 @@ def _materialize_incumbent_health(
                 "status": health.get("status"),
                 "incumbent_healthy": None,
                 "reason": health.get("reason"),
+                "completeness_failures": list(health.get("completeness_failures") or ()),
                 "alert_triggered": False,
                 "alert_sent": False,
                 "report_only": True,
@@ -1211,6 +1574,7 @@ def _materialize_incumbent_health(
             "status": "unavailable",
             "incumbent_healthy": None,
             "reason": f"write_failed:{type(exc).__name__}:{str(exc)[:200]}",
+            "completeness_failures": list(health.get("completeness_failures") or receipt_comp_failures),
             "alert_triggered": bool(health.get("alert_triggered")),
             "alert_sent": bool(health.get("alert_sent")),
             "report_only": True,
@@ -1222,6 +1586,7 @@ def _materialize_incumbent_health(
         "status": health.get("status"),
         "incumbent_healthy": health.get("incumbent_healthy"),
         "reason": health.get("reason"),
+        "completeness_failures": list(health.get("completeness_failures") or ()),
         "alert_triggered": bool(health.get("alert_triggered")),
         "alert_sent": bool(health.get("alert_sent")),
         "report_only": True,
@@ -1233,6 +1598,8 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                                     ops_query=None, learning_client=None,
                                     oof_producer: str | None = None,
                                     full_fit_producer: str | None = None,
+                                    full_fit_gpu_type: str | None = None,
+                                    full_fit_lock_sha256: str | None = None,
                                     equivalence_table_path: Path | str | None = None) -> dict:
     base = {"materialization_owner": OWNER, "cadence": cadence, "cohort_id": cohort_id,
             "knowledge_cutoff_date": as_of, "calendar": calendar or {}, "promoted": False,
@@ -1262,20 +1629,37 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         if "oof" not in loaded:
             manifest = state["manifest"]
             dates = sorted({row["prediction_date"] for row in predictions()})
-            prices, price_receipt = load_raw_open_close(bucket, manifest["sequence_gcs_prefix"], start=dates[0])
+            window_starts = [
+                str((w.get("test_range") or [None])[0])[:10]
+                for w in (manifest.get("windows") or [])
+                if (w.get("test_range") or [None])[0]
+            ]
+            window_ends = [
+                str((w.get("test_range") or [None, None])[1])[:10]
+                for w in (manifest.get("windows") or [])
+                if len(w.get("test_range") or ()) >= 2 and (w.get("test_range") or [None, None])[1]
+            ]
+            start_candidates = [d for d in [*window_starts, *dates[:1]] if r33_roster_selection._iso(d)]
+            end_candidates = [d for d in [*window_ends, *dates[-1:]] if r33_roster_selection._iso(d)]
+            price_start = min(start_candidates) if start_candidates else dates[0]
+            pool_start = price_start
+            pool_end = max(end_candidates) if end_candidates else dates[-1]
+            prices, price_receipt = load_raw_open_close(bucket, manifest["sequence_gcs_prefix"], start=price_start)
             if ops_query is None:
                 from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
                 query = client_proxy_for_domain(D1DataDomain.OPS).query
             else:
                 query = ops_query
-            pool, pool_receipt = r33_calibration_job.load_l2_pool(query, start=dates[0], end=dates[-1])
+            pool, pool_receipt = r33_calibration_job.load_l2_pool(query, start=pool_start, end=pool_end)
             family = oof_frame(predictions(), r33_oof_checks.entry_limit_up_rows(prices))
             # Every candidate's OOF: the families' and the challengers' (GCS-only, checksum-verified).
             oof, challenger_attest, challenger_rows = r33_roster_selection.candidate_oof(
                 manifest, bucket=bucket, family=family)
             attestations = {**r33_roster_selection.family_attestations(manifest, bucket), **challenger_attest}
+            expected_fold_dates = declared_fold_dates(manifest, prices)
             loaded.update(challenger_rows=challenger_rows, pool=pool, pool_receipt=pool_receipt,
-                          price_receipt=price_receipt, attestations=attestations, oof=oof)
+                          price_receipt=price_receipt, attestations=attestations, oof=oof,
+                          expected_fold_dates=expected_fold_dates)
         return loaded
 
     def _phase1_prepare_and_read_selection() -> dict | None:
@@ -1373,15 +1757,25 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                 )
             excluded_set = set(excluded)
             effective_candidates = tuple(m for m in all_candidates if m not in excluded_set)
-            receipt = r33_roster_selection.select_roster(
-                oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
-                # The cohort's own families (its model_set) and the allow-listed challengers,
-                # minus any comparator-only incumbents excluded via R33_SELECTION_EXCLUDED.
-                candidates=effective_candidates, round_trip_cost=gate_cost["round_trip_cost"],
-                seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
-                serving=serving,
-                block_precheck=_effective_block_precheck_refusals(precheck["results"]),
-                selection_excluded=excluded)
+            try:
+                receipt = r33_roster_selection.select_roster(
+                    oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
+                    # The cohort's own families (its model_set) and the allow-listed challengers,
+                    # minus any comparator-only incumbents excluded via R33_SELECTION_EXCLUDED.
+                    candidates=effective_candidates, round_trip_cost=gate_cost["round_trip_cost"],
+                    seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
+                    serving=serving,
+                    block_precheck=_effective_block_precheck_refusals(precheck["results"]),
+                    selection_excluded=excluded,
+                    expected_fold_dates=data.get("expected_fold_dates"))
+            except r33_roster_selection.CohortDatesIncompleteError as exc:
+                logger.error("[r33_monthly_lifecycle] cohort=%s %s", cohort_id, exc)
+                return {**base, "status": "failed", "reason": exc.reason,
+                        "missing_declared_dates": exc.missing_by_fold,
+                        "empty_declared_folds": exc.empty_folds,
+                        "missing_declared_dates_detail": str(exc),
+                        "full_fit_dispatch": {"status": "not_dispatched", "reason": exc.reason},
+                        "training_dispatched": False}
             receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
                            manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
                            inputs=r33_roster_selection.receipt_inputs(
@@ -1557,6 +1951,19 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                     "training_dispatched": False}
 
         producer_artifacts = _read_cohort_producer_artifacts(bucket, manifest_path)
+        eff_full_fit_gpu = (
+            full_fit_gpu_type
+            if full_fit_gpu_type is not None
+            else producer_artifacts.get("dispatch_full_fit_gpu_type")
+        )
+        eff_full_fit_lock = (
+            full_fit_lock_sha256
+            if full_fit_lock_sha256 is not None
+            else producer_artifacts.get("dispatch_full_fit_lock_sha256")
+        )
+        if eff_full_fit_lock is None and eff_full_fit_gpu == "A100":
+            # Bind the full-fit to the OOF lock; the actual lock is re-checked before sealing.
+            eff_full_fit_lock, _ = _extract_receipt_lock_sha256(producer_artifacts["execution_receipt"])
         guard = evaluate_cross_env_full_fit_guard(
             roster=roster,
             execution_receipt=producer_artifacts["execution_receipt"],
@@ -1568,12 +1975,15 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             manifest=manifest,
             oof_producer=oof_producer,
             full_fit_producer=full_fit_producer,
+            full_fit_gpu_type=eff_full_fit_gpu,
+            full_fit_lock_sha256=eff_full_fit_lock,
             equivalence_table_path=equivalence_table_path,
         )
         if not guard["allowed"]:
-            return {**base, "status": "failed", "reason": CROSS_ENV_BLOCKED_REASON, "r33_oof_checks": checks,
+            block_reason = str(guard.get("reason") or CROSS_ENV_BLOCKED_REASON)
+            return {**base, "status": "failed", "reason": block_reason, "r33_oof_checks": checks,
                     "cross_env_guard": guard,
-                    "full_fit_dispatch": {"status": "not_dispatched", "reason": CROSS_ENV_BLOCKED_REASON},
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": block_reason},
                     "training_dispatched": False}
         if guard["triggered"]:
             base["cross_env_guard"] = guard
@@ -1587,6 +1997,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             checks_checksum=checks_checksum,
             signal_date_max=signal_date_max,
             full_fit_producer=guard["full_fit_producer"],
+            cross_env_guard=guard,
             selection_stamp=r33_roster_selection.selection_stamp(
                 cohort_id=cohort_id, manifest_checksum=manifest["manifest_checksum"], receipt_checksum=selection_checksum),
         )
@@ -1642,6 +2053,51 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             return {**base, "status": "failed", "reason": "r33_full_fit_pit_metadata_missing", "r33_oof_checks": checks,
                     "full_fit_dispatch": {**summary, "pit_metadata_missing": unbound}}
 
+        # Card #996 §4: Before sealing bundle.json for an A100 / Grade-R run, re-verify full-fit's
+        # actual executed GPU type == "A100" and matching lock_sha256 from full-fit execution_receipt.json.
+        guard = state.get("cross_env_guard") or {}
+        if guard.get("requires_full_fit_a100_seal_check"):
+            ff_cutoff = str(full_fit.get("knowledge_cutoff_date") or as_of)[:10]
+            ff_run_id = str(registry.get("training_run_id") or full_fit.get("run_id") or "").strip()
+            seal_check = verify_full_fit_execution_receipt_before_seal(
+                bucket=bucket,
+                cohort_id=cohort_id,
+                knowledge_cutoff_date=ff_cutoff,
+                run_id=ff_run_id,
+                expected_gpu_type="A100",
+                expected_lock_sha256=guard.get("lock_sha256"),
+            )
+            if not seal_check["allowed"]:
+                return {
+                    **base,
+                    "status": "failed",
+                    "reason": MIXED_GPU_BLOCKED_REASON,
+                    "r33_oof_checks": checks,
+                    "full_fit_dispatch": summary,
+                    "full_fit_gpu_verification": seal_check,
+                }
+            base["full_fit_gpu_verification"] = seal_check
+        elif guard.get("full_fit_producer") == "colab" and guard.get("oof_gpu_type") == "L4":
+            ff_cutoff = str(full_fit.get("knowledge_cutoff_date") or as_of)[:10]
+            ff_run_id = str(registry.get("training_run_id") or full_fit.get("run_id") or "").strip()
+            ff_blob = bucket.blob(full_fit_execution_receipt_path(cohort_id, ff_cutoff, ff_run_id)) if ff_run_id else None
+            if ff_blob is not None and ff_blob.exists():
+                ff_receipt, _ = _read(ff_blob)
+                ff_actual_gpu, ff_gpu_err = _extract_receipt_gpu_type(ff_receipt)
+                if ff_gpu_err or ff_actual_gpu != "L4":
+                    return {
+                        **base,
+                        "status": "failed",
+                        "reason": MIXED_GPU_BLOCKED_REASON,
+                        "r33_oof_checks": checks,
+                        "full_fit_dispatch": summary,
+                        "full_fit_gpu_verification": {
+                            "allowed": False,
+                            "reason": MIXED_GPU_BLOCKED_REASON,
+                            "detail": ff_gpu_err or f"full_fit_actual_gpu_type_mismatch:expected=L4:actual={ff_actual_gpu}",
+                        },
+                    }
+
         bundle_blob = bucket.blob(prefix + "/bundle.json")
         if bundle_blob.exists():
             bundle, bundle_checksum = _read(bundle_blob)
@@ -1677,3 +2133,20 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                                          "artifact_ids": [item["artifact_id"] for item in bundle["artifacts"].values()]}}
 
     return await asyncio.to_thread(_phase3_finalize_bundle)
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+R33_SELECTION_EVIDENCE_INSERT_PG_SQL = f"""
+INSERT INTO learning.{SELECTION_TABLE} (
+  cohort_id, manifest_checksum, knowledge_cutoff_date,
+  schema_version, status, selected_json, evidence_json, receipt_path, receipt_checksum
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (cohort_id) DO NOTHING
+""".strip()
+
+R33_SELECTION_EVIDENCE_READBACK_PG_SQL = f"""
+SELECT receipt_checksum, manifest_checksum, status, selected_json
+  FROM learning.{SELECTION_TABLE}
+ WHERE cohort_id = $1
+""".strip()

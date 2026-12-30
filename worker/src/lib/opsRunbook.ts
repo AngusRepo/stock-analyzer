@@ -203,3 +203,20 @@ export function buildOpsRunbook(): OpsRunbookReport {
     ],
   }
 }
+
+// Card #956 (P3 ops 956-b3 r2): Explicit legacy-D1-only exemption metadata (D1 runtime untouched).
+// `PRAGMA page_count` and `PRAGMA freelist_count` ONLY inspect the frozen legacy D1 database via
+// `optionalLegacyDatabase(env)` and return null once the legacy binding is removed. They MUST NOT
+// be translated to PG (`n_dead_tup / relpages` mixes tuple and page units and would false-alarm).
+export const OPS_RUNBOOK_LEGACY_D1_EXEMPT_SQL = {
+  readDatabasePageCount: {
+    statementKey: 'system_meta:read:56376e883ee0a16e',
+    status: 'legacy_d1_only_exempt',
+    reason: 'Frozen legacy D1 bloat probe via optionalLegacyDatabase(env); returns null once legacy binding is removed (no PG equivalent).',
+  },
+  readDatabaseFreelistCount: {
+    statementKey: 'system_meta:read:08ec8984e7e5f0b3',
+    status: 'legacy_d1_only_exempt',
+    reason: 'Frozen legacy D1 freelist probe via optionalLegacyDatabase(env); returns null once legacy binding is removed (no PG equivalent).',
+  },
+} as const

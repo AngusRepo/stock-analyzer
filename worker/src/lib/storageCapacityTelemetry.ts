@@ -264,3 +264,45 @@ export async function loadStorageCapacityRunway(
     }
   })
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native SQL constants (D1 runtime untouched).
+// Shared writers across batches on `ops.storage_capacity_daily`:
+//   - worker/src/lib/storageCapacityTelemetry.ts (956-ng): sole writer; single-row PK `(observed_date, domain, binding_name)` upsert.
+// Deterministic ORDER BY tie-breakers verified against SQLite EXPLAIN QUERY PLAN:
+//   - `loadBackfillBaselines`: `ORDER BY domain ASC` (matches SQLite GROUP BY sort order).
+//   - `loadCapacityRunwayHistory`: `ORDER BY observed_date ASC, observed_at ASC, domain ASC, binding_name ASC`
+//     (matches SQLite PK index scan `sqlite_autoindex_storage_capacity_daily_1` so caller `byDate.set()` last-row-wins is deterministic).
+export const STORAGE_CAPACITY_TELEMETRY_PG_SQL = {
+  loadBackfillBaselines: {
+    statementKey: 'ops:read:4d27c026df424b45',
+    pgSql: `SELECT domain, substr(MAX(updated_at), 1, 10) AS baseline_after
+  FROM ops.data_domain_backfill_cursors
+ GROUP BY domain
+ ORDER BY domain ASC`,
+  },
+  upsertStorageCapacityDaily: {
+    statementKey: 'ops:write:f6800edb28a74d1d',
+    pgSql: `INSERT INTO ops.storage_capacity_daily (
+  observed_date, domain, binding_name, used_bytes, max_bytes,
+  utilization_pct, status, measurement_source, observed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, 'd1_result_meta_size_after',
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (observed_date, domain, binding_name) DO UPDATE SET
+  used_bytes = EXCLUDED.used_bytes,
+  max_bytes = EXCLUDED.max_bytes,
+  utilization_pct = EXCLUDED.utilization_pct,
+  status = EXCLUDED.status,
+  measurement_source = EXCLUDED.measurement_source,
+  observed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  loadCapacityRunwayHistory: {
+    statementKey: 'ops:read:889fce90ad29343d',
+    pgSql: `SELECT binding_name, used_bytes, observed_date
+  FROM ops.storage_capacity_daily
+ WHERE observed_date >= substr(sv_compat.sqlite_datetime($1, '-45 days'), 1, 10)
+   AND substr(sv_compat.sqlite_datetime(observed_at, '+8 hours'), 1, 10) = observed_date
+ ORDER BY observed_date ASC, observed_at ASC, domain ASC, binding_name ASC`,
+  },
+} as const

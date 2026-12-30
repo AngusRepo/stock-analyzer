@@ -331,9 +331,16 @@ def load_from_locator(*, object_key, checksum, byte_count, snapshot_id, snapshot
 
 
 def load(query, manifest, store=None, *, materialize=True, prefixes=None):
+    from services.l4_opb_replay_timing import current_day_timing
+    timing = current_day_timing()
+    t_d1 = time.perf_counter() if timing is not None else 0.0
     if not available(query):
+        if timing is not None:
+            timing.read_snapshot_d1_s += time.perf_counter() - t_d1
         return None
     row = _row(query, manifest['snapshot_id'])
+    if timing is not None:
+        timing.read_snapshot_d1_s += time.perf_counter() - t_d1
     if row is None:
         return None
     if row['payload_checksum'] != manifest['payload_checksum']:
@@ -355,16 +362,37 @@ def load(query, manifest, store=None, *, materialize=True, prefixes=None):
                 with verified_file(store, row['object_key'], row['payload_checksum'], row['payload_bytes']) as path:
                     yield path
                 return
+            t_dl = time.perf_counter() if timing is not None else 0.0
             with _downloaded_file(store, row['object_key']) as path:
+                if timing is not None:
+                    timing.read_snapshot_gcs_s += time.perf_counter() - t_dl
+                    try:
+                        timing.snapshot_gz_bytes = os.path.getsize(path)
+                    except OSError:
+                        timing.snapshot_gz_bytes = int(row.get('payload_bytes') or 0)
                 # First acquisition parses and verifies one decompression pass.
                 # The file cache sees this path only AFTER complete validation.
+                t_parse = time.perf_counter() if timing is not None else 0.0
                 parsed.append(parse_file(path, prefixes=prefixes,
                     checksum=row['payload_checksum'], byte_count=row['payload_bytes']))
+                if timing is not None:
+                    timing.read_snapshot_parse_s += time.perf_counter() - t_parse
                 yield path
         with cached_verified_file(source_key, acquire) as path:
             if not materialize:
                 return True
-            return parsed[0] if parsed else parse_file(path, prefixes=prefixes)
+            if parsed:
+                return parsed[0]
+            t_parse = time.perf_counter() if timing is not None else 0.0
+            if timing is not None and timing.snapshot_gz_bytes == 0:
+                try:
+                    timing.snapshot_gz_bytes = os.path.getsize(path)
+                except OSError:
+                    timing.snapshot_gz_bytes = int(row.get('payload_bytes') or 0)
+            out = parse_file(path, prefixes=prefixes)
+            if timing is not None:
+                timing.read_snapshot_parse_s += time.perf_counter() - t_parse
+            return out
     # Never serialize giant complete histories merely to discover a cache miss.
     cacheable = (prefixes is not None or row['payload_bytes'] <= 16 * 1024 * 1024
                  or (manifest['snapshot_kind'] != 'allocation_context' and row['payload_bytes'] <= 128 * 1024 * 1024))
@@ -576,3 +604,96 @@ def remember_verified_projection(query, saved, fields):
     prefixes = frozenset({'schema_version','signal_date','snapshot_kind','source_run_id'} | {'content.'+k for k in fields})
     key = (query_cache_identity(query),json.dumps(manifest,sort_keys=True),json.dumps(row,sort_keys=True),True,tuple(sorted(prefixes)))
     scope.save(key,result)
+
+
+# ---- Cloud SQL PostgreSQL 16 PG-native SQL constants & locks (Card #954-ng, Phase 1 unwired) ----
+# Shared writers across batches:
+#   - `learning.paired_nav_frozen_parts_v1`, `learning.paired_nav_hot_releases_v1`,
+#     `learning.paired_nav_frozen_manifests_v1`, and `learning.paired_nav_orphan_archives_v1`:
+#       * ml-controller/services/paired_nav_cold.py::release_hot_copy (954-ng: hot release INSERT + hot parts DELETE, requires_lock=True)
+#       * ml-controller/services/paired_nav_journal.py::freeze_snapshot (954-ng: ALL 3 manifest INSERTs + hot parts INSERT)
+#       * ml-controller/services/paired_nav_orphan_archive.py::archive_orphan & release_orphan (954-b3: orphan archive INSERT + parts DELETE)
+#       * ml-controller/services/learning_write_outbox.py::_replay_allocation_context_projection (other batch: MUST acquire this same lock)
+#     ALL writers on this cross-table trigger family (including `RELEASE_HOT_COPY_INSERT_RELEASE_PG_SQL` on
+#     `paired_nav_hot_releases_v1`, which is checked by `t002_paired_nav_parts_retired_no_insert` on
+#     `paired_nav_frozen_parts_v1`) serialize per `snapshot_id` via canonical 64-bit advisory lock
+#     `learning:paired_nav_frozen_parts:<snapshot_id>` with `SET LOCAL lock_timeout = '5s'`, plus standalone
+#     `SELECT ... ORDER BY part_no ASC FOR UPDATE` row-lock before DELETE on `paired_nav_frozen_parts_v1`.
+#   - `learning.paired_nav_cold_objects_v1` & `learning.paired_nav_cold_views_v1`:
+#       * ml-controller/services/paired_nav_cold.py::write_cold_projection (954-ng, single_row PK + immutability triggers)
+#       * ml-controller/services/learning_write_outbox.py::_replay_allocation_context_projection (other batch, single_row)
+# Known D1 vs PG behavioral difference (intentionally stricter in PG):
+#   - SQLite `INSERT OR IGNORE` silently ignores `CHECK` constraint violations; PG `ON CONFLICT DO NOTHING` only suppresses
+#     uniqueness/exclusion conflicts and raises `CheckViolation` on invalid column values.
+# D1 SQL above remains 100% untouched.
+
+PAIRED_NAV_COLD_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+PAIRED_NAV_COLD_LOCK_FROZEN_PARTS_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_frozen_parts:' || $1::text, 0))"
+)
+RELEASE_HOT_COPY_LOCK_PARTS_FOR_UPDATE_PG_SQL = (
+    "SELECT snapshot_id, part_no FROM learning.paired_nav_frozen_parts_v1 "
+    "WHERE snapshot_id = $1 AND part_no IN (SELECT (elem)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS elem) "
+    "ORDER BY part_no ASC FOR UPDATE"
+)
+
+_COLD_OBJECT_PG_COLUMNS = (
+    "snapshot_id, payload_checksum, object_key, payload_bytes, original_part_count, "
+    "view_kind, view_checksum, view_part_count, verified_at, retain_until"
+)
+_FROZEN_MANIFEST_PG_COLUMNS = (
+    "snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum, "
+    "part_count, prospective, snapshot_kind, parent_snapshot_id"
+)
+
+COLD_AVAILABLE_PG_SQL = (
+    "SELECT tablename AS name FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename = $1"
+)
+COLD_OBJECT_ROW_PG_SQL = (
+    f"SELECT {_COLD_OBJECT_PG_COLUMNS} FROM learning.paired_nav_cold_objects_v1 WHERE snapshot_id = $1"
+)
+WRITE_COLD_VIEW_INSERT_PG_SQL = (
+    "INSERT INTO learning.paired_nav_cold_views_v1 (snapshot_id, part_no, payload_text) "
+    "VALUES ($1, $2, $3) ON CONFLICT (snapshot_id, part_no) DO NOTHING"
+)
+WRITE_COLD_VIEW_READBACK_PG_SQL = (
+    "SELECT part_no, payload_text FROM learning.paired_nav_cold_views_v1 "
+    "WHERE snapshot_id = $1 ORDER BY part_no ASC"
+)
+WRITE_COLD_OBJECT_INSERT_PG_SQL = (
+    f"INSERT INTO learning.paired_nav_cold_objects_v1 ({_COLD_OBJECT_PG_COLUMNS}) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (snapshot_id) DO NOTHING"
+)
+LEGACY_PIECES_PAGE_PG_SQL = (
+    "SELECT part_no, payload_text FROM learning.paired_nav_frozen_parts_v1 "
+    "WHERE snapshot_id = $1 AND part_no > $2 ORDER BY part_no ASC LIMIT 50"
+)
+MIGRATE_SNAPSHOT_MANIFEST_PG_SQL = (
+    f"SELECT {_FROZEN_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+RELEASE_HOT_COPY_MANIFEST_PG_SQL = (
+    f"SELECT {_FROZEN_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)
+RELEASE_HOT_COPY_EXISTING_RELEASE_PG_SQL = (
+    "SELECT snapshot_id FROM learning.paired_nav_hot_releases_v1 WHERE snapshot_id = $1"
+)
+RELEASE_HOT_COPY_INSERT_RELEASE_PG_SQL = (
+    "INSERT INTO learning.paired_nav_hot_releases_v1 (snapshot_id, payload_checksum, approval_id) "
+    "VALUES ($1, $2, $3) ON CONFLICT (snapshot_id) DO NOTHING"
+)
+RELEASE_HOT_COPY_SELECT_PARTS_PG_SQL = (
+    "SELECT part_no FROM learning.paired_nav_frozen_parts_v1 "
+    "WHERE snapshot_id = $1 ORDER BY part_no ASC LIMIT 250"
+)
+RELEASE_HOT_COPY_DELETE_PARTS_PG_SQL = (
+    "DELETE FROM learning.paired_nav_frozen_parts_v1 "
+    "WHERE snapshot_id = $1 AND part_no IN (SELECT (elem)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS elem)"
+)
+RELEASE_HOT_COPY_READBACK_PARTS_PG_SQL = (
+    "SELECT part_no FROM learning.paired_nav_frozen_parts_v1 "
+    "WHERE snapshot_id = $1 AND part_no <= $2 ORDER BY part_no ASC LIMIT 1"
+)
+REMEMBER_PROJECTION_MANIFEST_PG_SQL = (
+    f"SELECT {_FROZEN_MANIFEST_PG_COLUMNS} FROM learning.paired_nav_frozen_manifests_v1 WHERE snapshot_id = $1"
+)

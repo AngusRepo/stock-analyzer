@@ -44,3 +44,14 @@ export function isExactActiveForwardGuard(
     && guard.model_fingerprint === modelFingerprint
   )
 }
+
+// ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+export const EXPECTED_RETURN_FORWARD_GUARD_PG_SQL = `
+SELECT model_name, artifact_id, model_fingerprint, model_version, state,
+       evaluable_date_count, degraded_streak, recovery_streak,
+       last_prediction_date, evidence_json, updated_at
+  FROM learning.expected_return_forward_guard_state
+ WHERE model_name = 'allocator_ev_fusion'
+ LIMIT 1
+`.trim()

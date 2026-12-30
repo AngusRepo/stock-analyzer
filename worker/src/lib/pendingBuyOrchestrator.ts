@@ -349,18 +349,15 @@ async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string)
   }
 }
 
-async function collectCooldownSet(kv: KVNamespace, tradeDate: string, buyRecs: BuyRecommendationRow[]): Promise<{
-  cooldownSet: Set<string>
-  stopDayFrozen: boolean
-}> {
-  const { isOnCooldown, isStopDayFrozen } = await import('./postExit')
-  const stopDayFrozen = await isStopDayFrozen(kv, tradeDate)
+async function collectCooldownSet(env: Bindings, tradeDate: string, buyRecs: BuyRecommendationRow[]): Promise<Set<string>> {
+  const { checkSymbolCooldown, createEnvCooldownAlertHandler } = await import('./postExit')
+  const onAlert = createEnvCooldownAlertHandler(env, 'pending_buy_orchestrator', tradeDate)
   const cooldownSet = new Set<string>()
-  if (stopDayFrozen) return { cooldownSet, stopDayFrozen }
   for (const rec of buyRecs) {
-    if (await isOnCooldown(kv, rec.symbol)) cooldownSet.add(rec.symbol)
+    const check = await checkSymbolCooldown(env.KV, rec.symbol, { today: tradeDate, onAlert })
+    if (check.blocked) cooldownSet.add(rec.symbol)
   }
-  return { cooldownSet, stopDayFrozen }
+  return cooldownSet
 }
 
 function applyRecommendationProvenance(buyRecs: BuyRecommendationRow[]): void {
@@ -491,7 +488,36 @@ export async function checkCircuitBreakersForDomains(
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   console.log('[MorningSetup] Starting...')
-  const cfg = await getTradingConfig(env.KV)
+  const {
+    DomainRoutingConfigError,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    freezeFlowRouting,
+  } = await import('./pgNativeRouting')
+  const { sendDailyDedupedDiscordAlert, writeAuditEntry } = await import('./riskAudit')
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext
+  try {
+    executionRouting = await freezeFlowRouting(env, ['execution'])
+  } catch (err) {
+    const reasonCode = err instanceof DomainRoutingConfigError ? err.code : 'routing_unavailable'
+    await sendDailyDedupedDiscordAlert(
+      env,
+      `routing_unreadable_buy_halt:morning:${reasonCode}`,
+      `[MorningSetup/F8] Morning buy setup HALTED because execution routing config is unreadable (${reasonCode}).`,
+    )
+    throw err
+  }
+  let cfg: TradingConfig
+  try {
+    cfg = await getTradingConfig(env.KV)
+  } catch (err) {
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'trading_config_unreadable:morning_setup',
+      '[TradingConfig/Alert] trading:config unreadable in setupMorningPendingBuys: buys and sells halted until KV recovers.',
+    )
+    throw err
+  }
   const pendingDate = getTwDate()
   // Card #208 (r1 F1 / SPEC Appendix #1 & #2): refresh official TWSE/TPEX halt + TPEX disposition feeds
   // before circuit-breaker early returns, morning L4 account context capture, or empty buyRecs returns,
@@ -516,12 +542,21 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   )
 
   {
-    const { writeAuditEntry } = await import('./riskAudit')
-    writeAuditEntry(databaseForDataDomain(env, 'execution'), {
-      triggerEvent: 'morning_setup',
-      decision: cb.halt ? 'halt' : 'executed',
-      riskState: cb,
-    }).catch(() => {})
+    const writeMorningAudit = () =>
+      writeAuditEntry(databaseForDataDomain(env, 'execution'), {
+        triggerEvent: 'morning_setup',
+        decision: cb.halt ? 'halt' : 'executed',
+        riskState: cb,
+      }, executionRouting, {
+        policy: 'halt_on_failure',
+        env,
+      })
+    // Suggestion 3: retry transient D1 errors on D1 mode so brief D1 busyness doesn't halt buys all day.
+    if (executionRouting.getEngine('execution') === 'd1') {
+      await withD1Retry('morning_setup_risk_audit', writeMorningAudit)
+    } else {
+      await writeMorningAudit()
+    }
   }
 
   if (cb.halt) {
@@ -758,15 +793,7 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     }
 
     const restrictionPolicy = await loadPendingBuyRestrictionPolicy(env, pendingDate)
-    const { cooldownSet, stopDayFrozen } = await collectCooldownSet(env.KV, pendingDate, buyRecs)
-    if (stopDayFrozen) {
-      await persistPendingBuys(env, pendingDate, [], {
-        status: 'empty',
-        reason: 'stop_day_freeze',
-        prev_day: prevDay,
-      })
-      return
-    }
+    const cooldownSet = await collectCooldownSet(env, pendingDate, buyRecs)
 
     const quadrantFilterLog: QuadrantFilterLogEntry[] = []
     const pendingBuys: PendingBuy[] = []
@@ -1087,4 +1114,68 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     await recordMorningSetupFailureWithoutReplacingState(env, pendingDate, message)
     throw error
   }
+}
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & builders (additive only; D1 runtime untouched).
+// `PENDING_BUY_ORCH_CANDIDATE_RECOMMENDATIONS_PG_SQL` parses `dr.alpha_allocation` at most once per
+// filtered row inside `parsed AS MATERIALIZED` (SPEC PG001) and appends `p.id ASC` tie-breaker (SPEC PG006).
+export const PENDING_BUY_ORCH_INSERT_FILTER_AUDIT_PG_SQL = `INSERT INTO paper.pending_buy_filter_audit
+  (run_id, trade_date, source_reco_date, symbol, name, stage, action, reason_code, theme, classification,
+   quadrant, rs_ratio, rs_momentum, risk_multiplier, details_json, created_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PENDING_BUY_ORCH_PIPELINE_STAGE_STATUS_PG_SQL =
+  "SELECT status FROM ops.pipeline_stage_runs WHERE business_date = $1 AND stage = 'pipeline_execution'"
+
+export const PENDING_BUY_ORCH_CANDIDATE_RECOMMENDATIONS_PG_SQL = `WITH parsed AS MATERIALIZED (
+    SELECT
+      dr.id, dr.symbol, dr.name, dr.signal, dr.confidence, dr.has_buy_signal,
+      dr.eligible_for_ml, dr.eligible_for_pending_buy, dr.reason, dr.watch_points,
+      dr.score_components, dr.alpha_allocation,
+      CASE WHEN sv_compat.json_valid(dr.alpha_allocation) THEN dr.alpha_allocation::jsonb END AS alloc_j
+    FROM core.daily_recommendations dr
+    WHERE dr.date = $1
+      AND dr.eligible_for_pending_buy = 1
+      AND ($2 = 1 OR COALESCE(dr.has_buy_signal, 0) = 1)
+  )
+  SELECT
+    s.id AS stock_id, p.symbol, p.name, p.signal, p.confidence, p.has_buy_signal,
+    p.eligible_for_ml, p.eligible_for_pending_buy, p.reason, p.watch_points,
+    p.score_components, p.alpha_allocation,
+    COALESCE(s.listing_market, s.market) AS market,
+    NULL AS ml_entry_price, NULL AS ml_stop_loss, NULL AS ml_target1, NULL AS ml_target2,
+    NULL AS latest_close, NULL AS latest_open, NULL AS latest_avg_price, NULL AS forecast_data,
+    COALESCE(p.alloc_j ->> 'engine', p.alloc_j ->> 'controller') AS signal_source
+  FROM parsed p
+  LEFT JOIN core.stocks s ON s.symbol = p.symbol
+  WHERE p.alloc_j IS NOT NULL
+    AND ($3 = 1 OR (p.alloc_j -> 'selected' IN ('true'::jsonb, '1'::jsonb)))
+    AND (p.alloc_j ->> 'engine') = 'sparse_tangent_inverse_risk'
+    AND ($4 = 1 OR COALESCE(UPPER(COALESCE(s.listing_market, s.market)), '') NOT IN ('EMERGING', 'ESB', 'ROTC'))
+  ORDER BY CAST(p.alloc_j ->> 'allocation_rank' AS BIGINT) ASC NULLS FIRST, p.symbol ASC, p.id ASC`
+
+export function buildPendingBuyPremarketPredictionsPgSql(stockCount: number): string {
+  if (!Number.isInteger(stockCount) || stockCount <= 0) {
+    throw new Error('stockCount must be a positive integer')
+  }
+  const params = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(', ')
+  const dateParam = `$${stockCount + 1}`
+  return `SELECT stock_id, entry_price, stop_loss, target1, target2, forecast_data
+    FROM paper.premarket_serving_predictions_v1
+    WHERE stock_id IN (${params}) AND model_name = 'ensemble' AND prediction_date = ${dateParam}
+    ORDER BY stock_id ASC, prediction_date ASC`
+}
+
+export function buildPendingBuyPerModelPredictionsPgSql(stockCount: number): string {
+  if (!Number.isInteger(stockCount) || stockCount <= 0) {
+    throw new Error('stockCount must be a positive integer')
+  }
+  const params = Array.from({ length: stockCount }, (_, i) => `$${i + 1}`).join(', ')
+  const dateParam = `$${stockCount + 1}`
+  return `SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
+    FROM learning.predictions
+    WHERE stock_id IN (${params}) AND model_name <> 'ensemble' AND strpos(model_name, '::') = 0
+      AND prediction_date = ${dateParam}
+    ORDER BY stock_id ASC, model_name ASC, generated_at DESC, id DESC`
 }

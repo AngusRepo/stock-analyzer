@@ -1,0 +1,9 @@
+{
+  "name": "stockvision-worker-path-probe",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

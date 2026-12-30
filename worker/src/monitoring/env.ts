@@ -54,6 +54,7 @@ export const ALLOWED_MONITORING_KV_KEYS = new Set<string>([
   'trading:config',
   'expected-return:serving-state:v1',
   'db:routing:v1:learning',
+  'db:routing:v1:execution',
   'pg_mirror:parity:v1:daily',
   'pg_mirror:parity:v1:weekly',
 ])

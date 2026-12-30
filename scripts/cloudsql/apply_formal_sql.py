@@ -52,14 +52,18 @@ PG_MIGRATE_ADVISORY_LOCK_KEY = 740020261227
 ALLOWLIST_EXACT_FILES: frozenset[str] = frozenset(
     {
         "roles.sql",
+        "roles_w4.sql",
         "roles_cd_74.sql",
         "pg_mirror_schema.sql",
         "grants_stage1.sql",
+        "grants_w4.sql",
         "alter_triggers_search_path_stage1.sql",
     }
 )
 ALLOWLIST_MIGRATIONS_PREFIX = "pg_migrations/"
-REPEATABLE_FILES: frozenset[str] = frozenset({"roles.sql", "roles_cd_74.sql", "grants_stage1.sql"})
+REPEATABLE_FILES: frozenset[str] = frozenset(
+    {"roles.sql", "roles_w4.sql", "roles_cd_74.sql", "grants_stage1.sql", "grants_w4.sql"}
+)
 
 # Card #74 added two `-- pg-migrate:` header lines to three files that production had already applied on
 # 2026-12-26. Pin the exact (recorded, current) SHA pair so the ledger keeps matching; any other edit still drifts.
@@ -84,9 +88,10 @@ LEDGER_SELECT_ONLY_ROLES: tuple[str, ...] = (
     "sv_worker_bg",
     "sv_controller",
     "sv_readonly",
+    "sv_m1c_ops",
 )
 
-# SPEC §2 line 28: hardcoded canonical apply order
+# SPEC §2 line 28: hardcoded canonical Stage 1 apply order
 DEFAULT_APPLY_ORDER: tuple[str, ...] = (
     "pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql",
     "pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql",
@@ -96,18 +101,120 @@ DEFAULT_APPLY_ORDER: tuple[str, ...] = (
     "grants_stage1.sql",
 )
 
+# Card #990 (W4, SPEC §5.1 #4): canonical W4 apply order (roles_cd_74.sql slots between roles_w4 and grants_w4)
+W4_APPLY_ORDER: tuple[str, ...] = (
+    "roles_w4.sql",
+    "grants_w4.sql",
+)
+W4_APPLY_ORDER_WITH_CD74: tuple[str, ...] = (
+    "roles_w4.sql",
+    "roles_cd_74.sql",
+    "grants_w4.sql",
+)
+
 # SPEC §2: hardcoded REINDEX allowlist
 REINDEX_INDEX_ALLOWLIST: tuple[str, ...] = (
     "learning.idx_s12_replay_reward_evidence_v1",
 )
 
-# Expected role specs matching scripts/cloudsql/roles.sql + grants_stage1.sql
+# Expected role specs matching scripts/cloudsql/roles.sql + grants_stage1.sql (Stage 1)
 EXPECTED_ROLES: dict[str, dict[str, Any]] = {
     "sv_trade": {"rolconnlimit": 25, "rolcanlogin": False},
     "sv_worker_bg": {"rolconnlimit": 15, "rolcanlogin": False},
     "sv_controller": {"rolconnlimit": 20, "rolcanlogin": False},
     "sv_readonly": {"rolconnlimit": 5, "rolcanlogin": False},
 }
+
+# Expected role specs matching scripts/cloudsql/roles_w4.sql + grants_w4.sql (W4, SPEC §5.1)
+EXPECTED_ROLES_W4: dict[str, dict[str, Any]] = {
+    "sv_trade": {"rolconnlimit": 40, "rolcanlogin": False, "dormant": False},
+    "sv_worker_bg": {"rolconnlimit": 0, "rolcanlogin": False, "dormant": True},
+    "sv_controller": {"rolconnlimit": 40, "rolcanlogin": False, "dormant": False},
+    "sv_readonly": {"rolconnlimit": 5, "rolcanlogin": False, "dormant": False},
+    "sv_gateway": {"rolconnlimit": 4, "rolcanlogin": False, "dormant": False},
+    "sv_m1c_ops": {"rolconnlimit": 6, "rolcanlogin": False, "dormant": False},
+}
+
+W4_MATRIX_PATH = Path(__file__).resolve().parent / "w4_role_grants_matrix.json"
+
+ALL_DATA_SCHEMAS_W4: tuple[str, ...] = (
+    "core",
+    "market",
+    "research",
+    "execution",
+    "ops",
+    "paper",
+    "learning",
+    "sv_mirror",
+)
+
+# Card #990 (SPEC §5.1 #3): Per-LOGIN-role timeout, read-only, search_path & connection-limit profiles
+W4_LOGIN_ROLE_PROFILES: dict[str, dict[str, Any]] = {
+    "trade": {
+        "group_role": "sv_trade",
+        "connection_limit": 40,
+        "statement_timeout": "60s",
+        "lock_timeout": "5s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "sa_prefix": None,
+    },
+    "readonly": {
+        "group_role": "sv_readonly",
+        "connection_limit": 5,
+        "statement_timeout": "10s",
+        "lock_timeout": "2s",
+        "idle_in_transaction_session_timeout": "30s",
+        "default_transaction_read_only": "on",
+        "search_path": "sv_compat, pg_catalog",
+        "sa_prefix": None,
+    },
+    "controller": {
+        "group_role": "sv_controller",
+        "connection_limit": 22,
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "sa_prefix": "stockvision-ml-controller",
+    },
+    "pipeline": {
+        "group_role": "sv_controller",
+        "connection_limit": 18,
+        "statement_timeout": "120s",
+        "lock_timeout": "10s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "sa_prefix": "stockvision-pipeline",
+    },
+    "gateway": {
+        "group_role": "sv_gateway",
+        "connection_limit": 4,
+        "statement_timeout": "5s",
+        "lock_timeout": "2s",
+        "idle_in_transaction_session_timeout": "15s",
+        "default_transaction_read_only": "off",
+        "search_path": "execution, sv_compat, pg_catalog",
+        "sa_prefix": "stockvision-execution-gateway",
+    },
+    "m1c_ops": {
+        "group_role": "sv_m1c_ops",
+        "connection_limit": 6,
+        "statement_timeout": "300s",
+        "lock_timeout": "10s",
+        "idle_in_transaction_session_timeout": "60s",
+        "default_transaction_read_only": "off",
+        "search_path": "sv_compat, pg_catalog",
+        "sa_prefix": None,
+    },
+}
+
+# Card #978 (R7 / F10): Dedicated Worker roles permitted to be enabled for LOGIN via worker_path.py.
+WORKER_LOGIN_ROLE_ALLOWLIST: frozenset[str] = frozenset({"sv_trade", "sv_worker_bg"})
+W4_WORKER_LOGIN_ROLE_ALLOWLIST: frozenset[str] = frozenset({"sv_trade", "sv_readonly"})
 
 OTHER_DOMAIN_SCHEMAS: tuple[str, ...] = (
     "core",
@@ -231,7 +338,11 @@ def is_allowlisted_relpath(rel_path: str) -> bool:
 
 
 def _canonical_sort_key(rel_path: str) -> tuple[int, int, str]:
-    full_order = ("roles.sql",) + DEFAULT_APPLY_ORDER
+    full_order = (
+        ("roles.sql", "roles_w4.sql", "roles_cd_74.sql")
+        + DEFAULT_APPLY_ORDER
+        + ("grants_w4.sql",)
+    )
     if rel_path in full_order:
         return (0, full_order.index(rel_path), rel_path)
     if rel_path.startswith("pg_migrations/sv_compat/"):
@@ -246,8 +357,12 @@ def resolve_target_files(
     repo_root: Path,
     include_roles: bool = False,
     explicit_files: Sequence[str] | None = None,
+    stage: str = "stage1",
+    include_cd74: bool = False,
 ) -> list[dict[str, Any]]:
     """Resolve target SQL files in strict hardcoded order, validating allowlist & filesystem bounds."""
+    if stage not in ("stage1", "w4"):
+        raise ApplySqlError(f"REFUSED: --stage must be 'stage1' or 'w4', got {stage!r}")
     cloudsql_dir = (repo_root / "scripts" / "cloudsql").resolve()
     if explicit_files:
         raw_list = [f.strip().replace("\\", "/") for f in explicit_files if f.strip()]
@@ -255,15 +370,29 @@ def resolve_target_files(
             raise ApplySqlError("REFUSED: --files resolved to an empty list")
         # Deduplicate while preserving canonical order
         unique_rels = sorted(set(raw_list), key=_canonical_sort_key)
+    elif stage == "w4":
+        unique_rels = list(W4_APPLY_ORDER_WITH_CD74 if include_cd74 else W4_APPLY_ORDER)
     else:
         unique_rels = list(("roles.sql",) + DEFAULT_APPLY_ORDER if include_roles else DEFAULT_APPLY_ORDER)
+
+    # Guard: never mix Stage 1 grants/roles and W4 grants/roles in the same batch
+    rel_set = set(unique_rels)
+    if "grants_stage1.sql" in rel_set and "grants_w4.sql" in rel_set:
+        raise ApplySqlError(
+            "REFUSED: cannot mix 'grants_stage1.sql' and 'grants_w4.sql' in the same batch (SPEC §5.1 #4)"
+        )
+    if "roles.sql" in rel_set and "roles_w4.sql" in rel_set:
+        raise ApplySqlError(
+            "REFUSED: cannot mix Stage 1 'roles.sql' and W4 'roles_w4.sql' in the same batch"
+        )
 
     resolved: list[dict[str, Any]] = []
     for rel in unique_rels:
         if not is_allowlisted_relpath(rel):
             raise ApplySqlError(
-                f"REFUSED: file {rel!r} is NOT in the SPEC §2 allowlist "
-                "(roles.sql, pg_mirror_schema.sql, grants_stage1.sql, alter_triggers_search_path_stage1.sql, pg_migrations/**)"
+                f"REFUSED: file {rel!r} is NOT in the allowlist "
+                "(roles.sql, roles_w4.sql, roles_cd_74.sql, pg_mirror_schema.sql, grants_stage1.sql, "
+                "grants_w4.sql, alter_triggers_search_path_stage1.sql, pg_migrations/**)"
             )
         abs_path = (cloudsql_dir / rel).resolve()
         try:
@@ -411,6 +540,28 @@ def _fetch_existing_ledger(cur: Any) -> dict[str, dict[str, Any]]:
             "export_receipt_json": str(row[10]) if row[10] is not None else None,
         }
     return out
+
+
+def _is_w4_active(cur: Any, existing_ledger: dict[str, dict[str, str]] | None = None) -> bool:
+    """Return True if W4 grants are already active (recorded in ledger or live sv_gateway grants)."""
+    ledger = existing_ledger if existing_ledger is not None else _fetch_existing_ledger(cur)
+    if "grants_w4.sql" in ledger:
+        return True
+    cur.execute(
+        """
+        SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sv_gateway')
+           AND to_regclass('execution.broker_execution_intents') IS NOT NULL
+        """
+    )
+    row = cur.fetchone()
+    if row and bool(row[0]):
+        cur.execute(
+            "SELECT has_table_privilege('sv_gateway', 'execution.broker_execution_intents', 'INSERT')"
+        )
+        prow = cur.fetchone()
+        if prow and bool(prow[0]):
+            return True
+    return False
 
 
 def _ensure_ledger_and_select_only_grant(cur: Any) -> None:
@@ -651,11 +802,15 @@ def cmd_plan(
     include_roles: bool = False,
     explicit_files: Sequence[str] | None = None,
     expected_sha: str | None = None,
+    stage: str = "stage1",
+    include_cd74: bool = False,
 ) -> dict[str, Any]:
     files = resolve_target_files(
         repo_root=repo_root,
         include_roles=include_roles,
         explicit_files=explicit_files,
+        stage=stage,
+        include_cd74=include_cd74,
     )
     git_info = verify_git_invariants(
         repo_root=repo_root,
@@ -667,6 +822,7 @@ def cmd_plan(
     return {
         "command": "plan",
         "status": "PLAN_OK",
+        "stage": stage,
         "git": git_info,
         "files": [
             {
@@ -677,7 +833,7 @@ def cmd_plan(
             }
             for idx, item in enumerate(files, 1)
         ],
-        "post_sql_step": "grant-logins",
+        "post_sql_step": "configure-w4-logins" if stage == "w4" else "grant-logins",
     }
 
 
@@ -1045,14 +1201,40 @@ def _execute_batch(
                     err_msg, exit_code=EXIT_REFUSED, receipt=_build_receipt(ok=False, error_msg=err_msg)
                 )
             existing = _fetch_existing_ledger(cur)
+            w4_already_active = _is_w4_active(cur, existing)
             to_record: list[tuple[str, str]] = []
+            cd74_ran_after_w4 = False
 
             for item in files:
                 fname = item["filename"]
                 sha = item["sha256"]
                 repeatable = bool(item["repeatable"])
                 prev = existing.get(fname)
-                forced_reapply = fname in reapply_files
+                forced_reapply = fname in reapply_files or (fname == "grants_w4.sql" and cd74_ran_after_w4)
+
+                # Card #990 (W4, SPEC §5.1 #4): Once W4 grants are active, REFUSE re-applying
+                # Stage 1 grants_stage1.sql or Stage 1 roles.sql (would revoke W4 per-table grants
+                # or overwrite W4 role limits/NOLOGIN).
+                if w4_already_active and fname in ("grants_stage1.sql", "roles.sql"):
+                    err_msg = (
+                        f"REFUSED: cannot apply/reapply Stage 1 {fname!r} after W4 grants are active "
+                        "(SPEC §5.1 #4: re-running Stage 1 would revoke W4 per-table privileges or "
+                        "clobber W4 role settings)"
+                    )
+                    per_file.append(
+                        {
+                            "filename": fname,
+                            "sha256": sha,
+                            "status": "rejected",
+                            "action": "rejected_stage1_after_w4",
+                            "reason": "w4_active_stage1_forbidden",
+                        }
+                    )
+                    raise ApplySqlError(
+                        err_msg,
+                        exit_code=EXIT_REFUSED,
+                        receipt=_build_receipt(ok=False, error_msg=err_msg),
+                    )
 
                 if prev is not None:
                     if prev.get("status") in ("running", "failed"):
@@ -1097,6 +1279,68 @@ def _execute_batch(
                     action_label = "reapplied" if commit else "would_reapply"
                 else:
                     action_label = "applied" if commit else "would_apply"
+
+                # roles_cd_74.sql sets sv_owner default privileges that W4 must clear again. Once W4 is
+                # active it may only run together with grants_w4.sql, which is then always re-executed.
+                if fname == "roles_cd_74.sql" and w4_already_active:
+                    if "grants_w4.sql" not in file_names:
+                        err_msg = (
+                            "REFUSED: after W4 grants are active, 'roles_cd_74.sql' must run in the same batch as "
+                            "'grants_w4.sql' (it restores sv_owner default privileges that W4 clears)"
+                        )
+                        per_file.append(
+                            {
+                                "filename": fname,
+                                "sha256": sha,
+                                "status": "rejected",
+                                "action": "rejected_cd74_without_grants_w4",
+                                "reason": "w4_active_requires_grants_w4",
+                            }
+                        )
+                        raise ApplySqlError(
+                            err_msg,
+                            exit_code=EXIT_REFUSED,
+                            receipt=_build_receipt(ok=False, error_msg=err_msg),
+                        )
+                    cd74_ran_after_w4 = True
+
+                # Card #978 (R7 / F10): Refuse applying/reapplying roles.sql if any Worker role
+                # already has rolcanlogin=true, because roles.sql resets all 4 roles to NOLOGIN
+                # and would immediately sever live Worker Hyperdrive connections.
+                if fname == "roles.sql":
+                    cur.execute(
+                        """
+                        SELECT rolname
+                          FROM pg_roles
+                         WHERE rolname = ANY(%s)
+                           AND rolcanlogin = true
+                         ORDER BY rolname
+                        """,
+                        (sorted(WORKER_LOGIN_ROLE_ALLOWLIST),),
+                    )
+                    active_worker_logins = [str(r[0]) for r in (cur.fetchall() or [])]
+                    if active_worker_logins:
+                        err_msg = (
+                            f"REFUSED: cannot apply/reapply 'roles.sql' while Worker role(s) "
+                            f"{active_worker_logins} have rolcanlogin=true (roles.sql enforces NOLOGIN "
+                            "on all 4 roles and would sever active Worker connections; revoke Worker "
+                            "login intentionally via worker_path.py close --disable-worker-login first)"
+                        )
+                        per_file.append(
+                            {
+                                "filename": fname,
+                                "sha256": sha,
+                                "status": "rejected",
+                                "action": "rejected_active_worker_login",
+                                "active_worker_login_roles": active_worker_logins,
+                                "reason": "worker_role_login_active",
+                            }
+                        )
+                        raise ApplySqlError(
+                            err_msg,
+                            exit_code=EXIT_REFUSED,
+                            receipt=_build_receipt(ok=False, error_msg=err_msg),
+                        )
 
                 sql_text = item["abs_path"].read_text(encoding="utf-8")
                 try:
@@ -1185,14 +1429,18 @@ def cmd_check(
     explicit_files: Sequence[str] | None = None,
     expected_sha: str | None = None,
     reapply_files: Sequence[str] | None = None,
+    stage: str = "stage1",
+    include_cd74: bool = False,
 ) -> dict[str, Any]:
     reapply_set = _validate_reapply_files(reapply_files)
-    if "roles.sql" in reapply_set and explicit_files is None:
+    if "roles.sql" in reapply_set and explicit_files is None and stage == "stage1":
         include_roles = True
     files = resolve_target_files(
         repo_root=repo_root,
         include_roles=include_roles,
         explicit_files=explicit_files,
+        stage=stage,
+        include_cd74=include_cd74,
     )
     git_info = verify_git_invariants(
         repo_root=repo_root,
@@ -1220,18 +1468,22 @@ def cmd_apply(
     include_roles: bool = False,
     explicit_files: Sequence[str] | None = None,
     reapply_files: Sequence[str] | None = None,
+    stage: str = "stage1",
+    include_cd74: bool = False,
 ) -> dict[str, Any]:
     if not execute:
         raise ApplySqlError("REFUSED: apply requires --execute", exit_code=EXIT_REFUSED)
     if not (expected_sha or "").strip():
         raise ApplySqlError("REFUSED: apply requires --expected-sha <main sha>", exit_code=EXIT_REFUSED)
     reapply_set = _validate_reapply_files(reapply_files)
-    if "roles.sql" in reapply_set and explicit_files is None:
+    if "roles.sql" in reapply_set and explicit_files is None and stage == "stage1":
         include_roles = True
     files = resolve_target_files(
         repo_root=repo_root,
         include_roles=include_roles,
         explicit_files=explicit_files,
+        stage=stage,
+        include_cd74=include_cd74,
     )
     git_info = verify_git_invariants(
         repo_root=repo_root,
@@ -1486,13 +1738,773 @@ def _is_privileged_role(
     return False
 
 
+def _validate_worker_login_role(worker_login_role: str | None, *, stage: str = "stage1") -> str | None:
+    """Card #978 (R7 / F10) & Card #990 (SPEC §5.1 #1): Validate optional --worker-login-role strictly."""
+    if worker_login_role is None:
+        return None
+    cleaned = worker_login_role.strip()
+    if not cleaned:
+        return None
+    allowlist = W4_WORKER_LOGIN_ROLE_ALLOWLIST if stage == "w4" else WORKER_LOGIN_ROLE_ALLOWLIST
+    if cleaned not in allowlist:
+        raise ApplySqlError(
+            f"REFUSED: --worker-login-role for stage={stage!r} must be one of {sorted(allowlist)}, "
+            f"got {cleaned!r}",
+            exit_code=EXIT_REFUSED,
+        )
+    return cleaned
+
+
+def _validate_worker_login_roles(worker_login_roles: Sequence[str] | None, *, stage: str = "stage1") -> set[str]:
+    """Validate optional comma-separated worker login roles (e.g., 'sv_trade,sv_readonly' in W4)."""
+    out: set[str] = set()
+    if not worker_login_roles:
+        return out
+    for raw in worker_login_roles:
+        if not raw:
+            continue
+        for tok in str(raw).split(","):
+            val = _validate_worker_login_role(tok, stage=stage)
+            if val is not None:
+                out.add(val)
+    return out
+
+
+def cmd_configure_w4_logins(
+    pg_spec: fpc.PgConnSpec,
+    *,
+    execute: bool,
+    dry_run: bool = False,
+    login_overrides: dict[str, str | None] | None = None,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Card #990 (SPEC §5.1 #3): Apply per-LOGIN-role timeout, read-only, search_path & CONNECTION LIMIT.
+
+    PostgreSQL enforces `rolconnlimit` and `ALTER ROLE ... SET` GUC values ONLY on the authenticated
+    LOGIN role at session start (NOT via `SET ROLE`). Applies membership + limits atomically and
+    verifies every login role via readback inside the same transaction.
+    """
+    if not execute and not dry_run:
+        raise ApplySqlError(
+            "REFUSED: configure-w4-logins requires --execute (or pass --dry-run)",
+            exit_code=EXIT_REFUSED,
+        )
+    overrides = login_overrides or {}
+    extra_secrets: list[str] = []
+
+    conn = pg_spec.open_connection(autocommit=False)
+    try:
+        resolved_logins: dict[str, str] = {}
+        if pg_spec.is_formal:
+            if any(overrides.get(k) for k in ("controller", "pipeline", "gateway")):
+                raise ApplySqlError(
+                    "REFUSED: IAM login overrides (--controller-login/--pipeline-login/--gateway-login) "
+                    "are forbidden in --formal-target mode"
+                )
+            project = fpc.run_gcloud_capture(
+                ["config", "get-value", "project"], "config get-value project"
+            ).strip()
+            if not project or project == "(unset)":
+                raise ApplySqlError(
+                    "REFUSED: unable to resolve active GCP project from gcloud config at runtime"
+                )
+            extra_secrets.append(project)
+            for key, prof in W4_LOGIN_ROLE_PROFILES.items():
+                if prof["sa_prefix"]:
+                    login_name = f"{prof['sa_prefix']}@{project}.iam"
+                    resolved_logins[key] = login_name
+                    extra_secrets.extend([login_name, f"{login_name}.gserviceaccount.com"])
+                elif overrides.get(key):
+                    ov = str(overrides[key]).strip()
+                    _q_role_login(ov)
+                    resolved_logins[key] = ov
+                    extra_secrets.append(ov)
+        else:
+            with conn.cursor() as cur:
+                for key, prof in W4_LOGIN_ROLE_PROFILES.items():
+                    ov = (overrides.get(key) or "").strip()
+                    if ov:
+                        _q_role_login(ov)
+                        resolved_logins[key] = ov
+                        extra_secrets.append(ov)
+                        if "@" in ov and ov.split("@", 1)[1].endswith(".iam"):
+                            extra_secrets.append(ov.split("@", 1)[1][:-4])
+                    elif prof["sa_prefix"]:
+                        cur.execute(
+                            "SELECT rolname FROM pg_roles WHERE rolname LIKE %s ORDER BY rolname",
+                            (f"{prof['sa_prefix']}@%.iam",),
+                        )
+                        matches = [str(r[0]) for r in cur.fetchall()]
+                        if len(matches) == 1:
+                            resolved_logins[key] = matches[0]
+                            extra_secrets.append(matches[0])
+
+        if not resolved_logins:
+            raise ApplySqlError(
+                "REFUSED: no W4 login roles resolved to configure (supply --controller-login / etc. in local mode)",
+                exit_code=EXIT_REFUSED,
+            )
+
+        # Fail-closed cap check: sum of login connection_limits per group_role MUST NOT exceed group cap
+        group_sums: dict[str, int] = {}
+        for key in resolved_logins:
+            prof = W4_LOGIN_ROLE_PROFILES[key]
+            grp = prof["group_role"]
+            if EXPECTED_ROLES_W4.get(grp, {}).get("dormant"):
+                raise ApplySqlError(f"REFUSED: cannot configure login for dormant role {grp!r}")
+            group_sums[grp] = group_sums.get(grp, 0) + int(prof["connection_limit"])
+        for grp, gsum in sorted(group_sums.items()):
+            cap = int(EXPECTED_ROLES_W4[grp]["rolconnlimit"])
+            if gsum > cap:
+                raise ApplySqlError(
+                    f"REFUSED: login connection_limit sum ({gsum}) exceeds group {grp!r} cap ({cap})"
+                )
+
+        if len(set(resolved_logins.values())) != len(resolved_logins):
+            raise ApplySqlError("REFUSED: one login role cannot serve two W4 profiles")
+
+        all_secrets = pg_spec.secrets + tuple(extra_secrets)
+        configured_out: dict[str, dict[str, Any]] = {}
+        with conn.cursor() as cur:
+            for key, login_name in sorted(resolved_logins.items()):
+                prof = W4_LOGIN_ROLE_PROFILES[key]
+                grp = prof["group_role"]
+                # The login may be its own group role or a dedicated login; never another managed role,
+                # an admin, or a login that already belongs to a different W4 group.
+                if login_name != grp and (login_name.startswith("sv_") or login_name in EXPECTED_ROLES_W4):
+                    raise ApplySqlError(f"REFUSED: profile {key!r} cannot use another managed role as its login")
+                cur.execute(
+                    """
+                    SELECT r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolbypassrls OR r.rolname = current_user,
+                           EXISTS (
+                             SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+                              WHERE m.member = r.oid AND g.rolname = ANY(%s) AND g.rolname <> %s
+                           )
+                      FROM pg_roles r WHERE r.rolname = %s
+                    """,
+                    (sorted(EXPECTED_ROLES_W4), grp, login_name),
+                )
+                guard = cur.fetchone()
+                if guard and bool(guard[0]):
+                    raise ApplySqlError(f"REFUSED: login role for profile {key!r} is an admin/privileged role")
+                if guard and bool(guard[1]):
+                    raise ApplySqlError(f"REFUSED: login role for profile {key!r} already belongs to another W4 group role")
+                cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (grp,))
+                if cur.fetchone() is None:
+                    raise ApplySqlError(f"REFUSED: group role {grp!r} does not exist (apply roles_w4.sql first)")
+                cur.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (login_name,))
+                rrow = cur.fetchone()
+                if rrow is None:
+                    raise ApplySqlError(f"REFUSED: login role for profile {key!r} does not exist")
+                if not bool(rrow[0]):
+                    raise ApplySqlError(f"REFUSED: role for profile {key!r} has rolcanlogin=false")
+                configured_out[key] = {
+                    "group_role": grp,
+                    "connection_limit": int(prof["connection_limit"]),
+                    "statement_timeout": prof["statement_timeout"],
+                    "lock_timeout": prof["lock_timeout"],
+                    "idle_in_transaction_session_timeout": prof["idle_in_transaction_session_timeout"],
+                    "default_transaction_read_only": prof["default_transaction_read_only"],
+                    "search_path": prof["search_path"],
+                    "status": "exists",
+                }
+
+            for key, login_name in sorted(resolved_logins.items()):
+                prof = W4_LOGIN_ROLE_PROFILES[key]
+                grp = prof["group_role"]
+                login_ident = _q_role_login(login_name)
+                grp_ident = _q_ident(grp)
+                try:
+                    if login_name != grp:
+                        cur.execute(f"GRANT {grp_ident} TO {login_ident}")
+                    cur.execute(
+                        f"ALTER ROLE {login_ident} NOCREATEDB NOCREATEROLE NOINHERIT "
+                        f"CONNECTION LIMIT {int(prof['connection_limit'])}"
+                    )
+                    for guc_name, guc_val in (
+                        ("statement_timeout", prof["statement_timeout"]),
+                        ("lock_timeout", prof["lock_timeout"]),
+                        ("idle_in_transaction_session_timeout", prof["idle_in_transaction_session_timeout"]),
+                    ):
+                        if not re.fullmatch(r"[1-9][0-9]*(?:ms|s|min)", str(guc_val)):
+                            raise ApplySqlError(f"REFUSED: unsafe timeout literal {guc_val!r} for {guc_name}")
+                        cur.execute(f"ALTER ROLE {login_ident} SET {guc_name} = '{guc_val}'")
+                    cur.execute(
+                        f"ALTER ROLE {login_ident} SET default_transaction_read_only = {prof['default_transaction_read_only']}"
+                    )
+                    cur.execute(f"ALTER ROLE {login_ident} SET search_path = {prof['search_path']}")
+                except Exception as exc:
+                    safe_err = fpc.format_safe_pg_error(exc, dsn=pg_spec.dsn, secrets=all_secrets)
+                    raise ApplySqlError(
+                        f"CONFIGURE_W4_LOGINS_FAILED ({key}): {safe_err}", exit_code=EXIT_ERROR
+                    ) from None
+
+            # Fail-closed readback inside the same transaction before committing
+            for key, login_name in sorted(resolved_logins.items()):
+                prof = W4_LOGIN_ROLE_PROFILES[key]
+                grp = prof["group_role"]
+                cur.execute(
+                    "SELECT rolcanlogin, rolconnlimit, rolconfig FROM pg_roles WHERE rolname = %s",
+                    (login_name,),
+                )
+                rb = cur.fetchone()
+                if rb is None or not bool(rb[0]) or int(rb[1]) != int(prof["connection_limit"]):
+                    raise ApplySqlError(
+                        f"CONFIGURE_W4_LOGINS_READBACK_FAIL ({key}): rolconnlimit/rolcanlogin mismatch",
+                        exit_code=EXIT_ERROR,
+                    )
+                cfg = {str(x).replace(" ", "") for x in (rb[2] or [])}
+                expected_cfgs = {
+                    f"statement_timeout={prof['statement_timeout']}",
+                    f"lock_timeout={prof['lock_timeout']}",
+                    f"idle_in_transaction_session_timeout={prof['idle_in_transaction_session_timeout']}",
+                    f"default_transaction_read_only={prof['default_transaction_read_only']}",
+                }
+                missing_cfg = sorted(expected_cfgs - cfg)
+                if missing_cfg:
+                    raise ApplySqlError(
+                        f"CONFIGURE_W4_LOGINS_READBACK_FAIL ({key}): missing rolconfig {missing_cfg}",
+                        exit_code=EXIT_ERROR,
+                    )
+                if login_name != grp:
+                    cur.execute("SELECT pg_has_role(%s, %s, 'MEMBER')", (login_name, grp))
+                    if not bool((cur.fetchone() or [False])[0]):
+                        raise ApplySqlError(
+                            f"CONFIGURE_W4_LOGINS_READBACK_FAIL ({key}): not a member of {grp}",
+                            exit_code=EXIT_ERROR,
+                        )
+                configured_out[key]["status"] = "would_ok" if dry_run else "ok"
+
+        # --dry-run runs the same statements and rolls back, so a missing ADMIN OPTION shows up before --execute
+        if dry_run:
+            conn.rollback()
+        else:
+            conn.commit()
+        return (
+            {
+                "command": "configure-w4-logins",
+                "status": "DRY_RUN" if dry_run else "CONFIGURE_W4_LOGINS_OK",
+                "profiles": configured_out,
+                "profiles_not_configured": sorted(set(W4_LOGIN_ROLE_PROFILES) - set(resolved_logins)),
+            },
+            tuple(extra_secrets),
+        )
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _w4_grant_parity_failures(cur: Any) -> list[str]:
+    """Compare live table/view/sequence ACLs of every W4 role (and PUBLIC) with w4_role_grants_matrix.json."""
+    matrix = json.loads(W4_MATRIX_PATH.read_text(encoding="utf-8"))
+    expected: set[tuple[str, str, str, str]] = set()
+    expected_seqs: list[tuple[str, str, str, str]] = []
+    for role, spec in matrix["roles"].items():
+        for schema, tables in spec["schemas"].items():
+            for table, meta in tables.items():
+                if meta.get("conditional_if_exists"):
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.{table}",))
+                    if not bool(cur.fetchone()[0]):
+                        continue
+                expected.update((role, schema, table, priv) for priv in meta["privileges"])
+        expected_seqs.extend((role, s["schema"], s["table"], s["column"]) for s in spec["sequences"])
+
+    cur.execute(
+        """
+        SELECT CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END,
+               n.nspname, c.relname, acl.privilege_type
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          CROSS JOIN LATERAL aclexplode(c.relacl) AS acl
+         WHERE n.nspname = ANY(%s)
+           AND c.relkind IN ('r', 'p', 'v', 'm')
+           AND (acl.grantee = 0 OR pg_get_userbyid(acl.grantee) = ANY(%s))
+        """,
+        (list(ALL_DATA_SCHEMAS_W4), sorted(EXPECTED_ROLES_W4)),
+    )
+    actual = {(str(a), str(b), str(c), str(d)) for a, b, c, d in cur.fetchall()}
+    failures: list[str] = []
+    for label, diff in (
+        ("w4_grant_missing", sorted(expected - actual)),
+        ("w4_grant_unexpected", sorted(actual - expected)),
+    ):
+        failures.extend(f"{label}:{r}:{s}.{t}:{p}" for r, s, t, p in diff[:20])
+        if len(diff) > 20:
+            failures.append(f"{label}_total:{len(diff)}")
+
+    missing_seqs: list[str] = []
+    for role, schema, table, column in expected_seqs:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.{table}",))
+        if not bool(cur.fetchone()[0]):
+            continue  # already reported as a missing table grant
+        cur.execute(
+            "SELECT COALESCE(has_sequence_privilege(%s, pg_get_serial_sequence(%s, %s), 'USAGE'), true)",
+            (role, f"{schema}.{table}", column),
+        )
+        if not bool(cur.fetchone()[0]):
+            missing_seqs.append(f"w4_sequence_usage_missing:{role}:{schema}.{table}.{column}")
+    failures.extend(missing_seqs[:20])
+    if len(missing_seqs) > 20:
+        failures.append(f"w4_sequence_usage_missing_total:{len(missing_seqs)}")
+    return failures
+
+
+def _w4_login_setting_failures(cur: Any) -> list[str]:
+    """Every LOGIN that can act as a W4 role must carry its own limits (SPEC §5.1 #3). Never prints login names."""
+    cur.execute(
+        """
+        SELECT g.rolname, l.rolconnlimit, l.rolconfig
+          FROM pg_roles g
+          JOIN pg_roles l ON l.rolcanlogin AND (
+                 l.oid = g.oid
+                 OR EXISTS (SELECT 1 FROM pg_auth_members m
+                             WHERE m.roleid = g.oid AND m.member = l.oid AND (m.set_option OR m.inherit_option)))
+         WHERE g.rolname = ANY(%s)
+         ORDER BY g.rolname, l.rolname
+        """,
+        (sorted(EXPECTED_ROLES_W4),),
+    )
+    failures: list[str] = []
+    sums: dict[str, int] = {}
+    for grp, limit, cfg_raw in cur.fetchall():
+        cfg = dict(str(x).split("=", 1) for x in (cfg_raw or []))
+        if int(limit) <= 0:
+            failures.append(f"w4_login_connection_limit_missing:{grp}")
+        sums[grp] = sums.get(grp, 0) + max(int(limit), 0)
+        for guc in ("statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"):
+            if cfg.get(guc, "0") in ("0", ""):
+                failures.append(f"w4_login_{guc}_missing:{grp}")
+        if grp == "sv_readonly" and cfg.get("default_transaction_read_only") != "on":
+            failures.append(f"w4_login_read_only_missing:{grp}")
+    for grp, total in sorted(sums.items()):
+        cap = int(EXPECTED_ROLES_W4[grp]["rolconnlimit"])
+        if total > cap:
+            failures.append(f"w4_login_connection_limit_sum_exceeds_role:{grp}:{total}>{cap}")
+    return failures
+
+
+def _cmd_readback_w4(
+    conn: Any,
+    pg_spec: fpc.PgConnSpec,
+    *,
+    logins: dict[str, str],
+    allowed_worker_logins: set[str],
+) -> dict[str, Any]:
+    """Card #990 (W4, SPEC §5.1 #5): Strictly read-only verification of all W4 security & grant invariants."""
+    failures: list[str] = []
+    with conn.cursor() as cur:
+        # 1. All 6 W4 roles attributes & connection limits
+        cur.execute(
+            """
+            SELECT rolname, rolsuper, rolcreatedb, rolcreaterole,
+                   rolbypassrls, rolcanlogin, rolconnlimit, rolconfig
+              FROM pg_roles
+             WHERE rolname = ANY(%s)
+             ORDER BY rolname
+            """,
+            (sorted(EXPECTED_ROLES_W4.keys()),),
+        )
+        roles_out: dict[str, dict[str, Any]] = {}
+        for rname, rsuper, rcdb, rcr, rbyp, rlogin, rlim, rcfg in cur.fetchall():
+            roles_out[str(rname)] = {
+                "rolsuper": bool(rsuper),
+                "rolcreatedb": bool(rcdb),
+                "rolcreaterole": bool(rcr),
+                "rolbypassrls": bool(rbyp),
+                "rolcanlogin": bool(rlogin),
+                "rolconnlimit": int(rlim),
+                "rolconfig": sorted(str(x) for x in (rcfg or [])),
+            }
+        for rname, exp in sorted(EXPECTED_ROLES_W4.items()):
+            info = roles_out.get(rname)
+            if info is None:
+                failures.append(f"w4_role_missing:{rname}")
+                continue
+            for bool_attr in ("rolsuper", "rolcreatedb", "rolcreaterole", "rolbypassrls"):
+                if info[bool_attr]:
+                    failures.append(f"w4_role_attr_violation:{rname}:{bool_attr}=true")
+            expected_can_login = (rname in allowed_worker_logins) and not bool(exp.get("dormant"))
+            if info["rolcanlogin"] != expected_can_login:
+                failures.append(f"w4_role_attr_violation:{rname}:rolcanlogin={info['rolcanlogin']}")
+            if info["rolconnlimit"] != exp["rolconnlimit"]:
+                failures.append(
+                    f"w4_role_connlimit_mismatch:{rname}:{info['rolconnlimit']}!={exp['rolconnlimit']}"
+                )
+
+        w4_role_names = sorted(EXPECTED_ROLES_W4.keys())
+
+        # 2. Ownership: 0 schemas and 0 tables/views owned by any W4 runtime role
+        cur.execute(
+            """
+            SELECT count(*)
+              FROM pg_class c
+              JOIN pg_roles r ON r.oid = c.relowner
+             WHERE r.rolname = ANY(%s)
+               AND c.relkind IN ('r', 'p', 'v', 'm')
+            """,
+            (w4_role_names,),
+        )
+        owned_tables_count = int(cur.fetchone()[0])
+        if owned_tables_count != 0:
+            failures.append(f"w4_runtime_owns_tables:{owned_tables_count}")
+
+        cur.execute(
+            """
+            SELECT count(*)
+              FROM pg_namespace n
+              JOIN pg_roles r ON r.oid = n.nspowner
+             WHERE r.rolname = ANY(%s)
+            """,
+            (w4_role_names,),
+        )
+        owned_schemas_count = int(cur.fetchone()[0])
+        if owned_schemas_count != 0:
+            failures.append(f"w4_runtime_owns_schemas:{owned_schemas_count}")
+
+        # 3. PUBLIC & CREATE & TRUNCATE/TRIGGER/REFERENCES & WITH GRANT OPTION invariants
+        cur.execute("SELECT current_database()")
+        cur_db = str(cur.fetchone()[0])
+        cur.execute(
+            """
+            SELECT has_database_privilege('public', %s, 'CONNECT'),
+                   has_schema_privilege('public', 'public', 'CREATE')
+            """,
+            (cur_db,),
+        )
+        pub_db_conn, pub_pub_create = cur.fetchone()
+        if bool(pub_db_conn):
+            failures.append("w4_revoke_invariant_failed:public_db_connect=true")
+        if bool(pub_pub_create):
+            failures.append("w4_revoke_invariant_failed:public_public_create=true")
+
+        cur.execute(
+            """
+            SELECT n.nspname, r.rolname
+              FROM pg_namespace n
+              CROSS JOIN unnest(%s::text[]) AS r(rolname)
+             WHERE n.nspname = ANY(%s)
+               AND has_schema_privilege(r.rolname, n.nspname, 'CREATE')
+             ORDER BY n.nspname, r.rolname
+            """,
+            (w4_role_names, list(ALL_DATA_SCHEMAS_W4) + ["sv_compat", "public"]),
+        )
+        for sch, rn in cur.fetchall():
+            failures.append(f"w4_runtime_schema_create:{rn}:{sch}")
+
+        cur.execute(
+            """
+            SELECT grantee, table_schema, table_name, privilege_type, is_grantable
+              FROM information_schema.role_table_grants
+             WHERE grantee = ANY(%s)
+               AND (
+                 privilege_type IN ('TRUNCATE', 'TRIGGER', 'REFERENCES')
+                 OR is_grantable = 'YES'
+               )
+             ORDER BY grantee, table_schema, table_name, privilege_type
+            """,
+            (w4_role_names,),
+        )
+        for gr, sch, tbl, ptype, grantable in cur.fetchall():
+            if grantable == "YES":
+                failures.append(f"w4_grant_option_forbidden:{gr}:{sch}.{tbl}:{ptype}")
+            else:
+                failures.append(f"w4_forbidden_table_priv:{gr}:{sch}.{tbl}:{ptype}")
+
+        # 4. Dormant sv_worker_bg MUST hold 0 table/schema grants
+        cur.execute(
+            "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee = 'sv_worker_bg'"
+        )
+        bg_priv_count = int(cur.fetchone()[0])
+        if bg_priv_count != 0:
+            failures.append(f"w4_dormant_sv_worker_bg_has_grants:{bg_priv_count}")
+
+        # 5. sv_readonly: strictly SELECT-only + default_transaction_read_only=on
+        cur.execute(
+            """
+            SELECT count(*)
+              FROM information_schema.role_table_grants
+             WHERE grantee = 'sv_readonly'
+               AND privilege_type <> 'SELECT'
+            """
+        )
+        ro_write_count = int(cur.fetchone()[0])
+        if ro_write_count != 0:
+            failures.append(f"w4_sv_readonly_write_privs:{ro_write_count}")
+        ro_cfg = (roles_out.get("sv_readonly") or {}).get("rolconfig") or []
+        if not any(c.replace(" ", "") == "default_transaction_read_only=on" for c in ro_cfg):
+            failures.append("w4_sv_readonly_default_read_only_missing")
+
+        # 6. sv_gateway: strictly SELECT/INSERT/UPDATE on exact 3 execution.broker_execution_* tables
+        cur.execute(
+            """
+            SELECT table_schema, table_name, privilege_type
+              FROM information_schema.role_table_grants
+             WHERE grantee = 'sv_gateway'
+             ORDER BY table_schema, table_name, privilege_type
+            """
+        )
+        gw_rows = cur.fetchall()
+        gw_actual: dict[tuple[str, str], set[str]] = {}
+        for sch, tbl, ptype in gw_rows:
+            gw_actual.setdefault((str(sch), str(tbl)), set()).add(str(ptype))
+        expected_gw = {
+            ("execution", "broker_execution_events"): {"SELECT", "INSERT", "UPDATE"},
+            ("execution", "broker_execution_intents"): {"SELECT", "INSERT", "UPDATE"},
+            ("execution", "broker_execution_legs"): {"SELECT", "INSERT", "UPDATE"},
+        }
+        if gw_actual != expected_gw:
+            failures.append(f"w4_sv_gateway_grants_mismatch:tables={sorted(f'{s}.{t}' for s, t in gw_actual)}")
+
+        # 7. sv_trade: 0 writes on execution.broker_execution_* and 0 sv_mirror grants
+        cur.execute(
+            """
+            SELECT table_schema, table_name, privilege_type
+              FROM information_schema.role_table_grants
+             WHERE grantee = 'sv_trade'
+               AND (
+                 (table_schema = 'execution'
+                  AND table_name IN ('broker_execution_intents', 'broker_execution_legs', 'broker_execution_events')
+                  AND privilege_type <> 'SELECT')
+                 OR table_schema = 'sv_mirror'
+               )
+            """
+        )
+        for sch, tbl, ptype in cur.fetchall():
+            failures.append(f"w4_sv_trade_boundary_violation:{sch}.{tbl}:{ptype}")
+
+        # 8. sv_controller: search_path = sv_compat, pg_catalog; full learning DML; sv_mirror ledger SELECT-only; 0 execution writes
+        ctrl_cfg = (roles_out.get("sv_controller") or {}).get("rolconfig") or []
+        ctrl_search_path_ok = any(
+            c.replace(" ", "") == "search_path=sv_compat,pg_catalog" for c in ctrl_cfg
+        )
+        if not ctrl_search_path_ok:
+            failures.append("w4_sv_controller_search_path_mismatch")
+
+        cur.execute(
+            """
+            SELECT c.relname
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'learning' AND c.relkind IN ('r', 'p')
+               AND NOT (
+                 has_table_privilege('sv_controller', c.oid, 'SELECT')
+                 AND has_table_privilege('sv_controller', c.oid, 'INSERT')
+                 AND has_table_privilege('sv_controller', c.oid, 'UPDATE')
+                 AND has_table_privilege('sv_controller', c.oid, 'DELETE')
+               )
+             ORDER BY c.relname
+            """
+        )
+        for (tbl,) in cur.fetchall():
+            failures.append(f"w4_sv_controller_learning_dml_missing:learning.{tbl}")
+
+        cur.execute(
+            """
+            SELECT c.relname,
+                   has_table_privilege('sv_controller', c.oid, 'SELECT'),
+                   has_table_privilege('sv_controller', c.oid, 'INSERT'),
+                   has_table_privilege('sv_controller', c.oid, 'UPDATE'),
+                   has_table_privilege('sv_controller', c.oid, 'DELETE')
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'sv_mirror' AND c.relkind IN ('r', 'p')
+             ORDER BY c.relname
+            """
+        )
+        mirror_tables_seen: set[str] = set()
+        for tname, p_sel, p_ins, p_upd, p_del in cur.fetchall():
+            tkey = str(tname)
+            mirror_tables_seen.add(tkey)
+            if tkey == LEDGER_TABLE:
+                if not bool(p_sel):
+                    failures.append(f"w4_ledger_missing_select:{LEDGER_SCHEMA}.{tkey}")
+                if bool(p_ins) or bool(p_upd) or bool(p_del):
+                    failures.append(f"w4_ledger_must_be_select_only:{LEDGER_SCHEMA}.{tkey}")
+            else:
+                if not (bool(p_sel) and bool(p_ins) and bool(p_upd) and bool(p_del)):
+                    failures.append(f"w4_sv_mirror_dml_missing:{LEDGER_SCHEMA}.{tkey}")
+        if LEDGER_TABLE not in mirror_tables_seen:
+            failures.append(f"w4_ledger_table_missing:{LEDGER_SCHEMA}.{LEDGER_TABLE}")
+
+        cur.execute(
+            """
+            SELECT table_name, privilege_type
+              FROM information_schema.role_table_grants
+             WHERE grantee = 'sv_controller'
+               AND table_schema = 'execution'
+               AND privilege_type <> 'SELECT'
+            """
+        )
+        for tbl, ptype in cur.fetchall():
+            failures.append(f"w4_sv_controller_execution_write:{tbl}:{ptype}")
+
+        # 9. pg_default_acl: 0 residual default table/sequence grants for PUBLIC or W4 roles (incl. sv_owner)
+        cur.execute(
+            """
+            SELECT n.nspname, pg_get_userbyid(d.defaclrole), d.defaclobjtype,
+                   CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END
+              FROM pg_default_acl d
+              JOIN pg_namespace n ON n.oid = d.defaclnamespace
+              CROSS JOIN LATERAL aclexplode(d.defaclacl) AS acl
+             WHERE n.nspname = ANY(%s)
+               AND d.defaclobjtype IN ('r', 'S')
+               AND (
+                 acl.grantee = 0
+                 OR pg_get_userbyid(acl.grantee) = ANY(%s)
+               )
+             ORDER BY 1, 2, 3, 4
+            """,
+            (list(ALL_DATA_SCHEMAS_W4), w4_role_names),
+        )
+        residual_defacls = [
+            {"schema": str(r[0]), "owner": str(r[1]), "objtype": str(r[2]), "grantee": str(r[3])}
+            for r in cur.fetchall()
+        ]
+        for item in residual_defacls:
+            failures.append(
+                f"w4_default_acl_residual:{item['schema']}:{item['owner']}:{item['objtype']}:{item['grantee']}"
+            )
+
+        # 10. Service accounts (controller & pipeline): member of sv_controller, not admin, not sv_trade
+        sa_status: dict[str, str] = {}
+        for label in ("controller", "pipeline"):
+            login = logins[label]
+            cur.execute(
+                """
+                SELECT oid, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolcanlogin
+                  FROM pg_roles WHERE rolname = %s
+                """,
+                (login,),
+            )
+            rrow = cur.fetchone()
+            if rrow is None:
+                sa_status[label] = "missing"
+                failures.append(f"service_account_missing:{label}")
+                continue
+            role_oid, rsuper, rcdb, rcr, rbyp, rlogin = rrow
+            label_ok = True
+            if not bool(rlogin):
+                label_ok = False
+                failures.append(f"service_account_nologin:{label}")
+            if bool(rsuper) or bool(rcdb) or bool(rcr) or bool(rbyp):
+                label_ok = False
+                failures.append(f"service_account_privileged_attr:{label}")
+            cur.execute("SELECT pg_has_role(%s, 'sv_controller', 'MEMBER')", (login,))
+            if not bool((cur.fetchone() or [False])[0]):
+                label_ok = False
+                failures.append(f"service_account_not_sv_controller_member:{label}")
+            cur.execute("SELECT pg_has_role(%s, 'sv_trade', 'MEMBER')", (login,))
+            if bool((cur.fetchone() or [False])[0]):
+                label_ok = False
+                failures.append(f"service_account_sv_trade_membership:{label}")
+            cur.execute(
+                """
+                WITH RECURSIVE role_tree AS (
+                  SELECT m.roleid FROM pg_auth_members m WHERE m.member = %s
+                  UNION
+                  SELECT m.roleid FROM pg_auth_members m JOIN role_tree rt ON m.member = rt.roleid
+                )
+                SELECT r.rolname, r.rolsuper, r.rolcreatedb, r.rolcreaterole, r.rolbypassrls
+                  FROM role_tree rt JOIN pg_roles r ON r.oid = rt.roleid
+                """,
+                (role_oid,),
+            )
+            for gr_name, gr_sup, gr_cdb, gr_cr, gr_byp in cur.fetchall():
+                if _is_privileged_role(str(gr_name), bool(gr_sup), bool(gr_cdb), bool(gr_cr), bool(gr_byp)):
+                    label_ok = False
+                    failures.append(f"service_account_admin_membership:{label}")
+                    break
+            sa_status[label] = "ok" if label_ok else "fail"
+
+        # 10b. Exact grants vs the generated matrix, and per-LOGIN settings
+        failures.extend(_w4_grant_parity_failures(cur))
+        failures.extend(_w4_login_setting_failures(cur))
+
+        # 11. Residual E2E schema, admin temp set_role, sv_compat & invalid indexes
+        cur.execute(
+            "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
+            (E2E_TEMP_SCHEMA_NAME,),
+        )
+        residual_e2e_exists = cur.fetchone() is not None
+        if residual_e2e_exists:
+            failures.append(f"residual_e2e_schema_present:{E2E_TEMP_SCHEMA_NAME}")
+
+        cur.execute(
+            """
+            SELECT mem.rolname, g.rolname
+              FROM pg_auth_members m
+              JOIN pg_roles r ON r.oid = m.roleid
+              JOIN pg_roles mem ON mem.oid = m.member
+              JOIN pg_roles g ON g.oid = m.grantor
+             WHERE r.rolname = 'sv_controller'
+               AND mem.rolname IN (current_user, 'postgres')
+               AND m.set_option = true
+            """
+        )
+        residual_admin_set = cur.fetchall()
+        for mem, grantor in residual_admin_set:
+            failures.append(f"admin_residual_set_role_on_sv_controller:{mem}:grantor={grantor}")
+
+        cur.execute(
+            """
+            SELECT p.proname, position('julianday' in pg_get_functiondef(p.oid))
+              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = 'sv_compat' AND p.proname IN ('sqlite_date', 'sqlite_datetime')
+            """
+        )
+        fn_defs = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+        for fn_name in ("sqlite_date", "sqlite_datetime"):
+            if fn_name not in fn_defs:
+                failures.append(f"sv_compat_missing_function:{fn_name}")
+            elif fn_defs[fn_name] != 0:
+                failures.append(f"sv_compat_julianday_drift_present:{fn_name}")
+
+        invalid_indexes = _query_invalid_indexes(cur)
+        if invalid_indexes:
+            failures.append(f"invalid_indexes_nonzero:{len(invalid_indexes)}")
+
+    return {
+        "command": "readback",
+        "stage": "w4",
+        "status": "READBACK_OK" if not failures else "READBACK_FAIL",
+        "target_mode": pg_spec.mode,
+        "checked_at": _utc_now_iso(),
+        "worker_login_roles": sorted(allowed_worker_logins),
+        "checks": {
+            "roles": roles_out,
+            "owned_tables_count": owned_tables_count,
+            "owned_schemas_count": owned_schemas_count,
+            "sv_worker_bg_table_grants": bg_priv_count,
+            "sv_readonly_write_grants": ro_write_count,
+            "sv_gateway_tables": sorted(f"{s}.{t}" for s, t in gw_actual),
+            "sv_controller_search_path_ok": ctrl_search_path_ok,
+            "residual_default_acls": residual_defacls,
+            "service_accounts": sa_status,
+            "residual_e2e_schema_exists": residual_e2e_exists,
+            "invalid_indexes": {"count": len(invalid_indexes), "indexes": invalid_indexes},
+        },
+        "failures": failures,
+    }
+
+
 def cmd_readback(
     pg_spec: fpc.PgConnSpec,
     *,
     controller_login_override: str | None = None,
     pipeline_login_override: str | None = None,
+    worker_login_role: str | None = None,
+    stage: str = "auto",
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """Strictly read-only verification of all 5 SPEC §2 security & integrity invariants."""
+    """Strictly read-only verification of Stage 1 or W4 (SPEC §5.1 #5) security & integrity invariants."""
+    if stage not in ("auto", "stage1", "w4"):
+        raise ApplySqlError(f"REFUSED: --stage must be 'auto', 'stage1', or 'w4', got {stage!r}")
     extra_secrets: tuple[str, ...] = ()
     failures: list[str] = []
 
@@ -1500,6 +2512,30 @@ def cmd_readback(
     try:
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
+            effective_stage = stage
+            if effective_stage == "auto":
+                effective_stage = "w4" if _is_w4_active(cur) else "stage1"
+
+        if effective_stage == "w4":
+            allowed_worker_logins = _validate_worker_login_roles(
+                [worker_login_role] if worker_login_role else None, stage="w4"
+            )
+            logins, extra_secrets = resolve_sa_db_logins(
+                conn,
+                is_formal=pg_spec.is_formal,
+                controller_login_override=controller_login_override,
+                pipeline_login_override=pipeline_login_override,
+            )
+            receipt = _cmd_readback_w4(
+                conn,
+                pg_spec,
+                logins=logins,
+                allowed_worker_logins=allowed_worker_logins,
+            )
+            conn.rollback()
+            return receipt, extra_secrets
+
+        allowed_worker_login = _validate_worker_login_role(worker_login_role, stage="stage1")
 
         logins, extra_secrets = resolve_sa_db_logins(
             conn,
@@ -1541,7 +2577,8 @@ def cmd_readback(
                 for bool_attr in ("rolsuper", "rolcreatedb", "rolcreaterole", "rolbypassrls"):
                     if info[bool_attr]:
                         failures.append(f"role_attr_violation:{rname}:{bool_attr}=true")
-                if info["rolcanlogin"] != exp["rolcanlogin"]:
+                expected_can_login = True if (allowed_worker_login is not None and rname == allowed_worker_login) else bool(exp["rolcanlogin"])
+                if info["rolcanlogin"] != expected_can_login:
                     failures.append(f"role_attr_violation:{rname}:rolcanlogin={info['rolcanlogin']}")
                 if info["rolconnlimit"] != exp["rolconnlimit"]:
                     failures.append(
@@ -2016,6 +3053,7 @@ def cmd_readback(
         "status": "READBACK_OK" if not failures else "READBACK_FAIL",
         "target_mode": pg_spec.mode,
         "checked_at": _utc_now_iso(),
+        "worker_login_role": allowed_worker_login,
         "checks": {
             "roles": roles_out,
             "sv_controller": {
@@ -2066,9 +3104,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     def _add_batch_opts(p: argparse.ArgumentParser) -> None:
         p.add_argument(
+            "--stage",
+            choices=("stage1", "w4"),
+            default="stage1",
+            help="Target stage preset ('stage1' default, or 'w4' for Card #990 roles_w4.sql + grants_w4.sql).",
+        )
+        p.add_argument(
             "--include-roles",
             action="store_true",
             help="Prepend allowlisted roles.sql before the Stage 1 SQL batch.",
+        )
+        p.add_argument(
+            "--include-cd74",
+            action="store_true",
+            help="When --stage w4, slot Card #74 roles_cd_74.sql between roles_w4.sql and grants_w4.sql.",
         )
         p.add_argument(
             "--files",
@@ -2124,10 +3173,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_grant.add_argument("--controller-login", default=None, help="Local test mode only override (refused in formal mode).")
     p_grant.add_argument("--pipeline-login", default=None, help="Local test mode only override (refused in formal mode).")
 
-    p_rb = sub.add_parser("readback", help="Read-only JSON receipt checking all 5 mandatory invariants.")
+    p_cfg = sub.add_parser(
+        "configure-w4-logins",
+        help="Card #990 (SPEC §5.1 #3): Apply per-LOGIN-role timeout, read-only, search_path & CONNECTION LIMIT.",
+    )
+    _add_common(p_cfg)
+    p_cfg.add_argument("--execute", action="store_true", help="Required to commit login role settings.")
+    p_cfg.add_argument("--dry-run", action="store_true", help="Verify login roles exist without mutating.")
+    p_cfg.add_argument("--trade-login", default=None, help="Worker trade login role (e.g. sv_trade or dedicated Hyperdrive login).")
+    p_cfg.add_argument("--readonly-login", default=None, help="Monitoring read-only login role (e.g. sv_readonly or dedicated login).")
+    p_cfg.add_argument("--controller-login", default=None, help="Local test mode only override (refused in formal mode).")
+    p_cfg.add_argument("--pipeline-login", default=None, help="Local test mode only override (refused in formal mode).")
+    p_cfg.add_argument("--gateway-login", default=None, help="Local test mode only override (refused in formal mode).")
+    p_cfg.add_argument("--m1c-ops-login", default=None, help="Operator m1c_ops login role.")
+
+    p_rb = sub.add_parser("readback", help="Read-only JSON receipt checking Stage 1 or W4 invariants.")
     _add_common(p_rb)
+    p_rb.add_argument(
+        "--stage",
+        choices=("auto", "stage1", "w4"),
+        default="auto",
+        help="Readback invariant profile ('auto' detects W4 when grants_w4.sql is active).",
+    )
     p_rb.add_argument("--controller-login", default=None, help="Local test mode only override (refused in formal mode).")
     p_rb.add_argument("--pipeline-login", default=None, help="Local test mode only override (refused in formal mode).")
+    p_rb.add_argument(
+        "--worker-login-role",
+        default=None,
+        help="Optional Worker login role(s) permitted to have rolcanlogin=true (comma-separated in W4: sv_trade,sv_readonly).",
+    )
 
     return parser
 
@@ -2141,10 +3215,9 @@ def main(argv: list[str] | None = None) -> int:
 
     dsn_for_redact = ""
     secrets: list[str] = []
-    if getattr(args, "controller_login", None):
-        secrets.append(str(args.controller_login))
-    if getattr(args, "pipeline_login", None):
-        secrets.append(str(args.pipeline_login))
+    for attr in ("controller_login", "pipeline_login", "gateway_login", "trade_login", "readonly_login", "m1c_ops_login"):
+        if getattr(args, attr, None):
+            secrets.append(str(getattr(args, attr)))
 
     pg_spec: fpc.PgConnSpec | None = None
     try:
@@ -2179,6 +3252,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_roles=args.include_roles,
                 explicit_files=explicit_files,
                 expected_sha=args.expected_sha,
+                stage=args.stage,
+                include_cd74=args.include_cd74,
             )
         elif args.command == "check":
             assert pg_spec is not None
@@ -2189,6 +3264,8 @@ def main(argv: list[str] | None = None) -> int:
                 explicit_files=explicit_files,
                 expected_sha=args.expected_sha,
                 reapply_files=args.reapply,
+                stage=args.stage,
+                include_cd74=args.include_cd74,
             )
         elif args.command == "apply":
             assert pg_spec is not None
@@ -2200,6 +3277,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_roles=args.include_roles,
                 explicit_files=explicit_files,
                 reapply_files=args.reapply,
+                stage=args.stage,
+                include_cd74=args.include_cd74,
             )
         elif args.command == "reindex":
             assert pg_spec is not None or args.dry_run
@@ -2226,12 +3305,30 @@ def main(argv: list[str] | None = None) -> int:
                 pipeline_login_override=args.pipeline_login,
             )
             secrets.extend(extra_sec)
+        elif args.command == "configure-w4-logins":
+            assert pg_spec is not None
+            result, extra_sec = cmd_configure_w4_logins(
+                pg_spec,
+                execute=args.execute,
+                dry_run=args.dry_run,
+                login_overrides={
+                    "trade": args.trade_login,
+                    "readonly": args.readonly_login,
+                    "controller": args.controller_login,
+                    "pipeline": args.pipeline_login,
+                    "gateway": args.gateway_login,
+                    "m1c_ops": args.m1c_ops_login,
+                },
+            )
+            secrets.extend(extra_sec)
         elif args.command == "readback":
             assert pg_spec is not None
             result, extra_sec = cmd_readback(
                 pg_spec,
                 controller_login_override=args.controller_login,
                 pipeline_login_override=args.pipeline_login,
+                worker_login_role=args.worker_login_role,
+                stage=args.stage,
             )
             secrets.extend(extra_sec)
         else:  # pragma: no cover

@@ -2231,3 +2231,525 @@ export async function buildDataQualityReport(env: Bindings, options: { date?: st
     checks,
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export function buildModelIcEvidencePgSql(modelCount: number): string {
+  const n = Math.floor(modelCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('modelCount must be positive')
+  const ph1 = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  const ph2 = Array.from({ length: n }, (_, i) => `$${n + i + 1}`).join(',')
+  return `
+    SELECT model_name,
+           COUNT(*)::BIGINT AS count,
+           COUNT(DISTINCT stock_id)::BIGINT AS stocks,
+           MAX(sv_compat.sqlite_date(verified_at)) AS latest_date
+      FROM (
+        SELECT model_name, stock_id, verified_at
+          FROM learning.predictions
+         WHERE prediction_date >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '11 days', 'YYYY-MM-DD')
+           AND model_name IN (${ph1})
+           AND actual_return_pct IS NOT NULL
+           AND verified_at IS NOT NULL
+           AND sv_compat.sqlite_date(prediction_date) >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '7 days', 'YYYY-MM-DD')
+        UNION ALL
+        SELECT model_name, stock_id, verified_at
+          FROM learning.predictions
+         WHERE prediction_date < '20'
+           AND model_name IN (${ph2})
+           AND actual_return_pct IS NOT NULL
+           AND verified_at IS NOT NULL
+           AND sv_compat.sqlite_date(prediction_date) >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - interval '7 days', 'YYYY-MM-DD')
+      ) AS ic_rows
+     GROUP BY model_name
+     ORDER BY model_name ASC
+  `.trim()
+}
+
+export const LATEST_TABLE_MAX_DATE_PG_SQL_BY_TABLE: Record<string, string> = {
+  stock_prices: 'SELECT MAX(date) AS latest_date FROM market.stock_prices',
+  chip_data: 'SELECT MAX(date) AS latest_date FROM market.chip_data',
+  technical_indicators: 'SELECT MAX(date) AS latest_date FROM market.technical_indicators',
+  predictions: 'SELECT MAX(prediction_date) AS latest_date FROM learning.predictions',
+}
+
+export const LATEST_TABLE_COUNT_ON_DATE_PG_SQL_BY_TABLE: Record<string, string> = {
+  stock_prices: 'SELECT COUNT(*)::BIGINT AS count FROM market.stock_prices WHERE date = $1',
+  chip_data: 'SELECT COUNT(*)::BIGINT AS count FROM market.chip_data WHERE date = $1',
+  technical_indicators: 'SELECT COUNT(*)::BIGINT AS count FROM market.technical_indicators WHERE date = $1',
+  predictions: 'SELECT COUNT(*)::BIGINT AS count FROM learning.predictions WHERE prediction_date = $1',
+}
+
+export const DQ_CLASSIFICATION_RECOMMENDATIONS_PG_SQL = `
+SELECT symbol, recommendation_lane
+  FROM core.daily_recommendations
+ WHERE date = $1
+ ORDER BY id ASC
+`.trim()
+
+export const DQ_CLASSIFICATION_INDUSTRY_TAGS_PG_SQL = `
+SELECT DISTINCT symbol
+  FROM market.finlab_taxonomy_tags
+ WHERE tag_type = 'industry'
+   AND source = 'finlab.security_categories'
+ ORDER BY symbol ASC
+`.trim()
+
+export const DQ_PENDING_BUY_LATEST_RUN_PG_SQL = `
+SELECT id, trade_date, source_reco_date, candidate_count, status, error_message
+  FROM paper.pending_buy_runs
+ WHERE trade_date = $1
+   AND COALESCE(status, '') <> 'superseded'
+ ORDER BY id DESC
+ LIMIT 1
+`.trim()
+
+export const DQ_PENDING_BUY_ACTIVE_ITEMS_PG_SQL = `
+SELECT symbol, signal, source
+  FROM paper.pending_buy_items
+ WHERE run_id = $1
+   AND COALESCE(execution_status, 'pending') NOT IN ('filled', 'skipped', 'cancelled', 'expired')
+ ORDER BY id ASC
+`.trim()
+
+export const DQ_PENDING_BUY_RECOMMENDATIONS_PG_SQL = `
+SELECT symbol, has_buy_signal, alpha_allocation
+  FROM core.daily_recommendations
+ WHERE date = $1
+ ORDER BY id ASC
+`.trim()
+
+export const LATEST_PRICE_SHAPES_PG_SQL = `
+SELECT sp.stock_id, sp.open, sp.avg_price
+  FROM jsonb_array_elements_text($1::text::jsonb) AS ids(value)
+  CROSS JOIN LATERAL (
+    SELECT latest.stock_id, latest.open, latest.avg_price
+      FROM market.stock_prices AS latest
+     WHERE latest.stock_id = ids.value::bigint
+       AND latest.date <= $2
+     ORDER BY latest.date DESC
+     LIMIT 1
+  ) AS sp
+ ORDER BY sp.stock_id ASC
+`.trim()
+
+export const DQ_BOARD_LANE_RECOMMENDATIONS_PG_SQL = `
+SELECT stock_id, symbol
+  FROM core.daily_recommendations
+ WHERE date = $1
+ ORDER BY id ASC
+`.trim()
+
+export const DQ_BOARD_LANE_STOCKS_PG_SQL = `
+SELECT id, symbol, COALESCE(listing_market, market) AS market
+  FROM core.stocks
+ ORDER BY id ASC
+`.trim()
+
+export const DQ_BOARD_LANE_PENDING_BUYS_PG_SQL = `
+SELECT i.symbol, r.source_reco_date, r.trade_date
+  FROM paper.pending_buy_runs r
+  JOIN paper.pending_buy_items i ON i.run_id = r.id
+ WHERE r.trade_date = $1
+   AND COALESCE(r.status, '') <> 'superseded'
+ ORDER BY i.id ASC
+`.trim()
+
+export const DQ_RECOMMENDATION_STATS_PG_SQL = `
+SELECT COUNT(*)::BIGINT AS total,
+       SUM(CASE WHEN score_components ILIKE '%score_v2%' THEN 1 ELSE 0 END)::BIGINT AS score_v2_count,
+       SUM(CASE WHEN signal IS NOT NULL AND signal <> '' THEN 1 ELSE 0 END)::BIGINT AS signal_count,
+       SUM(CASE WHEN confidence IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS confidence_count
+  FROM core.daily_recommendations
+ WHERE date = $1
+`.trim()
+
+export const DQ_SCREENER_SEED_STATS_PG_SQL = `
+SELECT COUNT(*)::BIGINT AS total,
+       SUM(CASE WHEN sector IS NULL OR TRIM(sector) = '' OR sector IN ($1, $2) OR industry IS NULL OR TRIM(industry) = '' OR industry IN ($3, $4) THEN 1 ELSE 0 END)::BIGINT AS unclassified,
+       SUM(CASE WHEN score IS NULL OR score < 0 OR score > 100 THEN 1 ELSE 0 END)::BIGINT AS invalid_scores,
+       SUM(CASE WHEN score_components IS NULL OR score_components NOT ILIKE '%score_v2%' THEN 1 ELSE 0 END)::BIGINT AS missing_components,
+       SUM(CASE WHEN reason IS NULL OR reason = '' THEN 1 ELSE 0 END)::BIGINT AS missing_reasons,
+       SUM(CASE WHEN current_price IS NOT NULL AND current_price > 0 THEN 1 ELSE 0 END)::BIGINT AS current_price_valid,
+       SUM(CASE WHEN recommendation_lane = 'tradable' THEN 1 ELSE 0 END)::BIGINT AS tradable_count,
+       SUM(CASE WHEN recommendation_lane = 'emerging_watchlist' THEN 1 ELSE 0 END)::BIGINT AS emerging_watchlist_count,
+       SUM(CASE WHEN COALESCE(eligible_for_ml, 0) = 1 THEN 1 ELSE 0 END)::BIGINT AS eligible_ml_count,
+       SUM(CASE WHEN COALESCE(eligible_for_pending_buy, 0) = 1 THEN 1 ELSE 0 END)::BIGINT AS eligible_pending_count,
+       AVG(score)::double precision AS avg_score,
+       MIN(score) AS min_score,
+       MAX(score) AS max_score,
+       SUM(CASE WHEN score >= 90 THEN 1 ELSE 0 END)::BIGINT AS high_score_count,
+       SUM(CASE WHEN score >= 100 THEN 1 ELSE 0 END)::BIGINT AS perfect_score_count
+  FROM core.daily_recommendations
+ WHERE date = $5
+`.trim()
+
+export const DQ_RRG_TAXONOMY_STATS_PG_SQL = `
+WITH latest_theme_date AS (
+  SELECT MAX(date) AS latest_theme_date
+    FROM market.sector_flow
+   WHERE classification = 'industry_theme'
+     AND quadrant IS NOT NULL
+),
+latest_theme AS (
+  SELECT sector
+    FROM market.sector_flow
+   WHERE classification = 'industry_theme'
+     AND quadrant IS NOT NULL
+     AND date = (SELECT latest_theme_date FROM latest_theme_date)
+),
+ranked_concepts AS (
+  SELECT st.symbol,
+         st.tag,
+         lt.sector AS matched_theme,
+         ROW_NUMBER() OVER (
+           PARTITION BY st.symbol
+           ORDER BY CASE WHEN lt.sector IS NOT NULL THEN 0 ELSE 1 END ASC,
+                    st.weight DESC NULLS LAST,
+                    st.tag ASC
+         ) AS rn
+    FROM market.finlab_taxonomy_tags st
+    LEFT JOIN latest_theme lt ON lt.sector = st.tag
+   WHERE st.tag_type = 'industry_theme'
+     AND st.source = 'finlab.security_industry_themes'
+)
+SELECT
+  (SELECT latest_theme_date FROM latest_theme_date) AS latest_theme_date,
+  (SELECT COUNT(*)::BIGINT FROM latest_theme) AS latest_theme_rows,
+  COUNT(*)::BIGINT AS top_concept_symbols,
+  SUM(CASE WHEN rc.matched_theme IS NULL THEN 1 ELSE 0 END)::BIGINT AS top_unmapped_symbols,
+  SUM(CASE WHEN rc.tag = '其他' THEN 1 ELSE 0 END)::BIGINT AS top_other_symbols
+  FROM ranked_concepts rc
+ WHERE rc.rn = 1
+`.trim()
+
+export const DQ_SCREENER_FUNNEL_STATS_PG_SQL = `
+SELECT run_id AS funnel_run_id,
+       status AS funnel_status,
+       final_count AS funnel_final_count,
+       emerging_count AS funnel_emerging_count,
+       candidate_count AS funnel_candidate_count,
+       universe_count AS funnel_universe_count,
+       created_at AS funnel_created_at
+  FROM ops.screener_funnel_runs
+ WHERE date = $1
+ ORDER BY created_at DESC, run_id ASC
+ LIMIT 1
+`.trim()
+
+export const DQ_PREDICTION_GROUPS_PG_SQL = `
+SELECT model_name,
+       COUNT(*)::BIGINT AS count,
+       COUNT(DISTINCT stock_id)::BIGINT AS stocks
+  FROM learning.predictions
+ WHERE prediction_date = $1
+ GROUP BY model_name
+ ORDER BY model_name ASC
+`.trim()
+
+export const DQ_FEATURE_VERSION_STATS_PG_SQL = `
+SELECT COUNT(*)::BIGINT AS total,
+       SUM(CASE WHEN feature_version IS NULL OR TRIM(feature_version) = '' THEN 1 ELSE 0 END)::BIGINT AS missing_feature_version,
+       COUNT(DISTINCT CASE WHEN feature_version IS NOT NULL AND TRIM(feature_version) <> '' THEN feature_version END)::BIGINT AS distinct_feature_versions
+  FROM learning.predictions
+ WHERE prediction_date = $1
+`.trim()
+
+export const DQ_DAILY_RECOMMENDATIONS_COLUMNS_PG_SQL = `
+SELECT a.attname AS name
+  FROM pg_catalog.pg_attribute a
+  JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = 'core'
+   AND c.relname = 'daily_recommendations'
+   AND a.attnum > 0
+   AND NOT a.attisdropped
+ ORDER BY a.attnum ASC
+`.trim()
+
+export const DQ_DATASET_MANIFEST_STATS_PG_SQL = `
+SELECT COUNT(*)::BIGINT AS manifest_total,
+       SUM(CASE WHEN kind = 'price_hot_window' AND access_tier = 'serving' AND status = 'ready' THEN 1 ELSE 0 END)::BIGINT AS price_hot_window_manifest,
+       SUM(CASE WHEN kind = 'technical_indicator_hot_window' AND access_tier = 'serving' AND status = 'ready' THEN 1 ELSE 0 END)::BIGINT AS technical_indicator_hot_window_manifest,
+       SUM(CASE WHEN kind = 'chip_hot_window' AND access_tier = 'serving' AND status = 'ready' THEN 1 ELSE 0 END)::BIGINT AS chip_hot_window_manifest,
+       SUM(CASE WHEN kind = 'backtest_dataset' AND access_tier = 'compute' AND status = 'ready' THEN 1 ELSE 0 END)::BIGINT AS backtest_compute_snapshot_manifest,
+       SUM(CASE WHEN kind = 'price_history' AND access_tier = 'compute' AND status = 'ready' THEN 1 ELSE 0 END)::BIGINT AS price_history_compute_snapshot_manifest,
+       SUM(CASE WHEN kind = 'pipeline_run_report' AND access_tier = 'report' AND status = 'ready' THEN 1 ELSE 0 END)::BIGINT AS pipeline_report_manifest,
+       SUM(CASE WHEN kind = 'screener_run_report' AND access_tier = 'report' AND status = 'ready' THEN 1 ELSE 0 END)::BIGINT AS screener_report_manifest,
+       MAX(CASE WHEN access_tier = 'serving' AND status = 'ready' THEN created_at ELSE NULL END) AS latest_d1_serving_manifest_at,
+       MAX(CASE WHEN access_tier = 'compute' AND status = 'ready' THEN created_at ELSE NULL END) AS latest_gcs_compute_manifest_at,
+       MAX(CASE WHEN access_tier = 'report' AND status = 'ready' THEN created_at ELSE NULL END) AS latest_r2_report_manifest_at
+  FROM learning.dataset_snapshots
+ WHERE business_date = $1
+`.trim()
+
+export const DQ_THEME_SIGNAL_STATS_PG_SQL = `
+SELECT COUNT(*)::BIGINT AS theme_signal_total,
+       COUNT(DISTINCT source)::BIGINT AS theme_signal_sources,
+       MAX(generated_at) AS theme_signal_latest_generated_at
+  FROM market.theme_signals
+ WHERE date = $1
+`.trim()
+
+export const DQ_STOCK_THEME_FEATURE_STATS_PG_SQL = `
+SELECT COUNT(*)::BIGINT AS stock_theme_feature_total,
+       COUNT(DISTINCT symbol)::BIGINT AS stock_theme_feature_symbols,
+       MAX(generated_at) AS stock_theme_feature_latest_generated_at
+  FROM market.stock_theme_features
+ WHERE date = $1
+`.trim()
+
+export const DQ_RETRAIN_FOLLOWUP_STATS_PG_SQL = `
+SELECT COUNT(*)::BIGINT AS awaiting_retrain_followup,
+       SUM(CASE WHEN sv_compat.julianday(received_at) < sv_compat.julianday(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) - (4.0 / 24.0) THEN 1 ELSE 0 END)::BIGINT AS stale_retrain_followup,
+       MIN(received_at) AS oldest_retrain_followup_at,
+       MAX(received_at) AS latest_retrain_followup_at
+  FROM ops.webhook_log
+ WHERE action = 'retrain_followup'
+   AND status = 'orchestrator_dispatched'
+   AND downstream_notes = 'await_modal_followup'
+`.trim()
+
+export const DQ_MARKET_INDEX_TWII_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_market_index_daily
+   WHERE symbol IN ('TWII', 'TAIEX')
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM market.canonical_market_index_daily
+ WHERE symbol IN ('TWII', 'TAIEX')
+   AND date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_MARKET_INDEX_TWOII_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_market_index_daily
+   WHERE symbol IN ('TWOII', 'OTC', 'TPEX')
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM market.canonical_market_index_daily
+ WHERE symbol IN ('TWOII', 'OTC', 'TPEX')
+   AND date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_FUTURES_DAY_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_futures_daily
+   WHERE symbol IN ('TXF', 'TX')
+     AND session = 'day'
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM market.canonical_futures_daily
+ WHERE symbol IN ('TXF', 'TX')
+   AND session = 'day'
+   AND date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_CANONICAL_MARKET_DAILY_OVERVIEW_STATS_PG_SQL = `
+WITH ordered_dates AS (
+  SELECT date
+    FROM market.canonical_market_daily
+   WHERE market_segment = 'LISTED_OTC'
+   GROUP BY date
+   ORDER BY date DESC
+   LIMIT 2
+),
+latest_date AS (
+  SELECT MAX(date) AS date FROM ordered_dates
+),
+previous_date AS (
+  SELECT MIN(date) AS date FROM ordered_dates
+),
+joined_rows AS (
+  SELECT cur.date,
+         cur.stock_id,
+         cur.close,
+         prev.close AS prev_close,
+         cur.volume,
+         cur.value
+    FROM market.canonical_market_daily cur
+    JOIN latest_date ld ON cur.date = ld.date
+    LEFT JOIN market.canonical_market_daily prev
+      ON prev.stock_id = cur.stock_id
+     AND prev.date = (SELECT date FROM previous_date)
+     AND prev.market_segment = cur.market_segment
+   WHERE cur.close IS NOT NULL
+     AND cur.market_segment = 'LISTED_OTC'
+)
+SELECT (SELECT date FROM latest_date) AS latest_date,
+       COUNT(CASE WHEN prev_close IS NOT NULL THEN 1 END)::BIGINT AS market_breadth_rows,
+       COUNT(CASE WHEN volume IS NOT NULL OR value IS NOT NULL THEN 1 END)::BIGINT AS turnover_rows,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM joined_rows
+`.trim()
+
+export const DQ_MARKET_SUMMARY_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_market_summary_daily
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest,
+       SUM(CASE WHEN advance_count IS NOT NULL AND decline_count IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS market_breadth_rows,
+       SUM(CASE WHEN total_volume IS NOT NULL AND total_value IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS turnover_rows,
+       SUM(CASE WHEN margin_balance_value IS NOT NULL OR margin_balance_units IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS margin_rows,
+       SUM(CASE WHEN short_balance_units IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS short_rows
+  FROM market.canonical_market_summary_daily
+ WHERE date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_INSTITUTIONAL_AMOUNT_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_institutional_amount_daily
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM market.canonical_institutional_amount_daily
+ WHERE date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_PCR_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_regime_context_daily
+   WHERE dataset = 'tw_option_put_call_ratio'
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM market.canonical_regime_context_daily
+ WHERE dataset = 'tw_option_put_call_ratio'
+   AND date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_LARGE_TRADER_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_regime_context_daily
+   WHERE dataset = 'tw_taifex_futures_large_trader'
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM market.canonical_regime_context_daily
+ WHERE dataset = 'tw_taifex_futures_large_trader'
+   AND date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_BUSINESS_SIGNAL_STATS_PG_SQL = `
+WITH latest AS (
+  SELECT MAX(date) AS latest_date
+    FROM market.canonical_regime_context_daily
+   WHERE dataset = 'tw_business_indicators'
+)
+SELECT (SELECT latest_date FROM latest) AS latest_date,
+       COUNT(*)::BIGINT AS rows_on_latest
+  FROM market.canonical_regime_context_daily
+ WHERE dataset = 'tw_business_indicators'
+   AND date = (SELECT latest_date FROM latest)
+`.trim()
+
+export const DQ_GDELT_STATS_PG_SQL = `
+SELECT SUM(CASE WHEN sv_compat.sqlite_date(published_at) >= left(sv_compat.sqlite_datetime($1, '-14 days'), 10) THEN 1 ELSE 0 END)::BIGINT AS rows_on_latest,
+       MAX(published_at) AS latest_date
+  FROM market.external_evidence_items
+ WHERE source_id = 'gdelt_events'
+   AND accepted = 1
+`.trim()
+
+export const DQ_GDELT_QUALITY_STATS_PG_SQL = `
+SELECT freshness_status,
+       latest_materialization,
+       CASE
+         WHEN sv_compat.json_valid(metrics_json) THEN metrics_json::jsonb ->> 'root_cause'
+         ELSE NULL
+       END AS root_cause
+  FROM market.source_quality_metrics
+ WHERE source = 'gdelt_events'
+ ORDER BY as_of_date DESC, id ASC
+ LIMIT 1
+`.trim()
+
+export const DQ_RECOMMENDATION_DECISION_AVAILABILITY_STATS_PG_SQL = `
+WITH latest_days AS (
+  SELECT date
+    FROM core.daily_recommendations
+   WHERE date <= $1
+   GROUP BY date
+   ORDER BY date DESC
+   LIMIT 5
+),
+parsed_dr AS MATERIALIZED (
+  SELECT dr.date,
+         dr.signal,
+         dr.has_buy_signal,
+         CASE
+           WHEN sv_compat.json_valid(dr.score_components) THEN dr.score_components::jsonb
+           ELSE NULL
+         END AS sc_json,
+         CASE
+           WHEN sv_compat.json_valid(dr.alpha_allocation) THEN dr.alpha_allocation::jsonb
+           ELSE NULL
+         END AS alloc_json
+    FROM core.daily_recommendations dr
+    JOIN latest_days ld ON ld.date = dr.date
+),
+daily AS (
+  SELECT date,
+         SUM(CASE
+               WHEN sc_json IS NOT NULL
+                AND sc_json -> 'mlEdgePolicy' ->> 'signal' IN ('BUY', 'STRONG_BUY')
+                AND sc_json -> 'coreFamilyEvidence' -> 'formal_model_contract_passed' IN ('true'::jsonb, '1'::jsonb)
+                AND CASE
+                      WHEN jsonb_typeof(sc_json -> 'coreFamilyEvidence' -> 'active_family_count') = 'number'
+                      THEN (sc_json -> 'coreFamilyEvidence' ->> 'active_family_count')::double precision
+                      ELSE 0.0
+                    END >= 2.0
+               THEN 1 ELSE 0
+             END)::BIGINT AS upstream_formal_buy_count,
+         SUM(CASE WHEN COALESCE(has_buy_signal, 0) = 1 AND signal = 'BUY' THEN 1 ELSE 0 END)::BIGINT AS final_buy_count,
+         SUM(CASE
+               WHEN signal = 'POTENTIAL_BUY'
+                 OR (alloc_json IS NOT NULL AND alloc_json -> 'potential_buy' IN ('true'::jsonb, '1'::jsonb))
+               THEN 1 ELSE 0
+             END)::BIGINT AS potential_buy_count
+    FROM parsed_dr
+   GROUP BY date
+),
+ordered AS (
+  SELECT *,
+         ROW_NUMBER() OVER (ORDER BY date DESC) AS recency_rank,
+         CASE
+           WHEN upstream_formal_buy_count > 0 AND final_buy_count + potential_buy_count = 0
+           THEN 1 ELSE 0
+         END AS stranded
+    FROM daily
+)
+SELECT COUNT(*)::BIGINT AS observed_days,
+       SUM(CASE WHEN upstream_formal_buy_count > 0 THEN 1 ELSE 0 END)::BIGINT AS upstream_signal_days,
+       SUM(stranded)::BIGINT AS recent_stranded_days,
+       SUM(final_buy_count)::BIGINT AS final_buy_rows,
+       SUM(potential_buy_count)::BIGINT AS potential_buy_rows,
+       MAX(CASE WHEN recency_rank = 1 THEN date END) AS latest_date,
+       MAX(CASE WHEN recency_rank = 1 THEN upstream_formal_buy_count ELSE 0 END)::BIGINT AS latest_upstream_formal_buy_count,
+       MAX(CASE WHEN recency_rank = 1 THEN final_buy_count ELSE 0 END)::BIGINT AS latest_final_buy_count,
+       MAX(CASE WHEN recency_rank = 1 THEN potential_buy_count ELSE 0 END)::BIGINT AS latest_potential_buy_count,
+       CASE
+         WHEN MAX(CASE WHEN recency_rank = 1 THEN stranded ELSE 0 END) = 0 THEN 0::BIGINT
+         ELSE COALESCE(MIN(CASE WHEN stranded = 0 THEN recency_rank END) - 1, COUNT(*))::BIGINT
+       END AS consecutive_stranded_days
+  FROM ordered
+`.trim()
+
+export const DQ_HELD_PAPER_POSITIONS_PG_SQL = `
+SELECT symbol
+  FROM paper.paper_positions
+ WHERE account_id = 1
+   AND shares > 0
+ ORDER BY symbol ASC
+`.trim()

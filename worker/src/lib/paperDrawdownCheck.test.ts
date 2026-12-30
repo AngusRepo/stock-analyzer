@@ -7,6 +7,9 @@ import {
   labelGrossReturn, loadDrawdownCheck, monteCarloReference, poolMean, rollingSharpeFromSnapshots,
   type HorizonLabelRow, type PoolOutcome,
 } from './paperDrawdownCheck'
+import { createFrozenFlowRouting } from './pgNativeRouting'
+
+const RESEARCH_D1_ROUTING = createFrozenFlowRouting({ research: 'd1' })
 
 // Prod read-only pull (12/03): NAV snapshots, latest backtest / Monte Carlo rows, buys 96-125 with plan ids,
 // R33 targets of the 11/26 and 12/02 entries, the 11/24 R33 plan pool with its five-session labels.
@@ -143,7 +146,7 @@ test('fifth session after the signal date skips weekends', async () => {
 })
 
 test('loader on the 12/03 rows: five R33 entries, none matured, nothing concluded', async () => {
-  const result = await loadDrawdownCheck(databases(), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(['2543', '9925', '9958']), closed: weekendsClosed })
+  const result = await loadDrawdownCheck(databases(), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(['2543', '9925', '9958']), closed: weekendsClosed, routing: RESEARCH_D1_ROUTING })
   assert.equal(result.references.backtest_mdd.status, 'ok')
   assert.equal(result.references.mc_p95.status, 'ok')
   const own = result.own_trades
@@ -164,7 +167,7 @@ test('loader: the real 11/24 pool has 2 unscored names, so the whole day has no 
   const extraBuy = { symbol, created_at: '2026-11-25 01:20:00' }
   const stored = new Map<string, PoolOutcome>()
   const poolStore = { get: async (id: string) => stored.get(id) ?? null, put: async (id: string, v: PoolOutcome) => { stored.set(id, v) } }
-  const result = await loadDrawdownCheck(databases({ extraBuy }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, poolStore })
+  const result = await loadDrawdownCheck(databases({ extraBuy }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, poolStore, routing: RESEARCH_D1_ROUTING })
   const own = result.own_trades as any
   const row = own.rows.find((r: any) => r.symbol === symbol)
   assert.deepEqual([row.outcome.status, row.outcome.unscored, row.outcome.pool], ['pool_unscored', 2, 702])
@@ -179,7 +182,7 @@ test('loader: a matured entry gets gross minus the full-pool mean; one missing p
   const stored = new Map<string, PoolOutcome>()
   const poolStore = { get: async (id: string) => stored.get(id) ?? null, put: async (id: string, v: PoolOutcome) => { stored.set(id, v) } }
   // The 11/24 pool without its 2 unscored names: every remaining name is scored and matured.
-  const result = await loadDrawdownCheck(databases({ extraBuy, dropUnscoredPool: true }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, poolStore })
+  const result = await loadDrawdownCheck(databases({ extraBuy, dropUnscoredPool: true }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, poolStore, routing: RESEARCH_D1_ROUTING })
   const own = result.own_trades as any
   const row = own.rows.find((r: any) => r.symbol === symbol)
   assert.equal(row.outcome.status, 'matured')
@@ -189,13 +192,13 @@ test('loader: a matured entry gets gross minus the full-pool mean; one missing p
   assert.equal(stored.get(PLAN_1124)?.n, 700)
 
   const id = new Map<string, number>(fx.stock_ids).get(pool.find((r: any[]) => r[1] === 'pool' && r[0] !== symbol)[0])!
-  const partial = await loadDrawdownCheck(databases({ extraBuy, dropUnscoredPool: true, dropPoolLabel: id }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed })
+  const partial = await loadDrawdownCheck(databases({ extraBuy, dropUnscoredPool: true, dropPoolLabel: id }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, routing: RESEARCH_D1_ROUTING })
   const gap = (partial.own_trades as any).rows.find((r: any) => r.symbol === symbol)
   assert.deepEqual([gap.outcome.status, gap.outcome.matured, gap.outcome.pool], ['pool_incomplete', 699, 700])
 })
 
 test('Monte Carlo reference is the paper-sourced run even when a backtest run shares its second', async () => {
-  const result = await loadDrawdownCheck(databases({ backtestMcTie: true }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed })
+  const result = await loadDrawdownCheck(databases({ backtestMcTie: true }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, routing: RESEARCH_D1_ROUTING })
   const mc = result.references.mc_p95
   assert.ok(mc.status === 'ok' && Math.abs(mc.value + 0.24226716925393452) < 1e-12 && mc.sample_unit === 'nav_sessions')
 })
@@ -234,11 +237,11 @@ test('Card #620 (Wei B2): rolling_sharpe is display-only, scoped by account_id, 
   assert.ok(!plan.some((d) => /\bSCAN\b/.test(d)), JSON.stringify(plan))
 
   const dbs = { ...databases(), paper: sqliteD1(paper) }
-  const acc1 = await loadDrawdownCheck(dbs, { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, sharpeThreshold: 0.5 })
+  const acc1 = await loadDrawdownCheck(dbs, { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, sharpeThreshold: 0.5, routing: RESEARCH_D1_ROUTING })
   assert.deepEqual(acc1.rolling_sharpe, {
     as_of: '2026-12-02', sharpe_30d: 0.42, threshold: 0.5, below_threshold: true, display_only: true,
   })
-  const acc2 = await loadDrawdownCheck(dbs, { accountId: 2, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, sharpeThreshold: 0.5 })
+  const acc2 = await loadDrawdownCheck(dbs, { accountId: 2, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, sharpeThreshold: 0.5, routing: RESEARCH_D1_ROUTING })
   assert.deepEqual(acc2.rolling_sharpe, {
     as_of: '2026-12-03', sharpe_30d: 1.85, threshold: 0.5, below_threshold: false, display_only: true,
   })

@@ -122,3 +122,41 @@ export async function checkP5Losses(
     return failClosedRiskCheck('P5', e, deps)
   }
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL builder & constant (additive only; D1 runtime untouched).
+// `buildP5WindowRowsPgSql` parses `o.note` at most once per filtered row inside `scoped_sells AS MATERIALIZED`
+// (SPEC PG001) across all 4 production combinations of `(hasEnd, hasMaxId)`.
+export function buildP5WindowRowsPgSql(hasEnd: boolean, hasMaxId: boolean): string {
+  let nextParam = 3
+  const endCol = hasEnd ? `, $${nextParam}::text AS end_at` : ''
+  if (hasEnd) nextParam += 1
+  const maxIdCol = hasMaxId ? `, $${nextParam}::bigint AS max_sell_id` : ''
+  if (hasMaxId) nextParam += 1
+  const cutoffAcctParam = `$${nextParam}::bigint`
+  const endCond = hasEnd ? ' AND o.created_at < b.end_at' : ''
+  const maxIdCond = hasMaxId ? ' AND o.id <= b.max_sell_id' : ''
+  return `WITH bounds AS (
+    SELECT $1::bigint AS account_id, $2::text AS start_at${endCol}${maxIdCol},
+      COALESCE((SELECT MAX(cutoff_sell_id) FROM paper.paper_p5_rearms_v1 WHERE account_id = ${cutoffAcctParam}), 0) AS cutoff
+  ), scoped_sells AS MATERIALIZED (
+    SELECT o.id, o.symbol, o.price, o.shares, o.commission, o.tax, o.note, o.created_at, b.start_at,
+      CASE WHEN sv_compat.json_valid(o.note) THEN sv_compat.json_extract(o.note, '$.entry_date') ELSE NULL END AS entry_date
+    FROM paper.paper_orders o
+    CROSS JOIN bounds b
+    WHERE o.account_id = b.account_id
+      AND o.side = 'sell'${endCond}${maxIdCond}
+      AND o.id > b.cutoff
+  ), recent AS (
+    SELECT DISTINCT s.symbol, s.entry_date
+    FROM scoped_sells s
+    WHERE s.created_at >= s.start_at
+  )
+  SELECT s.id, s.symbol, s.price, s.shares, s.commission, s.tax, s.note, s.created_at
+  FROM scoped_sells s
+  JOIN recent r ON r.symbol = s.symbol AND r.entry_date = s.entry_date
+  ORDER BY s.id DESC
+  LIMIT 1000`
+}
+
+export const PAPER_P5_HELD_POSITIONS_PG_SQL =
+  'SELECT symbol, entry_date FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'

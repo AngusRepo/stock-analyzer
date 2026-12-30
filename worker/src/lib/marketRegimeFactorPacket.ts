@@ -644,3 +644,91 @@ export async function loadMarketRegimeFactorPacket(
     generated_at: String(row.generated_at ?? row.updated_at ?? ''),
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const CANONICAL_INSTITUTIONAL_NET_5D_PG_SQL = `
+WITH dates AS (
+  SELECT DISTINCT date
+    FROM market.canonical_chip_daily
+   WHERE date <= $1
+   ORDER BY date DESC
+   LIMIT 5
+)
+SELECT c.date,
+       COUNT(m.close)::BIGINT AS priced_rows,
+       SUM(CASE WHEN m.close IS NOT NULL AND c.foreign_net IS NOT NULL THEN c.foreign_net * m.close ELSE NULL END) / 100000000.0::double precision AS foreign_billion,
+       SUM(CASE WHEN m.close IS NOT NULL AND c.trust_net IS NOT NULL THEN c.trust_net * m.close ELSE NULL END) / 100000000.0::double precision AS trust_billion,
+       SUM(CASE WHEN m.close IS NOT NULL AND c.dealer_net IS NOT NULL THEN c.dealer_net * m.close ELSE NULL END) / 100000000.0::double precision AS dealer_billion
+  FROM market.canonical_chip_daily c
+  LEFT JOIN market.canonical_market_daily m
+    ON m.stock_id = c.stock_id
+   AND m.date = c.date
+   AND m.source ILIKE 'finlab.%'
+ WHERE c.date IN (SELECT date FROM dates)
+ GROUP BY c.date
+ ORDER BY c.date DESC
+`.trim()
+
+export const CANONICAL_LEVERAGE_STRESS_PG_SQL = `
+WITH dates AS (
+  SELECT DISTINCT date
+    FROM market.canonical_chip_daily
+   WHERE date <= $1
+   ORDER BY date DESC
+   LIMIT 6
+),
+daily AS (
+  SELECT c.date,
+         COUNT(m.close)::BIGINT AS priced_rows,
+         SUM(CASE WHEN m.close IS NOT NULL AND c.margin_balance IS NOT NULL THEN c.margin_balance * m.close ELSE NULL END) / 100000000.0::double precision AS margin_billion,
+         SUM(CASE WHEN m.close IS NOT NULL AND c.short_balance IS NOT NULL THEN c.short_balance * m.close ELSE NULL END) / 100000000.0::double precision AS short_billion,
+         SUM(CASE WHEN c.margin_balance IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS margin_rows,
+         SUM(CASE WHEN c.short_balance IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS short_rows
+    FROM market.canonical_chip_daily c
+    LEFT JOIN market.canonical_market_daily m
+      ON m.stock_id = c.stock_id
+     AND m.date = c.date
+     AND m.source ILIKE 'finlab.%'
+   WHERE c.date IN (SELECT date FROM dates)
+   GROUP BY c.date
+   ORDER BY c.date ASC
+)
+SELECT * FROM daily ORDER BY date ASC
+`.trim()
+
+export const UPSERT_MARKET_REGIME_FACTOR_PACKET_PG_SQL = `
+INSERT INTO market.market_regime_factor_packets (
+  date, schema_version, score, level, factor_json, contribution_json, source_json,
+  freshness_json, missing_reason_json, lineage_json, generated_at, updated_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (date) DO UPDATE SET
+  schema_version = EXCLUDED.schema_version,
+  score = EXCLUDED.score,
+  level = EXCLUDED.level,
+  factor_json = EXCLUDED.factor_json,
+  contribution_json = EXCLUDED.contribution_json,
+  source_json = EXCLUDED.source_json,
+  freshness_json = EXCLUDED.freshness_json,
+  missing_reason_json = EXCLUDED.missing_reason_json,
+  lineage_json = EXCLUDED.lineage_json,
+  generated_at = EXCLUDED.generated_at,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+`.trim()
+
+export const LOAD_MARKET_REGIME_FACTOR_PACKET_BY_DATE_PG_SQL = `
+SELECT date, schema_version, score, level, factor_json, contribution_json, source_json,
+       freshness_json, missing_reason_json, lineage_json, generated_at, created_at, updated_at
+  FROM market.market_regime_factor_packets
+ WHERE date = $1
+ LIMIT 1
+`.trim()
+
+export const LOAD_MARKET_REGIME_FACTOR_PACKET_LATEST_PG_SQL = `
+SELECT date, schema_version, score, level, factor_json, contribution_json, source_json,
+       freshness_json, missing_reason_json, lineage_json, generated_at, created_at, updated_at
+  FROM market.market_regime_factor_packets
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()

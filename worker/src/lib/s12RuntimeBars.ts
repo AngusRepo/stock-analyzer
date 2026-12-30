@@ -2110,3 +2110,106 @@ export async function loadS12HistoricalReplayLifecycleBars(
     },
   }
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export const LOAD_CANONICAL_INTRADAY_MINUTE_BARS_PG_SQL = `
+SELECT minute_start, open, high, low, close, volume
+  FROM market.intraday_minute_bars
+ WHERE trade_date = $1
+   AND symbol = $2
+ ORDER BY minute_start ASC
+`.trim()
+
+export const APPEND_CANONICAL_INTRADAY_MINUTE_BAR_PG_SQL = `
+INSERT INTO market.intraday_minute_bars
+  (trade_date, symbol, minute_start, open, high, low, close, volume, source)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'shioaji_streaming_tick_accumulator')
+ON CONFLICT (trade_date, symbol, minute_start) DO NOTHING
+`.trim()
+
+export const LOAD_CACHED_S12_RESEARCH_BARS_PG_SQL = `
+SELECT r2_key, checksum, schema_version, business_date
+  FROM ops.run_artifacts
+ WHERE domain = $1
+   AND business_date >= $2
+   AND business_date <= left(sv_compat.sqlite_datetime($3, '+7 days'), 10)
+   AND producer_run_id ILIKE $4
+   AND status = 'ready'
+   AND schema_version = $5
+ ORDER BY business_date ASC, created_at DESC, artifact_id ASC
+ LIMIT 1
+`.trim()
+
+export const LOAD_PREVIOUS_TRADING_DAY_CANONICAL_PG_SQL = `
+WITH candidate_rows AS (
+  SELECT cmd.date, cmd.open, cmd.high, cmd.low, cmd.close,
+         cmd.close AS raw_close, cmd.volume, cmd.source, cmd.created_at,
+         0 AS identifier_namespace_rank
+    FROM market.canonical_market_daily cmd
+   WHERE cmd.stock_id = $1
+     AND cmd.date < $2
+     AND cmd.open IS NOT NULL AND cmd.high IS NOT NULL
+     AND cmd.low IS NOT NULL AND cmd.close IS NOT NULL
+  UNION ALL
+  SELECT cmd.date, cmd.open, cmd.high, cmd.low, cmd.close,
+         cmd.close AS raw_close, cmd.volume, cmd.source, cmd.created_at,
+         1 AS identifier_namespace_rank
+    FROM market.canonical_market_daily cmd
+   WHERE cmd.stock_id = $3
+     AND cmd.date < $4
+     AND $5 = 0
+     AND cmd.open IS NOT NULL AND cmd.high IS NOT NULL
+     AND cmd.low IS NOT NULL AND cmd.close IS NOT NULL
+),
+ranked AS (
+  SELECT date, open, high, low, close, raw_close, volume, identifier_namespace_rank,
+         ROW_NUMBER() OVER (
+           PARTITION BY date
+           ORDER BY identifier_namespace_rank ASC,
+                    CASE WHEN source ILIKE 'finlab%' THEN 0 ELSE 1 END ASC,
+                    created_at DESC,
+                    source ASC
+         ) AS source_rank
+    FROM candidate_rows
+)
+SELECT date, open, high, low, close, raw_close, volume
+  FROM ranked
+ WHERE source_rank = 1
+ ORDER BY date DESC
+ LIMIT 120
+`.trim()
+
+export const LOAD_PREVIOUS_TRADING_DAY_RAW_REFERENCE_PG_SQL = `
+SELECT date, close
+  FROM market.stock_prices
+ WHERE stock_id = $1
+   AND date < $2
+   AND close IS NOT NULL
+ ORDER BY date DESC
+ LIMIT 1
+`.trim()
+
+export const LOAD_INTRADAY_TECHNICAL_ROLLING_BARS_PG_SQL = `
+SELECT created_at, detail_json
+  FROM paper.paper_execution_events
+ WHERE trade_date = $1
+   AND symbol = $2
+   AND event_type = 'intraday_technical_decision'
+ ORDER BY id DESC
+ LIMIT $3
+`.trim()
+
+export const LOAD_S12_LIFECYCLE_SESSION_DATES_PG_SQL = `
+SELECT DISTINCT sv_compat.sqlite_date(date) AS session_date
+  FROM market.stock_prices
+ WHERE stock_id = $1
+   AND sv_compat.sqlite_date(date) >= sv_compat.sqlite_date($2)
+   AND sv_compat.sqlite_date(date) <= sv_compat.sqlite_date($3)
+   AND open IS NOT NULL
+   AND high IS NOT NULL
+   AND low IS NOT NULL
+   AND close IS NOT NULL
+ ORDER BY session_date ASC
+ LIMIT $4
+`.trim()

@@ -167,3 +167,16 @@ export async function loadRuntimeThemeSignals(db: D1Database, date: string,
     return []
   }
 }
+
+// ---------------------------------------------------------------------------
+// PG-native SQL builder (Card #955 Batch `955-b4`, Phase 1 — additive only;
+// NOT wired into live execution).
+// ---------------------------------------------------------------------------
+
+// Deterministic tie-breaker `id ASC` matches SQLite `idx_theme_signals_date_score(date DESC, score DESC)`.
+export function buildRuntimeThemeSignalsPgSql(hasCutoff: boolean): string {
+  const timeClause = hasCutoff
+    ? ' AND sv_compat.julianday(generated_at) < sv_compat.julianday($3) AND sv_compat.julianday(created_at) < sv_compat.julianday($4)'
+    : ''
+  return `SELECT concept, score, sentiment_avg, source, evidence_count, top_titles, allowed_use, decision_effect FROM market.theme_signals WHERE date >= left(sv_compat.sqlite_datetime($1, '-4 days'), 10) AND date <= sv_compat.sqlite_date($2)${timeClause} AND source NOT IN ('finnhub_news', 'company_ir_rss', 'gdelt_events') ORDER BY date DESC, score DESC NULLS LAST, id ASC LIMIT 500`
+}

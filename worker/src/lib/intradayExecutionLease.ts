@@ -116,3 +116,49 @@ export async function acquireIntradayExecutionLeaseYieldingToEod(
     await sleep(pollMs)
   }
 }
+
+// Card #956 (P3 ops 956-ng): Additive PG-native SQL constants (D1 runtime untouched).
+// Shared writers across batches on `ops.scheduler_locks`:
+//   - worker/src/lib/intradayExecutionLease.ts (956-ng): owns `lock_key = 'intraday:execution-loop'` via single-row PK CAS.
+//   - worker/src/lib/indicatorQueueRecovery.ts, weeklyResearchRunFence.ts (956-b3 / PR #934).
+//   - worker/src/lib/durableSchedulerTask.ts, indicatorQueueDispatch.ts, optunaQueue.ts, s12ResearchLease.ts (956-b4 / PR #944).
+//   - worker/src/lib/indicatorFinalizeLease.ts, indicatorShardLedger.ts, updateOrchestrator.ts.
+// All 3 writes are single-row PK `lock_key` atomic CAS operations.
+export const INTRADAY_EXECUTION_LEASE_PG_SQL = {
+  acquireLease: {
+    statementKey: 'ops:write:f45ad0a0cfab99b3',
+    pgSql: `INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (lock_key) DO UPDATE SET
+  owner = EXCLUDED.owner,
+  run_date = EXCLUDED.run_date,
+  run_id = EXCLUDED.run_id,
+  created_at = EXCLUDED.created_at,
+  expires_at = EXCLUDED.expires_at
+WHERE ops.scheduler_locks.expires_at IS NOT NULL
+  AND ops.scheduler_locks.expires_at <= EXCLUDED.created_at`,
+  },
+  refreshLease: {
+    statementKey: 'ops:write:838f45f323824b41',
+    pgSql: `UPDATE ops.scheduler_locks
+   SET expires_at = $1
+ WHERE lock_key = $2
+   AND owner = $3
+   AND run_id = $4`,
+  },
+  releaseLease: {
+    statementKey: 'ops:write:9ecdcaacbe6bd18d',
+    pgSql: `DELETE FROM ops.scheduler_locks
+ WHERE lock_key = $1
+   AND owner = $2
+   AND run_id = $3`,
+  },
+  readLeaseHolder: {
+    statementKey: 'ops:read:a0c8d0387520b7fe',
+    pgSql: `SELECT run_id
+  FROM ops.scheduler_locks
+ WHERE lock_key = $1
+   AND owner = $2
+   AND expires_at > $3`,
+  },
+} as const

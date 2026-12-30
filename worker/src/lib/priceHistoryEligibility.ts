@@ -61,6 +61,24 @@ const HISTORY_SYMBOL_CHUNK = 90       // + 3 or 4 fixed binds, under D1's 100 bo
 const HISTORY_CHUNK_CONCURRENCY = 3
 const HISTORY_MAX_ATTEMPTS = 3
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared tables: market.canonical_market_daily, market.finlab_source_sessions_v1 (read-only).
+export function buildPrepPriceHistoryCountChunkPgSql(symbolCount: number, hasFromDate: boolean): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`prep_price_history_invalid_symbol_count:${symbolCount}`)
+  }
+  const marks = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  const runDateParam = `$${symbolCount + 1}`
+  const fromClause = hasFromDate ? ` AND date >= $${symbolCount + 2}` : ''
+  return `SELECT stock_id, COUNT(*) AS n FROM market.canonical_market_daily
+    WHERE source = 'finlab.price' AND stock_id IN (${marks})
+      AND date <= ${runDateParam}${fromClause} AND close > 0
+    GROUP BY stock_id`
+}
+
+export const PREP_RECENT_SESSION_START_PG_SQL =
+  `SELECT session_date FROM market.finlab_source_sessions_v1 WHERE session_date <= $1 ORDER BY session_date DESC LIMIT $2`
+
 async function countChunk(db: D1Database, symbols: string[], runDate: string, fromDate: string | null): Promise<Map<string, number>> {
   const marks = symbols.map(() => '?').join(',')
   // Primary key (stock_id, date, source): one index range per symbol, never a scan.

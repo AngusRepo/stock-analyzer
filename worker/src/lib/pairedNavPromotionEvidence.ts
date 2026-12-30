@@ -255,3 +255,36 @@ async function verifyOriginalNavPromotionEvidence(db: D1Database, input: {
       producerRunId: plan.route_effect?.screener_run_id, decisionDeadline: manifest.frozen_at } : null })
   return proof
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+// Read-only module (4 SELECT statements, 0 writes). Explicit column lists avoid
+// A10 `SELECT *` on legacy_rowid tables `paired_nav_review_records_v1` and
+// `paired_nav_frozen_manifests_v1`.
+
+export const PAIRED_NAV_REVIEW_RECORD_PG_SQL = `
+SELECT record_id, record_kind, protocol_id, family_id, review_id,
+       as_of_date, payload_checksum, part_count, created_at
+  FROM learning.paired_nav_review_records_v1
+ WHERE record_id = $1
+`.trim()
+
+export const PAIRED_NAV_REVIEW_PARTS_PG_SQL = `
+SELECT part_no, payload_text
+  FROM learning.paired_nav_review_parts_v1
+ WHERE record_id = $1
+ ORDER BY part_no ASC
+`.trim()
+
+export const PAIRED_NAV_REGISTRY_LIVE_EVIDENCE_PG_SQL = `
+SELECT live_evidence_json
+  FROM learning.model_artifact_registry
+ WHERE artifact_id = $1
+   AND checksum = $2
+`.trim()
+
+export const PAIRED_NAV_FROZEN_MANIFEST_PG_SQL = `
+SELECT snapshot_id, signal_date, source_run_id, frozen_at, payload_checksum,
+       part_count, prospective, snapshot_kind, parent_snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_id = $1
+`.trim()

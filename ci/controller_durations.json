@@ -655,7 +655,6 @@
 "tests/test_verify_pipeline_graph.py": 0.0,
 "tests/test_walk_forward_active8_contract.py": 0.2,
 "tests/test_walk_forward_calendar_closure.py": 0.0,
-"tests/test_warmup_service.py": 0.0,
 "tests/test_weekly_audit_score_v2_contract.py": 0.0,
 "tests/test_weekly_evidence_service.py": 0.0,
 "tests/test_weekly_job_closure.py": 0.0,

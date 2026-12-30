@@ -1,7 +1,7 @@
 import { getPrevTradingDay } from './paperMarketData'
 import { getAvailableCash, getSettlementDate, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { paperExecutionDate } from './paperExecutionScope'
+import { paperExecutionDate, privateL4ResearchAllowed, scopedPaperAccountId } from './paperExecutionScope'
 import {
   decisionFees,
   getTradingConfig,
@@ -19,9 +19,16 @@ import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { dailyPlanOwner } from './paperDailyPlanRuntime'
-import { listActiveCooldownSymbols } from './postExit'
+import { createEnvCooldownAlertHandler, listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
-import { loadDispositionPrecursorHits } from './tradingRestrictions'
+import {
+  loadDispositionPrecursorHits,
+  loadTradingRestrictionBuckets,
+  PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS,
+  PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
+  refreshPremarketOfficialRestrictions,
+  type TradingRestrictionBuckets,
+} from './tradingRestrictions'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import {
   resolveConfirmedHaltedHoldings,
@@ -33,10 +40,50 @@ import {
 export async function captureL4AccountContext(
   env: Bindings,
   signalDate: string,
-  options?: { includeUnfillableFeedback?: boolean },
+  options?: {
+    includeUnfillableFeedback?: boolean
+    /** Allow live premarket official restriction refresh inside scoped test harnesses (never in privateL4ResearchAllowed). */
+    refreshOfficialRestrictions?: boolean
+    /** Override wall-clock timeout cap (ms) for premarket official restriction refresh (default 12_000). */
+    restrictionRefreshTimeoutMs?: number
+    /** Override staleness TTL (ms) for pre-L4 restriction refresh (default 30 min). */
+    restrictionRefreshTtlMs?: number
+  },
 ) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) throw new Error('l4_account_date_invalid')
-  if (![twToday(),await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV)].includes(signalDate)) throw new Error('l4_account_signal_expired')
+  const todayTw = twToday()
+  if (![todayTw,await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV)].includes(signalDate)) throw new Error('l4_account_signal_expired')
+  // Card #973 (SPEC Part A + Claude 12/26 rulings):
+  // - Skip restriction refresh & load on evening calls (`signalDate === todayTw`, used by
+  //   `node_load_market_env` only for current holdings; avoids adding latency to the evening 45s budget).
+  // - On morning premarket calls (`signalDate !== todayTw`), refresh official disposition/halt feeds
+  //   with a 30-minute staleness interval (so a post-midnight 00:30 fetch does not mask 07:20 premarket),
+  //   bounded (8s per source / 12s wall-clock cap), fail-open, never in sealed replay, BEFORE reading account state.
+  const isPremarketAllocationRead = signalDate !== todayTw
+  const refreshTimeoutMs = options?.restrictionRefreshTimeoutMs ?? PREMARKET_OFFICIAL_RESTRICTIONS_TIMEOUT_MS
+  let preL4RefreshTimedOut = false
+  let preL4RefreshElapsedMs = 0
+  let restrictionPolicy: TradingRestrictionBuckets | null = null
+  if (isPremarketAllocationRead) {
+    const allowOfficialRestrictionRefresh = !privateL4ResearchAllowed(env.KV)
+      && (options?.refreshOfficialRestrictions ?? scopedPaperAccountId() === null)
+    if (allowOfficialRestrictionRefresh) {
+      const refreshStartedAt = performance.now()
+      const refreshRes = await refreshPremarketOfficialRestrictions(env, todayTw, {
+        timeoutMs: refreshTimeoutMs,
+        refreshTtlMs: options?.restrictionRefreshTtlMs ?? PREMARKET_PRE_L4_RESTRICTION_REFRESH_TTL_MS,
+      }).catch(() => ({ ok: false, counts: {}, timedOut: false }))
+      preL4RefreshElapsedMs = Math.ceil(performance.now() - refreshStartedAt)
+      preL4RefreshTimedOut = Boolean(refreshRes.timedOut)
+    }
+    restrictionPolicy = await loadTradingRestrictionBuckets(env, todayTw, {
+      refreshOfficialIfStale: false,
+    }).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      console.warn(`[L4AccountContext] trading restriction load failed (fail-open): ${message}`)
+      return null
+    })
+  }
   const cfg=await getTradingConfig(env.KV)
   const risk=await getRiskConfig(env.KV)
   // P7 is skipped here, not just ignored: this read uses only halt and E, yet P7 put its cohort SQL (≈15s, learning
@@ -74,7 +121,7 @@ export async function captureL4AccountContext(
     }).map(row => row.symbol)
   const confirmedHalted = new Map<string, HaltedHoldingRecord>()
   if (missingMarkSymbols.length > 0) {
-    const todayTw = twToday()
+    const remainingHaltRefreshBudgetMs = Math.max(0, Math.floor(refreshTimeoutMs - preL4RefreshElapsedMs))
     const haltedResolution = await resolveConfirmedHaltedHoldings(env, {
       sessionDate: intraday ? todayTw : signalDate,
       symbols: missingMarkSymbols,
@@ -86,11 +133,12 @@ export async function captureL4AccountContext(
           .map(row => [row.symbol, { price: Number(row.close), date: row.date }]),
       ),
       reuseIntradayCache: intraday,
-      // Card #208 (r1 F1 / SPEC Appendix #2 & #3): Monday/post-holiday mornings may have expired
-      // 24h refresh_status; refresh halt sources for today first. Historical signalDate (< todayTw)
-      // automatically uses [start_date, end_date] without active=1 so resume-day morning stays intact.
-      refreshIfStale: true,
+      // Card #208 (r1 F1 / SPEC Appendix #2 & #3) + Card #973 (CR r1 suggestion #4):
+      // Monday/post-holiday mornings may have expired 24h refresh_status; refresh halt sources
+      // within the remaining bounded budget so halt refreshes never stack beyond the 12s cap.
+      refreshIfStale: !preL4RefreshTimedOut && remainingHaltRefreshBudgetMs > 0,
       refreshTradeDate: todayTw,
+      refreshTimeoutMs: remainingHaltRefreshBudgetMs,
     })
     for (const [symbol, record] of haltedResolution.halted) {
       confirmedHalted.set(symbol, record)
@@ -104,7 +152,7 @@ export async function captureL4AccountContext(
   const heldValue = requireCompletePaperPositionValue(positions, marks)
   const settlement = await getUnsettledSettlementSummary(db, 1)
   const corporate = await corporateAccountRiskBounds(env, 1, marks)
-  const targetSettlementDate = await getSettlementDate(twToday(), env.KV)
+  const targetSettlementDate = await getSettlementDate(todayTw, env.KV)
   const cash = await getAvailableCash(db, 1, { settlementDate: targetSettlementDate })
   // An in-flight writer has not committed its final shares/cash yet. Never seal
   // a torn account or guess its reservation. A retry takes a fresh snapshot.
@@ -206,7 +254,10 @@ export async function captureL4AccountContext(
   }
   if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value,riskLimits.min_correlation_overlap].every(v=>typeof v==='number' && Number.isFinite(v)))
     throw new Error('l4_account_risk_limits_incomplete')
-  const cooldownSymbols = await listActiveCooldownSymbols(env.KV)
+  const cooldownSymbols = await listActiveCooldownSymbols(env.KV, {
+    today: twToday(),
+    onAlert: createEnvCooldownAlertHandler(env, 'l4_account_context_v1', twToday()),
+  })
   const unfillableCfg = resolveL4UnfillableFeedbackConfig(cfg)
   if (unfillableCfg.warnings.length > 0) {
     console.warn('[L4AccountContext] invalid position.l4UnfillableFeedback fields degraded:', unfillableCfg.warnings)
@@ -240,10 +291,13 @@ export async function captureL4AccountContext(
       }).catch(() => {})
     }
   }
+  const restrictedNonHeld = restrictionPolicy?.hardBlockedSymbols.size
+    ? [...restrictionPolicy.hardBlockedSymbols].filter((symbol) => !heldSymbolSet.has(symbol)).sort()
+    : []
   const heldNoAddSymbols = dailyPlanOwner(env) ? positions.map(row => row.symbol) : []
-  const forbiddenBuys = [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...heldPrecursorForbidden,...heldNoAddSymbols,...lockedSymbols])]
-  // Primary reason priority (board#231 SPEC 12/24 + CR r1 F1):
-  // veto original reason -> (buys_halted / beta_reference_halt in controller) -> halted_holding -> held_no_add -> disposition_precursor -> post_exit_cooldown -> unfillable -> unknown_source
+  const forbiddenBuys = [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...heldPrecursorForbidden,...restrictedNonHeld,...heldNoAddSymbols,...lockedSymbols])]
+  // Primary reason priority (board#231 SPEC 12/24 + CR r1 F1 + Card #973):
+  // veto original reason -> (buys_halted / beta_reference_halt in controller) -> halted_holding -> held_no_add -> trading_restriction -> disposition_precursor -> post_exit_cooldown -> unfillable -> unknown_source
   const forbiddenBuyReasonsMap = new Map<string, string>()
   const setForbiddenReason = (symbol: string, reason: string) => {
     if (!forbiddenBuyReasonsMap.has(symbol)) forbiddenBuyReasonsMap.set(symbol, reason)
@@ -251,6 +305,7 @@ export async function captureL4AccountContext(
   for (const [symbol, reason] of vetoReasons) setForbiddenReason(symbol, reason)
   for (const symbol of lockedSymbols) setForbiddenReason(symbol, 'halted_holding')
   for (const symbol of heldNoAddSymbols) setForbiddenReason(symbol, 'held_no_add')
+  for (const symbol of restrictedNonHeld) setForbiddenReason(symbol, 'trading_restriction')
   for (const symbol of heldPrecursorForbidden) setForbiddenReason(symbol, 'disposition_precursor')
   for (const symbol of cooldownSymbols) setForbiddenReason(symbol, 'post_exit_cooldown')
   for (const symbol of unfillableBlocked) setForbiddenReason(symbol, 'unfillable')
@@ -268,4 +323,39 @@ export async function captureL4AccountContext(
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',
     settlement, corporate_receivables: corporate, in_flight_orders: Number(pending?.n ?? 0) + Number(exitPending?.n ?? 0) }
+}
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & builder (additive only; D1 runtime untouched).
+export const L4_ACCOUNT_CONTEXT_HEAD_PLAN_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = 1'
+
+export const L4_ACCOUNT_CONTEXT_MAX_ORDER_ID_PG_SQL =
+  'SELECT COALESCE(MAX(id), 0) AS id FROM paper.paper_orders WHERE account_id = 1'
+
+export const L4_ACCOUNT_CONTEXT_CASH_PG_SQL =
+  'SELECT cash FROM paper.paper_accounts WHERE id = 1'
+
+export const L4_ACCOUNT_CONTEXT_POSITIONS_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = 1 AND shares > 0'
+
+export const L4_ACCOUNT_CONTEXT_POSITIONS_ORDERED_PG_SQL =
+  'SELECT symbol, shares FROM paper.paper_positions WHERE account_id = 1 AND shares > 0 ORDER BY symbol ASC'
+
+export const L4_ACCOUNT_CONTEXT_RUNNING_BUY_INTENTS_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS n FROM paper.paper_order_intents WHERE account_id = 1 AND status = 'running'"
+
+export const L4_ACCOUNT_CONTEXT_SUBMITTING_EXIT_INTENTS_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS n FROM paper.paper_exit_intents WHERE account_id = 1 AND state = 'SUBMITTING'"
+
+export const L4_ACCOUNT_CONTEXT_ACTIVE_REPLAN_REQUESTS_PG_SQL =
+  'SELECT o.request_json FROM paper.l4_replan_outbox_v1 o ' +
+  'JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = o.source_plan_id ' +
+  "WHERE p.signal_date = $1 AND o.status <> 'expired'"
+
+export function buildL4AccountContextStockSectorsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, sector FROM core.stocks WHERE symbol IN (${params})`
 }

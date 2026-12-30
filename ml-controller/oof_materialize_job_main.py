@@ -428,6 +428,9 @@ async def _execute_oof_lifecycle(
         lifecycle_req_kwargs["oof_producer"] = validated_oof_producer
     if validated_full_fit_producer is not None:
         lifecycle_req_kwargs["full_fit_producer"] = validated_full_fit_producer
+    full_fit_gpu_type = os.environ.get("OOF_MATERIALIZE_FULL_FIT_GPU_TYPE", "").strip()
+    if full_fit_gpu_type:
+        lifecycle_req_kwargs["full_fit_gpu_type"] = full_fit_gpu_type  # Literal["A100", "L4"]; else 422.
     result = await run_walk_forward_oof_lifecycle(OofLifecycleRequest(**lifecycle_req_kwargs))
     result["prep_lifecycle"] = prep
     return result
@@ -695,6 +698,24 @@ def _summary(run_id: str, result: dict[str, Any], *, mode: str) -> str:
             )
         if incumbent_health.get("reason"):
             parts.append(f"incumbent_health_reason={str(incumbent_health['reason'])[:120]}")
+        comp_failures = incumbent_health.get("completeness_failures")
+        if isinstance(comp_failures, list) and comp_failures:
+            formatted = ",".join(
+                f"{item.get('model_name')}:{item.get('reason')}"
+                for item in comp_failures
+                if isinstance(item, dict) and item.get("model_name")
+            )
+            if formatted:
+                parts.append(f"incumbent_completeness_failed={formatted[:200]}")
+    missing_declared = result.get("missing_declared_dates")
+    if isinstance(missing_declared, dict) and missing_declared:
+        formatted_missing = ";".join(
+            f"{fold}={','.join(map(str, days))}"
+            for fold, days in sorted(missing_declared.items())
+            if days
+        )
+        if formatted_missing:
+            parts.append(f"missing_declared_dates={formatted_missing[:200]}")
     if result.get('comparison_review_status'):
         parts.extend(['comparison_review=' + result['comparison_review_status'],
             'completion_scope=' + result['completion_scope']])
@@ -1235,7 +1256,14 @@ async def _run() -> int:
             }
             if incumbent_health.get("elapsed_seconds") is not None:
                 ih_meta["elapsed_seconds"] = incumbent_health.get("elapsed_seconds")
+            comp_failures = incumbent_health.get("completeness_failures")
+            if isinstance(comp_failures, list) and comp_failures:
+                ih_meta["completeness_failures"] = comp_failures
             payload["metadata"]["incumbent_health"] = ih_meta
+        if isinstance(result.get("missing_declared_dates"), dict) and result["missing_declared_dates"]:
+            payload["metadata"]["missing_declared_dates"] = result["missing_declared_dates"]
+        if isinstance(result.get("empty_declared_folds"), list) and result["empty_declared_folds"]:
+            payload["metadata"]["empty_declared_folds"] = result["empty_declared_folds"]
         resolved_oof_producer, resolved_full_fit_producer, authorized_at = await asyncio.to_thread(
             _resolve_callback_producer_metadata_sync,
             cadence=cadence,

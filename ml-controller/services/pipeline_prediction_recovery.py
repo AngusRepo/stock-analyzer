@@ -336,3 +336,15 @@ def log_gpu_queue(recovery, *, run_date, run_id):
         return client_proxy_for_domain(D1DataDomain.OPS).execute(sql, params)
     return write_gpu_queue_log(recovery, run_date=run_date, run_id=run_id, ops_execute=ops_execute,
                                logger=logging.getLogger(__name__))
+
+
+# Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+PG_PIPELINE_PREDICTION_RECOVERY_SQL = {
+    "write_gpu_queue_log": {
+        "statement_key": "ops:write:97036f9d090ae131",
+        "pg_sql": (
+            "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) "
+            "VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))"
+        ),
+    },
+}

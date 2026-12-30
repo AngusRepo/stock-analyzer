@@ -999,30 +999,52 @@ export async function runMonthlyStrategyMining(
   await env.KV.put(dispatchKey, JSON.stringify(pendingDispatch), { expirationTtl: 7 * 24 * 60 * 60 })
 
 
-  const resp = await controllerFetch(env, '/strategy_mining/monthly_pymoo/run', {
-    method: 'POST',
-    headers: opsCorrelationHeaders(),
-    jsonBody: {
-      run_id: runId,
-      cadence: 'monthly',
-      run_date: dispatchRunDate,
-      persist: true,
-      dry_run: false,
-      trigger_source: 'worker_scheduler',
-    },
-    timeoutMs: 60_000,
-  })
+  const markDispatchFailed = async (reason: string) => {
+    await env.KV.put(dispatchKey, JSON.stringify({
+      ...pendingDispatch,
+      status: 'dispatch_failed',
+      error: reason.slice(0, 500),
+      failed_at: new Date().toISOString(),
+    }), { expirationTtl: 7 * 24 * 60 * 60 }).catch(() => undefined)
+  }
+
+  let resp: Response
+  try {
+    resp = await controllerFetch(env, '/strategy_mining/monthly_pymoo/run', {
+      method: 'POST',
+      headers: opsCorrelationHeaders(),
+      jsonBody: {
+        run_id: runId,
+        cadence: 'monthly',
+        run_date: dispatchRunDate,
+        persist: true,
+        dry_run: false,
+        trigger_source: 'worker_scheduler',
+      },
+      timeoutMs: 60_000,
+    })
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    await markDispatchFailed(`controller_fetch_failed:${reason}`)
+    throw error
+  }
   const text = await resp.text().catch(() => '')
   if (!resp.ok) {
-    throw new Error(`monthly strategy mining HTTP${resp.status}${text ? `(${text.slice(0, 300)})` : ''}`)
+    const reason = `monthly strategy mining HTTP${resp.status}${text ? `(${text.slice(0, 300)})` : ''}`
+    await markDispatchFailed(reason)
+    throw new Error(reason)
   }
   const data = text ? JSON.parse(text) as Record<string, any> : {}
   if (data.status === 'blocked' || data.status === 'failed' || data.status === 'error') {
-    throw new Error(`monthly strategy mining ${data.status}: ${(data.errors ?? data.error ?? data.detail ?? []).toString().slice(0, 300)}`)
+    const reason = `monthly strategy mining ${data.status}: ${(data.errors ?? data.error ?? data.detail ?? []).toString().slice(0, 300)}`
+    await markDispatchFailed(reason)
+    throw new Error(reason)
   }
   if (data.status === 'triggered') {
     if (String(data.run_id ?? '') !== runId) {
-      throw new Error(`monthly strategy mining run_id mismatch: expected=${runId} actual=${data.run_id ?? 'missing'}`)
+      const reason = `monthly strategy mining run_id mismatch: expected=${runId} actual=${data.run_id ?? 'missing'}`
+      await markDispatchFailed(reason)
+      throw new Error(reason)
     }
     const remote = normalizeRemoteExecution(data)
     const current = await env.KV.get(dispatchKey, 'json') as Record<string, unknown> | null
@@ -1057,11 +1079,13 @@ export async function runMonthlyStrategyMining(
       'callback expected',
     ].join(' ')
   }
-  throw new Error(
+  const reason = (
     `monthly strategy mining dispatch not confirmed: status=${data.status ?? 'missing'} `
     + `triggered=${data.triggered === true ? '1' : '0'} `
-    + `reason=${data.trigger_reason ?? data.detail ?? 'unexpected_controller_response'}`,
+    + `reason=${data.trigger_reason ?? data.detail ?? 'unexpected_controller_response'}`
   )
+  await markDispatchFailed(reason)
+  throw new Error(reason)
 }
 
 function isFailureSummary(value: string): boolean {
@@ -2132,3 +2156,40 @@ async function awaitExternalEvidenceMaterializationReceipt(
   }
   return null
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const CONTROLLER_RESEARCH_WORKFLOWS_PG_SQL = {
+  loadPipelineExecutionStage: {
+    statementKey: 'ops:read:6a7516f16b1eeca4',
+    pgSql: `SELECT status, last_error
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution'`,
+  },
+  loadSchedulerTicketKind: {
+    statementKey: 'ops:read:e5182d7f7c0ee6e3',
+    pgSql: `SELECT ticket_kind
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1 AND run_id = $2`,
+  },
+  readExternalEvidenceMaterializationReceipt: {
+    statementKey: 'market:read:f608b8e543df86dc',
+    pgSql: `WITH latest_quality AS (
+  SELECT (metrics_json::jsonb ->> 'generated_at') AS generated_at,
+         COUNT(*)::bigint AS source_quality_rows
+    FROM market.source_quality_metrics
+   WHERE as_of_date = $1
+     AND source IN ('official_rss', 'company_ir_rss', 'gdelt_events')
+   GROUP BY (metrics_json::jsonb ->> 'generated_at')
+  HAVING COUNT(*) = 3
+   ORDER BY generated_at DESC NULLS LAST
+   LIMIT 1
+)
+SELECT latest_quality.generated_at,
+       latest_quality.source_quality_rows,
+       (SELECT COUNT(*)::bigint FROM market.theme_signals
+         WHERE date = $2 AND generated_at = latest_quality.generated_at) AS theme_rows,
+       (SELECT COUNT(*)::bigint FROM market.stock_theme_features
+         WHERE date = $3 AND generated_at = latest_quality.generated_at) AS feature_rows
+  FROM latest_quality`,
+  },
+} as const

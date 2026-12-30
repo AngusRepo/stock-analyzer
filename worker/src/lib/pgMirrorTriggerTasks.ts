@@ -2240,3 +2240,16 @@ export async function runPgMirrorParityTask(
     + `diff_count=0 rows_read=${rowsReadTotal} tables_skipped=${tablesSkippedTotal} tables_vacuous=${tablesVacuousTotal}`
   )
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const PG_MIRROR_TRIGGER_TASKS_PG_SQL = {
+  insertKvLostOutboxRow: {
+    statementKey: 'ops:write:efb7f02e9a89ed62',
+    pgSql: `INSERT INTO ops.pg_mirror_outbox_v1 (
+  flush_id, domain, source, kind, tables_json, keys_json,
+  entry_count, payload_parts, payload_mac, error_class,
+  state, attempts, created_at
+) VALUES ($1, 'learning', 'worker', 'table_dirty', $2, NULL, $3, 0, NULL, 'kv_lost', 'pending', 0, $4)
+ON CONFLICT (flush_id) DO NOTHING`,
+  },
+} as const

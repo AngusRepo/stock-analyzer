@@ -47,6 +47,7 @@ def _run_node_recommend_scenario(
     capture_has_0050: bool = True,
     selected_arm_id: str | None = None,
     saved_history_context: dict | None = None,
+    saved_fusion_pit: dict | None = None,
     forbid_d1: bool = False,
 ):
     dt = '2026-10-20'
@@ -84,6 +85,8 @@ def _run_node_recommend_scenario(
     }
     if saved_history_context is not None:
         state['pipeline_allocator_history_context'] = deepcopy(saved_history_context)
+    if saved_fusion_pit is not None:
+        state['pipeline_fusion_market_context_pit'] = deepcopy(saved_fusion_pit)
 
     trading_cfg = {
         'ranking': {'enabled': True},
@@ -120,10 +123,11 @@ def _run_node_recommend_scenario(
             },
         },
     )
-    monkeypatch.setattr(
-        paired_nav_recommendation_path,
-        'run_and_capture_recommendation_path',
-        lambda **kw: (
+    captured_payloads: list[dict] = []
+
+    def _stub_rec_path(**kw):
+        captured_payloads[:] = deepcopy(kw['inputs']['payloads'])
+        return (
             {
                 'recommendations': deepcopy(recs),
                 'sell_count': 0,
@@ -133,7 +137,12 @@ def _run_node_recommend_scenario(
                 'core_family_target_size': len(recs),
             },
             {'status': 'recommendation_context_captured'},
-        ),
+        )
+
+    monkeypatch.setattr(
+        paired_nav_recommendation_path,
+        'run_and_capture_recommendation_path',
+        _stub_rec_path,
     )
     monkeypatch.setattr(l4_opb_arm_replay, 'refresh_before_plan', lambda *a, **kw: {'status': 'skipped'})
     monkeypatch.setattr(
@@ -238,7 +247,7 @@ def _run_node_recommend_scenario(
     monkeypatch.setattr(paired_nav_collection, 'run_and_capture_allocation', _real_alloc_capture)
 
     out = asyncio.run(graph.node_recommend(state))
-    return out, beta_ref_calls, payloads, dt
+    return out, beta_ref_calls, (captured_payloads or payloads), dt
 
 
 def test_kv_off_never_reads_0050_and_output_is_bit_identical(monkeypatch):
@@ -362,6 +371,7 @@ def test_option_a_d1_failure_with_capture_0050_alerts_and_keeps_beta_arm_buying(
         capture_has_0050=True,
         selected_arm_id='beta60',
         saved_history_context=hist,
+        saved_fusion_pit=out_fail['pipeline_fusion_market_context_pit'],
         forbid_d1=True,
     )
     assert out_replay['l4_beta_reference'] == out_fail['l4_beta_reference']
@@ -430,6 +440,7 @@ def test_capture_missing_0050_halts_beta_arm_and_reports_reference_unavailable(m
         capture_has_0050=False,
         selected_arm_id='beta60',
         saved_history_context=hist_both,
+        saved_fusion_pit=out_both['pipeline_fusion_market_context_pit'],
         forbid_d1=True,
     )
     assert out_replay['l4_beta_reference'] == out_both['l4_beta_reference']

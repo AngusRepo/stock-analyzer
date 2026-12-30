@@ -79,8 +79,6 @@ const EXPLICIT_ADMIN_OR_SERVICE_ROUTES = new Set<string>([
   'GET /api/ml/trade-performance/:stockId',
   'GET /api/ml/trade-performance/global',
   'GET /api/ml/trade-history/:stockId',
-  'GET /api/ml/accuracy/:stockId',
-  'GET /api/ml/accuracy/global',
   'GET /api/system/status',
   'GET /api/recommendations/history',
   'GET /api/recommendations/sector-flow',
@@ -221,6 +219,8 @@ function makeStubEnv() {
   }
   const kvStore = new Map<string, string>([
     ['trading:config', JSON.stringify(stubTradingConfig)],
+    ['db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' })],
+    ['db:routing:v1:research', JSON.stringify({ mode: 'd1_only' })],
   ])
   const kv = {
     async get(key: string, type?: string) {
@@ -445,6 +445,9 @@ test('P2 admin JWT (Wei) passes RBAC and retains userId context on watchlist/cha
   assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=card', { headers }, env)).status, 200)
   // PR-A (#754): retired /api/admin/debate-ab/stats must stay removed (404 even for admin).
   assert.equal((await app.request('/api/admin/debate-ab/stats', { headers }, env)).status, 404)
+  // Card #233 Part A: retired /api/ml/accuracy/* routes must stay removed (404 even for admin).
+  assert.equal((await app.request('/api/ml/accuracy/1', { headers }, env)).status, 404)
+  assert.equal((await app.request('/api/ml/accuracy/global', { headers }, env)).status, 404)
   assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=pipeline', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/recommendations/history', { headers }, env)).status, 200)
 

@@ -219,15 +219,72 @@ export type SwingPositionState = {
  * (NEW-H1d owner) and trading:config.exit.swingMaxHoldSessions; a missing or invalid value fails closed.
  * Under R33 the E-hat decay exit replaces the daily ORL exit. hardStopPct is the KV value itself
  * (negative); entry sizing reads it so its stop distance is the armed stop. */
-export type SwingExitRules = {decay:boolean;hardStopPct:number;hardStopMultiplier:number;maxHoldSessions:number}
+export type SwingExitRules = {
+  decay: boolean
+  hardStopPct: number
+  hardStopMultiplier: number
+  maxHoldSessions: number
+  /** Card #1013 (§H): earliest TW clock (HH:MM in 13:00..13:24) for max-hold exit; defaults to '13:15'. */
+  maxHoldExitClock?: string
+  /** Non-null when `trading:config.exit.swingMaxHoldExitClock` was out of 13:00..13:24 and fell back to '13:15'. */
+  maxHoldExitClockWarning?: string | null
+}
 export const SWING_DECAY_EXIT_POLICY = 'r33-ehat-decay-stop-age-v1' as const
-type SwingExitConfig={l4Distribution?:{operating_mode?:unknown}|null;exit?:{swingHardStopPct?:unknown;swingMaxHoldSessions?:unknown}|null}
+export const DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK = '13:15' as const
+const VALID_MAX_HOLD_EXIT_CLOCK_RE = /^13:(0\d|1\d|2[0-4])$/
+
+/**
+ * Card #1013 (§H): resolve the single configurable max-hold exit clock (`trading:config.exit.swingMaxHoldExitClock`).
+ * Valid range: TW `13:00`–`13:24` inclusive. Out-of-range or malformed values fall back to `13:15` with a warning
+ * (never throws or blocks trading).
+ */
+export function resolveSwingMaxHoldExitClock(
+  exit?: { swingMaxHoldExitClock?: unknown } | null,
+): { clock: string; fallback: boolean; warning: string | null } {
+  const raw = exit?.swingMaxHoldExitClock
+  if (raw === undefined) {
+    return { clock: DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK, fallback: false, warning: null }
+  }
+  if (typeof raw === 'string' && VALID_MAX_HOLD_EXIT_CLOCK_RE.test(raw)) {
+    return { clock: raw, fallback: false, warning: null }
+  }
+  return {
+    clock: DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK,
+    fallback: true,
+    warning: `exit.swingMaxHoldExitClock out of range 13:00..13:24 (got ${JSON.stringify(raw)}); falling back to ${DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK}`,
+  }
+}
+
+/**
+ * Card #1013 (§H #4): deploy-day compatibility for persisted `pendingExit.notBeforeMs`.
+ * If a max-hold `swing_20_sessions` exit was persisted earlier with a later clock (e.g. legacy `13:24`),
+ * cap its effective `notBeforeMs` to the configured clock on that same TW session date so it exits at the
+ * new time (`13:15`) immediately after deploy without waiting for `13:24`.
+ */
+export function effectivePendingExitNotBeforeMs(
+  pendingExit: NonNullable<SwingPositionState['pendingExit']>,
+  rules?: Pick<SwingExitRules, 'maxHoldExitClock'> | null,
+): number {
+  if (pendingExit.reason !== 'swing_20_sessions' || !Number.isFinite(pendingExit.notBeforeMs)) {
+    return pendingExit.notBeforeMs
+  }
+  const clock = rules?.maxHoldExitClock && VALID_MAX_HOLD_EXIT_CLOCK_RE.test(rules.maxHoldExitClock)
+    ? rules.maxHoldExitClock
+    : DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK
+  const twDate = new Date(pendingExit.notBeforeMs + 8 * 3600_000).toISOString().slice(0, 10)
+  return Math.min(pendingExit.notBeforeMs, time(twDate, clock))
+}
+
+type SwingExitConfig={l4Distribution?:{operating_mode?:unknown}|null;exit?:{swingHardStopPct?:unknown;swingMaxHoldSessions?:unknown;swingMaxHoldExitClock?:unknown}|null}
 export function swingExitRules(cfg:SwingExitConfig):SwingExitRules {
   const error=swingExitConfigError(cfg.exit)
   if(error) throw new Error('swing_exit_rules_invalid:'+error)
-  const exit=cfg.exit as {swingHardStopPct:number;swingMaxHoldSessions:number}
+  const exit=cfg.exit as {swingHardStopPct:number;swingMaxHoldSessions:number;swingMaxHoldExitClock?:unknown}
+  const maxHoldClock=resolveSwingMaxHoldExitClock(exit)
   return {decay:cfg.l4Distribution?.operating_mode===R33_ROSTER_ISOTONIC,hardStopPct:exit.swingHardStopPct,
-    hardStopMultiplier:1+exit.swingHardStopPct,maxHoldSessions:exit.swingMaxHoldSessions}
+    hardStopMultiplier:1+exit.swingHardStopPct,maxHoldSessions:exit.swingMaxHoldSessions,
+    maxHoldExitClock:maxHoldClock.clock,
+    ...(maxHoldClock.warning ? {maxHoldExitClockWarning:maxHoldClock.warning} : {})}
 }
 export function swingExitConfigError(exit:SwingExitConfig['exit']):string|null {
   const stop=exit?.swingHardStopPct, age=exit?.swingMaxHoldSessions
@@ -266,7 +323,9 @@ export function closeSwingSession(state:SwingPositionState,input:{date:string;cl
   const age=sessionAge(state,input.date,input.calendar)
   if(age<0) throw new Error('swing_close_before_entry')
   if(state.pendingExit) return state
-  if(age>=rules.maxHoldSessions) return {...state,pendingExit:{reason:'swing_20_sessions',notBeforeMs:time(input.date,'13:24')}}
+  const maxHoldClock=rules.maxHoldExitClock && VALID_MAX_HOLD_EXIT_CLOCK_RE.test(rules.maxHoldExitClock)
+    ? rules.maxHoldExitClock : DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK
+  if(age>=rules.maxHoldSessions) return {...state,pendingExit:{reason:'swing_20_sessions',notBeforeMs:time(input.date,maxHoldClock)}}
   if(!rules.decay && input.close<state.entryOrLow) return {...state,pendingExit:{reason:'swing_daily_orl',notBeforeMs:time(input.nextSession,'09:05')}}
   return state
 }
@@ -281,12 +340,14 @@ export function assessSwingExit(state:SwingPositionState,input:{date:string;nowM
   const expiryWindow=input.nowMs>=time(input.date,'09:05') && input.nowMs<time(input.date,'13:25')
   if(state.pendingExit?.reason==='swing_20_sessions' && !expiryWindow)
     return {action:'hold' as const,reason:'swing_expiry_outside_continuous_session'}
-  if(state.pendingExit && input.nowMs>=state.pendingExit.notBeforeMs) return {action:'full_sell' as const,
+  if(state.pendingExit && input.nowMs>=effectivePendingExitNotBeforeMs(state.pendingExit,rules)) return {action:'full_sell' as const,
     reason:state.pendingExit.reason,exitIntentKind:exitIntentKind(state.pendingExit.reason)}
   if (!Number.isFinite(input.nowMs)) throw new Error('swing_exit_clock_invalid')
   const age=sessionAge(state,input.date,input.calendar)
   if(age<0) throw new Error('swing_exit_before_entry')
   const max=rules.maxHoldSessions
-  if(age>=max && expiryWindow && (age>max || input.nowMs>=time(input.date,'13:24'))) return {action:'full_sell' as const,reason:'swing_20_sessions',exitIntentKind:'time_stop' as const}
+  const maxHoldClock=rules.maxHoldExitClock && VALID_MAX_HOLD_EXIT_CLOCK_RE.test(rules.maxHoldExitClock)
+    ? rules.maxHoldExitClock : DEFAULT_SWING_MAX_HOLD_EXIT_CLOCK
+  if(age>=max && expiryWindow && (age>max || input.nowMs>=time(input.date,maxHoldClock))) return {action:'full_sell' as const,reason:'swing_20_sessions',exitIntentKind:'time_stop' as const}
   return {action:'hold' as const,reason:'swing_hold'}
 }

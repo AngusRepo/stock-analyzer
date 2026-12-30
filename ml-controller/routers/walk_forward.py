@@ -363,8 +363,10 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
     from services.walk_forward_retrain import MODELS_ALL, walk_forward_model_coverage
     from services.backtest_engine import walk_forward_windows
     from services.external_producer import (
+        is_colab_cohort_artifact,
         oof_request_path,
         validate_external_producer_scope,
+        validate_modal_resume_not_from_colab,
         validate_producer_mode,
         write_once_external_request,
     )
@@ -399,6 +401,15 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
                 parent_manifest, _ = load_verified_oof_manifest(
                     req.resume_manifest_path, bucket=source_bucket, require_formal_lineage=True)
                 require_oof_training_sources(source_bucket, parent_manifest)
+                if oof_producer == "modal":
+                    try:
+                        validate_modal_resume_not_from_colab(
+                            source_bucket,
+                            req.resume_manifest_path,
+                            resume_manifest=parent_manifest,
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -439,6 +450,11 @@ async def _walk_forward_run_impl(req: WalkForwardRequest):
             f"active8-oof-{req.start_date}-{req.end_date}-"
             f"tr{req.train_window_days}-te{req.test_window_days}"
         )
+        if oof_producer == "modal" and is_colab_cohort_artifact(source_bucket, cohort_id):
+            raise HTTPException(
+                status_code=409,
+                detail=f"modal_fallback_requires_new_cohort:{cohort_id}",
+            )
         resume_plan = _load_resume_plan(
             req.resume_manifest_path,
             windows,
@@ -3286,6 +3302,8 @@ class OofLifecycleRequest(BaseModel):
     scheduler_run_id: str | None = None
     oof_producer: Literal["modal", "colab"] = "modal"
     full_fit_producer: Literal["modal", "colab"] = "modal"
+    # Card #996 §4: GPU the Colab full-fit must run on. Persisted in dispatch.json for continuations.
+    full_fit_gpu_type: Literal["A100", "L4"] | None = None
 
 
 # KD-03: normal load is ~6 indexed D1 reads per window (seconds); this only caps a hung D1.
@@ -4646,7 +4664,12 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         manifest_blob, dispatch_blob = await asyncio.to_thread(
             lambda: (bucket.blob(manifest_path), bucket.blob(dispatch_path))
         )
-        if await asyncio.to_thread(manifest_blob.exists):
+        def _dispatch_abandoned() -> bool:
+            doc = json.loads(dispatch_blob.download_as_text()) if dispatch_blob.exists() else None
+            return isinstance(doc, dict) and doc.get("status") == "external_abandoned"
+
+        # An abandoned cohort stays abandoned even if its manifest is (or later becomes) ready.
+        if await asyncio.to_thread(manifest_blob.exists) and not await asyncio.to_thread(_dispatch_abandoned):
             manifest = json.loads(await asyncio.to_thread(manifest_blob.download_as_text))
             if manifest.get("status") == "ready":
                 if await asyncio.to_thread(dispatch_blob.exists):
@@ -4714,7 +4737,41 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                             "training_dispatched": False,
                             "promotion_attempted": False,
                         }
-                if dispatch.get("status") == "spawned":
+                    # Card #996 §4: Falling back from Colab to Modal MUST open a new cohort
+                    # and MUST NOT reuse any Colab-completed folds.
+                    from services.external_producer import allocate_modal_fallback_cohort_id
+
+                    abandoned_cohort_id = cohort_id
+                    cohort_id = await asyncio.to_thread(
+                        allocate_modal_fallback_cohort_id, bucket, abandoned_cohort_id
+                    )
+                    resume_manifest_path = None
+                    fallback_from_abandoned_cohort_id = abandoned_cohort_id
+                    manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
+                    dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
+                    manifest_blob, dispatch_blob = await asyncio.to_thread(
+                        lambda: (bucket.blob(manifest_path), bucket.blob(dispatch_path))
+                    )
+                    if await asyncio.to_thread(manifest_blob.exists):
+                        manifest = json.loads(await asyncio.to_thread(manifest_blob.download_as_text))
+                        if manifest.get("status") == "ready":
+                            selected = (manifest_path, manifest)
+                        else:
+                            return {
+                                "status": "pending",
+                                "reason": "cohort_manifest_not_ready",
+                                "cadence": cadence,
+                                "cohort_id": cohort_id,
+                                "fallback_from_abandoned_cohort_id": abandoned_cohort_id,
+                                "manifest_status": manifest.get("status"),
+                            }
+                    elif await asyncio.to_thread(dispatch_blob.exists):
+                        dispatch = json.loads(await asyncio.to_thread(dispatch_blob.download_as_text))
+                    else:
+                        dispatch = {}
+                else:
+                    fallback_from_abandoned_cohort_id = None
+                if selected is None and dispatch.get("status") == "spawned":
                     from services import modal_client
 
                     call_state = await modal_client.probe_modal_function_call(
@@ -4748,102 +4805,132 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                         }, sort_keys=True),
                         content_type="application/json",
                     )
-            if req.continuation_only:
-                return {
-                    "status": "pending",
-                    "reason": "cohort_manifest_not_ready_for_continuation",
-                    "cadence": cadence,
-                    "cohort_id": cohort_id,
-                    "training_dispatched": False,
-                    "promotion_attempted": False,
-                }
-            plan = WalkForwardRequest(
-                model_profile_schema_version=req.model_profile_schema_version,
-                models=list(r33_active_models) if r33_active_models is not None else None,
-                start_date=start_date,
-                end_date=signal_end_date,
-                train_window_days=OOF_TRAIN_SESSIONS,
-                test_window_days=test_sessions,
-                cohort_id=cohort_id,
-                confirm=not req.dry_run,
-                concurrent_windows=7,
-                prep_gcs_prefix=prep_gcs_prefix,
-                sequence_gcs_prefix=sequence_gcs_prefix,
-                resume_manifest_path=resume_manifest_path,
-                knowledge_cutoff_date=knowledge_cutoff_date,
-                expected_producer_source_sha=exact_producer_source_sha,
-                challenger_models=(_r33_challenger_models()
-                                   if req.model_profile_schema_version == R33_PROFILE else []),
-                challenger_models_disabled=(req.model_profile_schema_version == R33_PROFILE
-                                            and _r33_challengers_disabled()),
-                oof_producer=oof_producer,
-            )
-            if req.dry_run:
-                preview = await walk_forward_dry_run(plan)
-                return {"status": "dry_run", "cadence": cadence, "plan": preview}
-            def _build_dispatch(status: str, **extra: Any) -> dict[str, Any]:
-                return _oof_dispatch_doc(
-                    status,
+            else:
+                fallback_from_abandoned_cohort_id = None
+            if selected is None:
+                if req.continuation_only:
+                    return {
+                        "status": "pending",
+                        "reason": "cohort_manifest_not_ready_for_continuation",
+                        "cadence": cadence,
+                        "cohort_id": cohort_id,
+                        "training_dispatched": False,
+                        "promotion_attempted": False,
+                    }
+                plan = WalkForwardRequest(
+                    model_profile_schema_version=req.model_profile_schema_version,
+                    models=list(r33_active_models) if r33_active_models is not None else None,
+                    start_date=start_date,
+                    end_date=signal_end_date,
+                    train_window_days=OOF_TRAIN_SESSIONS,
+                    test_window_days=test_sessions,
                     cohort_id=cohort_id,
-                    cadence=cadence,
+                    confirm=not req.dry_run,
+                    concurrent_windows=7,
+                    prep_gcs_prefix=prep_gcs_prefix,
+                    sequence_gcs_prefix=sequence_gcs_prefix,
+                    resume_manifest_path=resume_manifest_path,
+                    knowledge_cutoff_date=knowledge_cutoff_date,
+                    expected_producer_source_sha=exact_producer_source_sha,
+                    challenger_models=(_r33_challenger_models()
+                                       if req.model_profile_schema_version == R33_PROFILE else []),
+                    challenger_models_disabled=(req.model_profile_schema_version == R33_PROFILE
+                                                and _r33_challengers_disabled()),
                     oof_producer=oof_producer,
-                    full_fit_producer=full_fit_producer,
-                    **({"model_set": list(r33_active_models)} if r33_active_models is not None else {}),
-                    **extra,
                 )
+                if req.dry_run:
+                    preview = await walk_forward_dry_run(plan)
+                    return {
+                        "status": "dry_run",
+                        "cadence": cadence,
+                        "plan": preview,
+                        **(
+                            {"fallback_from_abandoned_cohort_id": fallback_from_abandoned_cohort_id}
+                            if fallback_from_abandoned_cohort_id
+                            else {}
+                        ),
+                    }
+                def _build_dispatch(status: str, **extra: Any) -> dict[str, Any]:
+                    return _oof_dispatch_doc(
+                        status,
+                        cohort_id=cohort_id,
+                        cadence=cadence,
+                        oof_producer=oof_producer,
+                        full_fit_producer=full_fit_producer,
+                        **(
+                            {"full_fit_gpu_type": req.full_fit_gpu_type}
+                            if req.full_fit_gpu_type is not None and full_fit_producer == "colab"
+                            else {}
+                        ),
+                        **({"model_set": list(r33_active_models)} if r33_active_models is not None else {}),
+                        **(
+                            {"fallback_from_abandoned_cohort_id": fallback_from_abandoned_cohort_id}
+                            if fallback_from_abandoned_cohort_id
+                            else {}
+                        ),
+                        **extra,
+                    )
 
-            if oof_producer == "colab":
-                requested = await walk_forward_run(plan)
-                requested_at = datetime.now(timezone.utc).isoformat()
+                if oof_producer == "colab":
+                    requested = await walk_forward_run(plan)
+                    requested_at = datetime.now(timezone.utc).isoformat()
+                    await asyncio.to_thread(
+                        dispatch_blob.upload_from_string,
+                        json.dumps(
+                            _build_dispatch("external_requested",
+                                producer="colab",
+                                request_path=requested.get("request_path"),
+                                request_sha256=requested.get("request_sha256"),
+                                requested_at=requested_at,
+                                spawned_at=requested_at,
+                            ),
+                            sort_keys=True,
+                        ),
+                        content_type="application/json",
+                    )
+                    return {
+                        **requested,
+                        "status": "pending",
+                        "dispatch_status": "external_requested",
+                        "reason": "external_oof_requested",
+                        "external_compute_pending": True,
+                        "producer": "colab",
+                        "oof_producer": oof_producer,
+                        "full_fit_producer": full_fit_producer,
+                        "cadence": cadence,
+                    }
+                await asyncio.to_thread(
+                    dispatch_blob.upload_from_string,
+                    json.dumps(_build_dispatch("dispatching"), sort_keys=True),
+                    content_type="application/json",
+                )
+                try:
+                    spawned = await walk_forward_run(plan)
+                except Exception as exc:
+                    await asyncio.to_thread(
+                        dispatch_blob.upload_from_string,
+                        json.dumps(_build_dispatch("failed", error=str(exc)), sort_keys=True),
+                        content_type="application/json",
+                    )
+                    raise
                 await asyncio.to_thread(
                     dispatch_blob.upload_from_string,
                     json.dumps(
-                        _build_dispatch(
-                            "external_requested",
-                            producer="colab",
-                            request_path=requested.get("request_path"),
-                            request_sha256=requested.get("request_sha256"),
-                            requested_at=requested_at,
-                            spawned_at=requested_at,
-                        ),
+                        _build_dispatch("spawned", function_call_id=spawned.get("fn_call_id")),
                         sort_keys=True,
                     ),
                     content_type="application/json",
                 )
                 return {
-                    **requested,
-                    "status": "pending",
-                    "dispatch_status": "external_requested",
-                    "reason": "external_oof_requested",
-                    "external_compute_pending": True,
-                    "producer": "colab",
-                    "oof_producer": oof_producer,
-                    "full_fit_producer": full_fit_producer,
+                    "status": "spawned",
                     "cadence": cadence,
+                    **(
+                        {"fallback_from_abandoned_cohort_id": fallback_from_abandoned_cohort_id}
+                        if fallback_from_abandoned_cohort_id
+                        else {}
+                    ),
+                    **spawned,
                 }
-            await asyncio.to_thread(
-                dispatch_blob.upload_from_string,
-                json.dumps(_build_dispatch("dispatching"), sort_keys=True),
-                content_type="application/json",
-            )
-            try:
-                spawned = await walk_forward_run(plan)
-            except Exception as exc:
-                await asyncio.to_thread(
-                    dispatch_blob.upload_from_string,
-                    json.dumps(_build_dispatch("failed", error=str(exc)), sort_keys=True),
-                    content_type="application/json",
-                )
-                raise
-            await asyncio.to_thread(
-                dispatch_blob.upload_from_string,
-                json.dumps(
-                    _build_dispatch("spawned", function_call_id=spawned.get("fn_call_id")),
-                    sort_keys=True,
-                ),
-                content_type="application/json",
-            )
-            return {"status": "spawned", "cadence": cadence, **spawned}
 
     # A catch-up may have more than one batch. Preserve the residual daily
     # evidence beyond the formal cohort endpoint; never claim freshness from dates alone.
@@ -4897,7 +4984,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             manifest_path=manifest_path, cohort_id=cohort_id, as_of=knowledge_cutoff_date,
             cadence=cadence, calendar=calendar_evidence, dry_run=req.dry_run,
             poll_only=req.continuation_only, bucket=bucket, client=LEARNING_D1_CLIENT,
-            oof_producer=r33_oof_producer, full_fit_producer=r33_full_fit_producer)
+            oof_producer=r33_oof_producer, full_fit_producer=r33_full_fit_producer,
+            **({"full_fit_gpu_type": req.full_fit_gpu_type} if req.full_fit_gpu_type is not None else {}))
     from services.l4_oof_lifecycle import uses_native_l4
     if new_distribution or uses_native_l4(manifest):
         from services.l4_oof_lifecycle import materialize_native_base
@@ -5201,6 +5289,8 @@ def _resolve_and_dispatch_oof_lifecycle_sync(
             env_overrides["OOF_MATERIALIZE_OOF_PRODUCER"] = pre_oof
         if "full_fit_producer" in req.model_fields_set or pre_p_ff is not None or pre_ff != "modal":
             env_overrides["OOF_MATERIALIZE_FULL_FIT_PRODUCER"] = pre_ff
+        if req.full_fit_gpu_type is not None:
+            env_overrides["OOF_MATERIALIZE_FULL_FIT_GPU_TYPE"] = req.full_fit_gpu_type
         if scheduler_ticket_id:
             env_overrides["OOF_MATERIALIZE_SCHEDULER_TICKET_ID"] = scheduler_ticket_id
             env_overrides["OOF_MATERIALIZE_SCHEDULER_RUN_ID"] = scheduler_run_id

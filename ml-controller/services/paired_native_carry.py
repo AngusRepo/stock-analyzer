@@ -70,3 +70,21 @@ def read_native_carry(*, pair_id, signal_date, query, objects, now=None, holding
         store = PrivatePaperStore(**states[arm], inputs={})
         store.db.close()
     return {'registration': registration, 'states': states, 'reference': reference}
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+PAIRED_NATIVE_CARRY_LATEST_JOURNAL_PG_SQL = """
+SELECT session_date, snapshot_id, payload_json, payload_checksum
+  FROM learning.paired_nav_daily_journal_v1
+ WHERE pair_id = $1
+ ORDER BY session_date DESC
+ LIMIT 1
+""".strip()
+
+PAIRED_NATIVE_CARRY_EXECUTION_PAIR_EXISTS_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE snapshot_kind = 'execution_pair'
+   AND source_run_id = $1
+""".strip()

@@ -47,13 +47,14 @@
     }
   },
   "summary": {
-    "total_locked_flows_audited": 141,
+    "total_locked_flows_audited": 146,
     "total_raw_non_single_row_rules_audited": 302,
-    "wired_flows_count": 71,
-    "wired_files_count": 52,
+    "wired_flows_count": 77,
+    "wired_files_count": 56,
     "wired_files": [
       "ml-controller/routers/finlab.py",
       "ml-controller/services/allocator_ev_feature_snapshot_backfill.py",
+      "ml-controller/services/backtest_result_store.py",
       "ml-controller/services/finlab_canonical_materializer.py",
       "ml-controller/services/learning_write_outbox.py",
       "ml-controller/services/model_artifact_registry.py",
@@ -67,6 +68,7 @@
       "worker/src/lib/artifactExpiry.ts",
       "worker/src/lib/artifactLifecycle.ts",
       "worker/src/lib/expectedReturnServingRegistry.ts",
+      "worker/src/lib/finlabTaxonomy.ts",
       "worker/src/lib/intradayExecutionLease.ts",
       "worker/src/lib/l4PortfolioPlan.ts",
       "worker/src/lib/localMaintenance.ts",
@@ -90,6 +92,7 @@
       "worker/src/lib/premarketEventChain.ts",
       "worker/src/lib/premarketEvidenceStage.ts",
       "worker/src/lib/premarketReadinessTickets.ts",
+      "worker/src/lib/premarketSinglePlan.ts",
       "worker/src/lib/retentionRunLedger.ts",
       "worker/src/lib/riskAudit.ts",
       "worker/src/lib/schedulerExecutionTickets.ts",
@@ -97,6 +100,7 @@
       "worker/src/lib/strategyAtomicNavAdoption.ts",
       "worker/src/lib/strategyLearning.ts",
       "worker/src/lib/strategyLearningRunState.ts",
+      "worker/src/lib/strategyMarginalEdgeV4.ts",
       "worker/src/lib/strategyRouteNavAdoption.ts",
       "worker/src/lib/tradingRestrictions.ts",
       "worker/src/lib/updateOrchestrator.ts",
@@ -107,12 +111,12 @@
     ],
     "by_domain": {
       "ops": {
-        "total": 35,
-        "wired_in_w3": 22
+        "total": 37,
+        "wired_in_w3": 25
       },
       "paper": {
-        "total": 20,
-        "wired_in_w3": 9
+        "total": 21,
+        "wired_in_w3": 10
       },
       "learning": {
         "total": 62,
@@ -127,8 +131,12 @@
         "wired_in_w3": 10
       },
       "core": {
-        "total": 11,
-        "wired_in_w3": 8
+        "total": 12,
+        "wired_in_w3": 9
+      },
+      "research": {
+        "total": 1,
+        "wired_in_w3": 1
       }
     }
   },
@@ -646,16 +654,11 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'",
       "on_lock_timeout": "fail_fast",
       "max_retries": 0,
-      "binding_status": "cataloged_pending_batch_merge",
-      "wired_in_w3": false,
+      "binding_status": "wired_w3_card_1034",
+      "wired_in_w3": true,
       "source_batch": "card-954-p1-learning-b5",
       "sample_sql_contains": "INSERT INTO observability_events",
-      "rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard. Runs inside the promotion cutover transaction, so this ops lock is taken",
-      "deferral_category": "learning_dual_write_1230",
-      "deferral_rationale": "排程／呼叫來源：每日 post-verify 鏈 strategyLearning.ts:6018 refreshStrategyMarginalEdgeV4（傳入 databaseForDataDomain(env, 'learning')）與 adminWriteRoutes.ts:1076；僅 status==='promoted' 時執行。1/11（一）會跑（每日 post-verify），但實際寫入的是 learning DB（strategyLearning.ts:6018），learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不會走 PgD1Adapter 直接寫 PG。",
-      "caller_or_schedule": "每日 post-verify 鏈 strategyLearning.ts:6018 refreshStrategyMarginalEdgeV4（傳入 databaseForDataDomain(env, 'learning')）與 adminWriteRoutes.ts:1076；僅 status==='promoted' 時執行",
-      "runs_on_2027_01_11": true,
-      "runs_on_2027_01_11_reason": "1/11（一）會跑（每日 post-verify），但實際寫入的是 learning DB（strategyLearning.ts:6018），learning 域於 1/11 維持 dual_write_read_d1（in_2027_01_09_cutover=false），不會走 PgD1Adapter 直接寫 PG。"
+      "rationale": "Idempotent WHERE NOT EXISTS insert into ops.observability_events shared with observabilityEvents.ts (954-b5); serialized per (event_id, date) via 64-bit ops:observability_event:<event_id>:<date> advisory lock + FOR SHARE guard. Runs inside the promotion cutover transaction, so this ops lock is taken"
     },
     {
       "flow_id": "paper:recommendation_service:025",
@@ -3034,6 +3037,103 @@
         "constant": "FINLAB_BACKFILL_TX_MAX_ROWS",
         "note": "Chunked <= 250 statements per PG tx via _run_locked_market_chunks (restrictions upsert, cnyes news insert) and execute_taxonomy_guarded_statements."
       }
+    },
+    {
+      "flow_id": "ops:pipelineStageLease:142",
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "runtime": "worker",
+      "domain": "ops",
+      "global_lock_order_rank": 0,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1034",
+      "wired_in_w3": true,
+      "source_batch": "card-1034-51-writes",
+      "sample_sql_contains": "AND stage IN ('pipeline_progress', 'pipeline_batches:input_prep'",
+      "rationale": "Card #1034: closePipelineExecutionChildRows cross-row EXISTS update (called by failPipelineExecutionDispatch, expirePremarketWaitingExecution, acceptPipelineExecutionCallback) shares ops:pipeline_execution_stage:<business_date> advisory xact lock with pipelineProgress.ts, pipelineBatchProgress.ts, and pipelineL3SealAcceptance.ts."
+    },
+    {
+      "flow_id": "core:finlabTaxonomy:143",
+      "file": "worker/src/lib/finlabTaxonomy.ts",
+      "runtime": "worker",
+      "domain": "core",
+      "global_lock_order_rank": 5,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "retry",
+      "max_retries": 2,
+      "binding_status": "wired_w3_card_1034",
+      "wired_in_w3": true,
+      "source_batch": "card-1034-51-writes",
+      "sample_sql_contains": "UPDATE stocks SET sector=?",
+      "rationale": "Card #1034: syncFinLabIndustryProjection reads core.stocks then batch-updates stocks.sector in <=80-row chunks; acquires shared core:stocks:screener_watchlist advisory xact lock with updateScreenerWatchlist and /api/stocks routes.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 80,
+        "max_tx_duration_ms": 5000,
+        "constant": "syncFinLabIndustryProjection 80-row chunk",
+        "note": "Each UPDATE batch is bounded to <= 80 rows per tx under core:stocks:screener_watchlist with retry on lock timeout."
+      }
+    },
+    {
+      "flow_id": "ops:marketScreener:144",
+      "file": "worker/src/lib/marketScreener.ts",
+      "runtime": "worker",
+      "domain": "ops",
+      "global_lock_order_rank": 0,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1034",
+      "wired_in_w3": true,
+      "source_batch": "card-1034-51-writes",
+      "sample_sql_contains": "INSERT INTO screener_funnel_items",
+      "rationale": "Card #1034: writeScreenerFunnel groups persisted items by sorted stage and inserts <=50-row chunks under shared ops:screener_funnel_items:<run_id>:<stage> advisory xact lock matching recommendation_service.py.",
+      "batch_tx_bounds": {
+        "max_rows_per_tx": 50,
+        "max_tx_duration_ms": 5000,
+        "constant": "writeScreenerFunnel 50-row per-stage chunk",
+        "note": "Grouped by sorted stage; <= 50 rows per PG tx under ops:screener_funnel_items:<run_id>:<stage>."
+      }
+    },
+    {
+      "flow_id": "paper:premarketSinglePlan:145",
+      "file": "worker/src/lib/premarketSinglePlan.ts",
+      "runtime": "worker",
+      "domain": "paper",
+      "global_lock_order_rank": 1,
+      "lock_kind": "row",
+      "lock_expression": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1034",
+      "wired_in_w3": true,
+      "source_batch": "card-1034-51-writes",
+      "sample_sql_contains": "UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=?",
+      "rationale": "Card #1034: finalizeSinglePlan marks pending l4_replan_outbox_v1 rows completed after daily review publication; serialized with l4PortfolioPlan.ts, l4Replan.ts, and premarketInfraHaltRebuild.ts via canonical paperAccountHeadLock(plan.account_id) FOR UPDATE."
+    },
+    {
+      "flow_id": "research:backtest_result_store:146",
+      "file": "ml-controller/services/backtest_result_store.py",
+      "runtime": "controller",
+      "domain": "research",
+      "global_lock_order_rank": 6,
+      "lock_kind": "advisory",
+      "lock_expression": "pg_advisory_xact_lock(hashtextextended('research:backtest_results:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "on_lock_timeout": "fail_fast",
+      "max_retries": 0,
+      "binding_status": "wired_w3_card_1034",
+      "wired_in_w3": true,
+      "source_batch": "card-1034-51-writes",
+      "sample_sql_contains": "INSERT OR IGNORE INTO backtest_results",
+      "rationale": "Card #1034: persist_replay_backtest executes SELECT immutability check followed by INSERT ... ON CONFLICT DO NOTHING on research.backtest_results; serialized per (run_date, strategy, timerange) via research:backtest_results:<run_date>:<strategy>:<timerange> advisory xact lock so concurrent conflicting writes cannot silently no-op past the immutability check."
     }
   ],
   "card_1010_pack_b": {

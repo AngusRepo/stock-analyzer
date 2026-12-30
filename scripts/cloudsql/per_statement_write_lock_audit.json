@@ -3,29 +3,29 @@
   "spec_ref": "stockvision-board#1028",
   "summary": {
     "total_write_statements": 972,
-    "total_locked_write_statements": 363,
-    "total_single_row_write_statements": 609,
+    "total_locked_write_statements": 367,
+    "total_single_row_write_statements": 605,
     "by_status": {
-      "verified": 780,
-      "unproven": 57,
-      "missing_lock": 135
+      "verified": 788,
+      "unproven": 55,
+      "missing_lock": 129
     },
     "locked_by_status": {
-      "verified": 171,
-      "unproven": 57,
-      "missing_lock": 135
+      "verified": 183,
+      "unproven": 55,
+      "missing_lock": 129
     },
     "daily_by_status": {
-      "total": 790,
-      "verified": 655,
-      "unproven": 28,
-      "missing_lock": 107
+      "total": 784,
+      "verified": 663,
+      "unproven": 22,
+      "missing_lock": 99
     },
     "daily_locked_by_status": {
-      "total": 275,
-      "verified": 140,
-      "unproven": 28,
-      "missing_lock": 107
+      "total": 273,
+      "verified": 152,
+      "unproven": 22,
+      "missing_lock": 99
     },
     "pg16_runtime_executed_count": 27,
     "pg16_runtime_lock_verified_count": 26,
@@ -36,22 +36,22 @@
       "controller_script": 7
     },
     "by_proof_source": {
-      "none": 192,
-      "static_ast": 148,
+      "none": 184,
+      "static_ast": 160,
       "both": 20,
-      "static_single_row": 607,
+      "static_single_row": 603,
       "pg16_runtime": 5
     },
     "by_domain": {
       "core": {
         "total_writes": 51,
         "locked_writes": 32,
-        "verified": 37,
+        "verified": 39,
         "unproven": 3,
-        "missing_lock": 11,
+        "missing_lock": 9,
         "pg16_runtime_executed": 11,
-        "daily_total": 46,
-        "daily_unverified": 11
+        "daily_total": 44,
+        "daily_unverified": 7
       },
       "execution": {
         "total_writes": 15,
@@ -67,8 +67,8 @@
         "total_writes": 302,
         "locked_writes": 108,
         "verified": 216,
-        "unproven": 24,
-        "missing_lock": 62,
+        "unproven": 22,
+        "missing_lock": 64,
         "pg16_runtime_executed": 0,
         "daily_total": 230,
         "daily_unverified": 62
@@ -76,12 +76,12 @@
       "market": {
         "total_writes": 107,
         "locked_writes": 44,
-        "verified": 93,
+        "verified": 94,
         "unproven": 6,
-        "missing_lock": 8,
+        "missing_lock": 7,
         "pg16_runtime_executed": 11,
         "daily_total": 74,
-        "daily_unverified": 2
+        "daily_unverified": 1
       },
       "multi_domain": {
         "total_writes": 19,
@@ -90,32 +90,32 @@
         "unproven": 9,
         "missing_lock": 0,
         "pg16_runtime_executed": 2,
-        "daily_total": 16,
-        "daily_unverified": 6
+        "daily_total": 12,
+        "daily_unverified": 2
       },
       "ops": {
         "total_writes": 326,
-        "locked_writes": 81,
-        "verified": 307,
+        "locked_writes": 84,
+        "verified": 311,
         "unproven": 9,
-        "missing_lock": 10,
+        "missing_lock": 6,
         "pg16_runtime_executed": 1,
         "daily_total": 269,
-        "daily_unverified": 4
+        "daily_unverified": 0
       },
       "paper": {
         "total_writes": 131,
         "locked_writes": 87,
-        "verified": 81,
+        "verified": 82,
         "unproven": 6,
-        "missing_lock": 44,
+        "missing_lock": 43,
         "pg16_runtime_executed": 2,
         "daily_total": 131,
-        "daily_unverified": 50
+        "daily_unverified": 49
       },
       "research": {
         "total_writes": 19,
-        "locked_writes": 0,
+        "locked_writes": 1,
         "verified": 19,
         "unproven": 0,
         "missing_lock": 0,
@@ -136,193 +136,450 @@
     }
   },
   "invisible_writes": [],
-  "pg_native_writes_not_audited": [
+  "pg_native_writes_audited": [
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price) VALUES ($1, $2, $"
+      "symbol": "SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL",
+      "line": 6514,
+      "sql_preview": "INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, adj_close, volume, avg_price) VALUES ($1, $2, $",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:e72cb68908a790a5"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "SYNC_LEGACY_CHIP_DATA_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.chip_data ( symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell, trust_net, d"
+      "symbol": "SYNC_LEGACY_CHIP_DATA_UPSERT_PG_SQL",
+      "line": 6523,
+      "sql_preview": "INSERT INTO market.chip_data ( symbol, date, foreign_buy, foreign_sell, foreign_net, trust_buy, trust_sell, trust_net, d",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:7994171355a49974"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "SYNC_LEGACY_MARGIN_DATA_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.margin_data ( stock_id, date, margin_buy, margin_sell, margin_balance, short_buy, short_sell, short_b"
+      "symbol": "SYNC_LEGACY_MARGIN_DATA_UPSERT_PG_SQL",
+      "line": 6542,
+      "sql_preview": "INSERT INTO market.margin_data ( stock_id, date, margin_buy, margin_sell, margin_balance, short_buy, short_sell, short_b",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:85059af122d43c04"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "SYNC_MARKET_BREADTH_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.market_breadth ( date, advance_count, decline_count, unchanged_count, advance_ratio, sample_size, lim"
+      "symbol": "SYNC_MARKET_BREADTH_UPSERT_PG_SQL",
+      "line": 6576,
+      "sql_preview": "INSERT INTO market.market_breadth ( date, advance_count, decline_count, unchanged_count, advance_ratio, sample_size, lim",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:8bb5b6786b0bb04d"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "SYNC_LEGACY_MONTHLY_REVENUE_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom) VALUES ($1, $2, $3, $4, $5) ON CO"
+      "symbol": "SYNC_LEGACY_MONTHLY_REVENUE_UPSERT_PG_SQL",
+      "line": 6603,
+      "sql_preview": "INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom) VALUES ($1, $2, $3, $4, $5) ON CO",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:2c9c9107f8c15253"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "SYNC_LEGACY_FINANCIALS_VALUATION_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield) VALUES ( $1, COALESCE((SELECT MAX("
+      "symbol": "SYNC_LEGACY_FINANCIALS_VALUATION_UPSERT_PG_SQL",
+      "line": 6623,
+      "sql_preview": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield) VALUES ( $1, COALESCE((SELECT MAX(",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:2a91a68ecf2f9cba"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "ACQUIRE_FINALIZE_LOCK_PG_SQL",
-      "sql_preview": "INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, "
+      "symbol": "ACQUIRE_FINALIZE_LOCK_PG_SQL",
+      "line": 6637,
+      "sql_preview": "INSERT INTO ops.scheduler_locks (lock_key, owner, run_date, run_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, ",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:4e8a50cad6557609"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "RENEW_FINALIZE_LOCK_PG_SQL",
-      "sql_preview": "UPDATE ops.scheduler_locks SET expires_at = $1 WHERE lock_key = $2 AND owner = $3 AND run_date = $4 AND run_id = $5 AND "
+      "symbol": "RENEW_FINALIZE_LOCK_PG_SQL",
+      "line": 6650,
+      "sql_preview": "UPDATE ops.scheduler_locks SET expires_at = $1 WHERE lock_key = $2 AND owner = $3 AND run_date = $4 AND run_id = $5 AND ",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:3e61605c63496be1"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "TAKE_OVER_FINALIZE_LOCK_PG_SQL",
-      "sql_preview": "UPDATE ops.scheduler_locks SET owner = $1, expires_at = $2 WHERE lock_key = $3 AND owner = $4 AND run_date = $5 AND run_"
+      "symbol": "TAKE_OVER_FINALIZE_LOCK_PG_SQL",
+      "line": 6660,
+      "sql_preview": "UPDATE ops.scheduler_locks SET owner = $1, expires_at = $2 WHERE lock_key = $3 AND owner = $4 AND run_date = $5 AND run_",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:bf3ac191ba739601"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "OFFICIAL_MARKET_BREADTH_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio) VALUES ($1, $2, $"
+      "symbol": "OFFICIAL_MARKET_BREADTH_UPSERT_PG_SQL",
+      "line": 6708,
+      "sql_preview": "INSERT INTO market.market_breadth (date, advance_count, decline_count, unchanged_count, advance_ratio) VALUES ($1, $2, $",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:dbcc21179574ffee"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "OFFICIAL_FINANCIALS_VALUATION_UPDATE_PG_SQL",
-      "sql_preview": "UPDATE market.financials SET pe = $1, pb = $2, dividend_yield = $3 WHERE stock_id = $4 AND period = (SELECT MAX(period) "
+      "symbol": "OFFICIAL_FINANCIALS_VALUATION_UPDATE_PG_SQL",
+      "line": 6718,
+      "sql_preview": "UPDATE market.financials SET pe = $1, pb = $2, dividend_yield = $3 WHERE stock_id = $4 AND period = (SELECT MAX(period) ",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:aa02bdd4cc7d7785"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "OFFICIAL_FINANCIALS_VALUATION_INSERT_IF_MISSING_PG_SQL",
-      "sql_preview": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield) SELECT $1, $2, 'quarterly', $3, $4"
+      "symbol": "OFFICIAL_FINANCIALS_VALUATION_INSERT_IF_MISSING_PG_SQL",
+      "line": 6724,
+      "sql_preview": "INSERT INTO market.financials (stock_id, period, period_type, pe, pb, dividend_yield) SELECT $1, $2, 'quarterly', $3, $4",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:adb211c1d18ccad0"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "OFFICIAL_MONTHLY_REVENUE_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom) VALUES ($1, $2, $3, $4, $5) ON CO"
+      "symbol": "OFFICIAL_MONTHLY_REVENUE_UPSERT_PG_SQL",
+      "line": 6730,
+      "sql_preview": "INSERT INTO market.monthly_revenue (stock_id, date, revenue, revenue_yoy, revenue_mom) VALUES ($1, $2, $3, $4, $5) ON CO",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:a4452d1bc0102bac"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "OFFICIAL_FINANCIALS_QUARTERLY_UPSERT_PG_SQL",
-      "sql_preview": "INSERT INTO market.financials ( stock_id, period, period_type, eps, revenue, roe, operating_income, net_income, total_as"
+      "symbol": "OFFICIAL_FINANCIALS_QUARTERLY_UPSERT_PG_SQL",
+      "line": 6737,
+      "sql_preview": "INSERT INTO market.financials ( stock_id, period, period_type, eps, revenue, roe, operating_income, net_income, total_as",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:7483f73d74c9f406"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "EXECUTION_TICKET_UPDATE_AUTH_REMINDER_PG_SQL",
-      "sql_preview": "UPDATE ops.scheduler_execution_tickets_v1 SET metadata_json = jsonb_set( COALESCE(NULLIF(metadata_json, ''), '{}')::json"
+      "symbol": "EXECUTION_TICKET_UPDATE_AUTH_REMINDER_PG_SQL",
+      "line": 6760,
+      "sql_preview": "UPDATE ops.scheduler_execution_tickets_v1 SET metadata_json = jsonb_set( COALESCE(NULLIF(metadata_json, ''), '{}')::json",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:9e331a3b652fae1a"
+      ],
+      "status": "verified"
     },
     {
       "file": "worker/src/lib/updateOrchestrator.ts",
       "function": "POST_SCREENER_GUARD_CURSOR_UPDATE_PG_SQL",
-      "sql_preview": "UPDATE ops.pipeline_stage_runs SET cursor_key = $1, updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-"
+      "symbol": "POST_SCREENER_GUARD_CURSOR_UPDATE_PG_SQL",
+      "line": 6793,
+      "sql_preview": "UPDATE ops.pipeline_stage_runs SET cursor_key = $1, updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:cd924ba6e0dae9f6"
+      ],
+      "status": "verified"
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
       "function": "_pg_sql",
-      "sql_preview": "INSERT INTO research.{table}(receipt_id,run_key,logical_id,payload_json,recorded_at) SELECT {EXPR} WHERE NOT EXISTS (SEL"
+      "symbol": "",
+      "line": 159,
+      "sql_preview": "INSERT INTO research.{table}(receipt_id,run_key,logical_id,payload_json,recorded_at) SELECT {EXPR} WHERE NOT EXISTS (SEL",
+      "proof": "sql_write_locks.json:single_row",
+      "status": "verified"
     },
     {
       "file": "ml-controller/services/backtest_result_store.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO research.backtest_results (run_date, strategy, timerange, total_trades, win_rate, sharpe, sortino, calmar, m"
+      "symbol": "REPLAY_BACKTEST_INSERT_PG_SQL",
+      "line": 18,
+      "sql_preview": "INSERT INTO research.backtest_results (run_date, strategy, timerange, total_trades, win_rate, sharpe, sortino, calmar, m",
+      "proof": "pg_native_ast_locked:module_const_all_exec_sites_locked:REPLAY_BACKTEST_INSERT_PG_SQL",
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('research:backtest_results:' || $1::text, 0))"
+      ],
+      "status": "verified"
     },
     {
       "file": "ml-controller/services/pbo_audit_store.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO research.pbo_results (run_date, source, n_partitions, n_combinations, n_trades, pbo, n_oos_negative, oos_mea"
+      "symbol": "PBO_AUDIT_UPSERT_PG_SQL",
+      "line": 12,
+      "sql_preview": "INSERT INTO research.pbo_results (run_date, source, n_partitions, n_combinations, n_trades, pbo, n_oos_negative, oos_mea",
+      "proof": "sql_write_locks.json:single_row",
+      "status": "verified"
     },
     {
       "file": "tools/finlab_macro_context_snapshot.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO market.source_quality_metrics ( source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,"
+      "symbol": "FINLAB_MACRO_SOURCE_QUALITY_UPSERT_PG_SQL",
+      "line": 255,
+      "sql_preview": "INSERT INTO market.source_quality_metrics ( source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:c5726932440fa8fd"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_macro_context_snapshot.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO market.canonical_regime_context_daily ( date, dataset, field, category, value, text_value, source, lineage_j"
+      "symbol": "FINLAB_MACRO_CANONICAL_REGIME_CONTEXT_UPSERT_PG_SQL",
+      "line": 271,
+      "sql_preview": "INSERT INTO market.canonical_regime_context_daily ( date, dataset, field, category, value, text_value, source, lineage_j",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:49ede2b9c1936b91"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO ops.finlab_backfill_runs ( run_id, generated_at, lookback_years, dataset_count, finlab_rows, gap_fill_rows, "
+      "symbol": "FINLAB_BACKFILL_RUNS_UPSERT_PG_SQL",
+      "line": 5897,
+      "sql_preview": "INSERT INTO ops.finlab_backfill_runs ( run_id, generated_at, lookback_years, dataset_count, finlab_rows, gap_fill_rows, ",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:155efd628646c39b"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO ops.source_diff_report ( run_id, dataset_lane, source, generated_at, finlab_rows, stockvision_rows, matched_"
+      "symbol": "FINLAB_SOURCE_DIFF_REPORT_INSERT_PG_SQL",
+      "line": 5916,
+      "sql_preview": "INSERT INTO ops.source_diff_report ( run_id, dataset_lane, source, generated_at, finlab_rows, stockvision_rows, matched_",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:19d6c209187b87d9"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO ops.gap_fill_candidates ( run_id, dataset_lane, canonical_table, stock_id, symbol, date, market_segment, fie"
+      "symbol": "FINLAB_GAP_FILL_CANDIDATES_INSERT_PG_SQL",
+      "line": 5924,
+      "sql_preview": "INSERT INTO ops.gap_fill_candidates ( run_id, dataset_lane, canonical_table, stock_id, symbol, date, market_segment, fie",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:2014f5403f0fede3"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO market.source_quality_metrics ( source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,"
+      "symbol": "FINLAB_SOURCE_QUALITY_METRICS_UPSERT_PG_SQL",
+      "line": 5931,
+      "sql_preview": "INSERT INTO market.source_quality_metrics ( source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:2e9d870456e59908",
+        "market:write:7db65b06a7f0e370"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO ops.source_key_attempts ( run_id, target_date, lane, canonical_dataset, field, api_key, source, required, st"
+      "symbol": "FINLAB_SOURCE_KEY_ATTEMPTS_INSERT_PG_SQL",
+      "line": 5946,
+      "sql_preview": "INSERT INTO ops.source_key_attempts ( run_id, target_date, lane, canonical_dataset, field, api_key, source, required, st",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:f0e945e48190983f"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO ops.source_key_report ( target_date, lane, field, api_key, source, canonical_dataset, required, status, rows"
+      "symbol": "FINLAB_SOURCE_KEY_REPORT_UPSERT_PG_SQL",
+      "line": 5954,
+      "sql_preview": "INSERT INTO ops.source_key_report ( target_date, lane, field, api_key, source, canonical_dataset, required, status, rows",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:00accba149b00e8c"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO market.canonical_trading_restrictions ( symbol, restriction_type, market_segment, start_date, end_date, sour"
+      "symbol": "FINLAB_TRADING_RESTRICTIONS_UPSERT_PG_SQL",
+      "line": 6029,
+      "sql_preview": "INSERT INTO market.canonical_trading_restrictions ( symbol, restriction_type, market_segment, start_date, end_date, sour",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:5e0c47a2db578c89"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "DELETE FROM market.canonical_trading_restrictions WHERE source = 'finlab.trading_attention' AND source_date < $1"
+      "symbol": "FINLAB_TRADING_RESTRICTIONS_CLEANUP_DELETE_PG_SQL",
+      "line": 6044,
+      "sql_preview": "DELETE FROM market.canonical_trading_restrictions WHERE source = 'finlab.trading_attention' AND source_date < $1",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:48fae48f8323115f"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO market.external_evidence_items ( source_id, source_kind, title, published_at, source_url, symbols_json, them"
+      "symbol": "FINLAB_CNYES_EXTERNAL_EVIDENCE_INSERT_PG_SQL",
+      "line": 6050,
+      "sql_preview": "INSERT INTO market.external_evidence_items ( source_id, source_kind, title, published_at, source_url, symbols_json, them",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:b4b61d51ab427520",
+        "market:write:b8ab5413c0bab446"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "UPDATE market.stock_prices SET adj_close = $1 WHERE stock_id = $2 AND date = $3"
+      "symbol": "REBASE_STOCK_PRICES_MIRROR_UPDATE_PG_SQL",
+      "line": 6125,
+      "sql_preview": "UPDATE market.stock_prices SET adj_close = $1 WHERE stock_id = $2 AND date = $3",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "market:write:a13cfe9e7447eaf7"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) VALUES ($1, $2, $3, $4, to_char(CURRENT_TIMEST"
+      "symbol": "REPORT_ADJUSTED_REBASE_SYSTEM_LOG_INSERT_PG_SQL",
+      "line": 6129,
+      "sql_preview": "INSERT INTO ops.system_logs (level, cron_name, message, meta, created_at) VALUES ($1, $2, $3, $4, to_char(CURRENT_TIMEST",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:19c59184aaf6159f",
+        "ops:write:9de291e8b9c5aa9f"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET event_closed_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYY"
+      "symbol": "REBASE_CLOSE_EVENT_PG_SQL",
+      "line": 6174,
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET event_closed_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYY",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:b93e41dc9b8a1506"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "INSERT INTO ops.canonical_adjusted_rebase_repairs_v1 (run_id, event_id, business_date, window_start, status, rebased_tot"
+      "symbol": "REBASE_PLAN_UPSERT_PG_SQL",
+      "line": 6180,
+      "sql_preview": "INSERT INTO ops.canonical_adjusted_rebase_repairs_v1 (run_id, event_id, business_date, window_start, status, rebased_tot",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:34bc89b94860fa03"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME Z"
+      "symbol": "REBASE_MARK_APPLIED_CLOSE_PG_SQL",
+      "line": 6198,
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME Z",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:edbcbda04a7cdee8"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME Z"
+      "symbol": "REBASE_MARK_APPLIED_OPEN_PG_SQL",
+      "line": 6206,
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'applied', applied_at = to_char(CURRENT_TIMESTAMP AT TIME Z",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:7fe85baa970e9552"
+      ],
+      "status": "verified"
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "<module>",
-      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'write_failed' WHERE run_id = $1"
+      "symbol": "REBASE_MARK_WRITE_FAILED_PG_SQL",
+      "line": 6213,
+      "sql_preview": "UPDATE ops.canonical_adjusted_rebase_repairs_v1 SET status = 'write_failed' WHERE run_id = $1",
+      "proof": "catalog_constant_paired_with_verified_d1",
+      "paired_d1_keys": [
+        "ops:write:da0ebcb692dcbab4"
+      ],
+      "status": "verified"
     }
   ],
+  "pg_native_writes_not_audited": [],
   "statements": [
     {
       "statement_id": "core:write:13f96ef079cfa7f8",
@@ -877,7 +1134,7 @@
     {
       "statement_id": "core:write:fc324b37e148a2ed",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5103,
+      "line": 5107,
       "function": "materialize_canonical_to_d1",
       "runtime": "tools_scripts",
       "domain": "core",
@@ -913,7 +1170,7 @@
     {
       "statement_id": "core:write:edbc53167e0fc610",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5104,
+      "line": 5108,
       "function": "materialize_canonical_to_d1",
       "runtime": "tools_scripts",
       "domain": "core",
@@ -989,7 +1246,7 @@
     {
       "statement_id": "core:write:66c632a512b8484b",
       "file": "worker/src/lib/finlabTaxonomy.ts",
-      "line": 175,
+      "line": 181,
       "function": "syncFinLabIndustryProjection",
       "runtime": "worker",
       "domain": "core",
@@ -1010,21 +1267,19 @@
       "required_lock_key_literals": {},
       "lock_rule_source": "w3_locked_flows_manifest.json",
       "manifest_flow_ids": [
-        "core:marketScreener:056"
+        "core:finlabTaxonomy:143"
       ],
       "deferral_categories": [],
-      "static_status": "missing_lock",
-      "static_detail": "unlocked_ts_write:syncFinLabIndustryProjection:L175",
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:syncFinLabIndustryProjection:L181",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
+      "status": "verified",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": [
-        "worker/src/lib/finlabTaxonomy.ts:L175:syncFinLabIndustryProjection (outside required lock tx)"
-      ]
+      "missing_paths": []
     },
     {
       "statement_id": "core:write:5bbff8212164d086",
@@ -1253,7 +1508,7 @@
     {
       "statement_id": "core:write:5b289f1502344b8e",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1387,
+      "line": 1409,
       "function": "pruneScreenerSeedRows",
       "runtime": "worker",
       "domain": "core",
@@ -1278,7 +1533,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1387",
+      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1409",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1291,7 +1546,7 @@
     {
       "statement_id": "core:write:9333453363de4ff9",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1404,
+      "line": 1426,
       "function": "pruneScreenerSeedRows",
       "runtime": "worker",
       "domain": "core",
@@ -1316,7 +1571,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1404",
+      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1426",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1329,7 +1584,7 @@
     {
       "statement_id": "core:write:10c73a55907c3cfb",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3223,
+      "line": 3245,
       "function": "updateScreenerWatchlist",
       "runtime": "worker",
       "domain": "core",
@@ -1354,7 +1609,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3223",
+      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3245",
       "pg16_runtime_executed": true,
       "pg16_runtime_lock_verified": true,
       "pg16_runtime_test_files": [
@@ -1369,7 +1624,7 @@
     {
       "statement_id": "core:write:22a92141a487a37b",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3236,
+      "line": 3258,
       "function": "updateScreenerWatchlist",
       "runtime": "worker",
       "domain": "core",
@@ -1394,7 +1649,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3236",
+      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3258",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1407,7 +1662,7 @@
     {
       "statement_id": "core:write:5cba7da4ea5c7911",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3247,
+      "line": 3269,
       "function": "updateScreenerWatchlist",
       "runtime": "worker",
       "domain": "core",
@@ -1432,7 +1687,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3247",
+      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3269",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1445,7 +1700,7 @@
     {
       "statement_id": "core:write:12573fdc446fe1e1",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5612,
+      "line": 5634,
       "function": "runBottomUpScreener",
       "runtime": "worker",
       "domain": "core",
@@ -1470,7 +1725,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:runBottomUpScreener:L5612",
+      "static_detail": "direct_withDomainTransaction:runBottomUpScreener:L5634",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1555,8 +1810,8 @@
       "pg16_runtime_test_files": [],
       "status": "unproven",
       "proof_source": "none",
-      "runs_daily": true,
-      "daily_reason": "production_runtime_path",
+      "runs_daily": false,
+      "daily_reason": "non_daily_statement:no_production_caller",
       "missing_paths": []
     },
     {
@@ -1593,8 +1848,8 @@
       "pg16_runtime_test_files": [],
       "status": "unproven",
       "proof_source": "none",
-      "runs_daily": true,
-      "daily_reason": "production_runtime_path",
+      "runs_daily": false,
+      "daily_reason": "non_daily_statement:no_production_caller",
       "missing_paths": []
     },
     {
@@ -1960,23 +2215,21 @@
         "core:other:122"
       ],
       "deferral_categories": [],
-      "static_status": "missing_lock",
-      "static_detail": "unlocked_ts_write:route:DELETE /:id:L2479",
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:route:DELETE /:id:L2479",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
+      "status": "verified",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": [
-        "worker/src/routes/other.ts:L2479:route:DELETE /:id (outside required lock tx)"
-      ]
+      "missing_paths": []
     },
     {
       "statement_id": "core:write:ade1068d35b758d3",
       "file": "worker/src/routes/other.ts",
-      "line": 3050,
+      "line": 3049,
       "function": "route:POST /sessions",
       "runtime": "worker",
       "domain": "core",
@@ -2012,7 +2265,7 @@
     {
       "statement_id": "core:write:906f475d011174d0",
       "file": "worker/src/routes/other.ts",
-      "line": 3079,
+      "line": 3078,
       "function": "route:POST /sessions/:id/messages",
       "runtime": "worker",
       "domain": "core",
@@ -2048,7 +2301,7 @@
     {
       "statement_id": "core:write:a74ad1012fc76a18",
       "file": "worker/src/routes/other.ts",
-      "line": 3082,
+      "line": 3081,
       "function": "route:POST /sessions/:id/messages",
       "runtime": "worker",
       "domain": "core",
@@ -2084,7 +2337,7 @@
     {
       "statement_id": "core:write:af7f1f4825f1e579",
       "file": "worker/src/routes/other.ts",
-      "line": 3101,
+      "line": 3100,
       "function": "route:DELETE /sessions/:id",
       "runtime": "worker",
       "domain": "core",
@@ -2120,7 +2373,7 @@
     {
       "statement_id": "core:write:33a682fb0b884e38",
       "file": "worker/src/routes/other.ts",
-      "line": 3225,
+      "line": 3224,
       "function": "route:POST /read-all",
       "runtime": "worker",
       "domain": "core",
@@ -3058,16 +3311,18 @@
         "learning:_predictions_schema:001"
       ],
       "deferral_categories": [],
-      "static_status": "unproven",
-      "static_detail": "module_const_builder_unproven:main:L79->plan",
+      "static_status": "missing_lock",
+      "static_detail": "module_const_executed_unlocked",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "unproven",
+      "status": "missing_lock",
       "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/scripts/backfill_predictions_run_contract.py:main -> plan (ml-controller/scripts/backfill_predictions_run_contract.py:L84:main (deferred `statements` executed without required lock))"
+      ]
     },
     {
       "statement_id": "learning:write:adec5532c2c1ca33",
@@ -3096,16 +3351,18 @@
         "learning:_predictions_schema:001"
       ],
       "deferral_categories": [],
-      "static_status": "unproven",
-      "static_detail": "module_const_builder_unproven:main:L125->plan_decompact",
+      "static_status": "missing_lock",
+      "static_detail": "module_const_executed_unlocked",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "unproven",
+      "status": "missing_lock",
       "proof_source": "none",
       "runs_daily": false,
       "daily_reason": "non_daily_offline_or_admin_path",
-      "missing_paths": []
+      "missing_paths": [
+        "ml-controller/scripts/decompact_predictions_run_contract.py:main -> plan_decompact (ml-controller/scripts/decompact_predictions_run_contract.py:L150:main (deferred `statements` executed without required lock))"
+      ]
     },
     {
       "statement_id": "learning:write:0b701b75fef01f1b",
@@ -5392,13 +5649,11 @@
       "normalized_sql_sha8": "b46aa1f6",
       "sql_preview": "UPDATE model_artifact_registry SET state = 'archived', promotion_decision = 'replaced_by_new_champion', updated_at = CURRENT_TIMESTAMP WHERE",
       "required_locks": [
-        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
         "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
       "lock_rule_source": "w3_locked_flows_manifest.json",
       "manifest_flow_ids": [
-        "learning:model_artifact_registry:012",
         "learning:model_artifact_registry:013"
       ],
       "deferral_categories": [],
@@ -5512,14 +5767,12 @@
       "normalized_sql_sha8": "70ef46cd",
       "sql_preview": "INSERT INTO model_champion_history ( event_id, model_name, version, artifact_id, effective_at, retired_at, source, evidence_grade, evidence_",
       "required_locks": [
-        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
-        "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+        "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
       ],
       "required_lock_key_literals": {},
       "lock_rule_source": "w3_locked_flows_manifest.json",
       "manifest_flow_ids": [
-        "learning:model_artifact_registry:012",
-        "learning:model_artifact_registry:013"
+        "learning:model_artifact_registry:012"
       ],
       "deferral_categories": [],
       "static_status": "proven",
@@ -12866,7 +13119,7 @@
     {
       "statement_id": "learning:write:8bea6b1eb602af86",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1462,
+      "line": 1465,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -12902,7 +13155,7 @@
     {
       "statement_id": "learning:write:4ff3a68f826c43f6",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1543,
+      "line": 1546,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -12938,7 +13191,7 @@
     {
       "statement_id": "learning:write:e512d08a9901ea83",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1591,
+      "line": 1594,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -12974,7 +13227,7 @@
     {
       "statement_id": "learning:write:e15c009e5b9cc2d5",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1621,
+      "line": 1625,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13010,7 +13263,7 @@
     {
       "statement_id": "learning:write:fd04235fa4a2ca54",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1687,
+      "line": 1693,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13038,7 +13291,7 @@
         "learning_dual_write_1230"
       ],
       "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "static_detail": "ts_helper_unlocked_caller:persistStrategyMarginalEdgeV4",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -13047,13 +13300,13 @@
       "runs_daily": true,
       "daily_reason": "manifest_runs_on_2027_01_11:learning_dual_write_1230",
       "missing_paths": [
-        "worker/src/lib/strategyMarginalEdgeV4.ts:L1796:persistStrategyMarginalEdgeV4 (deferred `cutoverStatements` executed without required lock)"
+        "worker/src/lib/strategyMarginalEdgeV4.ts:L1327:refreshStrategyMarginalEdgeV4 -> persistStrategyMarginalEdgeV4 (missing lock)"
       ]
     },
     {
       "statement_id": "learning:write:3e3160e74fc553cd",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1706,
+      "line": 1712,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13089,7 +13342,7 @@
     {
       "statement_id": "learning:write:f702a957a5e430e2",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1714,
+      "line": 1720,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13125,7 +13378,7 @@
     {
       "statement_id": "learning:write:605ad1a6bce9a6ba",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1722,
+      "line": 1728,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13153,7 +13406,7 @@
         "learning_dual_write_1230"
       ],
       "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "static_detail": "ts_helper_unlocked_caller:persistStrategyMarginalEdgeV4",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -13162,13 +13415,13 @@
       "runs_daily": true,
       "daily_reason": "manifest_runs_on_2027_01_11:learning_dual_write_1230",
       "missing_paths": [
-        "worker/src/lib/strategyMarginalEdgeV4.ts:L1796:persistStrategyMarginalEdgeV4 (deferred `cutoverStatements` executed without required lock)"
+        "worker/src/lib/strategyMarginalEdgeV4.ts:L1327:refreshStrategyMarginalEdgeV4 -> persistStrategyMarginalEdgeV4 (missing lock)"
       ]
     },
     {
       "statement_id": "learning:write:14d273ef0c9cac62",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1742,
+      "line": 1748,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13196,7 +13449,7 @@
         "learning_dual_write_1230"
       ],
       "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "static_detail": "ts_helper_unlocked_caller:persistStrategyMarginalEdgeV4",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -13205,13 +13458,13 @@
       "runs_daily": true,
       "daily_reason": "manifest_runs_on_2027_01_11:learning_dual_write_1230",
       "missing_paths": [
-        "worker/src/lib/strategyMarginalEdgeV4.ts:L1796:persistStrategyMarginalEdgeV4 (deferred `cutoverStatements` executed without required lock)"
+        "worker/src/lib/strategyMarginalEdgeV4.ts:L1327:refreshStrategyMarginalEdgeV4 -> persistStrategyMarginalEdgeV4 (missing lock)"
       ]
     },
     {
       "statement_id": "learning:write:60e630fbe4e5598d",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1755,
+      "line": 1761,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -13247,7 +13500,7 @@
     {
       "statement_id": "learning:write:12cd5e644ed1199f",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1795,
+      "line": 1770,
       "function": "persistStrategyMarginalEdgeV4",
       "runtime": "worker",
       "domain": "learning",
@@ -14097,7 +14350,7 @@
     {
       "statement_id": "learning:write:8c08320ccec49e88",
       "file": "worker/src/routes/other.ts",
-      "line": 2636,
+      "line": 2635,
       "function": "route:POST /predict/:stockId",
       "runtime": "worker",
       "domain": "learning",
@@ -14122,7 +14375,7 @@
       ],
       "deferral_categories": [],
       "static_status": "missing_lock",
-      "static_detail": "unlocked_ts_write:route:POST /predict/:stockId:L2636",
+      "static_detail": "unlocked_ts_write:route:POST /predict/:stockId:L2635",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -14131,7 +14384,7 @@
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
       "missing_paths": [
-        "worker/src/routes/other.ts:L2636:route:POST /predict/:stockId (outside required lock tx)"
+        "worker/src/routes/other.ts:L2635:route:POST /predict/:stockId (outside required lock tx)"
       ]
     },
     {
@@ -15629,7 +15882,7 @@
     {
       "statement_id": "market:write:b4b61d51ab427520",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4554,
+      "line": 4558,
       "function": "insert_finlab_cnyes_evidence",
       "runtime": "tools_scripts",
       "domain": "market",
@@ -15655,23 +15908,21 @@
         "market:finlab_v4_remote_backfill:128"
       ],
       "deferral_categories": [],
-      "static_status": "missing_lock",
-      "static_detail": "unlocked_direct_write:insert_finlab_cnyes_evidence:L4554",
+      "static_status": "proven",
+      "static_detail": "direct_with_domain_transaction:insert_finlab_cnyes_evidence:L4558",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
+      "status": "verified",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": [
-        "tools/finlab_v4_remote_backfill.py:L4554:insert_finlab_cnyes_evidence (outside required lock tx)"
-      ]
+      "missing_paths": []
     },
     {
       "statement_id": "market:write:a13cfe9e7447eaf7",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4916,
+      "line": 4920,
       "function": "plan_adjusted_rebase_repair",
       "runtime": "tools_scripts",
       "domain": "market",
@@ -16751,7 +17002,7 @@
     {
       "statement_id": "market:write:e20a27488ee2b721",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 2048,
+      "line": 2070,
       "function": "loadStrategyRawSectorRotationSignals",
       "runtime": "worker",
       "domain": "market",
@@ -16788,7 +17039,7 @@
     {
       "statement_id": "market:write:f29d04b9463603ab",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3274,
+      "line": 3296,
       "function": "storeSectorHeat",
       "runtime": "worker",
       "domain": "market",
@@ -16824,7 +17075,7 @@
     {
       "statement_id": "market:write:de5d5d220cb9a94b",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5662,
+      "line": 5684,
       "function": "runBottomUpScreener",
       "runtime": "worker",
       "domain": "market",
@@ -18501,7 +18752,7 @@
     {
       "statement_id": "multi_domain:write:a84cbf82f76842d1",
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 784,
+      "line": 785,
       "function": "buildAuditJsonCompareAndSwap",
       "runtime": "worker",
       "domain": "multi_domain",
@@ -18549,7 +18800,7 @@
     {
       "statement_id": "multi_domain:write:ee7ea6e0343c5085",
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 809,
+      "line": 813,
       "function": "scrubArchivedRows",
       "runtime": "worker",
       "domain": "multi_domain",
@@ -18589,8 +18840,8 @@
       "pg16_runtime_test_files": [],
       "status": "unproven",
       "proof_source": "none",
-      "runs_daily": true,
-      "daily_reason": "production_runtime_path",
+      "runs_daily": false,
+      "daily_reason": "non_daily_statement:sqlite_only_fail_closed_on_pg",
       "missing_paths": []
     },
     {
@@ -18925,8 +19176,8 @@
       "pg16_runtime_test_files": [],
       "status": "unproven",
       "proof_source": "none",
-      "runs_daily": true,
-      "daily_reason": "production_runtime_path",
+      "runs_daily": false,
+      "daily_reason": "non_daily_statement:display_string_never_executed",
       "missing_paths": []
     },
     {
@@ -18970,8 +19221,8 @@
       "pg16_runtime_test_files": [],
       "status": "unproven",
       "proof_source": "none",
-      "runs_daily": true,
-      "daily_reason": "production_runtime_path",
+      "runs_daily": false,
+      "daily_reason": "non_daily_statement:legacy_d1_binding_only",
       "missing_paths": []
     },
     {
@@ -19015,8 +19266,8 @@
       "pg16_runtime_test_files": [],
       "status": "unproven",
       "proof_source": "none",
-      "runs_daily": true,
-      "daily_reason": "production_runtime_path",
+      "runs_daily": false,
+      "daily_reason": "non_daily_statement:legacy_d1_binding_only",
       "missing_paths": []
     },
     {
@@ -20674,7 +20925,7 @@
     {
       "statement_id": "ops:write:19c59184aaf6159f",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4974,
+      "line": 4978,
       "function": "report_partial_adjusted_rebase",
       "runtime": "tools_scripts",
       "domain": "ops",
@@ -20710,7 +20961,7 @@
     {
       "statement_id": "ops:write:9de291e8b9c5aa9f",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5004,
+      "line": 5008,
       "function": "report_unverified_adjusted_rebase",
       "runtime": "tools_scripts",
       "domain": "ops",
@@ -20746,7 +20997,7 @@
     {
       "statement_id": "ops:write:b93e41dc9b8a1506",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5185,
+      "line": 5189,
       "function": "materialize_canonical_to_d1",
       "runtime": "tools_scripts",
       "domain": "ops",
@@ -20782,7 +21033,7 @@
     {
       "statement_id": "ops:write:34bc89b94860fa03",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5205,
+      "line": 5209,
       "function": "materialize_canonical_to_d1",
       "runtime": "tools_scripts",
       "domain": "ops",
@@ -20818,7 +21069,7 @@
     {
       "statement_id": "ops:write:edbcbda04a7cdee8",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5251,
+      "line": 5255,
       "function": "materialize_canonical_to_d1",
       "runtime": "tools_scripts",
       "domain": "ops",
@@ -20854,7 +21105,7 @@
     {
       "statement_id": "ops:write:7fe85baa970e9552",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5255,
+      "line": 5259,
       "function": "materialize_canonical_to_d1",
       "runtime": "tools_scripts",
       "domain": "ops",
@@ -20890,7 +21141,7 @@
     {
       "statement_id": "ops:write:da0ebcb692dcbab4",
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5266,
+      "line": 5270,
       "function": "materialize_canonical_to_d1",
       "runtime": "tools_scripts",
       "domain": "ops",
@@ -25810,9 +26061,47 @@
       "missing_paths": []
     },
     {
+      "statement_id": "ops:write:ad61cd6536ca67f3",
+      "file": "worker/src/lib/marketScreener.ts",
+      "line": 1143,
+      "function": "persistScreenerFunnelItems",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "verb": "INSERT INTO",
+      "tables": [
+        "screener_funnel_items"
+      ],
+      "dynamic": false,
+      "sql_sha8": "cbfc9f21",
+      "normalized_sql_sha8": "0ce61442",
+      "sql_preview": "INSERT INTO screener_funnel_items (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence) VALU",
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
+      ],
+      "required_lock_key_literals": {},
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:marketScreener:144"
+      ],
+      "deferral_categories": [],
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:persistScreenerFunnelItems:L1143",
+      "pg16_runtime_executed": false,
+      "pg16_runtime_lock_verified": false,
+      "pg16_runtime_test_files": [],
+      "status": "verified",
+      "proof_source": "static_ast",
+      "runs_daily": true,
+      "daily_reason": "daily_scheduled_or_active_route",
+      "missing_paths": []
+    },
+    {
       "statement_id": "ops:write:48b7e82f64b7be0d",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1248,
+      "line": 1291,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -25846,49 +26135,9 @@
       "missing_paths": []
     },
     {
-      "statement_id": "ops:write:e1244a287b543bd5",
-      "file": "worker/src/lib/marketScreener.ts",
-      "line": 1275,
-      "function": "writeScreenerFunnel",
-      "runtime": "worker",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "verb": "INSERT INTO",
-      "tables": [
-        "screener_funnel_items"
-      ],
-      "dynamic": false,
-      "sql_sha8": "0afd85e1",
-      "normalized_sql_sha8": "0ce61442",
-      "sql_preview": "INSERT INTO screener_funnel_items (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence) VALU",
-      "required_locks": [
-        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
-      ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "w3_locked_flows_manifest.json",
-      "manifest_flow_ids": [
-        "ops:recommendation_service:024"
-      ],
-      "deferral_categories": [],
-      "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:writeScreenerFunnel:batch",
-      "pg16_runtime_executed": false,
-      "pg16_runtime_lock_verified": false,
-      "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
-      "runs_daily": true,
-      "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": [
-        "worker/src/lib/marketScreener.ts:L1294:writeScreenerFunnel (deferred `batch` executed without required lock)"
-      ]
-    },
-    {
       "statement_id": "ops:write:9955ea1276a7b572",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1309,
+      "line": 1331,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -25924,7 +26173,7 @@
     {
       "statement_id": "ops:write:248dbab6e820f815",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1333,
+      "line": 1355,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -25960,7 +26209,7 @@
     {
       "statement_id": "ops:write:4a53aa14ec7e834b",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1341,
+      "line": 1363,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -25996,7 +26245,7 @@
     {
       "statement_id": "ops:write:f101c0c069a88e27",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1366,
+      "line": 1388,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -26863,33 +27112,29 @@
       "normalized_sql_sha8": "8d92f6a5",
       "sql_preview": "UPDATE pipeline_stage_runs SET status=?, completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND canonical_ru",
       "required_locks": [
-        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))"
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
       "lock_rule_source": "w3_locked_flows_manifest.json",
       "manifest_flow_ids": [
-        "ops:pipelineStageLease:081"
+        "ops:pipelineStageLease:142"
       ],
       "deferral_categories": [],
-      "static_status": "missing_lock",
-      "static_detail": "ts_helper_unlocked_caller:closePipelineExecutionChildRows",
+      "static_status": "proven",
+      "static_detail": "ts_helper_all_callers_locked:closePipelineExecutionChildRows",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
+      "status": "verified",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": [
-        "worker/src/lib/pipelineStageLease.ts:L206:failPipelineExecutionDispatch -> closePipelineExecutionChildRows (missing lock)",
-        "worker/src/lib/pipelineStageLease.ts:L228:expirePremarketWaitingExecution -> closePipelineExecutionChildRows (missing lock)",
-        "worker/src/lib/pipelineStageLease.ts:L275:acceptPipelineExecutionCallback -> closePipelineExecutionChildRows (missing lock)"
-      ]
+      "missing_paths": []
     },
     {
       "statement_id": "ops:write:196c210b04274b8b",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 193,
+      "line": 197,
       "function": "failPipelineExecutionDispatch",
       "runtime": "worker",
       "domain": "ops",
@@ -26905,19 +27150,21 @@
       "normalized_sql_sha8": "fe344d07",
       "sql_preview": "UPDATE pipeline_stage_runs SET status='error', last_error=?, lease_owner=NULL, lease_expires_at=NULL, completed_at=CURRENT_TIMESTAMP, update",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:pipelineStageLease:142"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:failPipelineExecutionDispatch:L197",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
-      "proof_source": "static_single_row",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
       "missing_paths": []
@@ -26925,7 +27172,7 @@
     {
       "statement_id": "ops:write:98bd213a07cf2d42",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 220,
+      "line": 229,
       "function": "expirePremarketWaitingExecution",
       "runtime": "worker",
       "domain": "ops",
@@ -26941,19 +27188,21 @@
       "normalized_sql_sha8": "a1e293c7",
       "sql_preview": "UPDATE pipeline_stage_runs SET status='error', last_error=?, lease_owner=NULL, lease_expires_at=NULL, completed_at=CURRENT_TIMESTAMP, update",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:pipelineStageLease:142"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:expirePremarketWaitingExecution:L229",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
-      "proof_source": "static_single_row",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
       "missing_paths": []
@@ -26961,7 +27210,7 @@
     {
       "statement_id": "ops:write:00a28c29e81ec6d3",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 238,
+      "line": 248,
       "function": "deferPremarketResumeFailure",
       "runtime": "worker",
       "domain": "ops",
@@ -26997,7 +27246,7 @@
     {
       "statement_id": "ops:write:0ca416e5c7c6e5c7",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 258,
+      "line": 272,
       "function": "acceptPipelineExecutionCallback",
       "runtime": "worker",
       "domain": "ops",
@@ -27013,19 +27262,21 @@
       "normalized_sql_sha8": "231e8b27",
       "sql_preview": "UPDATE pipeline_stage_runs SET status=?, last_error=?, lease_owner=NULL, lease_expires_at=NULL, completed_at=CURRENT_TIMESTAMP, updated_at=C",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:pipelineStageLease:142"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:acceptPipelineExecutionCallback:L272",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
-      "proof_source": "static_single_row",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
       "missing_paths": []
@@ -27033,7 +27284,7 @@
     {
       "statement_id": "ops:write:d5d0de991b0119b7",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 303,
+      "line": 318,
       "function": "heartbeatPipelineStageLease",
       "runtime": "worker",
       "domain": "ops",
@@ -27069,7 +27320,7 @@
     {
       "statement_id": "ops:write:45d7c13df156a31e",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 436,
+      "line": 451,
       "function": "enqueuePipelineStage",
       "runtime": "worker",
       "domain": "ops",
@@ -27094,7 +27345,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L436",
+      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L451",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -27107,7 +27358,7 @@
     {
       "statement_id": "ops:write:de00c4e7ac553c57",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 456,
+      "line": 471,
       "function": "enqueuePipelineStage",
       "runtime": "worker",
       "domain": "ops",
@@ -27132,7 +27383,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L456",
+      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L471",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -27145,7 +27396,7 @@
     {
       "statement_id": "ops:write:d4ef9e8ef19c2424",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 488,
+      "line": 503,
       "function": "enqueuePipelineStage",
       "runtime": "worker",
       "domain": "ops",
@@ -27170,7 +27421,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L488",
+      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L503",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -27183,7 +27434,7 @@
     {
       "statement_id": "ops:write:346190a979cf8043",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 506,
+      "line": 521,
       "function": "enqueuePipelineStage",
       "runtime": "worker",
       "domain": "ops",
@@ -27208,7 +27459,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L506",
+      "static_detail": "direct_withDomainTransaction:enqueuePipelineStage:L521",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -27221,7 +27472,7 @@
     {
       "statement_id": "ops:write:b3f2dd3560f2d2ea",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 629,
+      "line": 644,
       "function": "enqueuePipelineStageAuthorized",
       "runtime": "worker",
       "domain": "ops",
@@ -27246,7 +27497,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:enqueuePipelineStageAuthorized:L629",
+      "static_detail": "direct_withDomainTransaction:enqueuePipelineStageAuthorized:L644",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -27259,7 +27510,7 @@
     {
       "statement_id": "ops:write:ce5d773bd5ae4aee",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 649,
+      "line": 664,
       "function": "enqueuePipelineStageAuthorized",
       "runtime": "worker",
       "domain": "ops",
@@ -27284,7 +27535,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:enqueuePipelineStageAuthorized:L649",
+      "static_detail": "direct_withDomainTransaction:enqueuePipelineStageAuthorized:L664",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -27297,7 +27548,7 @@
     {
       "statement_id": "ops:write:5d2a8828e5640d9e",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 716,
+      "line": 731,
       "function": "claimPipelineStage",
       "runtime": "worker",
       "domain": "ops",
@@ -27333,7 +27584,7 @@
     {
       "statement_id": "ops:write:dc49979c0ef8461b",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 752,
+      "line": 767,
       "function": "requeuePipelineStageFenced",
       "runtime": "worker",
       "domain": "ops",
@@ -27369,7 +27620,7 @@
     {
       "statement_id": "ops:write:76364c2e3d7fac75",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 782,
+      "line": 797,
       "function": "setPipelineStageCursorFenced",
       "runtime": "worker",
       "domain": "ops",
@@ -27405,7 +27656,7 @@
     {
       "statement_id": "ops:write:dac550016d180826",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 810,
+      "line": 825,
       "function": "markPipelineStage",
       "runtime": "worker",
       "domain": "ops",
@@ -27441,7 +27692,7 @@
     {
       "statement_id": "ops:write:6f5f644db2fcf7ed",
       "file": "worker/src/lib/pipelineStageLease.ts",
-      "line": 840,
+      "line": 855,
       "function": "markPipelineStageFenced",
       "runtime": "worker",
       "domain": "ops",
@@ -29685,7 +29936,7 @@
     {
       "statement_id": "ops:write:12b6390a1dc9d941",
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 537,
+      "line": 542,
       "function": "admitSchedulerChildTicket",
       "runtime": "worker",
       "domain": "ops",
@@ -29697,7 +29948,7 @@
         "scheduler_execution_tickets_v1"
       ],
       "dynamic": false,
-      "sql_sha8": "94ed09dd",
+      "sql_sha8": "e95030dd",
       "normalized_sql_sha8": "cc53db89",
       "sql_preview": "INSERT OR IGNORE INTO scheduler_execution_tickets_v1 ( ticket_id, dedupe_key, root_ticket_id, parent_ticket_id, scheduler_job_id, task, busi",
       "required_locks": [
@@ -29709,23 +29960,21 @@
         "ops:schedulerExecutionTickets:097"
       ],
       "deferral_categories": [],
-      "static_status": "missing_lock",
-      "static_detail": "unlocked_ts_write:admitSchedulerChildTicket:L537",
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:admitSchedulerChildTicket:L542",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
+      "status": "verified",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": [
-        "worker/src/lib/schedulerExecutionTickets.ts:L537:admitSchedulerChildTicket (outside required lock tx)"
-      ]
+      "missing_paths": []
     },
     {
       "statement_id": "ops:write:c8b7eb153eec1532",
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 578,
+      "line": 585,
       "function": "claimSchedulerExecutionTicket",
       "runtime": "worker",
       "domain": "ops",
@@ -29750,7 +29999,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:claimSchedulerExecutionTicket:L578",
+      "static_detail": "direct_withDomainTransaction:claimSchedulerExecutionTicket:L585",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -29763,7 +30012,7 @@
     {
       "statement_id": "ops:write:47704b7380fb7463",
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 592,
+      "line": 599,
       "function": "claimSchedulerExecutionTicket",
       "runtime": "worker",
       "domain": "ops",
@@ -29788,7 +30037,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:claimSchedulerExecutionTicket:L592",
+      "static_detail": "direct_withDomainTransaction:claimSchedulerExecutionTicket:L599",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -29801,7 +30050,7 @@
     {
       "statement_id": "ops:write:b3acaec7df6de78e",
       "file": "worker/src/lib/schedulerExecutionTickets.ts",
-      "line": 629,
+      "line": 636,
       "function": "markSchedulerExecutionTicketQueued",
       "runtime": "worker",
       "domain": "ops",
@@ -30657,10 +30906,10 @@
       "missing_paths": []
     },
     {
-      "statement_id": "ops:write:8ef28618be5e87a3",
+      "statement_id": "ops:write:8671d6e2b7e9674f",
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1762,
-      "function": "persistStrategyMarginalEdgeV4",
+      "line": 1840,
+      "function": "persistStrategyPromotionCutoverBatch",
       "runtime": "worker",
       "domain": "ops",
       "domains": [
@@ -30682,21 +30931,17 @@
       "manifest_flow_ids": [
         "ops:strategyMarginalEdgeV4:111"
       ],
-      "deferral_categories": [
-        "learning_dual_write_1230"
-      ],
-      "static_status": "missing_lock",
-      "static_detail": "deferred_var_unlocked:persistStrategyMarginalEdgeV4:cutoverStatements",
+      "deferral_categories": [],
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:persistStrategyPromotionCutoverBatch:L1840",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
+      "status": "verified",
+      "proof_source": "static_ast",
       "runs_daily": true,
-      "daily_reason": "manifest_runs_on_2027_01_11:learning_dual_write_1230",
-      "missing_paths": [
-        "worker/src/lib/strategyMarginalEdgeV4.ts:L1796:persistStrategyMarginalEdgeV4 (deferred `cutoverStatements` executed without required lock)"
-      ]
+      "daily_reason": "production_runtime_path",
+      "missing_paths": []
     },
     {
       "statement_id": "ops:write:4e8a50cad6557609",
@@ -35832,10 +36077,10 @@
       "missing_paths": []
     },
     {
-      "statement_id": "paper:write:04fc4017e3aabc73",
+      "statement_id": "paper:write:fd9aef86710c9f27",
       "file": "worker/src/lib/premarketSinglePlan.ts",
-      "line": 124,
-      "function": "finalizeSinglePlan",
+      "line": 85,
+      "function": "completeReplanRequests",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -35855,21 +36100,19 @@
       "required_lock_key_literals": {},
       "lock_rule_source": "w3_locked_flows_manifest.json",
       "manifest_flow_ids": [
-        "paper:l4PortfolioPlan:045"
+        "paper:premarketSinglePlan:145"
       ],
       "deferral_categories": [],
-      "static_status": "missing_lock",
-      "static_detail": "unlocked_ts_write:finalizeSinglePlan:L124",
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:completeReplanRequests:L85",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
-      "status": "missing_lock",
-      "proof_source": "none",
+      "status": "verified",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
-      "missing_paths": [
-        "worker/src/lib/premarketSinglePlan.ts:L124:finalizeSinglePlan (outside required lock tx)"
-      ]
+      "missing_paths": []
     },
     {
       "statement_id": "paper:write:99a532256f5b0ec6",
@@ -36330,7 +36573,7 @@
     {
       "statement_id": "research:write:7c54839b34f3a956",
       "file": "ml-controller/services/backtest_result_store.py",
-      "line": 25,
+      "line": 26,
       "function": "<module>",
       "runtime": "controller",
       "domain": "research",
@@ -36346,19 +36589,21 @@
       "normalized_sql_sha8": "1d6db828",
       "sql_preview": "INSERT OR IGNORE INTO backtest_results (run_date, strategy, timerange, total_trades, win_rate, sharpe, sortino, calmar, max_drawdown, cagr, ",
       "required_locks": [
-        "single_row"
+        "pg_advisory_xact_lock(hashtextextended('research:backtest_results:' || $1::text, 0))"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
-      "manifest_flow_ids": [],
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "research:backtest_result_store:146"
+      ],
       "deferral_categories": [],
-      "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_status": "proven",
+      "static_detail": "module_const_all_exec_sites_locked:REPLAY_BACKTEST_INSERT_D1_SQL",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
       "status": "verified",
-      "proof_source": "static_single_row",
+      "proof_source": "static_ast",
       "runs_daily": true,
       "daily_reason": "production_runtime_path",
       "missing_paths": []
@@ -36457,11 +36702,11 @@
         "single_row"
       ],
       "required_lock_key_literals": {},
-      "lock_rule_source": "single_row_default",
+      "lock_rule_source": "sql_write_locks.json:single_row",
       "manifest_flow_ids": [],
       "deferral_categories": [],
       "static_status": "single_row",
-      "static_detail": "single_row_default",
+      "static_detail": "sql_write_locks.json:single_row",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],

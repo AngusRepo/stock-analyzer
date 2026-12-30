@@ -49,9 +49,9 @@ PRE_FIX_COMMIT = "6bc92ad96"
 # A whole file, category or domain is never excused: a new unverified daily statement is not listed and fails CI.
 EXEMPTIONS_PATH = SCRIPT_DIR / "per_statement_write_lock_exemptions.json"
 # The list may only shrink. Lower this number when entries are removed; raising it needs a CR decision.
-EXEMPTION_CEILING = 135
-# Direct PG-syntax writes bypassed by the SQLite-origin inventory (tracked for Card #1034; may only shrink).
-PG_NATIVE_WRITE_CEILING = 37
+EXEMPTION_CEILING = 121
+# Direct PG-syntax writes bypassed by the SQLite-origin inventory (all 37 audited & resolved in Card #1034; ceiling = 0).
+PG_NATIVE_WRITE_CEILING = 0
 
 
 def load_exemptions() -> dict[str, dict[str, str]]:
@@ -525,6 +525,66 @@ class TestPerStatementWriteLockRatchet(unittest.TestCase):
             s["statement_id"]: _without_line_numbers(s) for s in self.committed_audit["statements"] if s["file"] == rel
         }
         self.assertEqual({k: _without_line_numbers(v) for k, v in moved.items()}, committed)
+
+    def test_card_1034_pg_native_write_mutations_fail_red(self) -> None:
+        # 1. Removing with_domain_transaction from backtest_result_store.py MUST drop REPLAY_BACKTEST_INSERT_PG_SQL
+        #    back into pg_native_writes_not_audited (CI RED!).
+        rel = "ml-controller/services/backtest_result_store.py"
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+        self.assertIn("with with_domain_transaction(", src)
+        unlocked_src = src.replace("with with_domain_transaction(", "if True: # ")
+        # Replace the multi-line with header cleanly so Python AST parses:
+        unlocked_src = re.sub(
+            r"with with_domain_transaction\([\s\S]*?\):",
+            "if True:",
+            src,
+            count=1,
+        )
+        mut_audit = audit_mod.audit_repository(
+            REPO_ROOT, runtime_evidence_path=None, file_overrides={rel: unlocked_src}, only_files={rel}
+        )
+        self.assertEqual(
+            len(mut_audit["pg_native_writes_not_audited"]),
+            1,
+            f"Removing lock from backtest_result_store.py must fail PG-native audit RED: {mut_audit['pg_native_writes_not_audited']}",
+        )
+
+        # 2. Injecting an unaudited direct PG-native write MUST land in pg_native_writes_not_audited (CI RED!).
+        injected = src + '\nNEW_ROGUE_PG_SQL = "INSERT INTO research.backtest_results (run_date, strategy) VALUES ($1, $2)"\n'
+        rogue_audit = audit_mod.audit_repository(
+            REPO_ROOT, runtime_evidence_path=None, file_overrides={rel: injected}, only_files={rel}
+        )
+        self.assertTrue(
+            any("INSERT INTO research.backtest_results (run_date, strategy)" in e["sql_preview"] for e in rogue_audit["pg_native_writes_not_audited"]),
+            f"Injected unaudited PG-native write must fail RED: {rogue_audit['pg_native_writes_not_audited']}",
+        )
+
+    def test_card_1034_catalog_constant_executed_from_another_file_fails_red(self) -> None:
+        owner, caller = "worker/src/lib/updateOrchestrator.ts", "worker/src/lib/twseApi.ts"
+        src = (REPO_ROOT / caller).read_text(encoding="utf-8-sig") + (
+            "\nimport { SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL } from './updateOrchestrator'\n"
+            "export async function rogue(client: any) { await client.query(SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL, [1]) }\n"
+        )
+        audit = audit_mod.audit_repository(
+            REPO_ROOT, runtime_evidence_path=None, file_overrides={caller: src}, only_files={owner, caller}
+        )
+        self.assertTrue(any("INSERT INTO market.stock_prices" in e["sql_preview"] for e in audit["pg_native_writes_not_audited"]))
+
+    def test_card_1034_reviewed_statement_does_not_excuse_its_neighbours(self) -> None:
+        rel = "worker/src/lib/auditJsonArchive.ts"
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+        anchor = "  const moveRowid = target.mode === 'ref_v2_move'\n  const statements: D1PreparedStatement[] = []\n"
+        self.assertEqual(src.count(anchor), 1)
+        rogue = (
+            "  await db.prepare(\"INSERT INTO sector_taxonomy_snapshot_runs_v1 (snapshot_date, tag_type, status) "
+            "SELECT ?, ?, 'ready' WHERE NOT EXISTS (SELECT 1 FROM sector_taxonomy_snapshot_runs_v1 WHERE snapshot_date=?)\")"
+            ".bind('a', 'b', 'a').run()\n"
+        )
+        audit = audit_mod.audit_repository(
+            REPO_ROOT, runtime_evidence_path=None, file_overrides={rel: src.replace(anchor, anchor + rogue)}, only_files={rel}
+        )
+        added = [s for s in audit["statements"] if "sector_taxonomy_snapshot_runs_v1" in s["tables"] and s["function"] == "scrubArchivedRows"]
+        self.assertTrue(added and all(s["runs_daily"] and s["status"] != "verified" for s in added), added)
 
 
 if __name__ == "__main__":

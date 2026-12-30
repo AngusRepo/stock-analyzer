@@ -11,9 +11,11 @@ import { fixtureQuality } from './riskProtocol.testSupport'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { OFFICIAL_RESTRICTION_CHECKED_AT_KEY, OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY } from './tradingRestrictions'
+import { createFrozenFlowRouting } from './pgNativeRouting'
 import type { CircuitBreakerState } from './riskTypes'
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
 
+const EXECUTION_ROUTING = createFrozenFlowRouting({ execution: 'd1' })
 const TRADE_DATE = '2026-09-14'
 const PREV_DATE = '2026-09-11'
 
@@ -216,6 +218,7 @@ test('Card #1013 A.3 + A.5 integration (paper + live shadow): evaluatePortfolioE
         '2317': { weight: 0.25, current_weight: 0.25, expected_return_gross: null },
       })
       const evalWithPlan = (await withPaperExecutionScope(f.ports, () => evaluatePortfolioExitRisk(f.env, {
+        executionRouting: EXECUTION_ROUTING,
         mode: 'intraday',
         sessionDate: TRADE_DATE,
         positions,
@@ -235,6 +238,7 @@ test('Card #1013 A.3 + A.5 integration (paper + live shadow): evaluatePortfolioE
       let evalNoPlan: Awaited<ReturnType<typeof evaluatePortfolioExitRisk>>
       try {
         evalNoPlan = (await withPaperExecutionScope(f.ports, () => evaluatePortfolioExitRisk(f.env, {
+          executionRouting: EXECUTION_ROUTING,
           mode: 'eod',
           sessionDate: TRADE_DATE,
           positions,

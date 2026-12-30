@@ -16,9 +16,11 @@ import { fixtureQuality } from './riskProtocol.testSupport'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { OFFICIAL_RESTRICTION_CHECKED_AT_KEY, OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY } from './tradingRestrictions'
+import { createFrozenFlowRouting } from './pgNativeRouting'
 import type { CircuitBreakerState } from './riskTypes'
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
 
+const EXECUTION_ROUTING = createFrozenFlowRouting({ execution: 'd1' })
 const TRADE_DATE = '2026-09-14'
 const PREV_DATE = '2026-09-11'
 
@@ -756,6 +758,7 @@ test('Card #1013 12/28 SA opening grace window (paper + live shadow): config val
         const quoteMap = new Map([['2317', { symbol: '2317', open: 100, high: 100, low: 100, last: 100, volume: 1000, quoteTime: new Date(t0902).toISOString(), connectionAlive: true } as any]])
         const positions = f.sqls.paper.prepare('SELECT * FROM paper_positions WHERE account_id=1').all() as any[]
         const evalRes = (await withPaperExecutionScope(f.ports, () => evaluatePortfolioExitRisk(f.env, {
+          executionRouting: EXECUTION_ROUTING,
           mode: 'intraday',
           sessionDate: TRADE_DATE,
           positions,

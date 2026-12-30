@@ -98,16 +98,17 @@ assert(!manifest.jobs.some(job => board742RetiredRoots.includes(job.id)), 'board
 // 73 roots (2026-12-26 train, board#626): retired legacy-learning-deletion-readiness -> deleteJobIds (Worker registrations & dead inspector removed);
 // active8-oof-monthly pins query oof_producer=colab while staying PAUSED.
 // 74 roots (2026-12-21, board#733): + regime-shadow-v4-daily (paused TW 23:20 Mon-Fri post-evening-chain HMM v4 shadow dual-run, GCS-only).
+// 75 roots (2026-12-23, board#909): + gcs-prep-retention-monthly (monthly second Sunday TW 04:30 PAUSED oof_forward_prep_v2 shard retention).
 assert(manifest.deleteJobIds.includes('legacy-learning-deletion-readiness'), 'board#626 retired legacy-learning-deletion-readiness must be an explicit deletion target')
 assert(!manifest.jobs.some(job => job.id === 'legacy-learning-deletion-readiness' || job.task === 'legacy-learning-deletion-readiness'),
   'board#626 retired legacy-learning-deletion-readiness must not be scheduled')
-assert(schedulerManifestJobs().length - recoveryJobs.length === 73, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
-assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 56, 'logical inventory excludes retired strategy NAV and other retired jobs')
-assert(summary.physicalRoots === 74, 'summary physical root count mismatch')
-assert(summary.uniqueLogicalTasks === 57 && summary.accountedLogicalTasks === 57, 'logical task accounting must be 57/57')
-assert(summary.reviewedDependencies === 42, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, the three tw-news tasks, finlab-taxonomy-refresh, corporate-history-weekly, mops-openapi-archive, pg-mirror-catchup, pg-mirror-parity, regime-shadow-v4-daily, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
+assert(schedulerManifestJobs().length - recoveryJobs.length === 74, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
+assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 57, 'logical inventory excludes retired strategy NAV and other retired jobs')
+assert(summary.physicalRoots === 75, 'summary physical root count mismatch')
+assert(summary.uniqueLogicalTasks === 58 && summary.accountedLogicalTasks === 58, 'logical task accounting must be 58/58')
+assert(summary.reviewedDependencies === 43, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, the three tw-news tasks, finlab-taxonomy-refresh, corporate-history-weekly, gcs-prep-retention-monthly, mops-openapi-archive, pg-mirror-catchup, pg-mirror-parity, regime-shadow-v4-daily, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
 assert(summary.unmappedDependencies === 15 && summary.unmappedTasks.length === 15, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02; meta/linucb replay retired 2026-12-17)')
-assert(summary.pausedPhysicalRoots === 15, '17 prior paused roots minus 4 retired with Wei go on 2026-12-17 (board#742: decision-log-backlog, active8-oof-weekly, adaptive-meta-policy-replay, linucb-multiplier-replay), minus the decision-log (board#496) and predictions (board#23) drains enabled 2026-12-20/21, plus the 3 pg-mirror jobs that stay paused until Cloud SQL dual-write is enabled (board#791), plus regime-shadow-v4-daily (board#733, created paused until Wei go)')
+assert(summary.pausedPhysicalRoots === 16, '17 prior paused roots minus 4 retired with Wei go on 2026-12-17 (board#742: decision-log-backlog, active8-oof-weekly, adaptive-meta-policy-replay, linucb-multiplier-replay), minus the decision-log (board#496) and predictions (board#23) drains enabled 2026-12-20/21, plus the 3 pg-mirror jobs that stay paused until Cloud SQL dual-write is enabled (board#791), plus regime-shadow-v4-daily (board#733, created paused until Wei go), plus gcs-prep-retention-monthly (board#909, created paused pending Wei go)')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
 
 // Board #626 (2026-12-23): active8-oof-monthly must pin oof_producer=colab and stay PAUSED.
@@ -125,6 +126,7 @@ assert(
     'active8-oof-monthly',
     'audit-json-retention-core',
     'audit-json-retention-paper-pending',
+    'gcs-prep-retention-monthly',
     'monthly-optuna',
     'pg-mirror-catchup',
     'pg-mirror-parity-daily',

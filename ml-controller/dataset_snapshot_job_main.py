@@ -252,6 +252,96 @@ def _format_snapshot_summary(run_id: str, combined: dict) -> str:
 
 CORPORATE_HISTORY_WEEKLY_MODE = "corporate_history_weekly"
 CORPORATE_HISTORY_WEEKLY_TASK = "corporate-history-weekly"
+GCS_PREP_RETENTION_MONTHLY_MODE = "gcs_prep_retention_monthly"
+GCS_PREP_RETENTION_MONTHLY_TASK = "gcs-prep-retention-monthly"
+
+
+async def _run_gcs_prep_retention_monthly() -> int:
+    """Monthly reference-aware oof_forward_prep_v2 cleanup; its own scheduler task and callback.
+
+    Always closes with a terminal Worker callback and exits 0 (never triggers Cloud Run
+    auto-retries on a deletion job). On DeletionCapExceededError or any fail-closed guard
+    stop, zero objects are deleted and the error callback surfaces the alert.
+    """
+    import tempfile
+    from pathlib import Path
+    from services.gcs_prep_retention_monthly import (
+        DeletionCapExceededError,
+        PostDeleteRetentionError,
+        PrepRetentionError,
+        format_summary,
+        run_monthly_prep_retention,
+    )
+
+    run_date = os.environ.get("DATASET_SNAPSHOT_RUN_DATE", "").strip()
+    run_id = os.environ.get("DATASET_SNAPSHOT_PRODUCER_RUN_ID", "").strip()
+    # Default to dry-run (list-only) when env var is omitted (Wei 12/23 AQ).
+    force_dry_run = _truthy_env("GCS_PREP_RETENTION_FORCE_DRY_RUN", "1")
+    expect_path = os.environ.get("GCS_PREP_RETENTION_EXPECT_CANDIDATES_GCS_PATH", "").strip() or None
+    started = time.time()
+    status, summary, error = "error", "", None
+    logger.info(
+        "[GcsPrepRetentionMonthly] Starting run_id=%s date=%s force_dry_run=%s",
+        run_id or "missing",
+        run_date or "missing",
+        force_dry_run,
+    )
+    try:
+        if not run_date or not run_id.startswith(f"{GCS_PREP_RETENTION_MONTHLY_TASK}-{run_date}-"):
+            raise PrepRetentionError("gcs_prep_retention_monthly_run_identity_invalid")
+        with tempfile.TemporaryDirectory(prefix="gcs-prep-retention-") as tmp:
+            result = await asyncio.to_thread(
+                run_monthly_prep_retention,
+                run_id=run_id,
+                run_date=run_date,
+                out_dir=Path(tmp) / "run",
+                expect_candidates_gcs_path=expect_path,
+                force_dry_run=force_dry_run,
+            )
+        summary = format_summary(result)
+        status = "success"
+    except DeletionCapExceededError as exc:
+        logger.error("[GcsPrepRetentionMonthly] ALERT cap exceeded (0 deleted): %s", exc)
+        error = f"{type(exc).__name__}: {exc}"
+        summary = f"run_id={run_id} ALERT {error[:300]}"
+    except PostDeleteRetentionError as exc:
+        logger.error(
+            "[GcsPrepRetentionMonthly] Post-delete failure deleted=%d failed=%d: %s",
+            exc.deleted_objects,
+            exc.failed_count,
+            exc,
+        )
+        error = f"{type(exc).__name__}: {exc}"
+        summary = (
+            f"run_id={run_id} deleted={exc.deleted_objects} failed={exc.failed_count} "
+            f"{error[:260]}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("[GcsPrepRetentionMonthly] Retention run failed (fail-closed)")
+        error = f"{type(exc).__name__}: {exc}"
+        summary = f"run_id={run_id} {error[:300]}"
+
+    payload: dict = {
+        "task": GCS_PREP_RETENTION_MONTHLY_TASK,
+        "status": status,
+        "summary": summary,
+        "duration_ms": int((time.time() - started) * 1000),
+        "run_id": run_id,
+    }
+    if run_date:
+        payload["run_date"] = run_date
+    if error:
+        payload["error"] = error
+    try:
+        await _callback_worker(payload)
+    except Exception:  # noqa: BLE001 - never re-run a cleanup job on callback transport loss
+        logger.exception("[GcsPrepRetentionMonthly] Callback failed; run log stays triggered")
+    logger.info(
+        "[GcsPrepRetentionMonthly] Finished status=%s elapsed_ms=%d",
+        status,
+        payload["duration_ms"],
+    )
+    return 0
 
 
 async def _run_corporate_history_weekly() -> int:
@@ -306,8 +396,11 @@ async def _run_corporate_history_weekly() -> int:
 
 
 async def _run() -> int:
-    if os.environ.get("DATASET_SNAPSHOT_MODE", "").strip() == CORPORATE_HISTORY_WEEKLY_MODE:
+    job_mode = os.environ.get("DATASET_SNAPSHOT_MODE", "").strip()
+    if job_mode == CORPORATE_HISTORY_WEEKLY_MODE:
         return await _run_corporate_history_weekly()
+    if job_mode == GCS_PREP_RETENTION_MONTHLY_MODE:
+        return await _run_gcs_prep_retention_monthly()
     run_date = os.environ.get("DATASET_SNAPSHOT_RUN_DATE", "") or os.environ.get("PIPELINE_RUN_DATE", "") or ""
     parent_run_id = os.environ.get("DATASET_SNAPSHOT_PARENT_RUN_ID", "").strip()
     execution_id = os.environ.get(

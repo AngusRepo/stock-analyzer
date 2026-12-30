@@ -616,7 +616,9 @@ def test_main_execute_matches_expected_and_writes_receipt(monkeypatch, capsys, t
         'failed',
         'expect_candidates_sha256',
         'soft_delete_retention_seconds',
+        'stale_ignored_dispatches',
     }
+    assert receipt['stale_ignored_dispatches'] == []
     assert receipt['planned_count'] == 4
     assert receipt['deleted_objects'] == 4
     assert receipt['failed'] == []

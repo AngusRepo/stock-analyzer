@@ -725,9 +725,7 @@ def load_exclusions(path: Path | None = None) -> dict[str, Any]:
     # Fallback default matching committed s1_exclusions.json (for standalone S0-2 worktree before S0-1 merges)
     return {
         "excluded_tables": [{"domain": "core", "table": "stock_analysis_reports"}],
-        "excluded_indexes": [
-            {"domain": "learning", "table": "strategy_decision_log", "index": "idx_strategy_decision_log_ref_v2_pending"}
-        ],
+        "excluded_indexes": [],
         "allowed_system_tables": ["d1_migrations", "sqlite_sequence", "sqlite_stat1", "sqlite_stat4"],
         "allowed_system_table_prefixes": ["_cf_", "sqlite_"],
         "allowed_system_index_prefixes": ["sqlite_autoindex_"],

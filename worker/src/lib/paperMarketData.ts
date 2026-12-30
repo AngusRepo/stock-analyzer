@@ -104,11 +104,28 @@ export async function isDayTradeAllowed(
 ): Promise<{ allowed: boolean; reason: string }> {
   if (shares % 1000 !== 0) return { allowed: false, reason: 'board_lot_required_for_day_trade_exit' }
 
+  // Inspect snapshot markers via Symbol.for directly so paperMarketData stays a leaf module
+  // and does not pull paperKvOutageSnapshot -> riskConfig -> marketRegimeFactorPacket into
+  // node:s12 / monitoring_worker static import closures.
+  const kvObj = kv as unknown as Record<PropertyKey, unknown> | null | undefined
+  const activeSnapshot = kvObj?.[Symbol.for('stockvision.paper.kv_outage_snapshot.v1')] as
+    | { daytradeEligibleBroken?: boolean; tradeDate?: string }
+    | undefined
+  if (activeSnapshot?.daytradeEligibleBroken) {
+    const emitCorruptAlert = kvObj?.[Symbol.for('stockvision.paper.kv_outage_daytrade_corrupt_alert_fn.v1')] as
+      | ((tradeDate: string, symbol: string) => Promise<void>)
+      | undefined
+    if (typeof emitCorruptAlert === 'function' && activeSnapshot.tradeDate) {
+      await emitCorruptAlert(activeSnapshot.tradeDate, symbol)
+    }
+    return { allowed: false, reason: 'snapshot_daytrade_eligible_corrupt' }
+  }
+
   const raw = await kv.get('market:daytrade_eligible')
   if (!raw) return { allowed: false, reason: 'daytrade_eligibility_registry_missing' }
   try {
     const eligible = JSON.parse(raw) as string[]
-    if (!eligible.includes(symbol)) return { allowed: false, reason: `${symbol}_not_daytrade_eligible` }
+    if (!Array.isArray(eligible) || !eligible.includes(symbol)) return { allowed: false, reason: `${symbol}_not_daytrade_eligible` }
   } catch {
     return { allowed: false, reason: 'daytrade_eligibility_registry_invalid' }
   }

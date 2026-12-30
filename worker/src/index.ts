@@ -76,8 +76,30 @@ const adminTriggerRoutes = createAdminTriggerRoutes({
     runDailyRecommendation: (runDate?: string) => runDailyRecommendation(c.env, runDate),
     runPaperAutoTrade: () => runPaperAutoTrade(c.env),
     setupMorningPendingBuys: () => setupMorningPendingBuys(c.env),
-    runIntradayCheck: () => runIntradayCheck(c.env),
-    runEODExit: () => runEODExit(c.env),
+    runIntradayCheck: () => {
+      let executionCtx: { waitUntil: (promise: Promise<unknown>) => void } | null = null
+      try { executionCtx = c.executionCtx } catch { executionCtx = null }
+      return runIntradayCheck(c.env, {
+        tradingDayConfirmed: schedulerContext?.tradingDayConfirmed === true,
+        entryCheckKvDegraded: schedulerContext?.entryCheckKvDegraded === true,
+        entryCheckKvDegradedReasons: schedulerContext?.entryCheckKvDegradedReasons,
+        entryConfirmedNotPaused: schedulerContext?.entryConfirmedNotPaused === true,
+        roundKvBudget: schedulerContext?.roundKvBudget,
+        executionCtx,
+      })
+    },
+    runEODExit: () => {
+      let executionCtx: { waitUntil: (promise: Promise<unknown>) => void } | null = null
+      try { executionCtx = c.executionCtx } catch { executionCtx = null }
+      return runEODExit(c.env, {
+        tradingDayConfirmed: schedulerContext?.tradingDayConfirmed === true,
+        entryCheckKvDegraded: schedulerContext?.entryCheckKvDegraded === true,
+        entryCheckKvDegradedReasons: schedulerContext?.entryCheckKvDegradedReasons,
+        entryConfirmedNotPaused: schedulerContext?.entryConfirmedNotPaused === true,
+        roundKvBudget: schedulerContext?.roundKvBudget,
+        executionCtx,
+      })
+    },
     runDailySnapshot: (runDate?: string) => runDailySnapshot(c.env, { date: runDate }),
     runMorningWarmup: () => runMorningWarmup(c.env),
     runWeeklyAudit: () => runWeeklyAuditWorkflow(c.env),

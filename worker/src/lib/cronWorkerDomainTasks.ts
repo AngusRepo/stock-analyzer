@@ -12,15 +12,16 @@ interface WorkerCronDeps {
   env: Bindings
   ctx: ExecutionContext
   twTodayStr: string
+  tradingDayConfirmed?: boolean
   runWithLog: (task: string, fn: () => Promise<string>) => void
   runPreMarketWarmup: (env: Bindings) => Promise<string>
   settlePaperT2: (env: Bindings) => Promise<void>
-  runIntradayHeartbeat: (env: Bindings, ctx: ExecutionContext, twTodayStr: string) => Promise<void>
-  runIntradayRescore: (env: Bindings, cron: string, twTodayStr: string) => Promise<string>
+  runIntradayHeartbeat: (env: Bindings, ctx: ExecutionContext, twTodayStr: string, options?: { tradingDayConfirmed?: boolean }) => Promise<void>
+  runIntradayRescore: (env: Bindings, cron: string, twTodayStr: string, options?: { tradingDayConfirmed?: boolean; executionCtx?: ExecutionContext }) => Promise<string>
 }
 
 export async function handleWorkerDomainCron(deps: WorkerCronDeps): Promise<boolean> {
-  const { cron, env, ctx, twTodayStr, runWithLog, runPreMarketWarmup, settlePaperT2, runIntradayHeartbeat, runIntradayRescore } = deps
+  const { cron, env, ctx, twTodayStr, tradingDayConfirmed, runWithLog, runPreMarketWarmup, settlePaperT2, runIntradayHeartbeat, runIntradayRescore } = deps
 
   if (cron === '50 0 * * 1-5') {
     runWithLog('pre-market-warmup', async () => {
@@ -57,7 +58,10 @@ export async function handleWorkerDomainCron(deps: WorkerCronDeps): Promise<bool
 
   if (cron === eodExitSchedule().cron) {
     runWithLog('eod-exit', async () => {
-      await runEodExitUnderIntradayLease(env, () => runEODExit(env))
+      await runEodExitUnderIntradayLease(env, () => runEODExit(env, {
+        tradingDayConfirmed: tradingDayConfirmed === true,
+        executionCtx: ctx,
+      }))
       return 'EOD exit done'
     })
     return true
@@ -72,12 +76,15 @@ export async function handleWorkerDomainCron(deps: WorkerCronDeps): Promise<bool
   }
 
   if (['* 1-5 * * 1-5', '* 1-4 * * 1-5', '0-30 5 * * 1-5'].includes(cron)) {
-    await runIntradayHeartbeat(env, ctx, twTodayStr)
+    await runIntradayHeartbeat(env, ctx, twTodayStr, { tradingDayConfirmed: tradingDayConfirmed === true })
     return true
   }
 
   if (['0 2 * * 1-5', '0 3 * * 1-5', '0 4 * * 1-5', '30 4 * * 1-5'].includes(cron)) {
-    runWithLog('intraday-rescore', async () => runIntradayRescore(env, cron, twTodayStr))
+    runWithLog('intraday-rescore', async () => runIntradayRescore(env, cron, twTodayStr, {
+      tradingDayConfirmed: tradingDayConfirmed === true,
+      executionCtx: ctx,
+    }))
     return true
   }
 

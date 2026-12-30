@@ -7,11 +7,24 @@ import { resolvePositionExit, preparePositionTakeProfit, recordPositionTakeProfi
 import { executePaperSellBatch } from './paperSellTransaction'
 import { isPaperContinuousSession } from './paperContinuousExecution'
 import { assertL4PlanCurrentPolicy, l4TargetExitShares, type L4PortfolioPlan } from './l4PortfolioPlan'
-import { paperAccountId, paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
+import { paperAccountId, paperExecutionNow, paperExecutionDate, paperExecutionUUID } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { formatTradeNotification, sendDiscordNotification } from './notify'
 import { sendDailyDedupedDiscordAlert } from './riskAudit'
+import {
+  acquirePaperKvOutageLease,
+  attachKvOutageLeaseOwner,
+  emitP9NavPeakMissingAlert,
+  getActiveKvOutageLeaseOwner,
+  getActiveKvOutageSnapshot,
+  isKvOutageSnapshotActive,
+  KvOutageSnapshotUnavailableError,
+  releasePaperKvOutageLease,
+  resolvePaperExitRuntime,
+  schedulePostExitSnapshotCapture,
+  type PaperKvOutageRuntime,
+} from './paperKvOutageSnapshot'
 
 export class ExitPreconditionUnreadableError extends Error {
   readonly code: 'holdings_unreadable' | 'prices_unreadable' | 'sell_order_state_unreadable'
@@ -686,6 +699,8 @@ async function runPostExitDiscipline(
 
 export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, today: string): Promise<void> {
   if (!isPaperContinuousSession()) return
+  const activeSnapshot = getActiveKvOutageSnapshot(env)
+  const snapshotAudit = activeSnapshot ? { kv_outage_snapshot: activeSnapshot.auditMarker } : {}
   const { results: sameDayPos } = await paperDomainDatabase(env).prepare(
     'SELECT * FROM paper_positions WHERE account_id=? AND shares>0 AND entry_date=?',
   ).bind(paperAccountId(), today).all<any>()
@@ -823,14 +838,15 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       entry_date: pos.entry_date,
       order_intent: sellOrderIntent,
       order_legs: sellOrderIntent.orderLegs,
+      ...snapshotAudit,
     }, { entryPrice, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares, commission, tax })
 
     const orderId = await executePaperSellBatch(env,[
-      paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), pos.symbol),
+      paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=? AND shares=?').bind(paperAccountId(), pos.symbol, pos.shares),
       paperDomainDatabase(env).prepare(`
         INSERT INTO paper_orders
           (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
-        VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, 'daytrade_force_close', 'EXIT', ?, ?)
+        VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, ?, ?, ?, 'daytrade_force_close', 'EXIT', ?, ?)
       `).bind(
         paperAccountId(),
         pos.symbol,
@@ -852,7 +868,7 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       eventType: 'paper_order',
       status: 'filled',
       reason: 'daytrade_force_close',
-      detail: { shares, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail },
+      detail: { shares, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail, ...snapshotAudit },
       orderId,
       source: 'daytrade_force_close',
     })
@@ -1162,6 +1178,9 @@ export async function evaluatePortfolioExitRisk(
     sessionDate,
     p9Deps,
   )
+  if (mode === 'eod' && isKvOutageSnapshotActive(env) && latchedP9State?.reason?.includes('P9 risk unavailable')) {
+    await emitP9NavPeakMissingAlert(env, sessionDate, latchedP9State.reason)
+  }
   const p9Latched = Boolean(latchedP9State?.deRiskExistingPositions && latchedP9State.targetExposurePct === 0)
   let effectivePortfolioRisk = mergeIntradayPortfolioRisk(params.baseRisk, latchedP9State)
   let p9Triggered = p9Latched
@@ -1225,6 +1244,9 @@ export async function evaluatePortfolioExitRisk(
             currentNavUpperBound: totalPortfolio + corporateBounds.upper - corporateBounds.lower,
           },
         )
+        if (isKvOutageSnapshotActive(env) && p9.state?.reason?.includes('P9 risk unavailable')) {
+          await emitP9NavPeakMissingAlert(env, sessionDate, p9.state.reason)
+        }
         const p9CheckTriggered = Boolean(p9.state?.deRiskExistingPositions && p9.state.targetExposurePct === 0)
         p9StatePresent = p9Latched || p9.state != null
         p9NewlyTriggered = !p9Latched && p9CheckTriggered
@@ -1341,30 +1363,49 @@ export async function evaluatePortfolioExitRisk(
 
 export async function runEODExit(
   env: Bindings,
-  options?: { onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void },
+  options?: {
+    onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void
+    tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    entryConfirmedNotPaused?: boolean
+    roundKvBudget?: import('./paperKvOutageSnapshot').RoundKvTimeoutBudget
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
+  },
 ): Promise<void> {
   console.log('[EODExit] Starting...')
-  const { freezeFlowRouting } = await import('./pgNativeRouting')
-  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = null
-  let executionRoutingError: unknown = null
+  const eodToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  let runtime: Awaited<ReturnType<typeof resolvePaperExitRuntime>>
   try {
-    executionRouting = await freezeFlowRouting(env, ['execution'])
+    runtime = await resolvePaperExitRuntime(env, {
+      today: eodToday,
+      caller: 'runEODExit',
+      tradingDayConfirmed: options?.tradingDayConfirmed === true,
+      entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
+      entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
+      entryConfirmedNotPaused: options?.entryConfirmedNotPaused === true,
+      roundKvBudget: options?.roundKvBudget,
+    })
   } catch (err) {
-    // F8 (Wei 12/25 AQ「買停，賣照常」): missing/unreadable execution routing MUST NOT
-    // block EOD exit or de-risk sells as long as holdings, prices, and sell-order state are readable.
-    executionRoutingError = err
-  }
-  let cfg: TradingConfig
-  try {
-    cfg = await getTradingConfig(env.KV)
-  } catch (err) {
-    await sendDailyDedupedDiscordAlert(
-      env,
-      'trading_config_unreadable:eod_exit',
-      '[TradingConfig/Alert] trading:config unreadable in runEODExit: buys and sells halted until KV recovers.',
-    )
+    if (!(err instanceof KvOutageSnapshotUnavailableError)) {
+      await sendDailyDedupedDiscordAlert(
+        env,
+        'trading_config_unreadable:eod_exit',
+        '[TradingConfig/Alert] trading:config unreadable in runEODExit: buys and sells halted until KV recovers.',
+      )
+    }
     throw err
   }
+  let exitEnv = runtime.exitEnv
+  const inheritedLeaseOwner = getActiveKvOutageLeaseOwner(env)
+  if (inheritedLeaseOwner && !getActiveKvOutageLeaseOwner(exitEnv)) {
+    exitEnv = attachKvOutageLeaseOwner(exitEnv, inheritedLeaseOwner)
+  }
+  const activeSnapshot = runtime.snapshot
+  const snapshotAudit = activeSnapshot ? { kv_outage_snapshot: activeSnapshot.auditMarker } : {}
+  const executionRouting = runtime.executionRouting
+  const executionRoutingError = runtime.executionRoutingError
+  const cfg = runtime.tradingConfig
 
   const eodHoldingsSql =
     `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
@@ -1375,6 +1416,21 @@ export async function runEODExit(
                 AND po.symbol=paper_positions.symbol AND po.side='buy'
               ORDER BY po.id DESC LIMIT 1) AS entry_order_note
      FROM paper_positions WHERE account_id=? AND shares>0`
+
+  // Card #965 (CR r1 #3): In KV outage snapshot mode, acquire and attach the Cloud SQL outage lease
+  // if not already held by the caller, so every sell batch atomically verifies active lease ownership.
+  let acquiredEodLeaseOwner: string | null = null
+  if (activeSnapshot && !getActiveKvOutageLeaseOwner(exitEnv)) {
+    const owner = `eod-exit:${eodToday}:${paperExecutionUUID()}`
+    const leaseRes = await acquirePaperKvOutageLease(eodToday, owner)
+    if (!leaseRes.acquired) {
+      throw new Error(`kv_outage_eod_lease_busy:${leaseRes.reason}`)
+    }
+    acquiredEodLeaseOwner = owner
+    exitEnv = attachKvOutageLeaseOwner(exitEnv, owner)
+  }
+
+  try {
   let exitPositions: any[] | null = null
   try {
     const res = await paperDomainDatabase(env).prepare(eodHoldingsSql).bind(paperAccountId()).all<any>()
@@ -1408,11 +1464,10 @@ export async function runEODExit(
     ).catch(() => {})
     throw new ExitPreconditionUnreadableError('prices_unreadable', err)
   }
-  const eodToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const prevDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
-  const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
-  const cb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
-  const eodRiskEval = await evaluatePortfolioExitRisk(env, {
+  const prevDay = await getPrevTradingDay(databaseForDataDomain(exitEnv, 'core'), exitEnv.KV)
+  const exitAtrMap = await batchGetAtrByDomain(exitEnv, exitSymbols)
+  const cb = await checkCircuitBreakersForDomains(exitEnv, cfg, exitEnv.KV, activeSnapshot ? { newBuyScale: false } : undefined)
+  const eodRiskEval = await evaluatePortfolioExitRisk(exitEnv, {
     mode: 'eod',
     sessionDate: eodToday,
     positions: exitPositions,
@@ -1442,7 +1497,7 @@ export async function runEODExit(
     for (const r of sellRecs ?? []) sellRecMap.set(r.symbol, r)
   }
 
-  const evaluateSwingExit=swingExitEvaluator(env,exitPositions,eodToday,cfg)
+  const evaluateSwingExit=swingExitEvaluator(exitEnv,exitPositions,eodToday,cfg)
   for (const pos of exitPositions) {
     const haltedRecord = eodHaltedMap.get(pos.symbol) ?? eodHaltedRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
@@ -1467,7 +1522,7 @@ export async function runEODExit(
       sellRecMap.has(pos.symbol),
       true,
       cfg,
-      resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
+      resolveSltpForRegime(cfg, await getCurrentSltpRegime(exitEnv.KV)),
     )
     if (eodDeRiskSymbols.has(String(pos.symbol)) && decision.action !== 'full_sell') {
       decision = buildPortfolioDeRiskExitDecision({
@@ -1497,7 +1552,7 @@ export async function runEODExit(
     let dayTradeSell = false
     if (pos.entry_date === eodToday && decision.action !== 'hold') {
       const exitIntentKind = decision.exitIntentKind ?? 'risk_stop'
-      const dtCheck = await isDayTradeAllowed(pos.symbol, pos.shares, exitIntentKind, env.KV)
+      const dtCheck = await isDayTradeAllowed(pos.symbol, pos.shares, exitIntentKind, exitEnv.KV)
       if (!dtCheck.allowed) {
         console.log(`[EODExit] daytrade blocked ${pos.symbol}: ${dtCheck.reason}`)
         await recordPaperExecutionEvent(env, {
@@ -1569,14 +1624,15 @@ export async function runEODExit(
         exit_intent_kind:decision.exitIntentKind,exit_category:exitCategory(decision),
         order_intent: sellOrderIntent,
         order_legs: sellOrderIntent.orderLegs,
+        ...snapshotAudit,
       }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares, commission, tax })
 
-      const orderId = await executePaperSellBatch(env,[
-        paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), pos.symbol),
-        paperDomainDatabase(env).prepare(`
+      const orderId = await executePaperSellBatch(exitEnv,[
+        paperDomainDatabase(exitEnv).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=? AND shares=?').bind(paperAccountId(), pos.symbol, pos.shares),
+        paperDomainDatabase(exitEnv).prepare(`
           INSERT INTO paper_orders
             (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
-          VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, 'eod_exit', ?, ?, ?)
+          VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, ?, ?, ?, 'eod_exit', ?, ?, ?)
         `).bind(
           paperAccountId(),
           pos.symbol,
@@ -1592,24 +1648,24 @@ export async function runEODExit(
         ),
       ],pos.symbol,proceeds,decision.reason==='swing_20_sessions'?Date.parse(eodToday+'T13:25:00+08:00'):undefined)
 
-      await recordPaperExecutionEvent(env, {
+      await recordPaperExecutionEvent(exitEnv, {
         tradeDate: eodToday,
         symbol: pos.symbol,
         side: 'sell',
         eventType: 'paper_order',
         status: 'filled',
         reason: 'eod_exit',
-        detail: { shares, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail },
+        detail: { shares, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail, ...snapshotAudit },
         orderId,
         source: 'eod_exit',
       })
       const exitPnl = (fillPrice - entryPx) / entryPx
       console.log(`[EODExit] full sell ${pos.symbol} ${shares} @ ${fillPrice} entry=${entryPx} days=${daysHeld} pnl=${(exitPnl * 100).toFixed(1)}% ${decision.reason}`)
       void sendDiscordNotification(
-        (env as any).DISCORD_WEBHOOK_URL,
+        (exitEnv as any).DISCORD_WEBHOOK_URL,
         formatTradeNotification('sell', pos.symbol, pos.name, shares, fillPrice, `${decision.reason} | entry=${entryPx} held=${daysHeld}d`, exitPnl),
       )
-      await runPostExitDiscipline(env, cfg, pos.symbol, decision.reason, 'full_sell', 'EODExit')
+      await runPostExitDiscipline(exitEnv, cfg, pos.symbol, decision.reason, 'full_sell', 'EODExit')
     } else if (decision.action === 'partial_sell' && decision.sellShares) {
       const sellShares = decision.sellShares
       const sellFill = resolveExitSellFill(quote, resolveFillSlippageTicks(cfg))
@@ -1653,31 +1709,32 @@ export async function runEODExit(
         exit_intent_kind:decision.exitIntentKind,exit_category:exitCategory(decision),
         order_intent: sellOrderIntent,
         order_legs: sellOrderIntent.orderLegs,
+        ...snapshotAudit,
       }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares: sellShares, commission, tax })
 
-      const orderId = await executePaperSellBatch(env,[
-        paperDomainDatabase(env).prepare(`
+      const orderId = await executePaperSellBatch(exitEnv,[
+        paperDomainDatabase(exitEnv).prepare(`
           UPDATE paper_positions SET shares=?, tp1_hit=1,
             trailing_stop=CASE WHEN ? > COALESCE(trailing_stop, 0) THEN ? ELSE trailing_stop END,
             trade_lifecycle_json=COALESCE(?, trade_lifecycle_json),
             updated_at=datetime('now')
-          WHERE account_id=? AND symbol=?
-        `).bind(remainingShares, partialTrailingStop, partialTrailingStop, partialLifecycleJson, paperAccountId(), pos.symbol),
-        paperDomainDatabase(env).prepare(`
+          WHERE account_id=? AND symbol=? AND shares=?
+        `).bind(remainingShares, partialTrailingStop, partialTrailingStop, partialLifecycleJson, paperAccountId(), pos.symbol, pos.shares),
+        paperDomainDatabase(exitEnv).prepare(`
           INSERT INTO paper_orders
             (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
-          VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, 'eod_tp1', 'TP1', ?, ?)
+          VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, ?, ?, ?, 'eod_tp1', 'TP1', ?, ?)
         `).bind(paperAccountId(), pos.symbol, pos.name, sellShares, fillPrice, commission, tax, proceeds, null, sellNote),
       ],pos.symbol,proceeds)
 
-      await recordPaperExecutionEvent(env, {
+      await recordPaperExecutionEvent(exitEnv, {
         tradeDate: eodToday,
         symbol: pos.symbol,
         side: 'sell',
         eventType: 'paper_order',
         status: 'filled',
         reason: 'eod_tp1',
-        detail: { shares: sellShares, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, remaining_shares: remainingShares, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail },
+        detail: { shares: sellShares, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, remaining_shares: remainingShares, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail, ...snapshotAudit },
         orderId,
         source: 'eod_tp1',
       })
@@ -1709,6 +1766,18 @@ export async function runEODExit(
     throw new Error('paper_eod_quote_coverage_incomplete:' + missingEodQuotes.join(','))
   }
   console.log('[EODExit] Done.')
+  } finally {
+    if (acquiredEodLeaseOwner) {
+      await releasePaperKvOutageLease(eodToday, acquiredEodLeaseOwner)
+    }
+    if (runtime.shouldCaptureSnapshot) {
+      await schedulePostExitSnapshotCapture(env, runtime, {
+        today: eodToday,
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        executionCtx: options?.executionCtx,
+      })
+    }
+  }
 }
 
 export type IntradayStopLossPollResult = {
@@ -1733,32 +1802,84 @@ export async function pollIntradayStopLoss(
      * so new buys halt ("停買").
      */
     haltOnBrokerDisconnect?: boolean
+    tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    entryConfirmedNotPaused?: boolean
+    roundKvBudget?: import('./paperKvOutageSnapshot').RoundKvTimeoutBudget
+    preResolvedRuntime?: PaperKvOutageRuntime
+    skipSnapshotCapture?: boolean
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
   },
 ): Promise<IntradayStopLossPollResult> {
-  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = flowRouting ?? null
-  let executionRoutingError: unknown = options?.routingError ?? null
-  if (flowRouting === undefined) {
+  const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  let runtime: PaperKvOutageRuntime
+  if (options?.preResolvedRuntime) {
+    runtime = options.preResolvedRuntime
+  } else {
     try {
-      executionRouting = await (await import('./pgNativeRouting')).freezeFlowRouting(env, ['execution'])
+      runtime = await resolvePaperExitRuntime(env, {
+        today: intradayToday,
+        caller: 'pollIntradayStopLoss',
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
+        entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
+        entryConfirmedNotPaused: options?.entryConfirmedNotPaused === true,
+        roundKvBudget: options?.roundKvBudget,
+        skipSnapshotCapture: options?.skipSnapshotCapture === true,
+      })
     } catch (err) {
-      // F8 (Wei 12/25 AQ「買停，賣照常」): missing/unreadable execution routing MUST NOT
-      // block stop-loss or intraday de-risk sells when holdings, prices, and sell-order state are readable.
-      executionRouting = null
-      executionRoutingError = err
+      if (!(err instanceof KvOutageSnapshotUnavailableError)) {
+        await sendDailyDedupedDiscordAlert(
+          env,
+          'trading_config_unreadable:intraday_stop_loss',
+          '[TradingConfig/Alert] trading:config unreadable in pollIntradayStopLoss: buys and sells halted until KV recovers.',
+        )
+      }
+      throw err
     }
   }
-  let cfg: TradingConfig
-  try {
-    cfg = await getTradingConfig(env.KV)
-  } catch (err) {
-    await sendDailyDedupedDiscordAlert(
-      env,
-      'trading_config_unreadable:intraday_stop_loss',
-      '[TradingConfig/Alert] trading:config unreadable in pollIntradayStopLoss: buys and sells halted until KV recovers.',
-    )
-    throw err
+  let exitEnv = options?.preResolvedRuntime ? env : runtime.exitEnv
+  const inheritedLeaseOwner = getActiveKvOutageLeaseOwner(env)
+  if (inheritedLeaseOwner && !getActiveKvOutageLeaseOwner(exitEnv)) {
+    exitEnv = attachKvOutageLeaseOwner(exitEnv, inheritedLeaseOwner)
   }
-  let effectivePortfolioRisk = portfolioRisk ?? await checkCircuitBreakersForDomains(env, cfg, env.KV)
+  const activeSnapshot = runtime.snapshot
+  const snapshotAudit = activeSnapshot ? { kv_outage_snapshot: activeSnapshot.auditMarker } : {}
+  const executionRouting: import('./pgNativeRouting').FlowRoutingContext | null =
+    activeSnapshot
+      ? runtime.executionRouting
+      : flowRouting !== undefined
+        ? flowRouting
+        : runtime.executionRouting
+  const executionRoutingError: unknown =
+    activeSnapshot
+      ? null
+      : flowRouting !== undefined
+        ? (options?.routingError ?? null)
+        : runtime.executionRoutingError
+  const cfg = runtime.tradingConfig
+
+  // Card #965 (CR r1 #3): When pollIntradayStopLoss is invoked directly in KV-outage snapshot mode
+  // without an outer lease owner, acquire & attach the 120s Cloud SQL outage lease here.
+  let acquiredPollLeaseOwner: string | null = null
+  if (activeSnapshot && !getActiveKvOutageLeaseOwner(exitEnv)) {
+    const owner = `poll-intraday:${intradayToday}:${paperExecutionUUID()}`
+    const leaseRes = await acquirePaperKvOutageLease(intradayToday, owner)
+    if (!leaseRes.acquired) {
+      return { status: 'partial', positions: 0, quoted: 0, missing_symbols: [] }
+    }
+    acquiredPollLeaseOwner = owner
+    exitEnv = attachKvOutageLeaseOwner(exitEnv, owner)
+  }
+
+  try {
+  let effectivePortfolioRisk = portfolioRisk ?? await checkCircuitBreakersForDomains(
+    exitEnv,
+    cfg,
+    exitEnv.KV,
+    activeSnapshot ? { newBuyScale: false } : undefined,
+  )
   const stopLossHoldingsSql =
     `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
             initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
@@ -1841,8 +1962,7 @@ export async function pollIntradayStopLoss(
     const quote = shares >= 1000 ? boardLotQuoteMap.get(pos.symbol) : oddLotQuoteMap.get(pos.symbol)
     if (quote) quoteMap.set(pos.symbol, quote)
   }
-  const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const intradayRiskEval = await evaluatePortfolioExitRisk(env, {
+  const intradayRiskEval = await evaluatePortfolioExitRisk(exitEnv, {
     mode: 'intraday',
     sessionDate: intradayToday,
     positions,
@@ -1858,7 +1978,7 @@ export async function pollIntradayStopLoss(
   const haltedQuotePositions = intradayRiskEval.haltedQuotePositions
   const missingQuotePositions = intradayRiskEval.missingQuotePositions
   if (haltedQuotePositions.length > 0) {
-    await Promise.all(haltedQuotePositions.map((pos: any) => recordHaltedHoldingNoOrderEventOnce(env, {
+    await Promise.all(haltedQuotePositions.map((pos: any) => recordHaltedHoldingNoOrderEventOnce(exitEnv, {
       tradeDate: intradayToday,
       symbol: String(pos.symbol),
       haltedRecord: confirmedHaltedMap.get(String(pos.symbol))!,
@@ -1905,7 +2025,7 @@ export async function pollIntradayStopLoss(
       source: 's12_holding_defense',
     })
   }
-  const atrMap = await batchGetAtrByDomain(env, symbols)
+  const atrMap = await batchGetAtrByDomain(exitEnv, symbols)
   const isBrokerGatewayStatus = (status: string | undefined): boolean =>
     status === 'http_502' || status === 'http_504' || status === 'http_530'
   const isMonitoringUnreachableStatus = (status: string): boolean =>
@@ -1964,9 +2084,9 @@ export async function pollIntradayStopLoss(
 
   let applicableL4Plan: Awaited<ReturnType<typeof readL4PortfolioPlan>> = null
   try {
-    const plan = cfg.l4Distribution ? await readL4PortfolioPlan(env) : null
-    if (plan?.signal_date === await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)) {
-      await assertL4PlanCurrentPolicy(env,plan,cfg)
+    const plan = cfg.l4Distribution ? await readL4PortfolioPlan(exitEnv) : null
+    if (plan?.signal_date === await getPrevTradingDay(databaseForDataDomain(exitEnv, 'core'), exitEnv.KV)) {
+      await assertL4PlanCurrentPolicy(exitEnv,plan,cfg)
       applicableL4Plan=plan
     }
   } catch {
@@ -1976,7 +2096,7 @@ export async function pollIntradayStopLoss(
   const getIntradayForbiddenBuys = (): Promise<Set<string>> | undefined => {
     if (!applicableL4Plan) return undefined
     if (!intradayForbiddenBuysPromise) {
-      intradayForbiddenBuysPromise = loadIntradayRotationForbiddenBuys(env, applicableL4Plan)
+      intradayForbiddenBuysPromise = loadIntradayRotationForbiddenBuys(exitEnv, applicableL4Plan)
     }
     return intradayForbiddenBuysPromise
   }
@@ -1987,15 +2107,15 @@ export async function pollIntradayStopLoss(
   const intradayDeRiskSymbols = intradayRiskEval.deRiskSymbols
 
   await Promise.allSettled(
-    [...quoteMap].map(([symbol, quote]) => putIntradayPrice(env.KV, symbol, quote.last, undefined, {
+    [...quoteMap].map(([symbol, quote]) => putIntradayPrice(exitEnv.KV, symbol, quote.last, undefined, {
       source: quote.source ?? 'shioaji',
       quoteTime: quote.quoteTime ?? null,
       referencePrice: quote.referencePrice,
     })),
   )
 
-  const evaluateSwingExit=swingExitEvaluator(env,positions,intradayToday,cfg)
-  const previousMarketCloseSell = await loadPreviousMarketCloseBySymbols(env, symbols, intradayToday)
+  const evaluateSwingExit=swingExitEvaluator(exitEnv,positions,intradayToday,cfg)
+  const previousMarketCloseSell = await loadPreviousMarketCloseBySymbols(exitEnv, symbols, intradayToday)
   const prevCloseMapSell = new Map([...previousMarketCloseSell].map(([symbol, row]) => [symbol, row.close]))
 
   for (const pos of positions) {
@@ -2053,7 +2173,7 @@ export async function pollIntradayStopLoss(
       false,
       false,
       cfg,
-      resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
+      resolveSltpForRegime(cfg, await getCurrentSltpRegime(exitEnv.KV)),
     )
     let riskDecision: ExitDecision | null = null
     if (intradayDeRiskSymbols.has(String(pos.symbol))) {
@@ -2123,7 +2243,7 @@ export async function pollIntradayStopLoss(
     let dayTradeSell = false
     if (pos.entry_date === intradayToday && decision.action !== 'hold') {
       const exitIntentKind = decision.exitIntentKind ?? 'risk_stop'
-      const dtCheck = await isDayTradeAllowed(pos.symbol, pos.shares, exitIntentKind, env.KV)
+      const dtCheck = await isDayTradeAllowed(pos.symbol, pos.shares, exitIntentKind, exitEnv.KV)
       if (!dtCheck.allowed) {
         if (paperExecutionDate().getUTCMinutes() % 10 === 0) {
           console.log(`[Intraday] daytrade blocked ${pos.symbol}: ${dtCheck.reason}`)
@@ -2192,6 +2312,7 @@ export async function pollIntradayStopLoss(
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
       const shadowPhase = resolveTwEquitySessionPhase()
       holdingStage = 'full_sell_execution_shadow'
+      // Card #965 (CR r1 #8): Pass original `env` (NOT snapshot `exitEnv`) so live killSwitch stays fail-closed on KV outage!
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,
         intent: sellOrderIntent,
@@ -2216,7 +2337,7 @@ export async function pollIntradayStopLoss(
       })
       if (executionShadow.guardBlocked) continue
       holdingStage = 'full_sell_pre_commit_recheck'
-      const preCommit = await recheckL4RotationBeforeSell(env, {
+      const preCommit = await recheckL4RotationBeforeSell(exitEnv, {
         tradeDate: intradayToday,
         symbol: pos.symbol,
         shares: Number(pos.shares),
@@ -2230,7 +2351,7 @@ export async function pollIntradayStopLoss(
         prices: effectivePriceMap,
         cfg,
         risk: effectivePortfolioRisk,
-        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,
+        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(exitEnv, applicableL4Plan) : undefined,
       })
       if (!preCommit.proceed) continue
       const txValue = sellFillPrice * shares
@@ -2248,6 +2369,7 @@ export async function pollIntradayStopLoss(
         order_intent: sellOrderIntent,
         order_legs: sellOrderIntent.orderLegs,
         fill_model: 'authoritative_depth_vwap',
+        ...snapshotAudit,
       }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: sellFillPrice, shares, commission, tax })
 
       const tp1Fill = recordPositionTakeProfitFill(positionTakeProfit.progress, shares, pos.trade_lifecycle_json)
@@ -2257,19 +2379,19 @@ export async function pollIntradayStopLoss(
       const filledLifecycleJson = satisfiedPositionTp1
         ? updateLifecycleTrailingStop(tp1Fill.lifecycleJson, cfg) : tp1Fill.lifecycleJson
       holdingStage = 'full_sell_execute_batch'
-      const orderId = await executePaperSellBatch(env,[
+      const orderId = await executePaperSellBatch(exitEnv,[
         remainingExitShares === 0
-          ? paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), pos.symbol)
-          : paperDomainDatabase(env).prepare(`UPDATE paper_positions SET shares=?, tp1_hit=?,
+          ? paperDomainDatabase(exitEnv).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=? AND shares=?').bind(paperAccountId(), pos.symbol, pos.shares)
+          : paperDomainDatabase(exitEnv).prepare(`UPDATE paper_positions SET shares=?, tp1_hit=?,
               trailing_stop=CASE WHEN ? > COALESCE(trailing_stop, 0) THEN ? ELSE trailing_stop END,
               trade_lifecycle_json=COALESCE(?, trade_lifecycle_json), updated_at=datetime('now')
-              WHERE account_id=? AND symbol=?`)
+              WHERE account_id=? AND symbol=? AND shares=?`)
             .bind(remainingExitShares, satisfiedPositionTp1 ? 1 : (pos.tp1_hit ?? 0),
-              filledTrailingStop, filledTrailingStop, filledLifecycleJson, paperAccountId(), pos.symbol),
-        paperDomainDatabase(env).prepare(`
+              filledTrailingStop, filledTrailingStop, filledLifecycleJson, paperAccountId(), pos.symbol, pos.shares),
+        paperDomainDatabase(exitEnv).prepare(`
           INSERT INTO paper_orders
             (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
-          VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, 'intraday_exit', 'EXIT', ?, ?)
+          VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, ?, ?, ?, 'intraday_exit', 'EXIT', ?, ?)
         `).bind(
           paperAccountId(),
           pos.symbol,
@@ -2285,18 +2407,18 @@ export async function pollIntradayStopLoss(
       ],pos.symbol,proceeds,preCommit.notAfterMs ?? (decision.reason==='swing_20_sessions'?Date.parse(intradayToday+'T13:25:00+08:00'):undefined))
       holdingStage = 'full_sell_post_exit_audit'
 
-      await recordPaperExecutionEvent(env, {
+      await recordPaperExecutionEvent(exitEnv, {
         tradeDate: intradayToday,
         symbol: pos.symbol,
         side: 'sell',
         eventType: 'paper_order',
         status: remainingExitShares === 0 ? 'filled' : 'partial',
         reason: remainingExitShares === 0 ? 'intraday_exit' : 'intraday_exit_partial_depth',
-        detail: { shares, requested_shares: requestedExitShares, remaining_shares: remainingExitShares, exit_arbitration: exitResolution.evidence, exit_intent_key: exitIntentKey, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, fill_price: sellFillPrice, market_price: currentPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail },
+        detail: { shares, requested_shares: requestedExitShares, remaining_shares: remainingExitShares, exit_arbitration: exitResolution.evidence, exit_intent_key: exitIntentKey, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, fill_price: sellFillPrice, market_price: currentPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail, ...snapshotAudit },
         orderId,
         source: 'intraday_exit',
       })
-      await resolvePendingExitIntent(env, {
+      await resolvePendingExitIntent(exitEnv, {
         tradeDate: intradayToday,
         symbol: pos.symbol,
         intentKey: exitIntentKey,
@@ -2306,11 +2428,11 @@ export async function pollIntradayStopLoss(
       console.warn(`[Intraday] full sell ${pos.symbol} ${shares} @ ${sellFillPrice} (mkt ${currentPrice}) ${decision.reason}`)
       const intradayPnl = calcRealizedPnlSnapshot({ entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: sellFillPrice, shares, commission, tax }).realized_pnl_pct / 100
       void sendDiscordNotification(
-        env.DISCORD_WEBHOOK_URL,
+        exitEnv.DISCORD_WEBHOOK_URL,
         formatTradeNotification('sell', pos.symbol, pos.name, shares, sellFillPrice, `盤中賣出: ${decision.reason}`, intradayPnl),
       )
       if (remainingExitShares === 0) {
-        await runPostExitDiscipline(env, cfg, pos.symbol, decision.reason, 'full_sell', 'Intraday')
+        await runPostExitDiscipline(exitEnv, cfg, pos.symbol, decision.reason, 'full_sell', 'Intraday')
       }
     } else if (decision.action === 'partial_sell' && decision.sellShares) {
       holdingStage = 'partial_sell_books_and_fill'
@@ -2364,6 +2486,7 @@ export async function pollIntradayStopLoss(
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
       const shadowPhase = resolveTwEquitySessionPhase()
       holdingStage = 'partial_sell_execution_shadow'
+      // Card #965 (CR r1 #8): Pass original `env` (NOT snapshot `exitEnv`) so live killSwitch stays fail-closed on KV outage!
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,
         intent: sellOrderIntent,
@@ -2388,7 +2511,7 @@ export async function pollIntradayStopLoss(
       })
       if (executionShadow.guardBlocked) continue
       holdingStage = 'partial_sell_pre_commit_recheck'
-      const preCommit = await recheckL4RotationBeforeSell(env, {
+      const preCommit = await recheckL4RotationBeforeSell(exitEnv, {
         tradeDate: intradayToday,
         symbol: pos.symbol,
         shares: Number(pos.shares),
@@ -2402,7 +2525,7 @@ export async function pollIntradayStopLoss(
         prices: effectivePriceMap,
         cfg,
         risk: effectivePortfolioRisk,
-        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,
+        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(exitEnv, applicableL4Plan) : undefined,
       })
       if (!preCommit.proceed) continue
       const txValue = fillPrice * sellShares
@@ -2429,21 +2552,22 @@ export async function pollIntradayStopLoss(
         order_legs: sellOrderIntent.orderLegs,
         // AUD-24: resolvePositionExitSellFill above is the authoritative depth VWAP (annotation only).
         fill_model: 'authoritative_depth_vwap',
+        ...snapshotAudit,
       }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares: sellShares, commission, tax })
 
       holdingStage = 'partial_sell_execute_batch'
-      const orderId = await executePaperSellBatch(env,[
-        paperDomainDatabase(env).prepare(`
+      const orderId = await executePaperSellBatch(exitEnv,[
+        paperDomainDatabase(exitEnv).prepare(`
           UPDATE paper_positions SET shares=?, tp1_hit=?,
             trailing_stop=CASE WHEN ? > COALESCE(trailing_stop, 0) THEN ? ELSE trailing_stop END,
             trade_lifecycle_json=COALESCE(?, trade_lifecycle_json),
             updated_at=datetime('now')
-          WHERE account_id=? AND symbol=?
-        `).bind(remainingShares, (!isL4Rebalance && tp1Complete) || satisfiedPositionTp1 ? 1 : (pos.tp1_hit ?? 0), partialTrailingStop, partialTrailingStop, partialLifecycleJson, paperAccountId(), pos.symbol),
-        paperDomainDatabase(env).prepare(`
+          WHERE account_id=? AND symbol=? AND shares=?
+        `).bind(remainingShares, (!isL4Rebalance && tp1Complete) || satisfiedPositionTp1 ? 1 : (pos.tp1_hit ?? 0), partialTrailingStop, partialTrailingStop, partialLifecycleJson, paperAccountId(), pos.symbol, pos.shares),
+        paperDomainDatabase(exitEnv).prepare(`
           INSERT INTO paper_orders
             (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
-          VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).bind(
           paperAccountId(),
           pos.symbol,
@@ -2461,14 +2585,14 @@ export async function pollIntradayStopLoss(
       ],pos.symbol,proceeds,preCommit.notAfterMs)
       holdingStage = 'partial_sell_post_exit_audit'
 
-      await recordPaperExecutionEvent(env, {
+      await recordPaperExecutionEvent(exitEnv, {
         tradeDate: intradayToday,
         symbol: pos.symbol,
         side: 'sell',
         eventType: 'paper_order',
         status: tp1Complete ? 'filled' : 'partial',
         reason: tp1Complete ? partialSource : `${partialSource}_partial_depth`,
-        detail: { shares: sellShares, requested_shares: requestedSellShares, exit_arbitration: exitResolution.evidence, exit_intent_key: exitIntentKey, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, remaining_shares: remainingShares, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail },
+        detail: { shares: sellShares, requested_shares: requestedSellShares, exit_arbitration: exitResolution.evidence, exit_intent_key: exitIntentKey, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, remaining_shares: remainingShares, price: fillPrice, proceeds, exit_reason: decision.reason, ...sellFill.detail, ...snapshotAudit },
         orderId,
         source: partialSource,
       })
@@ -2534,6 +2658,18 @@ export async function pollIntradayStopLoss(
     positions: positions.length,
     quoted: liveQuotedCount,
     missing_symbols: missingQuotePositions.map((pos: any) => String(pos.symbol)),
+  }
+  } finally {
+    if (acquiredPollLeaseOwner) {
+      await releasePaperKvOutageLease(intradayToday, acquiredPollLeaseOwner)
+    }
+    if (!options?.preResolvedRuntime && options?.skipSnapshotCapture !== true && runtime.shouldCaptureSnapshot) {
+      await schedulePostExitSnapshotCapture(env, runtime, {
+        today: intradayToday,
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        executionCtx: options?.executionCtx,
+      })
+    }
   }
 }
 
@@ -2812,8 +2948,12 @@ export const PAPER_EXIT_SUPERSEDE_PENDING_BY_RESOLUTION_PG_SQL = `UPDATE paper.p
 export const PAPER_EXIT_DAYTRADE_POSITIONS_PG_SQL =
   'SELECT * FROM paper.paper_positions WHERE account_id = $1 AND shares > 0 AND entry_date = $2'
 
+// Card #965 (CR r4 Required #1): PG sell position DELETE/UPDATE statements enforce `AND shares = $N`.
+// Every PG sell transaction MUST check `rowCount === 1` on the position mutation; if `rowCount !== 1`,
+// ROLLBACK immediately and execute ZERO `paper.paper_orders` / `paper.paper_settlements` INSERTs
+// (PG atomic equivalent of SQLite's `CASE WHEN changes() = 1 THEN ? ELSE NULL END` batch abort).
 export const PAPER_EXIT_DELETE_POSITION_PG_SQL =
-  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2 AND shares = $3'
 
 export const PAPER_EXIT_INSERT_DAYTRADE_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
@@ -2855,7 +2995,7 @@ export const PAPER_EXIT_UPDATE_POSITION_EOD_TP1_PG_SQL = `UPDATE paper.paper_pos
       trailing_stop = CASE WHEN $2 > COALESCE(trailing_stop, 0) THEN $3 ELSE trailing_stop END,
       trade_lifecycle_json = COALESCE($4, trade_lifecycle_json),
       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-  WHERE account_id = $5 AND symbol = $6`
+  WHERE account_id = $5 AND symbol = $6 AND shares = $7`
 
 export const PAPER_EXIT_INSERT_EOD_TP1_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
@@ -2879,7 +3019,7 @@ export const PAPER_EXIT_UPDATE_POSITION_INTRADAY_PARTIAL_PG_SQL = `UPDATE paper.
       trailing_stop = CASE WHEN $3 > COALESCE(trailing_stop, 0) THEN $4 ELSE trailing_stop END,
       trade_lifecycle_json = COALESCE($5, trade_lifecycle_json),
       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-  WHERE account_id = $6 AND symbol = $7`
+  WHERE account_id = $6 AND symbol = $7 AND shares = $8`
 
 export const PAPER_EXIT_INSERT_INTRADAY_EXIT_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)

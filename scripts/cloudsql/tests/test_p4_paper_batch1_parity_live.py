@@ -732,8 +732,8 @@ class TestP4PaperBatch1ParityLive(unittest.TestCase):
             _run_catalog_case(self, paper_runner, executed, "paper:read:e816dcbe13f351d0", params=("2026-12-24", "2026-12-01", 10))
 
             # 8. cronOrchestrator.ts (2)
-            _run_catalog_case(self, paper_runner, executed, "paper:read:8034e4181737e499", params=("2026-12-24",))
-            _run_catalog_case(self, paper_runner, executed, "paper:read:e52035988e05a36c", params=("2026-12-24",))
+            _run_catalog_case(self, paper_runner, executed, "paper:read:1b1b87f29a827a27", params=("2026-12-24",))
+            _run_catalog_case(self, paper_runner, executed, "paper:read:e261e444220974e4", params=("2026-12-24",))
 
             # 9. p5Recovery.ts (4) — full-row write verification
             _run_catalog_case(self, paper_runner, executed, "paper:read:4a7a04024f2c4302", params=(1, 1, 1, 1))

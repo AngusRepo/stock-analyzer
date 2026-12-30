@@ -392,8 +392,12 @@ export interface RescoreSellParams {
 
 export async function executeRescoreSell(env: Bindings, params: RescoreSellParams): Promise<{ filled: boolean; price?: number; reason?: string }> {
   if (!isPaperContinuousSession()) return { filled: false, reason: 'paper_outside_continuous_session' }
-  const { getTradingConfig } = await import('./tradingConfig')
-  const cfg = await getTradingConfig(env.KV)
+  const { resolvePaperExitRuntime } = await import('./paperKvOutageSnapshot')
+  const tradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const runtime = await resolvePaperExitRuntime(env, { today: tradeDate, caller: 'executeRescoreSell' })
+  const exitEnv = runtime.exitEnv
+  const cfg = runtime.tradingConfig
+  const snapshotAudit = runtime.snapshot ? { kv_outage_snapshot: runtime.snapshot.auditMarker } : {}
   const { symbol, shares, price, quote, reason, source } = params
   const hasLiveRescoreQuote = Boolean(
     quote && ((Number.isFinite(Number(quote.last)) && Number(quote.last) > 0)
@@ -401,7 +405,7 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   )
   if (!hasLiveRescoreQuote) {
     const rescoreTradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-    const rescoreHalted = await resolveConfirmedHaltedHoldings(env, {
+    const rescoreHalted = await resolveConfirmedHaltedHoldings(exitEnv, {
       sessionDate: rescoreTradeDate,
       symbols: [symbol],
       mode: 'intraday',
@@ -411,7 +415,7 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
     })
     const haltedRecord = rescoreHalted.halted.get(symbol) ?? rescoreHalted.confirmedHaltMeta.get(symbol)
     if (haltedRecord) {
-      await recordHaltedHoldingNoOrderEventOnce(env, {
+      await recordHaltedHoldingNoOrderEventOnce(exitEnv, {
         tradeDate: rescoreTradeDate,
         symbol,
         haltedRecord,
@@ -421,7 +425,7 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
       return { filled: false, reason: 'halted_holding_no_order' }
     }
   }
-  const paperDb = paperDomainDatabase(env)
+  const paperDb = paperDomainDatabase(exitEnv)
 
   const fill = resolveMarketSellFill({
     currentPrice: quote?.last ?? price,
@@ -475,7 +479,6 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   const name = pos?.name ?? symbol
   const entryPrice = pos?.entry_price ?? pos?.avg_cost ?? price
   const daysHeld = pos?.entry_date ? Math.round((paperExecutionNow() - new Date(pos.entry_date).getTime()) / 86400000) : 0
-  const tradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const sellOrderIntent = buildStockVisionSellOrderIntent({
     accountId: paperAccountId(),
     tradeDate,
@@ -493,19 +496,33 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
     },
   })
   const sellNote = buildSellOrderNote(
-    { reason, is_day_trade: false, entry_date: pos?.entry_date, days_held: daysHeld, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs },
+    { reason, is_day_trade: false, entry_date: pos?.entry_date, days_held: daysHeld, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs, ...snapshotAudit },
     { entryPrice, costBasisPerShare: pos?.avg_cost, exitPrice: sellPrice, shares, commission, tax },
   )
 
-  await executeContinuousPaperBatch(env,[
+  if (runtime.snapshot) {
+    const {
+      getActiveKvOutageLeaseOwner,
+      verifyPaperKvOutageLeaseStillOwned,
+    } = await import('./paperKvOutageSnapshot')
+    const leaseOwner = getActiveKvOutageLeaseOwner(exitEnv)
+    if (leaseOwner) {
+      const leaseCheck = await verifyPaperKvOutageLeaseStillOwned(tradeDate, leaseOwner)
+      if (!leaseCheck.owned) {
+        throw new Error(`kv_outage_lease_lost_before_sell:${leaseCheck.reason}`)
+      }
+    }
+  }
+
+  const batchRes = await executeContinuousPaperBatch(exitEnv,[
     shares === Number(pos.shares)
-      ? paperDb.prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), symbol)
-      : paperDb.prepare('UPDATE paper_positions SET shares=shares-? WHERE account_id=? AND symbol=?')
-          .bind(shares, paperAccountId(), symbol),
+      ? paperDb.prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=? AND shares=?').bind(paperAccountId(), symbol, Number(pos.shares))
+      : paperDb.prepare('UPDATE paper_positions SET shares=shares-? WHERE account_id=? AND symbol=? AND shares=?')
+          .bind(shares, paperAccountId(), symbol, Number(pos.shares)),
     paperDb.prepare(`
       INSERT INTO paper_orders
         (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
-      VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, 'EXIT', NULL, ?)
+      VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, ?, ?, ?, ?, 'EXIT', NULL, ?)
     `).bind(
       paperAccountId(),
       symbol,
@@ -519,8 +536,13 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
       sellNote,
     ),
   ])
-  const orderId = await recordSellSettlement(paperDb, env.KV, paperAccountId(), symbol, proceeds)
-  await recordPaperExecutionEvent(env, {
+  if (batchRes.length !== 2 || batchRes.some((r) => r.success !== true)
+    || Number(batchRes[0]?.meta?.changes) !== 1
+    || Number(batchRes[1]?.meta?.changes) !== 1) {
+    throw new Error('paper_sell_position_contention')
+  }
+  const orderId = await recordSellSettlement(paperDb, exitEnv.KV, paperAccountId(), symbol, proceeds)
+  await recordPaperExecutionEvent(exitEnv, {
     symbol,
     side: 'sell',
     eventType: 'paper_order',
@@ -541,6 +563,7 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
       quote_high: quote?.high ?? null,
       quote_time: quote?.quoteTime ?? null,
       quote_source: quote?.source ?? null,
+      ...snapshotAudit,
     },
     orderId,
     source,
@@ -612,11 +635,14 @@ export const PAPER_WORKER_ORDERS_COUNT_SINCE_PG_SQL =
 export const PAPER_WORKER_RESCORE_POSITION_PG_SQL =
   'SELECT name, shares, entry_price, entry_date, avg_cost FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
 
+// Card #965 (CR r4 Required #1): PG rescore-sell position mutations enforce `AND shares = $N`.
+// Every PG sell transaction MUST verify `rowCount === 1` before inserting `paper.paper_orders` / `paper.paper_settlements`
+// and ROLLBACK immediately on 0 rows (PG equivalent of SQLite's `changes() = 1` batch guard).
 export const PAPER_WORKER_RESCORE_DELETE_POSITION_PG_SQL =
-  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+  'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2 AND shares = $3'
 
 export const PAPER_WORKER_RESCORE_DECREMENT_POSITION_PG_SQL =
-  'UPDATE paper.paper_positions SET shares = shares - $1 WHERE account_id = $2 AND symbol = $3'
+  'UPDATE paper.paper_positions SET shares = shares - $1 WHERE account_id = $2 AND symbol = $3 AND shares = $4'
 
 export const PAPER_WORKER_RESCORE_INSERT_SELL_ORDER_PG_SQL = `INSERT INTO paper.paper_orders
   (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)

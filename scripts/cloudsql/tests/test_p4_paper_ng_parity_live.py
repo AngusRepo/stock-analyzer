@@ -1545,57 +1545,60 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         self._run_catalog_case("paper:read:2fc2754e7d522a98", (1, "2026-12-20", "2330"))
         self._run_catalog_case("paper:read:faf6044052c06bc6", (1,))
         self._run_catalog_case("paper:read:0ad143d8f6d0d912", (1, "2026-12-20", "2330"))
+        cur_2330_shares = self.sqlite_dbs["paper"].execute(
+            "SELECT shares FROM paper_positions WHERE account_id = 1 AND symbol = '2330'"
+        ).fetchone()[0]
         self._run_catalog_case(
-            "paper:write:f23a7f3b8b38d904",
-            (150, 99.0, 99.0, None, 1, "2330"),
+            "paper:write:a22c2030dc1a5e89",
+            (150, 99.0, 99.0, None, 1, "2330", cur_2330_shares),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:bf579e7647028a2c",
-            (120, 1, 100.0, 100.0, None, 1, "2330"),
+            "paper:write:0cac5031f47bfc03",
+            (120, 1, 100.0, 100.0, None, 1, "2330", 150),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:2bf46005666a43b8",
-            (100, 1, 101.0, 101.0, None, 1, "2330"),
+            "paper:write:eae579f16f433f40",
+            (100, 1, 101.0, 101.0, None, 1, "2330", 120),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:0d9299b5a6efb644",
+            "paper:write:3c4a40e72ef4b732",
             (1, "2317", "HonHai", 50, 51.0, 4.0, 7.0, 2539.0, 0.8, "dt_close"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:c66b41ae6d587797",
+            "paper:write:6307f61205865b46",
             (1, "2317", "HonHai", 50, 51.0, 4.0, 7.0, 2539.0, "SELL", 0.8, "eod"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:11b3389ca44b298c",
+            "paper:write:448f81fdd0632e89",
             (1, "2330", "TSMC", 20, 110.0, 3.0, 6.0, 2191.0, 0.8, "tp1"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:de577e129b739b7e",
+            "paper:write:175b72ce8899b756",
             (1, "2330", "TSMC", 20, 111.0, 3.0, 6.0, 2211.0, 0.8, "intraday_exit"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:e1b2659c4cd0a169",
+            "paper:write:8a60430d01da23ac",
             (1, "2330", "TSMC", 10, 112.0, 2.0, 3.0, 1115.0, "intraday_l4_rebalance", "EXIT", 0.8, "l4_reb"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
@@ -1603,7 +1606,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         )
         # 33. paperSellTransaction.ts (2) — runs IMMEDIATELY after paper_orders INSERT so last_insert_rowid() == currval()!
         self._run_catalog_case(
-            "paper:write:f62f48997c81c8c3",
+            "paper:write:44d6be6488d38971",
             (1, 1, "2330", 1115.0, "2330", 1115.0, "2026-12-20", "2026-12-22"),
             verify_table="paper_settlements",
             verify_order_by="id ASC",
@@ -1613,9 +1616,9 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         # Seed temp positions to test all 3 delete position sites with 1 deleted row each
         for idx, (del_key, sym) in enumerate(
             [
-                ("paper:write:36cf9e195b4b1704", "3008"),
-                ("paper:write:95bd7ac2b90dbfa8", "3034"),
-                ("paper:write:9ebb2a6f67246a92", "2882"),
+                ("paper:write:b32a4fd115c0722b", "3008"),
+                ("paper:write:e420dfc61fd1bc60", "3034"),
+                ("paper:write:f7dca65939ed4ecc", "2882"),
             ],
             start=200,
         ):
@@ -1624,7 +1627,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
                 "INSERT INTO paper_positions (id, account_id, symbol, name, shares, avg_cost) VALUES (?, ?, ?, ?, ?, ?)",
                 (idx, 1, sym, sym, 10, 50.0),
             )
-            self._run_catalog_case(del_key, (1, sym), verify_table="paper_positions", verify_order_by="id ASC")
+            self._run_catalog_case(del_key, (1, sym, 10), verify_table="paper_positions", verify_order_by="id ASC")
 
         # 34. paperWorkerTasks.ts (13)
         self._run_catalog_case("paper:read:1cde282f409e5c5d", (1,))
@@ -1649,9 +1652,12 @@ class TestP4PaperNgParityLive(unittest.TestCase):
         )
         self._run_catalog_case("paper:read:a73a9536bc950007", (1, "2026-12-20 00:00:00"))
         self._run_catalog_case("paper:read:1b67766638cba8c4", (1, "2317"))
+        cur_2317_shares = self.sqlite_dbs["paper"].execute(
+            "SELECT shares FROM paper_positions WHERE account_id = 1 AND symbol = '2317'"
+        ).fetchone()[0]
         self._run_catalog_case(
-            "paper:write:5a770f9a6327d17b",
-            (50, 1, "2317"),
+            "paper:write:e5ee147f8f2935ce",
+            (50, 1, "2317", cur_2317_shares),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
@@ -1662,13 +1668,13 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             (210, 1, "2881", "Fubon", 10, 60.0),
         )
         self._run_catalog_case(
-            "paper:write:bfca10aad15d8921",
-            (1, "2881"),
+            "paper:write:2bad45dd9bafb0f1",
+            (1, "2881", 10),
             verify_table="paper_positions",
             verify_order_by="id ASC",
         )
         self._run_catalog_case(
-            "paper:write:59a6f7dc6b3b1b60",
+            "paper:write:fe91d5130078cb46",
             (1, "2317", "HonHai", 50, 52.0, 4.0, 7.0, 2589.0, "rescore_sell", "rescore"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
@@ -2055,8 +2061,8 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
         """Concurrent sell (`paperExitTasks` + `paperSellTransaction`) vs T+2 settlement
         (`paperSettlementTasks`) serialize cleanly via shared `l4_portfolio_head_v1 FOR UPDATE`.
         """
-        sell_order_sql = CATALOG["paper:write:de577e129b739b7e"].pg_sql
-        sell_settle_sql = CATALOG["paper:write:f62f48997c81c8c3"].pg_sql
+        sell_order_sql = CATALOG["paper:write:175b72ce8899b756"].pg_sql
+        sell_settle_sql = CATALOG["paper:write:44d6be6488d38971"].pg_sql
         apply_cash_sql = CATALOG["paper:write:b0f8a7299ca2a146"].pg_sql
         mark_settled_sql = CATALOG["paper:write:c17a5ca51dc1c870"].pg_sql
 
@@ -2207,8 +2213,8 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
             if lock:
                 self._exec_pg_param(cur, LOCK_SQLS["sell_tx_head_for_update"], (1,))
                 self.assertIsNotNone(cur.fetchone())
-            self._exec_pg_param(cur, CATALOG["paper:write:de577e129b739b7e"].pg_sql, (1, "2330", "TSMC", 10, 100.0, 2.0, 3.0, 995.0, 0.8, "exit"))
-            self._exec_pg_param(cur, CATALOG["paper:write:f62f48997c81c8c3"].pg_sql, (1, 1, "2330", 995.0, "2330", 995.0, "2026-12-18", "2026-12-20"))
+            self._exec_pg_param(cur, CATALOG["paper:write:175b72ce8899b756"].pg_sql, (1, "2330", "TSMC", 10, 100.0, 2.0, 3.0, 995.0, 0.8, "exit"))
+            self._exec_pg_param(cur, CATALOG["paper:write:44d6be6488d38971"].pg_sql, (1, 1, "2330", 995.0, "2330", 995.0, "2026-12-18", "2026-12-20"))
             return cur.rowcount
         return _do
 
@@ -2431,11 +2437,89 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
             "INSERT INTO paper.paper_orders (account_id, symbol, name, side, shares, price, total_cost) "
             "VALUES (1, '2330', 'TSMC', 'sell', 10, 100.0, 995.0)",
         )
-        settle = "paper:write:f62f48997c81c8c3"
+        settle = "paper:write:44d6be6488d38971"
         self.assertEqual(_rows(order, settle, (1, 1, "2330", 995.0, "2330", 995.0, "2026-12-18", "2026-12-20")), 1)
         with self.assertRaises(Exception) as raised:
             _rows(order, settle, (1, 1, "2330", 996.0, "2330", 996.0, "2026-12-18", "2026-12-20"))
         self.assertEqual(getattr(raised.exception, "sqlstate", None), "23502")
+
+    def test_sell_shares_cas_guard_writes_zero_orders_and_settlements_on_mismatch(self) -> None:
+        """Card #965 (CR r4 Required #1): PG sell SQL enforces `AND shares = $N`.
+        - Mutate shares before sell -> position DELETE/UPDATE affects 0 rows, transaction rolls back,
+          0 orders and 0 settlements written.
+        - Unchanged shares before sell -> position DELETE/UPDATE affects 1 row, 1 order and 1 settlement committed.
+        """
+        cases = (
+            ("exit_delete", "paper:write:b32a4fd115c0722b", (1, "2330", 100), "paper:write:175b72ce8899b756", (1, "2330", "TSMC", 100, 100.0, 14.0, 30.0, 9956.0, 0.8, "exit"), 9956.0, None),
+            ("eod_tp1_update", "paper:write:a22c2030dc1a5e89", (50, 98.0, 98.0, None, 1, "2330", 100), "paper:write:448f81fdd0632e89", (1, "2330", "TSMC", 50, 100.0, 7.0, 15.0, 4978.0, 0.8, "tp1"), 4978.0, 50),
+            ("intraday_partial_update", "paper:write:0cac5031f47bfc03", (60, 1, 99.0, 99.0, None, 1, "2330", 100), "paper:write:175b72ce8899b756", (1, "2330", "TSMC", 40, 100.0, 6.0, 12.0, 3982.0, 0.8, "partial"), 3982.0, 60),
+            ("rescore_delete", "paper:write:2bad45dd9bafb0f1", (1, "2330", 100), "paper:write:fe91d5130078cb46", (1, "2330", "TSMC", 100, 100.0, 14.0, 30.0, 9956.0, "rescore_sell", "rescore"), 9956.0, None),
+            ("rescore_decrement", "paper:write:e5ee147f8f2935ce", (40, 1, "2330", 100), "paper:write:fe91d5130078cb46", (1, "2330", "TSMC", 40, 100.0, 6.0, 12.0, 3982.0, "rescore_sell", "rescore"), 3982.0, 60),
+        )
+        settle_sql = CATALOG["paper:write:44d6be6488d38971"].pg_sql
+
+        for label, pos_key, pos_params, order_key, order_params, proceeds, expected_remaining in cases:
+            with self.subTest(case=label):
+                # 1. Mutated shares before sell (100 -> 80) -> 0 rows affected, 0 orders, 0 settlements!
+                self._reset_race_account(cash=10000.0)
+                conn = _connect_pg()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO paper.paper_positions (account_id, symbol, name, shares, avg_cost) "
+                            "VALUES (1, '2330', 'TSMC', 100, 100.0)"
+                        )
+                    conn.commit()
+                    # Concurrent writer mutates shares from 100 -> 80 before sell executes
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE paper.paper_positions SET shares = 80 WHERE account_id = 1 AND symbol = '2330'")
+                    conn.commit()
+                    with conn.cursor() as cur:
+                        cur.execute(LOCK_SQLS["sell_tx_lock_timeout"])
+                        self._exec_pg_param(cur, LOCK_SQLS["sell_tx_head_for_update"], (1,))
+                        self._exec_pg_param(cur, CATALOG[pos_key].pg_sql, pos_params)
+                        self.assertEqual(cur.rowcount, 0, f"{label}: mutated shares MUST match 0 rows")
+                        # Contract: rowcount != 1 -> abort & rollback; do NOT insert order or settlement
+                        conn.rollback()
+                finally:
+                    conn.close()
+                self.assertEqual(self._one("SELECT COUNT(*) FROM paper.paper_orders")[0], 0, f"{label}: mutated shares -> 0 orders")
+                self.assertEqual(self._one("SELECT COUNT(*) FROM paper.paper_settlements")[0], 0, f"{label}: mutated shares -> 0 settlements")
+                self.assertEqual(self._one("SELECT shares FROM paper.paper_positions WHERE account_id = 1 AND symbol = '2330'")[0], 80)
+
+                # 2. Unchanged shares before sell (stays 100) -> 1 row affected, 1 order, 1 settlement!
+                self._reset_race_account(cash=10000.0)
+                conn = _connect_pg()
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO paper.paper_positions (account_id, symbol, name, shares, avg_cost) "
+                            "VALUES (1, '2330', 'TSMC', 100, 100.0)"
+                        )
+                    conn.commit()
+                    with conn.cursor() as cur:
+                        cur.execute(LOCK_SQLS["sell_tx_lock_timeout"])
+                        self._exec_pg_param(cur, LOCK_SQLS["sell_tx_head_for_update"], (1,))
+                        self._exec_pg_param(cur, CATALOG[pos_key].pg_sql, pos_params)
+                        self.assertEqual(cur.rowcount, 1, f"{label}: unchanged shares MUST match 1 row")
+                        self._exec_pg_param(cur, CATALOG[order_key].pg_sql, order_params)
+                        self.assertEqual(cur.rowcount, 1)
+                        self._exec_pg_param(
+                            cur,
+                            settle_sql,
+                            (1, 1, "2330", proceeds, "2330", proceeds, "2026-12-20", "2026-12-22"),
+                        )
+                        self.assertEqual(cur.rowcount, 1)
+                    conn.commit()
+                finally:
+                    conn.close()
+                self.assertEqual(self._one("SELECT COUNT(*) FROM paper.paper_orders")[0], 1, f"{label}: unchanged shares -> 1 order")
+                self.assertEqual(self._one("SELECT COUNT(*) FROM paper.paper_settlements")[0], 1, f"{label}: unchanged shares -> 1 settlement")
+                pos_row = self._one("SELECT shares FROM paper.paper_positions WHERE account_id = 1 AND symbol = '2330'")
+                if expected_remaining is None:
+                    self.assertIsNone(pos_row)
+                else:
+                    self.assertEqual(pos_row[0], expected_remaining)
 
 
 if __name__ == "__main__":

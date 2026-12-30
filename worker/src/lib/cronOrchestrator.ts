@@ -11,6 +11,7 @@ import { formatPendingBuyCronSummary } from './pendingBuyCronSummary'
 import { buildPendingBuyStateSummary } from './pendingBuyStateSummary'
 import { isTwIntradayTradingMinute } from './twMarketSession'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperExecutionUUID } from './paperExecutionScope'
 import { settlePaperT2 } from './paperSettlementTasks'
 import { runIntradayRescore } from './paperRescoreTasks'
 import { maybeKeepWarmExecutionGateway } from './executionGatewayKeepWarm'
@@ -147,25 +148,60 @@ export async function runPreMarketWarmup(env: Bindings, phase: 'all' | 'setup' |
 export const PAPER_CRON_INTRADAY_BUY_COUNT_PG_SQL =
   "SELECT COUNT(*) AS cnt FROM paper.paper_orders WHERE created_at >= $1 AND side = 'buy'"
 
-async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twTodayStr: string) {
+async function runIntradayHeartbeat(
+  env: Bindings,
+  ctx: ExecutionContext,
+  twTodayStr: string,
+  options?: { tradingDayConfirmed?: boolean },
+) {
   ctx.waitUntil((async () => {
     const started = Date.now()
+    const {
+      acquirePaperKvOutageLease,
+      attachKvOutageLeaseOwner,
+      isKvOutageSnapshotActive,
+      releasePaperKvOutageLease,
+    } = await import('./paperKvOutageSnapshot')
     const { loadPendingBuySnapshot } = await import('./pendingBuyStore')
-    await env.KV.put('cron:intraday-heartbeat', twNow().toISOString(), { expirationTtl: 3600 })
-    const pendingBefore = await loadPendingBuySnapshot(env, twTodayStr, { allowFallbackRecent: false })
-    const pendingBeforeState = buildPendingBuyStateSummary(pendingBefore.pendingBuys, pendingBefore.meta)
+
+    let kvOutageMode = isKvOutageSnapshotActive(env)
+
+    // §7(4): heartbeat write failure logs only and MUST NOT block exits.
+    if (!kvOutageMode) {
+      try {
+        await env.KV.put('cron:intraday-heartbeat', twNow().toISOString(), { expirationTtl: 3600 })
+      } catch (err) {
+        console.warn('[Cron/Intraday] cron:intraday-heartbeat write failed (non-fatal):', err)
+      }
+    }
+
+    // §7(4): skip reading paper:pending_buys* during KV outage.
+    // Do NOT treat a single paper:pending_buys read error as total KV outage (let cron:intraday-lock
+    // and resolvePaperExitRuntime detect actual KV outage).
+    let pendingBeforeState = buildPendingBuyStateSummary([], null)
+    if (!kvOutageMode) {
+      try {
+        const pendingBefore = await loadPendingBuySnapshot(env, twTodayStr, { allowFallbackRecent: false })
+        pendingBeforeState = buildPendingBuyStateSummary(pendingBefore.pendingBuys, pendingBefore.meta)
+      } catch (err) {
+        console.warn('[Cron/Intraday] pending_buys read failed (non-fatal):', err)
+      }
+    }
+
     if (!isTwIntradayTradingMinute()) {
-      await env.KV.put(
-        `cron:heartbeat:intraday-check:${twTodayStr}`,
-        JSON.stringify({
-          task: 'intraday-check',
-          status: 'skipped',
-          summary: formatPendingBuyCronSummary('heartbeat outside trading window', pendingBeforeState),
-          duration_ms: Date.now() - started,
-          timestamp: new Date().toISOString(),
-        }),
-        { expirationTtl: 7 * 86400 },
-      )
+      if (!kvOutageMode) {
+        await env.KV.put(
+          `cron:heartbeat:intraday-check:${twTodayStr}`,
+          JSON.stringify({
+            task: 'intraday-check',
+            status: 'skipped',
+            summary: formatPendingBuyCronSummary('heartbeat outside trading window', pendingBeforeState),
+            duration_ms: Date.now() - started,
+            timestamp: new Date().toISOString(),
+          }),
+          { expirationTtl: 7 * 86400 },
+        ).catch((err) => console.warn('[Cron/Intraday] outside-window heartbeat log failed (non-fatal):', err))
+      }
       return
     }
     const beforeRow = await paperDomainDatabase(env).prepare(
@@ -173,36 +209,83 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
     ).bind(twTodayStr).first<{ cnt: number }>()
     const before = beforeRow?.cnt ?? 0
 
-    const intradayLock = await env.KV.get('cron:intraday-lock')
     ctx.waitUntil(maybeKeepWarmExecutionGateway(env, { phase: 'intraday' }).catch(() => {}))
-    if (intradayLock) {
-      await logCronResult(env.KV, 'intraday-check', {
-        status: 'running',
-        summary: formatPendingBuyCronSummary('heartbeat locked', pendingBeforeState, { total_buys: before }),
-        duration_ms: Date.now() - started,
-      })
-      return
+    // §7(4): When KV is healthy, keep normal `cron:intraday-lock`.
+    // When KV is down, use paper Cloud SQL DB lease (120s TTL; skip pass on contention).
+    let usedKvLock = false
+    let outageLeaseOwner: string | null = null
+    if (!kvOutageMode) {
+      try {
+        const intradayLock = await env.KV.get('cron:intraday-lock')
+        if (intradayLock) {
+          await logCronResult(env.KV, 'intraday-check', {
+            status: 'running',
+            summary: formatPendingBuyCronSummary('heartbeat locked', pendingBeforeState, { total_buys: before }),
+            duration_ms: Date.now() - started,
+          }).catch((err) => console.warn('[Cron/Intraday] lock log failed (non-fatal):', err))
+          return
+        }
+        await env.KV.put('cron:intraday-lock', '1', { expirationTtl: 120 })
+        usedKvLock = true
+      } catch (err) {
+        console.warn('[Cron/Intraday] KV intraday lock unreadable; switching to paper DB 120s lease:', err)
+        kvOutageMode = true
+      }
     }
 
-    await env.KV.put('cron:intraday-lock', '1', { expirationTtl: 120 })
+    let checkEnv: Bindings = env
+    if (kvOutageMode) {
+      const leaseOwner = `cron-intraday:${twTodayStr}:${paperExecutionUUID()}`
+      const lease = await acquirePaperKvOutageLease(twTodayStr, leaseOwner, { ttlSec: 120 })
+      if (!lease.acquired) {
+        if (lease.reason === 'busy') {
+          console.log('[Cron/Intraday/KvOutage] paper DB lease busy; skipping concurrent pass')
+          return
+        }
+        // Snapshot table missing/unreadable/pg_unavailable -> fall through so runIntradayCheck emits fail-closed alert and exits with 0 sells.
+      } else {
+        outageLeaseOwner = leaseOwner
+        checkEnv = attachKvOutageLeaseOwner(env, leaseOwner)
+      }
+    }
+
     let holdingPoll: Awaited<ReturnType<typeof runIntradayCheck>>
     try {
-      holdingPoll = await runIntradayCheck(env)
+      holdingPoll = await runIntradayCheck(checkEnv, {
+        tradingDayConfirmed: options?.tradingDayConfirmed === true,
+        executionCtx: ctx,
+      })
     } finally {
-      await env.KV.delete('cron:intraday-lock')
+      if (usedKvLock) {
+        await env.KV.delete('cron:intraday-lock').catch((err) => {
+          console.warn('[Cron/Intraday] KV lock delete failed (non-fatal):', err)
+        })
+      }
+      if (outageLeaseOwner) {
+        await releasePaperKvOutageLease(twTodayStr, outageLeaseOwner)
+      }
     }
+
+    if (kvOutageMode) return
 
     const afterRow = await paperDomainDatabase(env).prepare(
       "SELECT COUNT(*) as cnt FROM paper_orders WHERE created_at >= ? AND side='buy'",
     ).bind(twTodayStr).first<{ cnt: number }>()
     const after = afterRow?.cnt ?? 0
-    const pendingAfter = await loadPendingBuySnapshot(env, twTodayStr, { allowFallbackRecent: false })
-    const pendingAfterState = buildPendingBuyStateSummary(pendingAfter.pendingBuys, pendingAfter.meta)
+    let pendingAfterBuys: unknown[] = []
+    let pendingAfterState = pendingBeforeState
+    try {
+      const pendingAfter = await loadPendingBuySnapshot(env, twTodayStr, { allowFallbackRecent: false })
+      pendingAfterBuys = pendingAfter.pendingBuys
+      pendingAfterState = buildPendingBuyStateSummary(pendingAfter.pendingBuys, pendingAfter.meta)
+    } catch (err) {
+      console.warn('[Cron/Intraday] post-check pending_buys read failed (non-fatal):', err)
+    }
     const buys = after - before
     const holdingResult = holdingPoll ?? null
     const holdingPartial = holdingResult != null && holdingResult.status === 'partial'
     await logCronResult(env.KV, 'intraday-check', {
-      status: holdingPartial ? 'running' : buys > 0 ? 'success' : pendingAfter.pendingBuys.length > 0 ? 'running' : 'skipped',
+      status: holdingPartial ? 'running' : buys > 0 ? 'success' : pendingAfterBuys.length > 0 ? 'running' : 'skipped',
       summary: formatPendingBuyCronSummary(holdingPartial ? 'heartbeat partial holding coverage' : 'heartbeat ok', pendingAfterState, {
         before_active: pendingBeforeState.active_count,
         buys: Math.max(0, buys),
@@ -212,7 +295,7 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
         holding_missing: holdingResult?.missing_symbols.join(',') ?? '',
       }),
       duration_ms: Date.now() - started,
-    })
+    }).catch((err) => console.warn('[Cron/Intraday] final logCronResult failed (non-fatal):', err))
   })())
 }
 
@@ -228,9 +311,49 @@ export async function handleScheduledCron(
   const twDayOfWeek = twNow().getUTCDay()
   const isWeekend = twDayOfWeek === 0 || twDayOfWeek === 6
   const weekendCrons = new Set(['0 20 * * 6', '0 22 * * 6', '30 22 * * 6', '0 */6 * * *'])
-  // Same trading-day owner as the GCP gate, including TWSE ad-hoc closures.
-  const isHoliday = !isWeekend && !weekendCrons.has(cron)
-    && !(await resolveTwTradingSession(env.KV, twTodayStr, env)).trading
+  const { eodExitSchedule } = await import('./schedulerManifestGovernance')
+  const isExitEligibleCron =
+    ['* 1-5 * * 1-5', '* 1-4 * * 1-5', '0-30 5 * * 1-5'].includes(cron) ||
+    cron === eodExitSchedule().cron
+
+  let effectiveEnv: Bindings = env
+  let isHoliday = false
+  let tradingDayConfirmed = false
+  if (isExitEligibleCron) {
+    const { attachRoundKvTimeoutBudget, createRoundBoundedExitKv } = await import('./paperKvOutageSnapshot')
+    const bounded = createRoundBoundedExitKv(env.KV)
+    effectiveEnv = attachRoundKvTimeoutBudget(env, bounded.budget)
+  }
+  if (!isWeekend && !weekendCrons.has(cron)) {
+    try {
+      // Same trading-day owner as the GCP gate, including TWSE ad-hoc closures.
+      const session = await resolveTwTradingSession(effectiveEnv.KV, twTodayStr, effectiveEnv)
+      isHoliday = !session.trading
+      if (!isHoliday) {
+        tradingDayConfirmed = true
+      }
+    } catch (err) {
+      if (!isExitEligibleCron) {
+        console.error(`[Cron] resolveTwTradingSession failed for non-exit cron=${cron}; skipping:`, err)
+        return
+      }
+      // §7(3)-(4) & CR r2 必修 1: Entry session check unreadable -> NEVER return normal;
+      // require today's valid Cloud SQL snapshot (sell-only, 0 buys) or fail closed!
+      const { resolvePaperExitRuntime } = await import('./paperKvOutageSnapshot')
+      try {
+        const runtime = await resolvePaperExitRuntime(effectiveEnv, {
+          today: twTodayStr,
+          caller: `cron:${cron}`,
+          entryCheckKvDegraded: true,
+          entryCheckKvDegradedReasons: ['cron_trading_session_kv_unreadable'],
+        })
+        effectiveEnv = runtime.exitEnv
+      } catch (snapErr) {
+        console.error(`[Cron/KvOutage] fail-closed for exit cron=${cron}:`, snapErr instanceof Error ? snapErr.message : String(snapErr))
+        return
+      }
+    }
+  }
 
   if ((isWeekend || isHoliday) && !weekendCrons.has(cron)) {
     console.log(`[Cron] ${twTodayStr} holiday/weekend, skipping ${cron}`)
@@ -243,26 +366,27 @@ export async function handleScheduledCron(
       try {
         const summary = await fn()
         const status = classifyCronSummary(summary)
-        await logCronResult(env.KV, task, {
+        await logCronResult(effectiveEnv.KV, task, {
           status,
           summary,
           duration_ms: Date.now() - startedAt,
-        })
+        }).catch((logErr) => console.warn(`[Cron] logCronResult(${task}) failed (non-fatal):`, logErr))
       } catch (e: any) {
-        await logCronResult(env.KV, task, {
+        await logCronResult(effectiveEnv.KV, task, {
           status: 'error',
           summary: e?.message ?? 'Unknown error',
           duration_ms: Date.now() - startedAt,
           error: String(e),
-        }, env as any)
+        }, effectiveEnv as any).catch((logErr) => console.warn(`[Cron] logCronResult(${task}) error-log failed (non-fatal):`, logErr))
       }
     })())
 
   const workerHandled = await handleWorkerDomainCron({
     cron,
-    env,
+    env: effectiveEnv,
     ctx,
     twTodayStr,
+    tradingDayConfirmed,
     runWithLog,
     runPreMarketWarmup,
     settlePaperT2,
@@ -272,7 +396,7 @@ export async function handleScheduledCron(
 
   const gcpHandled = await handleGcpDomainCron({
     cron,
-    env,
+    env: effectiveEnv,
     runWithLog,
   })
 

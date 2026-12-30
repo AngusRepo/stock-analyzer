@@ -1,6 +1,7 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { acquireIntradayExecutionLease, releaseIntradayExecutionLease } from './intradayExecutionLease'
+import { paperExecutionNow } from './paperExecutionScope'
 
 /**
  * AUD-4: at 13:20 the EOD exit overlaps the intraday-check ticks (manifest `0-30 5 * * 1-5`), and both can
@@ -10,7 +11,7 @@ import { acquireIntradayExecutionLease, releaseIntradayExecutionLease } from './
  */
 export async function runEodExitUnderIntradayLease<T>(env: Bindings, run: () => Promise<T>,
   options: { waitMs?: number; pollMs?: number; ttlSec?: number } = {}): Promise<T> {
-  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const runId = `eod-exit:${today}:${crypto.randomUUID()}`
   const db = databaseForDataDomain(env, 'ops')
   const deadline = Date.now() + (options.waitMs ?? 90_000)

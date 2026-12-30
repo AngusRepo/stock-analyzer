@@ -348,11 +348,68 @@ export const twseHolidayScheduleUnavailableKey = (year: number) => `market:twse_
  * The year's validated TWSE closure dates, or null when unknown. A recent load failure is
  * remembered for a few minutes and returns null without refetching, so strict callers still fail closed.
  */
+const SCHEDULER_KV_TIMEOUT_CONFIG_SYMBOL = Symbol.for('stockvision.paper.kv_timeout_config.v1')
+const DEFAULT_SCHEDULER_KV_TIMEOUT_MS = 1_500
+
+function resolveSchedulerKvTimeoutMs(): number {
+  const cfg = (globalThis as Record<PropertyKey, unknown>)[SCHEDULER_KV_TIMEOUT_CONFIG_SYMBOL] as { callTimeoutMs?: unknown } | undefined
+  const ms = Number(cfg?.callTimeoutMs)
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : DEFAULT_SCHEDULER_KV_TIMEOUT_MS
+}
+
+function isSchedulerKvTimeoutError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object'
+    && ((err as { isKvTimeout?: unknown }).isKvTimeout === true || (err as { name?: unknown }).name === 'KvTimeoutError'),
+  )
+}
+
+async function kvGetWithShortRetry<T = string>(
+  kv: KVNamespace,
+  key: string,
+  type?: 'text' | 'json',
+  attempts = 2,
+  delayMs = 15,
+): Promise<T | null> {
+  const timeoutMs = resolveSchedulerKvTimeoutMs()
+  let lastError: unknown = null
+  for (let i = 0; i < attempts; i += 1) {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const readPromise = type
+        ? (kv.get as (k: string, t: 'text' | 'json') => Promise<unknown>)(key, type)
+        : kv.get(key)
+      const value = await Promise.race([
+        readPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`kv_timeout:schedulerPolicy:${key}:${timeoutMs}ms`) as Error & { isKvTimeout: boolean }
+            err.name = 'KvTimeoutError'
+            err.isKvTimeout = true
+            reject(err)
+          }, timeoutMs)
+        }),
+      ])
+      return (value ?? null) as T | null
+    } catch (error) {
+      lastError = error
+      // Never stack another hung retry after a KV timeout.
+      if (isSchedulerKvTimeoutError(error)) break
+      if (i + 1 < attempts && delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+      }
+    } finally {
+      if (timer != null) clearTimeout(timer)
+    }
+  }
+  throw lastError
+}
+
 async function loadTwseHolidaySchedule(
   kv: KVNamespace,
   year: number,
 ): Promise<TwseHolidayScheduleCache | null> {
-  const cached = await kv.get(twseHolidayScheduleCacheKey(year), 'json') as TwseHolidayScheduleCache | null
+  const cached = await kvGetWithShortRetry<TwseHolidayScheduleCache>(kv, twseHolidayScheduleCacheKey(year), 'json')
   // A real year always has closures: an empty list (the 12/1 poisoning) is a miss, not a calendar.
   if (
     cached?.schemaVersion === 'twse-holiday-schedule-v2' &&
@@ -363,7 +420,7 @@ async function loadTwseHolidaySchedule(
   }
   if (typeof kv.put !== 'function') return null
   const unavailableKey = twseHolidayScheduleUnavailableKey(year)
-  if (await kv.get(unavailableKey)) return null
+  if (await kvGetWithShortRetry<string>(kv, unavailableKey)) return null
   try {
     // Year-explicit and validated: an empty or wrong-year calendar is never cached.
     const result = await fetchTwseHolidayYear(year)
@@ -378,7 +435,7 @@ async function loadTwseHolidaySchedule(
 }
 
 export async function isTwHoliday(kv: KVNamespace, twDate: string): Promise<boolean> {
-  if (await kv.get(`holiday:${twDate}`)) return true
+  if (await kvGetWithShortRetry<string>(kv, `holiday:${twDate}`)) return true
   const year = Number(twDate.slice(0, 4))
   const schedule = await loadTwseHolidaySchedule(kv, year)
   return Boolean(schedule?.dates.includes(twDate))
@@ -582,7 +639,7 @@ export async function resolveTwTradingSession(
   const day = new Date(`${twDate}T12:00:00+08:00`).getUTCDay()
   if (day === 0 || day === 6) return { trading: false, reason: 'weekend', adHocCheck: 'not_needed', holidaySchedule: 'not_needed' }
   const holidayKey = `holiday:${twDate}`
-  const holiday = await kv.get(holidayKey)
+  const holiday = await kvGetWithShortRetry<string>(kv, holidayKey)
   const adHocHoliday = Boolean(holiday && isAdHocHoliday(holiday))
   if (holiday && !adHocHoliday) return { trading: false, reason: 'holiday_kv', adHocCheck: 'not_needed', holidaySchedule: 'not_needed' }
   let holidaySchedule: NonNullable<TwTradingSession['holidaySchedule']> = 'not_needed'
@@ -593,7 +650,7 @@ export async function resolveTwTradingSession(
   }
   const closed = (adHocCheck: TwTradingSession['adHocCheck']): TwTradingSession => ({ trading: false, reason: 'twse_adhoc_closure', adHocCheck, holidaySchedule })
   const checkKey = `market:twse_adhoc_closure_check:v1:${twDate}`
-  const cached = await kv.get(checkKey)
+  const cached = await kvGetWithShortRetry<string>(kv, checkKey)
   if (cached === 'unavailable') return adHocHoliday ? closed('unavailable') : { trading: true, reason: 'trading', adHocCheck: 'unavailable', holidaySchedule }
   if (adHocHoliday && cached === 'closed') return closed('cached_closed')
   // Any other cached value is an open result (older releases stored a timestamp).
@@ -709,7 +766,7 @@ export async function shouldRunScheduledTask(input: {
   const twDate = twDateString(nowTw)
   const dow = nowTw.getUTCDay()
   const isWeekend = dow === 0 || dow === 6
-  const globalPause = await input.kv.get('scheduler:pause:global')
+  const globalPause = await kvGetWithShortRetry<string>(input.kv, 'scheduler:pause:global')
   if (globalPause !== null) {
     return {
       shouldRun: false,

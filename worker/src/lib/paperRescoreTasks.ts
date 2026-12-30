@@ -358,10 +358,39 @@ function formatDiscordAlertLine(item: IntradayExitAlertItem): string {
   return `Ê 轉負 ${item.symbol}：最新 Ê ${formatEhat(item.ehat)}｜距停損 ${formatStopDistance(item.stop_distance_pct)}｜持有 ${formatHoldDays(item.sessions_held, item.max_hold_sessions)}`
 }
 
-export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr: string): Promise<string> {
-  const { getTradingConfig } = await import('./tradingConfig')
-  const cfg = await getTradingConfig(env.KV)
-  const evaluation = await evaluateIntradayExitAlerts(env, twTodayStr, cfg)
+export async function runIntradayRescore(
+  env: Bindings,
+  cron: string,
+  twTodayStr: string,
+  options?: {
+    tradingDayConfirmed?: boolean
+    entryCheckKvDegraded?: boolean
+    entryCheckKvDegradedReasons?: readonly string[]
+    entryConfirmedNotPaused?: boolean
+    roundKvBudget?: import('./paperKvOutageSnapshot').RoundKvTimeoutBudget
+    executionCtx?: { waitUntil: (promise: Promise<unknown>) => void } | null
+  },
+): Promise<string> {
+  const { resolvePaperExitRuntime, schedulePostExitSnapshotCapture } = await import('./paperKvOutageSnapshot')
+  const runtime = await resolvePaperExitRuntime(env, {
+    today: twTodayStr,
+    caller: 'runIntradayRescore',
+    tradingDayConfirmed: options?.tradingDayConfirmed === true,
+    entryCheckKvDegraded: options?.entryCheckKvDegraded === true,
+    entryCheckKvDegradedReasons: options?.entryCheckKvDegradedReasons,
+    entryConfirmedNotPaused: options?.entryConfirmedNotPaused === true,
+    roundKvBudget: options?.roundKvBudget,
+  })
+  const exitEnv = runtime.exitEnv
+  const cfg = runtime.tradingConfig
+  const evaluation = await evaluateIntradayExitAlerts(exitEnv, twTodayStr, cfg)
+  if (runtime.shouldCaptureSnapshot) {
+    await schedulePostExitSnapshotCapture(env, runtime, {
+      today: twTodayStr,
+      tradingDayConfirmed: options?.tradingDayConfirmed === true,
+      executionCtx: options?.executionCtx,
+    })
+  }
 
   if (evaluation.skipped === 'rescore_disabled') return 'SKIP: rescoreEnabled=false'
   if (evaluation.skipped === 'market_closed') return 'SKIP: market_closed'

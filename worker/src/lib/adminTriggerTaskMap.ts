@@ -8,6 +8,11 @@ export interface SchedulerCallbackContext {
   schedulerTicketId?: string
   schedulerRunId?: string
   policyReason?: string
+  tradingDayConfirmed?: boolean
+  entryCheckKvDegraded?: boolean
+  entryCheckKvDegradedReasons?: string[]
+  entryConfirmedNotPaused?: boolean
+  roundKvBudget?: import('./paperKvOutageSnapshot').RoundKvTimeoutBudget
   oofProducer?: 'modal' | 'colab'
   fullFitProducer?: 'modal' | 'colab'
   isManualTrigger?: boolean

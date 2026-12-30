@@ -25,19 +25,11 @@
   },
   "totals": {
     "domains": 7,
-<<<<<<< HEAD
     "total_tables": 359,
-    "single_writer_tables": 179,
-    "multi_writer_tables": 125,
-    "trigger_only_tables": 1,
-    "unwritten_tables": 54
-=======
-    "total_tables": 361,
     "single_writer_tables": 180,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
-    "unwritten_tables": 55
->>>>>>> refs/ng1231/pr967
+    "unwritten_tables": 53
   },
   "domains": {
     "learning": {

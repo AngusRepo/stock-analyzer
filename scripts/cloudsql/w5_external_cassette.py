@@ -56,6 +56,22 @@ VALID_FIXTURE_SOURCES: frozenset[str] = frozenset(
     }
 )
 
+FIXTURE_SOURCE_UNLABELED = "unlabeled"  # present in the cassette but nobody said where it came from
+
+# Goes into every receipt: what a rebuilt cassette can and cannot show.
+CASSETTE_REBUILD_LIMITS = (
+    "重建的官網回應是從正式庫存下的列倒推回去的。能驗：格式能被正式解析函式讀懂、讀回的欄位和庫裡的列相同、"
+    "兩個資料庫拿到同一份輸入後的結果相同。不能驗：官網當天真正回了什麼、解析函式當天有沒有漏列或讀錯、"
+    "同一天內多次更新的先後。parser_verified 為空的項目沒有經過正式解析函式讀回。"
+)
+
+
+def fixture_sha256(fixture: Mapping[str, Any]) -> str:
+    """Digest of what the replay serves (status + body), so an edit after generation is visible."""
+    doc = {"status_code": int(fixture.get("status_code", 200)), "body": fixture.get("body")}
+    return hashlib.sha256(json.dumps(doc, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"})
 _SENSITIVE_HEADER_KEYS = frozenset(
     {
@@ -787,7 +803,7 @@ class ExternalCassette:
         """Return normalized per-fixture provenance entries from `metadata.fixture_provenance`."""
         raw = (self.metadata or {}).get("fixture_provenance")
         if not isinstance(raw, list):
-            return []
+            raw = []
         out: list[dict[str, Any]] = []
         for item in raw:
             if not isinstance(item, Mapping):
@@ -805,14 +821,47 @@ class ExternalCassette:
                     "row_count": int(item["row_count"]) if item.get("row_count") is not None else None,
                     "parser_verified": item.get("parser_verified"),
                     "parser_name": str(item.get("parser_name") or ""),
+                    "note": str(item.get("note") or ""),
+                    "body_sha256": str(item.get("body_sha256") or ""),
                 }
             )
+        labeled = {e["fixture_key"] for e in out}
+        out.extend(
+            {
+                "fixture_key": k, "source": FIXTURE_SOURCE_UNLABELED, "source_table": "", "source_filter": "",
+                "row_count": None, "parser_verified": None, "parser_name": "", "note": "", "body_sha256": "",
+            }
+            for k in self.http_fixtures
+            if k not in labeled
+        )
         return sorted(out, key=lambda e: e["fixture_key"])
+
+    def fixture_provenance_blockers(self) -> list[str]:
+        """Why this cassette's input labels cannot be trusted (empty = every fixture is labeled and unchanged)."""
+        counts: dict[str, int] = {}
+        for e in self.fixture_provenance():
+            served = self.http_fixtures.get(e["fixture_key"])
+            if e["source"] == FIXTURE_SOURCE_UNLABELED:
+                why = "fixture_provenance_missing"
+            elif e["source"] not in VALID_FIXTURE_SOURCES:
+                why = "invalid_fixture_provenance_source"
+            elif served is None:
+                why = "fixture_provenance_without_fixture"
+            elif e["body_sha256"] != fixture_sha256(served):
+                why = "fixture_changed_after_generation"
+            elif e["source"] == FIXTURE_SOURCE_REBUILT_FROM_D1 and e["parser_name"] and e["parser_verified"] is not True:
+                why = "official_fixture_roundtrip_unverified"
+            else:
+                continue
+            counts[why] = counts.get(why, 0) + 1
+        return [f"{why}:{n}" for why, n in sorted(counts.items())]
 
     def input_source_kind(self) -> str:
         """Summarize whether this cassette uses rebuilt_from_d1, synthetic, or recorded inputs."""
         prov = self.fixture_provenance()
         sources = {e["source"] for e in prov if e.get("source")}
+        if sources == {FIXTURE_SOURCE_UNLABELED}:
+            return FIXTURE_SOURCE_UNLABELED
         if sources:
             if sources == {FIXTURE_SOURCE_REBUILT_FROM_D1}:
                 return FIXTURE_SOURCE_REBUILT_FROM_D1
@@ -824,9 +873,8 @@ class ExternalCassette:
                 return "mixed_rebuilt_from_d1"
             if FIXTURE_SOURCE_SYNTHETIC in sources:
                 return "mixed_synthetic"
-            return FIXTURE_SOURCE_RECORDED
-        meta_src = str((self.metadata or {}).get("input_source") or (self.metadata or {}).get("quote_source") or "").strip()
-        return meta_src or FIXTURE_SOURCE_RECORDED
+            return FIXTURE_SOURCE_RECORDED if sources == {FIXTURE_SOURCE_RECORDED} else "mixed_unlabeled"
+        return FIXTURE_SOURCE_UNLABELED
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -949,6 +997,7 @@ class CassetteRecorder:
                     "row_count": row_count,
                     "parser_verified": parser_verified,
                     "parser_name": parser_name,
+                    "body_sha256": fixture_sha256(self._cassette.http_fixtures[fkey]),
                 }
             )
             self._cassette.metadata["fixture_provenance"] = prov

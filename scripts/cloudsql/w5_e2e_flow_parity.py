@@ -113,6 +113,7 @@ SINGLE_STMT_SIGNED_STATEMENTS: frozenset[tuple[str, str]] = frozenset({("core", 
 MARKET_CONDITIONAL_EXCLUSION_KEYS: frozenset[tuple[str, str]] = frozenset(
     {("market", "4d28e42b"), ("market", "8190743f")}
 )
+SCHEDULER_STATES_MAX_AGE_SECONDS = 24 * 3600  # a week-old export cannot show the jobs are paused today
 MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS: tuple[str, ...] = (
     "weekly-cleanup",
     "audit-json-retention",
@@ -139,8 +140,8 @@ def _parse_scheduler_states(raw: Any) -> dict[str, str]:
             name = str(item.get("id") or item.get("name") or "").strip()
             if "/jobs/" in name:
                 name = name.rsplit("/jobs/", 1)[-1]
-            state = str(item.get("state") or item.get("desiredState") or "").strip().upper()
-            if name:
+            state = str(item.get("state") or "").strip().upper()  # `desiredState` is the repo's plan, not the live job
+            if name and out.get(name, "PAUSED") == "PAUSED":  # listed twice (two regions): the one that is not PAUSED wins
                 out[name] = state
     return out
 
@@ -564,14 +565,15 @@ def _pg_dollar_to_psycopg_params(pg_sql: str, params: Sequence[Any]) -> tuple[st
     return "".join(out), ordered
 
 
-def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], int, float, int]:
+def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], int, float, int | None, int]:
     """Select the heaviest replayed day's `pre_market_sql_profile` and transaction count from a 3-day or single-day report."""
     if not replay_report:
-        return [], 0, 0.0, 0
+        return [], 0, 0.0, None, 0
     best_profile: list[dict[str, Any]] = []
     best_stmts = 0
     best_write_ms = 0.0
-    best_tx_count = 0
+    best_tx_count: int | None = None  # None = the report never measured it, which is not zero
+    best_setup = 0
     candidates = list(replay_report.get("per_day") or []) or [replay_report]
     if replay_report.get("pre_market_sql_profile") and not any(d.get("pre_market_sql_profile") for d in candidates):
         candidates = [replay_report]
@@ -581,13 +583,14 @@ def _extract_pre_market_sql_profile(replay_report: Mapping[str, Any] | None) -> 
             continue
         stmts = sum(max(1, int(e.get("count") or 1)) for e in prof)
         write_ms = sum(float(e.get("local_exec_ms") or 0.0) for e in prof if str(e.get("direction") or "") == "write")
-        tx_cnt = max(0, int(day.get("pre_market_tx_count") or 0))
+        tx_raw = day.get("pre_market_tx_count", replay_report.get("pre_market_tx_count"))
         if stmts > best_stmts:
             best_profile = prof
             best_stmts = stmts
             best_write_ms = round(write_ms, 3)
-            best_tx_count = tx_cnt
-    return best_profile, best_stmts, best_write_ms, best_tx_count
+            best_tx_count = max(0, int(tx_raw)) if tx_raw is not None else None
+            best_setup = max(0, int(day.get("pre_market_tx_setup_round_trips", replay_report.get("pre_market_tx_setup_round_trips")) or 0))
+    return best_profile, best_stmts, best_write_ms, best_tx_count, best_setup
 
 
 def project_premarket_ms(replay_report: Mapping[str, Any] | None, rtt_ms: float, probe_ms: float) -> tuple[float, int]:
@@ -634,7 +637,12 @@ def run_premarket_latency_probe(
     blockers: list[str] = []
     t_all = time.perf_counter()
 
-    profile, profile_total_stmts, local_write_exec_ms, pre_market_tx_count = _extract_pre_market_sql_profile(replay_report)
+    profile, profile_total_stmts, local_write_exec_ms, measured_tx_count, tx_setup_round_trips = _extract_pre_market_sql_profile(
+        replay_report
+    )
+    pre_market_tx_count = measured_tx_count or 0
+    if profile and measured_tx_count is None:
+        blockers.append("pre_market_tx_count_missing")
     if not profile or profile_total_stmts <= 0:
         blockers.append("pre_market_sql_profile_missing")
     has_valid_cr_rtt = cloud_run_rtt_ms is not None and math.isfinite(float(cloud_run_rtt_ms)) and float(cloud_run_rtt_ms) > 0.0
@@ -780,14 +788,15 @@ def run_premarket_latency_probe(
 
     # SA ruling #4 (12/28):
     #   - Count BEGIN and COMMIT each as one same-region RTT (2 * pre_market_tx_count * cloud_run_rtt_ms).
+    #   - Plus each transaction's own setup statement (`SET LOCAL statement_timeout`), which the SQL profile does not list.
     #   - Multiply local PG16 write exec time by 2x as conservative estimate (disclosed explicitly in receipt).
     eff_cr_rtt = round(float(cloud_run_rtt_ms), 3) if has_valid_cr_rtt else 0.0
     total_statements = executed_select_count + planned_write_count
     tx_boundary_round_trips = pre_market_tx_count * 2
     tx_boundary_rtt_ms = round(tx_boundary_round_trips * eff_cr_rtt, 3) if has_valid_cr_rtt and tx_boundary_round_trips > 0 else 0.0
     added_network_rtt_ms = (
-        round((total_statements + tx_boundary_round_trips) * eff_cr_rtt, 3)
-        if has_valid_cr_rtt and (total_statements + tx_boundary_round_trips) > 0
+        round((total_statements + tx_boundary_round_trips + tx_setup_round_trips) * eff_cr_rtt, 3)
+        if has_valid_cr_rtt and (total_statements + tx_boundary_round_trips + tx_setup_round_trips) > 0
         else 0.0
     )
     write_latency_multiplier = 2.0
@@ -855,14 +864,16 @@ def run_premarket_latency_probe(
                 "write_latency_disclosure": write_latency_disclosure,
                 "pre_market_transaction_count": pre_market_tx_count,
                 "tx_boundary_round_trips": tx_boundary_round_trips,
+                "tx_setup_round_trips": tx_setup_round_trips,
                 "tx_boundary_rtt_ms": tx_boundary_rtt_ms,
                 "local_proxy_select1_rtt_p95_ms": rtt_p95_ms,
             },
             "computed_projection": {
-                "formula": "measured_select_db_exec_ms + max(measured_write_plan_ms, 2 * local_replay_pre_market_write_exec_ms) + ((total_pre_market_statements + 2 * pre_market_transaction_count) * cloud_run_same_region_rtt_ms)",
+                "formula": "measured_select_db_exec_ms + max(measured_write_plan_ms, 2 * local_replay_pre_market_write_exec_ms) + ((total_pre_market_statements + 2 * pre_market_transaction_count + tx_setup_round_trips) * cloud_run_same_region_rtt_ms)",
                 "total_pre_market_statements": total_statements,
                 "pre_market_transaction_count": pre_market_tx_count,
                 "tx_boundary_round_trips": tx_boundary_round_trips,
+                "tx_setup_round_trips": tx_setup_round_trips,
                 "tx_boundary_rtt_ms": tx_boundary_rtt_ms,
                 "write_db_component_ms": write_db_component_ms,
                 "write_latency_is_estimated": True,
@@ -921,6 +932,7 @@ def _gate_receipt_disclosures(report: Mapping[str, Any]) -> dict[str, Any]:
                     "row_count": p.get("row_count"),
                     "parser_verified": p.get("parser_verified"),
                     "parser_name": str(p.get("parser_name") or ""),
+                    "note": str(p.get("note") or ""),
                 }
             )
     fixture_disclosures.sort(key=lambda e: (e["trade_date"], e["fixture_key"]))
@@ -940,6 +952,7 @@ def _gate_receipt_disclosures(report: Mapping[str, Any]) -> dict[str, Any]:
             f"{e['domain']}:{e['sha8']}" for e in (report.get("coverage") or {}).get("signed_non_daily_exclusions") or []
         ),
         "exclusion_conditions": excl_conds or {},
+        "cassette_rebuild_limits": w5c.CASSETTE_REBUILD_LIMITS if fixture_disclosures else "",
         "cassette_fixture_disclosures": fixture_disclosures,
     }
 
@@ -2397,6 +2410,7 @@ class DualEngineRuntime:
         self.written_tables: set[tuple[str, str]] = set()
         self.statement_count = 0
         self.pre_market_tx_count = 0
+        self.pre_market_tx_setup_round_trips = 0  # `SET LOCAL ...` the controller adapter sends inside every transaction
         self.executed_sql: list[w5b.ExecutedSqlRecord] = []
         self._trace_phase: str = "unscoped"
         self._trace_function: str = "unscoped"
@@ -2405,6 +2419,11 @@ class DualEngineRuntime:
     def set_trace_context(self, phase: str, function_name: str) -> None:
         self._trace_phase = phase
         self._trace_function = function_name
+
+    def _count_pre_market_tx(self, setup_round_trips: int = 0) -> None:
+        if self._trace_phase == "pre_market":
+            self.pre_market_tx_count += 1
+            self.pre_market_tx_setup_round_trips += setup_round_trips
 
     def _record_sql(
         self,
@@ -2559,8 +2578,7 @@ class DualEngineRuntime:
         if now_utc_str and hasattr(self._pg_registry, "fixed_now_utc"):
             self._pg_registry.fixed_now_utc = now_utc_str
         # One PG transaction, one result per statement (same contract as PgD1Adapter.batch and PR #980).
-        if self._trace_phase == "pre_market":
-            self.pre_market_tx_count += 1
+        self._count_pre_market_tx()
         domains_in_batch = {str(dom or "core").strip().lower() for dom, _s, _p in statements}
         if len(domains_in_batch) != 1:
             raise RuntimeError("w5_batch_spans_domains")  # D1 cannot do this either
@@ -2805,6 +2823,7 @@ class DualEngineRuntime:
         }
         def _on_native_pg_sql(dom: str, pg_sql: str, changes: int, rows_ret: int) -> None:
             self.statement_count += 1
+            self._count_pre_market_tx()
             self._record_sql(dom, pg_sql, source="production_native_routing", changes=changes, rows_returned=rows_ret)
 
         transports = {
@@ -2834,6 +2853,7 @@ class DualEngineRuntime:
         orig_pg_query = prod_pg_adapter.pg_query
         orig_pg_execute = prod_pg_adapter.pg_execute
         orig_pg_batch = prod_pg_adapter.pg_batch_execute
+        orig_pg_raw_batch = prod_pg_adapter.pg_read_raw_batch
         self._raw_pg_query = orig_pg_query
         self._raw_pg_execute = orig_pg_execute
         self._raw_pg_batch = orig_pg_batch
@@ -2842,6 +2862,7 @@ class DualEngineRuntime:
             self.statement_count += 1
             t0 = time.perf_counter()
             rows = orig_pg_query(domain, d1_sql, params, **kwargs)
+            self._count_pre_market_tx(1)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             pg_sql = ""
             resolved_params: Sequence[Any] = params or ()
@@ -2868,6 +2889,7 @@ class DualEngineRuntime:
             self.statement_count += 1
             t0 = time.perf_counter()
             res = orig_pg_execute(domain, d1_sql, params, **kwargs)
+            self._count_pre_market_tx(1)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             ch = int((res.get("meta") or {}).get("changes", 0))
             pg_sql = ""
@@ -2892,6 +2914,7 @@ class DualEngineRuntime:
             self.statement_count += len(statements)
             t0 = time.perf_counter()
             res = orig_pg_batch(domain, statements, **kwargs)
+            self._count_pre_market_tx(1)
             elapsed_each = ((time.perf_counter() - t0) * 1000.0) / max(1, len(statements))
             src = getattr(registry, "last_hit_source", "production")
             for stmt_sql, stmt_p in statements:
@@ -2908,7 +2931,22 @@ class DualEngineRuntime:
 
         prod_pg_adapter.pg_query = _pg_adapter_query  # type: ignore[assignment]
         prod_pg_adapter.pg_execute = _pg_adapter_execute  # type: ignore[assignment]
+        def _pg_adapter_raw_batch(domain: str, requests: Sequence[Mapping[str, Any]], **kwargs: Any) -> list[list[dict[str, Any]]]:
+            self.statement_count += len(requests)
+            t0 = time.perf_counter()
+            res = orig_pg_raw_batch(domain, requests, **kwargs)
+            elapsed_each = ((time.perf_counter() - t0) * 1000.0) / max(1, len(requests))
+            self._count_pre_market_tx(2)  # SET LOCAL statement_timeout + SET TRANSACTION READ ONLY
+            for req in requests:
+                hit = registry.resolve(domain, str(req.get("sql") or ""), list(req.get("params") or ()))
+                self._record_sql(
+                    domain, str(req.get("sql") or ""), source=getattr(registry, "last_hit_source", "production"),
+                    pg_sql=str(hit.pg_sql or ""), sample_params=list(hit.params or ()), elapsed_ms=elapsed_each,
+                )
+            return res
+
         prod_pg_adapter.pg_batch_execute = _pg_adapter_batch  # type: ignore[assignment]
+        prod_pg_adapter.pg_read_raw_batch = _pg_adapter_raw_batch  # type: ignore[assignment]
         try:
             with self._domain_env_scope(), prod_routing.flow_routing_scope(ctx):
                 yield self
@@ -2916,6 +2954,7 @@ class DualEngineRuntime:
             prod_pg_adapter.pg_query = orig_pg_query  # type: ignore[assignment]
             prod_pg_adapter.pg_execute = orig_pg_execute  # type: ignore[assignment]
             prod_pg_adapter.pg_batch_execute = orig_pg_batch  # type: ignore[assignment]
+            prod_pg_adapter.pg_read_raw_batch = orig_pg_raw_batch  # type: ignore[assignment]
             prod_d1_client.query = orig_query  # type: ignore[assignment]
             prod_d1_client.execute = orig_execute  # type: ignore[assignment]
             prod_d1_client.batch_execute = orig_batch  # type: ignore[assignment]
@@ -6449,12 +6488,8 @@ def _execute_one_day_on_loaded_engines(
             global_blockers.append(
                 f"official_fixture_roundtrip_mismatch:{len(official_roundtrip.get('mismatches') or []) or 1}"
             )
-    for prov_item in fixture_provenance:
-        src_val = str(prov_item.get("source") or "").strip()
-        if src_val not in w5c.VALID_FIXTURE_SOURCES:
-            global_blockers.append(f"invalid_fixture_provenance_source:{prov_item.get('fixture_key')}")
-        elif src_val == w5c.FIXTURE_SOURCE_REBUILT_FROM_D1 and prov_item.get("parser_verified") is False:
-            global_blockers.append(f"official_fixture_roundtrip_mismatch:{prov_item.get('fixture_key')}")
+    if flow_mode == "production":
+        global_blockers.extend(cassette.fixture_provenance_blockers())
 
     # 12/28 SA ruling #1: enforce PAUSED condition for conditional market exclusions
     exclusion_conditions: dict[str, Any] = {}
@@ -6589,6 +6624,7 @@ def _execute_one_day_on_loaded_engines(
         "phase_latency": phase_latency,
         "pre_market_sql_profile": build_pre_market_sql_profile(pg_runtime.executed_sql),
         "pre_market_tx_count": int(pg_runtime.pre_market_tx_count),
+        "pre_market_tx_setup_round_trips": int(pg_runtime.pre_market_tx_setup_round_trips),
         "pre_market_deadline_check": {
             "deadline_tw": "08:45",
             "budget_ms": float(pre_market_budget_ms),
@@ -7073,7 +7109,7 @@ def run_multi_day_e2e_parity(
         if r.get("official_market_data_injected")
     ]
 
-    heaviest_pm_profile, _, _, heaviest_pm_tx_count = _extract_pre_market_sql_profile({"per_day": per_day})
+    heaviest_pm_profile, _, _, heaviest_pm_tx_count, heaviest_pm_setup = _extract_pre_market_sql_profile({"per_day": per_day})
     multi_excl_conds = per_day[-1].get("exclusion_conditions") if per_day else {}
     multi_report = {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -7081,6 +7117,7 @@ def run_multi_day_e2e_parity(
         "expected_daily_sql_sha256": _manifest_sha256(expected_daily_sql),
         "pre_market_sql_profile": heaviest_pm_profile,
         "pre_market_tx_count": heaviest_pm_tx_count,
+        "pre_market_tx_setup_round_trips": heaviest_pm_setup,
         "exclusion_conditions": multi_excl_conds or {},
         "flow_mode": flow_mode,
         "pg_adapter_mode": per_day[-1].get("pg_adapter_mode", "ts_pgD1Adapter_direct") if per_day else "ts_pgD1Adapter_direct",
@@ -7345,6 +7382,8 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     if disclosures:
         lines.append("")
         lines.append("## Cassette Fixture Provenance (12/28 12:12 SA Ruling — Never Mislabeled as Live Capture)")
+        lines.append(w5c.CASSETTE_REBUILD_LIMITS)
+        lines.append("")
         lines.append("| Trade Date | Source | Rows | Parser Verified | Fixture Key |")
         lines.append("|---|---|---:|---|---|")
         for fd in disclosures:
@@ -7566,7 +7605,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--scheduler-states",
-        help="SA 12/28 #1: JSON file of Cloud Scheduler job states (e.g. `gcloud scheduler jobs list --format=json` or {job_id: 'PAUSED'}) verifying the 4 non-restored jobs + market-short are PAUSED.",
+        help="SA 12/28 #1: JSON file of Cloud Scheduler job states (`gcloud scheduler jobs list --format='json(name,state)'`; plain `--format=json` would write the jobs' auth headers to disk; or {job_id: 'PAUSED'}) verifying the 4 non-restored jobs + market-short are PAUSED.",
     )
     parser.add_argument(
         "--premarket-latency-only",
@@ -7692,11 +7731,13 @@ def _main(argv: Sequence[str] | None = None) -> int:
         if args.scenario_days
         else None
     )
-    scheduler_states = (
-        _parse_scheduler_states(json.loads(Path(args.scheduler_states).read_text(encoding="utf-8")))
-        if args.scheduler_states
-        else None
-    )
+    scheduler_states = None
+    if args.scheduler_states:
+        states_path = Path(args.scheduler_states)
+        if time.time() - states_path.stat().st_mtime > SCHEDULER_STATES_MAX_AGE_SECONDS:
+            print("scheduler_states_older_than_24h: export it again; treated as not provided", file=sys.stderr)
+        else:
+            scheduler_states = _parse_scheduler_states(json.loads(states_path.read_text(encoding="utf-8")))
 
     reg_path = Path(args.registry) if args.registry else DEFAULT_GENERATED_REGISTRY_PATH
 

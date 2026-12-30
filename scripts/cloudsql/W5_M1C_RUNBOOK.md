@@ -57,7 +57,7 @@
   - `modal_inference`（供 `run_pipeline_v2` 所需的 Modal 推論錄影，若走非 premarket 路徑）。
 - [ ] **5. 12/28 – 12/30 盤後 D1 Query Insights 新寫入清單**（用來合併進 `w5_expected_daily_writes.json`，只會增加、不允許減少）。
 - [ ] **6. D1 非每日句子清單審查**（`w5_expected_daily_writes.json` 的 `non_daily_exclusions`）：預設 `signed_by: null` 仍算在分母內；僅在 **Claude** 於 CR 逐句填上 `"signed_by": "claude"` 後才會移出分母。
-  - **SA 12/28 #1 條件**：`market:4d28e42b`、`market:8190743f` 已由 Claude 簽名移出，**前提條件**為 4 個不恢復工作（`weekly-cleanup`、`audit-json-retention`、`retention-hot-window-drain-market-broker-rank`、`retention-hot-window-drain-market-theme`）＋`retention-hot-window-drain-market-short` 全為 `PAUSED`，任一啟用即 `NO_GO`。必須透過 `--scheduler-states` 傳入 Cloud Scheduler 實況 JSON（`gcloud scheduler jobs list --location=asia-east1 --format=json > $WORK_DIR/scheduler_states.json`）。
+  - **SA 12/28 #1 條件**：`market:4d28e42b`、`market:8190743f` 已由 Claude 簽名移出，**前提條件**為 4 個不恢復工作（`weekly-cleanup`、`audit-json-retention`、`retention-hot-window-drain-market-broker-rank`、`retention-hot-window-drain-market-theme`）＋`retention-hot-window-drain-market-short` 全為 `PAUSED`，任一啟用即 `NO_GO`。必須透過 `--scheduler-states` 傳入 Cloud Scheduler 實況 JSON，指令固定用 `gcloud scheduler jobs list --location=asia-east1 --format='json(name,state)' > "$WORK_DIR/scheduler_states.json"`。**不可以用 `--format=json`**：那會把每個工作的 `Authorization` header（登入 token）一起寫進檔案。檔案超過 24 小時就當作沒給，所以 Step 4、5、7 每次跑之前都要重新匯出。
 - [ ] **7. 情境日定義 JSON（選配，SA D2）**：針對三天真資料不會自然觸發的低頻條件（如停牌、除權息、處置股新增／解除），在獨立資料副本上構造條件並跑真實函式（不可用單句 SQL 取代）。
 - [ ] **8. 單句比對清單 JSON（必備，Step 3b 產生）**：限 `ops`/`market`/`research`/`learning`（含 `ops:144ecafb`，SA 12/28 #2 維持單句比對）；`paper`、`core`、`execution` 會直接報錯拒絕，唯一例外是登入更新 `core:36f3e4e9`（SA 12/28 #3）。
 - [ ] **9. 本機 Cloud SQL Auth Proxy 轉接至 `sv_trial_*`**（僅 Step 6 的 08:45 延遲量測使用，嚴禁連正式庫）。
@@ -83,10 +83,10 @@ $PYTHON "$REPO/scripts/cloudsql/w5_jsonl_to_sqlite.py" \
   --out-dir "$WORK_DIR/baseline_sqlite" \
   --cutoff-date 2026-12-28
 
-# 1b) 轉出一份「未過濾日期」的 1/1 market.sqlite（給 --official-market-sqlite）
+# 1b) 轉出一份「未過濾日期」的 1/1 market.sqlite（給 --official-market-sqlite），ops.sqlite 給 Step 2 用（基準快照只到 12/27，查不到當天的資料抓取紀錄）
 $PYTHON "$REPO/scripts/cloudsql/w5_jsonl_to_sqlite.py" \
   --export-root "$WORK_DIR/exports_20270101" \
-  --domains market \
+  --domains market,ops \
   --out-dir "$WORK_DIR/official_20270101"
 ```
 
@@ -97,12 +97,15 @@ for D in 2026-12-28 2026-12-29 2026-12-30; do
     --cassette-date "$D" \
     --market-sqlite "$WORK_DIR/official_20270101/market.sqlite" \
     --core-sqlite "$WORK_DIR/baseline_sqlite/core.sqlite" \
-    --ops-sqlite "$WORK_DIR/baseline_sqlite/ops.sqlite" \
+    --ops-sqlite "$WORK_DIR/official_20270101/ops.sqlite" \
     --kv-json "$WORK_DIR/prod_kv_snapshot.json" \
     --out-cassette "$WORK_DIR/cassettes/${D}.json"
 done
 ```
 > 若重建後的官網回應經正式解析函式（`officialRestrictionSources.ts`、`twseApi.ts`、`twseHolidayCalendar.ts`、`schedulerPolicy.ts`、`taifex_quote.py`、`official_market_events.py`）讀回與原 D1 列不一致，產生器會直接報 `official_fixture_roundtrip_mismatch` 失敗（重播亦視為 `NO_GO`）。每個 fixture 均在 `metadata.fixture_provenance` 標明 `rebuilt_from_d1` 或 `synthetic` 並逐檔寫入收據。
+> 重建只用起訖日期判斷當天有沒有效，不看 `active`：1/1 匯出時，12/28～12/30 的注意股和已恢復交易的停牌都已經是 `active=0`。
+> 重播會核對每個回應的 sha256；產生後改過、或沒有標明來源的 http 回應，一律 NO_GO。要手動補回應請用 `CassetteRecorder.record_http_fixture(..., source="synthetic")`（真的從網站錄下來的才可以填 `recorded`）。
+> **驗不到的**：官網當天真正回了什麼、解析函式當天有沒有漏列。收據的 `cassette_rebuild_limits` 會寫這段。
 > 若當天需執行 `run_pipeline_v2_from_premarket`（寫入 `core.daily_recommendations`），請將該日 GCS 的 `morning-input.json`、`l3-receipt.json`、`l3-<checksum>.json.gz` 寫入對應 cassette 的 `gcs_objects`（可用 `CassetteRecorder.record_gcs_object(gs_uri, raw_bytes)`）並在 `metadata.premarket_input_gcs_uri` 指定 `morning-input.json` URI。
 > **不要**放同一批的 `phases/*` 檢查點或 `serving-publication.json`：放了程式會從檢查點接續，推薦／寫回那段等於沒跑。
 
@@ -209,6 +212,7 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
   - **在 `sv_trial_*` 真實執行**：取三天重播裡最重那天的 `pre_market_sql_profile`，對每句盤前 `SELECT` 在 `sv_trial_*` 跑 `EXPLAIN (ANALYZE, FORMAT JSON)` 量每句實際 DB `Planning + Execution Time`（乘上當日執行次數），對盤前寫入句跑唯讀 `EXPLAIN (GENERIC_PLAN, SUMMARY, FORMAT JSON)`（絕不寫入 `sv_trial_*`）。
   - **寫入句保守推算（SA #4）**：因 `sv_trial_*` 強制唯讀，寫入句改採 `max(plan_ms, 本機 PG16 寫入執行時間 × 2)` 作為保守值，並在收據明確標明 `write_latency_is_estimated: true` 與推算揭露文字。
   - **加上 Cloud Run 同區實測網路來回時間（含交易 BEGIN／COMMIT，SA #4）**：`(盤前總句數 + 2 × 盤前交易次數) × --cloud-run-rtt-ms`（每筆交易的 `BEGIN` 與 `COMMIT` 各計 1 次同區往返）。
+    controller 的轉接層每筆交易還會多送 1～2 句 `SET LOCAL`，也各算一次往返（收據欄位 `tx_setup_round_trips`）。舊報告沒有 `pre_market_tx_count` 時是 NO_GO，不當成 0。
   - **收據透明拆帳**：`latency_breakdown` 明確分成 `measured_on_trial_db`（試搬庫實測）、`measured_inputs_external`（Cloud Run 同區 RTT ＋ 交易 BEGIN/COMMIT 往返 ＋ 本機寫入執行時間 × 2 推算）、`computed_projection`（相加結果與 08:45 比對）。缺 `--replay-report`（無 `pre_market_sql_profile`）或缺 `--cloud-run-rtt-ms` 一律 NO_GO。
 - 產出收據：`target="trial"`、`trial_db_name="sv_trial_..."`、`represents_production_latency=true`。
 
@@ -286,6 +290,8 @@ $PYTHON "$REPO/scripts/cloudsql/w5_e2e_flow_parity.py" \
 | `node_pg_proxy_not_exercised` | 選股沒有真的走 PR #980 的代轉 | 查 `runBottomUpScreener` 的狀態和登記表 |
 | `pre_market_deadline_exceeded` | 盤前階段超過 `--pre-market-budget-ms` | 檢查耗時瓶頸（注意：本機重播永遠不會給 08:45 GO，08:45 收據必須用 Step 6 跑 `sv_trial_*`） |
 | `official_fixture_roundtrip_mismatch:...` | 從 D1 重建的官網錄影經正式解析函式讀回與原列不一致 | 修正 `w5_jsonl_to_sqlite.py` 重建格式並重新產生 cassette，不可跳過驗證 |
+| `fixture_provenance_missing:N` / `fixture_changed_after_generation:N` / `official_fixture_roundtrip_unverified:N` | http 回應沒標來源、產生後被改過、或沒經過正式解析函式讀回 | 重跑 Step 2；手動補的用 `record_http_fixture(..., source=…)` |
+| `pre_market_tx_count_missing` | Step 6 拿到的三天報告是舊版工具產的 | 用現在的版本重跑 Step 5 |
 | `required_paused_job_not_paused:...` / `required_paused_jobs_unverified:market` | SA 12/28 #1：`market:4d28e42b`、`8190743f` 移出條件未滿足（4 個不恢復工作＋`market-short` 任一非 PAUSED 或未傳 `--scheduler-states`） | 確認 5 個工作均已 PAUSED 並重新匯出 `--scheduler-states` JSON |
 | `w5_outbound_network_blocked` | 流程嘗試打外網（已由 kill-switch 攔截） | 補齊對應的 `http_fixtures` / `gcs_objects` / `modal_inference` cassette |
 

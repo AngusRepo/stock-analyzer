@@ -433,6 +433,7 @@ def _build_test_v1_registry_for_production_day(
 _SYNTHETIC_DAY_GAPS = (
     "daily_sql_manifest_missing",
     "diagnostic_mode:",
+    "fixture_provenance_missing:",
     "flow_not_completed:",
     "flow_without_effect:",
     "node_pg_proxy_not_exercised",
@@ -613,10 +614,10 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
         snap_dir, cas, "2026-12-28", pg_dsn, tmp_path / "prod_reg_mut.json", cache_dir
     )
 
-    # 1) Mutate REAL settlePaperT2 SQL in PG (+77.77 cash drift)
+    # 1) Mutate REAL settlePaperT2 SQL in PG (cash drift)
     def _mutate_settle_t2(domain: str, pg_sql: str) -> str:
         if domain == "paper" and "UPDATE paper.paper_accounts SET cash=cash+(" in pg_sql:
-            return pg_sql.replace("SET cash=cash+(", "SET cash=cash+77.77+(")
+            return pg_sql.replace("SET cash=cash+(", "SET cash=cash+0.987123+(")
         return pg_sql
 
     rep = w5.run_single_day_e2e_parity(
@@ -638,9 +639,10 @@ def test_w5_production_mutation_red_real_sql_and_coverage_gates_live(tmp_path: P
     )
     blob = json.dumps(rep) + w5.render_markdown_report(rep)
     assert "987654" not in blob
-    # 77.77 is this test's own SQL literal: it may appear in the profiled statement text, never as a data value
+    # The drift is this test's own SQL literal: it may appear in the profiled statement text, never as a data value.
+    # Six decimals: elapsed_ms is rounded to three, so a timing can never contain it by chance.
     no_sql = {**rep, "pre_market_sql_profile": [{**e, "pg_sql": ""} for e in rep["pre_market_sql_profile"]]}
-    assert "77.77" not in json.dumps(no_sql) + w5.render_markdown_report(rep)
+    assert ".987123" not in json.dumps(no_sql) + w5.render_markdown_report(rep)
 
     # 2) Unexplained uncovered read in expected_daily_sql -> NO_GO; explicit reason -> passes that gate
     reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
@@ -1759,6 +1761,9 @@ def test_w5_cr_r3_10_premarket_pipeline_v2_gcs_replay_writes_daily_recommendatio
             {"diffs": report["unexplained_diff_rows"], "kv_diffs": report["kv_diffs"]}, indent=2
         )
         profile = report["pre_market_sql_profile"]
+        # Every controller statement opens its own transaction (BEGIN + SET LOCAL + statement + COMMIT)
+        assert report["pre_market_tx_setup_round_trips"] > 0
+        assert report["pre_market_tx_count"] >= report["pre_market_tx_setup_round_trips"]
         assert all(e["pg_sql"] for e in profile)
         assert len({(e["domain"], e["pg_sql"]) for e in profile}) == len(profile), "batch statements share one PG text"
         assert report["domains"]["core"]["comparison_verdict"] == "GO"
@@ -1957,6 +1962,7 @@ def test_w5_sa_d5_premarket_latency_only_sv_trial_readonly_live(tmp_path: Path) 
                         {
                             "coverage": {"executed_functions": [{"phase": "pre_market", "statements": 400}]},
                             "pre_market_deadline_check": {"pg_ms": 1000.0},
+                            "pre_market_tx_count": 0,
                             "pre_market_sql_profile": [
                                 {
                                     "domain": "core",
@@ -2368,6 +2374,7 @@ def test_sa_1228_ruling_4_premarket_latency_begin_commit_and_2x_write_live(tmp_p
             "per_day": [
                 {
                     "pre_market_tx_count": 10,
+                    "pre_market_tx_setup_round_trips": 4,
                     "pre_market_sql_profile": [
                         {
                             "domain": "core",
@@ -2406,13 +2413,20 @@ def test_sa_1228_ruling_4_premarket_latency_begin_commit_and_2x_write_live(tmp_p
         assert res["write_latency_multiplier"] == 2.0
         assert "推算" in res["write_latency_disclosure"]
         bd = res["latency_breakdown"]
-        # (250 statements + 10*2 BEGIN/COMMIT) * 1.5ms = 405.0ms
+        # (250 statements + 10*2 BEGIN/COMMIT + 4 SET LOCAL) * 1.5ms = 411.0ms
         assert bd["computed_projection"]["tx_boundary_rtt_ms"] == 30.0
-        assert bd["computed_projection"]["added_network_rtt_ms"] == 405.0
+        assert bd["computed_projection"]["added_network_rtt_ms"] == 411.0
         # local_write_exec_ms=30.0 * 2 = 60.0 conservative floor
         assert bd["measured_inputs_external"]["conservative_local_write_exec_ms"] == 60.0
         assert bd["computed_projection"]["write_db_component_ms"] >= 60.0
         assert bd["computed_projection"]["write_latency_is_estimated"] is True
+
+        # A report from before the counter existed has not measured the transactions: that is not zero
+        del replay["per_day"][0]["pre_market_tx_count"]
+        old = w5.run_premarket_latency_probe(
+            pg_dsn=trial_dsn, trade_date="2027-01-02", budget_ms=300_000.0, replay_report=replay, cloud_run_rtt_ms=1.5
+        )
+        assert old["verdict"] == "NO_GO" and "pre_market_tx_count_missing" in old["blockers"]
     finally:
         with psycopg.connect(admin_dsn, autocommit=True) as admin_conn:
             admin_conn.execute(
@@ -2516,3 +2530,31 @@ def test_sa_1228_1212_disposal_added_and_released_across_days_and_nogo_on_mismat
     )
     assert rep_bad["cutover_verdict"] == "NO_GO"
     assert any(b.startswith("official_fixture_roundtrip_mismatch:") for b in rep_bad["cutover_blockers"]), rep_bad["cutover_blockers"]
+
+
+def test_cr_r6_each_controller_call_counts_its_own_transaction_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The controller adapter wraps every call in BEGIN + SET LOCAL ... COMMIT; each entry point must be counted once."""
+    from types import SimpleNamespace
+
+    adapter = w5.prod_pg_adapter
+    monkeypatch.setattr(adapter, "pg_query", lambda *_a, **_k: [])
+    monkeypatch.setattr(adapter, "pg_execute", lambda *_a, **_k: {"meta": {"changes": 0}})
+    monkeypatch.setattr(adapter, "pg_batch_execute", lambda *_a, **_k: {})
+    monkeypatch.setattr(adapter, "pg_read_raw_batch", lambda _d, reqs, **_k: [[] for _ in reqs])
+    registry = SimpleNamespace(resolve=lambda _d, sql, params: SimpleNamespace(pg_sql=sql, params=params))
+    rt = w5.DualEngineRuntime("pg", pg_dsn=_get_live_pg_dsn(), pg_registry=registry)
+    read, write = "SELECT id FROM stocks", "UPDATE stocks SET name='x'"
+    with rt.active():
+        for phase in ("pre_market", "intraday"):  # only pre_market counts toward 08:45
+            rt.set_trace_context(phase, "t")
+            for call, want in (
+                (lambda: adapter.pg_query("core", read), (1, 1)),
+                (lambda: adapter.pg_execute("core", write), (1, 1)),
+                (lambda: adapter.pg_batch_execute("core", [(write, ()), (write, ())]), (1, 1)),
+                (lambda: adapter.pg_read_raw_batch("core", [{"sql": read}, {"sql": read}]), (1, 2)),
+            ):
+                before = (rt.pre_market_tx_count, rt.pre_market_tx_setup_round_trips)
+                call()
+                got = (rt.pre_market_tx_count - before[0], rt.pre_market_tx_setup_round_trips - before[1])
+                assert got == (want if phase == "pre_market" else (0, 0))
+    assert sum(1 for r in rt.executed_sql if r.phase == "pre_market") == 6

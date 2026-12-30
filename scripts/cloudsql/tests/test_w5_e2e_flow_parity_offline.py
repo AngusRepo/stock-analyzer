@@ -1560,3 +1560,144 @@ def test_sa_1228_1212_rebuilt_official_fixtures_roundtrip_and_mismatch_nogo(tmp_
     fut_prov = {p["fixture_key"]: p for p in res_no_fut["fixture_provenance"]}
     assert fut_prov["POST https://mis.taifex.com.tw/futures/api/getQuoteList"]["source"] == "synthetic"
     assert fut_prov["POST https://w5-frozen-controller.local/taifex-quote"]["source"] == "synthetic"
+
+
+def _cr_r6_market_db(tmp_path: Path, rows: list[tuple[Any, ...]]) -> Path:
+    """market.sqlite as exported on 1/1: every row already carries what later refreshes did to it."""
+    import sqlite3
+
+    w5.seed_synthetic_trading_day_snapshot(tmp_path / "snap", "2026-12-28")
+    db = tmp_path / "snap" / "market.sqlite"
+    with sqlite3.connect(str(db)) as con:
+        con.execute("DELETE FROM canonical_trading_restrictions")
+        con.executemany(
+            "INSERT INTO canonical_trading_restrictions (symbol, restriction_type, market_segment, start_date, end_date, source, "
+            "source_date, title, source_url, lineage_json, active) VALUES (?,?,?,?,?,?,?,?,'https://example.invalid/',?,?)",
+            rows,
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO canonical_futures_daily (symbol, date, contract_month, session, open, high, low, close, change, "
+            "change_pct, volume, open_interest, source, lineage_json, as_of_date) "
+            "VALUES ('TXF','2026-12-28','202701','day',100.0,110.0,90.0,105.0,5.0,5.0,1,1,'t','{}','2026-12-28')"
+        )
+    return db
+
+
+def _cr_r6_row(symbol: str, kind: str, start: str, end: str | None, source: str, seen: str, active: int, ann: str | None = None) -> tuple[Any, ...]:
+    lineage = json.dumps({"name": f"N{symbol}", "announced_date": ann or seen})
+    return (symbol, kind, "LISTED", start, end, source, seen, f"{kind}:{symbol}:D{symbol}", lineage, active)
+
+
+_CR_R6_ROWS = [
+    # Attention list checked on 12/28 from the 12/25 notice; closed by the 12/29 refresh, so active=0 on 1/1
+    _cr_r6_row("900001", "attention", "2026-12-28", "2026-12-28", "official.twse_notice", "2026-12-28", 0, "2026-12-25"),
+    _cr_r6_row("900002", "attention", "2026-12-31", None, "official.twse_notice", "2026-12-31", 1),
+    _cr_r6_row("900003", "attention", "2026-12-28", "2026-12-28", "official.tpex_notice", "2026-12-28", 0),
+    # Halt open on 12/28 that resumed on 12/30
+    _cr_r6_row("900004", "halted", "2026-12-24", "2026-12-29", "official.twse_halt", "2026-12-24", 0),
+    _cr_r6_row("900005", "halted", "2026-12-24", "2026-12-29", "official.tpex_halt", "2026-12-24", 0),
+    # Disposition announced on 12/28 that starts on 12/29; and one announced only on 12/29
+    _cr_r6_row("900006", "disposition", "2026-12-29", "2027-01-12", "official.twse_punish", "2026-12-28", 1),
+    _cr_r6_row("900007", "disposition", "2026-12-30", "2027-01-13", "official.twse_punish", "2026-12-29", 1),
+    _cr_r6_row("900008", "disposition", "2026-12-15", "2026-12-28", "official.tpex_punish", "2026-12-14", 1),
+]
+
+
+def test_cr_r6_rebuild_uses_the_day_not_the_active_flag_of_a_later_export(tmp_path: Path) -> None:
+    db = _cr_r6_market_db(tmp_path, _CR_R6_ROWS)
+    out = w5j.rebuild_official_http_fixtures(db, "2026-12-28", verify_with_real_parsers=True)
+    fx, tw = out["http_fixtures"], "GET https://www.twse.com.tw/rwd/zh/"
+    tp = "GET https://www.tpex.org.tw/openapi/v1/"
+    notice = fx[tw + "announcement/notice"]["body"]["data"]
+    assert [(r[0], r[2]) for r in notice] == [("900001", "115.12.25")]  # the real notice day, not the check day
+    assert [r["SecuritiesCompanyCode"] for r in fx[tp + "tpex_trading_warning_information"]["body"]] == ["900003"]
+    assert [r[0] for r in fx[tw + "afterTrading/TWTAWU"]["body"]["data"]] == ["900004"]
+    assert [r["SecuritiesCompanyCode"] for r in fx[tp + "tpex_spendi_history"]["body"]] == ["900005"]
+    assert [r[1] for r in fx[tw + "announcement/punish"]["body"]["data"]] == ["900006"]
+    assert [r["SecuritiesCompanyCode"] for r in fx[tp + "tpex_disposal_information"]["body"]] == ["900008"]
+    prov = {p["fixture_key"]: p for p in out["fixture_provenance"]}
+    assert prov[tw + "announcement/notice"]["source"] == "rebuilt_from_d1"
+    # Only what a production parser read back may say so
+    assert prov["GET https://w5-frozen-pages.local/"]["parser_verified"] is None
+    assert prov["POST https://w5-frozen-controller.local/finlab/backfill/run"]["parser_verified"] is None
+    assert prov["POST https://mis.taifex.com.tw/futures/api/getQuoteList"]["note"]  # night price copied from the day session
+
+    # A source with no history at all is unknown, not "an empty list from D1"
+    empty = w5j.rebuild_official_http_fixtures(_cr_r6_market_db(tmp_path / "e", []), "2026-12-28", verify_with_real_parsers=False)
+    assert {p["source"] for p in empty["fixture_provenance"] if p["source_filter"].startswith("official.")} == {"synthetic"}
+    assert empty["official_fixture_roundtrip"]["verified"] is False  # skipped is not verified
+
+
+@pytest.mark.parametrize(
+    ("source", "field", "value"),
+    [
+        ("official.twse_punish", 0, "115/12/20"), ("official.twse_punish", 1, "900099"), ("official.twse_punish", 2, "X"),
+        ("official.twse_punish", 3, "115/12/29～116/01/11"), ("official.twse_punish", 4, "X"),
+        ("official.twse_notice", 1, "X"), ("official.twse_notice", 2, "115.12.24"), ("official.twse_notice", 3, "X"),
+        ("official.twse_halt", 1, "X"), ("official.twse_halt", 2, "115/12/23"), ("official.twse_halt", 3, "X"), ("official.twse_halt", 4, "115/12/31"),
+        ("official.tpex_punish", "Date", "1151201"), ("official.tpex_punish", "CompanyName", "X"), ("official.tpex_punish", "DispositionReasons", "X"),
+        ("official.tpex_notice", "Date", "1151201"), ("official.tpex_notice", "CompanyName", "X"), ("official.tpex_notice", "TradingInformation", "X"),
+        ("official.tpex_halt", "CompanyName", "X"), ("official.tpex_halt", "TimeOfSuspendedTrading", "X"), ("official.tpex_halt", "DateOfResumedTrading", "1151231"),
+        ("ex_dividend", "Date", "1151231"), ("ex_dividend", "CashDividend", "9.9"), ("ex_dividend", "Exdividend", "權"),
+        ("twse_holiday_openapi", "Date", "1150303"), ("taifex_proxy", "lastPrice", 1.0),
+    ],
+)
+def test_cr_r6_every_rebuilt_column_is_compared(tmp_path: Path, source: str, field: Any, value: Any) -> None:
+    db = _cr_r6_market_db(tmp_path, _CR_R6_ROWS)
+
+    def _tamper(payloads: dict[str, Any]) -> None:
+        body = payloads[source]
+        if source == "twse_holiday_openapi":
+            body = body["body"][-1]
+        elif source.startswith("official.twse"):
+            body = (body.get("body") or body)["data"][0]
+        elif source != "taifex_proxy":
+            body = body[0]
+        assert body[field] != value
+        body[field] = value
+
+    ex = [{"symbol": "900001", "ex_date": "2026-12-30", "type": "cash", "cash_dividend": 4.5, "stock_dividend": None}]
+    with pytest.raises(w5j.JsonlConversionError) as err:
+        w5j.rebuild_official_http_fixtures(
+            db, "2026-12-28", kv_snapshot={"market:ex_dividend_forecast": json.dumps(ex)}, payload_mutator=_tamper
+        )
+    assert err.value.code == "official_fixture_roundtrip_mismatch"
+
+
+def test_cr_r6_edited_or_unlabeled_fixture_blocks_the_replay() -> None:
+    key = "GET https://www.twse.com.tw/rwd/zh/announcement/punish"
+    rec = w5c.CassetteRecorder("2026-12-28")
+    rec.record_http_fixture("GET", key[4:], body={"stat": "OK", "data": [1]}, source="rebuilt_from_d1", parser_verified=True, parser_name="p")
+    cas = w5c.ExternalCassette.from_dict(json.loads(json.dumps(rec._cassette.to_dict())))
+    assert cas.fixture_provenance_blockers() == []
+    cas.http_fixtures[key]["body"]["data"] = [2]
+    assert cas.fixture_provenance_blockers() == ["fixture_changed_after_generation:1"]
+    cas.http_fixtures[key]["body"]["data"] = [1]
+    cas.metadata["fixture_provenance"][0]["parser_verified"] = None
+    assert cas.fixture_provenance_blockers() == ["official_fixture_roundtrip_unverified:1"]
+    cas.metadata.pop("fixture_provenance")
+    assert cas.fixture_provenance_blockers() == ["fixture_provenance_missing:1"]
+    assert cas.input_source_kind() == "unlabeled"  # never reported as a live capture
+    disc = w5._gate_receipt_disclosures({"trade_date": "2026-12-28", "fixture_provenance": cas.fixture_provenance()})
+    assert disc["cassette_fixture_disclosures"][0]["source"] == "unlabeled"
+    assert "不能驗" in disc["cassette_rebuild_limits"]
+
+
+def test_cr_r6_scheduler_states_accept_only_live_paused_jobs() -> None:
+    need = w5.MARKET_EXCLUSION_REQUIRED_PAUSED_JOBS
+    signed = [{"domain": "market", "sha8": "4d28e42b"}]
+
+    def _blockers(raw: Any) -> list[str]:
+        return w5._evaluate_market_exclusion_paused_jobs(signed, raw, flow_mode="production")[0]
+
+    live = [{"name": f"projects/p/locations/asia-east1/jobs/{j}", "state": "PAUSED"} for j in need]
+    assert _blockers(live) == []
+    assert len(_blockers([{"id": j, "desiredState": "PAUSED"} for j in need])) == len(need)  # the repo's plan is not proof
+    for extra in (live + [{"name": live[0]["name"], "state": "ENABLED"}], [{"name": live[0]["name"], "state": "ENABLED"}] + live):
+        assert _blockers(extra) == [f"required_paused_job_not_paused:{need[0]}:ENABLED"]
+    for i in range(len(need)):
+        assert _blockers(live[:i] + live[i + 1 :]) == [f"required_paused_job_not_paused:{need[i]}:MISSING"]
+    assert _blockers([]) and _blockers(None)
+    # `--format=json` would write every job's Authorization header to disk
+    runbook = (w5.SCRIPT_DIR / "W5_M1C_RUNBOOK.md").read_text(encoding="utf-8")
+    assert "--format='json(name,state)' >" in runbook and "--format=json >" not in runbook

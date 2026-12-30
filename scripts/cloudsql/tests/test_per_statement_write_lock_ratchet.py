@@ -559,6 +559,33 @@ class TestPerStatementWriteLockRatchet(unittest.TestCase):
             f"Injected unaudited PG-native write must fail RED: {rogue_audit['pg_native_writes_not_audited']}",
         )
 
+    def test_card_1034_catalog_constant_executed_from_another_file_fails_red(self) -> None:
+        owner, caller = "worker/src/lib/updateOrchestrator.ts", "worker/src/lib/twseApi.ts"
+        src = (REPO_ROOT / caller).read_text(encoding="utf-8-sig") + (
+            "\nimport { SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL } from './updateOrchestrator'\n"
+            "export async function rogue(client: any) { await client.query(SYNC_LEGACY_STOCK_PRICES_UPSERT_PG_SQL, [1]) }\n"
+        )
+        audit = audit_mod.audit_repository(
+            REPO_ROOT, runtime_evidence_path=None, file_overrides={caller: src}, only_files={owner, caller}
+        )
+        self.assertTrue(any("INSERT INTO market.stock_prices" in e["sql_preview"] for e in audit["pg_native_writes_not_audited"]))
+
+    def test_card_1034_reviewed_statement_does_not_excuse_its_neighbours(self) -> None:
+        rel = "worker/src/lib/auditJsonArchive.ts"
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8-sig")
+        anchor = "  const moveRowid = target.mode === 'ref_v2_move'\n  const statements: D1PreparedStatement[] = []\n"
+        self.assertEqual(src.count(anchor), 1)
+        rogue = (
+            "  await db.prepare(\"INSERT INTO sector_taxonomy_snapshot_runs_v1 (snapshot_date, tag_type, status) "
+            "SELECT ?, ?, 'ready' WHERE NOT EXISTS (SELECT 1 FROM sector_taxonomy_snapshot_runs_v1 WHERE snapshot_date=?)\")"
+            ".bind('a', 'b', 'a').run()\n"
+        )
+        audit = audit_mod.audit_repository(
+            REPO_ROOT, runtime_evidence_path=None, file_overrides={rel: src.replace(anchor, anchor + rogue)}, only_files={rel}
+        )
+        added = [s for s in audit["statements"] if "sector_taxonomy_snapshot_runs_v1" in s["tables"] and s["function"] == "scrubArchivedRows"]
+        self.assertTrue(added and all(s["runs_daily"] and s["status"] != "verified" for s in added), added)
+
 
 if __name__ == "__main__":
     unittest.main()

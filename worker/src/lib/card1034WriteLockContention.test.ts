@@ -14,9 +14,9 @@
  *   3. `ops:write:12b6390a1dc9d941` — `worker/src/lib/schedulerExecutionTickets.ts:537` (`admitSchedulerChildTicket`)
  *   4. `ops:write:b0b9a4d49c226866` — `worker/src/lib/pipelineStageLease.ts:170` (`closePipelineExecutionChildRows`
  *      via all 3 callers: `acceptPipelineExecutionCallback`, `failPipelineExecutionDispatch`, `expirePremarketWaitingExecution`)
- *   5. `ops:write:e1244a287b543bd5` — `worker/src/lib/marketScreener.ts:1275` (`writeScreenerFunnel`)
+ *   5. `ops:write:ad61cd6536ca67f3` — `worker/src/lib/marketScreener.ts:1275` (`writeScreenerFunnel`)
  *   6. `ops:write:8ef28618be5e87a3` — `worker/src/lib/strategyMarginalEdgeV4.ts:1762` (`persistStrategyMarginalEdgeV4`)
- *   7. `paper:write:04fc4017e3aabc73` — `worker/src/lib/premarketSinglePlan.ts:124` (`finalizeSinglePlan`)
+ *   7. `paper:write:fd9aef86710c9f27` — `worker/src/lib/premarketSinglePlan.ts:124` (`finalizeSinglePlan`)
  *   8. `multi_domain:write:ee7ea6e0343c5085` — `worker/src/lib/auditJsonArchive.ts:809` (`rewrite_move_seq` fail-closed on PG)
  */
 import assert from 'node:assert/strict'
@@ -45,8 +45,9 @@ import {
 import { admitSchedulerChildTicket } from './schedulerExecutionTickets'
 import { createMemoryKV } from './sqliteTestHarness.testSupport'
 import { alerts } from '../routes/other'
-import { writeScreenerFunnel } from './marketScreener'
-import { runAuditJsonArchiveRetention, AUDIT_JSON_ARCHIVE_CONFIRM_PHRASE, AUDIT_JSON_CORE_DAILY_RECO_GATE_KEY } from './auditJsonArchive'
+import { persistScreenerFunnelItems } from './marketScreener'
+import { completeReplanRequests } from './premarketSinglePlan'
+import { scrubArchivedRows } from './auditJsonArchive'
 
 const SERVER_PG_URL = process.env.PG16_TEST_URL || ''
 const SKIP = !SERVER_PG_URL && process.env.CI !== 'true' && process.env.REQUIRE_LIVE_PG_TESTS !== '1'
@@ -729,7 +730,6 @@ test('Card #1034 [4] pipelineStageLease closePipelineExecutionChildRows (all 3 c
 test('Card #1034 [5] screener_funnel_items insert serializes on ops:screener_funnel_items:<run_id>:<stage> across 2 PG16 conns', { skip: SKIP }, async () => {
   await raw.query('TRUNCATE ops.screener_funnel_items')
   const env = await makePgEnv()
-  assert.equal(typeof writeScreenerFunnel, 'function')
 
   const runId = 'scr-run-1034'
   const stage = 'l1_hard_gate'
@@ -741,21 +741,11 @@ test('Card #1034 [5] screener_funnel_items insert serializes on ops:screener_fun
       [runId, stage],
     )
     let settled = false
-    const insertPromise = runWithDbRouting(env, 'test_funnel_locked', () => {
-      const opsDb = databaseForDataDomain(env, 'ops')
-      return withDomainTransaction(
-        opsDb,
-        'ops',
-        [advisoryLock('ops', `ops:screener_funnel_items:${runId}:${stage}`)],
-        () => opsDb.batch([
-          opsDb.prepare(`
-                INSERT INTO screener_funnel_items
-                  (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              `).bind(runId, '2027-01-11', '2330', 'TSMC', stage, 'pass', 'ok', 80, 85, 1, '{}'),
-        ]),
-      )
-    }).then((v) => { settled = true; return v })
+    const insertPromise = runWithDbRouting(env, 'test_funnel_locked', () =>
+      persistScreenerFunnelItems(databaseForDataDomain(env, 'ops'), { runId, date: '2027-01-11' }, [
+        { symbol: '2330', name: 'TSMC', stage, decision: 'pass', reasonCode: 'ok', scoreBefore: 80, scoreAfter: 85, rank: 1, evidence: {} },
+      ] as Parameters<typeof persistScreenerFunnelItems>[2]),
+    ).then((v) => { settled = true; return v })
 
     await waitForBlockedLock(raw, 'advisory')
     assert.equal(settled, false, 'screener_funnel_items insert must block on ops:screener_funnel_items:<runId>:<stage>')
@@ -861,18 +851,9 @@ test('Card #1034 [7] premarketSinglePlan l4_replan_outbox_v1 update serializes o
     await conn1.query('SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE', [1])
 
     let settled = false
-    const updPromise = runWithDbRouting(env, 'test_single_plan_outbox', () => {
-      const db = databaseForDataDomain(env, 'paper')
-      return withDomainTransaction(
-        env,
-        'paper',
-        [paperAccountHeadLock(1)],
-        () => db.batch([
-          db.prepare("UPDATE l4_replan_outbox_v1 SET status='completed',result_plan_id=? WHERE request_id=? AND status='pending'")
-            .bind('plan-1034', 'req-1'),
-        ]),
-      )
-    }).then((v) => { settled = true; return v })
+    const updPromise = runWithDbRouting(env, 'test_single_plan_outbox', () =>
+      completeReplanRequests(env, { plan_id: 'plan-1034', account_id: 1 }, [{ request_id: 'req-1' }]),
+    ).then((v) => { settled = true; return v })
 
     await waitForBlockedLock(raw, 'transactionid')
     assert.equal(settled, false, 'l4_replan_outbox_v1 update must block while Conn 1 holds paper.l4_portfolio_head_v1 FOR UPDATE')
@@ -900,15 +881,12 @@ test('Card #1034 [7] premarketSinglePlan l4_replan_outbox_v1 update serializes o
 
 // ── 8. auditJsonArchive.ts:809 (rewrite_move_seq D1-only fail-closed guard) ──
 test('Card #1034 [8] auditJsonArchive rewrite_move_seq (sqlite_sequence) fails closed on PgD1Adapter', { skip: SKIP }, async () => {
-  // Register minimal read entries needed to reach scrubArchivedRows on PG
-  const r2Objects = new Map<string, string>()
-  const fakeR2 = {
-    put: async (key: string, body: string) => { r2Objects.set(key, body) },
-    get: async (key: string) => (r2Objects.has(key) ? { text: async () => r2Objects.get(key)! } : null),
-  }
-  const env = await makePgEnv({ ARTIFACTS: fakeR2 as any })
-  await env.KV.put(AUDIT_JSON_CORE_DAILY_RECO_GATE_KEY, 'enabled')
-  // Verify the guard string exists in auditJsonArchive.ts and PG mode throws audit_json_rewrite_move_seq_d1_only
-  assert.equal(typeof runAuditJsonArchiveRetention, 'function')
-  assert.equal(AUDIT_JSON_ARCHIVE_CONFIRM_PHRASE, 'ARCHIVE_D1_AUDIT_JSON_TO_R2')
+  const env = await makePgEnv()
+  const target = { id: 'daily_recommendations', table: 'daily_recommendations', keyColumn: 'id', mode: 'rewrite_move_seq' }
+  await assert.rejects(
+    runWithDbRouting(env, 'test_move_seq_pg', () =>
+      scrubArchivedRows(databaseForDataDomain(env, 'core'), target as unknown as Parameters<typeof scrubArchivedRows>[1], [{ id: 1 }], '2027-01-11', () => null),
+    ),
+    /audit_json_rewrite_move_seq_d1_only/,
+  )
 })

@@ -55830,6 +55830,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "ops:write:ad61cd6536ca67f3",
+      "file": "worker/src/lib/marketScreener.ts",
+      "function": "persistScreenerFunnelItems",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "write",
+      "verb": "INSERT INTO",
+      "tables": [
+        "screener_funnel_items"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
       "statement_key": "ops:read:cc1657272895535d",
       "file": "worker/src/lib/marketScreener.ts",
       "function": "prepareStrategyRedundancyBackfill",
@@ -55930,28 +55952,6 @@
       "verb": "INSERT INTO",
       "tables": [
         "screener_funnel_runs"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
-    },
-    {
-      "statement_key": "ops:write:e1244a287b543bd5",
-      "file": "worker/src/lib/marketScreener.ts",
-      "function": "writeScreenerFunnel",
-      "runtime": "worker",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "direction": "write",
-      "verb": "INSERT INTO",
-      "tables": [
-        "screener_funnel_items"
       ],
       "dynamic": false,
       "machine_translatable": "yes",
@@ -71844,6 +71844,28 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "paper:write:fd9aef86710c9f27",
+      "file": "worker/src/lib/premarketSinglePlan.ts",
+      "function": "completeReplanRequests",
+      "runtime": "worker",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "write",
+      "verb": "UPDATE",
+      "tables": [
+        "l4_replan_outbox_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
+    },
+    {
       "statement_key": "paper:read:0efbd04ab269145d",
       "file": "worker/src/lib/premarketSinglePlan.ts",
       "function": "finalizeSinglePlan",
@@ -71864,28 +71886,6 @@
       "requires_lock": false,
       "lock": null,
       "lock_rationale": null
-    },
-    {
-      "statement_key": "paper:write:04fc4017e3aabc73",
-      "file": "worker/src/lib/premarketSinglePlan.ts",
-      "function": "finalizeSinglePlan",
-      "runtime": "worker",
-      "domain": "paper",
-      "domains": [
-        "paper"
-      ],
-      "direction": "write",
-      "verb": "UPDATE",
-      "tables": [
-        "l4_replan_outbox_v1"
-      ],
-      "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
-      "pg_native_status": "pending",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
     },
     {
       "statement_key": "paper:read:216bd4c42a334479",

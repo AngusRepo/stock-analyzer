@@ -227,9 +227,6 @@ NON_DAILY_EXACT_FILES: frozenset[str] = frozenset(
         "tools/repair_finlab_taxonomy_owner.py",
         "tools/finlab_paper_benchmark_backfill.py",
         "tools/finlab_macro_context_snapshot.py",
-        # Manual admin legacy-D1-only tool (`adminTriggerWorkerDomainTasks.ts:1219`); exclusively targets
-        # `legacyShadowSource(env)` which throws `legacy_shadow_machinery_retired` once control plane != legacy.
-        "worker/src/lib/legacyHotDataRetirement.ts",
     }
 )
 
@@ -239,14 +236,23 @@ NON_DAILY_FUNCTIONS: frozenset[tuple[str, str]] = frozenset(
         ("worker/src/lib/localMaintenance.ts", "runWeeklyCleanup"),
         ("worker/src/lib/strategyLearning.ts", "rebuildHistoricalStrategyEvidenceV5"),
         ("worker/src/lib/strategyLearning.ts", "repairStrategyDecisionGridRows"),
-        # Card #1034: zero production callers (only unit test screenerSeedQuality.test.ts); superseded by locked pruneScreenerSeedRows.
-        ("worker/src/lib/screenerSeedQuality.ts", "buildScreenerSeedPruneSql"),
-        # Card #1034: read-only GET admin dry-run preview returning JSON display string `delete_sql` (never executed).
-        ("worker/src/lib/datasetSnapshots.ts", "buildDatasetRetentionPlan"),
-        # Card #1034: opt-in SQLite-only `rewrite_move_seq` sqlite_sequence compaction (fail-closed on PgD1Adapter).
-        ("worker/src/lib/auditJsonArchive.ts", "scrubArchivedRows"),
     }
 )
+
+# Card #1034: reviewed statements that never write PG. Keyed by statement id (hash of the SQL), never by
+# file or function: any other write added next to them still has to prove its own lock.
+NON_DAILY_STATEMENT_IDS: dict[str, str] = {
+    # No production caller (only screenerSeedQuality.test.ts); superseded by the locked pruneScreenerSeedRows.
+    "core:write:930b9046e7a07090": "no_production_caller",
+    "core:write:3a11cf991e375c5d": "no_production_caller",
+    # `delete_sql` is a display string in a dry-run GET response.
+    "multi_domain:write:4f1e2a0a844f3048": "display_string_never_executed",
+    # SQLite-only sqlite_sequence step; scrubArchivedRows throws on PgD1Adapter.
+    "multi_domain:write:ee7ea6e0343c5085": "sqlite_only_fail_closed_on_pg",
+    # Manual admin tool bound to the legacy D1 database (`env.DB`), never a routed domain database.
+    "multi_domain:write:1e1eacbc3ff314e8": "legacy_d1_binding_only",
+    "multi_domain:write:a6b46f103198bc2d": "legacy_d1_binding_only",
+}
 
 DAILY_WIRED_FILES: frozenset[str] = frozenset(
     {
@@ -2408,7 +2414,10 @@ def _determine_runs_daily(
     rel_path: str,
     true_fn: str,
     matched_flows: list[dict[str, Any]],
+    statement_id: str = "",
 ) -> tuple[bool, str]:
+    if statement_id in NON_DAILY_STATEMENT_IDS:
+        return False, f"non_daily_statement:{NON_DAILY_STATEMENT_IDS[statement_id]}"
     if (rel_path, true_fn) in NON_DAILY_FUNCTIONS:
         return False, f"non_daily_function:{true_fn}"
 
@@ -2470,6 +2479,8 @@ def audit_repository(
     audited_statements: list[dict[str, Any]] = []
     invisible_writes: list[str] = []
     pg_native_candidates: list[dict[str, Any]] = []
+    pg_symbol_ref_files: dict[str, set[str]] = defaultdict(set)
+    item_b_symbols = {sym for _, sym in _load_item_b_pg_symbol_to_d1_keys()}
     pg_native_writes: list[dict[str, Any]] = []
     pg_native_writes_audited: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -2492,6 +2503,10 @@ def audit_repository(
                 continue
 
             txt = overrides[rel] if rel in overrides else fpath.read_text(encoding="utf-8-sig")
+            # Item B constants are exported: a use in any other runtime file means the constant is executed.
+            if not rel.startswith("scripts/cloudsql/") and "_PG_SQL" in txt:
+                for word in item_b_symbols.intersection(re.findall(r"\b\w+_PG_SQL\b", txt)):
+                    pg_symbol_ref_files[word].add(rel)
             invisible_writes.extend(
                 f"{rel}: {' '.join(m.group(0).split())[:80]}" for m in _INVISIBLE_WRITE_RE.finditer(txt)
             )
@@ -2739,7 +2754,7 @@ def audit_repository(
                         status = "unproven"
                         proof_source = "none"
 
-                runs_daily, daily_reason = _determine_runs_daily(rel, occ.true_function, matched_flows)
+                runs_daily, daily_reason = _determine_runs_daily(rel, occ.true_function, matched_flows, stmt_key)
                 deferral_categories = sorted(
                     {str(fl.get("deferral_category")) for fl in matched_flows if fl.get("deferral_category")}
                 )
@@ -2807,6 +2822,7 @@ def audit_repository(
                 # In TS, the export const definition itself is 1 occurrence; any additional reference in code fails.
                 non_comment_txt = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", txt)
                 has_local_exec_ref = len(re.findall(rf"\b{re.escape(sym)}\b", non_comment_txt)) > 1
+            has_local_exec_ref = has_local_exec_ref or bool(pg_symbol_ref_files.get(sym, set()) - {rel})
             paired_statuses = [audited_by_id.get(k, {}).get("status") for k in paired_d1_keys]
             if not has_local_exec_ref and paired_statuses and all(st == "verified" for st in paired_statuses):
                 pg_native_writes_audited.append(

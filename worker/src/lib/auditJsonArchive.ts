@@ -797,7 +797,7 @@ export function buildAuditJsonCompareAndSwap(
   }
 }
 
-async function scrubArchivedRows(
+export async function scrubArchivedRows(
   db: D1Database, target: AuditJsonTargetConfig, rows: Record<string, unknown>[],
   cutoffDate: string, pointerFor: (row: Record<string, unknown>, blobColumn: string) => unknown,
 ): Promise<number> {

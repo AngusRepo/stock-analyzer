@@ -272,7 +272,7 @@
     },
     {
       "file": "ml-controller/services/pbo_audit_store.py",
-      "sql_contains": "INSERT INTO research.pbo_results",
+      "sql_contains": "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (run_date, source) DO UPDATE SET n_partitions = EXCLUDED.n_partitions",
       "lock": "single_row",
       "rationale": "Card #1034: PG-native DualSql counterpart of persist_pbo_audit; single atomic ON CONFLICT (run_date, source) DO UPDATE upsert on research.pbo_results with no prior SELECT or read-modify-write."
     }

@@ -16,8 +16,8 @@
       "missing_lock": 129
     },
     "daily_by_status": {
-      "total": 782,
-      "verified": 661,
+      "total": 784,
+      "verified": 663,
       "unproven": 22,
       "missing_lock": 99
     },
@@ -100,7 +100,7 @@
         "unproven": 9,
         "missing_lock": 6,
         "pg16_runtime_executed": 1,
-        "daily_total": 267,
+        "daily_total": 269,
         "daily_unverified": 0
       },
       "paper": {
@@ -1508,7 +1508,7 @@
     {
       "statement_id": "core:write:5b289f1502344b8e",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1401,
+      "line": 1409,
       "function": "pruneScreenerSeedRows",
       "runtime": "worker",
       "domain": "core",
@@ -1533,7 +1533,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1401",
+      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1409",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1546,7 +1546,7 @@
     {
       "statement_id": "core:write:9333453363de4ff9",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1418,
+      "line": 1426,
       "function": "pruneScreenerSeedRows",
       "runtime": "worker",
       "domain": "core",
@@ -1571,7 +1571,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1418",
+      "static_detail": "direct_withDomainTransaction:pruneScreenerSeedRows:L1426",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1584,7 +1584,7 @@
     {
       "statement_id": "core:write:10c73a55907c3cfb",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3237,
+      "line": 3245,
       "function": "updateScreenerWatchlist",
       "runtime": "worker",
       "domain": "core",
@@ -1609,7 +1609,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3237",
+      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3245",
       "pg16_runtime_executed": true,
       "pg16_runtime_lock_verified": true,
       "pg16_runtime_test_files": [
@@ -1624,7 +1624,7 @@
     {
       "statement_id": "core:write:22a92141a487a37b",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3250,
+      "line": 3258,
       "function": "updateScreenerWatchlist",
       "runtime": "worker",
       "domain": "core",
@@ -1649,7 +1649,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3250",
+      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3258",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1662,7 +1662,7 @@
     {
       "statement_id": "core:write:5cba7da4ea5c7911",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3261,
+      "line": 3269,
       "function": "updateScreenerWatchlist",
       "runtime": "worker",
       "domain": "core",
@@ -1687,7 +1687,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3261",
+      "static_detail": "direct_withDomainTransaction:updateScreenerWatchlist:L3269",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1700,7 +1700,7 @@
     {
       "statement_id": "core:write:12573fdc446fe1e1",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5626,
+      "line": 5634,
       "function": "runBottomUpScreener",
       "runtime": "worker",
       "domain": "core",
@@ -1725,7 +1725,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:runBottomUpScreener:L5626",
+      "static_detail": "direct_withDomainTransaction:runBottomUpScreener:L5634",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],
@@ -1811,7 +1811,7 @@
       "status": "unproven",
       "proof_source": "none",
       "runs_daily": false,
-      "daily_reason": "non_daily_function:buildScreenerSeedPruneSql",
+      "daily_reason": "non_daily_statement:no_production_caller",
       "missing_paths": []
     },
     {
@@ -1849,7 +1849,7 @@
       "status": "unproven",
       "proof_source": "none",
       "runs_daily": false,
-      "daily_reason": "non_daily_function:buildScreenerSeedPruneSql",
+      "daily_reason": "non_daily_statement:no_production_caller",
       "missing_paths": []
     },
     {
@@ -17002,7 +17002,7 @@
     {
       "statement_id": "market:write:e20a27488ee2b721",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 2062,
+      "line": 2070,
       "function": "loadStrategyRawSectorRotationSignals",
       "runtime": "worker",
       "domain": "market",
@@ -17039,7 +17039,7 @@
     {
       "statement_id": "market:write:f29d04b9463603ab",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3288,
+      "line": 3296,
       "function": "storeSectorHeat",
       "runtime": "worker",
       "domain": "market",
@@ -17075,7 +17075,7 @@
     {
       "statement_id": "market:write:de5d5d220cb9a94b",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5676,
+      "line": 5684,
       "function": "runBottomUpScreener",
       "runtime": "worker",
       "domain": "market",
@@ -18841,7 +18841,7 @@
       "status": "unproven",
       "proof_source": "none",
       "runs_daily": false,
-      "daily_reason": "non_daily_function:scrubArchivedRows",
+      "daily_reason": "non_daily_statement:sqlite_only_fail_closed_on_pg",
       "missing_paths": []
     },
     {
@@ -19177,7 +19177,7 @@
       "status": "unproven",
       "proof_source": "none",
       "runs_daily": false,
-      "daily_reason": "non_daily_function:buildDatasetRetentionPlan",
+      "daily_reason": "non_daily_statement:display_string_never_executed",
       "missing_paths": []
     },
     {
@@ -19222,7 +19222,7 @@
       "status": "unproven",
       "proof_source": "none",
       "runs_daily": false,
-      "daily_reason": "non_daily_offline_or_admin_path",
+      "daily_reason": "non_daily_statement:legacy_d1_binding_only",
       "missing_paths": []
     },
     {
@@ -19267,7 +19267,7 @@
       "status": "unproven",
       "proof_source": "none",
       "runs_daily": false,
-      "daily_reason": "non_daily_offline_or_admin_path",
+      "daily_reason": "non_daily_statement:legacy_d1_binding_only",
       "missing_paths": []
     },
     {
@@ -25496,8 +25496,8 @@
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
-      "runs_daily": false,
-      "daily_reason": "non_daily_offline_or_admin_path",
+      "runs_daily": true,
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -25532,8 +25532,8 @@
       "pg16_runtime_test_files": [],
       "status": "verified",
       "proof_source": "static_single_row",
-      "runs_daily": false,
-      "daily_reason": "non_daily_offline_or_admin_path",
+      "runs_daily": true,
+      "daily_reason": "production_runtime_path",
       "missing_paths": []
     },
     {
@@ -26061,9 +26061,47 @@
       "missing_paths": []
     },
     {
+      "statement_id": "ops:write:ad61cd6536ca67f3",
+      "file": "worker/src/lib/marketScreener.ts",
+      "line": 1143,
+      "function": "persistScreenerFunnelItems",
+      "runtime": "worker",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "verb": "INSERT INTO",
+      "tables": [
+        "screener_funnel_items"
+      ],
+      "dynamic": false,
+      "sql_sha8": "cbfc9f21",
+      "normalized_sql_sha8": "0ce61442",
+      "sql_preview": "INSERT INTO screener_funnel_items (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence) VALU",
+      "required_locks": [
+        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
+      ],
+      "required_lock_key_literals": {},
+      "lock_rule_source": "w3_locked_flows_manifest.json",
+      "manifest_flow_ids": [
+        "ops:marketScreener:144"
+      ],
+      "deferral_categories": [],
+      "static_status": "proven",
+      "static_detail": "direct_withDomainTransaction:persistScreenerFunnelItems:L1143",
+      "pg16_runtime_executed": false,
+      "pg16_runtime_lock_verified": false,
+      "pg16_runtime_test_files": [],
+      "status": "verified",
+      "proof_source": "static_ast",
+      "runs_daily": true,
+      "daily_reason": "daily_scheduled_or_active_route",
+      "missing_paths": []
+    },
+    {
       "statement_id": "ops:write:48b7e82f64b7be0d",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1248,
+      "line": 1291,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -26097,47 +26135,9 @@
       "missing_paths": []
     },
     {
-      "statement_id": "ops:write:e1244a287b543bd5",
-      "file": "worker/src/lib/marketScreener.ts",
-      "line": 1289,
-      "function": "writeScreenerFunnel",
-      "runtime": "worker",
-      "domain": "ops",
-      "domains": [
-        "ops"
-      ],
-      "verb": "INSERT INTO",
-      "tables": [
-        "screener_funnel_items"
-      ],
-      "dynamic": false,
-      "sql_sha8": "cbfc9f21",
-      "normalized_sql_sha8": "0ce61442",
-      "sql_preview": "INSERT INTO screener_funnel_items (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence) VALU",
-      "required_locks": [
-        "pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
-      ],
-      "required_lock_key_literals": {},
-      "lock_rule_source": "w3_locked_flows_manifest.json",
-      "manifest_flow_ids": [
-        "ops:marketScreener:144"
-      ],
-      "deferral_categories": [],
-      "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:writeScreenerFunnel:L1289",
-      "pg16_runtime_executed": false,
-      "pg16_runtime_lock_verified": false,
-      "pg16_runtime_test_files": [],
-      "status": "verified",
-      "proof_source": "static_ast",
-      "runs_daily": true,
-      "daily_reason": "daily_scheduled_or_active_route",
-      "missing_paths": []
-    },
-    {
       "statement_id": "ops:write:9955ea1276a7b572",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1323,
+      "line": 1331,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -26173,7 +26173,7 @@
     {
       "statement_id": "ops:write:248dbab6e820f815",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1347,
+      "line": 1355,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -26209,7 +26209,7 @@
     {
       "statement_id": "ops:write:4a53aa14ec7e834b",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1355,
+      "line": 1363,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -26245,7 +26245,7 @@
     {
       "statement_id": "ops:write:f101c0c069a88e27",
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1380,
+      "line": 1388,
       "function": "writeScreenerFunnel",
       "runtime": "worker",
       "domain": "ops",
@@ -36077,10 +36077,10 @@
       "missing_paths": []
     },
     {
-      "statement_id": "paper:write:04fc4017e3aabc73",
+      "statement_id": "paper:write:fd9aef86710c9f27",
       "file": "worker/src/lib/premarketSinglePlan.ts",
-      "line": 125,
-      "function": "finalizeSinglePlan",
+      "line": 85,
+      "function": "completeReplanRequests",
       "runtime": "worker",
       "domain": "paper",
       "domains": [
@@ -36104,7 +36104,7 @@
       ],
       "deferral_categories": [],
       "static_status": "proven",
-      "static_detail": "direct_withDomainTransaction:finalizeSinglePlan:L125",
+      "static_detail": "direct_withDomainTransaction:completeReplanRequests:L85",
       "pg16_runtime_executed": false,
       "pg16_runtime_lock_verified": false,
       "pg16_runtime_test_files": [],

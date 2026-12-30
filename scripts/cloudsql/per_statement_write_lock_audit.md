@@ -5,7 +5,7 @@
 - Total write SQL statements audited: **972** (Locked: **367**, Single-row: **605**)
 - Overall status: **verified (已證實)=788**, **unproven (未證實)=55**, **missing_lock (漏鎖)=129**
 - Locked statements status: **verified=183**, **unproven=55**, **missing_lock=129**
-- Daily write statements (`runs_daily=true`): total=**782**, verified=**661**, unproven=**22**, missing_lock=**99**
+- Daily write statements (`runs_daily=true`): total=**784**, verified=**663**, unproven=**22**, missing_lock=**99**
 - PG16 live runtime executed statements: **27** (lock-verified on PG16: **26**)
 
 ## Breakdown by Domain
@@ -17,7 +17,7 @@
 | `learning` | 302 | 108 | 216 | 22 | 64 | 0 | 230 | 62 |
 | `market` | 107 | 44 | 94 | 6 | 7 | 11 | 74 | 1 |
 | `multi_domain` | 19 | 10 | 10 | 9 | 0 | 2 | 12 | 2 |
-| `ops` | 326 | 84 | 311 | 9 | 6 | 1 | 267 | 0 |
+| `ops` | 326 | 84 | 311 | 9 | 6 | 1 | 269 | 0 |
 | `paper` | 131 | 87 | 82 | 6 | 43 | 2 | 131 | 49 |
 | `research` | 19 | 1 | 19 | 0 | 0 | 0 | 7 | 0 |
 | `system_meta` | 2 | 0 | 2 | 0 | 0 | 0 | 2 | 0 |
@@ -222,12 +222,12 @@
 | `core:write:66c632a512b8484b` | `worker/src/lib/finlabTaxonomy.ts:181` | `syncFinLabIndustryProjection` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
 | `core:write:7208214a7c49c5b6` | `worker/src/lib/localMaintenance.ts:397` | `checkAlerts` | `core` | `yes` | `both` | `yes` | `pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1:` |
 | `core:write:ae657a188f8286f0` | `worker/src/lib/localMaintenance.ts:401` | `checkAlerts` | `core` | `yes` | `both` | `yes` | `pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1:` |
-| `core:write:5b289f1502344b8e` | `worker/src/lib/marketScreener.ts:1401` | `pruneScreenerSeedRows` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:dat` |
-| `core:write:9333453363de4ff9` | `worker/src/lib/marketScreener.ts:1418` | `pruneScreenerSeedRows` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:dat` |
-| `core:write:10c73a55907c3cfb` | `worker/src/lib/marketScreener.ts:3237` | `updateScreenerWatchlist` | `core` | `yes` | `both` | `yes` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
-| `core:write:22a92141a487a37b` | `worker/src/lib/marketScreener.ts:3250` | `updateScreenerWatchlist` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
-| `core:write:5cba7da4ea5c7911` | `worker/src/lib/marketScreener.ts:3261` | `updateScreenerWatchlist` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
-| `core:write:12573fdc446fe1e1` | `worker/src/lib/marketScreener.ts:5626` | `runBottomUpScreener` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
+| `core:write:5b289f1502344b8e` | `worker/src/lib/marketScreener.ts:1409` | `pruneScreenerSeedRows` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:dat` |
+| `core:write:9333453363de4ff9` | `worker/src/lib/marketScreener.ts:1426` | `pruneScreenerSeedRows` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:dat` |
+| `core:write:10c73a55907c3cfb` | `worker/src/lib/marketScreener.ts:3245` | `updateScreenerWatchlist` | `core` | `yes` | `both` | `yes` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
+| `core:write:22a92141a487a37b` | `worker/src/lib/marketScreener.ts:3258` | `updateScreenerWatchlist` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
+| `core:write:5cba7da4ea5c7911` | `worker/src/lib/marketScreener.ts:3269` | `updateScreenerWatchlist` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
+| `core:write:12573fdc446fe1e1` | `worker/src/lib/marketScreener.ts:5634` | `runBottomUpScreener` | `core` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist` |
 | `core:write:3406c7c91ba7a6e0` | `worker/src/routes/auth.ts:348` | `route:POST /admin/approve` | `core` | `yes` | `both` | `yes` | `SELECT id, email, name, approval_status FROM core.users WHERE id = $1 ` |
 | `core:write:df1e5372aba71e3c` | `worker/src/routes/auth.ts:395` | `route:POST /admin/users/:userId/status` | `core` | `yes` | `both` | `yes` | `SELECT id, email, name, approval_status FROM core.users WHERE id = $1 ` |
 | `core:write:9c282120a1e787df` | `worker/src/routes/other.ts:2467` | `route:POST /` | `core` | `yes` | `both` | `yes` | `pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1:` |
@@ -315,7 +315,7 @@
 | `ops:write:183bfbeeabca91b9` | `worker/src/lib/artifactLifecycle.ts:448` | `promoteCanonicalRun` | `ops` | `no` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1:` |
 | `ops:write:f45ad0a0cfab99b3` | `worker/src/lib/intradayExecutionLease.ts:19` | `acquireIntradayExecutionLease` | `ops` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:scheduler_lock:' || $1::te` |
 | `ops:write:f43e61de116ba227` | `worker/src/lib/maintenanceLease.ts:33` | `runWithMaintenanceLease` | `ops` | `no` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:maintenance_lease:' || $1:` |
-| `ops:write:e1244a287b543bd5` | `worker/src/lib/marketScreener.ts:1289` | `writeScreenerFunnel` | `ops` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' ||` |
+| `ops:write:ad61cd6536ca67f3` | `worker/src/lib/marketScreener.ts:1143` | `persistScreenerFunnelItems` | `ops` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' ||` |
 | `ops:write:13a2a6471837633c` | `worker/src/lib/observabilityEvents.ts:1539` | `persistObservabilitySnapshot` | `ops` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $` |
 | `ops:write:f68490a4a64a776e` | `worker/src/lib/pipelineBatchProgress.ts:16` | `recordPipelineBatchProgress` | `ops` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:'` |
 | `ops:write:46dfc93da8208475` | `worker/src/lib/pipelineL3SealAcceptance.ts:32` | `acceptPipelineL3Seal` | `ops` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('ops:pipeline_execution_stage:'` |
@@ -385,7 +385,7 @@
 | `paper:write:853f33fe29780203` | `worker/src/lib/paperSecondBreakoutState.ts:29` | `latchSecondBreakout` | `paper` | `yes` | `static_ast` | `no` | `SELECT first_signal_ms FROM paper.paper_second_breakout_state_v2 WHERE` |
 | `paper:write:f62f48997c81c8c3` | `worker/src/lib/paperSellTransaction.ts:160` | `executePaperSellBatch` | `paper` | `yes` | `static_ast` | `no` | `SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 F` |
 | `paper:write:16c672c265accef8` | `worker/src/lib/premarketEventChain.ts:152` | `recordPremarketNoDecision` | `paper` | `yes` | `static_ast` | `no` | `pg_advisory_xact_lock(hashtextextended('paper:pending_buy_runs_trade_d` |
-| `paper:write:04fc4017e3aabc73` | `worker/src/lib/premarketSinglePlan.ts:125` | `finalizeSinglePlan` | `paper` | `yes` | `static_ast` | `no` | `SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 F` |
+| `paper:write:fd9aef86710c9f27` | `worker/src/lib/premarketSinglePlan.ts:85` | `completeReplanRequests` | `paper` | `yes` | `static_ast` | `no` | `SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 F` |
 | `paper:write:99a532256f5b0ec6` | `worker/src/routes/paper.ts:1745` | `route:POST /buy` | `paper` | `yes` | `static_ast` | `no` | `SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 F` |
 | `paper:write:0fdc896fb33b4389` | `worker/src/routes/paper.ts:1779` | `route:POST /buy` | `paper` | `yes` | `static_ast` | `no` | `SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 F` |
 | `paper:write:5d0203546af33254` | `worker/src/routes/paper.ts:1815` | `route:POST /buy` | `paper` | `yes` | `static_ast` | `no` | `SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 F` |

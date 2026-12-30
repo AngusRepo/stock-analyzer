@@ -203,6 +203,10 @@ export const PAPER_SELL_TX_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
 export const PAPER_SELL_TX_HEAD_FOR_UPDATE_PG_SQL =
   'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
 
+/** Same text as `paperEntryTasks.ts`: one D1 sentence keeps one PG sentence. */
+export const PAPER_SELL_TX_READ_SHARES_PG_SQL =
+  'SELECT shares FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
+
 export const PAPER_SELL_TX_INSERT_SETTLEMENT_PG_SQL = `INSERT INTO paper.paper_settlements
   (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
   VALUES (

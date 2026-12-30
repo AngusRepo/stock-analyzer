@@ -697,15 +697,15 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_SUPERSEDE_PENDING_BY_RESOLUTION_PG_SQL",
     ),
-    "paper:read:dc61c3ab63957065": (
+    "paper:read:92f1e893714aa63c": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_DAYTRADE_POSITIONS_PG_SQL",
     ),
-    "paper:write:36cf9e195b4b1704": (
+    "paper:write:324651c789a768ac": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_DELETE_POSITION_PG_SQL",
     ),
-    "paper:write:0d9299b5a6efb644": (
+    "paper:write:9900c25d26bc3aac": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_DAYTRADE_SELL_ORDER_PG_SQL",
     ),
@@ -717,19 +717,19 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperExitTasks.ts",
         "buildPaperExitSellRecommendationsPgSql(2)",
     ),
-    "paper:write:95bd7ac2b90dbfa8": (
+    "paper:write:67e15db958fb72fc": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_DELETE_POSITION_PG_SQL",
     ),
-    "paper:write:c66b41ae6d587797": (
+    "paper:write:60c2bd1ecf01fc4b": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_EOD_SELL_ORDER_PG_SQL",
     ),
-    "paper:write:f23a7f3b8b38d904": (
+    "paper:write:cecd36c711b615da": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_UPDATE_POSITION_EOD_TP1_PG_SQL",
     ),
-    "paper:write:11b3389ca44b298c": (
+    "paper:write:2c3e36535b6613b1": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_EOD_TP1_SELL_ORDER_PG_SQL",
     ),
@@ -750,23 +750,23 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_LATEST_OR15_VWAP_HOLDING_EVENT_PG_SQL",
     ),
-    "paper:write:c445916ab25ad0a4": (
+    "paper:write:62db06dc4387ce2c": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_DELETE_POSITION_PG_SQL",
     ),
-    "paper:write:2baa05cc606cfddf": (
+    "paper:write:908b13b6b5d7a613": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_UPDATE_POSITION_INTRADAY_PARTIAL_PG_SQL",
     ),
-    "paper:write:230c1f5875ed4216": (
+    "paper:write:90820c620693cf9e": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_INTRADAY_EXIT_SELL_ORDER_PG_SQL",
     ),
-    "paper:write:666f66669382589d": (
+    "paper:write:1cc0d3655e632fda": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_UPDATE_POSITION_INTRADAY_PARTIAL_PG_SQL",
     ),
-    "paper:write:62efb690702ee8ee": (
+    "paper:write:8e7c47d100d29d3d": (
         "worker/src/lib/paperExitTasks.ts",
         "PAPER_EXIT_INSERT_GENERIC_SELL_ORDER_PG_SQL",
     ),
@@ -866,7 +866,11 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/paperSecondBreakoutState.ts",
         "PAPER_SECOND_BREAKOUT_LATCH_DEADLINE_AUTH_PG_SQL",
     ),
-    # 30. worker/src/lib/paperSellTransaction.ts (2)
+    # 30. worker/src/lib/paperSellTransaction.ts (3)
+    "paper:read:556f9bf798f081f8": (
+        "worker/src/lib/paperSellTransaction.ts",
+        "PAPER_SELL_TX_READ_SHARES_PG_SQL",
+    ),
     "paper:write:f62f48997c81c8c3": (
         "worker/src/lib/paperSellTransaction.ts",
         "PAPER_SELL_TX_INSERT_SETTLEMENT_PG_SQL",

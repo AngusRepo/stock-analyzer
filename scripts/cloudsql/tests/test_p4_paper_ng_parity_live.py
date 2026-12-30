@@ -1563,7 +1563,7 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             verify_order_by="id ASC",
             json_columns=("detail_json",),
         )
-        self._run_catalog_case("paper:read:dc61c3ab63957065", (1, "2026-12-20"), ordered=False)
+        self._run_catalog_case("paper:read:92f1e893714aa63c", (1, "2026-12-20"), ordered=False)
         self._run_catalog_case("paper:read:dc9cbfba115e1a9b", (1,), ordered=False)
         self._run_catalog_case("core:read:f1f27ac52b093927", ("2026-12-20", "2454", "2330", 0.5), ordered=False)
         self._run_catalog_case("paper:read:816fc0f68d9fb52e", (1,), ordered=False)
@@ -1589,56 +1589,56 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             self.assertEqual(rep.pg_row_count, want)
         self._run_catalog_case("paper:read:569814b1c811a379", (1, "2026-12-20", "2330"))
         self._run_catalog_case(
-            "paper:write:f23a7f3b8b38d904",
+            "paper:write:cecd36c711b615da",
             (150, 99.0, 99.0, None, 1, "2330"),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:2baa05cc606cfddf",
+            "paper:write:908b13b6b5d7a613",
             (120, 1, 100.0, 100.0, None, 1, "2330"),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:666f66669382589d",
+            "paper:write:1cc0d3655e632fda",
             (100, 1, 101.0, 101.0, None, 1, "2330"),
             verify_table="paper_positions",
             verify_order_by="id ASC",
             clock_columns=("updated_at",),
         )
         self._run_catalog_case(
-            "paper:write:0d9299b5a6efb644",
+            "paper:write:9900c25d26bc3aac",
             (1, "2317", "HonHai", 50, 51.0, 4.0, 7.0, 2539.0, 0.8, "dt_close"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:c66b41ae6d587797",
+            "paper:write:60c2bd1ecf01fc4b",
             (1, "2317", "HonHai", 50, 51.0, 4.0, 7.0, 2539.0, "SELL", 0.8, "eod"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:11b3389ca44b298c",
+            "paper:write:2c3e36535b6613b1",
             (1, "2330", "TSMC", 20, 110.0, 3.0, 6.0, 2191.0, 0.8, "tp1"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:230c1f5875ed4216",
+            "paper:write:90820c620693cf9e",
             (1, "2330", "TSMC", 20, 111.0, 3.0, 6.0, 2211.0, 0.8, "intraday_exit"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
             clock_columns=("created_at",),
         )
         self._run_catalog_case(
-            "paper:write:62efb690702ee8ee",
+            "paper:write:8e7c47d100d29d3d",
             (1, "2330", "TSMC", 10, 112.0, 2.0, 3.0, 1115.0, "intraday_l4_rebalance", "EXIT", 0.8, "l4_reb"),
             verify_table="paper_orders",
             verify_order_by="id ASC",
@@ -1653,12 +1653,13 @@ class TestP4PaperNgParityLive(unittest.TestCase):
             clock_columns=("created_at",),
         )
         self._run_catalog_case("paper:read:96cc2a6bf1f6451c", (1, "2330"))
+        self._run_catalog_case("paper:read:556f9bf798f081f8", (1, "2330"))
         # Seed temp positions to test all 3 delete position sites with 1 deleted row each
         for idx, (del_key, sym) in enumerate(
             [
-                ("paper:write:36cf9e195b4b1704", "3008"),
-                ("paper:write:95bd7ac2b90dbfa8", "3034"),
-                ("paper:write:c445916ab25ad0a4", "2882"),
+                ("paper:write:324651c789a768ac", "3008"),
+                ("paper:write:67e15db958fb72fc", "3034"),
+                ("paper:write:62db06dc4387ce2c", "2882"),
             ],
             start=200,
         ):
@@ -2098,7 +2099,7 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
         """Concurrent sell (`paperExitTasks` + `paperSellTransaction`) vs T+2 settlement
         (`paperSettlementTasks`) serialize cleanly via shared `l4_portfolio_head_v1 FOR UPDATE`.
         """
-        sell_order_sql = CATALOG["paper:write:230c1f5875ed4216"].pg_sql
+        sell_order_sql = CATALOG["paper:write:90820c620693cf9e"].pg_sql
         sell_settle_sql = CATALOG["paper:write:f62f48997c81c8c3"].pg_sql
         apply_cash_sql = CATALOG["paper:write:b0f8a7299ca2a146"].pg_sql
         mark_settled_sql = CATALOG["paper:write:c17a5ca51dc1c870"].pg_sql
@@ -2250,7 +2251,7 @@ class TestP4PaperNgTwoConnConcurrencyLive(unittest.TestCase):
             if lock:
                 self._exec_pg_param(cur, LOCK_SQLS["sell_tx_head_for_update"], (1,))
                 self.assertIsNotNone(cur.fetchone())
-            self._exec_pg_param(cur, CATALOG["paper:write:230c1f5875ed4216"].pg_sql, (1, "2330", "TSMC", 10, 100.0, 2.0, 3.0, 995.0, 0.8, "exit"))
+            self._exec_pg_param(cur, CATALOG["paper:write:90820c620693cf9e"].pg_sql, (1, "2330", "TSMC", 10, 100.0, 2.0, 3.0, 995.0, 0.8, "exit"))
             self._exec_pg_param(cur, CATALOG["paper:write:f62f48997c81c8c3"].pg_sql, (1, 1, "2330", 995.0, "2330", 995.0, "2026-12-18", "2026-12-20"))
             return cur.rowcount
         return _do

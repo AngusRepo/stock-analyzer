@@ -1,0 +1,69 @@
+"""R33 January monthly direct launch CLI package (Card #1042)."""
+from __future__ import annotations
+
+from .auth import (
+    AuthorizationValidationError,
+    ConsumedGrantStore,
+    GrantAlreadyConsumedError,
+    MonthlyAuthorization,
+    load_and_validate_authorization,
+)
+from .config import (
+    AUTHORIZATION_SOURCE,
+    MonthlyDirectConfig,
+    MonthlyDirectError,
+    REQUIRED_BOOT_BACKEND,
+    REQUIRED_GPU_TYPE,
+    REQUIRED_PUBLIC_API_MAX_RUNTIME_S,
+    derive_shadow_prefix,
+    validate_secrets_config_file,
+    validate_target_and_cohort,
+)
+from .heartbeat import MonthlyHeartbeatClient, resolve_heartbeat_gcs_path
+from .preflight import (
+    LoadedRequest,
+    MonthlyCuPlan,
+    PreflightReport,
+    compute_monthly_cu_plan,
+    load_and_verify_request,
+    run_preflight,
+)
+from .prepare import PrepareResult, run_prepare
+from .publish import MonthlyPublishResult, PublishVerificationError, run_publish
+from .start import StartResult, run_start
+from .supervisor import MonthlyDirectSupervisor, SupervisorCycleResult, get_status
+
+__all__ = [
+    "AUTHORIZATION_SOURCE",
+    "AuthorizationValidationError",
+    "ConsumedGrantStore",
+    "GrantAlreadyConsumedError",
+    "LoadedRequest",
+    "MonthlyAuthorization",
+    "MonthlyCuPlan",
+    "MonthlyDirectConfig",
+    "MonthlyDirectError",
+    "MonthlyDirectSupervisor",
+    "MonthlyHeartbeatClient",
+    "MonthlyPublishResult",
+    "PreflightReport",
+    "PrepareResult",
+    "PublishVerificationError",
+    "REQUIRED_BOOT_BACKEND",
+    "REQUIRED_GPU_TYPE",
+    "REQUIRED_PUBLIC_API_MAX_RUNTIME_S",
+    "StartResult",
+    "SupervisorCycleResult",
+    "compute_monthly_cu_plan",
+    "derive_shadow_prefix",
+    "get_status",
+    "load_and_validate_authorization",
+    "load_and_verify_request",
+    "resolve_heartbeat_gcs_path",
+    "run_preflight",
+    "run_prepare",
+    "run_publish",
+    "run_start",
+    "validate_secrets_config_file",
+    "validate_target_and_cohort",
+]

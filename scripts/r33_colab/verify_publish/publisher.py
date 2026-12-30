@@ -56,6 +56,10 @@ class PublishConflictError(VerificationError):
     """Raised when an existing remote GCS object has a different sha256 than the local file."""
 
 
+class PublishReadbackMismatchError(VerificationError):
+    """Raised when post-upload GCS readback sha256 fails to match the local verified sha256."""
+
+
 class PublishTransportError(RuntimeError):
     """GCS transport error with bucket names guaranteed redacted."""
 
@@ -85,6 +89,7 @@ class PublishResult:
     skipped_identical_targets: tuple[str, ...]
     execution_receipt_target: str
     final_commit_target: str
+    verified_readback_targets: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,9 +99,11 @@ class PublishResult:
             "planned_count": len(self.planned_targets),
             "uploaded_count": len(self.uploaded_targets),
             "skipped_identical_count": len(self.skipped_identical_targets),
+            "verified_readback_count": len(self.verified_readback_targets),
             "planned_targets": list(self.planned_targets),
             "uploaded_targets": list(self.uploaded_targets),
             "skipped_identical_targets": list(self.skipped_identical_targets),
+            "verified_readback_targets": list(self.verified_readback_targets),
             "execution_receipt_target": self.execution_receipt_target,
             "final_commit_target": self.final_commit_target,
         }
@@ -372,6 +379,7 @@ def publish_verified_outbox(
     shadow_prefix: str | None = None,
     execution_receipt_rel_path: str | None = None,
     bucket_name_for_redaction: str | None = None,
+    verify_readback: bool = False,
 ) -> PublishResult:
     """Publish a verified outbox write-once to GCS, or dry-run with 0 GCS writes (default)."""
     run_mode, plan = build_publish_plan(
@@ -414,6 +422,7 @@ def publish_verified_outbox(
 
     uploaded: list[str] = []
     skipped_identical: list[str] = []
+    verified_readback: list[str] = []
 
     for item in plan:
         if item.inline_bytes is not None:
@@ -438,7 +447,29 @@ def publish_verified_outbox(
                 content_type=item.content_type,
                 if_generation_match=0,
             )
+            if verify_readback:
+                try:
+                    readback_bytes = blob.download_as_bytes()
+                except Exception as rb_exc:
+                    safe_msg = redact_bucket_references(str(rb_exc), bucket_name=redact_name)
+                    raise PublishTransportError(
+                        f"gcs_post_upload_readback_failed:{item.target_path}:{type(rb_exc).__name__}:{safe_msg}"
+                    ) from None
+                readback_sha = sha256_bytes(readback_bytes)
+                if readback_sha != item.sha256:
+                    raise PublishReadbackMismatchError(
+                        "gcs_post_upload_readback_sha256_mismatch",
+                        f"Post-upload readback sha256 mismatch for {item.target_path!r}",
+                        details={
+                            "target_path": item.target_path,
+                            "expected_sha256": item.sha256,
+                            "readback_sha256": readback_sha,
+                        },
+                    )
+                verified_readback.append(item.target_path)
             uploaded.append(item.target_path)
+        except (PublishReadbackMismatchError, PublishTransportError):
+            raise
         except Exception as exc:
             if not _is_precondition_failed(exc):
                 safe_msg = redact_bucket_references(str(exc), bucket_name=redact_name)
@@ -458,6 +489,8 @@ def publish_verified_outbox(
             remote_sha = sha256_bytes(remote_bytes)
             if remote_sha == item.sha256:
                 skipped_identical.append(item.target_path)
+                if verify_readback:
+                    verified_readback.append(item.target_path)
             else:
                 raise PublishConflictError(
                     "gcs_write_once_sha256_conflict",
@@ -478,4 +511,5 @@ def publish_verified_outbox(
         skipped_identical_targets=tuple(skipped_identical),
         execution_receipt_target=execution_receipt_target,
         final_commit_target=final_commit_target,
+        verified_readback_targets=tuple(verified_readback),
     )

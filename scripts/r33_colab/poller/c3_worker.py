@@ -601,17 +601,30 @@ def execute_job_spec(
         config = _build_filtered_runner_config(runner_config_cls, candidate_cfg)
 
         # F1: Exact C3 contract — GcsHeartbeatWriter(bucket, *, now_fn=None, extra_secrets=()).
+        # Card #1042 E1: Allow shadow runs to disable or prefix-isolate worker GCS heartbeats.
         heartbeat_writer = None
-        if bucket_name and heartbeat_writer_cls is not None:
+        disable_gcs_heartbeat = bool(extra_cfg.get("disable_gcs_heartbeat", False))
+        heartbeat_prefix_raw = extra_cfg.get("heartbeat_prefix")
+        heartbeat_prefix = (
+            str(heartbeat_prefix_raw).strip().strip("/")
+            if heartbeat_prefix_raw is not None and str(heartbeat_prefix_raw).strip()
+            else None
+        )
+        if not disable_gcs_heartbeat and bucket_name and heartbeat_writer_cls is not None:
             if gcs_bucket_loader is not None:
                 gcs_bucket = gcs_bucket_loader(bucket_name)
             else:
                 from google.cloud import storage  # type: ignore[import-not-found]
 
                 gcs_bucket = storage.Client().bucket(bucket_name)
+            hb_kwargs: dict[str, Any] = {"extra_secrets": tuple(extra_redact)}
+            if heartbeat_prefix:
+                hb_sig = inspect.signature(heartbeat_writer_cls)
+                if "path_prefix" in hb_sig.parameters:
+                    hb_kwargs["path_prefix"] = heartbeat_prefix
             heartbeat_writer = heartbeat_writer_cls(
                 gcs_bucket,
-                extra_secrets=tuple(extra_redact),
+                **hb_kwargs,
             )
 
         # F1: Exact C3 contract — ColabTransport(colab_bin=..., extra_secrets_to_redact=...).

@@ -57,10 +57,10 @@ def _valid_describe_json() -> dict:
             },
             "maintenanceWindow": {"day": 6, "hour": 4},
             "denyMaintenancePeriods": [{"startDate": "2027-01-02", "endDate": "2027-01-04", "time": "00:00:00"}],
+            "connectorEnforcement": "REQUIRED",
             "ipConfiguration": {
                 "sslMode": "ENCRYPTED_ONLY",
                 "authorizedNetworks": [],
-                "connectorEnforcement": "REQUIRED",
             },
             "insightsConfig": {"queryInsightsEnabled": True},
             "databaseFlags": [
@@ -183,7 +183,29 @@ if len(argv) >= 3 and argv[:3] == ["sql", "instances", "describe"]:
     elif any("ipAddresses" in a for a in argv):
         print("198.51.100.77")
     else:
-        print(desc_json)
+        fmt_arg = next((a for a in argv if a.startswith("--format=json(") and a.endswith(")")), None)
+        if fmt_arg is not None:
+            fields = [f.strip() for f in fmt_arg[len("--format=json("):-1].split(",") if f.strip()]
+            full_doc = json.loads(desc_json)
+            projected = {{}}
+            for path in fields:
+                parts = path.split(".")
+                cur_src = full_doc
+                ok = True
+                for part in parts:
+                    if isinstance(cur_src, dict) and part in cur_src:
+                        cur_src = cur_src[part]
+                    else:
+                        ok = False
+                        break
+                if ok:
+                    cur_dst = projected
+                    for part in parts[:-1]:
+                        cur_dst = cur_dst.setdefault(part, {{}})
+                    cur_dst[parts[-1]] = cur_src
+            print(json.dumps(projected))
+        else:
+            print(desc_json)
     sys.exit(0)
 
 sys.exit(0)
@@ -583,8 +605,15 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             ("split_ipv4_0000_1_and_128_1", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "0.0.0.0/1"}, {"value": "128.0.0.0/1"}])),
             ("extra_cf_cidr", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "198.51.100.42/32"}, {"value": "203.0.113.0/24"}])),
             ("non_32_cidr", lambda d: d["settings"]["ipConfiguration"].update(authorizedNetworks=[{"value": "198.51.100.0/24"}])),
-            ("connector_enforcement_missing", lambda d: d["settings"]["ipConfiguration"].pop("connectorEnforcement", None)),
-            ("connector_enforcement_not_required", lambda d: d["settings"]["ipConfiguration"].update(connectorEnforcement="NOT_REQUIRED")),
+            ("connector_enforcement_missing", lambda d: d["settings"].pop("connectorEnforcement", None)),
+            ("connector_enforcement_not_required", lambda d: d["settings"].update(connectorEnforcement="NOT_REQUIRED")),
+            (
+                "connector_enforcement_wrongly_nested_under_ipConfiguration",
+                lambda d: (
+                    d["settings"].pop("connectorEnforcement", None),
+                    d["settings"]["ipConfiguration"].update(connectorEnforcement="REQUIRED"),
+                ),
+            ),
             ("enterprise_plus_edition", lambda d: d["settings"].update(edition="ENTERPRISE_PLUS")),
             ("retained_backups_365", lambda d: d["settings"]["backupConfiguration"]["backupRetentionSettings"].update(retainedBackups=365)),
             ("bad_ssl_alone", lambda d: d["settings"]["ipConfiguration"].update(sslMode="ALLOW_UNENCRYPTED_AND_ENCRYPTED")),
@@ -658,24 +687,34 @@ class TestFormalCloudSqlRunbook(unittest.TestCase):
             self.assertIn("AUTH_IP_READBACK_FAIL", proc.stderr)
             self.assertNotIn("AUTHORIZED_IP_CLEAR_PASS", proc.stdout)
 
-        # 4. Fail-closed if --enforce-connector readback shows NOT_REQUIRED
-        with tempfile.TemporaryDirectory() as td:
-            tdp = Path(td)
-            log_path = tdp / "gcloud.jsonl"
-            weak_enf = _valid_describe_json()
-            weak_enf["settings"]["ipConfiguration"]["connectorEnforcement"] = "NOT_REQUIRED"
-            _make_mock_gcloud(tdp, log_path, describe_json=weak_enf)
-            env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
-            env.pop("FORMAL_AUTHORIZED_IP", None)
-            proc = subprocess.run(
-                [str(RUNBOOK), "update-authorized-ip", "--clear", "--enforce-connector"],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("AUTH_IP_READBACK_FAIL", proc.stderr)
-            self.assertIn("connectorEnforcement=REQUIRED", proc.stderr)
+        # 4. Fail-closed if --enforce-connector readback shows NOT_REQUIRED or connectorEnforcement wrongly nested under ipConfiguration
+        for case_label, mutator in (
+            ("not_required", lambda doc: doc["settings"].update(connectorEnforcement="NOT_REQUIRED")),
+            (
+                "wrongly_nested_under_ipConfiguration",
+                lambda doc: (
+                    doc["settings"].pop("connectorEnforcement", None),
+                    doc["settings"]["ipConfiguration"].update(connectorEnforcement="REQUIRED"),
+                ),
+            ),
+        ):
+            with self.subTest(case=case_label), tempfile.TemporaryDirectory() as td:
+                tdp = Path(td)
+                log_path = tdp / "gcloud.jsonl"
+                bad_enf = _valid_describe_json()
+                mutator(bad_enf)
+                _make_mock_gcloud(tdp, log_path, describe_json=bad_enf)
+                env = {**os.environ, "PATH": f"{tdp}:{os.environ['PATH']}", "CONFIRM_RUN": "1"}
+                env.pop("FORMAL_AUTHORIZED_IP", None)
+                proc = subprocess.run(
+                    [str(RUNBOOK), "update-authorized-ip", "--clear", "--enforce-connector"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"expected fail for {case_label}")
+                self.assertIn("AUTH_IP_READBACK_FAIL", proc.stderr)
+                self.assertIn("connectorEnforcement=REQUIRED", proc.stderr)
 
         # 5. Strictly refuse re-adding /32 (with or without --clear) or omitting --clear -> 0 patch calls
         refusal_cases = [

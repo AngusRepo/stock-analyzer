@@ -331,9 +331,16 @@ def load_from_locator(*, object_key, checksum, byte_count, snapshot_id, snapshot
 
 
 def load(query, manifest, store=None, *, materialize=True, prefixes=None):
+    from services.l4_opb_replay_timing import current_day_timing
+    timing = current_day_timing()
+    t_d1 = time.perf_counter() if timing is not None else 0.0
     if not available(query):
+        if timing is not None:
+            timing.read_snapshot_d1_s += time.perf_counter() - t_d1
         return None
     row = _row(query, manifest['snapshot_id'])
+    if timing is not None:
+        timing.read_snapshot_d1_s += time.perf_counter() - t_d1
     if row is None:
         return None
     if row['payload_checksum'] != manifest['payload_checksum']:
@@ -355,16 +362,37 @@ def load(query, manifest, store=None, *, materialize=True, prefixes=None):
                 with verified_file(store, row['object_key'], row['payload_checksum'], row['payload_bytes']) as path:
                     yield path
                 return
+            t_dl = time.perf_counter() if timing is not None else 0.0
             with _downloaded_file(store, row['object_key']) as path:
+                if timing is not None:
+                    timing.read_snapshot_gcs_s += time.perf_counter() - t_dl
+                    try:
+                        timing.snapshot_gz_bytes = os.path.getsize(path)
+                    except OSError:
+                        timing.snapshot_gz_bytes = int(row.get('payload_bytes') or 0)
                 # First acquisition parses and verifies one decompression pass.
                 # The file cache sees this path only AFTER complete validation.
+                t_parse = time.perf_counter() if timing is not None else 0.0
                 parsed.append(parse_file(path, prefixes=prefixes,
                     checksum=row['payload_checksum'], byte_count=row['payload_bytes']))
+                if timing is not None:
+                    timing.read_snapshot_parse_s += time.perf_counter() - t_parse
                 yield path
         with cached_verified_file(source_key, acquire) as path:
             if not materialize:
                 return True
-            return parsed[0] if parsed else parse_file(path, prefixes=prefixes)
+            if parsed:
+                return parsed[0]
+            t_parse = time.perf_counter() if timing is not None else 0.0
+            if timing is not None and timing.snapshot_gz_bytes == 0:
+                try:
+                    timing.snapshot_gz_bytes = os.path.getsize(path)
+                except OSError:
+                    timing.snapshot_gz_bytes = int(row.get('payload_bytes') or 0)
+            out = parse_file(path, prefixes=prefixes)
+            if timing is not None:
+                timing.read_snapshot_parse_s += time.perf_counter() - t_parse
+            return out
     # Never serialize giant complete histories merely to discover a cache miss.
     cacheable = (prefixes is not None or row['payload_bytes'] <= 16 * 1024 * 1024
                  or (manifest['snapshot_kind'] != 'allocation_context' and row['payload_bytes'] <= 128 * 1024 * 1024))

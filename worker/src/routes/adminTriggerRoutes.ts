@@ -421,7 +421,6 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       'market-close-refresh',
       'ml',
       'update',
-      'ml-warmup',
       'recommendation',
       'screener',
       'intraday-rescore',

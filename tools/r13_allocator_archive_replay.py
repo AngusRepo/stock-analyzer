@@ -248,5 +248,20 @@ def main(argv=None, *, clock=None, clients=None):
     return result
 
 
+# ============================================================================
+# Card #955 Item B (SA Decision #4) — Additive PG-Native SQL Constants
+# (0 deleted lines; D1 execution path untouched byte-for-byte)
+# ============================================================================
+
+R13_MARKET_NEXT_SESSION_PG_SQL = (
+    "SELECT MIN(date) AS entry FROM market.canonical_market_daily WHERE stock_id='0050' "
+    "AND source='finlab.price' AND date>$1"
+)
+R13_SIGNAL_DATES_PG_SQL = (
+    'SELECT DISTINCT signal_date FROM paper.l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 '
+    'AND signal_date BETWEEN $1 AND $2 ORDER BY signal_date ASC'
+)
+
+
 if __name__ == '__main__':
     main()

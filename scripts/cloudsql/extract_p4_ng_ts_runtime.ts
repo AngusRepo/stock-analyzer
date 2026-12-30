@@ -116,9 +116,14 @@ async function main() {
   }
   {
     const rel = 'worker/src/lib/paperExitTasks.ts'
-    const mod = modules[rel] as { buildPaperExitSellRecommendationsPgSql: (n: number) => string }
+    const mod = modules[rel] as {
+      buildPaperExitSellRecommendationsPgSql: (n: number) => string
+      buildPaperExitUnreliableAllocatorSellSymbolsPgSql: (n: number) => string
+    }
     pgBuilders[rel][`buildPaperExitSellRecommendationsPgSql(${arity})`] =
       mod.buildPaperExitSellRecommendationsPgSql(arity)
+    pgBuilders[rel][`buildPaperExitUnreliableAllocatorSellSymbolsPgSql(${arity})`] =
+      mod.buildPaperExitUnreliableAllocatorSellSymbolsPgSql(arity)
   }
   {
     const rel = 'worker/src/lib/paperOrderIntent.ts'

@@ -252,6 +252,7 @@ export function gauges(title, target, nameField, valueField, x, y, w, h, o = {})
       showThresholdLabels: false, sizing: o.minViz ? 'manual' : 'auto', minVizWidth: o.minViz?.[0] ?? 60, minVizHeight: o.minViz?.[1] ?? 60,
       text: o.autoText ? {} : { titleSize: 12, valueSize: 20 } },
     fieldConfig: { defaults: { unit: o.unit ?? 'percent', decimals: o.dec ?? 0, min: o.min ?? 0, max: o.max ?? 100, noValue: o.empty ?? NO_SOURCE,
+      ...(o.mappings ? { mappings: o.mappings } : {}),
       color: { mode: 'thresholds' }, thresholds: o.th ?? th([C.ok, null], [C.warn, 80], [C.bad, 90]) }, overrides: [rowName(valueField, nameField)] } }
 }
 

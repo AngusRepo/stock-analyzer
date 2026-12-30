@@ -41,9 +41,11 @@ test('AUD-20: previous-session close marks an unquoted holding; only an older cl
     nodeAssert.deepEqual(valuation.fallbackSymbols, ['A'])
     nodeAssert.deepEqual(valuation.missingSymbols, ['B'])
   } finally { f.close() }
-  // The entry path stops on a missing mark before any sizing, recording the dated fallback.
+  // The entry path stops on a missing mark before any sizing, recording the dated fallback via unified valuation helper.
+  const valuationSource = readFileSync('src/lib/holdingValuation.ts', 'utf8')
   const gate = source.slice(source.indexOf('if (positionValuation.missingSymbols.length > 0) {'))
-  nodeAssert.ok(source.includes('batchGetClosingPricesByDomain(env, quoteMissingPosSymbols, previousSession)'))
+  nodeAssert.ok(source.includes('resolveHoldingValuations('))
+  nodeAssert.ok(valuationSource.includes('batchGetClosingPricesByDomain(env, remainingCandidates, prevTradingDay)'))
   nodeAssert.ok(gate.indexOf('return holdingPoll') < gate.indexOf('requireCompletePaperPositionValue'))
   nodeAssert.ok(gate.slice(0, gate.indexOf('return holdingPoll')).includes("reason: 'intraday_nav_marks_missing'"))
   nodeAssert.ok(gate.slice(0, gate.indexOf('return holdingPoll')).includes('fallback_price_date: previousSession'))

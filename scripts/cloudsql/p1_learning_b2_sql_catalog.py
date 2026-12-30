@@ -13,7 +13,7 @@ runtime dependencies:
      `MANIFEST_COLUMNS`/`MANIFEST_SCOPE`/`GEN_END_EXPR`/`END_EXPR`/`TRADE_HISTORY_COLUMNS`,
      `FORMAL_MATRIX_COMPATIBILITY`, `strategyEvidenceRegimeProjectionSql`,
      `DECISION_LOG_DATE_HOT_SQL`, `MATRIX_RUN_SUMMARY_SELECT`, `matrixRunSummaryUsable`,
-     `STRATEGY_FORMAL_*`, `SHADOW_A_COLUMNS`, `accGlobal`, etc.) is extracted directly from
+     `STRATEGY_FORMAL_*`, `SHADOW_A_COLUMNS`, etc.) is extracted directly from
      production source / AST — NEVER hand-copied.
   3. Live PG-native SQL is extracted directly from each production file's exported
      `*_PG_SQL` constants and pure `build*PgSql` / `build_*_pg_sql` builders.
@@ -662,13 +662,6 @@ def extract_b2_source_fragments(repo_root: Path = REPO_ROOT) -> dict[str, str]:
     )
     frags["evidence_clocks.shadow_a_columns"] = ec_consts["SHADOW_A_COLUMNS"]
 
-    # J. adaptiveEngine.ts accGlobal (SELECT CAST(...) missed by inventory SQL_START_RE)
-    ae_src = (repo_root / "worker/src/lib/adaptiveEngine.ts").read_text(encoding="utf-8-sig")
-    acc_m = re.search(r"\.prepare\(`(\s*SELECT\s+CAST\(SUM\(correct_count\)[\s\S]*?)`\)", ae_src)
-    if not acc_m:
-        raise ValueError("Could not extract accGlobal D1 SQL from worker/src/lib/adaptiveEngine.ts")
-    frags["adaptive_engine.acc_global_d1_sql"] = acc_m.group(1).strip()
-
     # K. expected_return_candidate_forward_evaluator.py dynamic clauses
     cfe_src = (repo_root / "ml-controller/services/expected_return_candidate_forward_evaluator.py").read_text(
         encoding="utf-8-sig"
@@ -1003,25 +996,9 @@ def load_all_b2_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B2DualSql]:
     c, _ = ts_data["worker/src/lib/active8OofFreshness.ts"]
     add("learning:write:8ee4a8f2fe7c8da2", "ACTIVE8_OOF_FRESHNESS_UPSERT_PG_SQL", c["ACTIVE8_OOF_FRESHNESS_UPSERT_PG_SQL"])
 
-    # 12. worker/src/lib/adaptiveEngine.ts (4 inventory + 1 secondary variant accGlobal)
-    c, src = ts_data["worker/src/lib/adaptiveEngine.ts"]
+    # 12. worker/src/lib/adaptiveEngine.ts (2)
+    c, _ = ts_data["worker/src/lib/adaptiveEngine.ts"]
     add("core:read:7252de2d14fd04f0", "MARKET_RISK_ON_OR_BEFORE_PG_SQL", c["MARKET_RISK_ON_OR_BEFORE_PG_SQL"])
-    ae_30_body = _extract_ts_function_body(src, "buildAdaptiveModelAccuracy30dPgSql")
-    ae_30_pg = _extract_last_return_template(ae_30_body).replace("${placeholders}", "$1, $2")
-    add(
-        "learning:read:8417b8806755f79f",
-        "buildAdaptiveModelAccuracy30dPgSql(2)",
-        ae_30_pg,
-        d1_override=raw_d1("learning:read:8417b8806755f79f").replace("${active8Placeholders}", "?,?"),
-    )
-    ae_90_body = _extract_ts_function_body(src, "buildAdaptiveModelAccuracy90dPgSql")
-    ae_90_pg = _extract_last_return_template(ae_90_body).replace("${placeholders}", "$1, $2")
-    add(
-        "learning:read:f699b077570b3e2b",
-        "buildAdaptiveModelAccuracy90dPgSql(2)",
-        ae_90_pg,
-        d1_override=raw_d1("learning:read:f699b077570b3e2b").replace("${active8Placeholders}", "?,?"),
-    )
     add("paper:read:aa32b34bfa800cef", "ADAPTIVE_RECENT_SELL_ORDERS_PG_SQL", c["ADAPTIVE_RECENT_SELL_ORDERS_PG_SQL"])
 
     # 13. worker/src/lib/expectedReturnServingState.ts (1)
@@ -1578,33 +1555,15 @@ def load_all_b2_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B2DualSql]:
 
 
 # ---------------------------------------------------------------------------
-# 6. Secondary dynamic variants + extra non-inventory SQL (`accGlobal`)
+# 6. Secondary dynamic variants
 # ---------------------------------------------------------------------------
 
 def load_b2_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, B2DualSql]:
-    """Secondary dynamic SQL branches + `adaptiveEngine.ts` `accGlobal` (missed by inventory regex)."""
+    """Secondary dynamic SQL branches."""
     frags = extract_b2_source_fragments(repo_root)
     py_envs, ts_data = _build_all_pg_sql_resolvers(repo_root, frags)
     primary = load_all_b2_dual_sql(repo_root)
     variants: dict[str, B2DualSql] = {}
-
-    # 1. adaptiveEngine.ts accGlobal (extra statement missed by SQL_START_RE `SELECT CAST(...)`)
-    _, ae_src = ts_data["worker/src/lib/adaptiveEngine.ts"]
-    ae_glob_pg = _extract_last_return_template(
-        _extract_ts_function_body(ae_src, "buildAdaptiveGlobalAccuracy30dPgSql")
-    ).replace("${placeholders}", "$1, $2")
-    ae_glob_d1 = frags["adaptive_engine.acc_global_d1_sql"].replace("${active8Placeholders}", "?,?")
-    variants["learning:variant:adaptive_global_accuracy_30d"] = B2DualSql(
-        statement_key="learning:variant:adaptive_global_accuracy_30d",
-        domain="learning",
-        file="worker/src/lib/adaptiveEngine.ts",
-        function="queryAdaptiveInputs",
-        symbol="buildAdaptiveGlobalAccuracy30dPgSql(2)",
-        direction="read",
-        d1_sql=ae_glob_d1,
-        pg_sql=ae_glob_pg,
-        dynamic=True,
-    )
 
     # 2-4. expected_return_candidate_forward_evaluator.py dynamic variants
     cfe_env = py_envs["ml-controller/services/expected_return_candidate_forward_evaluator.py"]

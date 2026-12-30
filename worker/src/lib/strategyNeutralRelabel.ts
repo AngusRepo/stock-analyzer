@@ -20,7 +20,7 @@ import { markRowImageStatement } from './learningMirrorRecorder'
 import {
   DECISION_LOG_FLOOR_DATASET,
   decisionLogDateReleased,
-  loadReleasedDateFloor,
+  loadReleasedDateFloorState,
 } from './learningReleasedDateFloor'
 import { readHistoricalHmmRegimeFamily } from './marketRegimeState'
 import { STRATEGY_AFFINITY_CHALLENGER_VERSION } from './multiStrategyPleRouter'
@@ -59,8 +59,175 @@ export const STRATEGY_0193_ID = 'alpha_miner_pymoo_nsga3_novelty_0193' as const
 export const NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON =
   'non_discriminative_feature_ref:us_sentiment_score:neutral_market_signal' as const
 export const NEUTRAL_RELABEL_MIN_SIGNAL_DATE = '2026-10-30' as const
+export const NEUTRAL_RELABEL_MIN_TRADING_DAYS_ABOVE_FLOOR = 5
 export const NEUTRAL_RELABEL_MAX_DATES_PER_REQUEST = 5
 export const NEUTRAL_RELABEL_MAX_NIGHTLY_DATES = 7
+
+export interface NeutralRelabelFloorGuardResult {
+  ok: boolean
+  kind: 'ok' | 'below_floor' | 'too_close_to_floor' | 'floor_unavailable'
+  floor: string | null
+  tradingDaysAboveFloor: number | null
+  reason: string | null
+}
+
+/**
+ * Board #1036: Fail-closed released-floor & 5-trading-day safety margin guard for relabel.
+ * - Rejects if signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE or strictly below released floor.
+ * - Rejects (fail-closed, NEVER allows) if the released floor cannot be read or is missing.
+ * - Rejects if fewer than `minTradingDays` (default 5) trading sessions exist in
+ *   `market_trading_sessions` between `[releasedFloor, signalDate)`.
+ */
+export async function checkNeutralRelabelReleasedFloorGuard(
+  learningDb: D1Database,
+  marketDb: D1Database,
+  signalDate: string,
+  options: { minTradingDays?: number } = {},
+): Promise<NeutralRelabelFloorGuardResult> {
+  const minTradingDays = options.minTradingDays ?? NEUTRAL_RELABEL_MIN_TRADING_DAYS_ABOVE_FLOOR
+  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE) {
+    return {
+      ok: false,
+      kind: 'below_floor',
+      floor: NEUTRAL_RELABEL_MIN_SIGNAL_DATE,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_date_below_released_floor:${signalDate}:floor=${NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
+    }
+  }
+  let floorState: { floor: string | null; receiptsTable: boolean }
+  try {
+    floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160)
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: null,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_unavailable:${signalDate}:${detail || 'read_failed'}`,
+    }
+  }
+  if (!floorState.receiptsTable) {
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: null,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_unavailable:${signalDate}:receipts_table_missing`,
+    }
+  }
+  if (!floorState.floor) {
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: null,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_unavailable:${signalDate}:floor_marker_missing`,
+    }
+  }
+  const releasedFloor = floorState.floor
+  if (decisionLogDateReleased(signalDate, releasedFloor)) {
+    return {
+      ok: false,
+      kind: 'below_floor',
+      floor: releasedFloor,
+      tradingDaysAboveFloor: 0,
+      reason: `neutral_relabel_date_below_released_floor:${signalDate}:floor=${releasedFloor}`,
+    }
+  }
+  let tradingDaysAboveFloor: number
+  try {
+    const row = await marketDb.prepare(`
+      SELECT COUNT(*) AS trading_days
+        FROM market_trading_sessions
+       WHERE session_date >= ? AND session_date < ?
+    `).bind(releasedFloor, signalDate).first<{ trading_days: number | string | null }>()
+    const parsed = Number(row?.trading_days)
+    if (!row || !Number.isFinite(parsed) || parsed < 0) {
+      return {
+        ok: false,
+        kind: 'floor_unavailable',
+        floor: releasedFloor,
+        tradingDaysAboveFloor: null,
+        reason: `neutral_relabel_released_floor_buffer_unavailable:${signalDate}:floor=${releasedFloor}:invalid_session_count`,
+      }
+    }
+    tradingDaysAboveFloor = Math.floor(parsed)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160)
+    return {
+      ok: false,
+      kind: 'floor_unavailable',
+      floor: releasedFloor,
+      tradingDaysAboveFloor: null,
+      reason: `neutral_relabel_released_floor_buffer_unavailable:${signalDate}:floor=${releasedFloor}:${detail || 'session_query_failed'}`,
+    }
+  }
+  if (tradingDaysAboveFloor < minTradingDays) {
+    return {
+      ok: false,
+      kind: 'too_close_to_floor',
+      floor: releasedFloor,
+      tradingDaysAboveFloor,
+      reason:
+        `neutral_relabel_too_close_to_released_floor:${signalDate}`
+        + `:floor=${releasedFloor}:trading_days=${tradingDaysAboveFloor}:min_required=${minTradingDays}`,
+    }
+  }
+  return {
+    ok: true,
+    kind: 'ok',
+    floor: releasedFloor,
+    tradingDaysAboveFloor,
+    reason: null,
+  }
+}
+
+async function checkNeutralRestoreReleasedFloorGuard(
+  learningDb: D1Database,
+  signalDate: string,
+): Promise<{ ok: boolean; floor: string | null; reason: string | null }> {
+  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE) {
+    return {
+      ok: false,
+      floor: NEUTRAL_RELABEL_MIN_SIGNAL_DATE,
+      reason: `neutral_restore_date_below_released_floor:${signalDate}:floor=${NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
+    }
+  }
+  let floorState: { floor: string | null; receiptsTable: boolean }
+  try {
+    floorState = await loadReleasedDateFloorState(learningDb, DECISION_LOG_FLOOR_DATASET)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160)
+    return {
+      ok: false,
+      floor: null,
+      reason: `neutral_restore_released_floor_unavailable:${signalDate}:${detail || 'read_failed'}`,
+    }
+  }
+  if (!floorState.receiptsTable) {
+    return {
+      ok: false,
+      floor: null,
+      reason: `neutral_restore_released_floor_unavailable:${signalDate}:receipts_table_missing`,
+    }
+  }
+  if (!floorState.floor) {
+    return {
+      ok: false,
+      floor: null,
+      reason: `neutral_restore_released_floor_unavailable:${signalDate}:floor_marker_missing`,
+    }
+  }
+  if (decisionLogDateReleased(signalDate, floorState.floor)) {
+    return {
+      ok: false,
+      floor: floorState.floor,
+      reason: `neutral_restore_date_below_released_floor:${signalDate}:floor=${floorState.floor}`,
+    }
+  }
+  return { ok: true, floor: floorState.floor, reason: null }
+}
 
 /**
  * TW 01:00–07:00 learning D1 write-freeze window (SPEC §5.3 #3 / CR S5).
@@ -98,6 +265,7 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
   const deterministicPrefixes = [
     'neutral_relabel_invalid_signal_date:',
     'neutral_relabel_date_below_released_floor:',
+    'neutral_relabel_too_close_to_released_floor:',
     'neutral_relabel_canonical_run_missing:',
     'neutral_relabel_matrix_run_not_ready:',
     'neutral_relabel_unsupported_source_labeler:',
@@ -123,6 +291,18 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
     'neutral_restore_decision_count_mismatch:',
   ]
   if (deterministicPrefixes.some((prefix) => reason.startsWith(prefix))) return true
+  // Only missing receipts table / missing floor marker / invalid session count are non-retryable;
+  // transient D1 read/busy failures before any write remain retryable on UPDATE_QUEUE.
+  if (
+    (
+      reason.startsWith('neutral_relabel_released_floor_unavailable:')
+      || reason.startsWith('neutral_relabel_released_floor_buffer_unavailable:')
+      || reason.startsWith('neutral_restore_released_floor_unavailable:')
+    )
+    && /:(receipts_table_missing|floor_marker_missing|invalid_session_count)(?:$|:)/.test(reason)
+  ) {
+    return true
+  }
   if (
     (reason.startsWith('neutral_relabel_r2_source_read_failed:') || reason.startsWith('neutral_relabel_funnel_read_failed:'))
     && /checksum_mismatch|missing|invalid|mismatch/.test(reason)
@@ -1759,14 +1939,11 @@ export async function runStrategyNeutralRelabelForDate(
   const opsDb = databaseForDataDomain(env as Bindings, 'ops')
   const marketDb = databaseForDataDomain(env as Bindings, 'market')
 
-  // Enforce Wei 2026-12-14 AQ-1 scope (2026-10-30 onward) AND live released floor.
-  const releasedFloor = await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET)
-  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE || decisionLogDateReleased(signalDate, releasedFloor)) {
-    return abortedRelabelReport(
-      signalDate,
-      dryRun,
-      `neutral_relabel_date_below_released_floor:${signalDate}:floor=${releasedFloor ?? NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
-    )
+  // Enforce Wei 2026-12-14 AQ-1 scope (2026-10-30 onward), live released floor (fail-closed),
+  // AND Board #1036 5-trading-day safety margin before any R2 read or recomputation.
+  const entryFloorGuard = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, signalDate)
+  if (!entryFloorGuard.ok) {
+    return abortedRelabelReport(signalDate, dryRun, entryFloorGuard.reason)
   }
 
   const producerRunId = await loadCanonicalProducerRunId(opsDb, signalDate)
@@ -2293,6 +2470,30 @@ export async function runStrategyNeutralRelabelForDate(
 
   if (dryRun) return baseReport
 
+  // Board #1036: Re-read live released floor & 5-trading-day safety margin right at write time
+  // so a concurrent retention drain that advanced the floor during R2 streaming/recompute aborts
+  // cleanly before mutating matrix, references, decision_log, or rebuild_runs_v5.
+  const preWriteFloorGuard = await checkNeutralRelabelReleasedFloorGuard(learningDb, marketDb, signalDate)
+  if (!preWriteFloorGuard.ok) {
+    return abortedRelabelReport(signalDate, dryRun, preWriteFloorGuard.reason, {
+      producer_run_id: producerRunId,
+      raw_signal_source: rawSignalSource,
+      from_labeler_version: fromLabeler,
+      chunk_count: r2Stats.chunkCount,
+      r2_read_bytes: r2Stats.r2ReadBytes,
+      reference_symbols: references.length,
+      recomputed_cells: recomputedMatrix.length,
+      s0193_newly_evaluable: invariantAudit.s0193NewlyEvaluable,
+      s0193_new_hits: invariantAudit.s0193NewHits,
+      s0193_hit_changed_symbols: invariantAudit.s0193HitChangedSymbols.size,
+      other_strategy_diffs: invariantAudit.otherStrategyDiffs,
+      day_level_overlap_recomputed_strategies: invariantAudit.dayLevelOverlapRecomputedStrategies,
+      day_level_position_weight_recomputed_strategies: invariantAudit.dayLevelPositionWeightRecomputedStrategies,
+      estimated_write_rows: estimatedWrites,
+      selection_delta: selectionDelta,
+    })
+  }
+
   // Apply mode: atomic replacement of matrix + reference labeler + run header (updated_at + summary_*).
   const replaced = await replaceSelectionEvidenceV4ForRelabel(learningDb, {
     signalDate,
@@ -2555,13 +2756,9 @@ export async function runStrategyNeutralRestoreForDate(
 
   const learningDb = databaseForDataDomain(env as Bindings, 'learning')
   const opsDb = databaseForDataDomain(env as Bindings, 'ops')
-  const releasedFloor = await loadReleasedDateFloor(learningDb, DECISION_LOG_FLOOR_DATASET)
-  if (signalDate < NEUTRAL_RELABEL_MIN_SIGNAL_DATE || decisionLogDateReleased(signalDate, releasedFloor)) {
-    return abortedRestoreReport(
-      signalDate,
-      dryRun,
-      `neutral_restore_date_below_released_floor:${signalDate}:floor=${releasedFloor ?? NEUTRAL_RELABEL_MIN_SIGNAL_DATE}`,
-    )
+  const entryRestoreFloorGuard = await checkNeutralRestoreReleasedFloorGuard(learningDb, signalDate)
+  if (!entryRestoreFloorGuard.ok) {
+    return abortedRestoreReport(signalDate, dryRun, entryRestoreFloorGuard.reason)
   }
 
   const directPayload = options.restorePayload ?? null
@@ -2827,6 +3024,20 @@ export async function runStrategyNeutralRestoreForDate(
     decision_log_rows_to_restore: decisionLogRows.length,
   }
   if (dryRun) return baseReport
+
+  // Board #1036: Re-read live released floor right before mutating D1 in restore mode.
+  const preWriteRestoreFloorGuard = await checkNeutralRestoreReleasedFloorGuard(learningDb, signalDate)
+  if (!preWriteRestoreFloorGuard.ok) {
+    return abortedRestoreReport(signalDate, dryRun, preWriteRestoreFloorGuard.reason, {
+      producer_run_id: producerRunId,
+      from_labeler_version: clean(currentRun.labeler_version),
+      to_labeler_version: targetLabeler,
+      matrix_cells_to_restore: matrixRowCount,
+      s0193_evaluable_to_revert: s0193EvaluableToRevert,
+      s0193_hits_to_revert: s0193HitsToRevert,
+      decision_log_rows_to_restore: decisionLogRows.length,
+    })
+  }
 
   const challengerVersion = firstChallengerVersion ?? STRATEGY_AFFINITY_CHALLENGER_VERSION
   const replaced = await replaceSelectionEvidenceV4ForRelabel(learningDb, {
@@ -3150,4 +3361,11 @@ UPDATE learning.strategy_decision_log
    AND symbol = $10
    AND strategy_id = $11
    AND strategy_version = $12
+`.trim()
+
+export const STRATEGY_NEUTRAL_RELABEL_FLOOR_BUFFER_TRADING_DAYS_PG_SQL = `
+SELECT COUNT(*) AS trading_days
+  FROM market.market_trading_sessions
+ WHERE session_date >= $1
+   AND session_date < $2
 `.trim()

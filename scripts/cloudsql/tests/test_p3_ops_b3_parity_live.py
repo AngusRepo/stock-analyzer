@@ -184,10 +184,16 @@ COVERED_CASE_KEYS: frozenset[str] = frozenset(
         "ops:write:9f895a4612a909bf",
         "ops:write:8010437b648e73fd",
         "ops:read:c614bfc5b0b38672",
-        # 23. worker/src/lib/retentionHotWindowDrain.ts (6 PG keys -> 14 cases; ea8df28197d9b3b4 = design_change_required)
+        # 23. worker/src/lib/retentionHotWindowDrain.ts (12 PG keys -> 20 cases; ea8df28197d9b3b4 = design_change_required)
         "ops:read:8eee013912c503b9",
         "ops:read:fd83b11fbc16a506",
         "system_meta:read:706685f2288ccb2e",
+        "market:read:154813758cc2f1fd",
+        "ops:read:2ae4d50a7d30e515",
+        "learning:read:0cc96333b8a3081a",
+        "learning:read:904749beb9e147ad",
+        "learning:read:ca490b5fd78c5856",
+        "learning:read:1ed394984c570f59",
         "multi_domain:read:1d66b210df2bde02::stock_prices_k2",
         "multi_domain:read:1d66b210df2bde02::stock_prices_prod_k500_empty_bound",
         "multi_domain:read:1d66b210df2bde02::broker_execution_events",
@@ -1179,6 +1185,53 @@ class TestP3OpsB3ParityLive(unittest.TestCase):
             [("ctx-old-1", "2025-01-05", "2330", "h1", "art-ctx-1", "k/ctx1.json", "sha256:ctx1")],
         )
         self._run_parity("multi_domain:read:1d66b210df2bde02::strategy_candidate_contexts", domain="learning", params=("2026-06-01",))
+
+        # Card #1036: retentionHotWindowDrain rebuild-hold & manual-release parity reads
+        _seed_both(
+            self.scons["market"], self.pconn, "market", "market_trading_sessions",
+            ["session_date", "source", "sample_size"],
+            [("2026-11-09", "test", 100), ("2026-11-10", "test", 100), ("2026-11-11", "test", 100)],
+        )
+        self._run_parity("market:read:154813758cc2f1fd", domain="market", params=("2026-11-09", "2026-11-12"))
+        _seed_both(
+            self.scons["ops"], self.pconn, "ops", "run_artifacts",
+            ["artifact_id", "domain", "business_date", "producer_run_id", "retention_class", "schema_version", "r2_key", "byte_size", "row_count", "checksum", "status", "metadata_json", "created_at"],
+            [(
+                "art-hold-rel-1",
+                "retention_rebuild_hold_manual_release",
+                "2026-11-09",
+                "m1c-manual-release:2026-11-09",
+                "incident_pinned",
+                "retention-rebuild-hold-manual-release-v1",
+                "r2/hold-rel-1.json",
+                128,
+                1,
+                "sha256:" + "a" * 64,
+                "ready",
+                '{"actor":"m1c","signal_date":"2026-11-09"}',
+                "2026-12-29 10:00:00",
+            )],
+        )
+        self._run_parity(
+            "ops:read:2ae4d50a7d30e515",
+            domain="ops",
+            params=("retention_rebuild_hold_manual_release", "retention-rebuild-hold-manual-release-v1"),
+            ordered=True,
+        )
+        _seed_both(
+            self.scons["learning"], self.pconn, "learning", "strategy_evidence_rebuild_runs_v5",
+            ["signal_date", "status", "updated_at"],
+            [("2026-11-09", "failed", "2026-11-09 14:00:00"), ("2026-11-10", "success", "2026-11-10 14:00:00")],
+        )
+        _seed_both(
+            self.scons["learning"], self.pconn, "learning", "strategy_decision_log",
+            ["decision_id", "date", "symbol", "strategy_id", "strategy_version", "strategy_status", "alpha_bucket", "reason_code"],
+            [("dec-hold-1", "2026-11-09", "2330", "s1", "v1", "active", "core", "ok"), ("dec-hold-2", "2026-11-11", "2330", "s1", "v1", "active", "core", "ok")],
+        )
+        self._run_parity("learning:read:0cc96333b8a3081a", domain="learning", params=("2026-11-09",))
+        self._run_parity("learning:read:904749beb9e147ad", domain="learning", params=("2026-11-11",))
+        self._run_parity("learning:read:ca490b5fd78c5856", domain="learning", params=("2026-11-09", "2026-11-12"), ordered=True)
+        self._run_parity("learning:read:1ed394984c570f59", domain="learning", params=("2026-11-09", "2026-11-12"))
 
         # Paper pending_buy_runs, pending_buy_items (archived display IN 1/2/3 + retention cutoff overlay), exit_shadow_log
         _seed_both(

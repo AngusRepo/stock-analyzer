@@ -206,3 +206,94 @@ test('daily-plan owner publish ends without debate and absorbs in-flight debate 
  assert.equal(absorbed.receipt.advisory_debate,'retired')
  assert.equal(absorbed.receipt.plan_id,newId)
 })
+
+test('Card #1022: premarket_v3:setup probes GET /health only and calls neither /warmup nor any Modal function', async () => {
+ const originalFetch = globalThis.fetch
+ const calls: Array<{ url: string; method: string }> = []
+ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = String(input)
+  const method = String(init?.method ?? 'GET').toUpperCase()
+  calls.push({ url, method })
+  assert(!url.includes('/warmup'), `premarket_v3:setup must never call /warmup: ${url}`)
+  assert(!url.toLowerCase().includes('modal'), `premarket_v3:setup must never call Modal: ${url}`)
+  if (url === 'https://controller.example/health') {
+   return new Response(JSON.stringify({
+    status: 'ok',
+    pipelineJobConfigured: true,
+    verifyJobConfigured: true,
+    callbackConfigured: true,
+   }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } })
+ }) as typeof fetch
+ try {
+  let settled = 0
+  let corporate = 0
+  const env = {
+   PAPER_DAILY_PLAN_OWNER: 'premarket_once_v1',
+   ML_CONTROLLER_URL: 'https://controller.example',
+   ML_CONTROLLER_SECRET: 'secret',
+   KV: { delete: async () => {}, put: async () => {}, get: async () => null },
+  } as any
+  const work = premarketWork(env, date, {
+   ensurePaperCorporateSource: async () => { corporate++ },
+   settle: async () => { settled++ },
+  })
+  const result = await work('setup', { context_hash: 'frozen', signal_date: '2026-09-30' } as PremarketPayload, guard)
+  assert.equal(result.next, 'allocate')
+  assert.deepEqual(result.followups, ['market-health'])
+  assert.equal(corporate, 1)
+  assert.equal(settled, 1)
+  assert.ok(calls.some((c) => c.url === 'https://controller.example/health' && c.method === 'GET'))
+  assert.ok(calls.every((c) => !c.url.includes('/warmup') && !c.url.toLowerCase().includes('modal')))
+  assert.match(String(result.receipt.warmup), /ML-Controller:ok health=ok/)
+ } finally {
+  globalThis.fetch = originalFetch
+ }
+})
+
+test('Card #1022: /health failure during premarket_v3:setup is visibly recorded without blocking premarket flow', async () => {
+ const originalFetch = globalThis.fetch
+ const originalWarn = console.warn
+ const warnings: string[] = []
+ console.warn = (...args: unknown[]) => { warnings.push(args.join(' ')) }
+ try {
+  for (const mode of ['http_503', 'network_error'] as const) {
+   globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    assert(!url.includes('/warmup'), `premarket_v3:setup must never call /warmup: ${url}`)
+    assert(!url.toLowerCase().includes('modal'), `premarket_v3:setup must never call Modal: ${url}`)
+    if (url === 'https://controller.example/health') {
+     if (mode === 'http_503') return new Response('booting', { status: 503 })
+     throw new Error('connect_timeout')
+    }
+    return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } })
+   }) as typeof fetch
+
+   let settled = 0
+   let corporate = 0
+   const env = {
+    PAPER_DAILY_PLAN_OWNER: 'premarket_once_v1',
+    ML_CONTROLLER_URL: 'https://controller.example',
+    KV: { delete: async () => {}, put: async () => {}, get: async () => null },
+   } as any
+   const work = premarketWork(env, date, {
+    ensurePaperCorporateSource: async () => { corporate++ },
+    settle: async () => { settled++ },
+   })
+   const result = await work('setup', { context_hash: 'frozen', signal_date: '2026-09-30' } as PremarketPayload, guard)
+   assert.equal(result.next, 'allocate', `${mode} must not block transition to allocate`)
+   assert.deepEqual(result.followups, ['market-health'])
+   assert.equal(corporate, 1)
+   assert.equal(settled, 1)
+   const warmupReceipt = String(result.receipt.warmup)
+   assert.match(warmupReceipt, /^ERROR: control-plane drift\b/)
+   assert(!warmupReceipt.includes('ML-Controller:ok'), `${mode} must never report ML-Controller:ok`)
+   assert.match(warmupReceipt, mode === 'http_503' ? /ML-Controller:fail\(503\)/ : /ML-Controller:error\(connect_timeout\)/)
+  }
+  assert.equal(warnings.filter((w) => w.includes('setup health probe failed (non-blocking)')).length, 2)
+ } finally {
+  globalThis.fetch = originalFetch
+  console.warn = originalWarn
+ }
+})

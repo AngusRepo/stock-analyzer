@@ -19,7 +19,12 @@ test('drawdown always carries the minus sign', () => {
 
 test('BacktestCard uses the shared helpers instead of `?? 0` threshold checks', () => {
   const page = fs.readFileSync('src/pages/BotDashboard.tsx', 'utf8')
-  const card = page.slice(page.indexOf('function BacktestCard'), page.indexOf('function AdaptiveParamsCard'))
+  const start = page.indexOf('function BacktestCard')
+  const end = page.indexOf('export default function BotDashboard')
+  assert.ok(start >= 0 && end > start, 'BotDashboard must define BacktestCard before BotDashboard')
+  const card = page.slice(start, end)
   assert.ok(!/\?\? 0\) >/.test(card), 'a null metric must not be compared as 0 (shows a false fail)')
   assert.ok(card.includes('thresholdTone(') && card.includes('formatDrawdownPct('))
+  assert.ok(!page.includes('AdaptiveParamsCard') && !page.includes('調整參數') && !page.includes('30 日準確率') && !page.includes('recent_accuracy_30d'),
+    'Card #233 Part A: BotDashboard must not render frozen AdaptiveParamsCard or 30d accuracy')
 })

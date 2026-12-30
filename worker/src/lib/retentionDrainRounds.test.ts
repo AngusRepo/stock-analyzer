@@ -98,3 +98,26 @@ test('NEW-D08: configured caps lift the round and budget ceilings; unset caps ke
     assert.equal(result.attempts.length, Math.min(100, expected / 1_000), String([budgetMs, budgetCapMs]))
   }
 })
+
+test('Board #1036: continue_rounds_despite_error keeps draining earlier backlog at normal cap while preserving error status', async () => {
+  const deletes = [250, 250, 100, 0]
+  const result = await runRetentionDrainRounds({
+    policyIds: ['learning_lineage_v1'],
+    dryRun: false,
+    maxRounds: 10,
+    run: async id => {
+      const deleted = deletes.shift() ?? 0
+      return pass(id, {
+        status: 'error',
+        backlog_remaining: true,
+        deleted_rows: deleted,
+        continue_rounds_despite_error: deleted > 0 && deletes.length > 1,
+      })
+    },
+  })
+  assert.equal(result.attempts.length, 3)
+  assert.equal(result.attempts.reduce((sum, r) => sum + r.deleted_rows, 0), 600)
+  assert.equal(result.latest[0].status, 'error')
+  assert.equal(result.stopReason, 'blocked_or_no_progress')
+  assert.deepEqual(result.pendingPolicyIds, ['learning_lineage_v1'])
+})

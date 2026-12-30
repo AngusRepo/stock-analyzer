@@ -176,14 +176,23 @@ def read_snapshot(query: Query, snapshot_id: str) -> dict[str, Any]:
     scope = _read_scope.get()
     if scope is not None and scope['snapshot_id'] == snapshot_id and scope['saved'] is not None:
         return scope['saved']
+    from services.l4_opb_replay_timing import current_day_timing
+    import time as _time
+    timing = current_day_timing()
+    t_manifest = _time.perf_counter() if timing is not None else 0.0
     rows = query('SELECT * FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?', [snapshot_id])
+    if timing is not None:
+        timing.read_snapshot_d1_s += _time.perf_counter() - t_manifest
     if len(rows) != 1:
         raise RuntimeError('paired_nav_manifest_missing')
     manifest = rows[0]
     from services.paired_nav_cold import load
     payload = load(query, manifest)
     if payload is None:
+        t_hot = _time.perf_counter() if timing is not None else 0.0
         payload = _hot_payload(query, manifest)
+        if timing is not None:
+            timing.read_snapshot_d1_s += _time.perf_counter() - t_hot
     if (payload['signal_date'] != manifest['signal_date']
             or payload['source_run_id'] != manifest['source_run_id']
             or payload['snapshot_kind'] != manifest['snapshot_kind']):

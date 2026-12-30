@@ -1,4 +1,3 @@
-import { publishedAlphaModelOrder } from './alphaModelRoster'
 import { getAdaptiveParams, setAdaptiveParams } from './adaptiveConfig'
 import { summarizeSellOrderLosses } from './paperOrderAccounting'
 import {
@@ -192,43 +191,6 @@ async function queryAdaptiveInputs(env: AdaptiveEngineEnv, asOfDate: string) {
   const riskRow = await readMarketRiskOnOrBefore(databaseForDataDomain(env, 'core'), asOfDate)
   if (!riskRow) throw new Error('adaptive_market_risk_missing:' + asOfDate)
 
-  const activeModels = await publishedAlphaModelOrder(databaseForDataDomain(env, 'learning'))
-  const active8Placeholders = activeModels.map(() => '?').join(', ')
-  const accGlobal = await databaseForDataDomain(env, 'learning').prepare(`
-    SELECT CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS avg_acc,
-           SUM(total_count) AS sample_count,
-           COUNT(DISTINCT model_name) AS model_count
-    FROM model_accuracy
-    WHERE period='30d' AND total_count >= 3
-      AND model_name IN (${active8Placeholders})
-  `).bind(...activeModels).first<{ avg_acc: number | null; sample_count: number | null; model_count: number | null }>()
-
-  const { results: rows30d } = await databaseForDataDomain(env, 'learning').prepare(`
-    SELECT model_name,
-           SUM(total_count) AS total_count,
-           CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS accuracy,
-           CASE WHEN SUM(total_count) > 0 AND SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0
-                THEN SUM(COALESCE(profit_factor, 0) * total_count) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)
-                ELSE NULL END AS profit_factor
-    FROM model_accuracy
-    WHERE period='30d'
-      AND model_name IN (${active8Placeholders})
-    GROUP BY model_name
-  `).bind(...activeModels).all<any>().catch(() => ({ results: [] as any[] }))
-
-  const { results: rows90d } = await databaseForDataDomain(env, 'learning').prepare(`
-    SELECT model_name,
-           SUM(total_count) AS total_count,
-           CAST(SUM(correct_count) AS REAL) / NULLIF(SUM(total_count), 0) AS accuracy,
-           CASE WHEN SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0
-                THEN SUM(COALESCE(profit_factor, 0) * total_count) / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)
-                ELSE NULL END AS profit_factor
-    FROM model_accuracy
-    WHERE period='90d'
-      AND model_name IN (${active8Placeholders})
-    GROUP BY model_name
-  `).bind(...activeModels).all<any>().catch(() => ({ results: [] as any[] }))
-
   const fiveDaysAgo = new Date(Date.now() + 8 * 3600_000 - 5 * 86_400_000).toISOString().slice(0, 10)
   const { results: recentSellRows } = await paperDomainDatabase(env).prepare(`
     SELECT price, shares, commission, tax, note
@@ -243,12 +205,6 @@ async function queryAdaptiveInputs(env: AdaptiveEngineEnv, asOfDate: string) {
     regimeSource: regimeState.source,
     riskScore: riskRow?.risk_score ?? 50,
     riskLevel: riskRow?.risk_level ?? 'medium',
-    activeModels,
-    accuracy30d: accGlobal?.avg_acc ?? 0.6,
-    active8Samples30d: accGlobal?.sample_count ?? 0,
-    active8ModelCount30d: accGlobal?.model_count ?? 0,
-    rows30d: rows30d ?? [],
-    rows90d: rows90d ?? [],
     losses5d: recentOrders.losses,
     total5d: recentOrders.total,
   }
@@ -343,15 +299,6 @@ export async function runAdaptiveUpdate(env: AdaptiveEngineEnv, options: { refre
         regime_as_of_date: inputs.regimeAsOfDate,
         regime_source: inputs.regimeSource,
       },
-      accuracy: {
-        global_30d: inputs.accuracy30d,
-        active_9_quality_30d: inputs.accuracy30d,
-        alpha_model_order: inputs.activeModels,
-        active_9_samples_30d: inputs.active8Samples30d,
-        active_9_model_count_30d: inputs.active8ModelCount30d,
-        rows_30d: inputs.rows30d,
-        rows_90d: inputs.rows90d,
-      },
       trading: { losses_5d: inputs.losses5d, total_5d: inputs.total5d },
       adaptive_config: {
         L2_formula: tradingConfig.L2_formula,
@@ -419,71 +366,6 @@ SELECT date, risk_score, risk_level
  ORDER BY date DESC
  LIMIT 1
 `.trim()
-
-export function buildAdaptiveGlobalAccuracy30dPgSql(modelCount: number): string {
-  if (!Number.isInteger(modelCount) || modelCount < 1) {
-    throw new Error('adaptive_engine_model_count_invalid')
-  }
-  const placeholders = Array.from({ length: modelCount }, (_, i) => `$${i + 1}`).join(', ')
-  return `
-SELECT SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS avg_acc,
-       SUM(total_count)::bigint AS sample_count,
-       COUNT(DISTINCT model_name)::bigint AS model_count
-  FROM learning.model_accuracy
- WHERE period = '30d'
-   AND total_count >= 3
-   AND model_name IN (${placeholders})
-`.trim()
-}
-
-export function buildAdaptiveModelAccuracy30dPgSql(modelCount: number): string {
-  if (!Number.isInteger(modelCount) || modelCount < 1) {
-    throw new Error('adaptive_engine_model_count_invalid')
-  }
-  const placeholders = Array.from({ length: modelCount }, (_, i) => `$${i + 1}`).join(', ')
-  return `
-SELECT model_name,
-       SUM(total_count)::bigint AS total_count,
-       SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS accuracy,
-       CASE
-         WHEN SUM(total_count) > 0
-          AND SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0
-         THEN (
-           SUM(COALESCE(profit_factor, 0.0::double precision) * total_count::double precision)
-           / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)::double precision
-         )::double precision
-         ELSE NULL
-       END AS profit_factor
-  FROM learning.model_accuracy
- WHERE period = '30d'
-   AND model_name IN (${placeholders})
- GROUP BY model_name
-`.trim()
-}
-
-export function buildAdaptiveModelAccuracy90dPgSql(modelCount: number): string {
-  if (!Number.isInteger(modelCount) || modelCount < 1) {
-    throw new Error('adaptive_engine_model_count_invalid')
-  }
-  const placeholders = Array.from({ length: modelCount }, (_, i) => `$${i + 1}`).join(', ')
-  return `
-SELECT model_name,
-       SUM(total_count)::bigint AS total_count,
-       SUM(correct_count)::double precision / NULLIF(SUM(total_count), 0)::double precision AS accuracy,
-       CASE
-         WHEN SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END) > 0
-         THEN (
-           SUM(COALESCE(profit_factor, 0.0::double precision) * total_count::double precision)
-           / SUM(CASE WHEN profit_factor IS NOT NULL THEN total_count ELSE 0 END)::double precision
-         )::double precision
-         ELSE NULL
-       END AS profit_factor
-  FROM learning.model_accuracy
- WHERE period = '90d'
-   AND model_name IN (${placeholders})
- GROUP BY model_name
-`.trim()
-}
 
 export const ADAPTIVE_RECENT_SELL_ORDERS_PG_SQL = `
 SELECT price, shares, commission, tax, note

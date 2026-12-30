@@ -90,10 +90,12 @@ async function executionParityClock(
 }
 
 function unavailable(mechanism: EvidenceClock['mechanism'], label: string, governance: EvidenceClock['governance'], error: unknown): EvidenceClock {
+  const reason = error instanceof Error ? error.message : String(error)
   return {
     mechanism, label, governance, auto_promote: false, status: 'owner_read_unavailable', latest_evidence_date: null,
-    sample_count: 0, distinct_dates: 0, supported_regimes: [], coverage: null, incumbent_delta: null, confidence_bound: null,
-    blockers: [`owner_read_failed:${error instanceof Error ? error.message : String(error)}`], artifact_or_packet_checksum: null, details: {},
+    sample_count: null, distinct_dates: null, supported_regimes: [], coverage: null, incumbent_delta: null, confidence_bound: null,
+    blockers: [`owner_read_failed:${reason}`], artifact_or_packet_checksum: null,
+    details: { unavailable: true, display_status: '讀不到', unavailable_reason: reason },
   }
 }
 

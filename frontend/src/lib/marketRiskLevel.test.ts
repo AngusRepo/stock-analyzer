@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { MARKET_RISK_LEVEL_STYLE, marketRiskLevelLabel, marketRiskLevelStyle, marketRiskShield, normalizeMarketRiskLevel, tradingMarketRisk } from './marketRiskLevel'
 
@@ -51,14 +51,12 @@ test('pages show the API level without frontend score cuts or fabricated fallbac
   const bot = read('../pages/BotDashboard.tsx')
   const portfolioRisk = read('../components/PortfolioRiskPanel.tsx')
   const home = read('../pages/MarketHomePage.tsx')
-  const trades = read('../components/TradePerformancePanel.tsx')
   assert.ok(portfolioRisk.includes('tradingMarketRisk(risk)'))
   assert.ok(!/riskScore\s*>\s*(70|40)/.test(bot), 'BotDashboard must not cut scores into levels')
   assert.ok(!/riskScore\s*>\s*(70|40)/.test(portfolioRisk), 'PortfolioRiskPanel must not cut scores into levels')
   assert.ok(!bot.includes("?? 'medium'") && !bot.includes('riskScore ?? 50') && !bot.includes('market_risk_score ?? 50'))
   assert.ok(!home.includes("raw.includes('red')"), 'MarketHomePage must not map market risk levels itself')
   assert.ok(portfolioRisk.includes('marketApi.riskRuntime'), 'the trading level comes from the admin-only runtime route')
-  assert.ok(trades.includes('marketRiskLevelStyle(h.market_risk_level)'))
 })
 
 test('shield icon: unknown or awaiting is neutral, never the safe check', () => {
@@ -107,9 +105,6 @@ test('marketRiskLevelLabel returns "-" for missing or unrecognized values', () =
   }
 })
 
-test('TradePerformancePanel formats market_risk_level with marketRiskLevelLabel instead of raw string', () => {
-  const trades = read('../components/TradePerformancePanel.tsx')
-  assert.ok(!trades.includes("{h.market_risk_level ?? '-'}"), 'must not render raw market_risk_level string')
-  assert.ok(trades.includes('marketRiskLevelLabel(h.market_risk_level)'))
-  assert.ok(trades.includes('marketRiskLevelStyle(h.market_risk_level).color'))
+test('TradePerformancePanel is retired and removed (Card #233 Part A)', () => {
+  assert.equal(existsSync(new URL('../components/TradePerformancePanel.tsx', import.meta.url)), false)
 })

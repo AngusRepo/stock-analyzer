@@ -69,6 +69,8 @@ DB_ROUTING_KV_FALLBACK_ENV = "DB_ROUTING_KV_FALLBACK"
 DB_ROUTING_KV_FALLBACK_REF = "kv_fallback"
 DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_SECONDS = 1800.0
 _KV_FALLBACK_DISCORD_TIMEOUT_SECONDS = 3.0
+# A failed send is tried again after one minute, not after the full 30-minute window.
+_KV_FALLBACK_ALERT_RETRY_SECONDS = 60.0
 MAX_POOL_CONNECTIONS = 4
 MAX_SAFE_BIGINT = (1 << 53) - 1  # 9007199254740991
 MIN_SAFE_BIGINT = -MAX_SAFE_BIGINT
@@ -1097,9 +1099,15 @@ def _emit_kv_fallback_alert_and_log(
     summary = ", ".join(f"{d.domain}={d.raw_mode}" for d in decisions)
     message = (
         f"[DB Routing KV Fallback] entry={entry_name} KV 讀取失敗，"
-        f"啟用 DB_ROUTING_KV_FALLBACK（{summary}）。賣出照跑；新買單照現有規則停。"
+        f"啟用 DB_ROUTING_KV_FALLBACK（{summary}）連資料庫。"
+        "這只處理資料庫連線：交易設定（trading:config）也讀不到時賣出仍會停，請盡快恢復 KV。"
     )
-    _post_kv_fallback_discord_alert(webhook_url, message)
+    if not _post_kv_fallback_discord_alert(webhook_url, message):
+        with _STRICT_LOCK:
+            if _LAST_KV_FALLBACK_ALERT_AT == now:
+                _LAST_KV_FALLBACK_ALERT_AT = (
+                    now - DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_SECONDS + _KV_FALLBACK_ALERT_RETRY_SECONDS
+                )
 
 
 def parse_db_routing_strict_raw(raw: str | None) -> bool:
@@ -1205,12 +1213,12 @@ def _cached_http_kv_reader() -> Callable[[str], str | None]:
 
 
 def _is_strict_enabled() -> bool:
+    env_strict = parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
     with _STRICT_LOCK:
         if _STRICT_OVERRIDE is not None:
             return _STRICT_OVERRIDE
-        if _CACHED_STRICT_MODE is not None:
-            return _CACHED_STRICT_MODE
-    return parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
+        cached = _CACHED_STRICT_MODE
+    return bool(env_strict or cached)
 
 
 def _record_scope_missing(entry: str, domain: str) -> None:
@@ -1259,6 +1267,9 @@ def freeze_controller_db_routing(
     if reader is None and _kv_env_configured():
         reader = _default_reader
 
+    # Card #1030 SA (12/30 23:58): strict mode is ON if EITHER env DB_ROUTING_STRICT
+    # OR KV db:routing:strict is ON (KV never weakens an enabled env strict flag).
+    env_strict = parse_db_routing_strict_raw(os.environ.get("DB_ROUTING_STRICT"))
     strict = False
     with _STRICT_LOCK:
         override = _STRICT_OVERRIDE
@@ -1266,13 +1277,14 @@ def freeze_controller_db_routing(
         strict = override
     elif reader is not None:
         try:
-            strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
+            kv_strict = parse_db_routing_strict_raw(_read_with_retry(reader, DB_ROUTING_STRICT_KV_KEY))
             with _STRICT_LOCK:
-                _CACHED_STRICT_MODE = strict
+                _CACHED_STRICT_MODE = kv_strict
+            strict = env_strict or kv_strict
         except Exception:
-            strict = _is_strict_enabled()
+            strict = env_strict or _is_strict_enabled()
     else:
-        strict = _is_strict_enabled()
+        strict = env_strict or _is_strict_enabled()
 
     decisions: dict[str, DomainRoutingDecision] = {}
     fallback_used_decisions: list[DomainRoutingDecision] = []

@@ -321,7 +321,25 @@ export async function submitSignedLiveExecutionPacket(
     if (admission !== null) {
       return { status: 'blocked', reason: 'paper_strategy_cannot_submit_live', live_submit_enabled: false }
     }
-  } catch {
+  } catch (err) {
+    // Card #1030 SA #2: Never fail silently when KV live-admission control key is unreadable.
+    const errName = err instanceof Error ? err.name : 'Error'
+    console.error(`[liveExecutionGatewayClient] live_execution_strategy_scope_unverified err=${errName}`)
+    const webhookUrl = String((env as unknown as Record<string, unknown>).DISCORD_WEBHOOK_URL ?? '').trim()
+    if (webhookUrl) {
+      try {
+        await fetchFn(webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            content: `[Live Execution Alert] KV 控制設定讀取失敗（live_execution_strategy_scope_unverified, err=${errName}），實盤下單已停（fail-closed）。`,
+          }),
+          signal: AbortSignal.timeout(3_000),
+        })
+      } catch {
+        // best-effort alert only; fail-closed block below still applies
+      }
+    }
     return { status: 'blocked', reason: 'live_execution_strategy_scope_unverified', live_submit_enabled: false }
   }
   const controllerUrl = env.ML_CONTROLLER_URL?.trim().replace(/\/$/, '')

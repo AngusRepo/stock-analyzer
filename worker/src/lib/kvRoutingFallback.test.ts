@@ -29,7 +29,16 @@ import {
   validateWranglerDbRoutingTomlText,
 } from '../../../scripts/worker_deploy_preflight.mjs'
 
-const LIVE_PG_DSN = process.env.PG988_TEST_DSN || process.env.CLOUDSQL_TEST_PG_DSN || ''
+import { mock } from 'node:test'
+import { pollIntradayStopLoss, runEODExit } from './paperExitTasks'
+import { submitSignedLiveExecutionPacket } from './liveExecutionGatewayClient'
+import { buildChampionTradingConfig } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
+import { withR33LossGuard } from './r33LossGuard.testSupport'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
+import { fixtureProvenance, fixtureQuality } from './riskProtocol.testSupport'
+
+const LIVE_PG_DSN = process.env.PG16_TEST_URL || process.env.PG988_TEST_DSN || process.env.CLOUDSQL_TEST_PG_DSN || ''
 const FAKE_DSN = ['postgres://u', 'p@127.0.0.1:5432/db'].join(':')
 
 const VALID_FALLBACK_OBJ = {
@@ -214,7 +223,7 @@ test('Card #1030 #2: KV readable ALWAYS wins over DB_ROUTING_KV_FALLBACK, and re
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input).includes('discord.invalid')) {
       discordPosts.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
-      return new Response('ok', { status: 204 })
+      return new Response(null, { status: 204 })
     }
     return origFetch(input, init)
   }) as typeof fetch
@@ -341,6 +350,51 @@ test('Card #1030 #1/#5/#8: unset DB_ROUTING_KV_FALLBACK keeps exact existing beh
   resetDbRoutingScopeMissingCounts()
 })
 
+test('KV back up wins at once: a fallback decision is never kept in the 30s cache', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let paperDown = true
+  const kv = {
+    async get(key: string) {
+      if (key === 'db:routing:v1:paper' && paperDown) throw new Error('kv_503')
+      return key === DB_ROUTING_STRICT_KV_KEY ? 'true' : JSON.stringify({ mode: 'd1_only' })
+    },
+  } as unknown as KVNamespace
+  const env = makeEnv(kv, { reads: 0, writes: 0 }, {
+    DB_ROUTING_STRICT: 'true', DB_ROUTING_KV_FALLBACK: VALID_FALLBACK_JSON, HYPERDRIVE: { connectionString: FAKE_DSN },
+  })
+  const paperIsPg = () => runWithDbRouting(env, 'fetch', async () => databaseForDataDomain(env, 'paper') instanceof PgD1Adapter)
+  assert.equal(await paperIsPg(), true)
+  paperDown = false
+  assert.equal(await paperIsPg(), false)
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('a failed Discord send never throws and is retried after one minute', async () => {
+  resetDbRoutingScopeMissingCounts()
+  let nowMs = 1_000_000
+  setDbRoutingClockForTesting(() => nowMs)
+  const origFetch = globalThis.fetch
+  let attempts = 0
+  globalThis.fetch = (async () => { attempts += 1; throw new Error('discord_down') }) as typeof fetch
+  try {
+    const env = makeEnv(makeToggleKv({}, () => true), { reads: 0, writes: 0 }, {
+      DB_ROUTING_STRICT: 'true', DB_ROUTING_KV_FALLBACK: VALID_FALLBACK_JSON,
+      HYPERDRIVE: { connectionString: FAKE_DSN }, DISCORD_WEBHOOK_URL: 'https://discord.invalid/x',
+    })
+    const run = () => runWithDbRouting(env, 'fetch', async () => 'ran')
+    assert.equal(await run(), 'ran')
+    nowMs += 30_000
+    await run()
+    assert.equal(attempts, 1)
+    nowMs += 31_000
+    await run()
+    assert.equal(attempts, 2)
+  } finally {
+    globalThis.fetch = origFetch
+    resetDbRoutingScopeMissingCounts()
+  }
+})
+
 if (LIVE_PG_DSN) {
   let setupClient: { query: (sql: string) => Promise<unknown>; end: () => Promise<void> } | null = null
 
@@ -420,7 +474,7 @@ if (LIVE_PG_DSN) {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input) === 'https://discord.invalid/kv-fallback-live') {
         discordPosts.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
-        return new Response('ok', { status: 204 })
+        return new Response(null, { status: 204 })
       }
       return origFetch(input, init)
     }) as typeof fetch
@@ -560,4 +614,528 @@ if (LIVE_PG_DSN) {
       resetDbRoutingScopeMissingCounts()
     }
   })
+
+  test('LIVE PG16 Card #1030 CR r1 #3: real pollIntradayStopLoss and runEODExit execute sells into PG16 with 0 D1 reads/writes and 0 buys when ONLY db:routing:* is unreadable', async () => {
+    resetDbRoutingScopeMissingCounts()
+    registerPgSqlRegistry(null) // use real generated pgSqlRegistry.ts!
+
+    const pgMod = await import('pg')
+    const admin = new pgMod.Client({ connectionString: LIVE_PG_DSN })
+    await admin.connect()
+    const svCompatSql = readFileSync(
+      new URL('../../../scripts/cloudsql/pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql', import.meta.url),
+      'utf8',
+    )
+    const origFetch = globalThis.fetch
+    const origWarn = console.warn
+    try {
+      await admin.query(`
+        CREATE SCHEMA IF NOT EXISTS sv_compat;
+        DROP SCHEMA IF EXISTS core CASCADE;
+        DROP SCHEMA IF EXISTS market CASCADE;
+        DROP SCHEMA IF EXISTS paper CASCADE;
+        DROP SCHEMA IF EXISTS ops CASCADE;
+        DROP SCHEMA IF EXISTS execution CASCADE;
+        DROP SCHEMA IF EXISTS learning CASCADE;
+        CREATE SCHEMA core;
+        CREATE SCHEMA market;
+        CREATE SCHEMA paper;
+        CREATE SCHEMA ops;
+        CREATE SCHEMA execution;
+        CREATE SCHEMA learning;
+      `)
+      await admin.query(svCompatSql)
+      await admin.query(`
+        CREATE OR REPLACE FUNCTION sv_compat.typeof(v double precision) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+          SELECT CASE WHEN v IS NULL THEN 'null' ELSE 'real' END
+        $$;
+        CREATE OR REPLACE FUNCTION sv_compat.typeof(v bigint) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+          SELECT CASE WHEN v IS NULL THEN 'null' ELSE 'integer' END
+        $$;
+        CREATE OR REPLACE FUNCTION sv_compat.typeof(v text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+          SELECT CASE WHEN v IS NULL THEN 'null' ELSE 'text' END
+        $$;
+        CREATE TABLE learning.active8_ensemble_pointer_v1 (
+          slot TEXT PRIMARY KEY, signal_date TEXT, artifact_id TEXT, updated_at TEXT
+        );
+        CREATE TABLE core.stocks (
+          id BIGINT PRIMARY KEY, symbol TEXT NOT NULL UNIQUE, name TEXT, market TEXT, listing_market TEXT,
+          sector TEXT, in_current_watchlist BIGINT DEFAULT 1, is_active BIGINT DEFAULT 1
+        );
+        CREATE TABLE core.market_risk (
+          date TEXT PRIMARY KEY, risk_score DOUBLE PRECISION, risk_level TEXT, vix DOUBLE PRECISION,
+          twii_close DOUBLE PRECISION, twii_vol20 DOUBLE PRECISION, twii_bias DOUBLE PRECISION,
+          foreign_consecutive_sell BIGINT, foreign_net_5d DOUBLE PRECISION, margin_ratio DOUBLE PRECISION,
+          adl_trend TEXT, bull_alignment_pct DOUBLE PRECISION, calculated_at TEXT
+        );
+        CREATE TABLE core.market_risk_quality_v1 (
+          date TEXT PRIMARY KEY, schema_version TEXT, status TEXT, known_score DOUBLE PRECISION,
+          upper_score DOUBLE PRECISION, json TEXT, checksum TEXT, updated_at TEXT
+        );
+        CREATE TABLE core.recommendations (
+          id BIGSERIAL PRIMARY KEY, stock_id BIGINT, symbol TEXT, date TEXT, signal TEXT, score DOUBLE PRECISION,
+          reason TEXT, created_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+        );
+        CREATE TABLE core.daily_recommendations (
+          date TEXT NOT NULL, symbol TEXT NOT NULL, signal TEXT NOT NULL, confidence DOUBLE PRECISION NOT NULL,
+          PRIMARY KEY (date, symbol)
+        );
+        CREATE TABLE market.technical_indicators (
+          stock_id BIGINT, date TEXT, atr14 DOUBLE PRECISION, PRIMARY KEY (stock_id, date)
+        );
+        CREATE TABLE market.screener_momentum_snapshots (
+          date TEXT, pool_definition TEXT, zone TEXT, percentile_rank DOUBLE PRECISION
+        );
+        CREATE TABLE market.stock_prices (
+          stock_id BIGINT, date TEXT, open DOUBLE PRECISION, high DOUBLE PRECISION, low DOUBLE PRECISION,
+          close DOUBLE PRECISION, avg_price DOUBLE PRECISION, volume BIGINT, PRIMARY KEY (stock_id, date)
+        );
+        CREATE TABLE market.trading_restrictions (
+          symbol TEXT, restriction_type TEXT, market TEXT, active BIGINT DEFAULT 1, start_date TEXT, end_date TEXT,
+          source TEXT, reason TEXT, observed_at TEXT, updated_at TEXT, PRIMARY KEY (symbol, restriction_type, start_date)
+        );
+        CREATE TABLE ops.pipeline_stage_runs (
+          business_date TEXT, stage TEXT, canonical_run_id TEXT, status TEXT, last_error TEXT
+        );
+        CREATE TABLE execution.risk_audit_log (
+          id BIGSERIAL PRIMARY KEY, created_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          account_id BIGINT, symbol TEXT, side TEXT, action TEXT, decision TEXT, rule TEXT, reason TEXT,
+          detail_json TEXT, trade_date TEXT, severity TEXT, category TEXT
+        );
+        CREATE TABLE paper.paper_accounts (
+          id BIGINT PRIMARY KEY, cash DOUBLE PRECISION NOT NULL, initial_cash DOUBLE PRECISION NOT NULL,
+          updated_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+        );
+        CREATE TABLE paper.paper_positions (
+          account_id BIGINT NOT NULL, symbol TEXT NOT NULL, name TEXT, shares BIGINT NOT NULL,
+          avg_cost DOUBLE PRECISION NOT NULL, entry_price DOUBLE PRECISION, entry_date TEXT,
+          initial_stop DOUBLE PRECISION, trailing_stop DOUBLE PRECISION, highest_since_entry DOUBLE PRECISION,
+          stop_multiplier DOUBLE PRECISION, tp1_price DOUBLE PRECISION, tp2_price DOUBLE PRECISION,
+          tp1_hit BIGINT DEFAULT 0, original_shares BIGINT, trade_lifecycle_json TEXT,
+          updated_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          PRIMARY KEY (account_id, symbol)
+        );
+        CREATE TABLE paper.paper_orders (
+          id BIGSERIAL PRIMARY KEY, account_id BIGINT NOT NULL, symbol TEXT NOT NULL, name TEXT,
+          side TEXT NOT NULL, shares BIGINT NOT NULL, price DOUBLE PRECISION NOT NULL,
+          total_cost DOUBLE PRECISION, commission DOUBLE PRECISION DEFAULT 0, tax DOUBLE PRECISION DEFAULT 0,
+          pnl DOUBLE PRECISION, pnl_pct DOUBLE PRECISION, signal TEXT, confidence DOUBLE PRECISION,
+          note TEXT, source TEXT,
+          created_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+        );
+        CREATE TABLE paper.paper_settlements (
+          id BIGSERIAL PRIMARY KEY, account_id BIGINT NOT NULL, order_id BIGINT, symbol TEXT,
+          side TEXT NOT NULL, amount DOUBLE PRECISION NOT NULL, trade_date TEXT, settlement_date TEXT,
+          settled BIGINT DEFAULT 0, settled_at TEXT,
+          created_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+        );
+        CREATE TABLE paper.paper_execution_events (
+          id BIGSERIAL PRIMARY KEY, account_id BIGINT, trade_date TEXT, symbol TEXT, side TEXT,
+          event_type TEXT, status TEXT, reason TEXT, detail_json TEXT, order_id BIGINT,
+          pending_run_id TEXT, source TEXT,
+          created_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+        );
+        CREATE TABLE paper.paper_daily_snapshots (
+          account_id BIGINT NOT NULL, date TEXT NOT NULL, total_value DOUBLE PRECISION, cash DOUBLE PRECISION,
+          positions_value DOUBLE PRECISION, benchmark_value DOUBLE PRECISION, twii_value DOUBLE PRECISION,
+          daily_return DOUBLE PRECISION, cumulative_return DOUBLE PRECISION, max_drawdown DOUBLE PRECISION,
+          created_at TEXT DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          PRIMARY KEY (account_id, date)
+        );
+        CREATE TABLE paper.l4_portfolio_plans_v1 (
+          plan_id TEXT PRIMARY KEY, account_id BIGINT, signal_date TEXT, policy_identity TEXT,
+          activated BIGINT, payload_json TEXT, created_at TEXT
+        );
+        CREATE TABLE paper.l4_portfolio_head_v1 (
+          account_id BIGINT PRIMARY KEY, active_plan_id TEXT, signal_date TEXT, updated_at TEXT
+        );
+        CREATE TABLE paper.paper_intraday_nav_risk_v1 (
+          account_id BIGINT NOT NULL CHECK(account_id > 0), trade_date TEXT NOT NULL,
+          peak_nav DOUBLE PRECISION NOT NULL CHECK(peak_nav > 0), last_nav DOUBLE PRECISION NOT NULL CHECK(last_nav > 0),
+          halted BIGINT NOT NULL DEFAULT 0 CHECK(halted IN (0, 1)), updated_at TEXT NOT NULL,
+          PRIMARY KEY (account_id, trade_date)
+        );
+        CREATE TABLE paper.paper_corporate_entitlements_v1 (
+          account_id BIGINT NOT NULL REFERENCES paper.paper_accounts(id),
+          action_id TEXT NOT NULL, symbol TEXT NOT NULL, kind TEXT NOT NULL,
+          ex_date TEXT NOT NULL, eligible_shares BIGINT NOT NULL,
+          cash_due DOUBLE PRECISION NOT NULL DEFAULT 0, shares_due DOUBLE PRECISION NOT NULL DEFAULT 0,
+          whole_shares_due BIGINT NOT NULL DEFAULT 0, fractional_treatment TEXT,
+          cash_rounding TEXT, share_cost_basis DOUBLE PRECISION NOT NULL DEFAULT 0,
+          position_basis_json TEXT, rights_json TEXT, payable_date TEXT,
+          terms_json TEXT NOT NULL, source_checksum TEXT NOT NULL, recognized_at TEXT NOT NULL,
+          settled BIGINT NOT NULL DEFAULT 0, settled_at TEXT,
+          PRIMARY KEY (account_id, action_id)
+        );
+        CREATE TABLE paper.paper_corporate_sessions_v1 (
+          account_id BIGINT NOT NULL REFERENCES paper.paper_accounts(id),
+          session_date TEXT NOT NULL, source_checksum TEXT NOT NULL, processed_at TEXT NOT NULL,
+          PRIMARY KEY (account_id, session_date)
+        );
+        CREATE TABLE paper.paper_p5_rearms_v1 (
+          id BIGSERIAL PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
+          account_id BIGINT NOT NULL REFERENCES paper.paper_accounts(id),
+          cutoff_sell_id BIGINT NOT NULL, last_order_id BIGINT NOT NULL,
+          previous_rearm_id BIGINT NOT NULL, incident_ref TEXT NOT NULL,
+          repair_version TEXT NOT NULL, validation_ref TEXT NOT NULL,
+          validation_sha256 TEXT NOT NULL, approved_by TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          UNIQUE (account_id, cutoff_sell_id)
+        );
+      `)
+
+      const redQ = fixtureQuality('2026-09-11', 20, 22000, 22000)
+      await admin.query(`
+        INSERT INTO core.stocks (id, symbol, name, market, listing_market, sector) VALUES
+          (1, '2330', 'TSMC', 'TWSE', 'TWSE', '半導體業'),
+          (2, '2454', 'MTK', 'TWSE', 'TWSE', '半導體業');
+        INSERT INTO core.market_risk (date, risk_score, risk_level) VALUES ('2026-09-11', 20, 'green');
+        INSERT INTO market.stock_prices (stock_id, date, open, high, low, close, avg_price, volume) VALUES
+          (1, '2026-09-11', 100, 101, 99, 100, 100, 10000),
+          (2, '2026-09-11', 100, 101, 99, 100, 100, 10000);
+        INSERT INTO core.recommendations (stock_id, symbol, date, signal, score, reason)
+          VALUES (2, '2454', '2026-09-11', 'SELL', 20, 'eod_sell_signal');
+        INSERT INTO core.daily_recommendations (date, symbol, signal, confidence)
+          VALUES ('2026-09-11', '2454', 'STRONG_SELL', 1.0);
+        INSERT INTO ops.pipeline_stage_runs (business_date, stage, canonical_run_id, status)
+          VALUES ('2026-09-11', 'pipeline_execution', 'run-1030', 'success');
+        INSERT INTO paper.paper_accounts (id, cash, initial_cash) VALUES (1, 500000, 1000000);
+        INSERT INTO paper.paper_positions
+          (account_id, symbol, name, shares, avg_cost, entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry, tp1_price, tp2_price, original_shares)
+        VALUES
+          (1, '2330', 'TSMC', 1000, 100, 100, '2026-09-01', 95, 95, 102, 115, 125, 1000),
+          (1, '2454', 'MTK',  1000, 100, 100, '2026-09-01', 80, 80, 102, 115, 125, 1000);
+      `)
+      await admin.query(
+        `INSERT INTO core.market_risk_quality_v1 (date, schema_version, status, known_score, upper_score, json, checksum, updated_at)
+         VALUES ('2026-09-11', $1, $2, 20, 20, $3, $4, '2026-09-11T14:00:00Z')`,
+        [redQ.schema_version, redQ.status, redQ.json, redQ.checksum],
+      )
+
+      const cfg = withR33LossGuard(withSwingExit(buildChampionTradingConfig({ position: { maxPositions: 5 } })))
+      const kvs = new Map<string, string>([
+        ['trading:config', JSON.stringify(cfg)],
+        ['trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE)],
+        ['market_regime_state', JSON.stringify({
+          schema_version: 'market-regime-state-v1',
+          family: 'bull',
+          label: 'bull',
+          run_date: '2026-09-11',
+          computed_at: '2026-09-11T14:00:00Z',
+          regime_evidence: { hmm_provenance: fixtureProvenance('2026-09-11', redQ.checksum) },
+        })],
+        ['market:corporate_actions:v1:2026-09-14', JSON.stringify({
+          schema_version: 'paper-corporate-source-v1',
+          session_date: '2026-09-14',
+          observed_at: '2026-09-14T00:00:00Z',
+          source_checksum: 'a'.repeat(64),
+          covered_symbols: ['2330', '2454'],
+          actions: [],
+          blockers: {},
+          tax_basis: 'gross_before_personal_tax',
+        })],
+        ['market:trading_restrictions:refresh_status', JSON.stringify({ checked_at: '2026-09-14T01:00:00Z', date: '2026-09-14' })],
+      ])
+      // ONLY db:routing:* keys throw (simulating routing KV outage while trading:config is still available/cached)!
+      const routingOnlyBrokenKv = {
+        async get(key: string, type?: string) {
+          if (key.startsWith('db:routing:')) {
+            throw new Error(`kv_routing_outage:${key}`)
+          }
+          const raw = kvs.get(key) ?? null
+          if (raw === null) return null
+          return type === 'json' ? JSON.parse(raw) : raw
+        },
+        async put(key: string, value: string) { kvs.set(key, value) },
+        async delete(key: string) { kvs.delete(key) },
+        async list() { return { keys: [], list_complete: true } },
+      } as unknown as KVNamespace
+
+      const d1Counters = { reads: 0, writes: 0 }
+      const makeStrictSpyD1 = (name: string) => ({
+        __label: name,
+        prepare(sql: string) {
+          if (/^\s*(SELECT|WITH|EXPLAIN|PRAGMA)\b/i.test(sql)) d1Counters.reads += 1
+          else d1Counters.writes += 1
+          throw new Error(`unexpected_d1_call:${name}:${sql.slice(0, 60)}`)
+        },
+        async batch() {
+          d1Counters.writes += 1
+          throw new Error(`unexpected_d1_batch:${name}`)
+        },
+        async exec() {
+          d1Counters.writes += 1
+          throw new Error(`unexpected_d1_exec:${name}`)
+        },
+      }) as unknown as D1Database
+
+      const env = {
+        KV: routingOnlyBrokenKv,
+        DB: makeStrictSpyD1('DB'),
+        CORE_DB: makeStrictSpyD1('CORE_DB'),
+        MARKET_DB: makeStrictSpyD1('MARKET_DB'),
+        LEARNING_DB: makeStrictSpyD1('LEARNING_DB'),
+        OPS_DB: makeStrictSpyD1('OPS_DB'),
+        EXECUTION_DB: makeStrictSpyD1('EXECUTION_DB'),
+        PAPER_DB: makeStrictSpyD1('PAPER_DB'),
+        RESEARCH_DB: makeStrictSpyD1('RESEARCH_DB'),
+        DB_ROUTING_STRICT: 'true',
+        DB_ROUTING_KV_FALLBACK: JSON.stringify({
+          core: 'pg_only',
+          market: 'pg_only',
+          learning: 'pg_only',
+          ops: 'pg_only',
+          execution: 'pg_only',
+          paper: 'pg_only',
+          research: 'pg_only',
+        }),
+        HYPERDRIVE: { connectionString: LIVE_PG_DSN },
+        SHIOAJI_PROXY_URL: 'https://shioaji.invalid',
+        PROXY_SERVICE_TOKEN: 'test-token',
+      } as unknown as Bindings
+
+      // Test-only PG SQL registry shim: translates paperExitTasks / riskChecks D1 SQL to PG16 syntax
+      // because PR #1009 branches from W1b before W2-W4 SQL registry entries land.
+      const exitTestRegistry = {
+        resolve(domain: (typeof DATA_DOMAINS)[number], d1Sql: string, params: readonly unknown[] = []) {
+          if (/FROM\s+json_each\(\?\)\s+AS\s+ids\s+CROSS\s+JOIN\s+stock_prices/i.test(d1Sql)) {
+            const hasBefore = /recent\.date\s*<\s*\?/i.test(d1Sql)
+            const hasOnOrBefore = /recent\.date\s*<=\s*\?/i.test(d1Sql)
+            const dateClause = hasBefore ? 'AND recent.date < $2' : hasOnOrBefore ? 'AND recent.date <= $2' : ''
+            const limitParam = (hasBefore || hasOnOrBefore) ? '$3' : '$2'
+            return {
+              pgSql: `
+                SELECT sp.stock_id, sp.date, sp.open, sp.high, sp.low, sp.close, sp.avg_price, sp.volume
+                  FROM jsonb_array_elements_text($1::jsonb) AS ids(value)
+                  CROSS JOIN LATERAL (
+                    SELECT recent.stock_id, recent.date, recent.open, recent.high, recent.low, recent.close, recent.avg_price, recent.volume
+                      FROM stock_prices AS recent
+                     WHERE recent.stock_id = ids.value::bigint
+                       ${dateClause}
+                     ORDER BY recent.date DESC
+                     LIMIT ${limitParam}
+                  ) AS sp
+                 ORDER BY sp.stock_id, sp.date DESC
+              `,
+              params: [...params],
+              direction: 'read' as const,
+              sha8: 'mktprice',
+              domain,
+              expectedParams: params.length,
+            }
+          }
+          let idx = 0
+          let pgSql = d1Sql
+            .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/gi, 'INSERT INTO')
+            .replace(/\bINSERT\s+OR\s+REPLACE\s+INTO\b/gi, 'INSERT INTO')
+            .replace(/\bdatetime\(\s*'now'\s*\)/gi, "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')")
+            .replace(/\bCURRENT_TIMESTAMP\b/gi, "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')")
+            .replace(/\blast_insert_rowid\(\s*\)/gi, 'lastval()')
+            .replace(/\bMAX\s*\(([^()]+,[^()]+)\)/gi, 'GREATEST($1)')
+            .replace(/\bMAX\s*\(([^()]+,[\s\S]*?END)\)/gi, 'GREATEST($1)')
+            .replace(/\?/g, () => `$${++idx}`)
+          if (/^\s*INSERT\s+OR\s+IGNORE\b/i.test(d1Sql) && !/\bON\s+CONFLICT\b/i.test(pgSql)) {
+            pgSql = `${pgSql.replace(/;\s*$/, '')} ON CONFLICT DO NOTHING`
+          }
+          const isRead = /^\s*(SELECT|WITH|EXPLAIN)\b/i.test(d1Sql)
+          const isInsert = /^\s*INSERT\b/i.test(d1Sql)
+          if (isInsert && !/\bRETURNING\b/i.test(pgSql) && /\bINTO\s+(paper_orders|paper_execution_events|risk_audit_log)\b/i.test(pgSql)) {
+            pgSql = `${pgSql.replace(/;\s*$/, '')} RETURNING id`
+          }
+          return {
+            pgSql,
+            params: [...params],
+            direction: (isRead ? 'read' : 'write') as 'read' | 'write',
+            sha8: `test${idx}`,
+            domain,
+            expectedParams: idx,
+          }
+        },
+      }
+
+      const makeQuotePayload = (tsIso: string) => ({
+        data: {
+          '2330': {
+            symbol: '2330', last: 92, open: 96, high: 97, low: 91.5, close: 92, prev_close: 100,
+            volume: 12000, bid_price: [92, 91.9, 91.8, 91.7, 91.6], bid_volume: [50, 50, 50, 50, 50],
+            ask_price: [92.1, 92.2, 92.3, 92.4, 92.5], ask_volume: [50, 50, 50, 50, 50],
+            source: 'shioaji_orderbook', ts: tsIso, timestamp: tsIso, freshness_ms: 100,
+          },
+          '2454': {
+            symbol: '2454', last: 100, open: 100, high: 101, low: 99.5, close: 100, prev_close: 100,
+            volume: 8000, bid_price: [100, 99.9, 99.8, 99.7, 99.6], bid_volume: [50, 50, 50, 50, 50],
+            ask_price: [100.1, 100.2, 100.3, 100.4, 100.5], ask_volume: [50, 50, 50, 50, 50],
+            source: 'shioaji_orderbook', ts: tsIso, timestamp: tsIso, freshness_ms: 100,
+          },
+        },
+      })
+
+      let currentQuoteTs = '2026-09-14T02:00:00.000Z' // 10:00 TW (intraday continuous session)
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('https://shioaji.invalid')) {
+          return Response.json(makeQuotePayload(currentQuoteTs))
+        }
+        return new Response(null, { status: 204 })
+      }) as typeof fetch
+      console.warn = () => {}
+
+      const pgClientFactory = async (connStr: string, types: import('./pgD1Adapter').PgCustomTypes) => {
+        return new pgMod.Client({
+          connectionString: connStr,
+          types,
+          options: '-c search_path=paper,core,market,ops,execution,learning,sv_compat,public',
+        }) as unknown as import('./pgD1Adapter').PgClientLike
+      }
+
+      // 1. Real pollIntradayStopLoss at 10:00 TW -> 2330 price 90 <= stop 95 -> MUST execute real sell into PG16!
+      mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-09-14T10:00:00+08:00') })
+      try {
+        await runWithDbRouting(env, 'scheduled', async () => {
+          const poll = await pollIntradayStopLoss(env)
+          assert.equal(poll.status, 'ok', `pollIntradayStopLoss failed: ${JSON.stringify(poll)}`)
+        }, { registry: exitTestRegistry, clientFactory: pgClientFactory })
+      } finally {
+        mock.timers.reset()
+      }
+
+      const intradaySells = await admin.query(
+        "SELECT symbol, side, shares, price FROM paper.paper_orders WHERE account_id = 1 AND symbol = '2330' AND side = 'sell'",
+      )
+      assert.ok(intradaySells.rows.length >= 1, 'pollIntradayStopLoss must write a real sell order for 2330 into PG16')
+
+      // 2. Real runEODExit at 13:20 TW -> 2454 has SELL recommendation -> MUST execute real EOD sell into PG16!
+      currentQuoteTs = '2026-09-14T05:20:00.000Z' // 13:20 TW
+      mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-09-14T13:20:00+08:00') })
+      try {
+        await runWithDbRouting(env, 'scheduled', async () => {
+          await runEODExit(env)
+        }, { registry: exitTestRegistry, clientFactory: pgClientFactory })
+      } finally {
+        mock.timers.reset()
+      }
+
+      const eodSells = await admin.query(
+        "SELECT symbol, side, shares, price FROM paper.paper_orders WHERE account_id = 1 AND symbol = '2454' AND side = 'sell'",
+      )
+      assert.ok(eodSells.rows.length >= 1, 'runEODExit must write a real sell order for 2454 into PG16')
+
+      const buys = await admin.query("SELECT COUNT(*)::int AS cnt FROM paper.paper_orders WHERE side = 'buy'")
+      assert.equal(buys.rows[0].cnt, 0, '0 new buy orders allowed')
+      assert.equal(d1Counters.reads, 0, '0 D1 reads allowed across all 7 domains')
+      assert.equal(d1Counters.writes, 0, '0 D1 writes allowed across all 7 domains')
+    } finally {
+      globalThis.fetch = origFetch
+      console.warn = origWarn
+      resetDbRoutingScopeMissingCounts()
+      await admin.query(`
+        DROP SCHEMA IF EXISTS core CASCADE;
+        DROP SCHEMA IF EXISTS market CASCADE;
+        DROP SCHEMA IF EXISTS paper CASCADE;
+        DROP SCHEMA IF EXISTS ops CASCADE;
+        DROP SCHEMA IF EXISTS execution CASCADE;
+      `).catch(() => {})
+      await admin.end()
+    }
+  })
 }
+
+test('SA (12/30 23:58): strict mode OR rule 4x3 matrix (env DB_ROUTING_STRICT || KV db:routing:strict) across missing / d1_only / pg_only', async () => {
+  const combos: Array<[boolean, boolean]> = [
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ]
+  const states: Array<'missing' | 'd1_only' | 'pg_only'> = ['missing', 'd1_only', 'pg_only']
+
+  for (const [envStrict, kvStrict] of combos) {
+    for (const domainState of states) {
+      resetDbRoutingScopeMissingCounts()
+      const entries: Record<string, string> = {
+        [DB_ROUTING_STRICT_KV_KEY]: kvStrict ? 'true' : 'false',
+      }
+      for (const dom of DATA_DOMAINS) {
+        if (dom === 'paper') {
+          if (domainState === 'd1_only') entries[`db:routing:v1:${dom}`] = JSON.stringify({ mode: 'd1_only' })
+          else if (domainState === 'pg_only') entries[`db:routing:v1:${dom}`] = JSON.stringify({ mode: 'pg_only' })
+        } else {
+          entries[`db:routing:v1:${dom}`] = JSON.stringify({ mode: 'd1_only' })
+        }
+      }
+      const counters = { reads: 0, writes: 0 }
+      const kv = makeToggleKv(entries, () => false)
+      const env = makeEnv(kv, counters, {
+        DB_ROUTING_STRICT: envStrict ? 'true' : 'false',
+        HYPERDRIVE: { connectionString: FAKE_DSN },
+      })
+      const effectiveStrict = envStrict || kvStrict
+
+      await runWithDbRouting(env, 'fetch', async () => {
+        const scope = currentDbRoutingScope()
+        assert.equal(scope?.strict, effectiveStrict, `env=${envStrict} kv=${kvStrict} state=${domainState}`)
+        if (domainState === 'missing' && effectiveStrict) {
+          await assert.rejects(
+            () => databaseForDataDomain(env, 'paper').prepare('SELECT 1').first(),
+            (err: unknown) => err instanceof DomainRoutingConfigError && err.code === 'routing_config_missing' && err.domain === 'paper',
+          )
+          assert.equal(counters.reads, 0, 'strict + missing key must perform 0 D1 reads')
+          assert.equal(counters.writes, 0, 'strict + missing key must perform 0 D1 writes')
+          return
+        }
+        const db = databaseForDataDomain(env, 'paper')
+        if (domainState === 'pg_only') {
+          assert.ok(db instanceof PgD1Adapter, `pg_only must route to PG (env=${envStrict}, kv=${kvStrict})`)
+        } else {
+          assert.ok(!(db instanceof PgD1Adapter), `d1_only / non-strict missing must route to D1 (env=${envStrict}, kv=${kvStrict}, state=${domainState})`)
+          await db.prepare('SELECT 1').first()
+          assert.equal(counters.reads, 1)
+        }
+      })
+    }
+  }
+  resetDbRoutingScopeMissingCounts()
+})
+
+test('SA #2: liveExecutionGatewayClient blocks AND emits console.error + Discord alert when KV admission check throws', async () => {
+  const alerts: string[] = []
+  const errors: string[] = []
+  const origError = console.error
+  console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '))
+  try {
+    const res = await submitSignedLiveExecutionPacket(
+      {
+        LIVE_EXECUTION_CLIENT_ENABLED: 'true',
+        LIVE_EXECUTION_SUBMIT_GUARD_ENABLED: 'true',
+        DISCORD_WEBHOOK_URL: 'https://discord.invalid/sa2-worker',
+        KV: {
+          async get() { throw new Error('kv_outage') },
+        },
+      } as any,
+      {
+        schema_version: 'stockvision-live-execution-packet-v1',
+        idempotency_key: 'sa2-worker-1030',
+        trade_date: '2026-12-30',
+        issued_at: '2026-12-30T01:00:00Z',
+        expires_at: '2026-12-30T01:00:05Z',
+        approval: { approved_by: 'Wei', scope: 'pilot' },
+        intent: { symbol: '2330', side: 'sell', quantity: 1000, price: 100, tradeDate: '2026-12-30' } as any,
+        broker_truth: { exchange: 'TWSE' } as any,
+      } as any,
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === 'https://discord.invalid/sa2-worker') {
+          alerts.push(String(init?.body ?? ''))
+          return new Response(null, { status: 204 })
+        }
+        throw new Error(`unexpected fetch ${String(input)}`)
+      }) as typeof fetch,
+    )
+    assert.equal(res.status, 'blocked')
+    assert.equal(res.reason, 'live_execution_strategy_scope_unverified')
+    assert.ok(errors.some((e) => e.includes('live_execution_strategy_scope_unverified')))
+    assert.equal(alerts.length, 1)
+    assert.ok(alerts[0].includes('Live Execution Alert'))
+  } finally {
+    console.error = origError
+  }
+})

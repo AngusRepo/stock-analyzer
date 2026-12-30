@@ -54,6 +54,8 @@ export const DB_ROUTING_STRICT_KV_KEY = 'db:routing:strict'
 export const DB_ROUTING_KV_FALLBACK_REF = 'kv_fallback'
 export const DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_MS = 30 * 60_000
 const KV_FALLBACK_DISCORD_TIMEOUT_MS = 3_000
+/** A failed send is tried again after one minute, not after the full 30-minute window. */
+const KV_FALLBACK_ALERT_RETRY_MS = 60_000
 
 const PG_ADAPTER_DOMAINS: readonly DataDomain[] = [
   'core', 'market', 'learning', 'ops', 'execution', 'paper', 'research',
@@ -1087,6 +1089,7 @@ const routingStorage = new AsyncLocalStorage<DbRoutingScopeState>()
 export const DB_ROUTING_CACHE_TTL_MS = 30_000
 interface CachedRoutingSnapshot {
   readonly strict: boolean
+  readonly envStrict: boolean
   readonly domains: Readonly<Record<DataDomain, DomainRoutingSlot>>
   readonly cachedAt: number
 }
@@ -1214,8 +1217,12 @@ async function emitKvFallbackAlertAndLog(
   _lastKvFallbackAlertAt = now
   if (!webhookUrl) return
 
-  const message = `[DB Routing KV Fallback] entry=${entryName} KV 讀取失敗，啟用 DB_ROUTING_KV_FALLBACK（${summary}）。賣出照跑；新買單照現有規則停。`
-  const sendPromise = postKvFallbackDiscordAlert(webhookUrl, message)
+  const message = `[DB Routing KV Fallback] entry=${entryName} KV 讀取失敗，啟用 DB_ROUTING_KV_FALLBACK（${summary}）連資料庫。這只處理資料庫連線：交易設定（trading:config）也讀不到時賣出仍會停，請盡快恢復 KV。`
+  const sendPromise = postKvFallbackDiscordAlert(webhookUrl, message).then((sent) => {
+    if (!sent && _lastKvFallbackAlertAt === now) {
+      _lastKvFallbackAlertAt = now - DB_ROUTING_KV_FALLBACK_ALERT_INTERVAL_MS + KV_FALLBACK_ALERT_RETRY_MS
+    }
+  })
   if (waitUntil) {
     waitUntil(sendPromise)
   } else {
@@ -1368,10 +1375,9 @@ function recordScopeMissing(entry: string, domain: DataDomain): void {
 
 function effectiveStrictFlag(env: Partial<Bindings> | Record<string, unknown> | null | undefined): boolean {
   if (_strictModeExplicitOverride !== null) return _strictModeExplicitOverride
-  if (_cachedStrictMode !== null) return _cachedStrictMode
-  const envStrict = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
-  if (typeof envStrict === 'string') return parseDbRoutingStrictRaw(envStrict)
-  return false
+  const rawEnvStrict = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
+  const envStrict = typeof rawEnvStrict === 'string' ? parseDbRoutingStrictRaw(rawEnvStrict) : false
+  return Boolean(envStrict || _cachedStrictMode)
 }
 
 function triggerBackgroundStrictRefresh(kv: KVNamespace | undefined): void {
@@ -1463,6 +1469,8 @@ async function readRoutingStateOnce(
   )
 
   const kv = env?.KV
+  const rawEnvStrict = (env as Record<string, unknown> | null | undefined)?.DB_ROUTING_STRICT
+  const envStrict = typeof rawEnvStrict === 'string' ? parseDbRoutingStrictRaw(rawEnvStrict) : false
   const failClosed = pgMayBeInUse(env, options)
   const hyperdrive = options.hyperdriveBinding ?? (env as Partial<Bindings> | undefined)?.HYPERDRIVE
 
@@ -1495,7 +1503,7 @@ async function readRoutingStateOnce(
   if (hasKv && kv && _strictModeExplicitOverride === null) {
     const cached = _routingConfigCache.get(kv)
     if (cached) {
-      if (now - cached.cachedAt < DB_ROUTING_CACHE_TTL_MS) {
+      if (now - cached.cachedAt < DB_ROUTING_CACHE_TTL_MS && cached.envStrict === envStrict) {
         return {
           entryName,
           strict: cached.strict,
@@ -1509,12 +1517,12 @@ async function readRoutingStateOnce(
           adapters: {},
         }
       }
-      // Expired: evict immediately so a subsequent KV failure can never serve stale cache as success.
+      // Expired or env strict changed: evict immediately so stale cache is never served.
       _routingConfigCache.delete(kv)
     }
   }
 
-  let strict = _strictModeExplicitOverride ?? _cachedStrictMode ?? failClosed
+  let strict = _strictModeExplicitOverride ?? (envStrict || (_cachedStrictMode ?? failClosed))
   const slots = {} as Record<DataDomain, DomainRoutingSlot>
 
   if (!hasKv || !kv) {
@@ -1543,9 +1551,14 @@ async function readRoutingStateOnce(
     ...PG_ADAPTER_DOMAINS.map((domain) => readKvTextSettled(kv, pgNativeRoutingKvKey(domain))),
   ])
 
+  // Card #1030 SA (12/30 23:58): strict mode is ON if EITHER env DB_ROUTING_STRICT
+  // OR KV db:routing:strict is ON (KV never weakens an enabled env strict flag).
   if (strictOutcome.ok && _strictModeExplicitOverride === null) {
-    strict = parseDbRoutingStrictRaw(strictOutcome.raw)
-    _cachedStrictMode = strict
+    const kvStrict = parseDbRoutingStrictRaw(strictOutcome.raw)
+    _cachedStrictMode = kvStrict
+    strict = envStrict || kvStrict
+  } else if (_strictModeExplicitOverride === null) {
+    strict = envStrict || (_cachedStrictMode ?? failClosed)
   }
 
   const readCompletedAt = _routingClock()
@@ -1619,7 +1632,7 @@ async function readRoutingStateOnce(
     // Age counts from the start of the read, and a slow older read never replaces a newer snapshot.
     const newer = _routingConfigCache.get(kv)
     if (!newer || newer.cachedAt <= now) {
-      _routingConfigCache.set(kv, { strict, domains: frozenSlots, cachedAt: now })
+      _routingConfigCache.set(kv, { strict, envStrict, domains: frozenSlots, cachedAt: now })
     }
   } else {
     _routingConfigCache.delete(kv)

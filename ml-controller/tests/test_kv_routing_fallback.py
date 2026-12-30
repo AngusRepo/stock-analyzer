@@ -349,6 +349,70 @@ RUNTIME_ENV_VARS="A=1,MULTI_D1_ACTIVE_DOMAINS=${{MULTI_D1_ACTIVE_DOMAINS}},DB_RO
     assert "routing_kv_fallback_missing_domain" in bad_res.stderr
 
 
+def test_failed_discord_alert_never_raises_and_is_retried_after_one_minute(monkeypatch: pytest.MonkeyPatch) -> None:
+    httpx = pytest.importorskip("httpx")
+
+    reset_db_routing_scope_missing_counts()
+    _kv_env(monkeypatch)
+    monkeypatch.setenv(DB_ROUTING_KV_FALLBACK_ENV, VALID_FALLBACK_JSON)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.invalid/controller-kv-fallback")
+    now = [1000.0]
+    set_db_routing_clock_for_testing(lambda: now[0])
+    attempts: list[str] = []
+
+    def _boom(self: Any, url: str, **_kw: Any) -> None:
+        attempts.append(url)
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(httpx.Client, "post", _boom)
+    assert freeze_controller_db_routing(kv_reader=_kv_down).get_engine("paper") == "pg"
+    now[0] += 30.0
+    freeze_controller_db_routing(kv_reader=_kv_down)
+    assert len(attempts) == 1
+    now[0] += 31.0
+    freeze_controller_db_routing(kv_reader=_kv_down)
+    assert len(attempts) == 2
+    reset_db_routing_scope_missing_counts()
+
+
+def _job_env_file(tmp_path: Path, *, remove: str) -> str:
+    """Run the real build_verify_job_env_file with a stub gcloud: service already clean, pipeline job still set."""
+    src = (REPO_ROOT / "deploy_ml_controller.sh").read_text(encoding="utf-8")
+    start = src.index("build_verify_job_env_file() {")
+    func = src[start:src.index("\n}\n", start) + 3]
+    container = lambda env: {"env": [{"name": k, "value": v} for k, v in env.items()]}
+    (tmp_path / "job.json").write_text(json.dumps({"spec": {"template": {"spec": {"template": {"spec": {
+        "containers": [container({"A": "1", DB_ROUTING_KV_FALLBACK_ENV: VALID_FALLBACK_JSON})]}}}}}}))
+    (tmp_path / "svc.json").write_text(json.dumps({"spec": {"template": {"spec": {"containers": [container({"A": "1"})]}}}}))
+    names = sorted(set(__import__("re").findall(r'^  ([A-Z0-9_]+)="\$\1" \\$', func, __import__("re").M)) - {"MLC_DIR"})
+    script = "set -euo pipefail\n" + "".join(f"{n}=x\n" for n in names) + (
+        f"MLC_DIR='{ML_CONTROLLER_DIR}'; PYTHON_BIN='{sys.executable}'; JOB=j; SERVICE=s; REGION=r\n"
+        f"DB_ROUTING_KV_FALLBACK_REMOVE='{remove}'\n"
+        f"gcloud() {{ case \"$2\" in jobs) cat '{tmp_path}/job.json';; services) cat '{tmp_path}/svc.json';; esac; }}\n"
+    ) + func + f"build_verify_job_env_file '{tmp_path}/env.yaml' '{tmp_path}/meta.txt'\n"
+    subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
+    return (tmp_path / "env.yaml").read_text(encoding="utf-8")
+
+
+def test_rollback_deploy_removes_kv_fallback_from_service_pipeline_and_other_jobs(tmp_path: Path) -> None:
+    assert DB_ROUTING_KV_FALLBACK_ENV in _job_env_file(tmp_path, remove="")
+    removed = _job_env_file(tmp_path, remove="1")
+    assert DB_ROUTING_KV_FALLBACK_ENV not in removed and 'A: "1"' in removed
+
+    src = (REPO_ROOT / "deploy_ml_controller.sh").read_text(encoding="utf-8")
+    # Both --update-env-vars call sites (service and pipeline-v2) carry the runtime env and the removal flag.
+    assert src.count('--update-env-vars="$GCLOUD_RUNTIME_ENV_VARS"') == 2
+    assert src.count('${KV_FALLBACK_REMOVE_ARGS[@]+"${KV_FALLBACK_REMOVE_ARGS[@]}"}') == 2
+
+
+def test_wrangler_fallback_stanza_keeps_learning_dual_write() -> None:
+    for name in ("wrangler.toml", "wrangler.monitoring.toml"):
+        text = (REPO_ROOT / "worker" / name).read_text(encoding="utf-8")
+        raw = next(line for line in text.splitlines() if "DB_ROUTING_KV_FALLBACK = " in line).split(" = ", 1)[1].strip("'")
+        parsed = parse_db_routing_kv_fallback(raw)
+        assert parsed is not None and parsed["learning"].raw_mode == "dual_write_read_d1", name
+
+
 @pytest.mark.skipif(not LIVE_PG_DSN, reason="PG988_TEST_DSN / CLOUDSQL_TEST_PG_DSN not set")
 def test_live_pg16_controller_and_node_proxy_fallback_on_kv_outage(monkeypatch: pytest.MonkeyPatch) -> None:
     import psycopg
@@ -360,6 +424,8 @@ def test_live_pg16_controller_and_node_proxy_fallback_on_kv_outage(monkeypatch: 
     monkeypatch.setenv(DB_ROUTING_KV_FALLBACK_ENV, VALID_FALLBACK_JSON)
     monkeypatch.setenv("CF_D1_PAPER_DB_ID", "test-paper-db-1030")
     monkeypatch.setenv("CF_D1_LEARNING_DB_ID", "test-learning-db-1030")
+
+    from services import d1_client
 
     d1_calls: list[str] = []
     monkeypatch.setattr(d1_client, "_post", lambda *a, **kw: d1_calls.append("d1") or {})
@@ -419,3 +485,133 @@ def test_live_pg16_controller_and_node_proxy_fallback_on_kv_outage(monkeypatch: 
         with psycopg.connect(LIVE_PG_DSN, autocommit=True) as admin:
             admin.execute("DROP TABLE IF EXISTS ctl_kvfb_sells")
         reset_db_routing_scope_missing_counts()
+
+
+@pytest.mark.parametrize("env_strict", [False, True])
+@pytest.mark.parametrize("kv_strict", [False, True])
+@pytest.mark.parametrize("domain_state", ["missing", "d1_only", "pg_only"])
+def test_sa_strict_mode_or_rule_four_by_three_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    env_strict: bool,
+    kv_strict: bool,
+    domain_state: str,
+) -> None:
+    """Card #1030 SA (12/30 23:58): effective strict = env DB_ROUTING_STRICT OR KV db:routing:strict.
+
+    4 combinations x (missing / d1_only / pg_only) = 12 cases:
+    - When effective strict is ON and domain key is missing -> raises DomainRoutingConfigError
+      with 0 D1 calls.
+    - When domain key is d1_only -> always routes to D1 unchanged across all 4 combinations.
+    - When domain key is pg_only -> always routes to PG across all 4 combinations.
+    """
+    reset_db_routing_scope_missing_counts()
+    monkeypatch.delenv(DB_ROUTING_KV_FALLBACK_ENV, raising=False)
+    if env_strict:
+        monkeypatch.setenv("DB_ROUTING_STRICT", "true")
+    else:
+        monkeypatch.setenv("DB_ROUTING_STRICT", "false")
+    monkeypatch.setenv("CF_D1_PAPER_DB_ID", "test-paper-strict-or")
+
+    kv_data: dict[str, str] = {
+        DB_ROUTING_STRICT_KV_KEY: "true" if kv_strict else "false",
+    }
+    for dom in VALID_DOMAINS:
+        if dom == "paper":
+            if domain_state == "d1_only":
+                kv_data[f"db:routing:v1:{dom}"] = '{"mode":"d1_only"}'
+            elif domain_state == "pg_only":
+                kv_data[f"db:routing:v1:{dom}"] = '{"mode":"pg_only"}'
+            # missing -> omit db:routing:v1:paper
+        else:
+            kv_data[f"db:routing:v1:{dom}"] = '{"mode":"d1_only"}'
+
+    from services import d1_client
+
+    d1_calls: list[str] = []
+    monkeypatch.setattr(d1_client, "_post", lambda *a, **kw: d1_calls.append("d1") or {"result": [{"results": []}]})
+
+    effective_strict = env_strict or kv_strict
+    try:
+        if domain_state == "missing" and effective_strict:
+            with pytest.raises(DomainRoutingConfigError) as exc_info:
+                freeze_controller_db_routing(kv_reader=kv_data.get)
+            assert exc_info.value.code == "routing_config_missing"
+            assert exc_info.value.domain == "paper"
+            assert d1_calls == [], "strict + missing domain key must perform 0 D1 calls"
+            return
+
+        from services import pg_d1_adapter as _pda
+
+        ctx = freeze_controller_db_routing(kv_reader=kv_data.get)
+        assert _pda._is_strict_enabled() is effective_strict
+        dec = ctx._decisions["paper"]
+        if domain_state == "pg_only":
+            assert dec.engine == "pg"
+            assert dec.raw_mode == "pg_only"
+        else:
+            # missing (with both strict flags OFF) OR explicit d1_only -> D1 unchanged
+            assert dec.engine == "d1"
+            assert dec.raw_mode == "d1_only"
+            with controller_db_routing_scope("test:strict-or", kv_reader=kv_data.get):
+                d1_client.query("SELECT 1", database_id="test-paper-strict-or")
+            assert len(d1_calls) == 1
+    finally:
+        reset_db_routing_scope_missing_counts()
+
+
+def test_sa2_live_submit_blocks_and_alerts_when_risk_config_kv_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Card #1030 SA #2: execution gateway live-submit must block AND emit log + Discord alert when KV risk config fails."""
+    import services.finlab_live_submit_service as live_svc
+
+    alerts: list[str] = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _fake_urlopen(req, timeout=3.0):
+        alerts.append(req.data.decode("utf-8"))
+        return _FakeResp()
+
+    monkeypatch.setattr(live_svc.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(live_svc, "l5_market_data_env_status", lambda _v: {"ready": True})
+    monkeypatch.setattr(live_svc, "validate_stockvision_execution_intent", lambda _i: None)
+
+    class _FakeRepo:
+        def find_intent(self, _k):
+            return None
+
+        def daily_side_order_count(self, _d, _s):
+            return 0
+
+    packet = {
+        "idempotency_key": "k-1030-sa2",
+        "trade_date": "2026-12-30",
+        "intent": {"symbol": "2330", "side": "sell"},
+    }
+    env = {
+        "FINLAB_LIVE_SUBMIT_ENABLED": "true",
+        "EXECUTION_GATEWAY_SERVICE_ROLE": "dedicated_execution_gateway",
+        "DISCORD_WEBHOOK_URL": "https://discord.invalid/sa2-live",
+    }
+
+    with caplog.at_level("ERROR"):
+        res = live_svc.run_finlab_live_submit(
+            packet=packet,
+            signature="sig",
+            allow_live_submit=True,
+            env=env,
+            repository=_FakeRepo(),
+            gateway=object(),  # type: ignore[arg-type]
+            risk_loader=lambda: (_ for _ in ()).throw(RuntimeError("kv_down")),
+        )
+    assert res["status"] == "blocked"
+    assert "execution_control_plane_unavailable" in res["reason"]
+    assert any("control_plane_alert" in r.message for r in caplog.records)
+    assert len(alerts) == 1 and "Execution Gateway Alert" in alerts[0]

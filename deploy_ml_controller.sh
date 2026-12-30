@@ -174,6 +174,17 @@ if [ -n "${CF_ACCOUNT_ID:-}" ]; then
 fi
 DB_ROUTING_STRICT="${DB_ROUTING_STRICT:-}"
 DB_ROUTING_KV_FALLBACK="${DB_ROUTING_KV_FALLBACK:-}"
+# --update-env-vars keeps variables it does not name, so leaving DB_ROUTING_KV_FALLBACK unset does NOT remove it.
+# Rollback to D1 must pass DB_ROUTING_KV_FALLBACK_REMOVE=1 (removed from the service, pipeline-v2 and every other job).
+DB_ROUTING_KV_FALLBACK_REMOVE="${DB_ROUTING_KV_FALLBACK_REMOVE:-}"
+KV_FALLBACK_REMOVE_ARGS=()
+if [ -n "${DB_ROUTING_KV_FALLBACK_REMOVE}" ]; then
+  if [ "${DB_ROUTING_KV_FALLBACK_REMOVE}" != "1" ] || [ -n "${DB_ROUTING_KV_FALLBACK}" ]; then
+    echo "ERROR: DB_ROUTING_KV_FALLBACK_REMOVE must be 1 and cannot be combined with DB_ROUTING_KV_FALLBACK" >&2
+    exit 7
+  fi
+  KV_FALLBACK_REMOVE_ARGS=(--remove-env-vars=DB_ROUTING_KV_FALLBACK)
+fi
 if [ -n "${DB_ROUTING_STRICT}" ]; then
   RUNTIME_ENV_VARS="${RUNTIME_ENV_VARS},DB_ROUTING_STRICT=${DB_ROUTING_STRICT}"
 fi
@@ -590,6 +601,7 @@ build_verify_job_env_file() {
   PG_SET_ROLE="$PG_SET_ROLE" \
   PG_JOB_IAM_USER_PREFIX="$PG_JOB_IAM_USER_PREFIX" \
   MLC_DIR="$MLC_DIR" \
+  DB_ROUTING_KV_FALLBACK_REMOVE="${DB_ROUTING_KV_FALLBACK_REMOVE:-}" \
   VERIFY_ENV_FILE="$env_file" \
   "$PYTHON_BIN" - <<'PY' > "$meta_file"
 import json
@@ -648,6 +660,9 @@ envs["PG_AUTH_MODE"] = os.environ["PG_AUTH_MODE"]
 envs["PG_DBNAME"] = os.environ["PG_DBNAME"]
 envs["PG_SET_ROLE"] = os.environ["PG_SET_ROLE"]
 envs["PG_IAM_USER_PREFIX"] = os.environ["PG_JOB_IAM_USER_PREFIX"]
+if os.environ.get("DB_ROUTING_KV_FALLBACK_REMOVE") == "1":
+    # The pipeline job is read before its own update, so its old value must not reach the other jobs.
+    envs.pop("DB_ROUTING_KV_FALLBACK", None)
 if envs.get("DB_ROUTING_KV_FALLBACK"):
     from services.pg_d1_adapter import parse_db_routing_kv_fallback
     parse_db_routing_kv_fallback(envs["DB_ROUTING_KV_FALLBACK"])
@@ -1410,6 +1425,7 @@ if ! gcloud run deploy "$SERVICE" \
     --update-labels="$PROVENANCE_LABELS" \
     --add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
     --update-env-vars="$GCLOUD_RUNTIME_ENV_VARS" \
+    ${KV_FALLBACK_REMOVE_ARGS[@]+"${KV_FALLBACK_REMOVE_ARGS[@]}"} \
     --set-secrets="$SERVICE_SECRET_BINDINGS" \
     --quiet; then
   echo "❌ Service deploy failed" >&2
@@ -1488,6 +1504,7 @@ if ! gcloud run jobs update "$JOB" \
     --update-labels="$PROVENANCE_LABELS" \
     --add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME" \
     --set-secrets="$RUN_SECRET_BINDINGS" \
+    ${KV_FALLBACK_REMOVE_ARGS[@]+"${KV_FALLBACK_REMOVE_ARGS[@]}"} \
     --update-env-vars="$GCLOUD_RUNTIME_ENV_VARS"; then
   echo "❌ Job update failed" >&2
   exit 4

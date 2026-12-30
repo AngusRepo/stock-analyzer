@@ -2,11 +2,41 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import threading
 import traceback
+import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
+
+logger = logging.getLogger(__name__)
+
+
+def _emit_live_control_plane_alert(reason: str, values: Mapping[str, str]) -> None:
+    """Card #1030 SA #2: Never fail silently when live master/risk config is unreadable."""
+    logger.error("[finlab_live_submit] control_plane_alert reason=%s action=block_all_live_orders", reason)
+    webhook_url = str(values.get("DISCORD_WEBHOOK_URL") or "").strip()
+    if not webhook_url:
+        return
+    try:
+        payload = {
+            "content": (
+                f"[Execution Gateway Alert] 實盤控制設定讀取失敗（reason={reason}），"
+                "所有實盤買賣已停單（fail-closed），請立即檢查 KV 與控制面狀態。"
+            )
+        }
+        req = urllib.request.Request(
+            webhook_url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "StockVision-ExecutionGateway/1.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.0):
+            pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[finlab_live_submit] discord_alert_failed err=%s", exc.__class__.__name__)
 
 from services.broker_execution_contract import (
     NON_RETRYABLE_LEG_STATES,
@@ -134,7 +164,12 @@ def run_finlab_live_submit(
             daily_count = max(0, daily_count - 1)
         risk_config = (risk_loader or _default_risk_loader)()
     except Exception as exc:
-        return _blocked(packet, f"execution_control_plane_unavailable:{exc.__class__.__name__}", env_status=env_status)
+        reason = f"execution_control_plane_unavailable:{exc.__class__.__name__}"
+        _emit_live_control_plane_alert(reason, values)
+        return _blocked(packet, reason, env_status=env_status)
+
+    if risk_config is None:
+        _emit_live_control_plane_alert("trading_risk_config_unreadable", values)
 
     packet_errors = validate_execution_packet(
         packet,

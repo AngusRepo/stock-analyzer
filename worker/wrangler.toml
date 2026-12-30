@@ -145,3 +145,17 @@ S12_RESEARCH_KBARS_URL = "https://shioaji-research-530028717113.asia-east1.run.a
 S12_INTRADAY_BASE_BAR_INTERVAL_MS = "60000"
 S12_INTRADAY_BAR_LOOKBACK = "720"
 S12_INTRADAY_MAX_CHASE_PCT_CAP = "0.012"
+# ── Cloud SQL PG routing cutover stanzas (Card #1030 #5/#6) ───────────────────
+# 12/31 deploy: keep commented (behavior 100% identical to D1 mode).
+# 1/9 (before first domain cutover): uncomment DB_ROUTING_STRICT = "true" (quoted)
+#   and the [[hyperdrive]] block below (with the provisioned Hyperdrive ID).
+# 1/10 (after 6 domains cut over & verified, before 1/11 open): uncomment
+#   DB_ROUTING_KV_FALLBACK (all 7 domains required).
+# Rollback to D1: FIRST remove DB_ROUTING_KV_FALLBACK, deploy, and confirm
+#   GET /api/health reports pg_routing.kv_fallback === false before changing KV.
+# DB_ROUTING_STRICT = "true"
+# DB_ROUTING_KV_FALLBACK = '{"core":"pg_only","market":"pg_only","learning":"dual_write_read_d1","ops":"pg_only","execution":"pg_only","paper":"pg_only","research":"pg_only"}'
+
+# [[hyperdrive]]
+# binding = "HYPERDRIVE"
+# id = "<provisioned-hyperdrive-id>"

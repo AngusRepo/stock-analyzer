@@ -291,6 +291,7 @@ export const ROLLING_IC_WINDOW = 20
 export const ROLLING_IC_MIN_DAYS = 10
 // Uses idx_model_health_date (date DESC); sort in JS so SQLite needs 0 SCAN and 0 temp B-tree.
 export const ROLLING_IC_SQL = 'SELECT date, model_name, ic_mean FROM model_health_daily WHERE date >= ?'
+export const ROLLING_IC_PG_SQL = 'SELECT date, model_name, ic_mean FROM learning.model_health_daily WHERE date >= $1'
 
 type ModelHealthDailyRow = { date: string; model_name: string; ic_mean: number | null }
 

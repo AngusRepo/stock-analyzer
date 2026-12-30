@@ -1066,7 +1066,7 @@ def load_all_b3_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B3DualSql]:
         )
 
     # ------------------------------------------------------------------
-    # 1. ml-controller/routers/model_pool.py (7)
+    # 1. ml-controller/routers/model_pool.py (8)
     # ------------------------------------------------------------------
     rel = "ml-controller/routers/model_pool.py"
     env = py_envs[rel]
@@ -1091,6 +1091,7 @@ def load_all_b3_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, B3DualSql]:
     add(rel, "learning:read:7bd460017756cc4c", "MODEL_POOL_COMMITTED_ACTIVE8_POINTER_PG_SQL", env["MODEL_POOL_COMMITTED_ACTIVE8_POINTER_PG_SQL"])
     add(rel, "learning:read:20c1429e4ffa40a4", "MODEL_POOL_OOF_FULL_FIT_RELEASE_ROWS_PG_SQL", env["MODEL_POOL_OOF_FULL_FIT_RELEASE_ROWS_PG_SQL"])
     add(rel, "learning:read:ce35b7605cf65eeb", "MODEL_POOL_ACTIVE8_POINTER_ARTIFACT_ID_PG_SQL", env["MODEL_POOL_ACTIVE8_POINTER_ARTIFACT_ID_PG_SQL"])
+    add(rel, "learning:write:3f326aab6167689b", "MODEL_POOL_DAILY_IC_UPSERT_PG_SQL", env["MODEL_POOL_DAILY_IC_UPSERT_PG_SQL"])
 
     # ------------------------------------------------------------------
     # 2. ml-controller/routers/opb_arm_prior.py (2)

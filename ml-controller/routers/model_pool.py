@@ -1438,3 +1438,10 @@ SELECT artifact_id
   FROM learning.active8_ensemble_pointer_v1
  WHERE singleton_id = 1
 """.strip()
+
+MODEL_POOL_DAILY_IC_UPSERT_PG_SQL = """
+INSERT INTO learning.model_health_daily AS t (date, model_name, ic_mean)
+VALUES ($1, $2, $3)
+ON CONFLICT (date, model_name) DO UPDATE SET ic_mean = EXCLUDED.ic_mean
+ WHERE t.ic_mean IS DISTINCT FROM EXCLUDED.ic_mean
+""".strip()

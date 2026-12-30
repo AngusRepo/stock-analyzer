@@ -33,6 +33,8 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR)):
         sys.path.insert(0, _p)
 
 import build_pg_ddl  # noqa: E402
+import p1_learning_b3_sql_catalog  # noqa: E402
+import p1_learning_model_ops_sql_catalog  # noqa: E402
 import schema_logical  # noqa: E402
 from pg_mirror import apply as pg_apply  # noqa: E402
 from pg_mirror import hook as pg_hook  # noqa: E402
@@ -183,5 +185,26 @@ def test_model_health_daily_upsert_live_pg16_parity() -> None:
         assert len(rows) == 4
         assert rows[0][0] == 1 and rows[0][3] == 0.09
         assert rows[3][0] > rows[2][0] and rows[3][1] == "2026-12-24" and rows[3][2] == "ALSTM" and rows[3][3] == 0.07
+
+        # 4. PG twins (p1_learning_b3 / model_ops catalogs) match D1: insert, no-op, update, then the monitoring read
+        upsert = p1_learning_b3_sql_catalog.load_all_b3_dual_sql(REPO_ROOT)["learning:write:3f326aab6167689b"]
+        assert upsert.d1_sql.split() == str(marked_sql).split()
+        (read,) = p1_learning_model_ops_sql_catalog.load_model_ops_dual_sql(REPO_ROOT).values()
+        with psycopg.connect(dsn) as twin_conn, psycopg.RawCursor(twin_conn) as cur:
+            # The mirror writes explicit ids, so the id sequence is moved past them first, as at cut-over.
+            cur.execute("SELECT setval(pg_get_serial_sequence('learning.model_health_daily', 'id'), "
+                        "(SELECT max(id) FROM learning.model_health_daily))")
+            for params, changed in (
+                (("2026-12-25", "ALSTM", 0.01), 1),
+                (("2026-12-25", "ALSTM", 0.01), 0),
+                (("2026-12-25", "ALSTM", -0.03), 1),
+            ):
+                assert d1_conn.execute(upsert.d1_sql, params).rowcount == changed
+                cur.execute(upsert.pg_sql, params)
+                assert cur.rowcount == changed
+            d1_read = sorted(tuple(r) for r in d1_conn.execute(read.d1_sql, ("2026-12-23",)))
+            cur.execute(read.pg_sql, ("2026-12-23",))
+            assert sorted(cur.fetchall()) == d1_read
+            assert len(d1_read) == 4 and ("2026-12-25", "ALSTM", -0.03) in d1_read
     finally:
         pg_conn.close()

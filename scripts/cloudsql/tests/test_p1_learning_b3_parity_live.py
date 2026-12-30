@@ -869,7 +869,7 @@ class TestP1LearningB3ParityLive(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_01_python_files_parity(self) -> None:
-        # 1. model_pool.py (7 + 2 variants)
+        # 1. model_pool.py (8 + 2 variants)
         self._run(
             "learning:read:92af68e272502056",
             ("net_ret_v2", "net_ret_v2", "net_ret_v2", "net_ret_v2", "LightGBM", "ensemble", "2026-12-18", "2026-12-19", "2026-12-18", "2026-12-18", "2026-12-18", "-30 days"),
@@ -893,6 +893,7 @@ class TestP1LearningB3ParityLive(unittest.TestCase):
         self._run("learning:read:7bd460017756cc4c", ("ens-prod-1", _h64("e"), "tr-001"))
         self._run("learning:read:20c1429e4ffa40a4", ("tr-001",))
         self._run("learning:read:ce35b7605cf65eeb")
+        self._run("learning:write:3f326aab6167689b", ("2026-12-18", "LightGBM", 0.04), verify_table="model_health_daily", clock_columns=("created_at",))
 
         # 2. opb_arm_prior.py (2)
         self._run("learning:read:e3715f17be519cb8", ("art-opb-1",))

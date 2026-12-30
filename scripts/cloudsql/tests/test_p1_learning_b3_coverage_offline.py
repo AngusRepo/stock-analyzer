@@ -341,7 +341,7 @@ class TestP1LearningB3CoverageOffline(unittest.TestCase):
         }
         self.assertEqual(len(B3_ALL_FILES), 28)
         self.assertEqual(len(EXCLUDED_NEW_GRANT_FILES), 0)
-        self.assertEqual(len(expected_keys), 175)
+        self.assertEqual(len(expected_keys), 176)
         self.assertEqual(set(self.catalog.keys()), expected_keys)
         self.assertEqual(DESIGN_CHANGE_REQUIRED_STATEMENTS, {})
 

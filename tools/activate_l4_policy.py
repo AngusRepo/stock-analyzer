@@ -667,23 +667,68 @@ def transition_enables_r1(frm, to_val, *, forward: bool) -> bool:
     )
 
 
+def _target_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in node.elts:
+            out.extend(_target_names(elt))
+        return out
+    if isinstance(node, ast.Starred):
+        return _target_names(node.value)
+    return []
+
+
 def controller_portfolio_has_r1_solver_fix(py_text: str) -> bool:
     """True iff `ml-controller/services/l4_portfolio.py` declares top-level
-    `L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True` (exact Python bool `True`, via AST)."""
+    `L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True` (exact Python bool `True`, via AST)
+    with ZERO re-assignments, deletions, augmented assignments, multi-target assignments,
+    or nested modifications anywhere in the file."""
     try:
         tree = ast.parse(py_text)
     except SyntaxError:
         return False
-    marker_value = None
-    for node in tree.body:
+    marker_events = 0
+    for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == R1_SOLVER_FIX_MARKER:
-                    marker_value = node.value.value if isinstance(node.value, ast.Constant) else None
+                marker_events += _target_names(target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.AnnAssign):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.AugAssign):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                marker_events += _target_names(target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.NamedExpr):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            marker_events += _target_names(node.target).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    marker_events += _target_names(item.optional_vars).count(R1_SOLVER_FIX_MARKER)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name == R1_SOLVER_FIX_MARKER:
+                marker_events += 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split('.')[0]
+                if bound == R1_SOLVER_FIX_MARKER:
+                    marker_events += 1
+    if marker_events != 1:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if (len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id == R1_SOLVER_FIX_MARKER):
+                return isinstance(node.value, ast.Constant) and node.value.value is True
         elif isinstance(node, ast.AnnAssign):
             if isinstance(node.target, ast.Name) and node.target.id == R1_SOLVER_FIX_MARKER:
-                marker_value = node.value.value if isinstance(node.value, ast.Constant) else None
-    return marker_value is True
+                return isinstance(node.value, ast.Constant) and node.value.value is True
+    return False
 
 
 def read_controller_portfolio_at_sha(source_sha: str, *, repo: Path = REPO) -> str:
@@ -699,11 +744,32 @@ def read_controller_portfolio_at_sha(source_sha: str, *, repo: Path = REPO) -> s
     return proc.stdout
 
 
-def require_live_controller_r1_solver_fix(controller_sha: str | None, *, repo: Path = REPO) -> dict:
+def require_live_controller_r1_solver_fix(
+    controller_sha: str | None,
+    *,
+    repo: Path = REPO,
+    release: dict | None = None,
+) -> dict:
     """CR r3 SA #1 gate: refuse enabling constant_correlation_lw_v1 unless the live controller
-    carries the certified R1 solve-time fix marker (PR #1016 / Card #1037)."""
+    carries the certified R1 solve-time fix marker (PR #1016 / Card #1037) and (when Cloud Run
+    traffic info is present) latest_ready_revision serves 100% of live traffic."""
     if not isinstance(controller_sha, str) or not _GIT_SHA_RE.match(controller_sha):
         raise RuntimeError('live_controller_provenance_unavailable')
+    if isinstance(release, dict) and ('traffic' in release or 'latest_ready_revision' in release):
+        latest_rev = release.get('latest_ready_revision')
+        traffic = release.get('traffic')
+        if not isinstance(latest_rev, str) or not latest_rev.strip() or not isinstance(traffic, list):
+            raise RuntimeError('live_controller_latest_revision_not_serving_100pct')
+        total_pct = sum(int(r.get('percent') or 0) for r in traffic if isinstance(r, dict))
+        latest_pct = sum(
+            int(r.get('percent') or 0)
+            for r in traffic
+            if isinstance(r, dict) and (r.get('revisionName') == latest_rev or r.get('latestRevision') is True)
+        )
+        if total_pct != 100 or latest_pct != 100:
+            raise RuntimeError(
+                f'live_controller_latest_revision_not_serving_100pct:latest={latest_rev}:latest_pct={latest_pct}:total_pct={total_pct}'
+            )
     py_text = read_controller_portfolio_at_sha(controller_sha, repo=repo)
     if not controller_portfolio_has_r1_solver_fix(py_text):
         raise RuntimeError(
@@ -894,7 +960,7 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
 
     worker_schema_check = require_live_worker_recognizes_config_fields(required_worker_fields, request_fn=request)
     controller_r1_solver_check = (
-        require_live_controller_r1_solver_fix(release.get('source_sha')) if enables_r1 else None
+        require_live_controller_r1_solver_fix(release.get('source_sha'), release=release) if enables_r1 else None
     )
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
@@ -942,9 +1008,34 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                     time.sleep(ROLLBACK_IO_RETRY_DELAY_S)
         raise last_exc
 
-    def _rollback_put(key, value):
+    def _rollback_readback_eventually(key, expected_value, own_vals):
+        deadline = time.monotonic() + KV_READBACK_WINDOW_SECONDS
+        while True:
+            try:
+                reply = kv_get(key)
+            except Exception:
+                reply = {'http_status': 503, 'body': None}
+            if reply.get('http_status') == 200:
+                body = reply.get('body')
+                if body == expected_value:
+                    return True
+                if body not in own_vals:
+                    raise RuntimeError('production_config_changed_before_rollback_write:' + key)
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(KV_READBACK_INTERVAL_SECONDS)
+
+    def _rollback_put(key, value, own_vals):
+        """Write rollback `value` for `key`, re-reading BEFORE every PUT attempt so a
+        retry can NEVER overwrite a foreign writer's value (CR r4 Must-Fix #1)."""
         last_exc = None
         for attempt in range(ROLLBACK_IO_RETRIES + 1):
+            # Re-read BEFORE every attempt; if unreadable, refuse to blind-PUT.
+            live_val = _rollback_read(key)
+            if live_val == value:
+                return
+            if live_val not in own_vals:
+                raise RuntimeError('production_config_changed_before_rollback_write:' + key)
             try:
                 result = request(
                     endpoint + quote(key, safe=''),
@@ -953,20 +1044,17 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                 )
                 if result['http_status'] != 200 or not result['body'].get('success'):
                     raise RuntimeError('kv_write_failed:' + key)
-
-                def _safe_kv_get(name):
-                    try:
-                        return kv_get(name)
-                    except Exception:
-                        return {'http_status': 503, 'body': None}
-
-                if not kv_readback_eventually(_safe_kv_get, key, value):
-                    raise RuntimeError('kv_readback_failed:' + key)
-                return
+                if _rollback_readback_eventually(key, value, own_vals):
+                    return
+                raise RuntimeError('kv_readback_failed:' + key)
+            except RuntimeError as exc:
+                if str(exc).startswith('production_config_changed_before_rollback_write:'):
+                    raise
+                last_exc = exc
             except Exception as exc:
                 last_exc = exc
-                if attempt < ROLLBACK_IO_RETRIES:
-                    time.sleep(ROLLBACK_IO_RETRY_DELAY_S)
+            if attempt < ROLLBACK_IO_RETRIES:
+                time.sleep(ROLLBACK_IO_RETRY_DELAY_S)
         raise last_exc
 
     def make_post_risk_view(require_no_repair: bool):
@@ -981,6 +1069,7 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
     save(out, stem + '-receipt.json', receipt)
 
     completed_steps = []
+    own_vals_by_key = {k: [current[k]] for k in active_keys}
     step_risk_before = risk_before
     for s, t, fwd_writes, rb_writes, step_plan in planned_steps:
         current_step_written = []
@@ -996,6 +1085,10 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
                     receipt['snapshot_ids'].append(snap_id)
                 if read(key) != frm:
                     raise RuntimeError('production_config_changed_before_write:' + key)
+                if frm not in own_vals_by_key.setdefault(key, []):
+                    own_vals_by_key[key].append(frm)
+                if to_val not in own_vals_by_key[key]:
+                    own_vals_by_key[key].append(to_val)
                 current_step_written.append((key, frm, to_val))
                 put(key, to_val)
                 save(out, stem + '-receipt.json', receipt)
@@ -1071,26 +1164,17 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
             rolled_back_entries = []
             failed_rollback_entries = []
             first_rb_failure = None
-            unreverted_own_val = {}
             rb_from, rb_to = rollback_plan[0][:2]
             try:
                 for rb_from, rb_to, rb_list in rollback_plan:
                     step_had_failure = False
                     for key, cur_val, restore_val in rb_list:
                         try:
-                            live_val = _rollback_read(key)
-                            allowed_vals = [cur_val, restore_val]
-                            if key in unreverted_own_val:
-                                allowed_vals.append(unreverted_own_val[key])
-                            if live_val not in allowed_vals:
-                                unreverted_own_val.pop(key, None)
-                                raise RuntimeError('production_config_changed_before_rollback_write:' + key)
-                            try:
-                                _rollback_put(key, restore_val)
-                            except Exception:
-                                unreverted_own_val[key] = live_val
-                                raise
-                            unreverted_own_val.pop(key, None)
+                            key_own_vals = list(own_vals_by_key.get(key, ()))
+                            for candidate in (cur_val, restore_val):
+                                if candidate not in key_own_vals:
+                                    key_own_vals.append(candidate)
+                            _rollback_put(key, restore_val, key_own_vals)
                             rolled_back_entries.append({
                                 'step': chain_label(rb_from, rb_to),
                                 'key': key,
@@ -1230,7 +1314,21 @@ def _run_activate_chain(*, args, out, chain, grants, source_grant, release, kv_g
         real_order_writes=0,
         scope='paper',
     )
-    save(out, stem + '-receipt.json', receipt)
+    try:
+        save(out, stem + '-receipt.json', receipt)
+    except Exception as save_exc:
+        print(
+            json.dumps({
+                'status': 'config_written_readback_verified',
+                'notice': '設定已完成並驗證，但最後一份收據寫入磁碟失敗',
+                'from': receipt['from'],
+                'to': receipt['to'],
+                'selected_grant_checksum': receipt['selected_grant_checksum'],
+                'receipt_save_error': _format_exc_reason(save_exc),
+            }, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        raise
     summary = {
         'status': receipt['status'],
         'from': receipt['from'],
@@ -1810,7 +1908,7 @@ def main():
             )
         )
         controller_r1_solver_check = (
-            require_live_controller_r1_solver_fix(release.get('source_sha'))
+            require_live_controller_r1_solver_fix(release.get('source_sha'), release=release)
             if (not args.remove_covariance_estimator and args.covariance_estimator == R1_COVARIANCE_ESTIMATOR)
             else None
         )
@@ -1987,7 +2085,7 @@ def main():
         for key, frm, to_val in pending if key == 'trading:config'
     )
     controller_r1_solver_check = (
-        require_live_controller_r1_solver_fix(release.get('source_sha')) if enables_r1 else None
+        require_live_controller_r1_solver_fix(release.get('source_sha'), release=release) if enables_r1 else None
     )
     label = lambda i: 'source' if i == 0 else 'P' + str(i)
     sealed_before = sealed_plans(paper)

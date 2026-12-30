@@ -1687,3 +1687,261 @@ def test_cr_r3_sa5_mutation_kill_activate_chain_enforces_authorization_and_admis
     with pytest.raises(RuntimeError, match='activation_authorization_missing'):
         world.tool.main()
     assert world.kv['trading:config'] == raw
+
+
+# --- CR r4 Must-Fix #1 + Suggestions: _rollback_put re-read before retry, AST & traffic guards ---
+
+@pytest.mark.parametrize('scenario', ['A1_land_disconnect_foreign', 'A2_readback_wait_foreign', 'A2b_500_then_foreign'])
+@pytest.mark.parametrize('rb_step', [1, 2])
+def test_cr_r4_rollback_retry_never_overwrites_foreign_value(tmp_path, monkeypatch, scenario, rb_step):
+    """CR r4 Must-Fix #1 (all 6 repro cases: A1, A2, A2b x rollback step 1 & step 2):
+    `_rollback_put` MUST re-read before every retry and stop immediately during readback
+    wait if a foreign value appears — NEVER overwriting another writer's live config."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    monkeypatch.setattr(world.tool, 'ROLLBACK_IO_RETRY_DELAY_S', 0.0)
+    monkeypatch.setattr(world.tool, 'KV_READBACK_INTERVAL_SECONDS', 0.0)
+    monkeypatch.setattr(world.tool, 'KV_READBACK_WINDOW_SECONDS', 0.02)
+
+    # Trigger rollback after P2 write (so rollback has 2 steps: P2->P1 [rb_step=1] and P1->source [rb_step=2]).
+    orig_req = sys.modules['runtime_context'].request
+    orig_kv_get = sys.modules['runtime_context'].kv_get
+    foreign_val = {**deepcopy(raw), 'foreign_writer_marker': f'{scenario}_step{rb_step}'}
+    state = {'fwd_puts': 0, 'in_rollback': False, 'rb_puts': 0, 'injected': False}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            key = unquote(url.split('/values/')[1].split('?')[0])
+            if key == 'trading:config':
+                if not state['in_rollback']:
+                    state['fwd_puts'] += 1
+                    reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                    if state['fwd_puts'] == 2:
+                        # Fail P1->P2 post-write (simulates step 2 verification/transport failure -> 2-step rollback)
+                        state['in_rollback'] = True
+                        raise ConnectionError('post_p2_failure_triggers_2step_rollback')
+                    return reply
+                # In rollback
+                state['rb_puts'] += 1
+                if state['rb_puts'] == rb_step and not state['injected']:
+                    state['injected'] = True
+                    if scenario == 'A1_land_disconnect_foreign':
+                        # Rollback PUT succeeds on KV, response drops, THEN foreign writer overwrites KV
+                        orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                        world.kv['trading:config'] = deepcopy(foreign_val)
+                        raise ConnectionError('rollback_put_response_dropped')
+                    if scenario == 'A2_readback_wait_foreign':
+                        # Rollback PUT succeeds, then during readback wait foreign writer overwrites KV
+                        reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                        world.kv['trading:config'] = deepcopy(foreign_val)
+                        return reply
+                    if scenario == 'A2b_500_then_foreign':
+                        # Rollback PUT rejected 500, before retry foreign writer overwrites KV
+                        world.kv['trading:config'] = deepcopy(foreign_val)
+                        return {'http_status': 500, 'body': {'success': False}}
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.modules['runtime_context'].kv_get = orig_kv_get
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='production_config_changed_before_rollback_write:trading:config'):
+        world.tool.main()
+
+    # Foreign writer's value MUST survive intact (NEVER overwritten by rollback retry!)
+    assert world.kv['trading:config'] == foreign_val
+    receipt = world.receipt('activation-chain-source-P2-receipt.json')
+    assert receipt['status'] == 'rollback_failed'
+
+
+def test_cr_r4_rollback_put_disconnect_without_foreign_writer_still_rolls_back_to_source(tmp_path, monkeypatch):
+    """Benign A1 case: rollback PUT lands on KV then drops response, NO foreign writer ->
+    retry re-reads restore_val, treats as already restored, and cleanly reaches source."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    monkeypatch.setattr(world.tool, 'ROLLBACK_IO_RETRY_DELAY_S', 0.0)
+    orig_req = sys.modules['runtime_context'].request
+    state = {'fwd_puts': 0, 'in_rollback': False, 'dropped_once': False}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            key = unquote(url.split('/values/')[1].split('?')[0])
+            if key == 'trading:config':
+                if not state['in_rollback']:
+                    state['fwd_puts'] += 1
+                    reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                    if state['fwd_puts'] == 2:
+                        state['in_rollback'] = True
+                        raise ConnectionError('post_p2_failure')
+                    return reply
+                if not state['dropped_once']:
+                    state['dropped_once'] = True
+                    orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                    raise ConnectionError('rollback_put_response_dropped_no_foreign')
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_step_failed_and_rolled_back:failed_step=P1->P2:rolled_back_to=source'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw
+
+
+def test_cr_r4_rollback_put_refuses_blind_retry_when_kv_unreadable(tmp_path, monkeypatch):
+    """If rollback PUT gets 500 and subsequent KV reads fail, MUST NOT blindly re-send PUT."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    monkeypatch.setattr(world.tool, 'ROLLBACK_IO_RETRY_DELAY_S', 0.0)
+    orig_req = sys.modules['runtime_context'].request
+    orig_kv_get = sys.modules['runtime_context'].kv_get
+    state = {'fwd_puts': 0, 'in_rollback': False, 'rb_puts': 0, 'fail_reads': False}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            key = unquote(url.split('/values/')[1].split('?')[0])
+            if key == 'trading:config':
+                if not state['in_rollback']:
+                    state['fwd_puts'] += 1
+                    reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                    if state['fwd_puts'] == 2:
+                        state['in_rollback'] = True
+                        raise ConnectionError('post_p2_failure')
+                    return reply
+                state['rb_puts'] += 1
+                state['fail_reads'] = True
+                return {'http_status': 500, 'body': {'success': False}}
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    def wrapped_kv_get(name):
+        if state['fail_reads'] and name == 'trading:config':
+            raise ConnectionError('kv_read_outage')
+        return orig_kv_get(name)
+
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.modules['runtime_context'].kv_get = wrapped_kv_get
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_rollback_failed'):
+        world.tool.main()
+    # Only the single initial rollback PUT attempt happened — zero blind retries after reads failed!
+    assert state['rb_puts'] == 1
+
+
+def test_cr_r4_own_value_survives_rollback_read_outage_then_recovery(tmp_path, monkeypatch):
+    """CR r4 suggestion #1: if first rollback step fails all reads (leaving P2 behind),
+    second rollback step still recognizes P2 as our own value and restores source."""
+    from urllib.parse import unquote
+
+    auth = 'Wei 1/11 cutover chain'
+    world, raw = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    monkeypatch.setattr(world.tool, 'ROLLBACK_IO_RETRY_DELAY_S', 0.0)
+    orig_req = sys.modules['runtime_context'].request
+    orig_kv_get = sys.modules['runtime_context'].kv_get
+    state = {'fwd_puts': 0, 'in_rollback': False, 'rb_reads_left_to_fail': 4}
+
+    def wrapped_req(url, *, method='GET', body=None, headers=None, timeout=120):
+        if method == 'PUT' and '/values/' in url:
+            key = unquote(url.split('/values/')[1].split('?')[0])
+            if key == 'trading:config' and not state['in_rollback']:
+                state['fwd_puts'] += 1
+                reply = orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+                if state['fwd_puts'] == 2:
+                    state['in_rollback'] = True
+                    raise ConnectionError('post_p2_failure')
+                return reply
+        return orig_req(url, method=method, body=body, headers=headers, timeout=timeout)
+
+    def wrapped_kv_get(name):
+        if state['in_rollback'] and name == 'trading:config' and state['rb_reads_left_to_fail'] > 0:
+            state['rb_reads_left_to_fail'] -= 1
+            raise ConnectionError('transient_read_outage')
+        return orig_kv_get(name)
+
+    sys.modules['runtime_context'].request = wrapped_req
+    sys.modules['runtime_context'].kv_get = wrapped_kv_get
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(RuntimeError, match='chain_step_failed_and_rolled_back:failed_step=P1->P2:rolled_back_to=source'):
+        world.tool.main()
+    assert world.kv['trading:config'] == raw
+
+
+def _import_activate_tool():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('activate_l4_policy_r4', REPO / 'tools/activate_l4_policy.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cr_r4_ast_marker_rejects_if_del_augassign_and_multi_target(monkeypatch):
+    """CR r4 SA follow-up: marker must appear as a single top-level True assignment with zero
+    subsequent `if`/re-assign/`del`/aug-assign/multi-target mutations anywhere in the file."""
+    tool = _import_activate_tool()
+    assert tool.controller_portfolio_has_r1_solver_fix('L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n') is True
+    assert tool.controller_portfolio_has_r1_solver_fix('L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1: bool = True\n') is True
+    for bad in (
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\nif True:\n    L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = False\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\ndel L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\nL4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 &= False\n',
+        'x = L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n',
+        'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\ndef f():\n    L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = False\n',
+    ):
+        assert tool.controller_portfolio_has_r1_solver_fix(bad) is False, bad
+
+
+def test_cr_r4_live_controller_traffic_must_be_100pct_on_latest_ready_revision(monkeypatch):
+    """CR r4 suggestion #3: when Cloud Run traffic metadata is present, enabling R1 requires
+    latest_ready_revision to receive 100% of live traffic."""
+    tool = _import_activate_tool()
+    sha = 'a' * 40
+    monkeypatch.setattr(tool, 'read_controller_portfolio_at_sha', lambda *_a, **_kw: 'L4_PORTFOLIO_R1_SOLVE_TIME_CERTIFIED_V1 = True\n')
+    ok_rel = {
+        'source_sha': sha,
+        'latest_ready_revision': 'ml-controller-00100',
+        'traffic': [{'revisionName': 'ml-controller-00100', 'percent': 100}],
+    }
+    assert tool.require_live_controller_r1_solver_fix(sha, release=ok_rel)['live_controller_sha'] == sha
+
+    split_rel = {
+        'source_sha': sha,
+        'latest_ready_revision': 'ml-controller-00100',
+        'traffic': [{'revisionName': 'ml-controller-00099', 'percent': 100}],
+    }
+    with pytest.raises(RuntimeError, match='live_controller_latest_revision_not_serving_100pct'):
+        tool.require_live_controller_r1_solver_fix(sha, release=split_rel)
+
+
+def test_cr_r4_final_receipt_disk_failure_prints_verified_notice_to_stderr(tmp_path, monkeypatch, capsys):
+    """CR r4 suggestion #4: if disk fails ONLY on the final receipt write after all KV writes
+    and readbacks succeeded, print a clear stderr notice that config WAS written and verified."""
+    auth = 'Wei 1/11 cutover chain'
+    world, _ = _post_111_three_step_world(tmp_path, monkeypatch, authorization=auth)
+    orig_save = world.tool.save
+
+    def fail_final_save(out_dir, name, obj):
+        if name.endswith('-receipt.json') and isinstance(obj, dict) and obj.get('status') == 'config_written_readback_verified':
+            raise OSError('disk_full_on_final_receipt')
+        return orig_save(out_dir, name, obj)
+
+    monkeypatch.setattr(world.tool, 'save', fail_final_save)
+    sys.argv = ['activate_l4_policy.py', 'activate-chain', '--workspace-root', str(tmp_path),
+                '--out', str(world.out), '--controller', str(world.controller),
+                '--admission-dir', str(world.admission), '--authorization', auth, '--to', '2', '--execute']
+    with pytest.raises(OSError, match='disk_full_on_final_receipt'):
+        world.tool.main()
+    err = capsys.readouterr().err
+    assert 'config_written_readback_verified' in err
+    assert '設定已完成並驗證' in err
+

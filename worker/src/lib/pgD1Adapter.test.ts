@@ -1358,18 +1358,17 @@ test('S1 Live PG16: repeated PgD1Adapter queries remain unnamed (0 pg_prepared_s
 
 test('CR r1 glue: every generated statement resolves through the adapter default registry, in its own domain only', async () => {
   registerPgSqlRegistry(null)
+  type DomainName = (typeof DATA_DOMAINS)[number]
   const payload = JSON.parse(readFileSync(new URL('../../../ml-controller/services/generated/pg_sql_registry.json', import.meta.url), 'utf8')) as {
-    static: Array<{ domain: (typeof DATA_DOMAINS)[number]; d1_sql: string; pg_sql: string; expected_params: number; lock?: string }>
+    static: Array<{ domain: DomainName; d1_sql: string; canonical_d1_sql?: string; pg_sql: string; expected_params: number; lock?: string }>
   }
   assert.ok(payload.static.length > 0)
-  const domainsBySql = new Map<string, Set<string>>()
+  const registeredDomainsBySql = new Map<string, Set<DomainName>>()
   for (const entry of payload.static) {
-    let set = domainsBySql.get(entry.d1_sql)
-    if (!set) {
-      set = new Set()
-      domainsBySql.set(entry.d1_sql, set)
-    }
+    const key = entry.canonical_d1_sql ?? entry.d1_sql
+    const set = registeredDomainsBySql.get(key) ?? new Set<DomainName>()
     set.add(entry.domain)
+    registeredDomainsBySql.set(key, set)
   }
   const kv = createMemoryKV()
   for (const domain of DATA_DOMAINS) await kv.put(`db:routing:v1:${domain}`, '{"mode":"pg_only"}')
@@ -1385,9 +1384,10 @@ test('CR r1 glue: every generated statement resolves through the adapter default
       }
       await run
       assert.equal(log.at(-1), entry.pg_sql)
-      const wrongDomain = DATA_DOMAINS.find((d) => !domainsBySql.get(entry.d1_sql)?.has(d))
-      if (wrongDomain) {
-        await assert.rejects(databaseForDataDomain(env, wrongDomain).prepare(entry.d1_sql).bind(...values).all(), /^PgSqlMissingError: pg_sql_missing:[0-9a-f]{8}$/)
+      const allowed = registeredDomainsBySql.get(entry.canonical_d1_sql ?? entry.d1_sql)
+      const otherDomain = DATA_DOMAINS.find((d) => !allowed?.has(d))
+      if (otherDomain) {
+        await assert.rejects(databaseForDataDomain(env, otherDomain).prepare(entry.d1_sql).bind(...values).all(), /^PgSqlMissingError: pg_sql_missing:[0-9a-f]{8}$/)
       }
     }
   }, { clientFactory: countingClient(log) })

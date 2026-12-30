@@ -114,6 +114,7 @@ worker/*
 !worker/domain-schemas/
 worker/domain-schemas/*
 !worker/domain-schemas/learning.sql
+!worker/domain-schemas/*.sql
 
 # Scripts/tools root (not needed in ml-controller except the FinLab backfill helper copied by Dockerfile)
 deploy_ml_controller.sh

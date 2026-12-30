@@ -258,8 +258,8 @@ def build_oof_storage_chunk_select_pg_sql(table: str, columns: tuple[str, ...] |
         raise ValueError("oof_storage_columns_missing")
     quoted = [_identifier(c) for c in cols]
     cost = "+".join(
-        f"(octet_length(COALESCE(to_json({q})::TEXT, 'null'))+{len(c.encode())+4})"
-        for c, q in zip(cols, quoted)
+        f"(octet_length(COALESCE(to_json({q})::TEXT, 'null'))+{len(q.encode())+4})"
+        for q in quoted
     )
     p_cols = ", ".join(f"p.{q}" for q in quoted)
     return f"""

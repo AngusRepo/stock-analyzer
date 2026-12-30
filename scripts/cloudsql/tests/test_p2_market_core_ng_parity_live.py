@@ -231,13 +231,81 @@ COVERED_STATEMENT_IDS: frozenset[str] = frozenset(
         "market.pit_sector_alpha.latest_meta",
         "core.pit_sector_alpha.market_risk_lag",
         "market.pit_sector_alpha.flow_rows",
-        # 27. native_paper_bootstrap.py (6)
-        "system_meta.native_bootstrap.list_tables",
-        "system_meta.native_bootstrap.list_auxiliary",
-        "system_meta.native_bootstrap.table_info",
-        "paper.native_bootstrap.integer_page_initial",
+        # 27. native_paper_bootstrap.py (74: 16 system_meta across domains + 58 paging across all 38 paper/core tables)
+        "core.native_bootstrap.integer_page_cursor.daily_recommendations",
+        "core.native_bootstrap.integer_page_cursor.stocks",
+        "core.native_bootstrap.integer_page_initial.daily_recommendations",
+        "core.native_bootstrap.integer_page_initial.stocks",
         "paper.native_bootstrap.integer_page_cursor",
+        "paper.native_bootstrap.integer_page_cursor.debate_memory",
+        "paper.native_bootstrap.integer_page_cursor.decision_logs",
+        "paper.native_bootstrap.integer_page_cursor.exit_shadow_log",
+        "paper.native_bootstrap.integer_page_cursor.paper_accounts",
+        "paper.native_bootstrap.integer_page_cursor.paper_challenger_candidates",
+        "paper.native_bootstrap.integer_page_cursor.paper_challenger_daily_metrics",
+        "paper.native_bootstrap.integer_page_cursor.paper_daily_snapshots",
+        "paper.native_bootstrap.integer_page_cursor.paper_decision_attribution",
+        "paper.native_bootstrap.integer_page_cursor.paper_execution_events",
+        "paper.native_bootstrap.integer_page_cursor.paper_kelly_calibration_head_v1",
+        "paper.native_bootstrap.integer_page_cursor.paper_p5_rearms_v1",
+        "paper.native_bootstrap.integer_page_cursor.paper_positions",
+        "paper.native_bootstrap.integer_page_cursor.paper_settlements",
+        "paper.native_bootstrap.integer_page_cursor.pending_buy_filter_audit",
+        "paper.native_bootstrap.integer_page_cursor.pending_buy_items",
+        "paper.native_bootstrap.integer_page_cursor.pending_buy_runs",
+        "paper.native_bootstrap.integer_page_cursor.promotion_audit_events",
+        "paper.native_bootstrap.integer_page_initial",
+        "paper.native_bootstrap.integer_page_initial.debate_memory",
+        "paper.native_bootstrap.integer_page_initial.decision_logs",
+        "paper.native_bootstrap.integer_page_initial.exit_shadow_log",
+        "paper.native_bootstrap.integer_page_initial.paper_accounts",
+        "paper.native_bootstrap.integer_page_initial.paper_challenger_candidates",
+        "paper.native_bootstrap.integer_page_initial.paper_challenger_daily_metrics",
+        "paper.native_bootstrap.integer_page_initial.paper_daily_snapshots",
+        "paper.native_bootstrap.integer_page_initial.paper_decision_attribution",
+        "paper.native_bootstrap.integer_page_initial.paper_execution_events",
+        "paper.native_bootstrap.integer_page_initial.paper_kelly_calibration_head_v1",
+        "paper.native_bootstrap.integer_page_initial.paper_p5_rearms_v1",
+        "paper.native_bootstrap.integer_page_initial.paper_positions",
+        "paper.native_bootstrap.integer_page_initial.paper_settlements",
+        "paper.native_bootstrap.integer_page_initial.pending_buy_filter_audit",
+        "paper.native_bootstrap.integer_page_initial.pending_buy_items",
+        "paper.native_bootstrap.integer_page_initial.pending_buy_runs",
+        "paper.native_bootstrap.integer_page_initial.promotion_audit_events",
         "paper.native_bootstrap.offset_page",
+        "paper.native_bootstrap.offset_page.allocation_context_manifests_v1",
+        "paper.native_bootstrap.offset_page.data_domain_cutover_probe_canary",
+        "paper.native_bootstrap.offset_page.paper_atr_once_v1",
+        "paper.native_bootstrap.offset_page.paper_corporate_entitlements_v1",
+        "paper.native_bootstrap.offset_page.paper_corporate_sessions_v1",
+        "paper.native_bootstrap.offset_page.paper_daily_plan_heads_v1",
+        "paper.native_bootstrap.offset_page.paper_daily_plan_reviews_v1",
+        "paper.native_bootstrap.offset_page.paper_exit_intents",
+        "paper.native_bootstrap.offset_page.paper_intraday_nav_risk_v1",
+        "paper.native_bootstrap.offset_page.paper_kelly_calibration_artifacts_v1",
+        "paper.native_bootstrap.offset_page.paper_kelly_calibration_runs_v1",
+        "paper.native_bootstrap.offset_page.paper_or_range_v1",
+        "paper.native_bootstrap.offset_page.paper_order_intents",
+        "paper.native_bootstrap.offset_page.paper_retention_releases_v1",
+        "paper.native_bootstrap.offset_page.paper_rotation_outcomes_v1",
+        "paper.native_bootstrap.offset_page.paper_second_breakout_signals_v2",
+        "paper.native_bootstrap.offset_page.paper_second_breakout_state_v2",
+        "system_meta.native_bootstrap.list_auxiliary",
+        "system_meta.native_bootstrap.list_auxiliary.core",
+        "system_meta.native_bootstrap.list_auxiliary.execution",
+        "system_meta.native_bootstrap.list_auxiliary.learning",
+        "system_meta.native_bootstrap.list_auxiliary.market",
+        "system_meta.native_bootstrap.list_auxiliary.ops",
+        "system_meta.native_bootstrap.list_auxiliary.research",
+        "system_meta.native_bootstrap.list_tables",
+        "system_meta.native_bootstrap.list_tables.core",
+        "system_meta.native_bootstrap.list_tables.execution",
+        "system_meta.native_bootstrap.list_tables.learning",
+        "system_meta.native_bootstrap.list_tables.market",
+        "system_meta.native_bootstrap.list_tables.ops",
+        "system_meta.native_bootstrap.list_tables.research",
+        "system_meta.native_bootstrap.table_info",
+        "system_meta.native_bootstrap.table_info.paper",
         # 28. recommendation_service.py (31)
         "core.reco.opb_recommendations",
         "paper.reco.prune_serving_predictions",
@@ -1384,21 +1452,57 @@ class TestP2MarketCoreBatchNgParityLive(unittest.TestCase):
             s_col_pks = [(r[1], int(r[5])) for r in s_tinfo]
             p_col_pks = [(r["name"], int(r["pk"])) for r in summary["columns"] if r["name"] != "legacy_rowid"]
             self.assertEqual(p_col_pks, s_col_pks)
-            # Also verify core.stocks table_info directly via catalog pair
+            # Also verify core.stocks & paper.paper_orders table_info directly via catalog pairs (1 param = [table])
             spec_ti = self.catalog["system_meta.native_bootstrap.table_info"]
             s_sc = [(r[1], int(r[5])) for r in self.scons["core"].execute("PRAGMA table_info(stocks)").fetchall()]
-            _, p_ti_rows = _pg_exec_dollar(cur, spec_ti.pg_sql, ["core", "stocks"])
-            p_sc = [(r[1], int(r[5])) for r in p_ti_rows if r[1] != "legacy_rowid"]
+            _, p_ti_rows = _pg_exec_dollar(cur, spec_ti.pg_sql, ["stocks"])
+            p_sc = [(r[1], int(r[5])) for r in p_ti_rows]
             self.assertEqual(p_sc, s_sc)
+            spec_ti_paper = self.catalog["system_meta.native_bootstrap.table_info.paper"]
+            _, p_ti_paper_rows = _pg_exec_dollar(cur, spec_ti_paper.pg_sql, ["paper_orders"])
+            self.assertEqual([(r[1], int(r[5])) for r in p_ti_paper_rows], s_col_pks)
+            # Execute all other per-domain 0-param list_tables & list_auxiliary catalog queries on live PG16
+            for sys_dom in ("core", "execution", "learning", "market", "ops", "research"):
+                lt_sid = f"system_meta.native_bootstrap.list_tables.{sys_dom}"
+                la_sid = f"system_meta.native_bootstrap.list_auxiliary.{sys_dom}"
+                _pg_exec_dollar(cur, self.catalog[lt_sid].pg_sql, [])
+                _pg_exec_dollar(cur, self.catalog[la_sid].pg_sql, [])
+                self.executed_ids.update({lt_sid, la_sid})
         self.pg_conn.rollback()
         self.executed_ids.update({
             "system_meta.native_bootstrap.list_tables",
             "system_meta.native_bootstrap.list_auxiliary",
             "system_meta.native_bootstrap.table_info",
+            "system_meta.native_bootstrap.table_info.paper",
         })
         self._run_catalog_case("paper.native_bootstrap.integer_page_initial", [1, 2])
         self._run_catalog_case("paper.native_bootstrap.integer_page_cursor", [1, 1, 2])
         self._run_catalog_case("paper.native_bootstrap.offset_page", [2, 1])
+        for dom, tbl, where_col, pk_cols, is_int_key, _explicit_cols in boot_fns["build_native_bootstrap_table_specs_pg_sql"]():
+            where_args: list[Any] = (
+                ["2026-06-01"] if where_col == "date" else ([1] if where_col in ("id", "account_id") else [])
+            )
+            if is_int_key:
+                if (dom, tbl) == ("paper", "paper_orders"):
+                    continue
+                self._run_catalog_case(
+                    f"{dom}.native_bootstrap.integer_page_initial.{tbl}",
+                    [*where_args, 2],
+                    allow_empty=True,
+                )
+                self._run_catalog_case(
+                    f"{dom}.native_bootstrap.integer_page_cursor.{tbl}",
+                    [*where_args, 0, 2],
+                    allow_empty=True,
+                )
+            else:
+                if (dom, tbl) == ("paper", "premarket_serving_predictions_v1"):
+                    continue
+                self._run_catalog_case(
+                    f"{dom}.native_bootstrap.offset_page.{tbl}",
+                    [*where_args, 2, 0],
+                    allow_empty=True,
+                )
 
         # 28. recommendation_service.py (31 pairs)
         self._run_catalog_case("core.reco.opb_recommendations", ["2026-05-01", "2026-06-05", 10], json_columns=("alpha_allocation",))

@@ -17,5 +17,31 @@
     "evidence": "audits/r33-colab-shadow-a-20261219/REPORT.md",
     "iTransformer": "E"
   },
-  "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628|A100": {}
+  "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628|A100": {
+    "ALSTM": "R",
+    "ExtraTrees": "N",
+    "ExtraTrees_MKT16O": "N",
+    "ExtraTrees_MKT18O": "N",
+    "GNN": "D",
+    "LightGBM": "E",
+    "LightGBM_CHIPFUND": "E",
+    "LightGBM_CHIPFUND_MKT16O": "E",
+    "LightGBM_H20": "E",
+    "LightGBM_H20_MKT16O": "E",
+    "LightGBM_NOETF_CRASH": "E",
+    "LightGBM_NOTECH": "E",
+    "LightGBM_NOTECH_MKT16O": "E",
+    "MASTER": "R",
+    "MASTER_MKT16O": "R",
+    "MASTER_RESID3": "R",
+    "MASTER_RESID3_MKT16O": "R",
+    "ModernNCA": "R",
+    "ModernNCA_MKT16O": "R",
+    "PatchTST": "D",
+    "TabM": "R",
+    "TabM_MKT9": "R",
+    "TimeXer": "D",
+    "evidence": "audits/r33-colab-a100-w6-20261230/REPORT.md",
+    "iTransformer": "D"
+  }
 }

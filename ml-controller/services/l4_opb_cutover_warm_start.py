@@ -367,48 +367,131 @@ def warm_artifact(bundle, *, day, label_known_max):
     return {**deepcopy(bundle), 'training_label_known_max': label_known_max}
 
 
-def redecide_extreme_vol(recommendations, *, day, evidence, calibration, alpha_policy, round_trip_cost):
-    """The frozen day's extreme-vol skips under the E* gate, as live serving decides them (plan A).
+def _day_payload(payload: dict | None, *, symbol: str | None, day: str) -> dict:
+    """The symbol's bars on or before `day`. As in live (training_price_capture, payload_builder), a
+    session without a raw close is not a bar: canonical_market_daily keeps halted / no-trade sessions
+    as rows, and counting one would grade the name adj_close_missing where live does not."""
+    from services.alpha_framework import _finite_positive
+    raw_prices = (payload or {}).get('prices') if isinstance(payload, dict) else None
+    if not isinstance(raw_prices, list):
+        return {'symbol': symbol, 'prices': []}
+    kept = [row for row in raw_prices if isinstance(row, dict)
+            and (not row.get('date') or str(row.get('date'))[:10] <= day)
+            and ('close' not in row or _finite_positive(row['close']) is not None)]
+    return {'symbol': (payload or {}).get('symbol') or symbol, 'prices': kept}
 
-    The frozen skip came from the rule in force that day; the warm day is judged by the new L3's
-    gate at the day's own signal date (alpha_framework.build_risk_overlay: skip unless admitted,
-    and always for low liquidity). That gate's OOF labels run past every warm day, so decide
-    blocks it (labels_not_before_signal) and every extreme-vol name is skipped: a gate is never
-    used on a day its labels did not precede. Returns the view attached to the predictions."""
+
+def redecide_extreme_vol(recommendations, *, day, evidence, calibration, alpha_policy, round_trip_cost,
+                         payloads=None):
+    """The frozen day's extreme-vol classification and E* gate skips, as live serving decides them (plan A + SPEC §C).
+
+    When `payloads` (from load_pool_volumes, carrying canonical `adj_close` through `day`) is supplied,
+    each recommendation's volatility tier, flags, detail and penalty are recomputed through the single
+    owner `alpha_framework.volatility_tier` (SA 12/28 ruling #4: historical warm days were frozen under
+    raw close and differed on buyable membership). Missing `adj_close` fails closed to `extreme` +
+    `blocked_adj_close_missing` (SPEC §C.3) and is never admitted by any gate.
+    For every extreme-vol name with measured volatility, the new L3's gate is evaluated at `day`: when
+    that gate's OOF labels run past `day`, decide blocks it (`labels_not_before_signal`). Returns the
+    view attached to the predictions."""
+    from services.alpha_framework import (VOLATILITY_FLAGS, blocked_adj_close_missing_admission,
+                                          normalize_alpha_policy, volatility_tier)
     from services.l4_extreme_vol_admission import decide, policy_params_or_none, serving_view
     view = serving_view(calibration, round_trip_cost=round_trip_cost, signal_date=day)
     params = policy_params_or_none(alpha_policy)
+    if payloads is None:
+        for row in recommendations:
+            overlay = (row.get('alpha_context') or {}).get('risk_overlay') if isinstance(row, dict) else None
+            if not isinstance(overlay, dict) or overlay.get('volatility_level') != 'extreme':
+                continue
+            if 'adj_close_missing' in (overlay.get('flags') or ()):
+                continue  # no volatility was measured: the gate cannot admit it (build_risk_overlay)
+            record = decide(view, ehat=(evidence.get(row.get('symbol')) or {}).get('expected_excess'),
+                            policy_params=params)
+            overlay['extreme_vol_admission'] = record
+            overlay['skip'] = overlay.get('liquidity_level') == 'low' or record['status'] != 'admitted'
+        return view
+
+    overlay_policy = normalize_alpha_policy(alpha_policy)['risk_overlay']
+    vol_tier_penalty = {
+        'extreme': float(overlay_policy['extreme_vol_penalty']),
+        'high': float(overlay_policy['high_vol_penalty']),
+    }
+    exp_penalty = float(overlay_policy['volatility_expansion_penalty'])
+    ext_penalty = float(overlay_policy['extended_above_fair_value_penalty'])
+    by_symbol = {p['symbol']: p for p in payloads if isinstance(p, dict) and p.get('symbol') is not None}
     for row in recommendations:
         overlay = (row.get('alpha_context') or {}).get('risk_overlay') if isinstance(row, dict) else None
-        if not isinstance(overlay, dict) or overlay.get('volatility_level') != 'extreme':
+        if not isinstance(overlay, dict):
             continue
-        record = decide(view, ehat=(evidence.get(row.get('symbol')) or {}).get('expected_excess'),
-                        policy_params=params)
-        overlay['extreme_vol_admission'] = record
-        overlay['skip'] = overlay.get('liquidity_level') == 'low' or record['status'] != 'admitted'
+        symbol = row.get('symbol')
+        before_level = overlay.get('volatility_level')
+        before_flags = list(overlay.get('flags') or [])
+        old_vol_penalty = (vol_tier_penalty.get(before_level, 0.0)
+                           + (exp_penalty if 'volatility_expansion' in before_flags else 0.0))
+        day_payload = _day_payload(by_symbol.get(symbol), symbol=symbol, day=day)
+        level, vol_penalty, vol_flags, vol_detail, adj_missing = volatility_tier(day_payload, overlay_policy)
+        # Swap volatility flags at the front (matching build_risk_overlay order: vol -> liquidity -> structure).
+        rest_flags = [f for f in before_flags if f not in VOLATILITY_FLAGS]
+        ext_delta = 0.0
+        sd = overlay.get('structure_detail')
+        if isinstance(sd, dict):
+            was_ext = 'extended_above_fair_value' in rest_flags
+            should_ext = (sd.get('structure_status') == 'ok'
+                          and sd.get('price_location') == 'above_fair_value'
+                          and level in ('high', 'extreme'))
+            if should_ext and not was_ext:
+                at = next((i for i, f in enumerate(rest_flags) if f == 'fragile_structure'), len(rest_flags))
+                rest_flags.insert(at, 'extended_above_fair_value')
+                ext_delta = ext_penalty
+            elif not should_ext and was_ext:
+                rest_flags = [f for f in rest_flags if f != 'extended_above_fair_value']
+                ext_delta = -ext_penalty
+        overlay['flags'] = list(vol_flags) + rest_flags
+        overlay['penalty'] = round(
+            float(overlay.get('penalty') or 0.0) - old_vol_penalty + vol_penalty + ext_delta, 2
+        )
+        overlay['volatility_level'] = level
+        overlay['volatility_detail'] = vol_detail
+        ehat = (evidence.get(symbol) or {}).get('expected_excess')
+        if adj_missing:
+            overlay['extreme_vol_admission'] = blocked_adj_close_missing_admission(ehat, view)
+            overlay['skip'] = True
+        elif level == 'extreme':
+            record = decide(view, ehat=ehat, policy_params=params)
+            overlay['extreme_vol_admission'] = record
+            overlay['skip'] = overlay.get('liquidity_level') == 'low' or record['status'] != 'admitted'
+        else:
+            overlay['extreme_vol_admission'] = None
+            overlay['skip'] = overlay.get('liquidity_level') == 'low'
     return view
 
 
-# Calendar days of volume read per warm day: 20 sessions plus the longest TW closure (Lunar New Year).
+# Calendar days of volume/adj_close read per warm day: 20 sessions plus the longest TW closure (Lunar New Year).
 WARM_LIQUIDITY_CALENDAR_DAYS = 60
 _WARM_BIND_CHUNK = 90
 
 
 def load_pool_volumes(market_query, symbols, *, day) -> list[dict]:
-    """The pool's FinLab volumes for the sessions up to the day, as payloads for build_liquidity_pool
-    (one per symbol, in order). PK (stock_id, date, source) range reads, no scan."""
+    """The pool's FinLab volumes and canonical adj_close for the sessions up to `day`, as payloads for
+    build_liquidity_pool and redecide_extreme_vol (one per symbol, in order). PK (stock_id, date, source)
+    range reads, no scan."""
     start = (date.fromisoformat(day) - timedelta(days=WARM_LIQUIDITY_CALENDAR_DAYS)).isoformat()
     bars: dict[str, list[dict]] = {symbol: [] for symbol in symbols}
     ordered = list(symbols)
     for i in range(0, len(ordered), _WARM_BIND_CHUNK):
         chunk = ordered[i:i + _WARM_BIND_CHUNK]
         rows = market_query(
-            "SELECT stock_id, date, volume FROM canonical_market_daily WHERE stock_id IN ("
+            "SELECT stock_id, date, volume, close, adj_close FROM canonical_market_daily WHERE stock_id IN ("
             + ",".join("?" * len(chunk)) + ") AND source='finlab.price' AND date>=? AND date<=? ORDER BY stock_id, date",
             [*chunk, start, day])
         for row in rows:
             if str(row['stock_id']) in bars:
-                bars[str(row['stock_id'])].append({'date': str(row['date'])[:10], 'volume': row.get('volume')})
+                bars[str(row['stock_id'])].append({
+                    'date': str(row['date'])[:10],
+                    'volume': row.get('volume'),
+                    'close': row.get('close'),
+                    'adj_close': row.get('adj_close'),
+                })
     return [{'symbol': symbol, 'prices': bars[symbol]} for symbol in ordered]
 
 
@@ -643,11 +726,12 @@ def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, eha
         from services.alpha_framework import liquidity_pool_member
         pool_symbols = [s for s in active_pool[0] if liquidity_pool_member(evidence.get(s))]
         symbols = sorted(set(pool_symbols) | {r.get('symbol') for r in recommendations if isinstance(r, dict)} - {None})
+        pool_payloads = load_pool_volumes(market_query, symbols, day=day)
         redecide_liquidity(recommendations, day=day, pool_symbols=pool_symbols,
-                           payloads=load_pool_volumes(market_query, symbols, day=day), alpha_policy=alpha_policy)
+                           payloads=pool_payloads, alpha_policy=alpha_policy)
         view = redecide_extreme_vol(recommendations, day=day, evidence=evidence,
                                     calibration=ensemble['serving_calibration'], alpha_policy=alpha_policy,
-                                    round_trip_cost=round_trip_cost)
+                                    round_trip_cost=round_trip_cost, payloads=pool_payloads)
         for body in predictions.values():
             body['extreme_vol_admission'] = deepcopy(view)
         validate_rank_pool(snapshot, predictions)

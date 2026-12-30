@@ -38,7 +38,7 @@ def _days(n, start=START):
 def _payload(symbol, volumes, *, days=None, close=100.0):
     days = days or _days(len(volumes))
     return {"symbol": symbol, "prices": [
-        {"date": d, "close": close, "open": close, "high": close * 1.005, "low": close * 0.995, "volume": v}
+        {"date": d, "close": close, "adj_close": close, "open": close, "high": close * 1.005, "low": close * 0.995, "volume": v}
         for d, v in zip(days, volumes)], "indicators": [{}], "chips": []}
 
 

@@ -717,7 +717,7 @@ def test_tool_and_nightly_write_the_same_rows_without_stubs(monkeypatch, tmp_pat
     market = SqliteClient('market/0002_runtime_owned_tables.sql', tables=('canonical_market_daily',))
     rng = np.random.default_rng(11)
     market.batch_execute([("INSERT INTO canonical_market_daily(stock_id,date,source,lineage_json,as_of_date,volume,"
-                           "adj_open,adj_close) VALUES(?,?,'finlab.price','{}',?,?,?,?)",
+                           "close,adj_open,adj_close) VALUES(?,?,'finlab.price','{}',?,?,100.0,?,?)",
                            [s, d, d, float(rng.integers(200, 900)) * 1e3, 100. + i, (100. + i) * (1 + rng.normal(0, .01))])
                           for s in symbols + ['0050'] for i, d in enumerate(calendar)])
     # OPS: each day's L2 final selection (the frozen plan's run).
@@ -1269,8 +1269,8 @@ def test_r3_post_override_replay_exception_attaches_risk_checksum_and_recomputes
     market_db = SqliteClient('market/0002_runtime_owned_tables.sql', tables=('canonical_market_daily',))
     rng = np.random.default_rng(7433)
     market_db.batch_execute([
-        ("INSERT INTO canonical_market_daily(stock_id,date,source,adj_close,volume,lineage_json,as_of_date) "
-         "VALUES(?,?,'finlab.price',?,?, '{}', ?)",
+        ("INSERT INTO canonical_market_daily(stock_id,date,source,close,adj_close,volume,lineage_json,as_of_date) "
+         "VALUES(?,?,'finlab.price',100.0,?,?, '{}', ?)",
          [s, day_str, float(p), 500000.0, day_str])
         for s in symbols + [MARKET_PROXY_DEFAULT]
         for day_str, p in zip(all_sessions, 100.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.015, size=len(all_sessions))))

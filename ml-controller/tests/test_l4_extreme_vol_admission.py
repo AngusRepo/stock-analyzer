@@ -11,7 +11,8 @@ from services.alpha_framework import build_alpha_context, build_liquidity_pool, 
 
 COST = 0.005
 COHORT = dict(prediction_date_min="2026-06-01", prediction_date_max="2026-08-31", label_known_date_max="2026-09-07")
-RECEIPT = {"price_capture_manifest": "p/manifest.json", "manifest_sha256": "0" * 64, "rows": 1, "start": "2026-04-01"}
+RECEIPT = {"price_capture_manifest": "p/manifest.json", "manifest_sha256": "0" * 64,
+           "adj_close_sha256": "a" * 64, "price_basis": "adj_close", "rows": 1, "start": "2026-04-01"}
 
 
 def _params(**over):
@@ -256,7 +257,7 @@ def _extreme_payload():
     closes = [100.0]
     for i in range(30):
         closes.append(closes[-1] * (1.12 if i % 2 else 0.9))
-    return {"symbol": "3265", "prices": [{"date": f"2026-11-{i + 1:02d}", "close": c, "volume": 3_000_000}
+    return {"symbol": "3265", "prices": [{"date": f"2026-11-{i + 1:02d}", "close": c, "adj_close": c, "volume": 3_000_000}
                                          for i, c in enumerate(closes)], "indicators": [{}], "chips": []}
 
 
@@ -303,7 +304,8 @@ def test_low_liquidity_still_skips_and_normal_vol_has_no_admission_record():
     assert ctx.risk_overlay.extreme_vol_admission["status"] == "admitted" and ctx.risk_overlay.skip is True
     assert ctx.risk_overlay.liquidity_gate["reason"] == "lots20_below_pool_median_ratio"
     calm = {"symbol": "2330", "prices": [{"date": f"2026-11-{i + 1:02d}", "close": 100.0 + i * 0.1,
-                                          "volume": 3_000_000} for i in range(30)], "indicators": [{}]}
+                                          "adj_close": 100.0 + i * 0.1, "volume": 3_000_000}
+                                         for i in range(30)], "indicators": [{}]}
     ctx = build_alpha_context({"current_price": 0.0}, _ml(None, None, 0.0), calm, "bull", liquidity_pool=_pool(calm))
     assert ctx.risk_overlay.skip is False and ctx.risk_overlay.extreme_vol_admission is None
 
@@ -410,12 +412,33 @@ def test_an_invalid_kv_value_is_rejected_not_defaulted(overlay):
 def test_row_volatility_matches_the_overlay_definition():
     closes = [100.0, 104.0, 99.0, 108.0, 101.0, 111.0, 103.0, 99.0, 115.0, 102.0, 118.0, 120.0, 90.0]
     dates = [f"2026-10-{i + 1:02d}" for i in range(len(closes))]
-    prices = pl.DataFrame({"date": dates, "symbol": ["6290"] * len(closes), "close": closes})
+    prices = pl.DataFrame({"date": dates, "symbol": ["6290"] * len(closes), "adj_close": closes})
     vol = gate.row_volatility(["2026-10-12", "2026-10-13", "2026-10-31", "2026-09-01"], ["6290", "6290", "6290", "6290"],
                               prices)
     assert vol[0] == overlay_volatility(closes[:12])[0] and vol[1] == overlay_volatility(closes)[0]
-    assert vol[2] == vol[1]               # last close on or before the date
+    assert vol[2] == vol[1]               # last adj_close on or before the date
     assert math.isnan(vol[3])             # nothing on or before the date
+
+
+def test_row_volatility_requires_adj_close_and_handles_missing_window_values():
+    raw_only = pl.DataFrame({"date": ["2026-10-01", "2026-10-02", "2026-10-03"],
+                             "symbol": ["2330", "2330", "2330"], "close": [100.0, 101.0, 102.0]})
+    with pytest.raises(ValueError, match="extreme_vol_admission_adj_close_required"):
+        gate.row_volatility(["2026-10-03"], ["2330"], raw_only)
+    # Missing adj_close inside the 11-bar window yields NaN (never bridges across missing bar or falls back to close).
+    adj = [100.0 + i * 0.5 for i in range(15)]
+    adj_with_gap = list(adj)
+    adj_with_gap[10] = None
+    dates = [f"2026-10-{i + 1:02d}" for i in range(15)]
+    prices = pl.DataFrame({"date": dates, "symbol": ["2330"] * 15, "close": [100.0] * 15, "adj_close": adj_with_gap})
+    vol = gate.row_volatility(["2026-10-10", "2026-10-15"], ["2330", "2330"], prices)
+    assert vol[0] == overlay_volatility(adj[:10])[0]
+    assert math.isnan(vol[1])             # 2026-10-11 (index 10) is None inside last 11 bars of 2026-10-15
+    # Ex-div jump in raw close is ignored when adj_close is steady.
+    raw_drop = [100.0] * 12 + [75.0, 75.5, 76.0]
+    ex_div = pl.DataFrame({"date": dates, "symbol": ["2330"] * 15, "close": raw_drop, "adj_close": adj})
+    vol_ex = gate.row_volatility(["2026-10-15"], ["2330"], ex_div)
+    assert vol_ex[0] == overlay_volatility(adj)[0] and vol_ex[0] < 0.01
 
 
 # ---------- serving table and ensemble wiring ----------
@@ -433,7 +456,7 @@ def _crossfit_fixtures():
         for i, day in enumerate(["2026-05-%02d" % d for d in range(1, 29)] + fixtures.DATES):
             close *= (1.1 if i % 2 else 0.92) if j % 3 == 0 else 1.001
             rows.append((day, symbol, close))
-    prices = pl.DataFrame(rows, schema=["date", "symbol", "close"], orient="row")
+    prices = pl.DataFrame(rows, schema=["date", "symbol", "adj_close"], orient="row")
     return fixtures, oof, fixtures._source(oof), prices
 
 
@@ -562,15 +585,19 @@ def test_cutover_preflight_reports_what_serving_will_do():
     assert none["reason"] == "gate_missing" and none["ehat_floor"] is None and not none["params_match"]
 
 
-@pytest.mark.parametrize("old", ["l4-extreme-vol-admission-v1", "l4-extreme-vol-admission-v2"])
-def test_an_older_schema_gate_is_invalid_under_v3(old):
-    # v1: Newey-West lag; v2: floors from every extreme row (collapsed on the flat hinge part).
+@pytest.mark.parametrize("old", ["l4-extreme-vol-admission-v1", "l4-extreme-vol-admission-v2", "l4-extreme-vol-admission-v3"])
+def test_an_older_schema_gate_is_invalid_under_v4(old):
+    # v1: Newey-West lag; v2: floors from every extreme row; v3: raw closes; v4: canonical adj_close.
     from services.r33_isotonic_calibration import checksum
     table, ehat, vol = _table()
     body = {k: v for k, v in _fit(table, ehat, vol).items() if k != "checksum"}
     stale = dict(body, schema_version=old)
     view = _view(dict(stale, checksum=checksum(stale)))
     assert view["status"] == "invalid" and view["reason"].startswith("extreme_vol_admission_")
+    # A v4 payload carrying the old raw-close VOL_DEFINITION must also fail closed.
+    raw_def = dict(body, vol_definition="alpha_framework.overlay_volatility(raw closes through the signal date)")
+    view_raw = _view(dict(raw_def, checksum=checksum(raw_def)))
+    assert view_raw["status"] == "invalid" and view_raw["reason"] == "extreme_vol_admission_vol_definition_invalid"
 
 
 def test_sealed_gate_does_not_move_with_the_last_ulp_of_scipy(monkeypatch):
@@ -608,3 +635,252 @@ def test_out_refuses_fees_outside_the_gate_cost_domain(monkeypatch, tmp_path, fe
     monkeypatch.setattr(serving, "build_serving_table", lambda **_: pytest.fail("built with invalid fees"))
     with pytest.raises(ValueError, match=reason):
         serving.main(["--bundle", "b.json", "--out", str(tmp_path / "t.json")])
+
+
+def test_load_admission_prices_reads_sealed_adj_close_and_verifies_checksum(monkeypatch):
+    import hashlib
+    import io
+    import types
+    from services import active8_oof_cohort_materializer as materializer
+    from services import r33_crossfit_serving as serving
+    from services import training_source_preflight as preflight
+
+    close_df = pl.DataFrame({"date": ["2026-05-01", "2026-05-02"], "2330": [100.0, 80.0], "2317": [50.0, 51.0]})
+    adj_df = pl.DataFrame({"date": ["2026-05-01", "2026-05-02"], "2330": [80.0, 80.0], "2317": [50.0, None]})
+    close_buf, adj_buf = io.BytesIO(), io.BytesIO()
+    close_df.write_parquet(close_buf)
+    adj_df.write_parquet(adj_buf)
+    close_bytes, adj_bytes = close_buf.getvalue(), adj_buf.getvalue()
+    close_sha = hashlib.sha256(close_bytes).hexdigest()
+    adj_sha = hashlib.sha256(adj_bytes).hexdigest()
+    manifest_bytes = json.dumps({"checksums": {"close": close_sha, "adj_close": adj_sha}}).encode("utf-8")
+
+    blobs = {
+        "captures/p1/manifest.json": manifest_bytes,
+        "captures/p1/close.parquet": close_bytes,
+        "captures/p1/adj_close.parquet": adj_bytes,
+    }
+    bucket = types.SimpleNamespace(
+        name="stockvision-models",
+        blob=lambda path: types.SimpleNamespace(download_as_bytes=lambda p=path: blobs[p]),
+    )
+    monkeypatch.setattr(
+        materializer,
+        "load_verified_oof_manifest",
+        lambda path, **_: ({"sequence_gcs_prefix": "seq/c1"}, b""),
+    )
+    monkeypatch.setattr(
+        preflight,
+        "_sealed_manifest",
+        lambda b, prefix, name, compact=True: {
+            "lane_reports": [{
+                "lane": "daily_price",
+                "source_uri": {
+                    "close": "gs://stockvision-models/captures/p1/close.parquet",
+                    "checksums": {"close": close_sha, "adj_close": adj_sha},
+                },
+            }]
+        },
+    )
+    oof = pl.DataFrame({"prediction_date": ["2026-06-01"]})
+    prices, receipt = serving.load_admission_prices({"manifest_path": "m.json"}, bucket=bucket, oof=oof, start="2026-05-01")
+    assert prices.columns == ["date", "symbol", "adj_close"]
+    assert receipt["price_basis"] == "adj_close" and receipt["adj_close_sha256"] == adj_sha
+    by_key = {(r["date"], r["symbol"]): r["adj_close"] for r in prices.to_dicts()}
+    assert by_key[("2026-05-01", "2330")] == 80.0 and by_key[("2026-05-02", "2330")] == 80.0
+    assert by_key[("2026-05-01", "2317")] == 50.0 and by_key[("2026-05-02", "2317")] is None  # never raw close
+
+    # Tampered adj_close.parquet must fail closed on checksum mismatch.
+    blobs["captures/p1/adj_close.parquet"] = adj_bytes + b"tamper"
+    with pytest.raises(ValueError, match="r33_price_capture_checksum_mismatch:adj_close"):
+        serving.load_admission_prices({"manifest_path": "m.json"}, bucket=bucket, oof=oof, start="2026-05-01")
+
+
+def test_r33_crossfit_serving_cli_out_and_verify_report_v4_metadata(monkeypatch, tmp_path, capsys):
+    import sys
+    import types
+    from services import d1_domain_client, r33_crossfit_serving as serving, trading_config_loader
+
+    fixtures, oof, source, prices = _crossfit_fixtures()
+    blob = types.SimpleNamespace(download_as_bytes=lambda: b"{}")
+    client = types.SimpleNamespace(bucket=lambda name: types.SimpleNamespace(blob=lambda path: blob))
+    google = types.ModuleType("google")
+    cloud = types.ModuleType("google.cloud")
+    cloud.storage = types.SimpleNamespace(Client=lambda: client)
+    google.cloud = cloud
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.cloud", cloud)
+    monkeypatch.setattr(d1_domain_client, "client_proxy_for_domain", lambda domain: types.SimpleNamespace(query=None))
+    monkeypatch.setattr(serving, "load_bundle_inputs", lambda bundle, **_: (source, oof, fixtures.POOL))
+    monkeypatch.setattr(serving, "load_admission_prices", lambda bundle, **_: (prices, dict(RECEIPT)))
+    loaded = types.SimpleNamespace(
+        config={
+            "fees": {"commission": 0.0005, "tax": 0.0008},
+            "alphaFramework": {"riskOverlay": {"extremeVolAdmissionMinDays": 2, "extremeVolAdmissionMinRows": 1}},
+        },
+        contract=types.SimpleNamespace(degraded=False, source="worker_admin_config"),
+    )
+    monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: loaded)
+
+    out_path = tmp_path / "v4_table.json"
+    rc = serving.main(["--bundle", "b.json", "--out", str(out_path)])
+    assert rc == 0 and out_path.is_file()
+    out_summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    eva = out_summary["extreme_vol_admission"]
+    assert eva["schema_version"] == gate.SCHEMA
+    assert eva["vol_definition"] == gate.VOL_DEFINITION
+    assert eva["price_basis"] == "adj_close"
+    assert eva["status"] == gate.ADMITTED
+    assert eva["preflight"]["status"] == "valid"
+
+    rc_verify = serving.main(["--bundle", "b.json", "--verify", str(out_path)])
+    assert rc_verify == 0
+    verify_summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert verify_summary["byte_identical"] is True
+    assert verify_summary["payload_checksum"] == out_summary["payload_checksum"]
+    assert verify_summary["extreme_vol_admission"]["schema_version"] == gate.SCHEMA
+    assert verify_summary["extreme_vol_admission"]["price_basis"] == "adj_close"
+
+
+def test_overlay_volatility_075_multiplier_exact_numeric_regression():
+    """CR r3 suggestion #2: pin the exact 0.75 * vol_3d multiplier (mutating 0.75 -> 0.5 fails)."""
+    from services.alpha_framework import volatility_tier
+
+    # 8 flat bars (0% return) followed by 3 sharp bars (+9%, -9%, +9%):
+    # vol_10d stays < 0.07 while 0.75 * vol_3d exceeds 0.07 (and 0.5 * vol_3d stays < 0.07).
+    closes = [100.0] * 8
+    for r in (0.09, -0.09, 0.09):
+        closes.append(closes[-1] * (1.0 + r))
+    vol, detail = overlay_volatility(closes)
+    assert detail["vol_10d"] < 0.07
+    assert detail["vol_3d"] * 0.5 < 0.07
+    assert detail["vol_3d"] * 0.75 > 0.07
+    assert vol == pytest.approx(detail["vol_3d"] * 0.75, rel=0.0, abs=1e-12)
+    assert vol == pytest.approx(0.07794225, abs=1e-5)
+    payload = {"prices": [{"date": f"2026-10-{i + 1:02d}", "close": c, "adj_close": c} for i, c in enumerate(closes)]}
+    level, _penalty, flags, _detail, missing = volatility_tier(payload, normalize_alpha_policy({})["risk_overlay"])
+    assert level == "extreme" and "extreme_volatility" in flags and missing is False
+
+
+def test_extreme_vol_admission_alert_payload_filters_statistical_no_evidence_and_propagates(monkeypatch):
+    """CR r3 required #3: alert on non-statistical invalid gate; suppress valid and statistical no-evidence."""
+    import asyncio
+    import pipeline_job_main
+    from graphs import daily_pipeline_v2 as graph
+
+    table, ehat, vol = _table()
+    valid_view = _view(_fit(table, ehat, vol))
+    valid_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": valid_view}})
+    assert graph.extreme_vol_admission_alert_payload(valid_summary) is None
+
+    # Normal statistical outcomes must NOT produce an alert.
+    t_small, e_small, v_small = _table(days=10, high_excess=0.03, high_ehat=0.02)
+    insuff_view = _view(_fit(t_small, e_small, v_small))
+    insuff_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": insuff_view}})
+    assert insuff_summary["gates"][0]["status"] == "invalid"
+    assert insuff_summary["gates"][0]["reason"] == "insufficient_evidence"
+    assert graph.extreme_vol_admission_alert_payload(insuff_summary) is None
+
+    t_neg, e_neg, v_neg = _table(days=40, high_excess=-0.01, high_ehat=0.02)
+    no_floor_view = _view(_fit(t_neg, e_neg, v_neg))
+    no_floor_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": no_floor_view}})
+    assert no_floor_summary["gates"][0]["status"] == "invalid"
+    assert no_floor_summary["gates"][0]["reason"] == "no_floor_lower_bound_positive"
+    assert graph.extreme_vol_admission_alert_payload(no_floor_summary) is None
+
+    # Missing gate / old schema / wrong vol_definition / changed params MUST produce an alert payload.
+    missing_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": _view(None)}})
+    missing_alert = graph.extreme_vol_admission_alert_payload(missing_summary)
+    assert missing_alert is not None
+    assert missing_alert["status"] == "invalid"
+    assert missing_alert["reasons"] == ["gate_missing"]
+    assert missing_alert["gate_count"] == 1
+
+    from services.r33_isotonic_calibration import checksum
+    body = {k: v for k, v in _fit(table, ehat, vol).items() if k != "checksum"}
+    v3_body = dict(body, schema_version="l4-extreme-vol-admission-v3")
+    v3_view = _view(dict(v3_body, checksum=checksum(v3_body)))
+    v3_summary = graph.extreme_vol_admission_summary([], {"3265": {"extreme_vol_admission": v3_view}})
+    v3_alert = graph.extreme_vol_admission_alert_payload(v3_summary)
+    assert v3_alert is not None
+    assert v3_alert["reasons"] == ["extreme_vol_admission_schema_invalid"]
+
+    # Terminal result propagation.
+    terminal_with_alert = graph._pipeline_terminal_result(
+        {"metrics": {"extreme_vol_admission": v3_summary}, "l4_extreme_vol_admission_alert": v3_alert},
+        run_date="2027-01-11",
+        elapsed=1.0,
+    )
+    assert terminal_with_alert["l4_extreme_vol_admission_alert"] == v3_alert
+    terminal_no_alert = graph._pipeline_terminal_result(
+        {"metrics": {"extreme_vol_admission": insuff_summary}},
+        run_date="2027-01-11",
+        elapsed=1.0,
+    )
+    assert "l4_extreme_vol_admission_alert" not in terminal_no_alert
+
+    # pipeline_job_main callback payload propagation (both alerting and suppressed).
+    callbacks: list[dict] = []
+
+    async def fake_callback(payload, **kwargs):
+        callbacks.append(dict(payload))
+
+    monkeypatch.setenv("PIPELINE_RUN_DATE", "2027-01-11")
+    monkeypatch.setenv("PIPELINE_PARENT_RUN_ID", "run-1015-alert")
+    monkeypatch.delenv("PIPELINE_PREMARKET_MODE", raising=False)
+    monkeypatch.delenv("PIPELINE_MODAL_CALLBACK_GCS_URI", raising=False)
+    monkeypatch.delenv("PIPELINE_SNAPSHOT_RECOVERY_GCS_URI", raising=False)
+    monkeypatch.setattr(pipeline_job_main, "_callback_worker", fake_callback)
+    monkeypatch.setattr(pipeline_job_main, "_emit_subtask_callbacks", lambda *a, **kw: asyncio.sleep(0))
+
+    async def run_returning(res):
+        callbacks.clear()
+        monkeypatch.setattr(graph, "run_pipeline_v2", lambda **kw: asyncio.sleep(0, result=res))
+        rc = await pipeline_job_main._run()
+        assert rc == 0
+        return callbacks[-1]
+
+    cb_alert = asyncio.run(run_returning({
+        "status": "completed",
+        "metrics": {"extreme_vol_admission": v3_summary},
+        "l4_extreme_vol_admission_alert": v3_alert,
+    }))
+    assert cb_alert["l4_extreme_vol_admission_alert"] == v3_alert
+    assert "extreme_vol_gate=invalid(extreme_vol_admission_schema_invalid)" in cb_alert["summary"]
+
+    cb_suppressed = asyncio.run(run_returning({
+        "status": "completed",
+        "metrics": {"extreme_vol_admission": insuff_summary},
+    }))
+    assert "l4_extreme_vol_admission_alert" not in cb_suppressed
+    assert "extreme_vol_gate=" not in cb_suppressed["summary"]
+
+
+def test_extreme_vol_admission_alert_payload_alerts_on_blocked_gate_missing_without_gates():
+    """CR r4 suggestion #3: when predictions carry no extreme_vol_admission data at all,
+    gates is empty while by_status has blocked_gate_missing -> must still emit an alert."""
+    from graphs import daily_pipeline_v2 as graph
+
+    payload = _extreme_payload()
+    ctx = build_alpha_context({"current_price": 0.0}, {"signal": "HOLD"}, payload, "bull",
+                              liquidity_pool=_pool(payload))
+    rows = [{"alpha_context": ctx.to_dict()}]
+    # Predictions completely omit `extreme_vol_admission` -> gates=[] and by_status={'blocked_gate_missing': 1}.
+    summary = graph.extreme_vol_admission_summary(rows, predictions={"3265": {"signal": "HOLD"}})
+    assert summary["gates"] == []
+    assert summary["by_status"] == {"blocked_gate_missing": 1}
+
+    alert = graph.extreme_vol_admission_alert_payload(summary)
+    assert alert is not None
+    assert alert["status"] == "invalid"
+    assert alert["reasons"] == ["blocked_gate_missing"]
+    assert alert["extreme_names"] == 1
+    assert alert["skipped"] == 1
+    assert alert["gate_count"] == 0
+
+    # Zero count or unrelated by_status does NOT alert.
+    assert graph.extreme_vol_admission_alert_payload({
+        "extreme_names": 1, "skipped": 0,
+        "by_status": {"admitted": 1, "blocked_gate_missing": 0},
+        "gates": [],
+    }) is None

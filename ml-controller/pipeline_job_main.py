@@ -236,6 +236,20 @@ def _sequence_adj_open_null_alert(result: dict | None) -> dict | None:
     }
 
 
+def _extreme_vol_admission_alert(result: dict | None) -> dict | None:
+    """Extract non-statistical invalid extreme-vol admission gate payload for Worker alert (Card #1015 CR r3 #3)."""
+    if not isinstance(result, dict):
+        return None
+    direct = result.get("l4_extreme_vol_admission_alert")
+    if isinstance(direct, dict) and direct.get("status") == "invalid":
+        return direct
+    metrics = result.get("metrics")
+    if not isinstance(metrics, dict):
+        return None
+    from graphs.daily_pipeline_v2 import extreme_vol_admission_alert_payload
+    return extreme_vol_admission_alert_payload(metrics.get("extreme_vol_admission"))
+
+
 def _read_premarket_redispatch_decision(uri: str) -> dict:
     from services import premarket_pipeline
 
@@ -365,6 +379,10 @@ async def _run() -> int:
             beta_ref = result.get("l4_beta_reference")
             if isinstance(beta_ref, dict) and beta_ref.get("status") and beta_ref.get("status") != "ok":
                 summary += f" beta_ref={beta_ref['status']}"
+            extreme_vol_alert = _extreme_vol_admission_alert(result)
+            if extreme_vol_alert is not None:
+                reasons_str = ",".join(extreme_vol_alert.get("reasons") or ["unknown"])
+                summary += f" extreme_vol_gate=invalid({reasons_str})"
         elif isinstance(result,dict) and result.get('status')=='awaiting_premarket':
             await report('awaiting_premarket', status='waiting')
             status='triggered'
@@ -430,6 +448,10 @@ async def _run() -> int:
         and result["l4_beta_reference"].get("status") != "ok"
     ):
         overall_payload["l4_beta_reference"] = result["l4_beta_reference"]
+    extreme_vol_alert = _extreme_vol_admission_alert(result) if status == "success" else None
+    if extreme_vol_alert is not None:
+        # Card #1015 CR r3 #3: non-statistical invalid extreme-vol admission gate; Worker alerts once per day.
+        overall_payload["l4_extreme_vol_admission_alert"] = extreme_vol_alert
     if run_date:
         overall_payload["run_date"] = run_date
     if error:

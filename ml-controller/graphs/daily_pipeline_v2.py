@@ -813,6 +813,7 @@ class PipelineStateV2(TypedDict, total=False):
     l4_pending_plan: dict
     l4_held_risk_load: dict                 # board#673: held-risk D1 read degraded to sealed capture
     l4_beta_reference: dict                  # board#667: beta proxy status when policy uses beta_exposure_floor
+    l4_extreme_vol_admission_alert: dict     # board#1015 CR r3 #3: non-statistical invalid extreme-vol admission gate
     paired_nav_collection: dict             # sealed allocation context; separate from EV/NAV maturity
     llm_reasons: dict                       # symbol ??{reason, watchPoints}
 
@@ -3562,6 +3563,9 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         final, state.get("predictions"),
         policy=raw_alpha_framework(state.get("trading_config")))
     logger.info(f"[Pipeline V2] extreme_vol_admission: {extreme_vol_admission}")
+    extreme_vol_admission_alert = extreme_vol_admission_alert_payload(extreme_vol_admission)
+    if extreme_vol_admission_alert is not None:
+        logger.warning(f"[Pipeline V2] extreme_vol_admission INVALID (alerting): {extreme_vol_admission_alert}")
     liquidity_gate = liquidity_gate_summary(final)
     logger.info(f"[Pipeline V2] liquidity_gate: {liquidity_gate}")
 
@@ -3693,7 +3697,11 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         metrics['rfs_sparse_comparison'] = await asyncio.to_thread(
             observe_safely, state['l4_pending_plan'], state['paired_nav_collection']['snapshot_id'])
     logger.info(f"[Pipeline V2] write_d1 done: {metrics}")
-    return {"metrics": metrics, **({"errors": write_d1_advisories} if write_d1_advisories else {})}
+    return {
+        "metrics": metrics,
+        **({"l4_extreme_vol_admission_alert": extreme_vol_admission_alert} if extreme_vol_admission_alert is not None else {}),
+        **({"errors": write_d1_advisories} if write_d1_advisories else {}),
+    }
 
 
 # ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
@@ -3737,6 +3745,52 @@ def extreme_vol_admission_summary(rows, predictions=None, *, policy=None) -> dic
     return {"extreme_names": extreme, "gate_admitted": statuses.get("admitted", 0),
             "admitted_not_skipped": admitted_not_skipped, "skipped": extreme - admitted_not_skipped,
             "by_status": dict(sorted(statuses.items())), "gates": [gates[k] for k in sorted(gates)]}
+
+
+NON_ALERT_EXTREME_VOL_ADMISSION_REASONS = frozenset({
+    "insufficient_evidence",
+    "no_floor_lower_bound_positive",
+})
+
+
+def extreme_vol_admission_alert_payload(summary: dict | None) -> dict | None:
+    """Return a compact operator-alert payload when extreme_vol_admission_summary contains an invalid
+    gate whose reason is NOT a normal statistical no-evidence outcome, or when rows were blocked with
+    `blocked_gate_missing` (Card #1015 CR r3 #3 & CR r4 suggestion #3)."""
+    if not isinstance(summary, dict):
+        return None
+    gates = summary.get("gates")
+    alert_gates = [
+        gate for gate in (gates if isinstance(gates, list) else [])
+        if isinstance(gate, dict)
+        and gate.get("status") == "invalid"
+        and str(gate.get("reason") or "").strip() not in NON_ALERT_EXTREME_VOL_ADMISSION_REASONS
+    ]
+    by_status = summary.get("by_status")
+    blocked_gate_missing_count = 0
+    if isinstance(by_status, dict):
+        raw_missing = by_status.get("blocked_gate_missing")
+        if isinstance(raw_missing, (int, float)) and not isinstance(raw_missing, bool) and raw_missing > 0:
+            blocked_gate_missing_count = int(raw_missing)
+    if not alert_gates and blocked_gate_missing_count <= 0:
+        return None
+    reasons_set = {str(gate.get("reason") or "unknown").strip() or "unknown" for gate in alert_gates}
+    if blocked_gate_missing_count > 0:
+        reasons_set.add("blocked_gate_missing")
+    reasons = sorted(reasons_set)
+    checksums = sorted({
+        str(gate["calibration_checksum"]).strip()[:16]
+        for gate in alert_gates
+        if isinstance(gate.get("calibration_checksum"), str) and gate["calibration_checksum"].strip()
+    })
+    return {
+        "status": "invalid",
+        "reasons": reasons,
+        "gate_count": len(alert_gates),
+        "extreme_names": int(summary.get("extreme_names") or 0),
+        "skipped": int(summary.get("skipped") or 0),
+        "calibration_checksums": checksums,
+    }
 
 
 def liquidity_gate_summary(rows) -> dict:
@@ -5900,6 +5954,8 @@ def _pipeline_terminal_result(state: PipelineStateV2, *, run_date: str, elapsed:
         result["l4_held_risk_load"] = state["l4_held_risk_load"]
     if state.get("l4_beta_reference") is not None:
         result["l4_beta_reference"] = state["l4_beta_reference"]
+    if state.get("l4_extreme_vol_admission_alert") is not None:
+        result["l4_extreme_vol_admission_alert"] = state["l4_extreme_vol_admission_alert"]
     if critical_errors:
         result["error"] = "; ".join(critical_errors[:3])
     return result
@@ -6464,6 +6520,8 @@ async def run_pipeline_v2_from_premarket(input_uri: str) -> dict:
         result['l4_held_risk_load']=state['l4_held_risk_load']
     if state.get('l4_beta_reference') is not None:
         result['l4_beta_reference']=state['l4_beta_reference']
+    if state.get('l4_extreme_vol_admission_alert') is not None:
+        result['l4_extreme_vol_admission_alert']=state['l4_extreme_vol_admission_alert']
     if critical:result['error']='; '.join(critical[:3])
     return result
 

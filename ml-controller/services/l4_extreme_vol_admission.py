@@ -40,9 +40,9 @@ import numpy as np
 
 from services.r33_isotonic_calibration import canonical_json, checksum
 
-SCHEMA = "l4-extreme-vol-admission-v3"  # v3: floors above the round trip (v2: all extreme rows; v1: Newey-West)
+SCHEMA = "l4-extreme-vol-admission-v4"  # v4: adjusted closes (adj_close); v3: floors above the round trip; v2: all extreme rows; v1: Newey-West
 VIEW_SCHEMA = "l4-extreme-vol-admission-view-v1"
-VOL_DEFINITION = "alpha_framework.overlay_volatility(raw closes through the signal date)"
+VOL_DEFINITION = "alpha_framework.overlay_volatility(adj_close through the signal date)"
 EHAT_SOURCE = "serving_curve_on_oof_scores"
 TARGET = "daily_pool_centered_excess_minus_round_trip_cost"
 INFERENCE = "ewc_cosine_t_b_lazarus_lewis_stock_watson_2018"
@@ -104,18 +104,23 @@ def _validate_params(params: dict) -> dict:
 
 
 def row_volatility(dates, symbols, prices) -> np.ndarray:
-    """Serving's overlay volatility for each (date, symbol), from closes on or before the date.
+    """Serving's overlay volatility for each (date, symbol), from canonical adj_close on or
+    before the date (same definition as alpha_framework.build_risk_overlay).
 
-    `prices` has date, symbol, close (the cohort's sealed raw capture). A name without a close
-    on or before the date is NaN and never enters the gate."""
-    from services.alpha_framework import overlay_volatility
-    series: dict[str, tuple[list[str], list[float]]] = {}
-    for date, symbol, close in zip(prices["date"].to_list(), prices["symbol"].to_list(), prices["close"].to_list()):
-        if close is None or not math.isfinite(close) or close <= 0:
-            continue
+    `prices` must have date, symbol, adj_close (the cohort's sealed capture; never falls back to
+    raw close). A name without an adj_close on or before the date, or with any missing/invalid
+    adj_close inside the 11-bar overlay-volatility window, is NaN and never enters the gate."""
+    from services.alpha_framework import OVERLAY_VOL_REQUIRED_WINDOW, overlay_volatility
+    if "adj_close" not in prices.columns:
+        raise ValueError("extreme_vol_admission_adj_close_required")
+    series: dict[str, tuple[list[str], list[float | None]]] = {}
+    for date, symbol, adj_close in zip(prices["date"].to_list(), prices["symbol"].to_list(),
+                                       prices["adj_close"].to_list()):
+        valid = (adj_close is not None and not isinstance(adj_close, bool)
+                 and math.isfinite(float(adj_close)) and float(adj_close) > 0)
         series.setdefault(str(symbol), ([], []))
         series[str(symbol)][0].append(str(date)[:10])
-        series[str(symbol)][1].append(float(close))
+        series[str(symbol)][1].append(float(adj_close) if valid else None)
     for symbol, (ds, cs) in list(series.items()):
         order = sorted(range(len(ds)), key=ds.__getitem__)
         series[symbol] = ([ds[i] for i in order], [cs[i] for i in order])
@@ -125,9 +130,20 @@ def row_volatility(dates, symbols, prices) -> np.ndarray:
         if not found:
             continue
         end = bisect.bisect_right(found[0], str(date)[:10])
-        if end:
-            # build_risk_overlay sees a long payload; vol_10d / vol_3d only read the last 11 / 4.
-            out[i] = overlay_volatility(found[1][max(0, end - 21):end])[0]
+        if not end:
+            continue
+        # Match alpha_framework._extract_adj_closes_for_volatility: missing adj_close anywhere in
+        # the required 11-bar window (vol_10d / vol_3d) yields NaN, never bridges across gaps.
+        required = found[1][max(0, end - OVERLAY_VOL_REQUIRED_WINDOW):end]
+        if any(v is None for v in required):
+            continue
+        window: list[float] = []
+        for v in reversed(found[1][max(0, end - 21):end]):
+            if v is None:
+                break
+            window.append(v)
+        window.reverse()
+        out[i] = overlay_volatility(window)[0]
     return out
 
 
@@ -240,6 +256,8 @@ def validate_admission(payload: dict) -> dict:
             raise ValueError("extreme_vol_admission_floor_invalid")
     elif floor is not None:
         raise ValueError("extreme_vol_admission_floor_invalid")
+    if payload.get("vol_definition") != VOL_DEFINITION:
+        raise ValueError("extreme_vol_admission_vol_definition_invalid")
     cohort = payload.get("cohort")
     if not isinstance(cohort, dict) or not all(isinstance(cohort.get(k), str) and len(cohort[k]) == 10
                for k in ("prediction_date_min", "prediction_date_max", "label_known_date_max")):
@@ -310,8 +328,8 @@ def decide(view, *, ehat, policy_params: dict | None) -> dict:
 
 
 def cutover_preflight(calibration: dict, *, policy: dict | None, round_trip_cost: float) -> dict:
-    """What serving will make of this table's gate under today's trading:config (printed by the
-    cutover switch; it never blocks the switch, the gate fails closed on its own)."""
+    """What serving will make of this table's gate under today's trading:config (checked fail-closed
+    by tools/r33_cutover_switch.py prebuild-table / prepare / activate)."""
     view = serving_view(calibration, round_trip_cost=round_trip_cost, signal_date=None)
     gate = calibration.get("extreme_vol_admission") or {}
     params = policy_params_or_none(policy)

@@ -428,17 +428,74 @@ ADMISSION_PRICE_LOOKBACK_DAYS = 45
 
 
 def load_admission_prices(bundle: dict, *, bucket, oof, start: str | None = None) -> tuple:
-    """Raw closes from the cohort's sealed capture, from before the first OOF date (a rebuild
-    passes the start its table recorded)."""
+    """Canonical adjusted closes (adj_close) from the cohort's sealed single price capture,
+    from before the first OOF date (a rebuild passes the start its table recorded).
+
+    Uses the exact same sealed FinLab capture (`adj_close.parquet`, SHA-256 verified against the
+    capture manifest and sequence manifest source_uri) that live serving loads into
+    payload['prices']. Raw `close.parquet` owns bar presence (traded sessions with finite
+    close > 0), left-joined with `adj_close.parquet` so a missing `adj_close` stays null (never
+    substituted with raw close).
+    """
     from datetime import date, timedelta
+    import hashlib
+    import io
+    import polars as pl
     from services.active8_oof_cohort_materializer import load_verified_oof_manifest
-    from services.r33_monthly_lifecycle import load_raw_open_close
+    from services.training_source_preflight import _sealed_manifest
+
     manifest, _ = load_verified_oof_manifest(bundle["manifest_path"], bucket=bucket, require_formal_lineage=True)
     if start is None:
         first = date.fromisoformat(str(min(oof["prediction_date"].to_numpy().astype(str)))[:10])
         start = (first - timedelta(days=ADMISSION_PRICE_LOOKBACK_DAYS)).isoformat()
-    prices, receipt = load_raw_open_close(bucket, manifest["sequence_gcs_prefix"], start=start)
-    return prices.select("date", "symbol", "close"), dict(receipt, start=start)
+    sequence = _sealed_manifest(bucket, manifest["sequence_gcs_prefix"], "sequence_manifest.json", compact=True)
+    daily = [r for r in sequence.get("lane_reports", []) if r.get("lane") == "daily_price"]
+    if len(daily) != 1 or not isinstance(daily[0].get("source_uri"), dict):
+        raise ValueError("r33_price_capture_single_source_required")
+    source_uri = daily[0]["source_uri"]
+    price_root = str(source_uri.get("close") or "").split("/", 3)[3].rsplit("/", 1)[0]
+    raw_manifest = bucket.blob(price_root + "/manifest.json").download_as_bytes()
+    checksums = json.loads(raw_manifest).get("checksums") or {}
+    source_checksums = source_uri.get("checksums") if isinstance(source_uri.get("checksums"), dict) else {}
+    if source_checksums.get("adj_close") and source_checksums.get("adj_close") != checksums.get("adj_close"):
+        raise ValueError("r33_price_capture_checksum_mismatch:adj_close")
+    field_frames: dict[str, pl.DataFrame] = {}
+    field_sha: dict[str, str] = {}
+    for field in ("close", "adj_close"):
+        expected = checksums.get(field)
+        if not isinstance(expected, str) or len(expected) != 64:
+            raise ValueError(f"r33_price_capture_checksum_mismatch:{field}")
+        raw = bucket.blob(f"{price_root}/{field}.parquet").download_as_bytes()
+        actual = hashlib.sha256(raw).hexdigest()
+        if actual != expected:
+            raise ValueError(f"r33_price_capture_checksum_mismatch:{field}")
+        field_sha[field] = actual
+        wide = (pl.read_parquet(io.BytesIO(raw)).with_columns(pl.col("date").cast(pl.String).str.slice(0, 10))
+                .filter(pl.col("date") >= start))
+        field_frames[field] = (
+            wide.unpivot(index="date", variable_name="symbol", value_name=field)
+            .with_columns(pl.col(field).cast(pl.Float64, strict=False).fill_nan(None))
+        )
+    traded = field_frames["close"].filter(pl.col("close").is_finite() & (pl.col("close") > 0))
+    prices = (
+        traded.join(field_frames["adj_close"], on=["date", "symbol"], how="left")
+        .with_columns(
+            pl.when(pl.col("adj_close").is_finite() & (pl.col("adj_close") > 0))
+            .then(pl.col("adj_close"))
+            .otherwise(None)
+            .alias("adj_close")
+        )
+        .select("date", "symbol", "adj_close")
+    )
+    receipt = {
+        "price_capture_manifest": price_root + "/manifest.json",
+        "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
+        "adj_close_sha256": field_sha["adj_close"],
+        "price_basis": "adj_close",
+        "rows": prices.height,
+        "start": start,
+    }
+    return prices, receipt
 
 
 def admission_inputs_like(table: dict | None, *, bundle, bucket, oof) -> dict | None:
@@ -502,6 +559,16 @@ def main(argv=None) -> int:
                              params=params_from_policy(raw_alpha_framework(loaded.config)))
     serving = build_serving_table(source=source, oof=oof, pool_by_date=pool, estimator=estimator, admission=admission)
     rebuilt = table_bytes(serving)
+    gate = serving.get("extreme_vol_admission") or {}
+    gate_summary = {
+        "schema_version": gate.get("schema_version"),
+        "vol_definition": gate.get("vol_definition"),
+        "price_basis": (gate.get("price_receipt") or {}).get("price_basis"),
+        "checksum": gate.get("checksum"),
+        "status": gate.get("status"),
+        "ehat_floor": gate.get("ehat_floor"),
+        "subset": gate.get("subset"),
+    }
     if args.out:
         with open(args.out, "wb") as handle:
             handle.write(rebuilt)
@@ -509,12 +576,17 @@ def main(argv=None) -> int:
         # way, exit 2 when it fails. The switch re-runs it and fails closed.
         sanity = serving_curve_sanity(serving, table=pool_score_table(oof, pool, models=source["model_order"], variant=source["variant"]),
                                       round_trip_cost=cost)
-        gate = serving.get("extreme_vol_admission") or {}
+        if estimator == HINGE_ESTIMATOR:
+            from services.l4_extreme_vol_admission import cutover_preflight
+            gate_summary["preflight"] = cutover_preflight(
+                serving, policy=raw_alpha_framework(loaded.config), round_trip_cost=cost
+            )
         print(json.dumps({"written": args.out, "payload_checksum": serving["payload_checksum"], "sanity": sanity,
-                          "extreme_vol_admission": {k: gate.get(k) for k in ("status", "ehat_floor", "subset")}}))
+                          "extreme_vol_admission": gate_summary}))
         return 0 if sanity["passed"] else 2
     identical = stored == rebuilt
-    print(json.dumps({"verify": args.verify, "estimator": estimator, "byte_identical": identical}))
+    print(json.dumps({"verify": args.verify, "estimator": estimator, "payload_checksum": serving["payload_checksum"],
+                      "byte_identical": identical, "extreme_vol_admission": gate_summary}))
     return 0 if identical else 1
 
 

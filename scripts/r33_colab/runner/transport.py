@@ -1211,10 +1211,13 @@ class ColabTransport:
                     self.sleep_fn(float(self.post_connect_retry_delay_s))
                 continue
             detail = self.redact(proc.stderr or proc.stdout or "")[-1000:]
-            raise TransportError(
+            cli_err = TransportError(
                 f"colab_{op}_failed:{proc.returncode}:{detail}",
                 abuse_signal=abuse_sig,
             )
+            # Real CLI prints this only when the VM answered 404 for the path (`colab_cli/contents.py`).
+            cli_err.remote_path_missing = "file or directory not found" in raw_err.lower()
+            raise cli_err
         raise TransportError(f"colab_{op}_failed:exhausted_retries")
 
     def _run_colab_new_isolated(

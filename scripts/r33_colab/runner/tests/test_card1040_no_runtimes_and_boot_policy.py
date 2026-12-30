@@ -3973,6 +3973,396 @@ def test_1040_cr_r4_mf2_unpack_disconnect_waits_up_to_cli_timeout_s(tmp_path: Pa
     assert len(api5.runtimes) == 0
 
 
+@pytest.mark.parametrize("hang", [False, True])
+def test_1040_cr_r5_unpack_never_started_missing_work_dir_resends_once(tmp_path: Path, hang: bool) -> None:
+    """Real `colab ls` exits 1 when `/work` does not exist yet: unpack never started -> resend, no 600s wait."""
+    clk, api_state, _cfg, items, grant, tr, runner = _make_cr2_runner(tmp_path, with_venv_setup=False)
+    orig_exec, orig_cli = tr.exec_script, tr._cli
+    sent = {"n": 0, "t": 0.0}
+
+    def _exec(sess: str, spath: Path, **kw: Any) -> tuple[int | None, bool, str, str]:
+        if Path(spath).name == "prepare_vm.py":
+            sent["n"] += 1
+            if sent["n"] == 1:
+                sent["t"] = clk.monotonic()
+                return (None, True, "", "") if hang else (1, False, "", "ReadTimeout: Read timed out.")
+            assert clk.monotonic() - sent["t"] < 60.0
+        return orig_exec(sess, spath, **kw)
+
+    def _cli(cli_args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        _, sub, rest = tr._parse_argv_public_api_and_subcmd(cli_args)
+        if sub == "ls" and not any(p.startswith(rest[2].rstrip("/") + "/") for p in tr.remote_fs):
+            msg = f"[colab] Error: File or directory not found: {rest[2]}\n"
+            return subprocess.CompletedProcess(cli_args, 1, msg, "SomeWarning: noise on stderr\n")
+        return orig_cli(cli_args, timeout=timeout)
+
+    tr.exec_script = _exec  # type: ignore[method-assign]
+    tr._cli = _cli  # type: ignore[method-assign]
+    assert runner.run(auth_grant=grant, stage_items=items, session_name="sv-r5-nostart").status == "completed"
+    assert sent["n"] == 2
+    assert len(api_state.post_calls) == 1
+
+
+def test_1040_cr_r5_sa2_unpack_cli_connection_error_rc1_keeps_waiting_not_absent(
+    tmp_path: Path,
+) -> None:
+    """CR r5 SA Ruling #2 counterexample: when `list_remote` fails at the CLI layer with
+    `ConnectionError` and exit code `1` (NOT `file or directory not found`), it MUST continue
+    waiting (NEVER treat as absent / NEVER resend `prepare_vm.py`!).
+    """
+    from scripts.r33_colab.runner.runner import StagingVerificationError
+    from scripts.r33_colab.runner.tests.test_card702_public_api_boot import _extract_py_assign
+
+    # Part A: Transient CLI ConnectionError rc=1 for first 3 polls -> keeps waiting (0 resends),
+    # then recovers when extract.done appears and completes cleanly.
+    clk_a, api_a, _cfg_a, items_a, grant_a, tr_a, r_a = _make_cr2_runner(
+        tmp_path / "conn_err_recover", with_venv_setup=False
+    )
+    orig_exec_a, orig_cli_a = tr_a.exec_script, tr_a._cli
+    st_a: dict[str, Any] = {"sent": 0, "ls_err_polls": 0, "marker": b"", "disc_t": None}
+
+    def _exec_a(sess: str, spath: Path, **kw: Any) -> tuple[int | None, bool, str, str]:
+        if Path(spath).name == "prepare_vm.py":
+            st_a["sent"] += 1
+            src = Path(spath).read_text(encoding="utf-8")
+            st_a["marker"] = json.dumps(
+                {
+                    "ok": True,
+                    "code_tar_sha256": _extract_py_assign(src, "CODE_SHA"),
+                    "shim_tar_sha256": _extract_py_assign(src, "SHIM_SHA"),
+                    "inputs_tar_sha256": _extract_py_assign(src, "INPUTS_SHA"),
+                }
+            ).encode("utf-8")
+            st_a["disc_t"] = clk_a.monotonic()
+            return 1, False, "", "ReadTimeout: Read timed out."
+        return orig_exec_a(sess, spath, **kw)
+
+    def _cli_a(cli_args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        _, sub, rest = tr_a._parse_argv_public_api_and_subcmd(cli_args)
+        if sub == "ls" and rest[2].rstrip("/").endswith("/work") and st_a["disc_t"] is not None:
+            st_a["ls_err_polls"] += 1
+            if st_a["ls_err_polls"] <= 3:
+                return subprocess.CompletedProcess(
+                    cli_args, 1, "", "ConnectionError: Remote end closed connection without response\n"
+                )
+            tr_a.remote_fs[f"{tr_a.remote_root}/work/extract.done"] = st_a["marker"]
+        return orig_cli_a(cli_args, timeout=timeout)
+
+    tr_a.exec_script = _exec_a  # type: ignore[method-assign]
+    tr_a._cli = _cli_a  # type: ignore[method-assign]
+    res_a = r_a.run(auth_grant=grant_a, stage_items=items_a, session_name="sv-r5-sa2-conn-ok")
+    assert res_a.status == "completed"
+    assert st_a["sent"] == 1  # NEVER resent on CLI ConnectionError rc=1!
+    assert st_a["ls_err_polls"] >= 4
+    assert len(api_a.post_calls) == 1
+
+    # Part B: Persistent CLI ConnectionError rc=1 -> waits full cli_timeout_s (600s), 0 resends!
+    clk_b, api_b, _cfg_b, items_b, grant_b, tr_b, r_b = _make_cr2_runner(
+        tmp_path / "conn_err_timeout", with_venv_setup=False
+    )
+    orig_exec_b, orig_cli_b = tr_b.exec_script, tr_b._cli
+    st_b: dict[str, Any] = {"sent": 0, "ls_err_polls": 0, "disc_t": None}
+
+    def _exec_b(sess: str, spath: Path, **kw: Any) -> tuple[int | None, bool, str, str]:
+        if Path(spath).name == "prepare_vm.py":
+            st_b["sent"] += 1
+            st_b["disc_t"] = clk_b.monotonic()
+            return None, True, "", ""
+        return orig_exec_b(sess, spath, **kw)
+
+    def _cli_b(cli_args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        _, sub, rest = tr_b._parse_argv_public_api_and_subcmd(cli_args)
+        if sub == "ls" and rest[2].rstrip("/").endswith("/work") and st_b["disc_t"] is not None:
+            st_b["ls_err_polls"] += 1
+            return subprocess.CompletedProcess(
+                cli_args, 1, "", "ConnectionError: Connection reset by peer\n"
+            )
+        return orig_cli_b(cli_args, timeout=timeout)
+
+    tr_b.exec_script = _exec_b  # type: ignore[method-assign]
+    tr_b._cli = _cli_b  # type: ignore[method-assign]
+    with pytest.raises(StagingVerificationError, match="vm_stage_unpack_wait_timeout"):
+        r_b.run(auth_grant=grant_b, stage_items=items_b, session_name="sv-r5-sa2-conn-to")
+    assert st_b["sent"] == 1  # NEVER resent!
+    assert st_b["ls_err_polls"] >= 10
+    assert clk_b.monotonic() - float(st_b["disc_t"]) >= float(tr_b.cli_timeout_s)
+    assert len(api_b.delete_calls) == 1
+    assert len(api_b.runtimes) == 0
+
+
+def test_1040_cr_r5_sa3_post_boot_generic_429_stops_immediately_without_global_block(
+    tmp_path: Path,
+) -> None:
+    """CR r5 SA Ruling #3: Generic HTTP 429 WITHOUT block wording and WITHOUT `NO_RUNTIMES`
+    during post-boot verification (`get_runtime` loop & final `list_runtimes`):
+    1. Immediately stops polling on attempt 1 (0 settle sleeps, NOT 5 min / 32 polls).
+    2. Attempts 1 defensive shutdown (`delete_runtime`), preserves `pending_session`, keeps
+       watchdog armed, marks `unconfirmed_vm` (`未確認`).
+    3. Does NOT write `global_block`, emits `public_api_http_429_rate_limit_stop` alert, and
+       propagates `PublicApiRateLimitStopError` (as cause of `UnconfirmedVmError`, or directly
+       when a found live VM is verified stopped).
+    4. Counterexamples:
+       - HTTP 429 WITH `NO_RUNTIMES` still retries normally -> `gpu_unavailable`, 0 `global_block`.
+       - HTTP 429 WITH block wording during `get_runtime` loop OR final `list_runtimes` still
+         triggers `global_block` (1 attempt, 1 `boot_abuse_blocked` alert, 0 rate-limit alerts).
+    """
+    from scripts.r33_colab.runner.public_api import PublicApiHttpError
+    from scripts.r33_colab.runner.public_api_watchdog import WATCHDOG_STATE_FILENAME, load_watchdog_state
+
+    # Case 1: Boot 503 -> create_runtime reconcile gets 404 -> runner's 5-min `get_runtime` loop
+    # receives generic HTTP 429 (no NO_RUNTIMES, no block wording) -> stops on poll 1!
+    c1, api1, cfg1, items1, grant1, _tr1, r1 = _make_cr2_runner(
+        tmp_path / "c1_get_loop_generic_429", with_venv_setup=False
+    )
+    api1.post_fail_http_status = 503
+    api1.post_fail_http_message = "UNAVAILABLE transient capacity"
+    orig_get_1 = r1._public_api_client.get_runtime
+    settle_429_calls = {"n": 0}
+
+    def _get_generic_429_in_settle(*a: Any, **k: Any) -> Any:
+        if k.get("allow_404") is False:
+            settle_429_calls["n"] += 1
+            raise PublicApiRateLimitStopError(
+                f"STOP:public_api_http_429_rate_limit_no_retry:GET /v1beta/runtimes/{a[0]}:Too many requests",
+                status_code=429,
+                error_code="RESOURCE_EXHAUSTED",
+                response_excerpt="Too many requests",
+                http_method="GET",
+            )
+        return orig_get_1(*a, **k)
+
+    r1._public_api_client.get_runtime = _get_generic_429_in_settle  # type: ignore[method-assign]
+    with pytest.raises(UnconfirmedVmError) as exc1:
+        r1.run(auth_grant=grant1, stage_items=items1, session_name="sv-r5-sa3-get429")
+    assert isinstance(exc1.value.__cause__, PublicApiRateLimitStopError)
+    assert len(api1.post_calls) == 1
+    assert settle_429_calls["n"] == 1  # Stopped immediately on poll 1 (NOT 31!)
+    assert api1.list_calls == 1  # Preflight ONLY -> 0 list_runtimes after generic 429!
+    assert sum(s for s in c1.sleeps if s == 10.0) == 0.0  # 0 settle sleeps!
+    assert len(api1.delete_calls) == 1  # 1 defensive shutdown attempt
+    assert _count_global_blocks(cfg1.boot_attempts_ledger) == 0  # NO global_block!
+    assert _count_abuse_alerts(r1) == 0
+    assert len([a for a in r1.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+    st1 = json.loads((cfg1.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st1["pending_session"] is not None
+    assert st1["vm_verification_status"] == "unconfirmed"
+    wd1 = load_watchdog_state(cfg1.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd1["disarmed"] is False
+
+    # Case 2: Boot 503 -> `get_runtime` 404 for 5 min -> final `list_runtimes` receives generic 429!
+    c2, api2, cfg2, items2, grant2, _tr2, r2 = _make_cr2_runner(
+        tmp_path / "c2_list_generic_429", with_venv_setup=False
+    )
+    api2.post_fail_http_status = 503
+    api2.post_fail_http_message = "UNAVAILABLE transient capacity"
+    api2.list_fail_after_post = 429
+    with pytest.raises(UnconfirmedVmError) as exc2:
+        r2.run(auth_grant=grant2, stage_items=items2, session_name="sv-r5-sa3-list429")
+    assert isinstance(exc2.value.__cause__, PublicApiRateLimitStopError)
+    assert len(api2.post_calls) == 1  # 0 capacity retries!
+    assert api2.list_calls == 2  # 1 preflight + 1 final list_runtimes
+    assert len(api2.delete_calls) == 1  # 1 defensive shutdown attempt
+    assert _count_global_blocks(cfg2.boot_attempts_ledger) == 0  # NO global_block!
+    assert _count_abuse_alerts(r2) == 0
+    assert len([a for a in r2.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+    st2 = json.loads((cfg2.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st2["pending_session"] is not None
+    assert st2["vm_verification_status"] == "unconfirmed"
+    wd2 = load_watchdog_state(cfg2.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd2["disarmed"] is False
+
+    # Case 3: Boot LRO `get_operation` returns generic 429 -> 1st `get_runtime` finds live VM ->
+    # stops & verifies VM gone -> raises PublicApiRateLimitStopError directly, 0 global_block!
+    c3, api3, cfg3, items3, grant3, _tr3, r3 = _make_cr2_runner(
+        tmp_path / "c3_op429_found_vm_stopped", with_venv_setup=False
+    )
+    api3.post_return_lro_name = "operations/op-r5-sa3-429-live"
+    api3.get_operation_http_status = 429
+    with pytest.raises(PublicApiRateLimitStopError):
+        r3.run(auth_grant=grant3, stage_items=items3, session_name="sv-r5-sa3-op429-live")
+    assert len(api3.post_calls) == 1
+    assert sum(s for s in c3.sleeps if s == 10.0) == 0.0
+    assert len(api3.delete_calls) == 1
+    assert not api3.runtimes
+    assert _count_global_blocks(cfg3.boot_attempts_ledger) == 0
+    assert _count_abuse_alerts(r3) == 0
+    assert len([a for a in r3.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+    st3 = json.loads((cfg3.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st3["pending_session"] is None
+
+    # Case 3b: Boot LRO `get_operation` returns generic 429 -> subsequent `get_runtime` returns 404 ->
+    # stops after AT MOST 1 `get_runtime` lookup (0 settle sleeps, 0 global_block, 1 rate-limit alert)!
+    c3b, api3b, cfg3b, items3b, grant3b, _tr3b, r3b = _make_cr2_runner(
+        tmp_path / "c3b_op429_get404", with_venv_setup=False
+    )
+    api3b.post_return_lro_name = "operations/op-r5-sa3-429-404"
+    api3b.get_operation_http_status = 429
+    api3b.get_always_error = 404
+    with pytest.raises(UnconfirmedVmError) as exc3b:
+        r3b.run(auth_grant=grant3b, stage_items=items3b, session_name="sv-r5-sa3-op429-404")
+    assert isinstance(exc3b.value.__cause__, PublicApiRateLimitStopError)
+    assert len(api3b.post_calls) == 1
+    assert len(api3b.get_calls) == 1  # AT MOST 1 get_runtime call (NOT 31!)
+    assert sum(s for s in c3b.sleeps if s == 10.0) == 0.0  # 0 settle sleeps!
+    assert len(api3b.delete_calls) == 1
+    assert _count_global_blocks(cfg3b.boot_attempts_ledger) == 0
+    assert _count_abuse_alerts(r3b) == 0
+    assert len([a for a in r3b.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 1
+    st3b = json.loads((cfg3b.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st3b["pending_session"] is not None
+    assert st3b["vm_verification_status"] == "unconfirmed"
+    wd3b = load_watchdog_state(cfg3b.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd3b["disarmed"] is False
+
+    # Counterexample 1: HTTP 429 WITH `NO_RUNTIMES` (no block wording) still retries normally!
+    _c4, api4, cfg4, items4, grant4, _tr4, r4 = _make_cr2_runner(
+        tmp_path / "c4_counter_429_no_runtimes", with_venv_setup=False
+    )
+    api4.post_fail_http_status = 429
+    api4.post_fail_http_message = "RESOURCE_EXHAUSTED: NO_RUNTIMES"
+    res4 = r4.run(auth_grant=grant4, stage_items=items4, session_name="sv-r5-sa3-nort")
+    assert res4.status == "gpu_unavailable"
+    assert len(api4.post_calls) == 10  # Full 10-attempt capacity retry budget
+    assert _count_global_blocks(cfg4.boot_attempts_ledger) == 0
+    assert len([a for a in r4.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 0
+
+    # Counterexample 2a: HTTP 429 WITH block wording in `get_runtime` verify loop -> writes global_block (1 attempt)!
+    c5a, api5a, cfg5a, items5a, grant5a, _tr5a, r5a = _make_cr2_runner(
+        tmp_path / "c5a_counter_get429_block", with_venv_setup=False
+    )
+    api5a.post_fail_http_status = 503
+    api5a.post_fail_http_message = "UNAVAILABLE transient capacity"
+    orig_get_5a = r5a._public_api_client.get_runtime
+    blk_get_calls = {"n": 0}
+
+    def _get_429_block_in_settle(*a: Any, **k: Any) -> Any:
+        if k.get("allow_404") is False:
+            blk_get_calls["n"] += 1
+            raise PublicApiHttpError(
+                f"public_api_http_429:GET /v1beta/runtimes/{a[0]}:account_suspended_rate_block",
+                status_code=429,
+                error_code="RESOURCE_EXHAUSTED",
+                response_excerpt="account_suspended_rate_block",
+                http_method="GET",
+            )
+        return orig_get_5a(*a, **k)
+
+    r5a._public_api_client.get_runtime = _get_429_block_in_settle  # type: ignore[method-assign]
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal="):
+        r5a.run(auth_grant=grant5a, stage_items=items5a, session_name="sv-r5-sa3-get429-blk")
+    assert blk_get_calls["n"] == 1
+    assert sum(s for s in c5a.sleeps if s == 10.0) == 0.0
+    assert api5a.list_calls == 1
+    assert _count_global_blocks(cfg5a.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(r5a) == 1
+    assert len([a for a in r5a.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 0
+
+    # Counterexample 2b: HTTP 429 WITH block wording in final `list_runtimes` -> writes global_block!
+    _c5b, api5b, cfg5b, items5b, grant5b, _tr5b, r5b = _make_cr2_runner(
+        tmp_path / "c5b_counter_list429_block", with_venv_setup=False
+    )
+    api5b.post_fail_http_status = 503
+    api5b.post_fail_http_message = "UNAVAILABLE transient capacity"
+    orig_list_5b = r5b._public_api_client.list_runtimes
+    list_blk_calls = {"n": 0}
+
+    def _list_429_block(*a: Any, **k: Any) -> Any:
+        list_blk_calls["n"] += 1
+        if list_blk_calls["n"] >= 2:
+            raise PublicApiHttpError(
+                "public_api_http_429:GET /v1beta/runtimes:account_suspended_rate_block",
+                status_code=429,
+                error_code="RESOURCE_EXHAUSTED",
+                response_excerpt="account_suspended_rate_block",
+                http_method="GET",
+            )
+        return orig_list_5b(*a, **k)
+
+    r5b._public_api_client.list_runtimes = _list_429_block  # type: ignore[method-assign]
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal="):
+        r5b.run(auth_grant=grant5b, stage_items=items5b, session_name="sv-r5-sa3-list429-blk")
+    assert list_blk_calls["n"] == 2  # 1 preflight + 1 final list_runtimes
+    assert _count_global_blocks(cfg5b.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(r5b) == 1
+    assert len([a for a in r5b.alerts if a.code == "public_api_http_429_rate_limit_stop"]) == 0
+
+
+def test_1040_cr_r5_sa4_s1_lro_get_operation_403_then_get_runtime_404_stops_after_at_most_1_get(
+    tmp_path: Path,
+) -> None:
+    """CR r5 SA Ruling #4 Suggestion 1: When boot LRO `get_operation` returns 403 and subsequent
+    `get_runtime` returns 404, `get_runtime` MUST be called AT MOST 1 time (then stop immediately,
+    0 settle sleeps, NOT 31 polls over 5 minutes!).
+    """
+    from scripts.r33_colab.runner.public_api_watchdog import WATCHDOG_STATE_FILENAME, load_watchdog_state
+
+    clk, api_state, cfg, items, grant, _tr, runner = _make_cr2_runner(
+        tmp_path / "s1_op403_get404", with_venv_setup=False
+    )
+    api_state.post_return_lro_name = "operations/op-r5-s1-403"
+    api_state.get_operation_http_status = 403
+    api_state.get_always_error = 404
+
+    with pytest.raises(UnconfirmedVmError, match="BLOCKED:abuse_signal=http_403"):
+        runner.run(auth_grant=grant, stage_items=items, session_name="sv-r5-s1-op403-get404")
+
+    assert len(api_state.post_calls) == 1
+    assert len(api_state.get_calls) == 1  # AT MOST 1 get_runtime call (NOT 31!)
+    assert sum(s for s in clk.sleeps if s == 10.0) == 0.0  # Stopped immediately!
+    assert api_state.list_calls == 1  # Preflight ONLY
+    assert len(api_state.delete_calls) == 1  # 1 defensive shutdown attempt
+    assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+    assert _count_abuse_alerts(runner) == 1
+    st = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st["pending_session"] is not None
+    assert st["vm_verification_status"] == "unconfirmed"
+    wd = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd["disarmed"] is False
+
+
+def test_1040_cr_r5_sa4_s2_same_runner_instance_second_run_resets_abuse_alert_flag(
+    tmp_path: Path,
+) -> None:
+    """CR r5 SA Ruling #4 Suggestion 2: When the SAME `R33ColabRunner` instance runs a second time
+    and hits 403 again, `_boot_abuse_alert_emitted_this_run` MUST be reset at run start so it
+    emits a fresh `boot_abuse_blocked` alert on the 2nd run too!
+    """
+    clk, api_state, cfg, items, grant1, _tr, runner = _make_cr2_runner(
+        tmp_path / "s2_same_runner_two_runs", with_venv_setup=False
+    )
+    callback_abuse_alerts: list[Any] = []
+    runner.on_alert = lambda ev: callback_abuse_alerts.append(ev) if ev.code == "boot_abuse_blocked" else None
+    api_state.post_fail_http_status = 403
+    api_state.post_fail_http_message = "Forbidden: account blocked"
+
+    # Run 1 on runner -> hits 403 -> emits 1st `boot_abuse_blocked` alert & sets flag True.
+    with pytest.raises(BootAbuseBlockedError):
+        runner.run(auth_grant=grant1, stage_items=items, session_name="sv-r5-s2-run1")
+    assert _count_abuse_alerts(runner) == 1
+    assert len(callback_abuse_alerts) == 1
+    assert callback_abuse_alerts[0].session_name == "sv-r5-s2-run1"
+    assert runner._boot_abuse_alert_emitted_this_run is True
+    assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+
+    # Simulate human clearing global_block & waiting past cooldown, then reuse the SAME runner instance!
+    Path(cfg.boot_attempts_ledger).write_text("", encoding="utf-8")
+    clk.advance(3600.0)
+    grant2 = replace(
+        grant1,
+        grant_id="grant-r5-s2-run2",
+        authorized_at=clk.now().isoformat(),
+    )
+
+    # Run 2 on the SAME runner instance -> MUST reset `_boot_abuse_alert_emitted_this_run` and emit fresh alert #2!
+    with pytest.raises(BootAbuseBlockedError):
+        runner.run(auth_grant=grant2, stage_items=items, session_name="sv-r5-s2-run2")
+    assert _count_abuse_alerts(runner) == 2
+    assert len(callback_abuse_alerts) == 2
+    assert callback_abuse_alerts[1].session_name == "sv-r5-s2-run2"
+    assert callback_abuse_alerts[1] is not callback_abuse_alerts[0]
+    assert _count_global_blocks(cfg.boot_attempts_ledger) == 1
+
+
 def test_1040_cr_r4_sa4_post_vanish_settlement_boundary_and_prior_cu_no_double_add(
     tmp_path: Path,
 ) -> None:

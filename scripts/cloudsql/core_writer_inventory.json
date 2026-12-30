@@ -358,7 +358,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5103,
+      "line": 5107,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "T1",
@@ -381,7 +381,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 5104,
+      "line": 5108,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "T1",
@@ -538,7 +538,7 @@
     },
     {
       "file": "worker/src/lib/finlabTaxonomy.ts",
-      "line": 175,
+      "line": 181,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -699,7 +699,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1836,
+      "line": 1858,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -722,7 +722,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1853,
+      "line": 1875,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -747,7 +747,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3672,
+      "line": 3694,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -770,7 +770,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3685,
+      "line": 3707,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -793,7 +793,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3697,
+      "line": 3719,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "W1+S",
@@ -819,7 +819,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 6061,
+      "line": 6083,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -1144,7 +1144,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3094,
+      "line": 3093,
       "verb": "INSERT INTO",
       "table": "chat_sessions",
       "context": "W1",
@@ -1165,7 +1165,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3122,
+      "line": 3121,
       "verb": "INSERT INTO",
       "table": "chat_messages",
       "context": "W1",
@@ -1189,7 +1189,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3125,
+      "line": 3124,
       "verb": "UPDATE",
       "table": "chat_sessions",
       "context": "W1",
@@ -1213,7 +1213,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3144,
+      "line": 3143,
       "verb": "DELETE FROM",
       "table": "chat_sessions",
       "context": "W1",
@@ -1236,7 +1236,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3238,
+      "line": 3237,
       "verb": "UPDATE",
       "table": "alert_notifications",
       "context": "W1",
@@ -1927,7 +1927,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/outbox.py",
-      "line": 920,
+      "line": 922,
       "verb": "DELETE FROM",
       "expr": "{schema}",
       "context": "OTHER",
@@ -2597,7 +2597,7 @@
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "context": "W1",
@@ -3048,7 +3048,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "tables": [

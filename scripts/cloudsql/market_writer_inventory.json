@@ -1002,7 +1002,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4555,
+      "line": 4559,
       "verb": "INSERT INTO",
       "table": "external_evidence_items",
       "context": "T1",
@@ -1027,7 +1027,7 @@
     },
     {
       "file": "tools/finlab_v4_remote_backfill.py",
-      "line": 4916,
+      "line": 4920,
       "verb": "UPDATE",
       "table": "stock_prices",
       "context": "T1",
@@ -1739,7 +1739,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3724,
+      "line": 3746,
       "verb": "INSERT INTO",
       "table": "sector_heat",
       "context": "W1+S",
@@ -1764,7 +1764,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 6111,
+      "line": 6133,
       "verb": "INSERT OR IGNORE INTO",
       "table": "screener_selection_history",
       "context": "W1+S",
@@ -3254,7 +3254,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/outbox.py",
-      "line": 920,
+      "line": 922,
       "verb": "DELETE FROM",
       "expr": "{schema}",
       "context": "OTHER",
@@ -3946,7 +3946,7 @@
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "context": "W1",
@@ -4993,7 +4993,7 @@
       },
       {
         "file": "tools/finlab_v4_remote_backfill.py",
-        "line": 4555,
+        "line": 4559,
         "verb": "INSERT INTO",
         "table": "external_evidence_items",
         "rowid_alias_pk": "id",

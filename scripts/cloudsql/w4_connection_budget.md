@@ -2,7 +2,7 @@
 
 - **SPEC**: `output/cloudsql-wiring-20261227/SPEC.md §5 & §5.1 (Card #990)` + Card #74 §4 (`sv_owner` + 2 CD logins)
 - **Instance Tier**: `db-custom-2-8192` (2 vCPU / 8192 MiB RAM, Cloud SQL PostgreSQL 16 Enterprise, `asia-east1`)
-- **Inventory Source**: `scripts/cloudsql/all_sql_inventory.json` (`3375` statements, SHA-256 `021fc72afa6595f6...`)
+- **Inventory Source**: `scripts/cloudsql/all_sql_inventory.json` (`3375` statements, SHA-256 `ddc55a6fee6de89d...`)
 
 ## 1. Cloud SQL `db-custom-2-8192` `max_connections` Formula
 

@@ -80,7 +80,7 @@
   "static_writers": [
     {
       "file": "ml-controller/services/backtest_result_store.py",
-      "line": 26,
+      "line": 27,
       "verb": "INSERT OR IGNORE INTO",
       "table": "backtest_results",
       "context": "C1/C2",
@@ -1195,7 +1195,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/outbox.py",
-      "line": 920,
+      "line": 922,
       "verb": "DELETE FROM",
       "expr": "{schema}",
       "context": "OTHER",
@@ -1871,7 +1871,7 @@
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "context": "W1",

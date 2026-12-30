@@ -29,7 +29,7 @@
     "p4_paper_ng_sql_catalog.py"
   ],
   "counts": {
-    "static": 2546,
+    "static": 2540,
     "templates": 276,
     "optional_where_templates": 0
   },
@@ -20703,7 +20703,7 @@
     {
       "d1_sql": "\n        INSERT INTO source_quality_metrics (\n          source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,\n          schema_drift_status, entity_link_confidence, latest_materialization, metrics_json\n        )\n        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n        ON CONFLICT(source, dataset, as_of_date) DO UPDATE SET\n          freshness_status=excluded.freshness_status,\n          missing_rate=excluded.missing_rate,\n          duplicate_rate=excluded.duplicate_rate,\n          schema_drift_status=excluded.schema_drift_status,\n          entity_link_confidence=excluded.entity_link_confidence,\n          latest_materialization=excluded.latest_materialization,\n          metrics_json=excluded.metrics_json\n        ",
       "d1_sha8": "d35ed452",
-      "pg_sql": "INSERT INTO market.source_quality_metrics (\n  source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,\n  schema_drift_status, entity_link_confidence, latest_materialization, metrics_json\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)\nON CONFLICT (source, dataset, as_of_date) DO UPDATE SET\n  freshness_status = EXCLUDED.freshness_status,\n  missing_rate = EXCLUDED.missing_rate,\n  duplicate_rate = EXCLUDED.duplicate_rate,\n  schema_drift_status = EXCLUDED.schema_drift_status,\n  entity_link_confidence = EXCLUDED.entity_link_confidence,\n  latest_materialization = EXCLUDED.latest_materialization,\n  metrics_json = EXCLUDED.metrics_json",
+      "pg_sql": "INSERT INTO market.source_quality_metrics (source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, schema_drift_status, entity_link_confidence, latest_materialization, metrics_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (source, dataset, as_of_date) DO UPDATE SET freshness_status = EXCLUDED.freshness_status, missing_rate = EXCLUDED.missing_rate, duplicate_rate = EXCLUDED.duplicate_rate, schema_drift_status = EXCLUDED.schema_drift_status, entity_link_confidence = EXCLUDED.entity_link_confidence, latest_materialization = EXCLUDED.latest_materialization, metrics_json = EXCLUDED.metrics_json",
       "domain": "market",
       "direction": "write",
       "expected_params": 10,
@@ -24969,20 +24969,6 @@
       ]
     },
     {
-      "d1_sql": "SELECT artifact_id,checksum,dataset_id,row_count,released_at\n    FROM ops_retention_releases_v1 WHERE dataset_id=?\n      AND released_at < datetime('now','-5 seconds')\n      AND (released_at>? OR (released_at=? AND artifact_id>?))\n    ORDER BY released_at,artifact_id LIMIT ?",
-      "d1_sha8": "53afdc93",
-      "pg_sql": "SELECT artifact_id, checksum, dataset_id, row_count, released_at\n  FROM ops.ops_retention_releases_v1\n WHERE dataset_id = $1\n   AND released_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-5 seconds', 'YYYY-MM-DD HH24:MI:SS')\n   AND (released_at > $2 OR (released_at = $3 AND artifact_id > $4))\n ORDER BY released_at ASC NULLS FIRST, artifact_id ASC\n LIMIT $5",
-      "domain": "ops",
-      "direction": "read",
-      "expected_params": 5,
-      "source_files": [
-        "worker/src/lib/retentionReleaseReconciliation.ts"
-      ],
-      "statement_ids": [
-        "multi_domain:read:ffe4146265d50cba"
-      ]
-    },
-    {
       "d1_sql": "SELECT artifact_id,COUNT(*) n FROM artifact_hard_references WHERE active=1 AND artifact_id IN (SELECT value FROM json_each(?)) GROUP BY artifact_id",
       "d1_sha8": "53b67490",
       "pg_sql": "SELECT artifact_id, COUNT(*) AS n\n  FROM ops.artifact_hard_references\n WHERE active = 1\n   AND artifact_id IN (\n     SELECT t.value\n       FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)\n   )\n GROUP BY artifact_id",
@@ -28419,7 +28405,7 @@
       "lock": "single_row"
     },
     {
-      "d1_sql": "\n    INSERT OR IGNORE INTO scheduler_execution_tickets_v1 (\n      ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,\n      scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,\n      ticket_kind, status, status_authority, attempt_count, payload_checksum,\n      metadata_json\n    ) VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, 'logical_child', 'accepted', 'logical_child', 1, ?, ?)\n  ",
+      "d1_sql": "\n        INSERT OR IGNORE INTO scheduler_execution_tickets_v1 (\n          ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,\n          scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,\n          ticket_kind, status, status_authority, attempt_count, payload_checksum,\n          metadata_json\n        ) VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, 'logical_child', 'accepted', 'logical_child', 1, ?, ?)\n      ",
       "d1_sha8": "cc53db89",
       "pg_sql": "INSERT INTO ops.scheduler_execution_tickets_v1 (\n  ticket_id, dedupe_key, root_ticket_id, parent_ticket_id,\n  scheduler_job_id, task, business_date, scheduled_at, run_id, attempt_id,\n  ticket_kind, status, status_authority, attempt_count, payload_checksum,\n  metadata_json\n) VALUES ($1, $2, $3, $4, NULL, $5, $6, NULL, $7, $8, 'logical_child', 'accepted', 'logical_child', 1, $9, $10)\nON CONFLICT DO NOTHING",
       "domain": "ops",
@@ -28633,7 +28619,7 @@
         "worker/src/lib/strategyMarginalEdgeV4.ts"
       ],
       "statement_ids": [
-        "ops:write:8ef28618be5e87a3"
+        "ops:write:8671d6e2b7e9674f"
       ],
       "lock": "pg_advisory_xact_lock(hashtextextended('ops:observability_event:' || $1::text || ':' || $2::text, 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'"
@@ -30565,20 +30551,6 @@
       ]
     },
     {
-      "d1_sql": "WITH day AS MATERIALIZED (\n    SELECT paper_execution_events.trade_date AS d FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\"\n     WHERE (1=1) AND paper_execution_events.trade_date < ?\n     ORDER BY paper_execution_events.trade_date LIMIT 1\n  ), candidates AS MATERIALIZED (\n    SELECT rowid AS row_key, paper_execution_events.trade_date AS source_date, substr(paper_execution_events.trade_date,1,10) AS archive_date,\n           \"paper_execution_events\".\"event_type\" AS __o0,\"paper_execution_events\".\"status\" AS __o1,\"paper_execution_events\".\"id\" AS __o2, ((length(CAST(json_quote(\"paper_execution_events\".\"id\") AS BLOB))+6)+(length(CAST(json_quote(\"paper_execution_events\".\"account_id\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"trade_date\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"symbol\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"side\") AS BLOB))+8)+(length(CAST(json_quote(\"paper_execution_events\".\"event_type\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"status\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"reason\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"detail_json\") AS BLOB))+15)+(length(CAST(json_quote(\"paper_execution_events\".\"order_id\") AS BLOB))+12)+(length(CAST(json_quote(\"paper_execution_events\".\"pending_run_id\") AS BLOB))+18)+(length(CAST(json_quote(\"paper_execution_events\".\"source\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"created_at\") AS BLOB))+14)) + 256 AS row_bytes\n      FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date=(SELECT d FROM day)\n     ORDER BY __o0,__o1,__o2 LIMIT ?\n  ), budgeted AS MATERIALIZED (\n    SELECT *,SUM(row_bytes) OVER (ORDER BY __o0,__o1,__o2) AS total_bytes FROM candidates\n  )\n  SELECT \"paper_execution_events\".rowid AS __cursor_key,budgeted.archive_date AS __archive_date,\"paper_execution_events\".*\n    FROM budgeted JOIN \"paper_execution_events\" ON \"paper_execution_events\".rowid=budgeted.row_key\n   WHERE budgeted.total_bytes<=? ORDER BY budgeted.source_date,budgeted.row_key",
-      "d1_sha8": "18e477d7",
-      "pg_sql": "WITH day AS MATERIALIZED (\n    SELECT paper.\"paper_execution_events\".trade_date AS d FROM paper.\"paper_execution_events\"\n     WHERE (1=1) AND paper.\"paper_execution_events\".trade_date < $1\n     ORDER BY paper.\"paper_execution_events\".trade_date ASC LIMIT 1\n  ), candidates AS MATERIALIZED (\n    SELECT \"id\" AS row_key, paper.\"paper_execution_events\".trade_date AS source_date, substr(paper.\"paper_execution_events\".trade_date, 1, 10) AS archive_date,\n           paper.\"paper_execution_events\".\"event_type\" AS __o0, paper.\"paper_execution_events\".\"status\" AS __o1, paper.\"paper_execution_events\".\"id\" AS __o2, (((octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"id\"), 'null'::jsonb)::text) + 6) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"account_id\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"trade_date\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"symbol\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"side\"), 'null'::jsonb)::text) + 8) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"event_type\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"status\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"reason\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"detail_json\"), 'null'::jsonb)::text) + 15) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"order_id\"), 'null'::jsonb)::text) + 12) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"pending_run_id\"), 'null'::jsonb)::text) + 18) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"source\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"created_at\"), 'null'::jsonb)::text) + 14)) + 256)::bigint AS row_bytes\n      FROM paper.\"paper_execution_events\" WHERE (1=1) AND paper.\"paper_execution_events\".trade_date = (SELECT d FROM day)\n     ORDER BY __o0 ASC NULLS FIRST, __o1 ASC NULLS FIRST, __o2 ASC NULLS FIRST LIMIT $2\n  ), budgeted AS MATERIALIZED (\n    SELECT *, (SUM(row_bytes) OVER (ORDER BY __o0 ASC NULLS FIRST, __o1 ASC NULLS FIRST, __o2 ASC NULLS FIRST))::bigint AS total_bytes FROM candidates\n  )\n  SELECT paper.\"paper_execution_events\".\"id\" AS __cursor_key, budgeted.archive_date AS __archive_date, paper.\"paper_execution_events\".\"id\", paper.\"paper_execution_events\".\"account_id\", paper.\"paper_execution_events\".\"trade_date\", paper.\"paper_execution_events\".\"symbol\", paper.\"paper_execution_events\".\"side\", paper.\"paper_execution_events\".\"event_type\", paper.\"paper_execution_events\".\"status\", paper.\"paper_execution_events\".\"reason\", paper.\"paper_execution_events\".\"detail_json\", paper.\"paper_execution_events\".\"order_id\", paper.\"paper_execution_events\".\"pending_run_id\", paper.\"paper_execution_events\".\"source\", paper.\"paper_execution_events\".\"created_at\"\n    FROM budgeted JOIN paper.\"paper_execution_events\" ON paper.\"paper_execution_events\".\"id\" = budgeted.row_key\n   WHERE budgeted.total_bytes <= $3 ORDER BY budgeted.source_date ASC, budgeted.row_key ASC",
-      "domain": "paper",
-      "direction": "read",
-      "expected_params": 3,
-      "source_files": [
-        "worker/src/lib/retentionExactRows.ts"
-      ],
-      "statement_ids": [
-        "multi_domain:read:ee2228931b5d584c"
-      ]
-    },
-    {
       "d1_sql": "SELECT allocation_snapshot_id FROM l4_portfolio_plans_v1 WHERE plan_id=? AND account_id=1 AND activated=1",
       "d1_sha8": "1905b485",
       "pg_sql": "SELECT allocation_snapshot_id FROM paper.l4_portfolio_plans_v1 WHERE plan_id = $1 AND account_id = 1 AND activated = 1",
@@ -30743,7 +30715,7 @@
     {
       "d1_sql": "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1",
       "d1_sha8": "1cec17d7",
-      "pg_sql": "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'sell' ORDER BY id DESC LIMIT 1 FOR SHARE",
+      "pg_sql": "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'sell' ORDER BY id DESC LIMIT 1",
       "domain": "paper",
       "direction": "read",
       "expected_params": 2,
@@ -30874,22 +30846,6 @@
         "paper:write:90820c620693cf9e"
       ],
       "lock": "SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
-      "lock_timeout": "SET LOCAL lock_timeout = '5s'"
-    },
-    {
-      "d1_sql": "WITH expected AS MATERIALIZED (SELECT value FROM json_each(?)),\n    matched AS MATERIALIZED (\n      SELECT \"paper_execution_events\".rowid AS row_key FROM \"paper_execution_events\" JOIN expected\n        ON \"paper_execution_events\".rowid=json_extract(expected.value, '$.__cursor_key')\n       WHERE \"paper_execution_events\".\"account_id\" IS json_extract(expected.value, '$.account_id') AND \"paper_execution_events\".\"created_at\" IS json_extract(expected.value, '$.created_at') AND \"paper_execution_events\".\"detail_json\" IS json_extract(expected.value, '$.detail_json') AND \"paper_execution_events\".\"event_type\" IS json_extract(expected.value, '$.event_type') AND \"paper_execution_events\".\"id\" IS json_extract(expected.value, '$.id') AND \"paper_execution_events\".\"order_id\" IS json_extract(expected.value, '$.order_id') AND \"paper_execution_events\".\"pending_run_id\" IS json_extract(expected.value, '$.pending_run_id') AND \"paper_execution_events\".\"reason\" IS json_extract(expected.value, '$.reason') AND \"paper_execution_events\".\"side\" IS json_extract(expected.value, '$.side') AND \"paper_execution_events\".\"source\" IS json_extract(expected.value, '$.source') AND \"paper_execution_events\".\"status\" IS json_extract(expected.value, '$.status') AND \"paper_execution_events\".\"symbol\" IS json_extract(expected.value, '$.symbol') AND \"paper_execution_events\".\"trade_date\" IS json_extract(expected.value, '$.trade_date')\n         AND paper_execution_events.trade_date < ?\n         AND (1=1)\n    )\n    DELETE FROM \"paper_execution_events\"\n     WHERE rowid IN (SELECT row_key FROM matched)\n       AND (SELECT COUNT(*) FROM matched)=(SELECT COUNT(*) FROM expected)\n    RETURNING rowid AS deleted_key",
-      "d1_sha8": "2165aaa6",
-      "pg_sql": "WITH expected AS MATERIALIZED (SELECT value FROM jsonb_array_elements($1::text::jsonb) AS j(value)),\n    matched AS MATERIALIZED (\n      SELECT paper.\"paper_execution_events\".\"id\" AS row_key FROM paper.\"paper_execution_events\" JOIN expected\n        ON paper.\"paper_execution_events\".\"id\" = (expected.value ->> '__cursor_key')::bigint\n       WHERE COALESCE(to_jsonb(paper.\"paper_execution_events\".\"account_id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'account_id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"created_at\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'created_at', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"detail_json\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'detail_json', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"event_type\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'event_type', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"order_id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'order_id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"pending_run_id\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'pending_run_id', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"reason\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'reason', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"side\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'side', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"source\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'source', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"status\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'status', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"symbol\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'symbol', 'null'::jsonb) AND COALESCE(to_jsonb(paper.\"paper_execution_events\".\"trade_date\"), 'null'::jsonb) IS NOT DISTINCT FROM COALESCE(expected.value -> 'trade_date', 'null'::jsonb)\n         AND paper.\"paper_execution_events\".trade_date < $2\n         AND (1=1)\n    )\n    DELETE FROM paper.\"paper_execution_events\"\n     WHERE \"id\" IN (SELECT row_key FROM matched)\n       AND (SELECT COUNT(*) FROM matched) = (SELECT COUNT(*) FROM expected)\n    RETURNING \"id\" AS deleted_key",
-      "domain": "paper",
-      "direction": "write",
-      "expected_params": 2,
-      "source_files": [
-        "worker/src/lib/retentionExactRows.ts"
-      ],
-      "statement_ids": [
-        "multi_domain:write:37ecd834b9e17495"
-      ],
-      "lock": "SELECT pg_advisory_xact_lock(hashtextextended('retention_exact_delete:' || $1::text || ':' || $2::text, 0))",
       "lock_timeout": "SET LOCAL lock_timeout = '5s'"
     },
     {
@@ -31587,7 +31543,7 @@
         "worker/src/lib/premarketSinglePlan.ts"
       ],
       "statement_ids": [
-        "paper:write:04fc4017e3aabc73"
+        "paper:write:fd9aef86710c9f27"
       ],
       "lock": "single_row"
     },
@@ -31929,20 +31885,6 @@
       ],
       "statement_ids": [
         "paper:read:d58d5e1871595fb9"
-      ]
-    },
-    {
-      "d1_sql": "SELECT 1 FROM paper_execution_events INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1)\n    AND paper_execution_events.trade_date<?\n    AND paper_execution_events.rowid NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
-      "d1_sha8": "4b597503",
-      "pg_sql": "SELECT 1 AS \"1\" FROM paper.\"paper_execution_events\" WHERE (1=1)\n    AND paper.\"paper_execution_events\".trade_date < $1\n    AND paper.\"paper_execution_events\".\"id\" NOT IN (SELECT (j.value)::bigint FROM jsonb_array_elements_text($2::text::jsonb) AS j(value)) LIMIT 1",
-      "domain": "paper",
-      "direction": "read",
-      "expected_params": 2,
-      "source_files": [
-        "worker/src/lib/retentionExactRows.ts"
-      ],
-      "statement_ids": [
-        "multi_domain:read:77c0d8996c54cf83"
       ]
     },
     {
@@ -33271,20 +33213,6 @@
       "lock_timeout": "SET LOCAL lock_timeout = '5s'"
     },
     {
-      "d1_sql": "SELECT 1 FROM paper_execution_events INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1)\n    AND paper_execution_events.trade_date<? AND (paper_execution_events.trade_date>? OR (paper_execution_events.trade_date=? AND paper_execution_events.rowid>?)) LIMIT 1",
-      "d1_sha8": "7a60599f",
-      "pg_sql": "SELECT 1 AS \"1\" FROM paper.\"paper_execution_events\" WHERE (1=1)\n    AND paper.\"paper_execution_events\".trade_date < $1 AND (paper.\"paper_execution_events\".trade_date > $2 OR (paper.\"paper_execution_events\".trade_date = $3 AND paper.\"paper_execution_events\".\"id\" > $4)) LIMIT 1",
-      "domain": "paper",
-      "direction": "read",
-      "expected_params": 4,
-      "source_files": [
-        "worker/src/lib/retentionExactRows.ts"
-      ],
-      "statement_ids": [
-        "multi_domain:read:7e660e637a6eaf9a"
-      ]
-    },
-    {
       "d1_sql": "SELECT name, shares, entry_price, entry_date, avg_cost FROM paper_positions WHERE account_id=? AND symbol=?",
       "d1_sha8": "7b7c8315",
       "pg_sql": "SELECT name, shares, entry_price, entry_date, avg_cost FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2",
@@ -33728,20 +33656,6 @@
       ],
       "statement_ids": [
         "system_meta.native_bootstrap.list_auxiliary"
-      ]
-    },
-    {
-      "d1_sql": "WITH candidates AS MATERIALIZED (\n    SELECT rowid AS row_key, paper_execution_events.trade_date AS source_date, substr(paper_execution_events.trade_date,1,10) AS archive_date,\n           ((length(CAST(json_quote(\"paper_execution_events\".\"id\") AS BLOB))+6)+(length(CAST(json_quote(\"paper_execution_events\".\"account_id\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"trade_date\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"symbol\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"side\") AS BLOB))+8)+(length(CAST(json_quote(\"paper_execution_events\".\"event_type\") AS BLOB))+14)+(length(CAST(json_quote(\"paper_execution_events\".\"status\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"reason\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"detail_json\") AS BLOB))+15)+(length(CAST(json_quote(\"paper_execution_events\".\"order_id\") AS BLOB))+12)+(length(CAST(json_quote(\"paper_execution_events\".\"pending_run_id\") AS BLOB))+18)+(length(CAST(json_quote(\"paper_execution_events\".\"source\") AS BLOB))+10)+(length(CAST(json_quote(\"paper_execution_events\".\"created_at\") AS BLOB))+14)) + 256 AS row_bytes\n      FROM \"paper_execution_events\" INDEXED BY \"idx_paper_execution_events_date\" WHERE (1=1) AND paper_execution_events.trade_date < ?\n     ORDER BY source_date,row_key LIMIT ?\n  ), budgeted AS MATERIALIZED (\n    SELECT *,SUM(row_bytes) OVER (ORDER BY source_date,row_key) AS total_bytes FROM candidates\n  )\n  SELECT \"paper_execution_events\".rowid AS __cursor_key,budgeted.archive_date AS __archive_date,\"paper_execution_events\".*\n    FROM budgeted JOIN \"paper_execution_events\" ON \"paper_execution_events\".rowid=budgeted.row_key\n   WHERE budgeted.total_bytes<=? ORDER BY budgeted.source_date,budgeted.row_key",
-      "d1_sha8": "93798a0e",
-      "pg_sql": "WITH candidates AS MATERIALIZED (\n    SELECT \"id\" AS row_key, paper.\"paper_execution_events\".trade_date AS source_date, substr(paper.\"paper_execution_events\".trade_date, 1, 10) AS archive_date,\n           (((octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"id\"), 'null'::jsonb)::text) + 6) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"account_id\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"trade_date\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"symbol\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"side\"), 'null'::jsonb)::text) + 8) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"event_type\"), 'null'::jsonb)::text) + 14) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"status\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"reason\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"detail_json\"), 'null'::jsonb)::text) + 15) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"order_id\"), 'null'::jsonb)::text) + 12) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"pending_run_id\"), 'null'::jsonb)::text) + 18) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"source\"), 'null'::jsonb)::text) + 10) + (octet_length(COALESCE(to_jsonb(paper.\"paper_execution_events\".\"created_at\"), 'null'::jsonb)::text) + 14)) + 256)::bigint AS row_bytes\n      FROM paper.\"paper_execution_events\" WHERE (1=1) AND paper.\"paper_execution_events\".trade_date < $1\n     ORDER BY source_date ASC, row_key ASC LIMIT $2\n  ), budgeted AS MATERIALIZED (\n    SELECT *, (SUM(row_bytes) OVER (ORDER BY source_date ASC, row_key ASC))::bigint AS total_bytes FROM candidates\n  )\n  SELECT paper.\"paper_execution_events\".\"id\" AS __cursor_key, budgeted.archive_date AS __archive_date, paper.\"paper_execution_events\".\"id\", paper.\"paper_execution_events\".\"account_id\", paper.\"paper_execution_events\".\"trade_date\", paper.\"paper_execution_events\".\"symbol\", paper.\"paper_execution_events\".\"side\", paper.\"paper_execution_events\".\"event_type\", paper.\"paper_execution_events\".\"status\", paper.\"paper_execution_events\".\"reason\", paper.\"paper_execution_events\".\"detail_json\", paper.\"paper_execution_events\".\"order_id\", paper.\"paper_execution_events\".\"pending_run_id\", paper.\"paper_execution_events\".\"source\", paper.\"paper_execution_events\".\"created_at\"\n    FROM budgeted JOIN paper.\"paper_execution_events\" ON paper.\"paper_execution_events\".\"id\" = budgeted.row_key\n   WHERE budgeted.total_bytes <= $3 ORDER BY budgeted.source_date ASC, budgeted.row_key ASC",
-      "domain": "paper",
-      "direction": "read",
-      "expected_params": 3,
-      "source_files": [
-        "worker/src/lib/retentionExactRows.ts"
-      ],
-      "statement_ids": [
-        "multi_domain:read:72219b82333d7394"
       ]
     },
     {

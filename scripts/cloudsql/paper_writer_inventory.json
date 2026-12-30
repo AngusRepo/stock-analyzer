@@ -3024,7 +3024,7 @@
     },
     {
       "file": "worker/src/lib/premarketSinglePlan.ts",
-      "line": 173,
+      "line": 91,
       "verb": "UPDATE",
       "table": "l4_replan_outbox_v1",
       "context": "W1",
@@ -3887,7 +3887,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/outbox.py",
-      "line": 920,
+      "line": 922,
       "verb": "DELETE FROM",
       "expr": "{schema}",
       "context": "OTHER",
@@ -4555,7 +4555,7 @@
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "context": "W1",
@@ -5027,7 +5027,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "tables": [

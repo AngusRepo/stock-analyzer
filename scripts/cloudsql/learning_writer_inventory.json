@@ -4560,7 +4560,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1463,
+      "line": 1466,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4577,7 +4577,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1544,
+      "line": 1547,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_v4",
       "context": "W1+AS",
@@ -4594,7 +4594,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1592,
+      "line": 1595,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_dates_v4",
       "context": "W1+AS",
@@ -4611,7 +4611,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1622,
+      "line": 1626,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_decisions_v5",
       "context": "W1+AS",
@@ -4628,7 +4628,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1688,
+      "line": 1694,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4645,7 +4645,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1707,
+      "line": 1713,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4662,7 +4662,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1715,
+      "line": 1721,
       "verb": "UPDATE",
       "table": "strategy_spec_registry",
       "context": "W1+AS",
@@ -4679,7 +4679,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1723,
+      "line": 1729,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4696,7 +4696,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1743,
+      "line": 1749,
       "verb": "INSERT INTO",
       "table": "strategy_replacement_cutover_guards_v5",
       "context": "W1+AS",
@@ -4713,7 +4713,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1756,
+      "line": 1762,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_head_v4",
       "context": "W1+AS",
@@ -4731,7 +4731,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1795,
+      "line": 1770,
       "verb": "UPDATE",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -4746,7 +4746,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1804,
+      "line": 1803,
       "verb": "UPDATE",
       "table": "strategy_marginal_edge_runs_v4",
       "context": "W1+AS",
@@ -5096,7 +5096,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2667,
+      "line": 2666,
       "verb": "INSERT INTO",
       "table": "predictions",
       "context": "W1",
@@ -5528,7 +5528,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/outbox.py",
-      "line": 920,
+      "line": 922,
       "verb": "DELETE FROM",
       "expr": "{schema}",
       "context": "OTHER",
@@ -6002,7 +6002,7 @@
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "context": "W1",
@@ -6505,7 +6505,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 785,
+      "line": 786,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "tables": [

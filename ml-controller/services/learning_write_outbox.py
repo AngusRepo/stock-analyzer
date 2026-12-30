@@ -639,12 +639,14 @@ def _replay_daily_journal(payload: dict[str, Any], *, query: Callable, writer: C
             ],
         )
     ]
-    _assert_batch_ack(writer(stmt), 1)
-    readback = query(
-        "SELECT snapshot_id,payload_json,payload_checksum FROM paired_nav_daily_journal_v1 "
-        "WHERE pair_id=? AND session_date=?",
-        [pair_id, session_date],
-    )
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
+    with with_domain_transaction("learning", [advisory_lock("learning", f"learning:paired_nav_daily_journal:{pair_id}")]):
+        _assert_batch_ack(writer(stmt), 1)
+        readback = query(
+            "SELECT snapshot_id,payload_json,payload_checksum FROM paired_nav_daily_journal_v1 "
+            "WHERE pair_id=? AND session_date=?",
+            [pair_id, session_date],
+        )
     if (
         len(readback) != 1
         or readback[0]["snapshot_id"] != snapshot_id
@@ -805,12 +807,14 @@ def _replay_predictions(
 
     from services.predictions_run_contract import apply_run_contract
 
+    from services.pg_d1_adapter import advisory_lock, with_domain_transaction
     compacted = apply_run_contract(
         statements,
         prediction_date,
         insert_columns={INSERT_PREDICTION_EXPLICIT_TIMESTAMP_SQL: 6},
     )
-    _assert_batch_ack(writer(compacted), len(compacted))
+    with with_domain_transaction("learning", [advisory_lock("learning", "retention_exact_delete:learning:predictions")]):
+        _assert_batch_ack(writer(compacted), len(compacted))
 
     # 4. Readback count + checksum verification (hydrating any compacted rows).
     from services.predictions_run_contract import hydrate_rows

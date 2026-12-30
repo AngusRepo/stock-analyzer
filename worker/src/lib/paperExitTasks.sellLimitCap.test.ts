@@ -230,12 +230,12 @@ test('entry gate rejects a book that predates the first match', () => {
 test('exit call sites pass the KV slippage and record the protective limit in the intent', () => {
   const exit = readFileSync('src/lib/paperExitTasks.ts', 'utf8')
   const depthCalls = exit.split('resolvePositionExitSellFill(').slice(1).filter((chunk) => !chunk.startsWith('\n  shares'))
-  assert.equal(depthCalls.length, 2)
+  assert.equal(depthCalls.length, 4, 'full and partial, each with its retry refresh')
   for (const call of depthCalls) {
     assert.ok(call.slice(0, 300).includes('slippageTicks: resolveFillSlippageTicks(cfg)'))
     assert.ok(call.slice(0, 300).includes('limitDown: resolveTwEquityPriceBand('))
   }
-  assert.equal(exit.split('resolveExitSellFill(quote, resolveFillSlippageTicks(cfg))').length - 1, 3, 'force close + EOD full + EOD tp1')
+  assert.equal(exit.split('resolveExitSellFill(activeQuote, resolveFillSlippageTicks(cfg))').length - 1, 3, 'force close + EOD full + EOD tp1, first try and retry alike')
   assert.ok(!/slippageTicks: \d/.test(exit), 'no hardcoded exit slippage')
   assert.ok(!/visibleBidPrices/.test(exit), 'no min-visible-bid sweep limit')
   assert.ok(!/fillPrice: sellFillPrice/.test(exit), 'intent limit is never back-derived from the fill')

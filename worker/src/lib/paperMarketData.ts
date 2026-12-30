@@ -1,4 +1,5 @@
 import { paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
+import { DEFAULT_SELL_LOCK_MAX_RETRIES, paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { getExitMultiplier, getExitOrder, type MarketRegime } from './dynamicExitPriority'
 import { readCurrentRegimeFamily } from './marketRegimeState'
 
@@ -84,14 +85,22 @@ export async function recordSellSettlement(
   const { getSettlementDate } = await import('./dateUtils')
   const todayStr = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const settleDate = await getSettlementDate(todayStr, kv)
-  const lastOrder = await db.prepare(
-    "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1",
-  ).bind(accountId, symbol).first<{ id: number }>()
+  return withDomainTransaction(
+    db,
+    'paper',
+    [paperAccountHeadLock(accountId)],
+    async () => {
+      const lastOrder = await db.prepare(
+        "SELECT id FROM paper_orders WHERE account_id=? AND symbol=? AND side='sell' ORDER BY id DESC LIMIT 1",
+      ).bind(accountId, symbol).first<{ id: number }>()
 
-  await db.prepare(
-    "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
-  ).bind(accountId, lastOrder?.id ?? 0, symbol, proceeds, todayStr, settleDate).run()
-  return lastOrder?.id ?? null
+      await db.prepare(
+        "INSERT INTO paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date) VALUES (?, ?, ?, 'sell', ?, ?, ?)",
+      ).bind(accountId, lastOrder?.id ?? 0, symbol, proceeds, todayStr, settleDate).run()
+      return lastOrder?.id ?? null
+    },
+    { onLockTimeout: 'retry', maxRetries: DEFAULT_SELL_LOCK_MAX_RETRIES },
+  )
 }
 
 export type DayTradeExitIntentKind = 'risk_stop' | 'take_profit' | 'model_exit' | 'time_stop' | 'forced_close'

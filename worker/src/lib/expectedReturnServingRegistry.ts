@@ -4,6 +4,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { expectedReturnOfflineAdmissionBlockers, finiteExpectedReturnMetric } from './expectedReturnOfflineAdmission'
 import { verifyNavPromotionEvidence, navJournalFrontierGuard, originalNavComparisonContext } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, verifyNavFormalBaseline, comparableConfig, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'
+import { learningChampionPromotionLocks, withDomainTransaction } from './pgDomainTransaction'
 
 type JsonRecord = Record<string, any>
 export const EXPECTED_RETURN_PROSPECTIVE_MIN_DATES = 10
@@ -554,14 +555,22 @@ export async function commitExpectedReturnChampion(
                 'model_champion_history', 'exact', ?)
     `).bind(eventId, input.owner, modelVersion, artifactId, evidence),
   ]
-  const committed = await db.batch(statements)
-  if (committed.length !== statements.length || committed.some(result => result.success !== true)) {
-    throw new Error('expected_return_registry_pointer_batch_incomplete')
-  }
-  const receipt = await readExpectedReturnCommitReceipt(db, { ...input, modelVersion })
-  if (!receipt || receipt.payload_checksum !== payloadChecksum) {
-    throw new Error('expected_return_registry_pointer_commit_readback_mismatch')
-  }
+  const receipt = await withDomainTransaction(
+    db,
+    'learning',
+    learningChampionPromotionLocks([input.owner]),
+    async () => {
+      const committed = await db.batch(statements)
+      if (committed.length !== statements.length || committed.some(result => result.success !== true)) {
+        throw new Error('expected_return_registry_pointer_batch_incomplete')
+      }
+      const readback = await readExpectedReturnCommitReceipt(db, { ...input, modelVersion })
+      if (!readback || readback.payload_checksum !== payloadChecksum) {
+        throw new Error('expected_return_registry_pointer_commit_readback_mismatch')
+      }
+      return readback
+    },
+  )
   return {
     ...receipt,
     artifact_id: artifactId,

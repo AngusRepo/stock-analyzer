@@ -13,6 +13,7 @@ import { readPairedNavSnapshotRaw } from './pairedNavSnapshotRead'
  */
 import { verifyNavPromotionEvidence, originalNavComparisonContext, navJournalFrontierGuard } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, verifyNavFormalBaseline, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'
+import { learningChampionPromotionLocks, withDomainTransaction } from './pgDomainTransaction'
 import { invalidateConfigCache, setTradingConfig, validateTradingConfig } from './tradingConfig'
 import { preserveStrategyGovernanceFromRaw } from './strategyGovernanceConfig'
 import { hydrateExpectedReturnConfigFromPointers } from './expectedReturnServingRegistry'
@@ -235,10 +236,18 @@ export async function commitOpbNavChampion(db: D1Database, input: OpbNavIdentity
       source,evidence_grade,evidence_json) VALUES(?,?,?,?,CURRENT_TIMESTAMP,'model_champion_history','exact',?)`)
       .bind(`opb-nav:${input.artifactChecksum}:${proof.decisionChecksum}`, OWNER, row.version, input.artifactId, evidence),
   ]
-  const result = await db.batch(statements)
-  if (result.length !== statements.length || result.some(r => r.success !== true)) fail('commit_batch_incomplete')
-  const receipt = await readOpbNavCommitReceipt(db, input)
-  if (!receipt || receipt.payload_checksum !== await hash(evidence)) fail('commit_readback_mismatch')
+  const receipt = await withDomainTransaction(
+    db,
+    'learning',
+    learningChampionPromotionLocks(['allocator_ev_fusion', 'l4_alpha_ev', OWNER]),
+    async () => {
+      const result = await db.batch(statements)
+      if (result.length !== statements.length || result.some(r => r.success !== true)) fail('commit_batch_incomplete')
+      const readback = await readOpbNavCommitReceipt(db, input)
+      if (!readback || readback.payload_checksum !== await hash(evidence)) fail('commit_readback_mismatch')
+      return readback
+    },
+  )
   return receipt
 }
 

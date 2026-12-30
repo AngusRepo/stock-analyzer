@@ -1,5 +1,6 @@
 import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { advisoryLock, withDomainTransaction } from './pgDomainTransaction'
 import navReviewPolicy from '../../../ml-controller/services/paired_nav_review_policy.json'
 import { buildStrategyReadinessWeights, strategyWeightEvidenceReady,
   STRATEGY_WEIGHT_MIN_SAMPLES, STRATEGY_WEIGHT_MIN_MATURE_DATES } from './strategyWeightReadiness'
@@ -5275,6 +5276,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
           if (!regime) throw new Error(`strategy_regime_pit_missing:${date}`)
           // The projection rewrites challenger cells: drop the run's count
           // summary first so a partial projection is never read as complete.
+          await withDomainTransaction(db, 'learning', [advisoryLock('learning', `learning:selection_evidence_run:${producerRunId}`)], async () => {
           await db.prepare(MATRIX_RUN_SUMMARY_CLEAR_SQL).bind(producerRunId, date).run()
           const projectionUpdates: D1PreparedStatement[] = []
           for (const key of strategyKeys) {
@@ -5318,6 +5320,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
               .bind(...matrixRunSummaryRefreshBinds(producerRunId, date)),
             MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
           ).run()
+          })
           }
           projectedExistingMatrix = true
         }

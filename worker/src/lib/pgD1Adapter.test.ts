@@ -941,12 +941,34 @@ test('CR r1: a client timeout fails the call once, drops that client, and is not
   assert.deepEqual(log, ['connect', 'SLOW', 'end', 'connect', 'SELECT 1 AS ok', 'end'])
 })
 
-const LIVE_PG_DSN = process.env.PG988_TEST_DSN || ''
+const SERVER_PG_DSN = process.env.PG988_TEST_DSN || process.env.PG16_TEST_URL || ''
+const REQUIRE_LIVE_PG = process.env.CI === 'true' || process.env.REQUIRE_LIVE_PG_TESTS === '1'
+const SKIP_LIVE_PG = !SERVER_PG_DSN && !REQUIRE_LIVE_PG
+const W1_TEST_DB = `sv_test_w1_adapter_${process.pid}`
+const LIVE_PG_DSN = SERVER_PG_DSN ? Object.assign(new URL(SERVER_PG_DSN), { pathname: `/${W1_TEST_DB}` }).toString() : ''
 
-if (LIVE_PG_DSN) {
+async function runOnW1PgServer(sql: string): Promise<void> {
+  if (!SERVER_PG_DSN) return
+  const pgMod = await import('pg')
+  const Client = pgMod.Client
+  const c = new Client({ connectionString: SERVER_PG_DSN })
+  await c.connect()
+  try {
+    await c.query(sql)
+  } finally {
+    await c.end()
+  }
+}
+
+if (LIVE_PG_DSN || REQUIRE_LIVE_PG) {
   let setupClient: { query: (sql: string) => Promise<unknown>; end: () => Promise<void> } | null = null
 
   before(async () => {
+    if (REQUIRE_LIVE_PG && !SERVER_PG_DSN) {
+      throw new Error('PG988_TEST_DSN / PG16_TEST_URL is required when CI=true (SPEC §4.1 #6: PG tests must never skip in CI)')
+    }
+    await runOnW1PgServer(`DROP DATABASE IF EXISTS ${W1_TEST_DB} WITH (FORCE)`)
+    await runOnW1PgServer(`CREATE DATABASE ${W1_TEST_DB}`)
     const pgMod = await import('pg')
     const Client = pgMod.Client
     const c = new Client({ connectionString: LIVE_PG_DSN })
@@ -986,9 +1008,9 @@ if (LIVE_PG_DSN) {
   after(async () => {
     registerPgSqlRegistry(null)
     if (setupClient) {
-      await setupClient.query('DROP TABLE IF EXISTS w1_fidelity_items; DROP TABLE IF EXISTS w1_batch_items; DROP TABLE IF EXISTS pg_mirror_outbox_v1;')
       await setupClient.end()
     }
+    await runOnW1PgServer(`DROP DATABASE IF EXISTS ${W1_TEST_DB} WITH (FORCE)`)
   })
 
   test('LIVE PG16: all 11 SPEC §2 type & return fidelity rules via PgD1Adapter', async () => {
@@ -1295,7 +1317,7 @@ if (LIVE_PG_DSN) {
   })
 }
 
-test('CR r1 Live PG16: an idle connection killed by the server does not crash the process; the next statement reconnects', { skip: !LIVE_PG_DSN }, async () => {
+test('CR r1 Live PG16: an idle connection killed by the server does not crash the process; the next statement reconnects', { skip: SKIP_LIVE_PG }, async () => {
   const pgMod = await import('pg') as any
   const admin = new (pgMod.Client ?? pgMod.default.Client)({ connectionString: LIVE_PG_DSN })
   await admin.connect()
@@ -1317,7 +1339,7 @@ test('CR r1 Live PG16: an idle connection killed by the server does not crash th
   }
 })
 
-test('S1 Live PG16: repeated PgD1Adapter queries remain unnamed (0 pg_prepared_statements after 10 runs)', { skip: !LIVE_PG_DSN }, async () => {
+test('S1 Live PG16: repeated PgD1Adapter queries remain unnamed (0 pg_prepared_statements after 10 runs)', { skip: SKIP_LIVE_PG }, async () => {
   const kv = createMemoryKV()
   await kv.put('db:routing:v1:ops', '{"mode":"pg_only"}')
   const env = makeBaseEnv(kv, { HYPERDRIVE: { connectionString: LIVE_PG_DSN } } as Partial<Bindings>)

@@ -8,6 +8,7 @@ import type { Bindings } from '../types'
 import type { FiveSlotDecision, FiveSlotHolding } from './fiveSlotCapitalAllocator'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperAccountHeadLock, withDomainTransaction } from './pgDomainTransaction'
 import { validateEntryAuthorization, type L4EntryContinuation } from './l4EntryContinuation'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
 import { decodeExcludedPairs, type ExcludedPairsV2 } from './l4ExcludedPairs'
@@ -471,10 +472,15 @@ export async function storeL4PortfolioPlan(env: Bindings, raw: unknown) {
   const anchor=plan.account_anchor
   if (!anchor || !Number.isSafeInteger(anchor.order_watermark) || !amount(anchor.cash) || !Array.isArray(anchor.positions)) throw new Error('l4_plan_account_anchor_missing')
   const payloadBytes = await assertL4PlanPayloadWithinMaxBytes(env, plan, payload, 'store_l4_portfolio_plan')
-  await db.batch([
-    db.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json) VALUES(?,?,?,?,?,?) ON CONFLICT(plan_id) DO NOTHING')
-      .bind(plan_id, plan.account_id, plan.signal_date, plan.policy_identity, envelope.allocation_snapshot_id, payload),
-    db.prepare(`UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1 AND plan_id IS ?
+  await withDomainTransaction(
+    env,
+    'paper',
+    [paperAccountHeadLock(plan.account_id)],
+    async () => {
+      await db.batch([
+        db.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json) VALUES(?,?,?,?,?,?) ON CONFLICT(plan_id) DO NOTHING')
+          .bind(plan_id, plan.account_id, plan.signal_date, plan.policy_identity, envelope.allocation_snapshot_id, payload),
+        db.prepare(`UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1 AND plan_id IS ?
       AND EXISTS(SELECT 1 FROM l4_portfolio_plans_v1 WHERE plan_id=? AND payload_json=? AND allocation_snapshot_id=?)
       AND NOT EXISTS(SELECT 1 FROM paper_order_intents WHERE account_id=1 AND status='running')
       AND NOT EXISTS(SELECT 1 FROM paper_exit_intents WHERE account_id=1 AND state='SUBMITTING')
@@ -485,16 +491,18 @@ export async function storeL4PortfolioPlan(env: Bindings, raw: unknown) {
         WHERE p.shares IS NULL OR p.shares<>json_extract(j.value,'$.shares'))
       AND (SELECT COALESCE(SUM(amount),0) FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='buy')=?
       AND (SELECT COALESCE(SUM(amount),0) FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='sell')=?`)
-      .bind(plan_id, plan.parent_plan_id, plan_id, payload, envelope.allocation_snapshot_id,anchor.order_watermark,
-        anchor.cash,JSON.stringify(anchor.positions),JSON.stringify(anchor.positions),anchor.settlement.unsettledBuyAmount,anchor.settlement.unsettledSellAmount),
-    db.prepare('UPDATE l4_portfolio_plans_v1 SET activated=1 WHERE plan_id=? AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE plan_id=?)').bind(plan_id,plan_id),
-  ])
-  const saved = await db.prepare('SELECT payload_json,allocation_snapshot_id FROM l4_portfolio_plans_v1 WHERE plan_id=?')
-    .bind(plan_id).first<{ payload_json: string; allocation_snapshot_id: string }>()
-  if (!saved || saved.payload_json !== payload || saved.allocation_snapshot_id !== envelope.allocation_snapshot_id)
-    throw new Error('l4_plan_immutable_conflict')
-  const head = await db.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>()
-  if (head?.plan_id !== plan_id) throw new Error('l4_plan_concurrent_change_retry')
+          .bind(plan_id, plan.parent_plan_id, plan_id, payload, envelope.allocation_snapshot_id,anchor.order_watermark,
+            anchor.cash,JSON.stringify(anchor.positions),JSON.stringify(anchor.positions),anchor.settlement.unsettledBuyAmount,anchor.settlement.unsettledSellAmount),
+        db.prepare('UPDATE l4_portfolio_plans_v1 SET activated=1 WHERE plan_id=? AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE plan_id=?)').bind(plan_id,plan_id),
+      ])
+      const saved = await db.prepare('SELECT payload_json,allocation_snapshot_id FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .bind(plan_id).first<{ payload_json: string; allocation_snapshot_id: string }>()
+      if (!saved || saved.payload_json !== payload || saved.allocation_snapshot_id !== envelope.allocation_snapshot_id)
+        throw new Error('l4_plan_immutable_conflict')
+      const head = await db.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>()
+      if (head?.plan_id !== plan_id) throw new Error('l4_plan_concurrent_change_retry')
+    },
+  )
   await warnIfL4PlanPayloadExceedsThreshold(env, plan, payloadBytes, 'store_l4_portfolio_plan')
   return { status: 'stored', plan_id }
 }

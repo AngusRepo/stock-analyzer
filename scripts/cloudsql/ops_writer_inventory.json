@@ -5759,7 +5759,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 215,
+      "line": 227,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5783,7 +5783,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 218,
+      "line": 230,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5807,7 +5807,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 247,
+      "line": 259,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5830,7 +5830,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 266,
+      "line": 278,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5853,7 +5853,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 273,
+      "line": 285,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5877,7 +5877,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 296,
+      "line": 308,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5900,7 +5900,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 300,
+      "line": 312,
       "verb": "INSERT INTO",
       "table": "pipeline_stage_runs",
       "context": "W1",
@@ -5925,7 +5925,7 @@
     },
     {
       "file": "worker/src/lib/premarketEventChain.ts",
-      "line": 333,
+      "line": 345,
       "verb": "UPDATE",
       "table": "pipeline_stage_runs",
       "context": "W1",

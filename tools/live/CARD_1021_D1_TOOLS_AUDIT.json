@@ -1,0 +1,121 @@
+{
+  "schema_version": "card-1021-tools-live-audit-v1",
+  "card": 1021,
+  "base_pr": 980,
+  "audited_directory": "tools/live",
+  "cutover_date": "2027-01-11",
+  "summary": {
+    "total_tools_audited": 9,
+    "migrated_in_card_1021": [
+      "tools/live/r4_gate_collect.py",
+      "tools/live/trial_preflight_check.py"
+    ],
+    "added_in_card_1021": [
+      "tools/live/live_db_reader.py"
+    ],
+    "no_db_access": [
+      "tools/live/r4_gate_check.py",
+      "tools/live/d12_receipt.py"
+    ],
+    "local_sqlite_only_not_used_on_prod_db_after_cutover": [
+      "tools/live/t8_sim_harness.py"
+    ],
+    "already_supports_pg_write_cli": [
+      "tools/live/live_position_align.py",
+      "tools/live/live_cash_flow.py",
+      "tools/live/live_corporate_action_confirm.py"
+    ]
+  },
+  "tools": [
+    {
+      "path": "tools/live/r4_gate_collect.py",
+      "source_pr": "PR #913 (approved)",
+      "mode": "read_only",
+      "hardcoded_d1_before": true,
+      "domains_read": ["paper", "ops", "execution"],
+      "used_after_2027_01_11": true,
+      "disposition": "migrated_in_card_1021",
+      "rationale": "R4 20-trading-day window runs 12/24 through 1/22 (settlement 1/25), spanning the 1/9-1/10 Cloud SQL cutover. Migrated to per-domain db:routing:v1:<domain> via live_db_reader.RoutedReadOnlyDbReader with fail-closed not_received handling, pre-cutover --prior-evidence preservation, and d1/cloudsql source provenance."
+    },
+    {
+      "path": "tools/live/trial_preflight_check.py",
+      "source_pr": "PR #917 (approved)",
+      "mode": "read_only",
+      "hardcoded_d1_before": true,
+      "domains_read": ["execution"],
+      "used_after_2027_01_11": true,
+      "disposition": "migrated_in_card_1021",
+      "rationale": "Pre-flight checklist executed before Wei clicks start-trial (after 1/25 R4 settlement) and before post-pause resume. Previously hardcoded DomainD1Client(EXECUTION) and sqlite_master queries. Migrated to db:routing:v1:execution via live_db_reader with pg_catalog.pg_tables/pg_indexes on Cloud SQL PG16 and fail-closed not_received (0 D1 fallback queries)."
+    },
+    {
+      "path": "tools/live/live_db_reader.py",
+      "source_pr": "Card #1021",
+      "mode": "read_only",
+      "hardcoded_d1_before": false,
+      "domains_read": ["paper", "ops", "execution"],
+      "used_after_2027_01_11": true,
+      "disposition": "added_in_card_1021",
+      "rationale": "Shared strictly read-only per-domain router backed by services.pg_native_routing + services.pg_d1_adapter (SET TRANSACTION READ ONLY, schema-qualified PG16 SQL, fail-closed on missing/unreadable KV or PG outage, zero D1 fallback)."
+    },
+    {
+      "path": "tools/live/r4_gate_check.py",
+      "source_pr": "PR #913 (approved)",
+      "mode": "read_only",
+      "hardcoded_d1_before": false,
+      "domains_read": [],
+      "used_after_2027_01_11": true,
+      "disposition": "no_db_access",
+      "rationale": "Pure offline JSON evaluator for r4-gate-evidence-v1 and r4-gate-policy-v2. Zero D1, Cloud SQL, KV, or network access; evaluates evidence bundles produced by r4_gate_collect.py and fails closed on missing/not_received days."
+    },
+    {
+      "path": "tools/live/d12_receipt.py",
+      "source_pr": "PR #913 (approved)",
+      "mode": "read_only",
+      "hardcoded_d1_before": false,
+      "domains_read": [],
+      "used_after_2027_01_11": true,
+      "disposition": "no_db_access",
+      "rationale": "Pure local JSON D-12 replay receipt builder. Zero D1, Cloud SQL, KV, GCS, or network access."
+    },
+    {
+      "path": "tools/live/t8_sim_harness.py",
+      "source_pr": "PR #913 (approved)",
+      "mode": "local_simulation",
+      "hardcoded_d1_before": false,
+      "domains_read": [],
+      "used_after_2027_01_11": false,
+      "disposition": "local_sqlite_only_pre_live",
+      "rationale": "Pre-live T8 Shioaji simulation harness run locally by Wei before R4 passes. Uses only an ephemeral local SQLite file (t8_local.sqlite3) and strips all CF_/CLOUDFLARE_/MULTI_D1_ env vars; never connects to production D1 or Cloud SQL."
+    },
+    {
+      "path": "tools/live/live_position_align.py",
+      "source_pr": "PR #913 / PR #916 / PR #941 / PR #993",
+      "mode": "operator_write_cli",
+      "hardcoded_d1_before": false,
+      "domains_read": ["execution"],
+      "used_after_2027_01_11": true,
+      "disposition": "already_supports_pg_write_cli",
+      "rationale": "Operator alignment CLI (dry-run by default, --apply writes). Requires explicit --target d1|pg (or --sqlite-path), already supports PostgreSQL 16 via CLOUDSQL_EXECUTION_PG_DSN, and PR #993 enforces routing target-mismatch guard."
+    },
+    {
+      "path": "tools/live/live_cash_flow.py",
+      "source_pr": "PR #916 (approved)",
+      "mode": "operator_write_cli",
+      "hardcoded_d1_before": false,
+      "domains_read": ["execution"],
+      "used_after_2027_01_11": true,
+      "disposition": "already_supports_pg_write_cli",
+      "rationale": "Operator cash-flow CLI. Requires explicit --target d1|pg (or --sqlite-path), already supports PostgreSQL 16 via PgLiveLedger with W5 pg_advisory_xact_lock and 5s lock_timeout."
+    },
+    {
+      "path": "tools/live/live_corporate_action_confirm.py",
+      "source_pr": "PR #916 (approved)",
+      "mode": "operator_write_cli",
+      "hardcoded_d1_before": false,
+      "domains_read": ["execution"],
+      "used_after_2027_01_11": true,
+      "disposition": "already_supports_pg_write_cli",
+      "rationale": "Operator corporate-action confirmation CLI. Requires explicit --target d1|pg (or --sqlite-path), already supports PostgreSQL 16 via PgLiveLedger with W5 pg_advisory_xact_lock and 5s lock_timeout."
+    }
+  ]
+}

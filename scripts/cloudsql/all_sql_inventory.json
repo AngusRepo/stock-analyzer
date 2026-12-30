@@ -11,15 +11,15 @@
     "worker/scripts"
   ],
   "summary": {
-    "total_statements": 3377,
-    "total_reads": 2405,
+    "total_statements": 3407,
+    "total_reads": 2435,
     "total_writes": 972,
-    "total_files": 563,
-    "machine_translatable_yes": 2383,
-    "machine_translatable_no": 994,
+    "total_files": 566,
+    "machine_translatable_yes": 2393,
+    "machine_translatable_no": 1014,
     "pg_native_migrated_verified": 80,
-    "pg_native_offline_tool_exempt": 1,
-    "pg_native_pending": 3296,
+    "pg_native_offline_tool_exempt": 11,
+    "pg_native_pending": 3316,
     "unclassified_count": 0,
     "unclassified_examples": [],
     "allowlisted_non_domain_count": 33,
@@ -57,17 +57,17 @@
         "writes_missing_lock": 15
       },
       "ops": {
-        "total": 736,
-        "reads": 410,
+        "total": 741,
+        "reads": 415,
         "writes": 326,
-        "files": 182,
-        "machine_translatable_yes": 571,
-        "machine_translatable_no": 165,
-        "reads_translatable_yes": 316,
+        "files": 184,
+        "machine_translatable_yes": 573,
+        "machine_translatable_no": 168,
+        "reads_translatable_yes": 318,
         "writes_translatable_yes": 255,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 736,
+        "pg_native_pending": 741,
         "writes_requiring_lock": 48,
         "writes_missing_lock": 48
       },
@@ -87,17 +87,17 @@
         "writes_missing_lock": 2
       },
       "paper": {
-        "total": 450,
-        "reads": 319,
+        "total": 459,
+        "reads": 328,
         "writes": 131,
-        "files": 114,
-        "machine_translatable_yes": 388,
-        "machine_translatable_no": 62,
-        "reads_translatable_yes": 286,
+        "files": 116,
+        "machine_translatable_yes": 396,
+        "machine_translatable_no": 63,
+        "reads_translatable_yes": 294,
         "writes_translatable_yes": 102,
         "pg_native_migrated_verified": 0,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 450,
+        "pg_native_pending": 459,
         "writes_requiring_lock": 25,
         "writes_missing_lock": 25
       },
@@ -117,16 +117,16 @@
         "writes_missing_lock": 0
       },
       "execution": {
-        "total": 29,
-        "reads": 14,
+        "total": 39,
+        "reads": 24,
         "writes": 15,
-        "files": 5,
+        "files": 8,
         "machine_translatable_yes": 28,
-        "machine_translatable_no": 1,
+        "machine_translatable_no": 11,
         "reads_translatable_yes": 14,
         "writes_translatable_yes": 14,
         "pg_native_migrated_verified": 29,
-        "pg_native_offline_tool_exempt": 0,
+        "pg_native_offline_tool_exempt": 10,
         "pg_native_pending": 0,
         "writes_requiring_lock": 2,
         "writes_missing_lock": 0
@@ -147,17 +147,17 @@
         "writes_missing_lock": 4
       },
       "system_meta": {
-        "total": 87,
-        "reads": 85,
+        "total": 93,
+        "reads": 91,
         "writes": 2,
-        "files": 52,
+        "files": 54,
         "machine_translatable_yes": 0,
-        "machine_translatable_no": 87,
+        "machine_translatable_no": 93,
         "reads_translatable_yes": 0,
         "writes_translatable_yes": 0,
         "pg_native_migrated_verified": 1,
         "pg_native_offline_tool_exempt": 0,
-        "pg_native_pending": 86,
+        "pg_native_pending": 92,
         "writes_requiring_lock": 0,
         "writes_missing_lock": 0
       },
@@ -178,8 +178,8 @@
       }
     },
     "top_untranslatable_reasons": {
-      "dynamic_sql_template": 733,
-      "sqlite_system_meta": 65,
+      "dynamic_sql_template": 736,
+      "sqlite_system_meta": 71,
       "table_valued_function_manual_rewrite:json_each": 31,
       "function_not_whitelisted": 23,
       "multi_domain_shared_sql": 17,
@@ -188,21 +188,21 @@
       "indexed_by_manual_rewrite": 12,
       "rowid_reference_manual_rewrite": 10,
       "json_extract_table_column_unsupported": 9,
+      "table_not_in_domain_schema:live_account_observations_v1": 8,
       "forbidden_identifier": 8,
       "insert_select_missing_identity": 7,
       "json_type_manual_rewrite": 5,
+      "unexpected_expression_token": 5,
       "sum_non_bigint_unsupported": 4,
-      "unexpected_expression_token": 4,
       "column_not_whitelisted": 3,
       "unsupported_function:json_group_array": 3,
       "forbidden_identifier_prefix:pg_": 3,
       "unsupported_insert_source": 2,
       "unexpected_character": 2,
+      "table_not_in_domain_schema:live_submission_control_v1": 2,
       "semicolon_not_allowed": 2,
       "unexpected_syntax": 2,
-      "expected_keyword_select": 2,
-      "invalid_julianday_arity": 2,
-      "table_not_in_domain_schema:futures_price": 2
+      "expected_keyword_select": 2
     }
   },
   "statements": [
@@ -5990,6 +5990,226 @@
       "requires_lock": false,
       "lock": "single_row",
       "lock_rationale": "single_row_predicate_only"
+    },
+    {
+      "statement_key": "execution:read:18ccb0e9ed2b543c",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_submission_control_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_submission_control_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:30dc997fc1720c27",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:86c764d7bf4e19d4",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:927b4a5cc97e9317",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:d30ef7852bcbd557",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:306aab1dd8cf9f3e",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:4a461b374e1b6ffa",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:5cc355c460a59f5c",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:cec14dac23ce9fc6",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_account_observations_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_account_observations_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "execution:read:ac949640af4c7c6c",
+      "file": "tools/live/trial_preflight_check.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "execution",
+      "domains": [
+        "execution"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "live_submission_control_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "table_not_in_domain_schema:live_submission_control_v1",
+      "pg_native_status": "offline_tool_exempt",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
     },
     {
       "statement_key": "execution:read:7086eef6aeba21eb",
@@ -48963,6 +49183,116 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
+      "statement_key": "ops:read:8d3507ab1eec94aa",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "scheduler_execution_tickets_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:816d66abaadc3709",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "ops_chain_stage_state_v1"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:8fa4f0dd450c5259",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "scheduler_execution_tickets_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "unexpected_expression_token",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:fc56038a496c4615",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "scheduler_execution_tickets_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "ops:read:821453801f254d25",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.scope_violations",
+      "runtime": "tools_scripts",
+      "domain": "ops",
+      "domains": [
+        "ops"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "pipeline_stage_runs"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "ops:read:3d66c4825a54f761",
       "file": "tools/r33_display_win_rate.py",
       "function": "_ops_query_via_wrangler.query",
@@ -64828,6 +65158,206 @@
       "lock_rationale": null
     },
     {
+      "statement_key": "paper:read:611a7a7eef26103c",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:a92cea127fa9d45b",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "l4_portfolio_plans_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:e46f454e9d766587",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "pending_buy_items",
+        "pending_buy_runs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:ed9599f25d17f833",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:2b9fb98499cfbb58",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "pending_buy_items",
+        "pending_buy_runs"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:3b9ba4e0a1711f44",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.identity",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "l4_portfolio_plans_v1"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:4f781d898f439b5d",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.nav_quote_date_mismatch",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_execution_events"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:4e76a7b20775c47f",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.net_excess_days",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_daily_snapshots"
+      ],
+      "dynamic": true,
+      "machine_translatable": "no",
+      "untranslatable_reason": "dynamic_sql_template",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "paper:read:95a0fc1abd17d825",
+      "file": "tools/live/r4_gate_collect.py",
+      "function": "Collector.net_excess_days",
+      "runtime": "tools_scripts",
+      "domain": "paper",
+      "domains": [
+        "paper"
+      ],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "paper_orders"
+      ],
+      "dynamic": false,
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
       "statement_key": "paper:read:e816dcbe13f351d0",
       "file": "tools/opb_cutover_warm_start.py",
       "function": "main",
@@ -75363,6 +75893,122 @@
       "statement_key": "system_meta:read:d5f61d9bae1d490d",
       "file": "tools/finlab_v4_remote_backfill.py",
       "function": "materialize_canonical_to_d1",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "sqlite_master"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:57c32fa7b13fd136",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:734c6861a6a1915c",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:d1cc402351c7d846",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "sqlite_master"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:d345988731e4496d",
+      "file": "tools/live/live_db_reader.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "sqlite_master"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:96f0590a3b992d92",
+      "file": "tools/live/trial_preflight_check.py",
+      "function": "<module>",
+      "runtime": "tools_scripts",
+      "domain": "system_meta",
+      "domains": [],
+      "direction": "read",
+      "verb": "SELECT",
+      "tables": [
+        "sqlite_master"
+      ],
+      "dynamic": false,
+      "machine_translatable": "no",
+      "untranslatable_reason": "sqlite_system_meta",
+      "pg_native_status": "pending",
+      "requires_lock": false,
+      "lock": null,
+      "lock_rationale": null
+    },
+    {
+      "statement_key": "system_meta:read:ff2905c19dcce35d",
+      "file": "tools/live/trial_preflight_check.py",
+      "function": "<module>",
       "runtime": "tools_scripts",
       "domain": "system_meta",
       "domains": [],

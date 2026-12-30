@@ -16,7 +16,10 @@ shard, total = int(sys.argv[1]), int(sys.argv[2])
 if not 1 <= shard <= total:
     raise SystemExit(f'shard {shard} not in 1..{total}')
 tests = Path('tests')
-files = sorted(p.as_posix() for p in tests.glob('test_*.py'))
+# Pure live_pg test files run exclusively in the PG16-backed controller-1 live_pg step,
+# never in the non-PG sharded `-m "not live_pg"` runs.
+_LIVE_PG_ONLY_FILES = frozenset({'tests/test_card_1021_r4_gate_pg16_live.py'})
+files = sorted(p.as_posix() for p in tests.glob('test_*.py') if p.as_posix() not in _LIVE_PG_ONLY_FILES)
 recorded_path = Path(__file__).with_name('controller_durations.json')
 recorded = json.loads(recorded_path.read_text(encoding='utf-8')) if recorded_path.exists() else {}
 timed = [v for v in recorded.values() if v > 0]

@@ -2717,11 +2717,17 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     const execution=policy.sealedExecution
     if(execution) {
       const keys=new Set(['schema_version','rotation_mode','expiry','require_matched_risk_horizon','uncertainty_calibration_checksum',
-        'minimum_calibration_dates','execution_cost_calibration_checksum','minimum_cost_observations','minimum_covariance_windows'])
+        'minimum_calibration_dates','execution_cost_calibration_checksum','minimum_cost_observations','minimum_covariance_windows',
+        'covariance_estimator'])
+      const validCovarianceEstimators=new Set(['pairwise_fallback_v1','constant_correlation_lw_v1'])
       if(execution.schema_version!=='l4-sealed-execution-v1' || execution.rotation_mode!=='selected_ready_or_filled'
         || execution.expiry!=='retain_until_next_seal' || Object.keys(execution).some(k=>!keys.has(k))
         || execution.require_matched_risk_horizon!=null && typeof execution.require_matched_risk_horizon!=='boolean')
         errors.push('l4Distribution.sealedExecution must preserve immutable selected legs and next-seal expiry')
+      if(Object.hasOwn(execution,'covariance_estimator') && (typeof execution.covariance_estimator!=='string' || !validCovarianceEstimators.has(execution.covariance_estimator)))
+        errors.push('l4Distribution.sealedExecution.covariance_estimator must be pairwise_fallback_v1 or constant_correlation_lw_v1')
+      if(execution.covariance_estimator==='constant_correlation_lw_v1' && execution.require_matched_risk_horizon!==true)
+        errors.push('l4Distribution.sealedExecution.covariance_estimator constant_correlation_lw_v1 requires require_matched_risk_horizon=true')
       if(execution.require_matched_risk_horizon===true && (!Number.isSafeInteger(execution.minimum_covariance_windows) || Number(execution.minimum_covariance_windows)<2 || c?.covariance_horizon_sessions!==5))
         errors.push('l4Distribution.sealedExecution requires an explicit measured covariance window minimum')
       for(const [checksum,minimum] of [['uncertainty_calibration_checksum','minimum_calibration_dates'],['execution_cost_calibration_checksum','minimum_cost_observations']])

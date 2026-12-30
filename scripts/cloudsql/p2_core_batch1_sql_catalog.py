@@ -221,6 +221,12 @@ def _eval_ts_placeholders_builder(
     return raw.replace("${placeholders}", pg_placeholders)
 
 
+_TS_DB_PREPARE_TEMPLATE_RE = re.compile(
+    r"db\.prepare\((`[^`\\]*(?:\\.[^`\\]*)*`)\)",
+    re.DOTALL,
+)
+
+
 def _extract_ts_fundamental_d1_branches(
     rel_path: str,
     fn_name: str,
@@ -231,7 +237,7 @@ def _extract_ts_fundamental_d1_branches(
     """Extract `(as_of_sql, default_sql)` directly from `buildCanonical*Query` in fundamentalData.ts."""
     text = (repo_root / rel_path).read_text(encoding="utf-8")
     body = _extract_ts_function_body(text, fn_name)
-    templates = re.findall(r"db\.prepare\((`(?:\\.|[^`])*`)\)", body, re.DOTALL)
+    templates = _TS_DB_PREPARE_TEMPLATE_RE.findall(body)
     if len(templates) != 2:
         raise ValueError(f"Expected 2 db.prepare templates in {fn_name}, found {len(templates)}")
     rendered = [_decode_ts_literal(t).replace("${base}", base_sql) for t in templates]

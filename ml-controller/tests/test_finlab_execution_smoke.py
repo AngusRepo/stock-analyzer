@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import logging
 import sys
 from pathlib import Path
 
@@ -172,3 +174,80 @@ def test_error_sanitizer_masks_configured_secret_values():
     assert "password-value" not in text
     assert "person-id" not in text
     assert "***" in text
+
+
+def test_smoke_exception_returns_fixed_error_code_and_allowlisted_log(caplog):
+    cert = _cert_file("error.pfx")
+    env = {
+        "FINLAB_EXECUTION_LANE_ENABLED": "shadow",
+        "SHIOAJI_API_KEY": "smoke-api-key",
+        "SHIOAJI_SECRET_KEY": "smoke-secret-key",
+        "SHIOAJI_CERT_PERSON_ID": "A123456789",
+        "SHIOAJI_CERT_PASSWORD": "smoke-cert-password",
+        "SHIOAJI_ACCOUNT_ID": "smoke-acct-001",
+        "SHIOAJI_CERT_PATH": str(cert),
+    }
+
+    logged_out: list[bool] = []
+
+    class FailingAccount:
+        def __init__(self) -> None:
+            self.api = self
+
+        def get_position(self):
+            exc = RuntimeError(
+                '{"token":"smoke_tok_999","price":142.0,"balance":1234567,"stock_id":"2330"} '
+                "/app/services/finlab_execution_smoke.py smoke-api-key"
+            )
+            exc.status_code = 504  # type: ignore[attr-defined]
+            raise exc
+
+        def logout(self) -> None:
+            logged_out.append(True)
+
+    with caplog.at_level(logging.ERROR, logger="services.finlab_execution_smoke"):
+        result = run_finlab_execution_smoke(
+            env=env,
+            allow_broker_login=True,
+            preview_noop=True,
+            account_factory=FailingAccount,
+            order_executor_factory=object,
+        )
+
+    assert logged_out == [True]
+    assert result["status"] == "error"
+    assert result["error_code"] == "finlab_execution_smoke_failed"
+    assert "error" not in result
+    assert "trace_tail" not in result
+    assert "error_type" not in result
+    assert result["steps"][-1] == {
+        "name": "smoke_exception",
+        "status": "error",
+        "error_code": "finlab_execution_smoke_failed",
+    }
+
+    serialized = json.dumps(result, ensure_ascii=False)
+    for forbidden in (
+        "smoke_tok_999",
+        "142.0",
+        "1234567",
+        "2330",
+        "smoke-api-key",
+        "Traceback",
+        "/app/services/",
+        "finlab_execution_smoke.py",
+    ):
+        assert forbidden not in serialized
+
+    error_records = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert len(error_records) == 1
+    assert error_records[0].exc_info is None
+    formatted = logging.Formatter().format(error_records[0])
+    assert "\n" not in formatted and "\r" not in formatted
+    assert "error_code=finlab_execution_smoke_failed" in formatted
+    assert "error_type=RuntimeError" in formatted
+    assert "status_code=504" in formatted
+    assert "msg_sha256=" in formatted
+    assert "frames=" in formatted
+    for forbidden in ("smoke_tok_999", "142.0", "1234567", "2330", "smoke-api-key", "/app/services/"):
+        assert forbidden not in formatted

@@ -172,7 +172,8 @@ def audit_batch1_non_domain_sql(repo_root: Path = REPO_ROOT) -> list[str]:
 # ---------------------------------------------------------------------------
 
 _TS_CONST_STR_RE = re.compile(
-    r"(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(`(?:\\.|[^`])*`|'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\")",
+    r"(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+    r"(`[^`\\]*(?:\\.[^`\\]*)*`|'[^'\\]*(?:\\.[^'\\]*)*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\")",
     re.DOTALL,
 )
 _TS_CONST_ALIAS_RE = re.compile(

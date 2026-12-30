@@ -52,3 +52,13 @@ export async function applyBackfillsToDailyExecutionPlan(env:Bindings,planId:str
     nowMs:paperExecutionNow(),transfers})
   return persistDailyReview(paperDomainDatabase(env),plan,next)
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constant (additive only; D1 runtime untouched).
+export const PAPER_DAILY_PLAN_RUNTIME_READ_REVIEW_PG_SQL =
+  'SELECT r.payload_json FROM paper.paper_daily_plan_heads_v1 h ' +
+  'JOIN paper.paper_daily_plan_reviews_v1 r ' +
+  'ON r.account_id = h.account_id AND r.trade_date = h.trade_date AND r.checksum = h.checksum ' +
+  'WHERE h.account_id = $1 AND h.trade_date = $2'
+
+export const PAPER_DAILY_PLAN_RUNTIME_HAS_FINALIZED_PG_SQL =
+  'SELECT checksum FROM paper.paper_daily_plan_heads_v1 WHERE account_id = $1 AND trade_date = $2 LIMIT 1'

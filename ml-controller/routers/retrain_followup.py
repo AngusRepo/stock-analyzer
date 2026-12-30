@@ -765,3 +765,54 @@ async def retrain_followup_release_rebuild(req: RetrainFollowupReleaseRebuildReq
         raise HTTPException(status_code=400, detail="run_id is required")
     async with _RETRAIN_FOLLOWUP_LOCK:
         return await asyncio.to_thread(_retrain_followup_release_rebuild_sync, req, run_id)
+
+
+# Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+PG_RETRAIN_FOLLOWUP_SQL = {
+    "upsert_retrain_followup_webhook": {
+        "statement_key": "ops:write:7f512b45c6c0b495",
+        "pg_sql": (
+            "INSERT INTO ops.webhook_log "
+            "(idempotency_key, received_at, source, action, payload_summary, status, downstream_notes) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) "
+            "ON CONFLICT (idempotency_key) DO UPDATE SET "
+            "received_at = EXCLUDED.received_at, "
+            "source = EXCLUDED.source, "
+            "action = EXCLUDED.action, "
+            "payload_summary = EXCLUDED.payload_summary, "
+            "status = EXCLUDED.status, "
+            "downstream_notes = EXCLUDED.downstream_notes"
+        ),
+    },
+    "load_retrain_followup_payload": {
+        "statement_key": "ops:read:c0a7802bcfdba084",
+        "pg_sql": (
+            "SELECT idempotency_key, payload_summary "
+            "FROM ops.webhook_log "
+            "WHERE action = 'retrain_followup' "
+            "AND idempotency_key = $1 "
+            "ORDER BY received_at DESC "
+            "LIMIT 1"
+        ),
+    },
+    "insert_release_completion_rebuild_receipt": {
+        "statement_key": "ops:write:6d4b053d57840d19",
+        "pg_sql": (
+            "INSERT INTO ops.webhook_log "
+            "(idempotency_key, received_at, source, action, payload_summary, status, downstream_notes) "
+            "VALUES ($1, $2, 'ml-controller', 'active8_release_completion_rebuild', $3, 'completed', "
+            "'append_only_no_retrain_no_scheduler_callback') "
+            "ON CONFLICT (idempotency_key) DO NOTHING"
+        ),
+    },
+    "readback_release_completion_rebuild_receipt": {
+        "statement_key": "ops:read:99b87423d6446b85",
+        "pg_sql": (
+            "SELECT payload_summary, status "
+            "FROM ops.webhook_log "
+            "WHERE idempotency_key = $1 "
+            "AND action = 'active8_release_completion_rebuild' "
+            "LIMIT 2"
+        ),
+    },
+}

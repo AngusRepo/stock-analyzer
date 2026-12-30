@@ -199,3 +199,59 @@ export async function loadAverageMarketVolumeBySymbols(
   }
   return new Map([...totals].map(([symbol, value]) => [symbol, value.total / Math.max(1, value.count)]))
 }
+
+// ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+export function buildLoadCoreStockIdentitiesBySymbolsPgSql(symbolCount: number): string {
+  const n = Math.floor(symbolCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('symbolCount must be positive')
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT id, symbol, name, market, listing_market, sector
+      FROM core.stocks
+     WHERE symbol IN (${marks})
+     ORDER BY id ASC
+  `.trim()
+}
+
+export function buildLoadCoreStockIdentitiesByIdsPgSql(idCount: number): string {
+  const n = Math.floor(idCount)
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error('idCount must be positive')
+  const marks = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(',')
+  return `
+    SELECT id, symbol, name, market, listing_market, sector
+      FROM core.stocks
+     WHERE id IN (${marks})
+     ORDER BY id ASC
+  `.trim()
+}
+
+export const LOAD_ACTIVE_CORE_STOCK_IDENTITIES_PG_SQL = `
+SELECT id, symbol, name, market, sector
+  FROM core.stocks
+ WHERE COALESCE(UPPER(market), '') IN ('TWSE', 'OTC')
+ ORDER BY id ASC
+`.trim()
+
+export function buildMarketPriceHistoryPgSql(bound: MarketPriceHistoryDateBound): string {
+  const dateClause = bound === 'before'
+    ? 'AND recent.date < $2'
+    : bound === 'on_or_before'
+      ? 'AND recent.date <= $2'
+      : ''
+  const limitParam = bound === 'none' ? '$2' : '$3'
+  return `
+    SELECT sp.stock_id, sp.date, sp.open, sp.high, sp.low, sp.close, sp.avg_price, sp.volume
+      FROM jsonb_array_elements_text($1::text::jsonb) AS ids(value)
+      CROSS JOIN LATERAL (
+        SELECT recent.stock_id, recent.date, recent.open, recent.high, recent.low,
+               recent.close, recent.avg_price, recent.volume
+          FROM market.stock_prices AS recent
+         WHERE recent.stock_id = ids.value::bigint
+           ${dateClause}
+         ORDER BY recent.date DESC
+         LIMIT ${limitParam}
+      ) AS sp
+     ORDER BY sp.stock_id ASC, sp.date DESC
+  `.trim()
+}

@@ -138,3 +138,28 @@ export async function readCorporateOpeningHistory(db:D1Database, accountId:numbe
   }
   return out
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants (additive only; D1 runtime untouched).
+export const PAPER_CORPORATE_OPENING_BASIS_INSERT_PG_SQL =
+  'INSERT INTO paper.paper_execution_events ' +
+  '(account_id, trade_date, event_type, status, reason, detail_json, source, created_at) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6, $7, $8)'
+
+export const PAPER_CORPORATE_OPENING_BASIS_EVENT_QUERY_PG_SQL =
+  'SELECT e.id, e.trade_date, e.detail_json, e.reason, e.source, e.status, e.created_at, ' +
+  's.source_checksum AS committed_source_checksum, s.processed_at ' +
+  'FROM paper.paper_execution_events e ' +
+  'LEFT JOIN paper.paper_corporate_sessions_v1 s ' +
+  'ON s.account_id = e.account_id AND s.session_date = e.trade_date'
+
+export const PAPER_CORPORATE_OPENING_BASIS_READ_SESSION_PG_SQL =
+  `${PAPER_CORPORATE_OPENING_BASIS_EVENT_QUERY_PG_SQL} ` +
+  'WHERE e.account_id = $1 AND e.trade_date = $2 AND e.event_type = $3 ORDER BY e.id ASC'
+
+export const PAPER_CORPORATE_OPENING_BASIS_DISCOVERY_PAGE_PG_SQL =
+  `${PAPER_CORPORATE_OPENING_BASIS_EVENT_QUERY_PG_SQL} ` +
+  'WHERE e.account_id = $1 AND e.event_type = $2 AND e.trade_date < $3 AND e.id > $4 ORDER BY e.id ASC LIMIT 100'
+
+export const PAPER_CORPORATE_OPENING_BASIS_HISTORY_PG_SQL =
+  `${PAPER_CORPORATE_OPENING_BASIS_EVENT_QUERY_PG_SQL} ` +
+  'WHERE e.account_id = $1 AND e.event_type = $2 AND e.trade_date > $3 AND e.trade_date <= $4 ORDER BY e.trade_date ASC, e.id ASC'

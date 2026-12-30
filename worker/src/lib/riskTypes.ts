@@ -28,6 +28,17 @@ export type MomentumZone = 'RED' | 'YELLOW' | 'GREEN'
  *   momentumZone      — Layer 6 last-applied zone (diagnostic)
  *   reason            — textual reason (only first-matching layer fills this)
  */
+export type HoldingValuationFallbackSource = 'intraday_last' | 'prev_close'
+
+export interface ValuationSubstituteEvidence {
+  symbol: string
+  source: HoldingValuationFallbackSource
+  price: number
+  asOf?: string | null
+  priceDate?: string | null
+  via?: 'intraday_price_cache' | 'prev_session_close' | 'prior_session_halted_close'
+}
+
 export interface CircuitBreakerState {
   halt: boolean
   reason?: string
@@ -70,6 +81,8 @@ export interface CircuitBreakerState {
   genuineHaltLayers?: string[]
   /** Annotation-only evidence (e.g. P7 p7_cohorts_insufficient); never changes thresholds. */
   evidenceNotes?: string[]
+  /** Annotation-only substitute price evidence when unquoted holdings were valued via intraday_last / prev_close (Card #1017). */
+  valuationSubstitutes?: ValuationSubstituteEvidence[]
   marketRestrictionEvidence?: {owner:string;aggregation:string;components:Array<{id:string;halt:boolean;maxPositionPct:number;reason?:string}>}
 }
 

@@ -96,3 +96,52 @@ export async function readPremarketNoEntryDay(env: Bindings, signalDate: string)
   const day = await readL1NoNewEntriesDay(env, signalDate)
   return day ? { ...day, pipeline_run_id: decision.run_id } : null
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// `readL1NoNewEntriesFunnel` tie-breaker matches SQLite `idx_screener_funnel_runs_date (date DESC, created_at DESC)`
+// + implicit `rowid ASC` (`legacy_rowid ASC`).
+export const L1_NO_NEW_ENTRIES_DAY_PG_SQL = {
+  readL1NoNewEntriesFunnel: {
+    statementKey: 'ops:read:d7d3b2a1ed0d11f6',
+    pgSql: `SELECT run_id, status, metadata
+  FROM ops.screener_funnel_runs
+ WHERE date = $1 AND status = 'success'
+ ORDER BY created_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 1`,
+  },
+  countDailyRecommendationsForDate: {
+    statementKey: 'core:read:39a2d5e609377431',
+    pgSql: `SELECT COUNT(*) AS n
+  FROM core.daily_recommendations
+ WHERE date = $1`,
+  },
+  recordL1EntryDecision: {
+    statementKey: 'ops:write:fd183a3c85849760',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, cursor_key, completed_at, updated_at
+) VALUES (
+  $1, $2, $3, 'success', $4,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (business_date, stage) DO UPDATE SET
+  canonical_run_id = EXCLUDED.canonical_run_id,
+  status = 'success',
+  cursor_key = EXCLUDED.cursor_key,
+  completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  readPremarketNoEntryDayDecision: {
+    statementKey: 'ops:read:366f38da65fb82de',
+    pgSql: `SELECT e.canonical_run_id AS run_id, d.cursor_key
+  FROM ops.pipeline_stage_runs e
+  JOIN ops.pipeline_stage_runs d
+    ON d.business_date = e.business_date
+   AND d.stage = $1
+   AND d.canonical_run_id = e.canonical_run_id
+   AND d.status = 'success'
+ WHERE e.business_date = $2
+   AND e.stage = 'pipeline_execution'
+   AND e.status = 'success'`,
+  },
+} as const

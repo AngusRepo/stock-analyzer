@@ -13,6 +13,15 @@ export const HISTORICAL_CANONICAL_LINEAGE_WRITER_TASKS = new Set([
   'indicator-queue-watchdog',
 ])
 
+// Card #955 Batch 955-b2: Additive PG-native SQL constant (Phase 1 — not wired at runtime).
+export const NEXT_CANONICAL_SESSION_DATE_PG_SQL = `
+  SELECT MIN(c.date) AS next_session_date
+    FROM market.canonical_market_daily c
+   WHERE c.stock_id = '0050'
+     AND c.source = 'finlab.price'
+     AND c.date > $1
+`
+
 export interface HistoricalLearningLineageDecision {
   allowed: boolean
   signalDate: string

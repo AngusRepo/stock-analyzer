@@ -8,6 +8,40 @@ export interface RecommendationEvidenceLink {
   published_at: string
 }
 
+// Card #955 Batch 955-b2: Additive PG-native SQL builders (Phase 1 — not wired at runtime).
+export function buildLoadRecommendationExternalEvidencePgSql(symbolCount: number): string {
+  if (symbolCount < 1) throw new Error('symbolCount must be >= 1')
+  const symbolPredicates = Array.from({ length: symbolCount }, (_, idx) => `symbols_json LIKE $${idx + 3}`).join(' OR ')
+  return `
+    SELECT source_id, source_kind, title, source_url, published_at, symbols_json,
+           decision_effect, source_quality_score, entity_linking_confidence
+      FROM market.external_evidence_items
+     WHERE accepted = 1
+       AND sv_compat.sqlite_date(published_at) >= left(sv_compat.sqlite_datetime($1, '-10 days'), 10)
+       AND sv_compat.sqlite_date(published_at) <= sv_compat.sqlite_date($2)
+       AND source_id IN ('ptt', 'anue', 'd1_news', 'official_rss', 'company_ir_rss', 'gdelt_events')
+       AND (${symbolPredicates})
+     ORDER BY source_quality_score DESC NULLS LAST, entity_linking_confidence DESC NULLS LAST, published_at DESC NULLS LAST
+     LIMIT 240
+  `
+}
+
+export function buildLoadRecommendationNewsFallbackPgSql(stockIdCount: number): string {
+  if (stockIdCount < 1) throw new Error('stockIdCount must be >= 1')
+  const placeholders = Array.from({ length: stockIdCount }, (_, idx) => `$${idx + 1}`).join(',')
+  const dateParam1 = `$${stockIdCount + 1}`
+  const dateParam2 = `$${stockIdCount + 2}`
+  return `
+    SELECT stock_id, source, title, url, published_at, summary
+      FROM market.news
+     WHERE stock_id IN (${placeholders})
+       AND sv_compat.sqlite_date(published_at) >= left(sv_compat.sqlite_datetime(${dateParam1}, '-10 days'), 10)
+       AND sv_compat.sqlite_date(published_at) <= sv_compat.sqlite_date(${dateParam2})
+     ORDER BY published_at DESC NULLS LAST
+     LIMIT 240
+  `
+}
+
 type RecommendationEvidenceTarget = {
   symbol: string
   name?: string

@@ -7,6 +7,18 @@ import re
 
 from services.paired_nav_journal import _timestamp
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+PG_CORPORATE_OPENING_BASIS_EVENTS_SQL = (
+    "SELECT e.id, e.trade_date, e.detail_json, e.reason, e.source, e.status, e.created_at, "
+    "s.source_checksum AS committed_source_checksum, s.processed_at "
+    "FROM paper.paper_execution_events e "
+    "LEFT JOIN paper.paper_corporate_sessions_v1 s "
+    "ON s.account_id = e.account_id AND s.session_date = e.trade_date "
+    "WHERE e.account_id = $1 AND e.event_type = 'corporate_opening_basis' "
+    "AND e.trade_date < $2 AND e.id > $3 "
+    "ORDER BY e.id ASC LIMIT 100"
+)
+
 
 def normalize_historical_cash_dates(value, *, symbols, session_date):
     day = _date(session_date)

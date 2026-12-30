@@ -917,7 +917,7 @@ export async function replacePendingBuyState(
     await pendingBuyDatabase(env).prepare(
       `UPDATE pending_buy_runs
           SET status='superseded', updated_at=datetime('now')
-        WHERE trade_date=? AND id != ? AND status IN (${ACTIVE_RUN_STATUSES.map(() => '?').join(',')})`
+        WHERE trade_date=? AND id < ? AND status IN (${ACTIVE_RUN_STATUSES.map(() => '?').join(',')})`
     ).bind(params.tradeDate, runId, ...ACTIVE_RUN_STATUSES).run()
   } catch (error) {
     throw error
@@ -1085,3 +1085,130 @@ export async function expireRecentPendingBuys(
   }
   return expired
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants, builders & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG transaction replacing `paper.pending_buy_runs` / `paper.pending_buy_items` MUST execute
+// `PENDING_BUY_STORE_LOCK_TIMEOUT_PG_SQL` and `PENDING_BUY_STORE_HEAD_FOR_UPDATE_PG_SQL` as
+// standalone first statements (fail closed if 0 rows) so morning setup & rebuilds serialize cleanly.
+export const PENDING_BUY_STORE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PENDING_BUY_STORE_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const PENDING_BUY_STORE_HAS_DEBATE_TURNS_PG_SQL = ({
+  pgSql:
+    "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'paper' AND table_name = 'pending_buy_items' ORDER BY ordinal_position ASC",
+}).pgSql
+
+export function hasDebateTurnsColumnInRows(rows: ReadonlyArray<{ name?: string | null }>): boolean {
+  return rows.some((row) => row.name === 'debate_turns_json')
+}
+
+export function buildPendingBuyScoreV2BySymbolPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const params = Array.from({ length: symbolCount }, (_, i) => `$${i + 2}`).join(', ')
+  return `SELECT symbol, score_components FROM core.daily_recommendations WHERE date = $1 AND symbol IN (${params})`
+}
+
+export const PENDING_BUY_STORE_LATEST_INTRADAY_EVENTS_PG_SQL = `WITH latest AS (
+    SELECT symbol, MAX(id) AS max_id
+    FROM paper.paper_execution_events
+    WHERE trade_date = $1 AND pending_run_id = $2
+      AND event_type = 'pending_buy' AND source = 'intraday_check'
+      AND status IN ('pending', 'checked_waiting', 'submitted', 'requoted', 'partially_filled', 'stale_quote', 'quote_unavailable')
+    GROUP BY symbol
+  ), latest_s12 AS (
+    SELECT symbol, MAX(id) AS max_id
+    FROM paper.paper_execution_events
+    WHERE trade_date = $3 AND pending_run_id = $4
+      AND event_type = 'pending_buy' AND source = 'intraday_check'
+      AND reason ILIKE 's12_%'
+    GROUP BY symbol
+  ), selected AS (
+    SELECT max_id FROM latest
+    UNION
+    SELECT max_id FROM latest_s12
+  )
+  SELECT e.symbol, e.status, e.reason, e.detail_json, e.created_at
+  FROM paper.paper_execution_events e
+  JOIN selected l ON e.id = l.max_id
+  ORDER BY e.symbol ASC, e.id ASC`
+
+export const PENDING_BUY_STORE_FIND_RUN_FOR_DATE_PG_SQL =
+  'SELECT id, trade_date, source_reco_date, status, debate_status, candidate_count, error_message, created_at, updated_at ' +
+  "FROM paper.pending_buy_runs WHERE trade_date = $1 AND status <> 'superseded' ORDER BY id DESC LIMIT 1"
+
+export function buildPendingBuyOpenItemsPgSql(withDebateTurns: boolean): string {
+  const cols = (withDebateTurns ? PENDING_BUY_COLUMNS_WITH_TURNS : PENDING_BUY_BASE_COLUMNS).trim()
+  return `SELECT ${cols} FROM paper.pending_buy_items ` +
+    "WHERE run_id = $1 AND COALESCE(execution_status, 'pending') NOT IN ('filled', 'skipped', 'cancelled', 'expired', 'rejected') " +
+    'ORDER BY symbol ASC'
+}
+
+export const PENDING_BUY_STORE_EXECUTION_COUNTS_PG_SQL =
+  "SELECT COALESCE(execution_status, 'pending') AS key, COUNT(*) AS count " +
+  "FROM paper.pending_buy_items WHERE run_id = $1 GROUP BY COALESCE(execution_status, 'pending')"
+
+export const PENDING_BUY_STORE_DEBATE_COUNTS_PG_SQL =
+  "SELECT COALESCE(debate_status, 'pending') AS key, COUNT(*) AS count " +
+  "FROM paper.pending_buy_items WHERE run_id = $1 GROUP BY COALESCE(debate_status, 'pending')"
+
+export const PENDING_BUY_STORE_RUN_HISTORY_PG_SQL =
+  'SELECT id, trade_date, source_reco_date, status, debate_status, candidate_count, error_message, created_at, updated_at ' +
+  "FROM paper.pending_buy_runs WHERE trade_date <= $1 AND status <> 'superseded' ORDER BY trade_date DESC, id DESC LIMIT $2"
+
+export function buildPendingBuyAllItemsPgSql(withDebateTurns: boolean): string {
+  const cols = (withDebateTurns ? PENDING_BUY_COLUMNS_WITH_TURNS : PENDING_BUY_BASE_COLUMNS).trim()
+  return `SELECT ${cols} FROM paper.pending_buy_items WHERE run_id = $1 ORDER BY symbol ASC`
+}
+
+export const PENDING_BUY_STORE_CURRENT_RUN_SUMMARY_PG_SQL =
+  'SELECT id, source_reco_date, status, debate_status, candidate_count, error_message ' +
+  "FROM paper.pending_buy_runs WHERE trade_date = $1 AND status <> 'superseded' ORDER BY id DESC LIMIT 1"
+
+export function buildPendingBuySupersedeRunsPgSql(statusCount = ACTIVE_RUN_STATUSES.length): string {
+  if (!Number.isInteger(statusCount) || statusCount <= 0) {
+    throw new Error('statusCount must be a positive integer')
+  }
+  const params = Array.from({ length: statusCount }, (_, i) => `$${i + 3}`).join(', ')
+  return `UPDATE paper.pending_buy_runs
+    SET status = 'superseded',
+        updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    WHERE trade_date = $1 AND id < $2 AND status IN (${params})`
+}
+
+export const PENDING_BUY_STORE_INSERT_RUN_PG_SQL = `INSERT INTO paper.pending_buy_runs
+  (trade_date, source_reco_date, status, debate_status, candidate_count, error_message, created_at, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+  RETURNING id`
+
+export const PENDING_BUY_STORE_INSERT_ITEM_WITH_TURNS_PG_SQL = `INSERT INTO paper.pending_buy_items
+  (run_id, symbol, name, signal, confidence, ml_entry_price, ml_stop_loss, ml_target1, ml_target2,
+   reason, watch_points_json, debate_verdict, debate_status, execution_status, risk_pct, kelly_pct,
+   chip_score, tech_score, ml_score, score, source, original_entry, retry_count, debate_turns_json,
+   created_at, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PENDING_BUY_STORE_INSERT_ITEM_BASE_PG_SQL = `INSERT INTO paper.pending_buy_items
+  (run_id, symbol, name, signal, confidence, ml_entry_price, ml_stop_loss, ml_target1, ml_target2,
+   reason, watch_points_json, debate_verdict, debate_status, execution_status, risk_pct, kelly_pct,
+   chip_score, tech_score, ml_score, score, source, original_entry, retry_count, created_at, updated_at)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PENDING_BUY_STORE_COUNT_ITEMS_PG_SQL =
+  'SELECT COUNT(*) AS count FROM paper.pending_buy_items WHERE run_id = $1'

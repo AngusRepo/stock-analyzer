@@ -298,3 +298,28 @@ def load_expected_return_calibration_report(
         min_top_bottom_spread=min_top_bottom_spread,
         zero_return_day_min_samples=zero_return_day_min_samples,
     )
+
+
+# ── Card #954 (P1 learning Batch 6): PG-native SQL constants (additive; D1 unchanged) ──
+
+_EXPECTED_RETURN_CALIBRATION_PG_NOW_UTC_EXPR = (
+    "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+)
+
+LOAD_EXPECTED_RETURN_CALIBRATION_PG_SQL = f"""
+SELECT forecast_data, actual_return_pct,
+       sv_compat.sqlite_date(prediction_date) AS prediction_date
+  FROM learning.predictions
+ WHERE model_name = 'ensemble'
+   AND verified_at IS NOT NULL
+   AND actual_return_pct IS NOT NULL
+   AND forecast_data IS NOT NULL
+   AND sv_compat.sqlite_date(prediction_date) >= sv_compat.sqlite_date(
+         sv_compat.sqlite_datetime({_EXPECTED_RETURN_CALIBRATION_PG_NOW_UTC_EXPR}, $1)
+       )
+ ORDER BY sv_compat.sqlite_date(prediction_date) DESC NULLS LAST,
+          verified_at ASC NULLS FIRST,
+          prediction_date ASC NULLS FIRST,
+          id ASC
+ LIMIT 2000
+""".strip()

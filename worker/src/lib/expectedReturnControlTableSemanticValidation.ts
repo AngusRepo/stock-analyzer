@@ -154,3 +154,27 @@ export async function validateExpectedReturnControlSemanticPage(
     rowsValidated: rowsApplicable,
   }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+export const EXPECTED_RETURN_CONTROL_REGISTRY_COLUMNS_PG = REGISTRY_COLUMNS
+export const EXPECTED_RETURN_CONTROL_PAYLOAD_COLUMNS_PG = PAYLOAD_COLUMNS
+
+export function buildExpectedReturnControlRowsByArtifactIdsPgSql(
+  table: 'model_artifact_registry' | 'expected_return_artifact_payloads',
+  columns: readonly string[],
+  idCount: number,
+): string {
+  const n = Math.floor(idCount)
+  if (!Number.isInteger(n) || n <= 0 || n > 25) {
+    throw new Error(`expected_return_semantic_ref_page_invalid:${idCount}`)
+  }
+  const placeholders = Array.from({ length: n }, (_, i) => `$${i + 1}`).join(', ')
+  return `
+SELECT ${columns.map(identifier).join(', ')}
+  FROM learning.${identifier(table)}
+ WHERE artifact_id IN (${placeholders})
+ ORDER BY artifact_id ASC
+ LIMIT 25
+`.trim()
+}

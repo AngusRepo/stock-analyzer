@@ -706,3 +706,95 @@ async function dispatchRecovery(
   ].join(' ')
   return summary
 }
+
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants (D1 runtime untouched).
+// `hasEveningChainSimilarityArtifact` tie-breaker (`status ASC NULLS FIRST, legacy_rowid ASC`)
+// matches SQLite `idx_strategy_redundancy_artifacts_v1_date (as_of_date DESC, status, created_at DESC)`
+// + stable temp B-tree sort on `created_at DESC`.
+// `strategy_learning_runs` PK is `business_date`, so `ORDER BY ..., business_date DESC` is unique.
+export const STRATEGY_LEARNING_RECOVERY_WATCHDOG_PG_SQL = {
+  loadRecoveryCandidateByDate: {
+    statementKey: 'ops:read:925c886afce4ca21',
+    pgSql: `SELECT ${RECOVERY_RUN_COLUMNS}
+  FROM ops.strategy_learning_runs
+ WHERE business_date = $1
+ LIMIT 1`,
+  },
+  loadRecoveryCandidatesInWindow: {
+    statementKey: 'ops:read:c722d890e0ab530a',
+    pgSql: `SELECT ${RECOVERY_RUN_COLUMNS}
+  FROM ops.strategy_learning_runs
+ WHERE business_date BETWEEN $1 AND $2
+   AND (
+     (status = 'queued' AND lease_owner IS NULL AND lease_expires_at IS NULL)
+     OR (status = 'running' AND (
+       lease_expires_at IS NULL
+       OR lease_expires_at <= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+     ))
+     OR status = 'success'
+     OR (status = 'error' AND EXISTS (
+       SELECT 1 FROM ops.pipeline_stage_runs p
+        WHERE p.business_date = ops.strategy_learning_runs.business_date
+          AND p.stage = 'post_verify_chain'
+          AND p.canonical_run_id = ops.strategy_learning_runs.canonical_run_id
+          AND p.status = 'waiting' AND p.lease_owner IS NULL
+     ))
+   )
+ ORDER BY CASE WHEN status = 'error' THEN 0 WHEN status IN ('queued', 'running') THEN 1 ELSE 2 END,
+          business_date DESC NULLS LAST
+ LIMIT $3`,
+  },
+  loadStaleRunningOutsideWindow: {
+    statementKey: 'ops:read:3bf9bdf146eb242e',
+    pgSql: `SELECT ${RECOVERY_RUN_COLUMNS}
+  FROM ops.strategy_learning_runs
+ WHERE status = 'running' AND business_date < $1
+   AND (
+     lease_expires_at IS NULL
+     OR lease_expires_at <= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   )
+   AND expected_candidates > 0 AND processed_candidates BETWEEN 0 AND expected_candidates
+   AND expected_decision_rows > 0 AND persisted_decision_rows BETWEEN 0 AND expected_decision_rows
+   AND EXISTS (
+     SELECT 1 FROM ops.pipeline_stage_runs p
+      WHERE p.business_date = ops.strategy_learning_runs.business_date
+        AND p.stage = 'post_verify_chain'
+        AND p.canonical_run_id = ops.strategy_learning_runs.canonical_run_id
+        AND p.status = 'waiting' AND p.lease_owner IS NULL
+   )
+ ORDER BY business_date DESC NULLS LAST
+ LIMIT $2`,
+  },
+  loadActiveLeaseDate: {
+    statementKey: 'ops:read:4fd08f5cbc99617f',
+    pgSql: `SELECT business_date
+  FROM ops.strategy_learning_runs
+ WHERE business_date <= $1
+   AND status IN ('queued', 'running')
+   AND lease_expires_at > to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ ORDER BY business_date DESC NULLS LAST
+ LIMIT 1`,
+  },
+  hasEveningChainSimilarityArtifact: {
+    statementKey: 'learning:read:e84336849e1ed644',
+    pgSql: `SELECT status, evidence_artifact_id
+  FROM learning.strategy_redundancy_artifacts_v1
+ WHERE as_of_date = $1
+ ORDER BY created_at DESC NULLS LAST, status ASC NULLS FIRST, legacy_rowid ASC
+ LIMIT 1`,
+  },
+  loadPostVerifyAuthority: {
+    statementKey: 'ops:read:609a8137edc508e5',
+    pgSql: `SELECT status, canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'post_verify_chain'
+ LIMIT 1`,
+  },
+  loadDueDatesRunStatuses: {
+    statementKey: 'ops:read:1f330f4d2cf05076',
+    pgSql: `SELECT business_date, status
+  FROM ops.strategy_learning_runs
+ WHERE business_date BETWEEN $1 AND $2`,
+  },
+} as const

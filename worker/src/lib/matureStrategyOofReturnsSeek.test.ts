@@ -351,7 +351,9 @@ test('only the OOF query can use idx_strategy_label_matrix_v4_oof_hits', () => {
   for (const dir of ['src/lib', 'src/routes', 'src']) {
     for (const name of readdirSync(dir)) {
       if (!name.endsWith('.ts') || name.endsWith('.test.ts')) continue
+      // The restore DDL in retentionHotWindowDrain.ts quotes the table CHECK; that is schema text, not a query.
       const text = readFileSync(`${dir}/${name}`, 'utf8')
+        .replace(/CHECK\(counterfactual_production_effect\s*=\s*0\)/g, '')
       if (/counterfactual_production_effect\s*=\s*0\b/.test(text)) users.push(`${dir}/${name}`)
     }
   }

@@ -810,3 +810,122 @@ export async function processPaperCorporateActions(env: Bindings, sessionDate: s
   const results = await db.batch(statements)
   if (results.length !== statements.length || results.some(r => r.success !== true)) throw new Error('paper_corporate_transaction_incomplete')
 }
+
+// Card #957 (P4 paper Phase 1 Batch 957-ng): PG-native SQL constants & concurrency lock contract
+// (additive only; D1 runtime untouched).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4 + Batch Rule #5):
+// Shared Paper account writers across batches: `l4PortfolioPlan.ts`, `paperDailyPlan.ts`,
+// `l4Replan.ts`, `premarketInfraHaltRebuild.ts`, `p5Recovery.ts`, `paperOrderIntent.ts`,
+// `paperEntryTasks.ts`, `paperExitTasks.ts`, `paperSellTransaction.ts`, `paperSettlementTasks.ts`,
+// `paperCorporateActions.ts`, `paperWorkerTasks.ts`, `paperSwingRuntime.ts`, `pendingBuyStore.ts`,
+// `routes/paper.ts`.
+// Every PG corporate-actions transaction MUST execute `PAPER_CORPORATE_LOCK_TIMEOUT_PG_SQL` and
+// `PAPER_CORPORATE_HEAD_FOR_UPDATE_PG_SQL` as standalone first statements (fail closed if 0 rows)
+// and re-read open positions, entitlements, and session state inside the locked transaction.
+export const PAPER_CORPORATE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_CORPORATE_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const PAPER_CORPORATE_OUTSTANDING_ENTITLEMENTS_PG_SQL =
+  'SELECT account_id, action_id, symbol, kind, ex_date, eligible_shares, cash_due, shares_due, ' +
+  'whole_shares_due, fractional_treatment, cash_rounding, share_cost_basis, position_basis_json, ' +
+  'rights_json, payable_date, terms_json, source_checksum, recognized_at, settled, settled_at ' +
+  'FROM paper.paper_corporate_entitlements_v1 WHERE account_id = $1 AND settled = 0 ORDER BY action_id ASC'
+
+export const PAPER_CORPORATE_APPLIED_CONVERSION_EVENTS_PG_SQL =
+  "SELECT detail_json FROM paper.paper_execution_events WHERE account_id = $1 AND event_type = 'corporate_share_conversion'"
+
+export const PAPER_CORPORATE_SESSION_CHECKSUM_PG_SQL =
+  'SELECT source_checksum FROM paper.paper_corporate_sessions_v1 WHERE account_id = $1 AND session_date = $2'
+
+export const PAPER_CORPORATE_PREV_SESSION_DATE_PG_SQL =
+  'SELECT MAX(session_date) AS last_date FROM paper.paper_corporate_sessions_v1 WHERE account_id = $1 AND session_date < $2'
+
+export const PAPER_CORPORATE_OPEN_POSITIONS_ENTRY_DATES_PG_SQL =
+  'SELECT symbol, entry_date FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_CORPORATE_OPEN_POSITIONS_ALL_PG_SQL =
+  'SELECT * FROM paper.paper_positions WHERE account_id = $1 AND shares > 0'
+
+export const PAPER_CORPORATE_UPDATE_ENTITLEMENT_RIGHTS_PG_SQL =
+  'UPDATE paper.paper_corporate_entitlements_v1 SET rights_json = $1 ' +
+  'WHERE account_id = $2 AND action_id = $3 AND settled = 0'
+
+export const PAPER_CORPORATE_UPDATE_ENTITLEMENT_PAYABLE_PG_SQL =
+  'UPDATE paper.paper_corporate_entitlements_v1 SET payable_date = $1, fractional_treatment = $2, ' +
+  'cash_rounding = $3, cash_due = $4 WHERE account_id = $5 AND action_id = $6 AND settled = 0'
+
+export const PAPER_CORPORATE_HAS_ORDER_SINCE_PG_SQL =
+  'SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND substr(created_at, 1, 10) >= $3 ' +
+  'ORDER BY created_at DESC, id ASC LIMIT 1'
+
+export const PAPER_CORPORATE_GET_ENTITLEMENT_PG_SQL =
+  'SELECT account_id, action_id, symbol, kind, ex_date, eligible_shares, cash_due, shares_due, ' +
+  'whole_shares_due, fractional_treatment, cash_rounding, share_cost_basis, position_basis_json, ' +
+  'rights_json, payable_date, terms_json, source_checksum, recognized_at, settled, settled_at ' +
+  'FROM paper.paper_corporate_entitlements_v1 WHERE account_id = $1 AND action_id = $2'
+
+export const PAPER_CORPORATE_INSERT_ENTITLEMENT_FULL_PG_SQL = `INSERT INTO paper.paper_corporate_entitlements_v1
+  (account_id, action_id, symbol, kind, ex_date, eligible_shares, cash_due, shares_due, share_cost_basis,
+   payable_date, terms_json, source_checksum, recognized_at, whole_shares_due, fractional_treatment,
+   cash_rounding, position_basis_json)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`
+
+export const PAPER_CORPORATE_INSERT_EVENT_NO_SYMBOL_PG_SQL =
+  'INSERT INTO paper.paper_execution_events (account_id, trade_date, event_type, status, reason, detail_json, source, created_at) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6, $7, $8)'
+
+export const PAPER_CORPORATE_UPDATE_POSITION_SHARES_PG_SQL =
+  'UPDATE paper.paper_positions SET shares = $1, original_shares = $2 WHERE account_id = $3 AND symbol = $4'
+
+export const PAPER_CORPORATE_INSERT_EVENT_WITH_SYMBOL_PG_SQL =
+  'INSERT INTO paper.paper_execution_events (account_id, trade_date, symbol, event_type, status, reason, detail_json, source, created_at) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)'
+
+export const PAPER_CORPORATE_ADJUST_POSITION_BASIS_PG_SQL = `UPDATE paper.paper_positions
+  SET avg_cost = (
+        CASE
+          WHEN (avg_cost - $1) IS NULL THEN NULL
+          WHEN 0.0 >= (avg_cost - $1) THEN 0.0
+          ELSE (avg_cost - $1)
+        END
+      ) / $2,
+      entry_price = entry_price * $3,
+      initial_stop = initial_stop * $4,
+      trailing_stop = trailing_stop * $5,
+      highest_since_entry = highest_since_entry * $6,
+      tp1_price = tp1_price * $7,
+      tp2_price = tp2_price * $8,
+      trade_lifecycle_json = $9,
+      updated_at = $10
+  WHERE account_id = $11 AND symbol = $12`
+
+export const PAPER_CORPORATE_INSERT_ENTITLEMENT_RIGHTS_PG_SQL = `INSERT INTO paper.paper_corporate_entitlements_v1
+  (account_id, action_id, symbol, kind, ex_date, eligible_shares, terms_json, source_checksum, recognized_at, rights_json)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+
+export const PAPER_CORPORATE_ENTITLEMENT_PRESENT_PG_SQL =
+  'SELECT 1 AS present FROM paper.paper_corporate_entitlements_v1 WHERE account_id = $1 AND action_id = $2'
+
+export const PAPER_CORPORATE_SETTLE_ENTITLEMENT_PG_SQL =
+  'UPDATE paper.paper_corporate_entitlements_v1 SET settled = 1, settled_at = $1 ' +
+  'WHERE account_id = $2 AND action_id = $3 AND settled = 0'
+
+export const PAPER_CORPORATE_CREDIT_ACCOUNT_CASH_PG_SQL =
+  'UPDATE paper.paper_accounts SET cash = cash + $1, updated_at = $2 WHERE id = $3'
+
+export const PAPER_CORPORATE_UPSERT_STOCK_DIVIDEND_POSITION_PG_SQL = `INSERT INTO paper.paper_positions
+  (account_id, symbol, name, shares, avg_cost, entry_price, entry_date, updated_at, initial_stop,
+   trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares,
+   trade_lifecycle_json)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+  ON CONFLICT (account_id, symbol) DO UPDATE SET
+    avg_cost = (paper_positions.shares * paper_positions.avg_cost + EXCLUDED.shares * EXCLUDED.avg_cost)
+      / (paper_positions.shares + EXCLUDED.shares),
+    shares = paper_positions.shares + EXCLUDED.shares,
+    updated_at = EXCLUDED.updated_at`
+
+export const PAPER_CORPORATE_INSERT_SESSION_PG_SQL =
+  'INSERT INTO paper.paper_corporate_sessions_v1 (account_id, session_date, source_checksum, processed_at) ' +
+  'VALUES ($1, $2, $3, $4)'

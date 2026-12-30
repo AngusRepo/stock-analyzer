@@ -1312,6 +1312,36 @@ test('SA 12/28 (Worker 08:45 deadline cutoff): exhausted trading_restrictions re
   }
 })
 
+test('CR r6 必修 2: exhausted trading_restrictions_halt_persist_failed retries past 08:45 also emit no-plan Discord alert', async () => {
+  const f = l4NativeFixture()
+  try {
+    const date = '2026-09-14'
+    f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+    f.env.DISCORD_WEBHOOK_URL = 'https://discord.test/hook'
+    f.sqls.ops.prepare(`
+      INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status, cursor_key, attempt_count, last_error)
+      VALUES (?, 'premarket_v3:allocate', ?, 'error', '{}', 3,
+        'Error: premarket_wait:trading_restrictions_halt_persist_failed:D1_overloaded')
+    `).run(date, `${date}:premarket-v3`)
+    const pastDeadlineMs = Date.parse(`${date}T08:46:00+08:00`)
+    f.ports.nowMs = pastDeadlineMs
+    const run = await withPaperExecutionScope(f.ports, () => processPremarketEvent(
+      f.env,
+      { type: 'premarket_stage', cursor: 0, triggerTime: date, runId: `${date}:premarket-v3`, premarketStage: 'allocate' },
+      async () => ({ next: null, receipt: {} }),
+      pastDeadlineMs,
+    ))
+    assert.ok(
+      run.notifications.some((n) => n.channel === 'discord'
+        && n.message.includes('今日沒有正式計畫')
+        && n.message.includes('trading_restrictions_halt_persist_failed')),
+      'must emit no-plan Discord alert on trading_restrictions_halt_persist_failed past 08:45',
+    )
+  } finally {
+    f.close()
+  }
+})
+
 test('SA 12/28 (Rebase PR #926 + PR #998): finalizeSinglePlan returns already-finalized review even if restrictions D1 later breaks, while unfinalized still waits', async () => {
   const f = l4NativeFixture()
   try {

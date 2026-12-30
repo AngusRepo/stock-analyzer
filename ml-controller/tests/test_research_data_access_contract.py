@@ -74,7 +74,9 @@ def test_weekly_monthly_optuna_sweep_uses_controller_owned_bounded_parallelism()
 
     assert "ThreadPoolExecutor" in router_source
     assert "max_workers = min(" in router_source
-    assert "executor.submit(_run_optuna_sweep_source" in router_source
+    assert "executor.submit(" in router_source
+    assert "contextvars.copy_context().run" in router_source
+    assert "_run_optuna_sweep_source" in router_source
     assert "as_completed(" in router_source
     assert "for source, runner in sweep_plan:" not in router_source
 

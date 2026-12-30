@@ -486,3 +486,43 @@ def sector_alpha_feature_values(row: dict[str, Any]) -> dict[str, float]:
     if payload.get("status") != "loaded" or payload.get("point_in_time") is not True:
         values = {name: 0.0 for name in SECTOR_ALPHA_FEATURE_NAMES}
     return values
+
+
+# ── Card #955 Batch 955-ng (P2 market+core Phase 1): PG-native SQL (additive; D1 unchanged) ──
+
+PIT_SECTOR_FLOW_LATEST_META_PG_SQL = """
+SELECT date,
+       MAX(COALESCE(updated_at, created_at)) AS source_available_at,
+       COUNT(*)::BIGINT AS source_row_count,
+       COUNT(DISTINCT classification)::BIGINT AS source_layer_count
+  FROM market.sector_flow
+ WHERE date < $1
+   AND classification IN ('industry', 'industry_theme', 'subindustry')
+   AND pit_lineage_version = $2
+   AND sv_compat.sqlite_datetime(COALESCE(updated_at, created_at)) <= sv_compat.sqlite_datetime($3)
+ GROUP BY date
+ ORDER BY date DESC
+ LIMIT 1
+""".strip()
+
+PIT_SECTOR_MARKET_RISK_LAG_PG_SQL = """
+SELECT COUNT(DISTINCT date)::BIGINT AS source_session_lag
+  FROM core.market_risk
+ WHERE date > $1
+   AND date <= $2
+   AND twii_close IS NOT NULL
+""".strip()
+
+PIT_SECTOR_FLOW_ROWS_PG_SQL = """
+SELECT date, sector, classification, rs_ratio, rs_momentum,
+       rotation_score, rotation_regime, total_net,
+       stock_count, up_count, turnover_share_delta,
+       COALESCE(updated_at, created_at) AS source_available_at,
+       pit_lineage_version, taxonomy_snapshot_id, taxonomy_membership_checksum
+  FROM market.sector_flow
+ WHERE date = $1
+   AND classification IN ('industry', 'industry_theme', 'subindustry')
+   AND pit_lineage_version = $2
+   AND sv_compat.sqlite_datetime(COALESCE(updated_at, created_at)) <= sv_compat.sqlite_datetime($3)
+ ORDER BY id ASC
+""".strip()

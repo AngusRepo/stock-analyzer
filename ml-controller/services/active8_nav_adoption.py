@@ -410,3 +410,167 @@ def prepare_nav_adoption(*, ensemble_row, business_date, query, now=None):
             'comparison': {**observation, 'observation_checksum': digest(observation)}}
     return {'decision': 'PASS', 'nav_validation': nav, 'configuration': deepcopy(configuration),
             'guards': guards, 'can_promote': True}
+
+
+# ── Card #954 (P1 learning Batch 954-ng-2): PG-native SQL & unified bundle-adoption locks (additive; D1 unchanged) ──
+#
+# Unified Champion / Active-8 Bundle Promotion Lock Order (READ COMMITTED, SPEC §4 ascending `learning:*` order;
+# aligned byte-for-byte with PR #951 r2 `expectedReturnServingRegistry.ts`, PR #905 `model_artifact_registry.py`,
+# and the unified `pairedNavPromotionContext.ts` champion lock order):
+#   1. ACTIVE8_NAV_ADOPTION_LOCK_TIMEOUT_PG_SQL (`SET LOCAL lock_timeout = '5s'`)
+#   2. ACTIVE8_NAV_ADOPTION_LOCK_BUNDLE_PG_SQL (`learning:active8_bundle_promotion`)
+#   3. ACTIVE8_NAV_ADOPTION_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>` in ascending order
+#      across all release models being promoted in the atomic bundle)
+#   4. ACTIVE8_NAV_ADOPTION_LOCK_JOURNAL_PG_SQL (`learning:paired_nav_daily_journal:<pair_id>` in ascending order)
+#   5. Standalone FOR SHARE guards:
+#      - ACTIVE8_NAV_ADOPTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL
+#      - ACTIVE8_NAV_ADOPTION_LOCK_REVIEW_RECORD_FOR_SHARE_PG_SQL (per record_id ascending)
+#      - ACTIVE8_NAV_ADOPTION_LOCK_MANIFESTS_FOR_SHARE_PG_SQL
+#      - ACTIVE8_NAV_ADOPTION_LOCK_CLOSURES_FOR_SHARE_PG_SQL
+#   6. Population & snapshot CAS guards (`build_active8_nav_adoption_population_guard_pg_sql`, journal frontier guard)
+#   7. Bundle promotion writes (`model_artifact_registry.py`)
+
+ACTIVE8_NAV_ADOPTION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+ACTIVE8_NAV_ADOPTION_LOCK_BUNDLE_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+)
+
+ACTIVE8_NAV_ADOPTION_LOCK_OWNER_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+)
+
+ACTIVE8_NAV_ADOPTION_LOCK_JOURNAL_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_daily_journal:' || $1::text, 0))"
+)
+
+ACTIVE8_NAV_ADOPTION_LOCK_ACTIVE8_POINTER_FOR_SHARE_PG_SQL = """
+SELECT singleton_id
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+   FOR SHARE
+""".strip()
+
+ACTIVE8_NAV_ADOPTION_LOCK_REVIEW_RECORD_FOR_SHARE_PG_SQL = """
+SELECT record_id
+  FROM learning.paired_nav_review_records_v1
+ WHERE record_id = $1
+   FOR SHARE
+""".strip()
+
+ACTIVE8_NAV_ADOPTION_LOCK_MANIFESTS_FOR_SHARE_PG_SQL = """
+SELECT snapshot_id
+  FROM learning.paired_nav_frozen_manifests_v1
+ WHERE prospective = 1
+   AND signal_date <= $1
+ ORDER BY snapshot_id ASC
+   FOR SHARE
+""".strip()
+
+ACTIVE8_NAV_ADOPTION_LOCK_CLOSURES_FOR_SHARE_PG_SQL = """
+SELECT pair_id
+  FROM learning.paired_nav_lifecycle_closures_v1
+ ORDER BY pair_id ASC
+   FOR SHARE
+""".strip()
+
+_ACTIVE8_NAV_ENSEMBLE_POINTER_COLS = (
+    "singleton_id, artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum, "
+    "promoted_at, promotion_reason, promotion_evidence_json"
+)
+
+_ACTIVE8_NAV_ENSEMBLE_ARTIFACT_COLS = (
+    "artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, "
+    "payload_json, payload_checksum, base_artifact_set_checksum, validation_decision, "
+    "validation_json, archive_uri, state, production_effect, created_at, updated_at"
+)
+
+_ACTIVE8_NAV_MODEL_REGISTRY_COLS = (
+    "artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path, "
+    "training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, "
+    "final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly, "
+    "offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, "
+    "live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at"
+)
+
+_ACTIVE8_NAV_MODEL_POINTER_COLS = (
+    "model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id, "
+    "promoted_at, promotion_reason, promotion_evidence_json, updated_at"
+)
+
+ACTIVE8_NAV_ADOPTION_ENSEMBLE_POINTER_PG_SQL = f"""
+SELECT {_ACTIVE8_NAV_ENSEMBLE_POINTER_COLS}
+  FROM learning.active8_ensemble_pointer_v1
+ WHERE singleton_id = 1
+""".strip()
+
+ACTIVE8_NAV_ADOPTION_ENSEMBLE_ARTIFACT_PG_SQL = f"""
+SELECT {_ACTIVE8_NAV_ENSEMBLE_ARTIFACT_COLS}
+  FROM learning.active8_ensemble_artifacts_v1
+ WHERE artifact_id = $1
+""".strip()
+
+
+def build_active8_nav_adoption_base_registry_pg_sql(count: int) -> str:
+    if not isinstance(count, int) or count < 1:
+        raise ValueError("active8_nav_adoption_base_registry_count_invalid")
+    slots = ", ".join(f"${idx}" for idx in range(1, count + 1))
+    return (
+        f"SELECT {_ACTIVE8_NAV_MODEL_REGISTRY_COLS} "
+        f"FROM learning.model_artifact_registry "
+        f"WHERE artifact_id IN ({slots}) "
+        f"ORDER BY artifact_id ASC"
+    )
+
+
+def build_active8_nav_adoption_model_pointers_pg_sql(count: int) -> str:
+    if not isinstance(count, int) or count < 1:
+        raise ValueError("active8_nav_adoption_model_pointers_count_invalid")
+    slots = ", ".join(f"${idx}" for idx in range(1, count + 1))
+    return (
+        f"SELECT {_ACTIVE8_NAV_MODEL_POINTER_COLS} "
+        f"FROM learning.model_champion_pointers "
+        f"WHERE model_name IN ({slots}) "
+        f"ORDER BY model_name ASC"
+    )
+
+
+ACTIVE8_NAV_ADOPTION_REVIEW_PARTS_PG_SQL = """
+SELECT record_id, part_no, payload_text
+  FROM learning.paired_nav_review_parts_v1
+ WHERE record_id = $1
+ ORDER BY part_no ASC
+""".strip()
+
+ACTIVE8_NAV_ADOPTION_POPULATION_SPECS = {
+    "paired_nav_frozen_manifests_v1": {
+        "where_pg": "prospective = 1 AND signal_date <= $1",
+        "count_param": "$2",
+    },
+    "paired_nav_lifecycle_closures_v1": {
+        "where_pg": "1 = 1",
+        "count_param": "$1",
+    },
+}
+
+
+def build_active8_nav_adoption_population_count_pg_sql(table: str) -> str:
+    spec = ACTIVE8_NAV_ADOPTION_POPULATION_SPECS.get(table)
+    if spec is None:
+        raise ValueError(f"active8_nav_adoption_population_table_invalid:{table}")
+    return (
+        f"SELECT COUNT(*)::bigint AS n "
+        f"FROM learning.{table} "
+        f"WHERE {spec['where_pg']}"
+    )
+
+
+def build_active8_nav_adoption_population_guard_pg_sql(table: str) -> str:
+    spec = ACTIVE8_NAV_ADOPTION_POPULATION_SPECS.get(table)
+    if spec is None:
+        raise ValueError(f"active8_nav_adoption_population_table_invalid:{table}")
+    return (
+        f"SELECT CASE WHEN (SELECT COUNT(*) FROM learning.{table} "
+        f"WHERE {spec['where_pg']}) = {spec['count_param']}::bigint "
+        "THEN 1 ELSE CAST(('active8_nav_population_changed' || substr(clock_timestamp()::text, 1, 0)) AS INTEGER) END"
+    )

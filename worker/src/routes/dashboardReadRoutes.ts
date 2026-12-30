@@ -9,6 +9,110 @@ import { readMarketRegimeState } from '../lib/marketRegimeState'
 import { readV41DataRuntimeStatus } from '../lib/v41DataRuntime'
 import { databaseForDataDomain, databaseForTable } from '../lib/dataDomainRegistry'
 import {
+  freezeFlowRouting,
+  routedQueryFirst,
+  type DualSqlSpec,
+} from '../lib/pgNativeRouting'
+
+export const DASHBOARD_BACKTEST_LATEST_SQL: DualSqlSpec = {
+  id: 'research.dashboard.backtest_latest',
+  d1Sql: 'SELECT * FROM backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+  pgSql: 'SELECT * FROM research.backtest_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
+}
+
+export const DASHBOARD_MC_LATEST_SQL: DualSqlSpec = {
+  id: 'research.dashboard.mc_latest',
+  d1Sql: 'SELECT * FROM monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+  pgSql: 'SELECT * FROM research.monte_carlo_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
+}
+
+export const DASHBOARD_PBO_ATTEMPT_SQL: DualSqlSpec = {
+  id: 'research.dashboard.pbo_latest_attempt',
+  d1Sql: `
+      SELECT
+        a.attempt_id,
+        a.run_date,
+        a.source,
+        a.status,
+        a.n_partitions,
+        a.observed_trades,
+        a.required_trades,
+        a.source_provenance_json,
+        a.pbo_result_id,
+        a.production_effect,
+        a.created_at,
+        p.pbo AS numeric_pbo,
+        p.n_combinations AS numeric_n_combinations,
+        p.n_oos_negative AS numeric_n_oos_negative,
+        p.oos_mean_return AS numeric_oos_mean_return,
+        p.is_mean_return AS numeric_is_mean_return,
+        p.degradation AS numeric_degradation,
+        p.go_live_verdict AS numeric_go_live_verdict,
+        p.verdict_reason AS numeric_verdict_reason
+      FROM pbo_attempt_receipts a
+      LEFT JOIN pbo_results p ON p.id = a.pbo_result_id
+      ORDER BY a.run_date DESC, a.created_at DESC, a.attempt_id DESC
+      LIMIT 1
+    `,
+  pgSql:
+    'SELECT a.attempt_id, a.run_date, a.source, a.status, a.n_partitions, ' +
+    'a.observed_trades, a.required_trades, a.source_provenance_json, a.pbo_result_id, ' +
+    'a.production_effect, a.created_at, p.pbo AS numeric_pbo, ' +
+    'p.n_combinations AS numeric_n_combinations, p.n_oos_negative AS numeric_n_oos_negative, ' +
+    'p.oos_mean_return AS numeric_oos_mean_return, p.is_mean_return AS numeric_is_mean_return, ' +
+    'p.degradation AS numeric_degradation, p.go_live_verdict AS numeric_go_live_verdict, ' +
+    'p.verdict_reason AS numeric_verdict_reason ' +
+    'FROM research.pbo_attempt_receipts a ' +
+    'LEFT JOIN research.pbo_results p ON p.id = a.pbo_result_id ' +
+    'ORDER BY a.run_date DESC, a.created_at DESC NULLS LAST, a.attempt_id DESC LIMIT 1',
+}
+
+export const DASHBOARD_PBO_LATEST_SQL: DualSqlSpec = {
+  id: 'research.dashboard.pbo_latest_result',
+  d1Sql: `SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo,
+              n_oos_negative, oos_mean_return, is_mean_return, degradation,
+              go_live_verdict, verdict_reason, created_at
+         FROM pbo_results
+        ORDER BY run_date DESC, created_at DESC
+        LIMIT 1`,
+  pgSql:
+    'SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo, ' +
+    'n_oos_negative, oos_mean_return, is_mean_return, degradation, ' +
+    'go_live_verdict, verdict_reason, created_at ' +
+    'FROM research.pbo_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
+}
+
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared tables: core.stocks, market.stock_prices, paper.paper_execution_events,
+// market.sector_flow, paper.decision_logs (all read-only).
+export const DASHBOARD_STOCK_IDENTITY_PG_SQL =
+  'SELECT id, symbol, name, market, sector FROM core.stocks WHERE id = $1'
+
+export const DASHBOARD_STOCK_PRICES_PG_SQL =
+  'SELECT date, open, high, low, close, volume FROM market.stock_prices WHERE stock_id = $1 AND date >= $2 ORDER BY date ASC'
+
+export const DASHBOARD_PAPER_PREVIEW_EVENTS_PG_SQL = `
+  SELECT event_type, status, reason, detail_json, created_at
+  FROM paper.paper_execution_events
+  WHERE symbol = $1
+    AND event_type IN ('finlab_preview', 'finlab_execution_preview')
+    AND status IN ('blocked', 'warning', 'error')
+  ORDER BY created_at DESC, id ASC
+  LIMIT 50
+`
+
+export const DASHBOARD_SECTOR_FLOW_BY_SECTOR_PG_SQL = `
+  SELECT date, sector, classification, total_net, foreign_net, trust_net
+  FROM market.sector_flow
+  WHERE sector = $1
+  ORDER BY date DESC, classification DESC NULLS LAST, id DESC
+  LIMIT $2
+`
+
+export const DASHBOARD_DECISION_LOGS_BY_DATE_PG_SQL =
+  'SELECT * FROM paper.decision_logs WHERE date = $1 ORDER BY total_score DESC NULLS LAST, id ASC'
+
+import {
   ARCHIVED_STATUS_LABEL,
   loadDrainedDatasetArchiveStatus,
 } from '../lib/retentionArchivedDisplay'
@@ -254,9 +358,13 @@ dashboardReadRoutes.get('/api/backtest/latest', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const row = await databaseForDataDomain(c.env, 'research').prepare(
-    'SELECT * FROM backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1'
-  ).first()
+  const routing = await freezeFlowRouting(c.env, ['research'])
+  const row = await routedQueryFirst({
+    domain: 'research',
+    db: databaseForDataDomain(c.env, 'research'),
+    routing,
+    sql: DASHBOARD_BACKTEST_LATEST_SQL,
+  })
   return c.json(row ?? null)
 })
 
@@ -264,9 +372,13 @@ dashboardReadRoutes.get('/api/backtest/monte-carlo', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const row = await databaseForDataDomain(c.env, 'research').prepare(
-    'SELECT * FROM monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1'
-  ).first()
+  const routing = await freezeFlowRouting(c.env, ['research'])
+  const row = await routedQueryFirst({
+    domain: 'research',
+    db: databaseForDataDomain(c.env, 'research'),
+    routing,
+    sql: DASHBOARD_MC_LATEST_SQL,
+  })
   return c.json(row ?? null)
 })
 
@@ -510,42 +622,21 @@ dashboardReadRoutes.get('/api/backtest/pbo', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
+  const routing = await freezeFlowRouting(c.env, ['research'])
   const db = databaseForDataDomain(c.env, 'research')
   const [attemptRow, latestNumericResult] = await Promise.all([
-    db.prepare(`
-      SELECT
-        a.attempt_id,
-        a.run_date,
-        a.source,
-        a.status,
-        a.n_partitions,
-        a.observed_trades,
-        a.required_trades,
-        a.source_provenance_json,
-        a.pbo_result_id,
-        a.production_effect,
-        a.created_at,
-        p.pbo AS numeric_pbo,
-        p.n_combinations AS numeric_n_combinations,
-        p.n_oos_negative AS numeric_n_oos_negative,
-        p.oos_mean_return AS numeric_oos_mean_return,
-        p.is_mean_return AS numeric_is_mean_return,
-        p.degradation AS numeric_degradation,
-        p.go_live_verdict AS numeric_go_live_verdict,
-        p.verdict_reason AS numeric_verdict_reason
-      FROM pbo_attempt_receipts a
-      LEFT JOIN pbo_results p ON p.id = a.pbo_result_id
-      ORDER BY a.run_date DESC, a.created_at DESC, a.attempt_id DESC
-      LIMIT 1
-    `).first<Record<string, any>>(),
-    db.prepare(
-      `SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo,
-              n_oos_negative, oos_mean_return, is_mean_return, degradation,
-              go_live_verdict, verdict_reason, created_at
-         FROM pbo_results
-        ORDER BY run_date DESC, created_at DESC
-        LIMIT 1`
-    ).first<Record<string, any>>(),
+    routedQueryFirst<Record<string, any>>({
+      domain: 'research',
+      db,
+      routing,
+      sql: DASHBOARD_PBO_ATTEMPT_SQL,
+    }),
+    routedQueryFirst<Record<string, any>>({
+      domain: 'research',
+      db,
+      routing,
+      sql: DASHBOARD_PBO_LATEST_SQL,
+    }),
   ])
 
   let latestAttempt: Record<string, any> | null = null

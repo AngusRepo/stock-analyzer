@@ -44,6 +44,17 @@ SIDECAR_SCHEMA = "training-roster-capture-sidecar-v1"
 SIDECAR_VENUES = frozenset({"TW", "TWO", "TWSE", "OTC"})
 
 
+# PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+def build_capture_sidecar_stocks_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    return (
+        "SELECT id, symbol, COALESCE(listing_market, market) AS market, listed_date, delisted_date "
+        f"FROM core.stocks WHERE symbol IN ({placeholders})"
+    )
+
+
 def capture_sidecar_rows(bucket, *, sequence_gcs_prefix, stock_rows, run_date, query_fn):
     """Q5 (i), C28-02 C4: stopped commons the snapshot roster lacks, admitted from the capture.
 

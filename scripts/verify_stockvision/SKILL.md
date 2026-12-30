@@ -40,7 +40,7 @@ description: StockVision Mac 版唯讀 prod 驗證工具（#630、#206）：檢�
 ## 輸出格式與判讀（D4）
 - 固定 6 欄表：`# | 檢查 | 結果 | 觀察值 | 預期 | 證據`。
 - `證據` 僅限 `已證實`（實際讀回）或 `推論`（間接推斷）或 `—`（未執行／工具未上線）。
-- 結論規則：任一 `FAIL`／`FAIL(scan)` → `FAIL`；無失敗但含 `unavailable`／`skipped` → `PARTIAL`；全部 `PASS` → `PASS`。
+- 結論規則：任一 `FAIL`／`FAIL(scan)` → `FAIL`；無失敗但含 `unavailable`／`skipped`／`等待中` → `PARTIAL`（`等待中` 不算 FAIL 也不算 PASS）；全部 `PASS` → `PASS`。
 - CD 網址固定取自 `gh run view <id> --repo AngusRepo/stock-analyzer --json url`。
 - 詳見 `scripts/verify_stockvision/references/checks.md` 與 `scripts/verify_stockvision/references/d1-queries.sql`。
 

@@ -89,3 +89,102 @@ def source_release_verified(query, manifest, domain, dataset):
     if not present:return False
     rows=query(f'SELECT checksum,dataset_id,row_count FROM {table} WHERE artifact_id=?',[manifest['artifact_id']])
     return len(rows)==1 and rows[0]=={'checksum':manifest['checksum'],'dataset_id':dataset,'row_count':manifest['row_count']}
+
+
+# ── Card #954 (P1 learning Batch 4): PG-native SQL (additive; D1 unchanged) ──
+
+_PG_SOURCE_RELEASE_DOMAINS = frozenset({'learning', 'market', 'execution', 'ops', 'research'})
+_PG_COVERAGE_KEYS = frozenset({'coverage', 'generated_coverage'})
+
+
+def build_archived_predictions_manifests_pg_sql(coverage: str = 'coverage') -> str:
+    if coverage not in _PG_COVERAGE_KEYS:
+        raise ValueError(f'retention_prediction_coverage_invalid:{coverage}')
+    return f"""
+WITH item_ev AS MATERIALIZED (
+  SELECT i.completed_at,
+         i.deleted_rows,
+         CASE WHEN sv_compat.json_valid(i.evidence_json) THEN i.evidence_json::jsonb END AS ev
+    FROM ops.data_retention_run_items i
+   WHERE i.status = 'success'
+),
+art_meta AS MATERIALIZED (
+  SELECT a.artifact_id,
+         a.domain,
+         a.schema_version,
+         a.checksum,
+         a.row_count,
+         a.metadata_json,
+         a.created_at,
+         CASE WHEN sv_compat.json_valid(a.metadata_json) THEN a.metadata_json::jsonb END AS meta
+    FROM ops.run_artifacts a
+   WHERE a.domain = 'retention_learning_lineage_v1_predictions'
+     AND a.schema_version = 'd1-retention-hot-window-drain-v1'
+     AND a.retention_class = 'ten_year_cold_archive'
+     AND a.status = 'ready'
+     AND a.payload_deleted_at IS NULL
+     AND a.artifact_id > $1
+)
+SELECT a.artifact_id,
+       a.domain,
+       a.schema_version,
+       a.checksum,
+       a.row_count,
+       a.metadata_json,
+       a.created_at,
+       (SELECT MAX(ie.completed_at)
+          FROM item_ev ie
+         WHERE ie.deleted_rows = a.row_count
+           AND ie.ev ->> 'artifact_id' = a.artifact_id
+           AND ie.ev ->> 'checksum' = a.checksum) AS release_verified_at
+  FROM art_meta a
+ WHERE COALESCE(a.meta ->> '{coverage}_end', '9999-12-31') >= $2
+   AND COALESCE(a.meta ->> '{coverage}_start', '0000-01-01') <= $3
+ ORDER BY a.artifact_id ASC
+ LIMIT 100
+""".strip()
+
+
+ARCHIVED_PREDICTIONS_HOT_IDS_PG_SQL = """
+SELECT id
+  FROM learning.predictions
+ WHERE id IN (
+   SELECT value::bigint
+     FROM jsonb_array_elements_text($1::text::jsonb) AS t(value)
+ )
+""".strip()
+
+LEARNING_RETENTION_RELEASE_TABLE_EXISTS_PG_SQL = """
+SELECT tablename AS name
+  FROM pg_catalog.pg_tables
+ WHERE schemaname = 'learning'
+   AND tablename = $1
+""".strip()
+
+LEARNING_RETENTION_RELEASE_OK_PG_SQL = """
+SELECT 1 AS ok
+  FROM learning.learning_retention_releases_v1
+ WHERE artifact_id = $1
+""".strip()
+
+
+def build_source_release_table_exists_pg_sql(domain: str) -> str:
+    if domain not in _PG_SOURCE_RELEASE_DOMAINS:
+        raise ValueError('retention_source_release_domain_invalid')
+    return (
+        "SELECT tablename AS name\n"
+        "  FROM pg_catalog.pg_tables\n"
+        f" WHERE schemaname = '{domain}'\n"
+        "   AND tablename = $1"
+    )
+
+
+def build_source_release_lookup_pg_sql(domain: str) -> str:
+    if domain not in _PG_SOURCE_RELEASE_DOMAINS:
+        raise ValueError('retention_source_release_domain_invalid')
+    table = f"{domain}_retention_releases_v1"
+    return (
+        "SELECT checksum, dataset_id, row_count\n"
+        f"  FROM {domain}.{table}\n"
+        " WHERE artifact_id = $1"
+    )

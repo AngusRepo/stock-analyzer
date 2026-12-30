@@ -877,3 +877,513 @@ export function summarizeRetentionArchiveOnly(result: Awaited<ReturnType<typeof 
     `failed=${result.failed_policies.join(',') || 'none'}`,
   ].join(' ')
 }
+
+// Card #956 (P3 ops 956-b3): Additive PG-native SQL constants & builders (D1 runtime untouched).
+// Aligns exact row-key column (`id` vs `legacy_rowid`) with 957-b2 `PG_RETENTION_KEY_COLUMN_BY_TABLE`.
+// Translates ALL real production retention eligibility fragments (market 500-row anchors,
+// fundamental 180-row anchors, execution ledger FK/terminal guards, learning/paper/ops/market_short
+// drain predicates) and fails closed on legacy SQLite-only domain or unknown non-trivial D1 fragments.
+export const PG_RETENTION_ARCHIVE_KEY_COLUMN_BY_TABLE: Readonly<Record<string, 'id' | 'legacy_rowid'>> = {
+  // market
+  stock_prices: 'id',
+  technical_indicators: 'id',
+  chip_data: 'id',
+  margin_data: 'id',
+  sector_flow: 'id',
+  sector_flow_stocks: 'id',
+  stock_theme_features: 'id',
+  theme_signals: 'id',
+  canonical_broker_rank_daily: 'legacy_rowid',
+  canonical_fundamental_features: 'legacy_rowid',
+  canonical_futures_daily: 'legacy_rowid',
+  canonical_institutional_amount_daily: 'legacy_rowid',
+  canonical_regime_context_daily: 'legacy_rowid',
+  market_trading_sessions: 'legacy_rowid',
+  // learning
+  predictions: 'id',
+  s12_replay_trade_outcomes: 'id',
+  s12_structure_snapshots: 'id',
+  canonical_selection_labels_v4: 'legacy_rowid',
+  canonical_selection_outcomes_v1: 'legacy_rowid',
+  dataset_snapshots: 'legacy_rowid',
+  meta_shadow_decisions: 'legacy_rowid',
+  persona_opinions: 'legacy_rowid',
+  pit_factor_shadow_daily_v1: 'legacy_rowid',
+  price_horizon_label_rejections_v1: 'legacy_rowid',
+  price_horizon_labels_v1: 'legacy_rowid',
+  price_horizon_labels_v2: 'legacy_rowid',
+  selection_reference_snapshots_v1: 'legacy_rowid',
+  strategy_candidate_contexts: 'legacy_rowid',
+  strategy_decision_log: 'legacy_rowid',
+  strategy_label_matrix_v4: 'legacy_rowid',
+  // ops
+  screener_funnel_items: 'id',
+  price_horizon_projection_runs: 'legacy_rowid',
+  // execution
+  broker_execution_events: 'legacy_rowid',
+  broker_execution_legs: 'legacy_rowid',
+  broker_execution_intents: 'legacy_rowid',
+  // paper
+  exit_shadow_log: 'id',
+  paper_decision_attribution: 'id',
+  paper_execution_events: 'id',
+  pending_buy_filter_audit: 'id',
+  pending_buy_items: 'id',
+  pending_buy_runs: 'id',
+  // research
+  backtest_results: 'id',
+  monte_carlo_results: 'id',
+  pbo_results: 'id',
+  analysis_runs: 'legacy_rowid',
+  pbo_attempt_receipts: 'legacy_rowid',
+  strategy_mining_runs: 'legacy_rowid',
+}
+
+const PG_ALLOWED_RETENTION_DOMAINS = new Set(['core', 'market', 'learning', 'ops', 'execution', 'paper', 'research'])
+const PG_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const PG_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const PG_MARKET_ANCHOR_KEY_BY_TABLE: Readonly<Record<string, 'stock_id' | 'symbol'>> = {
+  stock_prices: 'stock_id',
+  technical_indicators: 'stock_id',
+  chip_data: 'symbol',
+  margin_data: 'stock_id',
+}
+const PG_NON_TRIVIAL_D1_PREDICATE_RE = /\b(?:SELECT|EXISTS|FROM|JOIN|WITH|INDEXED\s+BY)\b|(?<!legacy_)\browid\b|\+[A-Za-z_][A-Za-z0-9_]*\./i
+const PG_FORBIDDEN_PREDICATE_RE = /\bINDEXED\s+BY\b|(?<!legacy_)\browid\b|\+[A-Za-z_][A-Za-z0-9_]*\./i
+
+const PG_EXECUTION_TERMINAL = "('FILLED','CANCELLED','REJECTED')"
+const pgResolvedExecutionIntent = (intentExpr: string) => `EXISTS (
+  SELECT 1
+    FROM execution.broker_execution_intents AS parent
+   WHERE parent.intent_id = ${intentExpr}
+     AND parent.status IN ${PG_EXECUTION_TERMINAL}
+     AND NOT EXISTS (
+       SELECT 1
+         FROM execution.broker_execution_legs AS unresolved
+        WHERE unresolved.intent_id = parent.intent_id
+          AND unresolved.status NOT IN ${PG_EXECUTION_TERMINAL}
+     )
+)`
+
+const PG_EXECUTION_EVENT_ELIGIBILITY = `(broker_execution_events.intent_id IS NULL OR ${pgResolvedExecutionIntent('broker_execution_events.intent_id')})
+  AND (broker_execution_events.leg_id IS NULL OR EXISTS (
+    SELECT 1
+      FROM execution.broker_execution_legs AS leg
+     WHERE leg.leg_id = broker_execution_events.leg_id
+       AND leg.status IN ${PG_EXECUTION_TERMINAL}
+       AND ${pgResolvedExecutionIntent('leg.intent_id')}
+  ))`
+const PG_EXECUTION_LEG_ELIGIBILITY = `broker_execution_legs.status IN ${PG_EXECUTION_TERMINAL}
+  AND ${pgResolvedExecutionIntent('broker_execution_legs.intent_id')}
+  AND NOT EXISTS (SELECT 1 FROM execution.broker_execution_events AS e WHERE e.leg_id = broker_execution_legs.leg_id)`
+const PG_EXECUTION_INTENT_ELIGIBILITY = `broker_execution_intents.status IN ${PG_EXECUTION_TERMINAL}
+  AND NOT EXISTS (SELECT 1 FROM execution.broker_execution_legs AS l WHERE l.intent_id = broker_execution_intents.intent_id)
+  AND NOT EXISTS (SELECT 1 FROM execution.broker_execution_events AS e WHERE e.intent_id = broker_execution_intents.intent_id)`
+
+function pgMarketDatesCte(table: string, count: number): string {
+  return `retention_market_dates(n, date) AS (
+    SELECT 1, MAX(latest.date) FROM market.${table} AS latest
+    UNION ALL
+    SELECT retention_market_dates.n + 1,
+           (SELECT MAX(older.date) FROM market.${table} AS older WHERE older.date < retention_market_dates.date)
+      FROM retention_market_dates
+     WHERE retention_market_dates.n < ${count} AND retention_market_dates.date IS NOT NULL
+  )`
+}
+
+export function buildRecentMarketRowsArchiveDateBoundPgSql(table: string, key: string, count = 500): string {
+  if (PG_MARKET_ANCHOR_KEY_BY_TABLE[table] !== key || !Number.isSafeInteger(count) || count < 1) {
+    throw new Error(`retention_market_pg_anchor_invalid:${table}:${key}:${count}`)
+  }
+  return `(
+    WITH RECURSIVE ${pgMarketDatesCte(table, count)}
+    SELECT date FROM retention_market_dates WHERE n = ${count}
+  )`
+}
+
+export function buildRecentMarketRowsArchiveScanPgSql(table: string, key: string, count = 500): string {
+  if (PG_MARKET_ANCHOR_KEY_BY_TABLE[table] !== key || !Number.isSafeInteger(count) || count < 1) {
+    throw new Error(`retention_market_pg_anchor_invalid:${table}:${key}:${count}`)
+  }
+  return `${table}.${key} IS NOT NULL AND ${table}.id NOT IN (
+    WITH RECURSIVE ${pgMarketDatesCte(table, count)}, retention_market_keys(${key}) AS (
+      SELECT MIN(first_k.${key}) FROM market.${table} AS first_k
+      UNION ALL
+      SELECT (SELECT MIN(following.${key}) FROM market.${table} AS following
+               WHERE following.${key} > retention_market_keys.${key})
+        FROM retention_market_keys WHERE retention_market_keys.${key} IS NOT NULL
+    ), retention_market_anchors AS MATERIALIZED (
+      SELECT symbols.${key}, (
+        SELECT newer.date FROM market.${table} AS newer
+         WHERE newer.${key} = symbols.${key}
+         ORDER BY newer.date DESC NULLS LAST, newer.id ASC LIMIT 1 OFFSET ${count - 1}
+      ) AS oldest_protected_date
+      FROM retention_market_keys AS symbols
+     WHERE symbols.${key} IS NOT NULL
+    )
+    SELECT protected.id
+      FROM retention_market_anchors
+      JOIN market.${table} AS protected
+        ON protected.${key} = retention_market_anchors.${key}
+     WHERE retention_market_anchors.oldest_protected_date IS NOT NULL
+       AND protected.date >= retention_market_anchors.oldest_protected_date
+       AND protected.date < (SELECT date FROM retention_market_dates WHERE n = ${count})
+    UNION ALL
+    SELECT protected.id
+      FROM retention_market_anchors
+      JOIN market.${table} AS protected
+        ON protected.${key} = retention_market_anchors.${key}
+     WHERE retention_market_anchors.oldest_protected_date IS NULL
+       AND protected.date < (SELECT date FROM retention_market_dates WHERE n = ${count})
+  )`
+}
+
+export function buildRecentMarketRowsExactPgSql(table: string, key: string, count = 500): string {
+  if (PG_MARKET_ANCHOR_KEY_BY_TABLE[table] !== key || !Number.isSafeInteger(count) || count < 1) {
+    throw new Error(`retention_market_pg_anchor_invalid:${table}:${key}:${count}`)
+  }
+  return `${table}.date < (
+    SELECT newer.date
+      FROM market.${table} AS newer
+     WHERE newer.${key} = ${table}.${key}
+     ORDER BY newer.date DESC NULLS LAST, newer.id ASC
+     LIMIT 1 OFFSET ${count - 1}
+  )`
+}
+
+export function buildFundamentalAnchorEligibilityPgSql(cutoffDate: string): string {
+  if (!PG_DATE_RE.test(cutoffDate)) throw new Error('retention_cutoff_invalid')
+  return `canonical_fundamental_features.as_of_date < '${cutoffDate}'
+    AND canonical_fundamental_features.available_date < (
+      SELECT newer.available_date
+        FROM market.canonical_fundamental_features AS newer
+       WHERE newer.stock_id = canonical_fundamental_features.stock_id
+         AND newer.source = canonical_fundamental_features.source
+         AND newer.available_date < '${cutoffDate}'
+         AND newer.as_of_date < '${cutoffDate}'
+       ORDER BY newer.available_date DESC
+       LIMIT 1 OFFSET 179
+    )`
+}
+
+export function buildFundamentalAnchorScanEligibilityPgSql(cutoffDate: string): string {
+  if (!PG_DATE_RE.test(cutoffDate)) throw new Error('retention_cutoff_invalid')
+  return `canonical_fundamental_features.as_of_date < '${cutoffDate}'
+    AND canonical_fundamental_features.legacy_rowid IN (
+      WITH RECURSIVE fundamental_stocks(stock_id) AS (
+        SELECT MIN(first_s.stock_id) FROM market.canonical_fundamental_features AS first_s
+        UNION ALL
+        SELECT (
+          SELECT MIN(next_s.stock_id) FROM market.canonical_fundamental_features AS next_s
+           WHERE next_s.stock_id > fundamental_stocks.stock_id
+        )
+        FROM fundamental_stocks WHERE fundamental_stocks.stock_id IS NOT NULL
+      ), fundamental_pairs(stock_id, source) AS (
+        SELECT s.stock_id, (
+          SELECT MIN(first_src.source) FROM market.canonical_fundamental_features AS first_src
+           WHERE first_src.stock_id = s.stock_id
+        )
+        FROM fundamental_stocks AS s WHERE s.stock_id IS NOT NULL
+        UNION ALL
+        SELECT p.stock_id, (
+          SELECT MIN(next_src.source) FROM market.canonical_fundamental_features AS next_src
+           WHERE next_src.stock_id = p.stock_id AND next_src.source > p.source
+        )
+        FROM fundamental_pairs AS p WHERE p.source IS NOT NULL
+      ), fundamental_anchors AS MATERIALIZED (
+        SELECT p.stock_id, p.source, (
+          SELECT newer.available_date FROM market.canonical_fundamental_features AS newer
+           WHERE newer.stock_id = p.stock_id
+             AND newer.source = p.source
+             AND newer.available_date < '${cutoffDate}' AND newer.as_of_date < '${cutoffDate}'
+           ORDER BY newer.available_date DESC LIMIT 1 OFFSET 179
+        ) AS oldest_protected_date
+        FROM fundamental_pairs AS p
+        WHERE p.stock_id IS NOT NULL AND p.source IS NOT NULL
+      )
+      SELECT c.legacy_rowid
+        FROM fundamental_anchors AS a
+        JOIN market.canonical_fundamental_features AS c
+          ON c.stock_id = a.stock_id
+         AND c.source = a.source
+         AND c.available_date < a.oldest_protected_date
+    )`
+}
+
+export interface RetentionPgFragments {
+  domain: string
+  table: string
+  keyColumn: 'id' | 'legacy_rowid'
+  dateColumn: string
+  fromSql: string
+  keyExpression: string
+  dateExpression: string
+  eligibilitySql: string
+  archiveDateBoundSql: string | null
+  indexedDateExact: boolean
+}
+
+const PG_INDEXED_ARCHIVE_DATES: Readonly<Record<string, string>> = {
+  predictions: 'predictions.prediction_date',
+  stock_prices: 'stock_prices.date',
+  technical_indicators: 'technical_indicators.date',
+  chip_data: 'chip_data.date',
+  margin_data: 'margin_data.date',
+  canonical_fundamental_features: 'canonical_fundamental_features.available_date',
+  strategy_decision_log: 'strategy_decision_log.date',
+  strategy_label_matrix_v4: 'strategy_label_matrix_v4.signal_date',
+  price_horizon_labels_v1: 'price_horizon_labels_v1.price_date',
+  price_horizon_labels_v2: 'price_horizon_labels_v2.price_date',
+  price_horizon_label_rejections_v1: 'price_horizon_label_rejections_v1.price_date',
+  pit_factor_shadow_daily_v1: 'pit_factor_shadow_daily_v1.signal_date',
+  persona_opinions: 'persona_opinions.date',
+  strategy_candidate_contexts: 'strategy_candidate_contexts.date',
+  meta_shadow_decisions: 'meta_shadow_decisions.business_date',
+  s12_replay_trade_outcomes: 's12_replay_trade_outcomes.trade_date',
+  s12_structure_snapshots: 's12_structure_snapshots.trade_date',
+  selection_reference_snapshots_v1: 'selection_reference_snapshots_v1.signal_date',
+  canonical_selection_outcomes_v1: 'canonical_selection_outcomes_v1.signal_date',
+  pending_buy_filter_audit: 'pending_buy_filter_audit.trade_date',
+  pending_buy_runs: 'pending_buy_runs.trade_date',
+  paper_execution_events: 'paper_execution_events.trade_date',
+  paper_decision_attribution: 'paper_decision_attribution.trade_date',
+  exit_shadow_log: 'exit_shadow_log.date',
+  screener_funnel_items: 'screener_funnel_items.date',
+  canonical_broker_rank_daily: 'canonical_broker_rank_daily.date',
+  stock_theme_features: 'stock_theme_features.date',
+  theme_signals: 'theme_signals.date',
+  sector_flow: 'sector_flow.date',
+  sector_flow_stocks: 'sector_flow_stocks.date',
+  canonical_regime_context_daily: 'canonical_regime_context_daily.date',
+  canonical_regime_context_tw_business_indicators: 'canonical_regime_context_daily.date',
+  canonical_institutional_amount_daily: 'canonical_institutional_amount_daily.date',
+  canonical_futures_daily: 'canonical_futures_daily.date',
+}
+
+function extractCutoffLiteralFromSql(sql: string, pattern: RegExp): string | null {
+  const match = pattern.exec(sql)
+  return match && PG_DATE_RE.test(match[1]) ? match[1] : null
+}
+
+function resolvePgEligibilityPredicate(
+  source: RetentionArchiveSource,
+  table: string,
+  mode: 'archive' | 'exact',
+  marketAnchorCount = 500,
+): { eligibilitySql: string; archiveDateBoundSql: string | null } {
+  // 1. Market 500-row protected anchor sources (stock_prices, technical_indicators, chip_data, margin_data)
+  const marketKey = PG_MARKET_ANCHOR_KEY_BY_TABLE[table]
+  if (marketKey && source.archiveScan) {
+    if (mode === 'archive') {
+      return {
+        eligibilitySql: buildRecentMarketRowsArchiveScanPgSql(table, marketKey, marketAnchorCount),
+        archiveDateBoundSql: buildRecentMarketRowsArchiveDateBoundPgSql(table, marketKey, marketAnchorCount),
+      }
+    }
+    return {
+      eligibilitySql: buildRecentMarketRowsExactPgSql(table, marketKey, marketAnchorCount),
+      archiveDateBoundSql: null,
+    }
+  }
+  // 2. canonical_fundamental_features 180-row anchor
+  if (table === 'canonical_fundamental_features') {
+    const cutoff = extractCutoffLiteralFromSql(
+      source.eligibilitySql,
+      /canonical_fundamental_features\.as_of_date\s*<\s*'(\d{4}-\d{2}-\d{2})'/,
+    )
+    if (!cutoff) throw new Error('retention_archive_pg_fundamental_cutoff_missing')
+    return {
+      eligibilitySql: mode === 'archive'
+        ? buildFundamentalAnchorScanEligibilityPgSql(cutoff)
+        : buildFundamentalAnchorEligibilityPgSql(cutoff),
+      archiveDateBoundSql: null,
+    }
+  }
+  // 3. Execution ledger FK/terminal guards
+  if (source.sourceDomain === 'execution' && table === 'broker_execution_events') {
+    return { eligibilitySql: PG_EXECUTION_EVENT_ELIGIBILITY, archiveDateBoundSql: null }
+  }
+  if (source.sourceDomain === 'execution' && table === 'broker_execution_legs') {
+    return { eligibilitySql: PG_EXECUTION_LEG_ELIGIBILITY, archiveDateBoundSql: null }
+  }
+  if (source.sourceDomain === 'execution' && table === 'broker_execution_intents') {
+    return { eligibilitySql: PG_EXECUTION_INTENT_ELIGIBILITY, archiveDateBoundSql: null }
+  }
+  // 4. Learning / Paper drain overlay predicates containing subqueries or unary `+`
+  const rawElig = (mode === 'archive'
+    ? (source.archiveScan?.eligibilitySql ?? source.scanEligibilitySql ?? source.eligibilitySql)
+    : source.eligibilitySql).trim()
+  if (table === 'dataset_snapshots' && rawElig.includes('+dataset_snapshots.access_tier')) {
+    return {
+      eligibilitySql: `dataset_snapshots.status IN ('ready', 'failed', 'expired') AND (
+        (dataset_snapshots.access_tier = 'report' AND dataset_snapshots.primary_store = 'r2'
+          AND dataset_snapshots.kind ILIKE '%!_run!_report' ESCAPE '!')
+        OR (dataset_snapshots.access_tier = 'serving' AND dataset_snapshots.primary_store = 'd1'
+          AND dataset_snapshots.kind ILIKE '%!_hot!_window' ESCAPE '!'))`,
+      archiveDateBoundSql: null,
+    }
+  }
+  if (table === 'strategy_candidate_contexts' && rawElig.includes('strategy_decision_log')) {
+    return {
+      eligibilitySql: 'NOT EXISTS (SELECT 1 FROM learning.strategy_decision_log AS d WHERE d.context_id = strategy_candidate_contexts.context_id)',
+      archiveDateBoundSql: null,
+    }
+  }
+  if (table === 'pending_buy_items' && rawElig.includes('pending_buy_runs')) {
+    const cutoff = extractCutoffLiteralFromSql(rawElig, /r\.trade_date\s*<\s*'(\d{4}-\d{2}-\d{2})'/)
+    if (!cutoff) throw new Error('retention_archive_pg_pending_buy_cutoff_missing')
+    return {
+      eligibilitySql: `EXISTS (SELECT 1 FROM paper.pending_buy_runs AS r WHERE r.id = pending_buy_items.run_id AND r.trade_date < '${cutoff}')`,
+      archiveDateBoundSql: null,
+    }
+  }
+  if (table === 'pending_buy_runs' && rawElig.includes('pending_buy_items') && rawElig.includes('pending_buy_filter_audit')) {
+    return {
+      eligibilitySql: `NOT EXISTS (SELECT 1 FROM paper.pending_buy_items AS i WHERE i.run_id = pending_buy_runs.id)
+        AND NOT EXISTS (SELECT 1 FROM paper.pending_buy_filter_audit AS a WHERE a.run_id = pending_buy_runs.id)`,
+      archiveDateBoundSql: null,
+    }
+  }
+  if (table === 'exit_shadow_log' && rawElig.includes('paper_positions')) {
+    return {
+      eligibilitySql: 'NOT EXISTS (SELECT 1 FROM paper.paper_positions AS p WHERE p.symbol = exit_shadow_log.symbol AND p.shares > 0)',
+      archiveDateBoundSql: null,
+    }
+  }
+  // 5. Simple single-table predicates (e.g. `1=1`, `stage NOT IN (...)`, `dataset <> ...`, `counterfactual_reward IS NOT NULL`)
+  if (PG_NON_TRIVIAL_D1_PREDICATE_RE.test(rawElig) || PG_FORBIDDEN_PREDICATE_RE.test(rawElig)) {
+    throw new Error(`retention_archive_pg_predicate_missing:${source.datasetId}`)
+  }
+  return { eligibilitySql: rawElig, archiveDateBoundSql: null }
+}
+
+export function resolveRetentionPgSourceFragments(
+  source: RetentionArchiveSource,
+  mode: 'archive' | 'exact',
+  options?: { marketAnchorCount?: number },
+): RetentionPgFragments {
+  if (source.sourceDomain === 'legacy') {
+    throw new Error(`retention_archive_pg_legacy_domain_unsupported:${source.datasetId}`)
+  }
+  if (!PG_ALLOWED_RETENTION_DOMAINS.has(source.sourceDomain)) {
+    throw new Error(`retention_archive_pg_domain_invalid:${source.sourceDomain}`)
+  }
+  const table = source.deleteTable ?? (PG_IDENT_RE.test(source.fromSql) ? source.fromSql : '')
+  if (!table || !PG_IDENT_RE.test(table)) {
+    throw new Error(`retention_archive_pg_table_invalid:${source.datasetId}`)
+  }
+  const keyColumn = PG_RETENTION_ARCHIVE_KEY_COLUMN_BY_TABLE[table]
+  if (!keyColumn) {
+    throw new Error(`retention_archive_pg_key_column_missing:${table}`)
+  }
+  const dateParts = source.dateExpression.split('.')
+  if (dateParts.length !== 2 || dateParts[0] !== table || !PG_IDENT_RE.test(dateParts[1])) {
+    throw new Error(`retention_archive_pg_date_expr_invalid:${source.dateExpression}`)
+  }
+  const dateColumn = dateParts[1]
+  const resolved = resolvePgEligibilityPredicate(source, table, mode, options?.marketAnchorCount ?? 500)
+  return {
+    domain: source.sourceDomain,
+    table,
+    keyColumn,
+    dateColumn,
+    fromSql: `${source.sourceDomain}.${table} AS ${table}`,
+    keyExpression: `${table}.${keyColumn}`,
+    dateExpression: `${table}.${dateColumn}`,
+    eligibilitySql: resolved.eligibilitySql,
+    archiveDateBoundSql: resolved.archiveDateBoundSql,
+    indexedDateExact: PG_INDEXED_ARCHIVE_DATES[source.datasetId] === source.dateExpression,
+  }
+}
+
+export function buildPgArchiveBoundClause(
+  archiveDateBoundSql: string | null,
+  cutoffParam: string,
+): { ctePrefix: string; upperBound: string } {
+  if (!archiveDateBoundSql) return { ctePrefix: '', upperBound: cutoffParam }
+  const ctePrefix = `${'WITH'} _archive_bound AS MATERIALIZED (\n  ${'SELECT'} ${archiveDateBoundSql} AS bound\n)\n`
+  const upperBound =
+    `CASE WHEN ${cutoffParam}::text IS NULL OR (${'SELECT'} bound FROM _archive_bound) IS NULL ` +
+    `THEN NULL ELSE LEAST(${cutoffParam}::text, (${'SELECT'} bound FROM _archive_bound)) END`
+  return { ctePrefix, upperBound }
+}
+
+export function buildRetentionArchiveOnlyQueryPg(
+  source: RetentionArchiveSource,
+  cursor: ArchiveCursor | null,
+  columns: readonly string[],
+  options?: { marketAnchorCount?: number },
+): string {
+  if (!columns.length || columns.some((c) => !PG_IDENT_RE.test(c))) {
+    throw new Error('retention_archive_pg_columns_invalid')
+  }
+  const pg = resolveRetentionPgSourceFragments(source, 'archive', options)
+  const archiveDate = pg.indexedDateExact ? pg.dateExpression : `substr(${pg.dateExpression}, 1, 10)`
+  const innerSelectCols = columns.map((c) => `${pg.table}."${c}"`).join(', ')
+  const outerSelectCols = columns.map((c) => `archive_rows."${c}"`).join(', ')
+  const hasCur = hasCursor(cursor)
+  const hasLowerBound = boundsLegacyCursor(source, cursor)
+  let nextParam = 2
+  const lowerBoundClause = hasLowerBound ? `AND ${pg.dateExpression} >= $${nextParam++}` : ''
+  const cursorPredicate = hasCur
+    ? `AND (archive_rows.__archive_date, archive_rows.__cursor_key) > ($${nextParam++}::text, $${nextParam++}::bigint)`
+    : ''
+  const limitParam = `$${nextParam}`
+  // SQLite min(a, NULL) returns NULL (protecting all rows when fewer than N market dates exist);
+  // PG LEAST ignores NULLs, so explicit CASE preserves SQLite NULL-propagating min semantics!
+  const { ctePrefix, upperBound } = buildPgArchiveBoundClause(pg.archiveDateBoundSql, '$1')
+  return `${ctePrefix}SELECT archive_rows.__cursor_key, archive_rows.__archive_date, ${outerSelectCols}
+  FROM (
+    SELECT ${pg.keyExpression} AS __cursor_key,
+           ${archiveDate} AS __archive_date,
+           ${innerSelectCols}
+      FROM ${pg.fromSql}
+     WHERE ${pg.dateExpression} IS NOT NULL
+       AND ${pg.dateExpression} < ${upperBound}
+       ${lowerBoundClause}
+       AND (${pg.eligibilitySql})
+  ) AS archive_rows
+ WHERE archive_rows.__archive_date IS NOT NULL
+   ${cursorPredicate}
+ ORDER BY archive_rows.__archive_date ASC, archive_rows.__cursor_key ASC
+ LIMIT ${limitParam}`
+}
+
+export function buildLegacyWritersCutOverPgSql(domainCount = LEGACY_SOURCE_DOMAINS.length): string {
+  if (!Number.isSafeInteger(domainCount) || domainCount < 1 || domainCount > 16) {
+    throw new Error(`retention_legacy_writers_domain_count_invalid:${domainCount}`)
+  }
+  const placeholders = Array.from({ length: domainCount }, (_, index) => `$${index + 1}`).join(', ')
+  return `SELECT COUNT(*) AS cutover
+  FROM ops.data_domain_writer_epochs
+ WHERE domain IN (${placeholders})
+   AND writer_state = 'cutover'`
+}
+
+const PG_GCS_PREFLIGHT_ALLOWLIST: Readonly<Record<string, string>> = {
+  active8_oof_predictions: 'prediction_date',
+  allocator_ev_oof_snapshots: 'snapshot_date',
+  l4_oof_predictions: 'prediction_date',
+}
+
+export function buildGcsPreflightColdRowCountPgSql(
+  datasetId: 'active8_oof_predictions' | 'allocator_ev_oof_snapshots' | 'l4_oof_predictions',
+  dateColumn: 'prediction_date' | 'snapshot_date',
+): string {
+  if (PG_GCS_PREFLIGHT_ALLOWLIST[datasetId] !== dateColumn) {
+    throw new Error(`retention_gcs_preflight_pg_source_invalid:${datasetId}:${dateColumn}`)
+  }
+  return `SELECT COUNT(*) AS cold_rows
+  FROM learning.${datasetId}
+ WHERE ${dateColumn} < $1`
+}
+
+export const RETENTION_ARCHIVE_ONLY_PG_SQL = {
+  loadPolicy: {
+    statementKey: 'ops:read:00f257c7eab916f4',
+    pgSql: `SELECT policy_id, hot_retention_days, cold_retention_days, archive_store,
+       hard_reference_protected, status
+  FROM ops.data_retention_policies
+ WHERE policy_id = $1`,
+  },
+} as const

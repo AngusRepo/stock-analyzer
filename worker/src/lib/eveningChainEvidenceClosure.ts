@@ -752,3 +752,285 @@ export function summarizeEveningChainEvidenceClosure(audit: EveningChainEvidence
     `historical_coverage=${audit.historicalCoverage ?? 'complete'}`,
   ].join(' ')
 }
+
+// ── Card #954 (P1 learning Batch 3): PG-native SQL (additive; D1 unchanged) ──
+// Read-only module (13 SELECT statements, 0 writes).
+// - Uses real production `matrixRunSummaryUsable` / `matrixRunSummaryUsableInline` /
+//   `MATRIX_RUN_SUMMARY_SELECT` fragments (Rule #5) converted to PG boolean semantics.
+// - `EVENING_CHAIN_SIMILARITY_PERSIST_FAILURE_PG_SQL` parses `metadata` ONCE in a
+//   `MATERIALIZED` CTE (Card #979 / duplicate JSON parsing rule).
+// - `EVENING_CHAIN_FORMAL_CANONICAL_HEADS_PG_SQL` uses `ILIKE` matching SQLite `LIKE`.
+
+export const EVENING_CHAIN_FORMAL_CANONICAL_HEADS_PG_SQL = `
+SELECT substr(logical_run_key, 10, 10) AS signal_date, run_id AS producer_run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key ILIKE 'screener:%:TW:production:market_screener'
+   AND substr(logical_run_key, 10, 10) BETWEEN $1 AND $2
+ ORDER BY signal_date ASC, logical_run_key ASC
+`.trim()
+
+export const EVENING_CHAIN_FORMAL_TRADING_SESSIONS_PG_SQL = `
+SELECT session_date
+  FROM market.market_trading_sessions
+ WHERE session_date BETWEEN $1 AND $2
+ ORDER BY session_date ASC
+`.trim()
+
+export function buildFormalFrontierClosurePgSql(headCount: number): string {
+  if (!Number.isInteger(headCount) || headCount < 1) {
+    throw new Error(`formal_frontier_closure_invalid_head_count:${headCount}`)
+  }
+  const values = Array.from(
+    { length: headCount },
+    (_, i) => `($${i * 2 + 1}::text, $${i * 2 + 2}::text)`,
+  ).join(', ')
+  const pAff1 = `$${headCount * 2 + 1}`
+  const pAff2 = `$${headCount * 2 + 2}`
+  const pAff3 = `$${headCount * 2 + 3}`
+  const summaryUsable = matrixRunSummaryUsableInline('mr', STRATEGY_ROUTE_AFFINITY_VERSION)
+  return `
+WITH target(signal_date, producer_run_id) AS (VALUES ${values}),
+cell_heads AS MATERIALIZED (
+  SELECT DISTINCT t.signal_date, t.producer_run_id
+    FROM target t
+    LEFT JOIN learning.strategy_label_matrix_runs_v4 mr
+      ON mr.signal_date = t.signal_date AND mr.producer_run_id = t.producer_run_id
+   WHERE NOT COALESCE(${summaryUsable}, FALSE)
+),
+matrix_counts AS MATERIALIZED (
+  SELECT t.signal_date, t.producer_run_id,
+         SUM(CASE WHEN m.labeler_version = mr.labeler_version
+                   AND m.strategy_registry_checksum = mr.strategy_registry_checksum
+                   AND m.reference_contract_version = mr.reference_contract_version
+                  THEN 1 ELSE 0 END) AS matrix_contract_rows,
+         SUM(CASE WHEN m.challenger_affinity_version = ${pAff1} THEN 1 ELSE 0 END) AS challenger_projection_rows,
+         SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 THEN 1 ELSE 0 END) AS matched_rows,
+         SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0
+                  THEN 1 ELSE 0 END) AS threshold_evidence_rows,
+         SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0
+                   AND m.challenger_affinity_version = ${pAff2}
+                  THEN 1 ELSE 0 END) AS projected_threshold_rows
+    FROM cell_heads t
+    JOIN learning.strategy_label_matrix_v4 m
+      ON m.signal_date = t.signal_date AND m.producer_run_id = t.producer_run_id
+    LEFT JOIN learning.strategy_label_matrix_runs_v4 mr
+      ON mr.signal_date = t.signal_date AND mr.producer_run_id = t.producer_run_id
+   GROUP BY t.signal_date, t.producer_run_id
+)
+SELECT t.signal_date, t.producer_run_id,
+       e.status AS ledger_status, e.labeler_version AS ledger_labeler_version,
+       e.evaluation_contract_version,
+       e.producer_run_id AS ledger_producer_run_id,
+       e.source_reference_contract_version,
+       e.production_policy_id,
+       e.production_policy_knowledge_cutoff_date,
+       e.production_policy_checksum,
+       e.production_policy_source_contract,
+       (SELECT COUNT(*) FROM learning.strategy_production_policy_history_v1 p
+         WHERE p.policy_id = e.production_policy_id
+           AND p.knowledge_cutoff_date = e.production_policy_knowledge_cutoff_date
+           AND p.checksum = e.production_policy_checksum
+           AND p.status = 'active') AS production_policy_rows,
+       mr.status AS matrix_status, mr.labeler_version AS matrix_labeler_version,
+       mr.reference_contract_version, mr.reference_candidate_count,
+       mr.expected_cell_count, mr.persisted_cell_count,
+       CASE WHEN ${summaryUsable} THEN mr.summary_contract_rows ELSE COALESCE(c.matrix_contract_rows, 0) END AS matrix_contract_rows,
+       (SELECT COUNT(*) FROM learning.selection_reference_snapshots_v1 r
+         WHERE r.signal_date = t.signal_date AND r.producer_run_id = t.producer_run_id
+           AND r.hard_gate_passed = 1
+           AND r.strategy_labeler_version = mr.labeler_version
+           AND r.strategy_registry_checksum = mr.strategy_registry_checksum
+           AND r.feature_contract_version = mr.reference_contract_version) AS reference_contract_rows,
+       (SELECT COUNT(*) FROM learning.selection_reference_snapshots_v1 r
+         WHERE r.signal_date = t.signal_date AND r.producer_run_id = t.producer_run_id
+           AND r.hard_gate_passed = 1
+           AND r.strategy_challenger_affinity_version = ${pAff3}) AS reference_projection_rows,
+       CASE WHEN ${summaryUsable} THEN mr.summary_challenger_projection_rows ELSE COALESCE(c.challenger_projection_rows, 0) END AS challenger_projection_rows,
+       CASE WHEN ${summaryUsable} THEN mr.summary_matched_rows ELSE COALESCE(c.matched_rows, 0) END AS matched_rows,
+       CASE WHEN ${summaryUsable} THEN mr.summary_threshold_evidence_rows ELSE COALESCE(c.threshold_evidence_rows, 0) END AS threshold_evidence_rows,
+       CASE WHEN ${summaryUsable} THEN mr.summary_projected_threshold_rows ELSE COALESCE(c.projected_threshold_rows, 0) END AS projected_threshold_rows
+  FROM target t
+  LEFT JOIN learning.strategy_label_matrix_runs_v4 mr
+    ON mr.signal_date = t.signal_date AND mr.producer_run_id = t.producer_run_id
+  LEFT JOIN learning.strategy_evidence_rebuild_runs_v5 e ON e.signal_date = t.signal_date
+  LEFT JOIN matrix_counts c
+    ON c.signal_date = t.signal_date AND c.producer_run_id = t.producer_run_id
+ ORDER BY t.signal_date ASC NULLS FIRST, t.producer_run_id ASC NULLS FIRST
+`.trim()
+}
+
+export const EVENING_CHAIN_SIMILARITY_PERSIST_FAILURE_PG_SQL = `
+WITH row_meta AS MATERIALIZED (
+  SELECT CASE WHEN sv_compat.json_valid(metadata) THEN metadata::jsonb END AS m
+    FROM ops.screener_funnel_runs
+   WHERE run_id = $1
+   ORDER BY run_id ASC
+   LIMIT 1
+)
+SELECT m #>> '{strategyCandidatePool,strategy_similarity_evidence_status}' AS status,
+       m #>> '{strategyCandidatePool,strategy_similarity_blocked_reason}' AS reason
+  FROM row_meta
+`.trim()
+
+export const EVENING_CHAIN_CURRENT_REFERENCE_COUNTS_PG_SQL = `
+SELECT COUNT(*) AS reference_rows,
+       SUM(CASE WHEN r.stock_id IS NOT NULL THEN 1 ELSE 0 END) AS identity_rows,
+       SUM(CASE WHEN r.evidence_artifact_id IS NOT NULL THEN 1 ELSE 0 END) AS artifact_rows,
+       SUM(CASE WHEN r.decision_evidence_reconciled_at IS NOT NULL THEN 1 ELSE 0 END) AS reconciled_rows,
+       SUM(CASE WHEN r.strategy_challenger_affinity_version = $1 THEN 1 ELSE 0 END) AS reference_projection_rows
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date = $2
+   AND r.hard_gate_passed = 1
+   AND r.feature_contract_version = $3
+   AND r.producer_run_id = $4
+   AND EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_runs_v4 mr
+      WHERE mr.signal_date = r.signal_date
+        AND mr.producer_run_id = r.producer_run_id
+        AND mr.status = 'ready'
+        AND mr.reference_contract_version = $5
+        AND mr.labeler_version IN ($6, $7, $8)
+        AND mr.labeler_version = r.strategy_labeler_version
+   )
+`.trim()
+
+export const EVENING_CHAIN_MATRIX_HEADER_SUMMARY_PG_SQL = (() => {
+  const usablePg = matrixRunSummaryUsable('mr').replace('?', '$1')
+  return `
+SELECT mr.expected_cell_count, mr.persisted_cell_count,
+       (${usablePg})::integer AS summary_usable,${MATRIX_RUN_SUMMARY_SELECT}
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE mr.producer_run_id = $2
+   AND mr.signal_date = $3
+   AND mr.status = 'ready'
+   AND mr.reference_contract_version = $4
+   AND mr.labeler_version IN ($5, $6, $7)
+`.trim()
+})()
+
+export const EVENING_CHAIN_MATRIX_CELL_FALLBACK_PG_SQL = `
+SELECT r.expected_cell_count, r.persisted_cell_count,
+       COUNT(m.producer_run_id) AS matrix_rows,
+       SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 THEN 1 ELSE 0 END) AS matched_rows,
+       SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0 THEN 1 ELSE 0 END) AS threshold_evidence_rows,
+       SUM(CASE WHEN m.challenger_affinity_version = $1 THEN 1 ELSE 0 END) AS challenger_projection_rows,
+       SUM(CASE WHEN m.evaluable = 1 AND m.strategy_hit = 1 AND m.affinity_evidence_count > 0 AND m.challenger_affinity_version = $2 THEN 1 ELSE 0 END) AS projected_threshold_rows
+  FROM learning.strategy_label_matrix_runs_v4 r
+  LEFT JOIN learning.strategy_label_matrix_v4 m
+    ON m.signal_date = r.signal_date
+   AND m.producer_run_id = r.producer_run_id
+   AND m.labeler_version = r.labeler_version
+ WHERE r.signal_date = $3
+   AND r.status = 'ready'
+   AND r.producer_run_id = $4
+   AND r.reference_contract_version = $5
+   AND r.labeler_version IN ($6, $7, $8)
+ GROUP BY r.producer_run_id, r.expected_cell_count, r.persisted_cell_count
+ ORDER BY r.producer_run_id ASC
+ LIMIT 1
+`.trim()
+
+export const EVENING_CHAIN_SIMILARITY_ARTIFACT_PG_SQL = `
+SELECT status, evidence_artifact_id
+  FROM learning.strategy_redundancy_artifacts_v1
+ WHERE as_of_date = $1
+ ORDER BY created_at DESC, status ASC, legacy_rowid ASC
+ LIMIT 1
+`.trim()
+
+export const EVENING_CHAIN_SECTOR_BREADTH_PG_SQL = `
+SELECT COUNT(*) AS sector_rows,
+       SUM(CASE
+         WHEN stock_count IS NOT NULL AND stock_count > 0
+          AND up_count IS NOT NULL
+          AND turnover_value IS NOT NULL
+          AND turnover_share IS NOT NULL
+          AND turnover_share_delta IS NOT NULL
+         THEN 1 ELSE 0 END
+       ) AS breadth_rows
+  FROM market.sector_flow
+ WHERE date = $1
+   AND pit_lineage_version = 'sector-flow-pit-v1'
+`.trim()
+
+export const EVENING_CHAIN_MATURE_CANONICAL_HEAD_PG_SQL = `
+SELECT run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key = $1
+ ORDER BY logical_run_key ASC
+ LIMIT 1
+`.trim()
+
+export const EVENING_CHAIN_MATURE_MATRIX_PG_SQL = (() => {
+  const matureSummaryUsable = matrixRunSummaryUsableInline('mr', STRATEGY_ROUTE_AFFINITY_VERSION)
+  return `
+SELECT reference_candidate_count, expected_cell_count, persisted_cell_count,
+       labeler_version, reference_contract_version,
+       CASE WHEN ${matureSummaryUsable} THEN mr.summary_matrix_rows ELSE
+       (SELECT COUNT(*) FROM learning.strategy_label_matrix_v4 m
+         WHERE m.signal_date = mr.signal_date AND m.producer_run_id = mr.producer_run_id
+           AND m.labeler_version = mr.labeler_version
+           AND m.reference_contract_version = mr.reference_contract_version) END AS matrix_rows,
+       (SELECT COUNT(*) FROM learning.selection_reference_snapshots_v1 r
+         WHERE r.signal_date = mr.signal_date AND r.producer_run_id = mr.producer_run_id
+           AND r.hard_gate_passed = 1
+           AND r.strategy_labeler_version = mr.labeler_version
+           AND r.feature_contract_version = mr.reference_contract_version) AS reference_contract_rows
+  FROM learning.strategy_label_matrix_runs_v4 mr
+ WHERE signal_date = $1
+   AND producer_run_id = $2
+   AND status = 'ready'
+   AND (
+     (reference_contract_version = $3 AND labeler_version IN ($4, $5, $6))
+     OR
+     (reference_contract_version = $7 AND labeler_version IN ($8, $9))
+   )
+   AND (${matureSummaryUsable} OR NOT EXISTS (
+     SELECT 1 FROM learning.strategy_label_matrix_v4 m
+      WHERE m.signal_date = mr.signal_date AND m.producer_run_id = mr.producer_run_id
+        AND m.labeler_version <> mr.labeler_version
+   ))
+ ORDER BY producer_run_id ASC
+ LIMIT 1
+`.trim()
+})()
+
+export const EVENING_CHAIN_MATURE_COVERAGE_PG_SQL = `
+SELECT COUNT(*) AS reference_rows,
+       SUM(CASE WHEN EXISTS (
+         SELECT 1 FROM learning.price_horizon_labels_v1 p
+          WHERE p.price_date = r.signal_date AND p.stock_id = r.stock_id
+            AND p.projection_version = $1
+       ) THEN 1 ELSE 0 END) AS horizon_rows,
+       SUM(CASE WHEN EXISTS (
+         SELECT 1 FROM learning.price_horizon_label_rejections_v1 p
+          WHERE p.price_date = r.signal_date AND p.stock_id = r.stock_id
+            AND p.projection_version = $2
+       ) THEN 1 ELSE 0 END) AS horizon_unavailable_rows,
+       SUM(CASE WHEN EXISTS (
+         SELECT 1 FROM learning.canonical_selection_labels_v4 l
+          WHERE l.signal_date = r.signal_date AND l.symbol = r.symbol
+            AND l.producer_run_id = r.producer_run_id
+            AND l.label_schema_version = $3
+            AND l.reference_contract_version = $4
+            AND l.adjustment_source = $5
+       ) THEN 1 ELSE 0 END) AS label_rows,
+       SUM(CASE WHEN EXISTS (
+         SELECT 1 FROM learning.canonical_selection_label_rejections_v4 x
+          WHERE x.signal_date = r.signal_date AND x.symbol = r.symbol
+            AND x.producer_run_id = r.producer_run_id
+       ) THEN 1 ELSE 0 END) AS label_unavailable_rows
+  FROM learning.selection_reference_snapshots_v1 r
+ WHERE r.signal_date = $6
+   AND r.hard_gate_passed = 1
+   AND r.feature_contract_version = $7
+   AND r.producer_run_id = $8
+   AND r.strategy_labeler_version = $9
+`.trim()
+
+export const EVENING_CHAIN_MATURE_PROJECTION_STATUS_PG_SQL = `
+SELECT status, candidate_count, materialized_count, rejected_count
+  FROM ops.price_horizon_projection_status
+ WHERE signal_date = $1
+   AND projection_version = $2
+`.trim()

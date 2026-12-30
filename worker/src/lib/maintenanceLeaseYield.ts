@@ -124,3 +124,83 @@ export async function runWithRunStepMaintenanceLease<T>(
     }))
   }
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const MAINTENANCE_LEASE_YIELD_PG_SQL = {
+  readYieldRequest: {
+    statementKey: 'ops:read:454a079357da16db',
+    pgSql: `SELECT task_name
+  FROM ops.maintenance_task_leases
+ WHERE lease_group = $1
+   AND lease_expires_at > to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  deleteYieldRequest: {
+    statementKey: 'ops:write:2df56066a607162e',
+    pgSql: `DELETE FROM ops.maintenance_task_leases
+ WHERE lease_group = $1 AND owner_id = $2`,
+  },
+  upsertYieldRequest: {
+    statementKey: 'ops:write:cbbda2a2e6d486d2',
+    pgSql: `INSERT INTO ops.maintenance_task_leases (
+  lease_group, task_name, owner_id, lease_expires_at, acquired_at, heartbeat_at
+) VALUES (
+  $1, $2, $3,
+  to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($4::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (lease_group) DO UPDATE SET
+  task_name = EXCLUDED.task_name,
+  owner_id = EXCLUDED.owner_id,
+  lease_expires_at = EXCLUDED.lease_expires_at,
+  acquired_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  heartbeat_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  readRunStepHolder: {
+    statementKey: 'ops:read:7cd2e3aaae33f104',
+    pgSql: `SELECT task_name, owner_id, lease_expires_at
+  FROM ops.maintenance_task_leases
+ WHERE lease_group = $1`,
+  },
+  claimRunStepLease: {
+    statementKey: 'ops:write:487123350a85d00e',
+    pgSql: `INSERT INTO ops.maintenance_task_leases (
+  lease_group, task_name, owner_id, lease_expires_at, acquired_at, heartbeat_at
+) VALUES (
+  $1, $2, $3,
+  to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($4::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (lease_group) DO UPDATE SET
+  task_name = EXCLUDED.task_name,
+  owner_id = EXCLUDED.owner_id,
+  lease_expires_at = EXCLUDED.lease_expires_at,
+  acquired_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  heartbeat_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+WHERE maintenance_task_leases.lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   OR maintenance_task_leases.owner_id = EXCLUDED.owner_id
+RETURNING owner_id`,
+  },
+  takeoverLeakedRunStepLease: {
+    statementKey: 'ops:write:dd19a88d05aa70e8',
+    pgSql: `UPDATE ops.maintenance_task_leases
+   SET task_name = $1,
+       owner_id = $2,
+       lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($3::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       acquired_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       heartbeat_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE lease_group = $4
+   AND owner_id = $5
+   AND acquired_at <= to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($6::text)::interval, 'YYYY-MM-DD HH24:MI:SS')
+RETURNING owner_id`,
+  },
+  releaseRunStepLease: {
+    statementKey: 'ops:write:f4f667d0708d8ef2',
+    pgSql: `DELETE FROM ops.maintenance_task_leases
+ WHERE lease_group = $1 AND owner_id = $2`,
+  },
+} as const

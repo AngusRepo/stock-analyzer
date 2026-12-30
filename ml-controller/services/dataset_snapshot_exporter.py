@@ -253,6 +253,225 @@ D1_COLD_ARCHIVE_TABLE_SPECS: dict[str, dict[str, str]] = {
     },
 }
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# All statements in this module are read-only snapshot exports across core/market/learning/paper.
+_PG_FIRST_DATE_SQL_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("stock_prices", "date"): "SELECT MIN(date) AS d FROM market.stock_prices",
+    ("technical_indicators", "date"): "SELECT MIN(date) AS d FROM market.technical_indicators",
+    ("chip_data", "date"): "SELECT MIN(date) AS d FROM market.chip_data",
+    ("margin_data", "date"): "SELECT MIN(date) AS d FROM market.margin_data",
+    ("canonical_broker_flow_daily", "date"): "SELECT MIN(date) AS d FROM market.canonical_broker_flow_daily",
+    ("predictions", "prediction_date"): "SELECT MIN(prediction_date) AS d FROM learning.predictions",
+}
+
+_CANONICAL_FUNDAMENTAL_FEATURES_EXPLICIT_COLS = (
+    "stock_id, period, market_segment, report_date, available_date, revenue_growth_yoy, "
+    "gross_margin, operating_margin, roe, eps, pe, pb, dividend_yield, debt_ratio, "
+    "current_ratio, operating_cash_flow, industry_quality_percentile, source, lineage_json, "
+    "as_of_date, created_at, roa, free_cash_flow, capital_amount, common_stock_capital, "
+    "preferred_stock_capital, total_assets, total_liabilities, equity_parent, ebitda, "
+    "financial_cost, operating_expenses, cash_flow_per_share, pretax_income_per_share, "
+    "property_plant_equipment, working_capital, current_liabilities, "
+    "operating_cash_flow_statement, non_current_assets, "
+    "cash_and_cash_equivalents_increase_decrease, other_payables, roa_comprehensive, "
+    "roe_comprehensive, ebitda_margin, pretax_margin, net_margin, "
+    "non_operating_income_revenue_ratio, berry_ratio, operating_expense_ratio, "
+    "sales_expense_ratio, admin_expense_ratio, rd_expense_ratio, cash_flow_ratio, tax_rate, "
+    "sales_per_share, operating_income_per_share, comprehensive_income_per_share, "
+    "liabilities_to_equity, equity_to_assets, gross_margin_growth, operating_income_growth, "
+    "pretax_income_growth, net_income_growth, recurring_income_growth, total_assets_growth, "
+    "equity_growth, quick_ratio, interest_expense_ratio, total_asset_turnover, "
+    "receivables_turnover, inventory_turnover, fixed_asset_turnover, equity_turnover, "
+    "revenue, operating_income, net_income, lineage_id"
+)
+
+_PG_COLD_ARCHIVE_SPECS: dict[str, tuple[str, str, str, str]] = {
+    "stock_prices": ("market.stock_prices", "*", "date", "date ASC, stock_id ASC"),
+    "technical_indicators": ("market.technical_indicators", "*", "date", "date ASC, stock_id ASC"),
+    "chip_data": ("market.chip_data", "*", "date", "date ASC, symbol ASC"),
+    "margin_data": ("market.margin_data", "*", "date", "date ASC, stock_id ASC"),
+    "predictions": (
+        "learning.predictions",
+        "*",
+        "prediction_date",
+        "prediction_date ASC NULLS FIRST, stock_id ASC, id ASC",
+    ),
+    # canonical_fundamental_features carries A10 legacy_rowid in PG; project explicit D1 columns.
+    "canonical_fundamental_features": (
+        "market.canonical_fundamental_features",
+        _CANONICAL_FUNDAMENTAL_FEATURES_EXPLICIT_COLS,
+        "available_date",
+        "available_date ASC, stock_id ASC, period ASC, source ASC",
+    ),
+}
+
+_PG_SMALL_STATE_TABLE_ALLOWLIST: dict[str, str] = {
+    "market_breadth": "market.market_breadth",
+}
+
+
+def build_first_date_pg_sql(table: str, date_column: str) -> str:
+    """PG-native SQL for _first_date_sql(table, date_column)."""
+    sql = _PG_FIRST_DATE_SQL_ALLOWLIST.get((table, date_column))
+    if not sql:
+        raise ValueError(f"dataset_snapshot_first_date_table_not_allowed:{table}:{date_column}")
+    return sql
+
+
+def build_cold_archive_table_pg_sql(table: str) -> str:
+    """PG-native SQL for _query_cold_archive_table(table, ...)."""
+    spec = _PG_COLD_ARCHIVE_SPECS.get(table)
+    if not spec:
+        raise ValueError(f"d1_cold_archive_table_not_allowed:{table}")
+    qualified, select_cols, date_column, order_by = spec
+    return (
+        f"SELECT {select_cols} "
+        f"FROM {qualified} "
+        f"WHERE {date_column} >= $1 AND {date_column} <= $2 "
+        f"ORDER BY {order_by}"
+    )
+
+
+def build_small_state_table_pg_sql(name: str) -> str:
+    """PG-native SQL for export_backtest_dataset_snapshot small dated state table export."""
+    qualified = _PG_SMALL_STATE_TABLE_ALLOWLIST.get(name)
+    if not qualified:
+        raise ValueError(f"dataset_snapshot_small_state_table_not_allowed:{name}")
+    return f"SELECT * FROM {qualified} WHERE date BETWEEN $1 AND $2 ORDER BY date ASC"
+
+
+ACTIVE_STOCKS_PG_SQL = """
+SELECT id, symbol, name, COALESCE(listing_market, market) AS market, sector, in_current_watchlist,
+       listed_date, delisted_date, listed_date_source, listing_observed_at, listing_checksum
+FROM core.stocks
+WHERE (delisted_date IS NULL OR delisted_date >= $1)
+  AND (listed_date IS NULL OR listed_date <= $2)
+""".strip()
+
+SNAPSHOT_PRICES_PG_SQL = """
+SELECT stock_id, date, open, high, low, close, adj_close, volume, avg_price
+FROM market.stock_prices
+WHERE date >= $1 AND date <= $2
+ORDER BY stock_id ASC, date ASC
+""".strip()
+
+SNAPSHOT_MARKET_RISK_PG_SQL = """
+SELECT *
+FROM core.market_risk
+WHERE date >= $1 AND date <= $2
+ORDER BY date ASC
+""".strip()
+
+SNAPSHOT_MONTHLY_REVENUE_PG_SQL = """
+SELECT stock_id, date, revenue, revenue_yoy, revenue_mom
+FROM market.monthly_revenue
+WHERE date <= $1
+ORDER BY stock_id ASC, date ASC
+""".strip()
+
+CANONICAL_FUNDAMENTALS_FIRST_DATE_PG_SQL = (
+    "SELECT MIN(available_date) AS d FROM market.canonical_fundamental_features"
+)
+
+CANONICAL_FUNDAMENTALS_PG_SQL = """
+SELECT stock_id, period, available_date, eps, roe, pe, pb,
+       dividend_yield, revenue_growth_yoy, source
+FROM market.canonical_fundamental_features
+WHERE available_date <= $1
+  AND as_of_date <= $2
+  AND source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation')
+ORDER BY stock_id ASC, available_date ASC, period ASC, source ASC
+""".strip()
+
+CANONICAL_FUNDAMENTALS_WINDOW_PG_SQL = """
+SELECT stock_id, period, available_date, eps, roe, pe, pb,
+       dividend_yield, revenue_growth_yoy, source
+FROM market.canonical_fundamental_features
+WHERE available_date >= $1 AND available_date <= $2
+  AND as_of_date <= $3
+  AND source IN ('finlab.fundamental_factor_diversity', 'finlab.daily_valuation')
+ORDER BY stock_id ASC, available_date ASC, period ASC, source ASC
+""".strip()
+
+SNAPSHOT_MARGIN_DATA_PG_SQL = """
+SELECT stock_id, date, margin_buy, margin_sell, margin_balance,
+       short_buy, short_sell, short_balance, short_ratio
+FROM market.margin_data
+WHERE date >= $1 AND date <= $2
+ORDER BY stock_id ASC, date ASC
+""".strip()
+
+SHAREHOLDING_PG_SQL = """
+SELECT stock_id,
+       CASE WHEN char_length(date) = 8 THEN substr(date, 1, 4) || '-' || substr(date, 5, 2) || '-' || substr(date, 7, 2) ELSE date END AS date,
+       total_shares, holder_count, retail_shares,
+       retail_pct, large_holder_shares, large_holder_pct, created_at
+FROM market.shareholding
+WHERE ((date >= $1 AND date <= $2) OR (date >= replace($3, '-', '') AND date <= replace($4, '-', '')))
+  AND replace(date, '-', '') >= replace($5, '-', '')
+  AND replace(date, '-', '') <= replace($6, '-', '')
+ORDER BY stock_id ASC, date ASC
+""".strip()
+
+ENSEMBLE_SIGNALS_PG_SQL = """
+SELECT id, stock_id, generated_at, prediction_date, trade_signal,
+       direction_accuracy, entry_price, stop_loss, target1, target2,
+       forecast_data
+FROM learning.predictions
+WHERE model_name = 'ensemble'
+  AND prediction_date >= $1
+  AND prediction_date <= $2
+ORDER BY stock_id ASC, generated_at ASC, id ASC
+""".strip()
+
+ENSEMBLE_SIGNALS_DAY_PG_SQL = """
+SELECT id, stock_id, generated_at, prediction_date, trade_signal,
+       direction_accuracy, entry_price, stop_loss, target1, target2,
+       forecast_data
+FROM learning.predictions
+WHERE model_name = 'ensemble'
+  AND prediction_date = $1
+ORDER BY stock_id ASC, generated_at ASC, id ASC
+""".strip()
+
+SNAPSHOT_INDICATORS_PG_SQL = """
+SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal,
+       macd_hist, atr14, bb_upper, bb_mid, bb_lower,
+       plus_di14, minus_di14, adx14, parabolic_sar, cci20,
+       volume_weighted_rsi14, volume_momentum_divergence_13_27_10
+FROM market.technical_indicators
+WHERE date >= $1 AND date <= $2
+ORDER BY stock_id ASC, date ASC
+""".strip()
+
+SNAPSHOT_CHIPS_PG_SQL = """
+SELECT symbol, date, foreign_buy, foreign_sell, foreign_net,
+       trust_buy, trust_sell, trust_net, dealer_buy, dealer_sell,
+       dealer_net, margin_balance, short_balance
+FROM market.chip_data
+WHERE date >= $1 AND date <= $2
+ORDER BY symbol ASC, date ASC
+""".strip()
+
+SNAPSHOT_BROKER_FLOWS_PG_SQL = """
+SELECT stock_id AS symbol, date, market_segment, net_shares,
+       estimated_amount, broker_count, concentration, as_of_date
+FROM market.canonical_broker_flow_daily
+WHERE date >= $1 AND date <= $2
+  AND sv_compat.sqlite_date(as_of_date) <= date
+ORDER BY stock_id ASC, date ASC, source ASC
+""".strip()
+
+SNAPSHOT_US_MARKET_SIGNALS_PG_SQL = (
+    "SELECT * FROM market.us_market_signals WHERE date BETWEEN $1 AND $2 ORDER BY date ASC"
+)
+
+SNAPSHOT_PAPER_CORPORATE_SESSIONS_PG_SQL = (
+    "SELECT DISTINCT session_date FROM paper.paper_corporate_sessions_v1 "
+    "WHERE account_id = 1 AND session_date BETWEEN $1 AND $2 "
+    "ORDER BY session_date ASC"
+)
+
 
 def _query_cold_archive_table(table: str, start_date: str, end_date: str, chunk_days: int) -> tuple[pl.DataFrame, int]:
     spec = D1_COLD_ARCHIVE_TABLE_SPECS.get(table)

@@ -1,4 +1,10 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
+import {
+  freezeFlowRouting,
+  routedQueryAll,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
 import { rfsSparseClock } from './rfsSparseClock'
 import type { Bindings } from '../types'
 import {
@@ -256,20 +262,35 @@ export async function rfsClock(env: Bindings): Promise<EvidenceClock> {
   }
 }
 
+export const EXECUTION_PARITY_CLOCK_INTENTS_SQL: DualSqlSpec = {
+  id: 'exec.shadow_clock.intents_30d',
+  d1Sql: `SELECT trade_date, symbol, lower(side) AS side, status
+      FROM broker_execution_intents WHERE trade_date >= date('now', '-30 days')
+      ORDER BY trade_date DESC, symbol`,
+  pgSql:
+    "SELECT trade_date, symbol, LOWER(side) AS side, status " +
+    "FROM execution.broker_execution_intents " +
+    "WHERE trade_date >= to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-30 days', 'YYYY-MM-DD') " +
+    "ORDER BY trade_date DESC, symbol",
+}
+
 export type IntentRow = { trade_date: string; symbol: string; side: string; status: string }
 
-async function executionParityClock(env: Bindings): Promise<EvidenceClock> {
+async function executionParityClock(env: Bindings, routing: FlowRoutingContext): Promise<EvidenceClock> {
   const paperDb = databaseForDataDomain(env, 'paper')
   const executionDb = databaseForDataDomain(env, 'execution')
-  const [paperResult, realResult] = await Promise.all([
+  const [paperResult, realRows] = await Promise.all([
     paperDb.prepare(`SELECT trade_date, symbol, lower(side) AS side, status
       FROM paper_order_intents WHERE trade_date >= date('now', '-30 days')
       ORDER BY trade_date DESC, symbol`).all<IntentRow>(),
-    executionDb.prepare(`SELECT trade_date, symbol, lower(side) AS side, status
-      FROM broker_execution_intents WHERE trade_date >= date('now', '-30 days')
-      ORDER BY trade_date DESC, symbol`).all<IntentRow>(),
+    routedQueryAll<IntentRow>({
+      domain: 'execution',
+      db: executionDb,
+      routing,
+      sql: EXECUTION_PARITY_CLOCK_INTENTS_SQL,
+    }),
   ])
-  return executionParityClockFromRows(paperResult.results ?? [], realResult.results ?? [])
+  return executionParityClockFromRows(paperResult.results ?? [], realRows)
 }
 
 /** Execution parity clock from the last 30 days of paper and broker intents (shared with the monitoring Worker). */
@@ -298,11 +319,19 @@ export function executionParityClockFromRows(paper: IntentRow[], real: IntentRow
   }
 }
 
-export async function buildShadowEvidenceClockReport(env: Bindings): Promise<EvidenceClockReport> {
+export async function buildShadowEvidenceClockReport(
+  env: Bindings,
+  flowRouting?: FlowRoutingContext,
+): Promise<EvidenceClockReport> {
+  const executionRoutingPromise = flowRouting
+    ? Promise.resolve(flowRouting)
+    : freezeFlowRouting(env, ['execution'])
   const results = await Promise.all([
     shadowAClock(env).catch((error) => unavailable('shadow_a', 'Shadow A route comparison', 'comparison_only', error)),
     rfsSparseClock(env).catch((error) => unavailable('rfs_allocator', 'RFS allocator comparison', 'comparison_only', error)),
-    executionParityClock(env).catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
+    executionRoutingPromise
+      .then((routing) => executionParityClock(env, routing))
+      .catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
   ])
   return {
     success: true,
@@ -314,3 +343,51 @@ export async function buildShadowEvidenceClockReport(env: Bindings): Promise<Evi
     clocks: results,
   }
 }
+
+// ── Card #954 (P1 learning Batch 5): PG-native SQL (additive; D1 unchanged) ──
+
+export const SHADOW_A_CLOCK_CURRENT_PG_SQL = `
+SELECT run_id, artifact_version, candidate_route_version, as_of_date, status,
+       sample_count, date_count, train_start_date, train_end_date,
+       oos_start_date, oos_end_date,
+       paired_sample_count, paired_date_count, challenger_incumbent_delta,
+       challenger_incumbent_delta_lcb90, gate_json, evidence_artifact_id
+  FROM learning.strategy_route_calibration_runs_v1
+ WHERE candidate_route_version = $1
+ ORDER BY as_of_date DESC NULLS LAST, created_at DESC NULLS LAST, run_id DESC
+ LIMIT 1
+`.trim()
+
+export const SHADOW_A_CLOCK_PRIOR_PG_SQL = `
+SELECT run_id, artifact_version, candidate_route_version, as_of_date, status,
+       sample_count, date_count, paired_sample_count, paired_date_count
+  FROM learning.strategy_route_calibration_runs_v1
+ WHERE candidate_route_version <> $1
+ ORDER BY as_of_date DESC NULLS LAST, created_at DESC NULLS LAST, run_id DESC
+ LIMIT 1
+`.trim()
+
+// Single-parse MATERIALIZED CTE for `alpha_allocation::jsonb` (Card #979).
+// SQLite EXPLAIN QUERY PLAN scans `idx_rec_date` (`date DESC`) forward (`id ASC`) + stable TEMP B-TREE on `rank ASC`.
+export const RFS_CLOCK_DAILY_RECOMMENDATIONS_PG_SQL = `
+WITH parsed AS MATERIALIZED (
+  SELECT id, date, rank, market_segment,
+         CASE WHEN sv_compat.json_valid(alpha_allocation) THEN alpha_allocation::jsonb END AS alloc_j
+    FROM core.daily_recommendations
+   WHERE alpha_allocation IS NOT NULL
+)
+SELECT date,
+       market_segment,
+       (alloc_j -> 'rfs_shadow_challenger')::text AS evidence
+  FROM parsed
+ WHERE jsonb_typeof(alloc_j -> 'rfs_shadow_challenger') = 'object'
+ ORDER BY date DESC NULLS LAST, rank ASC NULLS FIRST, id ASC
+ LIMIT 5000
+`.trim()
+
+export const PAPER_ORDER_INTENTS_30D_PG_SQL = `
+SELECT trade_date, symbol, LOWER(side) AS side, status
+  FROM paper.paper_order_intents
+ WHERE trade_date >= to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-30 days', 'YYYY-MM-DD')
+ ORDER BY trade_date DESC NULLS LAST, symbol ASC NULLS FIRST, legacy_rowid DESC
+`.trim()

@@ -800,3 +800,67 @@ test('Mutation guard: setupMorningPendingBuys stays halted on D1 restriction hal
     w.f.close()
   }
 })
+
+test('CR r6 必修 1 (X1): two concurrent replacePendingBuyState writers never mutually supersede each other', async () => {
+  const f = l4NativeFixture()
+  const buyItem = (symbol: string) => ({
+    symbol,
+    name: symbol,
+    signal: 'BUY' as const,
+    confidence: 0.8,
+    ml_entry_price: 1000,
+    reason: 'test',
+    watch_points: ['l4_plan:p'],
+    debate_verdict: 'l4_distribution',
+    risk_pct: 0,
+  })
+  const makeArgs = (list: ReturnType<typeof buyItem>[]) => ({
+    tradeDate: T,
+    sourceRecoDate: SIGNAL_DATE,
+    status: 'ready' as const,
+    debateStatus: 'skipped' as const,
+    pendingBuys: list,
+  })
+  try {
+    await replacePendingBuyState(f.env, makeArgs([buyItem('1101')]))
+    // Interleave every D1 statement across the two concurrent writers as happens over network I/O.
+    const db = f.env.PAPER_DB
+    const origPrepare = db.prepare.bind(db)
+    db.prepare = (q: string) => {
+      const stmt = origPrepare(q)
+      const wrap = (st: any): any => ({
+        ...st,
+        bind: (...a: any[]) => wrap(st.bind(...a)),
+        first: async (...a: any[]) => {
+          await new Promise((r) => setTimeout(r, 1))
+          return st.first(...a)
+        },
+        run: async () => {
+          await new Promise((r) => setTimeout(r, 1))
+          return st.run()
+        },
+        all: async () => {
+          await new Promise((r) => setTimeout(r, 1))
+          return st.all()
+        },
+      })
+      return wrap(stmt)
+    }
+    const results = await Promise.allSettled([
+      replacePendingBuyState(f.env, makeArgs([buyItem('2330')])),
+      replacePendingBuyState(f.env, makeArgs([buyItem('2330'), buyItem('2317')])),
+    ])
+    assert.equal(results.every((r) => r.status === 'fulfilled'), true)
+    const runIdA = (results[0] as PromiseFulfilledResult<number | null>).value
+    const runIdB = (results[1] as PromiseFulfilledResult<number | null>).value
+    assert.ok(runIdA != null && runIdB != null && runIdA !== runIdB)
+    const newestId = Math.max(runIdA, runIdB)
+    const expectedSymbols = newestId === runIdB ? ['2317', '2330'] : ['2330']
+    const snap = await loadPendingBuySnapshot(f.env, T, { allowFallbackRecent: false })
+    assert.equal(snap.source, 'd1', 'newest concurrent writer must remain active in D1, never superseded by older writer')
+    assert.equal(snap.meta?.run_id, newestId)
+    assert.deepEqual(snap.pendingBuys.map((p) => p.symbol).sort(), expectedSymbols)
+  } finally {
+    f.close()
+  }
+})

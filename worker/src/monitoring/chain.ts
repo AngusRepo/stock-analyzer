@@ -662,3 +662,65 @@ export async function chainTimelineReport(env: MonitoringEnv, nowMs: number, day
     rows: rows.slice(-TIMELINE_ROW_LIMIT).map(withIsoStamps).map((row) => ({ time: row.transition_at, ...row })),
   }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants & dynamic keyed-IN builders
+// (D1 runtime untouched).
+// `ops_chain_stage_state_v1` (WITHOUT ROWID, PK: business_date, chain_id, stage_id) and
+// `ops_chain_stage_transitions_v1` (WITHOUT ROWID, PK: business_date, chain_id, stage_id,
+// transition_at, to_status) walk PK forward for `STATE_SQL` and fully reversed for
+// `ORDER BY business_date DESC` in SQLite.
+const pgPlaceholders = (count: number) => Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(', ')
+
+export function buildMonitoringChainKeyedHistoryPgSql(dates: number): {
+  statementKey: 'ops:read:a85b7d90063be23a'
+  dates: number
+  pgSql: string
+} {
+  if (!Number.isInteger(dates) || dates < 1 || dates > TIMELINE_MAX_DAYS) {
+    throw new Error(`invalid_monitoring_chain_history_dates:${dates}`)
+  }
+  // SQLite optimizes single-element IN (?) to equality and scans PK forward (stage_id ASC);
+  // multi-element IN (?,...) + ORDER BY business_date DESC scans PK in reverse (stage_id DESC).
+  const pkTieDir = dates === 1 ? 'ASC' : 'DESC'
+  return {
+    statementKey: 'ops:read:a85b7d90063be23a',
+    dates,
+    pgSql: `SELECT business_date, stage_id, status, optional, expected_by, attempt, error, started_at, completed_at
+  FROM ops.ops_chain_stage_state_v1
+ WHERE business_date IN (${pgPlaceholders(dates)}) AND chain_id = $${dates + 1}
+ ORDER BY business_date DESC, stage_id ${pkTieDir}
+ LIMIT ${HISTORY_ROW_LIMIT + 1}`,
+  }
+}
+
+export function buildMonitoringChainKeyedTimelinePgSql(dates: number): {
+  statementKey: 'ops:read:794338a2622e84c9'
+  dates: number
+  pgSql: string
+} {
+  if (!Number.isInteger(dates) || dates < 1 || dates > TIMELINE_MAX_DAYS) {
+    throw new Error(`invalid_monitoring_chain_timeline_dates:${dates}`)
+  }
+  const pkTieDir = dates === 1 ? 'ASC' : 'DESC'
+  return {
+    statementKey: 'ops:read:794338a2622e84c9',
+    dates,
+    pgSql: `SELECT business_date, stage_id, transition_at, to_status, from_status, attempt, ticket_id, run_id, summary
+  FROM ops.ops_chain_stage_transitions_v1
+ WHERE business_date IN (${pgPlaceholders(dates)}) AND chain_id = $${dates + 1}
+ ORDER BY business_date DESC, stage_id ${pkTieDir}, transition_at ${pkTieDir}, to_status ${pkTieDir}
+ LIMIT ${TIMELINE_ROW_LIMIT + 1}`,
+  }
+}
+
+export const MONITORING_CHAIN_PG_SQL = {
+  readChainState: {
+    statementKey: 'ops:read:e873a715f9c8ff77',
+    pgSql: `SELECT business_date, chain_id, stage_id, status, optional, expected_by, attempt, root_ticket_id,
+       ticket_id, run_id, execution_name, summary, error, started_at, completed_at, heartbeat_at, updated_at
+  FROM ops.ops_chain_stage_state_v1
+ WHERE business_date IN ($1, $2) AND chain_id = $3
+ ORDER BY business_date ASC, stage_id ASC
+ LIMIT ${STATE_ROW_LIMIT}`,
+  },
+} as const

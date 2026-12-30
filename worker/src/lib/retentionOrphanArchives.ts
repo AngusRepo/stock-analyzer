@@ -56,3 +56,82 @@ export async function retireRecentUnreleasedArchives(
   }
   return { checked: items.length, retired }
 }
+
+// Card #956 (P3 ops 956-b4): Additive PG-native SQL constants & dynamic source-release builder
+// (D1 runtime untouched).
+// `loadRecentFailedDrainArtifactIds` parses `i.evidence_json` once (guarded by `sv_compat.json_valid`)
+// and matches SQLite `idx_data_retention_run_items_dataset (dataset_id, completed_at DESC, status)`
+// + implicit `rowid ASC` scan order before `DISTINCT` + `LIMIT 50`.
+export const RETENTION_ORPHAN_SOURCE_DOMAINS = [
+  'market',
+  'learning',
+  'execution',
+  'ops',
+  'research',
+  'paper',
+  'core',
+] as const
+
+export function buildCheckSourceReleaseReceiptPgSql(sourceDomain: string): {
+  statementKey: 'multi_domain:read:ff85c1be673b8830'
+  sourceDomain: string
+  table: string
+  pgSql: string
+} {
+  const table = sourceReleaseTable(sourceDomain)
+  return {
+    statementKey: 'multi_domain:read:ff85c1be673b8830',
+    sourceDomain,
+    table,
+    pgSql: `SELECT 1 AS ok
+  FROM ${sourceDomain}.${table}
+ WHERE artifact_id = $1`,
+  }
+}
+
+export const RETENTION_ORPHAN_ARCHIVES_PG_SQL = {
+  loadRunArtifactForOrphanRetire: {
+    statementKey: 'ops:read:af66768b95756437',
+    pgSql: `SELECT artifact_id, domain, schema_version, retention_class, status
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1`,
+  },
+  retireUnreleasedArchiveManifest: {
+    statementKey: 'ops:write:0982a6eb72badc7e',
+    pgSql: `UPDATE ops.run_artifacts
+   SET retention_class = 'staging_orphan',
+       retain_until = to_char((statement_timestamp() AT TIME ZONE 'UTC') + INTERVAL '7 days', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1
+   AND retention_class = 'ten_year_cold_archive'
+   AND status = 'ready'`,
+  },
+  loadRecentFailedDrainArtifactIds: {
+    statementKey: 'ops:read:e0ff4b8152e1b5f9',
+    pgSql: `WITH extracted AS (
+  SELECT CASE
+           WHEN sv_compat.json_valid(i.evidence_json)
+           THEN (i.evidence_json::jsonb ->> 'artifact_id')
+         END AS artifact_id,
+         i.completed_at,
+         i.legacy_rowid
+    FROM ops.data_retention_run_items i
+   WHERE i.dataset_id = $1
+     AND i.completed_at >= to_char((statement_timestamp() AT TIME ZONE 'UTC') - INTERVAL '30 days', 'YYYY-MM-DD HH24:MI:SS')
+     AND i.status = 'error'
+),
+deduped AS (
+  SELECT DISTINCT ON (artifact_id)
+         artifact_id,
+         completed_at,
+         legacy_rowid
+    FROM extracted
+   WHERE artifact_id IS NOT NULL
+   ORDER BY artifact_id ASC, completed_at DESC NULLS LAST, legacy_rowid ASC
+)
+SELECT artifact_id
+  FROM deduped
+ ORDER BY completed_at DESC NULLS LAST, legacy_rowid ASC
+ LIMIT 50`,
+  },
+} as const

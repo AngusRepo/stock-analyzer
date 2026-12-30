@@ -53,3 +53,29 @@ export async function checkpointLegacyMigration(
     input.error?.slice(0, 1000) ?? null,
   ).run()
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const LEGACY_MIGRATION_CURSOR_PG_SQL = {
+  loadLegacyMigrationCursor: {
+    statementKey: 'ops:read:de2779e78ab1b199',
+    pgSql: `SELECT task_name, status, cursor_date, cursor_key, scanned_rows, archived_rows
+  FROM ops.legacy_migration_cursors
+ WHERE task_name = $1`,
+  },
+  checkpointLegacyMigration: {
+    statementKey: 'ops:write:c45a683e755e2545',
+    pgSql: `INSERT INTO ops.legacy_migration_cursors (
+  task_name, status, cursor_date, cursor_key, scanned_rows, archived_rows,
+  last_error, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7,
+          to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT (task_name) DO UPDATE SET
+  status = EXCLUDED.status,
+  cursor_date = COALESCE(EXCLUDED.cursor_date, legacy_migration_cursors.cursor_date),
+  cursor_key = COALESCE(EXCLUDED.cursor_key, legacy_migration_cursors.cursor_key),
+  scanned_rows = legacy_migration_cursors.scanned_rows + EXCLUDED.scanned_rows,
+  archived_rows = legacy_migration_cursors.archived_rows + EXCLUDED.archived_rows,
+  last_error = EXCLUDED.last_error,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+} as const

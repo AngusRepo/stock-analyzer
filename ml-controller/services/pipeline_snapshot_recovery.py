@@ -327,3 +327,15 @@ async def run_pipeline_snapshot_recovery(
         },
         "errors": list(state.get("errors") or []),
     }
+
+
+# ---------------------------------------------------------------------------
+# PG-native SQL constants (Card #955 Batch `955-b4`, Phase 1 — additive only;
+# NOT wired into live execution).
+# ---------------------------------------------------------------------------
+
+NEXT_SESSION_EVIDENCE_PG_SQL = (
+    "SELECT MIN(date) AS next_session_date "
+    "FROM market.canonical_market_daily "
+    "WHERE stock_id = '0050' AND source = 'finlab.price' AND date > $1"
+)

@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -113,6 +114,7 @@ from .ledger import (
     STATUS_GPU_UNAVAILABLE,
     SiblingRunsRootError,
     UNCLOSED_GAP_MANUAL_RECONCILE_THRESHOLD_CU,
+    UNCLOSED_GAP_STALE_ZERO_DROP_MIN_WALL_S,
     append_ledger_event,
     apply_unclosed_gap_balance_cap,
     check_monthly_cu_budget,
@@ -142,6 +144,8 @@ from .transport import (
     ColabTransport,
     ColabUsageSnapshot,
     DEFAULT_GPU_TYPE,
+    POST_CONNECT_MAX_RETRIES,
+    POST_CONNECT_RETRY_DELAY_S,
     detect_raw_cli_abuse_signal,
     extract_abuse_signal,
     FOLD_HEARTBEAT_INTERVAL_S,
@@ -151,6 +155,7 @@ from .transport import (
     SessionCreationInterruptedError,
     SessionCreationTimeoutError,
     TransportError,
+    _is_transient_connect_or_timeout_error,
     _parse_last_json_obj,
     _redact_secrets,
     assert_zero_vm_credentials,
@@ -4604,6 +4609,132 @@ class R33ColabRunner:
         )
         return True, None
 
+    def _raise_if_colab_transport_abuse(
+        self,
+        *,
+        exc: BaseException | None = None,
+        raw_output: str | None = None,
+        session_name: str,
+        phase: str,
+    ) -> None:
+        """SA Ruling #1 (Card #1040 CR r2): Unified 403/abuse gate for EVERY Colab-contacting step.
+
+        Inspects ONLY the `colab` CLI / transport exception or raw `colab` CLI stderr/stdout.
+        NEVER pass remote job logs (`setup_venv.log`, `error_tail`, training logs) here, as pip/PyPI
+        HTTP 403 errors must NEVER trigger a Colab `global_block`.
+
+        When a real Colab 403/abuse signal is detected (excluding non-abuse GCP config 403s),
+        immediately raises `BootAbuseBlockedError` on attempt 1 so the enclosing `finally:` stops
+        the VM first and persists EXACTLY ONE `global_block` entry.
+        """
+        if isinstance(exc, BootAbuseBlockedError):
+            raise exc
+        sig: str | None = None
+        detail_src = ""
+        if exc is not None:
+            if is_non_abuse_config_403(exc):
+                return
+            sig = extract_abuse_signal(exc)
+            detail_src = f"{type(exc).__name__}:{exc}"
+        elif raw_output is not None:
+            if is_non_abuse_config_403(raw_output):
+                return
+            sig = detect_raw_cli_abuse_signal(raw_output)
+            detail_src = str(raw_output)
+        if sig is None:
+            return
+        red_detail = _redact_secrets(detail_src, extra_secrets=self._extra_secrets)[-300:]
+        block_err = BootAbuseBlockedError(
+            _redact_secrets(
+                f"BLOCKED:{phase}_abuse:signal={sig}:{red_detail}",
+                extra_secrets=self._extra_secrets,
+            ),
+            abuse_signal=sig,
+        )
+        setattr(block_err, "_abuse_phase", str(phase or "transport"))
+        if exc is not None:
+            raise block_err from exc
+        raise block_err
+
+    def _transport_monotonic(self) -> float:
+        """Read the same monotonic clock used by `self.transport` for post-connect window checks."""
+        fn = getattr(self.transport, "monotonic_fn", None)
+        if callable(fn):
+            return float(fn())
+        return float(self.monotonic_fn())
+
+    def _is_within_post_connect_window(
+        self,
+        session_name: str,
+        *,
+        at_mono: float | None = None,
+    ) -> bool:
+        """Check whether `at_mono` (command start time) is within the post-connect 60s retry window."""
+        checker = getattr(self.transport, "is_within_post_connect_window", None)
+        if not callable(checker):
+            return False
+        if at_mono is None:
+            return bool(checker(session_name))
+        try:
+            return bool(checker(session_name, at_mono=at_mono))
+        except TypeError:
+            return bool(checker(session_name))
+
+    def _post_connect_retry_params(self) -> tuple[int, float]:
+        max_retries = max(
+            1,
+            int(getattr(self.transport, "post_connect_max_retries", POST_CONNECT_MAX_RETRIES)),
+        )
+        delay_s = max(
+            0.0,
+            float(getattr(self.transport, "post_connect_retry_delay_s", POST_CONNECT_RETRY_DELAY_S)),
+        )
+        return max_retries, delay_s
+
+    def _is_transient_exec_exception(self, exc: BaseException) -> bool:
+        if extract_abuse_signal(exc) is not None:
+            return False
+        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            return True
+        return _is_transient_connect_or_timeout_error(str(exc))
+
+    def _exec_script_supports_post_connect_kwarg(self) -> bool:
+        try:
+            sig = inspect.signature(self.transport.exec_script)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.name == "retry_within_post_connect_window" or param.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+        return False
+
+    def _exec_script_call(
+        self,
+        session_name: str,
+        script_path: Path,
+        *,
+        timeout: float,
+        retry_within_post_connect_window: bool = False,
+    ) -> tuple[tuple[int | None, bool, str, str], bool]:
+        """Invoke `transport.exec_script`, passing `retry_within_post_connect_window` when supported.
+
+        Returns `((rc, timed_out, out, err), transport_handled_post_connect_retry)`.
+        """
+        if retry_within_post_connect_window and self._exec_script_supports_post_connect_kwarg():
+            return (
+                self.transport.exec_script(
+                    session_name,
+                    script_path,
+                    timeout=timeout,
+                    retry_within_post_connect_window=True,
+                ),
+                True,
+            )
+        return (
+            self.transport.exec_script(session_name, script_path, timeout=timeout),
+            False,
+        )
+
     def _find_active_public_api_vms_in_roots(self) -> list[dict[str, Any]]:
         """CR r3 F4: Scan `runs_root` + `sibling_runs_roots` for ANY active/unclosed Public API VM."""
         wd_filename = "public_api_watchdog.json"
@@ -5920,15 +6051,34 @@ class R33ColabRunner:
             wall_cu,
             last_balance_cu=last_balance_cu,
             current_balance_cu=current_balance_cu,
+            wall_s=wall_s,
         )
         if cap_res["reconciliation_notice"]:
             self._log(str(cap_res["reconciliation_notice"]))
+            self._emit_alert(
+                code="cu_reconciliation_required",
+                message=str(cap_res["reconciliation_notice"]),
+                session_name=session_name,
+                details={
+                    "reason": reason,
+                    "wall_s": round(float(wall_s), 3),
+                    "uncapped_gap_cu": cap_res["uncapped_gap_cu"],
+                    "balance_drop_cu": cap_res["balance_drop_cu"],
+                    "gap_cu": cap_res["gap_cu"],
+                    "capped_by_balance_drop": cap_res["capped_by_balance_drop"],
+                    "balance_stale_zero_drop": cap_res["balance_stale_zero_drop"],
+                    "pending_reconciliation": cap_res["pending_reconciliation"],
+                    "reconciliation_diff_cu": cap_res["reconciliation_diff_cu"],
+                },
+            )
 
         reconciled_session_cu = float(cap_res["gap_cu"])
         if cap_res["capped_by_balance_drop"]:
             limiting_source = "balance_drop_cap"
         elif foreign_present:
             limiting_source = "wall_clock_foreign_vm_active"
+        elif cap_res["balance_stale_zero_drop"]:
+            limiting_source = "wall_clock_balance_stale_zero_drop"
         else:
             limiting_source = "wall_clock"
 
@@ -5958,6 +6108,19 @@ class R33ColabRunner:
             started_at_iso=started_at_iso or None,
             monotonic_floor=(not foreign_present and not bool(cap_res["capped_by_balance_drop"])),
         )
+        if cap_res["pending_reconciliation"]:
+            state["pending_cu_reconciliation"] = {
+                "reason": reason,
+                "session_name": session_name,
+                "wall_s": round(float(wall_s), 3),
+                "uncapped_gap_cu": cap_res["uncapped_gap_cu"],
+                "balance_drop_cu": cap_res["balance_drop_cu"],
+                "gap_cu": cap_res["gap_cu"],
+                "balance_stale_zero_drop": cap_res["balance_stale_zero_drop"],
+                "reconciliation_notice": cap_res["reconciliation_notice"],
+            }
+        else:
+            state["pending_cu_reconciliation"] = None
         booked_combined = round(booked_total + sibling_prior_cu, 6)
         effective_check = CuCheckResult(
             wall_s=chk.wall_s,
@@ -5984,6 +6147,8 @@ class R33ColabRunner:
                 "uncapped_gap_cu": cap_res["uncapped_gap_cu"],
                 "balance_drop_cu": cap_res["balance_drop_cu"],
                 "capped_by_balance_drop": cap_res["capped_by_balance_drop"],
+                "balance_stale_zero_drop": cap_res["balance_stale_zero_drop"],
+                "pending_reconciliation": cap_res["pending_reconciliation"],
                 "reconciliation_diff_cu": cap_res["reconciliation_diff_cu"],
                 "reconciliation_notice": cap_res["reconciliation_notice"],
                 **effective_check.to_dict(),
@@ -7454,25 +7619,11 @@ class R33ColabRunner:
                     timeout=timeout_s,
                 )
             except Exception as exec_exc:
-                exec_abuse = extract_abuse_signal(exec_exc)
-                if exec_abuse is not None:
-                    self._record_global_block_or_alert(
-                        abuse_signal=exec_abuse,
-                        reason=f"public_api_warmup_abuse:{type(exec_exc).__name__}:{exec_exc}",
-                        session_name=session_name,
-                        backend=self.config.boot_backend,
-                        phase="public_api_warmup",
-                        exc=exec_exc,
-                    )
-                    block_err = BootAbuseBlockedError(
-                        _redact_secrets(
-                            f"BLOCKED:public_api_warmup_abuse:signal={exec_abuse}:{exec_exc}",
-                            extra_secrets=self._extra_secrets,
-                        ),
-                        abuse_signal=exec_abuse,
-                    )
-                    setattr(block_err, "_block_already_recorded", True)
-                    raise block_err from exec_exc
+                self._raise_if_colab_transport_abuse(
+                    exc=exec_exc,
+                    session_name=session_name,
+                    phase="public_api_warmup",
+                )
                 raise
             elapsed = max(0.0, self.monotonic_fn() - t0)
             if timed_out:
@@ -7484,27 +7635,11 @@ class R33ColabRunner:
                 last_err = f"timeout_attempt_{attempt}"
             else:
                 if rc != 0:
-                    warmup_abuse = detect_raw_cli_abuse_signal(f"{err}\n{out}")
-                    if warmup_abuse is not None:
-                        red_err = _redact_secrets(
-                            f"rc={rc}:{err or out}", extra_secrets=self._extra_secrets
-                        )[-300:]
-                        self._record_global_block_or_alert(
-                            abuse_signal=warmup_abuse,
-                            reason=f"public_api_warmup_abuse:{red_err}",
-                            session_name=session_name,
-                            backend=self.config.boot_backend,
-                            phase="public_api_warmup",
-                        )
-                        block_err = BootAbuseBlockedError(
-                            _redact_secrets(
-                                f"BLOCKED:public_api_warmup_abuse:signal={warmup_abuse}:{red_err}",
-                                extra_secrets=self._extra_secrets,
-                            ),
-                            abuse_signal=warmup_abuse,
-                        )
-                        setattr(block_err, "_block_already_recorded", True)
-                        raise block_err
+                    self._raise_if_colab_transport_abuse(
+                        raw_output=f"{err}\n{out}",
+                        session_name=session_name,
+                        phase="public_api_warmup",
+                    )
                 parsed = _parse_last_json_obj(out) or {}
                 gpu_name = str(parsed.get("gpu_name") or out or "").strip()
                 actual_gpu = normalize_gpu_name_to_type(gpu_name)
@@ -7591,7 +7726,12 @@ class R33ColabRunner:
         try:
             self.transport.download_file(session_name, remote_marker, local_marker)
             doc = json.loads(local_marker.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            self._raise_if_colab_transport_abuse(
+                exc=exc,
+                session_name=session_name,
+                phase="stage_unpack_check",
+            )
             return False
         if not isinstance(doc, Mapping) or doc.get("ok") is not True:
             return False
@@ -7622,12 +7762,22 @@ class R33ColabRunner:
                 doc = json.loads(local_tmp.read_text(encoding="utf-8"))
                 if isinstance(doc, Mapping) and str(doc.get("run_key") or "").strip() == self.config.run_key:
                     return True, False
-            except Exception:
+            except Exception as exc:
+                self._raise_if_colab_transport_abuse(
+                    exc=exc,
+                    session_name=session_name,
+                    phase="detached_launch_check",
+                )
                 continue
 
         try:
             work_files = self.transport.list_remote(session_name, f"{root_clean}/work")
-        except Exception:
+        except Exception as exc:
+            self._raise_if_colab_transport_abuse(
+                exc=exc,
+                session_name=session_name,
+                phase="detached_launch_check",
+            )
             return False, False
         if "status.json" in work_files or "launch_lock.json" in work_files:
             # File appeared in `ls` (e.g. race with supervisor start) -> never launch a duplicate!
@@ -7648,11 +7798,20 @@ class R33ColabRunner:
             doc = json.loads(local_tmp.read_text(encoding="utf-8"))
             if isinstance(doc, Mapping) and str(doc.get("state") or "").strip() in ("running", "completed", "failed"):
                 return True, False
-        except Exception:
-            pass
+        except Exception as exc:
+            self._raise_if_colab_transport_abuse(
+                exc=exc,
+                session_name=session_name,
+                phase="venv_setup_check",
+            )
         try:
             work_files = self.transport.list_remote(session_name, f"{root_clean}/work")
-        except Exception:
+        except Exception as exc:
+            self._raise_if_colab_transport_abuse(
+                exc=exc,
+                session_name=session_name,
+                phase="venv_setup_check",
+            )
             return False, False
         if "setup_venv_status.json" in work_files:
             return True, False
@@ -9149,6 +9308,11 @@ class R33ColabRunner:
                 try:
                     self.transport.download_file(session_name, remote_src, local_dest)
                 except (TransportError, subprocess.TimeoutExpired, PublicApiTokenRefreshFailedError) as exc:
+                    self._raise_if_colab_transport_abuse(
+                        exc=exc,
+                        session_name=session_name,
+                        phase="outbox_download",
+                    )
                     if isinstance(exc, PublicApiTokenRefreshFailedError) and exc.endpoint_changed:
                         raise
                     local_dest.unlink(missing_ok=True)
@@ -9175,6 +9339,11 @@ class R33ColabRunner:
                         last_dl_exc = None
                         break
                     except (TransportError, subprocess.TimeoutExpired, PublicApiTokenRefreshFailedError) as exc:
+                        self._raise_if_colab_transport_abuse(
+                            exc=exc,
+                            session_name=session_name,
+                            phase="outbox_download",
+                        )
                         if isinstance(exc, PublicApiTokenRefreshFailedError) and exc.endpoint_changed:
                             raise
                         local_dest.unlink(missing_ok=True)
@@ -9285,12 +9454,14 @@ class R33ColabRunner:
         *,
         session_name: str,
         poll_count: int,
+        phase: str = "poll_keepalive",
     ) -> bool:
         """Execute lightweight Jupyter kernel keepalive and append `poll_keepalive` ledger event (`board#781` Issue 3).
 
         Returns True iff `exec_script` succeeded (`rc == 0` and `timed_out == False`).
-        Never raises: transport failures are recorded to ledger and returned as False so
-        `_poll_loop` routes them through the shared `consecutive_status_errors` / `session_lost` path.
+        403/abuse signals IMMEDIATELY raise `BootAbuseBlockedError` via `_raise_if_colab_transport_abuse`
+        (Card #1040 CR r2 SA Ruling #1). Other transport failures are recorded to ledger and returned as
+        False so callers route them through the shared `consecutive_status_errors` / `session_lost` path.
         """
         self.config.stage_dir.mkdir(parents=True, exist_ok=True)
         keepalive_script_path = self.config.stage_dir / KEEPALIVE_SCRIPT_FILENAME
@@ -9311,6 +9482,11 @@ class R33ColabRunner:
             if timed_out:
                 error = f"keepalive_timeout:timeout_s={timeout_s}"
             elif rc != 0:
+                self._raise_if_colab_transport_abuse(
+                    raw_output=f"{err}\n{_out}",
+                    session_name=session_name,
+                    phase=phase,
+                )
                 detail = _redact_secrets(err or "", extra_secrets=self._extra_secrets)[-300:]
                 error = (
                     f"keepalive_rc_nonzero:rc={rc}:{detail}"
@@ -9320,6 +9496,11 @@ class R33ColabRunner:
             else:
                 ok = True
         except Exception as exc:
+            self._raise_if_colab_transport_abuse(
+                exc=exc,
+                session_name=session_name,
+                phase=phase,
+            )
             error = _redact_secrets(
                 f"{type(exc).__name__}:{exc}",
                 extra_secrets=self._extra_secrets,
@@ -9379,63 +9560,116 @@ class R33ColabRunner:
             1.0,
             min(float(self.config.venv_setup_launch_timeout_s), float(self.transport.cli_timeout_s)),
         )
-        try:
-            t_venv_launch = self.monotonic_fn()
-            s_rc, s_to, s_out, s_err = self.transport.exec_script(
-                session_name,
-                setup_script,
-                timeout=launch_timeout_s,
-            )
-            venv_launch_elapsed = max(0.0, self.monotonic_fn() - t_venv_launch)
-        except Exception as exc:
-            detail = _redact_secrets(
-                f"{type(exc).__name__}:{exc}",
-                extra_secrets=self._extra_secrets,
-            )[-800:]
-            raise PinnedVenvError(
-                f"vm_venv_setup_launch_failed:rc=None:timed_out=False:{detail}"
-            ) from exc
+        max_post_connect_attempts, retry_delay_s = self._post_connect_retry_params()
+        max_attempts = max(2, max_post_connect_attempts)
+        s_rc: int | None = None
+        s_to = False
+        s_out = ""
+        s_err = ""
+        sentinel: dict[str, Any] | None = None
+        last_exc: Exception | None = None
 
-        sentinel = _parse_last_json_obj(s_out)
-        if s_to and self.config.boot_backend == "public_api":
-            already_started, confirmed_absent = self._check_remote_venv_setup_started(
-                session_name=session_name,
-                remote_root=remote_root_clean,
-            )
-            self._record_public_api_exec_hang(
-                step="venv_setup_launch",
-                hang_duration_s=venv_launch_elapsed if venv_launch_elapsed > 0.0 else launch_timeout_s,
-                recovered_without_resend=already_started,
-                detail=f"confirmed_absent={confirmed_absent}",
-            )
-            if already_started:
-                sentinel = {"ok": True, "recovered_after_hang": True}
-                s_to = False
-                s_rc = 0
-            elif confirmed_absent:
-                t_retry = self.monotonic_fn()
+        for attempt in range(1, max_attempts + 1):
+            attempt_started_mono = self._transport_monotonic()
+            t_venv_launch = self.monotonic_fn()
+            try:
                 s_rc, s_to, s_out, s_err = self.transport.exec_script(
                     session_name,
                     setup_script,
                     timeout=launch_timeout_s,
                 )
-                retry_elapsed = max(0.0, self.monotonic_fn() - t_retry)
-                sentinel = _parse_last_json_obj(s_out)
-                if s_to:
-                    already_started2, _ = self._check_remote_venv_setup_started(
+                last_exc = None
+            except Exception as exc:
+                self._raise_if_colab_transport_abuse(
+                    exc=exc,
+                    session_name=session_name,
+                    phase="venv_setup_launch",
+                )
+                last_exc = exc
+                is_transient_exc = self._is_transient_exec_exception(exc)
+                within_post_connect = self._is_within_post_connect_window(
+                    session_name, at_mono=attempt_started_mono
+                )
+                if is_transient_exc and within_post_connect:
+                    already_started, confirmed_absent = self._check_remote_venv_setup_started(
                         session_name=session_name,
                         remote_root=remote_root_clean,
                     )
-                    self._record_public_api_exec_hang(
-                        step="venv_setup_launch",
-                        hang_duration_s=retry_elapsed if retry_elapsed > 0.0 else launch_timeout_s,
-                        recovered_without_resend=already_started2,
-                        detail="retry_attempt",
-                    )
-                    if already_started2:
+                    if already_started:
                         sentinel = {"ok": True, "recovered_after_hang": True}
                         s_to = False
                         s_rc = 0
+                        last_exc = None
+                        break
+                    if confirmed_absent and attempt < max_post_connect_attempts:
+                        if retry_delay_s > 0.0:
+                            self.sleep_fn(retry_delay_s)
+                        continue
+                detail = _redact_secrets(
+                    f"{type(exc).__name__}:{exc}",
+                    extra_secrets=self._extra_secrets,
+                )[-800:]
+                raise PinnedVenvError(
+                    f"vm_venv_setup_launch_failed:rc=None:timed_out=False:{detail}"
+                ) from exc
+
+            venv_launch_elapsed = max(0.0, self.monotonic_fn() - t_venv_launch)
+            if not s_to and s_rc != 0:
+                self._raise_if_colab_transport_abuse(
+                    raw_output=f"{s_err}\n{s_out}",
+                    session_name=session_name,
+                    phase="venv_setup_launch",
+                )
+            sentinel = _parse_last_json_obj(s_out)
+            if not s_to and s_rc == 0 and sentinel and sentinel.get("ok") is True:
+                break
+
+            combined_out = f"{s_err}\n{s_out}"
+            is_transient_failure = s_to or (
+                s_rc != 0 and _is_transient_connect_or_timeout_error(combined_out)
+            )
+            within_post_connect = self._is_within_post_connect_window(
+                session_name, at_mono=attempt_started_mono
+            )
+            public_api_hang = s_to and self.config.boot_backend == "public_api"
+            if is_transient_failure and (within_post_connect or public_api_hang):
+                already_started, confirmed_absent = self._check_remote_venv_setup_started(
+                    session_name=session_name,
+                    remote_root=remote_root_clean,
+                )
+                if public_api_hang:
+                    self._record_public_api_exec_hang(
+                        step="venv_setup_launch",
+                        hang_duration_s=(
+                            venv_launch_elapsed if venv_launch_elapsed > 0.0 else launch_timeout_s
+                        ),
+                        recovered_without_resend=already_started,
+                        detail=(
+                            f"confirmed_absent={confirmed_absent}"
+                            if attempt == 1
+                            else "retry_attempt"
+                        ),
+                    )
+                if already_started:
+                    sentinel = {"ok": True, "recovered_after_hang": True}
+                    s_to = False
+                    s_rc = 0
+                    break
+                retry_cap = max_post_connect_attempts if within_post_connect else 2
+                if confirmed_absent and attempt < retry_cap:
+                    if within_post_connect and retry_delay_s > 0.0:
+                        self.sleep_fn(retry_delay_s)
+                    continue
+            break
+
+        if last_exc is not None:
+            detail = _redact_secrets(
+                f"{type(last_exc).__name__}:{last_exc}",
+                extra_secrets=self._extra_secrets,
+            )[-800:]
+            raise PinnedVenvError(
+                f"vm_venv_setup_launch_failed:rc=None:timed_out=False:{detail}"
+            ) from last_exc
         if s_to or s_rc != 0 or not (sentinel and sentinel.get("ok") is True):
             detail = _redact_secrets(s_err or s_out, extra_secrets=self._extra_secrets)[-800:]
             raise PinnedVenvError(
@@ -9488,6 +9722,11 @@ class R33ColabRunner:
                 if local_log_path.is_file():
                     return local_log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
             except Exception as exc:
+                self._raise_if_colab_transport_abuse(
+                    exc=exc,
+                    session_name=session_name,
+                    phase="venv_setup_log_download",
+                )
                 self._log(f"venv_setup_log_download_skipped:{type(exc).__name__}:{exc}")
             return ""
 
@@ -9534,6 +9773,11 @@ class R33ColabRunner:
             try:
                 live_sessions = self.transport.list_sessions()
             except Exception as sess_exc:
+                self._raise_if_colab_transport_abuse(
+                    exc=sess_exc,
+                    session_name=session_name,
+                    phase="venv_setup_liveness",
+                )
                 self._log(
                     f"venv_setup_session_liveness_check_error:{error_source}"
                     f":{type(sess_exc).__name__}:{sess_exc}"
@@ -9586,6 +9830,11 @@ class R33ColabRunner:
                 status_payload = parsed
                 download_ok = True
             except Exception as exc:
+                self._raise_if_colab_transport_abuse(
+                    exc=exc,
+                    session_name=session_name,
+                    phase="venv_setup_poll",
+                )
                 consecutive_errors += 1
                 self._log(
                     f"venv_setup_status_transient_error:poll={poll_count}"
@@ -9658,6 +9907,7 @@ class R33ColabRunner:
                     keepalive_ok = self._run_poll_keepalive(
                         session_name=session_name,
                         poll_count=poll_count,
+                        phase="venv_setup_keepalive",
                     )
                     last_keepalive_mono = self.monotonic_fn()
                     if not keepalive_ok:
@@ -9705,6 +9955,11 @@ class R33ColabRunner:
             self.transport.download_file(session_name, remote_receipt_path, local_receipt)
             receipt = json.loads(local_receipt.read_text(encoding="utf-8"))
         except Exception as exc:
+            self._raise_if_colab_transport_abuse(
+                exc=exc,
+                session_name=session_name,
+                phase="execution_receipt_download",
+            )
             msg = f"execution_receipt_download_or_parse_failed:{type(exc).__name__}:{exc}"
             self._emit_alert(
                 code="execution_receipt_verification_failed",
@@ -10058,6 +10313,11 @@ class R33ColabRunner:
                 try:
                     live_entries = self.transport.list_session_entries()
                 except Exception as sess_exc:
+                    self._raise_if_colab_transport_abuse(
+                        exc=sess_exc,
+                        session_name=session_name,
+                        phase="poll_liveness",
+                    )
                     # Mac offline / network down: cannot verify server sessions; wait for recovery.
                     self._log(
                         f"poll_session_liveness_check_error:{error_source}:{type(sess_exc).__name__}:{sess_exc}"
@@ -10121,6 +10381,8 @@ class R33ColabRunner:
 
         mid_run_abuse_signal: str | None = None
         mid_run_abuse_detail: str = ""
+        mid_run_abuse_phase: str = "mid_run_poll"
+        mid_run_block_already_recorded = False
         token_refresh_failing_alerted = False
         try:
             while True:
@@ -10137,18 +10399,12 @@ class R33ColabRunner:
                 poll_confirmed_foreign_vms: list[str] = []
                 try:
                     poll_entries = self._list_session_entries_for_active_backend()
-                except BootAbuseBlockedError:
-                    raise
                 except Exception as sess_exc:
-                    sess_abuse = detect_boot_abuse_signal(sess_exc)
-                    if sess_abuse is not None and not is_non_abuse_config_403(sess_exc):
-                        raise BootAbuseBlockedError(
-                            _redact_secrets(
-                                f"BLOCKED:poll_sessions_abuse:signal={sess_abuse}:{sess_exc}",
-                                extra_secrets=self._extra_secrets,
-                            ),
-                            abuse_signal=sess_abuse,
-                        ) from sess_exc
+                    self._raise_if_colab_transport_abuse(
+                        exc=sess_exc,
+                        session_name=session_name,
+                        phase="poll_sessions",
+                    )
                     self._log(f"poll_sessions_check_transient_error:{type(sess_exc).__name__}:{sess_exc}")
                     poll_entries = None
                 if poll_entries is not None:
@@ -10165,18 +10421,12 @@ class R33ColabRunner:
                 current_usage: ColabUsageSnapshot | None = None
                 try:
                     current_usage = self.transport.query_usage()
-                except BootAbuseBlockedError:
-                    raise
                 except Exception as exc:
-                    u_abuse = detect_boot_abuse_signal(exc)
-                    if u_abuse is not None:
-                        raise BootAbuseBlockedError(
-                            _redact_secrets(
-                                f"BLOCKED:poll_usage_abuse:signal={u_abuse}:{exc}",
-                                extra_secrets=self._extra_secrets,
-                            ),
-                            abuse_signal=u_abuse,
-                        ) from exc
+                    self._raise_if_colab_transport_abuse(
+                        exc=exc,
+                        session_name=session_name,
+                        phase="poll_usage",
+                    )
                     self._log(f"usage_query_transient_error:{type(exc).__name__}:{exc}")
 
                 if poll_confirmed_foreign_vms and not cu_meter.foreign_sessions_present:
@@ -10369,18 +10619,12 @@ class R33ColabRunner:
                 # 2. Poll VM status.json; on >= N consecutive failures check `colab sessions` (F3).
                 try:
                     remote_status = self._fetch_remote_status(session_name, remote_status_path)
-                except BootAbuseBlockedError:
-                    raise
                 except Exception as exc:
-                    status_abuse = detect_boot_abuse_signal(exc)
-                    if status_abuse is not None:
-                        raise BootAbuseBlockedError(
-                            _redact_secrets(
-                                f"BLOCKED:poll_status_abuse:signal={status_abuse}:{exc}",
-                                extra_secrets=self._extra_secrets,
-                            ),
-                            abuse_signal=status_abuse,
-                        ) from exc
+                    self._raise_if_colab_transport_abuse(
+                        exc=exc,
+                        session_name=session_name,
+                        phase="poll_status",
+                    )
                     if _is_public_api_runtime_gone_exc(exc):
                         alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
                         last_cu_check = cu_meter.evaluate(
@@ -10594,14 +10838,25 @@ class R33ColabRunner:
                 _maybe_emit_idle_alert(self.monotonic_fn())
                 self.sleep_fn(self.config.poll_interval_seconds)
         except BootAbuseBlockedError as poll_abuse_exc:
-            mid_run_abuse_signal = poll_abuse_exc.abuse_signal or detect_boot_abuse_signal(poll_abuse_exc) or "http_403"
+            mid_run_abuse_signal = (
+                poll_abuse_exc.abuse_signal
+                or extract_abuse_signal(poll_abuse_exc)
+                or "http_403"
+            )
             mid_run_abuse_detail = str(poll_abuse_exc)
+            mid_run_abuse_phase = str(
+                getattr(poll_abuse_exc, "_abuse_phase", None) or "mid_run_poll"
+            )
+            mid_run_block_already_recorded = bool(
+                getattr(poll_abuse_exc, "_block_already_recorded", False)
+            )
             raise
         except Exception as poll_other_exc:
-            sig = detect_boot_abuse_signal(poll_other_exc)
-            if sig is not None:
-                mid_run_abuse_signal = sig
-                mid_run_abuse_detail = f"{type(poll_other_exc).__name__}:{poll_other_exc}"
+            if not is_non_abuse_config_403(poll_other_exc):
+                sig = extract_abuse_signal(poll_other_exc)
+                if sig is not None:
+                    mid_run_abuse_signal = sig
+                    mid_run_abuse_detail = f"{type(poll_other_exc).__name__}:{poll_other_exc}"
             raise
         finally:
             with shield_termination_signals():
@@ -10629,7 +10884,11 @@ class R33ColabRunner:
                     try:
                         post_usage = self.transport.query_usage()
                     except Exception as post_u_exc:
-                        post_u_sig = detect_boot_abuse_signal(post_u_exc)
+                        post_u_sig = (
+                            None
+                            if is_non_abuse_config_403(post_u_exc)
+                            else extract_abuse_signal(post_u_exc)
+                        )
                         if post_u_sig is not None and mid_run_abuse_signal is None:
                             mid_run_abuse_signal = post_u_sig
                             mid_run_abuse_detail = f"post_teardown_usage:{type(post_u_exc).__name__}:{post_u_exc}"
@@ -10723,13 +10982,13 @@ class R33ColabRunner:
                 )
                 # CR r3 F2: If 403/abuse occurred mid-run, ALWAYS stop the VM FIRST (above), THEN
                 # persist `global_block` (emitting loud 「封鎖沒有記到」 alert if ledger write fails)!
-                if mid_run_abuse_signal is not None:
+                if mid_run_abuse_signal is not None and not mid_run_block_already_recorded:
                     self._record_global_block_or_alert(
                         abuse_signal=mid_run_abuse_signal,
                         reason=mid_run_abuse_detail,
                         session_name=session_name,
                         backend=self.config.boot_backend,
-                        phase="mid_run_poll",
+                        phase=mid_run_abuse_phase,
                     )
                 if hasattr(self.transport, "clear_session_state"):
                     self.transport.clear_session_state(session_name)
@@ -11167,9 +11426,8 @@ class R33ColabRunner:
         pre_launch_session_lost = False
         pre_launch_abuse_signal: str | None = None
         pre_launch_abuse_detail: str = ""
+        pre_launch_abuse_phase: str = "pre_launch"
         pre_launch_block_already_recorded = False
-        if hasattr(self.transport, "mark_session_connected"):
-            self.transport.mark_session_connected(session_name, connected_mono=session_started_mono)
         with convert_termination_signals_to_keyboard_interrupt():
             try:
                 self.heartbeat_writer.write(
@@ -11181,29 +11439,43 @@ class R33ColabRunner:
                     cu_used=cu_meter.cumulative_prior_cu,
                 )
 
-                # 7b. Card #702 SPEC §3.6: Mandatory L4 `nvidia-smi` warmup (3x 90s, 20s gap) in public_api mode.
+                # 7b. Card #702 SPEC §3.6: Mandatory L4/A100 `nvidia-smi` warmup (3x 90s, 20s gap) in public_api mode.
                 if self.config.boot_backend == "public_api":
                     self._run_public_api_l4_warmup(session_name)
 
+                # SA Ruling #2 (Card #1040 CR r2): Start the 60s post-connect retry window strictly
+                # right after the VM is usable (after warmup succeeds in public_api mode, or right
+                # after `colab new` returns in cli mode) — NEVER at boot request start!
+                if hasattr(self.transport, "mark_session_connected"):
+                    self.transport.mark_session_connected(session_name)
+
                 # 8. Upload producer code tar, frozen shim tar, staged inputs, optional lock/stage_list, and resume tar.
-                code_parts = self.transport.upload_chunked(
-                    session_name, code_tar.tar_path, "/content", self.config.stage_dir / "chunks_code"
-                )
-                shim_parts = self.transport.upload_chunked(
-                    session_name, shim_tar.tar_path, "/content", self.config.stage_dir / "chunks_shim"
-                )
-                inputs_parts = self.transport.upload_chunked(
-                    session_name, inputs_tar, "/content", self.config.stage_dir / "chunks_inputs"
-                )
-                resume_parts: list[str] = []
-                if resume_tar is not None:
-                    resume_parts = self.transport.upload_chunked(
-                        session_name, resume_tar, "/content", self.config.stage_dir / "chunks_resume"
+                try:
+                    code_parts = self.transport.upload_chunked(
+                        session_name, code_tar.tar_path, "/content", self.config.stage_dir / "chunks_code"
                     )
-                if effective_venv_lock_path is not None:
-                    self.transport.upload_file(session_name, Path(effective_venv_lock_path), "/content/modal_lock.txt")
-                if self.config.stage_list_path is not None:
-                    self.transport.upload_file(session_name, Path(self.config.stage_list_path), "/content/stage_list.json")
+                    shim_parts = self.transport.upload_chunked(
+                        session_name, shim_tar.tar_path, "/content", self.config.stage_dir / "chunks_shim"
+                    )
+                    inputs_parts = self.transport.upload_chunked(
+                        session_name, inputs_tar, "/content", self.config.stage_dir / "chunks_inputs"
+                    )
+                    resume_parts: list[str] = []
+                    if resume_tar is not None:
+                        resume_parts = self.transport.upload_chunked(
+                            session_name, resume_tar, "/content", self.config.stage_dir / "chunks_resume"
+                        )
+                    if effective_venv_lock_path is not None:
+                        self.transport.upload_file(session_name, Path(effective_venv_lock_path), "/content/modal_lock.txt")
+                    if self.config.stage_list_path is not None:
+                        self.transport.upload_file(session_name, Path(self.config.stage_list_path), "/content/stage_list.json")
+                except Exception as upload_exc:
+                    self._raise_if_colab_transport_abuse(
+                        exc=upload_exc,
+                        session_name=session_name,
+                        phase="upload",
+                    )
+                    raise
 
                 unpack_script = self.config.stage_dir / "prepare_vm.py"
                 unpack_script.write_text(
@@ -11222,65 +11494,124 @@ class R33ColabRunner:
                     ),
                     encoding="utf-8",
                 )
-                t_unpack = self.monotonic_fn()
-                rc, timed_out, out, err = self.transport.exec_script(
-                    session_name, unpack_script, timeout=self.transport.cli_timeout_s
-                )
-                unpack_elapsed = max(0.0, self.monotonic_fn() - t_unpack)
-                sentinel = _parse_last_json_obj(out)
-                if timed_out and self.config.boot_backend == "public_api":
-                    unpack_already_done = self._check_remote_unpack_done(
-                        session_name=session_name,
-                        remote_root=remote_root,
-                        expected_code_sha=code_tar.tar_sha256,
-                        expected_shim_sha=shim_tar.tar_sha256,
-                        expected_inputs_sha=inputs_tar_sha,
-                    )
-                    self._record_public_api_exec_hang(
-                        step="stage_unpack",
-                        hang_duration_s=unpack_elapsed if unpack_elapsed > 0.0 else self.transport.cli_timeout_s,
-                        recovered_without_resend=unpack_already_done,
-                    )
-                    if unpack_already_done:
-                        sentinel = {"ok": True, "recovered_after_hang": True}
-                        timed_out = False
-                        rc = 0
-                    else:
-                        # Retry once ONLY if remote source tars are still present (unpack did not partially consume them).
-                        try:
-                            content_files = self.transport.list_remote(session_name, "/content")
-                        except Exception:
-                            content_files = []
-                        can_retry_unpack = (
-                            ("code.tar" in content_files or bool(code_parts))
-                            and ("shim.tar" in content_files or bool(shim_parts))
-                            and ("staged_inputs.tar" in content_files or bool(inputs_parts))
+                max_pc_attempts, pc_retry_delay_s = self._post_connect_retry_params()
+                unpack_max_attempts = max(2, max_pc_attempts)
+                rc: int | None = None
+                timed_out = False
+                out = ""
+                err = ""
+                sentinel: dict[str, Any] | None = None
+                for unpack_attempt in range(1, unpack_max_attempts + 1):
+                    unpack_started_mono = self._transport_monotonic()
+                    t_unpack = self.monotonic_fn()
+                    try:
+                        rc, timed_out, out, err = self.transport.exec_script(
+                            session_name, unpack_script, timeout=self.transport.cli_timeout_s
                         )
-                        if can_retry_unpack:
-                            t_unpack2 = self.monotonic_fn()
-                            rc, timed_out, out, err = self.transport.exec_script(
-                                session_name, unpack_script, timeout=self.transport.cli_timeout_s
+                    except Exception as unpack_exc:
+                        self._raise_if_colab_transport_abuse(
+                            exc=unpack_exc,
+                            session_name=session_name,
+                            phase="stage_unpack",
+                        )
+                        within_pc = self._is_within_post_connect_window(
+                            session_name, at_mono=unpack_started_mono
+                        )
+                        if self._is_transient_exec_exception(unpack_exc) and within_pc:
+                            unpack_already_done = self._check_remote_unpack_done(
+                                session_name=session_name,
+                                remote_root=remote_root,
+                                expected_code_sha=code_tar.tar_sha256,
+                                expected_shim_sha=shim_tar.tar_sha256,
+                                expected_inputs_sha=inputs_tar_sha,
                             )
-                            unpack_elapsed2 = max(0.0, self.monotonic_fn() - t_unpack2)
-                            sentinel = _parse_last_json_obj(out)
-                            if timed_out:
-                                unpack_already_done2 = self._check_remote_unpack_done(
+                            if unpack_already_done:
+                                sentinel = {"ok": True, "recovered_after_hang": True}
+                                timed_out = False
+                                rc = 0
+                                break
+                            try:
+                                content_files = self.transport.list_remote(session_name, "/content")
+                            except Exception as ls_exc:
+                                self._raise_if_colab_transport_abuse(
+                                    exc=ls_exc,
                                     session_name=session_name,
-                                    remote_root=remote_root,
-                                    expected_code_sha=code_tar.tar_sha256,
-                                    expected_shim_sha=shim_tar.tar_sha256,
-                                    expected_inputs_sha=inputs_tar_sha,
+                                    phase="stage_unpack_list",
                                 )
-                                self._record_public_api_exec_hang(
-                                    step="stage_unpack",
-                                    hang_duration_s=unpack_elapsed2 if unpack_elapsed2 > 0.0 else self.transport.cli_timeout_s,
-                                    recovered_without_resend=unpack_already_done2,
-                                    detail="retry_attempt",
+                                content_files = []
+                            can_retry_unpack = (
+                                ("code.tar" in content_files or bool(code_parts))
+                                and ("shim.tar" in content_files or bool(shim_parts))
+                                and ("staged_inputs.tar" in content_files or bool(inputs_parts))
+                            )
+                            if can_retry_unpack and unpack_attempt < max_pc_attempts:
+                                if pc_retry_delay_s > 0.0:
+                                    self.sleep_fn(pc_retry_delay_s)
+                                continue
+                        raise
+                    unpack_elapsed = max(0.0, self.monotonic_fn() - t_unpack)
+                    if not timed_out and rc != 0:
+                        self._raise_if_colab_transport_abuse(
+                            raw_output=f"{err}\n{out}",
+                            session_name=session_name,
+                            phase="stage_unpack",
+                        )
+                    sentinel = _parse_last_json_obj(out)
+                    if not timed_out and rc == 0 and sentinel and sentinel.get("ok") is True:
+                        break
+                    is_transient_unpack = timed_out or (
+                        rc != 0 and _is_transient_connect_or_timeout_error(f"{err}\n{out}")
+                    )
+                    within_pc = self._is_within_post_connect_window(
+                        session_name, at_mono=unpack_started_mono
+                    )
+                    public_api_hang = timed_out and self.config.boot_backend == "public_api"
+                    if is_transient_unpack and (within_pc or public_api_hang):
+                        unpack_already_done = self._check_remote_unpack_done(
+                            session_name=session_name,
+                            remote_root=remote_root,
+                            expected_code_sha=code_tar.tar_sha256,
+                            expected_shim_sha=shim_tar.tar_sha256,
+                            expected_inputs_sha=inputs_tar_sha,
+                        )
+                        if public_api_hang:
+                            self._record_public_api_exec_hang(
+                                step="stage_unpack",
+                                hang_duration_s=(
+                                    unpack_elapsed
+                                    if unpack_elapsed > 0.0
+                                    else self.transport.cli_timeout_s
+                                ),
+                                recovered_without_resend=unpack_already_done,
+                                detail=("retry_attempt" if unpack_attempt > 1 else ""),
+                            )
+                        if unpack_already_done:
+                            sentinel = {"ok": True, "recovered_after_hang": True}
+                            timed_out = False
+                            rc = 0
+                            break
+                        retry_cap = max_pc_attempts if within_pc else 2
+                        if unpack_attempt < retry_cap:
+                            # Retry ONLY if remote source tars are still present (unpack did not partially consume them).
+                            try:
+                                content_files = self.transport.list_remote(session_name, "/content")
+                            except Exception as ls_exc:
+                                self._raise_if_colab_transport_abuse(
+                                    exc=ls_exc,
+                                    session_name=session_name,
+                                    phase="stage_unpack_list",
                                 )
-                                if unpack_already_done2:
-                                    sentinel = {"ok": True, "recovered_after_hang": True}
-                                    timed_out = False
-                                    rc = 0
+                                content_files = []
+                            can_retry_unpack = (
+                                ("code.tar" in content_files or bool(code_parts))
+                                and ("shim.tar" in content_files or bool(shim_parts))
+                                and ("staged_inputs.tar" in content_files or bool(inputs_parts))
+                            )
+                            if can_retry_unpack:
+                                if within_pc and pc_retry_delay_s > 0.0:
+                                    self.sleep_fn(pc_retry_delay_s)
+                                continue
+                    break
                 if timed_out or rc != 0 or not (sentinel and sentinel.get("ok") is True):
                     detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
                     raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
@@ -11294,6 +11625,7 @@ class R33ColabRunner:
                     )
 
                 # 9. Mandatory VM env probe inside pinned venv (F2: never skipped, never system Py3.13).
+                # Read-only -> safe to retry directly within the 60s post-connect window (SA Ruling #2).
                 probe_script = self.config.stage_dir / "run_probe.py"
                 probe_script.write_text(
                     "import json, os, subprocess, sys\n"
@@ -11308,29 +11640,75 @@ class R33ColabRunner:
                     "sys.exit(proc.returncode)\n",
                     encoding="utf-8",
                 )
-                t_probe = self.monotonic_fn()
                 probe_to_s = min(300.0, self.transport.cli_timeout_s)
-                p_rc, p_to, p_out, p_err = self.transport.exec_script(
-                    session_name, probe_script, timeout=probe_to_s
-                )
-                probe_elapsed = max(0.0, self.monotonic_fn() - t_probe)
-                if p_to and self.config.boot_backend == "public_api":
-                    self._record_public_api_exec_hang(
-                        step="env_probe",
-                        hang_duration_s=probe_elapsed if probe_elapsed > 0.0 else probe_to_s,
-                        detail="retrying_readonly_probe",
+                probe_max_attempts = max(2, max_pc_attempts)
+                p_rc: int | None = None
+                p_to = False
+                p_out = ""
+                p_err = ""
+                for probe_attempt in range(1, probe_max_attempts + 1):
+                    probe_started_mono = self._transport_monotonic()
+                    t_probe = self.monotonic_fn()
+                    try:
+                        (p_rc, p_to, p_out, p_err), transport_handled_pc = self._exec_script_call(
+                            session_name,
+                            probe_script,
+                            timeout=probe_to_s,
+                            retry_within_post_connect_window=True,
+                        )
+                    except Exception as probe_exc:
+                        self._raise_if_colab_transport_abuse(
+                            exc=probe_exc,
+                            session_name=session_name,
+                            phase="env_probe",
+                        )
+                        within_pc = self._is_within_post_connect_window(
+                            session_name, at_mono=probe_started_mono
+                        )
+                        if (
+                            self._is_transient_exec_exception(probe_exc)
+                            and within_pc
+                            and probe_attempt < max_pc_attempts
+                        ):
+                            if pc_retry_delay_s > 0.0:
+                                self.sleep_fn(pc_retry_delay_s)
+                            continue
+                        raise
+                    probe_elapsed = max(0.0, self.monotonic_fn() - t_probe)
+                    if not p_to and p_rc != 0:
+                        self._raise_if_colab_transport_abuse(
+                            raw_output=f"{p_err}\n{p_out}",
+                            session_name=session_name,
+                            phase="env_probe",
+                        )
+                    if not p_to and p_rc == 0:
+                        break
+                    is_transient_probe = p_to or (
+                        p_rc != 0 and _is_transient_connect_or_timeout_error(f"{p_err}\n{p_out}")
                     )
-                    t_probe2 = self.monotonic_fn()
-                    p_rc, p_to, p_out, p_err = self.transport.exec_script(
-                        session_name, probe_script, timeout=probe_to_s
+                    within_pc = self._is_within_post_connect_window(
+                        session_name, at_mono=probe_started_mono
                     )
-                    probe_elapsed2 = max(0.0, self.monotonic_fn() - t_probe2)
-                    if p_to:
+                    if (
+                        not transport_handled_pc
+                        and is_transient_probe
+                        and within_pc
+                        and probe_attempt < max_pc_attempts
+                    ):
+                        if pc_retry_delay_s > 0.0:
+                            self.sleep_fn(pc_retry_delay_s)
+                        continue
+                    if p_to and self.config.boot_backend == "public_api":
                         self._record_public_api_exec_hang(
                             step="env_probe",
-                            hang_duration_s=probe_elapsed2 if probe_elapsed2 > 0.0 else probe_to_s,
-                            detail="retry_attempt",
+                            hang_duration_s=probe_elapsed if probe_elapsed > 0.0 else probe_to_s,
+                            detail=("retrying_readonly_probe" if probe_attempt == 1 else "retry_attempt"),
                         )
+                        if probe_attempt < 2 and not transport_handled_pc:
+                            continue
+                        if probe_attempt < 2 and not within_pc:
+                            continue
+                    break
                 if p_to or p_rc != 0:
                     detail = _redact_secrets(p_err or p_out, extra_secrets=self._extra_secrets)[-800:]
                     # `colab new` does not print the assigned GPU, so in cli mode the probe is the first
@@ -11361,51 +11739,98 @@ class R33ColabRunner:
                     ),
                     encoding="utf-8",
                 )
-                t_launch = self.monotonic_fn()
                 launch_to_s = min(180.0, self.transport.cli_timeout_s)
-                l_rc, l_to, l_out, l_err = self.transport.exec_script(
-                    session_name, launcher_script, timeout=launch_to_s
-                )
-                launch_elapsed = max(0.0, self.monotonic_fn() - t_launch)
-                l_sentinel = _parse_last_json_obj(l_out)
-                if l_to and self.config.boot_backend == "public_api":
-                    # SPEC §3.6: Check remote BEFORE deciding whether to resend; NEVER start training twice!
-                    already_started, confirmed_absent = self._check_remote_detached_job_started(
-                        session_name=session_name,
-                        remote_root=remote_root,
-                    )
-                    self._record_public_api_exec_hang(
-                        step="detached_launch",
-                        hang_duration_s=launch_elapsed if launch_elapsed > 0.0 else launch_to_s,
-                        recovered_without_resend=already_started,
-                        detail=f"confirmed_absent={confirmed_absent}",
-                    )
-                    if already_started:
-                        l_sentinel = {"ok": True, "recovered_after_hang": True, "already_started": True}
-                        l_to = False
-                        l_rc = 0
-                    elif confirmed_absent:
-                        t_launch2 = self.monotonic_fn()
+                launch_max_attempts = max(2, max_pc_attempts)
+                l_rc: int | None = None
+                l_to = False
+                l_out = ""
+                l_err = ""
+                l_sentinel: dict[str, Any] | None = None
+                for launch_attempt in range(1, launch_max_attempts + 1):
+                    launch_started_mono = self._transport_monotonic()
+                    t_launch = self.monotonic_fn()
+                    try:
                         l_rc, l_to, l_out, l_err = self.transport.exec_script(
                             session_name, launcher_script, timeout=launch_to_s
                         )
-                        launch_elapsed2 = max(0.0, self.monotonic_fn() - t_launch2)
-                        l_sentinel = _parse_last_json_obj(l_out)
-                        if l_to:
-                            already_started2, _ = self._check_remote_detached_job_started(
+                    except Exception as launch_exc:
+                        self._raise_if_colab_transport_abuse(
+                            exc=launch_exc,
+                            session_name=session_name,
+                            phase="detached_launch",
+                        )
+                        within_pc = self._is_within_post_connect_window(
+                            session_name, at_mono=launch_started_mono
+                        )
+                        if self._is_transient_exec_exception(launch_exc) and within_pc:
+                            already_started, confirmed_absent = self._check_remote_detached_job_started(
                                 session_name=session_name,
                                 remote_root=remote_root,
                             )
-                            self._record_public_api_exec_hang(
-                                step="detached_launch",
-                                hang_duration_s=launch_elapsed2 if launch_elapsed2 > 0.0 else launch_to_s,
-                                recovered_without_resend=already_started2,
-                                detail="retry_attempt",
-                            )
-                            if already_started2:
-                                l_sentinel = {"ok": True, "recovered_after_hang": True, "already_started": True}
+                            if already_started:
+                                l_sentinel = {
+                                    "ok": True,
+                                    "recovered_after_hang": True,
+                                    "already_started": True,
+                                }
                                 l_to = False
                                 l_rc = 0
+                                break
+                            if confirmed_absent and launch_attempt < max_pc_attempts:
+                                if pc_retry_delay_s > 0.0:
+                                    self.sleep_fn(pc_retry_delay_s)
+                                continue
+                        raise
+                    launch_elapsed = max(0.0, self.monotonic_fn() - t_launch)
+                    if not l_to and l_rc != 0:
+                        self._raise_if_colab_transport_abuse(
+                            raw_output=f"{l_err}\n{l_out}",
+                            session_name=session_name,
+                            phase="detached_launch",
+                        )
+                    l_sentinel = _parse_last_json_obj(l_out)
+                    if not l_to and l_rc == 0 and l_sentinel and l_sentinel.get("ok") is True:
+                        break
+                    is_transient_launch = l_to or (
+                        l_rc != 0 and _is_transient_connect_or_timeout_error(f"{l_err}\n{l_out}")
+                    )
+                    within_pc = self._is_within_post_connect_window(
+                        session_name, at_mono=launch_started_mono
+                    )
+                    public_api_hang = l_to and self.config.boot_backend == "public_api"
+                    if is_transient_launch and (within_pc or public_api_hang):
+                        # SPEC §3.6 & SA Ruling #2: ALWAYS check remote BEFORE deciding whether to resend;
+                        # NEVER launch a second copy of the training job!
+                        already_started, confirmed_absent = self._check_remote_detached_job_started(
+                            session_name=session_name,
+                            remote_root=remote_root,
+                        )
+                        if public_api_hang:
+                            self._record_public_api_exec_hang(
+                                step="detached_launch",
+                                hang_duration_s=launch_elapsed if launch_elapsed > 0.0 else launch_to_s,
+                                recovered_without_resend=already_started,
+                                detail=(
+                                    f"confirmed_absent={confirmed_absent}"
+                                    if launch_attempt == 1
+                                    else "retry_attempt"
+                                ),
+                            )
+                        if already_started:
+                            l_sentinel = {
+                                "ok": True,
+                                "recovered_after_hang": True,
+                                "already_started": True,
+                            }
+                            l_to = False
+                            l_rc = 0
+                            break
+                        retry_cap = max_pc_attempts if within_pc else 2
+                        if confirmed_absent and launch_attempt < retry_cap:
+                            if within_pc and pc_retry_delay_s > 0.0:
+                                self.sleep_fn(pc_retry_delay_s)
+                            continue
+                    break
                 if l_to or l_rc != 0 or not (l_sentinel and l_sentinel.get("ok") is True):
                     detail = _redact_secrets(l_err or l_out, extra_secrets=self._extra_secrets)[-800:]
                     raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
@@ -11418,17 +11843,25 @@ class R33ColabRunner:
                     pre_launch_session_lost = True
                 raise
             except BootAbuseBlockedError as pre_abuse_exc:
-                pre_launch_abuse_signal = pre_abuse_exc.abuse_signal or "http_403"
+                pre_launch_abuse_signal = (
+                    pre_abuse_exc.abuse_signal
+                    or extract_abuse_signal(pre_abuse_exc)
+                    or "http_403"
+                )
                 pre_launch_abuse_detail = str(pre_abuse_exc)
+                pre_launch_abuse_phase = str(
+                    getattr(pre_abuse_exc, "_abuse_phase", None) or "pre_launch"
+                )
                 pre_launch_block_already_recorded = bool(
                     getattr(pre_abuse_exc, "_block_already_recorded", False)
                 )
                 raise
             except Exception as pre_other_exc:
-                sig = detect_boot_abuse_signal(pre_other_exc) or extract_abuse_signal(pre_other_exc)
-                if sig is not None:
-                    pre_launch_abuse_signal = sig
-                    pre_launch_abuse_detail = f"{type(pre_other_exc).__name__}:{pre_other_exc}"
+                if not is_non_abuse_config_403(pre_other_exc):
+                    sig = extract_abuse_signal(pre_other_exc)
+                    if sig is not None:
+                        pre_launch_abuse_signal = sig
+                        pre_launch_abuse_detail = f"{type(pre_other_exc).__name__}:{pre_other_exc}"
                 raise
             finally:
                 if not launched:
@@ -11508,7 +11941,7 @@ class R33ColabRunner:
                                 reason=pre_launch_abuse_detail,
                                 session_name=session_name,
                                 backend=self.config.boot_backend,
-                                phase="pre_launch",
+                                phase=pre_launch_abuse_phase,
                             )
                         if hasattr(self.transport, "clear_session_state"):
                             self.transport.clear_session_state(session_name)
@@ -11526,8 +11959,6 @@ class R33ColabRunner:
                             )
 
         # 11. Hand off to 5-min poll loop (which owns `finally: colab stop` + `colab sessions` verification).
-        if hasattr(self.transport, "mark_job_running"):
-            self.transport.mark_job_running(session_name, True)
         return self._poll_loop(
             session_name=session_name,
             remote_status_path=remote_status_path,

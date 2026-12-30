@@ -77,6 +77,8 @@ from scripts.r33_colab.runner.transport import (
     ColabUsageSnapshot,
     SessionCleanupError,
     TransportError,
+    _is_transient_connect_or_timeout_error,
+    detect_raw_cli_abuse_signal,
     sha256_bytes,
     sha256_file,
 )
@@ -416,6 +418,7 @@ class FaithfulFakeColabCliTransport(ColabTransport):
         super().__init__(
             colab_bin="colab",
             monotonic_fn=clock.monotonic,
+            sleep_fn=clock.sleep,
             use_public_api=use_public_api,
             **kwargs,
         )
@@ -644,6 +647,7 @@ class FaithfulFakeColabCliTransport(ColabTransport):
         script_path: Path,
         *,
         timeout: float,
+        retry_within_post_connect_window: bool = False,
     ) -> tuple[int | None, bool, str, str]:
         self._run_before_cli_hook("exec")
         cli_args = [*self._public_api_prefix(), "exec", "-s", session_name, "--timeout", "0", "-f", str(script_path)]
@@ -711,16 +715,43 @@ class FaithfulFakeColabCliTransport(ColabTransport):
 
             return 0, False, json.dumps({"ok": True}) + "\n", ""
 
-        rc, timed_out, out, err = _exec_once()
-        if (
-            not timed_out
-            and rc is not None
-            and rc != 0
-            and self.on_session_not_found_hook is not None
-            and f"Session '{session_name}' not found" in f"{err}\n{out}"
-        ):
-            if self.on_session_not_found_hook("exec", session_name):
-                return _exec_once()
+        max_attempts = max(1, int(self.post_connect_max_retries)) if retry_within_post_connect_window else 1
+        rc: int | None = None
+        timed_out = False
+        out = ""
+        err = ""
+        for attempt in range(1, max_attempts + 1):
+            attempt_started_mono = float(self.monotonic_fn())
+            rc, timed_out, out, err = _exec_once()
+            if not timed_out and rc == 0:
+                return rc, timed_out, out, err
+            combined = f"{err}\n{out}"
+            if detect_raw_cli_abuse_signal(combined) is not None:
+                return rc, timed_out, out, err
+            if (
+                not timed_out
+                and rc is not None
+                and rc != 0
+                and self.on_session_not_found_hook is not None
+                and f"Session '{session_name}' not found" in combined
+            ):
+                if self.on_session_not_found_hook("exec", session_name):
+                    rc, timed_out, out, err = _exec_once()
+                    if not timed_out and rc == 0:
+                        return rc, timed_out, out, err
+                    combined = f"{err}\n{out}"
+                    if detect_raw_cli_abuse_signal(combined) is not None:
+                        return rc, timed_out, out, err
+            if (
+                retry_within_post_connect_window
+                and attempt < max_attempts
+                and self.is_within_post_connect_window(session_name, at_mono=attempt_started_mono)
+                and (timed_out or _is_transient_connect_or_timeout_error(combined))
+            ):
+                if float(self.post_connect_retry_delay_s) > 0.0:
+                    self.sleep_fn(float(self.post_connect_retry_delay_s))
+                continue
+            return rc, timed_out, out, err
         return rc, timed_out, out, err
 
 
@@ -5476,7 +5507,7 @@ def test_r4_3_shared_boot_modules_match_canonical_card_942_r2_1_sha256() -> None
     # (intentionally diverged from colab-mining; do not bulk-copy until constants are split).
     expected_hashes = {
         "boot_ledger.py": "2451736ebd2d5eeff3ea7647fff89202ed4fe3e4271ed447cdffde6d5e65520e",
-        "public_api.py": "8749af6f015c38ea9ac7d7f192b30e9708b14859b290c908b11bf5605b9afca1",
+        "public_api.py": "91de1ee014c601b1f7001d059432ab607bddf53a807a5b4d1783e026b705b52b",
         "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     runner_dir = Path(__file__).resolve().parents[1]

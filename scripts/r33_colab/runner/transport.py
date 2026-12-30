@@ -1008,15 +1008,21 @@ class ColabTransport:
             float(self.monotonic_fn()) if connected_mono is None else float(connected_mono)
         )
 
-    def is_within_post_connect_window(self, session_name: str | None) -> bool:
-        """True iff `session_name` is within `post_connect_retry_window_s` (default 60s) of connecting."""
+    def is_within_post_connect_window(
+        self,
+        session_name: str | None,
+        *,
+        at_mono: float | None = None,
+    ) -> bool:
+        """True iff `at_mono` (or current monotonic clock) is within `post_connect_retry_window_s` (60s) of connecting."""
         if not session_name or float(self.post_connect_retry_window_s) <= 0.0:
             return False
         key = str(session_name).strip()
         t_conn = self._session_connected_mono.get(key)
         if t_conn is None:
             return False
-        elapsed = float(self.monotonic_fn()) - t_conn
+        check_mono = float(self.monotonic_fn()) if at_mono is None else float(at_mono)
+        elapsed = check_mono - t_conn
         return 0.0 <= elapsed <= float(self.post_connect_retry_window_s) + 1e-6
 
     def mark_job_running(self, session_name: str, running: bool = True) -> None:
@@ -1132,13 +1138,16 @@ class ColabTransport:
         for attempt in range(1, max_attempts + 1):
             if op in ("sessions", "upload", "download", "ls", "exec"):
                 self._run_before_cli_hook(op, eff_timeout)
+            attempt_started_mono = float(self.monotonic_fn())
             try:
                 proc = self._cli(cli_args, timeout=eff_timeout)
             except (subprocess.TimeoutExpired, TimeoutError):
                 if (
                     session_name
                     and attempt < max_attempts
-                    and self.is_within_post_connect_window(session_name)
+                    and self.is_within_post_connect_window(
+                        session_name, at_mono=attempt_started_mono
+                    )
                 ):
                     if float(self.post_connect_retry_delay_s) > 0.0:
                         self.sleep_fn(float(self.post_connect_retry_delay_s))
@@ -1165,7 +1174,9 @@ class ColabTransport:
                 session_name
                 and abuse_sig is None
                 and attempt < max_attempts
-                and self.is_within_post_connect_window(session_name)
+                and self.is_within_post_connect_window(
+                    session_name, at_mono=attempt_started_mono
+                )
                 and _is_transient_connect_or_timeout_error(raw_err)
             ):
                 if float(self.post_connect_retry_delay_s) > 0.0:
@@ -1586,7 +1597,10 @@ class ColabTransport:
         )
 
     def _send_upload_keepalive(self, session_name: str, ping_script: Path) -> bool:
-        """Best-effort Jupyter kernel ping during long chunked uploads to prevent idle disconnects."""
+        """Best-effort Jupyter kernel ping during long chunked uploads to prevent idle disconnects.
+
+        Never swallows 403/abuse signals (Card #1040 CR r2 SA Ruling #1).
+        """
         ping_script.write_text('print("r33_upload_keepalive_ok", flush=True)\n', encoding="utf-8")
         try:
             rc, timed_out, _out, _err = self.exec_script(
@@ -1594,8 +1608,26 @@ class ColabTransport:
                 ping_script,
                 timeout=min(float(self.upload_keepalive_timeout_s), float(self.cli_timeout_s)),
             )
+            if not timed_out and rc != 0:
+                abuse_sig = detect_raw_cli_abuse_signal(f"{_err}\n{_out}")
+                if abuse_sig is not None:
+                    detail = self.redact(_err or _out)[-300:]
+                    raise TransportError(
+                        f"colab_upload_keepalive_abuse:rc={rc}:{detail}",
+                        abuse_signal=abuse_sig,
+                    )
             return (not timed_out) and rc == 0
-        except Exception:
+        except TransportError as exc:
+            if extract_abuse_signal(exc) is not None:
+                raise
+            return False
+        except Exception as exc:
+            abuse_sig = extract_abuse_signal(exc)
+            if abuse_sig is not None:
+                raise TransportError(
+                    self.redact(f"colab_upload_keepalive_abuse:{type(exc).__name__}:{exc}"),
+                    abuse_signal=abuse_sig,
+                ) from exc
             return False
 
     def upload_chunked(
@@ -1740,6 +1772,7 @@ class ColabTransport:
         out = ""
         err = ""
         for attempt in range(1, max_attempts + 1):
+            attempt_started_mono = float(self.monotonic_fn())
             rc, timed_out, out, err = _run_once()
             if not timed_out and rc == 0:
                 return rc, timed_out, out, err
@@ -1764,7 +1797,9 @@ class ColabTransport:
             if (
                 retry_within_post_connect_window
                 and attempt < max_attempts
-                and self.is_within_post_connect_window(session_name)
+                and self.is_within_post_connect_window(
+                    session_name, at_mono=attempt_started_mono
+                )
                 and (timed_out or _is_transient_connect_or_timeout_error(combined))
             ):
                 if float(self.post_connect_retry_delay_s) > 0.0:

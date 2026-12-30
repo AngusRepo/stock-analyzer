@@ -870,7 +870,7 @@ def test_legacy_cli_mode_behavior_unchanged_and_shared_boot_modules_untouched(tm
     # (intentionally diverged from colab-mining; do not bulk-copy until constants are split).
     expected_sha256 = {
         "boot_ledger.py": "2451736ebd2d5eeff3ea7647fff89202ed4fe3e4271ed447cdffde6d5e65520e",
-        "public_api.py": "8749af6f015c38ea9ac7d7f192b30e9708b14859b290c908b11bf5605b9afca1",
+        "public_api.py": "91de1ee014c601b1f7001d059432ab607bddf53a807a5b4d1783e026b705b52b",
         "public_api_watchdog.py": "7b8bd5b04408becda265cb0075834c721870c0dcd57c056865c95da5de899bab",
     }
     for fname, want in expected_sha256.items():

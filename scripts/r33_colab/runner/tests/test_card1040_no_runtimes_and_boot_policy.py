@@ -17,10 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 import types
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -1563,3 +1564,872 @@ def test_1040_r2_sa4_shared_file_headers_warn_about_drift_and_single_session_cap
         doc = mod.__doc__ or ""
         assert "整份複製過去會把十年線單台上限從 15 改成 360，同步前須先拆開常數" in doc
         assert "shared byte-for-byte" not in doc.lower()
+
+
+# ---------------------------------------------------------------------------
+# CR r2 + SA Rulings #1-#4 + Suggestions #1-#3 Behavioral & Mutation-Killing Tests
+# ---------------------------------------------------------------------------
+
+
+_SAMPLE_COLAB_403_ERR = (
+    "requests.exceptions.HTTPError: 403 Client Error: Forbidden for url: "
+    "https://example.invalid/api/kernels"
+)
+
+
+class _Cr2MatrixTransport(FaithfulFakeColabCliTransport):
+    """Realistic `ColabTransport` subclass for CR r2 403-matrix & post-connect retry tests.
+
+    Routes `upload`, `download`, `ls`, `sessions`, `usage` through real `ColabTransport._cli_ok`
+    (so `is_within_post_connect_window`, `attempt_started_mono`, `detect_raw_cli_abuse_signal`, and
+    `BulkUploadDuringActiveJobError` run UNMODIFIED), while letting tests inject deterministic
+    403s, transient `Read timed out` errors, boot/warmup delays, and remote-state checks per step.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.inject_403_step: str | None = None
+        self.step_attempts: dict[str, int] = {}
+        self.venv_setup_poll_statuses: list[dict[str, Any]] = []
+        self.venv_setup_log_content: str | None = None
+        self.venv_setup_launch_count: int = 0
+        self.probe_exec_count: int = 0
+        self.keepalive_exec_count: int = 0
+        self.upload_outcomes: list[tuple[int, str, float]] = []  # (rc, stderr, advance_s)
+        self.upload_pre_delay_s: float = 0.0
+        self._upload_pre_delay_applied: bool = False
+        self.probe_outcomes: list[tuple[int | None, bool, str, str, float]] = []
+        self.unpack_disconnect_once: bool = False
+        self.unpack_disconnect_writes_done_marker: bool = True
+        self.venv_launch_disconnect_once: bool = False
+        self.venv_launch_disconnect_writes_status: bool = True
+        self.launch_disconnect_once: bool = False
+        self.launch_disconnect_writes_lock: bool = True
+        self.in_venv_setup_phase: bool = False
+        self.on_status_poll_hook: Callable[[str], None] | None = None
+
+    def _bump(self, step: str) -> int:
+        self.step_attempts[step] = self.step_attempts.get(step, 0) + 1
+        return self.step_attempts[step]
+
+    def upload_file(self, session_name: str, local_path: Path, remote_path: str) -> None:
+        if self.upload_pre_delay_s > 0.0 and not self._upload_pre_delay_applied:
+            self._upload_pre_delay_applied = True
+            self.clock.advance(self.upload_pre_delay_s)
+        super().upload_file(session_name, local_path, remote_path)
+
+    def _cli(
+        self,
+        cli_args: list[str],
+        *,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        pub_flag, subcmd, rest = self._parse_argv_public_api_and_subcmd(cli_args)
+        if subcmd == "upload":
+            self._bump("upload")
+            if self.inject_403_step == "upload":
+                return subprocess.CompletedProcess(["colab", *cli_args], 1, "", _SAMPLE_COLAB_403_ERR)
+            if self.upload_outcomes:
+                rc, err_msg, adv_s = self.upload_outcomes.pop(0)
+                if adv_s > 0.0:
+                    self.clock.advance(adv_s)
+                if rc != 0:
+                    return subprocess.CompletedProcess(["colab", *cli_args], rc, "", err_msg)
+        elif subcmd == "download":
+            # rest: ["-s", session_name, remote_path, local_path]
+            remote_p = rest[2] if len(rest) >= 4 else ""
+            if remote_p.endswith("/work/setup_venv_status.json"):
+                self._bump("venv_setup_poll")
+                if self.inject_403_step == "venv_setup_poll":
+                    return subprocess.CompletedProcess(["colab", *cli_args], 1, "", _SAMPLE_COLAB_403_ERR)
+                if self.venv_setup_poll_statuses:
+                    doc = self.venv_setup_poll_statuses.pop(0)
+                    self.remote_fs[remote_p] = json.dumps(doc).encode("utf-8")
+                    if doc.get("state") == "running":
+                        self.in_venv_setup_phase = True
+                        self.clock.advance(20.0)
+                    else:
+                        self.in_venv_setup_phase = False
+            elif remote_p.endswith("/work/setup_venv.log"):
+                if self.venv_setup_log_content is not None:
+                    self.remote_fs[remote_p] = self.venv_setup_log_content.encode("utf-8")
+            elif remote_p.endswith("/work/status.json"):
+                self._bump("poll_job_status")
+                if self.on_status_poll_hook is not None and len(rest) >= 2:
+                    self.on_status_poll_hook(rest[1])
+                if self.inject_403_step == "poll_job_status":
+                    return subprocess.CompletedProcess(["colab", *cli_args], 1, "", _SAMPLE_COLAB_403_ERR)
+            elif "/outbox/" in remote_p:
+                self._bump("outbox_download")
+                if self.inject_403_step == "outbox_download":
+                    return subprocess.CompletedProcess(["colab", *cli_args], 1, "", _SAMPLE_COLAB_403_ERR)
+        return super()._cli(cli_args, timeout=timeout)
+
+    def exec_script(
+        self,
+        session_name: str,
+        script_path: Path,
+        *,
+        timeout: float,
+        retry_within_post_connect_window: bool = False,
+    ) -> tuple[int | None, bool, str, str]:
+        name = Path(script_path).name
+
+        if name == "public_api_warmup_nvidia_smi.py":
+            self._bump("warmup")
+            if self.inject_403_step == "warmup":
+                self.warmup_exec_count += 1
+                return 1, False, "", _SAMPLE_COLAB_403_ERR
+            return super().exec_script(
+                session_name,
+                script_path,
+                timeout=timeout,
+                retry_within_post_connect_window=retry_within_post_connect_window,
+            )
+
+        if name == "prepare_vm.py":
+            self._bump("extract")
+            if self.inject_403_step == "extract":
+                self.unpack_exec_count += 1
+                return 1, False, "", _SAMPLE_COLAB_403_ERR
+            if self.unpack_disconnect_once:
+                self.unpack_disconnect_once = False
+                self.unpack_exec_count += 1
+                if self.unpack_disconnect_writes_done_marker:
+                    src = Path(script_path).read_text(encoding="utf-8")
+                    from scripts.r33_colab.runner.tests.test_card702_public_api_boot import _extract_py_assign
+
+                    marker = {
+                        "ok": True,
+                        "code_tar_sha256": _extract_py_assign(src, "CODE_SHA"),
+                        "shim_tar_sha256": _extract_py_assign(src, "SHIM_SHA"),
+                        "inputs_tar_sha256": _extract_py_assign(src, "INPUTS_SHA"),
+                    }
+                    self.remote_fs[f"{self.remote_root}/work/stage_unpack_done.json"] = json.dumps(
+                        marker
+                    ).encode("utf-8")
+                return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+            return super().exec_script(
+                session_name,
+                script_path,
+                timeout=timeout,
+                retry_within_post_connect_window=retry_within_post_connect_window,
+            )
+
+        if name == "setup_venv_launch.py":
+            self._bump("venv_setup_launch")
+            self.venv_setup_launch_count += 1
+            if self.inject_403_step == "venv_setup_launch":
+                return 1, False, "", _SAMPLE_COLAB_403_ERR
+            if self.venv_launch_disconnect_once:
+                self.venv_launch_disconnect_once = False
+                if self.venv_launch_disconnect_writes_status:
+                    self.remote_fs[f"{self.remote_root}/work/setup_venv_status.json"] = json.dumps(
+                        {"state": "completed", "rc": 0, "ok": True, "pid": 9001}
+                    ).encode("utf-8")
+                return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+            if not self.venv_setup_poll_statuses:
+                self.remote_fs[f"{self.remote_root}/work/setup_venv_status.json"] = json.dumps(
+                    {"state": "completed", "rc": 0, "ok": True, "pid": 9001}
+                ).encode("utf-8")
+            else:
+                self.in_venv_setup_phase = True
+            return 0, False, json.dumps({"ok": True, "pid": 9001}) + "\n", ""
+
+        if name == "run_probe.py":
+            # Honor retry_within_post_connect_window identically to real ColabTransport.exec_script!
+            max_attempts = (
+                max(1, int(self.post_connect_max_retries)) if retry_within_post_connect_window else 1
+            )
+            for attempt in range(1, max_attempts + 1):
+                attempt_started_mono = float(self.monotonic_fn())
+                self._bump("env_probe")
+                self.probe_exec_count += 1
+                if self.inject_403_step == "env_probe":
+                    return 1, False, "", _SAMPLE_COLAB_403_ERR
+                if self.probe_outcomes:
+                    rc, timed_out, out, err, adv_s = self.probe_outcomes.pop(0)
+                    if adv_s > 0.0:
+                        self.clock.advance(adv_s)
+                    if not timed_out and rc == 0:
+                        return rc, timed_out, out, err
+                    combined = f"{err}\n{out}"
+                    from scripts.r33_colab.runner.transport import (
+                        _is_transient_connect_or_timeout_error,
+                        detect_raw_cli_abuse_signal,
+                    )
+
+                    if detect_raw_cli_abuse_signal(combined) is not None:
+                        return rc, timed_out, out, err
+                    if (
+                        retry_within_post_connect_window
+                        and attempt < max_attempts
+                        and self.is_within_post_connect_window(session_name, at_mono=attempt_started_mono)
+                        and (timed_out or _is_transient_connect_or_timeout_error(combined))
+                    ):
+                        if float(self.post_connect_retry_delay_s) > 0.0:
+                            self.sleep_fn(float(self.post_connect_retry_delay_s))
+                        continue
+                    return rc, timed_out, out, err
+                return 0, False, json.dumps({"ok": True}) + "\n", ""
+
+        if name.startswith("launch_"):
+            self._bump("detached_launch")
+            if self.inject_403_step == "detached_launch":
+                self.launch_exec_count += 1
+                return 1, False, "", _SAMPLE_COLAB_403_ERR
+            if self.launch_disconnect_once:
+                self.launch_disconnect_once = False
+                self.launch_exec_count += 1
+                if self.launch_disconnect_writes_lock:
+                    run_key = name.removeprefix("launch_").removesuffix(".py")
+                    lock_doc = {"run_key": run_key, "launched_at_epoch": self.clock.epoch()}
+                    self.remote_fs[f"{self.remote_root}/work/launch_lock.json"] = json.dumps(
+                        lock_doc
+                    ).encode("utf-8")
+                return 1, False, "", "requests.exceptions.ReadTimeout: Read timed out."
+            return super().exec_script(
+                session_name,
+                script_path,
+                timeout=timeout,
+                retry_within_post_connect_window=retry_within_post_connect_window,
+            )
+
+        if name == "keepalive.py":
+            step_key = "venv_setup_keepalive" if self.in_venv_setup_phase else "poll_job_keepalive"
+            self._bump(step_key)
+            self.keepalive_exec_count += 1
+            if self.inject_403_step == step_key:
+                return 1, False, "", _SAMPLE_COLAB_403_ERR
+            return 0, False, "r33_keepalive_ok\n", ""
+
+        return super().exec_script(
+            session_name,
+            script_path,
+            timeout=timeout,
+            retry_within_post_connect_window=retry_within_post_connect_window,
+        )
+
+
+def _make_cr2_runner(
+    tmp_path: Path,
+    *,
+    boot_delay_s: float = 0.0,
+    warmup_delay_s: float = 0.0,
+    with_venv_setup: bool = True,
+    with_outbox_artifact: bool = False,
+) -> tuple[
+    FakeClock,
+    FakePublicApiState,
+    RunnerConfig,
+    list[StageItem],
+    AuthGrant,
+    _Cr2MatrixTransport,
+    R33ColabRunner,
+]:
+    from scripts.r33_colab.runner.tests.test_card702_public_api_boot import _make_api_client
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    clock = FakeClock(datetime(2027, 1, 16, 2, 0, 0, tzinfo=timezone.utc))
+    api_state = FakePublicApiState(clock, token_ttl_s=10**7)
+    ledger = tmp_path / "boot_attempts.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg, items, grant, store, shim, sha = _build_fixture(tmp_path, stage="monthly_oof")
+    extra_cfg: dict[str, Any] = {
+        "gpu_type": "L4",
+        "boot_attempts_ledger": ledger,
+        "venv_setup_poll_interval_s": 10.0,
+        "venv_setup_keepalive_interval_s": 10.0,
+        "keepalive_enabled": True,
+        "poll_interval_seconds": 5.0,
+    }
+    if with_venv_setup:
+        extra_cfg["venv_setup_command"] = ("bash", "/content/r33_colab/env/setup_venv.sh")
+    cfg = replace(cfg, **extra_cfg)
+
+    transport = _Cr2MatrixTransport(
+        api_state=api_state,
+        sessions_store_path=store,
+        clock=clock,
+        default_shim_sha256=shim,
+        default_producer_sha=sha,
+    )
+    if warmup_delay_s > 0.0:
+        orig_exec = transport.exec_script
+
+        def _delayed_warmup_exec(
+            session_name: str,
+            script_path: Path,
+            *,
+            timeout: float,
+            retry_within_post_connect_window: bool = False,
+        ) -> tuple[int | None, bool, str, str]:
+            if Path(script_path).name == "public_api_warmup_nvidia_smi.py":
+                clock.advance(warmup_delay_s)
+            return orig_exec(
+                session_name,
+                script_path,
+                timeout=timeout,
+                retry_within_post_connect_window=retry_within_post_connect_window,
+            )
+
+        transport.exec_script = _delayed_warmup_exec  # type: ignore[method-assign]
+
+    if with_outbox_artifact:
+        from scripts.r33_colab.runner.transport import sha256_bytes
+
+        art_bytes = b"oof-artifact-payload-bytes"
+        art_sha = sha256_bytes(art_bytes)
+        art_rel = "universal/models/lgbm_full_fit.pkl"
+        transport.remote_fs[f"{transport.remote_root}/outbox/{art_rel}"] = art_bytes
+        transport.status_poll_sequence = [
+            {
+                "state": "running",
+                "completed_tasks": ["w01"],
+                "outbox_files": [{"path": art_rel, "sha256": art_sha}],
+            },
+            {
+                "state": "completed",
+                "completed_tasks": ["w01"],
+                "outbox_files": [{"path": art_rel, "sha256": art_sha}],
+            },
+        ]
+    else:
+        transport.status_poll_sequence = [
+            {"state": "completed", "completed_tasks": ["w01"], "outbox_files": []},
+        ]
+
+    client = _make_api_client(api_state, clock)
+    if boot_delay_s > 0.0:
+        orig_create = client.create_runtime
+
+        def _delayed_create(*args: Any, **kwargs: Any) -> Any:
+            clock.advance(boot_delay_s)
+            return orig_create(*args, **kwargs)
+
+        client.create_runtime = _delayed_create  # type: ignore[method-assign]
+
+    runner = R33ColabRunner(
+        cfg,
+        transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=client,
+    )
+    return clock, api_state, cfg, items, grant, transport, runner
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "warmup",
+        "upload",
+        "extract",
+        "venv_setup_launch",
+        "venv_setup_poll",
+        "venv_setup_keepalive",
+        "env_probe",
+        "detached_launch",
+        "poll_job_status",
+        "poll_job_keepalive",
+        "outbox_download",
+    ],
+)
+def test_1040_r3_sa1_unified_403_gate_matrix_every_colab_step_stops_attempt_1_and_writes_single_global_block(
+    tmp_path: Path,
+    step: str,
+) -> None:
+    """CR r2 Must-Fix 1 + SA Ruling #1: Injecting `403 Client Error: Forbidden for url` into EVERY
+    Colab-contacting step MUST stop on attempt 1, write EXACTLY 1 `global_block`, tear down the VM,
+    and raise `BootAbuseBlockedError`."""
+    clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path / step,
+        with_venv_setup=True,
+        with_outbox_artifact=(step in ("outbox_download", "poll_job_keepalive")),
+    )
+    transport.inject_403_step = step
+    if step == "venv_setup_keepalive":
+        # First status poll returns running (advancing clock past keepalive interval) so keepalive runs next.
+        transport.venv_setup_poll_statuses = [
+            {"state": "running", "pid": 9001, "rc": None, "timed_out": False, "elapsed_s": 5.0},
+            {"state": "completed", "pid": 9001, "rc": 0, "timed_out": False, "elapsed_s": 25.0},
+        ]
+    elif step == "poll_job_keepalive":
+        # Ensure first poll is running (with no pending outbox failures) so poll_keepalive executes.
+        transport.status_poll_sequence = [
+            {"state": "running", "completed_tasks": [], "outbox_files": []},
+            {"state": "completed", "completed_tasks": ["w01"], "outbox_files": []},
+        ]
+
+    with pytest.raises(BootAbuseBlockedError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=items, session_name=f"sv-403-{step}")
+
+    assert exc_info.value.abuse_signal == "http_403_client_error"
+    assert transport.step_attempts.get(step) == 1, f"step={step} attempts={transport.step_attempts}"
+    # Exactly 1 global_block row persisted in shared boot_attempts.jsonl
+    snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
+    assert snap.unresolved_block is not None
+    rows = [
+        json.loads(ln)
+        for ln in cfg.boot_attempts_ledger.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert sum(1 for r in rows if r.get("event") == "global_block") == 1
+    # VM torn down cleanly!
+    assert len(api_state.runtimes) == 0
+
+
+@pytest.mark.parametrize("source", ["error_tail", "setup_venv_log"])
+def test_1040_r3_sa1_pip_403_in_venv_error_tail_or_log_never_writes_global_block(
+    tmp_path: Path,
+    source: str,
+) -> None:
+    """CR r2 Must-Fix 1 Negative Test: `403 Client Error: Forbidden for url` inside pip's
+    `error_tail` or `setup_venv.log` (while `colab` CLI succeeded) MUST raise `PinnedVenvError`
+    and MUST NOT write `global_block`."""
+    from scripts.r33_colab.runner.runner import PinnedVenvError
+
+    clock, api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path / source,
+        with_venv_setup=True,
+    )
+    pip_err = (
+        "ERROR: Could not install requirement torch==2.5.1: "
+        "403 Client Error: Forbidden for url: https://pypi.org/simple/torch/"
+    )
+    if source == "error_tail":
+        transport.venv_setup_poll_statuses = [
+            {"state": "failed", "pid": 9001, "rc": 1, "timed_out": False, "error_tail": pip_err},
+        ]
+    else:
+        transport.venv_setup_poll_statuses = [
+            {"state": "failed", "pid": 9001, "rc": 1, "timed_out": False, "error_tail": ""},
+        ]
+        transport.venv_setup_log_content = f"pip install started...\n{pip_err}\n"
+
+    with pytest.raises(PinnedVenvError):
+        runner.run(auth_grant=grant, stage_items=items, session_name=f"sv-pip403-{source}")
+
+    snap = read_boot_ledger_snapshot(cfg.boot_attempts_ledger, now_utc=clock.now())
+    assert snap.unresolved_block is None
+    rows = [
+        json.loads(ln)
+        for ln in cfg.boot_attempts_ledger.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert sum(1 for r in rows if r.get("event") == "global_block") == 0
+    assert len(api_state.runtimes) == 0
+
+
+def test_1040_r3_sa2_boot_45s_plus_warmup_20s_then_upload_disconnect_retries_and_succeeds(
+    tmp_path: Path,
+) -> None:
+    """CR r2 Must-Fix 2 + SA Ruling #2 + Mutation M1 killer:
+    Through REAL `runner.run()` (NEVER manually calling `mark_session_connected`):
+    Boot takes 45s + warmup takes 20s (total 65s since boot request!) -> first upload fails with
+    `Read timed out` -> retries inside the post-warmup 60s window and SUCCEEDS!"""
+    _clock, api_state, _cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path,
+        boot_delay_s=45.0,
+        warmup_delay_s=20.0,
+        with_venv_setup=False,
+    )
+    transport.upload_outcomes = [
+        (1, "requests.exceptions.ReadTimeout: Read timed out.", 0.0),
+    ]
+    res = runner.run(auth_grant=grant, stage_items=items, session_name="sv-sa2-boot45-warm20")
+    assert res.status == "completed"
+    # At least 4 upload CLI invocations (3 tars + 1 retry of the first tar)
+    assert transport.step_attempts["upload"] >= 4
+    assert len(api_state.runtimes) == 0
+
+
+def test_1040_r3_sa2_upload_starts_15s_after_warmup_times_out_at_60s_retries_and_late_upload_does_not(
+    tmp_path: Path,
+) -> None:
+    """CR r2 Must-Fix 2 + SA Ruling #2:
+    (a) Upload starts 15s after warmup and takes 60s to time out (completes at connected+75s):
+        judged by command start time (`15s <= 60s`) -> RETRIES and SUCCEEDS!
+    (b) Upload starts 65s after warmup (`65s > 60s`) and fails with `Read timed out`:
+        outside 60s window -> NO retry (1 upload attempt), shuts down VM cleanly."""
+    # (a) Starts at connected + 15s, times out after 60s -> eligible -> succeeds!
+    _clock_a, api_state_a, _cfg_a, items_a, grant_a, tr_a, runner_a = _make_cr2_runner(
+        tmp_path / "start15_timeout60",
+        boot_delay_s=5.0,
+        warmup_delay_s=10.0,
+        with_venv_setup=False,
+    )
+    tr_a.upload_pre_delay_s = 15.0
+    tr_a.upload_outcomes = [
+        (1, "requests.exceptions.ReadTimeout: Read timed out.", 60.0),
+    ]
+    res_a = runner_a.run(auth_grant=grant_a, stage_items=items_a, session_name="sv-sa2-15s-60s")
+    assert res_a.status == "completed"
+    assert tr_a.step_attempts["upload"] >= 4
+    assert len(api_state_a.runtimes) == 0
+
+    # (b) Starts at connected + 65s (> 60s) -> MUST NOT retry!
+    from scripts.r33_colab.runner.transport import TransportError
+
+    _clock_b, api_state_b, _cfg_b, items_b, grant_b, tr_b, runner_b = _make_cr2_runner(
+        tmp_path / "start65_no_retry",
+        boot_delay_s=5.0,
+        warmup_delay_s=10.0,
+        with_venv_setup=False,
+    )
+    tr_b.upload_pre_delay_s = 65.0
+    tr_b.upload_outcomes = [
+        (1, "requests.exceptions.ReadTimeout: Read timed out.", 0.0),
+    ]
+    with pytest.raises(TransportError):
+        runner_b.run(auth_grant=grant_b, stage_items=items_b, session_name="sv-sa2-65s-fail")
+    assert tr_b.step_attempts["upload"] == 1
+    assert len(api_state_b.runtimes) == 0
+
+
+def test_1040_r3_sa2_env_probe_extract_venv_and_launch_post_connect_retry_and_idempotency(
+    tmp_path: Path,
+) -> None:
+    """CR r2 Must-Fix 2 + SA Ruling #2 through REAL `runner.run()`:
+    (a) Read-only `env_probe` disconnects once within 60s -> retries directly and succeeds!
+    (b) `launch_job` disconnects once after remote created `launch_lock.json` -> checks remote FIRST,
+        does NOT launch a second copy (`launch_exec_count == 1`)!
+    (c) `launch_job` disconnects once BEFORE remote started -> checks remote FIRST, confirms absent,
+        retries once (`launch_exec_count == 2`) and succeeds!
+    (d) `extract` (`prepare_vm.py`) & `venv_setup_launch` disconnect once after remote started ->
+        check remote FIRST, NEVER execute a second copy (`exec_count == 1`)!"""
+    # (a) Read-only env_probe disconnects once -> retries directly!
+    _c1, _s1, _cfg1, items1, grant1, tr1, r1 = _make_cr2_runner(tmp_path / "probe_retry", with_venv_setup=False)
+    tr1.probe_outcomes = [
+        (1, False, "", "requests.exceptions.ReadTimeout: Read timed out.", 0.0),
+        (0, False, json.dumps({"ok": True}) + "\n", "", 0.0),
+    ]
+    res1 = r1.run(auth_grant=grant1, stage_items=items1, session_name="sv-sa2-probe")
+    assert res1.status == "completed"
+    assert tr1.probe_exec_count == 2
+
+    # (b) launch_job disconnects once AFTER remote started -> ONLY 1 job launched!
+    _c2, _s2, _cfg2, items2, grant2, tr2, r2 = _make_cr2_runner(tmp_path / "launch_idem", with_venv_setup=False)
+    tr2.launch_disconnect_once = True
+    tr2.launch_disconnect_writes_lock = True
+    res2 = r2.run(auth_grant=grant2, stage_items=items2, session_name="sv-sa2-launch-idem")
+    assert res2.status == "completed"
+    assert tr2.launch_exec_count == 1
+
+    # (c) launch_job disconnects once BEFORE remote started -> checks remote, retries once!
+    _c3, _s3, _cfg3, items3, grant3, tr3, r3 = _make_cr2_runner(tmp_path / "launch_retry", with_venv_setup=False)
+    tr3.launch_disconnect_once = True
+    tr3.launch_disconnect_writes_lock = False
+    res3 = r3.run(auth_grant=grant3, stage_items=items3, session_name="sv-sa2-launch-retry")
+    assert res3.status == "completed"
+    assert tr3.launch_exec_count == 2
+
+    # (d) extract + venv_setup_launch disconnect once AFTER remote started -> ONLY 1 execution each!
+    _c4, _s4, _cfg4, items4, grant4, tr4, r4 = _make_cr2_runner(tmp_path / "extract_venv_idem", with_venv_setup=True)
+    tr4.unpack_disconnect_once = True
+    tr4.unpack_disconnect_writes_done_marker = True
+    tr4.venv_launch_disconnect_once = True
+    tr4.venv_launch_disconnect_writes_status = True
+    res4 = r4.run(auth_grant=grant4, stage_items=items4, session_name="sv-sa2-ev-idem")
+    assert res4.status == "completed"
+    assert tr4.unpack_exec_count == 1
+    assert tr4.venv_setup_launch_count == 1
+
+
+def test_1040_r3_sa3_zero_balance_drop_after_10m_records_time_cu_alerts_and_later_drop_reconciles(
+    tmp_path: Path,
+) -> None:
+    """SA Ruling #3 + 建議 1 (Mutation M3 killer) + 建議 2 (Alert notification):
+    (a) 1h A100 run (`time_cu=11.77`), balance `2000 -> 2000` (wall_s > 600s):
+        - From prior 0 CU: records `11.77` (NOT 0!), `balance_stale_zero_drop=True`,
+          `pending_reconciliation=True`, emits `cu_reconciliation_required` alert via `on_alert`!
+        - From previously recorded 50 CU: NEVER zeroes out to 0 (`cumulative_cu == 50.0`),
+          marks pending reconciliation, emits alert (and works cleanly when `on_alert=None`).
+    (b) Follow-up reconciliation when balance updates to `2000 -> 1990` (drop `10.0 < 11.77`,
+        previously recorded `50.0` CU): overwrites cleanly to `10.0` (KILLS CR r2 missed mutation #3!).
+    (c) Short run (`<= 600s`, e.g. 120s and exact 600s boundary) with `2000 -> 2000` still caps to 0.0;
+        `601s` triggers stale-zero-drop rule."""
+    from scripts.r33_colab.runner.ledger import apply_unclosed_gap_balance_cap
+    from scripts.r33_colab.runner.transport import ColabUsageSnapshot
+
+    # Boundary checks on helper
+    short_120 = apply_unclosed_gap_balance_cap(0.3923, last_balance_cu=2000.0, current_balance_cu=2000.0, wall_s=120.0)
+    assert short_120["gap_cu"] == 0.0
+    assert short_120["capped_by_balance_drop"] is True
+    assert short_120["balance_stale_zero_drop"] is False
+
+    boundary_600 = apply_unclosed_gap_balance_cap(1.9617, last_balance_cu=2000.0, current_balance_cu=2000.0, wall_s=600.0)
+    assert boundary_600["gap_cu"] == 0.0
+    assert boundary_600["capped_by_balance_drop"] is True
+    assert boundary_600["balance_stale_zero_drop"] is False
+
+    over_601 = apply_unclosed_gap_balance_cap(1.965, last_balance_cu=2000.0, current_balance_cu=2000.0, wall_s=601.0)
+    assert over_601["gap_cu"] == pytest.approx(1.965, abs=1e-6)
+    assert over_601["capped_by_balance_drop"] is False
+    assert over_601["balance_stale_zero_drop"] is True
+    assert over_601["pending_reconciliation"] is True
+    assert over_601["reconciliation_notice"] and "請人工對帳" in over_601["reconciliation_notice"]
+
+    repo, sha = _make_mini_git_repo(tmp_path)
+
+    # (a1) 1h A100 run, prior 0 CU, balance 2000 -> 2000 => records 11.77 + emits alert!
+    cfg1, _ = _make_config_and_inputs(tmp_path / "stale_zero_0", repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="A100")
+    clk1 = FakeClock(datetime(2027, 1, 16, 0, 0, 0, tzinfo=timezone.utc))
+    started1 = clk1.now().isoformat()
+    clk1.advance(3600.0)
+    alerts1: list[Any] = []
+    tr1 = FakeColabTransport(usage_seq=[ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0)], clock=clk1)
+    r1 = R33ColabRunner(cfg1, tr1, on_alert=alerts1.append, sleep_fn=clk1.sleep, monotonic_fn=clk1.monotonic, now_fn=clk1.now)
+    state1: dict[str, Any] = {"cumulative_cu": 0.0, "monthly_cu": {"2027-01": 0.0}}
+    session_doc1 = {
+        "session_name": "sv-stale-zero-0",
+        "gpu_type": "A100",
+        "started_at_iso": started1,
+        "session_month": "2027-01",
+        "prior_cumulative_cu": 0.0,
+        "prior_month_cu": 0.0,
+        "usage_start": {"remaining_cu": 2000.0, "used_cu": None},
+    }
+    chk1 = r1._reconcile_unclosed_session_cu(
+        state=state1, session_doc=session_doc1, stage_cu_cap=600.0, reason="test_stale_zero_0"
+    )
+    assert chk1.total_effective_cu == pytest.approx(11.77, abs=1e-4)
+    assert state1["cumulative_cu"] == pytest.approx(11.77, abs=1e-4)
+    assert state1["monthly_cu"]["2027-01"] == pytest.approx(11.77, abs=1e-4)
+    assert state1["pending_cu_reconciliation"] is not None
+    assert state1["pending_cu_reconciliation"]["balance_stale_zero_drop"] is True
+    assert any(a.code == "cu_reconciliation_required" and "請人工對帳" in a.message for a in alerts1)
+
+    # (a2) Previously recorded 50 CU + 1h run + balance 2000 -> 2000 => NEVER zeroes out to 0!
+    cfg2, _ = _make_config_and_inputs(tmp_path / "stale_zero_50", repo=repo, producer_sha=sha, stage="monthly_oof", gpu_type="A100")
+    clk2 = FakeClock(datetime(2027, 1, 16, 0, 0, 0, tzinfo=timezone.utc))
+    started2 = clk2.now().isoformat()
+    clk2.advance(3600.0)
+    tr2 = FakeColabTransport(
+        usage_seq=[
+            ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0),
+            ColabUsageSnapshot(remaining_cu=1990.0, active_assignments=0),
+        ],
+        clock=clk2,
+    )
+    # on_alert=None MUST NOT crash!
+    r2 = R33ColabRunner(cfg2, tr2, on_alert=None, sleep_fn=clk2.sleep, monotonic_fn=clk2.monotonic, now_fn=clk2.now)
+    state2: dict[str, Any] = {"cumulative_cu": 50.0, "monthly_cu": {"2027-01": 50.0}}
+    session_doc2 = {
+        "session_name": "sv-stale-zero-50",
+        "gpu_type": "A100",
+        "started_at_iso": started2,
+        "session_month": "2027-01",
+        "prior_cumulative_cu": 0.0,
+        "prior_month_cu": 0.0,
+        "usage_start": {"remaining_cu": 2000.0, "used_cu": None},
+    }
+    chk2a = r2._reconcile_unclosed_session_cu(
+        state=state2, session_doc=session_doc2, stage_cu_cap=600.0, reason="test_stale_zero_50"
+    )
+    assert state2["cumulative_cu"] == pytest.approx(50.0, abs=1e-4)  # NOT zeroed out!
+    assert chk2a.total_effective_cu == pytest.approx(50.0, abs=1e-4)
+    assert state2["pending_cu_reconciliation"] is not None
+    assert any(a.code == "cu_reconciliation_required" for a in r2.alerts)
+
+    # (b) Later balance updates to 2000 -> 1990 (drop 10 CU, previously recorded 50 CU) => MUST be 10.0!
+    # KILLS CR r2 missed mutation #3 (keeping previously recorded larger CU 50.0 when balance dropped 10.0).
+    chk2b = r2._reconcile_unclosed_session_cu(
+        state=state2, session_doc=session_doc2, stage_cu_cap=600.0, reason="test_followup_drop_10"
+    )
+    assert chk2b.total_effective_cu == pytest.approx(10.0, abs=1e-4)
+    assert state2["cumulative_cu"] == pytest.approx(10.0, abs=1e-4)
+    assert state2["monthly_cu"]["2027-01"] == pytest.approx(10.0, abs=1e-4)
+    assert state2["pending_cu_reconciliation"] is None
+
+
+def test_1040_r3_sa4_mutation_m2_bulk_upload_blocked_during_active_job_in_run_and_reconnect(
+    tmp_path: Path,
+) -> None:
+    """SA Ruling #4 / 建議 1 (Mutation M2 killer):
+    Proves that `runner.run()` AND `runner.reconnect()` both mark the job running in formal code
+    so attempting bulk upload (`upload_file` / `upload_chunked`) during active `_poll_loop` raises
+    `BulkUploadDuringActiveJobError`. Removing ANY `mark_job_running` call in `runner.py` MUST fail!"""
+    from scripts.r33_colab.runner.transport import BulkUploadDuringActiveJobError
+
+    # Path 1: Formal `runner.run()`
+    _clock, _api_state, cfg, items, grant, transport, runner = _make_cr2_runner(
+        tmp_path / "m2_run",
+        with_venv_setup=False,
+    )
+    dummy_payload = tmp_path / "bulk_probe.tar"
+    dummy_payload.write_bytes(b"bulk-upload-probe")
+    observed_run = {"checked": False, "is_running": False, "blocked_file": False, "blocked_chunked": False}
+
+    def _check_during_run_poll(sess_name: str) -> None:
+        if observed_run["checked"]:
+            return
+        observed_run["checked"] = True
+        observed_run["is_running"] = transport.is_job_running(sess_name)
+        try:
+            transport.upload_file(sess_name, dummy_payload, "/content/illegal_mid_run.tar")
+        except BulkUploadDuringActiveJobError:
+            observed_run["blocked_file"] = True
+        try:
+            transport.upload_chunked(sess_name, dummy_payload, "/content", tmp_path / "m2_chunks_run")
+        except BulkUploadDuringActiveJobError:
+            observed_run["blocked_chunked"] = True
+
+    transport.on_status_poll_hook = _check_during_run_poll
+    res = runner.run(auth_grant=grant, stage_items=items, session_name="sv-m2-run")
+    assert res.status == "completed"
+    assert observed_run == {
+        "checked": True,
+        "is_running": True,
+        "blocked_file": True,
+        "blocked_chunked": True,
+    }
+    # After session closes, session state is cleared
+    assert transport.is_job_running("sv-m2-run") is False
+
+    # Path 2: Formal `runner.reconnect()`
+    repo, sha = _make_mini_git_repo(tmp_path / "m2_reconnect_repo")
+    cfg_r, _ = _make_config_and_inputs(
+        tmp_path / "m2_reconnect",
+        repo=repo,
+        producer_sha=sha,
+        stage="monthly_oof",
+        gpu_type="A100",
+    )
+    clk_r = FakeClock(datetime(2027, 1, 16, 4, 0, 0, tzinfo=timezone.utc))
+    from scripts.r33_colab.runner.ledger import ImmutableRunRecord, write_or_verify_run_json
+    from scripts.r33_colab.runner.runner import build_frozen_shim_tar, build_producer_code_tar
+
+    code_tar = build_producer_code_tar(repo, sha, cfg_r.stage_dir / "code.tar")
+    shim_src = cfg_r.shim_source_root or Path(__file__).resolve().parents[1]
+    shim_tar = build_frozen_shim_tar(
+        shim_src,
+        cfg_r.stage_dir / "shim.tar",
+        expected_shim_sha256=cfg_r.shim_sha256,
+        expected_env_sha256=cfg_r.env_sha256,
+    )
+    rec = ImmutableRunRecord(
+        run_key=cfg_r.run_key,
+        cohort_id=cfg_r.cohort_id,
+        run_mode=cfg_r.run_mode,
+        stage=cfg_r.stage,
+        gpu_type=cfg_r.gpu_type,
+        producer_source_sha=sha,
+        request_sha256=cfg_r.request_sha256,
+        lock_sha256=cfg_r.lock_sha256,
+        code_tar_sha256=code_tar.tar_sha256,
+        shim_sha256=shim_tar.shim_tree_sha256,
+        env_tree_sha256=shim_tar.env_tree_sha256,
+        shim_tar_sha256=shim_tar.tar_sha256,
+        image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+        stage_cu_cap=cfg_r.stage_cu_cap,
+        max_vm_wall_s=cfg_r.max_vm_wall_s,
+        idle_alert_seconds=cfg_r.idle_alert_seconds,
+        created_at=clk_r.now().isoformat(),
+    )
+    write_or_verify_run_json(cfg_r.run_dir, rec)
+    state_path = cfg_r.run_dir / "session_state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "cumulative_cu": 0.0,
+                "monthly_cu": {"2027-01": 0.0},
+                "active_session": {
+                    "session_name": "sv-m2-reconnect",
+                    "gpu_type": "A100",
+                    "remote_status_path": f"{cfg_r.remote_root}/work/status.json",
+                    "remote_outbox_dir": f"{cfg_r.remote_root}/outbox",
+                    "remote_receipt_path": f"{cfg_r.remote_root}/work/execution_receipt.json",
+                    "authorized_at": clk_r.now().isoformat(),
+                    "started_at_iso": clk_r.now().isoformat(),
+                    "session_month": "2027-01",
+                    "prior_cumulative_cu": 0.0,
+                    "prior_month_cu": 0.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    observed_rec = {"checked": False, "is_running": False, "blocked_file": False, "blocked_chunked": False}
+
+    class _ReconnectUploadCheckTransport(FakeColabTransport):
+        def download_file(self, session_name: str, remote_path: str, local_path: Path) -> Path:
+            if remote_path.endswith("/work/status.json") and not observed_rec["checked"]:
+                observed_rec["checked"] = True
+                observed_rec["is_running"] = self.is_job_running(session_name)
+                try:
+                    self.upload_file(session_name, dummy_payload, "/content/illegal_reconnect.tar")
+                except BulkUploadDuringActiveJobError:
+                    observed_rec["blocked_file"] = True
+                try:
+                    self.upload_chunked(session_name, dummy_payload, "/content", tmp_path / "m2_chunks_rec")
+                except BulkUploadDuringActiveJobError:
+                    observed_rec["blocked_chunked"] = True
+            return super().download_file(session_name, remote_path, local_path)
+
+    tr_r = _ReconnectUploadCheckTransport(
+        status_seq=[{"state": "completed", "completed_tasks": ["w01"], "outbox_files": []}],
+        execution_receipt={
+            "shim_tree_sha256": shim_tar.shim_tree_sha256,
+            "producer_source_sha": sha,
+            "env_tree_sha256": shim_tar.env_tree_sha256,
+        },
+        default_shim_sha256=shim_tar.shim_tree_sha256,
+        default_producer_sha=sha,
+        clock=clk_r,
+    )
+    tr_r.active_sessions = ["sv-m2-reconnect"]
+    runner_r = R33ColabRunner(
+        cfg_r, tr_r, sleep_fn=clk_r.sleep, monotonic_fn=clk_r.monotonic, now_fn=clk_r.now
+    )
+    res_r = runner_r.reconnect(
+        code_tar_sha256=code_tar.tar_sha256,
+        image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+        env_tree_sha256=shim_tar.env_tree_sha256,
+        shim_tar_sha256=shim_tar.tar_sha256,
+    )
+    assert res_r.status == "completed"
+    assert observed_rec == {
+        "checked": True,
+        "is_running": True,
+        "blocked_file": True,
+        "blocked_chunked": True,
+    }
+    assert tr_r.is_job_running("sv-m2-reconnect") is False
+
+
+def test_1040_r3_suggestion3_unclosed_html_script_style_comment_falls_back_preserving_suspended() -> None:
+    """建議 3: Unclosed `<script>`, `<style>`, or `<!--` comment at EOF MUST fall back to inspecting
+    raw unescaped text so keywords like `suspended` are NEVER dropped (still zero tag regex!)."""
+    from scripts.r33_colab.runner import public_api as pub_mod
+    from scripts.r33_colab.runner.boot_ledger import classify_public_api_429, detect_boot_abuse_signal
+
+    assert not hasattr(pub_mod, "_HTML_STYLE_SCRIPT_RE")
+
+    # (1) Unclosed <script> -> preserves `suspended` and triggers HTTP 429 block classification!
+    vis_script = pub_mod._extract_visible_text_from_non_json_body("<html><script>foo suspended")
+    assert "suspended" in vis_script.lower()
+    assert classify_public_api_429(f"HTTP 429: {vis_script}") == "block"
+
+    # (2) Unclosed <style> -> preserves `account suspended` and triggers abuse detection!
+    vis_style = pub_mod._extract_visible_text_from_non_json_body(
+        "<html><head><style>.a{color:red}</head><body>account suspended</body></html>"
+    )
+    assert "account suspended" in vis_style.lower()
+    assert detect_boot_abuse_signal(vis_style) is not None
+
+    # (3) Unclosed <!-- comment -> preserves `suspected abusive activity`!
+    vis_comment = pub_mod._extract_visible_text_from_non_json_body(
+        "<html><body><!-- oops suspected abusive activity"
+    )
+    assert "suspected abusive activity" in vis_comment.lower()
+    assert detect_boot_abuse_signal(vis_comment) is not None
+
+    # (4) Properly closed <script>/<style>/<!-- --> STILL strips hidden content!
+    vis_closed = pub_mod._extract_visible_text_from_non_json_body(
+        "<html><style>/* suspended */</style><script>var s='suspended';</script>"
+        "<!-- suspended --><p>temporarily unavailable</p></html>"
+    )
+    assert "suspended" not in vis_closed.lower()
+    assert vis_closed == "temporarily unavailable"

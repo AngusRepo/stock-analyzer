@@ -770,14 +770,34 @@ def load_all_catalogs(
         spec.loader.exec_module(mod)
         loaded_names.append(cat_path.name)
 
+        def _record_verified_fragment(item: Any) -> None:
+            is_frag = bool(item.get("is_fragment", False) if isinstance(item, dict) else getattr(item, "is_fragment", False))
+            if not is_frag:
+                return
+            d1_s = item.get("d1_sql") if isinstance(item, dict) else getattr(item, "d1_sql", None)
+            pg_s = item.get("pg_sql") if isinstance(item, dict) else getattr(item, "pg_sql", None)
+            inv_k = _extract_inventory_key(item)
+            if inv_k and isinstance(d1_s, str) and d1_s.strip() and isinstance(pg_s, str) and pg_s.strip():
+                sym = (
+                    (item.get("symbol") or item.get("pg_symbol") or item.get("export_const") or "")
+                    if isinstance(item, dict)
+                    else (getattr(item, "symbol", None) or getattr(item, "pg_symbol", None) or getattr(item, "export_const", None) or "")
+                )
+                exempt_keys.setdefault(
+                    inv_k,
+                    f"sql_predicate_fragment_covered_in_parent_statements:{cat_path.name}:{sym}",
+                )
+
         def _ingest_collection(res: Any) -> None:
             if isinstance(res, dict):
                 for dk, val in res.items():
+                    _record_verified_fragment(val)
                     coerced = _coerce_pair(val, str(dk), cat_path.name)
                     if coerced is not None:
                         pairs.append(coerced)
             elif isinstance(res, (list, tuple)):
                 for idx, val in enumerate(res):
+                    _record_verified_fragment(val)
                     coerced = _coerce_pair(val, f"{cat_path.stem}#{idx}", cat_path.name)
                     if coerced is not None:
                         pairs.append(coerced)
@@ -892,6 +912,26 @@ RUNTIME_SAMPLED_STATEMENTS: dict[str, str] = {
     "paper.native_bootstrap.integer_page_initial": "native_paper_bootstrap.py reads every paper table of the live schema",
     "paper.native_bootstrap.integer_page_cursor": "native_paper_bootstrap.py reads every paper table of the live schema",
     "paper.native_bootstrap.offset_page": "native_paper_bootstrap.py reads every paper table of the live schema",
+    "market:read:acae36d77bdf2022": "entryModelReplay.ts writes startDate/endDate into date('YYYY-MM-DD', ...) SQL text",
+}
+
+# PG-native multi-step query variants tested directly by live PG16 parity harnesses whose monolithic
+# D1 query is already registered 1:1 under its own primary statement key (so they are not D1->PG
+# adapter lookup entries and take PG-specific bind parameters).
+NON_ADAPTER_PG_NATIVE_VARIANTS: frozenset[str] = frozenset({
+    "variant:p7_r33_cohort_dates_pg",
+    "variant:p7_r33_cohort_by_date_pg",
+    # Synthetic PG16 parity test-harness variants (`status = 'keep_anchor'`) that never execute in production;
+    # real `retentionExactRows` queries without synthetic `archiveScan` are registered under their base keys.
+    "multi_domain:read:7e660e637a6eaf9a:archive_scan",
+    "multi_domain:read:72219b82333d7394:archive_scan",
+})
+
+# Catalog entries that wrap an exported CTE fragment in a synthetic parity-test `SELECT` query.
+# The CTE fragment itself is never executed standalone; its real production callers are registered separately.
+CTE_FRAGMENT_HARNESS_STATEMENTS: dict[str, str] = {
+    "learning:read:754dbebd44a504e0": "cte_fragment_covered_in_caller_statements:strategyMetricSnapshots.ts(METRIC_ROWS_BEFORE_CUTOFF_SQL)",
+    "b5_variant:strategyMetricSnapshots:before_publication": "cte_fragment_covered_in_caller_statements:strategyMetricSnapshots.ts(METRIC_ROWS_BEFORE_PUBLICATION_SQL)",
 }
 
 # Reviewed pairs whose PG text spells a D1 constant differently: {statement_id: {token: why}}.
@@ -899,9 +939,89 @@ PG_LITERAL_EXEMPT: dict[str, dict[str, str]] = {
     "market.news_evidence.select": {"72": "'-72 hours' is written as `- 3.0` julian days"},
     "research.trial_ledger.assert_immutable_triggers": {"trigger": "sqlite_master type filter; PG reads pg_trigger"},
     "halted.market_close_sample_core_universe": {"1": "in_current_universe is not in core.stocks; D1 falls through"},
+    "learning:read:4e752ba830e9a10e": {
+        "integer": "SQLite json_type() 'integer'/'real' map to PG jsonb_typeof() 'number'",
+        "real": "SQLite json_type() 'integer'/'real' map to PG jsonb_typeof() 'number'",
+        "text": "SQLite json_type() 'text' maps to PG jsonb_typeof() 'string'",
+    },
+    "extra:learning:read:owner_calibration_metric_rows": {
+        "alpha_bucket": "unused CTE projection pruned in PG; outer SELECT returns identical 8 columns",
+        "date_end": "unused CTE projection pruned in PG; outer SELECT returns identical 8 columns",
+        "date_start": "unused CTE projection pruned in PG; outer SELECT returns identical 8 columns",
+        "evidence_json": "unused CTE projection pruned in PG; outer SELECT returns identical 8 columns",
+        "mature_dates": "unused CTE projection pruned in PG; outer SELECT returns identical 8 columns",
+        "sample_count": "unused CTE projection pruned in PG; outer SELECT returns identical 8 columns",
+        "strategy_status": "unused CTE projection pruned in PG; outer SELECT returns identical 8 columns",
+    },
+    "market.news_buzz.detect_recent": {"day": "SQLite julianday(?, '-1 day') is written as sv_compat.julianday($2) - 1"},
+    "learning.audit_json.cas.strategy_decision_log_ref_v2": {
+        "ord": "SQLite-only mutable rowid rewrite (`SET rowid = ... $.ord`) omitted in PG",
+    },
+    "market.screener_overlay.news_sentiment_2": {
+        "days": "SQLite julianday(?, '-7 days') is written as sv_compat.julianday($3) - 7",
+    },
+    "ops:read:0f9a054eec845a89": {
+        "0": "SQLite `json_valid(...) = 0` is written as PG `NOT COALESCE(sv_compat.json_valid(...), FALSE)`",
+    },
+    "ops:write:cedd9e1888b04ae4": {
+        "Y": "SQLite strftime('%Y-%m-%dT%H:%M:%fZ', ...) maps to PG to_char(..., 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
+        "m": "SQLite strftime format specifier mapped to PG to_char format",
+        "dT": "SQLite strftime format specifier mapped to PG to_char format",
+        "H": "SQLite strftime format specifier mapped to PG to_char format",
+        "M": "SQLite strftime format specifier mapped to PG to_char format",
+        "fZ": "SQLite strftime format specifier mapped to PG to_char format",
+        "seconds": "SQLite '+N seconds' modifier maps to PG make_interval(secs => ...)",
+    },
+    "ops:write:ffa005fad73082e1": {"minutes": "SQLite '+N minutes' modifier maps to PG make_interval(mins => ...)"},
+    "ops:write:176e993de1b7a29a": {"minutes": "SQLite '+N minutes' modifier maps to PG make_interval(mins => ...)"},
+    "paper:read:9cca251c7e7bcbe2": {
+        "true": "SQLite json_type() IN ('true','false') maps to PG jsonb_typeof() = 'boolean'",
+        "false": "SQLite json_type() IN ('true','false') maps to PG jsonb_typeof() = 'boolean'",
+    },
 }
 _SQL_STRING_RE = re.compile(r"'((?:[^']|'')*)'")
 _SQL_NUMBER_RE = re.compile(r"(?<![\w.$?:])\d+(?:\.\d+)?(?![\w.])")
+
+
+def _strip_sql_comments_outside_quotes(sql: str) -> str:
+    """Strip SQL `-- ...` line comments and `/* ... */` block comments outside single/double quotes."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_quote: str | None = None
+    while i < n:
+        ch = sql[i]
+        if in_quote is not None:
+            out.append(ch)
+            if ch == in_quote:
+                if i + 1 < n and sql[i + 1] == in_quote:
+                    out.append(sql[i + 1])
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def pg_missing_literals(pair: RawCatalogPair, canonical_d1: str, canonical_pg: str) -> list[str]:
@@ -912,12 +1032,13 @@ def pg_missing_literals(pair: RawCatalogPair, canonical_d1: str, canonical_pg: s
     """
     if _is_sqlite_system_introspection_pair(pair, canonical_d1, canonical_pg):
         return []
-    words = {w for q in _SQL_STRING_RE.findall(canonical_d1) for w in re.findall(r"\w+", q)}
-    words |= set(_SQL_NUMBER_RE.findall(_SQL_STRING_RE.sub(" ", canonical_d1)))
+    d1_no_comments = canonicalize_d1_sql(_strip_sql_comments_outside_quotes(pair.d1_sql))
+    words = {w for q in _SQL_STRING_RE.findall(d1_no_comments) for w in re.findall(r"\w+", q)}
+    words |= set(_SQL_NUMBER_RE.findall(_SQL_STRING_RE.sub(" ", d1_no_comments)))
     have = set(re.findall(r"\w+", canonical_pg)) | set(re.findall(r"\d+\.\d+", canonical_pg))
     missing = words - have - {"now", "hours"} - set(PG_LITERAL_EXEMPT.get(pair.statement_id, {}))
     pg_limits = set(re.findall(r"\bLIMIT\s+(\d+)\b", canonical_pg, re.IGNORECASE))
-    missing |= {f"LIMIT {n}" for n in re.findall(r"\bLIMIT\s+(\d+)\b", canonical_d1, re.IGNORECASE)} - {
+    missing |= {f"LIMIT {n}" for n in re.findall(r"\bLIMIT\s+(\d+)\b", d1_no_comments, re.IGNORECASE)} - {
         f"LIMIT {n}" for n in pg_limits
     }
     return sorted(missing)
@@ -992,6 +1113,14 @@ def build_registry(
         canonical_pg = canonicalize_d1_sql(pair.pg_sql)
         if not canonical_d1 or not canonical_pg:
             errors.append(f"empty_sql:{pair.catalog_module}:{pair.statement_id}")
+            continue
+
+        if pair.statement_id in NON_ADAPTER_PG_NATIVE_VARIANTS:
+            continue
+
+        if pair.statement_id in CTE_FRAGMENT_HARNESS_STATEMENTS:
+            if pair.inventory_key:
+                exempt_keys.setdefault(pair.inventory_key, CTE_FRAGMENT_HARNESS_STATEMENTS[pair.statement_id])
             continue
 
         if pair.statement_id in RUNTIME_SAMPLED_STATEMENTS:
@@ -1186,6 +1315,61 @@ def build_registry(
                 entry["param_map"] = param_map
             static_by_key[skey] = entry
 
+    # Deduplicate arity-1 static entries that are already covered identically by a compiled dynamic template
+    # (e.g. `::in1`, `::d1`, `::dates1`, `::statuses1`, `::stages1`, 1-row `VALUES` samples).
+    for skey, sentry in list(static_by_key.items()):
+        dom, canonical_d1 = skey
+        pat, arities, slots = normalize_dynamic_d1_sql(canonical_d1)
+        if not slots:
+            continue
+        tpl = template_by_key.get((dom, pat))
+        if tpl is None:
+            continue
+        try:
+            rendered_pg, rendered_expected = render_pg_template(
+                tpl["pg_segments"],
+                arities,
+                sample_arities=tpl["sample_arities"],
+                slot_base_starts=tpl["slot_base_starts"],
+                slot_cols=tpl["slot_cols"],
+                sample_total_d1=tpl["sample_total_d1"],
+            )
+        except ValueError:
+            continue
+        if (
+            _norm_pg_comma_ws(rendered_pg) == _norm_pg_comma_ws(sentry["pg_sql"])
+            and rendered_expected == sentry["expected_params"]
+            and sentry.get("param_map") is None
+            and tpl.get("lock") == sentry.get("lock")
+        ):
+            for sid in sentry.get("statement_ids") or ():
+                if sid not in tpl["statement_ids"]:
+                    tpl["statement_ids"].append(sid)
+            for ik in sentry.get("inventory_keys") or ():
+                if ik not in tpl["inventory_keys"]:
+                    tpl["inventory_keys"].append(ik)
+            for sf in sentry.get("source_files") or ():
+                if sf not in tpl["source_files"]:
+                    tpl["source_files"].append(sf)
+            del static_by_key[skey]
+        elif (
+            all(a == 1 for a in arities)
+            and rendered_expected == sentry["expected_params"]
+            and sentry.get("param_map") is None
+            and tpl.get("lock") == sentry.get("lock")
+            and re.sub(r"\b(?:ASC|DESC)\b", "DIR", _norm_pg_comma_ws(rendered_pg), flags=re.IGNORECASE)
+            == re.sub(r"\b(?:ASC|DESC)\b", "DIR", _norm_pg_comma_ws(sentry["pg_sql"]), flags=re.IGNORECASE)
+        ):
+            # Intentional arity-1 tiebreaker override (e.g. monitoring/chain.ts `dates === 1 ? 'ASC' : 'DESC'`):
+            # keep static entry for arity=1 and narrow dynamic template to `min_arity=2`.
+            tpl["min_arity"] = max(int(tpl.get("min_arity", 1)), 2)
+        else:
+            errors.append(
+                f"conflicting_pg_static_vs_template:{dom}:{sentry['d1_sha8']}:"
+                f"{sentry['statement_ids'][0] if sentry.get('statement_ids') else '?'} vs "
+                f"{tpl['statement_ids'][0] if tpl.get('statement_ids') else '?'}"
+            )
+
     # Compile explicit optional_where template specs
     compiled_opt_where: list[dict[str, Any]] = []
     seen_opt_ids: set[str] = set()
@@ -1303,6 +1487,37 @@ def _extract_ts_strings(text: str) -> list[str]:
                 end = text.find("*/", pos + 2)
                 pos = n if end < 0 else end + 2
                 continue
+            # Skip simple JS regex literals (e.g. `/'/g`, `/[^a-z]/gi`) so quotes inside regexes
+            # do not open bogus string literals and swallow the rest of the TS file.
+            if ch == "/" and pos + 1 < n and text[pos + 1] not in ("/", "*", " ", "\t", "\n"):
+                prev_non_ws = pos - 1
+                while prev_non_ws >= 0 and text[prev_non_ws] in (" ", "\t", "\n", "\r"):
+                    prev_non_ws -= 1
+                if prev_non_ws < 0 or text[prev_non_ws] in ("(", ",", "=", ":", "[", "!", "&", "|", "?", ";", "{", "}"):
+                    rpos = pos + 1
+                    in_class = False
+                    found_end = False
+                    while rpos < n:
+                        rc = text[rpos]
+                        if rc == "\\" and rpos + 1 < n:
+                            rpos += 2
+                            continue
+                        if rc == "\n":
+                            break
+                        if rc == "[":
+                            in_class = True
+                        elif rc == "]":
+                            in_class = False
+                        elif rc == "/" and not in_class:
+                            rpos += 1
+                            while rpos < n and text[rpos].isalpha():
+                                rpos += 1
+                            found_end = True
+                            break
+                        rpos += 1
+                    if found_end:
+                        pos = rpos
+                        continue
             if stop_at_brace:
                 if ch == "{":
                     brace_depth += 1
@@ -1360,6 +1575,13 @@ _PY_WITH_NAME_JSON_RE = re.compile(r"with_name\(\s*['\"]([^'\"]+\.json)['\"]\s*\
 _TS_REL_IMPORT_RE = re.compile(r"""from\s+['"](\.[^'"]+)['"]""")
 _PY_LOCAL_IMPORT_RE = re.compile(r"from\s+(services\.[A-Za-z0-9_.]+)\s+import\b")
 _REPLACE_ALL_RE = re.compile(r"""\.replace(?:All)?\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*,\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\)""")
+_FIDELITY_SQL_START_RE = re.compile(
+    r"^(?:--[^\n]*\s+)*(?:\$?\{[^}]+\}\s+)*(?:SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE|PRAGMA)\b",
+    re.IGNORECASE,
+)
+_STRING_REPLACE_CALL_RE = re.compile(
+    r"""\.replace\(\s*(?:'([^'\\\n]{4,})'|"([^"\\\n]{4,})")\s*,\s*(?:'([^'\\\n]{4,})'|"([^"\\\n]{4,})")(?:\s*,\s*\d+)?\s*,?\s*\)"""
+)
 
 
 def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[str]:
@@ -1387,14 +1609,69 @@ def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[s
     for _fn, raw_sql in extracted:
         _add(raw_sql)
 
-    # Also capture individual TS SQL strings & `DualSqlSpec.d1Sql` cleanly
+    # Also capture individual TS SQL strings, inline same-file & direct-import `const X = ...` SQL constants, & `DualSqlSpec.d1Sql`
     if rel_path.endswith((".ts", ".tsx", ".js", ".mjs")):
-        for s in _extract_ts_strings(text):
-            cs = canonicalize_d1_sql(s)
-            if inv._looks_like_sql(s) or re.match(
-                r"^(?:\$\{[^}]+\}\s+)+(?:SELECT|INSERT|UPDATE|DELETE|WITH)\b", cs, re.IGNORECASE
+        ts_local_consts: dict[str, list[str]] = defaultdict(list)
+        ts_const_sources = [text]
+        for imp_rel in _resolve_direct_local_imports(repo_root, rel_path):
+            imp_full = repo_root / imp_rel
+            if imp_full.is_file():
+                ts_const_sources.append(imp_full.read_text(encoding="utf-8-sig"))
+        for src_txt in ts_const_sources:
+            for cm in re.finditer(
+                r"\b(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:`([^`]*)`|'([^'\\\n]*)'|\"([^\"\\\n]*)\")",
+                src_txt,
             ):
-                _add(s)
+                val = cm.group(2) if cm.group(2) is not None else (cm.group(3) if cm.group(3) is not None else cm.group(4))
+                if val is not None and not inv._is_pg_native_sql(val) and val not in ts_local_consts[cm.group(1)]:
+                    ts_local_consts[cm.group(1)].append(val)
+        # Also resolve simple 1-arg arrow SQL helpers like `const SLICE_COLUMNS = (sym: string) => \`...\``
+        ts_local_helpers: dict[str, str] = {}
+        for hm in re.finditer(
+            r"\b(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\([^)]*\)\s*=>\s*`([^`]*)`",
+            text,
+        ):
+            if not inv._is_pg_native_sql(hm.group(2)):
+                body = hm.group(2)
+                for k, vals in ts_local_consts.items():
+                    if f"${{{k}}}" in body and vals:
+                        body = body.replace(f"${{{k}}}", vals[0])
+                ts_local_helpers[hm.group(1)] = body
+
+        def _expand_ts_consts(raw_s: str) -> list[str]:
+            cands = [raw_s]
+            # Expand helper calls first
+            for hname, hbody in ts_local_helpers.items():
+                if f"${{{hname}(" in raw_s:
+                    cands = [
+                        re.sub(rf"\$\{{\s*{re.escape(hname)}\([^}}]*\)\s*\}}", lambda _m, b=hbody: b, c)
+                        for c in cands
+                    ]
+            # Expand variable references (supporting multiple same-named local consts like `const base` in 2 functions)
+            var_names = [m.group(1) for m in re.finditer(r"\$\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}", cands[0])]
+            for nm in dict.fromkeys(var_names):
+                vals = ts_local_consts.get(nm)
+                if not vals:
+                    continue
+                next_cands: list[str] = []
+                for c in cands:
+                    for v in vals[:4]:
+                        next_cands.append(re.sub(rf"\$\{{\s*{re.escape(nm)}\s*\}}", lambda _m, val=v: val, c))
+                cands = next_cands[:16]
+            return cands
+
+        for s in _extract_ts_strings(text):
+            for cand in _expand_ts_consts(s):
+                cs = canonicalize_d1_sql(cand)
+                if len(cs) >= 12 and not inv._NON_SQL_PROSE_RE.match(cs) and (
+                    inv._looks_like_sql(cand) or _FIDELITY_SQL_START_RE.match(cs)
+                ):
+                    _add(cand)
+        for hbody in ts_local_helpers.values():
+            for cand in _expand_ts_consts(hbody):
+                cs = canonicalize_d1_sql(cand)
+                if len(cs) >= 12 and not inv._NON_SQL_PROSE_RE.match(cs) and _FIDELITY_SQL_START_RE.match(cs):
+                    _add(cand)
         if rel_path.endswith(".ts"):
             try:
                 for spec in inv.pilot_cat.extract_ts_dual_sql_specs(rel_path, "execution", repo_root=repo_root):
@@ -1420,7 +1697,7 @@ def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[s
                                 tok, key = rep_m.group(1), rep_m.group(2)
                                 if tok in val and key in str_vals:
                                     _add(val.replace(tok, str_vals[key]))
-        # Capture Python AST module-level string constants & DualSql(d1_sql=...) expressions
+        # Capture Python AST module-level string constants, f-strings, & DualSql(d1_sql=...) expressions
         try:
             tree = ast.parse(text, filename=rel_path)
             py_env: dict[str, str] = {}
@@ -1446,8 +1723,43 @@ def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[s
                             ev = inv.pilot_cat._eval_py_ast_str(kw.value, py_env)
                             if ev is not None:
                                 _add(ev)
+                elif isinstance(node, ast.JoinedStr):
+                    rendered = "".join(
+                        v.value
+                        if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                        else (
+                            f"{{{v.value.id}}}"
+                            if isinstance(v, ast.FormattedValue) and isinstance(v.value, ast.Name)
+                            else "{EXPR}"
+                        )
+                        for v in node.values
+                    )
+                    cs = canonicalize_d1_sql(rendered)
+                    parts_j = _split_template_markers(cs)
+                    lit_len = sum(len(t.strip()) for is_m, t in parts_j if not is_m)
+                    max_adj_m = 0
+                    cur_adj_m = 0
+                    for is_m, _t in parts_j:
+                        if is_m:
+                            cur_adj_m += 1
+                            max_adj_m = max(max_adj_m, cur_adj_m)
+                        else:
+                            cur_adj_m = 0
+                    if len(cs) >= 12 and lit_len >= 12 and max_adj_m < 3 and _FIDELITY_SQL_START_RE.match(cs):
+                        _add(rendered)
         except SyntaxError:
             pass
+
+    # Apply explicit same-file `.replace('old', 'new')` SQL derivations (e.g. windowed queries)
+    rep_pairs = [
+        (canonicalize_d1_sql(m.group(1) or m.group(2) or ""), canonicalize_d1_sql(m.group(3) or m.group(4) or ""))
+        for m in _STRING_REPLACE_CALL_RE.finditer(text)
+    ]
+    if rep_pairs:
+        for base_norm in list(norms):
+            for old_s, new_s in rep_pairs:
+                if old_s and old_s in base_norm:
+                    _add(base_norm.replace(old_s, new_s, 1))
 
     return norms
 
@@ -1459,8 +1771,15 @@ def _extract_file_production_sql_norms(repo_root: Path, rel_path: str) -> list[s
 _MARKER_IDENT_RE = re.compile(r'"?[A-Za-z_][A-Za-z0-9_.]*"?')
 _MARKER_SCALAR_RE = re.compile(
     r'"?[A-Za-z_][A-Za-z0-9_.]*"?(?:\s*,\s*"?[A-Za-z_][A-Za-z0-9_.]*"?)*'
+    r"|'[^']+'(?:\s*,\s*'[^']+')*"
+    r"|\(\s*\d+(?:\.\d+)?\s*\)(?:\s*,\s*\(\s*\d+(?:\.\d+)?\s*\))*"
     r"|\d+(?:\.\d+)?"
     r"|\d{4}-\d{2}-\d{2}"
+    r"|[A-Za-z0-9_-]{8,}"
+)
+_SINGLE_ROW_INSERT_RE = re.compile(
+    r"^INSERT(?:\s+OR\s+\w+)?\s+INTO\s+\S+\s*\(([^()]+)\)\s*VALUES\s*\(([^()]+)\)",
+    re.IGNORECASE,
 )
 _MARKER_PLACEHOLDERS_RE = re.compile(
     r"\?(?:\s*,\s*\?)*|\(\s*\?(?:\s*,\s*\?)*\s*\)(?:\s*,\s*\(\s*\?(?:\s*,\s*\?)*\s*\))*"
@@ -1538,10 +1857,28 @@ class SourceScalars:
     def tokens_in_source(self, value: str) -> bool:
         if value in self.derived or (self.computed_numbers and value.isdigit()):
             return True
-        return all(
-            re.search(rf"(?<![\w.]){re.escape(tok.strip().strip(chr(34)))}(?!\w)", self.text)
-            for tok in value.split(",")
-        )
+        has_json_quote = "json_quote(" in self.text
+        for raw_tok in value.split(","):
+            tok = raw_tok.strip().strip('"').strip("'").strip("()").strip()
+            if not tok:
+                continue
+            if has_json_quote and tok.isdigit():
+                continue
+            if re.fullmatch(r"__o\d+", tok) and "__o" in self.text:
+                continue
+            # Split compound tokens like `t."col"` or `catboost::challenger`
+            sub_parts = [
+                p.strip('"').strip("'")
+                for seg in tok.split("::")
+                for p in seg.split(".")
+                if p.strip('"').strip("'")
+            ]
+            for part in sub_parts:
+                if len(part) == 1 and part.isalpha():
+                    continue
+                if not re.search(rf"(?<![\w.]){re.escape(part)}(?!\w)", self.text):
+                    return False
+        return True
 
 
 def _marker_texts(literal: str) -> list[str]:
@@ -1681,7 +2018,7 @@ def _template_regex(literal: str, *, greedy: bool = False) -> str:
             chunks[idx][1] = rf"(?:\s+({cap}))?"
         elif prev_space and not next_space:
             chunks[idx - 1][1] = chunks[idx - 1][1][:-1]
-            chunks[idx][1] = rf"\s+(?:({cap})\s*)?"
+            chunks[idx][1] = rf"(?:\s+({cap})\s*|\s+)"
         elif not prev_space and next_space:
             chunks[idx + 1][1] = chunks[idx + 1][1][1:]
             chunks[idx][1] = rf"(?:\s*({cap}))?\s+"
@@ -1690,7 +2027,12 @@ def _template_regex(literal: str, *, greedy: bool = False) -> str:
 
     for is_m, txt in chunks:
         regex_parts.append(txt if is_m else re.escape(txt))
-    return "".join(regex_parts)
+    # Collapse adjacent optional whitespace groups emitted when two markers are separated only by whitespace
+    # (e.g. `?{EXPR} {upper_filter} AND` when both are empty must match a single space, not two).
+    out_rx = "".join(regex_parts)
+    out_rx = out_rx.replace(r"\s+(?:\s*(", r"(?:\s+(")
+    out_rx = re.sub(r"\\s\+\\s\+", r"\\s+", out_rx)
+    return out_rx
 
 
 def _strip_fragment_joiner(rest: str, prev_frag_end: str, joiners: Iterable[str] = ("AND", "OR")) -> list[str]:
@@ -1712,6 +2054,8 @@ def _strip_fragment_joiner(rest: str, prev_frag_end: str, joiners: Iterable[str]
             out.append(s[1:].lstrip(" "))
     elif rest[0] in (",", "+", "|"):
         out.append(rest[1:].lstrip(" "))
+        if rest[0] == "," and len(rest) > 1:
+            out.append(rest)
     elif rest[0] in ("(", ")", "=", ">", "<", ".", "'") or prev_frag_end in ("(", ")", ",", "=", ">", "<", ".", "'", "+"):
         out.append(rest.lstrip(" "))
     return out
@@ -1736,6 +2080,12 @@ def _built_from_fragments(
     todo: list[str] = [start]
     if allow_leading_and and start.upper().startswith("AND ") and len(start) > 4:
         todo.append(start[4:].lstrip(" "))
+    if allow_leading_and and start.upper().endswith(" AND") and len(start) > 4:
+        todo.append(start[:-4].rstrip(" "))
+    if start.upper().startswith("WHERE ") and len(start) > 6:
+        todo.append(start[6:].lstrip(" "))
+    if start.startswith(","):
+        todo.append(start[1:].lstrip(" "))
     seen: set[str] = set()
     budget = 2500
     joiners = ("AND", "OR") if scalars is None else scalars.joiners
@@ -1763,8 +2113,15 @@ def _built_from_fragments(
             if _has_template_marker(frag):
                 frag_parts = _split_template_markers(frag)
                 # Reject degenerate wildcard template fragments (e.g. `{EXPR}{EXPR}`, `{EXPR}:{EXPR}`)
+                # while keeping genuine SQL operator templates like `${key} IS ?` or `t.${identifier(c)}`.
                 non_marker_lit = "".join(t for is_m, t in frag_parts if not is_m).strip()
-                if len(non_marker_lit) < 6 or len(re.findall(r"[A-Za-z0-9=<>?]", non_marker_lit)) < 2:
+                is_sql_op_frag = bool(
+                    re.search(r"\b(?:IS|AS|IN|LIKE|AND|OR|NOT)\b|[=<>?]|json_extract\(", non_marker_lit, re.IGNORECASE)
+                    and len(non_marker_lit) >= 3
+                ) or non_marker_lit == "t."
+                if not is_sql_op_frag and (
+                    len(non_marker_lit) < 6 or len(re.findall(r"[A-Za-z0-9=<>?]", non_marker_lit)) < 2
+                ):
                     continue
                 # Anchor trailing markers to the next token delimiter so `... AS ${c}` consumes `id` before `,`
                 if frag_parts and frag_parts[-1][0]:
@@ -1819,6 +2176,200 @@ def _built_from_fragments(
     return False
 
 
+def _literal_chunks_appear_in_order(template_literal: str, target_canon: str) -> bool:
+    """Fast O(N) pre-filter before running regex matching on multi-marker SQL templates."""
+    hay = target_canon.lower()
+    pos = 0
+    for is_m, txt in _split_template_markers(template_literal):
+        if is_m:
+            continue
+        needle = txt.strip().lower()
+        if len(needle) < 2:
+            continue
+        idx = hay.find(needle, pos)
+        if idx < 0:
+            return False
+        pos = idx + len(needle)
+    return True
+
+
+def _find_lit_at_depth(hay_l: str, needle: str, start: int, target_depth: int, cur_depth: int) -> int:
+    """Find `needle` in `hay_l` starting at `start` at matching paren depth and word boundaries."""
+    need_left_wb = needle[0].isalnum() or needle[0] == "_"
+    need_right_wb = needle[-1].isalnum() or needle[-1] == "_"
+    depth = cur_depth
+    in_q: str | None = None
+    n = len(hay_l)
+    m = len(needle)
+    i = start
+    while i <= n - m:
+        if in_q is None and depth == target_depth and hay_l.startswith(needle, i):
+            left_ok = not need_left_wb or i == 0 or not (hay_l[i - 1].isalnum() or hay_l[i - 1] == "_")
+            right_ok = not need_right_wb or (i + m) >= n or not (hay_l[i + m].isalnum() or hay_l[i + m] == "_")
+            if left_ok and right_ok:
+                return i
+        ch = hay_l[i]
+        if in_q is not None:
+            if ch == in_q:
+                if i + 1 < n and hay_l[i + 1] == in_q:
+                    i += 2
+                    continue
+                in_q = None
+        elif ch in ("'", '"'):
+            in_q = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        i += 1
+    return -1
+
+
+def _paren_delta(s: str) -> int:
+    d = 0
+    in_q: str | None = None
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_q is not None:
+            if ch == in_q:
+                if i + 1 < n and s[i + 1] == in_q:
+                    i += 2
+                    continue
+                in_q = None
+        elif ch in ("'", '"'):
+            in_q = ch
+        elif ch == "(":
+            d += 1
+        elif ch == ")":
+            d -= 1
+        i += 1
+    return d
+
+
+def _linear_template_match(template_literal: str, target_canon: str) -> list[str] | None:
+    """O(N) non-backtracking, paren-depth & word-boundary aware template matcher for high-marker templates."""
+    parts = _split_template_markers(template_literal)
+    hay_l = target_canon.lower()
+    captures: list[str] = []
+    pos = 0
+    depth = 0
+    i = 0
+    n_parts = len(parts)
+    while i < n_parts:
+        is_m, txt = parts[i]
+        if not is_m:
+            needle = txt.strip().lower()
+            if needle:
+                while pos < len(hay_l) and hay_l[pos] == " ":
+                    pos += 1
+                if not hay_l.startswith(needle, pos):
+                    return None
+                depth += _paren_delta(hay_l[pos : pos + len(needle)])
+                pos += len(needle)
+            i += 1
+            continue
+        # Marker: find next non-empty literal chunk (if any)
+        j = i + 1
+        next_lit = ""
+        while j < n_parts:
+            if not parts[j][0] and parts[j][1].strip():
+                next_lit = parts[j][1].strip().lower()
+                break
+            j += 1
+        if not next_lit:
+            captures.append(target_canon[pos:].strip())
+            pos = len(target_canon)
+            i += 1
+            while i < n_parts:
+                if parts[i][0]:
+                    captures.append("")
+                i += 1
+            break
+        idx = _find_lit_at_depth(hay_l, next_lit, pos, depth, depth)
+        if idx < 0:
+            # Fallback for templates where a marker intentionally changes paren balance
+            idx = hay_l.find(next_lit, pos)
+            if idx < 0:
+                return None
+        captures.append(target_canon[pos:idx].strip())
+        depth += _paren_delta(hay_l[pos:idx])
+        pos = idx
+        i += 1
+        while i < j:
+            if parts[i][0]:
+                captures.append("")
+            i += 1
+    if target_canon[pos:].strip():
+        return None
+    return captures
+
+
+_SQL_KEYWORDS_FOR_SOURCE_CHECK: frozenset[str] = frozenset({
+    "select", "from", "where", "and", "or", "as", "is", "not", "null", "case", "when", "then",
+    "else", "end", "in", "like", "coalesce", "length", "cast", "blob", "exists", "by", "order",
+    "group", "having", "asc", "desc", "limit", "offset", "union", "all", "distinct", "join",
+    "left", "right", "inner", "outer", "cross", "on", "set", "values", "into", "update", "delete",
+    "insert", "with", "materialized", "recursive", "over", "partition", "sum", "count", "min",
+    "max", "avg", "json", "json_extract", "json_valid", "json_type", "json_quote", "json_each",
+    "json_set", "json_patch", "datetime", "date", "substr", "abs", "nullif", "real", "text",
+    "integer", "bigint", "true", "false", "between", "indexed", "rowid", "value", "excluded",
+    "current_timestamp", "returning", "conflict", "do", "nothing", "ignore", "replace",
+})
+
+
+def _marker_built_from_source_sql(
+    marker_name: str,
+    marker_val: str,
+    scalars: SourceScalars | None,
+    *,
+    allow_composite: bool = False,
+) -> bool:
+    """Verify a programmatic `.map(...)` / helper SQL marker strictly against `scalars.text`.
+
+    Every non-keyword SQL identifier, quoted string token, and numeric literal (except computed
+    `json_quote` byte-length offsets) MUST appear in the production file or its direct imports,
+    and boolean joiners (`AND`/`OR`) must match `scalars.joiners` when present.
+    """
+    if scalars is None or not marker_val:
+        return False
+    if not allow_composite:
+        # Only allow for genuinely programmatic marker expressions (calls, `.map`, `.join`, property
+        # accesses, or Python `{EXPR}` / helper vars) — never plain scalar constants.
+        if not any(ch in marker_name for ch in ("(", ".", "[", "?", ":")) and marker_name not in (
+            "{EXPR}", "{applied}", "{accepted}", "{predicate}", "{forecast_columns}", "${seek}",
+        ):
+            return False
+    # Check boolean joiners strictly against source
+    if re.search(r"\bOR\b", marker_val) and "OR" not in scalars.joiners and " OR " not in scalars.text:
+        return False
+    if re.search(r"\bAND\b", marker_val) and "AND" not in scalars.joiners and " AND " not in scalars.text:
+        return False
+    # Check every identifier token (splitting compound `__` aliases like `col__is_target`)
+    has_json_quote = "json_quote(" in scalars.text
+    for raw_tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", marker_val):
+        parts = [p for p in raw_tok.split("__") if p] if "__" in raw_tok and not raw_tok.startswith("__") else [raw_tok]
+        for tok in parts:
+            tl = tok.lower()
+            if tl in _SQL_KEYWORDS_FOR_SOURCE_CHECK or len(tok) <= 1:
+                continue
+            if re.fullmatch(r"__o\d+", tok) and "__o" in scalars.text:
+                continue
+            if not re.search(rf"(?<![\w.]){re.escape(tok)}(?!\w)", scalars.text):
+                return False
+    # Check every numeric literal (outside quoted JSON paths)
+    no_quotes = _SQL_STRING_RE.sub(" ", marker_val)
+    for num in _SQL_NUMBER_RE.findall(no_quotes):
+        if has_json_quote and num.isdigit():
+            continue
+        if num in ("0", "1") and ("1=1" in scalars.text or "THEN 1" in scalars.text or "ELSE 0" in scalars.text):
+            continue
+        if not re.search(rf"(?<![\w.]){re.escape(num)}(?!\w)", scalars.text):
+            return False
+    return True
+
+
 def _match_prod_literal(
     prod_norms: list[str],
     fragments: list[str],
@@ -1837,9 +2388,9 @@ def _match_prod_literal(
         else fragments
     )
 
-    def _check_markers(literal: str, markers: list[str | None]) -> str | None:
+    def _check_markers(literal: str, markers: list[str | None], *, is_linear: bool = False) -> str | None:
+        names = _marker_texts(literal)
         if scalars is not None:
-            names = _marker_texts(literal)
             known = [scalars.const_ok(n, (g or "").strip()) for n, g in zip(names, markers)]
             if False in known:
                 return None
@@ -1848,8 +2399,8 @@ def _match_prod_literal(
             g for g in markers if g is not None and g.strip() and _MARKER_PLACEHOLDERS_RE.fullmatch(g.strip())
         ]
         others = [
-            g.strip()
-            for g in markers
+            (nm, g.strip())
+            for nm, g in zip(names, markers)
             if g is not None
             and g.strip()
             and not _MARKER_PLACEHOLDERS_RE.fullmatch(g.strip())
@@ -1857,19 +2408,48 @@ def _match_prod_literal(
                 _MARKER_SCALAR_RE.fullmatch(g.strip()) and (scalars is None or scalars.tokens_in_source(g.strip()))
             )
         ]
-        for text in others:
+        for nm, text in others:
             if not _built_from_fragments(text, fragments, allow_leading_and=True, scalars=scalars):
                 if not extra_fragments or not _built_from_fragments(
                     text, combined_fragments, allow_leading_and=True, scalars=scalars
                 ):
-                    return None
-        return "placeholders" if placeholders else "composed"
+                    if not _marker_built_from_source_sql(nm, text, scalars, allow_composite=is_linear):
+                        return None
+        if placeholders:
+            # A single scalar `?` outside `IN (?)` / `VALUES (...)` (e.g. `< ${scan.upperBound}` where
+            # `upperBound` is `'?'` vs `'min(?, ...)'`) is a single bind parameter, not a dynamic list.
+            if (
+                all(g.strip() == "?" for g in placeholders)
+                and not _IN_Q_RE.search(target_canon)
+                and not _VALUES_Q_RE.search(target_canon)
+            ):
+                return "composed"
+            # A fixed-column single-row `INSERT INTO tbl (c1..cN) VALUES (v1..vN)` whose value count
+            # matches the fixed column list is NOT a variable-arity dynamic query.
+            m_ins = _SINGLE_ROW_INSERT_RE.match(target_canon)
+            if m_ins is not None:
+                n_cols = len([c for c in m_ins.group(1).split(",") if c.strip()])
+                n_vals = len([v for v in m_ins.group(2).split(",") if v.strip()])
+                if n_cols == n_vals and not _IN_Q_RE.search(target_canon):
+                    return "composed"
+            return "placeholders"
+        return "composed"
 
     # Pass 1: exact template match (no appended tail) so trailing markers capture their full value
     for p in prod_norms:
         if not _has_template_marker(p):
             continue
-        for greedy in (False, True):
+        if not _literal_chunks_appear_in_order(p, target_canon):
+            continue
+        n_markers = len(_marker_texts(p))
+        if n_markers > 6:
+            caps = _linear_template_match(p, target_canon)
+            if caps is not None:
+                how = _check_markers(p, caps, is_linear=True)
+                if how is not None:
+                    return how
+            continue
+        for greedy in ((False, True) if n_markers <= 5 else (False,)):
             try:
                 m = re.fullmatch(_template_regex(p, greedy=greedy), target_canon, re.IGNORECASE)
             except re.error:
@@ -1887,6 +2467,8 @@ def _match_prod_literal(
             continue
         if len(p) < 24:
             continue
+        if has_marker and (len(_marker_texts(p)) > 5 or not _literal_chunks_appear_in_order(p, target_canon)):
+            continue
         try:
             m = re.fullmatch(_template_regex(p) + r"((?:\s.*)?)", target_canon, re.IGNORECASE)
         except re.error:
@@ -1895,7 +2477,8 @@ def _match_prod_literal(
             continue
         *markers, tail = m.groups()
         if not _built_from_fragments(tail or "", fragments, scalars=scalars):
-            continue
+            if not extra_fragments or not _built_from_fragments(tail or "", combined_fragments, scalars=scalars):
+                continue
         how = _check_markers(p, list(markers))
         if how is not None:
             return how
@@ -1985,12 +2568,65 @@ def verify_production_fidelity(
             )
         return file_cache[rel_path]
 
+    sibling_caller_cache: dict[str, tuple[list[str], str]] = {}
+
+    def _get_sibling_caller_data(rel_path: str) -> tuple[list[str], str]:
+        if rel_path not in sibling_caller_cache:
+            frags_set: set[str] = set()
+            texts: list[str] = []
+            full = repo_root / rel_path
+            if full.is_file() and rel_path.endswith(".ts"):
+                stem = full.stem
+                for sib in sorted(full.parent.glob("*.ts")):
+                    if sib == full or ".test." in sib.name:
+                        continue
+                    stxt = sib.read_text(encoding="utf-8-sig")
+                    if stem in stxt:
+                        texts.append(stxt)
+                        sib_rel = sib.relative_to(repo_root).as_posix()
+                        frags_set.update(_extract_file_string_fragments(repo_root, sib_rel))
+                # For generic retention row helpers (`retentionExactRows.ts`), column/index names
+                # come from `worker/domain-schemas/*.sql` via `PRAGMA table_info` / retention configs.
+                if stem == "retentionExactRows":
+                    schema_dir = repo_root / "worker" / "domain-schemas"
+                    if schema_dir.is_dir():
+                        for sp in sorted(schema_dir.glob("*.sql")):
+                            texts.append(sp.read_text(encoding="utf-8-sig"))
+            sibling_caller_cache[rel_path] = (sorted(frags_set, key=len, reverse=True), "\n".join(texts))
+        return sibling_caller_cache[rel_path]
+
     def _match(rel_path: str, target_canon: str) -> str | None:
         norms, frags, imp_frags, scalars = _get_file_data(rel_path)
         how = _match_prod_literal(norms, frags, target_canon, extra_fragments=imp_frags, scalars=scalars)
         if how is not None:
             return how
-        return _match_cte_wrapper_sql(repo_root, rel_path, target_canon, norms, frags, imp_frags, scalars)
+        how = _match_cte_wrapper_sql(repo_root, rel_path, target_canon, norms, frags, imp_frags, scalars)
+        if how is not None:
+            return how
+        sib_frags, sib_text = _get_sibling_caller_data(rel_path)
+        if sib_frags or sib_text:
+            sib_scalars = scalars
+            if sib_text:
+                sib_scalars = object.__new__(SourceScalars)
+                sib_scalars.consts = scalars.consts
+                sib_scalars.text = scalars.text + "\n" + sib_text
+                sib_scalars.computed_numbers = scalars.computed_numbers
+                sib_scalars.derived = scalars.derived
+                sib_scalars.joiners = scalars.joiners | {
+                    j for j in ("AND", "OR") if re.search(rf"""['"`]\s*{j}\s*['"`]""", sib_text)
+                }
+            return _match_prod_literal(
+                norms,
+                frags,
+                target_canon,
+                extra_fragments=sorted(set(imp_frags) | set(sib_frags), key=len, reverse=True),
+                scalars=sib_scalars,
+            )
+        return None
+
+    template_patterns_by_dom: set[tuple[str, str]] = {
+        (t["domain"], t["d1_pattern"]) for t in result.template_entries
+    }
 
     for entry in result.static_entries:
         files = entry.get("source_files") or []
@@ -2006,8 +2642,11 @@ def verify_production_fidelity(
             if how is not None:
                 matched_any = True
                 if how == "placeholders":
-                    # Production builds the `?` list at runtime; one sampled arity would miss all the others.
-                    errors.append(f"dynamic_sql_registered_as_static:{entry['domain']}:{entry['d1_sha8']}:{rel}")
+                    # An arity-1 static override paired with a compiled `min_arity>=2` dynamic template
+                    # covers all runtime arities cleanly; flag only standalone static placeholder entries.
+                    pat, _arities, _slots = normalize_dynamic_d1_sql(entry["canonical_d1_sql"])
+                    if (entry["domain"], pat) not in template_patterns_by_dom:
+                        errors.append(f"dynamic_sql_registered_as_static:{entry['domain']}:{entry['d1_sha8']}:{rel}")
                 break
         if not matched_any:
             errors.append(
@@ -2041,6 +2680,76 @@ def verify_production_fidelity(
 # ---------------------------------------------------------------------------
 
 
+# Offline CLI / backfill / audit / build scripts never executed by live Worker/Controller/ML-service runtime
+# (Card #1044 Req #4: documented exemptions only; live production SQL is NEVER added here).
+OFFLINE_TOOL_PREFIXES: tuple[str, ...] = (
+    "tools/",
+    "scripts/",
+    "worker/scripts/",
+    "ml-controller/scripts/",
+    "ml-service/scripts/",
+)
+
+# D1-only migration, shadow-backfill, writer-epoch, legacy-hot-retirement, and D1-pinned monitoring
+# files that intentionally target D1 rather than Cloud SQL PG (pg-gap-1229.md §1(b), Card #1044 Req #4 & #5).
+D1_ONLY_EXEMPT_FILES: dict[str, str] = {
+    "worker/src/lib/dataDomainShadowBackfill.ts": "d1_only_migration_shadow_backfill: D1-to-PG shadow backfill source reader & D1 manifest",
+    "worker/src/lib/dataDomainShadowBackfillDrain.ts": "d1_only_migration_shadow_backfill: D1-to-PG shadow backfill drain coordinator",
+    "worker/src/lib/dataDomainControlTableParity.ts": "d1_only_migration_control_parity: D1-side control-table parity checker",
+    "worker/src/lib/dataDomainShadowManifest.ts": "d1_only_migration_shadow_manifest: D1-side shadow manifest metadata",
+    "worker/src/lib/dataDomainControlRevision.ts": "d1_only_migration_control_revision: D1 SQLite control-table revision trigger installer",
+    "worker/src/lib/dataDomainWriterEpoch.ts": "d1_only_migration_writer_epoch: D1 SQLite writer-epoch trigger & quiescence control",
+    "worker/src/lib/legacyHotDataRetirement.ts": "d1_only_legacy_hot_retirement: Post-cutover legacy D1 hot data retirement cleanup",
+    "worker/src/monitoring/pgMirror.ts": "d1_pinned_monitoring_pg_mirror_outbox: Permanently pinned to OPS D1 outbox via monitoringPgMirrorOutboxDb() (Card #1044 Req #5)",
+}
+
+
+# Explicit affected-domain overrides for `system_meta` statements whose file has no other concrete
+# domain table references (or whose introspection targets a narrower domain than the file's other queries).
+# Any `system_meta` / `multi_domain` statement not resolved here or via `stmt["domains"]` / same-file
+# concrete domains fails closed to ALL `VALID_DOMAINS`.
+SYSTEM_META_FILE_DOMAINS: dict[str, tuple[str, ...]] = {
+    "ml-controller/services/native_paper_sandbox.py": ("paper",),
+    "ml-controller/services/paired_nav_schema.py": ("learning",),
+    "ml-controller/services/retention_history_keys.py": (
+        "execution",
+        "learning",
+        "market",
+        "ops",
+        "paper",
+        "research",
+    ),
+    "worker/src/lib/opsRunbook.ts": ("ops",),
+    "worker/src/lib/pendingBuyStore.ts": ("paper",),
+    "worker/src/lib/storageReadiness.ts": VALID_DOMAINS,
+}
+
+
+def _resolve_affected_domains(
+    stmt: Mapping[str, Any],
+    file_domains: Mapping[str, set[str]],
+) -> tuple[str, ...]:
+    """Return every concrete domain (`VALID_DOMAINS`) affected by an inventory statement.
+
+    For `multi_domain` and `system_meta` statements, uses `stmt["domains"]` when present, then
+    `SYSTEM_META_FILE_DOMAINS`, then concrete domains observed in the same file, failing closed
+    to all `VALID_DOMAINS` if none can be narrowed.
+    """
+    dom = str(stmt.get("domain") or "unclassified")
+    if dom in VALID_DOMAIN_SET:
+        return (dom,)
+    explicit = sorted({str(d) for d in (stmt.get("domains") or ()) if str(d) in VALID_DOMAIN_SET})
+    if explicit:
+        return tuple(explicit)
+    rel = str(stmt.get("file") or "")
+    if rel in SYSTEM_META_FILE_DOMAINS:
+        return SYSTEM_META_FILE_DOMAINS[rel]
+    inferred = sorted(d for d in file_domains.get(rel, ()) if d in VALID_DOMAIN_SET)
+    if inferred:
+        return tuple(inferred)
+    return VALID_DOMAINS
+
+
 def compute_inventory_accounting(
     repo_root: Path,
     result: RegistryBuildResult,
@@ -2054,6 +2763,16 @@ def compute_inventory_accounting(
     inv_file = inventory_path or (repo_root / "scripts" / "cloudsql" / "all_sql_inventory.json")
     inventory = json.loads(inv_file.read_text(encoding="utf-8-sig"))
     statements: list[dict[str, Any]] = list(inventory.get("statements") or [])
+
+    file_domains: dict[str, set[str]] = defaultdict(set)
+    for stmt in statements:
+        rel = str(stmt.get("file") or "")
+        dom = str(stmt.get("domain") or "")
+        if dom in VALID_DOMAIN_SET:
+            file_domains[rel].add(dom)
+        for d in stmt.get("domains") or ():
+            if str(d) in VALID_DOMAIN_SET:
+                file_domains[rel].add(str(d))
 
     # Build fast lookup maps from registry entries
     registered_inv_keys: set[str] = set()
@@ -2131,7 +2850,10 @@ def compute_inventory_accounting(
                 "registered": 0,
                 "exempt": 0,
                 "missing": 0,
+                "shared_missing": 0,
+                "effective_missing": 0,
                 "missing_statements": [],
+                "shared_missing_statements": [],
                 "exempt_statements": [],
             },
         )
@@ -2159,6 +2881,10 @@ def compute_inventory_accounting(
             exempt_reason = result.exempt_keys[skey]
         elif pg_status == "offline_tool_exempt":
             exempt_reason = str(stmt.get("lock_rationale") or "offline_tool_exempt")
+        elif rel in D1_ONLY_EXEMPT_FILES:
+            exempt_reason = D1_ONLY_EXEMPT_FILES[rel]
+        elif rel.startswith(OFFLINE_TOOL_PREFIXES):
+            exempt_reason = f"offline_tool_script_exempt:{rel.split('/', 1)[0]}"
 
         if exempt_reason:
             bucket["exempt"] += 1
@@ -2173,19 +2899,42 @@ def compute_inventory_accounting(
             total_exempt += 1
             continue
 
+        affected_domains = _resolve_affected_domains(stmt, file_domains)
+        missing_rec = {
+            "statement_key": skey,
+            "source_domain": dom,
+            "affected_domains": list(affected_domains),
+            "file": rel,
+            "function": stmt.get("function"),
+            "direction": stmt.get("direction"),
+            "dynamic": bool(stmt.get("dynamic")),
+        }
         bucket["missing"] += 1
-        bucket["missing_statements"].append(
-            {
-                "statement_key": skey,
-                "file": rel,
-                "function": stmt.get("function"),
-                "direction": stmt.get("direction"),
-                "dynamic": bool(stmt.get("dynamic")),
-            }
-        )
+        bucket["missing_statements"].append(missing_rec)
+        if dom in ("multi_domain", "system_meta"):
+            for target_dom in affected_domains:
+                target_bucket = by_domain.setdefault(
+                    target_dom,
+                    {
+                        "total": 0,
+                        "registered": 0,
+                        "exempt": 0,
+                        "missing": 0,
+                        "shared_missing": 0,
+                        "effective_missing": 0,
+                        "missing_statements": [],
+                        "shared_missing_statements": [],
+                        "exempt_statements": [],
+                    },
+                )
+                target_bucket["shared_missing"] += 1
+                target_bucket["shared_missing_statements"].append(missing_rec)
         total_missing += 1
         if pg_status == "migrated_verified":
             migrated_regressions.append(f"migrated_statement_missing_from_registry:{skey}:{rel}")
+
+    for dom_bucket in by_domain.values():
+        dom_bucket["effective_missing"] = dom_bucket["missing"] + dom_bucket["shared_missing"]
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -3091,7 +3840,8 @@ def check_generated_freshness(
 
 
 def cutover_gate_errors(accounting: Mapping[str, Any], domains: Iterable[str]) -> list[str]:
-    """A domain can be switched only with 0 missing statements and 0 statements the adapter cannot serve."""
+    """A domain can be switched only with 0 direct missing, 0 shared (`multi_domain`/`system_meta`)
+    missing statements that affect the domain, and 0 statements the adapter cannot serve."""
     errors: list[str] = []
     for dom in domains:
         d = dom.strip()
@@ -3100,9 +3850,17 @@ def cutover_gate_errors(accounting: Mapping[str, Any], domains: Iterable[str]) -
         dom_info = accounting["by_domain"].get(d)
         if dom_info is None:
             errors.append(f"cutover_gate_unknown_domain:{d}")
-        elif dom_info["missing"] > 0:
-            sample_keys = ",".join(s["statement_key"] for s in dom_info["missing_statements"][:5])
-            errors.append(f"cutover_gate_missing_nonzero:{d}:missing={dom_info['missing']}:sample={sample_keys}")
+        else:
+            if dom_info["missing"] > 0:
+                sample_keys = ",".join(s["statement_key"] for s in dom_info["missing_statements"][:5])
+                errors.append(f"cutover_gate_missing_nonzero:{d}:missing={dom_info['missing']}:sample={sample_keys}")
+            if dom_info.get("shared_missing", 0) > 0:
+                sample_shared = ",".join(
+                    s["statement_key"] for s in dom_info.get("shared_missing_statements", [])[:5]
+                )
+                errors.append(
+                    f"cutover_gate_shared_missing_nonzero:{d}:missing={dom_info['shared_missing']}:sample={sample_shared}"
+                )
         errors.extend(
             f"cutover_gate_adapter_unservable:{d}:{u['statement_id']}:{u['file']}"
             for u in accounting["unservable"]
@@ -3165,6 +3923,8 @@ def run_bidirectional_check(
                     "registered": v["registered"],
                     "exempt": v["exempt"],
                     "missing": v["missing"],
+                    "shared_missing": v.get("shared_missing", 0),
+                    "effective_missing": v.get("effective_missing", v["missing"]),
                 }
                 for k, v in accounting["by_domain"].items()
             },

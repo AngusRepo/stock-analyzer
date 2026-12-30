@@ -715,6 +715,9 @@ export const PIT_RESIDUAL_FUNNEL_ITEMS_ROW_LOCK_PG_SQL = `SELECT id
  ORDER BY id ASC
  FOR UPDATE`
 
+export const PIT_RESIDUAL_FUNNEL_INSERT_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:screener_funnel_items:' || $1::text || ':' || $2::text, 0))"
+
 export function buildInsertResidualFunnelItemsPgSql(rowCount: number): {
   statementKey: 'ops:write:a5cd437600cb50b7'
   pgSql: string
@@ -733,10 +736,7 @@ export function buildInsertResidualFunnelItemsPgSql(rowCount: number): {
   return {
     statementKey: 'ops:write:a5cd437600cb50b7',
     rowCount,
-    pgSql: `INSERT INTO ops.screener_funnel_items (
-  run_id, date, symbol, name, stage, decision, reason_code,
-  score_before, score_after, rank, evidence
-) VALUES ${tuples.join(', ')}`,
+    pgSql: `INSERT INTO ops.screener_funnel_items (run_id, date, symbol, name, stage, decision, reason_code, score_before, score_after, rank, evidence) VALUES ${tuples.join(', ')}`,
   }
 }
 

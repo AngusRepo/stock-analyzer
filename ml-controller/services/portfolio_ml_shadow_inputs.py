@@ -61,7 +61,7 @@ PG_PORTFOLIO_ML_PAPER_ACCOUNT_SQL = (
 )
 
 _PG_PORTFOLIO_ML_STOCK_IDENTITIES_TEMPLATE = (
-    "SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders})"
+    "SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders}) ORDER BY id ASC"
 )
 
 _PG_PORTFOLIO_ML_LATEST_PRICES_TEMPLATE = (

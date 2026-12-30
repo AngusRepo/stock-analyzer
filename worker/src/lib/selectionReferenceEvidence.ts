@@ -2152,6 +2152,7 @@ export function buildResolveReferenceStockIdsPgSql(symbolCount: number): string 
 SELECT id, symbol
   FROM core.stocks
  WHERE symbol IN (${placeholders})
+ ORDER BY id ASC
 `.trim()
 }
 

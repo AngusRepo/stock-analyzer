@@ -584,6 +584,15 @@ export function shadowDatabaseForDataDomain(
   return resolvePgD1AdapterForDomain(env, domain) ?? domainBindings(env)[domain] ?? null
 }
 
+/**
+ * SPEC §8.3 / Card #1044: D1-pinned OPS handle for `pg_mirror_outbox_v1`, which stays in D1
+ * permanently as the dual-write outbox even after the `ops` domain routes to PostgreSQL.
+ * Never resolves a `PgD1Adapter`.
+ */
+export function d1MirrorOutboxDatabase(env: Partial<Bindings>): D1Database | undefined {
+  return domainBindings(env).ops
+}
+
 export function databaseForDataDomain(
   env: Pick<Bindings, 'DB'> & Partial<Bindings>,
   domain: DataDomain,

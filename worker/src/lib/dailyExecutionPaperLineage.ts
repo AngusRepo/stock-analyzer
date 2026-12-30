@@ -225,6 +225,7 @@ export const DAILY_LINEAGE_PAPER_SNAPSHOT_COUNT_PG_SQL =
 
 export const DAILY_LINEAGE_OPS_CLOSURE_ARTIFACTS_PG_SQL =
   'SELECT domain, status, checksum_verified_at, ' +
-  'ROW_NUMBER() OVER (PARTITION BY domain ORDER BY created_at DESC, artifact_id DESC) AS ordinal ' +
+  'ROW_NUMBER() OVER (PARTITION BY domain ORDER BY created_at DESC, artifact_id DESC)::bigint AS ordinal ' +
   'FROM ops.run_artifacts ' +
-  "WHERE business_date = $1 AND domain IN ('execution_daily_closure', 'paper_daily_closure')"
+  "WHERE business_date = $1 AND domain IN ('execution_daily_closure', 'paper_daily_closure') " +
+  'ORDER BY domain ASC, created_at DESC, artifact_id DESC'

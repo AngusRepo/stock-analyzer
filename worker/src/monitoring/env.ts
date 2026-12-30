@@ -1,8 +1,10 @@
 import type { Bindings } from '../types'
-import { DATA_DOMAINS, databaseForDataDomain, type DataDomain } from '../lib/dataDomainRegistry'
+import { DATA_DOMAINS, d1MirrorOutboxDatabase, databaseForDataDomain, type DataDomain } from '../lib/dataDomainRegistry'
 import { currentDbRoutingScope, DB_ROUTING_STRICT_KV_KEY, type HyperdriveBinding } from '../lib/pgD1Adapter'
 import type { AuthEnv } from './auth'
 import { isReadOnlyD1Database, ReadLedger, readOnlyD1 } from './readOnlyD1'
+
+const MONITORING_PINNED_OPS_D1 = new WeakMap<object, D1Database>()
 
 /** stockvision-monitoring bindings (worker/wrangler.monitoring.toml). All DB access goes through databaseForDataDomain + readOnlyD1. */
 export type MonitoringEnv = AuthEnv & {
@@ -139,6 +141,18 @@ export function monitoringDomainDb(env: Partial<MonitoringEnv>, domain: DataDoma
   return databaseForDataDomain(toMonitoringDomainEnv(env), domain, 'monitoring')
 }
 
+/**
+ * Card #1044 / SPEC §8.3: D1-pinned OPS handle for `worker/src/monitoring/pgMirror.ts`.
+ * `pg_mirror_outbox_v1` stays in OPS D1 permanently even after `ops` switches to PostgreSQL.
+ * Inside `readOnlyEnv`, this returns the read-only wrapped raw OPS D1 handle captured before
+ * `ops` PG routing; for direct calls it resolves `d1MirrorOutboxDatabase` without `PgD1Adapter`.
+ */
+export function monitoringPgMirrorOutboxDb(env: Partial<MonitoringEnv>): D1Database | undefined {
+  const pinned = MONITORING_PINNED_OPS_D1.get(env as object)
+  if (pinned) return pinned
+  return d1MirrorOutboxDatabase(toMonitoringDomainEnv(env))
+}
+
 export function optionalMonitoringDomainDb(env: Partial<MonitoringEnv>, domain: DataDomain): D1Database | undefined {
   const bindingName = DOMAIN_TO_MONITORING_BINDING[domain]
   const current = env[bindingName]
@@ -173,6 +187,8 @@ export function readOnlyEnv(env: MonitoringEnv, ledger: ReadLedger): MonitoringE
   const out: Record<string, unknown> = { ...guarded }
   const domainEnv = toMonitoringDomainEnv(guarded)
   const scope = currentDbRoutingScope()
+  const rawOpsD1 = d1MirrorOutboxDatabase(domainEnv)
+  const wrappedOpsD1 = rawOpsD1 ? readOnlyD1(rawOpsD1, 'OPS_DB', ledger) : undefined
   for (const name of D1_BINDINGS) {
     const domain = MONITORING_BINDING_TO_DOMAIN[name]
     let db = env[name]
@@ -191,7 +207,11 @@ export function readOnlyEnv(env: MonitoringEnv, ledger: ReadLedger): MonitoringE
     }
     if (db) out[name] = readOnlyD1(db, name, ledger)
   }
-  return out as MonitoringEnv
+  const resultEnv = out as MonitoringEnv
+  if (wrappedOpsD1) {
+    MONITORING_PINNED_OPS_D1.set(resultEnv, wrappedOpsD1)
+  }
+  return resultEnv
 }
 
 export const TW_OFFSET_MS = 8 * 3600_000

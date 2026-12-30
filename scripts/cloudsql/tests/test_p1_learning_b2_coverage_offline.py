@@ -278,6 +278,8 @@ def validate_b2_dual_sql_pair(spec: B2DualSql, schemas: dict[str, Any]) -> list[
                         errors.append(
                             f"nullable_order_by_missing_nulls_clause: {p_col} {p_dir} expected {expected_nulls}, got {p_nulls}"
                         )
+        elif len(d1_order) == 0 and pg_order == [("id", "ASC", None)]:
+            pass  # Card #1044: deterministic PK order unified with peer callers
         elif len(d1_order) != len(pg_order):
             errors.append(f"order_by_arity_mismatch: d1={d1_order} vs pg={pg_order}")
 

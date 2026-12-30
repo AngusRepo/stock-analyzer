@@ -125,14 +125,14 @@ export const RETENTION_RELEASE_RECONCILIATION_PG_SQL = {
     statementKey: 'ops:write:9b1c5dad7ccb993a',
     pgSql: `INSERT INTO ops.data_retention_runs (run_id, policy_id, business_date, status, completed_at)
 VALUES ($1, $2, $3, 'success', to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
-ON CONFLICT DO NOTHING`,
+ON CONFLICT (run_id) DO NOTHING`,
   },
   insertReconciledRunItem: {
     statementKey: 'ops:write:351bbe2df5628835',
     pgSql: `INSERT INTO ops.data_retention_run_items (
   run_id, dataset_id, status, archived_rows, deleted_rows, archived_bytes, backlog_remaining, evidence_json
 ) VALUES ($1, $2, 'success', $3, $4, $5, 0, $6)
-ON CONFLICT DO NOTHING`,
+ON CONFLICT (run_id, dataset_id) DO NOTHING`,
   },
   upsertReconcileCursor: {
     statementKey: 'ops:write:e63010bd60998672',

@@ -1743,10 +1743,10 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
             repo_root,
         ),
     )
-    # Note: inventory_all_sql misclassified leading `-- ... SELECT` as market:write:e20a27488ee2b721;
-    # the real SQL is a pure read-only SELECT (strip leading SQLite single-line comment in normalized form).
+    # Preserve the leading `-- Daily sector evidence...` comment verbatim because
+    # `worker/src/lib/marketScreener.ts` sends it to `db.prepare(...)` and PgD1Adapter's
+    # `canonicalizeD1Sql` keeps SQL comments intact during exact lookup.
     d1_sf_raw = d1["market:read:f1969be691d9cb38"]
-    d1_sf_select = d1_sf_raw[d1_sf_raw.upper().index("SELECT ") :]
     add(
         "market.screener.strategy_raw_sector_flow_2",
         "market:read:f1969be691d9cb38",
@@ -1755,7 +1755,7 @@ def load_all_batch3_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch3Sq
         rel,
         "buildStrategyRawSectorFlowPgSql(2)",
         "read",
-        d1_sf_select.replace("${placeholders}", "?,?"),
+        d1_sf_raw.replace("${placeholders}", "?,?"),
         _eval_ts_return_template(
             rel,
             "buildStrategyRawSectorFlowPgSql",

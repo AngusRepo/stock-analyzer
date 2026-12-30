@@ -32,10 +32,7 @@ class TestPgSqlRegistryGenerator(unittest.TestCase):
         self.assertEqual(loader.d1_sql_sha8(raw), reg.sha8_of_canonical(canon))
 
     def test_bidirectional_check_passes_on_live_repo_and_cutover_gates(self) -> None:
-        ok, summary = reg.run_bidirectional_check(
-            REPO_ROOT,
-            require_zero_missing=("execution", "research"),
-        )
+        ok, summary = reg.run_bidirectional_check(REPO_ROOT)
         self.assertTrue(ok, f"Expected live repo check pass, got errors: {summary['errors']}")
         self.assertIn("p0_pilot_sql_catalog.py", summary["loaded_catalogs"])
         self.assertGreaterEqual(summary["static_entries"], 79)
@@ -43,6 +40,22 @@ class TestPgSqlRegistryGenerator(unittest.TestCase):
         self.assertEqual(summary["inventory"]["by_domain"]["execution"]["missing"], 0)
         self.assertEqual(summary["inventory"]["by_domain"]["research"]["missing"], 0)
         self.assertGreater(summary["inventory"]["by_domain"]["paper"]["missing"], 0)
+        # Card #1044 Req #3: cross-domain multi_domain/system_meta gaps count into every affected domain
+        self.assertGreater(summary["inventory"]["by_domain"]["execution"]["shared_missing"], 0)
+        self.assertGreater(summary["inventory"]["by_domain"]["research"]["shared_missing"], 0)
+        ok_gate, gate_summary = reg.run_bidirectional_check(
+            REPO_ROOT,
+            require_zero_missing=("execution", "research"),
+        )
+        self.assertFalse(ok_gate)
+        self.assertTrue(
+            any(e.startswith("cutover_gate_shared_missing_nonzero:execution:") for e in gate_summary["errors"]),
+            gate_summary["errors"],
+        )
+        self.assertTrue(
+            any(e.startswith("cutover_gate_shared_missing_nonzero:research:") for e in gate_summary["errors"]),
+            gate_summary["errors"],
+        )
 
     def test_cutover_gate_fails_red_when_domain_has_missing_statements(self) -> None:
         ok, summary = reg.run_bidirectional_check(
@@ -523,7 +536,12 @@ def load_custom_secondary_variants(repo_root):
             e.startswith("cutover_gate_adapter_unservable:paper:sys.list_tables:")
             for e in reg.cutover_gate_errors(accounting, ["paper"])
         ))
-        self.assertEqual(reg.cutover_gate_errors(accounting, ["execution", "research"]), [])
+        self.assertFalse(
+            any(
+                e.startswith("cutover_gate_adapter_unservable:")
+                for e in reg.cutover_gate_errors(accounting, ["execution", "research"])
+            )
+        )
 
         # Normal non-system query with mismatched param count MUST still fail closed
         non_sys = reg.RawCatalogPair(
@@ -725,6 +743,124 @@ def q(where):
             )
             self.assertEqual(written2["mode"], "single-file")
             self.assertFalse((ts_dir / "pgSqlRegistry.execution.ts").exists())
+
+    def test_card1044_shared_missing_blocks_every_affected_domain_cutover_gate(self) -> None:
+        """Card #1044 Req #3: missing multi_domain/system_meta SQL must block cutover on every affected domain."""
+        with tempfile.TemporaryDirectory(prefix="sv_1044_req3_") as tmp_s:
+            tmp = Path(tmp_s)
+            inv_path = tmp / "inv.json"
+            inv_payload = {
+                "statements": [
+                    {
+                        "statement_key": "execution:read:exec0001",
+                        "domain": "execution",
+                        "direction": "read",
+                        "file": "worker/src/lib/riskAudit.ts",
+                        "function": "readExec",
+                        "pg_native_status": "migrated_verified",
+                    },
+                    {
+                        "statement_key": "research:read:res0001",
+                        "domain": "research",
+                        "direction": "read",
+                        "file": "worker/src/lib/researchGate.ts",
+                        "function": "readRes",
+                        "pg_native_status": "migrated_verified",
+                    },
+                    {
+                        "statement_key": "multi_domain:read:md0001",
+                        "domain": "multi_domain",
+                        "domains_touched": ["execution", "research"],
+                        "direction": "read",
+                        "file": "worker/src/lib/sharedJoin.ts",
+                        "function": "crossJoin",
+                        "pg_native_status": "pending",
+                    },
+                    {
+                        "statement_key": "system_meta:read:sm0001",
+                        "domain": "system_meta",
+                        "direction": "read",
+                        "file": "worker/src/lib/storageReadiness.ts",
+                        "function": "probeMeta",
+                        "pg_native_status": "pending",
+                    },
+                ]
+            }
+            inv_path.write_text(json.dumps(inv_payload), encoding="utf-8")
+
+            def _make_entry(inv_key: str, dom: str, rel: str, sid: str) -> dict[str, Any]:
+                return {
+                    "domain": dom,
+                    "d1_sql": f"SELECT '{sid}'",
+                    "canonical_d1_sql": f"SELECT '{sid}'",
+                    "pg_sql": f"SELECT '{sid}'",
+                    "statement_ids": [sid],
+                    "inventory_keys": [inv_key],
+                    "source_files": [rel],
+                }
+
+            base_entries = [
+                _make_entry("execution:read:exec0001", "execution", "worker/src/lib/riskAudit.ts", "e1"),
+                _make_entry("research:read:res0001", "research", "worker/src/lib/researchGate.ts", "r1"),
+            ]
+            partial = reg.RegistryBuildResult(
+                static_entries=base_entries,
+                template_entries=[],
+                optional_where_templates=[],
+                loaded_catalogs=[],
+                exempt_keys={},
+                raw_pairs=[],
+            )
+            acc = reg.compute_inventory_accounting(REPO_ROOT, partial, inventory_path=inv_path)
+            self.assertEqual(acc["by_domain"]["execution"]["missing"], 0)
+            self.assertEqual(acc["by_domain"]["research"]["missing"], 0)
+            self.assertEqual(acc["by_domain"]["execution"]["shared_missing"], 2)
+            self.assertEqual(acc["by_domain"]["research"]["shared_missing"], 2)
+            self.assertEqual(acc["by_domain"]["execution"]["effective_missing"], 2)
+            gate_errs = reg.cutover_gate_errors(acc, ["execution", "research"])
+            self.assertTrue(
+                any(e.startswith("cutover_gate_shared_missing_nonzero:execution:missing=2:") for e in gate_errs),
+                gate_errs,
+            )
+            self.assertTrue(
+                any(e.startswith("cutover_gate_shared_missing_nonzero:research:missing=2:") for e in gate_errs),
+                gate_errs,
+            )
+
+            # Once both shared statements are registered, cutover gates turn GREEN for both domains.
+            full = reg.RegistryBuildResult(
+                static_entries=[
+                    *base_entries,
+                    _make_entry("multi_domain:read:md0001", "execution", "worker/src/lib/sharedJoin.ts", "md1"),
+                    _make_entry("system_meta:read:sm0001", "ops", "worker/src/lib/storageReadiness.ts", "sm1"),
+                ],
+                template_entries=[],
+                optional_where_templates=[],
+                loaded_catalogs=[],
+                exempt_keys={},
+                raw_pairs=[],
+            )
+            acc_full = reg.compute_inventory_accounting(REPO_ROOT, full, inventory_path=inv_path)
+            self.assertEqual(acc_full["by_domain"]["execution"]["shared_missing"], 0)
+            self.assertEqual(acc_full["by_domain"]["research"]["shared_missing"], 0)
+            self.assertEqual(reg.cutover_gate_errors(acc_full, ["execution", "research"]), [])
+
+    def test_card1044_strip_sql_comments_preserves_quotes_and_ignores_comment_numbers(self) -> None:
+        raw = "SELECT '-- 99', '/* 88 */', id FROM t -- ignore 123\n /* ignore 456 */ WHERE n = 14"
+        stripped = reg._strip_sql_comments_outside_quotes(raw)
+        self.assertIn("'-- 99'", stripped)
+        self.assertIn("'/* 88 */'", stripped)
+        self.assertNotIn("123", stripped)
+        self.assertNotIn("456", stripped)
+        pair = reg.RawCatalogPair(
+            "cat", "cr.comment_lit", None, "market", ("market",), "read", "f.ts", "P",
+            raw,
+            "SELECT '-- 99', '/* 88 */', id FROM market.t WHERE n = 14",
+        )
+        self.assertEqual(
+            reg.pg_missing_literals(pair, reg.canonicalize_d1_sql(raw), reg.canonicalize_d1_sql(pair.pg_sql)),
+            [],
+        )
 
     def test_live_pg16_dynamic_template_dispatch_if_dsn_configured(self) -> None:
         dsn = os.environ.get("TEST_PG988W2_DSN", "").strip()

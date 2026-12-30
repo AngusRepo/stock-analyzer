@@ -1297,7 +1297,8 @@ MODEL_POOL_OOF_FULL_FIT_RELEASE_ROWS_PG_SQL = (
     f"SELECT {MODEL_POOL_ARTIFACT_REGISTRY_COLUMNS_PG}\n"
     "  FROM learning.model_artifact_registry\n"
     " WHERE training_run_id = $1\n"
-    "   AND candidate_type = 'oof_full_fit_release'"
+    "   AND candidate_type = 'oof_full_fit_release'\n"
+    " ORDER BY legacy_rowid ASC"
 )
 
 MODEL_POOL_COMMITTED_ACTIVE8_POINTER_PG_SQL = (

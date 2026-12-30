@@ -171,7 +171,7 @@ ON CONFLICT (lease_group) DO UPDATE SET
   lease_group, task_name, owner_id, lease_expires_at, acquired_at, heartbeat_at
 ) VALUES (
   $1, $2, $3,
-  to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($4::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+  sv_compat.sqlite_datetime(to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), $4),
   to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 )
@@ -181,8 +181,8 @@ ON CONFLICT (lease_group) DO UPDATE SET
   lease_expires_at = EXCLUDED.lease_expires_at,
   acquired_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
   heartbeat_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-WHERE maintenance_task_leases.lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-   OR maintenance_task_leases.owner_id = EXCLUDED.owner_id
+WHERE ops.maintenance_task_leases.lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   OR ops.maintenance_task_leases.owner_id = EXCLUDED.owner_id
 RETURNING owner_id`,
   },
   takeoverLeakedRunStepLease: {

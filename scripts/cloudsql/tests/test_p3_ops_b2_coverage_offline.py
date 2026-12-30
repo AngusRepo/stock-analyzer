@@ -155,10 +155,17 @@ def validate_ops_b2_dual_sql_pair(spec: OpsB2DualSql, schemas: dict[str, Any]) -
         errors.append(f"order_by_clause_count_mismatch: d1={len(d1_orders)} vs pg={len(pg_orders)}")
     else:
         for d1_items, pg_items in zip(d1_orders, pg_orders):
-            if len(d1_items) != len(pg_items):
+            # Card #1044: allow trailing deterministic PG tie-breaker columns (`table_name ASC`, `legacy_rowid ASC`).
+            cmp_pg = list(pg_items)
+            while len(cmp_pg) > len(d1_items) and cmp_pg[-1] in (
+                ("legacy_rowid", "ASC", None),
+                ("table_name", "ASC", None),
+            ):
+                cmp_pg.pop()
+            if len(d1_items) != len(cmp_pg):
                 errors.append(f"order_by_arity_mismatch: d1={d1_items} vs pg={pg_items}")
                 continue
-            for (d_col, d_dir, _), (p_col, p_dir, p_nulls) in zip(d1_items, pg_items):
+            for (d_col, d_dir, _), (p_col, p_dir, p_nulls) in zip(d1_items, cmp_pg):
                 if d_col != p_col or d_dir != p_dir:
                     errors.append(f"order_by_mismatch: d1=({d_col} {d_dir}) vs pg=({p_col} {p_dir})")
                     continue

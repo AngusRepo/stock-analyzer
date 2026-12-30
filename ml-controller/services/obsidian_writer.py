@@ -295,7 +295,7 @@ PG_OBSIDIAN_POSITIONS_SQL = (
 PG_OBSIDIAN_DECISION_LOGS_SQL = (
     "SELECT * FROM paper.decision_logs "
     "WHERE date = $1 "
-    "ORDER BY total_score DESC NULLS LAST"
+    "ORDER BY total_score DESC NULLS LAST, id ASC"
 )
 PG_OBSIDIAN_LATEST_WEEKLY_AUDIT_SQL = (
     "SELECT * FROM ops.weekly_audit_reports ORDER BY report_date DESC LIMIT 1"

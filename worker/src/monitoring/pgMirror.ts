@@ -12,7 +12,7 @@
  */
 import { isoStamp } from './chain'
 import { isMissingTableError } from '../lib/d1ErrorClassification'
-import { isIsoDate, monitoringDomainDb, type MonitoringEnv } from './env'
+import { isIsoDate, monitoringPgMirrorOutboxDb, type MonitoringEnv } from './env'
 
 export const PG_MIRROR_DOMAIN = 'learning' as const
 export const PG_MIRROR_ROUTING_LEARNING_KEY = 'db:routing:v1:learning' as const
@@ -554,7 +554,7 @@ export async function pgMirrorLearningReport(
 ): Promise<PgMirrorLearningReport> {
   const [routing, outbox, daily, weekly] = await Promise.all([
     readRoutingKv(env.KV),
-    readOutboxState(monitoringDomainDb(env, 'ops'), nowMs),
+    readOutboxState(monitoringPgMirrorOutboxDb(env), nowMs),
     readParityKv(env.KV, 'daily', nowMs),
     readParityKv(env.KV, 'weekly', nowMs),
   ])

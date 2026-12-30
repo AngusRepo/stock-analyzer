@@ -61,6 +61,8 @@ _FORBIDDEN_PG_SQLITE_SYNTAX = (
 
 # CR r2 F4: Deterministic tie-breaker requirements on same-second `paper_orders` / `paper_execution_events` queries
 F4_TIEBREAKER_REQUIREMENTS: dict[str, tuple[str, str]] = {
+    "core:read:19b39321a1d94890": ("id", "ASC"),    # Card #1044 unified deterministic PK order
+    "paper:read:3405a03681f68f72": ("id", "ASC"),   # PG_OBSIDIAN_DECISION_LOGS_SQL (Card #1044 unified tiebreaker)
     "paper:read:11219a3871f0467d": ("id", "DESC"),  # PG_PBO_PAPER_ORDERS_SQL
     "paper:read:01acabbee0c5dd57": ("id", "DESC"),  # PAPER_GET_JOURNAL_ORDERS_PG_SQL
     "paper:read:2ee6f91fefce0db5": ("id", "DESC"),  # PG_WEEKLY_AUDIT_ORDERS_SQL
@@ -394,6 +396,7 @@ class TestP4PaperB2CoverageAndGuardsOffline(unittest.TestCase):
             for extra in (
                 "scripts/cloudsql/all_sql_inventory.json",
                 "worker/domain-schemas",
+                "worker/src/generated",
                 "worker/src/lib",
                 "worker/src/types.ts",
                 "worker/src/types",

@@ -631,17 +631,20 @@ def load_all_batch2_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch2Sq
 
     # ── 5. ml-controller/services/paper_order_ab_service.py (1) ─────────────────
     rel = "ml-controller/services/paper_order_ab_service.py"
-    test_models = ("catboost", "lightgbm")
-    _, builders = extract_py_pg_symbols(rel, repo_root, extra_env={"MANAGED_MODELS": test_models})
+    # Match live `MANAGED_MODELS = EXPERIMENTAL_SHADOW_MODELS` from `model_ic_tracker.py` (`("ResidualMLP",)`).
+    managed_models = ("ResidualMLP",)
+    managed_csv = ",".join(f"'{m}'" for m in managed_models)
+    challenger_csv = ",".join(f"'{m}::challenger'" for m in managed_models)
+    _, builders = extract_py_pg_symbols(rel, repo_root, extra_env={"MANAGED_MODELS": managed_models})
     add(
         "multi.paper_order_ab.load_by_model",
         rel,
         "multi_domain:read:87460fd434c306ae",
-        "build_load_paper_order_ab_by_model_pg_sql(('catboost', 'lightgbm'))",
-        builders["build_load_paper_order_ab_by_model_pg_sql"](test_models),
+        "build_load_paper_order_ab_by_model_pg_sql(('ResidualMLP',))",
+        builders["build_load_paper_order_ab_by_model_pg_sql"](managed_models),
         d1_replacements={
-            "{managed_csv}": "'catboost','lightgbm'",
-            "{challenger_csv}": "'catboost::challenger','lightgbm::challenger'",
+            "{managed_csv}": managed_csv,
+            "{challenger_csv}": challenger_csv,
         },
         domains_override=("paper", "core", "learning"),
     )

@@ -934,7 +934,7 @@ export const EVENING_CHAIN_SIMILARITY_ARTIFACT_PG_SQL = `
 SELECT status, evidence_artifact_id
   FROM learning.strategy_redundancy_artifacts_v1
  WHERE as_of_date = $1
- ORDER BY created_at DESC, status ASC, legacy_rowid ASC
+ ORDER BY created_at DESC NULLS LAST, status ASC NULLS FIRST, legacy_rowid ASC
  LIMIT 1
 `.trim()
 

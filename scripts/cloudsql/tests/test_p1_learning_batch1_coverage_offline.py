@@ -181,7 +181,12 @@ def _where_ne_literals(sql: str) -> set[tuple[str, str]]:
     return out
 
 
-_UNIQUE_TIE_BREAKS = (("legacy_rowid", "ASC", None), ("artifact_id", "ASC", None))
+_UNIQUE_TIE_BREAKS = (
+    ("legacy_rowid", "ASC", None),
+    ("artifact_id", "ASC", None),
+    ("session_date", "ASC", None),
+    ("model_name", "ASC", None),
+)
 
 
 def _table_has_legacy_rowid(tbl: Any) -> bool:

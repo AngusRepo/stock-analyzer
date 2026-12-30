@@ -530,3 +530,81 @@ test('healthy dual-write with 0 active outbox rows runs 1 query and reports stat
   assert.equal(body.outbox.oldest_pending_age_min, null)
   assert.equal(queries.length, 1, 'skip oldest-pending query when pending == 0')
 })
+
+test('Card #1044: pgMirror outbox monitoring stays pinned to OPS D1 even when ops routes to pg_only', async () => {
+  const { runWithDbRouting } = await import('../lib/pgD1Adapter')
+  await fx.raw.OPS_DB.prepare(`DELETE FROM pg_mirror_outbox_v1`).run()
+  await insertRows(fx.raw.OPS_DB, 'pg_mirror_outbox_v1', [{
+    flush_id: 'f-d1-pin-1',
+    domain: 'learning',
+    source: 'worker',
+    kind: 'payload',
+    tables_json: '["predictions"]',
+    keys_json: null,
+    entry_count: 3,
+    payload_parts: 1,
+    payload_mac: 'mac1',
+    error_class: 'none',
+    state: 'pending',
+    attempts: 1,
+    created_at: '2026-12-30T11:30:00.000Z',
+    last_attempt_at: '2026-12-30T11:31:00.000Z',
+    resolved_at: null,
+  }])
+
+  let pgClientCreated = false
+  const kvMap: Record<string, string> = {
+    'db:routing:v1:ops': JSON.stringify({ mode: 'pg_only', updated_at: '2026-12-30T11:00:00Z' }),
+    [PG_MIRROR_ROUTING_LEARNING_KEY]: JSON.stringify({
+      mode: 'dual_write_read_d1',
+      updated_at: '2026-12-30T11:00:00Z',
+      release_ref: 'a4685b2',
+    }),
+    [PG_MIRROR_PARITY_DAILY_KEY]: JSON.stringify(validParitySummary({ mode: 'daily', status: 'ok' })),
+    [PG_MIRROR_PARITY_WEEKLY_KEY]: JSON.stringify(validParitySummary({ mode: 'weekly', status: 'ok' })),
+  }
+  const kv = {
+    get: async (key: string, type?: string) => {
+      const val = kvMap[key] ?? null
+      if (val == null) return null
+      return type === 'json' ? JSON.parse(val) : val
+    },
+  } as unknown as KVNamespace
+  const envWithPgOps = {
+    ...fx.env,
+    KV: kv,
+    HYPERDRIVE_MONITORING: {
+      connectionString: 'postgres://readonly@127.0.0.1:5432/unused',
+    },
+  } as unknown as MonitoringEnv
+
+  await runWithDbRouting(
+    { KV: kv, HYPERDRIVE: envWithPgOps.HYPERDRIVE_MONITORING } as any,
+    'test:pg-mirror-d1-pin',
+    async () => {
+      // 1. Through readOnlyEnv (production monitoring handler path): OPS_DB routes to PG,
+      //    yet pgMirrorLearningReport MUST still read OPS D1 (and stay read-only via ReadLedger).
+      const ledger = new ReadLedger()
+      const roEnv = readOnlyEnv(envWithPgOps, ledger)
+      const reportViaRo = await pgMirrorLearningReport(roEnv, NOW)
+      assert.equal(pgClientCreated, false, 'readOnlyEnv path must never open a PG client for pg_mirror_outbox_v1')
+      assert.equal(reportViaRo.outbox.table_present, true)
+      assert.equal(reportViaRo.outbox.status, 'warn')
+      assert.equal(reportViaRo.outbox.pending, 1)
+      assert.equal(reportViaRo.outbox.oldest_pending_at, '2026-12-30T11:30:00.000Z')
+      assert.equal(ledger.queries.length, 2, 'ReadLedger still tracks the 2 D1-pinned outbox queries')
+
+      // 2. Direct call without readOnlyEnv also stays pinned to D1.
+      const reportDirect = await pgMirrorLearningReport(envWithPgOps, NOW)
+      assert.equal(pgClientCreated, false, 'direct call must never open a PG client for pg_mirror_outbox_v1')
+      assert.equal(reportDirect.outbox.pending, 1)
+    },
+    {
+      readOnly: true,
+      clientFactory: () => {
+        pgClientCreated = true
+        throw new Error('pgMirror MUST NOT open a PG connection even when ops=pg_only')
+      },
+    },
+  )
+})

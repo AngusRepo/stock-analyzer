@@ -4092,9 +4092,7 @@ MODEL_CHAMPION_POINTER_UPSERT_PG_SQL = f"""
     INSERT INTO learning.model_champion_pointers (
       model_name, champion_version, champion_artifact_id, rollback_version,
       rollback_artifact_id, promoted_at, promotion_reason, promotion_evidence_json, updated_at
-    ) VALUES (
-      $1, $2, $3, $4, $5, {_PG_NOW_UTC_EXPR}, $6, $7, {_PG_NOW_UTC_EXPR}
-    )
+    ) VALUES ($1, $2, $3, $4, $5, {_PG_NOW_UTC_EXPR}, $6, $7, {_PG_NOW_UTC_EXPR})
     ON CONFLICT (model_name) DO UPDATE SET
       champion_version = EXCLUDED.champion_version,
       champion_artifact_id = EXCLUDED.champion_artifact_id,

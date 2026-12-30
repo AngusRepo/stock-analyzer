@@ -431,7 +431,7 @@ export const PAPER_DELETE_SELL_POSITION_PG_SQL =
   'DELETE FROM paper.paper_positions WHERE account_id = $1 AND symbol = $2'
 
 export const PAPER_GET_LAST_SELL_ORDER_ID_PG_SQL =
-  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'sell' ORDER BY id DESC LIMIT 1"
+  "SELECT id FROM paper.paper_orders WHERE account_id = $1 AND symbol = $2 AND side = 'sell' ORDER BY id DESC LIMIT 1 FOR SHARE"
 
 export const PAPER_INSERT_SELL_SETTLEMENT_PG_SQL = `
   INSERT INTO paper.paper_settlements (account_id, order_id, symbol, side, amount, trade_date, settlement_date)

@@ -311,17 +311,17 @@ export const DATA_DOMAIN_BACKFILL_RETIREMENT_READINESS_PG_SQL = {
        source_checksum, target_checksum, checked_at, evidence_json
   FROM ops.data_domain_parity_checks
  WHERE domain = $1 AND check_kind = 'full_table'
- ORDER BY checked_at DESC`,
+ ORDER BY checked_at DESC NULLS LAST, table_name ASC, legacy_rowid ASC`,
   },
   countUnpublishedProjectionOutbox: {
     statementKey: 'ops:read:6647aebd8a150da0',
-    pgSql: `SELECT COUNT(*)::bigint AS count
+    pgSql: `SELECT COUNT(*) AS count
   FROM ops.domain_projection_outbox
  WHERE (source_domain = $1 OR target_domain = $2) AND status <> 'published'`,
   },
   countErrorProjectionOutbox: {
     statementKey: 'ops:read:d53957116b89fcf9',
-    pgSql: `SELECT COUNT(*)::bigint AS count
+    pgSql: `SELECT COUNT(*) AS count
   FROM ops.domain_projection_outbox
  WHERE (source_domain = $1 OR target_domain = $2) AND status = 'error'`,
   },
